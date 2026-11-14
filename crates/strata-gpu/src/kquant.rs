@@ -94,7 +94,174 @@ pub(crate) enum Table {
     KValues,
 }
 
+/// No K-quant pipeline (F32 and Q8_0 have their own kernels).
+const NO_PIPE: usize = usize::MAX;
+
+/// Every scalar fact of one weight kind in one row: block size, GGUF type, activation, lookup tables and the index of
+/// its K-quant pipeline. Adding a kind means adding one row, not editing six parallel matches.
+struct Meta {
+    kind: WeightKind,
+    block: usize,
+    bytes: usize,
+    ggml: GgmlType,
+    act: ActKind,
+    tables: &'static [(u32, Table)],
+    pipe: usize,
+}
+
+static META: [Meta; 16] = [
+    Meta {
+        kind: WeightKind::F32,
+        block: 1,
+        bytes: 4,
+        ggml: GgmlType::F32,
+        act: ActKind::F32,
+        tables: &[],
+        pipe: NO_PIPE,
+    },
+    Meta {
+        kind: WeightKind::Q8_0,
+        block: 32,
+        bytes: 34,
+        ggml: GgmlType::Q8_0,
+        act: ActKind::Q8_0,
+        tables: &[],
+        pipe: NO_PIPE,
+    },
+    Meta {
+        kind: WeightKind::Q2_0,
+        block: 64,
+        bytes: 18,
+        ggml: GgmlType::Q2_0,
+        act: ActKind::Q8_0,
+        tables: &[],
+        pipe: 0,
+    },
+    Meta {
+        kind: WeightKind::Iq4Nl,
+        block: 32,
+        bytes: 18,
+        ggml: GgmlType::Iq4Nl,
+        act: ActKind::Q8_0,
+        tables: &[(6, Table::KValues)],
+        pipe: 1,
+    },
+    Meta {
+        kind: WeightKind::Iq2S,
+        block: 256,
+        bytes: 82,
+        ggml: GgmlType::Iq2S,
+        act: ActKind::Q8K,
+        tables: &[(6, Table::Iq2sGrid)],
+        pipe: 2,
+    },
+    Meta {
+        kind: WeightKind::Iq2Xxs,
+        block: 256,
+        bytes: 66,
+        ggml: GgmlType::Iq2Xxs,
+        act: ActKind::Q8K,
+        tables: &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
+        pipe: 3,
+    },
+    Meta {
+        kind: WeightKind::Iq2Xs,
+        block: 256,
+        bytes: 74,
+        ggml: GgmlType::Iq2Xs,
+        act: ActKind::Q8K,
+        tables: &[(6, Table::Iq2xsGrid), (7, Table::KSigns)],
+        pipe: 4,
+    },
+    Meta {
+        kind: WeightKind::Iq3Xxs,
+        block: 256,
+        bytes: 98,
+        ggml: GgmlType::Iq3Xxs,
+        act: ActKind::Q8K,
+        tables: &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
+        pipe: 5,
+    },
+    Meta {
+        kind: WeightKind::Iq3S,
+        block: 256,
+        bytes: 110,
+        ggml: GgmlType::Iq3S,
+        act: ActKind::Q8K,
+        tables: &[(6, Table::Iq3sGrid)],
+        pipe: 6,
+    },
+    Meta {
+        kind: WeightKind::Iq1M,
+        block: 256,
+        bytes: 56,
+        ggml: GgmlType::Iq1M,
+        act: ActKind::Q8K,
+        tables: &[(6, Table::Iq1sGrid)],
+        pipe: 7,
+    },
+    Meta {
+        kind: WeightKind::Iq4Xs,
+        block: 256,
+        bytes: 136,
+        ggml: GgmlType::Iq4Xs,
+        act: ActKind::Q8K,
+        tables: &[(6, Table::KValues)],
+        pipe: 8,
+    },
+    Meta {
+        kind: WeightKind::Q2K,
+        block: 256,
+        bytes: 84,
+        ggml: GgmlType::Q2K,
+        act: ActKind::Q8K,
+        tables: &[],
+        pipe: 9,
+    },
+    Meta {
+        kind: WeightKind::Q3K,
+        block: 256,
+        bytes: 110,
+        ggml: GgmlType::Q3K,
+        act: ActKind::Q8K,
+        tables: &[],
+        pipe: 10,
+    },
+    Meta {
+        kind: WeightKind::Q4K,
+        block: 256,
+        bytes: 144,
+        ggml: GgmlType::Q4K,
+        act: ActKind::Q8K,
+        tables: &[],
+        pipe: 11,
+    },
+    Meta {
+        kind: WeightKind::Q5K,
+        block: 256,
+        bytes: 176,
+        ggml: GgmlType::Q5K,
+        act: ActKind::Q8K,
+        tables: &[],
+        pipe: 12,
+    },
+    Meta {
+        kind: WeightKind::Q6K,
+        block: 256,
+        bytes: 210,
+        ggml: GgmlType::Q6K,
+        act: ActKind::Q8K,
+        tables: &[],
+        pipe: 13,
+    },
+];
+
 impl WeightKind {
+    /// This kind's row of [`META`].
+    fn meta(self) -> &'static Meta {
+        &META[self as usize]
+    }
+
     /// Every integer kind with a device kernel, Q8_0 included (F32 is not an integer kind and is not listed).
     pub const ALL: [WeightKind; 15] = [
         Self::Q8_0,
@@ -117,111 +284,31 @@ impl WeightKind {
     /// Values per weight block.
     #[must_use]
     pub fn block(self) -> usize {
-        match self {
-            Self::F32 => 1,
-            Self::Q8_0 | Self::Iq4Nl => 32,
-            Self::Q2_0 => 64,
-            Self::Iq2S
-            | Self::Iq2Xxs
-            | Self::Iq2Xs
-            | Self::Iq3Xxs
-            | Self::Iq3S
-            | Self::Iq1M
-            | Self::Iq4Xs
-            | Self::Q2K
-            | Self::Q3K
-            | Self::Q4K
-            | Self::Q5K
-            | Self::Q6K => 256,
-        }
+        self.meta().block
     }
 
     /// Bytes per weight block (the GGUF block size).
     #[must_use]
     pub fn block_bytes(self) -> usize {
-        match self {
-            Self::F32 => 4,
-            Self::Q8_0 => 34,
-            Self::Q2_0 | Self::Iq4Nl => 18,
-            Self::Iq2S => 82,
-            Self::Iq2Xxs => 66,
-            Self::Iq2Xs => 74,
-            Self::Iq3Xxs => 98,
-            Self::Iq3S => 110,
-            Self::Iq1M => 56,
-            Self::Iq4Xs => 136,
-            Self::Q2K => 84,
-            Self::Q3K => 110,
-            Self::Q4K => 144,
-            Self::Q5K => 176,
-            Self::Q6K => 210,
-        }
+        self.meta().bytes
     }
 
     /// The GGUF type.
     #[must_use]
     pub fn ggml(self) -> GgmlType {
-        match self {
-            Self::F32 => GgmlType::F32,
-            Self::Q8_0 => GgmlType::Q8_0,
-            Self::Q2_0 => GgmlType::Q2_0,
-            Self::Iq4Nl => GgmlType::Iq4Nl,
-            Self::Iq2S => GgmlType::Iq2S,
-            Self::Iq2Xxs => GgmlType::Iq2Xxs,
-            Self::Iq2Xs => GgmlType::Iq2Xs,
-            Self::Iq3Xxs => GgmlType::Iq3Xxs,
-            Self::Iq3S => GgmlType::Iq3S,
-            Self::Iq1M => GgmlType::Iq1M,
-            Self::Iq4Xs => GgmlType::Iq4Xs,
-            Self::Q2K => GgmlType::Q2K,
-            Self::Q3K => GgmlType::Q3K,
-            Self::Q4K => GgmlType::Q4K,
-            Self::Q5K => GgmlType::Q5K,
-            Self::Q6K => GgmlType::Q6K,
-        }
+        self.meta().ggml
     }
 
     /// The activation type this kind consumes: the CPU's `vec_dot_type`.
     #[must_use]
     pub fn act(self) -> ActKind {
-        match self {
-            Self::F32 => ActKind::F32,
-            Self::Q8_0 | Self::Q2_0 | Self::Iq4Nl => ActKind::Q8_0,
-            Self::Iq2S
-            | Self::Iq2Xxs
-            | Self::Iq2Xs
-            | Self::Iq3Xxs
-            | Self::Iq3S
-            | Self::Iq1M
-            | Self::Iq4Xs
-            | Self::Q2K
-            | Self::Q3K
-            | Self::Q4K
-            | Self::Q5K
-            | Self::Q6K => ActKind::Q8K,
-        }
+        self.meta().act
     }
 
     /// The tables this kind's kernel binds, as `(binding, table)`. Exact: a binding the entry point does not use is
     /// rejected by the auto layout, so each kind lists only what its shader declares.
     pub(crate) fn tables(self) -> &'static [(u32, Table)] {
-        match self {
-            Self::F32
-            | Self::Q8_0
-            | Self::Q2_0
-            | Self::Q2K
-            | Self::Q3K
-            | Self::Q4K
-            | Self::Q5K
-            | Self::Q6K => &[],
-            Self::Iq2S => &[(6, Table::Iq2sGrid)],
-            Self::Iq2Xxs => &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
-            Self::Iq2Xs => &[(6, Table::Iq2xsGrid), (7, Table::KSigns)],
-            Self::Iq3Xxs => &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
-            Self::Iq3S => &[(6, Table::Iq3sGrid)],
-            Self::Iq1M => &[(6, Table::Iq1sGrid)],
-            Self::Iq4Nl | Self::Iq4Xs => &[(6, Table::KValues)],
-        }
+        self.meta().tables
     }
 
     /// Checks that `cols` is a whole number of blocks.
@@ -326,41 +413,26 @@ fn matvec_t_src(kind: &str) -> String {
 pub(crate) struct KPipes {
     pub quant_q8k: wgpu::ComputePipeline,
     pub swiglu_q8k: wgpu::ComputePipeline,
-    pub q2_0: wgpu::ComputePipeline,
-    pub iq4_nl: wgpu::ComputePipeline,
-    pub iq2_s: wgpu::ComputePipeline,
-    pub iq2_xxs: wgpu::ComputePipeline,
-    pub iq2_xs: wgpu::ComputePipeline,
-    pub iq3_xxs: wgpu::ComputePipeline,
-    pub iq3_s: wgpu::ComputePipeline,
-    pub iq1_m: wgpu::ComputePipeline,
-    pub iq4_xs: wgpu::ComputePipeline,
-    pub q2_k: wgpu::ComputePipeline,
-    pub q3_k: wgpu::ComputePipeline,
-    pub q4_k: wgpu::ComputePipeline,
-    pub q5_k: wgpu::ComputePipeline,
-    pub q6_k: wgpu::ComputePipeline,
-    /// The tiled (chunk) siblings of the fifteen matvec pipelines (S19-R107).
+    /// One entry per pipelined kind, indexed by [`Meta::pipe`] (Q2_0, IQ4_NL, IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS,
+    /// IQ3_S, IQ1_M, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K). Q8_0 and F32 have their own kernels.
+    pipes: [wgpu::ComputePipeline; 14],
+    /// The tiled (chunk) siblings of the fourteen matvec pipelines (S19-R107).
     pub t: KTiled,
 }
 
-/// The tiled (chunk) matvec pipelines of the fifteen K kinds (S19-R107).
+impl KPipes {
+    /// The K-quant matvec pipeline of `kind`, or `None` for F32/Q8_0.
+    #[must_use]
+    pub fn pipeline(&self, kind: WeightKind) -> Option<&wgpu::ComputePipeline> {
+        let i = kind.meta().pipe;
+        (i != NO_PIPE).then(|| &self.pipes[i])
+    }
+}
+
+/// The tiled (chunk) matvec pipelines of the fourteen K kinds (S19-R107).
 #[derive(Clone)]
 pub(crate) struct KTiled {
-    q2_0: wgpu::ComputePipeline,
-    iq4_nl: wgpu::ComputePipeline,
-    iq2_s: wgpu::ComputePipeline,
-    iq2_xxs: wgpu::ComputePipeline,
-    iq2_xs: wgpu::ComputePipeline,
-    iq3_xxs: wgpu::ComputePipeline,
-    iq3_s: wgpu::ComputePipeline,
-    iq1_m: wgpu::ComputePipeline,
-    iq4_xs: wgpu::ComputePipeline,
-    q2_k: wgpu::ComputePipeline,
-    q3_k: wgpu::ComputePipeline,
-    q4_k: wgpu::ComputePipeline,
-    q5_k: wgpu::ComputePipeline,
-    q6_k: wgpu::ComputePipeline,
+    pipes: [wgpu::ComputePipeline; 14],
 }
 
 impl KTiled {
@@ -370,43 +442,30 @@ impl KTiled {
         let mk =
             |label: &str, file: &str| crate::ops::pipeline(gpu, label, &matvec_t_src(file), "main");
         Self {
-            q2_0: mk("matvec_t_q2_0", include_str!("shaders/kq_q2_0.wgsl")),
-            iq4_nl: mk("matvec_t_iq4_nl", include_str!("shaders/kq_iq4_nl.wgsl")),
-            iq2_s: mk("matvec_t_iq2_s", include_str!("shaders/kq_iq2_s.wgsl")),
-            iq2_xxs: mk("matvec_t_iq2_xxs", include_str!("shaders/kq_iq2_xxs.wgsl")),
-            iq2_xs: mk("matvec_t_iq2_xs", include_str!("shaders/kq_iq2_xs.wgsl")),
-            iq3_xxs: mk("matvec_t_iq3_xxs", include_str!("shaders/kq_iq3_xxs.wgsl")),
-            iq3_s: mk("matvec_t_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
-            iq1_m: mk("matvec_t_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
-            iq4_xs: mk("matvec_t_iq4_xs", include_str!("shaders/kq_iq4_xs.wgsl")),
-            q2_k: mk("matvec_t_q2_k", include_str!("shaders/kq_q2_k.wgsl")),
-            q3_k: mk("matvec_t_q3_k", include_str!("shaders/kq_q3_k.wgsl")),
-            q4_k: mk("matvec_t_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
-            q5_k: mk("matvec_t_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
-            q6_k: mk("matvec_t_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+            pipes: [
+                mk("matvec_t_q2_0", include_str!("shaders/kq_q2_0.wgsl")),
+                mk("matvec_t_iq4_nl", include_str!("shaders/kq_iq4_nl.wgsl")),
+                mk("matvec_t_iq2_s", include_str!("shaders/kq_iq2_s.wgsl")),
+                mk("matvec_t_iq2_xxs", include_str!("shaders/kq_iq2_xxs.wgsl")),
+                mk("matvec_t_iq2_xs", include_str!("shaders/kq_iq2_xs.wgsl")),
+                mk("matvec_t_iq3_xxs", include_str!("shaders/kq_iq3_xxs.wgsl")),
+                mk("matvec_t_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
+                mk("matvec_t_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
+                mk("matvec_t_iq4_xs", include_str!("shaders/kq_iq4_xs.wgsl")),
+                mk("matvec_t_q2_k", include_str!("shaders/kq_q2_k.wgsl")),
+                mk("matvec_t_q3_k", include_str!("shaders/kq_q3_k.wgsl")),
+                mk("matvec_t_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
+                mk("matvec_t_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
+                mk("matvec_t_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+            ],
         }
     }
 
     /// The tiled matvec pipeline of a kind (`None` for Q8_0 and F32, which have their own kernels).
     #[must_use]
     pub fn matvec(&self, kind: WeightKind) -> Option<&wgpu::ComputePipeline> {
-        match kind {
-            WeightKind::F32 | WeightKind::Q8_0 => None,
-            WeightKind::Q2_0 => Some(&self.q2_0),
-            WeightKind::Iq4Nl => Some(&self.iq4_nl),
-            WeightKind::Iq2S => Some(&self.iq2_s),
-            WeightKind::Iq2Xxs => Some(&self.iq2_xxs),
-            WeightKind::Iq2Xs => Some(&self.iq2_xs),
-            WeightKind::Iq3Xxs => Some(&self.iq3_xxs),
-            WeightKind::Iq3S => Some(&self.iq3_s),
-            WeightKind::Iq1M => Some(&self.iq1_m),
-            WeightKind::Iq4Xs => Some(&self.iq4_xs),
-            WeightKind::Q2K => Some(&self.q2_k),
-            WeightKind::Q3K => Some(&self.q3_k),
-            WeightKind::Q4K => Some(&self.q4_k),
-            WeightKind::Q5K => Some(&self.q5_k),
-            WeightKind::Q6K => Some(&self.q6_k),
-        }
+        let i = kind.meta().pipe;
+        (i != NO_PIPE).then(|| &self.pipes[i])
     }
 }
 
@@ -427,20 +486,22 @@ impl KPipes {
         Self {
             quant_q8k: crate::ops::pipeline(gpu, "quant_q8_k", &quant, "main"),
             swiglu_q8k: crate::ops::pipeline(gpu, "swiglu_quant_k", &swiglu, "main"),
-            q2_0: mk("matvec_q2_0", include_str!("shaders/kq_q2_0.wgsl")),
-            iq4_nl: mk("matvec_iq4_nl", include_str!("shaders/kq_iq4_nl.wgsl")),
-            iq2_s: mk("matvec_iq2_s", include_str!("shaders/kq_iq2_s.wgsl")),
-            iq2_xxs: mk("matvec_iq2_xxs", include_str!("shaders/kq_iq2_xxs.wgsl")),
-            iq2_xs: mk("matvec_iq2_xs", include_str!("shaders/kq_iq2_xs.wgsl")),
-            iq3_xxs: mk("matvec_iq3_xxs", include_str!("shaders/kq_iq3_xxs.wgsl")),
-            iq3_s: mk("matvec_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
-            iq1_m: mk("matvec_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
-            iq4_xs: mk("matvec_iq4_xs", include_str!("shaders/kq_iq4_xs.wgsl")),
-            q2_k: mk("matvec_q2_k", include_str!("shaders/kq_q2_k.wgsl")),
-            q3_k: mk("matvec_q3_k", include_str!("shaders/kq_q3_k.wgsl")),
-            q4_k: mk("matvec_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
-            q5_k: mk("matvec_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
-            q6_k: mk("matvec_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+            pipes: [
+                mk("matvec_q2_0", include_str!("shaders/kq_q2_0.wgsl")),
+                mk("matvec_iq4_nl", include_str!("shaders/kq_iq4_nl.wgsl")),
+                mk("matvec_iq2_s", include_str!("shaders/kq_iq2_s.wgsl")),
+                mk("matvec_iq2_xxs", include_str!("shaders/kq_iq2_xxs.wgsl")),
+                mk("matvec_iq2_xs", include_str!("shaders/kq_iq2_xs.wgsl")),
+                mk("matvec_iq3_xxs", include_str!("shaders/kq_iq3_xxs.wgsl")),
+                mk("matvec_iq3_s", include_str!("shaders/kq_iq3_s.wgsl")),
+                mk("matvec_iq1_m", include_str!("shaders/kq_iq1_m.wgsl")),
+                mk("matvec_iq4_xs", include_str!("shaders/kq_iq4_xs.wgsl")),
+                mk("matvec_q2_k", include_str!("shaders/kq_q2_k.wgsl")),
+                mk("matvec_q3_k", include_str!("shaders/kq_q3_k.wgsl")),
+                mk("matvec_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
+                mk("matvec_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
+                mk("matvec_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+            ],
             t: KTiled::new(gpu),
         }
     }
@@ -448,23 +509,8 @@ impl KPipes {
     /// The matvec pipeline of a kind (`None` for Q8_0, which has its own kernels).
     #[must_use]
     pub fn matvec(&self, kind: WeightKind) -> Option<&wgpu::ComputePipeline> {
-        match kind {
-            WeightKind::F32 | WeightKind::Q8_0 => None,
-            WeightKind::Q2_0 => Some(&self.q2_0),
-            WeightKind::Iq4Nl => Some(&self.iq4_nl),
-            WeightKind::Iq2S => Some(&self.iq2_s),
-            WeightKind::Iq2Xxs => Some(&self.iq2_xxs),
-            WeightKind::Iq2Xs => Some(&self.iq2_xs),
-            WeightKind::Iq3Xxs => Some(&self.iq3_xxs),
-            WeightKind::Iq3S => Some(&self.iq3_s),
-            WeightKind::Iq1M => Some(&self.iq1_m),
-            WeightKind::Iq4Xs => Some(&self.iq4_xs),
-            WeightKind::Q2K => Some(&self.q2_k),
-            WeightKind::Q3K => Some(&self.q3_k),
-            WeightKind::Q4K => Some(&self.q4_k),
-            WeightKind::Q5K => Some(&self.q5_k),
-            WeightKind::Q6K => Some(&self.q6_k),
-        }
+        let i = kind.meta().pipe;
+        (i != NO_PIPE).then(|| &self.pipes[i])
     }
 }
 
@@ -603,5 +649,26 @@ mod tests {
         assert!(WeightKind::Q4K.check_cols(128, "w").is_err());
         assert!(WeightKind::Iq4Nl.check_cols(96, "w").is_ok());
         assert!(WeightKind::Iq4Nl.check_cols(0, "w").is_err());
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::{META, NO_PIPE, WeightKind};
+
+    #[test]
+    fn the_kind_table_is_indexed_by_the_enum_and_marks_the_pipelined_kinds() {
+        for (i, m) in META.iter().enumerate() {
+            assert_eq!(m.kind as usize, i, "row {i} is {:?}", m.kind);
+        }
+        assert_eq!(WeightKind::F32.meta().pipe, NO_PIPE);
+        assert_eq!(WeightKind::Q8_0.meta().pipe, NO_PIPE);
+        for kind in WeightKind::ALL {
+            if kind != WeightKind::Q8_0 {
+                assert!(kind.meta().pipe < 14, "{kind:?}");
+            }
+            assert_eq!(kind.block_bytes(), kind.meta().bytes);
+            assert_eq!(kind.ggml(), kind.meta().ggml);
+        }
     }
 }

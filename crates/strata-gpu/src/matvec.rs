@@ -10,7 +10,7 @@ use strata_engine::quant::quantize_q8_k;
 use strata_gguf::GgmlType;
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
-use crate::kquant::{KPipes, iq2s_grid_bytes};
+use crate::kquant::{KPipes, WeightKind, iq2s_grid_bytes};
 
 /// Weight types with a device kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +144,11 @@ impl DeviceMatrix {
             params: params_buf,
             pipeline: match ty {
                 Weights::Q8_0 => kernels.q8_0.clone(),
-                Weights::Iq2S => kernels.kp.iq2_s.clone(),
+                Weights::Iq2S => kernels
+                    .kp
+                    .pipeline(WeightKind::Iq2S)
+                    .expect("IQ2_S has a K-quant pipeline")
+                    .clone(),
             },
         })
     }

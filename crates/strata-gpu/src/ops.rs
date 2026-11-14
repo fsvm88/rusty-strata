@@ -54,132 +54,248 @@ pub enum EmbedKind {
     Q6K,
 }
 
+/// Every scalar fact of one embedding kind in one row: shader code, block layout, the projection kind of a tied head,
+/// the lookup tables its gather binds, the gather pipeline index (0 = dense) and the GGML type. Adding a kind means
+/// adding one row, not editing six parallel matches.
+struct EmbedMeta {
+    kind: EmbedKind,
+    code: u32,
+    block_elems: usize,
+    block_bytes: usize,
+    head: Option<WeightKind>,
+    tables: &'static [(u32, crate::kquant::Table)],
+    pipe: usize,
+    ggml: strata_gguf::GgmlType,
+}
+
+static EMBED_META: [EmbedMeta; 18] = [
+    EmbedMeta {
+        kind: EmbedKind::F32,
+        code: 0,
+        block_elems: 1,
+        block_bytes: 4,
+        head: Some(WeightKind::F32),
+        tables: &[],
+        pipe: 0,
+        ggml: strata_gguf::GgmlType::F32,
+    },
+    EmbedMeta {
+        kind: EmbedKind::F16,
+        code: 1,
+        block_elems: 1,
+        block_bytes: 2,
+        head: None,
+        tables: &[],
+        pipe: 0,
+        ggml: strata_gguf::GgmlType::F16,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Bf16,
+        code: 2,
+        block_elems: 1,
+        block_bytes: 2,
+        head: None,
+        tables: &[],
+        pipe: 0,
+        ggml: strata_gguf::GgmlType::Bf16,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Q8_0,
+        code: 3,
+        block_elems: 32,
+        block_bytes: 34,
+        head: Some(WeightKind::Q8_0),
+        tables: &[],
+        pipe: 0,
+        ggml: strata_gguf::GgmlType::Q8_0,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Q2_0,
+        code: 7,
+        block_elems: 64,
+        block_bytes: 18,
+        head: Some(WeightKind::Q2_0),
+        tables: &[],
+        pipe: 1,
+        ggml: strata_gguf::GgmlType::Q2_0,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq4Nl,
+        code: 8,
+        block_elems: 32,
+        block_bytes: 18,
+        head: Some(WeightKind::Iq4Nl),
+        tables: &[(6, crate::kquant::Table::KValues)],
+        pipe: 2,
+        ggml: strata_gguf::GgmlType::Iq4Nl,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq2S,
+        code: 9,
+        block_elems: 256,
+        block_bytes: 82,
+        head: Some(WeightKind::Iq2S),
+        tables: &[(6, crate::kquant::Table::Iq2sGrid)],
+        pipe: 3,
+        ggml: strata_gguf::GgmlType::Iq2S,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq2Xxs,
+        code: 10,
+        block_elems: 256,
+        block_bytes: 66,
+        head: Some(WeightKind::Iq2Xxs),
+        tables: &[
+            (6, crate::kquant::Table::Iq2xxsGrid),
+            (7, crate::kquant::Table::KSigns),
+        ],
+        pipe: 4,
+        ggml: strata_gguf::GgmlType::Iq2Xxs,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq2Xs,
+        code: 17,
+        block_elems: 256,
+        block_bytes: 74,
+        head: Some(WeightKind::Iq2Xs),
+        tables: &[
+            (6, crate::kquant::Table::Iq2xsGrid),
+            (7, crate::kquant::Table::KSigns),
+        ],
+        pipe: 5,
+        ggml: strata_gguf::GgmlType::Iq2Xs,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq3Xxs,
+        code: 11,
+        block_elems: 256,
+        block_bytes: 98,
+        head: Some(WeightKind::Iq3Xxs),
+        tables: &[
+            (6, crate::kquant::Table::Iq3xxsGrid),
+            (7, crate::kquant::Table::KSigns),
+        ],
+        pipe: 6,
+        ggml: strata_gguf::GgmlType::Iq3Xxs,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq3S,
+        code: 12,
+        block_elems: 256,
+        block_bytes: 110,
+        head: Some(WeightKind::Iq3S),
+        tables: &[(6, crate::kquant::Table::Iq3sGrid)],
+        pipe: 7,
+        ggml: strata_gguf::GgmlType::Iq3S,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq1M,
+        code: 13,
+        block_elems: 256,
+        block_bytes: 56,
+        head: Some(WeightKind::Iq1M),
+        tables: &[(6, crate::kquant::Table::Iq1sGrid)],
+        pipe: 8,
+        ggml: strata_gguf::GgmlType::Iq1M,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Iq4Xs,
+        code: 14,
+        block_elems: 256,
+        block_bytes: 136,
+        head: Some(WeightKind::Iq4Xs),
+        tables: &[(6, crate::kquant::Table::KValues)],
+        pipe: 9,
+        ggml: strata_gguf::GgmlType::Iq4Xs,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Q2K,
+        code: 15,
+        block_elems: 256,
+        block_bytes: 84,
+        head: Some(WeightKind::Q2K),
+        tables: &[],
+        pipe: 10,
+        ggml: strata_gguf::GgmlType::Q2K,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Q3K,
+        code: 16,
+        block_elems: 256,
+        block_bytes: 110,
+        head: Some(WeightKind::Q3K),
+        tables: &[],
+        pipe: 11,
+        ggml: strata_gguf::GgmlType::Q3K,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Q4K,
+        code: 4,
+        block_elems: 256,
+        block_bytes: 144,
+        head: Some(WeightKind::Q4K),
+        tables: &[],
+        pipe: 0,
+        ggml: strata_gguf::GgmlType::Q4K,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Q5K,
+        code: 5,
+        block_elems: 256,
+        block_bytes: 176,
+        head: Some(WeightKind::Q5K),
+        tables: &[],
+        pipe: 0,
+        ggml: strata_gguf::GgmlType::Q5K,
+    },
+    EmbedMeta {
+        kind: EmbedKind::Q6K,
+        code: 6,
+        block_elems: 256,
+        block_bytes: 210,
+        head: Some(WeightKind::Q6K),
+        tables: &[],
+        pipe: 0,
+        ggml: strata_gguf::GgmlType::Q6K,
+    },
+];
+
 impl EmbedKind {
+    /// This kind's row of [`EMBED_META`].
+    fn meta(self) -> &'static EmbedMeta {
+        &EMBED_META[self as usize]
+    }
+
     /// The kind a table of GGML type `ty` gathers as, or `None` when the device has no gather for it: every type
     /// [`strata_gguf::dequant::dequantize_row`] handles has one (S01-R026, S01-R027 for Q2_K and Q3_K).
     #[must_use]
     pub fn from_ggml(ty: strata_gguf::GgmlType) -> Option<Self> {
-        use strata_gguf::GgmlType;
-        match ty {
-            GgmlType::F32 => Some(Self::F32),
-            GgmlType::F16 => Some(Self::F16),
-            GgmlType::Bf16 => Some(Self::Bf16),
-            GgmlType::Q8_0 => Some(Self::Q8_0),
-            GgmlType::Q2_0 => Some(Self::Q2_0),
-            GgmlType::Iq4Nl => Some(Self::Iq4Nl),
-            GgmlType::Iq2S => Some(Self::Iq2S),
-            GgmlType::Iq2Xxs => Some(Self::Iq2Xxs),
-            GgmlType::Iq2Xs => Some(Self::Iq2Xs),
-            GgmlType::Iq3Xxs => Some(Self::Iq3Xxs),
-            GgmlType::Iq3S => Some(Self::Iq3S),
-            GgmlType::Iq1M => Some(Self::Iq1M),
-            GgmlType::Iq4Xs => Some(Self::Iq4Xs),
-            GgmlType::Q2K => Some(Self::Q2K),
-            GgmlType::Q3K => Some(Self::Q3K),
-            GgmlType::Q4K => Some(Self::Q4K),
-            GgmlType::Q5K => Some(Self::Q5K),
-            GgmlType::Q6K => Some(Self::Q6K),
-            // no device kernel for MXFP4 (gpt-oss runs on the CPU engine only, S17e), the legacy Q4_0/Q4_1/Q5_0/Q5_1
-            // blocks (S01-R030, CPU only) or the I32 index tables
-            GgmlType::Mxfp4
-            | GgmlType::I32
-            | GgmlType::Q4_0
-            | GgmlType::Q4_1
-            | GgmlType::Q5_0
-            | GgmlType::Q5_1
-            | GgmlType::Iq1S
-            | GgmlType::Pq2_0
-            | GgmlType::Ptq1_0 => None,
-        }
+        EMBED_META.iter().find(|m| m.ggml == ty).map(|m| m.kind)
     }
 
     /// Bytes of one row of `e` values (`e` must be a multiple of the kind's block: 32 for Q8_0, IQ4_NL and the halves;
     /// 64 for Q2_0; 256 for the K-quants and the other IQ kinds, the CPU matrix refuses other widths).
     #[must_use]
     pub fn row_bytes(self, e: usize) -> usize {
-        match self {
-            Self::F32 => 4 * e,
-            Self::F16 | Self::Bf16 => 2 * e,
-            Self::Q8_0 => e / 32 * 34,
-            Self::Iq4Nl => e / 32 * 18,
-            Self::Q2_0 => e / 64 * 18,
-            Self::Iq2S => e / 256 * 82,
-            Self::Iq2Xxs => e / 256 * 66,
-            Self::Iq2Xs => e / 256 * 74,
-            Self::Iq3Xxs => e / 256 * 98,
-            Self::Iq3S => e / 256 * 110,
-            Self::Iq1M => e / 256 * 56,
-            Self::Iq4Xs => e / 256 * 136,
-            Self::Q2K => e / 256 * 84,
-            Self::Q3K => e / 256 * 110,
-            Self::Q4K => e / 256 * 144,
-            Self::Q5K => e / 256 * 176,
-            Self::Q6K => e / 256 * 210,
-        }
+        let m = self.meta();
+        e / m.block_elems * m.block_bytes
     }
 
     /// The projection kind of a tied head that reads this table (S19-R051, S19-R077, S19-R100): every kind with a
     /// device matvec maps to its own kind; F16 and BF16 have none.
     #[must_use]
     pub fn head_kind(self) -> Option<WeightKind> {
-        match self {
-            Self::F32 => Some(WeightKind::F32),
-            Self::Q8_0 => Some(WeightKind::Q8_0),
-            Self::Q2_0 => Some(WeightKind::Q2_0),
-            Self::Iq4Nl => Some(WeightKind::Iq4Nl),
-            Self::Iq2S => Some(WeightKind::Iq2S),
-            Self::Iq2Xxs => Some(WeightKind::Iq2Xxs),
-            Self::Iq2Xs => Some(WeightKind::Iq2Xs),
-            Self::Iq3Xxs => Some(WeightKind::Iq3Xxs),
-            Self::Iq3S => Some(WeightKind::Iq3S),
-            Self::Iq1M => Some(WeightKind::Iq1M),
-            Self::Iq4Xs => Some(WeightKind::Iq4Xs),
-            Self::Q2K => Some(WeightKind::Q2K),
-            Self::Q3K => Some(WeightKind::Q3K),
-            Self::Q4K => Some(WeightKind::Q4K),
-            Self::Q5K => Some(WeightKind::Q5K),
-            Self::Q6K => Some(WeightKind::Q6K),
-            Self::F16 | Self::Bf16 => None,
-        }
+        self.meta().head
     }
 
     /// The device lookup tables this kind's gather item binds (S19-R100), as `(binding, table)`, from the uploads of
     /// `kquant.rs` (S19-R033). Exact, as [`WeightKind::tables`]: each item file declares only what it reads.
     pub(crate) fn gather_tables(self) -> &'static [(u32, crate::kquant::Table)] {
-        use crate::kquant::Table;
-        match self {
-            Self::Iq2S => &[(6, Table::Iq2sGrid)],
-            Self::Iq2Xxs => &[(6, Table::Iq2xxsGrid), (7, Table::KSigns)],
-            Self::Iq2Xs => &[(6, Table::Iq2xsGrid), (7, Table::KSigns)],
-            Self::Iq3Xxs => &[(6, Table::Iq3xxsGrid), (7, Table::KSigns)],
-            Self::Iq3S => &[(6, Table::Iq3sGrid)],
-            Self::Iq1M => &[(6, Table::Iq1sGrid)],
-            Self::Iq4Nl | Self::Iq4Xs => &[(6, Table::KValues)],
-            _ => &[],
-        }
+        self.meta().tables
     }
 
     fn code(self) -> u32 {
-        match self {
-            Self::F32 => 0,
-            Self::F16 => 1,
-            Self::Bf16 => 2,
-            Self::Q8_0 => 3,
-            Self::Q4K => 4,
-            Self::Q5K => 5,
-            Self::Q6K => 6,
-            Self::Q2_0 => 7,
-            Self::Iq4Nl => 8,
-            Self::Iq2S => 9,
-            Self::Iq2Xxs => 10,
-            Self::Iq3Xxs => 11,
-            Self::Iq3S => 12,
-            Self::Iq1M => 13,
-            Self::Iq4Xs => 14,
-            Self::Q2K => 15,
-            Self::Q3K => 16,
-            Self::Iq2Xs => 17,
-        }
+        self.meta().code
     }
 }
 
@@ -248,30 +364,11 @@ pub struct Ops<'g> {
     matvec_f32_expert_t: wgpu::ComputePipeline,
     bias_add: wgpu::ComputePipeline,
     bias_add_t: wgpu::ComputePipeline,
-    gather: wgpu::ComputePipeline,
-    gather_t: wgpu::ComputePipeline,
-    gather_q2_0: wgpu::ComputePipeline,
-    gather_iq4_nl: wgpu::ComputePipeline,
-    gather_iq2_s: wgpu::ComputePipeline,
-    gather_iq2_xs: wgpu::ComputePipeline,
-    gather_iq2_xxs: wgpu::ComputePipeline,
-    gather_iq3_xxs: wgpu::ComputePipeline,
-    gather_iq3_s: wgpu::ComputePipeline,
-    gather_iq1_m: wgpu::ComputePipeline,
-    gather_iq4_xs: wgpu::ComputePipeline,
-    gather_q2_k: wgpu::ComputePipeline,
-    gather_q3_k: wgpu::ComputePipeline,
-    gather_t_q2_0: wgpu::ComputePipeline,
-    gather_t_iq4_nl: wgpu::ComputePipeline,
-    gather_t_iq2_s: wgpu::ComputePipeline,
-    gather_t_iq2_xs: wgpu::ComputePipeline,
-    gather_t_iq2_xxs: wgpu::ComputePipeline,
-    gather_t_iq3_xxs: wgpu::ComputePipeline,
-    gather_t_iq3_s: wgpu::ComputePipeline,
-    gather_t_iq1_m: wgpu::ComputePipeline,
-    gather_t_iq4_xs: wgpu::ComputePipeline,
-    gather_t_q2_k: wgpu::ComputePipeline,
-    gather_t_q3_k: wgpu::ComputePipeline,
+    /// One entry per gather pipeline, indexed by [`EmbedMeta::pipe`]: 0 is the dense gather, then Q2_0, IQ4_NL,
+    /// IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS, Q2_K and Q3_K.
+    gather: [wgpu::ComputePipeline; 12],
+    /// The token-batched siblings of [`Self::gather`], in the same order.
+    gather_t: [wgpu::ComputePipeline; 12],
     round_act: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
     route_t: wgpu::ComputePipeline,
@@ -567,145 +664,149 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/bias_add.wgsl"),
                 "main_t",
             ),
-            gather: pipeline(gpu, "gather", include_str!("shaders/gather.wgsl"), "main"),
-            gather_t: pipeline(
-                gpu,
-                "gather_t",
-                include_str!("shaders/gather_t.wgsl"),
-                "main",
-            ),
-            gather_q2_0: pipeline(
-                gpu,
-                "gather_q2_0",
-                &gather_item_src(include_str!("shaders/gq_q2_0.wgsl")),
-                "main",
-            ),
-            gather_iq4_nl: pipeline(
-                gpu,
-                "gather_iq4_nl",
-                &gather_item_src(include_str!("shaders/gq_iq4_nl.wgsl")),
-                "main",
-            ),
-            gather_iq2_s: pipeline(
-                gpu,
-                "gather_iq2_s",
-                &gather_item_src(include_str!("shaders/gq_iq2_s.wgsl")),
-                "main",
-            ),
-            gather_iq2_xs: pipeline(
-                gpu,
-                "gather_iq2_xs",
-                &gather_item_src(include_str!("shaders/gq_iq2_xs.wgsl")),
-                "main",
-            ),
-            gather_iq2_xxs: pipeline(
-                gpu,
-                "gather_iq2_xxs",
-                &gather_item_src(include_str!("shaders/gq_iq2_xxs.wgsl")),
-                "main",
-            ),
-            gather_iq3_xxs: pipeline(
-                gpu,
-                "gather_iq3_xxs",
-                &gather_item_src(include_str!("shaders/gq_iq3_xxs.wgsl")),
-                "main",
-            ),
-            gather_iq3_s: pipeline(
-                gpu,
-                "gather_iq3_s",
-                &gather_item_src(include_str!("shaders/gq_iq3_s.wgsl")),
-                "main",
-            ),
-            gather_iq1_m: pipeline(
-                gpu,
-                "gather_iq1_m",
-                &gather_item_src(include_str!("shaders/gq_iq1_m.wgsl")),
-                "main",
-            ),
-            gather_iq4_xs: pipeline(
-                gpu,
-                "gather_iq4_xs",
-                &gather_item_src(include_str!("shaders/gq_iq4_xs.wgsl")),
-                "main",
-            ),
-            gather_q2_k: pipeline(
-                gpu,
-                "gather_q2_k",
-                &gather_item_src(include_str!("shaders/gq_q2_k.wgsl")),
-                "main",
-            ),
-            gather_q3_k: pipeline(
-                gpu,
-                "gather_q3_k",
-                &gather_item_src(include_str!("shaders/gq_q3_k.wgsl")),
-                "main",
-            ),
-            gather_t_q2_0: pipeline(
-                gpu,
-                "gather_t_q2_0",
-                &gather_item_t_src(include_str!("shaders/gq_q2_0.wgsl")),
-                "main",
-            ),
-            gather_t_iq4_nl: pipeline(
-                gpu,
-                "gather_t_iq4_nl",
-                &gather_item_t_src(include_str!("shaders/gq_iq4_nl.wgsl")),
-                "main",
-            ),
-            gather_t_iq2_s: pipeline(
-                gpu,
-                "gather_t_iq2_s",
-                &gather_item_t_src(include_str!("shaders/gq_iq2_s.wgsl")),
-                "main",
-            ),
-            gather_t_iq2_xs: pipeline(
-                gpu,
-                "gather_t_iq2_xs",
-                &gather_item_t_src(include_str!("shaders/gq_iq2_xs.wgsl")),
-                "main",
-            ),
-            gather_t_iq2_xxs: pipeline(
-                gpu,
-                "gather_t_iq2_xxs",
-                &gather_item_t_src(include_str!("shaders/gq_iq2_xxs.wgsl")),
-                "main",
-            ),
-            gather_t_iq3_xxs: pipeline(
-                gpu,
-                "gather_t_iq3_xxs",
-                &gather_item_t_src(include_str!("shaders/gq_iq3_xxs.wgsl")),
-                "main",
-            ),
-            gather_t_iq3_s: pipeline(
-                gpu,
-                "gather_t_iq3_s",
-                &gather_item_t_src(include_str!("shaders/gq_iq3_s.wgsl")),
-                "main",
-            ),
-            gather_t_iq1_m: pipeline(
-                gpu,
-                "gather_t_iq1_m",
-                &gather_item_t_src(include_str!("shaders/gq_iq1_m.wgsl")),
-                "main",
-            ),
-            gather_t_iq4_xs: pipeline(
-                gpu,
-                "gather_t_iq4_xs",
-                &gather_item_t_src(include_str!("shaders/gq_iq4_xs.wgsl")),
-                "main",
-            ),
-            gather_t_q2_k: pipeline(
-                gpu,
-                "gather_t_q2_k",
-                &gather_item_t_src(include_str!("shaders/gq_q2_k.wgsl")),
-                "main",
-            ),
-            gather_t_q3_k: pipeline(
-                gpu,
-                "gather_t_q3_k",
-                &gather_item_t_src(include_str!("shaders/gq_q3_k.wgsl")),
-                "main",
-            ),
+            gather: [
+                pipeline(gpu, "gather", include_str!("shaders/gather.wgsl"), "main"),
+                pipeline(
+                    gpu,
+                    "gather_q2_0",
+                    &gather_item_src(include_str!("shaders/gq_q2_0.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq4_nl",
+                    &gather_item_src(include_str!("shaders/gq_iq4_nl.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq2_s",
+                    &gather_item_src(include_str!("shaders/gq_iq2_s.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq2_xxs",
+                    &gather_item_src(include_str!("shaders/gq_iq2_xxs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq2_xs",
+                    &gather_item_src(include_str!("shaders/gq_iq2_xs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq3_xxs",
+                    &gather_item_src(include_str!("shaders/gq_iq3_xxs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq3_s",
+                    &gather_item_src(include_str!("shaders/gq_iq3_s.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq1_m",
+                    &gather_item_src(include_str!("shaders/gq_iq1_m.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_iq4_xs",
+                    &gather_item_src(include_str!("shaders/gq_iq4_xs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_q2_k",
+                    &gather_item_src(include_str!("shaders/gq_q2_k.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_q3_k",
+                    &gather_item_src(include_str!("shaders/gq_q3_k.wgsl")),
+                    "main",
+                ),
+            ],
+            gather_t: [
+                pipeline(
+                    gpu,
+                    "gather_t",
+                    include_str!("shaders/gather_t.wgsl"),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_q2_0",
+                    &gather_item_t_src(include_str!("shaders/gq_q2_0.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq4_nl",
+                    &gather_item_t_src(include_str!("shaders/gq_iq4_nl.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq2_s",
+                    &gather_item_t_src(include_str!("shaders/gq_iq2_s.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq2_xxs",
+                    &gather_item_t_src(include_str!("shaders/gq_iq2_xxs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq2_xs",
+                    &gather_item_t_src(include_str!("shaders/gq_iq2_xs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq3_xxs",
+                    &gather_item_t_src(include_str!("shaders/gq_iq3_xxs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq3_s",
+                    &gather_item_t_src(include_str!("shaders/gq_iq3_s.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq1_m",
+                    &gather_item_t_src(include_str!("shaders/gq_iq1_m.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_iq4_xs",
+                    &gather_item_t_src(include_str!("shaders/gq_iq4_xs.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_q2_k",
+                    &gather_item_t_src(include_str!("shaders/gq_q2_k.wgsl")),
+                    "main",
+                ),
+                pipeline(
+                    gpu,
+                    "gather_t_q3_k",
+                    &gather_item_t_src(include_str!("shaders/gq_q3_k.wgsl")),
+                    "main",
+                ),
+            ],
             round_act: pipeline(
                 gpu,
                 "round_act",
@@ -860,26 +961,7 @@ impl<'g> Ops<'g> {
         let p = self
             .gpu
             .uniform(&[e, kind.code(), kind.row_bytes(e as usize) as u32, 0]);
-        let pipe = match kind {
-            EmbedKind::F32
-            | EmbedKind::F16
-            | EmbedKind::Bf16
-            | EmbedKind::Q8_0
-            | EmbedKind::Q4K
-            | EmbedKind::Q5K
-            | EmbedKind::Q6K => &self.gather,
-            EmbedKind::Q2_0 => &self.gather_q2_0,
-            EmbedKind::Iq4Nl => &self.gather_iq4_nl,
-            EmbedKind::Iq2S => &self.gather_iq2_s,
-            EmbedKind::Iq2Xxs => &self.gather_iq2_xxs,
-            EmbedKind::Iq2Xs => &self.gather_iq2_xs,
-            EmbedKind::Iq3Xxs => &self.gather_iq3_xxs,
-            EmbedKind::Iq3S => &self.gather_iq3_s,
-            EmbedKind::Iq1M => &self.gather_iq1_m,
-            EmbedKind::Iq4Xs => &self.gather_iq4_xs,
-            EmbedKind::Q2K => &self.gather_q2_k,
-            EmbedKind::Q3K => &self.gather_q3_k,
-        };
+        let pipe = &self.gather[kind.meta().pipe];
         let mut b: Vec<(u32, &wgpu::Buffer)> = vec![(0, table), (1, tok), (2, out), (3, &p)];
         for &(binding, t) in kind.gather_tables() {
             b.push((binding, self.ktables.get(t)));
@@ -903,26 +985,7 @@ impl<'g> Ops<'g> {
         let p = self
             .gpu
             .uniform(&[e, kind.code(), kind.row_bytes(e as usize) as u32, t]);
-        let pipe = match kind {
-            EmbedKind::F32
-            | EmbedKind::F16
-            | EmbedKind::Bf16
-            | EmbedKind::Q8_0
-            | EmbedKind::Q4K
-            | EmbedKind::Q5K
-            | EmbedKind::Q6K => &self.gather_t,
-            EmbedKind::Q2_0 => &self.gather_t_q2_0,
-            EmbedKind::Iq4Nl => &self.gather_t_iq4_nl,
-            EmbedKind::Iq2S => &self.gather_t_iq2_s,
-            EmbedKind::Iq2Xxs => &self.gather_t_iq2_xxs,
-            EmbedKind::Iq2Xs => &self.gather_t_iq2_xs,
-            EmbedKind::Iq3Xxs => &self.gather_t_iq3_xxs,
-            EmbedKind::Iq3S => &self.gather_t_iq3_s,
-            EmbedKind::Iq1M => &self.gather_t_iq1_m,
-            EmbedKind::Iq4Xs => &self.gather_t_iq4_xs,
-            EmbedKind::Q2K => &self.gather_t_q2_k,
-            EmbedKind::Q3K => &self.gather_t_q3_k,
-        };
+        let pipe = &self.gather_t[kind.meta().pipe];
         let mut b: Vec<(u32, &wgpu::Buffer)> = vec![(0, table), (1, tok), (2, out), (3, &p)];
         for &(binding, t) in kind.gather_tables() {
             b.push((binding, self.ktables.get(t)));
@@ -2695,5 +2758,37 @@ impl<'g> Ops<'g> {
         let mut g = Graph::new();
         g.push(self.silu_mul(&gb, &ub, &o, g_in.len() as u32));
         self.run_read_f32(&g, &o, g_in.len())
+    }
+}
+
+#[cfg(test)]
+mod embed_meta_tests {
+    use super::{EMBED_META, EmbedKind};
+    use strata_gguf::GgmlType;
+
+    #[test]
+    fn the_embed_table_is_indexed_by_the_enum_and_round_trips_the_ggml_type() {
+        for (i, m) in EMBED_META.iter().enumerate() {
+            assert_eq!(m.kind as usize, i, "row {i} is {:?}", m.kind);
+            assert_eq!(EmbedKind::from_ggml(m.ggml), Some(m.kind));
+            assert!(m.pipe <= 11);
+            assert_eq!(m.kind.row_bytes(2 * m.block_elems), 2 * m.block_bytes);
+        }
+        // unsupported types stay unsupported
+        for ty in [
+            GgmlType::Mxfp4,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Iq1S,
+            GgmlType::I32,
+            GgmlType::Pq2_0,
+            GgmlType::Ptq1_0,
+        ] {
+            assert_eq!(EmbedKind::from_ggml(ty), None, "{ty:?}");
+        }
+        assert_eq!(EmbedKind::F16.head_kind(), None);
+        assert_eq!(EmbedKind::Q4K.head_kind(), Some(super::WeightKind::Q4K));
     }
 }
