@@ -568,6 +568,15 @@ impl GatedAttention {
                 cache.dim, cache.ratio, ix.dim, ix.ratio
             )));
         }
+        // a short cell would be rounded down and the last partial cell silently dropped (`cells * dim` passed the bound)
+        if !cache.raw.len().is_multiple_of(ix.dim) || !cache.pooled.len().is_multiple_of(ix.dim) {
+            return Err(GpuError::Shape(format!(
+                "the saved indexer holds {} raw and {} pooled values, not whole rows of {}",
+                cache.raw.len(),
+                cache.pooled.len(),
+                ix.dim
+            )));
+        }
         let cells = cache.raw.len() / ix.dim;
         if cells * ix.dim > s.max_ctx * ix.dim
             || cache.pooled.len() > (s.max_ctx / ix.ratio) * ix.dim

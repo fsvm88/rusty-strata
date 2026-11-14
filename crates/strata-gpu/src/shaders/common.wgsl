@@ -18,6 +18,11 @@ fn f16_to_f32(h: u32) -> f32 {
 fn f16_round(x: f32) -> f32 {
     let a = abs(x);
     let s = select(1.0, -1.0, x < 0.0);
+    // Past the binary16 range the CPU's f32->f16 conversion is an infinity; the bit trick below is a no-op once the
+    // exponent is beyond f16 and used to pass 70000 through, so a later comparison could differ from the CPU.
+    if (a > 65504.0) {
+        return bitcast<f32>(select(0x7f800000u, 0xff800000u, x < 0.0));
+    }
     if (a < 6.103515625e-05) {
         return s * round(a * 16777216.0) * 5.9604644775390625e-08;
     }

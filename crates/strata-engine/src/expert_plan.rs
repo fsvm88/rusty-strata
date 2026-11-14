@@ -305,6 +305,10 @@ fn placement_of(
         .map(|l| expert_bytes(l as u16).saturating_mul(u64::from(profile.n_expert)))
         .sum();
     let expected_hit_rate = counts.and_then(|c| {
+        // a caller-built table must cover one count per (layer, expert) cell; indexing a shorter one panicked
+        if c.len() < profile.n_layers as usize * profile.n_expert as usize {
+            return None;
+        }
         let total: u64 = c.iter().sum();
         (total > 0).then(|| {
             let hit: u64 = resident

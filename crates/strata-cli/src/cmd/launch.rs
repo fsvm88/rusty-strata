@@ -590,9 +590,10 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         // the child's own state first: if it already failed, the health probe below could be answering for someone else
         if let Some(st) = child.try_wait()? {
             let _ = RunState::remove(&dir, port);
-            let tail = std::fs::read_to_string(dir.join(format!("launch-{}.log", port)))
-                .unwrap_or_default();
-            let last = tail.lines().last().unwrap_or("").to_owned();
+            // the last lines only: a long launch log must not be read whole (and `read_tail` is the one tail reader)
+            let log = dir.join(format!("launch-{}.log", port));
+            let tail = strata_cli::mcp_server::read_tail(&log, 3, 64 << 10).unwrap_or_default();
+            let last = tail.last().map_or("", String::as_str).to_owned();
             return Err(CliError::Engine(format!(
                 "the server stopped at start ({st}): {last}"
             )));

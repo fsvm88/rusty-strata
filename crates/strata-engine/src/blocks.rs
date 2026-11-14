@@ -1009,6 +1009,7 @@ pub(crate) fn attn_batch<F>(
     F: FnMut(&mut KvCache, &[f32], u32) -> Option<Vec<usize>>,
 {
     let (hd, nh, nkv) = (shape.head_dim, shape.n_head, shape.n_kv_head);
+    assert!(t > 0 && x.len().is_multiple_of(t), "chunk width");
     let (mut qfull, mut kraw, mut vraw) = (
         vec![0f32; t * 2 * hd * nh],
         vec![0f32; t * hd * nkv],

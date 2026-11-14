@@ -2526,6 +2526,11 @@ impl<'g> Ops<'g> {
         dims: AttnDims,
         n_cells: usize,
     ) -> Result<Vec<f32>, GpuError> {
+        if n_cells == 0 {
+            return Err(GpuError::Shape(
+                "attention_host needs at least one cache cell".into(),
+            ));
+        }
         let qb = self.buf_f32(q);
         let kb = self.buf_f32(kc);
         let vb = self.buf_f32(vc);
