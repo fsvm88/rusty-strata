@@ -259,7 +259,9 @@ static META: [Meta; 16] = [
 impl WeightKind {
     /// This kind's row of [`META`].
     fn meta(self) -> &'static Meta {
-        &META[self as usize]
+        let m = &META[self as usize];
+        debug_assert_eq!(m.kind, self, "the kind table is indexed by the enum");
+        m
     }
 
     /// Every integer kind with a device kernel, Q8_0 included (F32 is not an integer kind and is not listed).
