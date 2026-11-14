@@ -21,7 +21,7 @@ use strata_gguf::GgufSet;
 
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error};
-use crate::shared_impl::{plain_forward_fn, split_prefill_fn};
+use crate::shared_impl::{mv_fn, plain_forward_fn, split_prefill_fn};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// The routed expert branch of a layer.
@@ -573,12 +573,7 @@ impl<'a> HipGemma4<'a> {
         self.cpu.hp.n_layer
     }
 
-    fn mv(hip: &Hip, w: &Work, m: &Mat, x: &Buffer, y: &Buffer) -> Result<(), HipError> {
-        if m.wants_q8_0_matvec() {
-            hip.quantize_q8_0(x, &w.q8d, &w.q8s, m.cols)?;
-        }
-        m.matvec(hip, None, x, Some((&w.q8d, &w.q8s)), y)
-    }
+    mv_fn!();
 
     /// The routed branch on `attn_out` into `w.routed`.
     fn moe(

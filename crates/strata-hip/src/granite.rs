@@ -21,7 +21,7 @@ use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::dense_seq::Kv;
 use crate::mamba2::{DMamba2, MambaChunk, MambaWork};
 use crate::mat::{Mat, model_error, silu_mul_rows};
-use crate::shared_impl::{chunked_prefill_fn, plain_forward_fn};
+use crate::shared_impl::{chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// One layer's mixer.
@@ -448,21 +448,11 @@ impl<'a> HipGranite<'a> {
         Ok(())
     }
 
+    mv_fn! {
     /// `y = m * x` for one token.
-    fn mv(hip: &Hip, w: &Work, m: &Mat, x: &Buffer, y: &Buffer) -> Result<(), HipError> {
-        if m.wants_q8_0_matvec() {
-            hip.quantize_q8_0(x, &w.q8d, &w.q8s, m.cols)?;
-        }
-        m.matvec(hip, None, x, Some((&w.q8d, &w.q8s)), y)
     }
 
-    /// A dense SwiGLU FFN of width `ff` on `cur`, into `out`.
-    fn swiglu(hip: &Hip, w: &Work, d: &DDense, ff: usize, out: &Buffer) -> Result<(), HipError> {
-        Self::mv(hip, w, &d.gate, &w.cur, &w.gate)?;
-        Self::mv(hip, w, &d.up, &w.cur, &w.up)?;
-        silu_mul_rows(hip, &w.gate, &w.up, ff, 1)?;
-        Self::mv(hip, w, &d.down, &w.gate, out)
-    }
+    dense_swiglu_fn!();
 
     /// One token through every layer; the residual stream is left in `work.x`.
     fn layers_step(&mut self, pos: usize) -> Result<(), HipError> {

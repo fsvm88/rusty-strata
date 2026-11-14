@@ -419,6 +419,36 @@ macro_rules! expert_resize_methods {
 }
 pub(crate) use expert_resize_methods;
 
+// The one-token `y = m * x` of the whole-model engines: the Q8_0 activation of `x` is made when the kind wants one and
+// the fast kernel does not take the call itself.
+macro_rules! mv_fn {
+    ($(#[$meta:meta])*) => {
+        $(#[$meta])*
+        fn mv(hip: &Hip, w: &Work, m: &Mat, x: &Buffer, y: &Buffer) -> Result<(), HipError> {
+            if m.wants_q8_0_matvec() {
+                hip.quantize_q8_0(x, &w.q8d, &w.q8s, m.cols)?;
+            }
+            m.matvec(hip, None, x, Some((&w.q8d, &w.q8s)), y)
+        }
+    };
+}
+pub(crate) use mv_fn;
+
+// A dense SwiGLU FFN of width `ff` on `work.cur`, into `out`; the weights are the `DDense` fields every engine names the
+// same way.
+macro_rules! dense_swiglu_fn {
+    () => {
+        /// A dense SwiGLU FFN of width `ff` on `cur`, into `out`.
+        fn swiglu(hip: &Hip, w: &Work, d: &DDense, ff: usize, out: &Buffer) -> Result<(), HipError> {
+            Self::mv(hip, w, &d.gate, &w.cur, &w.gate)?;
+            Self::mv(hip, w, &d.up, &w.cur, &w.up)?;
+            silu_mul_rows(hip, &w.gate, &w.up, ff, 1)?;
+            Self::mv(hip, w, &d.down, &w.gate, out)
+        }
+    };
+}
+pub(crate) use dense_swiglu_fn;
+
 // The plain one-token forward of the split/recurrent engines (`self.step(token, want_logits = true)`).
 macro_rules! plain_forward_fn {
     () => {

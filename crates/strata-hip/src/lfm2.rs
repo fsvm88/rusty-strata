@@ -21,7 +21,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
-use crate::shared_impl::{chunked_prefill_fn, plain_forward_fn};
+use crate::shared_impl::{chunked_prefill_fn, mv_fn, plain_forward_fn};
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// One layer's mixer.
@@ -430,12 +430,8 @@ impl<'a> HipLfm2<'a> {
         Ok(())
     }
 
+    mv_fn! {
     /// `y = m * x` for one token; the Q8_0 activation is made when the kind wants one and the fast kernel does not take the call.
-    fn mv(hip: &Hip, w: &Work, m: &Mat, x: &Buffer, y: &Buffer) -> Result<(), HipError> {
-        if m.wants_q8_0_matvec() {
-            hip.quantize_q8_0(x, &w.q8d, &w.q8s, m.cols)?;
-        }
-        m.matvec(hip, None, x, Some((&w.q8d, &w.q8s)), y)
     }
 
     /// One token through every layer; the residual stream is left in `work.x`.
