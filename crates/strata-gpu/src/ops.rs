@@ -215,6 +215,16 @@ pub fn rope_table(hd: usize, pos: u32, freq_base: f32) -> Vec<f32> {
     out
 }
 
+/// The little-endian u32 words of a byte buffer (its length a multiple of 4).
+fn u32_words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect()
+}
+
 /// Compiled pipelines of the G1 ops, and the device they run on.
 pub struct Ops<'g> {
     gpu: &'g Gpu,
@@ -2165,6 +2175,22 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// Runs `g` (which wrote `n` quant bytes and `nb` f32 scales), returning the quants as u32 words and the scales.
+    fn read_quantized(
+        &self,
+        g: &Graph,
+        qa: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+        n: u32,
+        nb: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
+        let staging = self.gpu.staging(u64::from(n));
+        g.execute(self.gpu, Some((qa, &staging, u64::from(n))))?;
+        let words = u32_words(&self.gpu.map_read(&staging, u64::from(n))?);
+        let scales = self.run_read_f32(&Graph::new(), da, nb)?;
+        Ok((words, scales))
+    }
+
     /// Runs `graph`, copies `n` f32 of `out` back and returns them (host runner for the per-op tests).
     fn run_read_f32(
         &self,
@@ -2222,18 +2248,7 @@ impl<'g> Ops<'g> {
         let da = self.buf_zero((nb * 4) as u64);
         let mut g = Graph::new();
         g.push(self.quantize(&xb, &qa, &da, n));
-        let staging = self.gpu.staging(u64::from(n));
-        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))))?;
-        let words = self
-            .gpu
-            .map_read(&staging, u64::from(n))?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let scales = self.run_read_f32(&Graph::new(), &da, nb)?;
-        Ok((words, scales))
+        self.read_quantized(&g, &qa, &da, n, nb)
     }
 
     /// Host runner: `W x` with Q8_0 weights `w` (`rows` x `cols`, raw GGUF bytes) and an f32 activation `x`, quantised
@@ -2277,18 +2292,7 @@ impl<'g> Ops<'g> {
         let da = self.buf_zero((nb * 4) as u64);
         let mut g = Graph::new();
         g.push(self.quantize_act(act, &xb, &qa, &da, n));
-        let staging = self.gpu.staging(u64::from(n));
-        g.execute(self.gpu, Some((&qa, &staging, u64::from(n))))?;
-        let words = self
-            .gpu
-            .map_read(&staging, u64::from(n))?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let scales = self.run_read_f32(&Graph::new(), &da, nb)?;
-        Ok((words, scales))
+        self.read_quantized(&g, &qa, &da, n, nb)
     }
 
     /// Host runner: `W x` for a weight of `kind` (`rows` x `cols`, raw GGUF bytes) and an f32 activation `x`, quantised
@@ -2597,14 +2601,7 @@ impl<'g> Ops<'g> {
         g.execute(self.gpu, None)?;
         let p_host = self.gpu.download_f32(&probs, n)?;
         let w_host = self.gpu.download_f32(&wts, k)?;
-        let ids_out: Vec<u32> = self
-            .gpu
-            .download(&ids, (k * 4) as u64)?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
+        let ids_out = u32_words(&self.gpu.download(&ids, (k * 4) as u64)?);
         Ok((p_host, ids_out, w_host))
     }
 
