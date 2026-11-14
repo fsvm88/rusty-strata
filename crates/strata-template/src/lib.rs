@@ -15,6 +15,10 @@ const MAX_RENDER_BYTES: usize = 8 << 20;
 /// Recursion bound for Python-style `repr`/`str` of nested values. A minijinja `namespace()` can hold itself, which
 /// used to recurse until the Rust stack overflowed (an abort, not a catchable template error).
 const MAX_REPR_DEPTH: usize = 32;
+/// Recursion bound for `tojson`: `serde_json`'s conversion and writer recurse once per level too.
+const MAX_JSON_DEPTH: usize = 128;
+/// Node budget for one `tojson`: a breadth-unbounded self-referential value must not build a gigabyte string.
+const MAX_JSON_NODES: usize = 1 << 20;
 
 /// Chat template failures.
 #[derive(Debug, thiserror::Error)]
@@ -38,16 +42,24 @@ fn py_isspace(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
+/// Node budget for one `repr`/`str`: a self-referential value with two references per level is 2^depth nodes even
+/// when the depth is capped, and the old code built the whole string before the output cap saw a byte.
+const MAX_REPR_NODES: usize = 1 << 20;
+/// Stack of the render thread: minijinja has no value-depth limit and drops values recursively, so a hostile template
+/// that nests a value must not overflow the (8 MiB) caller stack and abort the process.
+const RENDER_STACK_BYTES: usize = 64 << 20;
+
 /// Python's `str(value)` for the scalar types whose spelling differs from minijinja's: floats (`1e-07`, `inf`) and `None`.
 fn py_str(value: &Value) -> String {
-    py_str_at(value, 0)
+    let mut budget = MAX_REPR_NODES;
+    py_str_at(value, 0, &mut budget)
 }
 
-fn py_str_at(value: &Value, depth: usize) -> String {
+fn py_str_at(value: &Value, depth: usize, budget: &mut usize) -> String {
     match value.kind() {
         ValueKind::None => "None".to_owned(),
         // Python's `str(list)`/`str(dict)` is their `repr`; minijinja's display differs in quoting and spellings
-        ValueKind::Seq | ValueKind::Map | ValueKind::Iterable => py_repr_at(value, depth),
+        ValueKind::Seq | ValueKind::Map | ValueKind::Iterable => py_repr_at(value, depth, budget),
         ValueKind::Number => match serde_json::to_value(value) {
             Ok(serde_json::Value::Number(n)) if n.is_f64() => {
                 let x = n.as_f64().unwrap_or(f64::NAN);
@@ -96,47 +108,51 @@ fn py_repr_str(s: &str) -> String {
 
 /// Python's `repr` of a template value: what `{{ list_or_mapping }}` prints (`str(list)` shows its items by `repr`).
 fn py_repr(value: &Value) -> String {
-    py_repr_at(value, 0)
+    let mut budget = MAX_REPR_NODES;
+    py_repr_at(value, 0, &mut budget)
 }
 
-fn py_repr_at(value: &Value, depth: usize) -> String {
-    if depth >= MAX_REPR_DEPTH {
+fn py_repr_at(value: &Value, depth: usize, budget: &mut usize) -> String {
+    if depth >= MAX_REPR_DEPTH || *budget == 0 {
         // a self-referential namespace (or any deep value) prints an ellipsis instead of overflowing the stack
         return "...".to_owned();
     }
+    *budget -= 1;
     match value.kind() {
         ValueKind::String => py_repr_str(value.as_str().unwrap_or_default()),
         ValueKind::Bool => if value.is_true() { "True" } else { "False" }.to_owned(),
         ValueKind::Seq | ValueKind::Iterable => {
-            let items: Vec<String> = value.try_iter().map_or_else(
-                |_| Vec::new(),
-                |it| it.map(|v| py_repr_at(&v, depth + 1)).collect(),
-            );
+            let mut items = Vec::new();
+            if let Ok(it) = value.try_iter() {
+                for v in it {
+                    items.push(py_repr_at(&v, depth + 1, budget));
+                }
+            }
             format!("[{}]", items.join(", "))
         }
         ValueKind::Map => {
-            let items: Vec<String> = value.try_iter().map_or_else(
-                |_| Vec::new(),
-                |it| {
-                    it.map(|k| {
-                        let v = value.get_item(&k).unwrap_or(Value::UNDEFINED);
-                        format!(
-                            "{}: {}",
-                            py_repr_at(&k, depth + 1),
-                            py_repr_at(&v, depth + 1)
-                        )
-                    })
-                    .collect()
-                },
-            );
+            let mut items = Vec::new();
+            if let Ok(it) = value.try_iter() {
+                for k in it {
+                    let v = value.get_item(&k).unwrap_or(Value::UNDEFINED);
+                    let key = py_repr_at(&k, depth + 1, budget);
+                    let val = py_repr_at(&v, depth + 1, budget);
+                    items.push(format!("{key}: {val}"));
+                }
+            }
             format!("{{{}}}", items.join(", "))
         }
-        _ => py_str_at(value, depth + 1),
+        _ => py_str_at(value, depth + 1, budget),
     }
 }
 
 fn py_formatter(out: &mut minijinja::Output, state: &State, value: &Value) -> Result<(), Error> {
-    if matches!(value.kind(), ValueKind::Seq | ValueKind::Map) {
+    // `Iterable` too: a lazy concat (`l + [x]`) is not a `Seq`, and falling through to minijinja's `Display` recursed
+    // through a self-referential value with no depth bound (a stack overflow, i.e. an abort, not a template error)
+    if matches!(
+        value.kind(),
+        ValueKind::Seq | ValueKind::Iterable | ValueKind::Map
+    ) {
         return out
             .write_str(&py_repr(value))
             .map_err(|_| Error::new(ErrorKind::WriteFailure, "write failed"));
@@ -167,10 +183,59 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<String, Error> {
             "tojson(ensure_ascii=true) is not supported",
         ));
     }
+    // `indent * level` used to reach `String::repeat` with an absurd width (a `capacity overflow` panic, or a 400 MB
+    // string at indent 1e8); a real template never needs more than sixteen spaces
+    if indent.is_some_and(|i| i > 16) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "tojson(indent=...) is at most 16",
+        ));
+    }
     kwargs.assert_all_used()?;
+    // Both `serde_json::to_value` and the writer recurse per nesting level: bound the depth (and the node count) before
+    // either runs, or a template that builds a 20k-deep list aborts the process.
+    let mut budget = MAX_JSON_NODES;
+    check_json_value(&value, 0, &mut budget)?;
     let json = serde_json::to_value(&value)
         .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("tojson: {e}")))?;
     Ok(py_json::dumps(&json, indent, sort_keys.unwrap_or(false)))
+}
+
+/// Rejects a value that is nested deeper than [`MAX_JSON_DEPTH`] or has more than [`MAX_JSON_NODES`] nodes.
+fn check_json_value(value: &Value, depth: usize, budget: &mut usize) -> Result<(), Error> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "tojson: the value is nested too deeply",
+        ));
+    }
+    if *budget == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "tojson: the value has too many items",
+        ));
+    }
+    *budget -= 1;
+    match value.kind() {
+        ValueKind::Seq | ValueKind::Iterable => {
+            if let Ok(items) = value.try_iter() {
+                for item in items {
+                    check_json_value(&item, depth + 1, budget)?;
+                }
+            }
+        }
+        ValueKind::Map => {
+            if let Ok(keys) = value.try_iter() {
+                for key in keys {
+                    check_json_value(&key, depth + 1, budget)?;
+                    let v = value.get_item(&key).unwrap_or(Value::UNDEFINED);
+                    check_json_value(&v, depth + 1, budget)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// A `Write` sink that refuses more than [`MAX_RENDER_BYTES`]; minijinja turns the error into a render failure.
@@ -448,6 +513,21 @@ impl ChatTemplate {
     /// # Errors
     /// [`TemplateError::Refused`] when the template rejects the messages, [`TemplateError::Render`] otherwise.
     pub fn render(&self, ctx: &serde_json::Value) -> Result<String, TemplateError> {
+        // A template can build a deep value with a few loop iterations (`{% set ns.x = [ns.x] %}`), and minijinja
+        // drops values recursively with no value-depth limit of its own. Render on a large stack so the depth
+        // reachable inside the fuel budget cannot abort the process; the filters still cap `repr`/`tojson` depth.
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("strata-template".into())
+                .stack_size(RENDER_STACK_BYTES)
+                .spawn_scoped(s, || self.render_inner(ctx))
+                .map_err(|e| TemplateError::Render(format!("cannot start the render thread: {e}")))?
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+        })
+    }
+
+    fn render_inner(&self, ctx: &serde_json::Value) -> Result<String, TemplateError> {
         let tmpl = self
             .env
             .get_template("chat")

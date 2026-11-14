@@ -27,6 +27,19 @@ pub(crate) fn partition(
     } else {
         vec![Frag::Raw(0, text.len())]
     };
+    // `plain` holds the server's marker spans, sorted and non-overlapping. The old scan compared every candidate match
+    // against every span (`any` from index 0), which was quadratic in the occurrences of a literal the user typed; a
+    // binary search per match keeps an 8 MiB prompt at milliseconds. Unsorted input (a public caller) keeps the old,
+    // always-correct scan.
+    let sorted = plain.windows(2).all(|w| w[0].0 <= w[1].0);
+    let inside = |m: usize| -> bool {
+        if sorted {
+            let i = plain.partition_point(|&(a, _)| a <= m);
+            i > 0 && m < plain[i - 1].1
+        } else {
+            plain.iter().any(|&(a, b)| a <= m && m < b)
+        }
+    };
     for (lit, id) in lits {
         if lit.is_empty() {
             continue;
@@ -39,7 +52,7 @@ pub(crate) fn partition(
                     let (mut start, mut scan) = (s, s);
                     while let Some(off) = text[scan..e].find(&**lit) {
                         let m = scan + off;
-                        if plain.iter().any(|&(a, b)| a <= m && m < b) {
+                        if inside(m) {
                             // only the occurrence whose *first byte* is inside the span is skipped; resume one
                             // character later so an occurrence that starts after the span can still match
                             scan = m + text[m..].chars().next().map_or(1, char::len_utf8);
