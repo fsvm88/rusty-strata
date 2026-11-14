@@ -226,6 +226,60 @@ pub fn health_ok(host: &str, port: u16) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the process `pid` owns a **listening** socket on `port`, according to `/proc/<pid>/fd` and
+/// `/proc/net/tcp{,6}`. `launch` uses this after spawning the server: a foreign process can bind the port while the
+/// model loads and answer `/health` with `{"service":"strata"}`, and the health probe alone cannot tell it from the
+/// child.
+///
+/// Returns `true` when `/proc` cannot be inspected (a non-Linux host): there is nothing better to check there, and the
+/// old health-only behaviour is kept rather than blocking every launch.
+#[must_use]
+pub fn child_listens_on(pid: u32, port: u16) -> bool {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return true;
+    };
+    let mut sockets = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(rest) = target.to_str().and_then(|t| t.strip_prefix("socket:[")) else {
+            continue;
+        };
+        let Some(inode) = rest.strip_suffix(']').and_then(|i| i.parse::<u64>().ok()) else {
+            continue;
+        };
+        sockets.insert(inode);
+    }
+    if sockets.is_empty() {
+        return false;
+    }
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && proc_net_listening(&text, port).any(|inode| sockets.contains(&inode))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The inodes of the LISTEN sockets on `port` in one `/proc/net/tcp`-format table.
+fn proc_net_listening(text: &str, port: u16) -> impl Iterator<Item = u64> + '_ {
+    text.lines().skip(1).filter_map(move |line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // sl local_address rem_address st tx:rx tr:tm retrnsmt uid timeout inode
+        if fields.len() < 10 || fields[3] != "0A" {
+            return None;
+        }
+        let (_, local_port) = fields[1].rsplit_once(':')?;
+        if u16::from_str_radix(local_port, 16).ok()? != port {
+            return None;
+        }
+        fields[9].parse().ok()
+    })
+}
+
 /// The directory for run state: `$XDG_RUNTIME_DIR/strata`, else `~/.local/state/strata`.
 #[must_use]
 pub fn default_state_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
@@ -238,7 +292,7 @@ pub fn default_state_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::health_ok;
+    use super::{health_ok, proc_net_listening};
 
     /// One fake HTTP response per connection, on a thread that exits after the first accept.
     fn once(body: &'static str) -> u16 {
@@ -271,5 +325,17 @@ mod tests {
             "127.0.0.1",
             once(r#"{"status":"ok","service":"strata","model":"m"}"#)
         ));
+    }
+    #[test]
+    fn proc_net_listening_takes_only_listen_sockets_on_the_port() {
+        // port 8080 = 0x1F90: one v4 listener, one established connection on it, one listener on 80, one v6 listener
+        let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n\
+ 0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 111 1\n\
+ 1: 0100007F:1F90 0100007F:9999 01 00000000:00000000 00:00000000 00000000 1000 0 222 1\n\
+ 2: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 333 1\n\
+ 3: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 444 1\n";
+        let got: Vec<u64> = proc_net_listening(text, 8080).collect();
+        assert_eq!(got, vec![111, 444]);
+        assert_eq!(proc_net_listening(text, 81).count(), 0);
     }
 }

@@ -598,7 +598,9 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
                 "the server stopped at start ({st}): {last}"
             )));
         }
-        if health_ok(&net.host, port) {
+        // The health probe alone cannot tell our child from a squatter that bound the port while the model loads.
+        // Require the listening socket on this port to be one of the child's descriptors before reporting success.
+        if strata_cli::launch::child_listens_on(child.id(), port) && health_ok(&net.host, port) {
             break;
         }
         if std::time::Instant::now() > deadline {

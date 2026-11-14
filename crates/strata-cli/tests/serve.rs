@@ -440,3 +440,111 @@ fn launch_records_status_and_stop_stops_the_server() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+// covers S14-R002
+#[test]
+fn a_serving_child_owns_its_listening_port() {
+    let root = tempfile::tempdir().unwrap();
+    let model = fixture(&root.path().join("models"));
+    let s = Server::start(&root, &model);
+    let pid = s.child.id();
+    assert!(
+        strata_cli::launch::child_listens_on(pid, s.port),
+        "the serving child must own the listening socket on its port"
+    );
+    assert!(
+        !strata_cli::launch::child_listens_on(pid, free_port()),
+        "an unrelated port is not owned"
+    );
+}
+
+// covers S14-R002
+#[test]
+fn a_squatter_during_the_model_load_does_not_make_launch_report_early_success() {
+    let root = tempfile::tempdir().unwrap();
+    let model = fixture(&root.path().join("models"));
+    let port = free_port();
+    let dir = root.path().join("state");
+    let dir_text = dir.display().to_string();
+    let port_text = port.to_string();
+    let _guard = StopOnDrop {
+        dir: dir.clone(),
+        port,
+    };
+    // The hook runs inside the serve child before the model loads. It binds the launch port and answers `/health`
+    // like a Strata server for three seconds: the old readiness loop reported success immediately and handed the user
+    // an API key and URL for this process; the ownership check waits for the child's own listener.
+    let hook = root.path().join("squat.sh");
+    let script = r#"#!/bin/sh
+python3 - <<'PY'
+import socket, time
+port = PORT
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+s.settimeout(0.1)
+body = b'{"service":"strata"}'
+end = time.time() + 3
+while time.time() < end:
+    try:
+        c, _ = s.accept()
+    except socket.timeout:
+        continue
+    try:
+        c.recv(4096)
+        c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: "
+                  + str(len(body)).encode() + b"\r\nconnection: close\r\n\r\n" + body)
+    finally:
+        c.close()
+PY
+"#
+    .replace("PORT", &port.to_string());
+    std::fs::write(&hook, script).unwrap();
+    let cfg = root.path().join("squat.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[lifecycle]\nbefore_load = [\"sh\", \"{}\"]\n",
+            hook.display()
+        ),
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    let started = strata(
+        &[
+            "launch",
+            "--model",
+            &model.display().to_string(),
+            "--port",
+            &port_text,
+            "--access",
+            "local",
+            "--no-api-key",
+            "--state-dir",
+            &dir_text,
+            "--config",
+            &cfg.display().to_string(),
+            "--output",
+            "json",
+        ],
+        &root,
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        started.status.success(),
+        "launch failed: {}\n{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "launch reported success while the hook still held the port: {elapsed:?}"
+    );
+    let v: Value = serde_json::from_slice(&started.stdout).expect("launch JSON");
+    assert_eq!(v["ok"], true, "{v}");
+    let health: Value =
+        serde_json::from_str(&get(&format!("http://127.0.0.1:{port}/health")).unwrap())
+            .expect("health JSON");
+    assert_eq!(health["service"], "strata", "{health}");
+}
