@@ -26,8 +26,8 @@ use crate::dense_seq::Kv;
 use crate::expert_place;
 use crate::mat::{CHUNK_ROWS, ChunkDims, ChunkWork, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::shared_impl::{
-    expert_slots_fn, forward_fn, prefill_moe_fn, session_state_methods, take_expert_stats_fn,
-    take_route_counts_fn,
+    expert_resize_methods, expert_slots_fn, forward_fn, prefill_moe_fn, session_state_methods,
+    take_expert_stats_fn, take_route_counts_fn,
 };
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
@@ -313,6 +313,11 @@ struct Shared {
     down: Mat,
     /// The scalar gate projection (`ffn_gate_inp_shexp`), one row of `n_embd`.
     gate_inp: Mat,
+}
+
+/// The three routed-expert matrices of a layer, for the resize passes.
+fn resize_mats(layer: &mut Layer) -> [&mut Mat; 3] {
+    [&mut layer.gate, &mut layer.up, &mut layer.down]
 }
 
 /// One layer's device tensors.
@@ -862,91 +867,7 @@ impl<'a> HipMoe<'a> {
             && s.experts <= 256
     }
 
-    /// One expert swap pass, run between requests (ADR 0021 stage 3, D6, D7): plans the swaps for `counts` (the route
-    /// counts, layer-major, as [`Self::take_route_counts`] returns them) with at most `max_swaps` per layer, and applies
-    /// them to the device placement. The output does not change (D8); the sequence state is untouched.
-    ///
-    /// # Errors
-    /// [`HipError::RequestOpen`] while a request is open on the handle ([`Hip::begin_request`]); [`HipError::Invalid`]
-    /// when the model was not placed per expert or the counts do not fit; see `expert_place::swap_pass` for the rest.
-    pub fn expert_swap_pass(
-        &mut self,
-        counts: &[u64],
-        max_swaps: usize,
-    ) -> Result<expert_place::SwapReport, HipError> {
-        let mats = self
-            .layers
-            .iter_mut()
-            .enumerate()
-            .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
-            .collect();
-        let report = expert_place::swap_pass(
-            &self.hip,
-            self.placed.as_mut(),
-            self.routes.as_ref(),
-            mats,
-            counts,
-            max_swaps,
-        )?;
-        self.offloaded = report.offloaded;
-        Ok(report)
-    }
-
-    /// Frees the coldest device segments, at least `need` bytes (ADR 0021 stage 5, D10 shrink); see
-    /// `expert_place::shrink_pass`. Between requests; the output does not change.
-    ///
-    /// # Errors
-    /// As `expert_place::shrink_pass`.
-    pub fn expert_shrink_pass(
-        &mut self,
-        counts: &[u64],
-        need: u64,
-    ) -> Result<expert_place::ResizeReport, HipError> {
-        let mats = self
-            .layers
-            .iter_mut()
-            .enumerate()
-            .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
-            .collect();
-        let report = expert_place::shrink_pass(
-            &self.hip,
-            self.placed.as_mut(),
-            self.routes.as_ref(),
-            mats,
-            counts,
-            need,
-        )?;
-        self.offloaded = report.offloaded;
-        Ok(report)
-    }
-
-    /// Adds segments of the hottest non-resident experts within `max_bytes` of video memory (ADR 0021 stage 5, D10
-    /// grow); see `expert_place::grow_pass`. Between requests; the output does not change.
-    ///
-    /// # Errors
-    /// As `expert_place::grow_pass`.
-    pub fn expert_grow_pass(
-        &mut self,
-        counts: &[u64],
-        max_bytes: u64,
-    ) -> Result<expert_place::ResizeReport, HipError> {
-        let mats = self
-            .layers
-            .iter_mut()
-            .enumerate()
-            .map(|(l, layer)| (l, [&mut layer.gate, &mut layer.up, &mut layer.down]))
-            .collect();
-        let report = expert_place::grow_pass(
-            &self.hip,
-            self.placed.as_mut(),
-            self.routes.as_ref(),
-            mats,
-            counts,
-            max_bytes,
-        )?;
-        self.offloaded = report.offloaded;
-        Ok(report)
-    }
+    expert_resize_methods!(direct, resize_mats, offloaded);
 
     /// The number of layers on the device.
     #[must_use]

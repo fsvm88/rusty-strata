@@ -22,6 +22,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use crate::expert_place;
 use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::model35::Moe35;
+use crate::shared_impl::expert_resize_methods;
 use crate::shared_impl::{expert_slots_fn, take_expert_stats_fn, take_route_counts_fn};
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
@@ -110,6 +111,11 @@ struct Ple4 {
 }
 
 /// One device layer.
+/// The three routed-expert matrices of a layer, for the resize passes.
+fn resize_mats(layer: &mut Layer4) -> [&mut Mat; 3] {
+    [&mut layer.moe.gate, &mut layer.moe.up, &mut layer.moe.down]
+}
+
 struct Layer4 {
     hc_attn: Hc4,
     hc_ffn: Hc4,
@@ -951,104 +957,7 @@ impl<'a> HipQwen4<'a> {
         self.chunk.is_some()
     }
 
-    /// One expert swap pass between requests (ADR 0021 stage 3); see `HipMoe::expert_swap_pass`. The layers off the
-    /// device are `None` and are skipped.
-    ///
-    /// # Errors
-    /// As `HipMoe::expert_swap_pass`.
-    pub fn expert_swap_pass(
-        &mut self,
-        counts: &[u64],
-        max_swaps: usize,
-    ) -> Result<expert_place::SwapReport, HipError> {
-        let mats = self
-            .layers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(l, layer)| {
-                layer.as_mut().map(|layer| {
-                    (
-                        l,
-                        [&mut layer.moe.gate, &mut layer.moe.up, &mut layer.moe.down],
-                    )
-                })
-            })
-            .collect();
-        expert_place::swap_pass(
-            &self.hip,
-            self.placed.as_mut(),
-            self.routes.as_ref(),
-            mats,
-            counts,
-            max_swaps,
-        )
-    }
-
-    /// Frees the coldest device segments, at least `need` bytes (ADR 0021 stage 5, D10 shrink); see
-    /// `expert_place::shrink_pass`. Between requests; the output does not change. The layers off the device are skipped.
-    ///
-    /// # Errors
-    /// As `expert_place::shrink_pass`.
-    pub fn expert_shrink_pass(
-        &mut self,
-        counts: &[u64],
-        need: u64,
-    ) -> Result<expert_place::ResizeReport, HipError> {
-        let mats = self
-            .layers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(l, layer)| {
-                layer.as_mut().map(|layer| {
-                    (
-                        l,
-                        [&mut layer.moe.gate, &mut layer.moe.up, &mut layer.moe.down],
-                    )
-                })
-            })
-            .collect();
-        expert_place::shrink_pass(
-            &self.hip,
-            self.placed.as_mut(),
-            self.routes.as_ref(),
-            mats,
-            counts,
-            need,
-        )
-    }
-
-    /// Adds segments of the hottest non-resident experts within `max_bytes` of video memory (ADR 0021 stage 5, D10
-    /// grow); see `expert_place::grow_pass`. Between requests; the output does not change.
-    ///
-    /// # Errors
-    /// As `expert_place::grow_pass`.
-    pub fn expert_grow_pass(
-        &mut self,
-        counts: &[u64],
-        max_bytes: u64,
-    ) -> Result<expert_place::ResizeReport, HipError> {
-        let mats = self
-            .layers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(l, layer)| {
-                layer.as_mut().map(|layer| {
-                    (
-                        l,
-                        [&mut layer.moe.gate, &mut layer.moe.up, &mut layer.moe.down],
-                    )
-                })
-            })
-            .collect();
-        expert_place::grow_pass(
-            &self.hip,
-            self.placed.as_mut(),
-            self.routes.as_ref(),
-            mats,
-            counts,
-            max_bytes,
-        )
-    }
+    expert_resize_methods!(optional, resize_mats);
 
     /// Number of layers on the device.
     #[must_use]

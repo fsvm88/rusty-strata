@@ -246,3 +246,175 @@ macro_rules! prefill_moe_fn {
     };
 }
 pub(crate) use prefill_moe_fn;
+
+// The three expert resize passes (ADR 0021 stage 3/5), identical in `HipMoe`, `HipQwen35` and `HipQwen4x` apart from
+// how the layer list is walked (`direct`: every layer is on the device; `optional`: an `Option<Layer>` per layer) and
+// whether the type records `offloaded`. `$mats` is a closure `|layer| [&mut gate, &mut up, &mut down]`.
+macro_rules! expert_resize_methods {
+    (direct, $mats:expr $(, $offloaded:ident)?) => {
+        /// One expert swap pass between requests (ADR 0021 stage 3); see `HipMoe::expert_swap_pass`.
+        ///
+        /// # Errors
+        /// As `HipMoe::expert_swap_pass`.
+        pub fn expert_swap_pass(
+            &mut self,
+            counts: &[u64],
+            max_swaps: usize,
+        ) -> Result<$crate::expert_place::SwapReport, $crate::HipError> {
+            let mats = self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .map(|(l, layer)| (l, $mats(layer)))
+                .collect();
+            let report = $crate::expert_place::swap_pass(
+                &self.hip,
+                self.placed.as_mut(),
+                self.routes.as_ref(),
+                mats,
+                counts,
+                max_swaps,
+            )?;
+            $( let _ = stringify!($offloaded); self.$offloaded = report.offloaded; )?
+            Ok(report)
+        }
+
+        /// Frees the coldest device segments, at least `need` bytes (ADR 0021 stage 5, D10 shrink); see
+        /// `expert_place::shrink_pass`. Between requests; the output does not change.
+        ///
+        /// # Errors
+        /// As `expert_place::shrink_pass`.
+        pub fn expert_shrink_pass(
+            &mut self,
+            counts: &[u64],
+            need: u64,
+        ) -> Result<$crate::expert_place::ResizeReport, $crate::HipError> {
+            let mats = self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .map(|(l, layer)| (l, $mats(layer)))
+                .collect();
+            let report = $crate::expert_place::shrink_pass(
+                &self.hip,
+                self.placed.as_mut(),
+                self.routes.as_ref(),
+                mats,
+                counts,
+                need,
+            )?;
+            Ok(report)
+        }
+
+        /// Adds segments of the hottest non-resident experts within `max_bytes` of video memory (ADR 0021 stage 5,
+        /// D10 grow); see `expert_place::grow_pass`. Between requests; the output does not change.
+        ///
+        /// # Errors
+        /// As `expert_place::grow_pass`.
+        pub fn expert_grow_pass(
+            &mut self,
+            counts: &[u64],
+            max_bytes: u64,
+        ) -> Result<$crate::expert_place::ResizeReport, $crate::HipError> {
+            let mats = self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .map(|(l, layer)| (l, $mats(layer)))
+                .collect();
+            let report = $crate::expert_place::grow_pass(
+                &self.hip,
+                self.placed.as_mut(),
+                self.routes.as_ref(),
+                mats,
+                counts,
+                max_bytes,
+            )?;
+            Ok(report)
+        }
+    };
+    (optional, $mats:expr) => {
+        /// One expert swap pass between requests (ADR 0021 stage 3); see `HipMoe::expert_swap_pass`. The layers off the
+        /// device are `None` and are skipped.
+        ///
+        /// # Errors
+        /// As `HipMoe::expert_swap_pass`.
+        pub fn expert_swap_pass(
+            &mut self,
+            counts: &[u64],
+            max_swaps: usize,
+        ) -> Result<$crate::expert_place::SwapReport, $crate::HipError> {
+            let mats = self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(l, layer)| layer.as_mut().map(|layer| (l, $mats(layer))))
+                .collect();
+            $crate::expert_place::swap_pass(
+                &self.hip,
+                self.placed.as_mut(),
+                self.routes.as_ref(),
+                mats,
+                counts,
+                max_swaps,
+            )
+        }
+
+        /// Frees the coldest device segments, at least `need` bytes (ADR 0021 stage 5, D10 shrink); see
+        /// `expert_place::shrink_pass`. Between requests; the output does not change. The layers off the device are
+        /// skipped.
+        ///
+        /// # Errors
+        /// As `expert_place::shrink_pass`.
+        pub fn expert_shrink_pass(
+            &mut self,
+            counts: &[u64],
+            need: u64,
+        ) -> Result<$crate::expert_place::ResizeReport, $crate::HipError> {
+            let mats = self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(l, layer)| layer.as_mut().map(|layer| (l, $mats(layer))))
+                .collect();
+            let report = $crate::expert_place::shrink_pass(
+                &self.hip,
+                self.placed.as_mut(),
+                self.routes.as_ref(),
+                mats,
+                counts,
+                need,
+            )?;
+            Ok(report)
+        }
+
+        /// Adds segments of the hottest non-resident experts within `max_bytes` of video memory (ADR 0021 stage 5,
+        /// D10 grow); see `expert_place::grow_pass`. Between requests; the output does not change. The layers off the
+        /// device are skipped.
+        ///
+        /// # Errors
+        /// As `expert_place::grow_pass`.
+        pub fn expert_grow_pass(
+            &mut self,
+            counts: &[u64],
+            max_bytes: u64,
+        ) -> Result<$crate::expert_place::ResizeReport, $crate::HipError> {
+            let mats = self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(l, layer)| layer.as_mut().map(|layer| (l, $mats(layer))))
+                .collect();
+            let report = $crate::expert_place::grow_pass(
+                &self.hip,
+                self.placed.as_mut(),
+                self.routes.as_ref(),
+                mats,
+                counts,
+                max_bytes,
+            )?;
+            Ok(report)
+        }
+    };
+}
+pub(crate) use expert_resize_methods;
