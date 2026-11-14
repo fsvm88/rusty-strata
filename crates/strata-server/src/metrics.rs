@@ -1109,15 +1109,19 @@ impl Metrics {
         stream: bool,
         response_format: Option<&str>,
     ) -> u64 {
+        // Fast path: nothing is captured without the monitor, so a large body is not serialised at all.
+        if !self.lock().monitor_on {
+            return 0;
+        }
+        // Serialize outside the metrics lock: a 16 MiB body (and its pretty form) must not block every other request's
+        // metrics accounting while this one is converted.
+        let (raw, cap_truncated) = capture_json(body);
         let mut i = self.lock();
         if !i.monitor_on {
             return 0;
         }
         i.next_monitor_id += 1;
         let id = i.next_monitor_id;
-        // serialize through a byte-capped writer: `to_string_pretty` built a second full copy of the body (up to
-        // 512 MiB) while this lock was held, for a capture that keeps 256 Ki characters
-        let (raw, cap_truncated) = capture_json(body);
         let mut input = String::new();
         let (mut input_chars, mut input_truncated) = (0, cap_truncated);
         append_capped(

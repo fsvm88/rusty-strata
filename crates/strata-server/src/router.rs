@@ -7,10 +7,15 @@ pub const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
 /// 16 MiB is already ~4M tokens; the template render itself refuses more than 8 MiB.
 pub const INFERENCE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Concurrent inference requests one server accepts (bodies buffered, then serialised by the FIFO). Beyond this a
+/// request waits for a permit instead of adding another 16 MiB body and its parse copies to the heap.
+pub const INFERENCE_CONCURRENCY: usize = 32;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use axum::Router;
+use axum::extract::State;
 use axum::routing::{get, post};
 use tokio::sync::Mutex;
 
@@ -82,6 +87,7 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         engine,
         config,
         fifo: Arc::new(Mutex::new(())),
+        inference: Arc::new(tokio::sync::Semaphore::new(INFERENCE_CONCURRENCY)),
         counter: AtomicU64::new(1),
         host_names,
         shared: std::sync::Mutex::default(),
@@ -141,6 +147,40 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         // the `guard` layer (auth, host and origin checks) runs before any handler reads a body, so the large
         // limit is only reachable by an authorised caller (S12h-R010)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // bound the number of inference bodies alive at once, after auth (guard runs first) but before extraction
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            limit_inference,
+        ))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
+}
+
+/// Whether `path` is one of the inference routes whose body is buffered and cloned.
+fn is_inference_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses"
+    )
+}
+
+/// Waits for an inference permit before the body is extracted, and holds it until the response is finished (a streamed
+/// answer included). Non-inference routes pass straight through.
+async fn limit_inference(
+    State(s): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.method() != axum::http::Method::POST || !is_inference_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    match s.inference.clone().acquire_owned().await {
+        Ok(permit) => {
+            let res = next.run(req).await;
+            drop(permit);
+            res
+        }
+        Err(_) => ApiError::server("the inference limiter is closed").into_response(),
+    }
 }

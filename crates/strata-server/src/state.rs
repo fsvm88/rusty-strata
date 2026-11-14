@@ -19,6 +19,9 @@ pub(crate) struct AppState {
     pub(crate) config: ServerConfig,
     /// One generation at a time (spec S12-R017).
     pub(crate) fifo: Arc<Mutex<()>>,
+    /// Bound on concurrent inference requests: their bodies are buffered and cloned several times before the FIFO, so
+    /// an unbounded number of clients could exhaust memory even under the 16 MiB per-body cap.
+    pub(crate) inference: Arc<tokio::sync::Semaphore>,
     pub(crate) counter: AtomicU64,
     /// Names the server answers to (spec S12h-R003).
     pub(crate) host_names: std::collections::HashSet<String>,

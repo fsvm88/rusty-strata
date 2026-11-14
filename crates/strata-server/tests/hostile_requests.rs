@@ -187,6 +187,31 @@ async fn an_inference_body_over_16_mib_is_refused_before_it_is_buffered() {
     assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+// covers S12h-R010
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn more_inference_requests_than_permits_all_complete() {
+    let app = app();
+    let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..(strata_server::INFERENCE_CONCURRENCY + 8) {
+        let app = app.clone();
+        let body = body.clone();
+        set.spawn(async move {
+            let req = Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("a request builds");
+            app.oneshot(req)
+                .await
+                .expect("the router must not panic")
+                .status()
+        });
+    }
+    while let Some(status) = set.join_next().await {
+        assert_eq!(status.expect("the task must finish"), StatusCode::OK);
+    }
+}
+
 // covers S12-R014
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deeply_nested_body_is_a_400_not_a_stack_overflow() {
