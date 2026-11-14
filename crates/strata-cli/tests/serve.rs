@@ -47,10 +47,17 @@ fn vocab() -> Vec<(String, i32, f32)> {
 fn fixture(dir: &Path) -> std::path::PathBuf {
     let v = vocab();
     let meta = vec![
-        ("tokenizer.ggml.model".into(), GgufValue::Str("llama".into())),
+        (
+            "tokenizer.ggml.model".into(),
+            GgufValue::Str("llama".into()),
+        ),
         (
             "tokenizer.ggml.tokens".into(),
-            GgufValue::Array(v.iter().map(|(t, _, _)| GgufValue::Str(t.clone())).collect()),
+            GgufValue::Array(
+                v.iter()
+                    .map(|(t, _, _)| GgufValue::Str(t.clone()))
+                    .collect(),
+            ),
         ),
         (
             "tokenizer.ggml.scores".into(),
@@ -146,7 +153,10 @@ impl Server {
                 assert_eq!(v["service"], "strata", "{v}");
                 assert_eq!(v["status"], "ok", "{v}");
                 assert_eq!(v["model"], "smoke", "{v}");
-                assert_eq!(v["max_context"], 192, "the --set context reached the engine: {v}");
+                assert_eq!(
+                    v["max_context"], 192,
+                    "the --set context reached the engine: {v}"
+                );
                 assert_eq!(v["api_key"], true, "{v}");
                 return;
             }
@@ -284,10 +294,7 @@ impl Drop for StopOnDrop {
             && let Some(pid) = v["pid"].as_u64()
         {
             // the workspace forbids `unsafe` in tests: use the standard `kill` utility for the cleanup
-            let _ = Command::new("kill")
-                .arg("-9")
-                .arg(pid.to_string())
-                .status();
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
         }
     }
 }
@@ -344,8 +351,9 @@ fn launch_records_status_and_stop_stops_the_server() {
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["url"], format!("http://127.0.0.1:{port}"), "{v}");
     assert!(v["pid"].as_u64().is_some(), "{v}");
-    let health: Value = serde_json::from_str(&get(&format!("http://127.0.0.1:{port}/health")).unwrap())
-        .expect("health JSON");
+    let health: Value =
+        serde_json::from_str(&get(&format!("http://127.0.0.1:{port}/health")).unwrap())
+            .expect("health JSON");
     assert_eq!(health["service"], "strata", "{health}");
 
     let status = strata(
@@ -388,7 +396,10 @@ fn launch_records_status_and_stop_stops_the_server() {
     // the server is gone
     let deadline = Instant::now() + Duration::from_secs(20);
     while TcpStream::connect(("127.0.0.1", port)).is_ok() {
-        assert!(Instant::now() < deadline, "the launched server did not stop");
+        assert!(
+            Instant::now() < deadline,
+            "the launched server did not stop"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }

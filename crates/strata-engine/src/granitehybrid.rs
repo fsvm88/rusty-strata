@@ -428,7 +428,13 @@ impl<'a> GraniteHybrid<'a> {
         self.new_state_with(KvFormat::F32)
     }
 
-    seq_surface!(tok = tok_embd, norm = output_norm, out = output, embed_mul = embedding_scale, logit_scale = logit_scale);
+    seq_surface!(
+        tok = tok_embd,
+        norm = output_norm,
+        out = output,
+        embed_mul = embedding_scale,
+        logit_scale = logit_scale
+    );
 
     /// The width of one attention KV row (`n_head_kv * head_dim`).
     #[must_use]
@@ -620,7 +626,6 @@ impl<'a> GraniteHybrid<'a> {
         }
         Ok(x)
     }
-
 }
 
 impl GraniteHparams {

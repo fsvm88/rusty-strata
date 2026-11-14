@@ -26,8 +26,8 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{DenseFfn, ExpertSet, top_k};
 use crate::model_support::seq_surface;
+use crate::moe::{DenseFfn, ExpertSet, top_k};
 use crate::moe_lm::tied_output;
 use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
@@ -688,7 +688,6 @@ impl<'a> Lfm2Moe<'a> {
         }
         Ok(x)
     }
-
 }
 
 impl Lfm2Hparams {

@@ -833,9 +833,10 @@ mod tests {
                 spec_draft: self.spec_draft,
                 spec_adaptive: false,
                 mtp_tuning: MtpTuning::default(),
-                mtp: self
-                    .mtp
-                    .map(|set| MtpSource { set, draft_ids: None }),
+                mtp: self.mtp.map(|set| MtpSource {
+                    set,
+                    draft_ids: None,
+                }),
                 mtp_subset: &self.subset,
                 snapshots: &self.snapshots,
             }
@@ -847,7 +848,9 @@ mod tests {
         static SET: std::sync::OnceLock<&'static GgufSet> = std::sync::OnceLock::new();
         SET.get_or_init(|| {
             let bytes = strata_gguf::writer::write_gguf(&[], &[], 32);
-            Box::leak(Box::new(GgufSet::from_bytes(bytes).expect("an empty GGUF set")))
+            Box::leak(Box::new(
+                GgufSet::from_bytes(bytes).expect("an empty GGUF set"),
+            ))
         })
     }
 
@@ -1230,7 +1233,10 @@ mod tests {
         assert_eq!(stats.cached_tokens, 0);
         assert_eq!(&seq.history[..4], &[1, 2, 3, 4]);
         // no pin was saved: the only session is the one the test put there
-        assert_eq!(fx.snapshots.lock().unwrap().best(&[1, 2, 3, 4]).unwrap().0, 2);
+        assert_eq!(
+            fx.snapshots.lock().unwrap().best(&[1, 2, 3, 4]).unwrap().0,
+            2
+        );
     }
 
     #[test]

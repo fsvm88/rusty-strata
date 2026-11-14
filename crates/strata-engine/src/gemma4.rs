@@ -445,7 +445,13 @@ impl<'a> Gemma4<'a> {
         self.new_state_with(KvFormat::F32)
     }
 
-    seq_surface!(tok = tok_embd, norm = output_norm, out = output, embed_sqrt = embed_sqrt, softcap = softcap);
+    seq_surface!(
+        tok = tok_embd,
+        norm = output_norm,
+        out = output,
+        embed_sqrt = embed_sqrt,
+        softcap = softcap
+    );
 
     /// NEOX rope over the first `n_rot` elements of every `hd`-wide head of `x`, with the frequencies divided by `factors`
     /// when given (ggml `rope_ext` with `freq_factors`; the angle of pair `i` is `pos * base^(-2i/n_rot) / factors[i]`,
@@ -829,7 +835,6 @@ impl<'a> Gemma4<'a> {
         }
         Ok(x)
     }
-
 }
 
 impl Gemma4Hparams {

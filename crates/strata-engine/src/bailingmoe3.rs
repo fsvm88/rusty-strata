@@ -738,7 +738,6 @@ impl<'a> BailingMoe3<'a> {
         }
         Ok(last)
     }
-
 }
 
 impl BailingHparams {

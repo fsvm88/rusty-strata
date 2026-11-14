@@ -697,7 +697,6 @@ impl<'a> NemotronH<'a> {
         }
         Ok(x)
     }
-
 }
 
 impl NemotronHparams {
