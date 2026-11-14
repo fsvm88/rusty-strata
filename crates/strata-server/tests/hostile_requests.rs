@@ -166,6 +166,34 @@ async fn unknown_routes_and_hostile_asset_names_are_client_errors() {
 
 // covers S12h-R010
 #[tokio::test(flavor = "multi_thread")]
+async fn a_large_prompt_is_refused_by_the_text_budget_before_the_template_copies() {
+    let text = "x".repeat((8 << 20) + 1);
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": text}]}),
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": text}]}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "m", "input": text}),
+        ),
+    ] {
+        let (status, reply) = post(path, body.to_string().as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("8 MiB"),
+            "{path}: {}",
+            String::from_utf8_lossy(&reply)
+        );
+    }
+}
+
+// covers S12h-R010
+#[tokio::test(flavor = "multi_thread")]
 async fn an_inference_body_over_16_mib_is_refused_before_it_is_buffered() {
     let big = vec![b' '; strata_server::INFERENCE_BODY_BYTES + 1];
     for path in [

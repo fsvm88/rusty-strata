@@ -92,8 +92,7 @@ pub(crate) async fn chat_completions(
         // no MCP tool is routable: the request stays a plain chat (spec S12g-R001)
     }
     let engine = s.engine.clone();
-    let prepared = match tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, &body))
-    {
+    let prepared = match tokio::task::block_in_place(|| prepare(engine.as_ref(), &s.config, body)) {
         Ok(p) => p,
         Err(e) => {
             monitor.error(e.status.as_u16(), &e.body());

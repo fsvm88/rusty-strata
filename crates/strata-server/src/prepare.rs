@@ -22,12 +22,31 @@ pub(crate) struct Prepared {
     pub(crate) prefill: Arc<crate::engine::Prefill>,
 }
 
+/// Largest text in one request's messages, tools and template variables. The template render itself refuses 8 MiB of
+/// output, so this bounds the input before the marked/rendered copies are made.
+const MAX_PROMPT_TEXT: usize = 8 << 20;
+
+/// Bytes of text in a JSON value: strings and object keys (the template can print both).
+fn prompt_text_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a
+            .iter()
+            .fold(0usize, |n, x| n.saturating_add(prompt_text_bytes(x))),
+        Value::Object(m) => m.iter().fold(0usize, |n, (k, x)| {
+            n.saturating_add(k.len())
+                .saturating_add(prompt_text_bytes(x))
+        }),
+        _ => 0,
+    }
+}
+
 pub(crate) fn prepare(
     engine: &dyn Engine,
     config: &ServerConfig,
-    body: &Value,
+    mut body: Value,
 ) -> Result<Prepared, ApiError> {
-    let mut body = body.clone();
+    // the body is parsed from the owned value (the monitor captured its own capped copy), so no full clone is needed
     config.sampling.fill(&mut body);
     prepare_request(
         engine,
@@ -87,20 +106,35 @@ pub(crate) fn prepare_request(
     if let Some(f) = &req.format {
         f.inject(&mut req.messages);
     }
+    // Bound the text before the marked/rendered copies below: the template render already refuses 8 MiB of output, so
+    // a larger input could only fail later, after holding several copies of it.
+    let text = req
+        .messages
+        .iter()
+        .chain(req.tools.iter().flatten())
+        .chain(req.kwargs.values())
+        .fold(0usize, |n, v| n.saturating_add(prompt_text_bytes(v)));
+    if text > MAX_PROMPT_TEXT {
+        return Err(ApiError::invalid(format!(
+            "the prompt text is {} MiB, over the {} MiB limit",
+            text >> 20,
+            MAX_PROMPT_TEXT >> 20
+        )));
+    }
     let tok = engine.tokenizer();
     let literals = tok.special_literals();
-    // special-token text typed by the user must stay text (spec S12 cluster 2)
-    let mut messages = Value::Array(std::mem::take(&mut req.messages));
-    // The marked copies feed the template; the request keeps its own text (without the private-use markers). The MCP
-    // loop appends to `req.messages` and renders again, and an echo/log of the request must not carry U+E000.
-    let original_messages = messages.clone();
+    // The marked copy feeds the template; the request keeps its own text (without the private-use markers). The MCP
+    // loop appends to `req.messages` and renders again, and an echo/log of the request must not carry U+E000. The
+    // originals are moved back into the request at the end, not cloned again.
+    let original_messages = std::mem::take(&mut req.messages);
+    let mut messages = Value::Array(original_messages.clone());
     prompt::mark_value(&mut messages, &literals);
-    let mut tools = req.tools.take().map(Value::Array);
-    let original_tools = tools.clone();
+    let original_tools = req.tools.take();
+    let mut tools = original_tools.clone().map(Value::Array);
     if let Some(t) = tools.as_mut() {
         prompt::mark_value(t, &literals);
     }
-    let mut ctx = json!({"messages": messages, "tools": tools.clone().unwrap_or(Value::Null), "add_generation_prompt": true});
+    let mut ctx = json!({"messages": messages, "tools": tools.unwrap_or(Value::Null), "add_generation_prompt": true});
     template_special_vars(tok, &mut ctx);
     for (k, v) in &req.kwargs {
         ctx[k] = v.clone();
@@ -125,15 +159,15 @@ pub(crate) fn prepare_request(
             tok,
             engine.chat_template(),
             &ctx,
-            messages.as_array().map_or(&[], Vec::as_slice),
-            &tools,
+            ctx["messages"].as_array().map_or(&[], Vec::as_slice),
+            ctx.get("tools").unwrap_or(&Value::Null),
             spec,
             &ids,
         )?,
         None => None,
     };
-    req.messages = original_messages.as_array().cloned().unwrap_or_default();
-    req.tools = original_tools.and_then(|t| t.as_array().cloned());
+    req.messages = original_messages;
+    req.tools = original_tools;
     let ctx_len = engine.max_context();
     // The token-count endpoint asks how long the prompt is, not whether it would run: it returns the count past the
     // context instead of a 400 (S12b-R012).
@@ -187,7 +221,7 @@ fn resolve_prefix(
     template: &strata_template::ChatTemplate,
     ctx: &Value,
     messages: &[Value],
-    tools: &Option<Value>,
+    tools: &Value,
     spec: &Value,
     ids: &[u32],
 ) -> Result<Option<usize>, ApiError> {
@@ -238,11 +272,11 @@ fn render_head_ids(
     template: &strata_template::ChatTemplate,
     ctx: &Value,
     messages: &[Value],
-    tools: &Option<Value>,
+    tools: &Value,
 ) -> Result<Vec<u32>, ApiError> {
     let mut head = ctx.clone();
     head["messages"] = json!(messages);
-    head["tools"] = tools.clone().unwrap_or(Value::Null);
+    head["tools"] = tools.clone();
     head["add_generation_prompt"] = json!(false);
     let rendered = template
         .render(&head)
@@ -287,5 +321,58 @@ mod tests {
             .expect("the content string");
         assert_eq!(stored, text);
         assert!(!stored.contains('\u{E000}'));
+    }
+
+    #[test]
+    fn the_prepared_request_restores_the_callers_tools_unmarked() {
+        let engine = MockEngine::new(&["ok"]);
+        let tool = json!({"type": "function", "function": {
+            "name": "f", "description": "d <|im_end|>", "parameters": {"type": "object"}}});
+        let req = ChatRequest {
+            messages: vec![json!({"role": "user", "content": "hi"})],
+            tools: Some(vec![tool.clone()]),
+            kwargs: serde_json::Map::new(),
+            stream: false,
+            max_new: Some(4),
+            sampling: strata_engine::sampler::SamplerParams::default(),
+            stop: Vec::new(),
+            force: None,
+            return_progress: false,
+            format: None,
+            checkpoint: true,
+            prefix: None,
+        };
+        let prepared = prepare_request(&engine, true, req, true).expect("prepares");
+        assert_eq!(
+            prepared.req.tools.as_deref(),
+            Some(std::slice::from_ref(&tool)),
+            "the request's tools come back without the private markers"
+        );
+    }
+
+    #[test]
+    fn an_oversized_prompt_is_refused_before_the_template_copies() {
+        let engine = MockEngine::new(&["ok"]);
+        let huge = "x".repeat(MAX_PROMPT_TEXT + 1);
+        let req = ChatRequest {
+            messages: vec![json!({"role": "user", "content": huge})],
+            tools: None,
+            kwargs: serde_json::Map::new(),
+            stream: false,
+            max_new: Some(4),
+            sampling: strata_engine::sampler::SamplerParams::default(),
+            stop: Vec::new(),
+            force: None,
+            return_progress: false,
+            format: None,
+            checkpoint: true,
+            prefix: None,
+        };
+        let err = match prepare_request(&engine, true, req, true) {
+            Err(e) => e,
+            Ok(_) => panic!("an 8 MiB+ prompt must be refused"),
+        };
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("8 MiB"), "{}", err.message);
     }
 }

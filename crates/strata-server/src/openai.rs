@@ -158,13 +158,22 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
     let obj = req
         .as_object()
         .ok_or_else(|| ApiError::invalid("send a JSON object"))?;
-    let raw = match obj.get("messages") {
-        Some(Value::Array(a)) => a.clone(),
+    // Borrow the array instead of cloning it: the normalised messages below are the only copy of the text the
+    // request keeps (a body-sized clone here doubled the per-request memory before the FIFO).
+    let parsed;
+    let raw: &[Value] = match obj.get("messages") {
+        Some(Value::Array(a)) => a.as_slice(),
         // some clients send the messages as a JSON string
-        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
-            Ok(Value::Array(a)) => a,
-            _ => return Err(ApiError::invalid("messages: expected a list")),
-        },
+        Some(Value::String(s)) => {
+            parsed = match serde_json::from_str::<Value>(s) {
+                Ok(v) => v,
+                Err(_) => return Err(ApiError::invalid("messages: expected a list")),
+            };
+            match parsed.as_array() {
+                Some(a) => a.as_slice(),
+                None => return Err(ApiError::invalid("messages: expected a list")),
+            }
+        }
         _ => return Err(ApiError::invalid("messages: expected a list")),
     };
     let mut messages = Vec::with_capacity(raw.len());
