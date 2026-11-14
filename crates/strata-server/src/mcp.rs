@@ -6,7 +6,7 @@
 //! over this hub.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -1518,13 +1518,15 @@ impl HttpInner {
         let status = response.status();
         let code = status.as_u16();
         if !(200..300).contains(&code) {
-            let detail = response
+            // the error body is truncated for display anyway: read at most 64 KiB so a hostile server cannot make the
+            // hub allocate a whole response just to name the failure
+            let mut detail = String::new();
+            let _ = response
                 .body_mut()
-                .read_to_string()
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect::<String>();
+                .as_reader()
+                .take(64 << 10)
+                .read_to_string(&mut detail);
+            let detail = detail.chars().take(300).collect::<String>();
             if code == 404 && lock(&self.session).is_some() {
                 *lock(&self.broken) = Some("the server ended the session".to_owned());
             }
@@ -1549,10 +1551,19 @@ impl HttpInner {
             let mut reader = BufReader::new(response.body_mut().as_reader());
             return from_events(&mut reader, id);
         }
-        let bytes = response
+        let mut bytes = Vec::new();
+        response
             .body_mut()
-            .read_to_vec()
+            .as_reader()
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| McpError::Message(format!("could not reach {}: {e}", self.url)))?;
+        if bytes.len() as u64 > MAX_LINE_BYTES as u64 {
+            return Err(McpError::Message(format!(
+                "the server's answer is larger than {} MiB",
+                MAX_LINE_BYTES >> 20
+            )));
+        }
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Err(McpError::Message(
                 "the server's answer did not contain a response".into(),
@@ -1579,12 +1590,20 @@ impl HttpInner {
 
 fn from_events<R: BufRead>(reader: &mut R, id: u64) -> Result<Option<Value>, McpError> {
     let mut data: Vec<String> = Vec::new();
+    let mut total = 0usize;
     loop {
         let line = read_line_capped_sync(reader, MAX_LINE_BYTES)
             .map_err(|e| McpError::Message(format!("could not read the event stream: {e}")))?;
         let Some(line) = line else {
             break;
         };
+        total = total.saturating_add(line.len());
+        if total > MAX_LINE_BYTES {
+            return Err(McpError::Message(format!(
+                "the event stream is larger than {} MiB",
+                MAX_LINE_BYTES >> 20
+            )));
+        }
         let line = String::from_utf8_lossy(&line);
         let line = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = line.strip_prefix("data:") {
