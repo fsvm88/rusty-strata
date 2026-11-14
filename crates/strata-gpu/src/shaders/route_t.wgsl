@@ -105,8 +105,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             workgroupBarrier();
         }
         if (t == 0u) {
-            sel[s] = rid[0];
-            selw[s] = red[0];
+            // see route.wgsl: a non-finite logit row selects nothing, which must not become an expert id of 0xFFFFFFFF
+            if (rid[0] == 0xFFFFFFFFu) {
+                sel[s] = 0u;
+                selw[s] = 0.0;
+            } else {
+                sel[s] = rid[0];
+                selw[s] = red[0];
+            }
         }
         workgroupBarrier();
     }

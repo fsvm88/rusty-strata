@@ -550,10 +550,15 @@ impl Gpu {
             let _ = tx.send(r);
         });
         // bounded, unlike `wait()`: a wedged device must turn into `GpuError::Map`, not block the request thread forever
-        self.wait_for(MAP_DEADLINE)?;
+        if let Err(e) = self.wait_for(MAP_DEADLINE) {
+            // the pending map may still complete later; leaving it mapped would poison every later readback
+            rb.unmap();
+            return Err(e);
+        }
         let mapped = match rx.recv_timeout(MAP_DEADLINE) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                rb.unmap();
                 self.check()?;
                 return Err(GpuError::Map(format!(
                     "mapping did not complete within {} s",
@@ -561,21 +566,26 @@ impl Gpu {
                 )));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                rb.unmap();
                 self.check()?;
                 return Err(GpuError::Map("mapping callback dropped".into()));
             }
         };
-        mapped.map_err(|e| {
+        if let Err(e) = mapped {
             // A mapping that fails on a lost device is reported as the loss.
-            match self.check() {
+            rb.unmap();
+            return Err(match self.check() {
                 Err(lost @ GpuError::DeviceLost { .. }) => lost,
                 _ => GpuError::Map(format!("{e:?}")),
+            });
+        }
+        let out = match slice.get_mapped_range() {
+            Ok(range) => range.to_vec(),
+            Err(e) => {
+                rb.unmap();
+                return Err(GpuError::Map(format!("{e:?}")));
             }
-        })?;
-        let out = slice
-            .get_mapped_range()
-            .map_err(|e| GpuError::Map(format!("{e:?}")))?
-            .to_vec();
+        };
         rb.unmap();
         Ok(out)
     }

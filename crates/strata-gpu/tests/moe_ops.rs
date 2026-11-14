@@ -126,6 +126,36 @@ fn route_matches_engine_top_k_on_host_logits() {
     }
 }
 
+// covers S19-R014
+#[test]
+fn route_with_non_finite_logits_never_picks_an_out_of_range_expert() {
+    let Some(gpu) = gpu_or_skip("route_with_non_finite_logits_never_picks_an_out_of_range_expert")
+    else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    // an all-NaN row used to survive the tree as id 0xFFFFFFFF with weight -1: the expert kernels then read a wrapped
+    // offset (or ran expert 0 with a huge negative weight) while the head logits stayed finite
+    let (_, ids, w) = ops
+        .route_host(&vec![f32::NAN; 16], 4, true)
+        .expect("device");
+    assert!(
+        ids.iter().all(|&i| (i as usize) < 16),
+        "NaN row picked {ids:?}"
+    );
+    assert!(
+        w.iter().all(|&v| v == 0.0),
+        "a NaN row must not contribute an expert: {w:?}"
+    );
+    // infinities are a valid (if extreme) softmax input: the ids stay in range and the weights finite
+    let mut logits = vec![0.0f32; 16];
+    logits[3] = f32::INFINITY;
+    logits[5] = f32::NEG_INFINITY;
+    let (_, ids, w) = ops.route_host(&logits, 4, true).expect("device");
+    assert!(ids.iter().all(|&i| (i as usize) < 16), "{ids:?}");
+    assert!(w.iter().all(|v| v.is_finite()), "{w:?}");
+}
+
 // covers S19-R015
 #[test]
 fn expert_matvec_matches_engine_per_expert() {

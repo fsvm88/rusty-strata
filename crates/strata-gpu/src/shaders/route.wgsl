@@ -103,8 +103,16 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
             workgroupBarrier();
         }
         if (t == 0u) {
-            sel[s] = rid[0];
-            selw[s] = red[0];
+            // A non-finite logit row (a corrupt router tensor) leaves every comparison false, so no candidate is ever
+            // selected. Writing 0xFFFFFFFF as an expert id made the expert kernels read a wrapped weight offset (or
+            // silently run expert 0 with the -1 weight). A zero weight keeps the row finite and in range instead.
+            if (rid[0] == 0xFFFFFFFFu) {
+                sel[s] = 0u;
+                selw[s] = 0.0;
+            } else {
+                sel[s] = rid[0];
+                selw[s] = red[0];
+            }
         }
         workgroupBarrier();
     }
