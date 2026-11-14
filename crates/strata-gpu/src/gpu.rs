@@ -674,15 +674,18 @@ impl Gpu {
         }
     }
 
-    /// A zero-filled storage buffer of `bytes` bytes (a multiple of 4) with the given extra usages. Too large a size is
-    /// recorded as a [`GpuError::BufferTooBig`] for the enclosing scope, and a 4-byte stand-in is returned.
-    pub(crate) fn storage_zeroed(&self, bytes: u64, extra: wgpu::BufferUsages) -> wgpu::Buffer {
-        let bytes = bytes.max(4);
-        let fits = self.size_ok("storage buffer", bytes, true);
-        self.make_buffer(
-            if fits { bytes } else { 4 },
-            wgpu::BufferUsages::STORAGE | extra,
-        )
+    /// A zero-filled storage buffer of `bytes` bytes (a multiple of 4) with the given extra usages.
+    ///
+    /// # Errors
+    /// [`GpuError::BufferTooBig`] when the size exceeds the storage binding limit (nothing is allocated), or the
+    /// creation error ([`GpuError::Validation`], [`GpuError::OutOfMemory`], [`GpuError::DeviceLost`]). Callers must
+    /// propagate it: a silent 4-byte stand-in surfaced as an unrelated failure on a later call.
+    pub(crate) fn storage_zeroed(
+        &self,
+        bytes: u64,
+        extra: wgpu::BufferUsages,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        self.buffer(bytes.max(4), wgpu::BufferUsages::STORAGE | extra)
     }
 
     /// Writes `data` (length a multiple of 4) at the start of `buf`.

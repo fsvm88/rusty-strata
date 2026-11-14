@@ -544,9 +544,9 @@ fn bench_kquant() {
     // Fixed cost of one dispatch: the activation quantiser on one 256-value block (a single workgroup, a few bytes),
     // timed the same way. The % nominal of a small matrix includes this floor.
     {
-        let fx = ops.buf_f32(&vec![0.5f32; 256]);
-        let fq = ops.buf_zero(256);
-        let fd = ops.buf_zero(4);
+        let fx = ops.buf_f32(&vec![0.5f32; 256]).expect("buffer");
+        let fq = ops.buf_zero(256).expect("buffer");
+        let fd = ops.buf_zero(4).expect("buffer");
         let steps: Vec<_> = (0..400)
             .map(|_| ops.quantize_act(ActKind::Q8K, &fx, &fq, &fd, 256))
             .collect();
@@ -578,11 +578,13 @@ fn bench_kquant() {
                 .collect();
             let x: Vec<f32> = (0..cols).map(|_| rng.unit()).collect();
             // device: quantise the activation once, then one matvec step per matrix (rotated)
-            let xb = ops.buf_f32(&x);
+            let xb = ops.buf_f32(&x).expect("buffer");
             let act = kind.act();
-            let qa = ops.buf_zero(cols as u64);
-            let da = ops.buf_zero((cols / act.block() * 4) as u64);
-            let y = ops.buf_zero((rows * 4) as u64);
+            let qa = ops.buf_zero(cols as u64).expect("buffer");
+            let da = ops
+                .buf_zero((cols / act.block() * 4) as u64)
+                .expect("buffer");
+            let y = ops.buf_zero((rows * 4) as u64).expect("buffer");
             let mut pre = Graph::new();
             pre.push(ops.quantize_act(act, &xb, &qa, &da, cols as u32));
             pre.execute(&gpu, None).expect("warm-up submission");

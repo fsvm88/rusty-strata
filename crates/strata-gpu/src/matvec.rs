@@ -128,7 +128,7 @@ impl DeviceMatrix {
         let params_buf = gpu.storage_zeroed(
             params.len() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
+        )?;
         gpu.write(&params_buf, &params);
         let grid = match ty {
             Weights::Q8_0 => None,
@@ -168,7 +168,8 @@ impl DeviceMatrix {
                 self.cols
             )));
         }
-        let out = gpu.storage_zeroed((self.rows.max(1) * 4) as u64, wgpu::BufferUsages::COPY_SRC);
+        let out =
+            gpu.storage_zeroed((self.rows.max(1) * 4) as u64, wgpu::BufferUsages::COPY_SRC)?;
         let mut entries: Vec<(u32, wgpu::Buffer)> = Vec::new();
         match self.ty {
             Weights::Q8_0 => {
@@ -180,7 +181,7 @@ impl DeviceMatrix {
                 let blocks = quantize_q8_k(x);
                 let qs: Vec<u8> = blocks.iter().flat_map(|b| b.qs.map(|q| q as u8)).collect();
                 let ds: Vec<u8> = blocks.iter().flat_map(|b| b.d.to_le_bytes()).collect();
-                let ids = gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST);
+                let ids = gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST)?;
                 entries.push((1, gpu.upload(&qs)));
                 entries.push((2, gpu.upload(&ds)));
                 entries.push((3, ids.clone()));
@@ -289,7 +290,7 @@ pub fn gpu_spans_ns(gpu: &Gpu, calls: &[&Call], passes: u32) -> Result<Vec<(f64,
     let buf = gpu.storage_zeroed(
         u64::from(count) * 8,
         wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-    );
+    )?;
     let mut enc = gpu.encoder();
     for i in 0..passes {
         calls[i as usize % calls.len()].encode(&mut enc, Some((&set, 2 * i)));

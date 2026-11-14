@@ -166,7 +166,7 @@ fn stages_per_token(gpu: &Gpu, ops: &Ops, cfg: &Cfg4, label: &str) -> Stages {
         feed_ple(gpu, &model, &layer, &st, tok);
         model.advance(&mut st, tok);
 
-        let res = ops.buf_f32(&res_in);
+        let res = ops.buf_f32(&res_in).expect("buffer");
         let mut g = Graph::new();
         layer.push(ops, &mut g, &scratch, &res, pos).expect("push");
         g.execute(gpu, None).expect("run");
@@ -305,7 +305,7 @@ fn ple_history_resets_with_the_layer() {
                 .expect("layer");
             feed_ple(&gpu, &model, &layer, &st, tok);
             model.advance(&mut st, tok);
-            let res = ops.buf_f32(&res_in);
+            let res = ops.buf_f32(&res_in).expect("buffer");
             let mut g = Graph::new();
             layer.push(&ops, &mut g, &scratch, &res, pos).expect("push");
             g.execute(&gpu, None).expect("run");

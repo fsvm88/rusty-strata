@@ -36,9 +36,9 @@ fn the_chunk_rope_matches_the_one_token_rope_per_token() {
         let tables: Vec<f32> = (0..t)
             .flat_map(|ti| strata_gpu::rope_table(hd, run_pos + ti as u32, base))
             .collect();
-        let srcb = ops.buf_f32(&src);
-        let dstb = ops.buf_zero((t * rows * hd * 4) as u64);
-        let csb = ops.buf_f32(&tables);
+        let srcb = ops.buf_f32(&src).expect("buffer");
+        let dstb = ops.buf_zero((t * rows * hd * 4) as u64).expect("buffer");
+        let csb = ops.buf_f32(&tables).expect("buffer");
         let run = ops.run_pos(run_pos);
         let mut g = Graph::new();
         g.push(ops.rope_style_t(
@@ -90,9 +90,9 @@ fn the_chunk_kv_rope_matches_the_one_token_kv_write_per_token() {
         let tables: Vec<f32> = (0..t)
             .flat_map(|ti| strata_gpu::rope_table(hd, run_pos + ti as u32, 10_000.0))
             .collect();
-        let srcb = ops.buf_f32(&src);
-        let kcb = ops.buf_zero((mc * kvdim * 4) as u64);
-        let csb = ops.buf_f32(&tables);
+        let srcb = ops.buf_f32(&src).expect("buffer");
+        let kcb = ops.buf_zero((mc * kvdim * 4) as u64).expect("buffer");
+        let csb = ops.buf_f32(&tables).expect("buffer");
         let run = ops.run_pos(run_pos);
         let mut g = Graph::new();
         g.push(ops.rope_style_t(
@@ -160,7 +160,7 @@ fn the_chunk_gather_matches_the_one_token_gather_per_token() {
         let ids: Vec<u32> = (0..t).map(|_| (rng.byte() as u32) % vocab as u32).collect();
         let id_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
         let toks = gpu.upload(&id_bytes);
-        let out_t = ops.buf_zero((t * e * 4) as u64);
+        let out_t = ops.buf_zero((t * e * 4) as u64).expect("buffer");
         let mut g = Graph::new();
         g.push(ops.gather_t(&tableb, kind, &toks, &out_t, e as u32, t as u32));
         g.execute(&gpu, None).expect("execute");
@@ -168,7 +168,7 @@ fn the_chunk_gather_matches_the_one_token_gather_per_token() {
         for ti in 0..t {
             // the one-token gather: a one-word token buffer and an `e`-value output
             let one = gpu.upload(&ids[ti].to_le_bytes());
-            let out = ops.buf_zero((e * 4) as u64);
+            let out = ops.buf_zero((e * 4) as u64).expect("buffer");
             let mut g1 = Graph::new();
             g1.push(ops.gather(&tableb, kind, &one, &out, e as u32));
             g1.execute(&gpu, None).expect("execute");
@@ -197,10 +197,10 @@ fn the_chunk_route_and_combine_match_the_one_token_kernels_per_token() {
     let (t, ne, k, n) = (3usize, 8usize, 2usize, 256usize);
     // routing
     let logits = unit_vec(&mut rng, t * ne);
-    let lgb = ops.buf_f32(&logits);
-    let probs = ops.buf_zero((t * ne * 4) as u64);
-    let ids = ops.buf_zero((t * k * 4) as u64);
-    let wts = ops.buf_zero((t * k * 4) as u64);
+    let lgb = ops.buf_f32(&logits).expect("buffer");
+    let probs = ops.buf_zero((t * ne * 4) as u64).expect("buffer");
+    let ids = ops.buf_zero((t * k * 4) as u64).expect("buffer");
+    let wts = ops.buf_zero((t * k * 4) as u64).expect("buffer");
     let mut g = Graph::new();
     for norm in [false, true] {
         g.push(ops.route_t(
@@ -244,12 +244,12 @@ fn the_chunk_route_and_combine_match_the_one_token_kernels_per_token() {
     let sh = unit_vec(&mut rng, t * n);
     let sg = unit_vec(&mut rng, t);
     for shared in [false, true] {
-        let x1b = ops.buf_f32(&x1);
-        let db = ops.buf_f32(&down);
-        let wb = ops.buf_f32(&wts);
-        let shb = ops.buf_f32(&sh);
-        let sgb = ops.buf_f32(&sg);
-        let out = ops.buf_zero((t * n * 4) as u64);
+        let x1b = ops.buf_f32(&x1).expect("buffer");
+        let db = ops.buf_f32(&down).expect("buffer");
+        let wb = ops.buf_f32(&wts).expect("buffer");
+        let shb = ops.buf_f32(&sh).expect("buffer");
+        let sgb = ops.buf_f32(&sg).expect("buffer");
+        let out = ops.buf_zero((t * n * 4) as u64).expect("buffer");
         let mut g = Graph::new();
         g.push(ops.combine_t(
             &x1b, &db, &wb, &shb, &sgb, &out, n as u32, k as u32, shared, true, t as u32,
@@ -300,13 +300,13 @@ fn the_chunk_attention_and_v_append_match_the_one_token_kernels() {
     let vc = unit_vec(&mut rng, mc * kvdim);
     let q = unit_vec(&mut rng, t * qdim);
     let vb = unit_vec(&mut rng, t * kvdim);
-    let qb = ops.buf_f32(&q);
-    let vraw = ops.buf_f32(&vb);
-    let kcb = ops.buf_f32(&kc);
-    let vcb = ops.buf_f32(&vc);
-    let sc = ops.buf_zero((t * nh * mc * 4) as u64);
-    let att = ops.buf_zero((t * qdim * 4) as u64);
-    let vout = ops.buf_zero((mc * kvdim * 4) as u64);
+    let qb = ops.buf_f32(&q).expect("buffer");
+    let vraw = ops.buf_f32(&vb).expect("buffer");
+    let kcb = ops.buf_f32(&kc).expect("buffer");
+    let vcb = ops.buf_f32(&vc).expect("buffer");
+    let sc = ops.buf_zero((t * nh * mc * 4) as u64).expect("buffer");
+    let att = ops.buf_zero((t * qdim * 4) as u64).expect("buffer");
+    let vout = ops.buf_zero((mc * kvdim * 4) as u64).expect("buffer");
     let run = ops.run_pos(run_pos);
     let mut g = Graph::new();
     g.push(ops.copy_pos_t(&vraw, &vout, kvdim as u32, &run, t as u32));

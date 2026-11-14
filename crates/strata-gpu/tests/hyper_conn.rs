@@ -212,9 +212,9 @@ fn run_case(ops: &Ops, seed: u64, c: &Case) -> (f64, f64, f64) {
     let write = HcWrite::new(ops, h, e).expect("write shape");
     assert_eq!(read.has_inject(), c.inject);
 
-    let res_buf = ops.buf_f32(&s.res);
-    let mixed_buf = ops.buf_zero((e * 4) as u64);
-    let inj_buf = ops.buf_zero((h * 4) as u64);
+    let res_buf = ops.buf_f32(&s.res).expect("buffer");
+    let mixed_buf = ops.buf_zero((e * 4) as u64).expect("buffer");
+    let inj_buf = ops.buf_zero((h * 4) as u64).expect("buffer");
 
     let (mut worst_m, mut worst_i, mut worst_r) = (0f64, 0f64, 0f64);
     for round in 0..3 {
@@ -243,7 +243,7 @@ fn run_case(ops: &Ops, seed: u64, c: &Case) -> (f64, f64, f64) {
         }
         // the block output: the same random values on both sides
         let block = unit_vec(&mut s.rng, e);
-        let block_buf = ops.buf_f32(&block);
+        let block_buf = ops.buf_f32(&block).expect("buffer");
         // combine on the device, in place on the stream
         let mut g = Graph::new();
         write.push(
@@ -407,9 +407,9 @@ fn hyper_connection_read_stage_accounting_pack_round0() {
     };
     let read = HcRead::new(&ops, shape, &weights).expect("read shape");
     let write = HcWrite::new(&ops, h, e).expect("write shape");
-    let res_buf = ops.buf_f32(&s.res);
-    let mixed_buf = ops.buf_zero((e * 4) as u64);
-    let inj_buf = ops.buf_zero((h * 4) as u64);
+    let res_buf = ops.buf_f32(&s.res).expect("buffer");
+    let mixed_buf = ops.buf_zero((e * 4) as u64).expect("buffer");
+    let inj_buf = ops.buf_zero((h * 4) as u64).expect("buffer");
     let mut g = Graph::new();
     read.push(&ops, &mut g, &res_buf, &mixed_buf, Some(&inj_buf));
     g.execute(&gpu, None).expect("read graph");
@@ -436,7 +436,7 @@ fn hyper_connection_read_stage_accounting_pack_round0() {
     let e_inj = rel_err(&dev_inj, &cpu_inject(&s.cpu, &dev_xn));
     // the write: the device's stream before and after the combine, with the device's block and inject
     let block = unit_vec(&mut s.rng, e);
-    let block_buf = ops.buf_f32(&block);
+    let block_buf = ops.buf_f32(&block).expect("buffer");
     let pre = gpu.download_f32(&res_buf, he).expect("pre-write stream");
     let mut g = Graph::new();
     write.push(&ops, &mut g, &res_buf, &block_buf, Some(&inj_buf));

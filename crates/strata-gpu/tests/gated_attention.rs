@@ -205,11 +205,11 @@ fn run(gpu: &Gpu, ops: &Ops, c: Case, sections: Option<Sections>, seed: u64) -> 
     let dev = GatedAttention::new(ops, shape, sections, &w).expect("gated attention");
     let mut cpu = Reference::new(c, sections, &t);
 
-    let y_b = ops.buf_zero((c.embd * 4) as u64);
+    let y_b = ops.buf_zero((c.embd * 4) as u64).expect("buffer");
     let (mut worst, mut atypical) = (0f64, 0usize);
     for pos in 0..TOKENS {
         let x = unit_vec(&mut rng, c.embd);
-        let x_b = ops.buf_f32(&x);
+        let x_b = ops.buf_f32(&x).expect("buffer");
         let mut g = Graph::new();
         dev.push(ops, &mut g, &x_b, &y_b, pos).expect("push");
         g.execute(gpu, None).expect("graph");
@@ -292,8 +292,10 @@ fn gated_attention_refuses_a_position_past_the_cache() {
         indexer: None,
     };
     let dev = GatedAttention::new(&ops, shape, None, &w).expect("gated attention");
-    let x_b = ops.buf_f32(&unit_vec(&mut rng, SMALL.embd));
-    let y_b = ops.buf_zero((SMALL.embd * 4) as u64);
+    let x_b = ops
+        .buf_f32(&unit_vec(&mut rng, SMALL.embd))
+        .expect("buffer");
+    let y_b = ops.buf_zero((SMALL.embd * 4) as u64).expect("buffer");
     let mut g = Graph::new();
     assert!(
         dev.push(&ops, &mut g, &x_b, &y_b, 4).is_err(),

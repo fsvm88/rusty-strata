@@ -49,11 +49,13 @@ pub struct Timer {
 }
 
 impl Timer {
-    /// Timestamp queries for graphs on this device; `None` when the adapter has no timestamp queries.
-    #[must_use]
-    pub fn new(gpu: &Gpu) -> Option<Self> {
+    /// Timestamp queries for graphs on this device; `Ok(None)` when the adapter has no timestamp queries.
+    ///
+    /// # Errors
+    /// [`GpuError::BufferTooBig`] or the buffer creation error from the query-resolve buffer.
+    pub fn new(gpu: &Gpu) -> Result<Option<Self>, GpuError> {
         if !gpu.timestamps() {
-            return None;
+            return Ok(None);
         }
         let set = gpu.device().create_query_set(&wgpu::QuerySetDescriptor {
             label: None,
@@ -63,8 +65,8 @@ impl Timer {
         let buf = gpu.storage_zeroed(
             16,
             wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-        );
-        Some(Self { set, buf })
+        )?;
+        Ok(Some(Self { set, buf }))
     }
 }
 
@@ -274,7 +276,7 @@ pub fn step_spans_ns(gpu: &Gpu, steps: &[Step]) -> Result<Vec<(f64, f64)>, GpuEr
     let buf = gpu.storage_zeroed(
         u64::from(count) * 8,
         wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-    );
+    )?;
     let mut enc = gpu.encoder();
     for (i, s) in steps.iter().enumerate() {
         let i = i as u32;

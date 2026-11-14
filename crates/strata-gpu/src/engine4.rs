@@ -232,7 +232,7 @@ fn build_device<'a>(
     }
     let scratch = Layer4::scratch(&ops, &model.hp).map_err(map_layer)?;
     let bytes = 4 * (model.hp.hc * model.hp.n_embd) as u64;
-    let stream = ops.buf_zero(bytes);
+    let stream = ops.buf_zero(bytes)?;
     let staging = gpu.staging(bytes);
     // a buffer the device could not hold became a 4-byte stand-in (`storage_zeroed`); fail the load, not a later call
     if let Some(e) = gpu.take_pending_error() {

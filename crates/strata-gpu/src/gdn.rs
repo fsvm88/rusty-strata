@@ -60,20 +60,21 @@ impl GdnStep {
         let params_buf = gpu.storage_zeroed(
             32,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
+        )?;
         gpu.write(&params_buf, &params);
 
         let state = gpu.storage_zeroed(
             (n_s * 4) as u64,
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        );
+        )?;
         gpu.write(&state, &f32_bytes(&init.s));
-        let conv = gpu.storage_zeroed((conv_len * 4) as u64, wgpu::BufferUsages::COPY_DST);
+        let conv = gpu.storage_zeroed((conv_len * 4) as u64, wgpu::BufferUsages::COPY_DST)?;
         let gb = gpu.storage_zeroed(
             (2 * shape.n_v_heads * 4) as u64,
             wgpu::BufferUsages::COPY_DST,
-        );
-        let out = gpu.storage_zeroed((shape.value_dim() * 4) as u64, wgpu::BufferUsages::COPY_SRC);
+        )?;
+        let out =
+            gpu.storage_zeroed((shape.value_dim() * 4) as u64, wgpu::BufferUsages::COPY_SRC)?;
         let bind = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),

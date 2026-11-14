@@ -184,8 +184,8 @@ fn run_case(gpu: &Gpu, ops: &Ops, seed: u64, case: &Case) -> f64 {
             .matvec(&x, &mut probs);
         softmax(&mut probs);
 
-        let input = ops.buf_f32(&x);
-        let output = ops.buf_zero((E * 4) as u64);
+        let input = ops.buf_f32(&x).expect("buffer");
+        let output = ops.buf_zero((E * 4) as u64).expect("buffer");
         let mut g = Graph::new();
         block.push(ops, &mut g, &scratch, &input, &output);
         g.execute(gpu, None).expect("block graph");

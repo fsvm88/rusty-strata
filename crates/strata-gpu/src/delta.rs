@@ -348,14 +348,14 @@ impl DeltaMixer {
                 kind: w.out.kind,
             },
             w_alpha: if w.alpha_beta_q.is_some() {
-                ops.buf_zero(4)
+                ops.buf_zero(4)?
             } else {
-                ops.buf_f32(w.alpha)
+                ops.buf_f32(w.alpha)?
             },
             w_beta: if w.alpha_beta_q.is_some() {
-                ops.buf_zero(4)
+                ops.buf_zero(4)?
             } else {
-                ops.buf_f32(w.beta)
+                ops.buf_f32(w.beta)?
             },
             half_bf16: w.half_bf16,
             ab_q: w.alpha_beta_q.map(|ab| {
@@ -370,23 +370,23 @@ impl DeltaMixer {
                     },
                 ]
             }),
-            conv_w: ops.buf_f32(w.conv_w),
-            dt_bias: ops.buf_f32(w.dt_bias),
-            a_gain: ops.buf_f32(w.a),
-            norm: ops.buf_f32(w.norm),
-            hist: ops.buf_zero((kern - 1) as u64 * cd as u64 * 4),
-            s: ops.buf_zero((nv * hd * hd) as u64 * 4),
+            conv_w: ops.buf_f32(w.conv_w)?,
+            dt_bias: ops.buf_f32(w.dt_bias)?,
+            a_gain: ops.buf_f32(w.a)?,
+            norm: ops.buf_f32(w.norm)?,
+            hist: ops.buf_zero((kern - 1) as u64 * cd as u64 * 4)?,
+            s: ops.buf_zero((nv * hd * hd) as u64 * 4)?,
             xq,
             oq,
-            xr: ops.buf_zero(embd as u64 * 4),
-            qkv_v: ops.buf_zero(cd as u64 * 4),
-            z: ops.buf_zero(vd as u64 * 4),
-            alpha_raw: ops.buf_zero(nv as u64 * 4),
-            beta_raw: ops.buf_zero(nv as u64 * 4),
-            gb: ops.buf_zero(2 * nv as u64 * 4),
-            conv_out: ops.buf_zero(cd as u64 * 4),
-            o: ops.buf_zero(vd as u64 * 4),
-            normed: ops.buf_zero(vd as u64 * 4),
+            xr: ops.buf_zero(embd as u64 * 4)?,
+            qkv_v: ops.buf_zero(cd as u64 * 4)?,
+            z: ops.buf_zero(vd as u64 * 4)?,
+            alpha_raw: ops.buf_zero(nv as u64 * 4)?,
+            beta_raw: ops.buf_zero(nv as u64 * 4)?,
+            gb: ops.buf_zero(2 * nv as u64 * 4)?,
+            conv_out: ops.buf_zero(cd as u64 * 4)?,
+            o: ops.buf_zero(vd as u64 * 4)?,
+            normed: ops.buf_zero(vd as u64 * 4)?,
         })
     }
 

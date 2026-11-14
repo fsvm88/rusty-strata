@@ -105,7 +105,7 @@ fn the_device_indexer_pools_and_ranks_like_the_cpu() {
     let mut worst_flip_gap = 0f32;
     for pos in 0..shape.max_ctx {
         let cur = unit_vec(&mut rng, shape.n_embd);
-        let input = ops.buf_f32(&cur);
+        let input = ops.buf_f32(&cur).expect("buffer");
         let mut g = Graph::new();
         let dev_sel = dev.push(&ops, &mut g, &input, pos).expect("push");
         g.execute(&gpu, None).expect("execute");
@@ -305,7 +305,7 @@ fn the_device_indexer_rounds_16_bit_projections_like_the_cpu() {
         let mut sparse = 0usize;
         for pos in 0..shape.max_ctx {
             let cur = unit_vec(&mut rng, shape.n_embd);
-            let input = ops.buf_f32(&cur);
+            let input = ops.buf_f32(&cur).expect("buffer");
             let mut g = Graph::new();
             let sel = dev.push(&ops, &mut g, &input, pos).expect("push");
             g.execute(&gpu, None).expect("execute");
@@ -358,11 +358,13 @@ fn the_sparse_attention_kernel_matches_the_cpu_over_the_selected_cells() {
     let kc: Vec<f32> = unit_vec(&mut rng, cells * kvdim);
     let vc: Vec<f32> = unit_vec(&mut rng, cells * kvdim);
     let q = unit_vec(&mut rng, qdim);
-    let kcb = ops.buf_f32(&kc);
-    let vcb = ops.buf_f32(&vc);
-    let qb = ops.buf_f32(&q);
-    let sc = ops.buf_zero((nh * dims.max_ctx as usize) as u64 * 4);
-    let out = ops.buf_zero((qdim * 4) as u64);
+    let kcb = ops.buf_f32(&kc).expect("buffer");
+    let vcb = ops.buf_f32(&vc).expect("buffer");
+    let qb = ops.buf_f32(&q).expect("buffer");
+    let sc = ops
+        .buf_zero((nh * dims.max_ctx as usize) as u64 * 4)
+        .expect("buffer");
+    let out = ops.buf_zero((qdim * 4) as u64).expect("buffer");
     // a rank order over the four blocks: 2 < 0 < 3 < 1, `whole = 2`, `rest = 2`, so the selected set is
     // {0,1,2,3, 8,9,10,11} (blocks 0 and 2) plus cells 12,13 (the first two of block 3)
     let rank: Vec<u32> = vec![1, 3, 0, 2];
@@ -427,7 +429,7 @@ fn the_sparse_attention_kernel_matches_the_cpu_over_the_selected_cells() {
         n_cells: cells as u32,
     };
     let mut g = Graph::new();
-    let out_all = ops.buf_zero((qdim * 4) as u64);
+    let out_all = ops.buf_zero((qdim * 4) as u64).expect("buffer");
     g.push(ops.attention_qsa(
         &AttnBuffers {
             q: &qb,

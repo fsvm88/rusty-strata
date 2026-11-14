@@ -42,10 +42,10 @@ fn check(ops: &Ops, rng: &mut Rng, ty: GgmlType, rows: usize, cols: usize, label
     let mut w = vec![0f32; rows * cols];
     dequantize_row(ty, &bytes, &mut w).expect("exact dequantisation");
     let gpu = ops.gpu();
-    let wb = ops.buf_f32(&w);
-    let xb = ops.buf_f32(&x);
-    let xr = ops.buf_zero((cols * 4) as u64);
-    let yb = ops.buf_zero((rows * 4) as u64);
+    let wb = ops.buf_f32(&w).expect("buffer");
+    let xb = ops.buf_f32(&x).expect("buffer");
+    let xr = ops.buf_zero((cols * 4) as u64).expect("buffer");
+    let yb = ops.buf_zero((rows * 4) as u64).expect("buffer");
     let mut g = Graph::new();
     ops.matvec_dense16(
         &mut g,

@@ -266,15 +266,15 @@ impl QsaDev {
         let (xq, _) = QuantPair::new(gpu, s.n_embd)?;
         let f32s = |n: usize| ops.buf_zero(n.max(1) as u64 * 4);
         let blocks = s.max_blocks().max(1);
-        let proj = |m: QsaMatrix| -> Proj {
+        let proj = |m: QsaMatrix| -> Result<Proj, GpuError> {
             let (w, form) = match m {
                 QsaMatrix::Kind { bytes, kind } => (gpu.upload(bytes), ProjForm::Kind(kind)),
                 QsaMatrix::Dense16 { values, bf16 } => (
-                    ops.buf_f32(values),
+                    ops.buf_f32(values)?,
                     if bf16 { ProjForm::Bf16 } else { ProjForm::F16 },
                 ),
             };
-            Proj { w, form }
+            Ok(Proj { w, form })
         };
         if let Some(e) = gpu.take_pending_error() {
             return Err(e);
@@ -283,22 +283,22 @@ impl QsaDev {
             shape,
             sections,
             kernels,
-            q_proj: proj(w.q_proj),
-            k_proj: proj(w.k_proj),
-            q_norm: ops.buf_f32(w.q_norm),
-            k_norm: ops.buf_f32(w.k_norm),
+            q_proj: proj(w.q_proj)?,
+            k_proj: proj(w.k_proj)?,
+            q_norm: ops.buf_f32(w.q_norm)?,
+            k_norm: ops.buf_f32(w.k_norm)?,
             xq,
-            xr: f32s(s.n_embd),
-            raw: f32s(s.max_ctx * s.dim),
-            pooled: f32s(blocks * s.dim),
-            scores: f32s(blocks),
-            rank: ops.buf_zero(blocks as u64 * 4),
-            kraw: f32s(s.dim),
-            qraw: f32s(s.n_head * s.dim),
-            qn0: f32s(s.n_head * s.dim),
-            qn: f32s(s.n_head * s.dim),
-            cs_q: f32s(s.n_rot),
-            cs_k: f32s(s.n_rot),
+            xr: f32s(s.n_embd)?,
+            raw: f32s(s.max_ctx * s.dim)?,
+            pooled: f32s(blocks * s.dim)?,
+            scores: f32s(blocks)?,
+            rank: ops.buf_zero(blocks as u64 * 4)?,
+            kraw: f32s(s.dim)?,
+            qraw: f32s(s.n_head * s.dim)?,
+            qn0: f32s(s.n_head * s.dim)?,
+            qn: f32s(s.n_head * s.dim)?,
+            cs_q: f32s(s.n_rot)?,
+            cs_k: f32s(s.n_rot)?,
             tok: gpu.uniform(&[0, 0, 0, 0]),
         })
     }

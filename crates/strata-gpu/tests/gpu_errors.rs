@@ -8,10 +8,38 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use common::gpu_or_skip;
-use strata_gpu::{Gpu, GpuError};
+use strata_gpu::{Gpu, GpuError, Ops};
 
 /// The deadline of a whole loss scenario: generous for a debug build, far below any hang.
 const DEADLINE: Duration = Duration::from_secs(120);
+
+// covers S19-R037
+#[test]
+fn an_oversized_zero_buffer_is_refused_at_the_call_site() {
+    let Some(gpu) = gpu_or_skip("an_oversized_zero_buffer_is_refused_at_the_call_site") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let limit = gpu.max_storage_binding().min(gpu.max_buffer());
+    let before = gpu.created_bytes();
+    // `buf_zero`/`buf_f32` used to record the size error and hand back a 4-byte stand-in; a caller that ignored it
+    // failed later, on an unrelated dispatch. The Result is the only way to get the buffer now.
+    let err = ops
+        .buf_zero(limit + 4)
+        .expect_err("an oversized zero buffer must be refused at the call");
+    assert!(
+        matches!(err, GpuError::BufferTooBig { .. }),
+        "want BufferTooBig, got {err:?}"
+    );
+    assert_eq!(
+        gpu.created_bytes(),
+        before,
+        "a refused zero buffer must not be allocated"
+    );
+    // the same handle still allocates a normal buffer, and `buf_f32` follows the same fallible path
+    ops.buf_zero(16).expect("a small zero buffer");
+    ops.buf_f32(&[0.0f32; 4]).expect("a small f32 buffer");
+}
 
 // covers S19-R037
 #[test]

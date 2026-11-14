@@ -526,7 +526,7 @@ impl DenseLayer {
                 dev,
                 scratch,
                 graph,
-                timer: Timer::new(gpu),
+                timer: Timer::new(gpu)?,
                 staging,
                 pos: 0,
                 last_timed: None,

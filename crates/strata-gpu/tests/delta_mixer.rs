@@ -101,14 +101,14 @@ fn delta_conv_matches_engine_conv_step_over_tokens() {
         let mut rng = Rng::new(9001 + shape.head_dim as u64);
         let (cd, kern) = (shape.conv_dim(), shape.conv_kernel);
         let w = scaled(&mut rng, cd * kern, 0.5);
-        let w_b = ops.buf_f32(&w);
-        let hist_b = ops.buf_zero(((kern - 1) * cd * 4) as u64);
-        let out_b = ops.buf_zero((cd * 4) as u64);
+        let w_b = ops.buf_f32(&w).expect("buffer");
+        let hist_b = ops.buf_zero(((kern - 1) * cd * 4) as u64).expect("buffer");
+        let out_b = ops.buf_zero((cd * 4) as u64).expect("buffer");
         let mut ls = shape.new_state();
         let mut worst = 0f64;
         for _ in 0..TOKENS {
             let x = unit_vec(&mut rng, cd);
-            let x_b = ops.buf_f32(&x);
+            let x_b = ops.buf_f32(&x).expect("buffer");
             let mut g = Graph::new();
             g.push(dk.conv(&gpu, &shape, &hist_b, &x_b, &w_b, &out_b));
             exec(&gpu, &g);
@@ -150,13 +150,19 @@ fn delta_gates_match_engine_delta_gates_over_tokens() {
         // alpha reaches above 20 after the bias, where softplus is the identity
         let dt = scaled(&mut rng, nv, 2.0);
         let a = scaled(&mut rng, nv, 1.0);
-        let (dt_b, a_b) = (ops.buf_f32(&dt), ops.buf_f32(&a));
-        let gb_b = ops.buf_zero((2 * nv * 4) as u64);
+        let (dt_b, a_b) = (
+            ops.buf_f32(&dt).expect("buffer"),
+            ops.buf_f32(&a).expect("buffer"),
+        );
+        let gb_b = ops.buf_zero((2 * nv * 4) as u64).expect("buffer");
         let mut worst = 0f64;
         for _ in 0..TOKENS {
             let beta_raw = scaled(&mut rng, nv, 4.0);
             let alpha_raw = scaled(&mut rng, nv, 30.0);
-            let (beta_b, alpha_b) = (ops.buf_f32(&beta_raw), ops.buf_f32(&alpha_raw));
+            let (beta_b, alpha_b) = (
+                ops.buf_f32(&beta_raw).expect("buffer"),
+                ops.buf_f32(&alpha_raw).expect("buffer"),
+            );
             let mut g = Graph::new();
             g.push(dk.gates(&gpu, nv as u32, &beta_b, &alpha_b, &dt_b, &a_b, &gb_b));
             exec(&gpu, &g);
@@ -188,8 +194,8 @@ fn delta_recurrence_matches_engine_delta_step_over_tokens() {
         // a non-zero starting state, so the first step already depends on it
         let mut ls: LinearState = shape.new_state();
         ls.s = scaled(&mut rng, nv * hd * hd, 0.05);
-        let s_b = ops.buf_f32(&ls.s);
-        let o_b = ops.buf_zero((vd * 4) as u64);
+        let s_b = ops.buf_f32(&ls.s).expect("buffer");
+        let o_b = ops.buf_zero((vd * 4) as u64).expect("buffer");
         let mut worst = 0f64;
         for _ in 0..TOKENS {
             let conv_out = scaled(&mut rng, cd, 1.0);
@@ -203,7 +209,10 @@ fn delta_recurrence_matches_engine_delta_step_over_tokens() {
                 .map(|v| 0.5 * (v + 1.0))
                 .collect();
             let gb: Vec<f32> = g.iter().chain(&beta).copied().collect();
-            let (conv_b, gb_b) = (ops.buf_f32(&conv_out), ops.buf_f32(&gb));
+            let (conv_b, gb_b) = (
+                ops.buf_f32(&conv_out).expect("buffer"),
+                ops.buf_f32(&gb).expect("buffer"),
+            );
             let mut graph = Graph::new();
             graph.push(dk.recurrence(&gpu, &shape, EPS, &s_b, &conv_b, &gb_b, &o_b));
             exec(&gpu, &graph);
@@ -243,14 +252,17 @@ fn delta_head_gate_matches_engine_gated_head_norm() {
             .into_iter()
             .map(|v| 1.0 + v)
             .collect::<Vec<f32>>();
-        let norm_b = ops.buf_f32(&norm);
+        let norm_b = ops.buf_f32(&norm).expect("buffer");
         for act in GATES {
-            let out_b = ops.buf_zero((vd * 4) as u64);
+            let out_b = ops.buf_zero((vd * 4) as u64).expect("buffer");
             let mut worst = 0f64;
             for _ in 0..TOKENS {
                 let o = scaled(&mut rng, vd, 3.0);
                 let z = scaled(&mut rng, vd, 3.0);
-                let (o_b, z_b) = (ops.buf_f32(&o), ops.buf_f32(&z));
+                let (o_b, z_b) = (
+                    ops.buf_f32(&o).expect("buffer"),
+                    ops.buf_f32(&z).expect("buffer"),
+                );
                 let mut g = Graph::new();
                 g.push(dk.head_gate(&gpu, &shape, &o_b, &z_b, &norm_b, &out_b, EPS, act));
                 exec(&gpu, &g);
@@ -396,8 +408,8 @@ fn mixer_case(gpu: &Gpu, label: &str, shape: LinearShape, gate: OutGate, seed: u
     let mut worst = 0f64;
     for _ in 0..TOKENS {
         let x = unit_vec(&mut rng, EMBD);
-        let x_b = ops.buf_f32(&x);
-        let y_b = ops.buf_zero((EMBD * 4) as u64);
+        let x_b = ops.buf_f32(&x).expect("buffer");
+        let y_b = ops.buf_zero((EMBD * 4) as u64).expect("buffer");
         let mut g = Graph::new();
         mixer.push(&ops, &mut g, &x_b, &y_b);
         exec(gpu, &g);
@@ -462,8 +474,8 @@ fn delta_mixer_reset_restores_the_first_token() {
         DeltaMixer::new(&ops, shape, EMBD, EPS, OutGate::Sigmoid, &fx.weights()).expect("mixer");
     let x = unit_vec(&mut rng, EMBD);
     let run = |x: &[f32]| -> Vec<f32> {
-        let x_b = ops.buf_f32(x);
-        let y_b = ops.buf_zero((EMBD * 4) as u64);
+        let x_b = ops.buf_f32(x).expect("buffer");
+        let y_b = ops.buf_zero((EMBD * 4) as u64).expect("buffer");
         let mut g = Graph::new();
         mixer.push(&ops, &mut g, &x_b, &y_b);
         exec(&gpu, &g);

@@ -416,12 +416,19 @@ impl<'g> Ops<'g> {
 impl<'g> Ops<'g> {
     /// Compiles every G1 op for `gpu`.
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "a fixed 4-byte zero buffer fits every device limit; a failure means the device is lost or out of memory, and every later call returns that error"
+    )]
     pub fn new(gpu: &'g Gpu) -> Self {
         Self {
             gpu,
             kp: KPipes::new(gpu),
             ktables: KTables::new(gpu),
-            zero_ids: gpu.storage_zeroed(4, wgpu::BufferUsages::COPY_DST),
+            // a fixed 4-byte allocation that always fits the limits; a failure here is a lost/out-of-memory device
+            zero_ids: gpu
+                .storage_zeroed(4, wgpu::BufferUsages::COPY_DST)
+                .expect("a fixed 4-byte zero buffer"),
             rmsnorm: pipeline(gpu, "rmsnorm", include_str!("shaders/rmsnorm.wgsl"), "main"),
             quant: pipeline(
                 gpu,
@@ -2156,19 +2163,22 @@ impl<'g> Ops<'g> {
     }
 
     /// A storage buffer holding `data` (readable for copy-out).
-    #[must_use]
-    pub fn buf_f32(&self, data: &[f32]) -> wgpu::Buffer {
+    /// # Errors
+    /// [`GpuError::BufferTooBig`] or the buffer creation error; see [`Gpu::storage_zeroed`].
+    pub fn buf_f32(&self, data: &[f32]) -> Result<wgpu::Buffer, GpuError> {
         let b = self.gpu.storage_zeroed(
             (data.len() * 4).max(4) as u64,
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-        );
+        )?;
         self.gpu.write(&b, &f32_bytes(data));
-        b
+        Ok(b)
     }
 
     /// A zeroed storage buffer of `bytes` bytes (a multiple of 4), readable for copy-out.
-    #[must_use]
-    pub fn buf_zero(&self, bytes: u64) -> wgpu::Buffer {
+    ///
+    /// # Errors
+    /// [`GpuError::BufferTooBig`] or the buffer creation error; see [`Gpu::storage_zeroed`].
+    pub fn buf_zero(&self, bytes: u64) -> Result<wgpu::Buffer, GpuError> {
         self.gpu.storage_zeroed(
             bytes.max(4),
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
@@ -2215,8 +2225,8 @@ impl<'g> Ops<'g> {
                 crate::stack::MAX_VOCAB
             )));
         }
-        let lg = self.buf_f32(logits);
-        let out = self.buf_zero(8);
+        let lg = self.buf_f32(logits)?;
+        let out = self.buf_zero(8)?;
         let mut g = Graph::new();
         g.push(self.argmax(&lg, &out, logits.len() as u32));
         let staging = self.gpu.staging(8);
@@ -2242,10 +2252,10 @@ impl<'g> Ops<'g> {
     /// Read-back failures.
     pub fn quantize_q8_0_host(&self, x: &[f32]) -> Result<(Vec<u32>, Vec<f32>), GpuError> {
         let n = x.len() as u32;
-        let xb = self.buf_f32(x);
+        let xb = self.buf_f32(x)?;
         let nb = x.len() / 32;
-        let qa = self.buf_zero(u64::from(n));
-        let da = self.buf_zero((nb * 4) as u64);
+        let qa = self.buf_zero(u64::from(n))?;
+        let da = self.buf_zero((nb * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.quantize(&xb, &qa, &da, n));
         self.read_quantized(&g, &qa, &da, n, nb)
@@ -2264,10 +2274,10 @@ impl<'g> Ops<'g> {
         x: &[f32],
     ) -> Result<Vec<f32>, GpuError> {
         let wb = self.gpu.upload(w);
-        let xb = self.buf_f32(x);
-        let qa = self.buf_zero(cols as u64);
-        let da = self.buf_zero((cols / 32 * 4) as u64);
-        let y = self.buf_zero((rows * 4) as u64);
+        let xb = self.buf_f32(x)?;
+        let qa = self.buf_zero(cols as u64)?;
+        let da = self.buf_zero((cols / 32 * 4) as u64)?;
+        let y = self.buf_zero((rows * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.quantize(&xb, &qa, &da, cols as u32));
         g.push(self.matvec(&wb, &qa, &da, &y, rows as u32, cols as u32));
@@ -2287,9 +2297,9 @@ impl<'g> Ops<'g> {
         }
         let n = x.len() as u32;
         let nb = x.len() / act.block();
-        let xb = self.buf_f32(x);
-        let qa = self.buf_zero(u64::from(n));
-        let da = self.buf_zero((nb * 4) as u64);
+        let xb = self.buf_f32(x)?;
+        let qa = self.buf_zero(u64::from(n))?;
+        let da = self.buf_zero((nb * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.quantize_act(act, &xb, &qa, &da, n));
         self.read_quantized(&g, &qa, &da, n, nb)
@@ -2309,12 +2319,12 @@ impl<'g> Ops<'g> {
         x: &[f32],
     ) -> Result<Vec<f32>, GpuError> {
         let wb = self.gpu.upload(w);
-        let xb = self.buf_f32(x);
+        let xb = self.buf_f32(x)?;
         let act = kind.act();
         let nb = cols / act.block();
-        let qa = self.buf_zero(cols as u64);
-        let da = self.buf_zero((nb * 4) as u64);
-        let y = self.buf_zero((rows * 4) as u64);
+        let qa = self.buf_zero(cols as u64)?;
+        let da = self.buf_zero((nb * 4) as u64)?;
+        let y = self.buf_zero((rows * 4) as u64)?;
         let mut g = Graph::new();
         let (qa, da) = if act == ActKind::F32 {
             (xb.clone(), xb.clone())
@@ -2343,15 +2353,15 @@ impl<'g> Ops<'g> {
         let wb = self.gpu.upload(stack);
         let act = kind.act();
         let xn = x.len();
-        let xb = self.buf_f32(x);
-        let qa = self.buf_zero(xn as u64);
-        let da = self.buf_zero((xn / act.block() * 4) as u64);
+        let xb = self.buf_f32(x)?;
+        let qa = self.buf_zero(xn as u64)?;
+        let da = self.buf_zero((xn / act.block() * 4) as u64)?;
         let ids_buf = self.gpu.upload(
             &ids.iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let y = self.buf_zero((slots * rows * 4) as u64);
+        let y = self.buf_zero((slots * rows * 4) as u64)?;
         let mut g = Graph::new();
         let (qa, da) = if act == ActKind::F32 {
             (xb.clone(), xb.clone())
@@ -2378,15 +2388,15 @@ impl<'g> Ops<'g> {
         t: usize,
     ) -> Result<Vec<f32>, GpuError> {
         let wb = self.gpu.upload(w);
-        let xb = self.buf_f32(x);
+        let xb = self.buf_f32(x)?;
         let act = kind.act();
-        let y = self.buf_zero((t * rows * 4) as u64);
+        let y = self.buf_zero((t * rows * 4) as u64)?;
         let mut g = Graph::new();
         let (qa, da) = if act == ActKind::F32 {
             (xb.clone(), xb.clone())
         } else {
-            let qa = self.buf_zero(x.len() as u64);
-            let da = self.buf_zero((x.len() / act.block() * 4) as u64);
+            let qa = self.buf_zero(x.len() as u64)?;
+            let da = self.buf_zero((x.len() / act.block() * 4) as u64)?;
             g.push(self.quantize_act(act, &xb, &qa, &da, x.len() as u32));
             (qa, da)
         };
@@ -2426,19 +2436,19 @@ impl<'g> Ops<'g> {
         }
         let wb = self.gpu.upload(stack);
         let act = kind.act();
-        let xb = self.buf_f32(x);
+        let xb = self.buf_f32(x)?;
         let ids_buf = self.gpu.upload(
             &ids.iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let y = self.buf_zero((dims.slots as usize * dims.rows as usize * 4) as u64);
+        let y = self.buf_zero((dims.slots as usize * dims.rows as usize * 4) as u64)?;
         let mut g = Graph::new();
         let (qa, da) = if act == ActKind::F32 {
             (xb.clone(), xb.clone())
         } else {
-            let qa = self.buf_zero(x.len() as u64);
-            let da = self.buf_zero((x.len() / act.block() * 4) as u64);
+            let qa = self.buf_zero(x.len() as u64)?;
+            let da = self.buf_zero((x.len() / act.block() * 4) as u64)?;
             g.push(self.quantize_act(act, &xb, &qa, &da, x.len() as u32));
             (qa, da)
         };
@@ -2462,9 +2472,9 @@ impl<'g> Ops<'g> {
         n: usize,
         eps: f32,
     ) -> Result<Vec<f32>, GpuError> {
-        let xb = self.buf_f32(x);
-        let gb = self.buf_f32(gain);
-        let y = self.buf_zero((rows * n * 4) as u64);
+        let xb = self.buf_f32(x)?;
+        let gb = self.buf_f32(gain)?;
+        let y = self.buf_zero((rows * n * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.rmsnorm(&xb, &gb, &y, n as u32, rows as u32, eps));
         self.run_read_f32(&g, &y, rows * n)
@@ -2483,10 +2493,10 @@ impl<'g> Ops<'g> {
         freq_base: f32,
         style: RopeStyle,
     ) -> Result<Vec<f32>, GpuError> {
-        let xb = self.buf_f32(x);
-        let cs = self.buf_f32(&rope_table(hd, pos, freq_base));
+        let xb = self.buf_f32(x)?;
+        let cs = self.buf_f32(&rope_table(hd, pos, freq_base))?;
         let tok = self.gpu.uniform(&[pos, pos + 1, 0, 0]);
-        let y = self.buf_zero((rows * hd * 4) as u64);
+        let y = self.buf_zero((rows * hd * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.rope_style(&xb, &y, &cs, &tok, [rows as u32, hd as u32, 0], style));
         self.run_read_f32(&g, &y, rows * hd)
@@ -2504,10 +2514,10 @@ impl<'g> Ops<'g> {
         pos: u32,
         freq_base: f32,
     ) -> Result<Vec<f32>, GpuError> {
-        let xb = self.buf_f32(x);
-        let cs = self.buf_f32(&rope_table(hd, pos, freq_base));
+        let xb = self.buf_f32(x)?;
+        let cs = self.buf_f32(&rope_table(hd, pos, freq_base))?;
         let tok = self.gpu.uniform(&[pos, pos + 1, 0, 0]);
-        let y = self.buf_zero((rows * hd * 4) as u64);
+        let y = self.buf_zero((rows * hd * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.rope(&xb, &y, &cs, &tok, [rows as u32, hd as u32, 0]));
         self.run_read_f32(&g, &y, rows * hd)
@@ -2531,11 +2541,11 @@ impl<'g> Ops<'g> {
                 "attention_host needs at least one cache cell".into(),
             ));
         }
-        let qb = self.buf_f32(q);
-        let kb = self.buf_f32(kc);
-        let vb = self.buf_f32(vc);
-        let sc = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.max_ctx) * 4);
-        let out = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.hd) * 4);
+        let qb = self.buf_f32(q)?;
+        let kb = self.buf_f32(kc)?;
+        let vb = self.buf_f32(vc)?;
+        let sc = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.max_ctx) * 4)?;
+        let out = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.hd) * 4)?;
         let tok = self
             .gpu
             .uniform(&[n_cells as u32 - 1, n_cells as u32, n_cells as u32 - 1, 0]);
@@ -2556,9 +2566,9 @@ impl<'g> Ops<'g> {
     /// # Errors
     /// Read-back failures.
     pub fn add_host(&self, a: &[f32], b: &[f32]) -> Result<Vec<f32>, GpuError> {
-        let ab = self.buf_f32(a);
-        let bb = self.buf_f32(b);
-        let o = self.buf_zero((a.len() * 4) as u64);
+        let ab = self.buf_f32(a)?;
+        let bb = self.buf_f32(b)?;
+        let o = self.buf_zero((a.len() * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.add(&ab, &bb, &o, a.len() as u32));
         self.run_read_f32(&g, &o, a.len())
@@ -2575,9 +2585,9 @@ impl<'g> Ops<'g> {
         cols: usize,
         x: &[f32],
     ) -> Result<Vec<f32>, GpuError> {
-        let wb = self.buf_f32(w);
-        let xb = self.buf_f32(x);
-        let y = self.buf_zero((rows * 4) as u64);
+        let wb = self.buf_f32(w)?;
+        let xb = self.buf_f32(x)?;
+        let y = self.buf_zero((rows * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.matvec_f32(&wb, &xb, &y, rows as u32, cols as u32));
         self.run_read_f32(&g, &y, rows)
@@ -2597,10 +2607,10 @@ impl<'g> Ops<'g> {
                 n.min(16)
             )));
         }
-        let lg = self.buf_f32(logits);
-        let probs = self.buf_zero((n * 4) as u64);
-        let ids = self.buf_zero((k * 4) as u64);
-        let wts = self.buf_zero((k * 4) as u64);
+        let lg = self.buf_f32(logits)?;
+        let probs = self.buf_zero((n * 4) as u64)?;
+        let ids = self.buf_zero((k * 4) as u64)?;
+        let wts = self.buf_zero((k * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.route(&lg, &probs, &ids, &wts, n as u32, k as u32, norm));
         g.execute(self.gpu, None)?;
@@ -2626,15 +2636,15 @@ impl<'g> Ops<'g> {
         let (rows, slots) = (dims.rows as usize, dims.slots as usize);
         let wb = self.gpu.upload(stack);
         let xn = x.len();
-        let xb = self.buf_f32(x);
-        let qa = self.buf_zero(xn as u64);
-        let da = self.buf_zero((xn / 32 * 4) as u64);
+        let xb = self.buf_f32(x)?;
+        let qa = self.buf_zero(xn as u64)?;
+        let da = self.buf_zero((xn / 32 * 4) as u64)?;
         let ids_buf = self
             .gpu
-            .storage_zeroed((slots * 4).max(4) as u64, wgpu::BufferUsages::COPY_DST);
+            .storage_zeroed((slots * 4).max(4) as u64, wgpu::BufferUsages::COPY_DST)?;
         let id_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.gpu.write(&ids_buf, &id_bytes);
-        let y = self.buf_zero((slots * rows * 4) as u64);
+        let y = self.buf_zero((slots * rows * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.quantize(&xb, &qa, &da, xn as u32));
         g.push(self.expert_matvec(&wb, &qa, &da, &ids_buf, &y, dims));
@@ -2655,14 +2665,14 @@ impl<'g> Ops<'g> {
     ) -> Result<Vec<f32>, GpuError> {
         let n = x1.len();
         let slots = wts.len();
-        let x1b = self.buf_f32(x1);
-        let db = self.buf_f32(down);
-        let wb = self.buf_f32(wts);
+        let x1b = self.buf_f32(x1)?;
+        let db = self.buf_f32(down)?;
+        let wb = self.buf_f32(wts)?;
         let (shb, sgb) = match shared {
-            Some((sh, sg)) => (self.buf_f32(sh), self.buf_f32(&[sg])),
-            None => (self.buf_zero(4), self.buf_zero(4)),
+            Some((sh, sg)) => (self.buf_f32(sh)?, self.buf_f32(&[sg])?),
+            None => (self.buf_zero(4)?, self.buf_zero(4)?),
         };
-        let o = self.buf_zero((n * 4) as u64);
+        let o = self.buf_zero((n * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.combine(
             &x1b,
@@ -2683,9 +2693,9 @@ impl<'g> Ops<'g> {
     /// # Errors
     /// Read-back failures.
     pub fn silu_mul_host(&self, g_in: &[f32], u: &[f32]) -> Result<Vec<f32>, GpuError> {
-        let gb = self.buf_f32(g_in);
-        let ub = self.buf_f32(u);
-        let o = self.buf_zero((g_in.len() * 4) as u64);
+        let gb = self.buf_f32(g_in)?;
+        let ub = self.buf_f32(u)?;
+        let o = self.buf_zero((g_in.len() * 4) as u64)?;
         let mut g = Graph::new();
         g.push(self.silu_mul(&gb, &ub, &o, g_in.len() as u32));
         self.run_read_f32(&g, &o, g_in.len())

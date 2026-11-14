@@ -402,17 +402,19 @@ fn the_streamed_attention_ops_match_the_full_kernel_bit_for_bit() {
     let want = ops
         .attention_host(&q, &k, &v, dims, n)
         .expect("full kernel");
-    let qb = ops.buf_f32(&q);
-    let scb = ops.buf_zero((nh * mc * 4) as u64);
-    let accb = ops.buf_zero((nh * hd * 4) as u64);
-    let invb = ops.buf_zero((nh * 4) as u64);
-    let outb = ops.buf_zero((nh * hd * 4) as u64);
+    let qb = ops.buf_f32(&q).expect("buffer");
+    let scb = ops.buf_zero((nh * mc * 4) as u64).expect("buffer");
+    let accb = ops.buf_zero((nh * hd * 4) as u64).expect("buffer");
+    let invb = ops.buf_zero((nh * 4) as u64).expect("buffer");
+    let outb = ops.buf_zero((nh * hd * 4) as u64).expect("buffer");
     let scale = 1.0 / (hd as f32).sqrt();
     let slots = 3usize;
     // scores
     for j0 in (0..n).step_by(slots) {
         let block = (n - j0).min(slots);
-        let kb = ops.buf_f32(&k[j0 * nkv * hd..(j0 + block) * nkv * hd]);
+        let kb = ops
+            .buf_f32(&k[j0 * nkv * hd..(j0 + block) * nkv * hd])
+            .expect("buffer");
         let mut g = strata_gpu::Graph::new();
         g.push(ops.kv_score_block(&qb, &kb, &scb, dims, scale, j0 as u32, block as u32));
         g.execute(&gpu, None).expect("score");
@@ -423,7 +425,9 @@ fn the_streamed_attention_ops_match_the_full_kernel_bit_for_bit() {
     // values
     for j0 in (0..n).step_by(slots) {
         let block = (n - j0).min(slots);
-        let vb = ops.buf_f32(&v[j0 * nkv * hd..(j0 + block) * nkv * hd]);
+        let vb = ops
+            .buf_f32(&v[j0 * nkv * hd..(j0 + block) * nkv * hd])
+            .expect("buffer");
         let mut g = strata_gpu::Graph::new();
         g.push(ops.kv_value_block(&scb, &vb, &accb, dims, j0 as u32, block as u32));
         g.execute(&gpu, None).expect("values");

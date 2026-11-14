@@ -929,7 +929,7 @@ impl Stack {
                 + head_parts.as_ref().map_or(0, |(h, _, _, _)| {
                     (if tied { 0 } else { h.w.len() as u64 }) + 4 * (h.norm.len() as u64)
                 });
-            let timer = Timer::new(gpu);
+            let timer = Timer::new(gpu)?;
             Ok(Self {
                 layers: devs,
                 dims,

@@ -121,7 +121,7 @@ pub fn per_token(
         model.advance(&mut st);
 
         // a fresh stream buffer per token: the device layer's state lives in the layer, not in the stream
-        let res = ops.buf_f32(&res_in);
+        let res = ops.buf_f32(&res_in).expect("buffer");
         let mut g = Graph::new();
         layer.push(ops, &mut g, &scratch, &res, pos).expect("push");
         g.execute(gpu, None).expect("run");
@@ -191,7 +191,7 @@ pub fn chained(
     let moved = cpu_chain(model, il, pert, tokens);
 
     // the device's stream: written once, then updated in place by the layer
-    let res = ops.buf_f32(&start);
+    let res = ops.buf_f32(&start).expect("buffer");
     let mut cpu = start;
     let mut st = model.new_state();
     let mut run = Run35::default();
