@@ -48,7 +48,7 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
+use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling};
@@ -1616,41 +1616,23 @@ impl<'a> Deepseek41<'a> {
         let (sel, weights) = self.route(il, x);
         trace("ffn_moe_weights", il, &weights);
         on_route(il, &sel, &weights);
-        let limit = self.hp.swiglu_clamp_exp[il];
-        let runs: Vec<Vec<f32>> = sel
-            .par_iter()
-            .map(|&ex| {
-                crate::deepseek4::swiglu_clamped(
-                    &layer.gate.get(ex),
-                    &layer.up.get(ex),
-                    &layer.down.get(ex),
-                    x,
-                    limit,
-                    true,
-                )
-            })
-            .collect();
-        let mut out = vec![0f32; self.hp.n_embd];
-        for (slot, run) in runs.iter().enumerate() {
-            for (o, &t) in out.iter_mut().zip(run) {
-                if slot == 0 {
-                    *o = t * weights[slot];
-                } else {
-                    *o += t * weights[slot];
-                }
-            }
-        }
-        trace("ffn_moe_out", il, &out);
-        let shared = crate::deepseek4::swiglu_clamped(
+        let (routed, shared) = crate::deepseek4::moe_ffn_parts(
+            &layer.gate,
+            &layer.up,
+            &layer.down,
             &layer.sh_gate,
             &layer.sh_up,
             &layer.sh_down,
+            &sel,
+            &weights,
             x,
+            self.hp.n_embd,
+            self.hp.swiglu_clamp_exp[il],
             self.hp.swiglu_clamp_shexp[il],
-            false,
         );
+        trace("ffn_moe_out", il, &routed);
         trace("ffn_shexp", il, &shared);
-        out.iter().zip(&shared).map(|(a, b)| a + b).collect()
+        routed.iter().zip(&shared).map(|(a, b)| a + b).collect()
     }
 
     /// Layer `il`'s attention output for the first token of a sequence (`pos` 0, empty state) on a given normed input (the
@@ -1691,67 +1673,26 @@ impl<'a> Deepseek41<'a> {
 
     /// [`Self::ffn`] for `t` normed rows: the router, every expert matrix and the shared expert run once for the chunk
     /// (`matmul`); the selection, the weights and the slot-order sum are per row. Row `i` is bit-identical to `ffn` on that row.
-    fn ffn_chunk(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
+    fn ffn_chunk(&self, il: usize, xs: &[f32]) -> Vec<f32> {
         let hp = &self.hp;
         let layer = &self.layers[il];
-        let (e, nff, ne) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
-        let mut logits = vec![0f32; t * ne];
-        layer.router.matmul(xs, t, &mut logits);
-        let routes: Vec<(Vec<usize>, Vec<f32>)> = logits
-            .chunks(ne)
-            .map(|lg| self.route_from_logits(il, lg))
-            .collect();
-        let limit = hp.swiglu_clamp_exp[il];
-        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
-        for (ti, (sel, _)) in routes.iter().enumerate() {
-            for (slot, &ex) in sel.iter().enumerate() {
-                by_expert[ex].push((ti, slot));
-            }
-        }
-        let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
-        for (ex, items) in by_expert.iter().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            let n = items.len();
-            let gather = gather_rows(xs, items, e);
-            let (mut g, mut u) = (vec![0f32; n * nff], vec![0f32; n * nff]);
-            layer.gate.get(ex).matmul(&gather, n, &mut g);
-            layer.up.get(ex).matmul(&gather, n, &mut u);
-            crate::deepseek4::swiglu_apply(&mut g, &u, limit);
-            let mut d = vec![0f32; n * e];
-            layer.down.get(ex).matmul(&g, n, &mut d);
-            scatter_rows(&mut results, items, &d, e);
-        }
-        let shared_w = layer.sh_gate.rows;
-        let (mut sg, mut su) = (vec![0f32; t * shared_w], vec![0f32; t * shared_w]);
-        layer.sh_gate.matmul(xs, t, &mut sg);
-        layer.sh_up.matmul(xs, t, &mut su);
-        crate::deepseek4::swiglu_apply(&mut sg, &su, hp.swiglu_clamp_shexp[il]);
-        let mut shared = vec![0f32; t * e];
-        layer.sh_down.matmul(&sg, t, &mut shared);
-        let mut out = vec![0f32; t * e];
-        for ti in 0..t {
-            let weights = &routes[ti].1;
-            let mut acc = vec![0f32; e];
-            for (slot, run) in results[ti].iter().enumerate() {
-                for (o, &v) in acc.iter_mut().zip(run) {
-                    if slot == 0 {
-                        *o = v * weights[slot];
-                    } else {
-                        *o += v * weights[slot];
-                    }
-                }
-            }
-            for ((o, a), sv) in out[ti * e..(ti + 1) * e]
-                .iter_mut()
-                .zip(&acc)
-                .zip(&shared[ti * e..(ti + 1) * e])
-            {
-                *o = a + sv;
-            }
-        }
-        out
+        crate::deepseek4::moe_ffn_chunk(
+            &layer.router,
+            &layer.gate,
+            &layer.up,
+            &layer.down,
+            &layer.sh_gate,
+            &layer.sh_up,
+            &layer.sh_down,
+            xs,
+            hp.n_embd,
+            hp.n_ff_exp,
+            hp.n_expert,
+            hp.n_expert_used,
+            hp.swiglu_clamp_exp[il],
+            hp.swiglu_clamp_shexp[il],
+            |_, lg| self.route_from_logits(il, lg),
+        )
     }
 
     /// One layer for `t` tokens at once (positions `base..base + t`): per row the hyper-connection mixes and norms, for the
@@ -1843,7 +1784,7 @@ impl<'a> Deepseek41<'a> {
             );
             mixed.push(m);
         }
-        let ffn = self.ffn_chunk(il, &ffn_in, t);
+        let ffn = self.ffn_chunk(il, &ffn_in);
         for i in 0..t {
             let out = self.hc_post(
                 &ffn[i * e..(i + 1) * e],

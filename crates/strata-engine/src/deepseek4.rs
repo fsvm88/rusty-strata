@@ -1352,43 +1352,24 @@ impl<'a> Deepseek4<'a> {
 
     /// Layer `il`'s FFN on the normed input `x`.
     fn ffn(&self, il: usize, x: &[f32], token: u32, on_route: &mut RouteProbe<'_>) -> Vec<f32> {
-        use rayon::prelude::*;
         let layer = &self.layers[il];
         let (sel, weights) = self.route(il, x, token);
         on_route(il, &sel, &weights);
-        let limit = self.hp.swiglu_clamp_exp[il];
-        let runs: Vec<Vec<f32>> = sel
-            .par_iter()
-            .map(|&ex| {
-                swiglu_clamped(
-                    &layer.gate.get(ex),
-                    &layer.up.get(ex),
-                    &layer.down.get(ex),
-                    x,
-                    limit,
-                    true,
-                )
-            })
-            .collect();
-        let mut out = vec![0f32; self.hp.n_embd];
-        for (slot, run) in runs.iter().enumerate() {
-            for (o, &t) in out.iter_mut().zip(run) {
-                if slot == 0 {
-                    *o = t * weights[slot];
-                } else {
-                    *o += t * weights[slot];
-                }
-            }
-        }
-        let shared = swiglu_clamped(
+        let (routed, shared) = moe_ffn_parts(
+            &layer.gate,
+            &layer.up,
+            &layer.down,
             &layer.sh_gate,
             &layer.sh_up,
             &layer.sh_down,
+            &sel,
+            &weights,
             x,
+            self.hp.n_embd,
+            self.hp.swiglu_clamp_exp[il],
             self.hp.swiglu_clamp_shexp[il],
-            false,
         );
-        out.iter().zip(&shared).map(|(a, b)| a + b).collect()
+        routed.iter().zip(&shared).map(|(a, b)| a + b).collect()
     }
 
     /// [`Self::ffn`] for `t` normed rows: the router, every expert matrix and the shared expert run once for the chunk
@@ -1396,66 +1377,23 @@ impl<'a> Deepseek4<'a> {
     fn ffn_chunk(&self, il: usize, xs: &[f32], tokens: &[u32]) -> Vec<f32> {
         let hp = &self.hp;
         let layer = &self.layers[il];
-        let (e, nff, ne) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
-        let t = tokens.len();
-        let mut logits = vec![0f32; t * ne];
-        layer.router.matmul(xs, t, &mut logits);
-        let routes: Vec<(Vec<usize>, Vec<f32>)> = logits
-            .chunks(ne)
-            .zip(tokens)
-            .map(|(lg, &tok)| self.route_from_logits(il, lg, tok))
-            .collect();
-        let limit = hp.swiglu_clamp_exp[il];
-        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
-        for (ti, (sel, _)) in routes.iter().enumerate() {
-            for (slot, &ex) in sel.iter().enumerate() {
-                by_expert[ex].push((ti, slot));
-            }
-        }
-        let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
-        for (ex, items) in by_expert.iter().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            let n = items.len();
-            let gather = gather_rows(xs, items, e);
-            let (mut g, mut u) = (vec![0f32; n * nff], vec![0f32; n * nff]);
-            layer.gate.get(ex).matmul(&gather, n, &mut g);
-            layer.up.get(ex).matmul(&gather, n, &mut u);
-            swiglu_apply(&mut g, &u, limit);
-            let mut d = vec![0f32; n * e];
-            layer.down.get(ex).matmul(&g, n, &mut d);
-            scatter_rows(&mut results, items, &d, e);
-        }
-        let shared_w = layer.sh_gate.rows;
-        let (mut sg, mut su) = (vec![0f32; t * shared_w], vec![0f32; t * shared_w]);
-        layer.sh_gate.matmul(xs, t, &mut sg);
-        layer.sh_up.matmul(xs, t, &mut su);
-        swiglu_apply(&mut sg, &su, hp.swiglu_clamp_shexp[il]);
-        let mut shared = vec![0f32; t * e];
-        layer.sh_down.matmul(&sg, t, &mut shared);
-        let mut out = vec![0f32; t * e];
-        for ti in 0..t {
-            let weights = &routes[ti].1;
-            let mut acc = vec![0f32; e];
-            for (slot, run) in results[ti].iter().enumerate() {
-                for (o, &v) in acc.iter_mut().zip(run) {
-                    if slot == 0 {
-                        *o = v * weights[slot];
-                    } else {
-                        *o += v * weights[slot];
-                    }
-                }
-            }
-            for ((o, a), sv) in out[ti * e..(ti + 1) * e]
-                .iter_mut()
-                .zip(&acc)
-                .zip(&shared[ti * e..(ti + 1) * e])
-            {
-                *o = a + sv;
-            }
-        }
-        out
+        moe_ffn_chunk(
+            &layer.router,
+            &layer.gate,
+            &layer.up,
+            &layer.down,
+            &layer.sh_gate,
+            &layer.sh_up,
+            &layer.sh_down,
+            xs,
+            hp.n_embd,
+            hp.n_ff_exp,
+            hp.n_expert,
+            hp.n_expert_used,
+            hp.swiglu_clamp_exp[il],
+            hp.swiglu_clamp_shexp[il],
+            |ti, lg| self.route_from_logits(il, lg, tokens[ti]),
+        )
     }
 
     /// One layer for a block of rows at once (positions `base..base + t`): per row the hyper-connection mixes and norms, for the
@@ -1801,6 +1739,122 @@ pub(crate) fn swiglu_clamped(
         down.matvec_seq(&g, &mut out);
     } else {
         down.matvec(&g, &mut out);
+    }
+    out
+}
+
+/// One token's routed experts and shared expert: `(routed, shared)` separately, so a caller can trace them before adding
+/// (deepseek41) or add them at once (deepseek4). The routed expert FFNs run in parallel; every sum is in slot order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_ffn_parts(
+    gate: &ExpertSet<'_>,
+    up: &ExpertSet<'_>,
+    down: &ExpertSet<'_>,
+    sh_gate: &Matrix<'_>,
+    sh_up: &Matrix<'_>,
+    sh_down: &Matrix<'_>,
+    sel: &[usize],
+    weights: &[f32],
+    x: &[f32],
+    e: usize,
+    limit: f32,
+    sh_limit: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let runs: Vec<Vec<f32>> = sel
+        .par_iter()
+        .map(|&ex| swiglu_clamped(&gate.get(ex), &up.get(ex), &down.get(ex), x, limit, true))
+        .collect();
+    let mut routed = vec![0f32; e];
+    for (slot, run) in runs.iter().enumerate() {
+        for (o, &v) in routed.iter_mut().zip(run) {
+            if slot == 0 {
+                *o = v * weights[slot];
+            } else {
+                *o += v * weights[slot];
+            }
+        }
+    }
+    let shared = swiglu_clamped(sh_gate, sh_up, sh_down, x, sh_limit, false);
+    (routed, shared)
+}
+
+/// The token-batched form of [`moe_ffn_parts`]: the router and every expert matrix run once for the chunk (`matmul`), the
+/// selection, weights and slot-order sum once per row. `route(row, logits)` is the caller's router (deepseek4 also hashes
+/// the token); row `i` is bit-identical to the one-token form on that row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_ffn_chunk(
+    router: &Matrix<'_>,
+    gate: &ExpertSet<'_>,
+    up: &ExpertSet<'_>,
+    down: &ExpertSet<'_>,
+    sh_gate: &Matrix<'_>,
+    sh_up: &Matrix<'_>,
+    sh_down: &Matrix<'_>,
+    xs: &[f32],
+    e: usize,
+    nff: usize,
+    ne: usize,
+    used: usize,
+    limit: f32,
+    sh_limit: f32,
+    mut route: impl FnMut(usize, &[f32]) -> (Vec<usize>, Vec<f32>),
+) -> Vec<f32> {
+    let t = xs.len().checked_div(e).unwrap_or(0);
+    let mut logits = vec![0f32; t * ne];
+    router.matmul(xs, t, &mut logits);
+    let routes: Vec<(Vec<usize>, Vec<f32>)> = logits
+        .chunks(ne)
+        .enumerate()
+        .map(|(ti, lg)| route(ti, lg))
+        .collect();
+    let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
+    for (ti, (sel, _)) in routes.iter().enumerate() {
+        for (slot, &ex) in sel.iter().enumerate() {
+            by_expert[ex].push((ti, slot));
+        }
+    }
+    let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); used]; t];
+    for (ex, items) in by_expert.iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let n = items.len();
+        let gather = gather_rows(xs, items, e);
+        let (mut g, mut u) = (vec![0f32; n * nff], vec![0f32; n * nff]);
+        gate.get(ex).matmul(&gather, n, &mut g);
+        up.get(ex).matmul(&gather, n, &mut u);
+        swiglu_apply(&mut g, &u, limit);
+        let mut d = vec![0f32; n * e];
+        down.get(ex).matmul(&g, n, &mut d);
+        scatter_rows(&mut results, items, &d, e);
+    }
+    let shared_w = sh_gate.rows;
+    let (mut sg, mut su) = (vec![0f32; t * shared_w], vec![0f32; t * shared_w]);
+    sh_gate.matmul(xs, t, &mut sg);
+    sh_up.matmul(xs, t, &mut su);
+    swiglu_apply(&mut sg, &su, sh_limit);
+    let mut shared = vec![0f32; t * e];
+    sh_down.matmul(&sg, t, &mut shared);
+    let mut out = vec![0f32; t * e];
+    for ti in 0..t {
+        let weights = &routes[ti].1;
+        let mut acc = vec![0f32; e];
+        for (slot, run) in results[ti].iter().enumerate() {
+            for (o, &v) in acc.iter_mut().zip(run) {
+                if slot == 0 {
+                    *o = v * weights[slot];
+                } else {
+                    *o += v * weights[slot];
+                }
+            }
+        }
+        for ((o, a), sv) in out[ti * e..(ti + 1) * e]
+            .iter_mut()
+            .zip(&acc)
+            .zip(&shared[ti * e..(ti + 1) * e])
+        {
+            *o = a + sv;
+        }
     }
     out
 }
