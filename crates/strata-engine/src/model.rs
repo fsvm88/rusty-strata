@@ -75,6 +75,22 @@ pub enum ModelError {
         /// Which activation.
         what: &'static str,
     },
+    /// A logits row or residual a device step returned is not finite (spec S11-R012): a poisoned weight or an overflow.
+    /// The CPU engine's per-layer [`Self::NonFinite`] check cannot run inside the HIP kernels, so the host layer checks
+    /// what they return, before the sampler sees it.
+    #[error(
+        "non-finite {what} from a device step: {value} at index {index} of {len} (a poisoned weight or an overflow); the request was stopped"
+    )]
+    DeviceNonFinite {
+        /// Which row ("logits", "residual").
+        what: &'static str,
+        /// The first non-finite value.
+        value: f32,
+        /// Its index.
+        index: usize,
+        /// How many values the row holds.
+        len: usize,
+    },
 }
 
 /// Fails with [`ModelError::NonFinite`] if `x` holds a NaN or infinity. One pass over a few thousand floats per layer.

@@ -254,6 +254,8 @@ pub fn run_request<S: DeviceSeq>(
                     reused = len;
                     from_checkpoint = checkpoint;
                     if len == req.ids.len() {
+                        finite(&stored, "session logits")
+                            .map_err(|e| EngineError::Failed(e.to_string()))?;
                         seed = Some(stored);
                     }
                 }
@@ -283,6 +285,8 @@ pub fn run_request<S: DeviceSeq>(
                 Ok((_, stored)) => {
                     from_checkpoint = checkpoint;
                     if len == req.ids.len() {
+                        finite(&stored, "session logits")
+                            .map_err(|e| EngineError::Failed(e.to_string()))?;
                         seed = Some(stored);
                     }
                     len
@@ -357,6 +361,8 @@ pub fn run_request<S: DeviceSeq>(
             let (l, r) = seq
                 .step_residual(req.ids[at])
                 .map_err(|e| seq.engine_error(e))?;
+            finite(&l, "logits").map_err(|e| EngineError::Failed(e.to_string()))?;
+            finite(&r, "residual").map_err(|e| EngineError::Failed(e.to_string()))?;
             d.observe_residuals(&r);
             logits = l;
             req.progress.fetch_add(1, Ordering::Relaxed);
@@ -384,6 +390,7 @@ pub fn run_request<S: DeviceSeq>(
             continue;
         }
         logits = seq.step(req.ids[at]).map_err(|e| seq.engine_error(e))?;
+        finite(&logits, "logits").map_err(|e| EngineError::Failed(e.to_string()))?;
         at += 1;
         // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares the
         // prefix can restore it instead of reading it again (S10-R011)
@@ -527,6 +534,21 @@ enum RunCheckpoint {
     Snapshot(Option<Vec<u8>>),
 }
 
+/// Refuses a values block a device step returned with a NaN or infinity. The CPU engine runs `ensure_finite` inside every
+/// layer; the HIP kernels have no per-layer check (a full pass per layer would cost more than the gate is worth), so the
+/// shared host layer checks what they return, before a poisoned logit reaches the sampler (S11-R012).
+fn finite(values: &[f32], what: &'static str) -> Result<(), ModelError> {
+    match values.iter().position(|v| !v.is_finite()) {
+        Some(index) => Err(ModelError::DeviceNonFinite {
+            what,
+            value: values[index],
+            index,
+            len: values.len(),
+        }),
+        None => Ok(()),
+    }
+}
+
 impl<S: DeviceSeq> Run<'_, S> {
     fn fail(&mut self, e: S::Error) -> ModelError {
         self.err = Some(e);
@@ -560,6 +582,7 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
             }
         }
         let logits = last.ok_or_else(|| ModelError::Unsupported("no token to feed".into()))?;
+        finite(&logits, "logits")?;
         self.seq.set_last(logits.clone());
         Ok(logits)
     }
@@ -569,6 +592,7 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
         self.earlier_failure()?;
         match self.seq.window(tokens) {
             Ok(rows) => {
+                finite(&rows, "logits")?;
                 if !tokens.is_empty() {
                     let n = rows.len() / tokens.len();
                     self.seq.set_last(rows[(tokens.len() - 1) * n..].to_vec());
@@ -598,6 +622,8 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
         for &t in tokens {
             match self.seq.step_residual(t) {
                 Ok((l, r)) => {
+                    finite(&l, "logits")?;
+                    finite(&r, "residual")?;
                     if all_rows {
                         rows.extend_from_slice(&l);
                     }
@@ -672,6 +698,8 @@ mod tests {
         prefill_fails: bool,
         /// Fail the step whose input index (count of tokens fed so far) equals this.
         fail_step_at: Option<usize>,
+        /// Return a NaN logit for the step whose input index equals this (a poisoned weight).
+        nan_step_at: Option<usize>,
         /// `step_residual` returns a residual row (`qwen4exp`).
         residual: bool,
         /// `lookup_drafts_ok` is false (a staged expert-cache engine).
@@ -708,7 +736,11 @@ mod tests {
             }
             self.history.push(token);
             self.fed.push(token);
-            Ok(row(token))
+            let mut logits = row(token);
+            if self.nan_step_at == Some(self.fed.len() - 1) {
+                logits[3] = f32::NAN;
+            }
+            Ok(logits)
         }
         fn prefill(&mut self, tokens: &[u32]) -> Result<(), MockErr> {
             if self.prefill_fails {
@@ -973,6 +1005,23 @@ mod tests {
         let (stats, _) = run(&fx, &mut seq, &request(&[1, 2, 3], 1, None)).unwrap();
         assert_eq!(stats.cached_tokens, 0);
         assert!(!seq.failed);
+    }
+
+    // covers S11-R012
+    #[test]
+    fn a_non_finite_logit_from_a_device_step_stops_the_request() {
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            piece: usize::MAX,
+            nan_step_at: Some(3), // the first decode step (fed index 3: 1, 2 prefill, 3 step, then 4)
+            ..Mock::default()
+        };
+        let e = run(&fx, &mut seq, &request(&[1, 2, 3], 3, None)).unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains("non-finite") && text.contains("logits") && text.contains("index 3"),
+            "{text}"
+        );
     }
 
     // covers S10-R011
