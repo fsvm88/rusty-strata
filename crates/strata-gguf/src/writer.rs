@@ -148,6 +148,19 @@ pub fn write_gguf(kv: &[(String, Value)], tensors: &[TensorSpec], alignment: u64
             "general.alignment in kv must equal the alignment argument"
         );
     }
+    // the reader's top-level caps (S01-R025): a writer-produced file must not need the reader to refuse it
+    assert!(
+        (kv.len() as u64) <= crate::file::MAX_KV_ENTRIES,
+        "a GGUF holds at most {} metadata entries, got {}",
+        crate::file::MAX_KV_ENTRIES,
+        kv.len()
+    );
+    assert!(
+        (tensors.len() as u64) <= crate::file::MAX_TENSORS,
+        "a GGUF holds at most {} tensors, got {}",
+        crate::file::MAX_TENSORS,
+        tensors.len()
+    );
     let mut seen = std::collections::BTreeSet::new();
     for (k, _) in kv {
         assert!(seen.insert(k.as_str()), "duplicate metadata key {k:?}");

@@ -32,6 +32,16 @@ const K_BOS: &str = "tokenizer.ggml.bos_token_id";
 const K_EOS: &str = "tokenizer.ggml.eos_token_id";
 const K_ADD_BOS: &str = "tokenizer.ggml.add_bos_token";
 
+/// The byte of a text `<0xHH>` piece: exactly two ASCII hex digits (either case, no sign). Shared by the BPE, SPM
+/// and Gemma 4 arms so the three cannot disagree (`u8::from_str_radix` alone accepts a leading `+`).
+pub(crate) fn byte_piece(text: &str) -> Option<u8> {
+    let h = text.strip_prefix("<0x")?.strip_suffix('>')?;
+    if h.len() != 2 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(h, 16).ok()
+}
+
 /// The model-specific part of a tokenizer.
 enum Kind {
     /// Byte-level BPE (`gpt2`, S02-R001..R019).
@@ -613,13 +623,7 @@ impl Tokenizer {
                     return Ok(Cow::Borrowed(&[]));
                 }
                 if self.vocab.types[i] == TYPE_BYTE {
-                    let byte = self
-                        .token_str(id)
-                        .strip_prefix("<0x")
-                        .and_then(|r| r.strip_suffix('>'))
-                        .filter(|h| h.len() == 2)
-                        .and_then(|h| u8::from_str_radix(h, 16).ok())
-                        .ok_or(TokError::NotByteToken(id))?;
+                    let byte = byte_piece(self.token_str(id)).ok_or(TokError::NotByteToken(id))?;
                     return Ok(Cow::Owned(vec![byte]));
                 }
                 if !b.byte_ok[i] {
@@ -887,4 +891,23 @@ fn build_vocab(tokens: &[String], mut types: Vec<i32>, specials: &[i32]) -> Resu
         always,
         all_special,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::byte_piece;
+
+    #[test]
+    fn a_byte_piece_is_exactly_two_unsigned_hex_digits() {
+        assert_eq!(byte_piece("<0x0a>"), Some(10));
+        assert_eq!(byte_piece("<0x0A>"), Some(10));
+        assert_eq!(byte_piece("<0xff>"), Some(255));
+        // `from_str_radix` accepts a sign: a leading `+` must not turn "<0x+1>" into byte 1
+        assert_eq!(byte_piece("<0x+1>"), None);
+        assert_eq!(byte_piece("<0x-1>"), None);
+        assert_eq!(byte_piece("<0x1>"), None);
+        assert_eq!(byte_piece("<0x123>"), None);
+        assert_eq!(byte_piece("<0xzz>"), None);
+        assert_eq!(byte_piece("0x01"), None);
+    }
 }

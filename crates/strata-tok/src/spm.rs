@@ -250,11 +250,7 @@ pub(crate) fn piece(tok: &Tokenizer, id: u32) -> Result<Cow<'_, [u8]>> {
     }
 }
 
-/// The byte of a text `<0xHH>` (two hex digits, either case, as llama.cpp's `strtol` reads it).
+/// The byte of a text `<0xHH>`; the shared strict parser lives with the tokenizer.
 fn byte_of(text: &str) -> Option<u8> {
-    let h = text.strip_prefix("<0x")?.strip_suffix('>')?;
-    if h.len() != 2 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    u8::from_str_radix(h, 16).ok()
+    crate::tokenizer::byte_piece(text)
 }

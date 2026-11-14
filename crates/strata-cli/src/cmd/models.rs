@@ -69,11 +69,9 @@ fn load_catalog(
 }
 
 pub(crate) fn models_catalog(path: Option<&std::path::Path>, output: &str) -> Result<(), CliError> {
-    if output != "human" && output != "json" {
-        return Err(CliError::Usage("--output must be human or json".into()));
-    }
+    let json = crate::cmd::common::wants_json(output)?;
     let entries = load_catalog(path)?;
-    if output == "json" {
+    if json {
         println!("{}", serde_json::json!({"ok": true, "models": entries}));
     } else if entries.is_empty() {
         println!(
@@ -104,9 +102,7 @@ pub(crate) fn models_pull(
     reserve_gb: u64,
     output: &str,
 ) -> Result<(), CliError> {
-    if output != "human" && output != "json" {
-        return Err(CliError::Usage("--output must be human or json".into()));
-    }
+    let json = crate::cmd::common::wants_json(output)?;
     let mut licenses = Vec::new();
     let (url, name, sha256, expected_size) = if target.starts_with("http://")
         || target.starts_with("https://")
@@ -138,7 +134,7 @@ pub(crate) fn models_pull(
         )
     };
     let (url, name, sha256) = (url.as_str(), name.as_deref(), sha256.as_deref());
-    if output == "human" {
+    if !json {
         for l in &licenses {
             println!("{l}");
         }
@@ -150,7 +146,7 @@ pub(crate) fn models_pull(
             .next()
             .ok_or_else(|| CliError::Usage("no directory to download into: pass --dir".into()))?,
     };
-    let human = output == "human";
+    let human = !json;
     let mut last_pct = u64::MAX;
     let path = strata_cli::download::pull(
         &strata_cli::download::Pull {
@@ -193,12 +189,10 @@ pub(crate) fn models_list(
     install_dir: Option<&std::path::Path>,
     output: &str,
 ) -> Result<(), CliError> {
-    if output != "human" && output != "json" {
-        return Err(CliError::Usage("--output must be human or json".into()));
-    }
+    let json = crate::cmd::common::wants_json(output)?;
     let search = strata_cli::models::search_dirs(install_dir, dirs, &|k| std::env::var(k).ok());
     let found = strata_cli::models::list(&search);
-    if output == "json" {
+    if json {
         println!("{}", serde_json::json!({"ok": true, "models": found}));
     } else {
         print!("{}", strata_cli::models::render_human(&found));

@@ -128,11 +128,7 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         strata_server::device::DeviceKind::parse(d)
             .map_err(|e| CliError::Usage(format!("--device: {e}")))?;
     }
-    let json_out = match a.output.as_str() {
-        "human" => false,
-        "json" => true,
-        _ => return Err(CliError::Usage("--output must be human or json".into())),
-    };
+    let json_out = crate::cmd::common::wants_json(&a.output)?;
     let dir = a
         .state_dir
         .clone()

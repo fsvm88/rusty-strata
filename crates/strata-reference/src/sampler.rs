@@ -351,16 +351,7 @@ pub fn sample_token(
         return Ok(pick as u32);
     }
     let u = f64::from(philox_uniform(params.seed, draw));
-    let mut pick = last;
-    let mut cum = 0.0f64;
-    for (i, e) in ex.iter().enumerate() {
-        cum += e;
-        if u < cum {
-            pick = ids[i];
-            break;
-        }
-    }
-    Ok(pick as u32)
+    Ok(pick_index(&ex, u).map_or(u32::try_from(last).unwrap_or(0), |i| ids[i] as u32))
 }
 
 /// The inverse-CDF pick of the sampler's tail (S05-R007) over the list `(ids, ex)`, drawn with `u` in `[0, 1)`: the
@@ -368,16 +359,22 @@ pub fn sample_token(
 /// coupled drafter (S06-R020/R021), which samples from a list it keeps itself.
 #[must_use]
 pub fn pick_from_distribution(ids: &[u32], ex: &[f64], u: f64) -> u32 {
-    let mut pick = ids.last().copied().unwrap_or(0);
+    match pick_index(ex, u) {
+        Some(i) => ids.get(i).copied().unwrap_or(0),
+        None => ids.last().copied().unwrap_or(0),
+    }
+}
+
+/// The inverse-CDF index over `ex` (the shared core of [`pick_from_distribution`] and the sampler's tail).
+fn pick_index(ex: &[f64], u: f64) -> Option<usize> {
     let mut cum = 0.0f64;
     for (i, e) in ex.iter().enumerate() {
         cum += e;
         if u < cum {
-            pick = ids[i];
-            break;
+            return Some(i);
         }
     }
-    pick
+    None
 }
 
 /// Penalty-history rows for a verify window: row `t` is the last `h` tokens of `tail ++ window[..=t]` (most recent last,

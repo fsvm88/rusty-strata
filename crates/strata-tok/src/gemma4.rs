@@ -160,11 +160,7 @@ pub(crate) fn piece(text: &str, ty: i32) -> Vec<u8> {
         | crate::tokenizer::TYPE_USER_DEFINED => text.as_bytes().to_vec(),
         crate::tokenizer::TYPE_UNUSED | crate::tokenizer::TYPE_UNDEFINED => Vec::new(),
         crate::tokenizer::TYPE_BYTE => {
-            if let Some(h) = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'))
-                && h.len() == 2
-                && h.bytes().all(|c| c.is_ascii_hexdigit())
-                && let Ok(b) = u8::from_str_radix(h, 16)
-            {
+            if let Some(b) = crate::tokenizer::byte_piece(text) {
                 return vec![b];
             }
             text.replace(SPACE, " ").into_bytes()

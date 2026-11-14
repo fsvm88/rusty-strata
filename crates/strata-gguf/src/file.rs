@@ -18,9 +18,9 @@ pub(crate) const MAX_ARRAY_MEMORY: u64 = 32 << 20;
 const MIN_KV_BYTES: u64 = 13;
 /// Most metadata entries a file may hold. Real models have a few hundred keys (the tokenizer lists are arrays, not
 /// entries); the cap bounds the per-entry `String`/`Value` overhead a tiny file can ask for.
-const MAX_KV_ENTRIES: u64 = 1 << 16;
+pub(crate) const MAX_KV_ENTRIES: u64 = 1 << 16;
 /// Most tensors a file may declare (`llama.cpp`'s own limit is the same order; the biggest packs have < 100k).
-const MAX_TENSORS: u64 = 1 << 18;
+pub(crate) const MAX_TENSORS: u64 = 1 << 18;
 /// Fewest bytes one tensor-info entry can occupy (name length 8, dims count 4, type 4, offset 8) (S01-R025).
 const MIN_TENSOR_BYTES: u64 = 24;
 
@@ -466,7 +466,12 @@ impl GgufFile {
                 .get(i)
                 .map(|(_, v)| v)
                 .ok_or(GgufError::BadAlignmentKey)?;
-            let a = value.as_u64().ok_or(GgufError::BadAlignmentKey)?;
+            // llama.cpp reads a UINT32; a signed or 64-bit spelling above u32 must be a typed error, not a silent
+            // data_start far into the file
+            let a = value
+                .as_u64()
+                .filter(|a| *a <= u64::from(u32::MAX))
+                .ok_or(GgufError::BadAlignmentKey)?;
             // llama.cpp requires a power of two; a different value would silently move every tensor start
             if a == 0 || !a.is_power_of_two() {
                 return Err(GgufError::BadAlignment(a));
