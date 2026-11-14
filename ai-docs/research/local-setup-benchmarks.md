@@ -1,7 +1,8 @@
-# local-setup benchmarks on the rusty-strata server (opened, partly done, paused on an intermittent GPU fault)
+# local-setup benchmarks on the rusty-strata server (opened; second run)
 
-Request (user): look at `~/src/local-setup/` (the testing methodology) and run the same benchmarks with the models rusty-strata can now run. Harness and raw results:
-`~/src/local-setup/freshbench/rusty-strata-eval/` (`rs_bench.py`, `run_all.sh`, `summarize.py`, `results/*.json`, its own README). **Not committed in the local-setup repo.**
+Request (user): look at `~/src/local-setup/` (the testing methodology) and run the same benchmarks with the models rusty-strata can now run.
+Second request: re-run the pipeline on the current HEAD (144 commits later: hardening passes 3-10 and the DRY follow-up) and say whether anything improved or regressed.
+Harness and raw results: `~/src/local-setup/freshbench/rusty-strata-eval/` (`rs_bench.py`, `run_all.sh`, `summarize.py`, `results/*.json`, its own README). **Not committed in the local-setup repo.**
 
 ## The reference artifacts (checked)
 Two published pages named "Local LLM Benchmarks" (the second is the same page with the repo path removed) hold the Lemonade/llama.cpp benchmark table for this GPU (RX 9070 XT, 13.5 GB weights budget):
@@ -13,8 +14,9 @@ Like-for-like speed references from it (llama.cpp, 8k context, other quants): gp
 Server path (HTTP streaming, thinking off) not a direct engine bench; **12288 MiB cap** (standing rusty-strata test cap, not the 13.5 GB weights budget); KV f16 for the speed sweep (f32 fallback when the engine refuses it);
 **HellaSwag/WinoGrande are generative multiple choice** (no logprobs on this server), so they and the RWS built from them are **not comparable** with the artifact; the speed scenarios are stand-ins for `lemonade bench`'s code-short/code-explain;
 quality check = the round 13 run-length-encoding bug, graded by executing the returned function (the first judge concatenated all code blocks and wrongly failed a correct answer; fixed); freshbench graded with the original `run_bench.py` functions, server-default sampling (temperature 0).
+The HIP engine runs **fast mode** throughout: `device.rs` sets `fast` unless `STRATA_HIP_EXACT` is set, and `rs_bench.py` never sets it (granite, LFM2, Ling and the other fast-only architectures cannot even load in exact mode). The Nov-12 claims that these are fast-mode numbers were correct.
 
-## Results so far (single runs; the HIP engine in fast mode)
+## First run (commit `265451b`; single runs)
 
 | model (quant) | layers on device | weights VRAM GB | tok/s @8k/32k/64k/128k/256k | quality check | HellaSwag/WinoGrande (gen. MC) | freshbench | RWS (not comparable) |
 |---|---|---|---|---|---|---|---|
@@ -24,26 +26,53 @@ quality check = the round 13 run-length-encoding bug, graded by executing the re
 | gpt-oss-20b MXFP4 | 24/24 | 12.43 | 99.6 / 106.8 / 106.9 / 39.1 / 39.1 | pass 3.3 s | **missing** (first run invalid; the low-effort rerun hit the GPU fault) | 7/7 | none |
 | Ling-3.0-tiny Q4_K_M | 24/24 | 5.32 | 99.2 / 103.4 / 103.5 / 103.6 / 103.5 | pass 3.4 s | 82.0 / 64.0 | 5/7 (search_rotated, max_gapped_sum) | 77.9 |
 | Qwen3.5-9B Q4_K_M | 32/32 | 6.76 | 41.8 / 41.9 / 42.3 / 16.0 / 10.7 | pass 3.8 s | not run (interrupted by the stray-server hang) | not run | none |
-Not started: GLM-4.7-Flash UD-IQ2_M (only partly run, aborted), Qwen3-Coder-30B UD-IQ2_XXS, Gemma 4 UD-Q4_K_M and Nemotron-3 Q4_K_M (both hybrid device+CPU), Ornith-1.5, Qwen3.5-35B.
 
-Readings (with the caveats above): the long-context rows fall where the planner has to move layers to the CPU engine to fit the 12 GiB budget (Qwen3-4B with f16 KV: 36 of 36 layers at 8k/32k, 20 of 36 at 64k, 11 at 128k, 5 at 256k),
+Readings: the long-context rows fall where the planner has to move layers to the CPU engine to fit the 12 GiB budget (Qwen3-4B with f16 KV: 36 of 36 layers at 8k/32k, 20 of 36 at 64k, 11 at 128k, 5 at 256k),
 not because attention gets slower; models with small or no KV growth (LFM2, Granite, Ling) stay flat. gpt-oss at 12.43 GB weights-alone is over the 12 GiB cap at 128k+ (39 tok/s).
 The recurrent/short-conv models run at their direct-bench speeds (LFM2 250, Granite 112-113); the dense and MoE attention models run slower through the server than in `strata bench` (Qwen3-4B 62 tok/s here against 96-106 direct, **cause not investigated**:
 suspected per-token sampling/logit transfer in the server path).
 Freshbench: Qwen3-4B 7/7 here against 6/7 for the Lemonade row (it is non-thinking and answered in 96-610 tokens); Granite 5/7 matches its Lemonade row (same two problems missed).
 
+## Second run (HEAD `32d412c`)
+
+Method: the same `rs_bench.py`, labels suffixed `-r2` so both runs stay on disk. Headline numbers are one quiet-window sweep (idle VRAM 1.16 GB, no other GPU client) at an f16 sweep KV.
+Because a first sweep was **polluted** (a desktop GPU consumer held 2.1-2.5 GB and faked drops of 20% on granite and 4% on Ling), the regression evidence is a set of **adjacent interleaved old/new A/B pairs** (the Nov-12 binary `265451b` rebuilt at `/tmp/opencode/target-old`, alternating each server start with the HEAD one; LFM2 and Qwen3.5 also run in reverse order).
+Run-to-run drift is ±5% on this machine; only the A/B pairs are used for the improve/regress verdict. Peak VRAM at every unchanged context is bit-identical between the two binaries, so the memory measurements are not noisy, only the tok/s are.
+
+| model (quant) | layers on device (8k) | weights VRAM GB | tok/s @8k/32k/64k/128k/256k | delta vs first run | quality check | HellaSwag/WinoGrande | freshbench | RWS |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 Q4_K_M | 36/36 | 3.88 (measurement artifact: the delta is sampled right after the 256k server stops; peak VRAM identical) | 62.1 / 62.2 / 19.0 / 14.4 / 13.0 | -0.4 / -0.3 / -0.5 / **-4.8** / -1.7% | pass 3.6 s | 89.0 / 62.0 | 7/7 | 87.8 |
+| LFM2.5-8B-A1B Q4_K_M | 24/24 | 5.83 | 250.8 / 250.7 / 250.4 / 250.5 / 250.3 | +0.3 / +0.2 / +0.2 / +0.2 / +0.2% | pass 3.2 s | 63.0 / 62.3 | 7/7 | 81.3 |
+| granite-4.0-h-tiny Q4_K_M | 40/40 | 5.09 | 112.0 / 113.2 / 112.9 / 113.4 / 112.5 | +0.7 / -0.1 / +0.5 / +0.5 / 0.0% | pass 2.0 s | 80.0 / 59.3 | 5/7 | 76.3 |
+| gpt-oss-20b MXFP4 | 24/24 (21/17/12/7 at 32k/64k/128k/256k) | 12.43 | 109.0* / **29.8** / **21.6** / **14.3** / **12.3** | +9.5* / **-72.1** / **-79.8** / **-63.4** / **-68.6%** | pass 15.6 s (low-effort reasoning, not comparable) | missing | 7/7 (Nov-12; not re-run) | none |
+| Ling-3.0-tiny Q4_K_M | 24/24 | 5.32 | 103.7* / 103.5 / 103.7 / 103.4 / 103.6 | +4.5* / +0.1 / +0.2 / -0.2 / 0.0% | pass 3.5 s | 81.8 / 64.0 | 5/7 | 77.9 |
+| Qwen3.5-9B Q4_K_M | 32/32 | 6.76 | 41.9 / 41.9 / 42.4 / 16.0 / 10.1 | +0.1 / +0.1 / +0.2 / -0.2 / **-5.5%** | pass 3.8 s | 93.5 / 70.7 (first complete run) | 4/7 (first run) | 78.2 |
+
+`*` the 8k row of each model is its first server start after the binary changed, so it also pays a cold page cache: the A/B pairs measured Ling 98.9 -> 98.8 and gpt-oss 107.9 -> 108.1, i.e. unchanged. The same applies to the Nov-12 8k rows.
+Qwen3.5's 128k row stays 28/32; its 256k row is 18/32 against 19/32 (the `model35` plan now counts its chunk scores, the intended fix of `92ea8c1`).
+
+**Verdict.** The dedup/hardening work between the two runs is **speed-neutral**: every unchanged configuration lands within ±0.5%, and the interleaved pairs rule out environment drift. Quality is unchanged within the MC noise (0.2-0.3 points, same freshbench items, RWS identical to 0.1).
+The diff has exactly two regressions, both from the plan accounting of `92ea8c1` (`hip: count every device cache and chunk-scratch term`), not from the hardening:
+1. **Qwen3-4B 128k**: 11 -> 10 device layers, -4.8%; 256k -1.7%. Intended: the newer plan also counts the 16-row score block; one fewer layer is a fair price for not overcommitting.
+2. **gpt-oss 32k-256k**: 24/24 -> 21/17/12/7 layers and -72/-80/-63/-69%. This one is a **bug**, see below.
+
+## The gpt-oss placement regression (`92ea8c1`, `crates/strata-hip/src/gptoss.rs:171-219`)
+
+`plan_split` charges every layer `attn = context * (2*n_head_kv*head_dim + n_head) * 4` bytes plus `16*n_head*context*4` of score scratch. Two errors make that over-count:
+- The `* 4` assumes an f32 KV cache. The speed sweep (like the Nov-12 one) runs `--kv f16`, and `Hip::kv_cache_buffer` allocates per the configured format (`cell_side_bytes`, f16 = 2 bytes). The plan therefore charges **twice** the real cache. `set_kv_format` runs before `plan_split` (`crates/strata-server/src/hip.rs:725-735` then `:809`), so the information is available; `plan_split` just takes no format argument.
+- At context >= 128k the engine sets `device_attn = false` (16-row score block over 256 MiB, `gptoss.rs:259-263`) and allocates **no device KV at all** (`dkv = None`, `gptoss.rs:391`); the layer's KV is the CPU state. The plan still charges the f32 term on all 24 layers plus the score scratch, 14.2 GB at 128k and 28.5 GB at 256k of memory that is never allocated, so 12 and 17 layers move to the CPU.
+The moved MoE layers dominate: gpt-oss is a 3.6B-active model, so a handful of CPU-resident layers cost more than their share of the weights, and throughput collapses from ~106 to 21-30 tok/s. The Nov-12 binary gave 24/24 at every context because it charged no cache at all (the behaviour `92ea8c1` meant to fix).
+A fix keeps the intent and drops the over-count: pass the KV format (or the two `cell_side_bytes` figures) into `plan_split`, and return 0 for the `attn` and score terms when the `device_attn` condition is false. **Not implemented yet** (the user asked for the benchmark verdict first).
+
+## Quality and the GPU fault
+- HellaSwag/WinoGrande re-ran for five models: maximum change 0.3 points (Qwen3-4B 62.3 -> 62.0 winogrande, Ling 82.0 -> 81.8 hellaswag, LFM2 63.2 -> 63.0); freshbench item-for-item identical; RWS identical. Qwen3.5-9B got its first complete quality run: 93.5 / 70.7, freshbench 4/7 (zigzag_merge, max_gapped_sum, siblings_ages missed), RWS 78.2. gpt-oss MC still cannot complete.
+- **The Nov-12 GPU fault is now understood, and it is no longer a hang.** Replaying the 278-token HellaSwag prompt that faulted gives a clean `503` in ~1 s: `HIP backend: non-finite value in the attention output of layer 21; the model produced garbage and the request was stopped` (`ModelError::NonFinite`, `ensure_finite` in `strata-engine/src/model.rs:70` / `blocks.rs:551`). The pass-9 all-NaN guard in `k_router_fast` (`kernels.hip:4661-4770`) closes the `bi = 0x7fffffff` out-of-bounds write that matches the old `Memory access fault ... Page not present` signature, and `ensure_finite` turns a bad activation into a refused request instead of a wedged queue. No GPU resets occurred during either sweep.
+- The non-finite activation itself is **not fixed**: gpt-oss produces one about every 70-90 MC requests, so its MC phase still aborts at ~request 70-90 (now at the first 503, before the fault). Root cause undiagnosed; the failing prompt is reproducible (`/tmp/opencode/repro_gptoss.py`, seed 0, port 8202).
+
 ## Open problems
-1. **Intermittent GPU fault (open, not diagnosed; the reason the runs are paused).** Sustained sequential short requests (the MC phase: 150-300 requests of 150-350 tokens) make the engine fault about once per 40-300 requests on gpt-oss, Ling-3.0-tiny and Qwen3.5-9B
-   (one of the Ling/Qwen3.5 events is explained below); Qwen3-4B, LFM2.5 and Granite ran 700+ requests each without one. Observed failures:
-   - Ling request 146 (290 prompt tokens): the process aborted (SIGABRT) in `libhsa-runtime64` from `strata_hip_copy_at` called from `HipBailing::prefill`, HSA printed `HW Exception by GPU node-1 ... reason:GPU Hang`, kernel: `MES(0) failed to respond to msg=REMOVE_QUEUE`, then an automatic reset that recovered (`GPU reset(1) succeeded!`).
-   - Qwen3.5-9B request 273: **most likely caused by my own mistake**: a stray second server (gpt-oss-20b, 12 GiB budget) began loading while Qwen3.5-9B was mid-request; the hang and `MES(0) ... REMOVE_QUEUE` followed within 3 s, and no automatic reset happened (the compute queue stayed wedged until a manual reset through debugfs `amdgpu_gpu_recover`).
-   - gpt-oss request 158 (278 tokens) hung (gfx ring timeout seen as `Process cosmic-term`, ring reset, `MES(0) ... REMOVE_QUEUE`).
-   - replay on gpt-oss at ctx 32768: request 41 (333 tokens): `Memory access fault by GPU node-1 ... on address 0xf2fb50625000. Reason: Page not present or supervisor privilege.` (an out-of-bounds device access; the server process aborted).
-   - replay: request 296 hung; replay with `AMD_SERIALIZE_KERNEL=3 AMD_SERIALIZE_COPY=3`: request 178 (**174 tokens, one chunk**) `HW Exception ... GPU Hang`.
-   What this rules out: **prompt size / a second prefill chunk** (my first hypothesis; single-chunk prompts fail too, and the failing prompts replayed alone or in pairs run fine, and a 400-request replay of Ling and of Qwen3.5-9B on an idle GPU at ctx 8192 completed); **a stream race** (the fault persists with serialised kernels and copies).
-   What it suggests (unconfirmed): a data-dependent out-of-bounds access in a kernel of the MoE / grouped-chunk path (for example a NaN routing score giving a bad expert index), possibly aggravated by driver/firmware fragility (the journal also holds `MES(1) ... INVALIDATE_TLBS` warnings from earlier work). GPU reset counter reached 12 on the day; each fault also kills desktop apps (cosmic-term/files/osd segfaults, "VM memory stats ... non-zero when fini").
-   Evidence bundle for a bug report: `target/prof/gpu-hang-report/SUMMARY.md` (+ raw dmesg/journal/coredump/version files; collected before the repros, so those are only described here). Missing for a report: a deterministic reproducer, `drm.debug` / `amdgpu.lockup_timeout` captures, an `AMD_LOG_LEVEL` kernel-name trace, a `rocgdb` backtrace, the devcoredump (gone). Next steps proposed: a bounds-checking debug build of the grouped/routing kernels looped on the 400-request replay, then a retrying harness.
-2. gpt-oss MC: the first run was invalid (`reasoning_effort: none` gives a reasoning model no answer; harness now uses low effort and a 6000-token budget for it) and the rerun hit the fault above, so its MC/RWS entries are missing.
-3. Speed gap between the server path and the direct engine (Qwen3-4B 62 tok/s here against 96-106 direct): cause not investigated.
-4. LFM2.5's weights-VRAM entry is missing (the first harness version tried f16 KV for that step; fixed for later models).
+1. **gpt-oss `plan_split` over-count** (above): f32 KV charged on an f16 sweep, and a KV/score charge at >= 128k where no device cache exists. Fix designed, not implemented.
+2. **gpt-oss non-finite attention output** (~1 in 70-90 generated requests): now a clean 503, root cause unknown; blocks the gpt-oss MC/RWS entries.
+3. Speed gap between the server path and the direct engine (Qwen3-4B 62 tok/s here against 96-106 direct): cause not investigated (suspected per-token sampling/logit transfer).
+4. LFM2.5's first-run weights-VRAM entry is missing (harness bug, fixed); the second run measures 5.83 GB.
 5. Comparisons to the Lemonade table are indicative only: other engine, other quants (Q4_K_M here against UD-Q3_K_XL / Q6_K / Q8_0 / IQ3_S there), other KV format, other VRAM cap, generative MC.
+6. Not started (no baseline, unchanged): GLM-4.7-Flash UD-IQ2_M, Qwen3-Coder-30B UD-IQ2_XXS, Gemma 4 UD-Q4_K_M, Nemotron-3 Q4_K_M, Ornith-1.5, Qwen3.5-35B (`run_all.sh` lists the first four).
