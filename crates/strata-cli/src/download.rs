@@ -10,8 +10,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+use crate::http::{check_redirects, is_local_host};
 
 /// What to download.
 pub struct Pull<'a> {
@@ -100,10 +103,6 @@ pub enum DownloadError {
     /// Disk error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-}
-
-fn is_local(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
 /// Whether `name` is a plain, safe model file name (S16-R004): non-empty, no directory component, no traversal and a
@@ -223,7 +222,7 @@ pub fn pull(
     let host = uri.host().unwrap_or_default();
     match uri.scheme_str() {
         Some("https") => {}
-        Some("http") if is_local(host) => {}
+        Some("http") if is_local_host(host) => {}
         _ => {
             return Err(DownloadError::BadUrl(format!(
                 "{}: use an https:// address (plain http only to this computer)",
@@ -253,7 +252,14 @@ pub fn pull(
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        // no total budget (a model may be 200 GB on a slow link), but a server that accepts the connection and then
+        // stalls must not hold the pull (and its flock) forever
         .timeout_global(None)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(Duration::from_secs(120)))
+        // every hop is checked against the scheme policy, not only the URL the user gave
+        .save_redirect_history(true)
         .build()
         .into();
     // The validator of the file the partial bytes came from (S16-R004). A resume asks with `If-Range`, and a 206 that
@@ -274,6 +280,7 @@ pub fn pull(
             }
         }
         let resp = req.call().map_err(|e| DownloadError::Http(e.to_string()))?;
+        check_redirects(&resp, "the download").map_err(DownloadError::BadUrl)?;
         let status = resp.status().as_u16();
         let header = |n: &str| {
             resp.headers()
@@ -314,7 +321,9 @@ pub fn pull(
                     write_validator(&meta, stored.as_deref())?;
                 }
                 let known = total;
-                let total = total.or_else(|| length.map(|l| l + have));
+                let total = total
+                    .or_else(|| length.map(|l| l.saturating_add(have)))
+                    .or(p.expected_size);
                 preflight(p, total, have)?;
                 file.seek(SeekFrom::Start(have))?;
                 let mut reader = resp.into_body().into_reader();
@@ -325,18 +334,25 @@ pub fn pull(
                 );
             }
             200 => {
+                // A close-delimited body (no `Content-Length`) with nothing to certify it is refused before a single
+                // byte is written: reading it first only lets a hostile server fill the disk, and the file cannot be
+                // published anyway. A catalog size or a digest is a bound/verification the caller supplied.
+                if length.is_none() && p.expected_size.is_none() && p.sha256.is_none() {
+                    return Err(DownloadError::Unverified { got: have });
+                }
                 // the server ignored the range (or there was none): start from the beginning. Check the space first:
                 // emptying a long partial before a NoSpace error would throw away the progress for nothing.
-                preflight(p, length, 0)?;
+                let total = length.or(p.expected_size);
+                preflight(p, total, 0)?;
                 stored = validator(&header);
                 write_validator(&meta, stored.as_deref())?;
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 let mut reader = resp.into_body().into_reader();
                 break (
+                    total,
                     length,
-                    length,
-                    copy(&mut reader, &mut file, 0, length, progress)?,
+                    copy(&mut reader, &mut file, 0, total, progress)?,
                 );
             }
             416 if !retried => {
@@ -443,9 +459,18 @@ fn copy(
     let mut buf = vec![0u8; 1 << 16];
     let mut done = start;
     loop {
+        // never write past the declared total: a server that ignores its own `Content-Length` must not grow the file
+        // (or the disk) beyond what the caller approved
+        let want = match total {
+            Some(t) => (t.saturating_sub(done)).min(buf.len() as u64) as usize,
+            None => buf.len(),
+        };
+        if want == 0 {
+            break;
+        }
         // a connection that drops mid-body is not a clean EOF. With a known length it is a resumable truncation (the
         // caller keeps `.partial`); without one it must be a hard error, or a short file could pass as complete.
-        let n = match reader.read(&mut buf) {
+        let n = match reader.read(&mut buf[..want]) {
             Ok(n) => n,
             Err(e) => {
                 return Err(match total {
@@ -461,7 +486,9 @@ fn copy(
             break;
         }
         file.write_all(&buf[..n])?;
-        done += n as u64;
+        done = done
+            .checked_add(n as u64)
+            .ok_or_else(|| DownloadError::Http("the download is larger than u64 bytes".into()))?;
         progress(done, total);
     }
     Ok(done)
@@ -488,6 +515,37 @@ mod tests {
         assert_eq!(done, 18);
         assert_eq!(out, b"hello world");
         assert_eq!(seen, vec![(18, Some(18))]);
+    }
+
+    #[test]
+    fn copy_never_writes_past_the_declared_total() {
+        // a hostile server that ignores its own Content-Length must not grow the file beyond the approved size
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let done = copy(
+            &mut Cursor::new(vec![7u8; 100]),
+            &mut out,
+            0,
+            Some(10),
+            &mut |n, total| seen.push((n, total)),
+        )
+        .unwrap();
+        assert_eq!(done, 10);
+        assert_eq!(out.len(), 10);
+        assert_eq!(seen.last(), Some(&(10, Some(10))));
+
+        // a total below the starting offset writes nothing (the caller reports the mismatch)
+        let mut out = Vec::new();
+        let done = copy(
+            &mut Cursor::new(vec![7u8; 10]),
+            &mut out,
+            20,
+            Some(10),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(done, 20);
+        assert!(out.is_empty());
     }
 
     #[test]

@@ -26,6 +26,8 @@ struct Behaviour {
     omit_total: bool,
     /// Bytes sent in a 206 body when `omit_total` is set.
     chunk: Option<usize>,
+    /// Answer every request with a 302 to this address.
+    redirect: Option<&'static str>,
 }
 
 struct Server {
@@ -62,6 +64,13 @@ fn serve(data: Vec<u8>, b: Behaviour) -> Server {
             }
             seen.lock().unwrap().push(range.clone());
             seen_if.lock().unwrap().push(if_range.clone());
+            if let Some(target) = b.redirect {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                continue;
+            }
             if let Some(code) = b.status {
                 let _ = write!(
                     stream,
@@ -500,7 +509,7 @@ fn a_wrong_hash_deletes_the_download() {
 
 // covers S16-R004
 #[test]
-fn a_close_delimited_body_without_a_checksum_is_not_reported_as_complete() {
+fn a_close_delimited_body_without_a_checksum_is_refused_before_it_is_written() {
     let d = data();
     let s = serve(
         d.clone(),
@@ -511,21 +520,67 @@ fn a_close_delimited_body_without_a_checksum_is_not_reported_as_complete() {
     );
     let dir = tempfile::tempdir().unwrap();
     let err = pull_to(dir.path(), &s.url, None).unwrap_err();
-    assert!(
-        matches!(err, DownloadError::Unverified { got } if got == d.len() as u64),
-        "{err}"
-    );
+    assert!(matches!(err, DownloadError::Unverified { got: 0 }), "{err}");
     assert!(
         !dir.path().join("tiny.gguf").exists(),
         "not called downloaded"
     );
-    assert!(
-        dir.path().join("tiny.gguf.partial").exists(),
-        "the bytes are kept for a verified retry"
+    let partial = dir.path().join("tiny.gguf.partial");
+    assert!(partial.exists(), "the partial file is opened up front");
+    assert_eq!(
+        std::fs::metadata(&partial).unwrap().len(),
+        0,
+        "nothing was written before the refusal"
     );
     // the same body with a digest is verifiable and completes
     let path = pull_to(dir.path(), &s.url, Some(&hex(&d))).unwrap();
     assert_eq!(std::fs::read(path).unwrap(), d);
+}
+
+// covers S16-R004
+#[test]
+fn a_close_delimited_body_with_a_catalog_size_is_bounded_and_completes() {
+    let d = data();
+    let s = serve(
+        d.clone(),
+        Behaviour {
+            omit_length: true,
+            ..Behaviour::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = pull(
+        &Pull {
+            url: &s.url,
+            dir: dir.path(),
+            file_name: None,
+            sha256: None,
+            reserve_bytes: 0,
+            expected_size: Some(d.len() as u64),
+        },
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), d);
+}
+
+// covers S16-R004
+#[test]
+fn a_redirect_to_a_non_local_host_is_refused_and_not_followed() {
+    let d = data();
+    let s = serve(
+        d,
+        Behaviour {
+            redirect: Some("http://example.com/models/tiny.gguf"),
+            ..Behaviour::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let err = pull_to(dir.path(), &s.url, None).unwrap_err();
+    assert!(matches!(err, DownloadError::BadUrl(_)), "{err}");
+    assert!(err.to_string().contains("refused a redirect"), "{err}");
+    // one request only: the forbidden target was never contacted
+    assert_eq!(s.ranges.lock().unwrap().len(), 1);
 }
 
 // covers S16-R004
@@ -596,8 +651,8 @@ fn space_server_errors_and_concurrent_writers_are_reported() {
         .truncate(false)
         .open(dir.path().join("tiny.gguf.partial"))
         .unwrap();
-    // SAFETY: valid descriptor; flock has no memory effects.
     assert_eq!(
+        // SAFETY: valid descriptor; flock has no memory effects.
         unsafe {
             libc::flock(
                 std::os::fd::AsRawFd::as_raw_fd(&holder),
