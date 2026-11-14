@@ -209,46 +209,4 @@ impl IndexCache {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::selection;
-
-    #[test]
-    fn the_best_blocks_fill_the_budget_in_ascending_cell_order() {
-        // 4 complete blocks of 4 cells, a budget of 8 cells: the two highest scores win
-        let cells = selection(&[1.0, 5.0, 0.5, 3.0], 16, 4, 8);
-        assert_eq!(cells, vec![4, 5, 6, 7, 12, 13, 14, 15]);
-        // the incomplete tail (cells 12..15 here) is always visible and counts against the budget; the one cell left
-        // in the budget comes from the next-best block (block 0)
-        let cells = selection(&[1.0, 5.0, 0.5], 15, 4, 8);
-        assert_eq!(cells, vec![0, 4, 5, 6, 7, 12, 13, 14]);
-    }
-
-    #[test]
-    fn a_nan_score_never_displaces_a_finite_block() {
-        // with NaN compared as "equal" the sort order would be unspecified; it must sort last
-        let cells = selection(&[f32::NAN, 5.0, 0.5, 3.0], 16, 4, 8);
-        assert_eq!(cells, vec![4, 5, 6, 7, 12, 13, 14, 15]);
-        // all scores unusable: still deterministic (the lowest block indices)
-        let cells = selection(&[f32::NAN, f32::NAN], 8, 4, 4);
-        assert_eq!(cells, vec![0, 1, 2, 3]);
-        // an infinite score is a real score, and sorts above every finite one
-        let cells = selection(&[f32::INFINITY, 5.0], 8, 4, 4);
-        assert_eq!(cells, vec![0, 1, 2, 3]);
-        let cells = selection(&[f32::NEG_INFINITY, 5.0], 8, 4, 4);
-        assert_eq!(cells, vec![4, 5, 6, 7]);
-    }
-
-    #[test]
-    fn a_shape_outside_the_loader_cannot_panic() {
-        // `IndexHp::width` is saturating and the loader rejects these, but the function is public and is the host
-        // reference the device kernels are checked against
-        assert_eq!(selection(&[1.0, 2.0, 3.0], 15, 4, 2), vec![12, 13, 14]);
-        assert_eq!(
-            selection(&[1.0], 16, 4, 8),
-            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-        );
-        assert_eq!(selection(&[1.0], 4, 0, 4), vec![0, 1, 2, 3]);
-        assert!(selection(&[], 0, 4, 4).is_empty());
-    }
-}
+// `selection` is `strata_reference::qsa::selection` re-exported; its unit tests live with the implementation

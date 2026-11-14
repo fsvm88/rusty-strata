@@ -144,27 +144,7 @@ pub fn softmax_with_sink(x: &mut [f32], sink: f32) {
 
 /// In-place softmax (ggml: f32 exp, f64 sum, scale by `1/sum`).
 pub fn softmax(x: &mut [f32]) {
-    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    // llama.cpp's `ggml_vec_soft_max_f32`: full 8-element groups use the vector exp and their f32 horizontal sum is
-    // accumulated in double; the tail uses libm exp, also in double. Then `1.0/sum` (double) scales in f32.
-    let mut sum = 0f64;
-    let mut i = 0;
-    while i + 8 <= x.len() {
-        for j in 0..8 {
-            x[i + j] = expf_ggml(x[i + j] - max);
-        }
-        let v = &x[i..i + 8];
-        sum += f64::from(((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7])));
-        i += 8;
-    }
-    while i < x.len() {
-        let v = (x[i] - max).exp();
-        x[i] = v;
-        sum += f64::from(v);
-        i += 1;
-    }
-    let scale = (1.0 / sum) as f32;
-    for v in x.iter_mut() {
-        *v *= scale;
-    }
+    // The sink's logit is `-inf`: `max.max(sink)` is the same maximum, `exp(-inf - max)` is 0 (which leaves the
+    // double sum unchanged), and an empty slice still returns empty. One body keeps the two in step.
+    softmax_with_sink(x, f32::NEG_INFINITY);
 }

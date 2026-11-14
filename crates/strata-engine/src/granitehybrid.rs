@@ -23,6 +23,7 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, key_f,
     key_u, matrix,
 };
+use crate::model_support::seq_surface;
 use crate::moe::{
     DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
 };
@@ -30,9 +31,6 @@ use crate::moe_lm::{load_routed, tied_output};
 use crate::ops::{dot, rms_norm_weighted, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
-
-/// Prompt tokens per chunk of the batched forward.
-const BATCH_CHUNK: usize = 64;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "granitehybrid";
@@ -430,20 +428,19 @@ impl<'a> GraniteHybrid<'a> {
         self.new_state_with(KvFormat::F32)
     }
 
-    /// The (scaled) embedding row of `token`.
-    ///
-    /// # Errors
-    /// [`ModelError::BadToken`].
-    pub fn embed(&self, token: u32) -> Result<Vec<f32>, ModelError> {
-        if token as usize >= self.hp.n_vocab {
-            return Err(ModelError::BadToken(token));
-        }
-        let mut x = vec![0f32; self.hp.n_embd];
-        self.tok_embd.row_into(token as usize, &mut x);
-        if self.hp.embedding_scale != 0.0 {
-            x.iter_mut().for_each(|v| *v *= self.hp.embedding_scale);
-        }
-        Ok(x)
+    seq_surface!(tok = tok_embd, norm = output_norm, out = output, embed_mul = embedding_scale, logit_scale = logit_scale);
+
+    /// The width of one attention KV row (`n_head_kv * head_dim`).
+    #[must_use]
+    pub fn kv_row_width(&self) -> usize {
+        self.hp.n_head_kv * self.hp.head_dim
+    }
+
+    /// The recurrent state size of a Mamba2 layer: `(conv, state)` lengths.
+    #[must_use]
+    pub fn mamba_state_lens(&self) -> (usize, usize) {
+        let s: LinearState = self.shape.new_state();
+        (s.conv.len(), s.s.len())
     }
 
     fn attend(&self, il: usize, cache: &mut KvCache, cur: &[f32], pos: u32) -> Vec<f32> {
@@ -624,96 +621,6 @@ impl<'a> GraniteHybrid<'a> {
         Ok(x)
     }
 
-    /// The output norm and head on the residual `hidden` after the last layer.
-    ///
-    /// # Errors
-    /// [`ModelError::NonFinite`].
-    pub fn head(&self, hidden: &[f32]) -> Result<Vec<f32>, ModelError> {
-        let hp = &self.hp;
-        let mut cur = vec![0f32; hp.n_embd];
-        rms_norm_weighted(hidden, &self.output_norm, hp.eps, &mut cur);
-        let mut logits = vec![0f32; hp.n_vocab];
-        self.output.matvec(&cur, &mut logits);
-        if hp.logit_scale != 0.0 {
-            let inv = 1.0 / hp.logit_scale;
-            logits.iter_mut().for_each(|v| *v *= inv);
-        }
-        ensure_finite(&logits, hp.n_layer, "logits")?;
-        Ok(logits)
-    }
-
-    /// Runs one token through the model and returns the logits.
-    ///
-    /// # Errors
-    /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`].
-    pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
-        let x = self.embed(token)?;
-        let pos = st.pos;
-        let x = self.forward_layers(st, x, 0..self.hp.n_layer, pos)?;
-        let logits = self.head(&x)?;
-        st.pos += 1;
-        Ok(logits)
-    }
-
-    /// Runs `tokens` and returns the logits after the last one (token by token).
-    ///
-    /// # Errors
-    /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed); [`ModelError::NonFinite`].
-    pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.check_tokens(tokens)?;
-        // all but the last token in chunks (layer by layer, the routed experts batched), the last one for its logits
-        let (body, last) = tokens.split_at(tokens.len() - 1);
-        for chunk in body.chunks(BATCH_CHUNK) {
-            let mut xs = Vec::with_capacity(chunk.len() * self.hp.n_embd);
-            for &t in chunk {
-                xs.extend(self.embed(t)?);
-            }
-            let pos = st.pos;
-            self.forward_layers_batch(st, xs, 0..self.hp.n_layer, pos)?;
-            st.pos += chunk.len() as u32;
-        }
-        self.forward(st, last[0])
-    }
-
-    /// As [`Self::forward_batch`], returning the logits after every token, row after row.
-    ///
-    /// # Errors
-    /// As [`Self::forward_batch`].
-    pub fn forward_batch_all(
-        &self,
-        st: &mut SeqState,
-        tokens: &[u32],
-    ) -> Result<Vec<f32>, ModelError> {
-        self.check_tokens(tokens)?;
-        let mut out = Vec::with_capacity(tokens.len() * self.hp.n_vocab);
-        for &t in tokens {
-            out.extend(self.forward(st, t)?);
-        }
-        Ok(out)
-    }
-
-    fn check_tokens(&self, tokens: &[u32]) -> Result<(), ModelError> {
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= self.hp.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
-        Ok(())
-    }
-
-    /// The width of one attention KV row (`n_head_kv * head_dim`).
-    #[must_use]
-    pub fn kv_row_width(&self) -> usize {
-        self.hp.n_head_kv * self.hp.head_dim
-    }
-
-    /// The recurrent state size of a Mamba2 layer: `(conv, state)` lengths.
-    #[must_use]
-    pub fn mamba_state_lens(&self) -> (usize, usize) {
-        let s: LinearState = self.shape.new_state();
-        (s.conv.len(), s.s.len())
-    }
 }
 
 impl GraniteHparams {

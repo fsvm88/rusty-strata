@@ -22,6 +22,7 @@ pub mod mamba2;
 pub mod mixtral;
 pub mod model;
 pub mod model4;
+pub(crate) mod model_support;
 pub mod moe;
 mod moe_lm;
 pub mod mtp;
