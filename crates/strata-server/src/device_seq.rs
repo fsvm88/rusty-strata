@@ -668,6 +668,20 @@ mod tests {
         failed: bool,
         truncate_fails: bool,
         load_fails: bool,
+        slot_fails: bool,
+        prefill_fails: bool,
+        /// Fail the step whose input index (count of tokens fed so far) equals this.
+        fail_step_at: Option<usize>,
+        /// `step_residual` returns a residual row (`qwen4exp`).
+        residual: bool,
+        /// `lookup_drafts_ok` is false (a staged expert-cache engine).
+        no_lookup: bool,
+        lost: Option<bool>,
+        stats: Option<strata_engine::expert_plan::ExpertStats>,
+        derived: bool,
+        on_device: usize,
+        kv_device: u64,
+        kv_host: u64,
         truncated_to: Vec<usize>,
         prefill_calls: Vec<usize>,
         fed: Vec<u32>,
@@ -688,15 +702,51 @@ mod tests {
             MockErr(msg.into())
         }
         fn step(&mut self, token: u32) -> Result<Vec<f32>, MockErr> {
+            if self.fail_step_at == Some(self.fed.len()) {
+                self.failed = true;
+                return Err(MockErr("the device step failed".into()));
+            }
             self.history.push(token);
             self.fed.push(token);
             Ok(row(token))
         }
         fn prefill(&mut self, tokens: &[u32]) -> Result<(), MockErr> {
+            if self.prefill_fails {
+                self.failed = true;
+                return Err(MockErr("the prefill failed".into()));
+            }
             self.prefill_calls.push(tokens.len());
             self.history.extend_from_slice(tokens);
             self.fed.extend_from_slice(tokens);
             Ok(())
+        }
+        fn lookup_drafts_ok(&self) -> bool {
+            !self.no_lookup
+        }
+        fn has_residual(&self) -> bool {
+            self.residual
+        }
+        fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), MockErr> {
+            if !self.residual {
+                return Err(MockErr("no residual stream".into()));
+            }
+            let logits = self.step(token)?;
+            Ok((logits, vec![0.25; 4]))
+        }
+        fn device_lost(&self) -> Option<bool> {
+            self.lost
+        }
+        fn layers_on_device(&self) -> usize {
+            self.on_device
+        }
+        fn kv_usage(&self) -> KvUsage {
+            KvUsage {
+                device: (self.kv_device > 0).then_some(self.kv_device),
+                host: (self.kv_host > 0).then_some(self.kv_host),
+            }
+        }
+        fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
+            self.stats.take()
         }
         fn prefill_piece(&self) -> usize {
             self.piece
@@ -727,6 +777,9 @@ mod tests {
             Ok(())
         }
         fn slot_bytes(&self, _logits: &[f32]) -> Result<Vec<u8>, MockErr> {
+            if self.slot_fails {
+                return Err(MockErr("the state could not be read back".into()));
+            }
             Ok(self.history.iter().flat_map(|t| t.to_le_bytes()).collect())
         }
         fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), MockErr> {
@@ -750,20 +803,18 @@ mod tests {
         fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
             None
         }
-        fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
-            None
-        }
-        fn layers_on_device(&self) -> usize {
-            0
-        }
-        fn kv_usage(&self) -> KvUsage {
-            KvUsage::default()
+        fn expert_counts_derived(&self) -> bool {
+            self.derived
         }
     }
 
     struct Fixture {
         snapshots: Mutex<SnapshotCache>,
         subset: Mutex<Option<Arc<MtpSubsetHead>>>,
+        spec_draft: usize,
+        /// An MTP source whose head the mock does not provide (`mtp_model` is the default `None`): the request path's
+        /// MTP gating runs, but no drafter is loaded.
+        mtp: Option<&'static GgufSet>,
     }
 
     impl Fixture {
@@ -771,20 +822,33 @@ mod tests {
             Self {
                 snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
                 subset: Mutex::new(None),
+                spec_draft: 0,
+                mtp: None,
             }
         }
         fn ctx(&self) -> RequestCtx<'_> {
             RequestCtx {
                 stop: &[],
                 gumbel: false,
-                spec_draft: 0,
+                spec_draft: self.spec_draft,
                 spec_adaptive: false,
                 mtp_tuning: MtpTuning::default(),
-                mtp: None,
+                mtp: self
+                    .mtp
+                    .map(|set| MtpSource { set, draft_ids: None }),
                 mtp_subset: &self.subset,
                 snapshots: &self.snapshots,
             }
         }
+    }
+
+    /// A valid, empty GGUF set for the MTP-gating cases: the mock's `mtp_model` is `None`, so no tensor is read.
+    fn empty_set() -> &'static GgufSet {
+        static SET: std::sync::OnceLock<&'static GgufSet> = std::sync::OnceLock::new();
+        SET.get_or_init(|| {
+            let bytes = strata_gguf::writer::write_gguf(&[], &[], 32);
+            Box::leak(Box::new(GgufSet::from_bytes(bytes).expect("an empty GGUF set")))
+        })
     }
 
     fn request(ids: &[u32], max_new: usize, pin: Option<usize>) -> GenRequest {
@@ -931,5 +995,350 @@ mod tests {
         let (stats, _) = run(&fx, &mut fresh, &request(&ids, 1, None)).unwrap();
         assert_eq!(stats.cached_tokens, 5);
         assert_eq!(stats.steps.reused_checkpoint, Some(5));
+    }
+
+    /// Runs `req` with a cancel flag the callback can set, collecting the produced tokens.
+    fn run_cancel(
+        fx: &Fixture,
+        seq: &mut Mock,
+        req: &GenRequest,
+        on: &mut dyn FnMut(u32),
+    ) -> Result<GenStats, EngineError> {
+        let cancel = AtomicBool::new(false);
+        let mut steps = 0;
+        let mut on = |t: u32| {
+            on(t);
+            cancel.store(true, Ordering::Relaxed);
+        };
+        run_request(&fx.ctx(), seq, req, &cancel, &mut on, &mut steps)
+    }
+
+    #[test]
+    fn a_cancel_seen_before_the_first_piece_ends_the_request() {
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            piece: 2,
+            ..Mock::default()
+        };
+        let cancel = AtomicBool::new(true);
+        let mut out = Vec::new();
+        let mut steps = 0;
+        let stats = run_request(
+            &fx.ctx(),
+            &mut seq,
+            &request(&[1, 2, 3], 2, None),
+            &cancel,
+            &mut |t| out.push(t),
+            &mut steps,
+        )
+        .unwrap();
+        assert_eq!(stats.finish, Finish::Cancelled);
+        assert_eq!(stats.completion_tokens, 0);
+        assert!(out.is_empty());
+        assert!(seq.prefill_calls.is_empty());
+    }
+
+    #[test]
+    fn a_cancel_during_decode_keeps_the_tokens_already_produced() {
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            piece: usize::MAX,
+            ..Mock::default()
+        };
+        let mut out = Vec::new();
+        let stats = run_cancel(&fx, &mut seq, &request(&[1, 2, 3], 4, None), &mut |t| {
+            out.push(t)
+        })
+        .unwrap();
+        // the flag is set by the first callback: the loop's next check stops the request
+        assert_eq!(stats.finish, Finish::Cancelled);
+        assert_eq!(stats.completion_tokens, 1);
+        assert_eq!(out, [4]);
+    }
+
+    #[test]
+    fn lookup_drafts_verify_a_window_and_report_their_counts() {
+        let mut fx = Fixture::new();
+        fx.spec_draft = 1;
+        // the trigram [2, 3, 4] was followed by 5 earlier, so the drafter proposes 5 and the mock's own next
+        // token after 4 is 5 too
+        let mut seq = Mock {
+            piece: usize::MAX,
+            ..Mock::default()
+        };
+        let (stats, out) = run(&fx, &mut seq, &request(&[2, 3, 4, 5, 1, 2, 3], 2, None)).unwrap();
+        assert_eq!(out, [4, 5]);
+        assert_eq!(stats.draft_proposed, 1);
+        assert_eq!(stats.draft_accepted, 1);
+        assert_eq!(stats.steps.spec_rounds, Some(1));
+        assert_eq!(stats.steps.drafter, Some("lookup"));
+    }
+
+    #[test]
+    fn a_staged_engine_without_a_window_head_does_not_draft() {
+        let mut fx = Fixture::new();
+        fx.spec_draft = 1;
+        let mut seq = Mock {
+            piece: usize::MAX,
+            no_lookup: true,
+            ..Mock::default()
+        };
+        let (stats, out) = run(&fx, &mut seq, &request(&[2, 3, 4, 5, 1, 2, 3], 2, None)).unwrap();
+        assert_eq!(out, [4, 5]);
+        assert_eq!(stats.draft_proposed, 0);
+        assert_eq!(stats.draft_accepted, 0);
+        assert_eq!(stats.steps.spec_rounds, None);
+        assert_eq!(stats.steps.drafter, None);
+    }
+
+    #[test]
+    fn a_step_failure_during_the_prompt_is_the_backends_own_error() {
+        let fx = Fixture::new();
+        // the pin at 2 makes the second prompt token go through `step` (its logits are stored)
+        let mut seq = Mock {
+            piece: usize::MAX,
+            fail_step_at: Some(1),
+            ..Mock::default()
+        };
+        let e = run(&fx, &mut seq, &request(&[1, 2, 3, 4], 1, Some(2))).unwrap_err();
+        assert!(matches!(&e, EngineError::Failed(m) if m == "the device step failed"));
+        assert!(seq.failed);
+        assert_eq!(seq.history, [1]);
+    }
+
+    #[test]
+    fn a_prefill_piece_failure_is_returned_and_the_sequence_is_failed() {
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            piece: 2,
+            prefill_fails: true,
+            ..Mock::default()
+        };
+        let e = run(&fx, &mut seq, &request(&[1, 2, 3, 4, 5], 1, None)).unwrap_err();
+        assert!(matches!(&e, EngineError::Failed(m) if m == "the prefill failed"));
+        assert!(seq.failed);
+        assert!(seq.prefill_calls.is_empty());
+    }
+
+    #[test]
+    fn a_step_failure_during_decode_is_returned_after_the_tokens_produced() {
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            piece: usize::MAX,
+            fail_step_at: Some(3),
+            ..Mock::default()
+        };
+        let mut out = Vec::new();
+        let mut steps = 0;
+        let e = run_request(
+            &fx.ctx(),
+            &mut seq,
+            &request(&[1, 2, 3], 2, None),
+            &AtomicBool::new(false),
+            &mut |t| out.push(t),
+            &mut steps,
+        )
+        .unwrap_err();
+        assert!(matches!(&e, EngineError::Failed(m) if m == "the device step failed"));
+        assert_eq!(out, [4]); // the first token was sampled, then the feed after it failed
+        assert!(seq.failed);
+    }
+
+    #[test]
+    fn the_backend_statistics_reach_the_request_stats() {
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            piece: usize::MAX,
+            on_device: 7,
+            lost: Some(true),
+            derived: true,
+            kv_device: 11,
+            kv_host: 13,
+            stats: Some(strata_engine::expert_plan::ExpertStats {
+                hits: 2,
+                misses: 3,
+                read_bytes: 4,
+            }),
+            ..Mock::default()
+        };
+        let (stats, _) = run(&fx, &mut seq, &request(&[1, 2, 3], 1, None)).unwrap();
+        assert_eq!(stats.steps.layers_on_device, Some(7));
+        assert_eq!(stats.steps.device_lost, Some(true));
+        assert_eq!(stats.steps.expert_cache_hits, Some(2));
+        assert_eq!(stats.steps.expert_cache_misses, Some(3));
+        assert_eq!(stats.steps.expert_cache_read_bytes, Some(4));
+        assert!(stats.steps.expert_counts_derived);
+        assert_eq!(stats.steps.kv_device_bytes, Some(11));
+        assert_eq!(stats.steps.kv_host_bytes, Some(13));
+        assert_eq!(stats.steps.drafter, None);
+    }
+
+    #[test]
+    fn a_recurrent_reply_end_session_serves_a_longer_follow_up() {
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            recurrent: true,
+            piece: usize::MAX,
+            ..Mock::default()
+        };
+        run(&fx, &mut seq, &request(&[1, 2, 3], 2, None)).unwrap();
+        // the two decoded tokens are 4 and 5; only 4 was fed (the loop stops on the budget), so the saved state
+        // covers [1, 2, 3, 4]
+        let reply_end = seq.history.clone();
+        assert_eq!(reply_end, [1, 2, 3, 4]);
+        let mut next = reply_end.clone();
+        next.push(5);
+        let mut fresh = Mock {
+            recurrent: true,
+            piece: usize::MAX,
+            ..Mock::default()
+        };
+        let (stats, _) = run(&fx, &mut fresh, &request(&next, 1, None)).unwrap();
+        assert_eq!(stats.cached_tokens, 4);
+    }
+
+    #[test]
+    fn strata_checkpoint_false_saves_no_session_and_no_pin() {
+        let fx = Fixture::new();
+        let mut req = request(&[1, 2, 3, 4], 1, Some(3));
+        req.checkpoint = false;
+        let mut seq = Mock {
+            recurrent: true,
+            piece: 1,
+            ..Mock::default()
+        };
+        run(&fx, &mut seq, &req).unwrap();
+        assert!(fx.snapshots.lock().unwrap().best(&[1, 2, 3, 4]).is_none());
+        assert!(fx.snapshots.lock().unwrap().best(&seq.history).is_none());
+    }
+
+    #[test]
+    fn an_mtp_request_reuses_no_prefix_and_no_pin() {
+        let mut fx = Fixture::new();
+        fx.mtp = Some(empty_set());
+        fx.snapshots
+            .lock()
+            .unwrap()
+            .push(vec![1, 2], vec![1, 0, 0, 0, 2, 0, 0, 0], false);
+        let mut seq = Mock {
+            piece: usize::MAX,
+            history: vec![1, 2, 3],
+            ..Mock::default()
+        };
+        let (stats, _) = run(&fx, &mut seq, &request(&[1, 2, 3, 4], 1, Some(2))).unwrap();
+        // the draft head needs the residual of every prompt token: the sequence starts over
+        assert_eq!(stats.cached_tokens, 0);
+        assert_eq!(&seq.history[..4], &[1, 2, 3, 4]);
+        // no pin was saved: the only session is the one the test put there
+        assert_eq!(fx.snapshots.lock().unwrap().best(&[1, 2, 3, 4]).unwrap().0, 2);
+    }
+
+    #[test]
+    fn a_session_covering_the_whole_prompt_seeds_the_logits() {
+        let fx = Fixture::new();
+        let ids: [u32; 3] = [1, 2, 3];
+        let bytes: Vec<u8> = ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+        fx.snapshots
+            .lock()
+            .unwrap()
+            .push(ids.to_vec(), bytes, false);
+        let mut seq = Mock {
+            piece: usize::MAX,
+            ..Mock::default()
+        };
+        let (stats, out) = run(&fx, &mut seq, &request(&ids, 2, None)).unwrap();
+        assert_eq!(stats.cached_tokens, 3);
+        assert_eq!(stats.steps.reused_checkpoint, Some(0));
+        // nothing of the prompt was fed: the stored logits start the decode, whose first feed is its own token
+        assert_eq!(seq.fed, [4]);
+        assert_eq!(out, [4, 5]);
+    }
+
+    #[test]
+    fn the_decoder_adapter_feeds_a_window_and_keeps_the_last_row() {
+        let mut m = Mock::default();
+        let mut run = Run {
+            seq: &mut m,
+            err: None,
+        };
+        assert!(run.feed(&[]).is_err());
+        assert_eq!(run.feed(&[1, 2]).unwrap(), row(2));
+        assert_eq!(run.seq.last, row(2));
+        let rows = run.feed_all(&[3, 4]).unwrap();
+        assert_eq!(rows.len(), 2 * V);
+        assert_eq!(&rows[..V], row(3));
+        assert_eq!(&rows[V..], row(4));
+        assert_eq!(run.seq.last, row(4));
+        assert!(run.feed_all(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_decoder_adapter_delegates_and_returns_residuals() {
+        let mut m = Mock::default();
+        let mut run = Run {
+            seq: &mut m,
+            err: None,
+        };
+        let (logits, res) = run.feed_traced(&[1], false).unwrap();
+        assert_eq!(logits, row(1));
+        assert!(res.is_none());
+        let (rows, res) = run.feed_traced(&[1, 2], true).unwrap();
+        assert_eq!(rows.len(), 2 * V);
+        assert!(res.is_none());
+        // a `qwen4exp` sequence returns a residual row per token
+        run.seq.residual = true;
+        let (rows, res) = run.feed_traced(&[3, 4], true).unwrap();
+        assert_eq!(rows.len(), 2 * V);
+        assert_eq!(res.unwrap().len(), 8);
+        let (last, res) = run.feed_traced(&[5], false).unwrap();
+        assert_eq!(last, row(5));
+        assert_eq!(res.unwrap(), [0.25; 4]);
+    }
+
+    #[test]
+    fn the_decoder_adapter_checkpoints_and_restores_each_state_kind() {
+        // attention-only: a position rollback
+        let mut m = Mock {
+            history: vec![1, 2, 3],
+            last: row(3),
+            ..Mock::default()
+        };
+        let mut run = Run {
+            seq: &mut m,
+            err: None,
+        };
+        let ck = run.checkpoint();
+        assert!(matches!(ck, RunCheckpoint::Position(3)));
+        run.restore(&ck);
+        assert_eq!(run.seq.truncated_to, [3]);
+        run.seq.truncate_fails = true;
+        run.restore(&ck);
+        assert!(matches!(
+            run.feed(&[1]),
+            Err(ModelError::Unsupported(m)) if m == "an earlier device step failed"
+        ));
+        // recurrent: a state snapshot
+        let mut m = Mock {
+            recurrent: true,
+            history: vec![1, 2],
+            last: row(2),
+            ..Mock::default()
+        };
+        let mut run = Run {
+            seq: &mut m,
+            err: None,
+        };
+        let ck = run.checkpoint();
+        assert!(matches!(&ck, RunCheckpoint::Snapshot(Some(_))));
+        run.seq.history.clear();
+        run.restore(&ck);
+        assert_eq!(run.seq.history, [1, 2]);
+        assert_eq!(run.seq.last, row(2));
+        // a snapshot that could not be taken fails the restore
+        run.seq.slot_fails = true;
+        let ck = run.checkpoint();
+        assert!(matches!(&ck, RunCheckpoint::Snapshot(None)));
+        run.restore(&ck);
+        assert!(run.feed(&[1]).is_err());
     }
 }
