@@ -24,6 +24,9 @@ panic = "warn"
 unreachable = "warn"
 todo = "warn"
 unimplemented = "warn"
+# Every `unsafe` block must carry a `SAFETY:` comment (spec S11-R011); the allowlist in ai-docs/unsafe-allowlist.txt says
+# which files may contain `unsafe` at all.
+undocumented_unsafe_blocks = "warn"
 
 # Line tables keep backtraces and panic locations; full debuginfo is the bulk of the link time and of target/ (348 GB).
 [profile.dev]

@@ -342,8 +342,8 @@ impl Hip {
         if hd > 256 {
             return Err(HipError::Invalid(format!("head length {hd} over 256")));
         }
-        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
         let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
+        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
         check("qk_norm_rope_rows", unsafe {
             ffi::strata_hip_qk_norm_rope_rows(
                 x.ptr.cast(),
@@ -865,11 +865,11 @@ impl Hip {
                 "bucketed matvec over {n_in} inputs"
             )));
         }
-        // SAFETY: the caller sized `xd`/`xq` for the activation rows, `y` for `np` rows of `n_out`, and `w` for the
-        // experts of `per_expert` bytes; the tile table is the buffers `expert_tiles` allocated.
         // the expert table (ADR 0021 stage 1) when given: the kernels read each tile's expert bytes through it
         let eptrs: *const *const u8 =
             table.map_or(std::ptr::null(), |t| t.ptr.cast::<*const u8>().cast_const());
+        // SAFETY: the caller sized `xd`/`xq` for the activation rows, `y` for `np` rows of `n_out`, and `w` for the
+        // experts of `per_expert` bytes; the tile table is the buffers `expert_tiles` allocated.
         check("bucket_matvec", unsafe {
             ffi::strata_hip_bucket_matvec(
                 ty,
@@ -992,8 +992,8 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
-        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
         let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
+        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
         check("rope_rows", unsafe {
             ffi::strata_hip_rope_rows(
                 x.ptr.cast(),

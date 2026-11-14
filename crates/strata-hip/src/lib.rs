@@ -1499,8 +1499,8 @@ impl Hip {
         if hd > 256 {
             return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
         }
-        // SAFETY: each block reads `hd` values from `x`/`gain` and writes `out`.
         let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
+        // SAFETY: each block reads `hd` values from `x`/`gain` and writes `out`.
         check("qk_norm_rope", unsafe {
             ffi::strata_hip_qk_norm_rope(
                 x.ptr.cast(),
@@ -1541,8 +1541,8 @@ impl Hip {
         if !n_rot.is_multiple_of(2) {
             return Err(HipError::Invalid(format!("rotate length {n_rot} is odd")));
         }
-        // SAFETY: each block reads `hd` values and writes `hd` values.
         let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
+        // SAFETY: each block reads `hd` values and writes `hd` values.
         check("rope", unsafe {
             ffi::strata_hip_rope(
                 x.ptr.cast(),
