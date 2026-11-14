@@ -106,18 +106,39 @@ impl Server {
     /// `--set` on purpose: that is the override path in `cmd::serve`, and it must reach the real server.
     fn start(root: &tempfile::TempDir, model: &Path) -> Self {
         let port = free_port();
+        let args = [
+            "serve".to_owned(),
+            "--model".to_owned(),
+            model.display().to_string(),
+            "--name".to_owned(),
+            "smoke".to_owned(),
+            "--api-key".to_owned(),
+            "secret".to_owned(),
+            "--set".to_owned(),
+            format!("server.port={port}"),
+            "--set".to_owned(),
+            "model.context=192".to_owned(),
+        ];
+        let mut server = Self::spawn(root, port, &args);
+        server.wait_ready("smoke", 192);
+        server
+    }
+
+    /// As [`Self::start`], with every setting from a config file (the other resolution path in `cmd::serve`).
+    fn start_from_config(root: &tempfile::TempDir, config: &Path, port: u16) -> Self {
+        let args = [
+            "serve".to_owned(),
+            "--config".to_owned(),
+            config.display().to_string(),
+        ];
+        let mut server = Self::spawn(root, port, &args);
+        server.wait_ready("cfg", 192);
+        server
+    }
+
+    fn spawn(root: &tempfile::TempDir, port: u16, args: &[String]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_strata"))
-            .arg("serve")
-            .arg("--model")
-            .arg(model)
-            .arg("--name")
-            .arg("smoke")
-            .arg("--api-key")
-            .arg("secret")
-            .arg("--set")
-            .arg(format!("server.port={port}"))
-            .arg("--set")
-            .arg("model.context=192")
+            .args(args)
             .env("HOME", root.path().join("home"))
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("XDG_RUNTIME_DIR", root.path().join("run"))
@@ -136,27 +157,22 @@ impl Server {
             let _ = std::io::BufReader::new(stderr).read_to_string(&mut s);
             *sink.lock().unwrap() = s;
         });
-        let mut server = Self { child, port, log };
-        server.wait_ready();
-        server
+        Self { child, port, log }
     }
 
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
-    fn wait_ready(&mut self) {
+    fn wait_ready(&mut self, model: &str, context: u64) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(body) = get(&self.url("/health")) {
                 let v: Value = serde_json::from_str(&body).expect("health is JSON");
                 assert_eq!(v["service"], "strata", "{v}");
                 assert_eq!(v["status"], "ok", "{v}");
-                assert_eq!(v["model"], "smoke", "{v}");
-                assert_eq!(
-                    v["max_context"], 192,
-                    "the --set context reached the engine: {v}"
-                );
+                assert_eq!(v["model"], model, "{v}");
+                assert_eq!(v["max_context"], context, "{v}");
                 assert_eq!(v["api_key"], true, "{v}");
                 return;
             }
@@ -270,6 +286,28 @@ fn serve_starts_from_overrides_and_answers_an_authenticated_request() {
         answer["usage"]["prompt_tokens"].as_u64().unwrap_or(0) >= 1,
         "{answer}"
     );
+}
+
+// covers S13-R002 (the config file path of the resolution table)
+#[test]
+fn serve_reads_the_model_port_key_and_context_from_a_config_file() {
+    let root = tempfile::tempdir().unwrap();
+    let model = fixture(&root.path().join("models"));
+    let port = free_port();
+    let config = root.path().join("strata.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[model]\npath = {:?}\ncontext = 192\nname = \"cfg\"\n\n[server]\nport = {port}\napi_key = \"secret\"\n",
+            model.display().to_string()
+        ),
+    )
+    .unwrap();
+    let server = Server::start_from_config(&root, &config, port);
+    let (code, body) = get_auth(&server.url("/v1/models"), "secret").unwrap();
+    assert_eq!(code, 200, "{body}");
+    let answer = chat(server.port, "cfg");
+    assert_eq!(answer["model"], "cfg", "{answer}");
 }
 
 // A smoke check that the process is reachable through a plain TCP connect before the HTTP probes: a bind failure is
