@@ -28,10 +28,10 @@ use crate::model_support::{
     set_rope_scaling_fn,
 };
 use crate::moe::{
-    DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
+    DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with, swiglu,
 };
 use crate::moe_lm::{load_routed, tied_output};
-use crate::ops::{dot, rms_norm_weighted, silu_mul, softmax};
+use crate::ops::{dot, rms_norm_weighted, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
 
@@ -181,17 +181,6 @@ fn opt_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
     } else {
         Ok(0.0)
     }
-}
-
-fn swiglu(f: &DenseFfn<'_>, x: &[f32]) -> Vec<f32> {
-    let mut g = vec![0f32; f.gate.rows];
-    let mut u = vec![0f32; f.up.rows];
-    f.gate.matvec(x, &mut g);
-    f.up.matvec(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; f.down.rows];
-    f.down.matvec(&g, &mut out);
-    out
 }
 
 impl<'a> GraniteHybrid<'a> {

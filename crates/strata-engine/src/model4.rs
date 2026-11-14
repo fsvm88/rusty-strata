@@ -26,8 +26,8 @@ use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, check_layer_count, dim_add, dim_mul, ensure_finite,
     experts, f32_tensor, key_f, key_u, matrix, read_rope_sections,
 };
-use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::model_support::set_rope_scaling_fn;
+use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
 use crate::rope::{RopeScaling, Sections, read_rope_scaling};

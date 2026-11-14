@@ -17,8 +17,8 @@ use crate::blocks::{
 use crate::deltanet::{LinearShape, LinearState};
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
-use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::model_support::set_rope_scaling_fn;
+use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::rms_norm_weighted;
 use crate::rope::{RopeScaling, Sections, read_rope_scaling};
 

@@ -41,8 +41,8 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
 use crate::model_support::set_rope_scaling_fn;
+use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_pair_cos_sin};

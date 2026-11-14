@@ -23,11 +23,11 @@ use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, SeqState, Tracer, ensure_finite, experts, f32_tensor, matrix,
 };
+use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{
     MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
     moe_forward_batch_routed_probed_with, moe_forward_routed_with, moe_forward_with,
 };
-use crate::model_support::set_rope_scaling_fn;
 use crate::ops::{dot, rms_norm_weighted};
 use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;

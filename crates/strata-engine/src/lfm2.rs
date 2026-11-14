@@ -30,7 +30,8 @@ use crate::model_support::{
     check_expert_used, check_head_kv, check_positive, reject_zero, seq_surface, set_rope_scaling_fn,
 };
 use crate::moe::{
-    DenseFfn, ExpertSet, combine_slots, gather_rows, group_by_expert, scatter_rows, top_k,
+    DenseFfn, ExpertSet, combine_slots, gather_rows, group_by_expert, scatter_rows, swiglu,
+    swiglu_seq, top_k,
 };
 use crate::moe_lm::tied_output;
 use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
@@ -123,28 +124,6 @@ pub struct Lfm2Moe<'a> {
     output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
     rope_scaling: RopeScaling,
-}
-
-fn swiglu(f: &DenseFfn<'_>, x: &[f32]) -> Vec<f32> {
-    let mut g = vec![0f32; f.gate.rows];
-    let mut u = vec![0f32; f.up.rows];
-    f.gate.matvec(x, &mut g);
-    f.up.matvec(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; f.down.rows];
-    f.down.matvec(&g, &mut out);
-    out
-}
-
-fn swiglu_seq(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-    let mut g = vec![0f32; gate.rows];
-    let mut u = vec![0f32; up.rows];
-    gate.matvec(x, &mut g);
-    up.matvec(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; down.rows];
-    down.matvec(&g, &mut out);
-    out
 }
 
 impl<'a> Lfm2Moe<'a> {

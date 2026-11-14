@@ -28,8 +28,8 @@ use crate::model::{
     f32_tensor, key_f, key_u, matrix,
 };
 use crate::model_support::{check_expert_used, reject_zero, seq_surface_base, set_rope_scaling_fn};
-use crate::moe::{DenseFfn, ExpertSet, top_k};
-use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
+use crate::moe::{DenseFfn, ExpertSet, swiglu, swiglu_seq, top_k};
+use crate::ops::{rms_norm_weighted, sigmoid, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
 
@@ -176,28 +176,6 @@ fn per_layer_ints(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, Mode
             "{key} must be a per-layer array: it marks the delta-attention layers (0) and the MLA layers"
         ))),
     }
-}
-
-fn swiglu(f: &DenseFfn<'_>, x: &[f32]) -> Vec<f32> {
-    let mut g = vec![0f32; f.gate.rows];
-    let mut u = vec![0f32; f.up.rows];
-    f.gate.matvec(x, &mut g);
-    f.up.matvec(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; f.down.rows];
-    f.down.matvec(&g, &mut out);
-    out
-}
-
-fn swiglu_seq(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-    let mut g = vec![0f32; gate.rows];
-    let mut u = vec![0f32; up.rows];
-    gate.matvec_seq(x, &mut g);
-    up.matvec_seq(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; down.rows];
-    down.matvec_seq(&g, &mut out);
-    out
 }
 
 impl<'a> BailingMoe3<'a> {

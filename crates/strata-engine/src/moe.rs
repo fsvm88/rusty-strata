@@ -242,6 +242,38 @@ impl<'a> MoeWeights<'a> {
 /// Receives named intermediates (same names as llama.cpp's graph nodes, without the layer suffix).
 pub type MoeTrace<'t> = &'t mut dyn FnMut(&str, &[f32]);
 
+/// A dense SwiGLU FFN (`down(silu(gate x) * (up x))`) on one token: the `DenseFfn` of `bailingmoe3`,
+/// `granitehybrid` and `lfm2`, whose copies of this body were identical.
+pub(crate) fn swiglu(f: &DenseFfn<'_>, x: &[f32]) -> Vec<f32> {
+    let mut g = vec![0f32; f.gate.rows];
+    let mut u = vec![0f32; f.up.rows];
+    f.gate.matvec(x, &mut g);
+    f.up.matvec(x, &mut u);
+    silu_mul(&mut g, &u);
+    let mut out = vec![0f32; f.down.rows];
+    f.down.matvec(&g, &mut out);
+    out
+}
+
+/// [`swiglu`] for one routed expert on the calling thread: the caller already runs one task per expert, so a parallel
+/// region per matrix would cost more than the matrix itself. [`Matrix::matvec_seq`] gives every row the same value as
+/// [`Matrix::matvec`], bit for bit.
+pub(crate) fn swiglu_seq(
+    gate: &Matrix<'_>,
+    up: &Matrix<'_>,
+    down: &Matrix<'_>,
+    x: &[f32],
+) -> Vec<f32> {
+    let mut g = vec![0f32; gate.rows];
+    let mut u = vec![0f32; up.rows];
+    gate.matvec_seq(x, &mut g);
+    up.matvec_seq(x, &mut u);
+    silu_mul(&mut g, &u);
+    let mut out = vec![0f32; down.rows];
+    down.matvec_seq(&g, &mut out);
+    out
+}
+
 fn swiglu_ffn(
     gate: &Matrix,
     up: &Matrix,

@@ -45,8 +45,8 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
 use crate::model_support::set_rope_scaling_fn;
+use crate::moe::{ExpertSet, gather_rows, scatter_rows, swiglu_seq, top_k};
 use crate::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{
@@ -1532,16 +1532,5 @@ fn swiglu(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32]) -> V
     silu_mul(&mut g, &u);
     let mut out = vec![0f32; down.rows];
     down.matvec(&g, &mut out);
-    out
-}
-
-/// [`swiglu`] on the calling thread (one routed expert per rayon task).
-fn swiglu_seq(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-    let (mut g, mut u) = (vec![0f32; gate.rows], vec![0f32; up.rows]);
-    gate.matvec_seq(x, &mut g);
-    up.matvec_seq(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; down.rows];
-    down.matvec_seq(&g, &mut out);
     out
 }
