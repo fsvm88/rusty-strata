@@ -4616,7 +4616,14 @@ int strata_hip_mmvq_ids_f32(int ty, const void* weights, const float* x, int bro
 // Grouped experts for prompt chunks (ADR 0034, `iq_kernels.cu`).
 int strata_hip_grouped_supported(int ty) { return strata::kernels::iq_grouped_supported(ty) ? 1 : 0; }
 
-int strata_hip_group_max_tiles(int n_pairs, int experts) { return strata::kernels::iq_group_max_tiles(n_pairs, experts); }
+int strata_hip_group_max_tiles(int n_pairs, int experts) {
+    // A tile count sizes a host buffer. It is a capacity query, so `n_pairs` may exceed the 256 a single launch takes
+    // (a chunk buffer is sized for its row capacity); only a zero, negative or overflow-prone count is refused.
+    if (!val::within(n_pairs, 1, 65536) || !val::within(experts, 1, 512)) {
+        return 0;
+    }
+    return strata::kernels::iq_group_max_tiles(n_pairs, experts);
+}
 
 int strata_hip_group_build(const int32_t* ids, int n_pairs, int experts, int32_t* perm, void* tiles, int32_t* n_tiles, void* stream) {
     STRATA_REQUIRE(ids != nullptr && perm != nullptr && tiles != nullptr && n_tiles != nullptr, val::kNull);
