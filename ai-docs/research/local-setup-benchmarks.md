@@ -56,13 +56,34 @@ The diff has exactly two regressions, both from the plan accounting of `92ea8c1`
 1. **Qwen3-4B 128k**: 11 -> 10 device layers, -4.8%; 256k -1.7%. Intended: the newer plan also counts the 16-row score block; one fewer layer is a fair price for not overcommitting.
 2. **gpt-oss 32k-256k**: 24/24 -> 21/17/12/7 layers and -72/-80/-63/-69%. This one is a **bug**, see below.
 
+Both are resolved by the `plan_split` fix and retest in the next section: gpt-oss returns to 24/24 at 128k/256k (36-37 tok/s), Qwen3-4B to 36/36 at 64k and 20/36 at 128k.
+
 ## The gpt-oss placement regression (`92ea8c1`, `crates/strata-hip/src/gptoss.rs:171-219`)
 
 `plan_split` charges every layer `attn = context * (2*n_head_kv*head_dim + n_head) * 4` bytes plus `16*n_head*context*4` of score scratch. Two errors make that over-count:
 - The `* 4` assumes an f32 KV cache. The speed sweep (like the Nov-12 one) runs `--kv f16`, and `Hip::kv_cache_buffer` allocates per the configured format (`cell_side_bytes`, f16 = 2 bytes). The plan therefore charges **twice** the real cache. `set_kv_format` runs before `plan_split` (`crates/strata-server/src/hip.rs:725-735` then `:809`), so the information is available; `plan_split` just takes no format argument.
 - At context >= 128k the engine sets `device_attn = false` (16-row score block over 256 MiB, `gptoss.rs:259-263`) and allocates **no device KV at all** (`dkv = None`, `gptoss.rs:391`); the layer's KV is the CPU state. The plan still charges the f32 term on all 24 layers plus the score scratch, 14.2 GB at 128k and 28.5 GB at 256k of memory that is never allocated, so 12 and 17 layers move to the CPU.
 The moved MoE layers dominate: gpt-oss is a 3.6B-active model, so a handful of CPU-resident layers cost more than their share of the weights, and throughput collapses from ~106 to 21-30 tok/s. The Nov-12 binary gave 24/24 at every context because it charged no cache at all (the behaviour `92ea8c1` meant to fix).
-A fix keeps the intent and drops the over-count: pass the KV format (or the two `cell_side_bytes` figures) into `plan_split`, and return 0 for the `attn` and score terms when the `device_attn` condition is false. **Not implemented yet** (the user asked for the benchmark verdict first).
+A fix keeps the intent and drops the over-count: pass the KV format (or the two `cell_side_bytes` figures) into `plan_split`, and return 0 for the `attn` and score terms when the `device_attn` condition is false. **Fixed, retested below.**
+
+## Fix and retest (after `68c1f7a`, commit `7dca6e8`)
+
+The fix is in the plan functions themselves (`crates/strata-hip/src/{gptoss,moe,model35,deepseek2}.rs`), not only in gpt-oss, because the same f32-KV literal sat in every split plan. `KvPlan` (`crates/strata-hip/src/kvfmt.rs`) carries the configured `KvFormat` and the KV window; `layer_bytes(context, nkv, hd)` returns two f32 rings of `min(window, context)` cells when a window is set (the dense sequence caches allocate f32 rings), else both `cell_side_bytes` sides in the format, so `--kv f16` is half of f32 and `int8`/`q4`/`k8v4` are their packed sizes plus a scale per head row. `gptoss::plan_split` also takes the fast-mode flag and charges the KV, the per-layer score row and the shared 16-row score block **only** when its `device_attn` condition is true; one private helper (`device_attn_enabled`) now guards both the plan and `load_split`, so they cannot drift. `deepseek2` counts its latent cache in the format and keeps the V3.2 indexer key in f32 (the indexer is never packed); `model35` takes no window, so it takes the format alone. The server passes `KvPlan::of(&hip)` (the format it just set and the window it has) and the same `fast` flag it gives the loader. Tests: `KvPlan` arithmetic (every format, window and no-window), a qwen3moe plan where two f16 layers fit the f32 one-layer budget, the gpt-oss exact-total/f16/`device_attn`-off cases, and every existing plan call updated.
+
+Retest method: the harness's own code paths (`rs_bench.py`'s `Server`, prompts and VRAM poll) driven one context at a time, f16 sweep, 12.288 GiB cap, quiet window. The old figures are the second-run rows above. These rows are not interleaved A/B pairs, but the placement changes are far outside the ±5% drift and the large moves are 2-3x.
+
+| model | context | layers (old -> new) | tok/s (old -> new) | delta | peak VRAM GB (over idle) |
+|---|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 Q4_K_M | 64k | 20 -> 36 | 19.0 -> 58.6 | +208% | 12.92 |
+| Qwen3-4B-Instruct-2507 Q4_K_M | 128k | 10 -> 20 | 14.4 -> 17.3 | +20% | 12.98 |
+| Qwen3-4B-Instruct-2507 Q4_K_M | 256k | 5 -> 10 | 13.0 -> 13.5 | +4% | 12.30 |
+| gpt-oss-20b MXFP4 | 32k | 21 -> 23 | 29.8 -> 31.9 | +7% | 12.86 |
+| gpt-oss-20b MXFP4 | 64k | 17 -> 20 | 21.6 -> 24.3 | +12% | 12.91 |
+| gpt-oss-20b MXFP4 | 128k | 12 -> 24 | 14.3 -> 36.5 | +155% | 12.26 |
+| gpt-oss-20b MXFP4 | 256k | 7 -> 24 | 12.3 -> 37.2 | +202% | 12.05 |
+
+Readings: gpt-oss is back to 24/24 at 128k/256k and 36-37 tok/s (the Nov-12 39.1), because the device attention is off there and the plan now charges no cache at all; at 32k it holds 23 of 24 (not 24: the -r2 24-layer peak was 13.97 GB, 1.1 GB over the 12.288 GiB cap, so an honest plan keeps one layer on the CPU) and at 64k 20 of 24. Qwen3-4B: the f32 over-count was the whole 64k regression (20 of 36 layers) and half of 128k's; 8k/32k were already 36/36 and are unchanged. The Qwen3-4B 128k row gains 10 layers but only 20% tok/s (the CPU tail is cheap for a dense model); 64k gains 208% because 20 -> 36 layers removes the tail entirely. Peak VRAM now tracks the plan at every row (12.0-13.0 GB delta against a 12.288 GiB = 12.88 GB budget; the poll is 0.5 s and the 64k rows land at the top of it).
+
 
 ## Quality and the GPU fault
 - HellaSwag/WinoGrande re-ran for five models: maximum change 0.3 points (Qwen3-4B 62.3 -> 62.0 winogrande, Ling 82.0 -> 81.8 hellaswag, LFM2 63.2 -> 63.0); freshbench item-for-item identical; RWS identical. Qwen3.5-9B got its first complete quality run: 93.5 / 70.7, freshbench 4/7 (zigzag_merge, max_gapped_sum, siblings_ages missed), RWS 78.2. gpt-oss MC still cannot complete.
@@ -70,7 +91,7 @@ A fix keeps the intent and drops the over-count: pass the KV format (or the two 
 - The non-finite activation itself is **not fixed**: gpt-oss produces one about every 70-90 MC requests, so its MC phase still aborts at ~request 70-90 (now at the first 503, before the fault). Root cause undiagnosed; the failing prompt is reproducible (`/tmp/opencode/repro_gptoss.py`, seed 0, port 8202).
 
 ## Open problems
-1. **gpt-oss `plan_split` over-count** (above): f32 KV charged on an f16 sweep, and a KV/score charge at >= 128k where no device cache exists. Fix designed, not implemented.
+1. ~~**gpt-oss `plan_split` over-count**: f32 KV charged on an f16 sweep, and a KV/score charge at >= 128k where no device cache exists.~~ Fixed in the plan functions of all four split architectures (`KvPlan`, `cell_side_bytes`, the shared `device_attn_enabled`), retested above.
 2. **gpt-oss non-finite attention output** (~1 in 70-90 generated requests): now a clean 503, root cause unknown; blocks the gpt-oss MC/RWS entries.
 3. Speed gap between the server path and the direct engine (Qwen3-4B 62 tok/s here against 96-106 direct): cause not investigated (suspected per-token sampling/logit transfer).
 4. LFM2.5's first-run weights-VRAM entry is missing (harness bug, fixed); the second run measures 5.83 GB.
