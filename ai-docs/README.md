@@ -120,6 +120,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - [../tools/analysis/](../tools/analysis/): GGUF inspection helpers (`gguf_dump.py`, `gguf_get.py`, `census.py`, `verify_geom.py`)
 - [../tools/](../tools/): table and corpus generators (`gen_tables.py`, `gen_unicode_tables.py`)
 - [../scripts/ci.sh](../scripts/ci.sh): the single CI entry point (fmt, clippy `-D warnings`, tests, spec coverage)
+- [../scripts/real-files.sh](../scripts/real-files.sh): the ignored real-file suite (llama.cpp oracles, CPU-vs-device bit identity, slot round trips) with the model variables; `list` prints the groups, `REAL_FILES_STRICT=1` fails on a skip
 
 ## Testdata (`../testdata/`)
 
