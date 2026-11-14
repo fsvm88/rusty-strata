@@ -132,6 +132,12 @@ const CHUNK: usize = crate::mat::CHUNK_ROWS;
 
 /// A non-owning view of `bytes` bytes at `at` bytes into `b`.
 fn view_bytes(b: &Buffer, at: usize, bytes: usize) -> std::mem::ManuallyDrop<Buffer> {
+    // the byte-view equivalent of `chunk::view`'s check: a mismatched range would read past the allocation
+    debug_assert!(
+        at.saturating_add(bytes) <= b.bytes(),
+        "a view of {bytes} bytes at {at} past the {} bytes of the buffer",
+        b.bytes()
+    );
     Buffer::borrowed(
         (b.address() + at) as *mut std::os::raw::c_void,
         bytes,

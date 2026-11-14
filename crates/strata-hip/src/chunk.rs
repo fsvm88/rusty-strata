@@ -88,9 +88,32 @@ pub(crate) fn mm_rows(
 
 /// A non-owning view of `n` f32 values at `at` values into `b`.
 pub(crate) fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
+    // every caller computes `at`/`n` from the model's shape; a mismatch would read another allocation's memory, so the
+    // device test suite checks the arithmetic where it is cheap to check (tests run with debug assertions on)
+    debug_assert!(
+        at.saturating_add(n).saturating_mul(4) <= b.bytes(),
+        "a view of {n} f32 at {at} past the {} bytes of the buffer",
+        b.bytes()
+    );
     Buffer::borrowed(
         (b.address() + at * 4) as *mut std::os::raw::c_void,
         n * 4,
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "past the")]
+    fn a_view_past_the_allocation_is_caught() {
+        // a borrowed host buffer needs no device: `view` only does arithmetic on the address and the size
+        let vals = [0f32; 8];
+        let b = Buffer::borrowed(vals.as_ptr().cast_mut().cast(), 32, true);
+        // 4 + 8 values do not fit 8
+        let _ = view(&b, 4, 8);
+    }
 }
