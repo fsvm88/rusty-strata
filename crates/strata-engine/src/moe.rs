@@ -326,6 +326,10 @@ fn run_expert_seq(r: &RoutedMoe, e: usize, x: &[f32]) -> ExpertRun {
 /// way (`matvec_seq` is `matvec` without the region).
 fn run_experts(r: &RoutedMoe, ids: &[usize], x: &[f32]) -> Vec<ExpertRun> {
     use rayon::prelude::*;
+    // a `RoutedMoe` built by hand may have no experts: `gate.get(0)` used to index an empty set
+    if ids.is_empty() || r.router.rows == 0 {
+        return Vec::new();
+    }
     let bytes =
         r.gate.get(0).stored_bytes() + r.up.get(0).stored_bytes() + r.down.get(0).stored_bytes();
     if ids.len() >= 2 && bytes <= EXPERT_TASK_MAX_BYTES {

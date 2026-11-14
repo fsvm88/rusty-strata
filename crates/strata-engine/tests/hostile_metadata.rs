@@ -114,6 +114,32 @@ fn absurd_qwen4exp_indexer_budgets_are_errors() {
         |set| Qwen4Exp::load(set).map(drop),
         "below rope.dimension_count",
     );
+    // the indexer's query width is `head_count * key_length`: computed before any tensor shape could bound it
+    refused(
+        "qwen4-qsa-width",
+        &common::tiny_qwen4_qsa_with(
+            5,
+            &[
+                ("attention.indexer.head_count", Value::U64(1 << 33)),
+                ("attention.indexer.key_length", Value::U64(1 << 32)),
+            ],
+        ),
+        |set| Qwen4Exp::load(set).map(drop),
+        "overflows",
+    );
+    // a present `compress_ratios` array must describe every layer; a short one silently made layers dense
+    refused(
+        "qwen4-ratios-short",
+        &common::tiny_qwen4_qsa_with(
+            5,
+            &[(
+                "attention.compress_ratios",
+                Value::Array(vec![Value::U64(4), Value::U64(4)]),
+            )],
+        ),
+        |set| Qwen4Exp::load(set).map(drop),
+        "block_count entries",
+    );
 }
 
 // covers S17-R003

@@ -196,6 +196,15 @@ impl<'a> Lfm2Moe<'a> {
             Some(k) => k,
             None => n_embd.checked_div(n_head).unwrap_or(0),
         };
+        // the whole head is rotated (the engine has no partial-rotary path): a declared smaller width would silently
+        // run a different rotation than the file describes
+        if let Some(n) = opt_u(set, &p("rope.dimension_count"))?
+            && n != head_dim
+        {
+            return Err(ModelError::Hparam(format!(
+                "rope.dimension_count {n} must equal attention.key_length {head_dim} (the whole head is rotated)"
+            )));
+        }
         if matches!(
             set.get(&p("expert_feed_forward_length")),
             Some(Value::Array(_))

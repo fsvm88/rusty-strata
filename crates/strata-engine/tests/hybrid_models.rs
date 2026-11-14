@@ -282,6 +282,11 @@ fn lfm2moe_loads_batches_and_resumes_from_a_slot() {
         ("shortconv.l_cache", Value::U32(1), "l_cache"),
         ("expert_gating_func", Value::U32(4), "expert_gating_func"),
         ("expert_used_count", Value::U32(9), "expert_used_count"),
+        (
+            "rope.dimension_count",
+            Value::U32(4),
+            "whole head is rotated",
+        ),
     ] {
         with_bytes(&tiny_lfm2moe_with(7, &[(k, v)]), |set| {
             let e = Lfm2Moe::load(set).err().unwrap().to_string();

@@ -126,8 +126,10 @@ impl<'a> Dspark<'a> {
                 .ok_or_else(|| ModelError::Tensor("markov_w1.weight".into()))? as usize;
         let mask_token = set
             .get_u64("tokenizer.ggml.mask_token_id")
-            .ok_or_else(|| ModelError::Key("tokenizer.ggml.mask_token_id".into()))?
-            as u32;
+            .ok_or_else(|| ModelError::Key("tokenizer.ggml.mask_token_id".into()))?;
+        // an id above u32 used to truncate to a *different valid* token and pass the vocabulary check
+        let mask_token = u32::try_from(mask_token)
+            .map_err(|_| ModelError::Hparam("tokenizer.ggml.mask_token_id is above u32".into()))?;
         if mask_token as usize >= th.n_vocab {
             return Err(ModelError::Hparam(
                 "tokenizer.ggml.mask_token_id is outside the vocabulary".into(),

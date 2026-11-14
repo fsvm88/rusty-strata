@@ -155,6 +155,20 @@ impl Hp4 {
         {
             return bad("attention.indexer.head_count and key_length must be positive");
         }
+        // the indexer query projection is `head_count * key_length` wide: a hostile pair was multiplied at load, before
+        // any tensor shape could bound it (a debug panic, a wrapped width in release)
+        if let Some((heads, dim, _)) = self.index {
+            dim_mul(
+                "attention.indexer.head_count * attention.indexer.key_length",
+                heads,
+                dim,
+            )?;
+        }
+        // a present `compress_ratios` must have one entry per layer: a short array silently made its missing layers
+        // dense while the file still declared an indexer (S04-R001)
+        if !self.ratios.is_empty() && self.ratios.len() != self.n_layer {
+            return bad("attention.compress_ratios must have block_count entries");
+        }
         // the QSA indexer rotates the trailing `rope.dimension_count` elements of each head; a head shorter than that
         // indexes past it in `rope_text_with_scaling` on the first completed block (deepseek4 has the same check)
         if let Some((_, dim, _)) = self.index
@@ -476,7 +490,15 @@ impl<'a> Qwen4Exp<'a> {
             Some(Value::Array(a)) if a.len() >= n_layer => a
                 .iter()
                 .take(n_layer)
-                .map(|v| matches!(v, Value::Bool(true)))
+                .map(|v| match v {
+                    // an integer-encoded array (0/1) is a common spelling; a non-bool element used to mean "dense"
+                    Value::Bool(b) => *b,
+                    Value::U32(n) => *n != 0,
+                    Value::I32(n) => *n != 0,
+                    Value::U64(n) => *n != 0,
+                    Value::I64(n) => *n != 0,
+                    _ => false,
+                })
                 .collect(),
             _ => (0..n_layer).map(|i| (i + 1) % interval != 0).collect(),
         };
@@ -1231,7 +1253,8 @@ impl<'a> Qwen4Exp<'a> {
     /// token-by-token feeding.
     ///
     /// # Errors
-    /// As [`Self::forward_batch`]; on error the state is untouched and nothing is returned.
+    /// As [`Self::forward_batch`]; on error the state is unspecified (layers that already ran stay advanced) and
+    /// nothing is returned.
     pub fn forward_batch_all_residuals(
         &self,
         st: &mut SeqState4,
@@ -1246,7 +1269,8 @@ impl<'a> Qwen4Exp<'a> {
     /// token (S06-R015). Used by prompt prefill of the MTP drafter, which needs every row but only the last logits.
     ///
     /// # Errors
-    /// As [`Self::forward_batch`]; on error the state is untouched and nothing is returned.
+    /// As [`Self::forward_batch`]; on error the state is unspecified (layers that already ran stay advanced) and
+    /// nothing is returned.
     pub fn forward_batch_residuals(
         &self,
         st: &mut SeqState4,
