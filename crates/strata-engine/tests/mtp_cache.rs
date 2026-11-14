@@ -1,7 +1,7 @@
 //! MTP draft cache: rollback to a position (S06-R017), front-only catch-up (S06-R014), and cell ordering errors.
 #![allow(missing_docs)]
 
-mod common;
+use strata_testkit as common;
 
 use common::{MtpFixture, tiny_mtp_file, tiny_qwen4_file};
 use strata_engine::model::ModelError;

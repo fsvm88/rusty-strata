@@ -2,7 +2,7 @@
 //! Synthetic fixtures only: a tiny qwen4exp model, a tiny qwen35moe model, a sibling draft file, and a qwen4exp model
 //! whose own tensors include `mtp.*`.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{
     MtpFixture, tiny_model_file, tiny_mtp_file, tiny_qwen4_embedded_file, tiny_qwen4_file,

@@ -1,6 +1,6 @@
 //! Behaviour of the qwen4exp engine on a tiny random model: loading, determinism, state independence.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::model4::Qwen4Exp;

@@ -3,7 +3,7 @@
 //! its own RMS, matrix product, RoPE, GQA attention with its own K/V history, router, SwiGLU and hyper-connections.
 #![allow(missing_docs)]
 
-mod common;
+use strata_testkit as common;
 
 use common::{MtpFixture, tiny_mtp_file, tiny_qwen4_file};
 use strata_engine::model4::Qwen4Exp;

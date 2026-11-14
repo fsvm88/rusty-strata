@@ -5,7 +5,7 @@
 //! tokenizer, `context_length` and `rope.dimension_sections`) and are not committed. Their SHA-256 is in the headers, so
 //! the test fails if the generator changes without the fixture being regenerated (tools/oracle/README.md).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;

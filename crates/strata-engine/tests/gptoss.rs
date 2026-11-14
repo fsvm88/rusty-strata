@@ -1,7 +1,7 @@
 //! `gpt-oss` (spec S17e) on a tiny random model: hyperparameters and their defaults, tensor binding, unsupported features,
 //! the sliding-window pattern, chunk invariance, checkpoint and restore, KV formats, MXFP4 experts, and the routing rule.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{GptOssOpts, N_VOCAB};
 use strata_engine::attention::KvFormat;

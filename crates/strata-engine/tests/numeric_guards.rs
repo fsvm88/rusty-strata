@@ -1,7 +1,7 @@
 //! S11-R012: a NaN in the weights stops the request with an error naming the layer; it never becomes garbage text
 //! or a panic.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::model::{ModelError, Qwen35Moe};

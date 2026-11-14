@@ -2,7 +2,7 @@
 //! llama.cpp accepts and refuses malformed ones with a typed `ModelError::Hparam`.
 // covers S04-R021
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::N_VOCAB;
 use strata_engine::model::{ModelError, Qwen35Moe};

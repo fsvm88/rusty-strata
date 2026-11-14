@@ -1,10 +1,10 @@
 //! `qwen3moe` (spec S17b) on a tiny random model: hyperparameters, tensor binding, unsupported features, chunk
 //! invariance, checkpoint and restore, KV formats, quantised weights.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_engine::{self, PROMPT, meta, with_bytes};
-use common::moe_trio::{self, impl_engine};
+use common::moe_trio;
 use common::{N_VOCAB, Qwen3Opts};
 use strata_engine::model::ModelError;
 use strata_engine::qwen3moe::{Qwen3Moe, Qwen3MoeHparams};
@@ -20,8 +20,6 @@ impl moe_trio::Arch for Qwen3MoeArch {
         Qwen3Moe::load(set)
     }
 }
-
-impl_engine!(Qwen3Moe);
 
 /// The error text of loading `opts`, panicking if the load succeeds.
 fn load_error(opts: &Qwen3Opts) -> String {

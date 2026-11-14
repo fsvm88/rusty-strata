@@ -2,12 +2,11 @@
 #![allow(dead_code, missing_docs)]
 
 pub mod check;
+/// The engine's own fixture writers (oracle-pinned, width 64), shared through `strata-testkit`.
+#[allow(unused_imports)]
+pub use strata_testkit as engine_fx;
 /// The synthetic GGUF writers (ADR 0026 stage 1: neutral, they name `GgmlType`, not `WeightKind`).
-#[path = "../../../strata-engine/tests/common/device/mod.rs"]
-pub mod device;
-/// The engine's own fixture writers (oracle-pinned, width 64), compiled into this test crate unchanged.
-#[path = "../../../strata-engine/tests/common/mod.rs"]
-pub mod engine_fx;
+pub use strata_testkit::device;
 pub mod hybrid;
 pub mod layer35_run;
 pub mod layer4_run;

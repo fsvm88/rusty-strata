@@ -1,6 +1,6 @@
 //! S10: prefix cache policy and warm-vs-cold exactness.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::model::Qwen35Moe;
 use strata_engine::prefix_cache::{PrefixCache, Role, eviction_victim};

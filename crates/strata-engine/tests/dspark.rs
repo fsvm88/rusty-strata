@@ -1,7 +1,7 @@
 //! The DSpark drafter (spec S25) on a tiny random target and drafter: the binding refusals (R001), the context window (R003), the block forward
 //! and the Markov and confidence heads (R004, R005). Structure only: there is no llama.cpp oracle for the drafter (see S25).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{DSPARK_RANK, DsparkOpts, N_VOCAB};
 use strata_engine::deepseek4::{Deepseek4, Dspark, DsparkState};

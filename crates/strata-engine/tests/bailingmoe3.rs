@@ -1,7 +1,7 @@
 //! `bailingmoe3` (spec S17-R010) on a tiny random model: the hyperparameters and layer kinds, a batch read equal to feeding the
 //! tokens one at a time, a session slot that resumes bit for bit, the checkpoint rollback, and the named refusals.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_engine::with_bytes;
 use common::tiny_bailingmoe3_with;

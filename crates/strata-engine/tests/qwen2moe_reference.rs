@@ -3,10 +3,10 @@
 //! with the QKV biases, NEOX RoPE without a norm, grouped causal attention with its own K/V history, a softmax router whose
 //! selected weights are not renormalised, SwiGLU experts, and the sigmoid-gated shared expert.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::Qwen2Opts;
-use common::moe_trio::{self, Arch, Bias, Graph, ModelError, Reference, TOL, impl_engine};
+use common::moe_trio::{self, Arch, Bias, Graph, ModelError, Reference, TOL};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_gguf::GgufSet;
 
@@ -34,8 +34,6 @@ impl Reference for Qwen2MoeArch {
         shared_expert: true,
     };
 }
-
-impl_engine!(Qwen2Moe);
 
 /// Engine logits (fed token by token) against the reference, row by row, within `tol` relative to the reference value.
 fn compare(bytes: &[u8], tag: &str, tol: f64) -> f64 {

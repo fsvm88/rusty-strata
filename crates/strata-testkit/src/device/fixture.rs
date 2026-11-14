@@ -1,5 +1,5 @@
 //! Synthetic GGUF files of the three G3b families (spec S19-R056), written with the tensor names and layouts of the
-//! engine's fixture writers (`strata-engine/tests/common/mod.rs`). Those writers fix the width at 64, too narrow for the
+//! engine's fixture writers (`strata-testkit`'s `tiny_model_impl`). Those writers fix the width at 64, too narrow for the
 //! 256-value K-quant blocks, and their bytes are pinned by the engine's oracles, so this writer takes the shape as a
 //! parameter instead. Random block payloads are valid for every kind: the f16 scales are set small by hand (`d` at the
 //! start of the block, at its end for Q6_K, in the top nibbles of the `sc` words for IQ1_M), scaled per kind so the

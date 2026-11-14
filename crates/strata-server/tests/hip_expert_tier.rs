@@ -15,8 +15,7 @@ use strata_engine::expert_plan::{Profile, plan_swaps};
 use strata_server::engine::{Engine, GenRequest, GenStats};
 use strata_server::hip::{HipEngine, HipLoadError, HipTier};
 
-#[path = "../../strata-engine/tests/common/device/mod.rs"]
-mod device;
+use strata_testkit::device;
 
 use common::generation::request_default;
 use common::meta::sized_tokenizer_meta;

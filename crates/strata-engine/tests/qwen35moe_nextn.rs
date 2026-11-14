@@ -3,8 +3,7 @@
 //! (queue item Q0b; before the fix the load failed with `missing tensor blk.40.attn_qkv.weight`).
 #![allow(missing_docs)]
 
-#[path = "common/device/mod.rs"]
-mod device;
+use strata_testkit::device;
 
 use device::qwen4::Kinds4;
 use device::qwen35::{Cfg35, write};

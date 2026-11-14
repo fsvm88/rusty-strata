@@ -3,10 +3,9 @@
 //! tokenizer is the gpt2 test vocabulary of the other fixtures.
 #![allow(missing_docs)]
 
-// the tiny random Deepseek2 fixture from the engine tests (included from its file, not copied; tokenizer keys added
-// through its `meta` hook)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod engine_common;
+// the tiny random Deepseek2 fixture from the shared test crate (`strata-testkit`), with tokenizer keys added
+// through its `meta` hook.
+use strata_testkit as engine_common;
 
 mod common;
 use std::path::{Path, PathBuf};

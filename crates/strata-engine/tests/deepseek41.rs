@@ -1,7 +1,7 @@
 //! DeepSeek V4.1 (`deepseek41`, spec S17i) on a tiny random model: hyperparameters, tensor binding, unsupported features, chunk
 //! invariance, checkpoint and restore, the rows each layer keeps, the n-gram history and session files.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{Deepseek41Opts, N_VOCAB};
 use strata_engine::attention::KvFormat;

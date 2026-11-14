@@ -1,7 +1,8 @@
 //! Shared harness of the three CPU MoE oracle tests (`mixtral`, `qwen2moe`, `qwen3moe`).
 //!
-//! Each arch test file declares its engine adapter ([`Arch`], through `impl_engine!`) and its reference switches
-//! ([`Graph`], through [`Reference`]), then calls the checks here. The f64 reference ([`Ref`]) is written from the
+//! Each arch test file declares its engine adapter ([`Arch`]) and its reference switches ([`Graph`], through
+//! [`Reference`]), then calls the checks here. The [`Engine`] forwarding impls are in this crate (the orphan rule: the
+//! trait and the engine's model aliases are now foreign to the test binary). The f64 reference ([`Ref`]) is written from the
 //! formulas of the arch specs, not from the engine's code: it shares only the GGUF reader and the dequantiser with the
 //! engine. Its own RMS norm, matrix products, RoPE, grouped causal attention with its own K/V history, router, experts,
 //! optional shared expert and output head. The test functions, their spec ids, their attributes and the fixture builders
@@ -85,7 +86,8 @@ pub trait Reference {
     const GRAPH: Graph;
 }
 
-/// What the harness reads from a loaded engine model. [`impl_engine!`] implements it for each arch's alias.
+/// What the harness reads from a loaded engine model. `impl_engine!` implements it for each arch's alias (see the
+/// forwarding impls below).
 pub trait Engine {
     /// Layers.
     fn n_layer(&self) -> usize;
@@ -116,70 +118,72 @@ pub trait Engine {
 }
 
 /// Implements [`Engine`] for one arch's model alias (`$model`, e.g. `Mixtral`) by forwarding to the engine's own methods.
-/// Not every test binary that includes this module invokes it, hence the allow.
-#[allow(unused_macros)]
 macro_rules! impl_engine {
     ($model:ident) => {
-        impl $crate::common::moe_trio::Engine for $model<'_> {
+        impl $crate::moe_trio::Engine for $model<'_> {
             fn n_layer(&self) -> usize {
                 self.hp.n_layer
             }
-            fn new_state(&self) -> $crate::common::moe_trio::SeqState {
+            fn new_state(&self) -> $crate::moe_trio::SeqState {
                 self.new_state()
             }
-            fn new_state_f32(&self) -> $crate::common::moe_trio::SeqState {
+            fn new_state_f32(&self) -> $crate::moe_trio::SeqState {
                 self.new_state_with(strata_engine::attention::KvFormat::F32)
             }
             fn new_state_with(
                 &self,
                 kv: strata_engine::attention::KvFormat,
-            ) -> $crate::common::moe_trio::SeqState {
+            ) -> $crate::moe_trio::SeqState {
                 self.new_state_with(kv)
             }
             fn forward_batch(
                 &self,
-                st: &mut $crate::common::moe_trio::SeqState,
+                st: &mut $crate::moe_trio::SeqState,
                 tokens: &[u32],
-            ) -> Result<Vec<f32>, $crate::common::moe_trio::ModelError> {
+            ) -> Result<Vec<f32>, $crate::moe_trio::ModelError> {
                 self.forward_batch(st, tokens)
             }
             fn forward(
                 &self,
-                st: &mut $crate::common::moe_trio::SeqState,
+                st: &mut $crate::moe_trio::SeqState,
                 token: u32,
-            ) -> Result<Vec<f32>, $crate::common::moe_trio::ModelError> {
+            ) -> Result<Vec<f32>, $crate::moe_trio::ModelError> {
                 self.forward(st, token)
             }
             fn forward_batch_all(
                 &self,
-                st: &mut $crate::common::moe_trio::SeqState,
+                st: &mut $crate::moe_trio::SeqState,
                 tokens: &[u32],
-            ) -> Result<Vec<f32>, $crate::common::moe_trio::ModelError> {
+            ) -> Result<Vec<f32>, $crate::moe_trio::ModelError> {
                 self.forward_batch_all(st, tokens)
             }
-            fn embed(&self, token: u32) -> Result<Vec<f32>, $crate::common::moe_trio::ModelError> {
+            fn embed(&self, token: u32) -> Result<Vec<f32>, $crate::moe_trio::ModelError> {
                 self.embed(token)
             }
             fn forward_layers(
                 &self,
-                st: &mut $crate::common::moe_trio::SeqState,
+                st: &mut $crate::moe_trio::SeqState,
                 hidden: Vec<f32>,
                 layers: std::ops::Range<usize>,
                 pos: u32,
-            ) -> Result<Vec<f32>, $crate::common::moe_trio::ModelError> {
+            ) -> Result<Vec<f32>, $crate::moe_trio::ModelError> {
                 self.forward_layers(st, hidden, layers, pos)
             }
-            fn head(
-                &self,
-                hidden: &[f32],
-            ) -> Result<Vec<f32>, $crate::common::moe_trio::ModelError> {
+            fn head(&self, hidden: &[f32]) -> Result<Vec<f32>, $crate::moe_trio::ModelError> {
                 self.head(hidden)
             }
         }
     };
 }
-#[allow(unused_imports)]
-pub(crate) use impl_engine;
+
+use strata_engine::mixtral::Mixtral;
+use strata_engine::qwen2moe::Qwen2Moe;
+use strata_engine::qwen3moe::Qwen3Moe;
+
+// The trait lives in this crate, so the impls must too (the orphan rule): one per arch alias the tests drive.
+impl_engine!(Mixtral);
+impl_engine!(Qwen2Moe);
+impl_engine!(Qwen3Moe);
 
 /// A tensor as f64 values, row-major with the innermost GGUF dim as the row length, and its dims.
 pub fn tensor(set: &GgufSet, name: &str) -> (Vec<f64>, Vec<u64>) {

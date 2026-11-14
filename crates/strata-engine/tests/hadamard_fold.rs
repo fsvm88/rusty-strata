@@ -4,7 +4,7 @@
 //! transform to the activations. Also: the registry refuses folded files for every other architecture, and malformed
 //! metadata is a named error.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_engine::with_bytes;
 use common::tiny_qwen35_dense_parts;

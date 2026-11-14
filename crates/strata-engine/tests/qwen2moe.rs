@@ -1,10 +1,10 @@
 //! `qwen2moe` (spec S17c) on a tiny random model: hyperparameters and fallbacks, tensor binding, unsupported features,
 //! optional biases, chunk invariance, checkpoint and restore, KV formats, quantised weights, and the unnormalised router.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_engine::{self, meta, with_bytes};
-use common::moe_trio::{self, impl_engine};
+use common::moe_trio;
 use common::{N_VOCAB, Qwen2Opts};
 use strata_engine::arch::Arch;
 use strata_engine::linear::Matrix;
@@ -26,8 +26,6 @@ impl moe_trio::Arch for Qwen2MoeArch {
         Qwen2Moe::load(set)
     }
 }
-
-impl_engine!(Qwen2Moe);
 
 /// The error text of loading `opts`, panicking if the load succeeds.
 fn load_error(opts: &Qwen2Opts) -> String {

@@ -1,7 +1,7 @@
 //! S07-R008: sequence states are independent. Two states of one model, advanced in turns or on two threads, give
 //! the same logits as each one run alone; a checkpoint restored on one leaves the other alone.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::model::Qwen35Moe;
 use strata_engine::model4::Qwen4Exp;

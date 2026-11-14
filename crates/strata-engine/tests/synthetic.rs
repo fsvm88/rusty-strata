@@ -1,6 +1,6 @@
 //! Engine behaviour on a tiny random qwen35moe model: determinism and chunk invariance (S09-R001, S07-R001).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::model::Qwen35Moe;

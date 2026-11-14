@@ -1,6 +1,6 @@
 //! S07-R004/R007: compact KV storage really is smaller, stays close to f32, and survives slot files.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, KvStore, attend};
 use strata_engine::model::Qwen35Moe;

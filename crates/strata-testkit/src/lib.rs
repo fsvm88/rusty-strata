@@ -1,6 +1,20 @@
-//! A tiny random `qwen35moe` model written as a real GGUF file (hermetic engine tests).
+//! Hermetic fixtures and oracle helpers shared by the integration tests of every crate: tiny random models written as
+//! real GGUF files (starting with `qwen35moe`), the MoE oracle harness, and the device-backend fixture writers.
+//!
+//! This is a test-only crate (`publish = false`, never a dependency of a shipped binary). It exists so the fixtures are
+//! compiled once instead of being `#[path]`-included and recompiled by every integration-test binary.
 #![allow(dead_code, missing_docs)]
+// The crate is test-only, but the CI panic-policy step compiles the workspace's libs (`--lib --bins`); its helpers
+// panic on purpose (fixture invariants, test-side `unwrap`s), so the panic family is allowed here by construction.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable
+)]
 
+pub mod device;
+pub mod experts;
 pub mod moe_engine;
 pub mod moe_trio;
 pub mod oracle;

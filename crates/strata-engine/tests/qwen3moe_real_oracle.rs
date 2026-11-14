@@ -18,9 +18,9 @@
 //! to the token-by-token read (S09-R001). The comparison is relative, against the row's own scale, because a 30B MoE's
 //! logits are large (hundreds) and an absolute bound would be meaningless; the top-1 token must agree on every row.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
-use common::moe_trio::{self, Arch, ModelError, impl_engine};
+use common::moe_trio::{self, Arch, ModelError};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 
@@ -33,8 +33,6 @@ impl Arch for Qwen3MoeArch {
         Qwen3Moe::load(set)
     }
 }
-
-impl_engine!(Qwen3Moe);
 
 // covers S17b-R010
 #[test]

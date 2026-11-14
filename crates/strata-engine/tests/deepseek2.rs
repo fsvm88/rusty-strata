@@ -1,7 +1,7 @@
 //! DeepSeek V2/V3 (`deepseek2`, spec S17f) on a tiny random model: hyperparameters, tensor binding, unsupported features, the
 //! routing rules (groups, bias, normalisation, scale), chunk invariance, checkpoint and restore, KV formats and the cache layout.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{Deepseek2Opts, N_VOCAB};
 use strata_engine::attention::KvFormat;

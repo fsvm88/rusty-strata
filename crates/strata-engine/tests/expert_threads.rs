@@ -4,8 +4,7 @@
 //! `strata_engine::threads::init_global_pool` at serve start.
 #![allow(missing_docs)]
 
-#[path = "common/experts.rs"]
-mod experts;
+use strata_testkit::experts;
 
 use experts::{Dims, Rng, random_layer, random_matrix, weights};
 use strata_engine::linear::Matrix;

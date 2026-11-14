@@ -1,6 +1,6 @@
 //! S06-R030: the prompt-lookup drafter, and rollback of sequence state (S06-R004).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::model::Qwen35Moe;
 use strata_engine::model4::Qwen4Exp;

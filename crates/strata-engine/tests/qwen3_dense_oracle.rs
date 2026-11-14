@@ -5,10 +5,10 @@
 //! if the generator changes without the fixture being regenerated (tools/oracle/README.md, section 2: the same recipe as
 //! `qwen3moe`, with `write_oracle_gguf` of this file).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::Qwen3Opts;
-use common::moe_trio::{self, Fixture, ModelError, impl_engine};
+use common::moe_trio::{self, Fixture, ModelError};
 use sha2::{Digest, Sha256};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
@@ -35,8 +35,6 @@ impl moe_trio::Arch for Qwen3DenseArch {
         Qwen3Moe::load(set)
     }
 }
-
-impl_engine!(Qwen3Moe);
 
 fn bytes_for(seed: u64, quantised: bool) -> Vec<u8> {
     common::tiny_qwen3_dense_opts(

@@ -3,7 +3,7 @@
 //! oracle outputs are committed in `testdata/oracle/qwen35_dense_synth_{f32,q8_f32}.txt` with provenance headers; the GGUFs
 //! are regenerated here (not committed) and their SHA-256 is in the headers (tools/oracle/README.md, sections 2 and 3).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;

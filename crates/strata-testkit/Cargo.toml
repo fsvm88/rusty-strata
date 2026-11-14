@@ -1,0 +1,15 @@
+[package]
+name = "strata-testkit"
+version = "0.0.0"
+description = "Hermetic test fixtures and oracle helpers shared by the integration tests (dev-only, never shipped)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+strata-engine = { path = "../strata-engine" }
+strata-gguf = { path = "../strata-gguf" }
+
+[lints]
+workspace = true

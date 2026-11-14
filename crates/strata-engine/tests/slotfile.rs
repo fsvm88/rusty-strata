@@ -1,6 +1,6 @@
 //! S10-R004/R006: session snapshots as files.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::Qwen35Moe;

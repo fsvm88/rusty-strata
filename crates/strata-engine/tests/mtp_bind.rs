@@ -1,7 +1,7 @@
 //! Binder tests of the MTP draft layer (spec S06-R010, S06-R011): names, shapes, architecture, optional indexer.
 #![allow(missing_docs)]
 
-mod common;
+use strata_testkit as common;
 
 use common::{MtpFixture, tiny_mtp_file, tiny_qwen4_file};
 use strata_engine::model::ModelError;

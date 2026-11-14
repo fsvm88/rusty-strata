@@ -3,8 +3,7 @@
 #![allow(missing_docs)]
 
 // the tiny random qwen4exp fixture from the engine tests (same fixture as prefill_chunk.rs)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+use strata_testkit as common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

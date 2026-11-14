@@ -3,7 +3,7 @@
 //! This is the small contract from `check_tokens`; the per-architecture fixtures made the negative paths easy to miss,
 //! and the pass-9 coverage run showed them untested in the newer models.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::bailingmoe3::BailingMoe3;

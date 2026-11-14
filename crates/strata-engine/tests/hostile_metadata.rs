@@ -1,7 +1,7 @@
 //! Hostile GGUF hyperparameters that reach an unchecked product, subtraction or index in a load path (S17-R003,
 //! S04-R001): every case must be a typed load error, never a panic or a wrapped dimension.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{Deepseek2Opts, Deepseek4Opts, Deepseek41Opts, GptOssOpts, MoeOpts};
 use strata_engine::bailingmoe3::BailingMoe3;

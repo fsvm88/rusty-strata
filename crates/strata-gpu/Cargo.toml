@@ -19,6 +19,7 @@ strata-reference = { path = "../strata-reference" }
 rayon = "1.10.0"
 serde_json = { version = "1.0.140", features = ["preserve_order"] }
 strata-template = { path = "../strata-template" }
+strata-testkit = { path = "../strata-testkit" }
 strata-tok = { path = "../strata-tok" }
 
 [lints]

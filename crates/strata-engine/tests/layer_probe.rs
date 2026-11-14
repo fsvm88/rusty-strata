@@ -1,7 +1,7 @@
 //! The per-layer probes of `qwen2moe` and `mixtral` (S19-R083 (a) needs them): each probe must reproduce the engine's
 //! own layer bit for bit, and report the same routes the traced forward does. Synthetic tiny files (`common`), no GPU.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::mixtral::Mixtral;

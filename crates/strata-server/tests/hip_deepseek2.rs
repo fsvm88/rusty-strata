@@ -3,8 +3,7 @@
 #![cfg(feature = "hip")]
 #![allow(missing_docs)]
 
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod engine_common;
+use strata_testkit as engine_common;
 
 mod common;
 use std::path::PathBuf;

@@ -1,7 +1,7 @@
 //! `granitehybrid` and `nemotron_h_moe` (spec S17-R011) on tiny random models: hyperparameters and layer kinds, a batch read
 //! equal to feeding the tokens one at a time, a session slot that resumes bit for bit, and the named refusals.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_engine::with_bytes;
 use common::{tiny_granitehybrid_with, tiny_nemotron_h_with};

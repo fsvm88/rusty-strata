@@ -2,10 +2,9 @@
 //! the out-of-memory retry at half size (S09-R006).
 #![allow(missing_docs)]
 
-// the tiny random qwen4exp fixture from the engine tests (included from its file, not copied; tokenizer keys added
-// through its `extra` hook)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod engine_common;
+// the tiny random qwen4exp fixture from the shared test crate (`strata-testkit`), with tokenizer keys added
+// through its `extra` hook.
+use strata_testkit as engine_common;
 
 mod common;
 use std::path::{Path, PathBuf};

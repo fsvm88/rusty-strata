@@ -1,8 +1,7 @@
 //! S23-R019..R025: the per-request records file, end to end through the router and the CPU synthetic engine.
 #![allow(missing_docs)]
 
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+use strata_testkit as common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

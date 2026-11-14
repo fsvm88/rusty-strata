@@ -4,8 +4,7 @@
 
 #![allow(missing_docs)]
 
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+use strata_testkit as common;
 
 #[path = "common/mod.rs"]
 mod hip_common;

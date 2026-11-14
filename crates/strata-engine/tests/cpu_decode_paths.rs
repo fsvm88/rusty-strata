@@ -3,8 +3,7 @@
 //! batch path and across worker counts, with the trace calls in the order a one-expert-at-a-time loop makes them.
 #![allow(missing_docs)]
 
-#[path = "common/experts.rs"]
-mod experts;
+use strata_testkit::experts;
 
 use experts::{ALL_TYPES, Dims, Rng, random_layer, random_matrix, weights};
 use strata_engine::linear::Matrix;

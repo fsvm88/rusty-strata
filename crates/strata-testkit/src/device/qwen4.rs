@@ -1,5 +1,5 @@
 //! Synthetic qwen4exp GGUF files for the device layer tests (spec S19-R093). The tensor names, dims and metadata keys are
-//! the engine's fixture (`strata-engine/tests/common/mod.rs`, `tiny_qwen4_impl`), copied here because strata-gpu cannot
+//! the engine's fixture (`tiny_qwen4_impl` in this crate), copied here because strata-gpu cannot
 //! import engine test code. What differs: the width is 256 (so every K-quant block fits), the projections, experts and
 //! shared experts take the quantised kinds of the real pack (`Cfg4::kinds`), the hyper-connection and SSM 16-bit
 //! tensors are BF16 or F16 (`Cfg4::half`), and the layers alternate linear and full attention (`interval = 2`).

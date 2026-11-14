@@ -2,8 +2,7 @@
 #![allow(missing_docs)]
 
 // the tiny random qwen4exp fixture from the engine tests, as in prefill_chunk.rs
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+use strata_testkit as common;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;

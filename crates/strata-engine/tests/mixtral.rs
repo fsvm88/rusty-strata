@@ -2,10 +2,10 @@
 //! binding, unsupported features, optional QKV biases, chunk invariance, checkpoint and restore, KV formats, quantised
 //! weights, and the renormalised router.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_engine::{self, meta, with_bytes};
-use common::moe_trio::{self, impl_engine};
+use common::moe_trio;
 use common::{MixtralOpts, N_VOCAB};
 use strata_engine::arch::{Arch, ArchError};
 use strata_engine::linear::Matrix;
@@ -24,8 +24,6 @@ impl moe_trio::Arch for MixtralArch {
         Mixtral::load(set)
     }
 }
-
-impl_engine!(Mixtral);
 
 /// The error text of loading `opts`, panicking if the load succeeds.
 fn load_error(opts: &MixtralOpts) -> String {

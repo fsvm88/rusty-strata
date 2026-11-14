@@ -3,7 +3,7 @@
 //! for bit, as `forward`, for every split `K` and over a whole stream, so the KV caches of both halves stay consistent.
 // covers S19-R061
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use std::ops::Range;
 

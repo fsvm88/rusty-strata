@@ -3,7 +3,7 @@
 //! each architecture's own tests; this file mutates the wire format itself, repairing the SHA-256 after each edit so the
 //! parser (not the checksum) is what refuses the file.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use sha2::{Digest, Sha256};
 use strata_engine::lfm2::Lfm2Moe;

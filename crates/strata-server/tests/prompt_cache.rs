@@ -3,9 +3,8 @@
 //! `message_boundary_test.cpp` selector cases ported one by one.
 #![allow(missing_docs)]
 
-// the tiny qwen4exp fixture from the engine tests (included from its file, not copied)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod engine_common;
+// the tiny qwen4exp fixture from the shared test crate (`strata-testkit`)
+use strata_testkit as engine_common;
 
 mod common;
 use std::path::{Path, PathBuf};

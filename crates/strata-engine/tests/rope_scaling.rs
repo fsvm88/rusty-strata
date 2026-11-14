@@ -2,7 +2,7 @@
 //! the flag/config resolution, the interactions (imrope sections, the NORM pairing) and the end-to-end invariant
 //! that `none` is bit-identical to the pre-S20 engine.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{Qwen3Opts, tiny_qwen3moe_bytes, tiny_qwen3moe_opts};
 use strata_engine::qwen3moe::Qwen3Moe;

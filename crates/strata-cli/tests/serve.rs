@@ -3,9 +3,8 @@
 //! server on a free port with a tiny synthetic model and serves one chat request.
 #![allow(missing_docs)]
 
-// the tiny random Mixtral fixture from the engine tests (included from its file, not copied)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+// the tiny random Mixtral fixture from the shared test crate (`strata-testkit`)
+use strata_testkit as common;
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};

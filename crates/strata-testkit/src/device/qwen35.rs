@@ -1,5 +1,5 @@
 //! Synthetic qwen35moe GGUF files for the device layer tests (spec S19-R098). The tensor names, dims and metadata keys are
-//! the engine's fixture (`strata-engine/tests/common/mod.rs`, `tiny_model_impl`), copied here because strata-gpu cannot
+//! the engine's fixture (`tiny_model_impl` in this crate), copied here because strata-gpu cannot
 //! import engine test code, at width 256 so that every K-quant block fits. The projections, experts and shared experts
 //! take the quantised kinds of the real pack (`Kinds4`, shared with the qwen4exp builder); `ssm_alpha` and `ssm_beta`
 //! are BF16 or F16 (`Cfg35::half`), as the real pack stores them; the router is F32 unless a refusal test changes it

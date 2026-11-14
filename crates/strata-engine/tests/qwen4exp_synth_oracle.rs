@@ -6,7 +6,7 @@
 //! plus the keys llama.cpp's loader requires) and are not committed. Their SHA-256 is in the headers, so a changed
 //! generator fails the test until the fixture is regenerated (tools/oracle/README.md).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;

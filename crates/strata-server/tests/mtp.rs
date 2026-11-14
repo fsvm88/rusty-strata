@@ -3,8 +3,7 @@
 #![allow(missing_docs)]
 
 // the synthetic engine fixtures (tiny qwen4exp and qwen35moe models, MTP draft files)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+use strata_testkit as common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

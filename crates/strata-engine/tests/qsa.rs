@@ -1,6 +1,6 @@
 //! QSA (spec S04-R060/R061): the indexer's cell selection and the sparse layer on the tiny qwen4exp model.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::linear::Matrix;
 use strata_engine::model4::Qwen4Exp;

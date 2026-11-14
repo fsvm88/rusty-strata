@@ -1,6 +1,6 @@
 //! The main model's residual streams, exposed for the MTP draft layer (S06-R015).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::GgufSet;

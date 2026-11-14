@@ -17,6 +17,8 @@ thiserror = "2.0.12"
 [dev-dependencies]
 # the tokenizer for the real-file end-to-end tests (`qwen35moe_real.rs`); no cycle: `strata-tok` depends on `strata-gguf`
 strata-tok = { path = "../strata-tok" }
+# the hermetic fixtures and oracle helpers shared by the integration tests (compiled once, not per test binary)
+strata-testkit = { path = "../strata-testkit" }
 
 [lints]
 workspace = true

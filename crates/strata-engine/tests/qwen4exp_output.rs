@@ -1,6 +1,6 @@
 //! S04-R070: the output projection of the qwen4exp reference graph.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::{GgmlType, GgufSet};

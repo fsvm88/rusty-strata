@@ -6,8 +6,7 @@ use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
 use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0};
 use strata_gguf::{GgmlType, dequantize_row};
 
-#[path = "common/experts.rs"]
-mod experts;
+use strata_testkit::experts;
 
 struct Rng(u64);
 impl Rng {

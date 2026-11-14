@@ -3,8 +3,7 @@
 //! per-token `moe_forward` bit for bit.
 #![allow(missing_docs)]
 
-#[path = "common/experts.rs"]
-mod experts;
+use strata_testkit::experts;
 
 use std::collections::BTreeMap;
 

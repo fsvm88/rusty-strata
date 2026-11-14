@@ -2,10 +2,9 @@
 //! `CpuEngine::with_rope_scaling` (the flags/config path) overrides them.
 #![allow(missing_docs)]
 
-// the tiny random qwen3moe fixture from the engine tests (included from its file, not copied; tokenizer keys added
-// through its `extra` hook)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod engine_common;
+// the tiny random qwen3moe fixture from the shared test crate (`strata-testkit`), with tokenizer keys added
+// through its `extra` hook.
+use strata_testkit as engine_common;
 
 mod common;
 use std::path::{Path, PathBuf};

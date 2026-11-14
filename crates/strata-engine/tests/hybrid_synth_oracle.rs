@@ -4,7 +4,7 @@
 //! needs: a tokenizer) and are not committed. Their SHA-256 is in the headers, so a test fails if a generator changes
 //! without its fixture being regenerated (tools/oracle/README.md, section 3).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;

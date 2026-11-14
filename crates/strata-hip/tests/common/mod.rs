@@ -74,11 +74,10 @@ pub fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-/// The synthetic GGUF writers and their generator (ADR 0026 stage 1: neutral, shared with strata-gpu's tests).
-#[path = "../../../strata-engine/tests/common/device/mod.rs"]
-pub mod device;
 #[allow(unused_imports)]
 pub use device::{Rng, kquant_rows};
+/// The synthetic GGUF writers and their generator (ADR 0026 stage 1: neutral, shared with strata-gpu's tests).
+pub use strata_testkit::device;
 
 pub fn hip_or_skip_device_named(test: &str) -> Option<Hip> {
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {

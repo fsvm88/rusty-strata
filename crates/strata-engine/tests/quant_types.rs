@@ -2,8 +2,7 @@
 //! product path (integer kernel or dequantise-then-dot); any other ggml id is a typed error naming the id.
 #![allow(missing_docs)]
 
-#[path = "common/experts.rs"]
-mod experts;
+use strata_testkit::experts;
 
 use experts::{Dims, Layer, Rng, random_layer, weights};
 use strata_engine::linear::Matrix;

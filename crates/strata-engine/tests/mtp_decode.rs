@@ -5,7 +5,7 @@
 //! drafter's proposal with a known wrong token and every other one with the true continuation. The MTP drafter still
 //! builds and trims its own cache on every call; only the drafts the decode loop sees are chosen.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{MtpFixture, N_VOCAB, tiny_mtp_file, tiny_qwen4_file};
 use strata_engine::model::ModelError;

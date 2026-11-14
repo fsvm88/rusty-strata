@@ -11,8 +11,7 @@ use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest};
 use strata_server::hip::{HipEngine, HipOptions};
 
-#[path = "../../strata-engine/tests/common/device/mod.rs"]
-mod device;
+use strata_testkit::device;
 
 use common::generation::request_default;
 use common::meta::sized_tokenizer_meta;

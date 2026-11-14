@@ -2,7 +2,7 @@
 //! with a dense SwiGLU FFN in every layer, the layer plan says so, a chunk read is bit-identical to feeding the tokens one at
 //! a time (S09-R001), checkpoint and restore roll the state back, and the MoE paths still refuse what they must.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_engine::with_bytes;
 use common::{Qwen3Opts, tiny_qwen3_dense_opts, tiny_qwen35_dense_bytes};

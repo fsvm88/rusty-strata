@@ -5,7 +5,7 @@
 //! regenerated (tools/oracle/README.md, section 12). 300 tokens are decoded in one batch and the logits at 55 listed positions are
 //! compared: the compressed blocks only appear after 4 (the 4-ratio layers) and 128 (the 128-ratio layers) positions.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_trio::Fixture;
 use common::oracle::{Case, check_logits_at, lcg_tokens};

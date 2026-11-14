@@ -4,7 +4,7 @@
 //! the header, so the test fails if the generator changes without the fixture being regenerated (tools/oracle/README.md,
 //! section 3). Nine tokens against a window of 4 exercise the sliding-window mask on three layers.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;

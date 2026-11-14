@@ -5,7 +5,7 @@
 //! `tools/oracle/dump_tensors` for the prompt ids 760,6511,314,9338,369 (see tools/README.md). Run with `--release`.
 #![allow(missing_docs)]
 
-mod common;
+use strata_testkit as common;
 
 use common::oracle::{DUMP_PROMPT as PROMPT, read_dump, rel_l2};
 use std::collections::HashMap;

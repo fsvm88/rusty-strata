@@ -2,9 +2,8 @@
 //! work, and a scaled `generate` run reaches the engine.
 #![allow(missing_docs)]
 
-// the tiny random qwen3moe fixture from the engine tests (included from its file, not copied)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+// the tiny random qwen3moe fixture from the shared test crate (`strata-testkit`)
+use strata_testkit as common;
 
 use std::process::Command;
 

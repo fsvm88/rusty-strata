@@ -17,9 +17,9 @@
 //! tokens in one batch. The comparison is relative, as in `qwen3moe_real_oracle.rs`, against the model's own float-order
 //! sensitivity measured by the same test, because two quantised implementations cannot be bit-equal.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
-use common::moe_trio::{self, Arch, ModelError, impl_engine};
+use common::moe_trio::{self, Arch, ModelError};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_gguf::GgufSet;
 
@@ -32,8 +32,6 @@ impl Arch for Qwen2MoeArch {
         Qwen2Moe::load(set)
     }
 }
-
-impl_engine!(Qwen2Moe);
 
 // covers S17c-R011
 #[test]

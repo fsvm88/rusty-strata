@@ -2,7 +2,7 @@
 //! Every expected kind here is derived from tensor names in the GGUF, not from the model's own fields, so the plan is
 //! checked against the file rather than against itself. Covers S17-R002.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use std::path::PathBuf;
 

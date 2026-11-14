@@ -6,7 +6,7 @@
 //! (applied by `embed`).
 // covers S19-R087
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::N_VOCAB;
 use strata_engine::model::{ModelError, Qwen35Moe, SeqState};

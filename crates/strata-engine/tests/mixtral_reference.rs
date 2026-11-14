@@ -4,10 +4,10 @@
 //! softmax router whose selected weights are divided by their sum, SwiGLU experts, and no shared expert. The output head
 //! is `output.weight`, or the token table when the file has none (the reference's tied fallback, S17d-R002).
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::MixtralOpts;
-use common::moe_trio::{self, Arch, Bias, Graph, ModelError, Reference, TOL, impl_engine};
+use common::moe_trio::{self, Arch, Bias, Graph, ModelError, Reference, TOL};
 use strata_engine::mixtral::Mixtral;
 use strata_gguf::GgufSet;
 
@@ -35,8 +35,6 @@ impl Reference for MixtralArch {
         shared_expert: false,
     };
 }
-
-impl_engine!(Mixtral);
 
 /// Engine logits (fed token by token) against the reference, row by row, within `tol` relative to the reference value.
 fn compare(bytes: &[u8], tag: &str, tol: f64) -> f64 {

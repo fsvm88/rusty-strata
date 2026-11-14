@@ -1,9 +1,8 @@
 //! Shared fixture for the S14 command tests: a tiny random `qwen35moe` GGUF that the reference CPU engine loads and
-//! generates from, built by the engine's own hermetic fixture writer (`strata-engine/tests/common`).
+//! generates from, built by the engine's own hermetic fixture writer (`strata-testkit`, `tiny_model_bytes`).
 #![allow(dead_code, missing_docs)]
 
-#[path = "../../../strata-engine/tests/common/mod.rs"]
-pub mod engine_fixture;
+pub use strata_testkit as engine_fixture;
 
 use std::path::PathBuf;
 

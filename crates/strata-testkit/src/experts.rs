@@ -1,6 +1,5 @@
-//! Random MoE layer weights of any S01 type, shared by the expert tests (S08-R014, S09-R005, S11-R002). Included with
-//! `#[path]` so the tiny-model `common` module is not touched. Quant bytes are random; the scale fields of every block
-//! are set to small finite values so every dequantised weight is finite.
+//! Random MoE layer weights of any S01 type, shared by the expert tests (S08-R014, S09-R005, S11-R002). Quant bytes are
+//! random; the scale fields of every block are set to small finite values so every dequantised weight is finite.
 #![allow(dead_code, missing_docs)]
 
 use strata_engine::linear::Matrix;
@@ -41,6 +40,10 @@ pub struct Dims {
 pub struct Rng(pub u64);
 
 impl Rng {
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "a seeded test PRNG, not an iterator: no end state, and the tests call `next` for its bits"
+    )]
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;

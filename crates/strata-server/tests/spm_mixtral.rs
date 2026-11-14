@@ -3,9 +3,8 @@
 //! The vocabulary is kept under the tiny model's 96 embedding rows (every prompt id must be a row of the model).
 #![allow(missing_docs)]
 
-// the tiny random Mixtral fixture from the engine tests (included from its file, not copied)
-#[path = "../../strata-engine/tests/common/mod.rs"]
-mod common;
+// the tiny random Mixtral fixture from the shared test crate (`strata-testkit`)
+use strata_testkit as common;
 
 use std::path::PathBuf;
 use std::sync::Arc;

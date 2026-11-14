@@ -1,7 +1,7 @@
 //! DeepSeek V4 (`deepseek4`, spec S17h) on a tiny random model: hyperparameters, tensor binding, unsupported features, chunk
 //! invariance, checkpoint and restore, the window and compressor behaviour.
 #![allow(missing_docs)]
-mod common;
+use strata_testkit as common;
 
 use common::{Deepseek4Opts, N_VOCAB};
 use strata_engine::attention::KvFormat;
