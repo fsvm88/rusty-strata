@@ -94,6 +94,68 @@ fn a_row_batched_matvec_that_runs_past_the_weight_buffer_is_refused() {
 
 // covers S11-R011
 #[test]
+fn a_ple_conv_without_a_window_or_with_short_buffers_is_refused() {
+    let Some(hip) = hip_or_skip() else { return };
+    let dh = 8usize;
+    let hist = hip.alloc(dh * 4).unwrap();
+    let norm = hip.alloc(dh * 4).unwrap();
+    let w = hip.alloc(dh * 2 * 4).unwrap();
+    let out = hip.alloc(dh * 4).unwrap();
+    // kernel 1 or dilation 0 is a zero-column history (the kernel writes before the allocation)
+    assert!(refused(hip.ple_conv(&hist, &norm, &w, &out, dh, 1, 1)));
+    assert!(refused(hip.ple_conv(&hist, &norm, &w, &out, dh, 2, 0)));
+    // a history one float short for kernel 2, dilation 1
+    let short = hip.alloc(dh * 4 - 4).unwrap();
+    assert!(refused(hip.ple_conv(&short, &norm, &w, &out, dh, 2, 1)));
+    // the row-batched entry point had none of these guards
+    let rows = 2usize;
+    let rows_norm = hip.alloc(rows * dh * 4).unwrap();
+    let rows_out = hip.alloc(rows * dh * 4).unwrap();
+    assert!(refused(
+        hip.ple_conv_rows(&hist, &rows_norm, &w, &rows_out, dh, 1, 1, rows)
+    ));
+    assert!(refused(
+        hip.ple_conv_rows(&hist, &rows_norm, &w, &rows_out, dh, 2, 0, rows)
+    ));
+    assert!(refused(
+        hip.ple_conv_rows(&short, &rows_norm, &w, &rows_out, dh, 2, 1, rows)
+    ));
+    // one row short in the activation side
+    assert!(refused(
+        hip.ple_conv_rows(&hist, &norm, &w, &rows_out, dh, 2, 1, rows)
+    ));
+    // the well-sized calls still run
+    hip.ple_conv(&hist, &norm, &w, &out, dh, 2, 1).unwrap();
+    hip.ple_conv_rows(&hist, &rows_norm, &w, &rows_out, dh, 2, 1, rows)
+        .unwrap();
+}
+
+// covers S11-R011
+#[test]
+fn a_native_mmvq_with_a_short_buffer_is_refused() {
+    let Some(hip) = hip_or_skip() else { return };
+    let (n_in, n_out) = (32usize, 2usize);
+    let w = hip.alloc(n_out * (n_in / 32) * 34).unwrap();
+    let x = hip.alloc(n_in * 4).unwrap();
+    let scratch = hip.alloc(strata_hip::Hip::q8_1_bytes(n_in, 1)).unwrap();
+    let y = hip.alloc(n_out * 4).unwrap();
+    hip.mmvq_f32(GgmlType::Q8_0, &w, &x, &scratch, &y, n_in, n_out, 1)
+        .unwrap();
+    let short_y = hip.alloc(n_out * 4 - 4).unwrap();
+    assert!(refused(hip.mmvq_f32(
+        GgmlType::Q8_0,
+        &w,
+        &x,
+        &scratch,
+        &short_y,
+        n_in,
+        n_out,
+        1
+    )));
+}
+
+// covers S11-R011
+#[test]
 fn a_gdn_conv_without_a_window_is_refused() {
     let Some(hip) = hip_or_skip() else { return };
     let ch = 8usize;

@@ -53,6 +53,37 @@ pub(crate) fn f32_fits(at: usize, n: usize, bytes: usize) -> bool {
     n.checked_mul(4).is_some_and(|need| fits(at, need, bytes))
 }
 
+/// Checked buffer sizes of a PLE dilated convolution: the history `(kern - 1) * dil * dh`, the weights `dh * kern`,
+/// and `rows` rows of activations/out (`rows * dh`), all in bytes. Shared by the single-token and row-batched entry
+/// points so the two cannot drift: kernel 1 or dilation 0 makes the history window zero and the kernel's tail index
+/// negative (a write before the allocation).
+pub(crate) fn ple_conv_shapes(
+    dh: usize,
+    kern: usize,
+    dil: usize,
+    rows: usize,
+) -> Result<(usize, usize, usize), HipError> {
+    if dh == 0 || kern < 2 || dil == 0 {
+        return Err(HipError::Invalid(format!(
+            "ple_conv needs a nonzero head width, a kernel of at least 2 and a nonzero dilation (head {dh}, kernel {kern}, dilation {dil})"
+        )));
+    }
+    let hist = (kern - 1)
+        .checked_mul(dil)
+        .and_then(|n| n.checked_mul(dh))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| HipError::Invalid("ple_conv history size overflows".into()))?;
+    let weight = dh
+        .checked_mul(kern)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| HipError::Invalid("ple_conv weight size overflows".into()))?;
+    let vector = rows
+        .checked_mul(dh)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| HipError::Invalid("ple_conv vector size overflows".into()))?;
+    Ok((hist, weight, vector))
+}
+
 /// The code the stub returns when the HIP backend is not built.
 const MISSING: i32 = 1000;
 
@@ -1300,6 +1331,29 @@ impl Hip {
         if !(1..=8).contains(&ncols) {
             return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
         }
+        let row = crate::mat::Mat::row_bytes(kind, n_in);
+        let w_need = row
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
+        let x_vals = ncols
+            .checked_mul(n_in)
+            .ok_or_else(|| HipError::Invalid("mmvq input size overflows".into()))?;
+        let y_vals = ncols
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmvq output size overflows".into()))?;
+        if weights.bytes < w_need
+            || !crate::f32_fits(0, x_vals, x.bytes)
+            || !crate::f32_fits(0, y_vals, y.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "mmvq buffers: weights {} of {w_need}, input {} of {}, output {} of {} bytes",
+                weights.bytes,
+                x.bytes,
+                x_vals * 4,
+                y.bytes,
+                y_vals * 4
+            )));
+        }
         // SAFETY: every buffer is owned and at least the size its shape implies (the caller checks the model's).
         check("native mmvq", unsafe {
             ffi::strata_hip_mmvq_f32(
@@ -1430,6 +1484,32 @@ impl Hip {
         n_out: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if n_in == 0 || n_out == 0 || !n_in.is_multiple_of(4) {
+            return Err(HipError::Invalid(format!(
+                "the fast f32 matvec needs a nonzero matrix with a width divisible by 4 ({n_out} x {n_in})"
+            )));
+        }
+        let w_bytes = n_in
+            .checked_mul(n_out)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("fast f32 weight size overflows".into()))?;
+        let x_bytes = rows
+            .checked_mul(n_in)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("fast f32 input size overflows".into()))?;
+        let y_bytes = rows
+            .checked_mul(n_out)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("fast f32 output size overflows".into()))?;
+        if w.bytes < w_bytes || x.bytes < x_bytes || y.bytes < y_bytes {
+            return Err(HipError::Invalid(format!(
+                "fast f32 matvec buffers: weights {} of {w_bytes}, input {} of {x_bytes}, output {} of {y_bytes}",
+                w.bytes, x.bytes, y.bytes
+            )));
+        }
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: `w` is `n_out` rows of `n_in`, `x` and `y` hold `rows` rows.
@@ -1996,23 +2076,7 @@ impl Hip {
     ) -> Result<(), HipError> {
         // kernel 1 (or dilation 0) makes `hist_cols = 0`: the kernel's tail index `(hist_cols - 1) * dh + ch` is then
         // negative and writes before the history allocation. The model validator refuses it, but this is a public API.
-        if kern < 2 || dil == 0 {
-            return Err(HipError::Invalid(format!(
-                "ple_conv needs a kernel of at least 2 and a nonzero dilation (kernel {kern}, dilation {dil})"
-            )));
-        }
-        let hist_need = (kern - 1)
-            .checked_mul(dil)
-            .and_then(|n| n.checked_mul(dh))
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| HipError::Invalid("ple_conv history size overflows".into()))?;
-        let weight_need = dh
-            .checked_mul(kern)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| HipError::Invalid("ple_conv weight size overflows".into()))?;
-        let vec_need = dh
-            .checked_mul(4)
-            .ok_or_else(|| HipError::Invalid("ple_conv vector size overflows".into()))?;
+        let (hist_need, weight_need, vec_need) = crate::ple_conv_shapes(dh, kern, dil, 1)?;
         if hist.bytes < hist_need
             || w.bytes < weight_need
             || normalized.bytes < vec_need
@@ -2306,12 +2370,28 @@ impl Hip {
         scores: &Buffer,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        if n_pos == 0 {
+            return Ok(());
+        }
+        if nkv == 0 || n_head == 0 || hd == 0 {
+            return Err(HipError::Invalid(
+                "attention needs nonzero head counts and head width".into(),
+            ));
+        }
         if !n_head.is_multiple_of(nkv) {
             return Err(HipError::Invalid(format!(
                 "{n_head} query heads are not a multiple of {nkv} kv heads"
             )));
         }
-        if scores.bytes < n_head * n_pos * 4 || out.bytes < n_head * hd * 4 {
+        let score_bytes = n_head
+            .checked_mul(n_pos)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("the attention score size overflows".into()))?;
+        let out_bytes = n_head
+            .checked_mul(hd)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("the attention output size overflows".into()))?;
+        if scores.bytes < score_bytes || out.bytes < out_bytes {
             return Err(HipError::Invalid("attention scratch too small".into()));
         }
         // the packed-cache kernel dequantises a key row into `float kf[256]`; a head wider than that would write past
@@ -2451,6 +2531,27 @@ impl Hip {
         let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
         if !(1..=8).contains(&ncols) {
             return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
+        }
+        // The single-row `_at` wrappers check their whole range; this one only checked `ncols`, so a bad expert offset
+        // or short activation could launch an out-of-bounds device read/write.
+        let row = crate::mat::Mat::row_bytes(kind, n_in);
+        let w_need = row
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
+        let x_vals = ncols
+            .checked_mul(n_in)
+            .ok_or_else(|| HipError::Invalid("mmvq input size overflows".into()))?;
+        let y_vals = ncols
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmvq output size overflows".into()))?;
+        if !crate::fits(w_off, w_need, weights.bytes)
+            || !crate::f32_fits(x_off, x_vals, x.bytes)
+            || !crate::f32_fits(y_off, y_vals, y.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "mmvq at {w_off} for {n_out} rows of {row} bytes in a {}-byte weight buffer, {ncols} columns",
+                weights.bytes
+            )));
         }
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3514,16 +3615,26 @@ impl Hip {
         n_swa: usize,
         attn_scale: f32,
     ) -> Result<(), HipError> {
+        if rows == 0 {
+            return Ok(());
+        }
         if hd < 4 || !hd.is_multiple_of(4) || hd > 512 || !n_head.is_multiple_of(nkv) {
             return Err(HipError::Invalid(
                 "the sink attention needs a head size that is a multiple of 4 up to 512 and whole kv groups"
                     .into(),
             ));
         }
-        if score_stride < n_pos0 + rows.saturating_sub(1)
-            || scores.bytes < rows * n_head * score_stride * 4
-            || out.bytes < rows * n_head * hd * 4
-        {
+        let score_cells = rows
+            .checked_mul(n_head)
+            .and_then(|n| n.checked_mul(score_stride))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("the sink attention score size overflows".into()))?;
+        let out_bytes = rows
+            .checked_mul(n_head)
+            .and_then(|n| n.checked_mul(hd))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("the sink attention output size overflows".into()))?;
+        if score_stride < n_pos0 + rows - 1 || scores.bytes < score_cells || out.bytes < out_bytes {
             return Err(HipError::Invalid("attention scratch too small".into()));
         }
         let n_eff = if n_swa > 0 {

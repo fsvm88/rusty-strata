@@ -481,6 +481,7 @@ impl<'a> HipDeepseek2<'a> {
         let indexer_ok = hp.indexer.is_none_or(|ix| {
             hip.kv_format_codes() == (0, 0)
                 && ix.head_dim.is_multiple_of(4)
+                && ix.head_dim <= 256
                 && ix.head_dim >= rp
                 && ix.n_head * ix.head_dim <= 12288
                 && ix.top_k >= 1

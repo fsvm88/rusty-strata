@@ -3904,7 +3904,8 @@ __global__ void k_bucket_build(const int32_t* ids, int np, int n_exp, int32_t* t
     fill[tid] = 0;
     __syncthreads();
     for (int p = tid; p < np; p += blockDim.x) {
-        atomicAdd(&cnt[ids[p]], 1);
+        const int e = ids[p];
+        if (e >= 0 && e < n_exp) atomicAdd(&cnt[e], 1);
     }
     __syncthreads();
     if (tid == 0) {
@@ -3918,6 +3919,7 @@ __global__ void k_bucket_build(const int32_t* ids, int np, int n_exp, int32_t* t
     __syncthreads();
     for (int p = tid; p < np; p += blockDim.x) {
         const int e = ids[p];
+        if (e < 0 || e >= n_exp) continue;  // a corrupt id must not index the shared tile table
         const int k = atomicAdd(&fill[e], 1);
         const int tile = base[e] + k / 4;
         tile_pairs[tile * 4 + k % 4] = p;

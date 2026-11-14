@@ -544,13 +544,30 @@ impl Hip {
                 "{n_head} heads over {nkv} kv heads"
             )));
         }
-        if rows == 0 || score_stride + 1 < n_pos0 + rows {
+        if rows == 0
+            || score_stride
+                .checked_add(1)
+                .is_none_or(|s| s < n_pos0 + rows)
+        {
             return Err(HipError::Invalid(format!(
                 "score stride {score_stride} for {rows} rows from {n_pos0} cells"
             )));
         }
-        if scores.bytes < rows * n_head * score_stride * 4 {
-            return Err(HipError::Invalid("score scratch too small".into()));
+        let score_cells = rows
+            .checked_mul(n_head)
+            .and_then(|n| n.checked_mul(score_stride))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("the attention score size overflows".into()))?;
+        let out_bytes = rows
+            .checked_mul(n_head)
+            .and_then(|n| n.checked_mul(hd))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("the attention output size overflows".into()))?;
+        if scores.bytes < score_cells || out.bytes < out_bytes {
+            return Err(HipError::Invalid(format!(
+                "attention scratch: scores {} of {score_cells}, output {} of {out_bytes} bytes",
+                scores.bytes, out.bytes
+            )));
         }
         if win.is_none()
             && !kc.packed
@@ -1473,6 +1490,22 @@ impl Hip {
         dil: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        // the same checked shapes as the single-token launch, with `rows` activation rows (pass 10 planted the guards
+        // here; only the single-token entry point had them)
+        let (hist_need, weight_need, row_need) = crate::ple_conv_shapes(dh, kern, dil, rows)?;
+        if hist.bytes < hist_need
+            || w.bytes < weight_need
+            || normalized.bytes < row_need
+            || out.bytes < row_need
+        {
+            return Err(HipError::Invalid(format!(
+                "ple_conv_rows buffers: history {} of {hist_need}, weights {} of {weight_need}, inputs {}, output {} of {row_need}",
+                hist.bytes, w.bytes, normalized.bytes, out.bytes
+            )));
+        }
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("ple_conv_rows", unsafe {
             ffi::strata_hip_ple_conv_rows(

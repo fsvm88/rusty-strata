@@ -448,6 +448,14 @@ macro_rules! chunked_prefill_fn {
                     self.context
                 )));
             }
+            // Scan the whole prompt before the first chunk: a bad token found in the second chunk used to be reported
+            // after the first one had already committed KV cells and advanced `pos` (a retry then appended twice).
+            if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.cpu.hp.n_vocab) {
+                return Err(HipError::Invalid(format!(
+                    "token {t} outside the vocabulary {}",
+                    self.cpu.hp.n_vocab
+                )));
+            }
             let rows = self.chunk.as_ref().map_or(1, |c| c.rows);
             for piece in tokens.chunks(rows) {
                 if piece.len() == 1 || self.chunk.is_none() {
@@ -478,6 +486,13 @@ macro_rules! split_prefill_fn {
                 return Err(HipError::Invalid(format!(
                     "context {} is full",
                     self.context
+                )));
+            }
+            // as in `chunked_prefill_fn`: refuse a bad token before any chunk commits state
+            if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.cpu.hp.n_vocab) {
+                return Err(HipError::Invalid(format!(
+                    "token {t} outside the vocabulary {}",
+                    self.cpu.hp.n_vocab
                 )));
             }
             if self.mask.iter().all(|&m| m) {

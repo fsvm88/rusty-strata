@@ -98,7 +98,14 @@ impl Hip {
         ntok: usize,
     ) -> Result<(), HipError> {
         {
-            let total = n_in * n_out;
+            let total = n_in
+                .checked_mul(n_out)
+                .ok_or_else(|| HipError::Invalid("the GEMM matrix size overflows".into()))?;
+            if ntok == 0 || n_in == 0 || n_out == 0 {
+                return Err(HipError::Invalid(
+                    "the GEMM needs a nonzero row count and matrix shape".into(),
+                ));
+            }
             if !Self::gemm_kind_supported(kind) || total > MAX_ELEMS || !total.is_multiple_of(8) {
                 return Err(HipError::Unsupported(
                     "the GEMM path does not take this matrix".into(),
@@ -106,6 +113,31 @@ impl Hip {
             }
             if !self.gemm_available() {
                 return Err(HipError::Unsupported("rocBLAS did not open".into()));
+            }
+            // A safe API must not hand rocBLAS/hipBLASLt a short buffer: check the weight rows and both activation
+            // matrices before any launch (the sibling `matvec_rows` does the same).
+            let row = crate::mat::Mat::row_bytes(kind, n_in);
+            let w_need = row
+                .checked_mul(n_out)
+                .ok_or_else(|| HipError::Invalid("the GEMM weight size overflows".into()))?;
+            let x_vals = ntok
+                .checked_mul(n_in)
+                .ok_or_else(|| HipError::Invalid("the GEMM input size overflows".into()))?;
+            let y_vals = ntok
+                .checked_mul(n_out)
+                .ok_or_else(|| HipError::Invalid("the GEMM output size overflows".into()))?;
+            if !crate::fits(w_off, w_need, weights.bytes)
+                || !crate::f32_fits(0, x_vals, x.bytes)
+                || !crate::f32_fits(0, y_vals, y.bytes)
+            {
+                return Err(HipError::Invalid(format!(
+                    "gemm_f16 buffers: weights {} of {w_need}, input {} of {}, output {} of {} bytes",
+                    weights.bytes,
+                    x.bytes,
+                    x_vals * 4,
+                    y.bytes,
+                    y_vals * 4
+                )));
             }
             let mut g = self
                 .gemm
