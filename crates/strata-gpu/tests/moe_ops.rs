@@ -136,9 +136,7 @@ fn route_with_non_finite_logits_never_picks_an_out_of_range_expert() {
     let ops = Ops::new(&gpu);
     // an all-NaN row used to survive the tree as id 0xFFFFFFFF with weight -1: the expert kernels then read a wrapped
     // offset (or ran expert 0 with a huge negative weight) while the head logits stayed finite
-    let (_, ids, w) = ops
-        .route_host(&vec![f32::NAN; 16], 4, true)
-        .expect("device");
+    let (_, ids, w) = ops.route_host(&[f32::NAN; 16], 4, true).expect("device");
     assert!(
         ids.iter().all(|&i| (i as usize) < 16),
         "NaN row picked {ids:?}"

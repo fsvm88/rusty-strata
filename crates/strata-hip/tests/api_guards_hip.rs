@@ -111,15 +111,15 @@ fn a_ple_conv_without_a_window_or_with_short_buffers_is_refused() {
     let rows = 2usize;
     let rows_norm = hip.alloc(rows * dh * 4).unwrap();
     let rows_out = hip.alloc(rows * dh * 4).unwrap();
-    assert!(refused(
-        hip.ple_conv_rows(&hist, &rows_norm, &w, &rows_out, dh, 1, 1, rows)
-    ));
-    assert!(refused(
-        hip.ple_conv_rows(&hist, &rows_norm, &w, &rows_out, dh, 2, 0, rows)
-    ));
-    assert!(refused(
-        hip.ple_conv_rows(&short, &rows_norm, &w, &rows_out, dh, 2, 1, rows)
-    ));
+    assert!(refused(hip.ple_conv_rows(
+        &hist, &rows_norm, &w, &rows_out, dh, 1, 1, rows
+    )));
+    assert!(refused(hip.ple_conv_rows(
+        &hist, &rows_norm, &w, &rows_out, dh, 2, 0, rows
+    )));
+    assert!(refused(hip.ple_conv_rows(
+        &short, &rows_norm, &w, &rows_out, dh, 2, 1, rows
+    )));
     // one row short in the activation side
     assert!(refused(
         hip.ple_conv_rows(&hist, &norm, &w, &rows_out, dh, 2, 1, rows)
