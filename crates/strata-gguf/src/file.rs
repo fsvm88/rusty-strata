@@ -9,10 +9,12 @@ use crate::types::GgmlType;
 const MAX_DEPTH: u32 = 8;
 const DEFAULT_ALIGNMENT: u64 = 32;
 /// Most elements one metadata array may claim (S01-R025). Real arrays (token lists, merges, scores) are far below
-/// this; the cap bounds the allocation a hostile count can ask for, whatever the file size.
-pub(crate) const MAX_ARRAY_LEN: u64 = 1 << 24;
-/// Most memory one metadata array may reserve. `Value` is 32 bytes, so a short file can otherwise ask for 32x its size
-/// (a 16 MiB u8 array is 512 MiB of `Value`s); 1 Mi elements still leaves a 1M-token vocabulary room.
+/// this; the cap bounds the `Vec<Value>` allocation a hostile count can ask for (1 Mi × 32 B = 32 MiB), whatever the
+/// file size. 1 Mi still leaves a million-token vocabulary room.
+pub(crate) const MAX_ARRAY_LEN: u64 = 1 << 20;
+/// Most encoded element data one metadata array may claim (S01-R025): the count times the element type's minimum size.
+/// This is independent of the count cap (a 1 Mi u8 array is 1 MiB) and of the file-bytes check, which uses the bytes
+/// that actually remain.
 pub(crate) const MAX_ARRAY_MEMORY: u64 = 32 << 20;
 /// Fewest bytes one key-value entry can occupy (key length 8, value type 4, a 1-byte value) (S01-R025).
 const MIN_KV_BYTES: u64 = 13;
@@ -339,7 +341,7 @@ impl<'a> Cursor<'a> {
                     .checked_mul(min)
                     .is_some_and(|need| need <= self.remaining());
                 let fits_memory = n
-                    .checked_mul(std::mem::size_of::<Value>() as u64)
+                    .checked_mul(min)
                     .is_some_and(|need| need <= MAX_ARRAY_MEMORY);
                 if n > MAX_ARRAY_LEN || !fits || !fits_memory {
                     return Err(GgufError::BadCount {
@@ -594,5 +596,44 @@ impl std::fmt::Debug for GgufFile {
             .field("tensors", &self.tensors.len())
             .field("alignment", &self.alignment)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GgufFile, MAX_ARRAY_LEN};
+    use crate::error::GgufError;
+
+    /// A GGUF with one metadata key `a`, an array of `n` u8 values, and `n` backing bytes.
+    fn file_with_u8_array(n: u64) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // tensors
+        b.extend(1u64.to_le_bytes()); // metadata entries
+        b.extend(1u64.to_le_bytes()); // key length
+        b.push(b'a');
+        b.extend(9u32.to_le_bytes()); // value type: array
+        b.extend(1u32.to_le_bytes()); // element type: u8
+        b.extend(n.to_le_bytes());
+        b.resize(b.len() + usize::try_from(n).unwrap(), 0);
+        b
+    }
+
+    #[test]
+    fn the_array_count_cap_binds_independently_of_the_byte_budget() {
+        // 1 Mi + 1 bytes is far below the 32 MiB element budget and the file backs every element, so only the count
+        // cap can refuse this file. Before the cap was lowered to 2^20 it could never bind: the old `Value`-sized
+        // memory check always fired first.
+        let err = GgufFile::from_bytes(file_with_u8_array(MAX_ARRAY_LEN + 1)).unwrap_err();
+        match err {
+            GgufError::BadCount { what, count } => {
+                assert_eq!(what, "array element");
+                assert_eq!(count, MAX_ARRAY_LEN + 1);
+            }
+            other => panic!("want BadCount, got {other:?}"),
+        }
+        // exactly at the cap the same shape parses (1 MiB of encoded data)
+        let ok = GgufFile::from_bytes(file_with_u8_array(MAX_ARRAY_LEN)).unwrap();
+        assert_eq!(ok.metadata().len(), 1);
     }
 }
