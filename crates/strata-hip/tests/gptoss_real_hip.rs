@@ -13,6 +13,7 @@
 use strata_engine::gptoss::GptOss;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::KvPlan;
 use strata_hip::gptoss::{HipGptOss, plan_split};
 
 // covers S24-R006
@@ -32,7 +33,8 @@ fn the_real_gptoss_file_runs_on_the_hip_device_bit_for_bit() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| {
-            plan_split(&set, 64, budget_mib << 20).expect("a layer fits the budget")
+            plan_split(&set, 64, budget_mib << 20, KvPlan::default(), true)
+                .expect("a layer fits the budget")
         });
     let cpu = GptOss::load(&set).expect("cpu model");
     eprintln!(
@@ -79,7 +81,8 @@ fn the_real_gptoss_chunked_prefill_matches_the_cpu_engine_bit_for_bit() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(6144);
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
-    let split = plan_split(&set, 128, budget_mib << 20).expect("a layer fits the budget");
+    let split = plan_split(&set, 128, budget_mib << 20, KvPlan::default(), true)
+        .expect("a layer fits the budget");
     let cpu = GptOss::load(&set).expect("cpu model");
     let mut dev = HipGptOss::load_split(Hip::open().expect("HIP device"), &set, 128, split)
         .expect("HIP model");

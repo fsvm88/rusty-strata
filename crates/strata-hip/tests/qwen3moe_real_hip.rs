@@ -15,6 +15,7 @@ use common::argmax_best;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::KvPlan;
 use strata_hip::moe::{HipMoe, MoeFamily, plan_split};
 
 // covers S11-R013
@@ -36,8 +37,14 @@ fn the_real_qwen3_file_runs_layer_split_on_the_hip_device() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| {
-            plan_split(&set, 64, budget_mib << 20, MoeFamily::Qwen3)
-                .expect("a layer fits the budget")
+            plan_split(
+                &set,
+                64,
+                budget_mib << 20,
+                MoeFamily::Qwen3,
+                KvPlan::default(),
+            )
+            .expect("a layer fits the budget")
         });
     eprintln!(
         "HIP plan: {split} of {} layers under {budget_mib} MiB",

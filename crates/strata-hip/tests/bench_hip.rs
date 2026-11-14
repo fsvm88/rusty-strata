@@ -15,6 +15,7 @@ use std::time::Instant;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::KvPlan;
 use strata_hip::moe::{HipMoe, MoeFamily, plan_split};
 
 // covers S19-R082 (timing on HIP)
@@ -51,7 +52,14 @@ fn the_real_qwen3_file_timing_on_hip_and_cpu() {
     let cpu_decode = t.elapsed();
 
     let hip = Hip::open().expect("HIP");
-    let split = plan_split(&set, 128, budget_mib << 20, MoeFamily::Qwen3).expect("split");
+    let split = plan_split(
+        &set,
+        128,
+        budget_mib << 20,
+        MoeFamily::Qwen3,
+        KvPlan::default(),
+    )
+    .expect("split");
     let mut model = HipMoe::load_split(hip, &set, 128, split, MoeFamily::Qwen3).expect("hip");
     let t = Instant::now();
     let mut last = Vec::new();
@@ -249,7 +257,9 @@ fn the_real_qwen3_file_repeated_timing() {
                 HipMoe::load_offload(hip, &set, 256, mib << 20, MoeFamily::Qwen3).expect("offload")
             }
             None => {
-                let split = plan_split(&set, 256, budget << 20, MoeFamily::Qwen3).expect("split");
+                let split =
+                    plan_split(&set, 256, budget << 20, MoeFamily::Qwen3, KvPlan::default())
+                        .expect("split");
                 HipMoe::load_split(hip, &set, 256, split, MoeFamily::Qwen3).expect("hip")
             }
         };

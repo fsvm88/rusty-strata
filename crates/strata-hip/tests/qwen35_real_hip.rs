@@ -3,6 +3,7 @@
 
 mod common;
 use common::argmax;
+use strata_engine::attention::KvFormat;
 use strata_engine::model::Qwen35Moe;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
@@ -22,7 +23,7 @@ fn the_real_qwen35_file_runs_whole_on_hip() {
         .unwrap_or(6144);
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
     let cpu = Qwen35Moe::load(&set).expect("cpu");
-    let split = plan_split(&set, 64, budget_mib << 20).expect("a layer fits");
+    let split = plan_split(&set, 64, budget_mib << 20, KvFormat::F32).expect("a layer fits");
     let mut st = cpu.new_state();
     let mut model =
         HipQwen35::load_split(Hip::open().expect("hip"), &set, 64, split).expect("hip model");
@@ -64,7 +65,8 @@ fn the_real_qwen35_file_prompt_rate_by_chunk() {
     };
     let set = strata_gguf::GgufSet::open(std::path::Path::new(&path)).expect("open");
     let hip = strata_hip::Hip::open().expect("HIP");
-    let split = strata_hip::model35::plan_split(&set, 256, 13000 << 20).expect("split");
+    let split =
+        strata_hip::model35::plan_split(&set, 256, 13000 << 20, KvFormat::F32).expect("split");
     let mut m = strata_hip::model35::HipQwen35::load_split(hip, &set, 256, split).expect("model");
     let prompt: Vec<u32> = (0..64u32).map(|i| 100 + (i * 37) % 5000).collect();
     let t = std::time::Instant::now();

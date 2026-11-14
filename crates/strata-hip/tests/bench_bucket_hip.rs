@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::KvPlan;
 use strata_hip::moe::{HipMoe, MoeFamily, plan_split};
 
 /// Median, min and max of the repetitions.
@@ -63,7 +64,8 @@ fn the_bucketed_prefill_timing() {
             HipMoe::load_offload(hip, &set, 128, mib << 20, MoeFamily::Qwen3).expect("offload")
         }
         None => {
-            let split = plan_split(&set, 128, budget << 20, MoeFamily::Qwen3).expect("split");
+            let split = plan_split(&set, 128, budget << 20, MoeFamily::Qwen3, KvPlan::default())
+                .expect("split");
             HipMoe::load_split(hip, &set, 128, split, MoeFamily::Qwen3).expect("hip")
         }
     };

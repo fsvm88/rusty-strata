@@ -718,13 +718,7 @@ impl Loaded {
         if let Some(cap) = cap_bytes {
             budget = budget.min(cap);
         }
-        let (kf, vf) = match kv_format {
-            KvFormat::F32 => (0, 0),
-            KvFormat::F16 => (1, 1),
-            KvFormat::Int8 => (2, 2),
-            KvFormat::Q4 => (3, 3),
-            KvFormat::K8V4 => (2, 3),
-        };
+        let (kf, vf) = strata_hip::format_codes(kv_format);
         hip.set_kv_format(kf, vf);
         // ADR 0029: the fast native matvec unless the exact (CPU bit-for-bit) kernels are asked for
         hip.set_fast_matvec(fast);
@@ -772,8 +766,8 @@ impl Loaded {
                 )
             }
             Arch::Deepseek2 | Arch::Deepseek32 => {
-                let split =
-                    strata_hip::deepseek2::plan_split(&set, context, budget).map_err(map)?;
+                let split = strata_hip::deepseek2::plan_split(&set, context, budget, kv_format)
+                    .map_err(map)?;
                 LoadedModel::Deepseek2(
                     HipDeepseek2::load_split(hip, static_set, context, split).map_err(map)?,
                 )
@@ -806,13 +800,16 @@ impl Loaded {
                 LoadedModel::Lfm2(HipLfm2::load(hip, static_set, context).map_err(map)?)
             }
             Arch::GptOss => {
-                let split = strata_hip::gptoss::plan_split(&set, context, budget).map_err(map)?;
+                let plan = strata_hip::KvPlan::of(&hip);
+                let split = strata_hip::gptoss::plan_split(&set, context, budget, plan, fast)
+                    .map_err(map)?;
                 LoadedModel::GptOss(
                     HipGptOss::load_split(hip, static_set, context, split).map_err(map)?,
                 )
             }
             Arch::Qwen35Moe | Arch::Qwen35 => {
-                let split = strata_hip::model35::plan_split(&set, context, budget).map_err(map)?;
+                let split = strata_hip::model35::plan_split(&set, context, budget, kv_format)
+                    .map_err(map)?;
                 LoadedModel::Qwen35(
                     HipQwen35::load_split(hip, static_set, context, split).map_err(map)?,
                 )
@@ -825,8 +822,9 @@ impl Loaded {
                         arch.name()
                     )));
                 };
-                let split =
-                    strata_hip::moe::plan_split(&set, context, budget, family).map_err(map)?;
+                let plan = strata_hip::KvPlan::of(&hip);
+                let split = strata_hip::moe::plan_split(&set, context, budget, family, plan)
+                    .map_err(map)?;
                 LoadedModel::Moe(
                     HipMoe::load_split(hip, static_set, context, split, family).map_err(map)?,
                 )

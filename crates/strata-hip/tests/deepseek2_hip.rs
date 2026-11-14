@@ -9,6 +9,7 @@ use strata_testkit as common;
 mod hip_common;
 use common::{Deepseek2Opts, N_VOCAB};
 use hip_common::{bits, with_set};
+use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
 use strata_hip::Hip;
 use strata_hip::deepseek2::HipDeepseek2;
@@ -27,11 +28,13 @@ fn the_split_plan_counts_the_latent_cache() {
             .sum();
         // 1M cells per layer cannot fit a weights+96 MiB plan (the cache used to be ignored)
         assert!(
-            strata_hip::deepseek2::plan_split(set, 1 << 20, weights + (96 << 20)).is_err(),
+            strata_hip::deepseek2::plan_split(set, 1 << 20, weights + (96 << 20), KvFormat::F32)
+                .is_err(),
             "a 1M context with only weights+96 MiB must be refused"
         );
         assert_eq!(
-            strata_hip::deepseek2::plan_split(set, 64, weights + (512 << 20)).unwrap(),
+            strata_hip::deepseek2::plan_split(set, 64, weights + (512 << 20), KvFormat::F32)
+                .unwrap(),
             n_layer
         );
     });
@@ -348,7 +351,6 @@ fn the_device_mla_attention_runs_packed_latent_caches_like_the_cpu_engine() {
     // ADR 0036 addendum: `--kv f16|int8|q4_0|k8v4` keeps the MLA attention on the device: the latent cells are packed on write (the CPU's
     // `KvStore::push`) and dequantised by the split attention kernel; chunked prefill, slot round trip and rollback against the CPU engine
     // with the same format.
-    use strata_engine::attention::KvFormat;
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
         eprintln!("SKIP: no HIP device");
         return;

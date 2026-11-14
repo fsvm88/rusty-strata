@@ -10,11 +10,13 @@ use common::device::fixture;
 mod common;
 use common::{argmax_best, hip_or_skip_device_named};
 use fixture::{Cfg, Family};
+use strata_engine::attention::KvFormat;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
-use strata_hip::moe::{HipMoe, MoeFamily};
+use strata_hip::KvPlan;
+use strata_hip::moe::{HipMoe, MoeFamily, cpu_model, plan_split};
 
 fn model_file(cfg: &Cfg) -> std::path::PathBuf {
     let bytes = fixture::write(cfg);
@@ -855,6 +857,66 @@ fn a_split_moe_reports_the_cpu_tail_s_kv() {
     assert!(
         u.host.is_some_and(|h| h > 0),
         "the CPU tail holds a layer's KV and must be reported: {u:?}"
+    );
+    drop(set);
+    let _ = std::fs::remove_file(&path);
+}
+
+// covers S24-R024
+#[test]
+fn the_split_plan_counts_the_kv_cache_in_its_storage_format() {
+    // no device needed: the plan is arithmetic over the file's tensors. At 64k cells an f32 layer cache is 16 MiB and
+    // an f16 one 8 MiB, so the exact budget of two f16 layers holds only one f32 layer (the fixture's per-layer weights
+    // are far smaller than either cache)
+    let path = strata_testkit::tiny_qwen3moe_file("plan-kv", 31);
+    let set = GgufSet::open(&path).expect("open fixture");
+    let hp = cpu_model(&set, MoeFamily::Qwen3).expect("cpu model").hp();
+    let size = |name: &str| -> u64 {
+        set.tensor_info(name).map_or(0, |i| {
+            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+        })
+    };
+    let context = 1 << 16;
+    let base = size("token_embd.weight")
+        + size("output_norm.weight")
+        + size("output.weight")
+        + (64 << 20)
+        + 16 * (hp.n_head * context) as u64 * 4;
+    let weights = |il: usize| -> u64 {
+        let prefix = format!("blk.{il}.");
+        set.tensor_names()
+            .filter(|n| n.starts_with(&prefix))
+            .map(&size)
+            .sum()
+    };
+    let cell = |bytes: usize| context as u64 * 2 * (hp.n_head_kv * hp.head_dim * bytes) as u64;
+    let f32_plan = KvPlan {
+        format: KvFormat::F32,
+        window: None,
+    };
+    let f16_plan = KvPlan {
+        format: KvFormat::F16,
+        ..f32_plan
+    };
+    let two_f16 = base + weights(0) + weights(1) + 2 * cell(2);
+    assert_eq!(
+        plan_split(&set, context, two_f16, MoeFamily::Qwen3, f16_plan).unwrap(),
+        2
+    );
+    assert_eq!(
+        plan_split(&set, context, two_f16, MoeFamily::Qwen3, f32_plan).unwrap(),
+        1,
+        "the f32 cache is twice as large, so the same budget must not hold the second layer"
+    );
+    // one f32 layer's exact cost fits; one byte less refuses it at all (the CPU tail still runs)
+    let one_f32 = base + weights(0) + cell(4);
+    assert_eq!(
+        plan_split(&set, context, one_f32, MoeFamily::Qwen3, f32_plan).unwrap(),
+        1
+    );
+    assert!(
+        plan_split(&set, context, one_f32 - 1, MoeFamily::Qwen3, f32_plan).is_err(),
+        "a budget one byte under the f32 layer must be refused"
     );
     drop(set);
     let _ = std::fs::remove_file(&path);

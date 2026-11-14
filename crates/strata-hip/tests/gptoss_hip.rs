@@ -9,8 +9,10 @@ use strata_testkit as common;
 mod hip_common;
 use common::{GptOssOpts, N_VOCAB};
 use hip_common::{bits, with_set};
+use strata_engine::attention::KvFormat;
 use strata_engine::gptoss::GptOss;
 use strata_hip::Hip;
+use strata_hip::KvPlan;
 use strata_hip::gptoss::HipGptOss;
 
 // covers S24-R005
@@ -282,11 +284,11 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
             total += attn_per_layer;
         }
         assert_eq!(
-            strata_hip::gptoss::plan_split(set, 64, total).unwrap(),
+            strata_hip::gptoss::plan_split(set, 64, total, KvPlan::default(), true).unwrap(),
             n_layer
         );
         assert_eq!(
-            strata_hip::gptoss::plan_split(set, 64, total - 1).unwrap(),
+            strata_hip::gptoss::plan_split(set, 64, total - 1, KvPlan::default(), true).unwrap(),
             n_layer - 1,
             "one byte under the exact total must leave the last layer out: the down biases are part of it"
         );
@@ -295,23 +297,79 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
 
 // covers S24-R024
 #[test]
-fn the_split_plan_counts_the_device_kv_cache() {
+fn the_split_plan_counts_the_device_kv_cache_only_when_the_device_attention_runs() {
+    // At 64 cells the device attention runs: every device layer keeps both KV sides (in the plan's format) and a score
+    // row per cell, plus the shared 16-row score block. At 2M cells that block alone is over 256 MiB, so the attention
+    // stays on the host, none of those caches is ever allocated on the device, and the weights are all the plan counts.
     let bytes = common::tiny_gptoss_opts(10, &GptOssOpts::default());
     with_set("gptoss-plan-kv", &bytes, |set| {
         let model = GptOss::load(set).unwrap();
-        let n_layer = model.hp.n_layer;
-        let weights: u64 = set
-            .tensor_names()
-            .filter_map(|t| set.tensor_info(t))
-            .map(|i| (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64)
-            .sum();
-        assert!(
-            strata_hip::gptoss::plan_split(set, 1 << 20, weights + (96 << 20)).is_err(),
-            "a 1M context with only weights+96 MiB must be refused"
-        );
+        let hp = &model.hp;
+        let n_layer = hp.n_layer;
+        let size = |name: &str| -> u64 {
+            set.tensor_info(name).map_or(0, |i| {
+                (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
+            })
+        };
+        // exactly the tensors and the head the plan charges
+        let mut weights = size("output.weight") + size("output_norm.weight");
+        for il in 0..n_layer {
+            for s in [
+                "attn_norm.weight",
+                "post_attention_norm.weight",
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "attn_output.bias",
+                "ffn_gate_inp.weight",
+                "ffn_gate_exps.weight",
+                "ffn_up_exps.weight",
+                "ffn_down_exps.weight",
+                "ffn_down_exps.bias",
+            ] {
+                weights += size(&format!("blk.{il}.{s}"));
+            }
+        }
+        let plan = |ctx, budget, kv| strata_hip::gptoss::plan_split(set, ctx, budget, kv, true);
+        let f32_plan = KvPlan {
+            format: KvFormat::F32,
+            window: None,
+        };
+        let f16_plan = KvPlan {
+            format: KvFormat::F16,
+            ..f32_plan
+        };
+        // one cell's two sides: f32 stores four bytes a value, f16 two
+        let cell = |bytes: usize| 2 * hp.n_head_kv * hp.head_dim * bytes;
+        let per_layer = |bytes: usize| 64 * cell(bytes) + 64 * hp.n_head * 4;
+        let exact = weights
+            + (64 << 20)
+            + n_layer as u64 * per_layer(4) as u64
+            + (16 * hp.n_head * 64 * 4) as u64;
+        assert_eq!(plan(64, exact, f32_plan).unwrap(), n_layer);
         assert_eq!(
-            strata_hip::gptoss::plan_split(set, 64, weights + (512 << 20)).unwrap(),
+            plan(64, exact - 1, f32_plan).unwrap(),
+            n_layer - 1,
+            "one byte under the f32 total must leave the last layer out: the cache is part of it"
+        );
+        // f16 halves the per-cell sides, so the budget one byte under the f32 total holds the whole stack
+        assert!(
+            n_layer as u64 * (per_layer(4) - per_layer(2)) as u64 > 1,
+            "the f16 saving must be able to make the difference"
+        );
+        assert_eq!(plan(64, exact - 1, f16_plan).unwrap(), n_layer);
+        // the block is 16 * n_head * context * 4 bytes: at 2M cells it cannot fit, so the device attention is off and the
+        // plan must not charge the KV or the score rows (a refused layer would mean it did)
+        assert!(16 * hp.n_head * (2 << 20) * 4 > 256 << 20);
+        assert_eq!(
+            plan(2 << 20, weights + (64 << 20), f32_plan).unwrap(),
             n_layer
+        );
+        // one byte under the weights alone must leave the last layer out (the head goes with it)
+        assert_eq!(
+            plan(2 << 20, weights + (64 << 20) - 1, f32_plan).unwrap(),
+            n_layer - 1
         );
     });
 }
@@ -321,7 +379,6 @@ fn the_split_plan_counts_the_device_kv_cache() {
 fn the_device_attention_runs_packed_kv_formats_like_the_cpu_engine() {
     // ADR 0036 addendum: a packed KV cache (f16, int8, q4, int8 keys with q4 values) no longer sends the layers to the host core; the sink
     // attention reads it through the same dequantisation as the CPU engine's `KvStore::read`. Prefill, a slot round trip and a rollback.
-    use strata_engine::attention::KvFormat;
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
         eprintln!("SKIP: no HIP device");
         return;

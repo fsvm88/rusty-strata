@@ -66,6 +66,56 @@ pub(crate) fn cell_side_bytes(code: i32, nkv: usize, hd: usize) -> u64 {
     (nkv * row_bytes(code, hd) + if code >= 2 { nkv * 4 } else { 0 }) as u64
 }
 
+/// The `(keys, values)` storage codes of `kv`, as [`Hip::set_kv_format`] takes them.
+#[must_use]
+pub fn format_codes(kv: KvFormat) -> (i32, i32) {
+    match kv {
+        KvFormat::F32 => (0, 0),
+        KvFormat::F16 => (1, 1),
+        KvFormat::Int8 => (2, 2),
+        KvFormat::Q4 => (3, 3),
+        KvFormat::K8V4 => (2, 3),
+    }
+}
+
+/// Bytes one cell of both sides takes on the device in `kv`'s format for `nkv` heads of `hd` values.
+#[must_use]
+pub(crate) fn cell_bytes(kv: KvFormat, nkv: usize, hd: usize) -> u64 {
+    let (k, v) = format_codes(kv);
+    cell_side_bytes(k, nkv, hd) + cell_side_bytes(v, nkv, hd)
+}
+
+/// The device KV allocation a split plan counts (S24-R024): the format the unwindowed caches are packed in, and the
+/// residency window, which allocates f32 rings of `min(window, context)` cells instead.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvPlan {
+    /// The format the caches are stored in (`--kv`).
+    pub format: KvFormat,
+    /// The KV residency window (`device.kv_resident`), when one is set.
+    pub window: Option<usize>,
+}
+
+impl KvPlan {
+    /// The plan facts of an open device: the format it stores and the window it has.
+    #[must_use]
+    pub fn of(hip: &Hip) -> Self {
+        Self {
+            format: hip.kv_format(),
+            window: hip.kv_window(),
+        }
+    }
+
+    /// Bytes one layer's cache takes for `context` cells of `nkv` heads of `hd` values: two f32 rings when a window
+    /// shorter than the context is set (the dense sequence caches allocate f32 for a window), else both packed sides.
+    #[must_use]
+    pub fn layer_bytes(self, context: usize, nkv: usize, hd: usize) -> u64 {
+        match self.window {
+            Some(n) if n < context => 2 * n as u64 * (nkv * hd * 4) as u64,
+            _ => context as u64 * cell_bytes(self.format, nkv, hd),
+        }
+    }
+}
+
 impl Hip {
     /// A KV cache buffer for `cells` cells of `nkv` heads of `hd` values on `side`: plain f32 for the f32 format, else
     /// the packed storage of the configured format (with a scale per head row for int8 and q4).
@@ -182,5 +232,58 @@ impl Hip {
             self.upload_at(a, 0, &bytes)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_plan_counts_the_storage_format_of_an_unwindowed_cache() {
+        // 2 heads of 8 values, 4 cells: f32 is 4 bytes a value, f16 2, int8 one plus a scale per head row, q4 half a
+        // byte a value rounded up plus a scale, and k8v4 one side of each
+        let layer = |format| {
+            KvPlan {
+                format,
+                window: None,
+            }
+            .layer_bytes(4, 2, 8)
+        };
+        assert_eq!(layer(KvFormat::F32), 4 * 2 * 2 * 8 * 4);
+        assert_eq!(layer(KvFormat::F16), 4 * 2 * 2 * 8 * 2);
+        assert_eq!(layer(KvFormat::Int8), 4 * 2 * (2 * 8 + 2 * 4));
+        assert_eq!(layer(KvFormat::Q4), 4 * 2 * (2 * 4 + 2 * 4));
+        assert_eq!(
+            layer(KvFormat::K8V4),
+            4 * ((2 * 8 + 2 * 4) + (2 * 4 + 2 * 4))
+        );
+    }
+
+    #[test]
+    fn a_window_shorter_than_the_context_allocates_f32_rings() {
+        // the dense sequence caches allocate two f32 rings of `window` cells whatever the format
+        for format in [
+            KvFormat::F32,
+            KvFormat::F16,
+            KvFormat::Int8,
+            KvFormat::Q4,
+            KvFormat::K8V4,
+        ] {
+            let plan = KvPlan {
+                format,
+                window: Some(3),
+            };
+            assert_eq!(plan.layer_bytes(8, 2, 8), 2 * 3 * (2 * 8 * 4));
+            // a window that is not shorter than the context leaves the packed cache in charge
+            assert_eq!(
+                plan.layer_bytes(3, 2, 8),
+                KvPlan {
+                    format,
+                    window: None,
+                }
+                .layer_bytes(3, 2, 8)
+            );
+        }
     }
 }

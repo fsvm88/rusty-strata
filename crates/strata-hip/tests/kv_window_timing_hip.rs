@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::KvPlan;
 use strata_hip::moe::{HipMoe, MoeFamily, plan_split};
 
 const CONTEXT: usize = 4096;
@@ -79,8 +80,14 @@ fn kv_window_decode_timing_on_hip_medians_of_five() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(5500);
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
-    let split = plan_split(&set, CONTEXT, budget_mib << 20, MoeFamily::Qwen3)
-        .expect("a layer fits the budget");
+    let split = plan_split(
+        &set,
+        CONTEXT,
+        budget_mib << 20,
+        MoeFamily::Qwen3,
+        KvPlan::default(),
+    )
+    .expect("a layer fits the budget");
     let prompt_len = env_usize("STRATA_KV_TIMING_PROMPT", 2048);
     let reps = env_usize("STRATA_KV_TIMING_REPS", 5);
     let windows: Vec<Option<usize>> = match std::env::var("STRATA_KV_TIMING_WINDOWS") {

@@ -10,6 +10,7 @@
 //! ```
 #![allow(missing_docs)]
 
+use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
@@ -32,7 +33,7 @@ fn the_real_deepseek2_file_runs_on_the_hip_device_bit_for_bit() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| {
-            plan_split(&set, 64, budget_mib << 20).expect("a layer fits the budget")
+            plan_split(&set, 64, budget_mib << 20, KvFormat::F32).expect("a layer fits the budget")
         });
     let cpu = Deepseek2::load(&set).expect("cpu model");
     eprintln!(
@@ -88,8 +89,8 @@ fn the_real_v32_indexer_selects_on_the_device_past_its_window_bit_for_bit() {
         .map(|t| t.parse().unwrap())
         .collect();
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
-    let split =
-        plan_split(&set, toks.len() + 8, budget_mib << 20).expect("a layer fits the budget");
+    let split = plan_split(&set, toks.len() + 8, budget_mib << 20, KvFormat::F32)
+        .expect("a layer fits the budget");
     let cpu = Deepseek2::load(&set).expect("cpu model");
     let top_k = cpu.hp.indexer.expect("a V3.2 file").top_k;
     assert!(
@@ -159,7 +160,8 @@ fn the_real_deepseek2_chunked_prefill_matches_the_cpu_engine_bit_for_bit() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(6144);
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open the real file");
-    let split = plan_split(&set, 128, budget_mib << 20).expect("a layer fits the budget");
+    let split =
+        plan_split(&set, 128, budget_mib << 20, KvFormat::F32).expect("a layer fits the budget");
     let cpu = Deepseek2::load(&set).expect("cpu model");
     let mut dev = HipDeepseek2::load_split(Hip::open().expect("HIP device"), &set, 128, split)
         .expect("HIP model");

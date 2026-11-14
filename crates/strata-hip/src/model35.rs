@@ -12,10 +12,12 @@
     reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
 )]
 
+use strata_engine::attention::KvFormat;
 use strata_engine::model::{Qwen35Moe, SeqState};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::expert_place;
+use crate::kvfmt::cell_bytes;
 use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::shared_impl::expert_resize_methods;
 use crate::shared_impl::{
@@ -250,7 +252,12 @@ impl Work35 {
 ///
 /// # Errors
 /// [`HipError::Unsupported`] when the first layer alone is over the budget.
-pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
+pub fn plan_split(
+    set: &GgufSet,
+    context: usize,
+    budget: u64,
+    kv: KvFormat,
+) -> Result<usize, HipError> {
     let cpu = Qwen35Moe::load(set).map_err(model_error)?;
     let hp = &cpu.hp;
     if context == 0 {
@@ -303,7 +310,8 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
             layer += bytes(name);
         }
         if h.is_attention(il) {
-            layer += (context * h.n_head_kv * h.head_dim * 4 * 2) as u64;
+            // the device cache is `kv_cache_buffer`'s: both sides in the configured format (this engine takes no window)
+            layer += context as u64 * cell_bytes(kv, h.n_head_kv, h.head_dim);
         } else {
             layer += ((h.conv_kernel - 1) * h.conv_dim() * 4
                 + h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim * 4) as u64;

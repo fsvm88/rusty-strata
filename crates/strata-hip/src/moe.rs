@@ -30,7 +30,7 @@ use crate::shared_impl::{
     take_expert_stats_fn, take_route_counts_fn,
 };
 use crate::{
-    Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
+    Buffer, ExpertCount, ExpertStats, Hip, HipError, KvPlan, RouteCounts, f32_buffer, f32_buffer_of,
 };
 
 /// The three architectures this module runs.
@@ -259,8 +259,9 @@ pub fn cpu_model<'a>(set: &'a GgufSet, family: MoeFamily) -> Result<CpuMoe<'a>, 
 }
 
 /// The number of leading layers whose weights fit `budget` bytes (the device embedding table, the output head when
-/// present, the per-layer KV and a 64 MiB scratch allowance included). Returns `n_layer` when the whole model fits; at
-/// least one layer, or an error when even one does not. A layer's weights are every tensor named `blk.<n>.*`.
+/// present, the per-layer KV in `kv`'s format or window, the 16-row prompt score block and a 64 MiB scratch allowance
+/// included). Returns `n_layer` when the whole model fits; at least one layer, or an error when even one does not. A
+/// layer's weights are every tensor named `blk.<n>.*`.
 ///
 /// # Errors
 /// [`HipError::Unsupported`] when the first layer alone is over the budget.
@@ -269,6 +270,7 @@ pub fn plan_split(
     context: usize,
     budget: u64,
     family: MoeFamily,
+    kv: KvPlan,
 ) -> Result<usize, HipError> {
     let cpu = cpu_model(set, family)?;
     let hp = cpu.hp();
@@ -280,7 +282,7 @@ pub fn plan_split(
             (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
         })
     };
-    let kv = (context * hp.n_head_kv * hp.head_dim * 4 * 2) as u64;
+    let kv_bytes = kv.layer_bytes(context, hp.n_head_kv, hp.head_dim);
     let base = bytes("token_embd.weight")
         + bytes("output_norm.weight")
         + bytes("output.weight")
@@ -290,7 +292,7 @@ pub fn plan_split(
     let mut used = base;
     for il in 0..hp.n_layer {
         let prefix = format!("blk.{il}.");
-        let mut layer = kv;
+        let mut layer = kv_bytes;
         for name in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
             layer += bytes(name);
         }

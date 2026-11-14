@@ -10,11 +10,13 @@
 //! One round trip of a few kilobytes per layer for the attention and one for the routing (the activations are
 //! `n_embd`-sized), against the experts' weight reads that dominate a token.
 
+use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::{AttnProjections, Deepseek2, Gating};
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
 use crate::chunk::view;
+use crate::kvfmt::{cell_side_bytes, format_codes};
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::per_head;
 use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
@@ -149,14 +151,22 @@ fn split_kv_or_legacy(set: &GgufSet) -> bool {
 ///
 /// # Errors
 /// [`HipError::Unsupported`] when the first layer alone is over the budget.
-pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
+pub fn plan_split(
+    set: &GgufSet,
+    context: usize,
+    budget: u64,
+    kv: KvFormat,
+) -> Result<usize, HipError> {
     let cpu = Deepseek2::load(set).map_err(model_error)?;
     if context == 0 {
         return Err(HipError::Invalid("a zero context".into()));
     }
-    // every device layer owns its latent MLA cache (`kv_lora + rope`, plus the V3.2 indexer key); the host path keeps
-    // it in the CPU state, but counting it for every layer is the safe side of the plan
-    let cache = context as u64 * cpu.cache_row_width() as u64 * 4;
+    // every device layer owns its latent MLA cache (`kv_lora + rope` in `kv`'s format, plus the V3.2 indexer key in
+    // f32); the host path keeps it in the CPU state, but counting it for every layer is the safe side of the plan
+    let width = cpu.hp.kv_lora + cpu.hp.rope;
+    let indexer = cpu.hp.indexer.map_or(0, |ix| ix.head_dim);
+    let (k_code, _) = format_codes(kv);
+    let cache = context as u64 * (cell_side_bytes(k_code, 1, width) + indexer as u64 * 4);
     let bytes = |name: &str| -> u64 {
         set.tensor_info(name).map_or(0, |i| {
             (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64

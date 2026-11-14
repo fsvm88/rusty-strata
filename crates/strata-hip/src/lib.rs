@@ -26,7 +26,7 @@ mod mamba2;
 mod mla;
 pub use batch::{RowSel, RowsAct};
 pub use expert_place::{DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
-pub use kvfmt::KvSide;
+pub use kvfmt::{KvPlan, KvSide, format_codes};
 pub(crate) mod dense_seq;
 pub mod gemma4;
 mod mat;

@@ -9,6 +9,7 @@ mod common;
 use common::argmax;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
+use strata_hip::KvPlan;
 use strata_hip::moe::{HipMoe, MoeFamily, cpu_model, plan_split};
 
 fn run(family: MoeFamily, path: &std::path::Path) {
@@ -17,7 +18,8 @@ fn run(family: MoeFamily, path: &std::path::Path) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(6144);
     let set = GgufSet::open(path).expect("open the real file");
-    let split = plan_split(&set, 64, budget_mib << 20, family).expect("a layer fits");
+    let split =
+        plan_split(&set, 64, budget_mib << 20, family, KvPlan::default()).expect("a layer fits");
     eprintln!(
         "HIP {} plan: {split} of {} layers under {budget_mib} MiB",
         family.name(),

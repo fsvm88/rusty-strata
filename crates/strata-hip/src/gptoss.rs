@@ -13,6 +13,7 @@ use strata_gguf::GgufSet;
 
 use crate::chunk::view;
 use crate::dense_seq::{Kv, KvRef};
+use crate::kvfmt::KvPlan;
 use crate::mat::{Mat, f32_vec, model_error};
 use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
@@ -163,27 +164,47 @@ pub struct HipGptOss<'a> {
     crows: usize,
 }
 
-/// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when
-/// the whole stack fits). `n_layer` when everything fits.
+/// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head
+/// counted when the whole stack fits). `n_layer` when everything fits. The KV cache and the attention scratch are
+/// charged only when the device attention runs: with it off they live in the CPU state, and at 128k and above the
+/// 16-row score block no longer fits the device.
 ///
 /// # Errors
-/// [`HipError::Unsupported`] when the first layer alone is over the budget.
-pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
+/// [`HipError::Unsupported`] when the first layer alone is over the budget, or [`HipError::Invalid`] for a zero context.
+pub fn plan_split(
+    set: &GgufSet,
+    context: usize,
+    budget: u64,
+    kv: KvPlan,
+    fast: bool,
+) -> Result<usize, HipError> {
     let cpu = GptOss::load(set).map_err(model_error)?;
     if context == 0 {
         return Err(HipError::Invalid("a zero context".into()));
     }
-    // device attention keeps both KV sides and a score row per cached cell; a host-attention layer's cache is the CPU
-    // state, so this over-counts those, which is the safe direction for a plan
-    let attn = context as u64 * (2 * cpu.hp.n_head_kv * cpu.hp.head_dim + cpu.hp.n_head) as u64 * 4;
+    // the device attention keeps both KV sides and a score row per cached cell in every device layer, plus one shared
+    // 16-row score block; with it off those live in the CPU state and the scratch is one float, so only the weights are
+    // charged (the safe direction would be to charge them always, but that moves layers off the device for memory that
+    // is never allocated)
+    let attn = device_attn_enabled(&cpu, fast, kv.window, context);
+    let per_layer = if attn {
+        kv.layer_bytes(context, cpu.hp.n_head_kv, cpu.hp.head_dim)
+            + (cpu.hp.n_head * context) as u64 * 4
+    } else {
+        0
+    };
     let bytes = |name: &str| -> u64 {
         set.tensor_info(name).map_or(0, |i| {
             (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
         })
     };
     let head = bytes("output.weight") + bytes("output_norm.weight");
-    // the batched prompt path's 16-row attention score block over the cached cells
-    let mut used = (64u64 << 20) + 16 * (cpu.hp.n_head * context) as u64 * 4;
+    let mut used = (64u64 << 20)
+        + if attn {
+            16 * (cpu.hp.n_head * context) as u64 * 4
+        } else {
+            0
+        };
     for il in 0..cpu.hp.n_layer {
         let mut layer = 0u64;
         for s in [
@@ -203,7 +224,7 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
         ] {
             layer += bytes(&format!("blk.{il}.{s}"));
         }
-        layer += attn;
+        layer += per_layer;
         let last = il + 1 == cpu.hp.n_layer;
         if used + layer + if last { head } else { 0 } > budget {
             if il == 0 {
@@ -216,6 +237,17 @@ pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, H
         used += layer;
     }
     Ok(cpu.hp.n_layer)
+}
+
+/// Whether the device attention runs for `context` (ADR 0032): fast mode with the device routing (the expert weight
+/// scale is unset or 1), an unwindowed cache, a head size dividing 256, and the 16-row score block under 256 MiB.
+fn device_attn_enabled(cpu: &GptOss, fast: bool, window: Option<usize>, context: usize) -> bool {
+    let hp = &cpu.hp;
+    fast && (hp.expert_weights_scale == 0.0 || hp.expert_weights_scale == 1.0)
+        && window.is_none()
+        && hp.head_dim.is_multiple_of(4)
+        && hp.head_dim <= 256
+        && CHUNK * hp.n_head * context * 4 <= 256 << 20
 }
 
 impl<'a> HipGptOss<'a> {
@@ -256,11 +288,7 @@ impl<'a> HipGptOss<'a> {
             hip.fast_matvec() && (hp.expert_weights_scale == 0.0 || hp.expert_weights_scale == 1.0);
         // the device attention (ADR 0032): fast mode with the device routing, an f32 unwindowed cache, a head size dividing 256, and
         // prefill scores (16 rows x heads x context f32) under 256 MiB
-        let device_attn = device_moe
-            && hip.kv_window().is_none()
-            && hp.head_dim.is_multiple_of(4)
-            && hp.head_dim <= 256
-            && CHUNK * hp.n_head * context * 4 <= 256 << 20;
+        let device_attn = device_attn_enabled(&cpu, hip.fast_matvec(), hip.kv_window(), context);
         let mut layers = Vec::with_capacity(split);
         for il in 0..split {
             let t = |s: &str| format!("blk.{il}.{s}");
