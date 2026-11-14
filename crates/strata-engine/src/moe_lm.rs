@@ -27,6 +27,7 @@ use crate::moe::{
     MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
     moe_forward_batch_routed_probed_with, moe_forward_routed_with, moe_forward_with,
 };
+use crate::model_support::set_rope_scaling_fn;
 use crate::ops::{dot, rms_norm_weighted};
 use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
@@ -486,17 +487,9 @@ impl<'a, H: HasDims, F: MoeBlock> MoeModel<'a, H, F> {
         self.rope_scaling
     }
 
+    set_rope_scaling_fn! {
     /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file
     /// (spec S20). Must be called before any token is run: the KV cache stores keys after rotation.
-    ///
-    /// # Errors
-    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
-    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
-        scaling
-            .validate()
-            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
-        self.rope_scaling = scaling;
-        Ok(())
     }
 
     /// The per-layer structure as data (S17-R002, pass 6; see [`crate::layer_plan`]): ungated attention with QK-norm where

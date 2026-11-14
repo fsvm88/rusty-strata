@@ -27,7 +27,7 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::{check_expert_used, reject_zero, seq_surface_base};
+use crate::model_support::{check_expert_used, reject_zero, seq_surface_base, set_rope_scaling_fn};
 use crate::moe::{DenseFfn, ExpertSet, top_k};
 use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
@@ -424,16 +424,8 @@ impl<'a> BailingMoe3<'a> {
         self.rope_scaling
     }
 
+    set_rope_scaling_fn! {
     /// Replaces the rope scaling (before any token runs).
-    ///
-    /// # Errors
-    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
-    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
-        scaling
-            .validate()
-            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
-        self.rope_scaling = scaling;
-        Ok(())
     }
 
     /// The width of one MLA cache row: the latent and the rotated key part.

@@ -49,6 +49,7 @@ use crate::model::{
     f32_tensor, key_f, key_u, matrix,
 };
 use crate::moe::{ExpertSet, top_k};
+use crate::model_support::set_rope_scaling_fn;
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling};
@@ -1031,17 +1032,9 @@ impl<'a> Deepseek41<'a> {
         self.rope_scaling
     }
 
+    set_rope_scaling_fn! {
     /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file. Must be called
     /// before any token is run: the state stores keys after rotation.
-    ///
-    /// # Errors
-    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
-    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
-        scaling
-            .validate()
-            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
-        self.rope_scaling = scaling;
-        Ok(())
     }
 
     /// A fresh sequence state (keys are f32 whatever the caller asks).

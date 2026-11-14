@@ -27,6 +27,7 @@ use crate::model::{
 };
 use crate::model_support::{
     check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero, seq_surface,
+    set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, combine_slots, gather_rows, group_by_expert, scatter_rows, top_k};
 use crate::moe_lm::tied_output;
@@ -380,16 +381,8 @@ impl<'a> NemotronH<'a> {
         self.rope_scaling
     }
 
+    set_rope_scaling_fn! {
     /// Replaces the rope scaling (before any token runs).
-    ///
-    /// # Errors
-    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
-    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
-        scaling
-            .validate()
-            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
-        self.rope_scaling = scaling;
-        Ok(())
     }
 
     /// The Mamba2 shape of the recurrent layers (meaningless when no layer is Mamba2), for a device engine.

@@ -18,6 +18,7 @@ use crate::deltanet::{LinearShape, LinearState};
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
+use crate::model_support::set_rope_scaling_fn;
 use crate::ops::rms_norm_weighted;
 use crate::rope::{RopeScaling, Sections, read_rope_scaling};
 
@@ -762,18 +763,10 @@ impl<'a> Qwen35Moe<'a> {
         self.rope_scaling
     }
 
+    set_rope_scaling_fn! {
     /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file
     /// (spec S20). Must be called before any token is run: the KV cache stores keys after rotation, so one cache
     /// must never mix two scalings.
-    ///
-    /// # Errors
-    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
-    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
-        scaling
-            .validate()
-            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
-        self.rope_scaling = scaling;
-        Ok(())
     }
 
     /// Whether layer `il` is full attention (`true`) or the gated delta-net (`false`), as the engine's layer loop

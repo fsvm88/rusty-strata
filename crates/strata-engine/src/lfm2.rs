@@ -27,7 +27,7 @@ use crate::model::{
     f32_tensor, key_f, key_u, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, reject_zero, seq_surface,
+    check_expert_used, check_head_kv, check_positive, reject_zero, seq_surface, set_rope_scaling_fn,
 };
 use crate::moe::{
     DenseFfn, ExpertSet, combine_slots, gather_rows, group_by_expert, scatter_rows, top_k,
@@ -319,16 +319,8 @@ impl<'a> Lfm2Moe<'a> {
         self.rope_scaling
     }
 
+    set_rope_scaling_fn! {
     /// Replaces the rope scaling (before any token runs).
-    ///
-    /// # Errors
-    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
-    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
-        scaling
-            .validate()
-            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
-        self.rope_scaling = scaling;
-        Ok(())
     }
 
     /// Is layer `il` a short-convolution layer (otherwise attention)?

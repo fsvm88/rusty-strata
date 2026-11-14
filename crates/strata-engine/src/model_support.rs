@@ -216,3 +216,28 @@ macro_rules! seq_surface_base {
 
 pub(crate) use seq_surface;
 pub(crate) use seq_surface_base;
+
+/// Generates `set_rope_scaling` in the current impl: the configuration is validated, then stored.
+///
+/// Every loader carried the same five-line body; `$meta` carries the model's own sentence on why it must run before the
+/// first token (the KV cache or state stores keys after rotation).
+macro_rules! set_rope_scaling_fn {
+    ($(#[$meta:meta])*) => {
+        $(#[$meta])*
+        ///
+        /// # Errors
+        /// [`ModelError::Hparam`] when the configuration fails its validity rule.
+        pub fn set_rope_scaling(
+            &mut self,
+            scaling: crate::rope::RopeScaling,
+        ) -> Result<(), ModelError> {
+            scaling
+                .validate()
+                .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
+            self.rope_scaling = scaling;
+            Ok(())
+        }
+    };
+}
+
+pub(crate) use set_rope_scaling_fn;

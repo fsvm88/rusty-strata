@@ -27,6 +27,7 @@ use crate::model::{
     experts, f32_tensor, key_f, key_u, matrix, read_rope_sections,
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
+use crate::model_support::set_rope_scaling_fn;
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
 use crate::rope::{RopeScaling, Sections, read_rope_scaling};
@@ -808,17 +809,9 @@ impl<'a> Qwen4Exp<'a> {
         self.rope_scaling
     }
 
+    set_rope_scaling_fn! {
     /// Replaces the file's rope scaling with the configuration resolved from the flags and the config file
     /// (spec S20). Must be called before any token is run; the MTP draft layer reads the main model's scaling.
-    ///
-    /// # Errors
-    /// [`ModelError::Hparam`] when the configuration fails its validity rule.
-    pub fn set_rope_scaling(&mut self, scaling: RopeScaling) -> Result<(), ModelError> {
-        scaling
-            .validate()
-            .map_err(|why| ModelError::Hparam(format!("rope scaling: {why}")))?;
-        self.rope_scaling = scaling;
-        Ok(())
     }
 
     /// For a sparse layer: stores this token's indexer key and returns the cells the query attends (`None` = all).
