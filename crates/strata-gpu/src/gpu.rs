@@ -303,7 +303,18 @@ impl Gpu {
         if let Some(e) = lock(&self.shared.uncaptured).take() {
             return Err(e);
         }
+        // a host-side check recorded while a graph or a builder was assembled (S19-R037, and the dispatch-shape check of
+        // `Step::new`): the next call that looks for a device error reports it
+        if let Some(e) = lock(&self.pending).take() {
+            return Err(e);
+        }
         Ok(())
+    }
+
+    /// Records a host-side error for the next [`Gpu::check`] (the first one wins): used by the dispatch builders whose
+    /// API cannot return a `Result`.
+    pub(crate) fn reject(&self, e: GpuError) {
+        self.record(e);
     }
 
     /// Runs `f` inside out-of-memory and validation error scopes (S19-R036), then returns its result, or the first
@@ -775,5 +786,34 @@ mod tests {
             other => panic!("want the stored validation error, got {other:?}"),
         }
         assert!(gpu.check().is_ok(), "a stored error is taken once");
+    }
+
+    // covers S19-R003 (the dispatch shape gate every op shares)
+    #[test]
+    fn a_dispatch_with_a_zero_workgroup_count_is_a_typed_error() {
+        let gpu = match Gpu::new(false) {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => {
+                eprintln!(
+                    "SKIP a_dispatch_with_a_zero_workgroup_count_is_a_typed_error: no adapter"
+                );
+                return;
+            }
+            Err(e) => panic!("device request failed: {e}"),
+        };
+        let ops = crate::ops::Ops::new(&gpu);
+        let x = gpu.storage_zeroed(64, wgpu::BufferUsages::STORAGE).unwrap();
+        let y = gpu.storage_zeroed(64, wgpu::BufferUsages::STORAGE).unwrap();
+        // zero rows: the builder cannot return a Result, so it records the error and dispatches nothing
+        let _step = ops.rmsnorm(&x, &x, &y, 8, 0, 1e-6);
+        match gpu.check() {
+            Err(GpuError::Shape(m)) => {
+                assert!(m.contains("rmsnorm of 0 rows"), "{m}");
+            }
+            other => panic!("want a shape error, got {other:?}"),
+        }
+        // a valid shape records nothing
+        let _step = ops.rmsnorm(&x, &x, &y, 8, 1, 1e-6);
+        assert!(gpu.check().is_ok());
     }
 }

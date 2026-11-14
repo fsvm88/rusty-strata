@@ -52,6 +52,10 @@ fn attends(j: u32) -> bool {
         return true;
     }
     let b = j / p.ratio;
+    if (b >= arrayLength(&rank)) {
+        // no rank for this block (a stale or too-short mask): attend, which is the dense behaviour
+        return true;
+    }
     let r = rank[b];
     if (r < p.whole) {
         return true;

@@ -22,6 +22,17 @@ impl Step {
         bindings: &[(u32, &wgpu::Buffer)],
         groups: [u32; 3],
     ) -> Self {
+        // A zero workgroup count dispatches nothing and leaves the output at whatever the buffer held: a silent wrong
+        // result, not an error wgpu reports. The count is host data (a shape, a token count), so a bug or a corrupt file
+        // must be a typed error: record it and make the step a no-op. The next `Gpu::check` (every graph execution and
+        // every per-token entry point calls it) returns it.
+        let limit = gpu.device().limits().max_compute_workgroups_per_dimension;
+        let valid = groups.iter().all(|&g| g != 0 && g <= limit);
+        if !valid {
+            gpu.reject(GpuError::Shape(format!(
+                "a dispatch has workgroup counts {groups:?}; each must be 1..={limit} (0 would compute nothing)"
+            )));
+        }
         let entries: Vec<wgpu::BindGroupEntry> = bindings
             .iter()
             .map(|(b, buf)| wgpu::BindGroupEntry {
@@ -37,7 +48,7 @@ impl Step {
         Self {
             pipeline: pipeline.clone(),
             bind,
-            groups,
+            groups: if valid { groups } else { [0, 0, 0] },
         }
     }
 }

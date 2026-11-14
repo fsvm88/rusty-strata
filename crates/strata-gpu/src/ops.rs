@@ -411,6 +411,42 @@ fn groups_1d(n: u32, per_group: u32) -> [u32; 3] {
     [n.div_ceil(per_group).max(1), 1, 1]
 }
 
+/// Why `dims` cannot describe an attention launch, if it cannot: the shader divides by `n_kv` and indexes a
+/// 256-value register array by `hd`.
+fn attn_shape_error(dims: AttnDims) -> Option<String> {
+    if dims.n_head == 0 || dims.n_kv == 0 || dims.hd == 0 {
+        return Some(format!(
+            "attention needs nonzero heads ({} query, {} kv) and a head width (got {})",
+            dims.n_head, dims.n_kv, dims.hd
+        ));
+    }
+    if !dims.n_head.is_multiple_of(dims.n_kv) {
+        return Some(format!(
+            "attention has {} query heads, not a multiple of its {} kv heads",
+            dims.n_head, dims.n_kv
+        ));
+    }
+    if dims.hd > 256 {
+        return Some(format!("attention head width {} is over 256", dims.hd));
+    }
+    if dims.max_ctx == 0 {
+        return Some("attention needs a nonzero cache capacity".into());
+    }
+    None
+}
+
+/// Why `(kind, e)` cannot describe a gather, if it cannot: `row_bytes` truncates a partial block and the token id is
+/// device data.
+fn gather_shape_error(kind: EmbedKind, e: u32) -> Option<String> {
+    let block = kind.meta().block_elems as u32;
+    if e == 0 || block == 0 || !e.is_multiple_of(block) {
+        return Some(format!(
+            "gather of {e} values is not a positive multiple of the kind's {block}-value blocks"
+        ));
+    }
+    None
+}
+
 /// The four pipelines of the residency window's streamed attention (S07-R005), cloned out of [`Ops`] so a windowed
 /// `Stack` can drive the per-block submissions without rebuilding the pipelines per token.
 #[derive(Clone)]
@@ -422,6 +458,13 @@ pub(crate) struct StreamPipelines {
 }
 
 impl<'g> Ops<'g> {
+    /// Records a shape error for the next [`Gpu::check`] and returns the no-op workgroups: the builder API returns a
+    /// `Step`, not a `Result`, and a zero dispatch would silently leave the output untouched.
+    fn refuse(&self, what: String) -> [u32; 3] {
+        self.gpu.reject(crate::gpu::GpuError::Shape(what));
+        [0, 0, 0]
+    }
+
     /// Clones the streamed-attention pipelines for a windowed `Stack` (S07-R005).
     #[must_use]
     pub(crate) fn stream_pipelines(&self) -> StreamPipelines {
@@ -807,12 +850,19 @@ impl<'g> Ops<'g> {
         rows: u32,
         eps: f32,
     ) -> Step {
+        let groups = if n == 0 || rows == 0 {
+            self.refuse(format!(
+                "rmsnorm of {rows} rows of {n} values: both must be nonzero"
+            ))
+        } else {
+            [rows, 1, 1]
+        };
         let p = self.gpu.uniform(&[n, rows, eps.to_bits(), 0]);
         Step::new(
             self.gpu,
             &self.rmsnorm,
             &[(0, x), (1, gain), (2, y), (3, &p)],
-            [rows, 1, 1],
+            groups,
         )
     }
 
@@ -820,12 +870,20 @@ impl<'g> Ops<'g> {
     #[must_use]
     pub fn quantize(&self, x: &wgpu::Buffer, qa: &wgpu::Buffer, da: &wgpu::Buffer, n: u32) -> Step {
         let nb = n / 32;
+        // a partial block would be dropped (the shader writes `n / 32` blocks): refuse the width instead
+        let groups = if n == 0 || !n.is_multiple_of(32) {
+            self.refuse(format!(
+                "quantize of {n} values: the width must be a positive multiple of 32"
+            ))
+        } else {
+            groups_1d(nb, 64)
+        };
         let p = self.gpu.uniform(&[nb, 0, 0, 0]);
         Step::new(
             self.gpu,
             &self.quant,
             &[(0, x), (1, qa), (2, da), (3, &p)],
-            groups_1d(nb, 64),
+            groups,
         )
     }
 
@@ -842,6 +900,22 @@ impl<'g> Ops<'g> {
         cols: u32,
     ) -> Step {
         let blocks = cols / 32;
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Step::new(
+                self.gpu,
+                &self.matvec,
+                &[
+                    (0, w),
+                    (1, qa),
+                    (2, da),
+                    (3, y),
+                    (4, &self.gpu.uniform(&[0; 4])),
+                ],
+                self.refuse(format!(
+                    "matvec of {cols} columns: the width must be a positive multiple of 32"
+                )),
+            );
+        }
         let p = self.gpu.uniform(&[rows, blocks, blocks * 34, WRAP]);
         let groups = if rows <= WRAP {
             [rows, 1, 1]
@@ -891,7 +965,12 @@ impl<'g> Ops<'g> {
         for &(binding, t) in kind.gather_tables() {
             b.push((binding, self.ktables.get(t)));
         }
-        Step::new(self.gpu, pipe, &b, groups_1d(e, 64))
+        let groups = if let Some(bad) = gather_shape_error(kind, e) {
+            self.refuse(bad)
+        } else {
+            groups_1d(e, 64)
+        };
+        Step::new(self.gpu, pipe, &b, groups)
     }
 
     /// Chunk embedding gather (S19-R108): as [`Ops::gather`] for `t` tokens whose ids are `tok[0..t]`, writing
@@ -915,7 +994,14 @@ impl<'g> Ops<'g> {
         for &(binding, t) in kind.gather_tables() {
             b.push((binding, self.ktables.get(t)));
         }
-        Step::new(self.gpu, pipe, &b, [e.div_ceil(64).max(1), t.max(1), 1])
+        let groups = if t == 0 {
+            self.refuse("a chunk gather of no tokens".into())
+        } else if let Some(bad) = gather_shape_error(kind, e) {
+            self.refuse(bad)
+        } else {
+            [e.div_ceil(64).max(1), t, 1]
+        };
+        Step::new(self.gpu, pipe, &b, groups)
     }
 
     /// Chunk NEOX/NORM rope (S19-R108): as [`Ops::rope_style`] for `t` tokens at `run.pos0..`. `cs` is the chunk's
@@ -1324,6 +1410,24 @@ impl<'g> Ops<'g> {
     #[must_use]
     pub fn attention(&self, bufs: &AttnBuffers, tok: &wgpu::Buffer, dims: AttnDims) -> Step {
         let scale = 1.0 / (dims.hd as f32).sqrt();
+        if let Some(bad) = attn_shape_error(dims) {
+            let p = self.gpu.uniform(&[0; 9]);
+            return Step::new(
+                self.gpu,
+                &self.attention,
+                &[
+                    (0, bufs.q),
+                    (1, bufs.kc),
+                    (2, bufs.vc),
+                    (3, bufs.sc),
+                    (4, bufs.out),
+                    (5, &p),
+                    (6, tok),
+                    (7, &self.zero_ids),
+                ],
+                self.refuse(bad),
+            );
+        }
         let p = self.gpu.uniform(&[
             dims.n_head,
             dims.n_kv,
@@ -1368,6 +1472,25 @@ impl<'g> Ops<'g> {
         rank: &wgpu::Buffer,
     ) -> Step {
         let scale = 1.0 / (dims.hd as f32).sqrt();
+        if let Some(bad) = attn_shape_error(dims) {
+            let p = self.gpu.uniform(&[0; 9]);
+            let tok = self.gpu.uniform(&[0; 4]);
+            return Step::new(
+                self.gpu,
+                &self.attention,
+                &[
+                    (0, bufs.q),
+                    (1, bufs.kc),
+                    (2, bufs.vc),
+                    (3, bufs.sc),
+                    (4, bufs.out),
+                    (5, &p),
+                    (6, &tok),
+                    (7, rank),
+                ],
+                self.refuse(bad),
+            );
+        }
         let p = self.gpu.uniform(&[
             dims.n_head,
             dims.n_kv,

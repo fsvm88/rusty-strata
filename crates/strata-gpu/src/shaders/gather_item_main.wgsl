@@ -46,6 +46,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let row = tok[0];
+    // The token id comes from the device (a prompt token or a sampled one): a row past the table would read another
+    // allocation's bytes (WGSL has no trapping OOB access), so a corrupt id is a skipped write, never a wild read.
+    // `p.row_bytes` is the true byte length of one row for every kind, set by the host.
+    if (row >= (arrayLength(&table) * 4u) / max(p.row_bytes, 1u)) {
+        return;
+    }
     let blk = row * p.row_bytes + (c / BLOCK_VALUES) * BLOCK_BYTES;
     out[c] = gitem(blk, c % BLOCK_VALUES);
 }

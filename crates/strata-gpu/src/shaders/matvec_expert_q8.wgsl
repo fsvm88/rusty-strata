@@ -59,6 +59,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let valid = r < p.rows;
     var e = ids[s];
     if (p.use_map != 0u) {
+        // `ids` is device data (router top-k): an id past the map would read another allocation (WGSL does not trap).
+        // Treat it as not resident: this slot adds nothing, and the host path (`moe_skips`) reports the id.
+        if (e >= arrayLength(&slot_map)) {
+            if (t == 0u && valid) {
+                y[s * p.rows + r] = 0.0;
+            }
+            return;
+        }
         let sl = slot_map[e];
         if (sl < 0) {
             if (t == 0u && valid) {

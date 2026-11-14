@@ -64,6 +64,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         e = ids[s];
     }
     if (p.use_map != 0u) {
+        // an id past the map is device data gone wrong (a poisoned router row): treat the slot as not resident
+        if (e >= arrayLength(&slot_map)) {
+            if (lane == 0u && valid) {
+                y[s * p.rows + r] = 0.0;
+            }
+            return;
+        }
         let sl = slot_map[e];
         if (sl < 0) {
             if (lane == 0u && valid) {
