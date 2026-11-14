@@ -10,33 +10,12 @@ mod common;
 #[path = "common/mod.rs"]
 mod hip_common;
 use common::N_VOCAB;
-use hip_common::bits;
+use hip_common::{bits, skip, with_set};
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
-use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::offload::HipDeepseek4x;
 use strata_hip::offload::HipOffload;
-
-fn with_set<R>(bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("strata-hipd4x-{}-{n}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
-}
-
-fn skip() -> bool {
-    let skip = std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available();
-    if skip {
-        eprintln!("SKIP: no HIP device");
-    }
-    skip
-}
 
 // covers S24-R008
 #[test]
@@ -46,7 +25,7 @@ fn deepseek4_on_the_device_is_the_cpu_engine_bit_for_bit() {
     }
     let toks: Vec<u32> = (0..150).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
     let bytes = common::tiny_deepseek4_opts(2, &common::Deepseek4Opts::default());
-    with_set(&bytes, |set| {
+    with_set("deepseek4x", &bytes, |set| {
         let cpu = Deepseek4::load(set).unwrap();
         let mut st = cpu.new_state();
         let want: Vec<Vec<f32>> = toks
@@ -79,7 +58,7 @@ fn deepseek41_on_the_device_is_the_cpu_engine_bit_for_bit() {
     }
     let toks: Vec<u32> = (0..150).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
     let bytes = common::tiny_deepseek41_opts(2, &common::Deepseek41Opts::default());
-    with_set(&bytes, |set| {
+    with_set("deepseek4x", &bytes, |set| {
         let cpu = Deepseek41::load(set).unwrap();
         let mut st = cpu.new_state();
         let want: Vec<Vec<f32>> = toks
@@ -110,7 +89,7 @@ fn a_matrix_the_device_does_not_hold_is_computed_by_the_cpu() {
     }
     // a budget too small for even one layer is refused by name; a held offload gives way when dropped
     let bytes = common::tiny_deepseek4_opts(2, &common::Deepseek4Opts::default());
-    with_set(&bytes, |set| {
+    with_set("deepseek4x", &bytes, |set| {
         let e = HipDeepseek4x::load(Hip::open().unwrap(), set, 64, 1024)
             .err()
             .expect("refused");

@@ -9,23 +9,10 @@ mod common;
 #[path = "common/mod.rs"]
 mod hip_common;
 use common::{GptOssOpts, N_VOCAB};
-use hip_common::bits;
+use hip_common::{bits, with_set};
 use strata_engine::gptoss::GptOss;
-use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::gptoss::HipGptOss;
-
-fn with_set<R>(bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("strata-hipgo-{}-{n}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
-}
 
 // covers S24-R005
 #[test]
@@ -44,7 +31,7 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_with_f32_and_mxfp4_experts() 
                 ..GptOssOpts::default()
             },
         );
-        with_set(&bytes, |set| {
+        with_set("gptoss", &bytes, |set| {
             let cpu = GptOss::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -88,7 +75,7 @@ fn the_fast_mode_routes_and_activates_on_the_device_within_tolerance_of_the_cpu_
                 ..GptOssOpts::default()
             },
         );
-        with_set(&bytes, |set| {
+        with_set("gptoss", &bytes, |set| {
             let cpu = GptOss::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -135,7 +122,7 @@ fn the_device_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engi
                 ..GptOssOpts::default()
             },
         );
-        with_set(&bytes, |set| {
+        with_set("gptoss", &bytes, |set| {
             let cpu = GptOss::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -207,7 +194,7 @@ fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
                 ..GptOssOpts::default()
             },
         );
-        with_set(&bytes, |set| {
+        with_set("gptoss", &bytes, |set| {
             let cpu = GptOss::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -237,7 +224,7 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
     // no device needed: the plan is arithmetic over the file's tensors. The exact budget that holds the whole stack is the 64 MiB scratch
     // allowance, every tensor a device layer uploads and the head; one byte less must drop the last layer (which also carries the head).
     let bytes = common::tiny_gptoss_opts(9, &GptOssOpts::default());
-    with_set(&bytes, |set| {
+    with_set("gptoss", &bytes, |set| {
         let size = |name: &str| -> u64 {
             set.tensor_info(name).map_or(0, |i| {
                 (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
@@ -286,7 +273,7 @@ fn the_device_attention_runs_packed_kv_formats_like_the_cpu_engine() {
     }
     let toks: Vec<u32> = (0..44).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
     let bytes = common::tiny_gptoss_opts(9, &GptOssOpts::default());
-    with_set(&bytes, |set| {
+    with_set("gptoss", &bytes, |set| {
         let cpu = GptOss::load(set).unwrap();
         for (codes, fmt) in [
             ((1, 1), KvFormat::F16),

@@ -9,23 +9,10 @@ mod common;
 #[path = "common/mod.rs"]
 mod hip_common;
 use common::{Deepseek2Opts, N_VOCAB};
-use hip_common::bits;
+use hip_common::{bits, with_set};
 use strata_engine::deepseek2::Deepseek2;
-use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::deepseek2::HipDeepseek2;
-
-fn with_set<R>(bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("strata-hipds2-{}-{n}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
-}
 
 // covers S24-R002
 #[test]
@@ -75,7 +62,7 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_on_every_variant_and_split() 
     let toks: Vec<u32> = (0..14).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
     for (name, opts) in &variants {
         let bytes = common::tiny_deepseek2_opts(21, opts);
-        with_set(&bytes, |set| {
+        with_set("deepseek2", &bytes, |set| {
             let cpu = Deepseek2::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -150,7 +137,7 @@ fn the_fast_mode_routes_and_runs_the_experts_on_the_device_within_tolerance_of_t
     let toks: Vec<u32> = (0..14).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
     for (name, opts) in &variants {
         let bytes = common::tiny_deepseek2_opts(21, opts);
-        with_set(&bytes, |set| {
+        with_set("deepseek2", &bytes, |set| {
             let cpu = Deepseek2::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -207,7 +194,7 @@ fn the_device_mla_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_
         ),
     ] {
         let bytes = common::tiny_deepseek2_opts(21, &opts);
-        with_set(&bytes, |set| {
+        with_set("deepseek2", &bytes, |set| {
             let cpu = Deepseek2::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -283,7 +270,7 @@ fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
     let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
     for (name, opts) in &variants {
         let bytes = common::tiny_deepseek2_opts(21, opts);
-        with_set(&bytes, |set| {
+        with_set("deepseek2", &bytes, |set| {
             let cpu = Deepseek2::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks
@@ -327,7 +314,7 @@ fn the_device_mla_attention_runs_packed_latent_caches_like_the_cpu_engine() {
             ..Deepseek2Opts::default()
         },
     );
-    with_set(&bytes, |set| {
+    with_set("deepseek2", &bytes, |set| {
         let cpu = Deepseek2::load(set).unwrap();
         for (codes, fmt) in [
             ((1, 1), KvFormat::F16),
@@ -401,7 +388,7 @@ fn the_device_indexer_selects_and_attends_like_the_cpu_engine() {
                 ..Deepseek2Opts::default()
             },
         );
-        with_set(&bytes, |set| {
+        with_set("deepseek2", &bytes, |set| {
             let cpu = Deepseek2::load(set).unwrap();
             let mut st = cpu.new_state();
             let want: Vec<Vec<f32>> = toks

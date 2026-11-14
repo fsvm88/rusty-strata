@@ -8,6 +8,46 @@ use strata_hip::expert_place::PlacementReport;
 
 pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
+/// Writes `bytes` to a uniquely named temp file, opens it as a `GgufSet`, runs `f`, then removes the file. The
+/// `tag` keeps concurrent test binaries from choosing the same name (each file used to carry its own copy).
+pub fn with_set<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("strata-hip-{tag}-{}-{n}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let r = f(&set);
+    drop(set);
+    std::fs::remove_file(&path).unwrap();
+    r
+}
+
+/// Whether a test must skip: `STRATA_TEST_HIP=0` or no device. The message is the one every test file printed.
+pub fn skip() -> bool {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return true;
+    }
+    false
+}
+
+/// A device handle with the fast matvec path on (the engines under test are fast-mode only).
+pub fn fast_hip() -> Hip {
+    let hip = Hip::open().unwrap();
+    hip.set_fast_matvec(true);
+    hip
+}
+
+/// The worst relative error of `got` against `want`, with `want`'s largest magnitude as the scale.
+pub fn worst(got: &[f32], want: &[f32]) -> f32 {
+    let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+    got.iter()
+        .zip(want)
+        .map(|(g, w)| (g - w).abs() / scale)
+        .fold(0f32, f32::max)
+}
+
 pub fn hip_or_skip() -> Option<Hip> {
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
         eprintln!("SKIP: no HIP device");
