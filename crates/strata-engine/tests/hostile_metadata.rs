@@ -10,10 +10,12 @@ use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::gemma4::Gemma4;
 use strata_engine::gptoss::GptOss;
+use strata_engine::granitehybrid::GraniteHybrid;
 use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::Qwen35Moe;
 use strata_engine::model4::Qwen4Exp;
+use strata_engine::nemotron_h::NemotronH;
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgufSet, Value};
 
@@ -507,6 +509,180 @@ fn absurd_lfm2_widths_are_errors() {
         &common::tiny_lfm2moe_with(5, &[("shortconv.l_cache", Value::U64(u64::MAX))]),
         |set| Lfm2Moe::load(set).map(drop),
         "overflows",
+    );
+}
+
+// covers S17-R003
+#[test]
+fn a_zero_required_hyperparameter_is_a_named_error() {
+    // The zero-field tables in `validate` (one per architecture): a 0 must be a typed `Hparam` that names the field,
+    // never a division by zero, an empty allocation or a tensor-shape error further down.
+    refused(
+        "lfm2-block-count",
+        &common::tiny_lfm2moe_with(5, &[("block_count", Value::U32(0))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "block_count is zero",
+    );
+    refused(
+        "lfm2-embedding",
+        &common::tiny_lfm2moe_with(5, &[("embedding_length", Value::U32(0))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "embedding_length is zero",
+    );
+    refused(
+        "lfm2-heads",
+        &common::tiny_lfm2moe_with(5, &[("attention.head_count", Value::U32(0))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "attention.head_count is zero",
+    );
+    refused(
+        "lfm2-l-cache",
+        &common::tiny_lfm2moe_with(5, &[("shortconv.l_cache", Value::U32(0))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "shortconv.l_cache is zero",
+    );
+    refused(
+        "lfm2-l-cache-one",
+        &common::tiny_lfm2moe_with(5, &[("shortconv.l_cache", Value::U32(1))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "at least 2",
+    );
+    refused(
+        "lfm2-eps",
+        &common::tiny_lfm2moe_with(5, &[("attention.layer_norm_rms_epsilon", Value::F32(0.0))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "positive and finite",
+    );
+    refused(
+        "lfm2-experts-used",
+        &common::tiny_lfm2moe_with(5, &[("expert_used_count", Value::U32(999))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "exceeds expert_count",
+    );
+    refused(
+        "lfm2-dense-lead",
+        &common::tiny_lfm2moe_with(5, &[("leading_dense_block_count", Value::U32(999))]),
+        |set| Lfm2Moe::load(set).map(drop),
+        "exceeds block_count",
+    );
+
+    refused(
+        "nemotron-block-count",
+        &common::tiny_nemotron_h_with(6, &[("block_count", Value::U32(0))]),
+        |set| NemotronH::load(set).map(drop),
+        "block_count is zero",
+    );
+    refused(
+        "nemotron-embedding",
+        &common::tiny_nemotron_h_with(6, &[("embedding_length", Value::U32(0))]),
+        |set| NemotronH::load(set).map(drop),
+        "embedding_length is zero",
+    );
+    refused(
+        "nemotron-conv",
+        &common::tiny_nemotron_h_with(6, &[("ssm.conv_kernel", Value::U32(1))]),
+        |set| NemotronH::load(set).map(drop),
+        "at least 2",
+    );
+    refused(
+        "nemotron-experts-used",
+        &common::tiny_nemotron_h_with(6, &[("expert_used_count", Value::U32(999))]),
+        |set| NemotronH::load(set).map(drop),
+        "exceeds expert_count",
+    );
+
+    refused(
+        "granite-block-count",
+        &common::tiny_granitehybrid_with(7, &[("block_count", Value::U32(0))]),
+        |set| GraniteHybrid::load(set).map(drop),
+        "block_count is zero",
+    );
+    refused(
+        "granite-embedding",
+        &common::tiny_granitehybrid_with(7, &[("embedding_length", Value::U32(0))]),
+        |set| GraniteHybrid::load(set).map(drop),
+        "embedding_length is zero",
+    );
+    refused(
+        "granite-ff",
+        &common::tiny_granitehybrid_with(7, &[("feed_forward_length", Value::U32(0))]),
+        |set| GraniteHybrid::load(set).map(drop),
+        "feed_forward_length is zero",
+    );
+    refused(
+        "granite-experts-used",
+        &common::tiny_granitehybrid_with(7, &[("expert_used_count", Value::U32(999))]),
+        |set| GraniteHybrid::load(set).map(drop),
+        "exceeds expert_count",
+    );
+
+    refused(
+        "bailing-block-count",
+        &common::tiny_bailingmoe3_with(8, &[("block_count", Value::U32(0))]),
+        |set| BailingMoe3::load(set).map(drop),
+        "block_count is zero",
+    );
+    refused(
+        "bailing-embedding",
+        &common::tiny_bailingmoe3_with(8, &[("embedding_length", Value::U32(0))]),
+        |set| BailingMoe3::load(set).map(drop),
+        "embedding_length is zero",
+    );
+    refused(
+        "bailing-head-dim",
+        &common::tiny_bailingmoe3_with(8, &[("kda.head_dim", Value::U32(0))]),
+        |set| BailingMoe3::load(set).map(drop),
+        "kda.head_dim is zero",
+    );
+    refused(
+        "bailing-conv",
+        &common::tiny_bailingmoe3_with(8, &[("ssm.conv_kernel", Value::U32(1))]),
+        |set| BailingMoe3::load(set).map(drop),
+        "at least 2",
+    );
+    refused(
+        "bailing-experts-used",
+        &common::tiny_bailingmoe3_with(8, &[("expert_used_count", Value::U32(999))]),
+        |set| BailingMoe3::load(set).map(drop),
+        "exceeds expert_count",
+    );
+
+    refused(
+        "gemma4-block-count",
+        &common::tiny_gemma4_with(9, &[("block_count", Value::U32(0))]),
+        |set| Gemma4::load(set).map(drop),
+        "block_count is zero",
+    );
+    refused(
+        "gemma4-embedding",
+        &common::tiny_gemma4_with(9, &[("embedding_length", Value::U32(0))]),
+        |set| Gemma4::load(set).map(drop),
+        "embedding_length is zero",
+    );
+    refused(
+        "gemma4-key-length",
+        &common::tiny_gemma4_with(9, &[("attention.key_length", Value::U32(0))]),
+        |set| Gemma4::load(set).map(drop),
+        // the value-length consistency check runs before validate and names both fields
+        "attention.value_length",
+    );
+    refused(
+        "gemma4-window",
+        &common::tiny_gemma4_with(9, &[("attention.sliding_window", Value::U32(0))]),
+        |set| Gemma4::load(set).map(drop),
+        "attention.sliding_window is zero",
+    );
+    refused(
+        "gemma4-rope",
+        &common::tiny_gemma4_with(9, &[("rope.freq_base", Value::F32(0.0))]),
+        |set| Gemma4::load(set).map(drop),
+        "positive and finite",
+    );
+    refused(
+        "gemma4-value-length",
+        &common::tiny_gemma4_with(9, &[("attention.value_length", Value::U32(0))]),
+        |set| Gemma4::load(set).map(drop),
+        "attention.value_length",
     );
 }
 
