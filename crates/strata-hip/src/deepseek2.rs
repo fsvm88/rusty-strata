@@ -17,6 +17,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::view;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::per_head;
+use crate::shared_impl::rows_prefill_fn;
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// A query projection: plain (the lite variant) or low-rank.
@@ -1242,28 +1243,11 @@ impl<'a> HipDeepseek2<'a> {
         }
     }
 
+    rows_prefill_fn! {
     /// Consumes `tokens` without computing logits, in chunks of up to 16 tokens (256 with the grouped launches of fast mode, ADR 0034): every
     /// product of a chunk is one launch (`matvec_rows`; the routed experts through per-row expert ids and a device weighted sum, or as
     /// grouped tiles), the attention core runs on the device (fast mode) or token by token on the host. Without fast mode bit-identical to
     /// feeding the tokens one at a time.
-    ///
-    /// # Errors
-    /// As [`Self::forward`].
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        for chunk in tokens.chunks(self.crows) {
-            if self.pos + chunk.len() > self.context {
-                return Err(HipError::Invalid(format!(
-                    "context {} is full",
-                    self.context
-                )));
-            }
-            if chunk.len() == 1 {
-                self.step(chunk[0], false)?;
-            } else {
-                self.prefill_chunk(chunk)?;
-            }
-        }
-        Ok(())
     }
 
     /// `n` values of each of `t` rows through `silu_mul` (`gate = silu(gate) * up`): the flat launch when a row is whole groups of

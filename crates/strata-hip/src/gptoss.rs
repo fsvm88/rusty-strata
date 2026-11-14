@@ -14,6 +14,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::view;
 use crate::dense_seq::{Kv, KvRef};
 use crate::mat::{Mat, f32_vec, model_error};
+use crate::shared_impl::rows_prefill_fn;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device layer.
@@ -721,28 +722,11 @@ impl<'a> HipGptOss<'a> {
         self.step(token, true)
     }
 
+    rows_prefill_fn! {
     /// Consumes `tokens` without computing logits, in chunks of up to 16 tokens (256 with the grouped expert launch of fast mode, ADR 0034):
     /// every dense product of a chunk is one launch (`matvec_rows`), the routed experts read through per-row expert ids (or as grouped tiles),
     /// the stateful attention core, the routing and the activation run on the device (fast mode) or token by token on the host as in
     /// [`Self::forward`] (then bit-identical to feeding the tokens one at a time).
-    ///
-    /// # Errors
-    /// As [`Self::forward`].
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        for chunk in tokens.chunks(self.crows) {
-            if self.pos + chunk.len() > self.context {
-                return Err(HipError::Invalid(format!(
-                    "context {} is full",
-                    self.context
-                )));
-            }
-            if chunk.len() == 1 {
-                self.step(chunk[0], false)?;
-            } else {
-                self.prefill_chunk(chunk)?;
-            }
-        }
-        Ok(())
     }
 
     #[allow(clippy::needless_range_loop)] // the slot and token indices address several parallel buffers

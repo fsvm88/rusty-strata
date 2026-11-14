@@ -178,6 +178,30 @@ fn the_device_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engi
 
 // covers S24-R011
 #[test]
+fn a_refused_prefill_writes_nothing() {
+    // the whole prompt is checked before the first chunk commits: a prompt past the context or a bad token in a later
+    // chunk must leave the position where it was (a retry would otherwise append twice)
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let bytes = common::tiny_gptoss_opts(9, &GptOssOpts::default());
+    with_set("gptoss", &bytes, |set| {
+        let n = GptOss::load(set).unwrap().hp.n_layer;
+        let mut dev = HipGptOss::load_split(Hip::open().unwrap(), set, 64, n).unwrap();
+        // 100 tokens do not fit the 64-cell context
+        assert!(dev.prefill(&[1; 100]).is_err());
+        assert_eq!(dev.position(), 0);
+        // the bad token is in the second chunk (chunks of 16)
+        let mut bad: Vec<u32> = (0..20).map(|i| (i + 1) % N_VOCAB as u32).collect();
+        bad.push(100_000);
+        assert!(dev.prefill(&bad).is_err());
+        assert_eq!(dev.position(), 0);
+    });
+}
+
+// covers S24-R011
+#[test]
 fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
         eprintln!("SKIP: no HIP device");

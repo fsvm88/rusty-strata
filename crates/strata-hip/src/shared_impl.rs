@@ -472,6 +472,43 @@ macro_rules! chunked_prefill_fn {
 }
 pub(crate) use chunked_prefill_fn;
 
+// The prompt pass of an engine whose batched path has a fixed row budget (`self.crows`): chunks through `prefill_chunk`,
+// single tokens through `step`. As in `chunked_prefill_fn!`, the whole prompt is checked before the first chunk commits.
+macro_rules! rows_prefill_fn {
+    ($(#[$meta:meta])*) => {
+        $(#[$meta])*
+        ///
+        /// # Errors
+        /// As [`Self::forward`].
+        pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+            if self.pos + tokens.len() > self.context {
+                return Err(HipError::Invalid(format!(
+                    "context {} is full",
+                    self.context
+                )));
+            }
+            // Scan the whole prompt before the first chunk: a bad token found in the second chunk would otherwise be
+            // reported after the first one had already committed KV cells and advanced `pos` (a retry then appended
+            // twice).
+            if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.cpu.hp.n_vocab) {
+                return Err(HipError::Invalid(format!(
+                    "token {t} outside the vocabulary {}",
+                    self.cpu.hp.n_vocab
+                )));
+            }
+            for chunk in tokens.chunks(self.crows) {
+                if chunk.len() == 1 {
+                    self.step(chunk[0], false)?;
+                } else {
+                    self.prefill_chunk(chunk)?;
+                }
+            }
+            Ok(())
+        }
+    };
+}
+pub(crate) use rows_prefill_fn;
+
 // The prompt pass of a split engine with a per-layer `mask`: with every layer on the device, token by token; with a
 // host tail, chunks of `PREFILL_CHUNK` through `prefill_chunk` (the device runs a chunk token by token, the host runs
 // it as one batch).
