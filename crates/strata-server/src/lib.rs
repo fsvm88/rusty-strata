@@ -53,7 +53,7 @@ mod stream;
 pub use axum::Router;
 pub use config::{SamplingDefaults, ServerConfig};
 pub use prepare::{encode_prompt, template_special_vars};
-pub use router::{MAX_BODY_BYTES, router};
+pub use router::{INFERENCE_BODY_BYTES, MAX_BODY_BYTES, router};
 
 use generation::Out;
 use think::Kind;

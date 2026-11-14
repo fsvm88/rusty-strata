@@ -167,7 +167,7 @@ fn write_line(msg: &Value) {
     let _ = out.flush();
 }
 
-fn stdio(garbage: bool, hang: bool) {
+fn stdio(garbage: bool, hang: bool, stop_after: Option<usize>) {
     log(&json!({"pid": std::process::id()}));
     if garbage {
         let mut out = std::io::stdout().lock();
@@ -183,10 +183,21 @@ fn stdio(garbage: bool, hang: bool) {
         }
     }
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
+    let mut input = stdin.lock();
+    let mut line = String::new();
+    let mut seen = 0usize;
+    loop {
+        // a child that stops draining its pipe: the hub's write must time out instead of holding the FIFO forever
+        if stop_after.is_some_and(|n| seen >= n) {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        line.clear();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
             break;
-        };
+        }
+        seen += 1;
         if line.trim().is_empty() {
             continue;
         }
@@ -370,6 +381,7 @@ fn main() {
     let mut garbage = false;
     let mut hang = false;
     let mut rpc_error = false;
+    let mut stop_after: Option<usize> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -385,6 +397,10 @@ fn main() {
             "--garbage" => garbage = true,
             "--hang" => hang = true,
             "--rpc-error" => rpc_error = true,
+            "--stop-reading-after" => {
+                i += 1;
+                stop_after = args.get(i).and_then(|s| s.parse().ok());
+            }
             _ => {}
         }
         i += 1;
@@ -398,6 +414,6 @@ fn main() {
     }
     match http_port {
         Some(port) => http(port),
-        None => stdio(garbage, hang),
+        None => stdio(garbage, hang, stop_after),
     }
 }

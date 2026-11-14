@@ -254,6 +254,36 @@ async fn timeout_is_an_error_result_and_the_server_stays_usable() {
 
 // covers S12g-R013
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_that_stops_reading_its_stdin_times_out_and_does_not_wedge_the_hub() {
+    let hub = started(McpSettings {
+        timeout: Duration::from_millis(1500),
+        ..settings(vec![fake("fake", &["--stop-reading-after", "3"])])
+    })
+    .await;
+    // the initialize handshake and tools/list fit in three lines; the next write (a call larger than the pipe buffer)
+    // blocks in the child, and the hub must give up on its request timeout instead of holding the FIFO forever
+    let big = json!({"text": "x".repeat(256 * 1024)});
+    let t0 = Instant::now();
+    let result = hub.call("fake__echo", big, None).await.unwrap();
+    assert!(result.is_error, "{}", result.text);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "the write was not bounded: {:?}",
+        t0.elapsed()
+    );
+    // the transport is marked broken; a later call is refused quickly rather than queued behind the stuck write
+    let t1 = Instant::now();
+    let _ = hub.call("fake__echo", json!({"text": "hi"}), None).await;
+    assert!(
+        t1.elapsed() < Duration::from_secs(5),
+        "a broken transport still queued: {:?}",
+        t1.elapsed()
+    );
+    hub.close().await;
+}
+
+// covers S12g-R013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn truncation_uses_comma_thousands() {
     let hub = started(McpSettings {
         max_result_chars: 1000,

@@ -33,6 +33,8 @@ const MAX_PAGES: usize = 100;
 const MAX_STDERR_LINES: usize = 40;
 /// Characters of the last stderr line quoted in an error.
 const STDERR_TAIL_CHARS: usize = 300;
+/// Bound on one stdin write: a child that stops draining its pipe must not hold the FIFO forever.
+const STDIO_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A server that failed to start is retried at most this often.
 const RESTART_BACKOFF: Duration = Duration::from_secs(10);
 /// Poll interval for cancellation and deadlines.
@@ -1104,12 +1106,27 @@ impl StdioInner {
         Ok(())
     }
 
+    async fn send_within(&self, msg: &Value, timeout: Duration) -> Result<(), McpError> {
+        match tokio::time::timeout(timeout, self.send(msg)).await {
+            Ok(r) => r,
+            Err(_) => {
+                // a child that stops reading its stdin must not wedge the FIFO (and every later request) forever
+                self.ended.store(true, Ordering::SeqCst);
+                Err(McpError::Message(format!(
+                    "the server did not read its stdin within {} s{}",
+                    seconds(timeout),
+                    self.tail()
+                )))
+            }
+        }
+    }
+
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let mut msg = json!({"jsonrpc": "2.0", "method": method});
         if let Some(params) = params {
             msg["params"] = params;
         }
-        self.send(&msg).await
+        self.send_within(&msg, STDIO_WRITE_TIMEOUT).await
     }
 
     async fn request(
@@ -1129,7 +1146,7 @@ impl StdioInner {
         let (tx, mut rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(e) = self.send(&msg).await {
+        if let Err(e) = self.send_within(&msg, timeout).await {
             self.pending.lock().await.remove(&id);
             return Err(e);
         }
@@ -1174,7 +1191,7 @@ impl StdioInner {
                     "message": format!("method not supported: {}", method.as_str().unwrap_or("")),
                 }})
             };
-            let _ = self.send(&reply).await;
+            let _ = self.send_within(&reply, STDIO_WRITE_TIMEOUT).await;
             return;
         }
         let Some(id) = msg.get("id").and_then(Value::as_u64) else {

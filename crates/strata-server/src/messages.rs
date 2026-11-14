@@ -100,11 +100,21 @@ pub(crate) async fn messages(
     let _gone = CancelOnDrop(cancel);
     let mut rx = rx;
     let mut events = vec![enc.start()];
+    let mut finished = false;
     while let Some(o) = rx.recv().await {
-        if let Out::Failed(m) = &o {
-            return Err(ApiError::server(m.clone()));
+        match &o {
+            Out::Failed(m) => return Err(ApiError::server(m.clone())),
+            Out::Done { .. } => finished = true,
+            _ => {}
         }
         events.extend(enc.push(o, &mut call_id));
+    }
+    if !finished {
+        // the worker ended without `Done` or `Failed` (a panic outside the catch_unwind regions): answering 200 with
+        // an empty message used to hide it; the siblings answer 503 for the same state
+        return Err(ApiError::server(
+            "the worker ended before the reply was finished",
+        ));
     }
     let body = anthropic::fold_message(&events);
     monitor.http(200, &body);

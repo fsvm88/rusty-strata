@@ -2,6 +2,11 @@
 /// pasted documents). Bodies are buffered in memory, so this is also the most one request can pin (S12h-R010).
 pub const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
 
+/// Largest body of an inference route. The parse pipeline clones the messages several times (body, parsed messages,
+/// per-content text), so the 512 MiB control-path cap multiplied by 3-6x per concurrent request could OOM the process.
+/// 16 MiB is already ~4M tokens; the template render itself refuses more than 8 MiB.
+pub const INFERENCE_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -104,15 +109,28 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
         .route("/v1/vram", post(vram))
         .route("/models", get(models))
         .route("/mcp", get(mcp_status))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/messages", post(messages))
-        .route("/v1/messages/count_tokens", post(count_tokens))
+        .route(
+            "/v1/chat/completions",
+            post(chat_completions)
+                .layer(axum::extract::DefaultBodyLimit::max(INFERENCE_BODY_BYTES)),
+        )
+        .route(
+            "/v1/messages",
+            post(messages).layer(axum::extract::DefaultBodyLimit::max(INFERENCE_BODY_BYTES)),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(count_tokens).layer(axum::extract::DefaultBodyLimit::max(INFERENCE_BODY_BYTES)),
+        )
         .route("/load", post(load_model))
         .route("/unload", post(unload_model))
         .route("/v1/load", post(load_model))
         .route("/v1/unload", post(unload_model))
         .route("/config", get(config_view).post(config_edit))
-        .route("/v1/responses", post(responses))
+        .route(
+            "/v1/responses",
+            post(responses).layer(axum::extract::DefaultBodyLimit::max(INFERENCE_BODY_BYTES)),
+        )
         .route(
             "/v1/responses/{id}",
             get(no_stored_responses)
