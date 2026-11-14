@@ -1230,14 +1230,20 @@ impl SeqState {
     /// layers is not counted (S23-R018 `kv_bytes`).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|l| match l {
-                LayerState::Attn(k) => k.bytes(),
-                LayerState::Dsv4(l) => l.bytes(),
-                LayerState::Dsv41(l) => l.bytes(),
-                LayerState::Linear(_) => 0,
-            })
-            .sum()
+        kv_bytes(&self.layers)
     }
+}
+
+/// [`SeqState::kv_bytes`] over a layer list: `SeqState` and `SeqState4` hold the same `LayerState`, so the rule is one
+/// body.
+pub(crate) fn kv_bytes(layers: &[LayerState]) -> usize {
+    layers
+        .iter()
+        .map(|l| match l {
+            LayerState::Attn(k) => k.bytes(),
+            LayerState::Dsv4(l) => l.bytes(),
+            LayerState::Dsv41(l) => l.bytes(),
+            LayerState::Linear(_) => 0,
+        })
+        .sum()
 }

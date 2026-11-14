@@ -17,7 +17,7 @@ use crate::moe::{
 };
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, MoeBlock, MoeModel, Style, check_experts_and_rope, check_gqa,
-    check_nonzero, load_layer, load_routed, read_head_dim, tied_output,
+    check_nonzero, dims_fn, load_layer, load_routed, read_head_dim, tied_output,
 };
 
 use crate::rope::read_rope_scaling;
@@ -163,18 +163,7 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
 }
 
 impl HasDims for Qwen3MoeHparams {
-    fn dims(&self) -> Dims {
-        Dims {
-            n_layer: self.n_layer,
-            n_embd: self.n_embd,
-            n_head: self.n_head,
-            n_head_kv: self.n_head_kv,
-            head_dim: self.head_dim,
-            n_expert_used: self.n_expert_used,
-            n_vocab: self.n_vocab,
-            eps: self.eps,
-        }
-    }
+    dims_fn!();
 }
 
 /// The FFN of one `qwen3`-family layer: the routed MoE of `qwen3moe`, or the dense SwiGLU of `qwen3`.

@@ -99,6 +99,27 @@ pub trait HasDims {
     fn dims(&self) -> Dims;
 }
 
+/// Generates `HasDims::dims` for a hyperparameter struct whose fields are named like [`Dims`]'s: the body `mixtral`,
+/// `qwen2moe` and `qwen3moe` had three times.
+macro_rules! dims_fn {
+    () => {
+        fn dims(&self) -> Dims {
+            Dims {
+                n_layer: self.n_layer,
+                n_embd: self.n_embd,
+                n_head: self.n_head,
+                n_head_kv: self.n_head_kv,
+                head_dim: self.head_dim,
+                n_expert_used: self.n_expert_used,
+                n_vocab: self.n_vocab,
+                eps: self.eps,
+            }
+        }
+    };
+}
+
+pub(crate) use dims_fn;
+
 /// The MoE block of one layer: the routed experts, with or without a shared expert. The three models implement it for
 /// their own weight type ([`RoutedMoe`] for `mixtral` and `qwen3moe`, [`MoeWeights`] for `qwen2moe`).
 pub trait MoeBlock {

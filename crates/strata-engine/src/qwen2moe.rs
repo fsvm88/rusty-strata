@@ -15,7 +15,7 @@ use crate::model::{
 use crate::moe::MoeWeights;
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, check_gqa,
-    check_nonzero, load_layer, load_routed, read_head_dim,
+    check_nonzero, dims_fn, load_layer, load_routed, read_head_dim,
 };
 
 use crate::qwen3moe::{opt_u, reject_unsupported_keys};
@@ -127,18 +127,7 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
 }
 
 impl HasDims for Qwen2MoeHparams {
-    fn dims(&self) -> Dims {
-        Dims {
-            n_layer: self.n_layer,
-            n_embd: self.n_embd,
-            n_head: self.n_head,
-            n_head_kv: self.n_head_kv,
-            head_dim: self.head_dim,
-            n_expert_used: self.n_expert_used,
-            n_vocab: self.n_vocab,
-            eps: self.eps,
-        }
-    }
+    dims_fn!();
 }
 
 /// A loaded `qwen2moe` model borrowing the GGUF mapping: the shared [`MoeModel`] at qwen2moe's hyperparameters and MoE block

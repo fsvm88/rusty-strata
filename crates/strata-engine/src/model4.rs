@@ -1625,14 +1625,6 @@ impl SeqState4 {
     /// placeholder in a split tail) counts 0.
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|l| match l {
-                LayerState::Attn(k) => k.bytes(),
-                LayerState::Dsv4(l) => l.bytes(),
-                LayerState::Dsv41(l) => l.bytes(),
-                LayerState::Linear(_) => 0,
-            })
-            .sum()
+        crate::model::kv_bytes(&self.layers)
     }
 }
