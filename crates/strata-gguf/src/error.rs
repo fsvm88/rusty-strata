@@ -155,6 +155,16 @@ pub enum GgufError {
         /// From `split.count`.
         meta: u64,
     },
+    /// A shard's `split.no` does not match its position (llama.cpp refuses this too).
+    #[error("{path}: split.no is {found}, expected {expected}")]
+    SplitIndexMismatch {
+        /// The shard file.
+        path: PathBuf,
+        /// The position the shard is opened at (0-based).
+        expected: u64,
+        /// The file's `split.no`.
+        found: u64,
+    },
 }
 
 /// Crate result alias.

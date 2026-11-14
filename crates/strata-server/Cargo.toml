@@ -6,6 +6,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+# the one file under examples/ is declared as a bin below (a test fixture); do not also auto-discover it as an example
+autoexamples = false
+
+# The fake MCP stdio server the integration tests spawn. It is a bin rather than an example because
+# `cargo test --tests` (and so `cargo llvm-cov`) does not build examples, and the tests locate it through the
+# `CARGO_BIN_EXE_mcp_fake_server` path cargo guarantees. Never shipped: `scripts/package.sh` builds only strata-cli.
+[[bin]]
+name = "mcp_fake_server"
+path = "examples/mcp_fake_server.rs"
+test = false
+doc = false
 
 [features]
 # The device engine (spec S19-R072): wgpu through strata-gpu. Off by default, so a default build does not link wgpu.

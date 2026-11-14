@@ -228,7 +228,7 @@ fn http(
         return (0, None);
     };
     let status = resp.status().as_u16();
-    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    let text = crate::http::read_body(resp.body_mut(), "the server's answer").unwrap_or_default();
     (status, serde_json::from_str(&text).ok())
 }
 
@@ -930,9 +930,12 @@ impl Mcp {
                     .iter()
                     .any(|p| Path::new(p).file_name().is_some_and(|n| n == f.as_str()))
             });
+            // the catalog is untrusted: a `file` with a directory component or a traversal must not reach `join`
+            // (the pull path refuses it too). An unsafe name simply reports no partial file.
             let partial = dir.as_ref().and_then(|d| {
                 file.as_ref()
-                    .and_then(|f| std::fs::metadata(d.join(format!("{f}.partial")).as_path()).ok())
+                    .filter(|f| crate::download::check_name(f).is_ok())
+                    .and_then(|f| std::fs::metadata(d.join(format!("{f}.partial"))).ok())
                     .map(|m| m.len())
             });
             catalog_out.push(json!({
@@ -1018,7 +1021,9 @@ impl Mcp {
         let partial = dir.join(format!("{file}.partial"));
         let partial_bytes = std::fs::metadata(&partial).ok().map(|m| m.len());
         let free = free_bytes(&dir);
-        let need = needed_with_slack(entry.size_bytes);
+        // a resume continues from the bytes already there, so only the missing part needs room (the CLI's own
+        // `download::preflight` subtracts them the same way)
+        let need = remaining_with_slack(entry.size_bytes, partial_bytes.unwrap_or(0));
         let short = match (need, free) {
             (Some(need), Some(free)) if free < need => Some(format!(
                 "not enough free disk space for {}: about {} GiB needed at {}, {:.1} GiB free; free some space or point --models-dir at a bigger drive",
@@ -1248,12 +1253,27 @@ impl Mcp {
         });
         let deadline = Instant::now() + Duration::from_secs(wait);
         loop {
-            let exited = {
+            let (exited, missing) = {
                 let mut jobs = self.lock_starts();
-                jobs.iter_mut()
-                    .find(|j| j.pid == pid)
-                    .and_then(|j| j.child.try_wait().ok().flatten())
+                match jobs.iter_mut().find(|j| j.pid == pid) {
+                    Some(j) => (j.child.try_wait().ok().flatten(), false),
+                    None => (None, true),
+                }
             };
+            // a concurrent `strata_status` reaps an exited job (`starting_jobs`); without its own check the wait loop
+            // used to report "loading" for the whole `wait_seconds` although the start had already failed
+            if missing
+                && !crate::launch::health_ok("127.0.0.1", port)
+                && let Some(f) = self
+                    .failed_starts()
+                    .into_iter()
+                    .find(|v| v["pid"].as_u64() == Some(u64::from(pid)))
+            {
+                return Err(f["summary"]
+                    .as_str()
+                    .unwrap_or("the launch stopped before the server answered")
+                    .to_owned());
+            }
             if let Some(st) = exited {
                 if let Some(mut job) = self.take_start(pid) {
                     let _ = job.child.wait();
@@ -1346,6 +1366,21 @@ impl Mcp {
                 "stopped": [], "engine_unloaded": unloaded, "port": port,
             }));
         }
+        // A key mismatch leaves `busy` unknown, and `strata_stop` used to kill the pid anyway: an in-flight request
+        // was lost exactly when the tool could not see it. Refuse before touching anything unless `force` is set.
+        if !force {
+            for s in &states {
+                if let Some(info) = probe(s.port, s.api_key.as_deref())
+                    && info["other"] != true
+                    && info["status_note"].is_string()
+                {
+                    return Err(format!(
+                        "the Strata server on port {} does not accept the API key in its run state, so a running request cannot be ruled out; call strata_stop with force=true to stop it anyway",
+                        s.port
+                    ));
+                }
+            }
+        }
         let mut stopped = Vec::new();
         let mut unloaded: Option<bool> = None;
         for s in states {
@@ -1365,6 +1400,12 @@ impl Mcp {
                     s.api_key.as_deref(),
                     Duration::from_secs(120),
                 );
+                if st == 401 && !force {
+                    return Err(format!(
+                        "the Strata server on port {} refused the API key while unloading; call strata_stop with force=true to stop it anyway",
+                        s.port
+                    ));
+                }
                 unloaded =
                     Some(st == 200 && body.as_ref().is_some_and(|b| b["status"] == "unloaded"));
             }
@@ -1437,15 +1478,27 @@ impl Mcp {
         // up, so a start that failed before that point is readable here too (S22-R014)
         let launch_log = self.opts.state_dir.join(format!("launch-{port}.log"));
         let mcp_log = self.opts.state_dir.join(format!("mcp-start-{port}.log"));
-        let log = if launch_log.exists() {
+        let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        // A live server's own log is the one to read. Otherwise (a start that failed before `launch` created its log) a
+        // failed start leaves the previous server's launch log in place: pick the newer file then.
+        let live = states.iter().any(|s| s.port == port);
+        let log = if live && launch_log.exists() {
             launch_log
-        } else if mcp_log.exists() {
-            mcp_log
         } else {
-            return Ok(json!({
-                "summary": format!("no {source} log exists yet ({})", launch_log.display()),
-                "source": source, "log": launch_log, "lines": [],
-            }));
+            match (launch_log.exists(), mcp_log.exists()) {
+                (true, true) => match (mtime(&launch_log), mtime(&mcp_log)) {
+                    (Some(a), Some(b)) if b > a => mcp_log,
+                    _ => launch_log,
+                },
+                (true, false) => launch_log,
+                (false, true) => mcp_log,
+                (false, false) => {
+                    return Ok(json!({
+                        "summary": format!("no {source} log exists yet ({})", launch_log.display()),
+                        "source": source, "log": launch_log, "lines": [],
+                    }));
+                }
+            }
         };
         let tail = read_tail(&log, lines, LOG_TAIL_BYTES).map_err(|e| e.to_string())?;
         let mut notes = vec![
@@ -1619,6 +1672,12 @@ fn entry_file(e: &catalog::Entry) -> Option<String> {
 /// hostile catalog size cannot wrap the check into "there is room".
 fn needed_with_slack(size_bytes: Option<u64>) -> Option<u64> {
     size_bytes.map(|s| s.saturating_add(1 << 30))
+}
+
+/// Disk space a *resumed* download still needs: the part not already in the `.partial` file, plus the same allowance.
+/// A partial larger than the catalog's size needs only the allowance (a plan, not a promise about the file's origin).
+fn remaining_with_slack(size_bytes: Option<u64>, partial_bytes: u64) -> Option<u64> {
+    needed_with_slack(size_bytes.map(|s| s.saturating_sub(partial_bytes)))
 }
 
 /// The key of the download job map: the catalog's own lookup is case-insensitive, so the map is too.
@@ -1955,7 +2014,10 @@ fn bounded_arg(args: &Value, key: &str, default: u64, max: u64) -> Result<u64, S
 
 #[cfg(test)]
 mod port_tests {
-    use super::{MAX_BENCH_TOKENS, MAX_WAIT_SECONDS, bounded_arg, needed_with_slack, port_of};
+    use super::{
+        MAX_BENCH_TOKENS, MAX_WAIT_SECONDS, bounded_arg, needed_with_slack, port_of,
+        remaining_with_slack,
+    };
     use serde_json::json;
 
     // covers S22-R023
@@ -2029,6 +2091,20 @@ mod port_tests {
             Some(u64::MAX),
             "a size near u64::MAX must not wrap into a small disk need"
         );
+    }
+
+    // covers S22-R011
+    #[test]
+    fn a_resumed_download_only_needs_the_bytes_it_is_missing() {
+        let gib = 1u64 << 30;
+        // 10 GiB, 4 GiB already in the partial: the missing 6 GiB plus the allowance
+        assert_eq!(remaining_with_slack(Some(10 * gib), 4 * gib), Some(7 * gib));
+        // nothing partial: the whole size plus the allowance
+        assert_eq!(remaining_with_slack(Some(10 * gib), 0), Some(11 * gib));
+        // a partial larger than the stated size (a stale catalog) needs only the allowance
+        assert_eq!(remaining_with_slack(Some(10 * gib), 12 * gib), Some(gib));
+        // an unknown size stays unknown
+        assert_eq!(remaining_with_slack(None, 4 * gib), None);
     }
 }
 

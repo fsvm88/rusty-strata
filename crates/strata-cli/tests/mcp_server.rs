@@ -448,6 +448,7 @@ fn write_state(dir: &Path, port: u16, model: &str, api_key: Option<String>) {
         context: 32768,
         api_key,
         started_at: now(),
+        settings: None,
     }
     .write(dir)
     .unwrap();
@@ -850,6 +851,7 @@ fn stop_only_signals_recorded_processes_and_start_refuses_cleanly() {
         context: 8192,
         api_key: None,
         started_at: now(),
+        settings: None,
     }
     .write(&s.state_dir())
     .unwrap();
@@ -906,6 +908,7 @@ fn stop_refuses_while_busy_and_only_unloads_external_servers() {
         context: 8192,
         api_key: None,
         started_at: now(),
+        settings: None,
     }
     .write(&root.path().join("state"))
     .unwrap();
@@ -956,6 +959,60 @@ fn stop_refuses_while_busy_and_only_unloads_external_servers() {
         !s.state_dir()
             .join(format!("launch-{}.json", ext.port))
             .exists()
+    );
+    assert_eq!(s.close(), Some(0));
+}
+
+// covers S22-R013
+#[test]
+fn stop_refuses_when_the_server_wants_a_key_the_run_state_does_not_have() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("state")).unwrap();
+    // a keyed server: /status and /unload answer 401, so its busy state cannot be read
+    let keyed = FakeHttp::start(|method, raw| {
+        let path = raw.split('?').next().unwrap_or(raw);
+        match (method, path) {
+            ("GET", "/health") => Reply::Bytes {
+                status: 200,
+                body: br#"{"status":"ok","service":"strata","model":"fake-model","max_context":32768,"images":false,"api_key":true,"loaded":true}"#.to_vec(),
+            },
+            ("GET", "/status") | ("POST", "/unload") => Reply::Bytes {
+                status: 401,
+                body: br#"{"error":{"message":"unauthorized"}}"#.to_vec(),
+            },
+            _ => Reply::Bytes { status: 404, body: b"not found".to_vec() },
+        }
+    });
+    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    RunState {
+        pid: child.id(),
+        port: keyed.port,
+        host: "127.0.0.1".into(),
+        access: "local".into(),
+        model: "/models/x.gguf".into(),
+        context: 8192,
+        api_key: None, // the state lost or never had the key the server wants
+        started_at: now(),
+        settings: None,
+    }
+    .write(&root.path().join("state"))
+    .unwrap();
+    let mut s = Server::start(root);
+    s.init(1, "2025-06-18");
+    // without the key the tool cannot rule out a running request: no signal, and it says how to override
+    let err = s.tool_err(2, "strata_stop", json!({"port": keyed.port}));
+    assert!(err.contains("force=true"), "{err}");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the server was stopped despite the unknown busy state"
+    );
+    // force still stops it
+    let (v, is_error) = s.tool(3, "strata_stop", json!({"port": keyed.port, "force": true}));
+    assert!(!is_error, "{v}");
+    assert_eq!(v["stopped"], json!([keyed.port]));
+    assert!(
+        child.wait().unwrap().code().is_none(),
+        "sleep was signalled"
     );
     assert_eq!(s.close(), Some(0));
 }

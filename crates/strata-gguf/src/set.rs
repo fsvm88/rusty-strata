@@ -57,6 +57,29 @@ impl GgufSet {
         }
         .max(1)
         .min(usize::MAX as u64) as usize;
+        // llama.cpp checks `split.no` on every shard (`llama-model-loader.cpp:636-648`): swapped or mislabeled files
+        // used to be assembled by name alone, producing a model with another shard's tensors in place
+        let check_shard = |s: &GgufFile, idx: u64, path: &Path| -> Result<()> {
+            if let Some(no) = s.get_u64("split.no")
+                && no != idx
+            {
+                return Err(GgufError::SplitIndexMismatch {
+                    path: path.to_path_buf(),
+                    expected: idx,
+                    found: no,
+                });
+            }
+            if let Some(c) = s.get_u64("split.count")
+                && c != count as u64
+            {
+                return Err(GgufError::SplitCountMismatch {
+                    name: count as u64,
+                    meta: c,
+                });
+            }
+            Ok(())
+        };
+        check_shard(&shard0, 0, &first)?;
         let mut shards = vec![shard0];
         if count > 1 {
             let (stem, _, _) =
@@ -67,7 +90,9 @@ impl GgufSet {
                 if !p.exists() {
                     return Err(GgufError::MissingShard { path: p });
                 }
-                shards.push(GgufFile::open(&p)?);
+                let shard = GgufFile::open(&p)?;
+                check_shard(&shard, i as u64 - 1, &p)?;
+                shards.push(shard);
             }
         }
         let mut order = Vec::new();

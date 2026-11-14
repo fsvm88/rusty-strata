@@ -18,6 +18,11 @@ pub const DEFAULT_GEN_TOKENS: usize = 128;
 pub const DEFAULT_REPS: usize = 3;
 /// Most repetitions allowed (S14-R019).
 pub const MAX_REPS: usize = 20;
+/// Largest benchmark prompt accepted: a typo (`--prompt-tokens 4000000000`) must be a usage error, not a 16 GiB id
+/// vector (the model's context is the real limit below this).
+pub const MAX_PROMPT_TOKENS: usize = 1 << 20;
+/// Largest generation accepted (the same reasoning; a decode benchmark that large is not a benchmark).
+pub const MAX_GEN_TOKENS: usize = 1 << 20;
 
 /// The text the bench prompts are cut from. Ordinary English so that the tokenizer makes a realistic mix of words.
 pub(crate) const BENCH_TEXT: &str = "Strata is a local language model engine. It reads a model file, runs every transformer \
@@ -46,10 +51,22 @@ impl Plan {
         if self.prompt_tokens < 1 {
             return Err("--prompt-tokens must be at least 1".into());
         }
+        if self.prompt_tokens > MAX_PROMPT_TOKENS {
+            return Err(format!(
+                "--prompt-tokens {} is too large (at most {MAX_PROMPT_TOKENS})",
+                self.prompt_tokens
+            ));
+        }
         if self.gen_tokens < 2 {
             return Err(
                 "--gen must be at least 2 (a decode rate needs a second token to time)".into(),
             );
+        }
+        if self.gen_tokens > MAX_GEN_TOKENS {
+            return Err(format!(
+                "--gen {} is too large (at most {MAX_GEN_TOKENS})",
+                self.gen_tokens
+            ));
         }
         if !(1..=MAX_REPS).contains(&self.reps) {
             return Err(format!("--reps must be between 1 and {MAX_REPS}"));

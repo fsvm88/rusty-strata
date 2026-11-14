@@ -118,7 +118,7 @@ fn qwen4exp_state_round_trips_through_a_slot() {
                 "{name}: a second run is deterministic (row {i})"
             );
         }
-        b.reset();
+        b.reset().unwrap();
         for &t in &SEQ[..5] {
             b.forward(t).unwrap();
         }

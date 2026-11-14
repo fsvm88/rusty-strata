@@ -124,8 +124,12 @@ impl KvStore {
         }
     }
 
-    /// Appends rows of `row_len` values (`x.len()` is a multiple of it).
+    /// Appends rows of `row_len` values (`x.len()` is a multiple of it). A zero row length appends nothing: the slot
+    /// loader refuses quantised stores with a zero row, but `KvStore` is public and `chunks(0)` would panic.
     pub fn push(&mut self, x: &[f32], row_len: usize) {
+        if row_len == 0 {
+            return;
+        }
         match self {
             Self::F32(v) => v.extend_from_slice(x),
             Self::F16(v) => v.extend(x.iter().map(|&f| strata_gguf::f32_to_f16(f))),
@@ -171,7 +175,8 @@ impl KvStore {
         }
     }
 
-    /// Drops everything after the first `n` values.
+    /// Drops everything after the first `n` values. A quantised store keeps whole rows only: `n` is rounded down to a
+    /// multiple of the row length (callers truncate at cell boundaries, which are whole rows).
     pub fn truncate(&mut self, n: usize) {
         match self {
             Self::F32(v) => v.truncate(n),
@@ -200,7 +205,8 @@ impl KvStore {
         }
     }
 
-    /// Reads values `[start, start + out.len())` as f32; `row_len` is the quantisation row.
+    /// Reads values `[start, start + out.len())` as f32; `row_len` is the quantisation row. A zero row length reads
+    /// nothing from a quantised store (no scale to use; the divisions below would panic); the dense arms ignore it.
     pub fn read(&self, start: usize, out: &mut [f32], row_len: usize) {
         match self {
             Self::F32(v) => out.copy_from_slice(&v[start..start + out.len()]),
@@ -212,12 +218,18 @@ impl KvStore {
                 }
             }
             Self::Int8 { q, scales } => {
+                if row_len == 0 {
+                    return;
+                }
                 for (i, o) in out.iter_mut().enumerate() {
                     let at = start + i;
                     *o = f32::from(q[at]) * scales[at / row_len];
                 }
             }
             Self::Q4 { q, scales, .. } => {
+                if row_len == 0 {
+                    return;
+                }
                 let row_bytes = row_len.div_ceil(2);
                 for (i, o) in out.iter_mut().enumerate() {
                     let at = start + i;

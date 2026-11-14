@@ -404,6 +404,14 @@ impl<'a> HipQwen4<'a> {
         if context == 0 || mask.len() != hp.n_layer {
             return Err(HipError::Invalid("bad qwen4exp context/mask".into()));
         }
+        // `k_gdn_delta`/`k_gdn_delta_rows` update state rows with a 128-thread block: a wider state would be decayed
+        // but only half-updated, silently. The CPU engine supports any width, so this is a device limit.
+        if hp.linear.head_dim > 128 {
+            return Err(HipError::Unsupported(format!(
+                "ssm.state_size {} exceeds the 128-row GDN delta kernel",
+                hp.linear.head_dim
+            )));
+        }
         let h = Hp4 {
             n_layer: hp.n_layer,
             n_embd: hp.n_embd,
@@ -925,7 +933,7 @@ impl<'a> HipQwen4<'a> {
             placed,
             host_select: false,
         };
-        model.reset();
+        model.reset()?;
         Ok(model)
     }
 
@@ -1114,31 +1122,34 @@ impl<'a> HipQwen4<'a> {
     }
 
     /// Resets the sequence.
-    pub fn reset(&mut self) {
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when a zeroing launch fails. The sequence must then be reloaded: `hipMalloc` does not promise
+    /// zeroed memory, and the next token would read whatever the allocation held.
+    pub fn reset(&mut self) -> Result<(), HipError> {
         self.pos = 0;
         self.qsa_calls = 0;
         self.last_selections.clear();
         self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
         if let Some(hist) = &self.ple_hist {
             let p = self.ple_hp.as_ref().expect("PLE hp");
-            let _ = self.hip.fill_zero(
+            self.hip.fill_zero(
                 hist,
                 (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e,
-            );
+            )?;
         }
         for s in self.states.iter().flatten() {
             match s {
                 State4::Linear(g) => {
-                    let _ = self
-                        .hip
-                        .fill_zero(&g.conv, (self.hp.conv_kernel - 1) * self.shape.conv_dim);
-                    let _ = self
-                        .hip
-                        .fill_zero(&g.s, self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head);
+                    self.hip
+                        .fill_zero(&g.conv, (self.hp.conv_kernel - 1) * self.shape.conv_dim)?;
+                    self.hip
+                        .fill_zero(&g.s, self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head)?;
                 }
                 State4::Attn(_) => {}
             }
         }
+        Ok(())
     }
 
     /// Runs one token.
@@ -1881,6 +1892,30 @@ impl HipQwen4<'_> {
                             c.k.len(),
                             pos * width
                         )));
+                    }
+                    // A sparse layer's indexer keys are device state too: a slot from another qwen4exp geometry (or
+                    // one whose keys were dropped) would leave the previous sequence's pooled blocks in place while
+                    // `pos` advances, selecting cells from stale keys. Validate before anything is uploaded.
+                    if let (Some(Mixer4::Attn(a)), Some((_, dim, _))) =
+                        (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
+                        && a.index.is_some()
+                        && pos > 0
+                    {
+                        let ratio = self.ratios.get(l).copied().unwrap_or(0).max(1);
+                        let (want_raw, want_pooled) = (pos * dim, pos / ratio * dim);
+                        if c.index.dim != dim
+                            || c.index.ratio != ratio
+                            || c.index.raw.len() != want_raw
+                            || c.index.pooled.len() != want_pooled
+                        {
+                            return Err(HipError::Invalid(format!(
+                                "layer {l} of the slot has indexer keys of another geometry (dim {}, ratio {}, {} raw, {} pooled; expected dim {dim}, ratio {ratio}, {want_raw} raw, {want_pooled} pooled)",
+                                c.index.dim,
+                                c.index.ratio,
+                                c.index.raw.len(),
+                                c.index.pooled.len()
+                            )));
+                        }
                     }
                 }
                 (LayerState::Linear(ls), Some(State4::Linear(_))) => {

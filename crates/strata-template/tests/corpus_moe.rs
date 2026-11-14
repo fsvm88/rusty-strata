@@ -84,14 +84,14 @@ fn every_moe_template_case_matches_the_python_reference() {
 fn strftime_now_and_from_json_follow_python() {
     // 2026-11-09 12:34:56 UTC is a Monday, day 313 of the year
     let t = ChatTemplate::new_at(
-        "{{ strftime_now('%Y-%m-%d %H:%M:%S|%y|%e|%j|%a %A|%b %B|%I %p|%%') }}\n{{ ('{\"a\": [1, 2]}' | from_json).a[1] }}",
+        "{{ strftime_now('%Y-%m-%d %H:%M:%S|%y|%e|%j|%a %A|%b %B|%I %p|%%|%F|%T|%R|%D') }}\n{{ ('{\"a\": [1, 2]}' | from_json).a[1] }}",
         Some(1_794_227_696),
     )
     .unwrap();
     let out = t.render(&serde_json::json!({})).unwrap();
     assert_eq!(
         out,
-        "2026-11-09 12:34:56|26| 9|313|Mon Monday|Nov November|12 PM|%\n2"
+        "2026-11-09 12:34:56|26| 9|313|Mon Monday|Nov November|12 PM|%|2026-11-09|12:34:56|12:34|11/09/26\n2"
     );
     // before the epoch and a leap day
     let t = ChatTemplate::new_at("{{ strftime_now('%Y-%m-%d %A') }}", Some(-86_400)).unwrap();

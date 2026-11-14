@@ -1,5 +1,9 @@
 //! S02-R017 (`qwen2`) and S02-R018 (`llama-bpe`): the hand-written splitters vs the llama.cpp patterns, computed with
 //! Python `regex` (`tools/oracle/gen_pretok_variants.py`, fixture `testdata/tokenizer/pretok_variants.json`). No model needed.
+//!
+//! Also pins the later registry entries that copy one of those patterns: `dbrx`/`smaug-bpe` and `glm4`/`chatglm-bpe` use
+//! llama3's regex, `bailingmoe`/`bailingmoe2`/`llada-moe` qwen2's (S02-R050, S02-R051). The fixture is reused, so every
+//! case checked against the original pattern also checks the copy.
 #![allow(missing_docs)]
 
 use std::path::PathBuf;
@@ -83,4 +87,72 @@ fn hand_checked_splits_and_the_qwen2_vs_qwen35_difference() {
         pretokenize_as("qwen35", s).unwrap(),
         strata_tok::pretokenize(s)
     );
+}
+
+// covers S02-R050
+// covers S02-R051
+#[test]
+fn the_later_registry_entries_split_like_the_patterns_they_copy() {
+    let f = fixture();
+    let cases = f["cases"].as_array().unwrap();
+    for c in cases {
+        let text = c["text"].as_str().unwrap();
+        // dbrx/smaug-bpe and glm4/chatglm-bpe: llama.cpp maps both to the llama3 regex (`llama-vocab.cpp:302-308`,
+        // `:406-410`), and neither changes the splitter flags
+        for pre in ["dbrx", "smaug-bpe", "glm4", "chatglm-bpe"] {
+            assert_eq!(
+                pretokenize_as(pre, text).unwrap(),
+                pretokenize_as("llama-bpe", text).unwrap(),
+                "{pre} on {text:?}"
+            );
+        }
+        // bailingmoe/bailingmoe2/llada-moe: the qwen2-shaped regex (`llama-vocab.cpp:476-483`). Its text differs only
+        // in `\s*[\r\n]` against qwen2's `\s*[\r\n]+`, which takes the same whole newline run
+        for pre in ["bailingmoe", "bailingmoe2", "llada-moe"] {
+            assert_eq!(
+                pretokenize_as(pre, text).unwrap(),
+                pretokenize_as("qwen2", text).unwrap(),
+                "{pre} on {text:?}"
+            );
+        }
+    }
+    // the newline-run difference spelled out, including CRLF and a mixed run
+    for text in [
+        "a \n\n\n b",
+        "a\r\n\r\nb",
+        "x \n \r\n \n y",
+        "\n\n",
+        "a \t\n\n",
+    ] {
+        assert_eq!(
+            pretokenize_as("bailingmoe", text).unwrap(),
+            pretokenize_as("qwen2", text).unwrap(),
+            "{text:?}"
+        );
+    }
+}
+
+// covers S02-R050
+// covers S02-R051
+#[test]
+fn the_copying_registry_entries_keep_llama_cpps_flags() {
+    let spec = |name: &str| {
+        registry()
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} is in the registry"))
+    };
+    // llama.cpp's local flags are set before the pre-tokenizer match and only some branches clear them
+    // (`llama-vocab.cpp:2156-2160`): dbrx/smaug-bpe and glm4/chatglm-bpe keep ignore_merges=false and clean_spaces=true,
+    // and neither sets add_bos; bailingmoe clears clean_spaces and leaves add_bos false
+    for name in ["dbrx", "glm4"] {
+        let s = spec(name);
+        assert!(!s.ignore_merges, "{name}");
+        assert!(s.clean_spaces, "{name}");
+        assert!(!s.add_bos, "{name}");
+    }
+    let s = spec("bailingmoe");
+    assert!(!s.ignore_merges);
+    assert!(!s.clean_spaces);
+    assert!(!s.add_bos);
 }

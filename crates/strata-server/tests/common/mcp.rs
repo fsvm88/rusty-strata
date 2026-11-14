@@ -6,18 +6,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use strata_server::mcp::ServerSpec;
 
-/// The path of the fake MCP server example `cargo` builds before the tests run (see `mcp_hub.rs`).
+/// The path of the fake MCP server bin: cargo builds every `[[bin]]` before an integration test and sets
+/// `CARGO_BIN_EXE_<name>`, so this works under `cargo test --tests` and `cargo llvm-cov` too (an example target
+/// would not be built by either).
 pub fn fake_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("the test binary path");
-    let path = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target/<profile>")
-        .join("examples")
-        .join("mcp_fake_server");
+    let path = PathBuf::from(env!("CARGO_BIN_EXE_mcp_fake_server"));
     assert!(
         path.is_file(),
-        "the fake server is not built at {} (cargo test builds examples first)",
+        "the fake server bin is missing at {}",
         path.display()
     );
     path

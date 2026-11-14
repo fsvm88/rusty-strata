@@ -119,3 +119,51 @@ fn a_zero_token_batch_is_a_no_op_and_no_experts_zeroes_the_routed_output() {
         &out[..4]
     );
 }
+
+// covers S09-R005
+#[test]
+fn a_shape_that_does_not_divide_evenly_is_a_no_op_not_an_index_panic() {
+    let mut rng = Rng(SEED ^ 0x77);
+    let layer = random_layer(GgmlType::F32, D, &mut rng);
+    let w = weights(&layer, GgmlType::F32, D);
+    // `xs.len() = 3` with `t = 2`: `chunks(1)` made 3 routing entries while `results`/the output loop held 2
+    let xs: Vec<f32> = vec![0.25; 3];
+    let mut out = vec![9.0f32; 4];
+    strata_engine::moe::moe_forward_batch_routed_probed_with(
+        &w.routed(),
+        &xs,
+        2,
+        N_USED,
+        true,
+        &mut out,
+        &mut |_, _| panic!("no expert is read for a shape that does not divide"),
+    );
+    assert_eq!(out, vec![9.0; 4], "the caller's values are left alone");
+    // an `out` shorter than `xs` is the same kind of caller mistake (`out[ti * e..]` used to index past it)
+    let xs = vec![0.25; 2 * D.e];
+    let mut short = vec![9.0f32; D.e];
+    strata_engine::moe::moe_forward_batch_routed_probed_with(
+        &w.routed(),
+        &xs,
+        2,
+        N_USED,
+        true,
+        &mut short,
+        &mut |_, _| {},
+    );
+    assert!(short.iter().all(|&v| v == 9.0));
+    // the shared expert must not touch it either
+    strata_engine::moe::moe_forward_batch_probed_with(
+        &w,
+        &vec![0.25; 2 * D.e],
+        2,
+        N_USED,
+        true,
+        &mut short,
+        &mut |_, _| {},
+    );
+    assert!(
+        short.iter().all(|&v| v == 9.0),
+        "the shared expert must not index past a short output either"
+    );
+}

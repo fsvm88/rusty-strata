@@ -682,11 +682,24 @@ impl Stack {
                         )));
                     }
                     let row = em.kind.row_bytes(e);
-                    if em.table.len() != em.vocab * row {
+                    // a width below one quantisation block floors the row to 0, which an empty table would satisfy:
+                    // every gather then reads block 0 for every token (a silently zero embedding), so refuse it
+                    if row == 0 {
                         return Err(GpuError::Shape(format!(
-                            "token embedding has {} bytes, want {} ({} rows of {row})",
+                            "embedding width {e} is not a whole block of {:?}",
+                            em.kind
+                        )));
+                    }
+                    let Some(need) = em.vocab.checked_mul(row) else {
+                        return Err(GpuError::Shape(format!(
+                            "{} rows of {row} bytes overflow",
+                            em.vocab
+                        )));
+                    };
+                    if em.table.len() != need {
+                        return Err(GpuError::Shape(format!(
+                            "token embedding has {} bytes, want {need} ({} rows of {row})",
                             em.table.len(),
-                            em.vocab * row,
                             em.vocab
                         )));
                     }
@@ -1863,9 +1876,15 @@ impl Stack {
             }
             at += k;
         }
+        let logit = f32::from_bits(words[1]);
+        // the argmax kernel cannot be trusted on a NaN row (WGSL comparisons are unspecified): a poisoned model is a
+        // typed error, as on the CPU engine, not token 0
+        if !logit.is_finite() {
+            return Err(GpuError::NonFinite(format!("the max logit is {logit}")));
+        }
         Ok(TokenOut {
             token: words[0],
-            logit: f32::from_bits(words[1]),
+            logit,
             routes,
         })
     }

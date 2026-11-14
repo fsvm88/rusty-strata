@@ -404,6 +404,36 @@ fn a_complete_partial_with_a_changed_validator_is_not_accepted_on_416() {
 
 // covers S16-R004
 #[test]
+fn a_complete_partial_without_a_validator_is_not_trusted_on_416() {
+    let new = data();
+    // the partial is a complete file of the same length from another version, with its `.partial.meta` lost
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tiny.gguf.partial"), vec![0x5a; new.len()]).unwrap();
+    let s = serve(
+        new.clone(),
+        Behaviour {
+            refuse_complete_range: true,
+            ..Behaviour::default()
+        },
+    );
+    // no sha256/expected_size: an equal `Content-Range` length alone used to certify the old bytes
+    let path = pull_to(dir.path(), &s.url, None).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        new,
+        "the server's file is downloaded again, not the stale partial"
+    );
+    // the server did see the initial range request and then the full one
+    let ranges = s.ranges.lock().unwrap();
+    assert_eq!(
+        ranges.first().cloned().flatten(),
+        Some(format!("bytes={}-", new.len()))
+    );
+    assert!(ranges.iter().any(|r| r.is_none()), "{ranges:?}");
+}
+
+// covers S16-R004
+#[test]
 fn a_server_that_ignores_range_restarts_cleanly() {
     let d = data();
     let s = serve(

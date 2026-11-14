@@ -85,9 +85,10 @@ impl IndexCache {
         (self.raw.len() + self.pooled.len()) * 4
     }
 
-    /// Drops everything after the first `cells` cells (rollback).
+    /// Drops everything after the first `cells` cells (rollback). A zero width or ratio (an empty cache, or a shape
+    /// built outside the validated load path) is a no-op: both divide below.
     pub fn truncate(&mut self, cells: usize) {
-        if self.dim == 0 {
+        if self.dim == 0 || self.ratio == 0 {
             return;
         }
         self.raw.truncate(cells * self.dim);
@@ -95,7 +96,13 @@ impl IndexCache {
     }
 
     /// Adds the key of the next cell (`cur` is the layer input of that token); pools the block it completes.
+    ///
+    /// A zero width or ratio is a no-op: the validated load path refuses both (S17-R003), and the public constructor can
+    /// build them, so this must not divide by zero.
     pub fn append(&mut self, w: &IndexWeights, hp: &IndexHp, rope: &RopeCfg, cur: &[f32]) {
+        if hp.dim == 0 || hp.ratio == 0 {
+            return;
+        }
         (self.dim, self.ratio) = (hp.dim, hp.ratio);
         let mut k = vec![0f32; hp.dim];
         w.k_proj.matvec(cur, &mut k);
@@ -162,7 +169,8 @@ impl IndexCache {
         trace: &mut dyn FnMut(&str, &[f32]),
     ) -> Option<Vec<usize>> {
         let (r, n_cells, width) = (hp.ratio, pos + 1, hp.width());
-        if n_cells <= width || hp.dim == 0 {
+        // a zero ratio divides below; the validated load path refuses it, but `IndexHp` is public
+        if n_cells <= width || hp.dim == 0 || r == 0 {
             return None;
         }
         // a caller that did not append the cells before `pos` (or a restored placeholder whose keys were dropped) has

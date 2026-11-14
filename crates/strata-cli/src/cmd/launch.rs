@@ -58,7 +58,7 @@ pub(crate) struct LaunchArgs {
     /// Show the running server(s).
     #[arg(long)]
     status: bool,
-    /// Stop the running server (on --port if given explicitly, else all).
+    /// Stop the running server (on --port or the --preset's port if given, else all).
     #[arg(long)]
     stop: bool,
     /// Print the running server's API key.
@@ -117,7 +117,8 @@ pub(crate) struct LaunchArgs {
 #[allow(unsafe_code)] // pre_exec(setsid) for the detached server; see the SAFETY comment inside
 pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     use strata_cli::launch::{
-        Access, Decision, Wanted, decide, default_state_dir, health_ok, mask_key, resolve_network,
+        Access, Decision, Wanted, decide, default_state_dir, file_hash, health_ok, mask_key,
+        resolve_network, settings_hash,
     };
     use strata_cli::runstate::{Lock, RunState, is_alive, read_all, stop};
     if let Some(p) = &a.prefill {
@@ -255,14 +256,19 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .or_else(|| pv.and_then(|p| p.config.clone()));
     // The config file and `--set` overrides reach `serve` too, so their `model.context` must be part of the context
     // this command plans with (otherwise the default would silently override a config that fits the machine's RAM).
-    let config_context = match &config_arg {
-        Some(path) => {
-            strata_config::ConfigFile::open(path)
-                .map_err(CliError::Config)?
-                .config()
-                .model
-                .context
-        }
+    let config_file = match &config_arg {
+        Some(path) => Some(strata_config::ConfigFile::open(path).map_err(CliError::Config)?),
+        None => None,
+    };
+    let config_context = config_file.as_ref().and_then(|f| f.config().model.context);
+    // `serve` resolves the key from the config (`server.api_key` / `server.api_key_env`); `launch` must record the
+    // same key in the run state, or `--show-key` and the MCP stop guard would not see the server it started.
+    let config_key = match &config_file {
+        Some(f) => f
+            .config()
+            .server
+            .resolve_api_key(|n| std::env::var(n).ok())
+            .map_err(CliError::Config)?,
         None => None,
     };
     let set_context = a.sets.iter().find_map(|item| {
@@ -330,7 +336,9 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
     }
     if a.stop {
-        let stopped = stop(&dir, a.port, std::time::Duration::from_secs(20))?;
+        // S14-R004: `--preset` selects the launch to stop too, not only the flags that would start one
+        let want_port = a.port.or_else(|| pv.and_then(|p| p.port));
+        let stopped = stop(&dir, want_port, std::time::Duration::from_secs(20))?;
         say(
             if stopped.is_empty() {
                 "Nothing was running.".into()
@@ -366,21 +374,67 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             model.display()
         )));
     }
+    // CLI flag > environment > config; `--new-key` forces a fresh key over a config one (as it always did over the
+    // generated default), and `--no-api-key` still wins inside `resolve_network`
+    let config_key = if a.new_key { None } else { config_key };
+    let explicit_key = a
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("STRATA_API_KEY").ok())
+        .or(config_key);
+    let key_explicit = explicit_key.is_some() && !a.no_api_key;
+    let net = resolve_network(access, explicit_key, a.no_api_key, a.new_key)
+        .map_err(|e| CliError::Engine(format!("cannot generate an API key: {e}")))?;
+    // Every other setting this launch forwards, hashed: S14-R003 refuses a "same" server when a key, KV format,
+    // thread count, device, draft source or config entry differs (the old comparison saw only model/context/access
+    // and silently reported "Already running" for a change that never took effect).
+    let mut sets = a.sets.clone();
+    sets.sort();
+    // a generated key (`lan`, `--new-key` with nothing given) is random on every invocation: compare its presence, not
+    // its value, or a second `launch --access lan` would conflict with the server it just started. An explicit key is
+    // a setting the user chose, so its value is part of the identity.
+    let key_part = if net.api_key.is_none() {
+        "none".to_owned()
+    } else if key_explicit {
+        format!("explicit:{:?}", net.api_key)
+    } else {
+        "generated".to_owned()
+    };
+    let settings = settings_hash(&[
+        format!("model={}", model.display()),
+        format!("context={context}"),
+        format!("access={}", access.name()),
+        format!("host={}", net.host),
+        format!("api_key={key_part}"),
+        format!("kv={:?}", a.kv),
+        format!("kv_resident={:?}", a.kv_resident),
+        format!("prefill={:?}", a.prefill),
+        format!("lookup_draft={:?}", a.lookup_draft),
+        format!("threads={:?}", a.threads),
+        format!("cpu_set={:?}", a.cpu_set),
+        format!("mtp={}", a.mtp),
+        format!("mtp_path={:?}", mtp_path),
+        format!("mtp_draft_vocab={:?}", a.mtp_draft_vocab),
+        format!("spec_min_p={:?}", a.spec_min_p),
+        format!("gumbel={}", a.gumbel),
+        format!("device={:?}", a.device),
+        format!("sets={sets:?}"),
+        format!(
+            "config={:?}",
+            config_arg.as_ref().map(|p| p.display().to_string())
+        ),
+        format!(
+            "config_hash={:?}",
+            config_arg.as_ref().and_then(|p| file_hash(p))
+        ),
+    ]);
     let want = Wanted {
         port,
         model: model.clone(),
         context,
         access,
+        settings: Some(settings.clone()),
     };
-    let net = resolve_network(
-        access,
-        a.api_key
-            .clone()
-            .or_else(|| std::env::var("STRATA_API_KEY").ok()),
-        a.no_api_key,
-        a.new_key,
-    )
-    .map_err(|e| CliError::Engine(format!("cannot generate an API key: {e}")))?;
     let existing = running.iter().find(|r| r.port == port);
     let decision = decide(existing, &want, a.restart);
     if a.plan {
@@ -511,10 +565,30 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         )));
     }
     let mut child = cmd.spawn()?;
+    // Record the child as soon as it exists, not after it is healthy: a launcher killed while a large model loads
+    // (minutes) used to leave a server no `--status`/`--stop`/`--show-key` could find, and the same happened when the
+    // state write failed (the child kept running). The state stays for the whole wait; a failed start removes it.
+    let state = RunState {
+        pid: child.id(),
+        port,
+        host: net.host.clone(),
+        access: access.name().into(),
+        model: model.display().to_string(),
+        context,
+        api_key: net.api_key.clone(),
+        started_at: now,
+        settings: Some(settings),
+    };
+    if let Err(e) = state.write(&dir) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.into());
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
     loop {
         // the child's own state first: if it already failed, the health probe below could be answering for someone else
         if let Some(st) = child.try_wait()? {
+            let _ = RunState::remove(&dir, port);
             let tail = std::fs::read_to_string(dir.join(format!("launch-{}.log", port)))
                 .unwrap_or_default();
             let last = tail.lines().last().unwrap_or("").to_owned();
@@ -527,23 +601,14 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
+            let _ = child.wait();
+            let _ = RunState::remove(&dir, port);
             return Err(CliError::Engine(
                 "the server did not answer within 15 minutes; see the launch log".into(),
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    let state = RunState {
-        pid: child.id(),
-        port,
-        host: net.host.clone(),
-        access: access.name().into(),
-        model: model.display().to_string(),
-        context,
-        api_key: net.api_key.clone(),
-        started_at: now,
-    };
-    state.write(&dir)?;
     // remember the choices: --save-preset stores them, --preset stamps its last use
     let remember = |p: strata_cli::presets::Preset| {
         if let Err(e) = strata_cli::presets::save(&presets_dir, &p) {

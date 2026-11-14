@@ -93,7 +93,7 @@ impl Hip {
         Ok(buf)
     }
 
-    fn side_format(&self, side: KvSide) -> KvFormat {
+    pub(crate) fn side_format(&self, side: KvSide) -> KvFormat {
         let (k, v) = self.kv_format_codes();
         match (if side == KvSide::Keys { k } else { v }, side) {
             (1, _) => KvFormat::F16,

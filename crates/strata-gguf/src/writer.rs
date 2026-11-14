@@ -24,6 +24,13 @@ fn tensor_bytes(t: &TensorSpec) -> u64 {
         "tensor {:?} must have at least one dimension",
         t.name
     );
+    // the reader refuses a zero dimension; writing one used to pass the block checks (0 is a multiple of anything)
+    assert!(
+        t.dims.iter().all(|&d| d > 0),
+        "tensor {:?}: every dimension must be positive, got {:?}",
+        t.name,
+        t.dims
+    );
     let elems = t.dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d));
     assert!(elems.is_some(), "tensor {:?}: dimensions overflow", t.name);
     let elems = elems.unwrap_or(0);
@@ -98,6 +105,18 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
             assert!(
                 !items.iter().any(|i| matches!(i, Value::Array(_))),
                 "a GGUF array cannot be nested"
+            );
+            // the reader's caps (S01-R025): a writer-produced file must not need the reader to refuse it
+            let n = items.len() as u64;
+            assert!(
+                n <= crate::file::MAX_ARRAY_LEN,
+                "a GGUF array holds at most {} elements, got {n}",
+                crate::file::MAX_ARRAY_LEN
+            );
+            assert!(
+                n.checked_mul(std::mem::size_of::<Value>() as u64)
+                    .is_some_and(|need| need <= crate::file::MAX_ARRAY_MEMORY),
+                "a GGUF array of {n} elements exceeds the reader's metadata budget"
             );
             out.extend(ty.to_le_bytes());
             out.extend((items.len() as u64).to_le_bytes());

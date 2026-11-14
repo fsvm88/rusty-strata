@@ -1,4 +1,6 @@
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -12,7 +14,9 @@ use crate::error::ApiError;
 
 use crate::anthropic;
 use crate::auth::authorized;
-use crate::generation::{Accounting, CallReading, GenRun, Monitor, Out, Ticket, spawn_generation};
+use crate::generation::{
+    Accounting, CallReading, CancelOnDrop, GenRun, Monitor, Out, Ticket, spawn_generation,
+};
 use crate::prepare::prepare_request;
 use crate::state::{ApiKind, Shared, new_hex, new_msg_id};
 use crate::stream::keep_alive;
@@ -49,13 +53,15 @@ pub(crate) async fn messages(
     );
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
+    // a client that goes away stops the prompt read too, not only the next write (S12-R016)
+    let cancel = Arc::new(AtomicBool::new(false));
     let rx = spawn_generation(
         engine,
         prepared,
         GenRun {
             guard: Some(guard),
             accounting: Accounting::Own(ticket),
-            cancel: None,
+            cancel: Some(cancel.clone()),
             monitor: monitor.id(),
         },
         "/v1/messages",
@@ -72,7 +78,10 @@ pub(crate) async fn messages(
         |(name, data): (String, Value)| Event::default().event(name).data(data.to_string());
     if stream {
         let head = tokio_stream::once((enc.start(), true));
+        // the guard rides in the event stream: dropping the SSE body (the client went away) cancels the generation
+        let gone = CancelOnDrop(cancel.clone());
         let body = ReceiverStream::new(rx).flat_map(move |o| {
+            let _ = &gone;
             let evs: Vec<((String, Value), bool)> = enc
                 .push(o, &mut call_id)
                 .into_iter()
@@ -87,6 +96,8 @@ pub(crate) async fn messages(
         monitor.defuse();
         return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
+    // the buffered path: a dropped handler future (the client went away) sets the flag
+    let _gone = CancelOnDrop(cancel);
     let mut rx = rx;
     let mut events = vec![enc.start()];
     while let Some(o) = rx.recv().await {

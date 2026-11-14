@@ -558,8 +558,9 @@ pub fn decode<D: Decoder>(
         drafter.on_round(kept, &committed);
         if kept == drafts.len() {
             logits = rows[kept * nv..(kept + 1) * nv].to_vec();
-        } else if produced < p.max_new {
-            // a draft was wrong: go back and process only what was kept (S06-R004)
+        } else {
+            // a draft was wrong: go back and process only what was kept (S06-R004). The drafts were truncated to the
+            // remaining token budget above, so `kept < drafts.len()` means at least one more token fits.
             d.restore(&ck);
             logits = d.feed(&window[..=kept])?;
         }

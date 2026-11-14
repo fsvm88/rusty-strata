@@ -13,13 +13,13 @@ use crate::pretok::{self, Variant};
 use crate::{gemma4, registry, split, spm, stdsort};
 
 const NONE: u32 = u32::MAX;
-const TYPE_UNDEFINED: i32 = 0;
-const TYPE_NORMAL: i32 = 1;
-const TYPE_UNKNOWN: i32 = 2;
-const TYPE_CONTROL: i32 = 3;
-const TYPE_USER_DEFINED: i32 = 4;
-const TYPE_UNUSED: i32 = 5;
-const TYPE_BYTE: i32 = 6;
+pub(crate) const TYPE_UNDEFINED: i32 = 0;
+pub(crate) const TYPE_NORMAL: i32 = 1;
+pub(crate) const TYPE_UNKNOWN: i32 = 2;
+pub(crate) const TYPE_CONTROL: i32 = 3;
+pub(crate) const TYPE_USER_DEFINED: i32 = 4;
+pub(crate) const TYPE_UNUSED: i32 = 5;
+pub(crate) const TYPE_BYTE: i32 = 6;
 
 const K_MODEL: &str = "tokenizer.ggml.model";
 const K_TOKENS: &str = "tokenizer.ggml.tokens";
@@ -102,7 +102,8 @@ impl Tokenizer {
         pre: &str,
     ) -> Result<Self> {
         let spec = registry::lookup(pre).ok_or_else(|| TokError::UnknownPre(pre.to_owned()))?;
-        let types = padded_types(&tokens, token_types, false)?;
+        // a present token-type array shorter than the tokens is damaged in llama.cpp too (`n_toktypes < n_tokens`)
+        let types = padded_types(&tokens, token_types, true)?;
         // UNKNOWN literals join the special cache as in llama.cpp, for every vocabulary type (S02-R007, S02-O9)
         let vocab = build_vocab(
             &tokens,
@@ -222,7 +223,8 @@ impl Tokenizer {
         merges: Vec<String>,
         token_types: Option<Vec<i32>>,
     ) -> Result<Self> {
-        let types = padded_types(&tokens, token_types, false)?;
+        // as for BPE: llama.cpp refuses a present array shorter than the tokens
+        let types = padded_types(&tokens, token_types, true)?;
         let vocab = build_vocab(
             &tokens,
             types,
@@ -285,16 +287,31 @@ impl Tokenizer {
                 Self::new_gemma4(tokens, merges, types)?
             }
             "llama" => {
-                let scores = match set.get(K_SCORES) {
+                let mut scores = match set.get(K_SCORES) {
                     Some(Value::Array(a)) => a
                         .iter()
                         .map(|v| match v {
                             Value::F32(f) => Ok(*f),
-                            _ => Err(TokError::MissingKey(K_SCORES)),
+                            // llama.cpp reads the scores with `get_key`, which casts INT32 (and UINT32) scores;
+                            // converters that store whole scores produce such files
+                            Value::I32(i) => Ok(*i as f32),
+                            Value::U32(u) => Ok(*u as f32),
+                            _ => Err(TokError::BadKey {
+                                key: K_SCORES,
+                                reason: "expected one number per token",
+                            }),
                         })
                         .collect::<Result<Vec<f32>>>()?,
                     _ => return Err(TokError::MissingKey(K_SCORES)),
                 };
+                // llama.cpp requires at least one score per token and ignores extras; a shorter array is refused
+                if scores.len() < tokens.len() {
+                    return Err(TokError::BadKey {
+                        key: K_SCORES,
+                        reason: "one score per token is required",
+                    });
+                }
+                scores.truncate(tokens.len());
                 let add_space_prefix = match set.get(K_PREFIX) {
                     None => true,
                     Some(Value::Bool(b)) => *b,
@@ -401,12 +418,14 @@ impl Tokenizer {
     }
 
     /// Whether [`Self::decode`] runs llama.cpp's detokenizer cleanup passes (S02-O6): true for a BPE type whose
-    /// pre-tokenizer keeps `clean_up_tokenization_spaces`, i.e. `llama-bpe` in this registry.
+    /// pre-tokenizer keeps `clean_up_tokenization_spaces`. Gemma 4 is a BPE type with the default `true` (its branch
+    /// sets `escape_whitespaces` but never clears the cleanup, `llama-vocab.cpp:2110-2158`).
     #[must_use]
     pub fn clean_spaces(&self) -> bool {
         match &self.kind {
             Kind::Bpe(b) => b.clean_spaces,
-            Kind::Spm(_) | Kind::Gemma4(_) => false,
+            Kind::Gemma4(_) => true,
+            Kind::Spm(_) => false,
         }
     }
 
@@ -577,7 +596,7 @@ impl Tokenizer {
             Kind::Spm(_) => spm::piece(self, id),
             Kind::Gemma4(_) => Ok(Cow::Owned(gemma4::piece(
                 self.token_str(id),
-                self.token_type(id) == 6,
+                self.token_type(id),
             ))),
             Kind::Bpe(b) => {
                 // llama.cpp's BPE piece (llama-vocab.cpp:3711-3733): a special (or unsupported) token is its raw text,
@@ -835,6 +854,16 @@ fn build_vocab(tokens: &[String], mut types: Vec<i32>, specials: &[i32]) -> Resu
     let mut cache: Vec<u32> = (0..n_tokens)
         .filter(|&i| specials.contains(&types[i as usize]))
         .collect();
+    // Every encode scans all special literals over every raw fragment (`split::partition`): a hostile vocabulary with
+    // hundreds of thousands of one-character CONTROL tokens would make each request quadratic. Real files have a few
+    // hundred at most.
+    const MAX_SPECIAL_LITERALS: usize = 4096;
+    if cache.len() > MAX_SPECIAL_LITERALS {
+        return Err(TokError::BadKey {
+            key: K_TYPES,
+            reason: "more than 4096 special tokens",
+        });
+    }
     stdsort::sort(&mut cache, |&a, &b| {
         tokens[a as usize].len() > tokens[b as usize].len()
     });

@@ -9,6 +9,17 @@ use strata_engine::model::{LayerState, SeqState};
 use crate::kvfmt::cell_side_bytes;
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer};
 
+/// Rounds a slot's KV values to the side's configured format, exactly as an append does (`kv_store_row`). A windowed
+/// cache's host mirror is f32 storage but must hold the same quantised values its ring gets, or a restored sequence
+/// differs from the CPU engine and from the same device run without a restore.
+fn rounded_rows(hip: &Hip, side: KvSide, values: &[f32], hd: usize) -> Vec<f32> {
+    let fmt = hip.side_format(side);
+    if fmt == KvFormat::F32 || hd == 0 {
+        return values.to_vec();
+    }
+    KvStore::from_f32(fmt, values, hd).to_f32()
+}
+
 /// One layer's KV cache on the device: the full cache, or (a window) a ring of the newest `ring` cells with the full
 /// history mirrored in pinned host memory (`--kv-resident`, S07-R005 on HIP).
 pub(crate) struct Kv {
@@ -226,6 +237,11 @@ pub(crate) fn install_state(
         };
         let (k, v) = (c.k.to_f32(), c.v.to_f32());
         if let Some((hk, hv)) = kv[l].host {
+            // A windowed cache keeps the full history in f32 host memory but rounds every appended cell to the KV format
+            // (`kv_store_row`). Installing raw f32 here left the history unquantised, so the restored sequence differed
+            // from both the CPU engine's cache and a device run without a restore. Round the rows before writing.
+            let k = rounded_rows(hip, KvSide::Keys, &k, hd);
+            let v = rounded_rows(hip, KvSide::Values, &v, hd);
             hip.host_write_f32(hk, 0, &k)?;
             hip.host_write_f32(hv, 0, &v)?;
             continue;

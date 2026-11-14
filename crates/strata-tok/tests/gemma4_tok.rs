@@ -72,6 +72,48 @@ fn decode_turns_blocks_to_spaces_and_byte_tokens_to_bytes() {
 
 // covers S02-R052
 #[test]
+fn decode_runs_llama_cpps_space_cleanup() {
+    // Gemma 4 is a BPE type with the default clean_up_tokenization_spaces; `" ."` must become `"."` (llama.cpp)
+    let t = Tokenizer::new_gemma4(
+        vec!["a".into(), "▁".into(), ".".into(), ",".into()],
+        Vec::new(),
+        Some(vec![1, 1, 1, 1]),
+    )
+    .unwrap();
+    assert!(t.clean_spaces(), "the gemma4 type keeps the BPE default");
+    let ids = t.encode("a .", false).unwrap();
+    assert_eq!(t.decode(&ids).unwrap(), "a.");
+    let ids = t.encode("a ,", false).unwrap();
+    assert_eq!(t.decode(&ids).unwrap(), "a,");
+}
+
+// covers S02-R052
+#[test]
+fn a_token_piece_follows_the_bpe_type_rules() {
+    // control/user-defined: raw text (no ▁ unescaping); unused/undefined: nothing; byte: the byte; normal: ▁ as a space
+    let t = Tokenizer::new_gemma4(
+        vec![
+            "<unused0>".into(),
+            "<ctrl>".into(),
+            "<|u|>".into(),
+            "<0x41>".into(),
+            "▁x".into(),
+            "<undef>".into(),
+        ],
+        Vec::new(),
+        Some(vec![5, 3, 4, 6, 1, 0]),
+    )
+    .unwrap();
+    assert_eq!(t.token_bytes(0).unwrap().as_ref(), b"");
+    assert_eq!(t.token_bytes(1).unwrap().as_ref(), b"<ctrl>");
+    assert_eq!(t.token_bytes(2).unwrap().as_ref(), b"<|u|>");
+    assert_eq!(t.token_bytes(3).unwrap().as_ref(), b"A");
+    assert_eq!(t.token_bytes(4).unwrap().as_ref(), b" x");
+    assert_eq!(t.token_bytes(5).unwrap().as_ref(), b"");
+}
+
+// covers S02-R052
+#[test]
 fn a_merge_without_a_separator_is_refused() {
     let r = Tokenizer::new_gemma4(vec!["a".into()], vec!["ab".into()], None);
     assert!(r.is_err());

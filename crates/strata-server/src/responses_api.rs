@@ -1,4 +1,6 @@
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -13,7 +15,9 @@ use crate::error::ApiError;
 use crate::think::Kind;
 
 use crate::auth::authorized;
-use crate::generation::{Accounting, CallReading, GenRun, Monitor, Out, Ticket, spawn_generation};
+use crate::generation::{
+    Accounting, CallReading, CancelOnDrop, GenRun, Monitor, Out, Ticket, spawn_generation,
+};
 use crate::prepare::prepare_request;
 pub(crate) use crate::responses;
 use crate::state::{ApiKind, Shared, new_hex};
@@ -136,13 +140,15 @@ pub(crate) async fn responses(
     let declared_tools = prepared.req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
+    // a client that goes away stops the prompt read too, not only the next write (S12-R016)
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut rx = spawn_generation(
         engine,
         prepared,
         GenRun {
             guard: Some(guard),
             accounting: Accounting::Own(ticket),
-            cancel: None,
+            cancel: Some(cancel.clone()),
             monitor: monitor.id(),
         },
         "/v1/responses",
@@ -157,6 +163,7 @@ pub(crate) async fn responses(
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
     if let Some(f) = format {
         // spec S12e-R012: buffer, validate, then replay the whole answer (or one failure)
+        let _gone = CancelOnDrop(cancel.clone());
         let mut outs = Vec::new();
         while let Some(o) = rx.recv().await {
             outs.push(o);
@@ -178,6 +185,18 @@ pub(crate) async fn responses(
             _ => None,
         });
         let verdict = match (failure, finish) {
+            (Some(m), _) if stream => {
+                // a `stream: true` client that already parses SSE gets the same `response.failed` frame as a
+                // validation failure, not a JSON 503 from a stream that never started
+                let e: responses::RespError = ApiError::server(m).into();
+                let mut events = asm.start();
+                events.extend(asm.fail("server_error", &e.message));
+                let events = events
+                    .into_iter()
+                    .map(move |ev| Ok::<Event, Infallible>(sse_event(&ev)));
+                monitor.http(200, &resp_error_body(&e));
+                return Ok(Sse::new(tokio_stream::iter(events)).into_response());
+            }
             (Some(m), _) => return Err(ApiError::server(m).into()),
             (None, None) => {
                 return Err(ApiError::server("the engine ended without a result").into());
@@ -187,8 +206,12 @@ pub(crate) async fn responses(
         };
         let mut replay = Vec::new();
         let mut events = asm.start();
+        let mut structured_error = None;
         match verdict {
-            Err(e) => events.extend(asm.fail("structured_output_failed", &e.message)),
+            Err(e) => {
+                events.extend(asm.fail("structured_output_failed", &e.message));
+                structured_error = Some(e);
+            }
             Ok(canonical) => {
                 let mut placed = false;
                 for o in outs {
@@ -215,8 +238,15 @@ pub(crate) async fn responses(
             let events = events
                 .into_iter()
                 .map(move |e| Ok::<Event, Infallible>(sse_event(&e)));
-            monitor.status(200);
-            monitor.defuse();
+            if let Some(e) = structured_error {
+                // the worker already finished the record as completed, before this handler could validate the
+                // buffered answer: set the error body and let `Monitor::drop` finish it as `error` (leaving it
+                // armed). `defuse` would keep the stale "completed" state and the success counter (S12e-R012).
+                monitor.http(200, &e.body());
+            } else {
+                monitor.status(200);
+                monitor.defuse();
+            }
             return Ok(Sse::new(tokio_stream::iter(events)).into_response());
         }
         let Some(done) = events.pop() else {
@@ -249,8 +279,11 @@ pub(crate) async fn responses(
     let sse = sse_event;
     if stream {
         let head = tokio_stream::iter(asm.start());
-        let body = ReceiverStream::new(rx)
-            .flat_map(move |o| tokio_stream::iter(asm.push(o, &mut call_id)));
+        let gone = CancelOnDrop(cancel.clone());
+        let body = ReceiverStream::new(rx).flat_map(move |o| {
+            let _ = &gone;
+            tokio_stream::iter(asm.push(o, &mut call_id))
+        });
         let events = head
             .chain(body)
             .map(move |e| Ok::<Event, Infallible>(sse(&e)));
@@ -258,6 +291,8 @@ pub(crate) async fn responses(
         monitor.defuse();
         return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
+    // the buffered path: a dropped handler future (the client went away) sets the flag
+    let _gone = CancelOnDrop(cancel);
     let mut last = None;
     while let Some(o) = rx.recv().await {
         if let Out::Failed(m) = &o {
@@ -270,6 +305,13 @@ pub(crate) async fn responses(
         monitor.error(e.status.as_u16(), &resp_error_body(&e));
         return Err(e);
     };
+    // the same guard as the structured path: a worker that died without a `Done` can leave a bare
+    // `output_text.delta` as the last event, and `200 null` would hide the failure
+    if done["response"].is_null() {
+        let e: responses::RespError = ApiError::server("the engine ended without a result").into();
+        monitor.error(e.status.as_u16(), &resp_error_body(&e));
+        return Err(e);
+    }
     let body = done["response"].clone();
     monitor.http(200, &body);
     Ok(axum::Json(body).into_response())

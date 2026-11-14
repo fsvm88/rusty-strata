@@ -43,6 +43,8 @@ pub(crate) enum Out {
         /// Draft tokens proposed and accepted (MTP).
         draft_proposed: usize,
         draft_accepted: usize,
+        /// Tokens whose text was delivered as reasoning (`<think>`), for the Responses usage block (S12c).
+        reasoning_tokens: usize,
         /// The engine stopped because the caller cancelled.
         cancelled: bool,
     },
@@ -92,6 +94,17 @@ impl Drop for Ticket {
         if self.armed {
             self.metrics.dequeue();
         }
+    }
+}
+
+/// Sets a generation's cancel flag when the value is dropped. A handler holds one in its future (non-stream) or in the
+/// stream it returns (stream): a client that goes away drops it, so prefill stops even before the first token is sent
+/// (spec S12-R016). The MCP loop uses the same guard.
+pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -401,6 +414,8 @@ pub(crate) fn spawn_generation(
         // SentencePiece replies start with the `▁` space; strip at most one (S02-O7) before anything reads the text, so
         // the streamed and collected bodies agree.
         let mut reply_start = reply::ReplyStart::new();
+        // how many tokens produced reasoning text (the Responses usage block reports it; upstream counts `thinking_n`)
+        let mut reasoning_tokens = 0usize;
         // a bug in the engine ends this request with an error; it must not wedge the server (spec S13-R005)
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.generate(&gen_req, &cancel, &mut |id| {
@@ -408,7 +423,11 @@ pub(crate) fn spawn_generation(
                 if let Ok(text) = detok.push(tok, id)
                     && !text.is_empty()
                 {
+                    let before = think.in_reasoning();
                     let pieces = reply_start.filter(think.push(&text));
+                    if before && pieces.iter().any(|(k, _)| *k == Kind::Reasoning) {
+                        reasoning_tokens += 1;
+                    }
                     route(
                         pieces,
                         !think.in_reasoning(),
@@ -546,6 +565,7 @@ pub(crate) fn spawn_generation(
                     refused: reason.refused,
                     draft_proposed: stats.draft_proposed,
                     draft_accepted: stats.draft_accepted,
+                    reasoning_tokens,
                     cancelled: matches!(stats.finish, Finish::Cancelled),
                 });
                 Ok(())

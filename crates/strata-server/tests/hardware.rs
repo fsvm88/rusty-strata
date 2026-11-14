@@ -107,6 +107,15 @@ fn a_sample_reads_cpu_memory_and_the_amd_gpu() {
     // before: busy 100 of 2000; after: busy 600 of 3500 -> 500 busy of 1500 jiffies
     write(d.path(), "proc/stat", "cpu  600 0 0 2900 0 0 0 0\n");
     assert_eq!(sample(d.path(), prev).0["cpu_percent"], 33.3);
+    // the busy counter alone can fall (a hot-plug or a remount) while the total still grows: no underflow, no share
+    let (v, before_jump) = sample(d.path(), None);
+    assert_eq!(v["cpu_percent"], Value::Null);
+    write(d.path(), "proc/stat", "cpu  100 0 0 3900 0 0 0 0\n");
+    assert_eq!(
+        sample(d.path(), before_jump).0["cpu_percent"],
+        Value::Null,
+        "busy fell below the previous reading"
+    );
 }
 
 // covers S15-R005

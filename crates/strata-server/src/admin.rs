@@ -142,6 +142,9 @@ pub(crate) async fn vram(
             ));
         }
     };
+    // Resizing unloads and reloads the engine on the HIP path; it must not run beside a generation (`busy()` alone is
+    // a snapshot). Waiting here orders it after the current request and holds new ones behind the resize.
+    let _fifo = s.fifo.clone().lock_owned().await;
     let engine = s.engine.clone();
     let reply = tokio::task::spawn_blocking(move || engine.resize_expert_cache(reserve_mib))
         .await
@@ -179,6 +182,18 @@ pub(crate) async fn unload_model(
             message: "a request is running or waiting; try again when it is done".into(),
         });
     }
+    // `busy()` is a snapshot: a request can take the FIFO in the window before `unload`. Holding the lock makes the
+    // check and the unload exclusive (a request that arrives after the check waits and then loads lazily).
+    let _fifo = match s.fifo.clone().try_lock_owned() {
+        Ok(g) => g,
+        Err(_) => {
+            return Err(ApiError {
+                status: axum::http::StatusCode::CONFLICT,
+                kind: "model_busy",
+                message: "a request is running or waiting; try again when it is done".into(),
+            });
+        }
+    };
     s.engine.unload();
     Ok(axum::Json(json!({"status": "unloaded"})).into_response())
 }

@@ -50,6 +50,16 @@ async fn string_input_gives_reasoning_and_message_items() {
         v["usage"]["input_tokens"].as_u64().unwrap()
             + v["usage"]["output_tokens"].as_u64().unwrap()
     );
+    // the reply starts in the reasoning (the template ends with `<think>`): some, but not all, output tokens are
+    // reasoning (`output_tokens_details.reasoning_tokens` used to be a hardcoded 0)
+    let reasoning = v["usage"]["output_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .expect("the field is present");
+    assert!(
+        reasoning > 0 && reasoning < v["usage"]["output_tokens"].as_u64().unwrap(),
+        "{reasoning} of {}",
+        v["usage"]["output_tokens"]
+    );
 }
 
 // covers S12c-R001
@@ -689,6 +699,19 @@ async fn text_format_json_schema_is_validated() {
         !evs.iter()
             .any(|e| e["type"] == "response.output_text.delta"),
         "{body}"
+    );
+
+    // an engine failure on a `stream: true` structured request is an SSE `response.failed` frame (the same shape as a
+    // validation failure), not a JSON 503 from a stream that never started
+    let failing = Arc::new(MockEngine::new(&["x"]));
+    failing.panic_on_next();
+    let (st, body) = post_responses(&app(failing), &req(json!({"stream": true}))).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let evs = events(&body);
+    assert_eq!(evs.last().unwrap()["type"], "response.failed");
+    assert_eq!(
+        evs.last().unwrap()["response"]["error"]["code"],
+        "server_error"
     );
 
     // a call-shaped block with no declared tool is not a tool turn: the parser reads one anyway (an empty schema

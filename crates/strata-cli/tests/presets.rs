@@ -43,6 +43,26 @@ fn save_load_list_delete_round_trip() {
 
 // covers S14-R007
 #[test]
+fn delete_removes_the_file_it_found_and_a_hostile_name_is_not_a_preset() {
+    let d = tempfile::tempdir().unwrap();
+    // a renamed/hand-edited file: the content's name differs from the file name
+    std::fs::write(d.path().join("renamed.json"), r#"{"name":"Other"}"#).unwrap();
+    assert_eq!(load(d.path(), "Other").unwrap().name, "Other");
+    assert!(delete(d.path(), "Other").unwrap());
+    assert!(!d.path().join("renamed.json").exists());
+    // a name with a path component is refused at load/list time, so no join can follow it
+    std::fs::write(d.path().join("bad.json"), r#"{"name":"../escape"}"#).unwrap();
+    assert!(list(d.path()).is_empty());
+    assert!(load(d.path(), "../escape").is_err());
+    assert!(!delete(d.path(), "../escape").unwrap());
+    assert!(
+        d.path().join("bad.json").exists(),
+        "nothing outside was touched"
+    );
+}
+
+// covers S14-R007
+#[test]
 fn names_are_unique_ignoring_case_and_safe() {
     let d = tempfile::tempdir().unwrap();
     save(d.path(), &p("Fast")).unwrap();

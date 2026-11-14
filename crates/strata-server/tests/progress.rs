@@ -37,6 +37,41 @@ async fn stream(extra: Value) -> Vec<String> {
         .collect()
 }
 
+// covers S12-R016
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_stream_during_prefill_cancels_the_prompt_read() {
+    use strata_server::engine::Finish;
+    // 50 slices x 100 ms: without cancellation the prompt read takes 5 s after the client is gone
+    let e = Arc::new(
+        MockEngine::new(&["</think>fine"]).with_prefill_steps(50, Duration::from_millis(100)),
+    );
+    let res = router(e.clone(), ServerConfig::default())
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"messages": [{"role": "user", "content": "a prompt of some length"}],
+                        "stream": true, "return_progress": true})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // the SSE body is dropped without a byte read: the guard inside the event stream must set the cancel flag
+    drop(res);
+    for _ in 0..100 {
+        if let Some(st) = *e.last_stats.lock().unwrap() {
+            assert_eq!(st.finish, Finish::Cancelled, "the prefill was cancelled");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "the engine never recorded the cancelled prefill (the client's disconnect was not seen)"
+    );
+}
+
 // covers S12-R015
 #[tokio::test(flavor = "multi_thread")]
 async fn progress_chunks_arrive_before_the_answer_and_only_when_asked() {

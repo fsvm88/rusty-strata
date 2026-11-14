@@ -356,9 +356,13 @@ pub fn pull(
                     file.set_len(0)?;
                     continue;
                 }
-                if total == Some(have) {
+                // Only accept the "already whole" answer when the bytes are tied to the file the server has now: with
+                // no stored validator (a lost `.partial.meta`, or a server that sends none) an equal length proves
+                // nothing, and a replaced same-length file would be published as the new one.
+                if total == Some(have) && stored.is_some() {
                     break (total, total, have);
                 }
+                // no validator: re-download from zero (the next 200 stores the server's validator, if any)
                 retried = true;
                 have = 0;
                 file.set_len(0)?;

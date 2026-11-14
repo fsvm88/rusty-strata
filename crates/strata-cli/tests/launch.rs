@@ -1,7 +1,7 @@
 //! S14-R002..R006, R012: launch decisions, keys, run state, stop.
 #![allow(missing_docs)]
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use serde_json::json;
@@ -18,6 +18,7 @@ fn state(port: u16, pid: u32) -> RunState {
         context: 8192,
         api_key: None,
         started_at: 1_700_000_000,
+        settings: None,
     }
 }
 
@@ -27,6 +28,7 @@ fn wanted(port: u16, model: &str) -> Wanted {
         model: PathBuf::from(model),
         context: 8192,
         access: Access::Local,
+        settings: None,
     }
 }
 
@@ -155,6 +157,27 @@ fn already_running_decisions() {
     ));
 }
 
+// covers S14-R003
+#[test]
+fn a_changed_setting_conflicts_and_an_old_state_file_still_compares() {
+    let mut run = state(8080, 1);
+    run.settings = Some("hash-a".into());
+    let mut want = wanted(8080, "/m/a.gguf");
+    want.settings = Some("hash-b".into());
+    match decide(Some(&run), &want, false) {
+        Decision::Conflict(msg) => assert!(msg.contains("other settings differ"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    want.settings = Some("hash-a".into());
+    assert_eq!(decide(Some(&run), &want, false), Decision::AlreadyRunning);
+    // a state file written before the hash existed has only the three older fields: keep the old behaviour
+    run.settings = None;
+    want.settings = Some("hash-b".into());
+    assert_eq!(decide(Some(&run), &want, false), Decision::AlreadyRunning);
+    // --restart still replaces it whatever the settings
+    assert_eq!(decide(Some(&run), &want, true), Decision::RestartFirst);
+}
+
 // covers S14-R006
 #[test]
 fn access_decides_host_and_key() {
@@ -226,4 +249,49 @@ fn status_json_and_stop_are_idempotent() {
             .unwrap()
             .is_empty()
     );
+}
+
+// covers S14-R003
+#[test]
+fn the_settings_fingerprint_is_stable_and_order_sensitive() {
+    use strata_cli::launch::{file_hash, settings_hash};
+    let a = ["kv=q4_0".to_owned(), "threads=8".to_owned()];
+    let b = ["threads=8".to_owned(), "kv=q4_0".to_owned()];
+    assert_eq!(settings_hash(&a), settings_hash(&a));
+    assert_ne!(
+        settings_hash(&a),
+        settings_hash(&b),
+        "the caller sorts its parts; a reordered list is a different fingerprint"
+    );
+    assert_ne!(settings_hash(&a), settings_hash(&["kv=f16".to_owned()]));
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("c.toml");
+    std::fs::write(&p, "a = 1\n").unwrap();
+    let h = file_hash(&p).unwrap();
+    std::fs::write(&p, "a = 2\n").unwrap();
+    assert_ne!(h, file_hash(&p).unwrap());
+    assert_eq!(file_hash(&d.path().join("missing")), None);
+}
+
+// covers S14-R012
+#[test]
+fn the_state_write_does_not_follow_a_planted_temporary_symlink() {
+    let d = tempfile::tempdir().unwrap();
+    let target = d.path().join("victim");
+    std::fs::write(&target, "keep me").unwrap();
+    let dir = d.path().join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    // the state dir can be shared; the temp name is predictable (`launch-<port>.json.tmp`)
+    symlink(&target, dir.join("launch-8124.json.tmp")).unwrap();
+    state(8124, std::process::id()).write(&dir).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "keep me",
+        "the symlink target must not be truncated"
+    );
+    assert!(dir.join("launch-8124.json").is_file());
+    RunState::remove(&dir, 8124).unwrap();
+    assert!(!dir.join("launch-8124.json").exists());
+    // removing a file that is already gone is not an error (a concurrent stop may have won)
+    RunState::remove(&dir, 8124).unwrap();
 }

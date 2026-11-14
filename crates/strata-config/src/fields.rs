@@ -136,7 +136,13 @@ pub(crate) static FIELDS: &[Field] = &[
     f("model.path", Kind::Text),
     f("model.name", Kind::Text),
     f("model.context", Kind::Int(1, None)),
-    f("model.kv", Kind::Enum(&["f32", "f16", "int8"])),
+    // every spelling `KvFormat::parse` accepts (`serve --kv` and `bench --kv` take the same set)
+    f(
+        "model.kv",
+        Kind::Enum(&[
+            "f32", "fp32", "f16", "fp16", "int8", "q8_0", "q8", "q4", "q4_0", "k8v4",
+        ]),
+    ),
     f("model.lookup_draft", Kind::Int(0, Some(16))),
     f("model.mtp", Kind::Text),
     f("model.dspark", Kind::Text),

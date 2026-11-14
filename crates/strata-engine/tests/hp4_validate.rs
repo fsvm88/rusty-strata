@@ -41,7 +41,8 @@ fn good() -> Hp4 {
 fn bad_qwen4exp_hyperparameters_are_errors() {
     good().validate().unwrap();
     type Mutate = fn(&mut Hp4);
-    let cases: [(&str, Mutate); 14] = [
+    let cases: [(&str, Mutate); 15] = [
+        ("ssm.conv_kernel", |h| h.linear.conv_kernel = 1),
         ("head_count_kv", |h| h.n_head_kv = 0),
         ("multiple of head_count_kv", |h| h.n_head_kv = 3),
         ("exceeds expert_count", |h| h.n_expert_used = 9),

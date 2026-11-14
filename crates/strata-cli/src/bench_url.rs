@@ -327,9 +327,7 @@ impl Client {
             }
             Err(e) => return Err(format!("GET {url} failed: {e}")),
         };
-        let text = body
-            .read_to_string()
-            .map_err(|e| format!("GET {url}: {e}"))?;
+        let text = crate::http::read_body(&mut body, &format!("GET {url}"))?;
         serde_json::from_str(&text).map_err(|e| format!("GET {url}: unparsable JSON: {e}"))
     }
 

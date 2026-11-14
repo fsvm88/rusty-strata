@@ -122,6 +122,22 @@ fn every_kv_format_round_trips_a_row() {
     }
 }
 
+// covers S07-R004
+#[test]
+fn a_zero_quantisation_row_is_a_no_op_not_a_chunks_panic() {
+    // `KvStore` is public; the slot loader refuses a quantised store with row 0, but a direct caller can pass it
+    for fmt in [KvFormat::Int8, KvFormat::Q4] {
+        let mut s = KvStore::new(fmt);
+        s.push(&[1.0, 2.0], 0);
+        assert!(s.is_empty(), "{fmt:?}");
+        let mut out = [7.0f32; 2];
+        s.read(0, &mut out, 0);
+        assert_eq!(out, [7.0, 7.0], "{fmt:?}: a zero row reads nothing");
+        s.truncate(0);
+        assert!(s.is_empty(), "{fmt:?}");
+    }
+}
+
 #[test]
 fn rope_preserves_the_pair_norm_and_the_two_pairings_differ() {
     let mut r = Rng(0x0F0E);

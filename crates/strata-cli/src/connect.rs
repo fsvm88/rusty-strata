@@ -318,12 +318,17 @@ pub fn write_files(r: &Rendered, home: &Path, replace: bool) -> Result<Vec<PathB
             std::fs::copy(&path, &backup)?;
             backups.push(backup);
         }
-        // write beside the target, then rename: a crash never leaves half a config
+        // write beside the target, then rename: a crash never leaves half a config. The temp name is predictable, so
+        // unlink a stale file (removing a planted symlink, not its target) and create exclusively with the final mode.
         let tmp = path.with_extension("strata-tmp");
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let mut o = std::fs::OpenOptions::new();
         o.write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(if f.secret { 0o600 } else { 0o644 });
         io::Write::write_all(&mut o.open(&tmp)?, f.content.as_bytes())?;
         std::fs::set_permissions(
@@ -429,10 +434,7 @@ pub fn check(app: App, t: &Target, timeout: std::time::Duration) -> CheckReport 
             .send(body.to_string())
             .map_err(|e| format!("could not reach {url}: {e}"))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("reading the answer failed: {e}"))?;
+        let text = crate::http::read_body(resp.body_mut(), "reading the answer failed")?;
         let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         if status != 200 {
             let msg = v["error"]["message"].as_str().unwrap_or(text.trim());

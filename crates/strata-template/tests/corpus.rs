@@ -161,6 +161,21 @@ fn runaway_templates_error_instead_of_hanging() {
     assert!(deep.render(&serde_json::json!({})).is_err());
 }
 
+// covers S03-R007
+#[test]
+fn a_huge_render_and_a_self_referential_namespace_are_bounded() {
+    // fuel counts VM instructions, not bytes: a single 9 MiB repetition must hit the capped writer, not be returned
+    let t = ChatTemplate::new("{{ 'x' * 9000000 }}").unwrap();
+    let e = t
+        .render(&serde_json::json!({}))
+        .expect_err("over the render cap");
+    assert!(e.to_string().contains("larger"), "{e}");
+    // a namespace can hold itself; the depth bound must print an ellipsis instead of recursing until the stack aborts
+    let t = ChatTemplate::new("{% set ns = namespace() %}{% set ns.self = ns %}{{ ns }}").unwrap();
+    let out = t.render(&serde_json::json!({})).unwrap();
+    assert!(out.contains("..."), "{out}");
+}
+
 // covers S03-R006
 #[test]
 fn no_autoescape_and_no_trailing_newline() {

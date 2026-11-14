@@ -9,6 +9,12 @@ use strata_gguf::GgufSet;
 
 const MARK: &str = "\u{1}strata-refused\u{1}";
 const FUEL: u64 = 20_000_000;
+/// Largest rendered prompt accepted. A hostile template can repeat a string until the allocator gives up; the chat
+/// pipeline refuses anything this big long before the tokenizer (and a real prompt is orders of magnitude smaller).
+const MAX_RENDER_BYTES: usize = 8 << 20;
+/// Recursion bound for Python-style `repr`/`str` of nested values. A minijinja `namespace()` can hold itself, which
+/// used to recurse until the Rust stack overflowed (an abort, not a catchable template error).
+const MAX_REPR_DEPTH: usize = 32;
 
 /// Chat template failures.
 #[derive(Debug, thiserror::Error)]
@@ -34,10 +40,14 @@ fn py_isspace(c: char) -> bool {
 
 /// Python's `str(value)` for the scalar types whose spelling differs from minijinja's: floats (`1e-07`, `inf`) and `None`.
 fn py_str(value: &Value) -> String {
+    py_str_at(value, 0)
+}
+
+fn py_str_at(value: &Value, depth: usize) -> String {
     match value.kind() {
         ValueKind::None => "None".to_owned(),
         // Python's `str(list)`/`str(dict)` is their `repr`; minijinja's display differs in quoting and spellings
-        ValueKind::Seq | ValueKind::Map | ValueKind::Iterable => py_repr(value),
+        ValueKind::Seq | ValueKind::Map | ValueKind::Iterable => py_repr_at(value, depth),
         ValueKind::Number => match serde_json::to_value(value) {
             Ok(serde_json::Value::Number(n)) if n.is_f64() => {
                 let x = n.as_f64().unwrap_or(f64::NAN);
@@ -86,13 +96,22 @@ fn py_repr_str(s: &str) -> String {
 
 /// Python's `repr` of a template value: what `{{ list_or_mapping }}` prints (`str(list)` shows its items by `repr`).
 fn py_repr(value: &Value) -> String {
+    py_repr_at(value, 0)
+}
+
+fn py_repr_at(value: &Value, depth: usize) -> String {
+    if depth >= MAX_REPR_DEPTH {
+        // a self-referential namespace (or any deep value) prints an ellipsis instead of overflowing the stack
+        return "...".to_owned();
+    }
     match value.kind() {
         ValueKind::String => py_repr_str(value.as_str().unwrap_or_default()),
         ValueKind::Bool => if value.is_true() { "True" } else { "False" }.to_owned(),
         ValueKind::Seq | ValueKind::Iterable => {
-            let items: Vec<String> = value
-                .try_iter()
-                .map_or_else(|_| Vec::new(), |it| it.map(|v| py_repr(&v)).collect());
+            let items: Vec<String> = value.try_iter().map_or_else(
+                |_| Vec::new(),
+                |it| it.map(|v| py_repr_at(&v, depth + 1)).collect(),
+            );
             format!("[{}]", items.join(", "))
         }
         ValueKind::Map => {
@@ -101,14 +120,18 @@ fn py_repr(value: &Value) -> String {
                 |it| {
                     it.map(|k| {
                         let v = value.get_item(&k).unwrap_or(Value::UNDEFINED);
-                        format!("{}: {}", py_repr(&k), py_repr(&v))
+                        format!(
+                            "{}: {}",
+                            py_repr_at(&k, depth + 1),
+                            py_repr_at(&v, depth + 1)
+                        )
                     })
                     .collect()
                 },
             );
             format!("{{{}}}", items.join(", "))
         }
-        _ => py_str(value),
+        _ => py_str_at(value, depth + 1),
     }
 }
 
@@ -148,6 +171,28 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<String, Error> {
     let json = serde_json::to_value(&value)
         .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("tojson: {e}")))?;
     Ok(py_json::dumps(&json, indent, sort_keys.unwrap_or(false)))
+}
+
+/// A `Write` sink that refuses more than [`MAX_RENDER_BYTES`]; minijinja turns the error into a render failure.
+#[derive(Default)]
+struct CappedOutput {
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl std::io::Write for CappedOutput {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(b.len()) > MAX_RENDER_BYTES {
+            self.overflowed = true;
+            return Err(std::io::Error::other("render output too large"));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Days since 1970-01-01 to (year, month, day) in the proleptic Gregorian calendar (Hinnant's `civil_from_days`).
@@ -219,6 +264,13 @@ fn strftime(fmt: &str, unix: i64) -> Result<String, Error> {
             Some('B') => out.push_str(MONTHS[m as usize - 1]),
             Some('a') => out.push_str(&DAYS[wday][..3]),
             Some('A') => out.push_str(DAYS[wday]),
+            // the composite specifiers glibc's strftime provides and HF templates use
+            Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
+            Some('T') => out.push_str(&format!("{hh:02}:{mm:02}:{ss:02}")),
+            Some('R') => out.push_str(&format!("{hh:02}:{mm:02}")),
+            Some('D') => out.push_str(&format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100))),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
             Some('%') => out.push('%'),
             other => {
                 return Err(Error::new(
@@ -400,12 +452,24 @@ impl ChatTemplate {
             .env
             .get_template("chat")
             .map_err(|e| TemplateError::Render(e.to_string()))?;
-        tmpl.render(Value::from_serialize(ctx)).map_err(|e| {
-            match e.detail().and_then(|d| d.strip_prefix(MARK)) {
+        // A capped writer: minijinja's fuel bounds VM instructions, not bytes (a single `'x' * 100000000` would OOM
+        // before `render` returned). The writer's error becomes a normal render error.
+        let mut out = CappedOutput::default();
+        if let Err(e) = tmpl.render_captured_to(Value::from_serialize(ctx), &mut out) {
+            // minijinja wraps a writer error as a bare "failed to write output"; name the real reason
+            if out.overflowed {
+                return Err(TemplateError::Render(format!(
+                    "the rendered prompt is larger than {} MiB",
+                    MAX_RENDER_BYTES >> 20
+                )));
+            }
+            return Err(match e.detail().and_then(|d| d.strip_prefix(MARK)) {
                 Some(msg) => TemplateError::Refused(msg.to_owned()),
                 None => TemplateError::Render(format!("{e:#}")),
-            }
-        })
+            });
+        }
+        String::from_utf8(out.buf)
+            .map_err(|_| TemplateError::Render("the rendered prompt is not UTF-8".to_owned()))
     }
 }
 

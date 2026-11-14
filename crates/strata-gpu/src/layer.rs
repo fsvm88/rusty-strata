@@ -96,6 +96,10 @@ impl LayerShape {
         if !self.n_head.is_multiple_of(self.n_kv_head) {
             return bad("n_head must be a multiple of n_kv_head");
         }
+        // several kernels use the head count directly as a workgroup-grid dimension (wgpu's limit is 65535)
+        if self.n_head > 65535 || self.n_kv_head > 65535 {
+            return bad("n_head and n_kv_head must be at most 65535");
+        }
         if !(self.eps > 0.0 && self.rope_base > 0.0) {
             return bad("eps and rope_base must be positive");
         }

@@ -54,6 +54,34 @@ pub struct Wanted {
     pub context: u64,
     /// Exposure.
     pub access: Access,
+    /// Hash of every other forwarded setting (spec S14-R003). `None` compares only the three older fields, for a
+    /// caller that has no resolved settings to offer.
+    pub settings: Option<String>,
+}
+
+/// SHA-256 of a setting list (each part NUL-separated), hex. The settings are hashed so the state file never carries a
+/// second copy of a secret (the API key is already in `api_key` with mode 0600) and so `--status` can say "different
+/// settings" without printing them.
+#[must_use]
+pub fn settings_hash(parts: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0]);
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// SHA-256 of a file's bytes, hex; `None` when it cannot be read. A config file is small, so hashing it is cheap and
+/// catches an edit the resolved flags do not show (a `server.*` or MCP entry).
+#[must_use]
+pub fn file_hash(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Some(format!("{:x}", h.finalize()))
 }
 
 /// What `launch` should do.
@@ -80,13 +108,26 @@ pub fn decide(running: Option<&RunState>, want: &Wanted, restart: bool) -> Decis
     }
     let same = r.model == want.model.display().to_string()
         && r.context == want.context
-        && r.access == want.access.name();
+        && r.access == want.access.name()
+        // an old state file has no settings hash: compare what it has, as before
+        && match (&r.settings, &want.settings) {
+            (Some(have), Some(want)) => have == want,
+            _ => true,
+        };
     if same {
         Decision::AlreadyRunning
     } else {
         Decision::Conflict(format!(
-            "{} is already running on port {} ({} context, {} access); use --restart to replace it or --port for a second server",
-            r.model, r.port, r.context, r.access
+            "{} is already running on port {} ({} context, {} access{}); use --restart to replace it or --port for a second server",
+            r.model,
+            r.port,
+            r.context,
+            r.access,
+            if r.settings.is_some() && r.settings != want.settings {
+                ", other settings differ"
+            } else {
+                ""
+            }
         ))
     }
 }

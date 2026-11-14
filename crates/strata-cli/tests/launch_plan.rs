@@ -318,6 +318,35 @@ fn the_plan_honours_the_config_and_set_context_instead_of_the_default() {
     assert_eq!(v["context"], 8192, "the flag wins over both");
 }
 
+// covers S14-R006
+#[test]
+fn the_plan_reports_a_config_supplied_api_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = tiny_model(dir.path());
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, "[server]\napi_key = \"config-key\"\n").unwrap();
+    let state = dir.path().join("state");
+    let plan = |extra: &[&str]| {
+        let mut args = vec![
+            "--model",
+            m.to_str().unwrap(),
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plan",
+            "--output",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        let (code, out, err) = launch(&args, &state);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap()
+    };
+    // `serve` resolves this key, so the launch plan (and the run state, `--show-key`, the MCP stop guard) must see it
+    assert_eq!(plan(&[])["api_key"], true);
+    // an explicit refusal still wins over the config
+    assert_eq!(plan(&["--no-api-key"])["api_key"], false);
+}
+
 // covers S14-R005
 #[test]
 fn serve_refuses_zero_context_before_loading_anything() {

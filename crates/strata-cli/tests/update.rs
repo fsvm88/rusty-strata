@@ -436,6 +436,7 @@ fn a_running_launch_refuses_the_install() {
         context: 8192,
         api_key: None,
         started_at: 0,
+        settings: None,
     }
     .write(&state)
     .unwrap();

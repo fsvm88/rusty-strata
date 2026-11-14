@@ -10,12 +10,17 @@ const MAX_DEPTH: u32 = 8;
 const DEFAULT_ALIGNMENT: u64 = 32;
 /// Most elements one metadata array may claim (S01-R025). Real arrays (token lists, merges, scores) are far below
 /// this; the cap bounds the allocation a hostile count can ask for, whatever the file size.
-const MAX_ARRAY_LEN: u64 = 1 << 24;
+pub(crate) const MAX_ARRAY_LEN: u64 = 1 << 24;
 /// Most memory one metadata array may reserve. `Value` is 32 bytes, so a short file can otherwise ask for 32x its size
 /// (a 16 MiB u8 array is 512 MiB of `Value`s); 1 Mi elements still leaves a 1M-token vocabulary room.
-const MAX_ARRAY_MEMORY: u64 = 32 << 20;
+pub(crate) const MAX_ARRAY_MEMORY: u64 = 32 << 20;
 /// Fewest bytes one key-value entry can occupy (key length 8, value type 4, a 1-byte value) (S01-R025).
 const MIN_KV_BYTES: u64 = 13;
+/// Most metadata entries a file may hold. Real models have a few hundred keys (the tokenizer lists are arrays, not
+/// entries); the cap bounds the per-entry `String`/`Value` overhead a tiny file can ask for.
+const MAX_KV_ENTRIES: u64 = 1 << 16;
+/// Most tensors a file may declare (`llama.cpp`'s own limit is the same order; the biggest packs have < 100k).
+const MAX_TENSORS: u64 = 1 << 18;
 /// Fewest bytes one tensor-info entry can occupy (name length 8, dims count 4, type 4, offset 8) (S01-R025).
 const MIN_TENSOR_BYTES: u64 = 24;
 
@@ -403,8 +408,9 @@ impl GgufFile {
             let n_tensors = c.u64()?;
             let n_kv = c.u64()?;
             // every entry takes at least its minimum size: a count beyond what the rest of the file can hold is
-            // rejected before anything is allocated for it (S01-R025)
-            if n_kv > c.remaining() / MIN_KV_BYTES {
+            // rejected before anything is allocated for it (S01-R025). The fixed caps bound the per-entry `String` +
+            // `Value` overhead too (a 100 MB file of empty keys would otherwise build ~800 MB of metadata).
+            if n_kv > MAX_KV_ENTRIES || n_kv > c.remaining() / MIN_KV_BYTES {
                 return Err(GgufError::BadCount {
                     what: "metadata key",
                     count: n_kv,
@@ -416,7 +422,7 @@ impl GgufFile {
                 let ty = c.u32()?;
                 metadata.push((key, c.value(ty, 0)?));
             }
-            if n_tensors > c.remaining() / MIN_TENSOR_BYTES {
+            if n_tensors > MAX_TENSORS || n_tensors > c.remaining() / MIN_TENSOR_BYTES {
                 return Err(GgufError::BadCount {
                     what: "tensor",
                     count: n_tensors,

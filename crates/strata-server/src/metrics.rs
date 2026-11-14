@@ -336,6 +336,41 @@ fn round3(v: f64) -> f64 {
 
 /// Appends as much of `text` as fits in `cap` characters to `field`, keeping its character count and truncation
 /// flag (spec S15-R007: 256 Ki characters per field, and no quadratic re-counting per streamed piece).
+/// Pretty-prints `v` into at most `CAPTURE_CHARS * 4` bytes (262 Ki characters cannot need more than 1 MiB of UTF-8).
+/// The second return value is true when the capture was cut. Unlike `serde_json::to_string_pretty`, this never
+/// materializes a copy of a multi-megabyte body while the metrics lock is held.
+fn capture_json(v: &Value) -> (String, bool) {
+    struct Sink {
+        buf: String,
+        truncated: bool,
+    }
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let limit = CAPTURE_CHARS * 4;
+            let room = limit.saturating_sub(self.buf.len());
+            if b.len() > room {
+                self.truncated = true;
+                self.buf.push_str(&String::from_utf8_lossy(&b[..room]));
+            } else {
+                self.buf.push_str(&String::from_utf8_lossy(b));
+            }
+            // report every byte as written: a `Write` error would abort the serializer and lose the earlier capture
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink {
+        buf: String::new(),
+        truncated: false,
+    };
+    if serde_json::to_writer_pretty(&mut sink, v).is_err() {
+        sink.truncated = true;
+    }
+    (sink.buf, sink.truncated)
+}
+
 fn append_capped(
     field: &mut String,
     chars: &mut usize,
@@ -1080,9 +1115,11 @@ impl Metrics {
         }
         i.next_monitor_id += 1;
         let id = i.next_monitor_id;
-        let raw = serde_json::to_string_pretty(body).unwrap_or_default();
+        // serialize through a byte-capped writer: `to_string_pretty` built a second full copy of the body (up to
+        // 512 MiB) while this lock was held, for a capture that keeps 256 Ki characters
+        let (raw, cap_truncated) = capture_json(body);
         let mut input = String::new();
-        let (mut input_chars, mut input_truncated) = (0, false);
+        let (mut input_chars, mut input_truncated) = (0, cap_truncated);
         append_capped(
             &mut input,
             &mut input_chars,
@@ -1188,9 +1225,9 @@ impl Metrics {
         let before = inner.monitor[pos].bytes();
         let r = &mut inner.monitor[pos];
         r.http_status = Some(status);
-        let raw = serde_json::to_string_pretty(body).unwrap_or_default();
+        let (raw, cap_truncated) = capture_json(body);
         let mut response = String::new();
-        let (mut chars, mut truncated) = (0, false);
+        let (mut chars, mut truncated) = (0, cap_truncated);
         append_capped(
             &mut response,
             &mut chars,

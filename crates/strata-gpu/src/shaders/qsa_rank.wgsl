@@ -19,10 +19,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (b >= p.n_blocks) {
         return;
     }
-    let sb = scores[b];
+    // a NaN score (a poisoned weight or input) never beats a real one: the host reference sorts NaNs last, and WGSL
+    // comparisons with NaN are all false, which would otherwise give a NaN block rank 0 (the best)
+    let neg_inf = bitcast<f32>(0xff800000u);
+    var sb = scores[b];
+    if (sb != sb) {
+        sb = neg_inf;
+    }
     var r = 0u;
     for (var c = 0u; c < p.n_blocks; c++) {
-        let sc = scores[c];
+        var sc = scores[c];
+        if (sc != sc) {
+            sc = neg_inf;
+        }
         if (sc > sb || (sc == sb && c < b)) {
             r = r + 1u;
         }

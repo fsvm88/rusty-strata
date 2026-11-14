@@ -61,6 +61,32 @@ fn opens_all_shards_from_the_first() {
 
 // covers S01-R006
 #[test]
+fn a_swapped_split_number_is_refused() {
+    let d = tmp("splitno");
+    // the first file's name says shard 1, its metadata says shard 2 (and the second file the reverse)
+    let p0 = d.join("m-00001-of-00002.gguf");
+    let kv = [
+        ("split.no", V::U16(1)),
+        ("split.count", V::U16(2)),
+        ("split.tensors.count", V::I32(2)),
+    ];
+    std::fs::write(&p0, write(3, &kv, &[tensor("a")], 32)).unwrap();
+    let p1 = d.join("m-00002-of-00002.gguf");
+    let kv = [("split.no", V::U16(0)), ("split.count", V::U16(2))];
+    std::fs::write(&p1, write(3, &kv, &[tensor("b")], 32)).unwrap();
+    assert!(matches!(
+        GgufSet::open(&p0),
+        Err(GgufError::SplitIndexMismatch {
+            expected: 0,
+            found: 1,
+            ..
+        })
+    ));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+// covers S01-R006
+#[test]
 fn missing_duplicate_and_miscounted_shards_are_errors() {
     let d = tmp("missing");
     let p0 = shard(&d, 0, 2, 2, &[tensor("a")], true);

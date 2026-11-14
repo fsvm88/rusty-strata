@@ -1994,6 +1994,35 @@ impl Hip {
         kern: usize,
         dil: usize,
     ) -> Result<(), HipError> {
+        // kernel 1 (or dilation 0) makes `hist_cols = 0`: the kernel's tail index `(hist_cols - 1) * dh + ch` is then
+        // negative and writes before the history allocation. The model validator refuses it, but this is a public API.
+        if kern < 2 || dil == 0 {
+            return Err(HipError::Invalid(format!(
+                "ple_conv needs a kernel of at least 2 and a nonzero dilation (kernel {kern}, dilation {dil})"
+            )));
+        }
+        let hist_need = (kern - 1)
+            .checked_mul(dil)
+            .and_then(|n| n.checked_mul(dh))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("ple_conv history size overflows".into()))?;
+        let weight_need = dh
+            .checked_mul(kern)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("ple_conv weight size overflows".into()))?;
+        let vec_need = dh
+            .checked_mul(4)
+            .ok_or_else(|| HipError::Invalid("ple_conv vector size overflows".into()))?;
+        if hist.bytes < hist_need
+            || w.bytes < weight_need
+            || normalized.bytes < vec_need
+            || out.bytes < vec_need
+        {
+            return Err(HipError::Invalid(format!(
+                "ple_conv buffers: history {} of {hist_need}, weights {} of {weight_need}, inputs {}, output {} of {vec_need}",
+                hist.bytes, w.bytes, normalized.bytes, out.bytes
+            )));
+        }
         // SAFETY: hist holds `(kern - 1) * dil * dh`, normalized/out `dh`, w `dh * kern`.
         check("ple_conv", unsafe {
             ffi::strata_hip_ple_conv(
@@ -2285,6 +2314,13 @@ impl Hip {
         if scores.bytes < n_head * n_pos * 4 || out.bytes < n_head * hd * 4 {
             return Err(HipError::Invalid("attention scratch too small".into()));
         }
+        // the packed-cache kernel dequantises a key row into `float kf[256]`; a head wider than that would write past
+        // it. The model paths cap `head_dim` through rope, but `attention` is public.
+        if hd > 256 && (kc.packed || vc.packed) {
+            return Err(HipError::Invalid(format!(
+                "a packed KV cache with head_dim {hd} exceeds the 256-wide kernel row"
+            )));
+        }
         if cells.is_none()
             && !kc.packed
             && !vc.packed
@@ -2343,7 +2379,14 @@ impl Hip {
         if !(1..=64).contains(&k) {
             return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
         }
-        if self.fast_matvec() {
+        // `k > n` leaves a selection round with every entry used (`redi[0] == -1`, then `probs[-1]`)
+        if k > n {
+            return Err(HipError::Invalid(format!(
+                "top-k {k} is more than the {n} routing logits"
+            )));
+        }
+        // the fast kernel keeps a row of up to 512 experts in 16 registers per lane; above that the exact kernel
+        if self.fast_matvec() && n <= 512 {
             return self.router_fast(logits, n, k, norm, probs, ids, wts, 1);
         }
         // SAFETY: the caller's buffers are at least `n`/`k` entries.

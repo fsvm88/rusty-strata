@@ -71,6 +71,10 @@ impl MoeShape {
                 "expert and model widths must be at most 65535 rows (one workgroup per row)",
             );
         }
+        // the expert index is a dispatch dimension in the exact expert kernels (the grid limit is 65535)
+        if self.n_expert > 65535 {
+            return bad("n_expert must be at most 65535 (a dispatch grid dimension)");
+        }
         if self.shared_ffn != 0 && (!self.shared_ffn.is_multiple_of(32) || self.shared_ffn > 65535)
         {
             return bad("shared expert width must be a multiple of 32 and at most 65535");

@@ -162,10 +162,16 @@ impl ConfigFile {
         if self.path.exists() {
             fs::copy(&self.path, &bak).map_err(|e| io(&bak, &e))?;
         }
+        // the temp name is predictable: unlink a stale file (which removes a planted symlink, not its target) and
+        // create exclusively, so a shared directory cannot redirect this write
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&tmp, &e)),
+        }
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(self.mode)
             .open(&tmp)
             .map_err(|e| io(&tmp, &e))?;

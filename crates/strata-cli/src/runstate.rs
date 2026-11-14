@@ -27,6 +27,10 @@ pub struct RunState {
     pub api_key: Option<String>,
     /// Unix time the server started.
     pub started_at: u64,
+    /// A hash of every setting this launch forwarded besides the model, port, context and access (spec S14-R003:
+    /// "different choices refuse"). `None` in a state file written by an older build, which then compares only the
+    /// three older fields.
+    pub settings: Option<String>,
 }
 
 impl std::fmt::Debug for RunState {
@@ -67,7 +71,7 @@ impl RunState {
         json!({
             "pid": self.pid, "port": self.port, "host": self.host, "access": self.access, "model": self.model,
             "context": self.context, "api_key": self.api_key, "started_at": self.started_at,
-            "proc_start": proc_start(self.pid),
+            "settings": self.settings, "proc_start": proc_start(self.pid),
         })
     }
 
@@ -81,6 +85,7 @@ impl RunState {
             context: v["context"].as_u64()?,
             api_key: v["api_key"].as_str().map(str::to_owned),
             started_at: v["started_at"].as_u64()?,
+            settings: v["settings"].as_str().map(str::to_owned),
         };
         Some((s, v["proc_start"].as_u64()))
     }
@@ -93,16 +98,35 @@ impl RunState {
         fs::create_dir_all(dir)?;
         let path = file_of(dir, self.port);
         let tmp = path.with_extension("json.tmp");
+        // remove a stale temp then create a new file exclusively: `create(true)` follows a symlink that another user
+        // (in a shared state dir) may have planted at this predictable name, and would truncate its target
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(self.to_json().to_string().as_bytes())?;
         f.sync_all()?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         fs::rename(tmp, path)
+    }
+
+    /// Removes the state file of `port`, if present. A file that is already gone is not an error (a concurrent `stop`
+    /// may have removed it).
+    ///
+    /// # Errors
+    /// I/O errors other than "not found".
+    pub fn remove(dir: &Path, port: u16) -> std::io::Result<()> {
+        match fs::remove_file(file_of(dir, port)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The `--status` object. The key itself is never included.
@@ -199,11 +223,7 @@ pub fn stop(dir: &Path, port: Option<u16>, timeout: Duration) -> std::io::Result
                 )));
             }
         }
-        match fs::remove_file(file_of(dir, s.port)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        RunState::remove(dir, s.port)?;
         stopped.push(s.port);
     }
     Ok(stopped)

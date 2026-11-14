@@ -1,6 +1,7 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 
+use crate::auth;
 use crate::error::ApiError;
 
 use crate::security;
@@ -122,6 +123,17 @@ async fn guard_checks(
             message: "send the request body as application/json".into(),
         }
         .into_response();
+    }
+    // The API key is checked *here*, before axum extracts any handler's `Bytes` body. The handlers keep their own
+    // check (a direct call still refuses), but without this one an unauthenticated request made the server buffer the
+    // whole body (up to MAX_BODY_BYTES, 512 MiB) before answering 401 (S12h-R006, S12h-R010).
+    let public = matches!(
+        path.as_str(),
+        "/health" | "/api/health" | "/" | "/api-monitor"
+    ) || path.starts_with("/web/")
+        || path.starts_with("/fonts/");
+    if !public && let Err(e) = auth::authorized(h, &s) {
+        return e.into_response();
     }
     let mut res = next.run(req).await;
     if let (true, Some(o), true) = (cors_listed, origin.as_deref(), path.starts_with("/v1/"))

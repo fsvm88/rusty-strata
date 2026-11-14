@@ -130,6 +130,23 @@ fn a_row_that_is_not_a_whole_number_of_blocks_is_a_caller_bug() {
 
 // covers S01-R024
 #[test]
+#[should_panic(expected = "every dimension must be positive")]
+fn a_zero_dimension_is_a_caller_bug() {
+    // the reader refuses `ne0 == 0` (and any zero dimension); 0 passed the block checks (`0 % 32 == 0`)
+    let _ = write_gguf(
+        &[],
+        &[TensorSpec {
+            name: "a".into(),
+            dims: vec![32, 0],
+            ty: GgmlType::Q8_0,
+            data: vec![],
+        }],
+        32,
+    );
+}
+
+// covers S01-R024
+#[test]
 #[should_panic(expected = "do not match its dimensions")]
 fn a_tensor_whose_data_is_short_for_its_dims_is_a_caller_bug() {
     // the layout came from `data.len()`, so the reader took padding and the next tensor's bytes as this one's weights

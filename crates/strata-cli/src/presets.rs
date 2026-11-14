@@ -56,8 +56,13 @@ fn to_json(p: &Preset) -> Value {
 }
 
 fn from_json(v: &Value) -> Option<Preset> {
+    let name = v["name"].as_str()?;
+    // a hand-edited file must not name a path (`../x`): every use joins the name to the preset directory
+    if !valid(name) {
+        return None;
+    }
     Some(Preset {
-        name: v["name"].as_str()?.to_owned(),
+        name: name.to_owned(),
         model: v["model"].as_str().map(PathBuf::from),
         config: v["config"].as_str().map(PathBuf::from),
         context: v["context"].as_u64(),
@@ -114,10 +119,14 @@ pub fn save(dir: &Path, p: &Preset) -> Result<(), PresetError> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.json", p.name));
     let tmp = dir.join(format!(".{}.json.tmp", p.name));
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut f = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
     f.write_all(
@@ -136,10 +145,21 @@ pub fn save(dir: &Path, p: &Preset) -> Result<(), PresetError> {
 /// # Errors
 /// I/O errors.
 pub fn delete(dir: &Path, name: &str) -> Result<bool, PresetError> {
-    let Some(p) = find(dir, name) else {
+    // delete the file that was found: a file whose content names another preset (a rename, a hand edit) used to make
+    // this remove a different path, or fail although the preset was found
+    let path = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().is_some_and(|x| x == "json")
+                && read(p).is_some_and(|p| p.name.eq_ignore_ascii_case(name))
+        });
+    let Some(path) = path else {
         return Ok(false);
     };
-    fs::remove_file(dir.join(format!("{}.json", p.name)))?;
+    fs::remove_file(path)?;
     Ok(true)
 }
 

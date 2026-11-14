@@ -141,6 +141,10 @@ fn build_device<'a>(
     let bytes = 4 * model.hp.n_embd as u64;
     let stream = ops.buf_zero(bytes);
     let staging = gpu.staging(bytes);
+    // a buffer the device could not hold became a 4-byte stand-in (`storage_zeroed`); fail the load, not a later call
+    if let Some(e) = gpu.take_pending_error() {
+        return Err(EngineError::from(e));
+    }
     Ok(Device35 {
         ops,
         layers,
@@ -547,6 +551,7 @@ impl<'a> Hybrid35Engine<'a> {
         }
         self.phase_ns[2] += (t_head - t_cpu).as_nanos() as u64;
         self.phase_ns[3] += t_head.elapsed().as_nanos() as u64;
+        crate::gpu::finite_logits(&logits)?;
         Ok((greedy(&logits), logits))
     }
 

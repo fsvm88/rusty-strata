@@ -1276,3 +1276,17 @@ fn expert_segment_mib_is_a_whole_number_of_at_least_64_mib() {
         .to_string();
     assert!(e.contains("device.expert_segment_mib"), "{e}");
 }
+
+// covers S07-R004
+#[test]
+fn every_kv_spelling_the_cli_takes_is_accepted_in_the_config() {
+    // `serve --kv`/`bench --kv` use `KvFormat::parse`; the config field table used to list only f32/f16/int8
+    for kv in [
+        "f32", "fp32", "f16", "fp16", "int8", "q8_0", "q8", "q4", "q4_0", "k8v4",
+    ] {
+        let c = Config::from_toml(&format!("[model]\nkv = \"{kv}\"\n"))
+            .unwrap_or_else(|e| panic!("{kv}: {e}"));
+        assert_eq!(c.model.kv.as_deref(), Some(kv));
+    }
+    assert!(Config::from_toml("[model]\nkv = \"bogus\"\n").is_err());
+}

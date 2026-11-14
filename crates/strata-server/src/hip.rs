@@ -120,8 +120,48 @@ impl LoadedModel {
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
         each_model!(self, m => m.prefill(tokens))
     }
-    fn reset(&mut self) {
-        each_model!(self, m => m.reset())
+    fn reset(&mut self) -> Result<(), strata_hip::HipError> {
+        // the two GDN families zero device state with fallible launches; the others' resets are host-side bookkeeping
+        match self {
+            LoadedModel::Qwen35(m) => m.reset(),
+            LoadedModel::Qwen4(m) => m.reset(),
+            LoadedModel::Moe(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::Deepseek2(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::GptOss(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::Dsv4x(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::Lfm2(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::Granite(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::Bailing(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::Nemotron(m) => {
+                m.reset();
+                Ok(())
+            }
+            LoadedModel::Gemma4(m) => {
+                m.reset();
+                Ok(())
+            }
+        }
     }
     fn position(&self) -> usize {
         each_model!(self, m => m.position())
@@ -527,10 +567,17 @@ impl DeviceSeq for Seq {
     }
 
     fn reset(&mut self) {
-        self.model.reset();
+        // A failed zeroing launch must not be swallowed: the sequence would start from whatever `hipMalloc` left in
+        // the GDN/PLE buffers. Keep it failed, so the next request refuses and `run_request` reloads nothing silently.
+        match self.model.reset() {
+            Ok(()) => self.failed = false,
+            Err(e) => {
+                tracing::warn!(target: "strata::engine", "{e}");
+                self.failed = true;
+            }
+        }
         self.history.clear();
         self.last.clear();
-        self.failed = false;
     }
 
     fn history(&self) -> &[u32] {

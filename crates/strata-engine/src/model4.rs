@@ -88,6 +88,13 @@ impl Hp4 {
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(ModelError::Hparam(format!("{name} is zero")));
         }
+        // the linear convolution keeps `conv_kernel - 1` columns; kernel 1 underflows the shift in `conv_step`
+        // (`deltanet.rs`), exactly like the `qwen35moe` check in `Hparams::validate`
+        if self.linear.conv_kernel < 2 {
+            return Err(ModelError::Hparam(
+                "ssm.conv_kernel must be at least 2".into(),
+            ));
+        }
         if self.recurrent.len() != self.n_layer {
             return bad("recurrent layer map does not match block_count");
         }

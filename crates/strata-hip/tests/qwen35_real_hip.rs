@@ -72,7 +72,7 @@ fn the_real_qwen35_file_prompt_rate_by_chunk() {
         m.forward(tok).expect("forward");
     }
     let one = t.elapsed();
-    m.reset();
+    m.reset().unwrap();
     let t = std::time::Instant::now();
     m.prefill(&prompt).expect("prefill");
     let chunked = t.elapsed();

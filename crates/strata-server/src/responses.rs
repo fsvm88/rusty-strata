@@ -1100,6 +1100,7 @@ impl Assembler {
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
+                reasoning_tokens,
                 ..
             } => {
                 let length = finish == "length";
@@ -1107,7 +1108,8 @@ impl Assembler {
                 self.close(if length { "incomplete" } else { "completed" }, &mut out);
                 self.response["usage"] = json!({
                     "input_tokens": prompt_tokens, "input_tokens_details": {"cached_tokens": cached_tokens},
-                    "output_tokens": completion_tokens, "output_tokens_details": {"reasoning_tokens": 0},
+                    "output_tokens": completion_tokens,
+                    "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
                     "total_tokens": prompt_tokens + completion_tokens});
                 let kind = if length {
                     self.response["status"] = json!("incomplete");

@@ -1237,18 +1237,25 @@ impl<'a> HipDeepseek2<'a> {
     pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
         match &self.dkv {
             Some(dkv) => strata_engine::attention::KvUsage {
-                device: Some(
+                device: Some({
+                    // `cell_bytes` omits the packed formats' per-head scale row; `cell_side_bytes` includes it (the
+                    // same arithmetic `dense_seq::kv_usage` uses), so `/metrics` reports the real device bytes
+                    let (key_code, _) = self.hip.kv_format_codes();
                     dkv.iter()
-                        .map(|b| {
-                            (self.pos * b.cell_bytes(1, self.cpu.hp.kv_lora + self.cpu.hp.rope))
-                                as u64
+                        .map(|_| {
+                            self.pos as u64
+                                * crate::kvfmt::cell_side_bytes(
+                                    key_code,
+                                    1,
+                                    self.cpu.hp.kv_lora + self.cpu.hp.rope,
+                                )
                         })
                         .sum::<u64>()
                         + self.dik.as_ref().map_or(0, |d| {
                             (d.len() * self.pos * self.cpu.hp.indexer.map_or(0, |i| i.head_dim) * 4)
                                 as u64
-                        }),
-                ),
+                        })
+                }),
                 host: (self.layers.len() < self.cpu.hp.n_layer).then(|| self.state.bytes() as u64),
             },
             None => strata_engine::attention::KvUsage {

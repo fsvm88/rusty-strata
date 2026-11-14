@@ -8,6 +8,8 @@
 //! cancellation and HTTP request is appended to that file.
 
 #![allow(missing_docs)]
+// A test fixture (the integration tests spawn it), never shipped; the production panic policy does not apply to it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};

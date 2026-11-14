@@ -220,6 +220,33 @@ const JSON: (&str, &str) = ("content-type", "application/json");
 
 // covers S12h-R006
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_key_is_refused_before_the_body_is_read() {
+    let a = app(ServerConfig {
+        api_key: Some("right".into()),
+        ..ServerConfig::default()
+    });
+    // a body that never yields: if the key were checked only inside the handler, axum's `Bytes` extractor would wait
+    // for it forever (and an attacker could pin 512 MiB or a worker per request without a key)
+    let body = Body::from_stream(tokio_stream::pending::<Result<Vec<u8>, std::io::Error>>());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(JSON.0, JSON.1)
+        .header("authorization", "Bearer wrong")
+        .body(body)
+        .unwrap();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), a.clone().oneshot(req))
+        .await
+        .expect("the guard must answer without reading the body")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    // the public health route still answers without a key
+    let (st, _, body) = send(&a, "GET", "/health", &[], None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+// covers S12h-R006
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rebinding_host_is_refused_everywhere_unless_allowed_or_keyed() {
     let a = app(ServerConfig::default());
     for (m, p) in [

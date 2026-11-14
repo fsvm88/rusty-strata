@@ -149,15 +149,26 @@ impl G4 {
     }
 }
 
-/// The bytes of one token for decoding: `<0xXX>` is the byte, anything else its text with `▁` as a space.
-pub(crate) fn piece(text: &str, is_byte: bool) -> Vec<u8> {
-    if is_byte
-        && let Some(h) = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'))
-        && h.len() == 2
-        && h.bytes().all(|c| c.is_ascii_hexdigit())
-        && let Ok(b) = u8::from_str_radix(h, 16)
-    {
-        return vec![b];
+/// The bytes of one token for decoding, following llama.cpp's BPE arm for the escape-whitespaces (Gemma 4) type:
+/// a special token (control, unknown, user-defined) is its raw text, a BYTE token is the one byte its `<0xXX>` text
+/// names, a NORMAL token has `▁` turned into a space, and an UNUSED/UNDEFINED token decodes to nothing
+/// (`llama-vocab.cpp:3713-3731`).
+pub(crate) fn piece(text: &str, ty: i32) -> Vec<u8> {
+    match ty {
+        crate::tokenizer::TYPE_CONTROL
+        | crate::tokenizer::TYPE_UNKNOWN
+        | crate::tokenizer::TYPE_USER_DEFINED => text.as_bytes().to_vec(),
+        crate::tokenizer::TYPE_UNUSED | crate::tokenizer::TYPE_UNDEFINED => Vec::new(),
+        crate::tokenizer::TYPE_BYTE => {
+            if let Some(h) = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'))
+                && h.len() == 2
+                && h.bytes().all(|c| c.is_ascii_hexdigit())
+                && let Ok(b) = u8::from_str_radix(h, 16)
+            {
+                return vec![b];
+            }
+            text.replace(SPACE, " ").into_bytes()
+        }
+        _ => text.replace(SPACE, " ").into_bytes(),
     }
-    text.replace(SPACE, " ").into_bytes()
 }

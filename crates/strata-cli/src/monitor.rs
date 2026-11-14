@@ -146,9 +146,7 @@ impl Client {
         match self.get(path)? {
             None => Ok(None),
             Some(mut body) => {
-                let text = body
-                    .read_to_string()
-                    .map_err(|e| format!("GET {}{path}: {e}", self.base))?;
+                let text = crate::http::read_body(&mut body, &format!("GET {}{path}", self.base))?;
                 let v = serde_json::from_str(&text)
                     .map_err(|e| format!("GET {}{path}: unparsable JSON: {e}", self.base))?;
                 Ok(Some(v))
@@ -172,10 +170,10 @@ impl Client {
         let slots = self.get_json("/slots")?;
         let prometheus = match self.get("/metrics?format=prometheus")? {
             None => None,
-            Some(mut body) => Some(
-                body.read_to_string()
-                    .map_err(|e| format!("GET {}/metrics?format=prometheus: {e}", self.base))?,
-            ),
+            Some(mut body) => Some(crate::http::read_body(
+                &mut body,
+                &format!("GET {}/metrics?format=prometheus", self.base),
+            )?),
         };
         Ok(Snapshot {
             metrics,

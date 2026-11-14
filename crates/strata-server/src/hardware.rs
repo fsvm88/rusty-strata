@@ -121,7 +121,10 @@ pub fn sample(root: &Path, previous: Option<(u64, u64)>) -> (Value, Option<(u64,
         .as_deref()
         .and_then(parse_proc_stat);
     let cpu_percent = match (stat, previous) {
-        (Some((b, t)), Some((pb, pt))) if t > pt => {
+        // both counters must move forward: `/proc/stat` can be remounted or the idle/busy split can jump when CPUs
+        // are hot-plugged, and a busy counter that fell below the last reading used to underflow (debug: panic in the
+        // sampler thread; release: a ~1.8e19 percent)
+        (Some((b, t)), Some((pb, pt))) if t > pt && b >= pb => {
             Some(((b - pb) as f64 * 100.0 / (t - pt) as f64 * 10.0).round() / 10.0)
         }
         _ => None,

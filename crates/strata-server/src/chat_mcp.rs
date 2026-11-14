@@ -14,7 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::engine::Engine;
 use crate::error::ApiError;
 
-use crate::generation::{Monitor, Ticket};
+use crate::generation::{CancelOnDrop, Monitor, Ticket};
 use crate::mcp;
 use crate::mcp_loop::run_mcp_loop;
 use crate::metrics;
@@ -251,16 +251,6 @@ fn collect_mcp_chunks(chunks: &[Value]) -> Value {
         "choices": [{"index": 0, "message": message, "finish_reason": last["choices"][0]["finish_reason"]}],
         "usage": last["usage"],
     })
-}
-
-/// Sets the request's cancel flag when the response side goes away: a dropped SSE body or a dropped handler future is
-/// the client's disconnect (spec S12g-R018).
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
 }
 
 /// The MCP chat path (spec S12g-R014..R018): the hub's tools were offered next to the request's own; the loop reads a

@@ -7,6 +7,7 @@ pub mod connect;
 pub mod cpuset;
 pub mod doctor;
 pub mod download;
+pub mod http;
 pub mod launch;
 pub mod mcp_server;
 pub mod models;

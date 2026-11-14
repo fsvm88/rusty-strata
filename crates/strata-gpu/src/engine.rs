@@ -2313,6 +2313,7 @@ impl<'a> HybridEngine<'a> {
             self.phase_ns[3] += t_head.elapsed().as_nanos() as u64;
             tail.state.pos += 1;
             self.pos += 1;
+            crate::gpu::finite_logits(&logits)?;
             return Ok((greedy(&logits), logits));
         }
         match (self.device.as_mut(), self.tail.as_mut()) {
@@ -2374,6 +2375,7 @@ impl<'a> HybridEngine<'a> {
                 self.phase_ns[3] += t2.elapsed().as_nanos() as u64;
                 tail.state.pos += 1;
                 self.pos += 1;
+                crate::gpu::finite_logits(&logits)?;
                 Ok((greedy(&logits), logits))
             }
             (None, None) => Err(EngineError::Gpu(GpuError::Unsupported(

@@ -21,6 +21,9 @@ pub(crate) struct UpdateArgs {
     /// Install over a newer or unorderable installed version (a downgrade is otherwise refused; S14-R025).
     #[arg(long)]
     force: bool,
+    /// Directory of the launch run states (default: the user runtime dir, the same one `launch` uses).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
     /// `human` (default) or `json`.
     #[arg(long, default_value = "human")]
     output: String,
@@ -46,7 +49,10 @@ pub(crate) fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
         .clone()
         .or_else(|| update::default_prefix(&exe))
         .ok_or_else(|| CliError::Usage("cannot tell the install prefix: pass --prefix".into()))?;
-    let state_dir = strata_cli::launch::default_state_dir(&|k| std::env::var(k).ok());
+    let state_dir = a
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| strata_cli::launch::default_state_dir(&|k| std::env::var(k).ok()));
     let live = update::live_launches(&state_dir);
     let tarball = match (&a.from, &a.dist) {
         (Some(p), _) => Some(p.clone()),
@@ -133,6 +139,14 @@ pub(crate) fn update_cmd(a: &UpdateArgs) -> Result<(), CliError> {
         return Err(CliError::Engine(format!(
             "refusing to install: a strata launch is running ({}); stop it first with `strata launch --stop`",
             live.join(", ")
+        )));
+    }
+    // the plan was read before the tarball was unpacked and hashed (seconds): a launch can have started since
+    let live_now = update::live_launches(&state_dir);
+    if !live_now.is_empty() {
+        return Err(CliError::Engine(format!(
+            "refusing to install: a strata launch started while the release was checked ({}); stop it first",
+            live_now.join(", ")
         )));
     }
     update::apply_all(&steps).map_err(CliError::Engine)?;

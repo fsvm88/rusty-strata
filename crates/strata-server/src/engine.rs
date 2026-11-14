@@ -691,6 +691,18 @@ impl MockEngine {
         for i in 1..=steps {
             std::thread::sleep(pause);
             req.prefill.advance(req.ids.len() * i / steps);
+            // the real engines poll the flag between prefill chunks too (S12-R016): a client that goes away must stop
+            // the prompt read, not only the next token write
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(GenStats {
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
+                    steps: self.steps,
+                    finish: Finish::Cancelled,
+                });
+            }
         }
         // mimics a prefix cache: the leading tokens shared with the previous request count as reused
         let cached = {

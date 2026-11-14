@@ -39,6 +39,19 @@ pub fn free_vram_from(root: &std::path::Path, bus_id: &str) -> Option<u64> {
 /// the deadline turns a lost or wedged device into [`GpuError::Map`] instead of a hang (S19-R038).
 const MAP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Refuses a logits row with a NaN or infinite value. The CPU engine's `ensure_finite` does the same; WGSL leaves NaN
+/// comparisons unspecified (its argmax returns token 0), so a poisoned device model must be a typed error, not text.
+pub(crate) fn finite_logits(logits: &[f32]) -> Result<(), GpuError> {
+    match logits.iter().position(|v| !v.is_finite()) {
+        Some(i) => Err(GpuError::NonFinite(format!(
+            "logit {i} of {} is {}",
+            logits.len(),
+            logits[i]
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Errors of the GPU host side (spec S19-R035). Every variant carries the context of the call that failed.
 #[derive(Debug)]
 pub enum GpuError {
@@ -74,6 +87,9 @@ pub enum GpuError {
         /// The call during which the error was captured.
         context: String,
     },
+    /// A logit (or a residual) is not finite: a poisoned weight or an overflow. The CPU engine refuses these and the
+    /// device path must too, instead of letting WGSL's unspecified NaN comparisons pick a token (S19-R035).
+    NonFinite(String),
     /// The KV cache is full: the token would be at position `pos` and the cache holds `max` cells. Nothing is written
     /// (S19-R055).
     ContextFull {
@@ -107,6 +123,7 @@ impl std::fmt::Display for GpuError {
                 write!(f, "validation in {context}: {message}")
             }
             Self::OutOfMemory { context } => write!(f, "out of memory in {context}"),
+            Self::NonFinite(m) => write!(f, "non-finite: {m}"),
             Self::ContextFull { pos, max } => {
                 write!(f, "context full: position {pos} of {max} cells")
             }
@@ -255,6 +272,13 @@ impl Gpu {
     #[must_use]
     pub fn created_bytes(&self) -> u64 {
         self.created.load(Ordering::Relaxed)
+    }
+
+    /// Takes a host-side size error recorded by [`Gpu::storage_zeroed`] since the last take. The qwen4exp/qwen35moe
+    /// builders do not run inside a `scoped` block, so without this check an oversized KV/state buffer silently became a
+    /// 4-byte stand-in and the error surfaced on an unrelated later call.
+    pub(crate) fn take_pending_error(&self) -> Option<GpuError> {
+        lock(&self.pending).take()
     }
 
     /// Diagnostic and test entry point (S19-R038): destroys the wgpu device and records the loss, so the next call on
@@ -525,7 +549,8 @@ impl Gpu {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.wait()?;
+        // bounded, unlike `wait()`: a wedged device must turn into `GpuError::Map`, not block the request thread forever
+        self.wait_for(MAP_DEADLINE)?;
         let mapped = match rx.recv_timeout(MAP_DEADLINE) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -603,6 +628,28 @@ impl Gpu {
         let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
         match polled {
             Ok(_) => self.check_lost(),
+            Err(e) => match self.check_lost() {
+                Err(lost) => Err(lost),
+                Ok(()) => Err(GpuError::Device(e.to_string())),
+            },
+        }
+    }
+
+    /// Polls for at most `timeout`; a timeout is a typed [`GpuError::Map`] (the caller was waiting on a readback).
+    fn wait_for(&self, timeout: Duration) -> Result<(), GpuError> {
+        let polled = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(timeout),
+        });
+        match polled {
+            Ok(_) => self.check_lost(),
+            Err(wgpu::PollError::Timeout) => match self.check_lost() {
+                Err(lost) => Err(lost),
+                Ok(()) => Err(GpuError::Map(format!(
+                    "the device did not finish within {} s",
+                    timeout.as_secs()
+                ))),
+            },
             Err(e) => match self.check_lost() {
                 Err(lost) => Err(lost),
                 Ok(()) => Err(GpuError::Device(e.to_string())),

@@ -347,6 +347,14 @@ impl<'a> HipQwen35<'a> {
                 hp.n_layer
             )));
         }
+        // `k_gdn_delta`/`k_gdn_delta_rows` update state rows with a 128-thread block: a wider state would be decayed
+        // but only half-updated, silently. The CPU engine supports any width, so this is a device limit.
+        if hp.linear.head_dim > 128 {
+            return Err(HipError::Unsupported(format!(
+                "ssm.state_size {} exceeds the 128-row GDN delta kernel",
+                hp.linear.head_dim
+            )));
+        }
         let h = Hp35 {
             n_layer: hp.n_layer,
             n_embd: hp.n_embd,
@@ -708,7 +716,7 @@ impl<'a> HipQwen35<'a> {
                 hip.upload_f32(&c.wts, &ones(&c.wts))?;
             }
         }
-        model.reset();
+        model.reset()?;
         Ok(model)
     }
 
@@ -864,18 +872,22 @@ impl<'a> HipQwen35<'a> {
     }
 
     /// Drops the sequence state (KV cells are overwritten; the GDN conv and recurrent state are zeroed).
-    pub fn reset(&mut self) {
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when a zeroing launch fails. The sequence must then be reloaded: `hipMalloc` does not promise
+    /// zeroed memory, and the next token would read whatever the allocation held.
+    pub fn reset(&mut self) -> Result<(), HipError> {
         self.pos = 0;
         self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
         for s in self.gdn.iter().flatten() {
-            let _ = self
-                .hip
-                .fill_zero(&s.conv, (self.hp.conv_kernel - 1) * self.shape.conv_dim);
-            let _ = self.hip.fill_zero(
+            self.hip
+                .fill_zero(&s.conv, (self.hp.conv_kernel - 1) * self.shape.conv_dim)?;
+            self.hip.fill_zero(
                 &s.s,
                 self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim,
-            );
+            )?;
         }
+        Ok(())
     }
 
     forward_fn! {

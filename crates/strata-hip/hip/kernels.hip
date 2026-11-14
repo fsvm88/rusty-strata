@@ -4668,7 +4668,10 @@ __global__ void k_router_fast(const float* logits_all, int n, int k, int norm, f
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int i = lane + 32 * j;
-        v[j] = i < n ? logits[i] : -INFINITY;
+        // a NaN or infinite logit (a poisoned file) must not become a NaN probability: the selection below never picks
+        // a NaN, and the all-NaN case used to leave `bi` at 0x7fffffff and write through `v[bi / 32]` far out of bounds
+        float l = i < n ? logits[i] : -INFINITY;
+        v[j] = isfinite(l) ? l : -INFINITY;
         m = fmaxf(m, v[j]);
     }
     #pragma unroll
@@ -4679,10 +4682,12 @@ __global__ void k_router_fast(const float* logits_all, int n, int k, int norm, f
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int i = lane + 32 * j;
-        v[j] = i < n ? expf(v[j] - m) : 0.0f;
+        float e = i < n ? expf(v[j] - m) : 0.0f;
+        v[j] = isfinite(e) ? e : 0.0f;
         sum += v[j];
     }
-    const float inv = 1.0f / wave32_sum(sum);
+    const float total_prob = wave32_sum(sum);
+    const float inv = (total_prob > 0.0f && isfinite(total_prob)) ? 1.0f / total_prob : 0.0f;
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int i = lane + 32 * j;
@@ -4713,6 +4718,11 @@ __global__ void k_router_fast(const float* logits_all, int n, int k, int norm, f
                 bp = op;
                 bi = oi;
             }
+        }
+        // no finite candidate (every logit was NaN/inf, or the row is all -inf): select slot 0, never a wild index
+        if (bi == 0x7fffffff) {
+            bi = 0;
+            bp = 0.0f;
         }
         sel_p[s] = bp;
         sel_i[s] = bi;

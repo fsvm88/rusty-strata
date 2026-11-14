@@ -4,7 +4,8 @@
 
 mod common;
 use common::hip_or_skip;
-use strata_hip::HipError;
+use strata_gguf::GgmlType;
+use strata_hip::{HipError, RowSel, RowsAct};
 
 fn refused(r: Result<(), HipError>) -> bool {
     matches!(r, Err(HipError::Invalid(_)))
@@ -43,6 +44,52 @@ fn an_indexer_range_outside_its_buffers_is_refused() {
     assert!(refused(
         hip.indexer_scores(&qn, &pooled, 2, 1, dim, &scores)
     ));
+}
+
+// covers S11-R011
+#[test]
+fn a_row_batched_matvec_that_runs_past_the_weight_buffer_is_refused() {
+    let Some(hip) = hip_or_skip() else { return };
+    let (n_in, n_out) = (16usize, 2usize);
+    let row = n_in * 4;
+    let w = hip.alloc(n_out * row).unwrap();
+    let x = hip.alloc(n_in * 4).unwrap();
+    let y = hip.alloc(n_out * 4).unwrap();
+    let sel = RowSel::rows(1, n_in, 0, n_out);
+    // both rows fit at offset 0 (the baseline the check must not break)
+    hip.matvec_rows(
+        GgmlType::F32,
+        &w,
+        0,
+        RowsAct::F32(&x),
+        &y,
+        n_in,
+        n_out,
+        &sel,
+    )
+    .unwrap();
+    // the offset is inside the buffer but two rows from there are not: the old check only compared the offset
+    assert!(refused(hip.matvec_rows(
+        GgmlType::F32,
+        &w,
+        4,
+        RowsAct::F32(&x),
+        &y,
+        n_in,
+        n_out,
+        &sel
+    )));
+    // a width that is not a whole quantisation block is refused before any launch
+    assert!(refused(hip.matvec_rows(
+        GgmlType::Q4K,
+        &w,
+        0,
+        RowsAct::Q8K(&x, &y),
+        &y,
+        15,
+        1,
+        &sel
+    )));
 }
 
 // covers S11-R011

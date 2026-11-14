@@ -1,5 +1,6 @@
 use std::convert::Infallible;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -16,7 +17,8 @@ use crate::think::Kind;
 use crate::auth::authorized;
 use crate::chat_mcp::{chat_completions_mcp, mcp_own_page};
 use crate::generation::{
-    Accounting, CallReading, GenRun, Monitor, Out, Ticket, call_json, spawn_generation,
+    Accounting, CallReading, CancelOnDrop, GenRun, Monitor, Out, Ticket, call_json,
+    spawn_generation,
 };
 use crate::mcp;
 use crate::prepare::{prepare, prepare_request};
@@ -110,13 +112,15 @@ pub(crate) async fn chat_completions(
     );
     let ticket = Ticket::new(&s.metrics);
     let guard = s.fifo.clone().lock_owned().await;
+    // the client's disconnect must stop the prompt read too, not only the next token write (S12-R016)
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut rx = spawn_generation(
         engine,
         prepared,
         GenRun {
             guard: Some(guard),
             accounting: Accounting::Own(ticket),
-            cancel: None,
+            cancel: Some(cancel.clone()),
             monitor: monitor.id(),
         },
         "/v1/chat/completions",
@@ -154,8 +158,15 @@ pub(crate) async fn chat_completions(
                 std::future::ready(report.then(|| Ok::<Event, Infallible>(Event::default().data(template.to_string()))))
             })
         });
+        // the guard rides in the event stream: dropping the SSE body (the client went away) sets the cancel flag
+        let gone = CancelOnDrop(cancel.clone());
         let events =
-            async_stream_events(rx, chunk, move || format!("call_{}", new_hex(&state, 24)));
+            async_stream_events(rx, chunk, move || format!("call_{}", new_hex(&state, 24))).map(
+                move |ev| {
+                    let _ = &gone;
+                    ev
+                },
+            );
         monitor.status(200);
         monitor.defuse();
         if let Some(progress) = progress {
@@ -165,6 +176,8 @@ pub(crate) async fn chat_completions(
         }
         return Ok(Sse::new(events).keep_alive(keep_alive()).into_response());
     }
+    // the buffered path: a dropped handler future (the client went away) sets the flag
+    let _gone = CancelOnDrop(cancel);
     let (mut content, mut reasoning) = (String::new(), String::new());
     let mut last = None;
     let mut tool_calls: Vec<Value> = Vec::new();

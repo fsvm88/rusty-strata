@@ -12,6 +12,11 @@ pub fn init_global_pool(n: usize) -> Result<(), String> {
     if n == 0 {
         return Err("threads must be at least 1".to_owned());
     }
+    // the CLI documents 1 to 256 (`--threads`, config `model.threads`); a huge value used to reach rayon, which then
+    // tried to spawn that many OS threads
+    if n > 256 {
+        return Err("threads must be at most 256".to_owned());
+    }
     rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .build_global()

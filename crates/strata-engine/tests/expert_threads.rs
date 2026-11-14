@@ -75,8 +75,13 @@ fn one_worker_and_four_workers_give_the_same_bits() {
 
 // covers S08-R014
 #[test]
-fn the_thread_count_must_be_at_least_one() {
+fn the_thread_count_must_be_between_one_and_the_documented_maximum() {
     // rejected before rayon is touched, so this does not fix the global pool for the other tests
     let err = init_global_pool(0).expect_err("zero threads");
     assert!(err.contains("at least 1"), "{err}");
+    // `--threads` promises 1 to 256 (S13-R010); 257 must be a usage error, not an attempt to spawn 257 threads
+    let err = init_global_pool(257).expect_err("257 threads");
+    assert!(err.contains("at most 256"), "{err}");
+    let err = init_global_pool(usize::MAX).expect_err("usize::MAX threads");
+    assert!(err.contains("at most 256"), "{err}");
 }

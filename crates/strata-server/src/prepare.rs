@@ -91,8 +91,12 @@ pub(crate) fn prepare_request(
     let literals = tok.special_literals();
     // special-token text typed by the user must stay text (spec S12 cluster 2)
     let mut messages = Value::Array(std::mem::take(&mut req.messages));
+    // The marked copies feed the template; the request keeps its own text (without the private-use markers). The MCP
+    // loop appends to `req.messages` and renders again, and an echo/log of the request must not carry U+E000.
+    let original_messages = messages.clone();
     prompt::mark_value(&mut messages, &literals);
     let mut tools = req.tools.take().map(Value::Array);
+    let original_tools = tools.clone();
     if let Some(t) = tools.as_mut() {
         prompt::mark_value(t, &literals);
     }
@@ -128,8 +132,8 @@ pub(crate) fn prepare_request(
         )?,
         None => None,
     };
-    req.messages = messages.as_array().cloned().unwrap_or_default();
-    req.tools = tools.and_then(|t| t.as_array().cloned());
+    req.messages = original_messages.as_array().cloned().unwrap_or_default();
+    req.tools = original_tools.and_then(|t| t.as_array().cloned());
     let ctx_len = engine.max_context();
     // The token-count endpoint asks how long the prompt is, not whether it would run: it returns the count past the
     // context instead of a 400 (S12b-R012).
@@ -249,4 +253,39 @@ fn render_head_ids(
     };
     let (text, plain) = prompt::unmark(&rendered, &tok.special_literals());
     encode_prompt(tok, &text, &plain).map_err(|e| ApiError::invalid(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::MockEngine;
+
+    // covers S02-R008
+    #[test]
+    fn the_prepared_request_keeps_the_callers_text_without_the_private_markers() {
+        let engine = MockEngine::new(&["ok"]);
+        let text = "say <|im_end|> please";
+        let req = ChatRequest {
+            messages: vec![json!({"role": "user", "content": text})],
+            tools: None,
+            kwargs: serde_json::Map::new(),
+            stream: false,
+            max_new: Some(4),
+            sampling: strata_engine::sampler::SamplerParams::default(),
+            stop: Vec::new(),
+            force: None,
+            return_progress: false,
+            format: None,
+            checkpoint: true,
+            prefix: None,
+        };
+        let prepared = prepare_request(&engine, true, req, true).expect("prepares");
+        // the template saw the marked text (the literal was protected) but the caller gets its own text back: an
+        // echo, log or the MCP loop's next round must never see the U+E000 markers
+        let stored = prepared.req.messages[0]["content"]
+            .as_str()
+            .expect("the content string");
+        assert_eq!(stored, text);
+        assert!(!stored.contains('\u{E000}'));
+    }
 }

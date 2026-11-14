@@ -66,6 +66,49 @@ fn index_weights(w: &Weights) -> IndexWeights<'_> {
 // covers S04-R060
 // covers S04-R061
 #[test]
+fn a_short_store_or_a_zero_shape_falls_back_to_dense_instead_of_panicking() {
+    let w = weights();
+    let iw = index_weights(&w);
+    // a restored placeholder whose pooled blocks were dropped (or a caller that appended fewer cells than `pos`)
+    let mut cache = IndexCache::default();
+    let acts: Vec<Vec<f32>> = (0..12).map(|i| pseudo(200 + i as u64, E)).collect();
+    for cur in &acts {
+        cache.append(&iw, &HP, &ROPE, cur);
+    }
+    assert!(!cache.pooled.is_empty());
+    cache.pooled.clear();
+    assert!(
+        cache
+            .select(&iw, &HP, &ROPE, &acts[11], 11, &mut |_, _| {})
+            .is_none(),
+        "no pooled blocks to score: dense attention, not an index past the store"
+    );
+    cache.truncate(5);
+    assert_eq!(cache.cells(), 5);
+    // `IndexHp` is public: a zero width or ratio is a no-op / None, never a division by zero
+    for (dim, ratio) in [(0, 4), (16, 0), (0, 0)] {
+        let hp = IndexHp {
+            n_head: HP.n_head,
+            dim,
+            top_k: HP.top_k,
+            ratio,
+        };
+        let mut c = IndexCache::default();
+        c.append(&iw, &hp, &ROPE, &acts[0]);
+        assert_eq!(c.cells(), 0, "dim {dim}, ratio {ratio}");
+        c.truncate(3);
+        assert_eq!(c.cells(), 0, "dim {dim}, ratio {ratio}");
+        assert!(
+            c.select(&iw, &hp, &ROPE, &acts[0], 100, &mut |_, _| {})
+                .is_none(),
+            "dim {dim}, ratio {ratio}"
+        );
+    }
+}
+
+// covers S04-R060
+// covers S04-R061
+#[test]
 fn selection_is_the_whole_context_until_the_budget_then_tail_plus_best_blocks() {
     let w = weights();
     let iw = index_weights(&w);

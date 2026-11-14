@@ -91,6 +91,21 @@ pub enum RowsAct<'a> {
     Q8K(&'a Buffer, &'a Buffer),
 }
 
+/// Bytes of one weight row of `n_in` values in `kind`, or `None` when the width is not a whole block or overflows.
+fn weight_row_bytes(kind: GgmlType, n_in: usize) -> Option<usize> {
+    match kind {
+        GgmlType::F32 => n_in.checked_mul(4),
+        GgmlType::F16 | GgmlType::Bf16 => n_in.checked_mul(2),
+        _ => {
+            let (be, bb) = (kind.block_elems(), kind.block_bytes());
+            if be == 0 || bb == 0 || !n_in.is_multiple_of(be) {
+                return None;
+            }
+            (n_in / be).checked_mul(bb)
+        }
+    }
+}
+
 impl Hip {
     /// A token-batched exact matvec: `y[r] = W(expert of row r) * x[r]` for every row of `sel`, over the weights at
     /// `offset` bytes of `w`. The kind picks the kernel and the activation form it needs.
@@ -110,9 +125,20 @@ impl Hip {
         n_out: usize,
         sel: &RowSel,
     ) -> Result<(), HipError> {
-        if offset > w.bytes {
+        // The single-row `_at` wrappers check the whole range; this row-batched one only checked the offset, so a
+        // caller could launch a read past the buffer (a safe API must not do that).
+        let row = weight_row_bytes(kind, n_in).ok_or_else(|| {
+            HipError::Invalid(format!(
+                "{} rows of {n_in} values are not a whole number of blocks",
+                kind.name()
+            ))
+        })?;
+        let need = row
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid(format!("{n_out} rows of {row} bytes overflow")))?;
+        if offset > w.bytes || !crate::fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
-                "matvec at {offset} in a {}-byte weight buffer",
+                "matvec at {offset} for {n_out} rows of {row} bytes in a {}-byte weight buffer",
                 w.bytes
             )));
         }
@@ -702,7 +728,13 @@ impl Hip {
         if !(1..=64).contains(&k) {
             return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
         }
-        if self.fast_matvec() {
+        if k > n {
+            return Err(HipError::Invalid(format!(
+                "top-k {k} is more than the {n} routing logits"
+            )));
+        }
+        // the fast kernel's 16-register row covers 512 experts; the exact kernel handles any `n`
+        if self.fast_matvec() && n <= 512 {
             return self.router_fast(logits, n, k, norm, probs, ids, wts, rows);
         }
         // SAFETY: the caller's buffers hold `rows` rows of `n`/`k` entries.

@@ -64,6 +64,9 @@ impl MoeBlockShape {
         if self.shared_ffn > 65535 {
             return bad("shared expert width must be at most 65535");
         }
+        if self.n_expert > 65535 {
+            return bad("n_expert must be at most 65535 (a dispatch grid dimension)");
+        }
         Ok(())
     }
 

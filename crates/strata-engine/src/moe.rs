@@ -489,8 +489,10 @@ pub fn moe_forward_batch_routed_probed_with(
     out: &mut [f32],
     on_pass: &mut dyn FnMut(usize, usize),
 ) {
-    // no tokens, or no values per token: nothing to route (a public caller can pass either; `chunks(0)` would panic)
-    if t == 0 || xs.is_empty() {
+    // A public caller can pass any shape: no tokens, no values per token, a row that does not divide evenly, or an
+    // `out` shorter than `xs`. Each is a no-op (leaving `out` untouched) rather than a panic from `chunks(0)` or an
+    // index past `results`/`out`. The model paths always pass `t * e == xs.len() == out.len()`.
+    if t == 0 || xs.is_empty() || !xs.len().is_multiple_of(t) || out.len() < xs.len() {
         return;
     }
     let e = xs.len() / t;
@@ -554,7 +556,8 @@ pub fn moe_forward_batch_routed_probed_with(
 /// The shared expert of [`moe_forward_batch_probed`]: for all `t` tokens at once, adds its gated output to `out`
 /// (accumulated, after the routed part).
 fn shared_batch_add(w: &MoeWeights, xs: &[f32], t: usize, out: &mut [f32]) {
-    if t == 0 || xs.is_empty() {
+    // same public-caller shape guard as `moe_forward_batch_routed_probed_with`
+    if t == 0 || xs.is_empty() || !xs.len().is_multiple_of(t) || out.len() < xs.len() {
         return;
     }
     let e = xs.len() / t;

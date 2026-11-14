@@ -47,6 +47,50 @@ fn base() -> Vec<u8> {
     write(3, &kv, &[], 32)
 }
 
+// covers S02-R015
+#[test]
+fn a_vocabulary_with_too_many_special_literals_is_refused() {
+    // every encode scans all special literals over the text; 4097 one-token CONTROLs would make it quadratic
+    let tokens: Vec<String> = (0..4097).map(|i| format!("<|s{i}|>")).collect();
+    let types = vec![3i32; tokens.len()];
+    match Tokenizer::new(tokens, Vec::new(), Some(types), "qwen35") {
+        Err(strata_tok::TokError::BadKey { .. }) => {}
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("a vocabulary with 4097 special literals was accepted"),
+    }
+}
+
+// covers S02-R025
+#[test]
+fn integer_scores_and_trailing_extra_scores_load_like_llama_cpp() {
+    let tokens = ["<unk>", "a", "b"];
+    let mut kv = vec![
+        ("tokenizer.ggml.model", V::Str("llama")),
+        (
+            "tokenizer.ggml.tokens",
+            V::Arr(8, tokens.iter().map(|t| V::Str(t)).collect()),
+        ),
+        // llama.cpp casts INT32 scores and ignores extra ones; a converter with whole-number scores used to be refused
+        (
+            "tokenizer.ggml.scores",
+            V::Arr(5, vec![V::I32(0), V::I32(-1), V::I32(-2), V::I32(-3)]),
+        ),
+        (
+            "tokenizer.ggml.token_type",
+            V::Arr(5, vec![V::I32(2), V::I32(1), V::I32(1)]),
+        ),
+    ];
+    let bytes = write(3, &kv, &[], 32);
+    let set = GgufSet::from_bytes(bytes).expect("the file parses");
+    let t = Tokenizer::from_gguf(&set).expect("integer scores and one extra are accepted");
+    assert_eq!(t.vocab_size(), 3);
+    // a shorter array is still a typed error
+    kv[2].1 = V::Arr(5, vec![V::I32(0), V::I32(-1)]);
+    let bytes = write(3, &kv, &[], 32);
+    let set = GgufSet::from_bytes(bytes).expect("the file parses");
+    assert!(Tokenizer::from_gguf(&set).is_err());
+}
+
 fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
