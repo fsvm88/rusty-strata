@@ -1,7 +1,7 @@
 //! The public GGUF writer round-trips through the reader.
 #![allow(missing_docs)]
 
-use strata_gguf::writer::{TensorSpec, write_gguf};
+use strata_gguf::writer::{TensorSpec, write_gguf, write_gguf_with_array_types};
 use strata_gguf::{GgmlType, GgufFile, Value};
 
 // covers S01-R024
@@ -159,6 +159,63 @@ fn a_tensor_whose_data_is_short_for_its_dims_is_a_caller_bug() {
             data: vec![0; 4],
         }],
         32,
+    );
+}
+
+// covers S01-R024
+#[test]
+fn an_empty_array_can_declare_its_element_type() {
+    let kv = vec![("a.empty".to_owned(), Value::Array(vec![]))];
+    let f64_bytes = write_gguf_with_array_types(&kv, &[], 32, &[("a.empty", 12)]);
+    // header 24 bytes, key (u64 len + "a.empty"), value type u32 = 9 (array), then the element type u32 = 12 (f64)
+    let at = 24 + 8 + "a.empty".len();
+    assert_eq!(
+        u32::from_le_bytes(f64_bytes[at..at + 4].try_into().unwrap()),
+        9,
+        "the metadata value type is ARRAY"
+    );
+    assert_eq!(
+        u32::from_le_bytes(f64_bytes[at + 4..at + 8].try_into().unwrap()),
+        12,
+        "the declared element type is F64"
+    );
+    let g = GgufFile::from_bytes(f64_bytes.clone()).unwrap();
+    assert_eq!(g.get("a.empty"), Some(&Value::Array(vec![])));
+    // the reader accepts it, and writing again with the same declaration is byte-identical
+    assert_eq!(
+        f64_bytes,
+        write_gguf_with_array_types(&kv, &[], 32, &[("a.empty", 12)])
+    );
+    // the old default (U32) is a different file, so the declaration is not silently ignored
+    let default = write_gguf(&kv, &[], 32);
+    assert_eq!(
+        u32::from_le_bytes(default[at + 4..at + 8].try_into().unwrap()),
+        4
+    );
+    assert_ne!(f64_bytes, default);
+}
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "does not match the elements")]
+fn a_declared_type_for_a_non_empty_array_must_match() {
+    let _ = write_gguf_with_array_types(
+        &[("a".to_owned(), Value::Array(vec![Value::U32(1)]))],
+        &[],
+        32,
+        &[("a", 10)],
+    );
+}
+
+// covers S01-R024
+#[test]
+#[should_panic(expected = "not a scalar GGUF type")]
+fn an_empty_array_type_must_be_a_scalar_gguf_type() {
+    let _ = write_gguf_with_array_types(
+        &[("a".to_owned(), Value::Array(vec![]))],
+        &[],
+        32,
+        &[("a", 9)],
     );
 }
 

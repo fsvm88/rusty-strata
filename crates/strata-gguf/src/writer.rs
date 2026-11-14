@@ -82,7 +82,7 @@ fn type_id(v: &Value) -> u32 {
     }
 }
 
-fn put_value(out: &mut Vec<u8>, v: &Value) {
+fn put_value(out: &mut Vec<u8>, v: &Value, empty_ty: Option<u32>) {
     match v {
         Value::U8(x) => out.push(*x),
         Value::I8(x) => out.push(*x as u8),
@@ -94,7 +94,21 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
         Value::Bool(x) => out.push(u8::from(*x)),
         Value::Str(x) => put_str(out, x),
         Value::Array(items) => {
-            let ty = items.first().map_or(4, type_id);
+            // The `Value` model has no element type, so an empty array cannot carry one; the caller may declare it per
+            // key (otherwise U32, the historical default). A declared type on a non-empty array must agree with it.
+            let ty = match items.first() {
+                Some(first) => {
+                    let ty = type_id(first);
+                    if let Some(declared) = empty_ty {
+                        assert_eq!(
+                            declared, ty,
+                            "declared array element type {declared} does not match the elements ({ty})"
+                        );
+                    }
+                    ty
+                }
+                None => empty_ty.unwrap_or(4),
+            };
             // GGUF arrays are homogeneous and one-dimensional; a mixed or nested array would write a length prefix
             // the item bytes do not match, i.e. a file the reader rejects as truncated (a caller bug, like a
             // duplicate key)
@@ -120,7 +134,7 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
             );
             out.extend(ty.to_le_bytes());
             out.extend((items.len() as u64).to_le_bytes());
-            items.iter().for_each(|i| put_value(out, i));
+            items.iter().for_each(|i| put_value(out, i, None));
         }
         Value::U64(x) => out.extend(x.to_le_bytes()),
         Value::I64(x) => out.extend(x.to_le_bytes()),
@@ -128,10 +142,54 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-/// Serialises a GGUF v3 file. `general.alignment` is written when `alignment != 32` and the caller did not give it;
-/// a conflicting or duplicate key is a caller bug (the result would be a file its own reader refuses).
+/// Serialises a GGUF v3 file, with the element type of arrays given explicitly by key. The `Value` model does not
+/// carry an array element type, so an empty array would otherwise be written as U32; a reader keeps only the
+/// emptiness. Each entry must name a key whose value is a `Value::Array` and a scalar GGUF type id (0..=12, not 9: the
+/// writer refuses nested arrays); a non-empty array's declared type must match its elements.
+///
+/// `general.alignment` is written when `alignment != 32` and the caller did not give it; a conflicting or duplicate key
+/// is a caller bug (the result would be a file its own reader refuses).
+#[must_use]
+pub fn write_gguf_with_array_types(
+    kv: &[(String, Value)],
+    tensors: &[TensorSpec],
+    alignment: u64,
+    empty_arrays: &[(&str, u32)],
+) -> Vec<u8> {
+    for (key, ty) in empty_arrays {
+        assert!(
+            *ty <= 12 && *ty != 9,
+            "empty array element type {ty} for {key:?} is not a scalar GGUF type"
+        );
+        let found = kv.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        assert!(
+            found.is_some(),
+            "empty array type names missing key {key:?}"
+        );
+        let Some(v) = found else { continue };
+        assert!(
+            matches!(v, Value::Array(_)),
+            "{key:?} declares an array element type but is not an array"
+        );
+    }
+    write_gguf_inner(kv, tensors, alignment, empty_arrays)
+}
+
+/// Serialises a GGUF v3 file. An empty array is written as an array of U32 (use
+/// [`write_gguf_with_array_types`] to declare another element type). `general.alignment` is written when
+/// `alignment != 32` and the caller did not give it; a conflicting or duplicate key is a caller bug (the result would
+/// be a file its own reader refuses).
 #[must_use]
 pub fn write_gguf(kv: &[(String, Value)], tensors: &[TensorSpec], alignment: u64) -> Vec<u8> {
+    write_gguf_with_array_types(kv, tensors, alignment, &[])
+}
+
+fn write_gguf_inner(
+    kv: &[(String, Value)],
+    tensors: &[TensorSpec],
+    alignment: u64,
+    empty_arrays: &[(&str, u32)],
+) -> Vec<u8> {
     assert!(alignment > 0, "alignment must be positive");
     assert!(
         alignment.is_power_of_two() && alignment <= u64::from(u32::MAX),
@@ -181,7 +239,11 @@ pub fn write_gguf(kv: &[(String, Value)], tensors: &[TensorSpec], alignment: u64
     for (k, v) in kv {
         put_str(&mut out, k);
         out.extend(type_id(v).to_le_bytes());
-        put_value(&mut out, v);
+        let empty_ty = empty_arrays
+            .iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, ty)| *ty);
+        put_value(&mut out, v, empty_ty);
     }
     if extra != 0 {
         put_str(&mut out, "general.alignment");
