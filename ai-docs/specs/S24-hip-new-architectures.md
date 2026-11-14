@@ -2,7 +2,7 @@
 
 Status: **built for all five architectures, with chunked prefill for deepseek2/32 and gpt-oss** (deepseek2, deepseek32, gpt-oss with matrices on the device and the stateful core on the host; deepseek4 and deepseek41 through a matvec offload that does not speed them up). Open items are listed at the end. Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
 
-HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architectures by name. Evidence bar: HIP logits equal the CPU engine
+HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architectures by name. **Plan accounting:** every `plan_fit`/`plan_split` counts the device caches and prompt-chunk scratch before a load: the three whole-model plans (`granitehybrid`, `lfm2moe`, `bailingmoe3`) add the batched 16-row score block and the recurrent state and expose `plan_fit_bytes` (tests load a 1M-context model and compare it with `live_device_bytes`); `deepseek2` and `gptoss` take the context and count the latent/KV cache and chunk scratch (a 1M context that used to pass on weights alone is refused); `nemotron_h` counts its Mamba2 state, and `qwen35moe`/`moe` their chunk score blocks. Evidence bar: HIP logits equal the CPU engine
 bit for bit on every synthetic variant fixture and on real-file tokens (ADR 0025). The CPU engine is the oracle (it is checked against
 llama.cpp in S17e-S17i).
 
