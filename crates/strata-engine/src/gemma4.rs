@@ -29,8 +29,8 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::seq_surface;
-use crate::moe::{ExpertSet, top_k};
+use crate::model_support::{check_expert_used, reject_zero, seq_surface};
+use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
 use crate::moe_lm::tied_output;
 use crate::ops::{rms_norm, rms_norm_weighted, softmax};
 use crate::qwen3moe::opt_u;
@@ -653,10 +653,7 @@ impl<'a> Gemma4<'a> {
                 continue;
             }
             let n = items.len();
-            let gather: Vec<f32> = items
-                .iter()
-                .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
-                .collect();
+            let gather = gather_rows(&xs, items, e);
             // activations `gelu(gate) * up` of the n gathered tokens, `[n][ff]`
             let mut act = vec![0f32; n * ff];
             if let Some(gu) = &m.gate_up {
@@ -697,9 +694,7 @@ impl<'a> Gemma4<'a> {
             if let Some(sc) = &m.down_scale {
                 o.iter_mut().for_each(|v| *v *= sc[ex]);
             }
-            for (k, &(ti, slot)) in items.iter().enumerate() {
-                results[ti][slot] = o[k * e..(k + 1) * e].to_vec();
-            }
+            scatter_rows(&mut results, items, &o, e);
         }
         let mut out = vec![0f32; t * e];
         for ti in 0..t {
@@ -854,9 +849,7 @@ impl Gemma4Hparams {
             ("feed_forward_length", self.n_ff),
             ("vocabulary size", self.n_vocab),
         ];
-        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
+        reject_zero(&positive)?;
         if n_kv
             .iter()
             .any(|&k| k == 0 || !self.n_head.is_multiple_of(k))
@@ -904,11 +897,7 @@ impl Gemma4Hparams {
                 self.n_ff_exp,
                 2,
             )?;
-            if self.n_expert_used > self.n_expert {
-                return Err(ModelError::Hparam(
-                    "expert_used_count exceeds expert_count".into(),
-                ));
-            }
+            check_expert_used(self.n_expert_used, self.n_expert)?;
         }
         if !(self.eps.is_finite() && self.eps > 0.0)
             || !(self.rope_base.is_finite() && self.rope_base > 0.0)

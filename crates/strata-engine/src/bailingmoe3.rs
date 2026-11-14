@@ -27,7 +27,7 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::seq_surface_base;
+use crate::model_support::{check_expert_used, reject_zero, seq_surface_base};
 use crate::moe::{DenseFfn, ExpertSet, top_k};
 use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
@@ -761,19 +761,13 @@ impl BailingHparams {
             ("expert_feed_forward_length", self.n_ff_exp),
             ("vocabulary size", self.n_vocab),
         ];
-        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
+        reject_zero(&positive)?;
         if self.d_conv < 2 {
             return Err(ModelError::Hparam(
                 "ssm.conv_kernel must be at least 2".into(),
             ));
         }
-        if self.n_expert_used > self.n_expert {
-            return Err(ModelError::Hparam(
-                "expert_used_count exceeds expert_count".into(),
-            ));
-        }
+        check_expert_used(self.n_expert_used, self.n_expert)?;
         if self.n_groups > 1
             && (!self.n_expert.is_multiple_of(self.n_groups)
                 || self.n_group_used == 0

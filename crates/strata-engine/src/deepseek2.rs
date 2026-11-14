@@ -45,7 +45,7 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{ExpertSet, top_k};
+use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
 use crate::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{
@@ -1188,10 +1188,7 @@ impl<'a> Deepseek2<'a> {
                     if items.is_empty() {
                         continue;
                     }
-                    let gather: Vec<f32> = items
-                        .iter()
-                        .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
-                        .collect();
+                    let gather = gather_rows(xs, items, e);
                     let d = swiglu_chunk(
                         &gate.get(ex),
                         &up.get(ex),
@@ -1199,9 +1196,7 @@ impl<'a> Deepseek2<'a> {
                         &gather,
                         items.len(),
                     );
-                    for (k, &(ti, slot)) in items.iter().enumerate() {
-                        results[ti][slot] = d[k * e..(k + 1) * e].to_vec();
-                    }
+                    scatter_rows(&mut results, items, &d, e);
                 }
                 let shared = swiglu_chunk(sh_gate, sh_up, sh_down, xs, t);
                 let mut out = vec![0f32; t * e];

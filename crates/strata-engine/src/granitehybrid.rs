@@ -23,7 +23,9 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, key_f,
     key_u, matrix,
 };
-use crate::model_support::seq_surface;
+use crate::model_support::{
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero, seq_surface,
+};
 use crate::moe::{
     DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
 };
@@ -648,14 +650,8 @@ impl GraniteHparams {
         if self.n_expert > 0 {
             fields.push(("expert_used_count", self.n_expert_used));
         }
-        if let Some((name, _)) = fields.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
-        if self.n_head_kv > 0 && !self.n_head.is_multiple_of(self.n_head_kv) {
-            return Err(ModelError::Hparam(
-                "attention.head_count is not a multiple of head_count_kv".into(),
-            ));
-        }
+        reject_zero(&fields)?;
+        check_head_kv(self.n_head, self.n_head_kv)?;
         if self.n_head_kv > 0 {
             dim_mul(
                 "attention.head_count * attention.key_length",
@@ -663,28 +659,11 @@ impl GraniteHparams {
                 self.head_dim,
             )?;
         }
-        if self.n_expert_used > self.n_expert {
-            return Err(ModelError::Hparam(
-                "expert_used_count exceeds expert_count".into(),
-            ));
+        check_expert_used(self.n_expert_used, self.n_expert)?;
+        if self.rope && self.n_head_kv > 0 {
+            check_rope_dim(self.n_rot, self.head_dim)?;
         }
-        if self.rope
-            && self.n_head_kv > 0
-            && (self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2))
-        {
-            return Err(ModelError::Hparam(
-                "rope.dimension_count must be even and at most the head width".into(),
-            ));
-        }
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0)
-        {
-            return Err(ModelError::Hparam(
-                "rms epsilon and rope base must be positive and finite".into(),
-            ));
-        }
+        check_positive(self.eps, self.rope_base)?;
         let _ = any_mamba;
         Ok(())
     }

@@ -26,8 +26,12 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::seq_surface;
-use crate::moe::{DenseFfn, ExpertSet, top_k};
+use crate::model_support::{
+    check_expert_used, check_head_kv, check_positive, reject_zero, seq_surface,
+};
+use crate::moe::{
+    DenseFfn, ExpertSet, combine_slots, gather_rows, group_by_expert, scatter_rows, top_k,
+};
 use crate::moe_lm::tied_output;
 use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
 use crate::qwen3moe::opt_u;
@@ -563,22 +567,14 @@ impl<'a> Lfm2Moe<'a> {
                     sel_all.push(sel);
                     wts_all.push(weights);
                 }
-                let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); hp.n_expert];
-                for (ti, s) in sel_all.iter().enumerate() {
-                    for (slot, &ex) in s.iter().enumerate() {
-                        by_expert[ex].push((ti, slot));
-                    }
-                }
+                let by_expert = group_by_expert(&sel_all, hp.n_expert);
                 let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
                 for (ex, items) in by_expert.iter().enumerate() {
                     if items.is_empty() {
                         continue;
                     }
                     let n = items.len();
-                    let gather: Vec<f32> = items
-                        .iter()
-                        .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
-                        .collect();
+                    let gather = gather_rows(xs, items, e);
                     let (g_m, u_m, d_m) = (gate.get(ex), up.get(ex), down.get(ex));
                     let mut g = vec![0f32; n * g_m.rows];
                     let mut u = vec![0f32; n * u_m.rows];
@@ -587,24 +583,9 @@ impl<'a> Lfm2Moe<'a> {
                     silu_mul(&mut g, &u);
                     let mut o = vec![0f32; n * d_m.rows];
                     d_m.matmul(&g, n, &mut o);
-                    for (k, &(ti, slot)) in items.iter().enumerate() {
-                        results[ti][slot] = o[k * e..(k + 1) * e].to_vec();
-                    }
+                    scatter_rows(&mut results, items, &o, e);
                 }
-                let mut out = vec![0f32; t * e];
-                for ti in 0..t {
-                    let o = &mut out[ti * e..(ti + 1) * e];
-                    for (slot, run) in results[ti].iter().enumerate() {
-                        for (ov, &v) in o.iter_mut().zip(run) {
-                            if slot == 0 {
-                                *ov = v * wts_all[ti][slot];
-                            } else {
-                                *ov += v * wts_all[ti][slot];
-                            }
-                        }
-                    }
-                }
-                out
+                combine_slots(&results, &wts_all, t, e)
             }
         }
     }
@@ -715,19 +696,13 @@ impl Lfm2Hparams {
         if self.n_dense_lead > 0 {
             fields.push(("feed_forward_length", self.n_ff));
         }
-        if let Some((name, _)) = fields.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
+        reject_zero(&fields)?;
         if self.l_cache < 2 {
             return Err(ModelError::Hparam(
                 "shortconv.l_cache must be at least 2".into(),
             ));
         }
-        if self.n_head_kv > 0 && !self.n_head.is_multiple_of(self.n_head_kv) {
-            return Err(ModelError::Hparam(
-                "attention.head_count is not a multiple of head_count_kv".into(),
-            ));
-        }
+        check_head_kv(self.n_head, self.n_head_kv)?;
         if self.n_head_kv > 0 {
             dim_mul(
                 "attention.head_count * attention.key_length",
@@ -747,11 +722,7 @@ impl Lfm2Hparams {
             self.n_embd,
             self.l_cache,
         )?;
-        if self.n_expert_used > self.n_expert {
-            return Err(ModelError::Hparam(
-                "expert_used_count exceeds expert_count".into(),
-            ));
-        }
+        check_expert_used(self.n_expert_used, self.n_expert)?;
         if self.n_dense_lead > self.n_layer {
             return Err(ModelError::Hparam(
                 "leading_dense_block_count exceeds block_count".into(),
@@ -762,15 +733,7 @@ impl Lfm2Hparams {
                 "attention.key_length (the rotated width) must be even".into(),
             ));
         }
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0)
-        {
-            return Err(ModelError::Hparam(
-                "rms epsilon and rope base must be positive and finite".into(),
-            ));
-        }
+        check_positive(self.eps, self.rope_base)?;
         Ok(())
     }
 }

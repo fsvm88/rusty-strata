@@ -96,6 +96,64 @@ impl<'a> ExpertSet<'a> {
     }
 }
 
+/// Groups each token's selected expert slots by expert. The order is token-major and slot order within a token, the
+/// order every batched MoE uses for its per-expert `matmul` (and the one the unbatched path sums in).
+pub(crate) fn group_by_expert(sel: &[Vec<usize>], n_expert: usize) -> Vec<Vec<(usize, usize)>> {
+    let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_expert];
+    for (ti, s) in sel.iter().enumerate() {
+        for (slot, &ex) in s.iter().enumerate() {
+            by_expert[ex].push((ti, slot));
+        }
+    }
+    by_expert
+}
+
+/// The `width`-wide rows of `xs` named by `(token, slot)` pairs, as one contiguous `items.len() * width` buffer.
+pub(crate) fn gather_rows(xs: &[f32], items: &[(usize, usize)], width: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(items.len() * width);
+    for &(ti, _) in items {
+        out.extend_from_slice(&xs[ti * width..(ti + 1) * width]);
+    }
+    out
+}
+
+/// Writes each `width`-wide row of `o` (an `items.len() * width` buffer) back to `results[token][slot]`.
+pub(crate) fn scatter_rows(
+    results: &mut [Vec<Vec<f32>>],
+    items: &[(usize, usize)],
+    o: &[f32],
+    width: usize,
+) {
+    for (k, &(ti, slot)) in items.iter().enumerate() {
+        results[ti][slot] = o[k * width..(k + 1) * width].to_vec();
+    }
+}
+
+/// The slot-order weighted sum of per-token expert rows: slot 0 assigns and the rest add, the order the one-token path
+/// uses (bit-identical to summing the selected experts in slot order).
+pub(crate) fn combine_slots(
+    results: &[Vec<Vec<f32>>],
+    weights: &[Vec<f32>],
+    t: usize,
+    width: usize,
+) -> Vec<f32> {
+    let mut out = vec![0f32; t * width];
+    for ti in 0..t {
+        let o = &mut out[ti * width..(ti + 1) * width];
+        for (slot, run) in results[ti].iter().enumerate() {
+            let w = weights[ti][slot];
+            for (ov, &v) in o.iter_mut().zip(run) {
+                if slot == 0 {
+                    *ov = v * w;
+                } else {
+                    *ov += v * w;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Weights of one MoE layer.
 pub struct MoeWeights<'a> {
     /// Router `[n_expert][E]`.
@@ -518,10 +576,7 @@ pub fn moe_forward_batch_routed_probed_with(
         }
         let n = items.len();
         on_pass(ex, n);
-        let gather: Vec<f32> = items
-            .iter()
-            .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
-            .collect();
+        let gather = gather_rows(xs, items, e);
         let (gate, up, down) = (r.gate.get(ex), r.up.get(ex), r.down.get(ex));
         let mut g = vec![0f32; n * gate.rows];
         let mut u = vec![0f32; n * up.rows];
@@ -530,9 +585,7 @@ pub fn moe_forward_batch_routed_probed_with(
         silu_mul(&mut g, &u);
         let mut d = vec![0f32; n * e];
         down.matmul(&g, n, &mut d);
-        for (k, &(ti, slot)) in items.iter().enumerate() {
-            results[ti][slot] = d[k * e..(k + 1) * e].to_vec();
-        }
+        scatter_rows(&mut results, items, &d, e);
     }
     for ti in 0..t {
         let o = &mut out[ti * e..(ti + 1) * e];

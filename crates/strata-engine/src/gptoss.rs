@@ -28,7 +28,7 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{ExpertSet, top_k};
+use crate::moe::{ExpertSet, combine_slots, gather_rows, group_by_expert, top_k};
 use crate::ops::{dot, rms_norm_weighted, softmax, softmax_with_sink};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_scaling};
@@ -681,22 +681,14 @@ impl<'a> GptOss<'a> {
             sel.push(s);
             wts.push(w);
         }
-        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
-        for (ti, s) in sel.iter().enumerate() {
-            for (slot, &ex) in s.iter().enumerate() {
-                by_expert[ex].push((ti, slot));
-            }
-        }
+        let by_expert = group_by_expert(&sel, ne);
         let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
         for (ex, items) in by_expert.iter().enumerate() {
             if items.is_empty() {
                 continue;
             }
             let n = items.len();
-            let gather: Vec<f32> = items
-                .iter()
-                .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
-                .collect();
+            let gather = gather_rows(xs, items, e);
             let (gate, up, down) = (layer.gate.get(ex), layer.up.get(ex), layer.down.get(ex));
             let (mut g, mut u) = (vec![0f32; n * nff], vec![0f32; n * nff]);
             gate.matmul(&gather, n, &mut g);
@@ -714,20 +706,7 @@ impl<'a> GptOss<'a> {
                 results[ti][slot] = row;
             }
         }
-        let mut out = vec![0f32; t * e];
-        for ti in 0..t {
-            let o = &mut out[ti * e..(ti + 1) * e];
-            for (slot, res) in results[ti].iter().enumerate() {
-                for (ov, &v) in o.iter_mut().zip(res) {
-                    if slot == 0 {
-                        *ov = v * wts[ti][slot];
-                    } else {
-                        *ov += v * wts[ti][slot];
-                    }
-                }
-            }
-        }
-        out
+        combine_slots(&results, &wts, t, e)
     }
 
     /// All layers for `t` rows `x` (their residuals) at positions `base..base + t`: the projections, the output projection

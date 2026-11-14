@@ -48,7 +48,7 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::moe::{ExpertSet, top_k};
+use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling};
@@ -1747,19 +1747,14 @@ impl<'a> Deepseek41<'a> {
                 continue;
             }
             let n = items.len();
-            let gather: Vec<f32> = items
-                .iter()
-                .flat_map(|&(ti, _)| xs[ti * e..(ti + 1) * e].iter().copied())
-                .collect();
+            let gather = gather_rows(xs, items, e);
             let (mut g, mut u) = (vec![0f32; n * nff], vec![0f32; n * nff]);
             layer.gate.get(ex).matmul(&gather, n, &mut g);
             layer.up.get(ex).matmul(&gather, n, &mut u);
             crate::deepseek4::swiglu_apply(&mut g, &u, limit);
             let mut d = vec![0f32; n * e];
             layer.down.get(ex).matmul(&g, n, &mut d);
-            for (k, &(ti, slot)) in items.iter().enumerate() {
-                results[ti][slot] = d[k * e..(k + 1) * e].to_vec();
-            }
+            scatter_rows(&mut results, items, &d, e);
         }
         let shared_w = layer.sh_gate.rows;
         let (mut sg, mut su) = (vec![0f32; t * shared_w], vec![0f32; t * shared_w]);

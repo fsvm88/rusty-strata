@@ -25,8 +25,10 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::seq_surface;
-use crate::moe::{ExpertSet, top_k};
+use crate::model_support::{
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero, seq_surface,
+};
+use crate::moe::{ExpertSet, combine_slots, gather_rows, group_by_expert, scatter_rows, top_k};
 use crate::moe_lm::tied_output;
 use crate::ops::{rms_norm_weighted, sigmoid};
 use crate::qwen3moe::opt_u;
@@ -579,45 +581,23 @@ impl<'a> NemotronH<'a> {
             }
             None => (xs.to_vec(), e),
         };
-        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); hp.n_expert];
-        for (ti, s) in sel_all.iter().enumerate() {
-            for (slot, &ex) in s.iter().enumerate() {
-                by_expert[ex].push((ti, slot));
-            }
-        }
+        let by_expert = group_by_expert(&sel_all, hp.n_expert);
         let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
         for (ex, items) in by_expert.iter().enumerate() {
             if items.is_empty() {
                 continue;
             }
             let n = items.len();
-            let gather: Vec<f32> = items
-                .iter()
-                .flat_map(|&(ti, _)| lat[ti * lw..(ti + 1) * lw].iter().copied())
-                .collect();
+            let gather = gather_rows(&lat, items, lw);
             let (up, down) = (m.up.get(ex), m.down.get(ex));
             let mut h = vec![0f32; n * up.rows];
             up.matmul(&gather, n, &mut h);
             relu_sq(&mut h);
             let mut o = vec![0f32; n * down.rows];
             down.matmul(&h, n, &mut o);
-            for (k, &(ti, slot)) in items.iter().enumerate() {
-                results[ti][slot] = o[k * down.rows..(k + 1) * down.rows].to_vec();
-            }
+            scatter_rows(&mut results, items, &o, lw);
         }
-        let mut out = vec![0f32; t * lw];
-        for ti in 0..t {
-            let o = &mut out[ti * lw..(ti + 1) * lw];
-            for (slot, res) in results[ti].iter().enumerate() {
-                for (ov, &v) in o.iter_mut().zip(res) {
-                    if slot == 0 {
-                        *ov = v * wts_all[ti][slot];
-                    } else {
-                        *ov += v * wts_all[ti][slot];
-                    }
-                }
-            }
-        }
+        let mut out = combine_slots(&results, &wts_all, t, lw);
         if let Some(u) = &m.latent_up {
             let mut o = vec![0f32; t * u.rows];
             u.matmul(&out, t, &mut o);
@@ -720,14 +700,8 @@ impl NemotronHparams {
             fields.push(("expert_feed_forward_length", self.n_ff_exp));
             fields.push(("expert_shared_feed_forward_length", self.n_ff_shexp));
         }
-        if let Some((name, _)) = fields.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
-        if self.n_head_kv > 0 && !self.n_head.is_multiple_of(self.n_head_kv) {
-            return Err(ModelError::Hparam(
-                "attention.head_count is not a multiple of head_count_kv".into(),
-            ));
-        }
+        reject_zero(&fields)?;
+        check_head_kv(self.n_head, self.n_head_kv)?;
         if self.n_head_kv > 0 {
             dim_mul(
                 "attention.head_count * attention.key_length",
@@ -735,33 +709,16 @@ impl NemotronHparams {
                 self.head_dim,
             )?;
         }
-        if self.n_expert_used > self.n_expert {
-            return Err(ModelError::Hparam(
-                "expert_used_count exceeds expert_count".into(),
-            ));
-        }
+        check_expert_used(self.n_expert_used, self.n_expert)?;
         if n_kv.iter().zip(n_ff).any(|(&k, &f)| k > 0 && f > 0) {
             return Err(ModelError::Unsupported(
                 "a layer with both key/value heads and a feed-forward width is not a nemotron_h block".into(),
             ));
         }
-        if self.rope
-            && self.n_head_kv > 0
-            && (self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2))
-        {
-            return Err(ModelError::Hparam(
-                "rope.dimension_count must be even and at most the head width".into(),
-            ));
+        if self.rope && self.n_head_kv > 0 {
+            check_rope_dim(self.n_rot, self.head_dim)?;
         }
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0)
-        {
-            return Err(ModelError::Hparam(
-                "rms epsilon and rope base must be positive and finite".into(),
-            ));
-        }
+        check_positive(self.eps, self.rope_base)?;
         Ok(())
     }
 }
