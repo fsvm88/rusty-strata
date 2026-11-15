@@ -569,12 +569,19 @@ impl Hip {
                 scores.bytes, out.bytes
             )));
         }
+        // A packed cache takes the split kernel on the single-row (decode) form only: the tiled prompt kernels below
+        // read f32 caches (a packed prompt chunk keeps the generic row kernel).
+        let packed_ok = (kc.packed || vc.packed) && rows == 1;
+        let min_cells = if packed_ok { 128 } else { 384 };
         if win.is_none()
-            && !kc.packed
-            && !vc.packed
-            && kc.read_mode() == 0
-            && vc.read_mode() == 0
-            && self.attn_split_ok(n_pos0 + rows - 1, n_pos0 + rows - 1, hd, score_stride)
+            && (packed_ok || (!kc.packed && !vc.packed))
+            && self.attn_split_ok(
+                n_pos0 + rows - 1,
+                n_pos0 + rows - 1,
+                hd,
+                score_stride,
+                min_cells,
+            )
         {
             return self.attention_split(
                 (q, kc, vc),

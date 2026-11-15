@@ -2375,20 +2375,22 @@ impl Hip {
         })
     }
 
-    /// Whether the split-KV attention (fast mode, f32 caches) runs for up to `n_max` cells (`n_eff` of them read, after a window) with
-    /// `stride` scratch floats per (row, head): enough cells to split and room for the chunk partials.
+    /// Whether the split-KV attention (fast mode) runs for up to `n_max` cells (`n_eff` of them read, after a window)
+    /// with `stride` scratch floats per (row, head): enough cells to split and room for the chunk partials. `min_cells` is
+    /// the crossover below which the extra launch is not worth it: the f32 path needs 384, a packed cache (whose generic
+    /// kernel dequantises every value) already gains from the split below that.
     pub(crate) fn attn_split_ok(
         &self,
         n_max: usize,
         n_eff: usize,
         hd: usize,
         stride: usize,
+        min_cells: usize,
     ) -> bool {
-        const MIN_CELLS: usize = 384;
         self.fast_matvec()
             && hd.is_multiple_of(4)
             && (4..=256).contains(&hd)
-            && n_eff >= MIN_CELLS
+            && n_eff >= min_cells
             && n_max.div_ceil(256) * (hd + 2) <= stride
     }
 
@@ -2425,6 +2427,10 @@ impl Hip {
                 rows as i32,
                 n_swa as i32,
                 attn_scale,
+                kc.read_mode(),
+                vc.read_mode(),
+                kc.scale_ptr(),
+                vc.scale_ptr(),
                 self.stream,
             )
         })
@@ -2480,13 +2486,10 @@ impl Hip {
                 "a packed KV cache with head_dim {hd} exceeds the 256-wide kernel row"
             )));
         }
-        if cells.is_none()
-            && !kc.packed
-            && !vc.packed
-            && kc.read_mode() == 0
-            && vc.read_mode() == 0
-            && self.attn_split_ok(n_pos, n_pos, hd, n_pos)
-        {
+        // f32 and packed caches both take the split kernel; a QSA selection (`cells`) does not. A packed cache reads
+        // every value through a conversion, so it gains from the split down to a smaller cell count.
+        let min_cells = if kc.packed || vc.packed { 128 } else { 384 };
+        if cells.is_none() && self.attn_split_ok(n_pos, n_pos, hd, n_pos, min_cells) {
             return self.attention_split(
                 (q, kc, vc),
                 (None, gate),
@@ -3723,7 +3726,7 @@ impl Hip {
         };
         if !kc.packed
             && !vc.packed
-            && self.attn_split_ok(n_pos0 + rows - 1, n_eff, hd, score_stride)
+            && self.attn_split_ok(n_pos0 + rows - 1, n_eff, hd, score_stride, 384)
         {
             return self.attention_split(
                 (q, kc, vc),

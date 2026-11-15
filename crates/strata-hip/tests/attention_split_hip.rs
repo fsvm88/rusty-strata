@@ -99,6 +99,71 @@ fn worst(got: &[f32], want: &[f32]) -> f32 {
         .fold(0f32, f32::max)
 }
 
+// covers S24-R023 and S24-R031 (the split kernel reads a packed cache too)
+#[test]
+fn the_packed_split_attention_matches_the_f32_cache() {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    hip.set_fast_matvec(true);
+    let (nh, nkv, hd) = (32usize, 8usize, 128usize);
+    // 1000 cells: f32 and packed both split; 300: only the packed cache splits (its generic kernel is the slow one)
+    let n_max = 1000usize;
+    let mut rng = Rng(11);
+    let kw = nkv * hd;
+    let ks = rng
+        .floats(n_max * kw)
+        .iter()
+        .map(|x| x * 0.4)
+        .collect::<Vec<_>>();
+    let vs = rng.floats(n_max * kw);
+    let qs = rng
+        .floats(nh * hd)
+        .iter()
+        .map(|x| x * 0.4)
+        .collect::<Vec<_>>();
+    let scale = 1.0 / (hd as f32).sqrt();
+    let q = hip.buffer(&bytes(&qs)).unwrap();
+    let k = hip.buffer(&bytes(&ks)).unwrap();
+    let v = hip.buffer(&bytes(&vs)).unwrap();
+    let run = |n0: usize, code: i32| {
+        hip.set_kv_format(code, code);
+        let kc = hip.kv_cache_buffer(n0, nkv, hd, KvSide::Keys).unwrap();
+        let vc = hip.kv_cache_buffer(n0, nkv, hd, KvSide::Values).unwrap();
+        hip.kv_append_rows(&k, &v, &kc, &vc, nkv, hd, 0, n0)
+            .unwrap();
+        let sc = hip.alloc(nh * n0 * 4).unwrap();
+        let out = hip.alloc(nh * hd * 4).unwrap();
+        hip.attention(&q, &kc, &vc, None, None, n0, nh, nkv, hd, &sc, &out)
+            .unwrap();
+        floats(&hip.download(&out, nh * hd * 4).unwrap())
+    };
+    for n0 in [n_max, 300] {
+        let want = reference(
+            (&qs, &ks, &vs),
+            (nh, nkv, hd),
+            (n0, 1, 0),
+            scale,
+            None,
+            None,
+        );
+        let w32 = worst(&run(n0, 0), &want);
+        assert!(w32 <= 2e-5, "the f32 cache at {n0} cells: worst {w32:e}");
+        // A packed cache rounds (f16) or quantises (int8, q4) its stored values, so the same arithmetic over them is
+        // away from the f32 reference by the format's own error.
+        for (code, tol) in [(1, 3e-3), (2, 5e-2), (3, 2e-1)] {
+            let w = worst(&run(n0, code), &want);
+            eprintln!("packed split attention {nh}/{nkv}x{hd} n0 {n0} code {code}: {w:e}");
+            assert!(
+                w <= tol,
+                "the packed cache code {code} at {n0} cells: worst {w:e}"
+            );
+        }
+    }
+}
+
 // covers S24-R023
 #[test]
 fn the_split_kv_attention_matches_a_host_reference_for_decode_chunks_windows_sinks_and_gates() {

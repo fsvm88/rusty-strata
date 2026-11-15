@@ -12,6 +12,7 @@
 // MIT License. The native_mmvq sources are Copyright (c) Niko1221 and contributors; ggml/llama.cpp parts are
 // Copyright (c) 2023-2026 The ggml authors. See hip/README.md and THIRD_PARTY_NOTICES.md.
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cfloat>
@@ -362,6 +363,12 @@ __device__ __forceinline__ float kv_get(const unsigned char* base, const float* 
 __device__ __forceinline__ float4 kv_load4(const float* base, const float* scale, int mode, size_t row, int lane, int hd) {
     if (mode < 10) {
         return *reinterpret_cast<const float4*>(base + row * size_t(hd) + size_t(4 * lane));
+    }
+    if (mode == 11) {
+        // An f16 cache: the hardware conversion (the split/tiled kernels are fast mode only; the exact `k_attention`
+        // path keeps the CPU's `f16_to_f32` in `kv_get`).
+        const __half* p = reinterpret_cast<const __half*>(base) + row * size_t(hd) + size_t(4 * lane);
+        return make_float4(__half2float(p[0]), __half2float(p[1]), __half2float(p[2]), __half2float(p[3]));
     }
     const unsigned char* u = reinterpret_cast<const unsigned char*>(base);
     return make_float4(kv_get(u, scale, row, 4 * lane, hd, mode - 10), kv_get(u, scale, row, 4 * lane + 1, hd, mode - 10),
@@ -778,6 +785,18 @@ __device__ void kv_store_cell_ex(const float* k, const float* v, void* kc, void*
     if (kmode < 10 && vmode < 10) {
         const size_t base = cell * size_t(nkv) * size_t(hd);
         kv_store_cell(k, v, reinterpret_cast<float*>(kc) + base, reinterpret_cast<float*>(vc) + base, nkv, hd, kmode, vmode);
+        return;
+    }
+    if (kmode == 11 && vmode == 11) {
+        // f16 has no per-row scale, so every value is independent: spread the conversion over the block (the per-head
+        // loop below would leave one thread per head to convert a whole row serially)
+        uint16_t* kd = reinterpret_cast<uint16_t*>(kc) + cell * size_t(nkv) * size_t(hd);
+        uint16_t* vd = reinterpret_cast<uint16_t*>(vc) + cell * size_t(nkv) * size_t(hd);
+        const size_t n = size_t(nkv) * size_t(hd);
+        for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
+            kd[i] = f32_to_f16(k[i]);
+            vd[i] = f32_to_f16(v[i]);
+        }
         return;
     }
     for (int h = threadIdx.x; h < nkv; h += blockDim.x) {
@@ -1356,22 +1375,27 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     // 1. scores, one cell per thread
     for (int p = t; p < n_pos; p += nt) {
         const int cell = cells == nullptr ? p : cells[p];
-        // a windowed cache: the newest cells are in the ring, the older ones in the host mirror
-        float kf[256];
-        const float* krow;
+        const float* qh = q + size_t(h) * size_t(hd);
+        float s;
         if (kmode >= 10) {
-            // a packed cache: dequantise the head row as the CPU's `KvStore::read` does, then the usual dot
-            for (int i = 0; i < hd; ++i) {
-                kf[i] = kv_get(reinterpret_cast<const unsigned char*>(kc), kscale, size_t(cell) * size_t(nkv) + size_t(kvh), i, hd,
-                               kmode - 10);
-            }
-            krow = kf;
-        } else
-        krow =
-            ring == 0 ? kc + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd)
-                      : (cell >= win_start ? kc + (size_t(cell % ring) * size_t(nkv) + size_t(kvh)) * size_t(hd)
-                                           : kh + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd));
-        sc[p] = fmul(dot_f32_order(q + size_t(h) * size_t(hd), krow, hd), scale);
+            // A packed cache: dequantise the head row as the CPU's `KvStore::read` does, one element at a time. A
+            // per-thread `float kf[256]` row would spill to local memory (256 threads x up to 1 KiB) and cost more
+            // than the dot itself; the lambda keeps the same arithmetic order without the array.
+            s = dot_f32_order_fn(
+                [&](int i) {
+                    return kv_get(reinterpret_cast<const unsigned char*>(kc), kscale,
+                                  size_t(cell) * size_t(nkv) + size_t(kvh), i, hd, kmode - 10);
+                },
+                qh, hd);
+        } else {
+            // a windowed cache: the newest cells are in the ring, the older ones in the host mirror
+            const float* krow =
+                ring == 0 ? kc + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd)
+                          : (cell >= win_start ? kc + (size_t(cell % ring) * size_t(nkv) + size_t(kvh)) * size_t(hd)
+                                               : kh + (size_t(cell) * size_t(nkv) + size_t(kvh)) * size_t(hd));
+            s = dot_f32_order(qh, krow, hd);
+        }
+        sc[p] = fmul(s, scale);
     }
     __syncthreads();
 
@@ -2299,7 +2323,8 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
 // a row is empty (upstream's native_flash_attn uses the same finite sentinel).
 #define kNoCells (-FLT_MAX / 2.0f)
 __global__ void k_attn_split_part(const float* q_all, const float* kc, const float* vc, int n_pos0, int n_head, int nkv, int hd,
-                                  float* part, int stride, int n_swa, float attn_scale) {
+                                  float* part, int stride, int n_swa, float attn_scale, int kmode, int vmode,
+                                  const float* kscale, const float* vscale) {
     const int h = blockIdx.x;
     const int c = blockIdx.y;
     const int row = blockIdx.z;
@@ -2329,7 +2354,6 @@ __global__ void k_attn_split_part(const float* q_all, const float* kc, const flo
     __shared__ float4 qs[64];
     const float* q = q_all + (size_t(row) * n_head + h) * size_t(hd);
     const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
-    const size_t cell_w = size_t(nkv) * size_t(hd);
     const int lanes = hd / 4;
     for (int i = t; i < lanes; i += nt) {
         qs[i] = reinterpret_cast<const float4*>(q)[i];
@@ -2337,10 +2361,11 @@ __global__ void k_attn_split_part(const float* q_all, const float* kc, const flo
     __syncthreads();
     float s = -INFINITY;
     if (t < cnt) {
-        const float4* krow = reinterpret_cast<const float4*>(kc + (size_t(start + t) * nkv + kvh) * size_t(hd));
+        // `kv_load4` is a float4 load for an f32 cache and four dequantised values for a packed one (f16, int8, q4)
+        const size_t row = size_t(start + t) * size_t(nkv) + size_t(kvh);
         float s0 = 0.0f, s1 = 0.0f;
         for (int i = 0; i < lanes; ++i) {
-            const float4 k4 = krow[i];
+            const float4 k4 = kv_load4(kc, kscale, kmode, row, i, hd);
             const float4 q4 = qs[i];
             s0 += q4.x * k4.x + q4.y * k4.y;
             s1 += q4.z * k4.z + q4.w * k4.w;
@@ -2373,13 +2398,12 @@ __global__ void k_attn_split_part(const float* q_all, const float* kc, const flo
     const int g = t / lanes;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (g < groups) {
-        const float* vbase = vc + size_t(kvh) * hd + 4 * l + size_t(start) * cell_w;
         int p = g;
         for (; p + 3 * groups < cnt; p += 4 * groups) {
-            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(p) * cell_w);
-            const float4 v1 = *reinterpret_cast<const float4*>(vbase + size_t(p + groups) * cell_w);
-            const float4 v2 = *reinterpret_cast<const float4*>(vbase + size_t(p + 2 * groups) * cell_w);
-            const float4 v3 = *reinterpret_cast<const float4*>(vbase + size_t(p + 3 * groups) * cell_w);
+            const float4 v0 = kv_load4(vc, vscale, vmode, size_t(start + p) * nkv + kvh, l, hd);
+            const float4 v1 = kv_load4(vc, vscale, vmode, size_t(start + p + groups) * nkv + kvh, l, hd);
+            const float4 v2 = kv_load4(vc, vscale, vmode, size_t(start + p + 2 * groups) * nkv + kvh, l, hd);
+            const float4 v3 = kv_load4(vc, vscale, vmode, size_t(start + p + 3 * groups) * nkv + kvh, l, hd);
             const float w0 = sc[p], w1 = sc[p + groups], w2 = sc[p + 2 * groups], w3 = sc[p + 3 * groups];
             acc.x += w0 * v0.x + w1 * v1.x + w2 * v2.x + w3 * v3.x;
             acc.y += w0 * v0.y + w1 * v1.y + w2 * v2.y + w3 * v3.y;
@@ -2387,7 +2411,7 @@ __global__ void k_attn_split_part(const float* q_all, const float* kc, const flo
             acc.w += w0 * v0.w + w1 * v1.w + w2 * v2.w + w3 * v3.w;
         }
         for (; p < cnt; p += groups) {
-            const float4 v0 = *reinterpret_cast<const float4*>(vbase + size_t(p) * cell_w);
+            const float4 v0 = kv_load4(vc, vscale, vmode, size_t(start + p) * nkv + kvh, l, hd);
             const float w0 = sc[p];
             acc.x += w0 * v0.x;
             acc.y += w0 * v0.y;
@@ -5221,11 +5245,17 @@ int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, 
 
 int strata_hip_attention_split(const float* q, const float* kc, const float* vc, const float* sinks, const float* gate, int n_pos0,
                                int n_head, int nkv, int hd, float* part, int stride, float* out, int rows, int n_swa, float attn_scale,
-                               void* stream) {
+                               int kmode, int vmode, const float* kscale, const float* vscale, void* stream) {
     STRATA_REQUIRE(q != nullptr && kc != nullptr && vc != nullptr && part != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_head) && val::positive(nkv), val::kPositive);
     STRATA_REQUIRE(n_head % nkv == 0, val::kShape);
     STRATA_REQUIRE(n_pos0 >= 0 && n_swa >= 0, val::kNonNegative);
+    STRATA_REQUIRE(val::kv_format(kmode) && val::kv_format(vmode), val::kKind);
+    // the tiled token-chunk kernels below read f32 caches only; the packed read is implemented for the per-head form
+    // (rows == 1, the decode step) and for rows 2..7, which also take k_attn_split_part
+    if ((kmode >= 10 || vmode >= 10) && rows >= 8) {
+        return val::kKind;
+    }
     const int n_max = n_pos0 + rows - 1;
     const int n_chunk_abs = (n_max + ATT_CH - 1) / ATT_CH;
     if (rows < 1) {
@@ -5265,7 +5295,8 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         k_attn_tile_part<<<dim3(nkv, n_chunk_abs, (rows + rt_rows - 1) / rt_rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
                                                                                          rt_rows, part, stride, n_swa, attn_scale);
     } else {
-        k_attn_split_part<<<dim3(n_head, n_chunk_abs, rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, n_swa, attn_scale);
+        k_attn_split_part<<<dim3(n_head, n_chunk_abs, rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, n_swa, attn_scale,
+                                                                         kmode, vmode, kscale, vscale);
     }
     k_attn_split_merge<<<dim3(n_head, rows), 128, 0, s>>>(part, sinks, gate, n_pos0, n_head, hd, stride, n_swa, out);
     return int(hipGetLastError());
