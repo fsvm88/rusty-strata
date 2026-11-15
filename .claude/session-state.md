@@ -8,6 +8,13 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Gate: `scripts/ci.sh` exit 0 (261 s); 199 strata-hip and 225 strata-gpu tests. One intermediate CI failure: `group_max_tiles` is a capacity query and may exceed the 256 pairs a launch takes — fixed to 65,536.
 - Open (ADR 0041 "Not done"): weight values are not checked at load (a NaN is caught at the logits); device-produced ids bounded by construction are not re-checked; no deliberate out-of-range token/expert shader test; no dedicated web-XSS test.
 
+## non-finite values on HIP (ADR 0042)
+- User: "Idk where NaN come from in some models computations, but we need to understand why and fix it. Perhaps upstream strata already fixed this?"
+- Root causes found: (1) the exact `k_router`/`k_route_ds2` turned one NaN/+inf logit into NaN weights (upstream's `native_router.cu` hardens this with -FLT_MAX; we had it only in the fast router); (2) attention reciprocals were 1/0 for an empty row and the split kernels used -INFINITY sentinels (0*inf and expf(-inf-(-inf)) are NaN; upstream's flash attention uses -FLT_MAX/2); (3) MXFP4 E8M0 scale 0xFF (NaN) mapped to inf/1.7e38; (4) no load-time value scan.
+- Fixed in `kernels.hip` (routers, attention/sink/split merge+sentinels), `block_layout.h`/`kernels.hip`/`iq_kernels.cu` (E8M0), `mat.rs` (scan of small F32/F16/BF16 tensors and MXFP4 scales at load, `f32_vec`), `gptoss.rs`/`lib.rs` (`check_device_residual` naming the device layer; `STRATA_HIP_CHECK`/`STRATA_HIP_POISON` diagnostics, both in the env registry).
+- Repro: `repro_gptoss.py` seed 0 replayed 2x120 with `STRATA_HIP_CHECK=1`, 24 requests under `STRATA_HIP_POISON=1` and a 49-request plain replay (313 in all): 0 failures (the sweep failed at 71/120). The failing activation was not captured; the mechanisms that turn one bad value into NaN are closed. Possible hardware contribution noted in the ADR (no ECC on the card, a recorded GPU fault and MES timeouts).
+- Tests: router/route_ds2 poisoned-row tests, `check_finite_values` unit tests, the block-layout E8M0 case. Gate: scripts/ci.sh (see the ADR/README for the numbers).
+
 ## Where we are
 - `main` at the cleanup commit on top of `2424fad`; `scripts/ci.sh` exit 0 (107 s).
 - Done: gpt-oss, DeepSeek V2/V3/V3.2/V4/V4.1 on the CPU engine (ADR 0024, specs S17e..S17i) and on HIP (ADR 0025, spec S24; bit-identical to the CPU engine on synthetic and real files; chunked device prefill; gpt-oss decode grouped expert launches `2424fad`). V4/V4.1 device path is a matvec offload and is SLOWER than the CPU engine (documented). All numbers: S24 and `ai-docs/README.md`.
