@@ -33,6 +33,7 @@ int strata_hip_stream_destroy(void* stream) { (void)stream; return STUB; }
 int strata_hip_stream_sync(void* stream) { (void)stream; return STUB; }
 int strata_hip_malloc(void** p, size_t bytes) { (void)p; (void)bytes; return STUB; }
 int strata_hip_free(void* p) { (void)p; return STUB; }
+int strata_hip_memset(void* p, int value, size_t bytes, void* stream) { (void)p; (void)value; (void)bytes; (void)stream; return STUB; }
 int strata_hip_memcpy_h2d(void* dst, const void* src, size_t bytes, void* stream) { (void)dst; (void)src; (void)bytes; (void)stream; return STUB; }
 int strata_hip_memcpy_d2h(void* dst, const void* src, size_t bytes, void* stream) { (void)dst; (void)src; (void)bytes; (void)stream; return STUB; }
 int strata_hip_memcpy_d2d(void* dst, const void* src, size_t bytes, void* stream) { (void)dst; (void)src; (void)bytes; (void)stream; return STUB; }

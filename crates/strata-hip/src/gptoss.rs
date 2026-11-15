@@ -712,6 +712,7 @@ impl<'a> HipGptOss<'a> {
             return self.hip.download_f32(&w.out, self.cpu.hp.n_vocab);
         }
         let mut hidden = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
+        crate::check_device_residual(&hidden, self.layers.len())?;
         hidden = self
             .cpu
             .forward_layers(&mut self.state, hidden, self.layers.len()..n, pos)
@@ -761,6 +762,7 @@ impl<'a> HipGptOss<'a> {
         hip.upload_f32(&c.x, &rows)?;
         for (il, layer) in self.layers.iter().enumerate() {
             hip.rms_norm_rows(&c.x, &layer.attn_norm, e, eps, &c.cur, t)?;
+            hip.debug_check(&c.cur, t * e, &format!("layer {il} attn-norm"))?;
             if layer.q.wants_q8_0() || layer.k.wants_q8_0() || layer.v.wants_q8_0() {
                 hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
             }
@@ -838,6 +840,7 @@ impl<'a> HipGptOss<'a> {
                 }
                 hip.upload_f32(&c.att, &atts)?;
             }
+            hip.debug_check(&c.att, t * qd, &format!("layer {il} attention out"))?;
             if layer.o.wants_q8_0() {
                 hip.quantize_q8_0(&c.att, &c.q8d, &c.q8s, t * qd)?;
             }
@@ -846,6 +849,7 @@ impl<'a> HipGptOss<'a> {
                 .matvec_rows(hip, None, &c.att, Some((&c.q8d, &c.q8s)), &c.mixed, t)?;
             hip.add_bias_rows(&c.mixed, &layer.bo, e, t)?;
             hip.add_inplace(&c.mixed, &c.x, t * e)?;
+            hip.debug_check(&c.mixed, t * e, &format!("layer {il} attn residual"))?;
             hip.rms_norm_rows(&c.mixed, &layer.post_norm, e, eps, &c.cur, t)?;
             if let (Some(fm), true) = (&layer.fast, self.crows > CHUNK) {
                 // fast mode (ADR 0034): routing, grouped experts, the activation and the weighted sum all on the device
@@ -857,6 +861,9 @@ impl<'a> HipGptOss<'a> {
                     .matvec_rows(hip, None, &c.cur, None, &c.logits, t)?;
                 hip.add_bias_rows(&c.logits, &fm.router_b, ne, t)?;
                 hip.router_rows(&c.logits, ne, used, true, &c.probs, &c.ids, &c.wts, t)?;
+                hip.debug_check(&c.logits, t * ne, &format!("layer {il} router logits"))?;
+                hip.debug_check(&c.probs, t * ne, &format!("layer {il} router probs"))?;
+                hip.debug_check(&c.wts, t * used, &format!("layer {il} router wts"))?;
                 hip.group_build(&c.ids, np, ne, &c.perm, &c.gtiles, &c.n_gtiles)?;
                 hip.quantize_q8_1(&c.cur, &c.q81x, e, t)?;
                 layer
@@ -864,6 +871,7 @@ impl<'a> HipGptOss<'a> {
                     .matvec_grouped(hip, &c.q81x, used, &c.g, tl, mt)?;
                 layer.up.matvec_grouped(hip, &c.q81x, used, &c.u, tl, mt)?;
                 hip.swiglu_oai_pairs(&c.g, &c.u, &fm.gate_b, &fm.up_b, &c.ids, np, nff, &c.act)?;
+                hip.debug_check(&c.act, np * nff, &format!("layer {il} expert act"))?;
                 hip.quantize_q8_1(&c.act, &c.q81a, nff, np)?;
                 layer.down.matvec_grouped(hip, &c.q81a, 1, &c.dn, tl, mt)?;
                 hip.moe_combine_rows(
@@ -877,6 +885,7 @@ impl<'a> HipGptOss<'a> {
                     e,
                     t,
                 )?;
+                hip.debug_check(&c.ffn, t * e, &format!("layer {il} expert out"))?;
             } else {
                 if layer.router.wants_q8_0() {
                     hip.quantize_q8_0(&c.cur, &c.q8d, &c.q8s, t * e)?;
@@ -928,6 +937,8 @@ impl<'a> HipGptOss<'a> {
                     hip.download_f32(&c.g, used * t * nff)?,
                     hip.download_f32(&c.u, used * t * nff)?,
                 );
+                crate::debug_values(&gh, &format!("layer {il} gate out (host)"))?;
+                crate::debug_values(&uh, &format!("layer {il} up out (host)"))?;
                 let mut acts = Vec::with_capacity(used * t * nff);
                 for s in 0..used {
                     for ti in 0..t {
@@ -960,6 +971,7 @@ impl<'a> HipGptOss<'a> {
                     )?;
                 }
                 let dn = hip.download_f32(&c.dn, used * t * e)?;
+                crate::debug_values(&dn, &format!("layer {il} down out (host)"))?;
                 let mut ffn = Vec::with_capacity(t * e);
                 for ti in 0..t {
                     let downs: Vec<Vec<f32>> = (0..used)
@@ -967,15 +979,19 @@ impl<'a> HipGptOss<'a> {
                         .collect();
                     ffn.extend(self.cpu.moe_combine(il, &sel[ti], &weights[ti], &downs));
                 }
+                crate::debug_values(&ffn, &format!("layer {il} expert out (host)"))?;
                 hip.upload_f32(&c.ffn, &ffn)?;
                 hip.add_inplace(&c.ffn, &c.mixed, t * e)?;
             }
             std::mem::swap(&mut c.x, &mut c.ffn);
+            hip.debug_check(&c.x, t * e, &format!("layer {il} residual out"))?;
         }
         let n = self.cpu.hp.n_layer;
         if self.layers.len() < n {
-            // the CPU tail reads each token's residual stream in order
+            // the CPU tail reads each token's residual stream in order; a non-finite value here names the device layer
+            // that produced it (the tail's own `ensure_finite` would blame the first CPU layer instead)
             let x = hip.download_f32(&c.x, t * e)?;
+            crate::check_device_residual(&x, self.layers.len())?;
             for ti in 0..t {
                 self.cpu
                     .forward_layers(

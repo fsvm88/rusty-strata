@@ -34,6 +34,12 @@ unsafe extern "C" {
     ) -> c_int;
     pub(crate) fn strata_hip_host_free(p: *mut c_void) -> c_int;
     pub(crate) fn strata_hip_free(p: *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_memset(
+        p: *mut c_void,
+        value: c_int,
+        bytes: usize,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_memcpy_h2d(
         dst: *mut c_void,
         src: *const c_void,

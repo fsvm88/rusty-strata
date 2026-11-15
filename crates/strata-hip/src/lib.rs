@@ -171,6 +171,37 @@ const FIRST_VALIDATION: i32 = 2001;
 /// One past the last validation code (`kBuffer` = 2011).
 const LAST_VALIDATION: i32 = 2011;
 
+/// Refuses a residual read back from the device layers (ADR 0042): a non-finite value names the last device layer
+/// instead of letting the CPU tail blame its own first layer.
+pub(crate) fn check_device_residual(values: &[f32], device_layers: usize) -> Result<(), HipError> {
+    match values.iter().position(|v| !v.is_finite()) {
+        Some(i) => Err(HipError::Invalid(format!(
+            "the residual from device layer {} is not finite ({} at {i} of {}); a poisoned weight or an overflow",
+            device_layers.saturating_sub(1),
+            values[i],
+            values.len()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Diagnostic for the split engines (ADR 0042): with `STRATA_HIP_CHECK` set, reports the first non-finite value in
+/// `what` (and the largest magnitude seen). It changes nothing when the variable is absent.
+pub(crate) fn debug_values(values: &[f32], what: &str) -> Result<(), HipError> {
+    if std::env::var_os("STRATA_HIP_CHECK").is_none() {
+        return Ok(());
+    }
+    if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+        let max = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        return Err(HipError::Invalid(format!(
+            "DEBUG non-finite {what}: {} at {i} of {} (max |v| {max:e})",
+            values[i],
+            values.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Checks a HIP result, mapping the stub's code to [`HipError::Missing`] and the C ABI's argument codes
 /// (`2001..=2011`) to [`HipError::Invalid`] with the code and the C side's text, so a failure names the call and the
 /// class of bad argument.
@@ -524,6 +555,14 @@ impl Hip {
         check("malloc", unsafe { ffi::strata_hip_malloc(&mut p, bytes) })?;
         count_buffer(1);
         count_device_bytes(bytes as i64);
+        // Diagnostic (ADR 0042): with STRATA_HIP_POISON set, a fresh allocation holds a NaN pattern, so a kernel that
+        // reads a region nobody wrote produces a visible non-finite value instead of the allocator's leftovers.
+        if std::env::var_os("STRATA_HIP_POISON").is_some() {
+            // SAFETY: `p` is the allocation of `bytes` bytes just made, and the stream is this device's own.
+            check("memset", unsafe {
+                ffi::strata_hip_memset(p, 0xFF, bytes, self.stream)
+            })?;
+        }
         Ok(Buffer {
             ptr: p,
             bytes,
@@ -1321,6 +1360,20 @@ impl Hip {
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect())
+    }
+
+    /// Diagnostic for the split engines (ADR 0042): with `STRATA_HIP_CHECK` set, reads `buf` back and reports the first
+    /// non-finite value in `what`, with the largest magnitude seen. It changes nothing when the variable is absent.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a value is not finite; a device readback error.
+    #[doc(hidden)]
+    pub fn debug_check(&self, buf: &Buffer, n: usize, what: &str) -> Result<(), HipError> {
+        if std::env::var_os("STRATA_HIP_CHECK").is_none() {
+            return Ok(());
+        }
+        let values = self.download_f32(buf, n)?;
+        debug_values(&values, what)
     }
 
     /// Downloads `n` i32 values (and waits).

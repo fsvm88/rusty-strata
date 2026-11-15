@@ -34,6 +34,16 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to any value to make the HIP engine (`--device hip`) use the exact kernels that reproduce the CPU engine bit for bit, slower (spec S11-R015, ADR 0029).",
     },
     EnvVar {
+        name: "STRATA_HIP_CHECK",
+        default: "unset: no diagnostic readbacks",
+        doc: "Diagnostic for the split HIP engines: set to any value to read back the gpt-oss prefill buffers (attention norm and output, residual, router logits/probabilities/weights, expert activations and outputs) and fail with the first non-finite value, its index and the largest magnitude seen. It allocates and synchronises, so it slows the run; a clean run prints nothing.",
+    },
+    EnvVar {
+        name: "STRATA_HIP_POISON",
+        default: "unset: fresh device memory is left as the allocator returns it",
+        doc: "Diagnostic for the HIP backend: set to any value to fill every fresh device allocation with 0xFF (a NaN float) before use, so a kernel that reads memory nobody wrote produces a visible non-finite value instead of the allocator's leftovers. Slower; for pointer hunting only.",
+    },
+    EnvVar {
         name: "STRATA_LOG",
         default: "info",
         doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`); overrides the config's `log.level`. Logs go to stderr (`log.format` text or json) and, with `log.file`, to a daily-rotated JSON-lines file; requests log ids, sizes and timings, never prompts or keys.",
