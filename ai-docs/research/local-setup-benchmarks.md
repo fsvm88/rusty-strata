@@ -29,8 +29,7 @@ The HIP engine runs **fast mode** throughout: `device.rs` sets `fast` unless `ST
 
 Readings: the long-context rows fall where the planner has to move layers to the CPU engine to fit the 12 GiB budget (Qwen3-4B with f16 KV: 36 of 36 layers at 8k/32k, 20 of 36 at 64k, 11 at 128k, 5 at 256k),
 not because attention gets slower; models with small or no KV growth (LFM2, Granite, Ling) stay flat. gpt-oss at 12.43 GB weights-alone is over the 12 GiB cap at 128k+ (39 tok/s).
-The recurrent/short-conv models run at their direct-bench speeds (LFM2 250, Granite 112-113); the dense and MoE attention models run slower through the server than in `strata bench` (Qwen3-4B 62 tok/s here against 96-106 direct, **cause not investigated**:
-suspected per-token sampling/logit transfer in the server path).
+The recurrent/short-conv models run at their direct-bench speeds (LFM2 250, Granite 112-113); the dense and MoE attention models run slower through the server than in `strata bench` (Qwen3-4B 62 tok/s here against 96-106 direct; **cause found: the sweep's `--kv f16` cache, not the server path** — see "The f16 KV slowdown" below).
 Freshbench: Qwen3-4B 7/7 here against 6/7 for the Lemonade row (it is non-thinking and answered in 96-610 tokens); Granite 5/7 matches its Lemonade row (same two problems missed).
 
 ## Second run (HEAD `32d412c`)
@@ -85,6 +84,33 @@ Retest method: the harness's own code paths (`rs_bench.py`'s `Server`, prompts a
 Readings: gpt-oss is back to 24/24 at 128k/256k and 36-37 tok/s (the Nov-12 39.1), because the device attention is off there and the plan now charges no cache at all; at 32k it holds 23 of 24 (not 24: the -r2 24-layer peak was 13.97 GB, 1.1 GB over the 12.288 GiB cap, so an honest plan keeps one layer on the CPU) and at 64k 20 of 24. Qwen3-4B: the f32 over-count was the whole 64k regression (20 of 36 layers) and half of 128k's; 8k/32k were already 36/36 and are unchanged. The Qwen3-4B 128k row gains 10 layers but only 20% tok/s (the CPU tail is cheap for a dense model); 64k gains 208% because 20 -> 36 layers removes the tail entirely. Peak VRAM now tracks the plan at every row (12.0-13.0 GB delta against a 12.288 GiB = 12.88 GB budget; the poll is 0.5 s and the 64k rows land at the top of it).
 
 
+## The f16 KV slowdown
+
+The "server path" gap in open problem 3 was not server overhead. In-process and over HTTP agree at the same KV format: Qwen3-4B, 8k
+context, `--kv f32`, a 512-token prompt: direct 98.9 tok/s, `strata bench --url` 103.1 (the server's own clock). The speed sweep forces
+`--kv f16` (llama.cpp's default cache), and the f16 cache fell back to the generic `k_attention` kernel (one block per query head,
+dequantising every key and value per cell) while the f32 cache used the split-KV kernel (eight cell chunks per head): exactly 2x, 49.5
+against 95.0 tok/s at 2048 context, same binary and server.
+
+Fix (S24-R031, ADR 0036 addendum): the split decode kernel reads packed caches (f16/int8/q4) through `kv_load4`, its crossover is 128
+cells for a packed cache (f32 stays 384), and the f16 append parallelises its conversion across the block. Direct Qwen3-4B at 2048:
+`--kv f16` 49.5 to 98.3 tok/s (f32 92.8); `strata bench --url` at 8k f16: 98.8 against 98.3 in-process, so the server is not the
+bottleneck. The harness's own numbers, rerun (same `rs_bench.py`, f16, 12288 MiB cap, quiet; streamed-chunk counting):
+
+| context | second run | after `plan_split` | after S24-R031 | layers on device |
+|---|---|---|---|---|
+| 8k | 62.1 | 62.1 | **86.2** | 36/36 |
+| 32k | 62.2 | 62.2 | **86.4** | 36/36 |
+| 64k | 19.0 | 58.6 | **86.5** | 36/36 |
+| 128k | 14.4 | 17.3 | **19.0** | 20/36 |
+| 256k | 13.0 | 13.5 | **14.2** | 10/36 |
+
+The 128k/256k rows gain little because the CPU tail dominates them. The harness counts streamed chunks, not tokens, so its numbers are
+about 13% below the server's own token clock when a detokenised piece merges several tokens (86.2 against 98.8 at 8k); both the before
+and after rows use the same counting, so the delta is real. Qwen3.5-9B is unchanged (40.9/41.0/41.7 at 8k/32k/64k against 41.8/41.9/42.4):
+its attention is not the bottleneck. Prefill on the f16 path still takes the generic row kernel (620 against 928 tok/s f32 at 2048); the
+split prompt path is f32-only (noted in S24-R031), which the benchmark's decode numbers do not measure.
+
 ## Quality and the GPU fault
 - HellaSwag/WinoGrande re-ran for five models: maximum change 0.3 points (Qwen3-4B 62.3 -> 62.0 winogrande, Ling 82.0 -> 81.8 hellaswag, LFM2 63.2 -> 63.0); freshbench item-for-item identical; RWS identical. Qwen3.5-9B got its first complete quality run: 93.5 / 70.7, freshbench 4/7 (zigzag_merge, max_gapped_sum, siblings_ages missed), RWS 78.2. gpt-oss MC still cannot complete.
 - **The Nov-12 GPU fault is now understood, and it is no longer a hang.** Replaying the 278-token HellaSwag prompt that faulted gives a clean `503` in ~1 s: `HIP backend: non-finite value in the attention output of layer 21; the model produced garbage and the request was stopped` (`ModelError::NonFinite`, `ensure_finite` in `strata-engine/src/model.rs:70` / `blocks.rs:551`). The pass-9 all-NaN guard in `k_router_fast` (`kernels.hip:4661-4770`) closes the `bi = 0x7fffffff` out-of-bounds write that matches the old `Memory access fault ... Page not present` signature, and `ensure_finite` turns a bad activation into a refused request instead of a wedged queue. No GPU resets occurred during either sweep.
@@ -93,7 +119,7 @@ Readings: gpt-oss is back to 24/24 at 128k/256k and 36-37 tok/s (the Nov-12 39.1
 ## Open problems
 1. ~~**gpt-oss `plan_split` over-count**: f32 KV charged on an f16 sweep, and a KV/score charge at >= 128k where no device cache exists.~~ Fixed in the plan functions of all four split architectures (`KvPlan`, `cell_side_bytes`, the shared `device_attn_enabled`), retested above.
 2. **gpt-oss non-finite attention output** (~1 in 70-90 generated requests): now a clean 503, root cause unknown; blocks the gpt-oss MC/RWS entries.
-3. Speed gap between the server path and the direct engine (Qwen3-4B 62 tok/s here against 96-106 direct): cause not investigated (suspected per-token sampling/logit transfer).
+3. ~~Speed gap between the server path and the direct engine (Qwen3-4B 62 tok/s here against 96-106 direct).~~ **Resolved:** not the server; the sweep's `--kv f16` cache. The packed split-KV fix (S24-R031) raises the harness rows to 86.2/86.4/86.5 at 8k/32k/64k (see "The f16 KV slowdown").
 4. LFM2.5's first-run weights-VRAM entry is missing (harness bug, fixed); the second run measures 5.83 GB.
 5. Comparisons to the Lemonade table are indicative only: other engine, other quants (Q4_K_M here against UD-Q3_K_XL / Q6_K / Q8_0 / IQ3_S there), other KV format, other VRAM cap, generative MC.
 6. Not started (no baseline, unchanged): GLM-4.7-Flash UD-IQ2_M, Qwen3-Coder-30B UD-IQ2_XXS, Gemma 4 UD-Q4_K_M, Nemotron-3 Q4_K_M, Ornith-1.5, Qwen3.5-35B (`run_all.sh` lists the first four).

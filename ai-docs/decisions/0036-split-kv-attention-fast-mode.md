@@ -46,7 +46,8 @@ strided loads per lane), which is the likely next win.
 ## Addendum: packed KV on gpt-oss (same day)
 `k_attention_sink` now reads packed caches (f16, int8, q4, k8v4) through the CPU engine's dequantisation (`kv_get`, via `kv_load4`), and
 `HipGptOss` no longer requires an f32 cache for its device attention, so `--kv f16|int8|q4_0|k8v4` keeps the layers on the device (they ran on
-the host core before). The split and tiled kernels stay f32-only: a packed cache uses the sink kernel at any length. Test
+the host core before). On this date the split and tiled kernels stayed f32-only, so a packed cache used the sink kernel at any length; the
+Addendum below gives the shared decode split packed reads (the gpt-oss sink path itself stays f32). Test
 `the_device_attention_runs_packed_kv_formats_like_the_cpu_engine` (S24-R024; prefill, slot round trip, rollback against the CPU engine with the
 same format: worst 1.5e-5 of scale, threshold 5e-2). **Evidence (gpt-oss-20b MXFP4, 12288 MiB cap, 2048-token prompt, 1 rep):** `--kv f16`
 decode 14.1 to 93.6 tok/s, prefill 29 to 602; `--kv int8` decode 13.6 to 90.9, prefill 27 to 612 (f32 KV: 121 / 966). deepseek2's MLA latent cache
@@ -61,6 +62,19 @@ restore go through `kv_read` / `kv_write`, `kv_usage` counts the packed cell byt
 the same format on the wide synthetic fixture at two splits: 1e-7 of scale for int8/q4/k8v4, up to 2.8e-3 for f16 (threshold 5e-2). **Evidence
 (GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap, 512-token prompt, 1 rep):** decode f16 41.1, int8 42.4, q4_0 44.4 tok/s (f32: 55.8; the layers ran on the host
 core, about 15 tok/s, before), prefill 317 to 369 (f32 362). The legacy `attn_kv_b` layout and the old non-split `k_mla_attention` kernel (bailing) are unchanged.
+
+## Addendum: packed KV in the split decode attention
+The split decode kernel (`k_attn_split_part`) now reads packed caches too: `kv_load4` returns a f32 `float4` for an f32 cache and four
+dequantised values for f16/int8/q4, with the f16 read using the hardware conversion (the split/tiled kernels run in fast mode only; the exact
+`k_attention` keeps the CPU's `f16_to_f32` in `kv_get`). The packed decode crossover is 128 cells; the f32 path keeps 384 (the generic kernel is
+much slower for a packed cache because it dequantises every value once per cell, so the split wins earlier). The f16 append (`kv_store_cell_ex`)
+converts every value across the block instead of one thread per kv head row (the old path left 2 of 256 threads doing all the work: 43 us against
+3.7 us per token on the f16 append). Test `the_packed_split_attention_matches_the_f32_cache`: the same q/k/v over f32 (1.7e-7 of scale), f16
+(1.7e-4), int8 (3.6e-3) and q4 (7.6e-2) at 1000 and 300 cells. **Evidence (Qwen3-4B Q4_K_M, 12288 MiB cap, 2048 ctx, 512-token prompt, 1 rep):**
+`--kv f16` decode 49.5 to 98.3 tok/s (f32 92.8); the local-setup harness 8k/32k/64k rows 62.1/62.2/19.0 to 86.2/86.4/86.5 (the 64k row also
+includes the `plan_split` fix; 58.6 after it), 128k/256k 14.4/13.0 to 19.0/14.2. The server path is unchanged by this: `strata bench --url`
+measures 98.8 tok/s at 8k f16 against 98.3 in-process, so the earlier "server slower than direct" reading was the f16 KV format, not the server.
+**Not done:** the tiled prompt path and the gpt-oss sink split stay f32 (a packed prompt chunk keeps the generic row kernel).
 
 ## Tried and dropped (same day, Qwen3-4B Q4_K_M, 2048-token prompt, 5 reps, 12288 MiB cap; baseline prefill 3313 tok/s)
 - **Value tile staged in LDS** for the WMMA attention (transposed binary16 tile, one 16-byte LDS read per B fragment, two barriers per 16 cells):
