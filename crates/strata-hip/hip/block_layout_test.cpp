@@ -46,5 +46,7 @@ int main() {
     if (e8m0_bits(0) != 0x00400000u) return 17;
     if (e8m0_bits(127) != 0x3F800000u) return 18;
     if (e8m0_bits(1) != 0x00800000u) return 19;
+    // E8M0's 255 is NaN: a corrupt scale byte must not produce inf or NaN
+    if (e8m0_bits(0xFF) != 0u) return 20;
     return 0;
 }

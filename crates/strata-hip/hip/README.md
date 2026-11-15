@@ -38,3 +38,24 @@ live in `include/strata/kernels/validate.h` and return a stable code (not a `hip
 `HipError::Invalid` with the operation name and the code, so a failure reads
 `matvec_q8_0_rows: invalid argument: a stride does not cover its rows (code 2006)`: the operation and the class of
 bad argument are both in the message.
+
+## Non-finite values
+
+A NaN or infinity in a model is a defect, and the kernels are written so that one bad value cannot silently become
+NaN weights or a NaN layer output:
+
+- The exact `k_router` and `k_route_ds2` exclude non-finite logits from the softmax (probability 0, never a NaN weight).
+  Upstream's `native_router.cu` does the same with `-FLT_MAX`.
+- `k_attention`, `k_attention_sink` and the split-attention kernels guard the reciprocal of an empty row and use a
+  finite "no cells" sentinel (`-FLT_MAX / 2`, as upstream's `native_flash_attn.cu` does), so an empty or fully masked
+  row writes zeros.
+- MXFP4's E8M0 scale byte 255 is NaN by definition; `e8m0_bits` and the MXFP4 dequantisation map it to 0, so a corrupt
+  block adds nothing instead of overflowing a row's dot product.
+- At load, the Rust side scans every F32/F16/BF16 tensor up to 64 MiB (norms, biases, routers, sinks, small matrices)
+  and the MXFP4 scale bytes of tensors in that same limit for non-finite values, refusing the file with the tensor name
+  and the value. Larger matrices are covered by the runtime gate and the E8M0 rule instead.
+
+Two diagnostics exist for pointer hunting (both slow, both in the `STRATA_*` registry of `strata-config`):
+`STRATA_HIP_CHECK=1` reads back the gpt-oss prefill buffers and reports the first non-finite value with its index and
+the largest magnitude seen; `STRATA_HIP_POISON=1` fills every fresh device allocation with 0xFF (NaN), so a kernel that
+reads memory nobody wrote produces a visible value instead of the allocator's leftovers.

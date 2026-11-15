@@ -339,6 +339,7 @@ impl Mat {
         let data = set
             .tensor_data(name)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        check_finite_values(name, kind, data)?;
         if data.len() != total || plan.n_expert != experts {
             return Err(HipError::Invalid(format!(
                 "{name}: {} bytes for {experts} experts, the placement has {} per layer",
@@ -483,6 +484,7 @@ impl Mat {
         let data = set
             .tensor_data(name)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        check_finite_values(name, kind, data)?;
         if data.len() != per_expert * experts {
             return Err(HipError::Invalid(format!(
                 "{name}: {} bytes, expected {per_expert} x {experts}",
@@ -547,6 +549,7 @@ impl Mat {
         let data = set
             .tensor_data(name)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        check_finite_values(name, kind, data)?;
         let rb = Self::row_bytes_checked(kind, kl)?;
         if data.len() != nh * per * rb {
             return Err(HipError::Invalid(format!("{name}: {} bytes", data.len())));
@@ -1385,6 +1388,65 @@ impl Mat {
 /// The most tokens one chunk launch carries (the Q8 activation scratch of a matrix holds this many rows).
 pub(crate) const CHUNK_ROWS: usize = 16;
 
+/// The largest tensor whose values are scanned at load. Norms, biases, routers, sinks and the like are far below this;
+/// a multi-gigabyte weight matrix is not scanned (the runtime `DeviceNonFinite` gate catches a poisoned value there).
+const FINITE_SCAN_MAX: usize = 64 << 20;
+
+/// Refuses a small tensor whose values are not finite (ADR 0041/0042): a NaN or infinite norm, bias, router, sink or
+/// dense weight is a corrupt file, and catching it at load names the tensor instead of poisoning a layer later. F32,
+/// F16 and BF16 are scanned from their raw bits; MXFP4's E8M0 scale byte 0xFF is NaN by definition (the dot maps it to
+/// zero, this reports it). Quantised kinds are not dequantised here.
+///
+/// # Errors
+/// [`HipError::Invalid`] naming the tensor, the index and the value.
+pub(crate) fn check_finite_values(name: &str, kind: GgmlType, data: &[u8]) -> Result<(), HipError> {
+    if data.len() > FINITE_SCAN_MAX {
+        return Ok(());
+    }
+    let bad = |i: usize, what: &str| {
+        Err(HipError::Invalid(format!(
+            "{name}: {what} at value {i} of {} (a corrupt weight file)",
+            data.len()
+        )))
+    };
+    match kind {
+        GgmlType::F32 => {
+            for (i, c) in data.as_chunks::<4>().0.iter().enumerate() {
+                let v = f32::from_le_bytes(*c);
+                if !v.is_finite() {
+                    return bad(i, &format!("non-finite value {v}"));
+                }
+            }
+        }
+        GgmlType::F16 => {
+            for (i, c) in data.as_chunks::<2>().0.iter().enumerate() {
+                let b = u16::from_le_bytes(*c);
+                if (b & 0x7C00) == 0x7C00 {
+                    return bad(i, "an infinite or NaN f16 whose exponent is all ones");
+                }
+            }
+        }
+        GgmlType::Bf16 => {
+            for (i, c) in data.as_chunks::<2>().0.iter().enumerate() {
+                let b = u16::from_le_bytes(*c);
+                if (b & 0x7F80) == 0x7F80 {
+                    return bad(i, "an infinite or NaN bf16 whose exponent is all ones");
+                }
+            }
+        }
+        GgmlType::Mxfp4 => {
+            // a block is one E8M0 scale byte and 16 bytes of nibbles
+            for (i, c) in data.as_chunks::<17>().0.iter().enumerate() {
+                if c[0] == 0xFF {
+                    return bad(i, "an E8M0 scale of 0xFF, which is NaN");
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Converts a one-dimensional f32/F16/BF16 tensor to host f32 (the CPU engine's `f32_tensor`).
 pub(crate) fn f32_vec(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, HipError> {
     let info = set
@@ -1402,6 +1464,12 @@ pub(crate) fn f32_vec(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, H
     let mut out = vec![0f32; n];
     dequantize_row(info.ty, data, &mut out)
         .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+    if let Some(i) = out.iter().position(|v| !v.is_finite()) {
+        return Err(HipError::Invalid(format!(
+            "{name}: non-finite value {} at {i} of {n} (a corrupt weight file)",
+            out[i]
+        )));
+    }
     Ok(out)
 }
 
@@ -1574,6 +1642,41 @@ mod tests {
         let e = Mat::tensor_bytes(GgmlType::F32, 4, usize::MAX / 2, 1)
             .expect_err("the byte count overflows");
         assert!(e.to_string().contains("overflow"), "{e}");
+    }
+
+    #[test]
+    fn a_non_finite_weight_value_is_refused_at_load() {
+        let nan = f32::NAN.to_le_bytes();
+        let e = check_finite_values("blk.0.attn_norm.weight", GgmlType::F32, &nan)
+            .expect_err("a NaN norm is a corrupt file");
+        let text = e.to_string();
+        assert!(
+            text.contains("blk.0.attn_norm.weight") && text.contains("non-finite"),
+            "{text}"
+        );
+        assert!(check_finite_values("x", GgmlType::F32, &1.0f32.to_le_bytes()).is_ok());
+
+        // f16: inf (0x7C00) and NaN (0x7E00) share the all-ones exponent
+        assert!(check_finite_values("x", GgmlType::F16, &0x7C00u16.to_le_bytes()).is_err());
+        assert!(check_finite_values("x", GgmlType::F16, &0x7E00u16.to_le_bytes()).is_err());
+        assert!(check_finite_values("x", GgmlType::F16, &0x3C00u16.to_le_bytes()).is_ok());
+        // bf16
+        assert!(check_finite_values("x", GgmlType::Bf16, &0x7F80u16.to_le_bytes()).is_err());
+        assert!(check_finite_values("x", GgmlType::Bf16, &0x3F80u16.to_le_bytes()).is_ok());
+
+        // MXFP4: the E8M0 scale byte 0xFF is NaN by definition
+        let mut block = vec![0u8; 17];
+        block[0] = 0xFF;
+        assert!(check_finite_values("x", GgmlType::Mxfp4, &block).is_err());
+        block[0] = 127;
+        assert!(check_finite_values("x", GgmlType::Mxfp4, &block).is_ok());
+    }
+
+    #[test]
+    fn a_large_tensor_is_not_scanned_at_load() {
+        // the documented limit: a multi-GB matrix is left to the runtime device gate
+        let big = vec![0xFFu8; FINITE_SCAN_MAX + 4];
+        assert!(check_finite_values("big", GgmlType::F32, &big).is_ok());
     }
 
     #[test]

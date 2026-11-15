@@ -14,6 +14,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1415,7 +1416,8 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
         for (int i = 8 * ng; i < n_pos; ++i) {
             sum += double(sc[i]);
         }
-        inv_sum = float(1.0 / sum);
+        // no cells at all (an empty row) leaves sum == 0: the reciprocal would make the value sum 0 * inf = NaN
+        inv_sum = sum > 0.0 ? float(1.0 / sum) : 0.0f;
     }
     __syncthreads();
     for (int k = t; k < n_pos; k += nt) {
@@ -1736,12 +1738,16 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
     __shared__ float red[256];
     if (sigmoid != 0) {
         for (int i = t; i < n; i += blockDim.x) {
-            probs[i] = 1.0f / (1.0f + expf(-logits[i]));
+            const float v = logits[i];
+            probs[i] = isfinite(v) ? 1.0f / (1.0f + expf(-v)) : 0.0f;
         }
     } else {
         float m = -INFINITY;
         for (int i = t; i < n; i += blockDim.x) {
-            m = fmaxf(m, logits[i]);
+            const float v = logits[i];
+            if (isfinite(v)) {
+                m = fmaxf(m, v);
+            }
         }
         red[t] = m;
         __syncthreads();
@@ -1755,7 +1761,7 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
         __syncthreads();
         float sum = 0.0f;
         for (int i = t; i < n; i += blockDim.x) {
-            const float e = expf(logits[i] - mx);
+            const float e = isfinite(logits[i]) ? expf(logits[i] - mx) : 0.0f;
             probs[i] = e;
             sum += e;
         }
@@ -1767,7 +1773,7 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
             }
             __syncthreads();
         }
-        const float inv = 1.0f / red[0];
+        const float inv = red[0] > 0.0f ? 1.0f / red[0] : 0.0f;
         __syncthreads();
         for (int i = t; i < n; i += blockDim.x) {
             probs[i] *= inv;
@@ -1828,11 +1834,17 @@ __global__ void k_route_ds2(const float* logits_all, const float* bias, int n, i
         float bv = -INFINITY;
         bool found = false;
         for (int i = 0; i < n; ++i) {
-            if (!found || sel[i] > bv) {
+            const float sv = sel[i];
+            if (!isfinite(sv)) continue;
+            if (!found || sv > bv) {
                 bi = i;
-                bv = sel[i];
+                bv = sv;
                 found = true;
             }
+        }
+        if (!found) {
+            bi = 0;   // every score non-finite: expert 0 with weight 0, never a NaN weight
+            bv = 0.0f;
         }
         ids[r] = bi;
         wts[r] = probs[bi];
@@ -2233,7 +2245,9 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
         }
         __syncthreads();
     }
-    const float inv = 1.0f / (red[0] + expf(sink - mx));
+    const float total = red[0] + expf(sink - mx);
+    // a row with no cells and no finite sink term leaves total == 0: 0 * inf would be NaN
+    const float inv = total > 0.0f ? 1.0f / total : 0.0f;
     // V: `lanes` float4 lanes per cell, `groups` thread groups each summing a strided share of the cells
     const int groups = nt / lanes;
     const int l = t % lanes;
@@ -2281,6 +2295,9 @@ __global__ void k_attention_sink(const float* q_all, const float* kc, const floa
 // `[(row * n_head + head) * stride + chunk * (hd + 2)]`); k_attn_split_merge combines the chunks (and the sink logit, when given) and applies the
 // optional sigmoid output gate. Same maths as k_attention_sink / k_attention, in a different float order; f32 caches without a ring.
 #define ATT_CH 256
+// The maximum of a chunk with no cells: finite, so the merge's expf(max - mx) stays 0 instead of NaN when every chunk of
+// a row is empty (upstream's native_flash_attn uses the same finite sentinel).
+#define kNoCells (-FLT_MAX / 2.0f)
 __global__ void k_attn_split_part(const float* q_all, const float* kc, const float* vc, int n_pos0, int n_head, int nkv, int hd,
                                   float* part, int stride, int n_swa, float attn_scale) {
     const int h = blockIdx.x;
@@ -2300,7 +2317,8 @@ __global__ void k_attn_split_part(const float* q_all, const float* kc, const flo
             pout[d] = 0.0f;
         }
         if (t == 0) {
-            pout[hd] = -INFINITY;
+            // a finite "no cells" maximum: the merge's expf(-inf - (-inf)) would be NaN
+            pout[hd] = kNoCells;
             pout[hd + 1] = 0.0f;
         }
         return;
@@ -2391,7 +2409,8 @@ __global__ void k_attn_split_part(const float* q_all, const float* kc, const flo
         reinterpret_cast<float4*>(pout)[l] = tot;
     }
     if (t == 0) {
-        pout[hd] = mx;
+        // a row whose whole chunk was masked has no maximum: the finite sentinel keeps the merge finite
+        pout[hd] = mx == -INFINITY ? kNoCells : mx;
         pout[hd + 1] = total;
     }
 }
@@ -2548,7 +2567,8 @@ __global__ void k_attn_tile_part(const float* q_all, const float* kc, const floa
                     for (int w = 0; w < nw; ++w) {
                         total += wred[qv * 8 + w];
                     }
-                    pout[hd] = mx[qv];
+                    // a row whose whole chunk was masked has no maximum: the finite sentinel keeps the merge finite
+                    pout[hd] = mx[qv] == -INFINITY ? kNoCells : mx[qv];
                     pout[hd + 1] = total;
                 }
             }
@@ -2708,7 +2728,7 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
         if (j < nr) {
             const int h = kvh * G + t % G;
             float* pout = part + (size_t(r0 + j) * n_head + h) * size_t(stride) + size_t(c) * size_t(hd + 2);
-            pout[hd] = mrow[t];
+            pout[hd] = mrow[t] == -INFINITY ? kNoCells : mrow[t];
             pout[hd + 1] = srow[t];
         }
     }
@@ -2882,7 +2902,8 @@ __global__ void k_attn_split_merge(const float* part, const float* sinks, const 
     const int c0 = lo / ATT_CH;
     const int n_chunk = (n_cells - 1) / ATT_CH + 1;  // chunks c0 .. n_chunk - 1 hold the row's cells
     const float* base = part + (size_t(row) * n_head + h) * size_t(stride);
-    float mx = sinks != nullptr ? sinks[h] : -INFINITY;
+    // the no-sink, no-cell case starts from the finite sentinel so every expf below is 0, not NaN
+    float mx = sinks != nullptr ? sinks[h] : kNoCells;
     for (int c = c0; c < n_chunk; ++c) {
         mx = fmaxf(mx, base[size_t(c) * (hd + 2) + hd]);
     }
@@ -2891,7 +2912,8 @@ __global__ void k_attn_split_merge(const float* part, const float* sinks, const 
         const float* pc = base + size_t(c) * (hd + 2);
         total += pc[hd + 1] * expf(pc[hd] - mx);
     }
-    const float inv = 1.0f / total;
+    // an empty row (no cells, no sink) leaves total == 0: 0 * inf would be NaN
+    const float inv = total > 0.0f ? 1.0f / total : 0.0f;
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float acc = 0.0f;
         for (int c = c0; c < n_chunk; ++c) {
@@ -2923,10 +2945,14 @@ __global__ void k_router(const float* logits_all, int n, int k, int norm, float*
     __shared__ int32_t sel_id[64];
     __shared__ float shared_max;
     __shared__ float shared_scale;
-    // max
+    // max over the finite logits: a NaN or +inf logit (a poisoned row, or an overflow) must not make every probability
+    // NaN, which used to become NaN expert weights and a NaN layer output
     float m = -INFINITY;
     for (int i = t; i < n; i += 256) {
-        m = fmaxf(m, logits[i]);
+        const float v = logits[i];
+        if (isfinite(v)) {
+            m = fmaxf(m, v);
+        }
     }
     red[t] = m;
     __syncthreads();
@@ -2944,8 +2970,9 @@ __global__ void k_router(const float* logits_all, int n, int k, int norm, float*
     // exponentials: full 8-groups use the ggml polynomial, the tail libm
     const int n8 = n / 8 * 8;
     for (int i = t; i < n; i += 256) {
-        const float xv = fadd(logits[i], -max);
-        probs[i] = i < n8 ? expf_ggml(xv) : expf_libm(xv);
+        const float lv = logits[i];
+        const float xv = fadd(lv, -max);
+        probs[i] = isfinite(lv) ? (i < n8 ? expf_ggml(xv) : expf_libm(xv)) : 0.0f;
     }
     __syncthreads();
     if (t == 0) {
@@ -2959,7 +2986,8 @@ __global__ void k_router(const float* logits_all, int n, int k, int norm, float*
         for (; i < n; ++i) {
             sum += double(probs[i]);
         }
-        shared_scale = float(1.0 / sum);
+        // every logit non-finite: all probabilities are 0 (the selection then picks the lowest indices with weight 0)
+        shared_scale = sum > 0.0 ? float(1.0 / sum) : 0.0f;
     }
     __syncthreads();
     const float scale = shared_scale;
@@ -2997,8 +3025,9 @@ __global__ void k_router(const float* logits_all, int n, int k, int norm, float*
             __syncthreads();
         }
         if (t == 0) {
-            sel_id[s] = redi[0];
-            sel[s] = probs[redi[0]];
+            // `redi[0]` is -1 only when no thread held an entry (impossible for n >= 1, guarded here anyway)
+            sel_id[s] = redi[0] >= 0 ? redi[0] : 0;
+            sel[s] = redi[0] >= 0 ? probs[redi[0]] : 0.0f;
         }
         __syncthreads();
     }
@@ -4235,7 +4264,9 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
                 s2 += int(q8[j + 16]) * int(kv[blk[1 + j] >> 4]);
             }
             const unsigned e = blk[0];
-            const float eh = __uint_as_float(e < 2 ? (0x00200000u << e) : ((e - 1u) << 23));
+            // E8M0's 255 is NaN: a corrupt scale contributes 0 instead of overflowing the dot to inf
+            const float eh = e == 0xFFu ? 0.0f
+                                        : __uint_as_float(e < 2 ? (0x00200000u << e) : ((e - 1u) << 23));
             t = fmul(fmul(f16_to_f32(xd[b]), eh), float(s1 + s2));
         } else if (ty == 40) {
             const int8_t* q8 = xq + b * 32;
@@ -4519,6 +4550,13 @@ int strata_hip_malloc(void** p, size_t bytes) {
 }
 
 int strata_hip_free(void* p) { return int(hipFree(p)); }
+
+// Diagnostic fill (STRATA_HIP_POISON in `Hip::alloc`): a byte pattern over a fresh allocation, so a read of memory
+// that was never written is visible instead of being whatever the allocator held.
+int strata_hip_memset(void* p, int value, size_t bytes, void* stream) {
+    STRATA_REQUIRE(p != nullptr, val::kNull);
+    return int(hipMemsetAsync(p, value, bytes, reinterpret_cast<hipStream_t>(stream)));
+}
 
 // Pinned host memory the device can read directly (zero copy): `*p` is a pointer valid on the host and, on this unified
 // address space, on the device. Used for expert weights that do not fit the card.
@@ -5157,7 +5195,7 @@ int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc,
 int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, const float* sinks, int n_pos0, int n_head, int nkv,
                               int hd, float* scores, int score_stride, float* out, int rows, int n_swa, float attn_scale, int kmode, int vmode,
                               const float* kscale, const float* vscale, void* stream) {
-    STRATA_REQUIRE(q != nullptr && kc != nullptr && vc != nullptr && scores != nullptr && out != nullptr, val::kNull);
+    STRATA_REQUIRE(q != nullptr && kc != nullptr && vc != nullptr && sinks != nullptr && scores != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_head) && val::positive(nkv), val::kPositive);
     STRATA_REQUIRE(n_head % nkv == 0, val::kShape);
     STRATA_REQUIRE(n_pos0 >= 0 && n_swa >= 0, val::kNonNegative);

@@ -277,6 +277,7 @@ __device__ __forceinline__ int get_int_b1(const void* x, const int& i32) {
     return int(x8[4 * i32 + 0]) | (int(x8[4 * i32 + 1]) << 8) | (int(x8[4 * i32 + 2]) << 16) | (int(x8[4 * i32 + 3]) << 24);
 }
 __device__ __forceinline__ float e8m0_to_fp32(uint8_t x) {
+    // E8M0's 255 is NaN (a corrupt scale): map it to zero so one bad block adds nothing instead of inf/NaN
     return __uint_as_float(strata::kernels::layout::e8m0_bits(x));
 }
 __device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,

@@ -122,6 +122,148 @@ fn the_q8k_quantiser_and_every_k_quant_matvec_are_the_cpu_engines_bit_for_bit() 
     eprintln!("{checks} (kind, shape) matvecs bit-identical to the CPU engine");
 }
 
+// covers S11-R012: a poisoned row (NaN or +inf logit) must not become NaN expert weights
+#[test]
+fn a_router_row_with_non_finite_logits_still_gives_finite_weights() {
+    let Some(hip) = hip_or_skip() else { return };
+    let n = 16;
+    for bad in [
+        // a NaN among finite logits
+        vec![
+            0.1f32,
+            0.2,
+            f32::NAN,
+            0.4,
+            0.5,
+            0.6,
+            0.7,
+            0.8,
+            0.9,
+            1.0,
+            1.1,
+            1.2,
+            1.3,
+            1.4,
+            1.5,
+            1.6,
+        ],
+        // a +inf logit: the softmax max is finite, the inf entry must get probability 0
+        vec![
+            0.1f32,
+            0.2,
+            f32::INFINITY,
+            0.4,
+            0.5,
+            0.6,
+            0.7,
+            0.8,
+            0.9,
+            1.0,
+            1.1,
+            1.2,
+            1.3,
+            1.4,
+            1.5,
+            1.6,
+        ],
+        // a -inf logit is a normal zero-probability entry
+        vec![
+            0.1f32,
+            0.2,
+            f32::NEG_INFINITY,
+            0.4,
+            0.5,
+            0.6,
+            0.7,
+            0.8,
+            0.9,
+            1.0,
+            1.1,
+            1.2,
+            1.3,
+            1.4,
+            1.5,
+            1.6,
+        ],
+        // every logit non-finite: the selection must still be in range with zero weights
+        vec![f32::NAN; 16],
+    ] {
+        let lb = hip.buffer(&f32_bytes(&bad)).unwrap();
+        let (p, i, w) = (
+            hip.alloc(n * 4).unwrap(),
+            hip.alloc(4 * 4).unwrap(),
+            hip.alloc(4 * 4).unwrap(),
+        );
+        hip.router(&lb, n, 4, true, &p, &i, &w).unwrap();
+        let probs = hip.download_f32(&p, n).unwrap();
+        let ids = hip.download_i32(&i, 4).unwrap();
+        let wts = hip.download_f32(&w, 4).unwrap();
+        assert!(probs.iter().all(|v| v.is_finite()), "probs {probs:?}");
+        assert!(wts.iter().all(|v| v.is_finite()), "wts {wts:?}");
+        assert!(
+            ids.iter().all(|&e| (0..n as i32).contains(&e)),
+            "ids {ids:?}"
+        );
+        if bad.iter().all(|v| !v.is_finite()) {
+            assert!(
+                wts.iter().all(|&v| v == 0.0),
+                "an all-poisoned row has zero weights: {wts:?}"
+            );
+        }
+        // a non-finite entry never receives probability mass
+        for (at, &v) in bad.iter().enumerate() {
+            if !v.is_finite() {
+                assert_eq!(probs[at], 0.0, "entry {at} of {bad:?}");
+            }
+        }
+    }
+}
+
+// covers S11-R012: the DeepSeek router (sigmoid and softmax arms) takes the same view of a poisoned row
+#[test]
+fn a_deepseek_router_row_with_non_finite_logits_still_gives_finite_weights() {
+    let Some(hip) = hip_or_skip() else { return };
+    let n = 16;
+    for sigmoid in [false, true] {
+        for bad in [
+            vec![
+                0.1f32,
+                0.2,
+                f32::NAN,
+                0.4,
+                0.5,
+                0.6,
+                0.7,
+                0.8,
+                0.9,
+                1.0,
+                1.1,
+                1.2,
+                1.3,
+                1.4,
+                1.5,
+                1.6,
+            ],
+            vec![f32::NAN; 16],
+        ] {
+            let lb = hip.buffer(&f32_bytes(&bad)).unwrap();
+            let (i, w) = (hip.alloc(4 * 4).unwrap(), hip.alloc(4 * 4).unwrap());
+            hip.route_ds2(&lb, None, n, 4, sigmoid, (0, 0), true, 1.0, &i, &w, 1)
+                .unwrap();
+            let ids = hip.download_i32(&i, 4).unwrap();
+            let wts = hip.download_f32(&w, 4).unwrap();
+            assert!(
+                wts.iter().all(|v| v.is_finite()),
+                "sigmoid={sigmoid} wts {wts:?}"
+            );
+            assert!(
+                ids.iter().all(|&e| (0..n as i32).contains(&e)),
+                "ids {ids:?}"
+            );
+        }
+    }
+}
+
 // covers S11-R013
 #[test]
 fn the_parallel_router_is_the_cpu_softmax_and_top_k() {

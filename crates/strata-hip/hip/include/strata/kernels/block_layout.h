@@ -228,8 +228,9 @@ __host__ __device__ inline int iq4_xs_scale(std::uint8_t scales_l, std::uint16_t
 }
 
 /// MXFP4: the 32-bit float bits of an E8M0 scale byte (llama.cpp's `e8m0_to_fp32`; 0 is the subnormal 2^-126).
+/// E8M0's 255 is NaN (OCP MX, and never produced by a valid quantiser): a corrupt scale must contribute 0, not inf/NaN.
 __host__ __device__ inline std::uint32_t e8m0_bits(std::uint8_t x) {
-    return x == 0 ? 0x00400000u : static_cast<std::uint32_t>(x) << 23;
+    return x == 0xFF ? 0u : (x == 0 ? 0x00400000u : static_cast<std::uint32_t>(x) << 23);
 }
 
 } // namespace strata::kernels::layout
