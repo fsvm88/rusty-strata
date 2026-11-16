@@ -182,6 +182,7 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             spec_adaptive: false,
             mtp_tuning: Default::default(),
             before_load: &[],
+            lazy: false,
         };
         Some(
             strata_server::device::choose(&req, Probe::Real)

@@ -56,6 +56,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: hook,
+        lazy: false,
     }
 }
 

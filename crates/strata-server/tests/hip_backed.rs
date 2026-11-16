@@ -926,6 +926,7 @@ fn auto_chooses_the_hip_engine_first_when_a_device_opens() {
         expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: &hook,
+        lazy: false,
     };
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {
@@ -942,4 +943,66 @@ fn auto_chooses_the_hip_engine_first_when_a_device_opens() {
         }
         Err(r) => panic!("auto never refuses to start: {r}"),
     }
+}
+
+// covers S13-R005
+#[test]
+fn lazy_load_starts_the_hip_engine_unloaded_and_the_first_request_loads_it() {
+    use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, choose};
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), Family::Qwen3Moe, 71);
+    let marker = dir.path().join("hook-ran");
+    let hook = vec!["touch".to_owned(), marker.display().to_string()];
+    let req = DeviceRequest {
+        kind: DeviceKind::Hip,
+        path: &path,
+        name: "m",
+        context: 64,
+        vram_reserve_mib: 700,
+        vram_budget_mib: None,
+        lookup_draft: 0,
+        mtp_path: None,
+        kv: KvFormat::F32,
+        rope_scaling: false,
+        rope_args: Default::default(),
+        gumbel: false,
+        expert_cache_mib: None,
+        kv_resident: None,
+        mtp_draft_vocab: None,
+        spec_adaptive: false,
+        expert_adapt_every: None,
+        expert_adapt_max_swaps: None,
+        expert_profile_save: None,
+        expert_profile_save_every: None,
+        expert_profile: None,
+        expert_segment_mib: None,
+        mtp_tuning: Default::default(),
+        before_load: &hook,
+        lazy: true,
+    };
+    let Ok(Choice::Device { engine, .. }) = choose(&req, Probe::Real) else {
+        panic!("the lazy HIP choice must build an engine");
+    };
+    assert!(!engine.is_loaded(), "lazy_load: no device load at start");
+    assert!(
+        !marker.exists(),
+        "lazy_load: before_load waits for the load"
+    );
+    let cpu =
+        strata_server::cpu::CpuEngine::open_lazy(&path, "cpu-synthetic", 64).expect("cpu engine");
+    let r = request_default(vec![5, 17, 3, 90], 6);
+    let (got, _) = run(engine.as_ref(), &r);
+    assert!(engine.is_loaded(), "the first request loads the model");
+    assert!(marker.exists(), "before_load ran at the first load");
+    assert_eq!(
+        got,
+        run(&cpu, &r).0,
+        "text after a lazy load matches the CPU engine"
+    );
+    assert!(engine.unload());
+    assert!(!engine.is_loaded());
 }

@@ -711,32 +711,12 @@ impl Loaded {
             .host_expert_cache_enabled()
     }
 
-    #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
-    #[allow(clippy::too_many_arguments)]
-    fn open(
-        path: &Path,
-        context: usize,
-        reserve_bytes: u64,
-        cap_bytes: Option<u64>,
-        expert_vram: Option<u64>,
-        kv_resident: Option<usize>,
-        kv_format: KvFormat,
-        rope: Option<strata_engine::rope::RopeScalingArgs>,
-        route_counts: bool,
-        profile: Option<Arc<strata_engine::expert_plan::Profile>>,
-        segment_mib: Option<u64>,
-        fast: bool,
-    ) -> Result<Self, HipLoadError> {
-        let set = Box::new(
-            GgufSet::open(path)
-                .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?,
-        );
-        set.check_complete()
-            .map_err(|e| HipLoadError::Failed(e.to_string()))?;
-        let arch = Arch::from_gguf(&set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
+    /// The checks that need only the file's header: a known architecture the HIP engine runs, and no Hadamard fold.
+    fn check_supported(set: &GgufSet) -> Result<Arch, HipLoadError> {
+        let arch = Arch::from_gguf(set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
         let family = MoeFamily::from_arch(arch);
         // Hadamard-folded weights (Ternary Bonsai) read a transformed activation that only the CPU engine applies
-        if strata_engine::hadamard::is_folded(&set) {
+        if strata_engine::hadamard::is_folded(set) {
             return Err(HipLoadError::Unsupported(
                 "Hadamard-folded weights (prism.hadamard.*) run on the CPU engine only".into(),
             ));
@@ -763,6 +743,33 @@ impl Loaded {
                 arch.name()
             )));
         }
+        Ok(arch)
+    }
+
+    #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        path: &Path,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+        expert_vram: Option<u64>,
+        kv_resident: Option<usize>,
+        kv_format: KvFormat,
+        rope: Option<strata_engine::rope::RopeScalingArgs>,
+        route_counts: bool,
+        profile: Option<Arc<strata_engine::expert_plan::Profile>>,
+        segment_mib: Option<u64>,
+        fast: bool,
+    ) -> Result<Self, HipLoadError> {
+        let set = Box::new(
+            GgufSet::open(path)
+                .map_err(|e| HipLoadError::Failed(format!("{}: {e}", path.display())))?,
+        );
+        set.check_complete()
+            .map_err(|e| HipLoadError::Failed(e.to_string()))?;
+        let arch = Self::check_supported(&set)?;
+        let family = MoeFamily::from_arch(arch);
         let hip = Hip::open().map_err(|e| match e {
             strata_hip::HipError::Missing => HipLoadError::NoDevice,
             other => HipLoadError::Failed(other.to_string()),
@@ -957,6 +964,8 @@ pub struct HipEngine {
     expert_pass_micros: AtomicU64,
     /// Set once a pass failed: no further pass runs on this engine (the model is reloaded fresh after the failure).
     adapt_disabled: AtomicBool,
+    /// The `lifecycle.before_load` program, run before every load of the model (S13-R006); empty runs nothing.
+    before_load: Vec<String>,
 }
 
 /// Prompt tokens read per `prefill` call, so a cancel is seen between pieces.
@@ -1146,6 +1155,69 @@ impl HipEngine {
         rope: Option<strata_engine::rope::RopeScalingArgs>,
         tier: HipTier,
     ) -> Result<Self, HipLoadError> {
+        Self::open_tiered_with(
+            path,
+            name,
+            context,
+            reserve_bytes,
+            cap_bytes,
+            expert_vram,
+            kv_resident,
+            kv_format,
+            rope,
+            tier,
+            false,
+        )
+    }
+
+    /// As [`Self::open_tiered`], but the model is not loaded onto the device: the engine starts unloaded and the first
+    /// request (or `load`) loads it (`lifecycle.lazy_load`, S13-R005). The header checks (architecture, device present)
+    /// still run here, so a file or machine the engine cannot use is refused at start, as on an eager open.
+    ///
+    /// # Errors
+    /// As [`Self::open_tiered`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_tiered_lazy(
+        path: &Path,
+        name: &str,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+        expert_vram: Option<u64>,
+        kv_resident: Option<usize>,
+        kv_format: KvFormat,
+        rope: Option<strata_engine::rope::RopeScalingArgs>,
+        tier: HipTier,
+    ) -> Result<Self, HipLoadError> {
+        Self::open_tiered_with(
+            path,
+            name,
+            context,
+            reserve_bytes,
+            cap_bytes,
+            expert_vram,
+            kv_resident,
+            kv_format,
+            rope,
+            tier,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_tiered_with(
+        path: &Path,
+        name: &str,
+        context: usize,
+        reserve_bytes: u64,
+        cap_bytes: Option<u64>,
+        expert_vram: Option<u64>,
+        kv_resident: Option<usize>,
+        kv_format: KvFormat,
+        rope: Option<strata_engine::rope::RopeScalingArgs>,
+        tier: HipTier,
+        lazy: bool,
+    ) -> Result<Self, HipLoadError> {
         if tier.profile_save_every.is_some() && tier.profile_save.is_none() {
             return Err(HipLoadError::Unsupported(
                 "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the \
@@ -1188,22 +1260,36 @@ impl HipEngine {
             ChatTemplate::from_gguf(&set).map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let special = SpecialTokens::from_gguf(&set, &tok)
             .map_err(|e| HipLoadError::Failed(e.to_string()))?;
-        drop(set);
-        let loaded = Arc::new(Loaded::open(
-            path,
-            context,
-            reserve_bytes,
-            cap_bytes,
-            expert_vram,
-            kv_resident,
-            kv_format,
-            rope,
-            tier.counts(),
-            tier.profile.clone(),
-            tier.segment_mib,
-            tier.fast,
-        )?);
-        if loaded.host_expert_cache_enabled() {
+        let loaded = if lazy {
+            // the load itself waits for the first request, but what it would refuse for is checked now
+            Loaded::check_supported(&set)?;
+            Hip::open().map_err(|e| match e {
+                strata_hip::HipError::Missing => HipLoadError::NoDevice,
+                other => HipLoadError::Failed(other.to_string()),
+            })?;
+            drop(set);
+            None
+        } else {
+            drop(set);
+            Some(Arc::new(Loaded::open(
+                path,
+                context,
+                reserve_bytes,
+                cap_bytes,
+                expert_vram,
+                kv_resident,
+                kv_format,
+                rope,
+                tier.counts(),
+                tier.profile.clone(),
+                tier.segment_mib,
+                tier.fast,
+            )?))
+        };
+        if loaded
+            .as_ref()
+            .is_some_and(|l| l.host_expert_cache_enabled())
+        {
             // The cold experts are staged from the file by the host LRU, so the pinned-home swap pass would have
             // nothing to swap from.
             tier.adapt_every = None;
@@ -1215,7 +1301,7 @@ impl HipEngine {
         Ok(Self {
             tok,
             template,
-            model: Mutex::new(Some(loaded)),
+            model: Mutex::new(loaded),
             name: name.to_owned(),
             file: path.to_owned(),
             path: path.display().to_string(),
@@ -1239,8 +1325,17 @@ impl HipEngine {
             expert_swaps: AtomicU64::new(0),
             expert_pass_micros: AtomicU64::new(0),
             adapt_disabled: AtomicBool::new(false),
+            before_load: Vec::new(),
             tier,
         })
+    }
+
+    /// Sets the `lifecycle.before_load` program (S13-R006): [`Engine::load`] runs it before each device load. The first
+    /// load of an eager open has already happened, so the caller runs the hook itself for that one.
+    #[must_use]
+    pub fn with_before_load(mut self, argv: Vec<String>) -> Self {
+        self.before_load = argv;
+        self
     }
 
     /// A one-line report for `strata serve`.
@@ -1796,6 +1891,13 @@ impl Engine for HipEngine {
         if self.is_loaded() {
             return Ok(());
         }
+        if !self.before_load.is_empty() {
+            let out = crate::hook::run(&self.before_load, std::time::Duration::from_secs(120))
+                .map_err(EngineError::Failed)?;
+            if !out.trim().is_empty() {
+                tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
+            }
+        }
         let _load =
             tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
         let began = std::time::Instant::now();
@@ -1817,6 +1919,14 @@ impl Engine for HipEngine {
             self.tier.fast,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
+        if self.tier.adapt_every.is_some() && loaded.host_expert_cache_enabled() {
+            // as at an eager open: the cold experts are staged from the file, so the swap pass has nothing to swap from
+            self.adapt_disabled.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                target: "strata::engine",
+                "host expert cache is on: the adaptive device tier is disabled"
+            );
+        }
         tracing::info!(target: "strata::load", model = %self.name, device = "hip",
             seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
         *self

@@ -805,6 +805,50 @@ fn unload_frees_the_device_stack_and_a_request_builds_it_again() {
     assert_eq!(ids.len(), 4);
 }
 
+// covers S13-R005
+#[test]
+fn lazy_open_starts_unloaded_and_the_first_request_builds_the_device_stack() {
+    if !device_or_skip("lazy_open_starts_unloaded_and_the_first_request_builds_the_device_stack") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_model(dir.path());
+    let marker = dir.path().join("hook-ran");
+    let hook = vec!["touch".to_owned(), marker.display().to_string()];
+    let eager = device(&path, 256, Split::Refuse, 0).unwrap();
+    let gpu = GpuBackedEngine::open_lazy(
+        &path,
+        "m",
+        256,
+        GpuOptions {
+            split: Split::Refuse,
+            reserve_bytes: 0,
+            cap_bytes: None,
+            gumbel: false,
+            spec_draft: 0,
+            expert_cache_bytes: None,
+            mtp_path: None,
+            kv_resident: None,
+            mtp_draft_vocab: None,
+            spec_adaptive: false,
+            expert_adapt_every: None,
+            expert_adapt_max_swaps: 8,
+            expert_profile_save: None,
+            expert_profile_save_every: None,
+            mtp_tuning: Default::default(),
+        },
+        &hook,
+    )
+    .unwrap();
+    assert!(!gpu.is_loaded(), "lazy_load: no device load at start");
+    assert!(!marker.exists(), "before_load waits for the load");
+    let (want, _) = generate(&eager, &request(PROMPT.to_vec(), 4, 0.0, 1));
+    let (got, _) = generate(&gpu, &request(PROMPT.to_vec(), 4, 0.0, 1));
+    assert!(gpu.is_loaded());
+    assert!(marker.exists(), "before_load ran at the first load");
+    assert_eq!(got, want);
+}
+
 // covers S08-R016
 #[test]
 fn a_resize_while_unloaded_is_applied_at_the_next_load() {
@@ -1049,6 +1093,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
         expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: &hook,
+        lazy: false,
     };
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {
@@ -1147,6 +1192,7 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
         expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: &hook,
+        lazy: false,
     };
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {
@@ -1245,6 +1291,7 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
         expert_segment_mib: None,
         mtp_tuning: Default::default(),
         before_load: &hook,
+        lazy: false,
     };
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {

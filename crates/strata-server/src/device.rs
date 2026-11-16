@@ -200,8 +200,13 @@ pub struct DeviceRequest<'a> {
     pub spec_adaptive: bool,
     /// The upstream sampled/MTP tuning switches (S06 Part B): draft-only.
     pub mtp_tuning: strata_engine::mtp::MtpTuning,
-    /// The `lifecycle.before_load` program, run before the device is probed (S13-R006).
+    /// The `lifecycle.before_load` program, run before the device is probed (S13-R006), or at the first load when
+    /// `lazy` is set.
     pub before_load: &'a [String],
+    /// `lifecycle.lazy_load` (S13-R005): build the engine unloaded, so the first request (or `POST /load`) puts the
+    /// model on the device. What the load would refuse for is still checked here where the backend can do so without
+    /// loading (HIP: architecture and device; wgpu: adapter and header).
+    pub lazy: bool,
 }
 
 /// What was chosen. `Cpu` carries the reason the device was not used (`auto` only; `None` for `cpu`).
@@ -398,7 +403,12 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                 }
             },
         };
-        let engine = crate::gpu::GpuBackedEngine::open(
+        let open = if req.lazy {
+            crate::gpu::GpuBackedEngine::open_lazy
+        } else {
+            crate::gpu::GpuBackedEngine::open
+        };
+        let engine = open(
             req.path,
             req.name,
             req.context,
@@ -539,12 +549,17 @@ fn hip_attempt(
         return Err(Refusal::NoHipDevice);
     }
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
-    if !req.before_load.is_empty() {
+    if !req.before_load.is_empty() && !req.lazy {
         crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
             .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
         hook_ran.set(true);
     }
-    let engine = crate::hip::HipEngine::open_tiered(
+    let open = if req.lazy {
+        crate::hip::HipEngine::open_tiered_lazy
+    } else {
+        crate::hip::HipEngine::open_tiered
+    };
+    let engine = open(
         req.path,
         req.name,
         req.context,
@@ -557,14 +572,15 @@ fn hip_attempt(
         tier,
     )
     .map(|e| {
-        e.with_options(crate::hip::HipOptions {
-            gumbel: req.gumbel,
-            spec_draft: req.lookup_draft,
-            spec_adaptive: req.spec_adaptive,
-            mtp_tuning: req.mtp_tuning,
-            mtp_path: req.mtp_path.map(Path::to_path_buf),
-            mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
-        })
+        e.with_before_load(req.before_load.to_vec())
+            .with_options(crate::hip::HipOptions {
+                gumbel: req.gumbel,
+                spec_draft: req.lookup_draft,
+                spec_adaptive: req.spec_adaptive,
+                mtp_tuning: req.mtp_tuning,
+                mtp_path: req.mtp_path.map(Path::to_path_buf),
+                mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
+            })
     })
     .map_err(|e| {
         use crate::hip::HipLoadError;

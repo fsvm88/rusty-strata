@@ -124,6 +124,8 @@ pub struct GpuBackedEngine {
     /// The routing counts of the last device engine that was unloaded, seeded into the next build so one learned
     /// tier spans the unloads and reloads of the model (S08-R013). Empty until the first unload.
     carried_counts: Mutex<Vec<Vec<u64>>>,
+    /// The `lifecycle.before_load` program, run before each load of the model (S13-R006).
+    before_load: Vec<String>,
 }
 
 /// The adapter of one engine. The qwen4exp and qwen35moe engines borrow their adapter for `'static` (they hold the device
@@ -249,6 +251,33 @@ impl GpuBackedEngine {
         options: GpuOptions,
         before_load: &[String],
     ) -> Result<Self, Refusal> {
+        Self::open_with(path, name, context, options, before_load, false)
+    }
+
+    /// As [`Self::open`], but the model is not put on the device: the engine starts unloaded and the first request (or
+    /// `load`) builds it (`lifecycle.lazy_load`, S13-R005). The adapter and the file header are still checked here; the
+    /// `before_load` program runs at that first load instead of now.
+    ///
+    /// # Errors
+    /// As [`Self::open`], except for what only the device placement can refuse, which `load` reports.
+    pub fn open_lazy(
+        path: &Path,
+        name: &str,
+        context: usize,
+        options: GpuOptions,
+        before_load: &[String],
+    ) -> Result<Self, Refusal> {
+        Self::open_with(path, name, context, options, before_load, true)
+    }
+
+    fn open_with(
+        path: &Path,
+        name: &str,
+        context: usize,
+        options: GpuOptions,
+        before_load: &[String],
+        lazy: bool,
+    ) -> Result<Self, Refusal> {
         let began = std::time::Instant::now();
         if options.kv_resident.is_some() && options.expert_cache_bytes.is_some() {
             return Err(Refusal::Option(
@@ -277,12 +306,8 @@ impl GpuBackedEngine {
                     .into(),
             ));
         }
-        if !before_load.is_empty() {
-            let out =
-                crate::hook::run(before_load, Duration::from_secs(120)).map_err(Refusal::Failed)?;
-            if !out.trim().is_empty() {
-                tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
-            }
+        if !lazy {
+            Self::run_before_load(before_load).map_err(Refusal::Failed)?;
         }
         let gpu = Gpu::new(false)
             .map_err(|e| Refusal::Failed(e.to_string()))?
@@ -357,7 +382,11 @@ impl GpuBackedEngine {
             last_profile_save: Mutex::new(std::time::Instant::now()),
             reserve: AtomicU64::new(reserve_bytes),
             carried_counts: Mutex::new(Vec::new()),
+            before_load: before_load.to_vec(),
         };
+        if lazy {
+            return Ok(engine);
+        }
         let live = engine.build()?;
         engine.record_load(&live, began.elapsed().as_secs_f64());
         if engine.options.expert_adapt_every.is_some()
@@ -366,9 +395,27 @@ impl GpuBackedEngine {
             tracing::info!(target: "strata::load",
                 "expert tier inactive: the device engine has no staged expert cache (one device layer, or the cache covers every layer)");
         }
-        // bind the draft head once now, so a wrong file is a load refusal and not a mid-request failure (as the CPU
-        // engine does, S06-R010). An embedded head (the model file itself) needs no path.
-        if let Live::Qwen4(h) = &live {
+        engine.bind_draft_head(&live)?;
+        *engine.slot() = Some(live);
+        Ok(engine)
+    }
+
+    /// Runs the `lifecycle.before_load` program (S13-R006), logging what it prints.
+    fn run_before_load(argv: &[String]) -> Result<(), String> {
+        if !argv.is_empty() {
+            let out = crate::hook::run(argv, Duration::from_secs(120))?;
+            if !out.trim().is_empty() {
+                tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds the MTP draft head once, so a wrong file is a load refusal and not a mid-request failure (as the CPU
+    /// engine does, S06-R010). An embedded head (the model file itself) needs no path.
+    fn bind_draft_head(&self, live: &Live) -> Result<(), Refusal> {
+        let (engine, set) = (self, self.set);
+        if let Live::Qwen4(h) = live {
             let model = h.model_arc();
             if let Some(mtp_set) = engine.mtp {
                 strata_engine::mtp::MtpDrafter::load(mtp_set, &model)
@@ -379,8 +426,7 @@ impl GpuBackedEngine {
                     .map_err(|e| Refusal::Unsupported(e.to_string()))?;
             }
         }
-        *engine.slot() = Some(live);
-        Ok(engine)
+        Ok(())
     }
 
     /// One line for the start-up report: the device layers, the free memory read and the reserve (S19-R071).
@@ -731,11 +777,14 @@ impl Engine for GpuBackedEngine {
     fn load(&self) -> Result<(), EngineError> {
         let mut g = self.slot();
         if g.is_none() {
+            Self::run_before_load(&self.before_load).map_err(EngineError::Failed)?;
             let _load =
                 tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
             let began = std::time::Instant::now();
             let live = self
                 .build()
+                .map_err(|r| EngineError::Failed(r.to_string()))?;
+            self.bind_draft_head(&live)
                 .map_err(|r| EngineError::Failed(r.to_string()))?;
             self.record_load(&live, began.elapsed().as_secs_f64());
             *g = Some(live);

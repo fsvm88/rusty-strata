@@ -312,6 +312,7 @@ pub(crate) fn serve(
             spec_adaptive,
             mtp_tuning,
             before_load: &hook,
+            lazy,
         },
         strata_server::device::Probe::Real,
     )
