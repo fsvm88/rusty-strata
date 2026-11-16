@@ -356,7 +356,7 @@ Implemented and **on by default for `qwen4exp`** when the model is placed per ex
 - The **host LRU expert cache** starts empty. Cold experts stay in the GGUF on SSD; on a routed miss the
   expert is copied into a pinned host slot, the page range is dropped from the page cache, and the device
   expert-pointer table is updated. It grows in 8-slot chunks only when it has no free slot; eviction is LRU.
-- Defaults: soft ceiling **40% of `MemTotal`**, hard ceiling **75%**, a **2048 MiB** reserve, and growth
+- Defaults: soft ceiling **65% of `MemTotal`**, hard ceiling **85%**, a **2048 MiB** reserve, and growth
   toward the hard ceiling only after 4096 host lookups when the host hit rate is below **80%**. Every
   grant is also bounded by `MemAvailable - reserve` (the practical version of `total - used`: page cache
   is reclaimable and the cold-expert path drops its own pages).

@@ -110,12 +110,12 @@ pub static REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         name: "STRATA_HOST_EXPERT_CACHE_SOFT_PCT",
-        default: "40",
-        doc: "Soft ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100). The cache starts empty and grows in chunks on demand up to this; the hard ceiling is used only while the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`.",
+        default: "65",
+        doc: "Soft ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100). The cache starts empty and grows in chunks on demand up to this; the hard ceiling is used only while the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`. 65% is the default because a 39.8 GiB cold set (Swift IQ3_S) must fit on this 62 GiB machine: at the old 40% ceiling it thrashed (Q7/Q8 sweep, ~8 s TTFT per distinct prompt).",
     },
     EnvVar {
         name: "STRATA_HOST_EXPERT_CACHE_HARD_PCT",
-        default: "75",
+        default: "85",
         doc: "Hard ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100), used only after the soft ceiling is reached and the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`; always bounded by `MemAvailable` minus the reserve and by the cold expert set.",
     },
     EnvVar {

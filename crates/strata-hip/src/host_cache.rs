@@ -2,8 +2,9 @@
 //! stages the ones a token routes to, and the expert pointer table is updated to point at the staged copy.
 //!
 //! The policy is process-wide: `STRATA_HOST_EXPERT_CACHE` (on by default), a soft ceiling of
-//! `STRATA_HOST_EXPERT_CACHE_SOFT_PCT` percent of total RAM (default 40), a hard ceiling of
-//! `STRATA_HOST_EXPERT_CACHE_HARD_PCT` percent (default 75) used only when the host hit rate is below
+//! `STRATA_HOST_EXPERT_CACHE_SOFT_PCT` percent of total RAM (default 65, so a 39.8 GiB cold set fits on a 62 GiB
+//! machine), a hard ceiling of `STRATA_HOST_EXPERT_CACHE_HARD_PCT` percent (default 85) used only when the host hit
+//! rate is below
 //! `STRATA_HOST_EXPERT_CACHE_HIT_PCT` (default 80), and `STRATA_HOST_EXPERT_CACHE_RESERVE_MIB` (default 2048)
 //! kept free from `MemAvailable`. The cache starts empty and grows in chunks on demand; eviction is LRU. When
 //! `MemAvailable` later falls under the reserve, whole chunks are dropped until it is back above it, so the cache
@@ -81,8 +82,8 @@ impl HostExpertPolicy {
                 .unwrap_or(default)
                 .clamp(lo, hi)
         };
-        let soft_pct = num("STRATA_HOST_EXPERT_CACHE_SOFT_PCT", 40, 1, 100);
-        let hard_pct = num("STRATA_HOST_EXPERT_CACHE_HARD_PCT", 75, 1, 100);
+        let soft_pct = num("STRATA_HOST_EXPERT_CACHE_SOFT_PCT", 65, 1, 100);
+        let hard_pct = num("STRATA_HOST_EXPERT_CACHE_HARD_PCT", 85, 1, 100);
         let reserve_mib = num("STRATA_HOST_EXPERT_CACHE_RESERVE_MIB", 2048, 0, 1 << 20);
         let hit_pct = num("STRATA_HOST_EXPERT_CACHE_HIT_PCT", 80, 1, 100);
         // Off by default: the A/B on the real pack was a wash (Q5), and the prediction is the previous token's

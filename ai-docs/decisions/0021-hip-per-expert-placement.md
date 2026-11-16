@@ -1137,9 +1137,9 @@ when the free list is empty; eviction is LRU over the slots, and an evicted expe
 the dummy. Because the device-resident experts keep their device addresses, the same table mixes VRAM, the
 pinned LRU and the dummy.
 
-**Policy.** `STRATA_HOST_EXPERT_CACHE` (on by default), soft ceiling 40% of `MemTotal`, hard ceiling 75%,
+**Policy.** `STRATA_HOST_EXPERT_CACHE` (on by default), soft ceiling 65% of `MemTotal`, hard ceiling 85%,
 2048 MiB `MemAvailable` reserve, and the hard ceiling is used only after 4,096 host lookups when the host
-hit rate is below 80%. Every grant is bounded by `MemAvailable - reserve`: the 40%/75% are ceilings, not
+hit rate is below 80%. Every grant is bounded by `MemAvailable - reserve`: the 65%/85% are ceilings, not
 reservations, and the cache grows only to its working set. The adaptive device tier (`device.expert_adapt_every`)
 is disabled while the host cache is on, and `POST /v1/vram` segment resize/swap is refused: both rely on
 the pinned homes stage 2 allocated, which the host cache no longer does. `STRATA_HOST_EXPERT_CACHE=0`
