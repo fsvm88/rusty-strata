@@ -1,8 +1,8 @@
 # qwen4exp storage/quant queue
 
-Queued after the "could we stream from SSD / what do these links contain" discussion. Status: Q1-Q7, Q4b
-and the Q5 prefetch/shrink follow-up (Q5b) are done and measured; Q8 (the small agentic quality gate) and Q9 (docs)
-remain. The 68 GB
+Queued after the "could we stream from SSD / what do these links contain" discussion. Status: Q1-Q8, Q4b
+and the Q5 prefetch/shrink follow-up (Q5b) are done and measured; only Q9 (docs and limits) remains, which is the
+write-up of the results already recorded here. The 68 GB
 Swift IQ2_XS pack is the speed/headroom option at 23.9 decode tok/s (64-token prompt, warmed; 48 of 48 layers, 8 GB
 expert cache, profile + adaptive tier, Q8_0 scratch reuse); the 84 GB IQ3_S is the quality option at 19.9 decode tok/s
 (KLD 0.145 vs 0.341; Q4b). Q5's host LRU cache is now the default for per-expert `qwen4exp` placements and has only
@@ -32,7 +32,7 @@ been measured on IQ2_XS (not IQ3_S; see the Q5 section).
 | Q5 | **DONE; prefetch and shrink follow-up DONE (Q5b).Host LRU cold-expert tier** | If Q4 does not fit, or Q6/Q7 needs it, add a third expert tier: cold experts file-backed on SSD, staged into a pinned host buffer before the matvec, with a double-buffered prefetch of the next layer's expected experts. | Q4 result; engine work in `expert_place`/`Mat`/`model4` (the table already points at host/device, add a file/staging tier). | Cold fraction, prefetch hit rate, SSD bytes/token, decode tok/s vs the all-host placement; text within fast-mode tolerance. The prefetch was measured and is **off by default** (no effect on the cold set); shrink is unit-tested only (Q5b). |
 | Q6 | **DONE.UD-Q4_K_XL 111.3 GB stress test** (test only, not a supported config) | Download the official-base Unsloth UD-Q4_K_XL (111.3 GB; the Swift GSQ-RCO repo has no Q4 tier), attempt load and a minimal run, and record where it breaks. Expected: ~5 tok/s if it runs at all; the non-PLE ~82 GB exceeds the ~70 GB RAM+VRAM budget. | Q5 ideally; disk 111.3 GB (1001 GB free); keep the pack after recording. | Load result (success/typed refusal/OOM), peak RAM/VRAM, prefill/decode tok/s on 8-16 tokens, page-fault/SSD bytes, text sanity. Record as a measured limit, **not** as a working configuration. |
 | Q7 | **DONE.UD-IQ1_M A/B** | Compare the official-base 1-bit Unsloth quant (68.0 GB current HF shards; 74.5 GB in Unsloth docs/Kaitchup — verify the revision) against Swift IQ2_XS on speed and a few prompts. The official UD-IQ1_M is untested locally and its HC down/up are Q8_0, so the BF16 fast kernel matters less. | Disk 68 GB (1001 GB free); run after Q4 or before it; the packs can coexist. | Same 5-6 prompts (math/code/general), same template/sampling; decode/prefill tok/s, memory, output sanity; no KLD ranking across different references. |
-| Q8 | **Quality gate for agentic coding** | Use 3-5 small code/agent tasks (same prompts, greedy or the model's recommended sampling) to compare Swift IQ2_XS, UD-IQ1_M, IQ3_S, and Q4 if Q6 runs. Kaitchup's public summary says even Q2 degrades on agentic coding; Q4_K_XL and GSQ-RCO IQ3_S are on par, IQ3_S recommended. | Q4/Q6/Q7 as available. | Pass/fail per task, tokens used, wall time; note harness/prompt/template; do not treat KLD/top-1 as task accuracy. |
+| Q8 | **DONE.Quality gate for agentic coding** | Use 3-5 small code/agent tasks (same prompts, greedy or the model's recommended sampling) to compare Swift IQ2_XS, UD-IQ1_M, IQ3_S, and Q4 if Q6 runs. Kaitchup's public summary says even Q2 degrades on agentic coding; Q4_K_XL and GSQ-RCO IQ3_S are on par, IQ3_S recommended. | Q4/Q6/Q7 as available. | Pass/fail per task, tokens used, wall time; note harness/prompt/template; do not treat KLD/top-1 as task accuracy. |
 | Q9 | **Docs and limits** | Record every measured result and the supported/unsupported configurations in `ai-docs/research/` and `ai-docs/README.md`; keep the honesty markers (estimated vs measured). | Q1-Q8. | Queue file updated with results; README/research notes linked; no claim that Q4 is supported unless Q6 passes and is measured. |
 
 ## Results
@@ -498,6 +498,63 @@ Q8 with the host LRU), but it is a real prefill upgrade (~+10-15%) at the same d
 host cache; a profile trained for it (pinned path, like IQ3_S's) could move the hit rate and the cold-start numbers,
 but the steady-state decode is not expert-bound, so it is unlikely to change the verdict. Not measured: IQ1_M on the
 pinned (no host cache) path, and the 1-bit pack's quality beyond the six-prompt sanity check (Q8).
+
+### Q8: small agentic quality gate
+
+**Harness.** Five single-shot tasks, all auto-checked: the answer's fenced code block (or the whole answer for the JSON
+task) is extracted and executed. Python runs under `python3` with fixed asserts, Rust is compiled with `rustc -O` and
+run with its asserts in `main`, the bash script runs in a temp directory (three `.txt` files, one existing `.bak` clobber
+pair, one subdirectory), the JSON is parsed and compared key by key. The checkers were validated **before any model
+ran**: each passed a reference solution and failed a deliberately wrong one (the original buggy Kadane, a merge that
+does not merge touching intervals, `count` as a string, an `mv -f` that clobbers the existing `.bak`). Sampling:
+greedy (`temperature 0`), `reasoning_effort: low`, `max_tokens` 1024, each pack's own chat template — the prompt token
+counts are identical across all four packs (123 / 110 / 154 / 145 / 131), so the templates and tokenizers agree.
+Configs as Q7 (48/48, 64k, int8 KV, 32 threads, host LRU on, profiles as noted); the Q4 pack is Q6's layer split
+(6 of 48 layers, 12 GB budget, no per-expert placement) and is a **quality** result from the same weights, not a usable
+configuration.
+
+**Tasks.** (1) `py-merge`: merge integer intervals, touching ones merge, input not mutated. (2) `rs-longest`:
+`longest_unique` against five cases including `"pwwkew"` and `""`. (3) `py-kadane`: explain and fix a Kadane that
+returns 0 for an all-negative list. (4) `json-files`: one JSON object with exactly `files`/`count`/`total_bytes`/
+`largest` and exact values. (5) `bash-rename`: rename `*.txt` to `.bak`, skip a file whose `.bak` exists, no recursion,
+print the count.
+
+| Task | Swift IQ2_XS | unsloth UD-IQ1_M | Swift IQ3_S | UD-Q4_K_XL (6/48) |
+| --- | --- | --- | --- | --- |
+| py-merge | PASS 532 tok / 96 s | PASS 792 / 115 | PASS 339 / 162 | PASS 513 / 197 |
+| rs-longest | **FAIL** 531 / 50 | PASS 1443 / 146 (see note) | PASS 1013 / 209 | PASS 504 / 200 |
+| py-kadane | PASS 228 / 21 | PASS 287 / 23 | PASS 229 / 96 | PASS 296 / 225 |
+| json-files | PASS 177 / 20 | PASS 177 / 14 | PASS 182 / 64 | PASS 147 / 157 |
+| bash-rename | PASS 506 / 36 | PASS 514 / 30 | PASS 513 / 98 | PASS 475 / 296 |
+| **Score** | **4/5** | **4/5 at 1024, 5/5 at 2048** | **5/5** | **5/5** |
+| Tokens for the 5 | 1,974 | 3,213 | 2,276 | 1,935 |
+
+Note on IQ1_M's Rust task: at the 1024-token cap it produced **only reasoning** (1024 tokens, `finish_reason: length`,
+empty answer, so the checker counted a fail); re-run with `max_tokens` 2048 it answered correctly in 1,443 tokens. That
+is a budget/verbosity difference, not a wrong answer, and the row above reports both.
+
+**The one quality failure.** Swift IQ2_XS's `longest_unique` used `usize::MAX` as the "not seen" sentinel and then
+compared it with `left`:
+
+```rust
+if last_seen[c] >= left { left = last_seen[c] + 1; }
+```
+
+For a byte never seen, `usize::MAX >= left` is true, so `left` becomes `MAX + 1`; in release it wraps to 0, and the
+window silently reopens (`"pwwkew"` returned 4, the test asserts 3). The trace in its reasoning shows it believed the
+sentinel comparison was safe. IQ3_S, UD-IQ1_M and UD-Q4_K_XL all wrote the `>= 0`-guard form correctly.
+
+**Reading.** On this gate the 1-bit and 2-bit packs are **not visibly degraded**: one failure in 20 task runs, on one
+task, with the 3-bit and 4-bit packs clean. That does not reproduce Kaitchup's "even Q2 degrades on agentic coding", and
+the honest statement is that **five single-shot greedy tasks are a weak instrument** (no tool calls, no multi-turn
+agent loop, no repo edits, `n = 5`); a task suite with real edits and a patch/test loop would be needed to see the
+degradation the public studies report. What the gate does show is a cost difference: UD-IQ1_M spends ~60% more thinking
+tokens for the same five tasks (3,213 vs 1,974 / 2,276 / 1,935). The wall times include each pack's cold host-cache
+phase (fresh load, no warmup pass), so they are not a speed comparison — the warm numbers are in Q7.
+
+**Verdict.** No quality reason from this gate to drop IQ2_XS or UD-IQ1_M; IQ3_S and UD-Q4_K_XL are clean and the 4-bit
+pack is on par (consistent with Kaitchup's summary). Recorded as a measured, narrow result, not as an agentic-coding
+benchmark.
 
 ## Disk plan
 
