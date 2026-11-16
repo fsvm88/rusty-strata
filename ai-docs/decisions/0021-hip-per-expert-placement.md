@@ -1121,3 +1121,50 @@ One real pack, one prompt for the checks, text equality rather than logits.
 **Ceiling of cross-layer rebalancing (design addendum above).** Re-run of `the_adaptive_tier_from_a_cold_start_on_the_real_qwen3_file` (7168 MiB of experts, peak card 11.68 GB under the 12.3 GB cap):
 adaptive after 12 learning requests hit **52.8%** at **35.0 ms/token** (per-tensor 41.7% at 40.4 ms/token in the same run); the learned profile, which gives each layer its best share and is therefore the most any slot reallocation across layers can reach, hit 54.7% (the harness's recorded reference from the earlier run, not re-run today).
 So the headroom for rebalancing is about **1.9 points of hit rate** on this file (roughly 1-2% of decode time at the slope seen here), against a mechanism that moves segments between layers. That is the measurement behind not building it now; a file with a larger gap would change this.
+
+## Addendum: host LRU cold-expert tier (stage 6)
+
+**Problem.** On a pack whose routed experts exceed host RAM once the device cache is filled, stage 2's
+all-pinned homes cost the full expert set in RAM (IQ2_XS: 25.6 GiB; IQ3_S: 39.8 GiB). The 68 GB IQ2_XS then
+needs ~40 GB of host RAM and the 84 GB IQ3_S is tight even with the PLE table streamed.
+
+**Design (built).** The cold tier is the GGUF itself. `Mat::load_planned` keeps only a one-expert zero dummy
+as the pinned home; the pointer table initially points every non-resident expert at it. On a routed miss
+`HostExpertCache::ensure` copies the expert's `per_expert` bytes from the mapping into a pinned host slot,
+`GgufSet::drop_tensor_range` drops the just-read pages (so the page cache does not become an unbounded
+second cache), and the whole table is re-uploaded to the device. Slots are allocated in 8-slot chunks only
+when the free list is empty; eviction is LRU over the slots, and an evicted expert's table entry returns to
+the dummy. Because the device-resident experts keep their device addresses, the same table mixes VRAM, the
+pinned LRU and the dummy.
+
+**Policy.** `STRATA_HOST_EXPERT_CACHE` (on by default), soft ceiling 40% of `MemTotal`, hard ceiling 75%,
+2048 MiB `MemAvailable` reserve, and the hard ceiling is used only after 4,096 host lookups when the host
+hit rate is below 80%. Every grant is bounded by `MemAvailable - reserve`: the 40%/75% are ceilings, not
+reservations, and the cache grows only to its working set. The adaptive device tier (`device.expert_adapt_every`)
+is disabled while the host cache is on, and `POST /v1/vram` segment resize/swap is refused: both rely on
+the pinned homes stage 2 allocated, which the host cache no longer does. `STRATA_HOST_EXPERT_CACHE=0`
+restores stage 2 exactly.
+
+**Why not the whole cold set in pinned RAM.** Pinning the 25.6 GiB IQ2_S cold set is what stage 2 did; the
+point of the tier is to make host RAM a cache rather than a mirror. Pinning the whole set also makes the
+"expand to 75% if the hit rate is below 80%" rule moot (the cache is already everything), and it is what
+made IQ3_S leave only 7-10 GB `MemAvailable`.
+
+**Measured (real Swift IQ2_XS, 64k Q8, 32 threads, 8 GB device cache, profile + adapt 128; the adaptive tier
+is off under the cache).** Load ~10 s (vs ~27-45 s). Decode 11-14 tok/s cold / 17.4-19.6 warm (6-rep median
+18.35), 494-token prompt 16.5 (max 18.25), 128k Q8 12.2 cold / 16.8 warm. Host-cache hit rate 71.6% after
+request 1, 84.8% after 2, 89.6% after 3; ~12.5 GB resident (the working set, not the 25.7 GB soft ceiling).
+System RAM in use ~20-21 GB and process RSS 26.2-27.7 GB, against ~39-40 GB used and ~53 GB RSS at 8k on
+the pinned path; `MemAvailable` 41-42 GB vs 23.4 GB. The cost is the cold first request and the larger-prompt
+misses (494-token: ~16.5 vs 20.2 tok/s).
+
+**Limits.** Not measured on IQ3_S (its ~39.8 GiB cold set would keep ~14 GB more on SSD under the same soft
+ceiling, so expect a lower hit rate and more SSD traffic). Prefetch (double-buffered staging of the next
+layer's expected experts) is not implemented; the cache does not shrink under later memory pressure (the
+reserve bounds growth only). `qwen4exp` is the only model that turns it on: the server enables it only with
+`device.expert_cache_mib` and `device.expert_profile`, i.e. a per-expert placement. `host_cache.rs` is in
+the unsafe allowlist because the pinned slots are written from the GGUF mapping; the server's `Loaded` owns
+the `GgufSet` and drops the model before the set. Code: `crates/strata-hip/src/host_cache.rs`,
+`Mat::ensure_host`, `HipQwen4::step_rows` (the per-layer id download), and `strata-server/src/hip.rs`.
+Spec: S08, "Host LRU cold-expert tier"; measured table and commands: `ai-docs/research/qwen4exp-ssd-queue.md`
+(Q5).

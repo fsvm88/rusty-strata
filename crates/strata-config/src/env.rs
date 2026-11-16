@@ -44,6 +44,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Diagnostic for the HIP backend: set to any value to fill every fresh device allocation with 0xFF (a NaN float) before use, so a kernel that reads memory nobody wrote produces a visible non-finite value instead of the allocator's leftovers. Slower; for pointer hunting only.",
     },
     EnvVar {
+        name: "STRATA_PLAN_KV_EXCLUDED",
+        default: "unset: the qwen4exp layer plan counts the f32 KV cache in device.vram_budget_mib",
+        doc: "Diagnostic (Q4d 128k sweep): set to any value to make the qwen4exp layer plan count only the layer weights against device.vram_budget_mib; the KV cache is then allocated separately in the selected --kv format. Not a supported production mode.",
+    },
+    EnvVar {
         name: "STRATA_LOG",
         default: "info",
         doc: "Log filter for `strata serve` (tracing syntax: `warn`, `debug`, `strata::request=debug,info`); overrides the config's `log.level`. Logs go to stderr (`log.format` text or json) and, with `log.file`, to a daily-rotated JSON-lines file; requests log ids, sizes and timings, never prompts or keys.",
@@ -87,6 +92,41 @@ pub static REGISTRY: &[EnvVar] = &[
         name: "STRATA_NO_SIMD",
         default: "unset: the AVX2 integer kernels are used when the CPU has AVX2",
         doc: "1 makes the engine use the scalar integer kernels (bit-identical results, slower). Read once per process by `strata-gguf` (spec S11-R010).",
+    },
+    EnvVar {
+        name: "STRATA_PLE_STREAM",
+        default: "on: the qwen4exp PLE/ngram table is streamed from SSD",
+        doc: "0 keeps the qwen4exp PLE/ngram table on the OS page cache; any other value (or unset) streams it: disables readahead, drops each read row's pages from the page cache and keeps an optional bounded dequantised row cache (Q1/Q2 in ai-docs/research/qwen4exp-ssd-queue.md). Read by `strata-engine` at model load; process-wide.",
+    },
+    EnvVar {
+        name: "STRATA_PLE_CACHE_MIB",
+        default: "0 when STRATA_PLE_STREAM is on (row cache disabled)",
+        doc: "Dequantised PLE row cache size in MiB (0-4096) when the PLE streamer is on; ignored otherwise. The measured default is 0: the 1 GiB cache was slower than no cache in the 64k Q8 A/B.",
+    },
+    EnvVar {
+        name: "STRATA_HOST_EXPERT_CACHE",
+        default: "on (Q5 host LRU expert cache)",
+        doc: "0 keeps the cold routed experts in the per-expert placement's pinned host homes; any other value (or unset) leaves them in the GGUF on SSD and stages the selected experts into an on-demand pinned host LRU. Read by `strata-server` for `qwen4exp`; process-wide.",
+    },
+    EnvVar {
+        name: "STRATA_HOST_EXPERT_CACHE_SOFT_PCT",
+        default: "40",
+        doc: "Soft ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100). The cache starts empty and grows in chunks on demand up to this; the hard ceiling is used only while the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`.",
+    },
+    EnvVar {
+        name: "STRATA_HOST_EXPERT_CACHE_HARD_PCT",
+        default: "75",
+        doc: "Hard ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100), used only after the soft ceiling is reached and the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`; always bounded by `MemAvailable` minus the reserve and by the cold expert set.",
+    },
+    EnvVar {
+        name: "STRATA_HOST_EXPERT_CACHE_RESERVE_MIB",
+        default: "2048",
+        doc: "Host memory kept free from the host LRU expert cache, in MiB: the cache never grows past `MemAvailable` minus this reserve, so the desktop and page cache keep headroom.",
+    },
+    EnvVar {
+        name: "STRATA_HOST_EXPERT_CACHE_HIT_PCT",
+        default: "80",
+        doc: "Host LRU hit-rate threshold in percent (1-100): at the soft ceiling, the cache may grow toward the hard ceiling while the measured host hit rate stays below this value.",
     },
     EnvVar {
         name: "STRATA_INSTALL_DIR",

@@ -14,6 +14,7 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::batch::ExpertTiles;
 use crate::expert_place;
+use crate::host_cache::HostExpertCache;
 use crate::{Buffer, ExpertTableLayout, Hip, HipError, RowSel, RowsAct, f32_buffer};
 
 /// The error bridge from the CPU engine's loader.
@@ -59,8 +60,11 @@ pub(crate) struct FastMat {
     /// The Q8_1 scratch of the expert-indexed launch for up to [`CHUNK_ROWS`] rows; set for a routed device matrix of a
     /// kind with an expert-indexed native kernel.
     ids: Option<Buffer>,
-    /// An F32 device matrix that takes the one-block-per-row float4 kernel.
-    f32: bool,
+    /// A device matrix of a 16-bit or 32-bit float kind that takes the one-block-per-row float kernel
+    /// (F32 float4, BF16/F16 coalesced 16-bit loads).
+    float_fast: Option<GgmlType>,
+    /// A routed matrix placed per expert (a pointer table) that takes the table-aware grouped expert launch.
+    table_grouped: bool,
 }
 
 /// A weight matrix on the device: `rows` outputs of `cols` inputs, optionally `experts` fused copies.
@@ -80,6 +84,8 @@ pub(crate) struct Mat {
     /// production, where the kernels compute `base + eid * per_expert`. Boxed: a table is absent in every production
     /// matrix, and inline it would grow every `Mat` (and the `Mixer35` variants, which clippy then flags).
     table: Option<Box<ExpertTable>>,
+    /// The host LRU expert cache (Q5); `None` on the pinned-home path.
+    host_cache: Option<Box<std::sync::Mutex<HostExpertCache>>>,
 }
 
 /// The device pointer table of one routed matrix (ADR 0021 D1): entry `e` is the address of expert `e`'s bytes, 8 bytes
@@ -88,7 +94,7 @@ pub(crate) struct ExpertTable {
     /// `n_expert` device addresses (`const uint8_t*`), indexed by expert id.
     dev: Buffer,
     /// The same addresses on the host, and whether each is pinned host memory (the host path's map).
-    host: Vec<(usize, bool)>,
+    host: std::sync::Mutex<Vec<(usize, bool)>>,
     /// Device copies the table points into (the mixed layout), kept alive with the table.
     _copies: Vec<Buffer>,
     /// The device segments of a per-expert placement (ADR 0021 D5), in slot order; empty for the other layouts. A resize
@@ -111,8 +117,11 @@ impl ExpertTable {
         e: usize,
         per_expert: usize,
     ) -> Result<std::mem::ManuallyDrop<Buffer>, HipError> {
-        let &(addr, host) = self
+        let entries = self
             .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let &(addr, host) = entries
             .get(e)
             .ok_or_else(|| HipError::Invalid(format!("expert {e} outside its table")))?;
         Ok(Buffer::borrowed(
@@ -256,6 +265,7 @@ impl Mat {
             q8k: None,
             fast: None,
             table: None,
+            host_cache: None,
         })
     }
 
@@ -359,8 +369,14 @@ impl Mat {
                 geom.per_expert
             )));
         }
-        // the home: the whole tensor in pinned host memory, read over the bus by any expert the table points at it
-        let homes = hip.buffer_host(data)?;
+        // the home: the whole tensor in pinned host memory, read over the bus by any expert the table points at it;
+        // with the host LRU cache only a one-expert dummy lives here and cold experts are staged on demand.
+        let host_cache = hip.host_expert_cache_enabled();
+        let homes = if host_cache {
+            hip.buffer_host(&vec![0u8; per_expert])?
+        } else {
+            hip.buffer_host(data)?
+        };
         let k = lp.per_segment.max(1);
         let mut segs: Vec<Buffer> = Vec::new();
         let mut seg_slots = Vec::new();
@@ -395,7 +411,11 @@ impl Mat {
                     on_host.push(false);
                 }
                 None => {
-                    addrs.push(homes.address() + e * per_expert);
+                    if host_cache {
+                        addrs.push(homes.address());
+                    } else {
+                        addrs.push(homes.address() + e * per_expert);
+                    }
                     on_host.push(true);
                 }
             }
@@ -418,6 +438,7 @@ impl Mat {
             segments: seg_slots.clone(),
             segment_bytes: segs.iter().map(Buffer::bytes).collect(),
         });
+        let home_addr = homes.address();
         let q8k = q8k_scratch(hip, kind, cols)?;
         Ok(Self {
             kind,
@@ -426,10 +447,17 @@ impl Mat {
             rows,
             per_expert,
             q8k,
-            fast: None,
+            fast: hip.fast_matvec().then(|| {
+                Box::new(FastMat {
+                    plain: None,
+                    ids: None,
+                    float_fast: None,
+                    table_grouped: true,
+                })
+            }),
             table: Some(Box::new(ExpertTable {
                 dev,
-                host: addrs.into_iter().zip(on_host).collect(),
+                host: std::sync::Mutex::new(addrs.into_iter().zip(on_host).collect()),
                 _copies: Vec::new(),
                 segs: segs
                     .into_iter()
@@ -438,6 +466,11 @@ impl Mat {
                     .collect(),
                 stride: geom.stride,
             })),
+            host_cache: host_cache.then(|| {
+                Box::new(std::sync::Mutex::new(HostExpertCache::new(
+                    set, name, per_expert, home_addr, experts,
+                )))
+            }),
         })
     }
 
@@ -614,24 +647,39 @@ impl Mat {
         }
         let q8k = q8k_scratch(hip, kind, cols)?;
         // the fast matvec (ADR 0029): a device matrix (plain, or the experts of a routed tensor without a pointer table)
-        // of a kind the native kernels run, with whole blocks per row
-        let fast_ok = hip.fast_matvec()
-            && !host
-            && table.is_none()
-            && cols.is_multiple_of(kind.block_elems().max(32));
-        let plain = if fast_ok && Hip::mmvq_supported(kind) {
+        // of a kind the native kernels run, with whole blocks per row. The expert-indexed launch also takes a table-less
+        // tensor whose experts sit in pinned host memory: it reads them at a fixed stride with the coalesced per-row
+        // kernel, which is the point of the offload path (the exact kernel's one-row-per-thread reads are scattered).
+        let block_ok = cols.is_multiple_of(kind.block_elems().max(32));
+        let plain_ok = hip.fast_matvec() && !host && table.is_none() && block_ok;
+        let plain = if plain_ok && Hip::mmvq_supported(kind) {
             Some(hip.alloc(Hip::q8_1_bytes(cols, 8))?)
         } else {
             None
         };
-        let f32 = fast_ok && kind == GgmlType::F32 && experts == 1 && cols.is_multiple_of(4);
-        let ids = if fast_ok && experts > 1 && Hip::mmvq_ids_supported(kind) {
+        let float_fast = (plain_ok
+            && experts == 1
+            && cols.is_multiple_of(4)
+            && matches!(kind, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16))
+        .then_some(kind);
+        let ids = if hip.fast_matvec()
+            && table.is_none()
+            && block_ok
+            && experts > 1
+            && Hip::mmvq_ids_supported(kind)
+        {
             Some(hip.alloc(2 * Hip::q8_1_bytes(cols, 8))?)
         } else {
             None
         };
-        let fast = (plain.is_some() || ids.is_some() || f32)
-            .then(|| Box::new(FastMat { plain, ids, f32 }));
+        let fast = (plain.is_some() || ids.is_some() || float_fast.is_some()).then(|| {
+            Box::new(FastMat {
+                plain,
+                ids,
+                float_fast,
+                table_grouped: false,
+            })
+        });
         Ok(Self {
             kind,
             buf,
@@ -641,6 +689,7 @@ impl Mat {
             q8k,
             fast,
             table,
+            host_cache: None,
         })
     }
 
@@ -703,7 +752,7 @@ impl Mat {
             buf,
             Box::new(ExpertTable {
                 dev,
-                host: host_map,
+                host: std::sync::Mutex::new(host_map),
                 _copies: copies,
                 segs: Vec::new(),
                 stride: 0,
@@ -725,7 +774,11 @@ impl Mat {
     /// matrix without a table.
     pub(crate) fn table_entries(&self) -> Option<(Vec<usize>, Vec<bool>)> {
         let t = self.table.as_ref()?;
-        Some(t.host.iter().copied().unzip())
+        let entries = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(entries.iter().copied().unzip())
     }
 
     /// Copies the home bytes of expert `hot` (outside, read from the pinned home) into the slot of expert `cold` (inside),
@@ -741,6 +794,11 @@ impl Mat {
         hot: usize,
         cold: usize,
     ) -> Result<(), HipError> {
+        if self.host_cache.is_some() {
+            return Err(HipError::Unsupported(
+                "host expert cache: device expert swaps are disabled".into(),
+            ));
+        }
         if !self.buf.is_host() {
             return Err(HipError::Invalid(
                 "a placed matrix's home is not pinned host memory".into(),
@@ -752,7 +810,11 @@ impl Mat {
             .table
             .as_mut()
             .ok_or_else(|| HipError::Invalid("a placed matrix has no expert table".into()))?;
-        let (slot, cold_home) = match t.host.get(cold) {
+        let mut entries = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (slot, cold_home) = match entries.get(cold) {
             Some(&(slot, on_host)) => (slot, on_host),
             None => {
                 return Err(HipError::Invalid(format!(
@@ -763,7 +825,7 @@ impl Mat {
         if cold_home {
             return Err(HipError::Invalid(format!("expert {cold} is not resident")));
         }
-        match t.host.get(hot) {
+        match entries.get(hot) {
             Some(&(_, true)) => {}
             Some(_) => return Err(HipError::Invalid(format!("expert {hot} is resident"))),
             None => {
@@ -775,8 +837,8 @@ impl Mat {
         let dst = Buffer::borrowed(slot as *mut std::os::raw::c_void, per, false);
         hip.swap_copy_check()?;
         hip.upload_from_pinned(&dst, home + hot * per, per)?;
-        t.host[hot] = (slot, false);
-        t.host[cold] = (home + cold * per, true);
+        entries[hot] = (slot, false);
+        entries[cold] = (home + cold * per, true);
         Ok(())
     }
 
@@ -787,13 +849,16 @@ impl Mat {
         if t.stride == 0 {
             return None;
         }
+        let entries = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(
             t.segs
                 .iter()
                 .map(|seg| {
                     let (lo, hi) = (seg.buf.address(), seg.buf.address() + seg.buf.bytes());
-                    let experts = t
-                        .host
+                    let experts = entries
                         .iter()
                         .enumerate()
                         .filter(|&(_, &(addr, on_host))| !on_host && addr >= lo && addr < hi)
@@ -829,6 +894,11 @@ impl Mat {
         &mut self,
         index: usize,
     ) -> Result<(Buffer, Vec<usize>), HipError> {
+        if self.host_cache.is_some() {
+            return Err(HipError::Unsupported(
+                "host expert cache: device segment shrinks are disabled".into(),
+            ));
+        }
         if !self.buf.is_host() {
             return Err(HipError::Invalid(
                 "a placed matrix's home is not pinned host memory".into(),
@@ -852,7 +922,11 @@ impl Mat {
             (b.address(), b.address() + b.bytes())
         };
         let mut demoted = Vec::new();
-        for (e, entry) in t.host.iter_mut().enumerate() {
+        let mut entries = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (e, entry) in entries.iter_mut().enumerate() {
             if !entry.1 && entry.0 >= lo && entry.0 < hi {
                 *entry = (home + e * per, true);
                 demoted.push(e);
@@ -869,6 +943,11 @@ impl Mat {
     /// [`HipError::Invalid`] for a matrix that was not placed per expert, an expert that is resident or out of range, or an
     /// empty list; [`HipError::Hip`] when the allocation or a copy fails.
     pub(crate) fn prepare_segment(&self, hip: &Hip, experts: &[usize]) -> Result<Buffer, HipError> {
+        if self.host_cache.is_some() {
+            return Err(HipError::Unsupported(
+                "host expert cache: device segment grows are disabled".into(),
+            ));
+        }
         let t = self
             .table
             .as_ref()
@@ -877,11 +956,17 @@ impl Mat {
         if experts.is_empty() {
             return Err(HipError::Invalid("a segment of no experts".into()));
         }
-        for &e in experts {
-            match t.host.get(e) {
-                Some(&(_, true)) => {}
-                Some(_) => return Err(HipError::Invalid(format!("expert {e} is resident"))),
-                None => return Err(HipError::Invalid(format!("expert {e} outside its table"))),
+        {
+            let entries = t
+                .host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &e in experts {
+                match entries.get(e) {
+                    Some(&(_, true)) => {}
+                    Some(_) => return Err(HipError::Invalid(format!("expert {e} is resident"))),
+                    None => return Err(HipError::Invalid(format!("expert {e} outside its table"))),
+                }
             }
         }
         let (per, stride, home) = (self.per_expert, t.stride, self.buf.address());
@@ -902,9 +987,16 @@ impl Mat {
     /// Publishes a segment made by [`Self::prepare_segment`]: `experts[j]` now points at slot `j` of it, and the segment
     /// joins the list. The device table is uploaded by [`Self::upload_table`], on the stream after the copies.
     pub(crate) fn publish_segment(&mut self, seg: Buffer, experts: &[usize]) {
+        if self.host_cache.is_some() {
+            return;
+        }
         let t = self.table.as_mut().expect("prepared on a placed matrix");
+        let mut entries = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (j, &e) in experts.iter().enumerate() {
-            t.host[e] = (seg.address() + j * t.stride, false);
+            entries[e] = (seg.address() + j * t.stride, false);
         }
         t.segs.push(Segment {
             buf: seg,
@@ -921,12 +1013,39 @@ impl Mat {
             .table
             .as_ref()
             .ok_or_else(|| HipError::Invalid("a placed matrix has no expert table".into()))?;
-        let bytes: Vec<u8> = t
+        let entries = t
             .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes: Vec<u8> = entries
             .iter()
             .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
             .collect();
+        drop(entries);
         hip.upload(&t.dev, &bytes)
+    }
+
+    /// Makes every selected host expert resident in the LRU cache and publishes the table (Q5). A matrix on the
+    /// pinned-home path, or one with no table, is a no-op.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for an expert id outside the table; [`HipError::Hip`] on a copy or upload failure.
+    pub(crate) fn ensure_host(&self, hip: &Hip, ids: &[usize]) -> Result<(), HipError> {
+        let Some(cache) = &self.host_cache else {
+            return Ok(());
+        };
+        let t = self
+            .table
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("a host-cached matrix has no expert table".into()))?;
+        let mut host = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ensure(hip, &mut host, &t.dev, ids)
     }
 
     /// Whether this expert matrix has an expert-bucketed kernel (Q4_K, Q5_K, Q6_K).
@@ -981,10 +1100,11 @@ impl Mat {
     /// Whether the grouped expert launch ([`Self::matvec_grouped`]) can run this routed matrix: resident without a pointer table, in fast
     /// mode, of a kind with a grouped kernel and whole 32-blocks per row.
     pub(crate) fn grouped_ok(&self) -> bool {
-        self.table.is_none()
-            && self.fast.as_ref().is_some_and(|f| f.ids.is_some())
-            && Hip::grouped_supported(self.kind)
-            && self.cols.is_multiple_of(32)
+        let supported = Hip::grouped_supported(self.kind) && self.cols.is_multiple_of(32);
+        match &self.table {
+            Some(_) => supported && self.fast.as_ref().is_some_and(|f| f.table_grouped),
+            None => supported && self.fast.as_ref().is_some_and(|f| f.ids.is_some()),
+        }
     }
 
     /// Whether the expert-indexed native launch ([`Self::matvec_slots`], [`Self::matvec_rows`] with ids) takes this routed matrix.
@@ -999,7 +1119,7 @@ impl Mat {
             || self
                 .fast
                 .as_ref()
-                .is_some_and(|f| f.plain.is_some() || f.f32)
+                .is_some_and(|f| f.plain.is_some() || f.float_fast.is_some())
     }
 
     /// The grouped expert matvec of a prompt chunk: each tile of the pair table multiplies its expert by the Q8_1 rows of its pairs
@@ -1023,6 +1143,7 @@ impl Mat {
             (self.cols, self.rows),
             tiles,
             max_tiles,
+            self.table.as_ref().map(|t| &t.dev),
         )
     }
 
@@ -1217,8 +1338,15 @@ impl Mat {
             }
             return Ok(());
         }
-        if self.fast.as_ref().is_some_and(|f| f.f32) && (!broadcast || ntok == 1) {
-            return hip.matvec_f32_fast_rows(&self.buf, x, y, self.cols, self.rows, ntok);
+        if let Some(kind) = self.fast.as_ref().and_then(|f| f.float_fast)
+            && (!broadcast || ntok == 1)
+        {
+            return match kind {
+                GgmlType::F32 => {
+                    hip.matvec_f32_fast_rows(&self.buf, x, y, self.cols, self.rows, ntok)
+                }
+                _ => hip.matvec_half_fast_rows(kind, &self.buf, x, y, self.cols, self.rows, ntok),
+            };
         }
         match self.kind {
             GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => hip.matvec_rows(
@@ -1318,8 +1446,13 @@ impl Mat {
                 self.kind, w, offset, x, 0, scratch, y, 0, self.cols, self.rows, 1,
             );
         }
-        if self.fast.as_ref().is_some_and(|f| f.f32) && offset == 0 {
-            return hip.matvec_f32_fast_rows(w, x, y, self.cols, self.rows, 1);
+        if let Some(kind) = self.fast.as_ref().and_then(|f| f.float_fast)
+            && offset == 0
+        {
+            return match kind {
+                GgmlType::F32 => hip.matvec_f32_fast_rows(w, x, y, self.cols, self.rows, 1),
+                _ => hip.matvec_half_fast_rows(kind, w, x, y, self.cols, self.rows, 1),
+            };
         }
         match self.kind {
             GgmlType::F32 => hip.matvec_f32_at(w, offset, x, y, self.cols, self.rows),
@@ -1690,5 +1823,52 @@ mod tests {
             panic!("a short copy must be refused");
         };
         assert!(e.to_string().contains("30"), "{e}");
+    }
+
+    #[test]
+    fn the_fast_16_bit_matvec_matches_the_exact_kernel() {
+        let Some(hip) = hip() else {
+            return;
+        };
+        // 512 exercises the 128-bit-load kernel; 500 is not a multiple of 8 and takes the scalar one.
+        for kind in [GgmlType::Bf16, GgmlType::F16] {
+            for cols in [512usize, 500] {
+                let (rows, ntok) = (96usize, 6usize);
+                let values: Vec<f32> = (0..rows * cols)
+                    .map(|i| ((i % 97) as f32 - 48.0) * 0.03125)
+                    .collect();
+                let bytes: Vec<u8> = values
+                    .iter()
+                    .flat_map(|v| match kind {
+                        GgmlType::Bf16 => strata_gguf::f32_to_bf16(*v).to_le_bytes(),
+                        _ => strata_gguf::f32_to_f16(*v).to_le_bytes(),
+                    })
+                    .collect();
+                let w = hip.buffer(&bytes).unwrap();
+                let xdata: Vec<f32> = (0..ntok * cols)
+                    .map(|i| ((i % 53) as f32 - 26.0) * 0.0625)
+                    .collect();
+                let x = crate::f32_buffer_of(&hip, &xdata).unwrap();
+                let y_exact = crate::f32_buffer(&hip, ntok * rows).unwrap();
+                let sel = RowSel::rows(ntok, cols, cols, rows);
+                hip.matvec_rows(kind, &w, 0, RowsAct::F32(&x), &y_exact, cols, rows, &sel)
+                    .unwrap();
+                let y_fast = crate::f32_buffer(&hip, ntok * rows).unwrap();
+                hip.matvec_half_fast_rows(kind, &w, &x, &y_fast, cols, rows, ntok)
+                    .unwrap();
+                let exact = hip.download_f32(&y_exact, ntok * rows).unwrap();
+                let fast = hip.download_f32(&y_fast, ntok * rows).unwrap();
+                let scale = exact.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                let worst = exact
+                    .iter()
+                    .zip(&fast)
+                    .map(|(a, b)| (a - b).abs() / scale)
+                    .fold(0f32, f32::max);
+                assert!(
+                    worst < 5e-3,
+                    "{kind:?} cols {cols}: worst relative {worst:e}"
+                );
+            }
+        }
     }
 }

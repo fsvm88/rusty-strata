@@ -94,6 +94,24 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_matvec_bf16_fast_rows(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_f16_fast_rows(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_dequant_supported(kind: c_int) -> c_int;
     pub(crate) fn strata_hip_dequant_f16(
         kind: c_int,
@@ -913,6 +931,7 @@ unsafe extern "C" {
     pub(crate) fn strata_hip_mmvq_grouped(
         ty: c_int,
         w: *const c_void,
+        table: *const *const c_void,
         per_expert: usize,
         x_q8_1: *const c_void,
         x_div: c_int,

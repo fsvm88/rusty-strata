@@ -521,6 +521,21 @@ fn a_fast_mode_qwen4exp_prompt_chunk_runs_the_grouped_experts_within_tolerance_o
         eprintln!("grouped qwen4exp row {i}: worst relative {worst:e}");
         assert!(worst < 1e-1, "row {i}: worst relative {worst:e}");
     }
+    // A verify window (S19-R115): the all-rows head and the n > 1 grouped launch, compared with the one-token path.
+    let mut win_model = fast();
+    let nv = rows[0].len();
+    let win = win_model.window(&toks[..5]).unwrap();
+    assert_eq!(win.len(), 5 * nv);
+    for i in 0..5 {
+        let scale = rows[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+        let worst = win[i * nv..(i + 1) * nv]
+            .iter()
+            .zip(&rows[i])
+            .map(|(g, w)| (g - w).abs() / scale)
+            .fold(0f32, f32::max);
+        eprintln!("qwen4exp window row {i}: worst relative {worst:e}");
+        assert!(worst < 1e-1, "window row {i}: worst relative {worst:e}");
+    }
     let _ = std::fs::remove_file(&p);
 }
 

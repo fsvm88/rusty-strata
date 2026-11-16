@@ -277,6 +277,15 @@ pub fn mem_available_of(meminfo: &str) -> Option<u64> {
     Some(kib << 10)
 }
 
+/// The `MemTotal` value of a `/proc/meminfo` text, in bytes: `None` when the line is absent or its value is not a
+/// number. The host expert cache uses it for its 40%/75% ceilings.
+#[must_use]
+pub fn mem_total_of(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib << 10)
+}
+
 /// Runs a model load with the per-expert placement of its device layers (ADR 0021 stage 2, S08-R011, S08-R015). Returns
 /// the value `load` made and the plan it was made against. With no profile, `load(None)` runs once with the per-tensor
 /// placement, as before, and the plan is `None`.

@@ -305,3 +305,42 @@ fn only_the_last_position_gets_logits_unless_asked() {
         );
     });
 }
+
+// covers the Q1 PLE streamer (ai-docs/research/qwen4exp-ssd-queue.md)
+#[test]
+fn the_ple_row_streamer_keeps_the_embeddings_identical() {
+    use strata_engine::model4::PleStream;
+
+    let path = std::env::temp_dir().join(format!("strata-ple-stream-{}.gguf", std::process::id()));
+    std::fs::write(&path, common::tiny_qwen4_ple_bytes(13)).unwrap();
+    let set = GgufSet::open(&path).unwrap();
+    let plain = Qwen4Exp::load_with(&set, PleStream::off()).unwrap();
+    let streamed = Qwen4Exp::load_with(
+        &set,
+        PleStream {
+            enabled: true,
+            cache_mib: 1,
+        },
+    )
+    .unwrap();
+    assert!(plain.hp.ple.is_some());
+    assert!(plain.ple_cache_stats().is_none());
+    let mut plain_state = plain.new_state();
+    let mut streamed_state = streamed.new_state();
+    let mut rows = 0u64;
+    for &t in &PROMPT {
+        let a = plain.ple_embedding_for(&plain_state, t).unwrap();
+        let b = streamed.ple_embedding_for(&streamed_state, t).unwrap();
+        assert_eq!(bits(&a), bits(&b), "token {t}");
+        rows += 4; // `heads_per_ngram = 2` for both n = 2 and n = 3
+        plain.advance(&mut plain_state, t);
+        streamed.advance(&mut streamed_state, t);
+    }
+    let (hits, misses) = streamed.ple_cache_stats().unwrap();
+    assert_eq!(hits + misses, rows);
+    assert!(misses > 0, "the first row of every token is a miss");
+    drop(plain);
+    drop(streamed);
+    drop(set);
+    std::fs::remove_file(path).unwrap();
+}

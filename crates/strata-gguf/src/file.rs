@@ -240,6 +240,21 @@ impl Backing {
     }
 }
 
+/// Page-cache advice for a tensor range (S01-R006 page hints; S04's PLE table).
+///
+/// The advice is advisory: the bytes are always correct, and a non-mapped [`GgufFile`] (an in-memory test set) treats
+/// every advice as a no-op. `DontNeed` drops clean file-backed pages, so the next access reads them from storage again;
+/// the caller must not hold a slice across it (the engine drops after copying the row).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TensorAdvice {
+    /// Expect random access: disable readahead.
+    Random,
+    /// Read the pages ahead.
+    WillNeed,
+    /// Drop the pages from the page cache.
+    DontNeed,
+}
+
 /// An opened GGUF file.
 pub struct GgufFile {
     backing: Backing,
@@ -585,6 +600,128 @@ impl GgufFile {
                 len,
             }),
         }
+    }
+
+    /// Advises the OS about `len` bytes at `offset` (relative to the tensor's data) of `t`.
+    ///
+    /// A non-mapped file (an in-memory test set) treats every advice as a no-op. The range is checked before any
+    /// syscall; an out-of-range request is a typed error, never a madvise on unrelated pages.
+    ///
+    /// # Errors
+    /// [`GgufError::DataOutOfRange`] for a range outside the tensor, [`GgufError::Advise`] when the OS refuses the
+    /// advice.
+    #[cfg(unix)]
+    #[allow(unsafe_code)] // madvise(DONTNEED); see the SAFETY comment inside
+    pub fn advise_tensor_range(
+        &self,
+        t: &TensorInfo,
+        offset: u64,
+        len: u64,
+        advice: TensorAdvice,
+    ) -> Result<()> {
+        let n = t.n_bytes()?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: offset,
+                end: u64::MAX,
+                len: n,
+            })?;
+        if end > n {
+            return Err(GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: offset,
+                end,
+                len: n,
+            });
+        }
+        let start = self
+            .data_start
+            .checked_add(t.offset)
+            .and_then(|s| s.checked_add(offset))
+            .ok_or_else(|| GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: offset,
+                end,
+                len: n,
+            })?;
+        let (start, len) = match (usize::try_from(start), usize::try_from(len)) {
+            (Ok(s), Ok(l)) => (s, l),
+            _ => {
+                return Err(GgufError::DataOutOfRange {
+                    tensor: t.name.clone(),
+                    start,
+                    end,
+                    len: self.backing.bytes().len() as u64,
+                });
+            }
+        };
+        match &self.backing {
+            Backing::Map(map) => {
+                let result = match advice {
+                    TensorAdvice::Random => map.advise_range(memmap2::Advice::Random, start, len),
+                    TensorAdvice::WillNeed => {
+                        map.advise_range(memmap2::Advice::WillNeed, start, len)
+                    }
+                    TensorAdvice::DontNeed => {
+                        // SAFETY: the mapping is read-only, the caller copied the bytes it needs before this call, and
+                        // the kernel repopulates a file-backed page from the file on the next access. No Rust reference
+                        // to the range is live here (the caller must not hold one; `drop_tensor_range` documents that).
+                        unsafe {
+                            map.unchecked_advise_range(
+                                memmap2::UncheckedAdvice::DontNeed,
+                                start,
+                                len,
+                            )
+                        }
+                    }
+                };
+                result.map_err(|source| GgufError::Advise { source })
+            }
+            Backing::Owned(_) => Ok(()),
+        }
+    }
+
+    /// [`Self::advise_tensor_range`] for a non-Unix target: validates the range and does nothing.
+    ///
+    /// # Errors
+    /// [`GgufError::DataOutOfRange`] for a range outside the tensor.
+    #[cfg(not(unix))]
+    pub fn advise_tensor_range(
+        &self,
+        t: &TensorInfo,
+        offset: u64,
+        len: u64,
+        _advice: TensorAdvice,
+    ) -> Result<()> {
+        let n = t.n_bytes()?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: offset,
+                end: u64::MAX,
+                len: n,
+            })?;
+        if end > n {
+            return Err(GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: offset,
+                end,
+                len: n,
+            });
+        }
+        Ok(())
+    }
+
+    /// Advises the OS about the whole tensor range.
+    ///
+    /// # Errors
+    /// As [`Self::advise_tensor_range`].
+    pub fn advise_tensor(&self, t: &TensorInfo, advice: TensorAdvice) -> Result<()> {
+        let n = t.n_bytes()?;
+        self.advise_tensor_range(t, 0, n, advice)
     }
 }
 

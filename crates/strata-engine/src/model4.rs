@@ -10,8 +10,10 @@
 )]
 
 use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::{GgufSet, TensorAdvice, Value};
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
@@ -36,6 +38,55 @@ use crate::rope::{RopeScaling, Sections, read_rope_scaling};
 /// rejects a hostile `ple.conv_kernel`/`ple.ngram_size` that would turn a small file into a huge per-sequence
 /// allocation.
 const MAX_PLE_HISTORY: usize = 1 << 26;
+
+/// How the PLE/ngram table is kept in memory (Q1 in `ai-docs/research/qwen4exp-ssd-queue.md`).
+///
+/// The table is a 28.8 GB lookup table read 16 rows per token. With `enabled`, the model marks its tensor
+/// `MADV_RANDOM`, drops each read row's pages from the page cache, and keeps a small dequantised row cache; the table
+/// can then live on SSD without the OS caching all of it. The default is off: the existing page-cache behaviour is
+/// unchanged, and the A/B (Q2) compares the two.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PleStream {
+    /// Drop the table's pages after each row and keep them out of readahead.
+    pub enabled: bool,
+    /// Dequantised row cache size in MiB; `0` disables the cache and leaves only the page-drop path.
+    pub cache_mib: usize,
+}
+
+impl PleStream {
+    /// The existing page-cache behaviour.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            enabled: false,
+            cache_mib: 0,
+        }
+    }
+
+    /// The environment's setting: `STRATA_PLE_STREAM` (unset or any value except `0` is on; `0` is off) and
+    /// `STRATA_PLE_CACHE_MIB` (default 0, capped at 4096 so a bad value cannot ask for a huge allocation).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let enabled =
+            std::env::var_os("STRATA_PLE_STREAM").is_none_or(|v| v != std::ffi::OsStr::new("0"));
+        let cache_mib = if enabled {
+            std::env::var("STRATA_PLE_CACHE_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(4096)
+        } else {
+            0
+        };
+        Self { enabled, cache_mib }
+    }
+}
+
+impl Default for PleStream {
+    fn default() -> Self {
+        Self::off()
+    }
+}
 
 /// Per-layer-embedding hyperparameters.
 #[derive(Debug, Clone)]
@@ -365,6 +416,133 @@ enum Mixer<'a> {
     },
 }
 
+/// The per-layer n-gram table plus its optional on-demand storage path (Q1).
+struct PleTable<'a> {
+    table: Matrix<'a>,
+    set: &'a GgufSet,
+    name: &'static str,
+    row_bytes: usize,
+    row_dim: usize,
+    /// `true` when the pages are dropped after each read (the explicit SSD path).
+    stream: bool,
+    /// A bounded direct-mapped cache of dequantised rows, when enabled.
+    cache: Option<Mutex<RowCache>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// A bounded direct-mapped cache of dequantised PLE rows. One slot is one `row_dim` f32 row.
+struct RowCache {
+    slots: Vec<Option<(u32, Box<[f32]>)>>,
+    mask: usize,
+}
+
+impl RowCache {
+    fn new(cache_mib: usize, row_dim: usize) -> Option<Self> {
+        let per_row = row_dim.checked_mul(std::mem::size_of::<f32>())?;
+        if cache_mib == 0 || per_row == 0 {
+            return None;
+        }
+        let slots = (cache_mib.checked_mul(1 << 20)? / per_row)
+            .next_power_of_two()
+            .clamp(1, 1 << 20);
+        Some(Self {
+            slots: (0..slots).map(|_| None).collect(),
+            mask: slots - 1,
+        })
+    }
+
+    fn slot(&self, r: usize) -> usize {
+        // the row index is already a hash; a multiply spreads the low bits before the mask
+        r.wrapping_mul(0x9E37_79B9) & self.mask
+    }
+
+    fn get(&self, r: usize) -> Option<&[f32]> {
+        let key = u32::try_from(r).ok()?;
+        self.slots[self.slot(r)]
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, row)| &row[..])
+    }
+
+    fn insert(&mut self, r: usize, row: &[f32]) {
+        if let Ok(key) = u32::try_from(r) {
+            let slot = self.slot(r);
+            self.slots[slot] = Some((key, row.to_vec().into_boxed_slice()));
+        }
+    }
+}
+
+impl<'a> PleTable<'a> {
+    fn new(
+        table: Matrix<'a>,
+        set: &'a GgufSet,
+        name: &'static str,
+        row_dim: usize,
+        opts: PleStream,
+    ) -> Self {
+        if opts.enabled {
+            // advisory: a file that is not page-mapped (a test set) or an OS that refuses the hint is not an error.
+            // Drop any resident pages first (a previous process may have cached the table), then disable readahead.
+            let _ = set.advise_tensor(name, TensorAdvice::DontNeed);
+            let _ = set.advise_tensor(name, TensorAdvice::Random);
+        }
+        Self {
+            row_bytes: table.row_bytes(),
+            table,
+            set,
+            name,
+            row_dim,
+            stream: opts.enabled,
+            cache: if opts.enabled {
+                RowCache::new(opts.cache_mib, row_dim).map(Mutex::new)
+            } else {
+                None
+            },
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    fn row_into(&self, r: usize, out: &mut [f32]) {
+        debug_assert_eq!(out.len(), self.row_dim);
+        if let Some(cache) = &self.cache {
+            let cache = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(row) = cache.get(r) {
+                out.copy_from_slice(row);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.table.row_into(r, out);
+        if self.stream {
+            let offset = (r as u64).saturating_mul(self.row_bytes as u64);
+            // the row has been copied into `out`; dropping its pages makes the next read come from storage
+            let _ = self
+                .set
+                .drop_tensor_range(self.name, offset, self.row_bytes as u64);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        if let Some(cache) = &self.cache {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(r, out);
+        }
+    }
+
+    fn cache_stats(&self) -> Option<(u64, u64)> {
+        self.stream.then(|| {
+            (
+                self.hits.load(Ordering::Relaxed),
+                self.misses.load(Ordering::Relaxed),
+            )
+        })
+    }
+}
+
 struct PleWeights<'a> {
     key: Matrix<'a>,
     value: Matrix<'a>,
@@ -400,7 +578,7 @@ pub struct Qwen4Exp<'a> {
     /// Hyperparameters.
     pub hp: Hp4,
     pub(crate) tok_embd: Matrix<'a>,
-    ple_table: Option<Matrix<'a>>,
+    ple_table: Option<PleTable<'a>>,
     head: Hc<'a>,
     pub(crate) output: Matrix<'a>,
     layers: Vec<Layer<'a>>,
@@ -458,11 +636,20 @@ fn hc_weights<'a>(
 }
 
 impl<'a> Qwen4Exp<'a> {
-    /// Binds the model's tensors from `set`.
+    /// Binds the model's tensors from `set` with the environment's PLE storage setting (`STRATA_PLE_STREAM`).
     ///
     /// # Errors
     /// Wrong architecture, missing keys or tensors, shape mismatches.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
+        Self::load_with(set, PleStream::from_env())
+    }
+
+    /// Binds the model's tensors from `set` with explicit PLE storage options (Q1 in
+    /// `ai-docs/research/qwen4exp-ssd-queue.md`).
+    ///
+    /// # Errors
+    /// Wrong architecture, missing keys or tensors, shape mismatches.
+    pub fn load_with(set: &'a GgufSet, ple_stream: PleStream) -> Result<Self, ModelError> {
         let arch = set.get_str("general.architecture").unwrap_or_default();
         if arch != "qwen4exp" {
             return Err(ModelError::Arch(arch.to_owned()));
@@ -600,12 +787,18 @@ impl<'a> Qwen4Exp<'a> {
                         found: info.dims.clone(),
                     });
                 }
-                Some(matrix(
+                Some(PleTable::new(
+                    matrix(
+                        set,
+                        "per_layer_token_embd.weight",
+                        h.row_dim,
+                        info.dims[1] as usize,
+                    )?,
                     set,
                     "per_layer_token_embd.weight",
                     h.row_dim,
-                    info.dims[1] as usize,
-                )?)
+                    ple_stream,
+                ))
             }
             None => None,
         };
@@ -1468,6 +1661,13 @@ impl<'a> Qwen4Exp<'a> {
     #[must_use]
     pub fn ple_embedding_for(&self, st: &SeqState4, token: u32) -> Option<Vec<f32>> {
         self.ple_embedding(st, token)
+    }
+
+    /// `(hits, misses)` of the PLE row cache when `STRATA_PLE_STREAM`/`PleStream` is on, `None` when the table is in
+    /// its default page-cached mode or the model has no PLE block. Each miss is one row read from the file.
+    #[must_use]
+    pub fn ple_cache_stats(&self) -> Option<(u64, u64)> {
+        self.ple_table.as_ref()?.cache_stats()
     }
 
     /// As [`Self::ple_embedding`], with the previous tokens given explicitly (a batch advances them itself).

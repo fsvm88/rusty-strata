@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{GgufError, Result};
-use crate::file::{GgufFile, TensorInfo, Value};
+use crate::file::{GgufFile, TensorAdvice, TensorInfo, Value};
 
 /// All shards of a model opened together; metadata comes from shard 0.
 pub struct GgufSet {
@@ -189,6 +189,39 @@ impl GgufSet {
             .get(name)
             .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
         self.shards[s].tensor_data(&self.shards[s].tensors()[t])
+    }
+
+    /// Advises the OS about the whole of tensor `name` (page-cache hints; a no-op for an in-memory set).
+    ///
+    /// # Errors
+    /// [`GgufError::NoSuchTensor`], a data error, or [`GgufError::Advise`].
+    pub fn advise_tensor(&self, name: &str, advice: TensorAdvice) -> Result<()> {
+        let &(s, t) = self
+            .index
+            .get(name)
+            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        self.shards[s].advise_tensor(&self.shards[s].tensors()[t], advice)
+    }
+
+    /// Drops `len` bytes at `offset` (relative to the tensor's data) of tensor `name` from the page cache.
+    ///
+    /// The caller must have copied whatever it needs: a later access re-reads the bytes from storage. A non-mapped set
+    /// is a no-op.
+    ///
+    /// # Errors
+    /// [`GgufError::NoSuchTensor`], [`GgufError::DataOutOfRange`] for a range outside the tensor, or
+    /// [`GgufError::Advise`].
+    pub fn drop_tensor_range(&self, name: &str, offset: u64, len: u64) -> Result<()> {
+        let &(s, t) = self
+            .index
+            .get(name)
+            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        self.shards[s].advise_tensor_range(
+            &self.shards[s].tensors()[t],
+            offset,
+            len,
+            TensorAdvice::DontNeed,
+        )
     }
 }
 

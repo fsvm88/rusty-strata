@@ -20,6 +20,7 @@ pub mod expert_place;
 mod gemm;
 pub mod gptoss;
 pub mod granite;
+mod host_cache;
 mod kvfmt;
 pub mod lfm2;
 mod mamba2;
@@ -334,6 +335,9 @@ pub struct Hip {
     expert_segment: std::sync::atomic::AtomicU64,
     /// Host memory the pinned homes must fit in, when set (test override; `None` reads `MemAvailable`).
     host_mem_available_override: std::sync::Mutex<Option<u64>>,
+    /// Host LRU expert cache policy (Q5): cold experts stay in the GGUF and are staged into pinned host slots
+    /// on demand. Off in the library; the server turns it on from the environment before a `qwen4exp` load.
+    host_cache: std::sync::Mutex<host_cache::HostExpertPolicy>,
     /// Whether a model loaded on this handle was planned per expert.
     expert_placed: std::sync::atomic::AtomicBool,
     /// The published placement of the planned model (test support; see [`expert_place::PlacementReport`]).
@@ -510,6 +514,7 @@ impl Hip {
             expert_profile: std::sync::Mutex::new(None),
             expert_segment: std::sync::atomic::AtomicU64::new(expert_place::DEFAULT_SEGMENT_BYTES),
             host_mem_available_override: std::sync::Mutex::new(None),
+            host_cache: std::sync::Mutex::new(host_cache::HostExpertPolicy::off()),
             expert_placed: std::sync::atomic::AtomicBool::new(false),
             placement_report: std::sync::Mutex::new(expert_place::PlacementReport::default()),
             segment_fault_at: std::sync::atomic::AtomicU64::new(0),
@@ -1023,6 +1028,50 @@ impl Hip {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         over.or_else(expert_place::host_mem_available)
+    }
+
+    /// Turns the host LRU expert cache on/off and reads its ceilings from the environment (Q5).
+    pub fn set_host_expert_cache_from_env(&self) {
+        *self
+            .host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            host_cache::HostExpertPolicy::from_env();
+    }
+
+    /// Whether the host LRU expert cache is on for models loaded from now on.
+    #[must_use]
+    pub fn host_expert_cache_enabled(&self) -> bool {
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enabled()
+    }
+
+    /// Bytes the host cache may still add, under the soft/hard ceilings and the `MemAvailable` reserve.
+    pub(crate) fn host_expert_cache_grant(&self, want: u64) -> u64 {
+        let available = self.host_mem_available_bytes().unwrap_or(0);
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .grant(want, available)
+    }
+
+    /// Counts one host-cache lookup (hit or miss) for the adaptive ceiling.
+    pub(crate) fn note_host_expert(&self, hit: bool) {
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(hit);
+    }
+
+    /// `(hits, misses, granted bytes, soft ceiling)` of the host cache.
+    #[must_use]
+    pub fn host_expert_cache_stats(&self) -> (u64, u64, u64, u64) {
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
     }
 
     /// Opens a request on this handle (ADR 0021 D7). While the returned guard lives, an expert swap pass
@@ -1602,6 +1651,82 @@ impl Hip {
                 rows as i32,
                 self.stream,
             )
+        })
+    }
+
+    /// The fast-mode BF16/F16 matvec of `rows` activation rows: one 128-thread block per output row with coalesced
+    /// 16-bit weight loads (the dense BF16/F16 matrices of `qwen4exp`, which would otherwise take the exact
+    /// one-thread-per-row kernel).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a kind that is not BF16/F16 or a buffer too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_half_fast_rows(
+        &self,
+        kind: GgmlType,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if !matches!(kind, GgmlType::Bf16 | GgmlType::F16) {
+            return Err(HipError::Invalid(format!(
+                "the fast 16-bit matvec takes BF16 or F16, not {}",
+                kind.name()
+            )));
+        }
+        if n_in == 0 || n_out == 0 {
+            return Err(HipError::Invalid(format!(
+                "the fast 16-bit matvec needs a nonzero matrix ({n_out} x {n_in})"
+            )));
+        }
+        let w_bytes = n_in
+            .checked_mul(n_out)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| HipError::Invalid("fast 16-bit weight size overflows".into()))?;
+        let x_bytes = rows
+            .checked_mul(n_in)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("fast 16-bit input size overflows".into()))?;
+        let y_bytes = rows
+            .checked_mul(n_out)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HipError::Invalid("fast 16-bit output size overflows".into()))?;
+        if w.bytes < w_bytes || x.bytes < x_bytes || y.bytes < y_bytes {
+            return Err(HipError::Invalid(format!(
+                "fast 16-bit matvec buffers: weights {} of {w_bytes}, input {} of {x_bytes}, output {} of {y_bytes}",
+                w.bytes, x.bytes, y.bytes
+            )));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: `w` is `n_out` rows of `n_in`, `x` and `y` hold `rows` rows.
+        check("matvec_half_fast", unsafe {
+            match kind {
+                GgmlType::Bf16 => ffi::strata_hip_matvec_bf16_fast_rows(
+                    w.ptr.cast(),
+                    x.ptr.cast(),
+                    y.ptr.cast(),
+                    n_in as i32,
+                    n_out as i32,
+                    rows as i32,
+                    self.stream,
+                ),
+                _ => ffi::strata_hip_matvec_f16_fast_rows(
+                    w.ptr.cast(),
+                    x.ptr.cast(),
+                    y.ptr.cast(),
+                    n_in as i32,
+                    n_out as i32,
+                    rows as i32,
+                    self.stream,
+                ),
+            }
         })
     }
 
@@ -2626,13 +2751,22 @@ impl Hip {
         let y_vals = ncols
             .checked_mul(n_out)
             .ok_or_else(|| HipError::Invalid("mmvq output size overflows".into()))?;
-        if !crate::fits(w_off, w_need, weights.bytes)
-            || !crate::f32_fits(x_off, x_vals, x.bytes)
-            || !crate::f32_fits(y_off, y_vals, y.bytes)
-        {
+        if !crate::fits(w_off, w_need, weights.bytes) {
             return Err(HipError::Invalid(format!(
-                "mmvq at {w_off} for {n_out} rows of {row} bytes in a {}-byte weight buffer, {ncols} columns",
+                "mmvq weights at {w_off} for {n_out} rows of {row} bytes in a {}-byte weight buffer",
                 weights.bytes
+            )));
+        }
+        if !crate::f32_fits(x_off, x_vals, x.bytes) {
+            return Err(HipError::Invalid(format!(
+                "mmvq input at {x_off} for {x_vals} values in a {}-byte activation buffer, {ncols} columns",
+                x.bytes
+            )));
+        }
+        if !crate::f32_fits(y_off, y_vals, y.bytes) {
+            return Err(HipError::Invalid(format!(
+                "mmvq output at {y_off} for {y_vals} values in a {}-byte output buffer, {ncols} columns",
+                y.bytes
             )));
         }
         self.fast_launches
@@ -3178,6 +3312,7 @@ impl Hip {
         (n_in, n_out): (usize, usize),
         (perm, tiles, n_tiles): (&Buffer, &Buffer, &Buffer),
         max_tiles: usize,
+        table: Option<&Buffer>,
     ) -> Result<(), HipError> {
         if !Self::grouped_supported(kind) {
             return Err(HipError::Invalid(format!(
@@ -3193,6 +3328,7 @@ impl Hip {
             ffi::strata_hip_mmvq_grouped(
                 kind.id() as i32,
                 weights.ptr,
+                table.map_or(std::ptr::null(), |t| t.ptr.cast()),
                 per_expert,
                 x_q8_1.ptr,
                 x_div as i32,

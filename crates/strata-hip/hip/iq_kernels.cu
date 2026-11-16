@@ -2939,10 +2939,13 @@ __device__ __forceinline__ void row_dot_group(const uint8_t* row, const block_q8
 }
 
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
-__global__ void __launch_bounds__(128) mmvq_grouped_kernel(const uint8_t* __restrict__ w, size_t row_bytes, size_t per_expert,
-                                                           const block_q8_1* __restrict__ x, int x_div, float* __restrict__ y,
-                                                           int n_in, int n_out, const int32_t* __restrict__ perm,
-                                                           const GroupTile* __restrict__ tiles, const int32_t* __restrict__ n_tiles) {
+__global__ void __launch_bounds__(128) mmvq_grouped_kernel(const uint8_t* __restrict__ w,
+                                                           const void* const* __restrict__ table, size_t row_bytes,
+                                                           size_t per_expert, const block_q8_1* __restrict__ x,
+                                                           int x_div, float* __restrict__ y, int n_in, int n_out,
+                                                           const int32_t* __restrict__ perm,
+                                                           const GroupTile* __restrict__ tiles,
+                                                           const int32_t* __restrict__ n_tiles) {
     if ((int) blockIdx.y >= *n_tiles) return;   // uniform over the block, before any __syncthreads
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
@@ -2957,7 +2960,9 @@ __global__ void __launch_bounds__(128) mmvq_grouped_kernel(const uint8_t* __rest
         pair[c] = perm[tl.start + min(c, tl.count - 1)];
         off[c] = (pair[c] / x_div) * xb;
     }
-    const uint8_t* wr = w + (size_t) tl.expert * per_expert + (size_t) row * row_bytes;
+    const uint8_t* base = table != nullptr ? static_cast<const uint8_t*>(table[tl.expert])
+                                           : w + (size_t) tl.expert * per_expert;
+    const uint8_t* wr = base + (size_t) row * row_bytes;
     float s[GROUP_NC];
     row_dot_group<TY, GROUP_NC, STAGE_GRID>(wr, x, off, tl.count, nb, lane, s, s_grid);
 #pragma unroll
@@ -2983,15 +2988,16 @@ void iq_group_build(const int32_t* ids, int n_pairs, int experts, int32_t* perm,
     check("iq_group_build");
 }
 
-void iq_mmvq_grouped(int t, const void* w, size_t per_expert_bytes, const void* x_q8_1, int x_div, float* y, int n_in, int n_out,
-                     const int32_t* perm, const void* tiles, const int32_t* n_tiles, int max_tiles, void* stream) {
+void iq_mmvq_grouped(int t, const void* w, const void* const* table, size_t per_expert_bytes, const void* x_q8_1, int x_div,
+                     float* y, int n_in, int n_out, const int32_t* perm, const void* tiles, const int32_t* n_tiles,
+                     int max_tiles, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
     const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) max_tiles), block(32, 4);
     switch (t) {
-#define STRATA_GLAUNCH(T) case T: mmvq_grouped_kernel<T><<<grid, block, 0, s>>>(W, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); break;
+#define STRATA_GLAUNCH(T) case T: mmvq_grouped_kernel<T><<<grid, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); break;
         STRATA_GROUPED_FMTS(STRATA_GLAUNCH)
 #undef STRATA_GLAUNCH
         default: std::fprintf(stderr, "iq_mmvq_grouped: type %d is not supported\n", t); std::exit(1);

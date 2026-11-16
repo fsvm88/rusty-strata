@@ -13,6 +13,13 @@ pub enum GgufError {
         /// Underlying error.
         source: std::io::Error,
     },
+    /// The OS refused a page-cache advice for a mapped tensor.
+    #[error("page-cache advice failed: {source}")]
+    Advise {
+        /// Underlying error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The file does not start with `GGUF`.
     #[error("not a GGUF file (bad magic)")]
     BadMagic,

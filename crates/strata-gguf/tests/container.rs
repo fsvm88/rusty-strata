@@ -320,3 +320,28 @@ fn unknown_or_missing_architecture_is_not_the_readers_business() {
     let set = strata_gguf::GgufSet::open(&p).unwrap();
     assert_eq!(set.model_id().arch, "unknown");
 }
+
+#[test]
+fn page_cache_advice_is_a_no_op_on_an_owned_set() {
+    use strata_gguf::{GgufSet, TensorAdvice};
+
+    let set = GgufSet::from_bytes(write(3, &[], &[q8_tensor("t", 2, 64)], 32)).unwrap();
+    set.advise_tensor("t", TensorAdvice::Random).unwrap();
+    set.drop_tensor_range("t", 0, 4).unwrap();
+    assert!(set.drop_tensor_range("t", 0, 1 << 30).is_err());
+    assert!(set.advise_tensor("missing", TensorAdvice::Random).is_err());
+}
+
+#[test]
+fn page_cache_advice_on_a_mapped_file_checks_the_range() {
+    use std::io::Write as _;
+    use strata_gguf::{GgufSet, TensorAdvice};
+
+    let bytes = write(3, &[], &[q8_tensor("t", 2, 64)], 32);
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(&bytes).unwrap();
+    let set = GgufSet::open(f.path()).unwrap();
+    set.advise_tensor("t", TensorAdvice::Random).unwrap();
+    set.drop_tensor_range("t", 0, 4).unwrap();
+    assert!(set.drop_tensor_range("t", 0, 1 << 30).is_err());
+}

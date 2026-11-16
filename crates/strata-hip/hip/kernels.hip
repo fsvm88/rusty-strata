@@ -4713,9 +4713,10 @@ int strata_hip_quantize_q8_1(const float* x, void* scratch, int n_in, int ncols,
     return int(hipGetLastError());
 }
 
-int strata_hip_mmvq_grouped(int ty, const void* w, size_t per_expert, const void* x_q8_1, int x_div, float* y, int n_in, int n_out,
-                            const int32_t* perm, const void* tiles, const int32_t* n_tiles, int max_tiles, void* stream) {
-    STRATA_REQUIRE(w != nullptr && x_q8_1 != nullptr && y != nullptr && perm != nullptr && tiles != nullptr && n_tiles != nullptr, val::kNull);
+int strata_hip_mmvq_grouped(int ty, const void* w, const void* const* table, size_t per_expert, const void* x_q8_1, int x_div,
+                            float* y, int n_in, int n_out, const int32_t* perm, const void* tiles,
+                            const int32_t* n_tiles, int max_tiles, void* stream) {
+    STRATA_REQUIRE((w != nullptr || table != nullptr) && x_q8_1 != nullptr && y != nullptr && perm != nullptr && tiles != nullptr && n_tiles != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out), val::kPositive);
     if (!strata::kernels::iq_grouped_supported(ty)) {
         return val::kKind;
@@ -4723,7 +4724,7 @@ int strata_hip_mmvq_grouped(int ty, const void* w, size_t per_expert, const void
     if (max_tiles < 1 || x_div < 1) {
         return val::kPositive;
     }
-    strata::kernels::iq_mmvq_grouped(ty, w, per_expert, x_q8_1, x_div, y, n_in, n_out, perm, tiles, n_tiles, max_tiles, stream);
+    strata::kernels::iq_mmvq_grouped(ty, w, table, per_expert, x_q8_1, x_div, y, n_in, n_out, perm, tiles, n_tiles, max_tiles, stream);
     return int(hipGetLastError());
 }
 
@@ -4898,6 +4899,118 @@ __global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_a
     }
 }
 
+// Fast-mode 16-bit weight matvecs (the dense BF16/F16 matrices of `qwen4exp`): one 128-thread block per output row,
+// coalesced 16-bit loads, the same wave reduction as the F32 kernel. The activation is rounded to the weight's format,
+// as the exact kernels do. The reduction order differs from the exact kernels (which keep one thread per row); the
+// fast mode's tolerance covers it.
+__global__ void k_matvec_bf16_fast(const uint16_t* __restrict__ w, const float* __restrict__ x_all,
+                                   float* __restrict__ y_all, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const uint16_t* wr = w + size_t(r) * size_t(n_in);
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    float s = 0.0f;
+    for (int i = t; i < n_in; i += 128) {
+        s = fmaf(bf16_to_f32(wr[i]), bf16_to_f32(f32_to_bf16(xr[i])), s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
+__global__ void k_matvec_f16_fast(const uint16_t* __restrict__ w, const float* __restrict__ x_all,
+                                  float* __restrict__ y_all, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const uint16_t* wr = w + size_t(r) * size_t(n_in);
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    float s = 0.0f;
+    for (int i = t; i < n_in; i += 128) {
+        s = fmaf(f16_to_f32(wr[i]), f16_to_f32(f32_to_f16(xr[i])), s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
+// The 128-bit-load forms: eight 16-bit weights per thread per iteration (`n_in` a multiple of 8). Same arithmetic as
+// the scalar kernels above, same wave reduction.
+__global__ void k_matvec_bf16_fast_u4(const uint4* __restrict__ w, const float* __restrict__ x_all,
+                                      float* __restrict__ y_all, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const int n8 = n_in >> 3;
+    const uint4* wr = w + size_t(r) * size_t(n8);
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    float s = 0.0f;
+    for (int i = t; i < n8; i += 128) {
+        const uint4 a = wr[i];
+        const int base = i << 3;
+        const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+        s = fmaf(bf16_to_f32(uint16_t(v0 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 0])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v0 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 1])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v1 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 2])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v1 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 3])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v2 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 4])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v2 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 5])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v3 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 6])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v3 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 7])), s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
+__global__ void k_matvec_f16_fast_u4(const uint4* __restrict__ w, const float* __restrict__ x_all,
+                                     float* __restrict__ y_all, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const int n8 = n_in >> 3;
+    const uint4* wr = w + size_t(r) * size_t(n8);
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    float s = 0.0f;
+    for (int i = t; i < n8; i += 128) {
+        const uint4 a = wr[i];
+        const int base = i << 3;
+        const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+        s = fmaf(f16_to_f32(uint16_t(v0 & 0xffffu)), f16_to_f32(f32_to_f16(xr[base + 0])), s);
+        s = fmaf(f16_to_f32(uint16_t(v0 >> 16)), f16_to_f32(f32_to_f16(xr[base + 1])), s);
+        s = fmaf(f16_to_f32(uint16_t(v1 & 0xffffu)), f16_to_f32(f32_to_f16(xr[base + 2])), s);
+        s = fmaf(f16_to_f32(uint16_t(v1 >> 16)), f16_to_f32(f32_to_f16(xr[base + 3])), s);
+        s = fmaf(f16_to_f32(uint16_t(v2 & 0xffffu)), f16_to_f32(f32_to_f16(xr[base + 4])), s);
+        s = fmaf(f16_to_f32(uint16_t(v2 >> 16)), f16_to_f32(f32_to_f16(xr[base + 5])), s);
+        s = fmaf(f16_to_f32(uint16_t(v3 & 0xffffu)), f16_to_f32(f32_to_f16(xr[base + 6])), s);
+        s = fmaf(f16_to_f32(uint16_t(v3 >> 16)), f16_to_f32(f32_to_f16(xr[base + 7])), s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
 
 // ---------------------------------------------------------------------------------------------------------------
 // Weight dequantisation to fp16 for the prefill GEMM (ADR 0030). One thread per output element; the formulas are ggml's
@@ -5022,6 +5135,32 @@ int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, in
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
     STRATA_REQUIRE(n_in % 4 == 0, val::kAlignment);
     k_matvec_f32_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_matvec_bf16_fast_rows(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows,
+                                     void* stream) {
+    STRATA_REQUIRE(w != nullptr && x != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
+    if (n_in % 8 == 0) {
+        k_matvec_bf16_fast_u4<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+            reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
+    } else {
+        k_matvec_bf16_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
+    }
+    return int(hipGetLastError());
+}
+
+int strata_hip_matvec_f16_fast_rows(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows,
+                                    void* stream) {
+    STRATA_REQUIRE(w != nullptr && x != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
+    if (n_in % 8 == 0) {
+        k_matvec_f16_fast_u4<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+            reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
+    } else {
+        k_matvec_f16_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
+    }
     return int(hipGetLastError());
 }
 

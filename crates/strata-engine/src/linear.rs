@@ -141,6 +141,12 @@ impl<'a> Matrix<'a> {
         Some((data, self.ty))
     }
 
+    /// Bytes of one stored row (the quantised row, not `cols * element size`).
+    #[must_use]
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
     /// Dequantises row `r` into `out` (`out.len() == cols`).    /// Dequantises row `r` into `out` (`out.len() == cols`).
     ///
     /// # Panics

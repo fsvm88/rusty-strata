@@ -648,6 +648,7 @@ fn the_grouped_expert_launch_equals_the_per_pair_native_launch() {
                 (cols, rows),
                 (&perm, &tiles, &n_tiles),
                 max_tiles,
+                None,
             )
             .unwrap();
             let got = hip.download_f32(&y, n_pairs * rows).unwrap();

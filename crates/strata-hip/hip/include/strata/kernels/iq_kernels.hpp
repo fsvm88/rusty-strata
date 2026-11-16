@@ -39,7 +39,7 @@ void iq_mmvq_ids(int ggml_type, const void* w, size_t per_expert_bytes, const vo
 bool iq_grouped_supported(int ggml_type) noexcept;
 int iq_group_max_tiles(int n_pairs, int experts);
 void iq_group_build(const int32_t* ids, int n_pairs, int experts, int32_t* perm, void* tiles, int32_t* n_tiles, void* stream);
-void iq_mmvq_grouped(int ggml_type, const void* w, size_t per_expert_bytes, const void* x_q8_1, int x_div, float* y, int n_in, int n_out,
+void iq_mmvq_grouped(int ggml_type, const void* w, const void* const* table, size_t per_expert_bytes, const void* x_q8_1, int x_div, float* y, int n_in, int n_out,
                      const int32_t* perm, const void* tiles, const int32_t* n_tiles, int max_tiles, void* stream);
 
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.

@@ -120,6 +120,20 @@ impl LoadedModel {
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
         each_model!(self, m => m.prefill(tokens))
     }
+    /// The logits after every token, row after row. `qwen4exp` takes the token-batched window (grouped experts for
+    /// n > 1); the other families fall back to the per-token path.
+    fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
+        match self {
+            LoadedModel::Qwen4(m) => m.window(tokens),
+            _ => {
+                let mut rows = Vec::new();
+                for &t in tokens {
+                    rows.extend(self.forward(t)?);
+                }
+                Ok(rows)
+            }
+        }
+    }
     fn reset(&mut self) -> Result<(), strata_hip::HipError> {
         // the two GDN families zero device state with fallible launches; the others' resets are host-side bookkeeping
         match self {
@@ -168,6 +182,13 @@ impl LoadedModel {
     }
     fn device_layers(&self) -> usize {
         each_model!(self, m => m.device_layers())
+    }
+    /// Whether `qwen4exp` is using the host LRU expert cache (Q5); other families are always false.
+    fn host_expert_cache_enabled(&self) -> bool {
+        match self {
+            LoadedModel::Qwen4(m) => m.host_expert_cache_enabled(),
+            _ => false,
+        }
     }
     /// The per-token phase split since the last call (S23-R010), for every HIP family. Each device run ends at a readback
     /// (a sync), so the host timer sees the device work. `qwen4exp` interleaves CPU layers with device layers (a
@@ -533,6 +554,21 @@ impl DeviceSeq for Seq {
         }
     }
 
+    /// The logits after every token, row after row; `qwen4exp` uses its token-batched window (grouped experts for n > 1).
+    fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
+        match self.model.window(tokens) {
+            Ok(rows) => {
+                self.history.extend_from_slice(tokens);
+                self.adapt_tokens += tokens.len() as u64;
+                Ok(rows)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
     fn prefill_piece(&self) -> usize {
         PREFILL_PIECE
     }
@@ -626,7 +662,17 @@ impl DeviceSeq for Seq {
     }
 
     fn take_expert_stats(&mut self) -> Option<ExpertStats> {
-        self.model.take_expert_stats()
+        let stats = self.model.take_expert_stats();
+        if self.model.hip().host_expert_cache_enabled() {
+            let (hits, misses, granted, soft) = self.model.hip().host_expert_cache_stats();
+            tracing::info!(
+                target: "strata::engine",
+                "host expert cache: {hits} hits, {misses} misses, {} MiB resident, soft {} MiB",
+                granted >> 20,
+                soft >> 20
+            );
+        }
+        stats
     }
 
     /// Derived from the placement (S23-R018): no `last_hit_rate` is published from them. Per-expert placement (ADR 0021
@@ -656,6 +702,15 @@ struct Loaded {
 }
 
 impl Loaded {
+    /// Whether the loaded `qwen4exp` uses the host LRU expert cache (Q5).
+    fn host_expert_cache_enabled(&self) -> bool {
+        self.seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .model
+            .host_expert_cache_enabled()
+    }
+
     #[allow(unsafe_code)] // the self-referential mapping; see the SAFETY comment inside
     #[allow(clippy::too_many_arguments)]
     fn open(
@@ -741,10 +796,22 @@ impl Loaded {
             hip.set_expert_vram_budget(experts);
             budget = u64::MAX / 4;
         }
+        let host_cache =
+            matches!(arch, Arch::Qwen4Exp) && expert_vram.is_some() && profile.is_some();
         if let Some(profile) = profile {
             // ADR 0021 stage 2: each expert placed by the profile's ranking within the budget (the loaders plan it); this
             // also turns the route counters on, so the placement's hit counts come from them
             hip.set_expert_profile(Some((*profile).clone()));
+        }
+        if host_cache {
+            hip.set_host_expert_cache_from_env();
+            let (_, _, granted, soft) = hip.host_expert_cache_stats();
+            tracing::info!(
+                target: "strata::device",
+                "host expert cache on: soft {} MiB, {} MiB granted so far",
+                soft >> 20,
+                granted >> 20
+            );
         }
         if let Some(mib) = segment_mib {
             // S08-R016: the minimum is checked here too; the server refuses a smaller size before this
@@ -1136,6 +1203,15 @@ impl HipEngine {
             tier.segment_mib,
             tier.fast,
         )?);
+        if loaded.host_expert_cache_enabled() {
+            // The cold experts are staged from the file by the host LRU, so the pinned-home swap pass would have
+            // nothing to swap from.
+            tier.adapt_every = None;
+            tracing::warn!(
+                target: "strata::engine",
+                "host expert cache is on: the adaptive device tier is disabled"
+            );
+        }
         Ok(Self {
             tok,
             template,
@@ -1182,9 +1258,13 @@ impl HipEngine {
                     m.device_layers(),
                     m.total_layers(),
                     self.context,
-                    match m.hip().offloaded_expert_bytes() {
-                        0 => String::new(),
-                        b => format!(", {} MiB of experts in host memory", b >> 20),
+                    if m.hip().host_expert_cache_enabled() {
+                        ", host expert cache on (cold experts on SSD)".to_owned()
+                    } else {
+                        match m.hip().offloaded_expert_bytes() {
+                            0 => String::new(),
+                            b => format!(", {} MiB of experts in host memory", b >> 20),
+                        }
                     }
                 )
             }

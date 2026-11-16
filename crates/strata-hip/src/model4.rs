@@ -28,6 +28,9 @@ use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
 };
 
+/// Most tokens one verify window may carry (the head's `head_logits` buffer is this many vocab rows).
+const MAX_VERIFY_ROWS: usize = 8;
+
 /// One device QSA selection, for the tests: the layer, the position, the layer input, the selected cells and the block
 /// scores.
 #[derive(Debug, Clone)]
@@ -316,6 +319,10 @@ impl Hp4 {
 
 /// Chooses the device layers under `budget` (every layer, the PLE layer included, is a candidate).
 ///
+/// The layer weights and the QSA indexer state count against `budget`; the KV cache counts in its f32 size unless
+/// `STRATA_PLAN_KV_EXCLUDED` is set (a diagnostic for the 12GB-weights/128k sweep: the KV cache is then allocated
+/// separately in the selected `--kv` format).
+///
 /// # Errors
 /// [`HipError::Unsupported`] when no other layer fits.
 pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<bool>, HipError> {
@@ -351,7 +358,11 @@ pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<boo
         ple_layer: hp.ple.as_ref().map(|p| p.layer),
         dense_limit: hp.dense_limit,
     };
-    let kv = (context * h.n_head_kv * h.head_dim * 4 * 2) as u64;
+    let kv = if std::env::var_os("STRATA_PLAN_KV_EXCLUDED").is_some() {
+        0
+    } else {
+        (context * h.n_head_kv * h.head_dim * 4 * 2) as u64
+    };
     let linear_state =
         ((h.conv_kernel - 1) * h.conv_dim() * 4 + h.n_v * h.ssm_head * h.ssm_head * 4) as u64;
     let head = bytes("output_hc_norm.weight")
@@ -994,6 +1005,12 @@ impl<'a> HipQwen4<'a> {
     pub fn hip(&self) -> &Hip {
         &self.hip
     }
+
+    /// Whether this model's routed experts use the host LRU cache (Q5).
+    #[must_use]
+    pub fn host_expert_cache_enabled(&self) -> bool {
+        self.hip.host_expert_cache_enabled()
+    }
     /// The next position.
     #[must_use]
     pub fn position(&self) -> usize {
@@ -1118,6 +1135,17 @@ impl<'a> HipQwen4<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Runs `tokens` and returns the logits after every token, row after row (a verify window, S19-R115).
+    ///
+    /// # Errors
+    /// As [`Self::forward`]; a window larger than the engine's chunk capacity is [`HipError::Unsupported`].
+    pub fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, HipError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.step_rows(tokens, true)
     }
 
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
@@ -1905,6 +1933,8 @@ impl HipQwen4<'_> {
 /// Buffers of the token-batched path: `cap` token rows of every activation.
 struct Chunk4 {
     cap: usize,
+    /// Whether the grouped expert launch serves chunks above one token (the table-less or pointer-table experts).
+    grouped: bool,
     x: Buffer,
     res: Buffer,
     xn: Buffer,
@@ -1935,6 +1965,9 @@ struct Chunk4 {
     delta: Buffer,
     normed: Buffer,
     logits: Buffer,
+    /// The head's vocab-row output for a verify window (up to [`MAX_VERIFY_ROWS`] rows); the router's `logits` is
+    /// `s.experts` wide and cannot hold it.
+    head_logits: Buffer,
     probs: Buffer,
     ids: Buffer,
     wts: Buffer,
@@ -1954,11 +1987,14 @@ struct Chunk4 {
     idx_k: Buffer,
     idx_mean: Buffer,
     idx_pooled: Buffer,
-    /// Q8_0 scratch: `a` for the `e`-wide layer input (kept across the expert loop), `b` for every other width.
+    /// Q8_0 scratch: `a` for the `e`-wide layer input (kept across the expert loop), `b` for every other width, and
+    /// `c` for the hyper-connection rank so the mix can keep `xn`'s quantisation for its inject after `hc_lo`'s.
     q8a_d: Buffer,
     q8a_s: Buffer,
     q8b_d: Buffer,
     q8b_s: Buffer,
+    q8c_d: Buffer,
+    q8c_s: Buffer,
     /// The grouped expert launch (ADR 0034): the pairs sorted by expert, the tile table and its count, the Q8_1 rows of the token and pair
     /// activations.
     perm: Buffer,
@@ -1983,6 +2019,7 @@ impl Chunk4 {
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
         Ok(Self {
             cap,
+            grouped,
             x: f(s.e)?,
             res: f(s.hc * s.e)?,
             xn: f(s.hc * s.e)?,
@@ -2013,6 +2050,7 @@ impl Chunk4 {
             delta: f(s.vdim)?,
             normed: f(s.vdim)?,
             logits: f(s.experts)?,
+            head_logits: f32_buffer(hip, s.vocab * MAX_VERIFY_ROWS)?,
             probs: f(s.experts)?,
             ids: hip.alloc(s.used * 4 * cap)?,
             wts: hip.alloc(s.used * 4 * cap)?,
@@ -2035,6 +2073,8 @@ impl Chunk4 {
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
             q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
+            q8c_d: hip.alloc(s.rank.div_ceil(32) * 2 * cap.max(s.used))?,
+            q8c_s: hip.alloc(s.rank.div_ceil(32) * 32 * cap.max(s.used))?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
             gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
                 (s.used * cap).max(1),
@@ -2060,17 +2100,18 @@ fn hc_mix_rows(
     n: usize,
 ) -> Result<(), HipError> {
     let b = Some((&c.q8b_d, &c.q8b_s));
+    let r = Some((&c.q8c_d, &c.q8c_s));
     hip.hc_norm_rows(&c.res, &hc.norm, s.e, s.hc, eps, &c.xn, n)?;
     hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
     hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
     hip.silu_scale(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32)?;
     if s.rank.is_multiple_of(32) {
-        hip.quantize_q8_0(&c.hc_lo, &c.q8b_d, &c.q8b_s, n * s.rank)?;
+        hip.quantize_q8_0(&c.hc_lo, &c.q8c_d, &c.q8c_s, n * s.rank)?;
     }
-    hc.up.matvec_rows(hip, None, &c.hc_lo, b, &c.hc_gate, n)?;
+    hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
     hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
     if let Some(inj) = &hc.inject {
-        hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
+        // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
         inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
     } else {
         hip.fill_zero(&c.hc_inject, n * s.hc)?;
@@ -2401,8 +2442,24 @@ impl HipQwen4<'_> {
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
-            if n > CHUNK_ROWS {
-                // a big prompt chunk (ADR 0034): the pairs sorted by expert and cut into tiles, each weight part decoded once per tile
+            // Q5: the host LRU stages every selected expert that is not device-resident; the ids have to come back
+            // once per layer for the cache to know what to load.
+            let host_ids = if hip.host_expert_cache_enabled() {
+                Some(hip.download_i32(&c.ids, n * s.used)?)
+            } else {
+                None
+            };
+            if let Some(ids) = &host_ids {
+                let mut unique: Vec<usize> = ids.iter().map(|&x| x as usize).collect();
+                unique.sort_unstable();
+                unique.dedup();
+                moe.gate.ensure_host(hip, &unique)?;
+                moe.up.ensure_host(hip, &unique)?;
+                moe.down.ensure_host(hip, &unique)?;
+            }
+            if n > 1 && c.grouped {
+                // a prompt chunk or a verify window (ADR 0034): the pairs sorted by expert and cut into tiles, each
+                // weight part decoded once per tile, so one expert read serves several tokens
                 let np = n * s.used;
                 let mt = Hip::group_max_tiles(np, s.experts);
                 let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
@@ -2470,6 +2527,24 @@ impl HipQwen4<'_> {
         self.pos += n;
         if !want_logits {
             return Ok(Vec::new());
+        }
+        if n > 1 {
+            // the head of every row (a verify window), through the token-batched path; its output is one vocab row per
+            // token
+            if n > MAX_VERIFY_ROWS {
+                return Err(HipError::Unsupported(format!(
+                    "a verify window of {n} rows exceeds the {MAX_VERIFY_ROWS}-row head buffer"
+                )));
+            }
+            let c = self.chunk.as_ref().expect("checked");
+            hc_mix_rows(hip, &self.head_hc, c, s, hp.eps, n)?;
+            hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let a8 = Some((&c.q8a_d, &c.q8a_s));
+            self.output
+                .matvec_rows(hip, None, &c.hc_cur, a8, &c.head_logits, n)?;
+            let logits = hip.download_f32(&c.head_logits, n * s.vocab)?;
+            self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
+            return Ok(logits);
         }
         // the head of the last row, with the single-token work buffers
         let w = &mut self.work;
