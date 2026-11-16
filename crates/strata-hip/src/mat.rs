@@ -1030,7 +1030,12 @@ impl Mat {
     ///
     /// # Errors
     /// [`HipError::Invalid`] for an expert id outside the table; [`HipError::Hip`] on a copy or upload failure.
-    pub(crate) fn ensure_host(&self, hip: &Hip, ids: &[usize]) -> Result<(), HipError> {
+    pub(crate) fn ensure_host(
+        &self,
+        hip: &Hip,
+        ids: &[usize],
+        keep: &[usize],
+    ) -> Result<(), HipError> {
         let Some(cache) = &self.host_cache else {
             return Ok(());
         };
@@ -1045,7 +1050,7 @@ impl Mat {
         cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ensure(hip, &mut host, &t.dev, ids)
+            .ensure(hip, &mut host, &t.dev, ids, keep)
     }
 
     /// Whether this expert matrix has an expert-bucketed kernel (Q4_K, Q5_K, Q6_K).

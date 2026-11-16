@@ -5,7 +5,11 @@
 //! `STRATA_HOST_EXPERT_CACHE_SOFT_PCT` percent of total RAM (default 40), a hard ceiling of
 //! `STRATA_HOST_EXPERT_CACHE_HARD_PCT` percent (default 75) used only when the host hit rate is below
 //! `STRATA_HOST_EXPERT_CACHE_HIT_PCT` (default 80), and `STRATA_HOST_EXPERT_CACHE_RESERVE_MIB` (default 2048)
-//! kept free from `MemAvailable`. The cache starts empty and grows in chunks on demand; eviction is LRU.
+//! kept free from `MemAvailable`. The cache starts empty and grows in chunks on demand; eviction is LRU. When
+//! `MemAvailable` later falls under the reserve, whole chunks are dropped until it is back above it, so the cache
+//! gives memory back instead of only taking it, down to a floor of one live chunk. `STRATA_HOST_EXPERT_PREFETCH`
+//! (off by default) stages the next layer's predicted experts during the current layer's device work; it measured as
+//! a wash on the real pack and is only an opt-in switch.
 
 use std::collections::VecDeque;
 use strata_gguf::GgufSet;
@@ -19,6 +23,14 @@ const CHUNK_SLOTS: usize = 8;
 /// Host lookups before the hard ceiling may be used: the first request fills toward the soft ceiling only.
 const WARMUP_LOOKUPS: u64 = 4096;
 
+/// Lookups between `/proc/meminfo` reads: the shrink check is cheap but not free, and 64 lookups keep a request's
+/// total read cost in the low milliseconds.
+const CHECK_EVERY: u32 = 64;
+
+/// Live slots a shrink always leaves behind: at least one chunk, so the cache can still evict a slot and serve a miss
+/// (a shrunk cache cannot grow while `MemAvailable` is under the reserve).
+const MIN_LIVE_SLOTS: usize = CHUNK_SLOTS;
+
 /// The process-wide host-cache policy and counters.
 #[derive(Debug, Clone)]
 pub(crate) struct HostExpertPolicy {
@@ -27,6 +39,7 @@ pub(crate) struct HostExpertPolicy {
     hard: u64,
     reserve: u64,
     hit_pct: u64,
+    prefetch: bool,
     granted: u64,
     hits: u64,
     misses: u64,
@@ -41,6 +54,7 @@ impl HostExpertPolicy {
             hard: 0,
             reserve: 0,
             hit_pct: 80,
+            prefetch: false,
             granted: 0,
             hits: 0,
             misses: 0,
@@ -71,6 +85,10 @@ impl HostExpertPolicy {
         let hard_pct = num("STRATA_HOST_EXPERT_CACHE_HARD_PCT", 75, 1, 100);
         let reserve_mib = num("STRATA_HOST_EXPERT_CACHE_RESERVE_MIB", 2048, 0, 1 << 20);
         let hit_pct = num("STRATA_HOST_EXPERT_CACHE_HIT_PCT", 80, 1, 100);
+        // Off by default: the A/B on the real pack was a wash (Q5), and the prediction is the previous token's
+        // routing, which the LRU almost always still holds, so it stages no cold expert. Kept as an opt-in switch.
+        let prefetch = std::env::var_os("STRATA_HOST_EXPERT_PREFETCH")
+            .is_some_and(|v| v != std::ffi::OsStr::new("0"));
         let mut soft = total.saturating_mul(soft_pct) / 100;
         let mut hard = total.saturating_mul(hard_pct) / 100;
         if hard < soft {
@@ -82,6 +100,7 @@ impl HostExpertPolicy {
             hard,
             reserve: reserve_mib.saturating_mul(1 << 20),
             hit_pct,
+            prefetch,
             granted: 0,
             hits: 0,
             misses: 0,
@@ -90,6 +109,29 @@ impl HostExpertPolicy {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Whether the next layer's predicted experts are staged during the current layer's device work.
+    pub(crate) fn prefetch(&self) -> bool {
+        self.enabled && self.prefetch
+    }
+
+    /// The `MemAvailable` floor the cache keeps free.
+    pub(crate) fn reserve(&self) -> u64 {
+        self.reserve
+    }
+
+    /// Bytes to free so `available` sits back above the reserve: zero when memory is not tight.
+    pub(crate) fn relief(&self, available: u64) -> u64 {
+        if !self.enabled {
+            return 0;
+        }
+        self.reserve().saturating_sub(available)
+    }
+
+    /// Returns `bytes` to the budget after the cache drops chunks, so growth can use the space again.
+    pub(crate) fn release(&mut self, bytes: u64) {
+        self.granted = self.granted.saturating_sub(bytes);
     }
 
     /// Bytes the cache may still add: below the soft ceiling, else toward the hard ceiling only while the host hit
@@ -129,6 +171,14 @@ impl HostExpertPolicy {
     }
 }
 
+/// One pinned chunk: its buffer, the index of its first slot, and how many slots it holds. Chunks are appended in
+/// order; a dropped chunk leaves its slots as permanent holes (`slot_addr == 0`) so the index space stays stable.
+struct Chunk {
+    buf: Buffer,
+    first: usize,
+    slots: usize,
+}
+
 /// One matrix's host cache: pinned slots holding expert bytes, an LRU over the slots, and the expert->slot map.
 pub(crate) struct HostExpertCache {
     /// `*const GgufSet`, valid while the model that owns this cache lives; the mapping owns the tensor bytes.
@@ -139,7 +189,7 @@ pub(crate) struct HostExpertCache {
     stride: usize,
     /// The one-expert zero buffer every uncached expert points at until its first miss.
     dummy: usize,
-    chunks: Vec<Buffer>,
+    chunks: Vec<Chunk>,
     slot_addr: Vec<usize>,
     slot_expert: Vec<Option<usize>>,
     slot_of: Vec<Option<usize>>,
@@ -148,6 +198,8 @@ pub(crate) struct HostExpertCache {
     last: Vec<u64>,
     clock: u64,
     dirty: bool,
+    /// Lookups since the last memory check, for the shrink throttle.
+    since_check: u32,
 }
 
 impl HostExpertCache {
@@ -173,18 +225,23 @@ impl HostExpertCache {
             last: Vec::new(),
             clock: 0,
             dirty: false,
+            since_check: 0,
         }
     }
 
     /// Makes every selected host expert resident and publishes the table if anything changed. Device-resident
-    /// experts (`on_host == false`) are left alone.
+    /// experts (`on_host == false`) are left alone. `keep` is the set the running layer still needs: the shrink
+    /// path never evicts those, and the prefetch path passes the current layer's ids so staging the next layer
+    /// cannot evict what is in flight.
     pub(crate) fn ensure(
         &mut self,
         hip: &Hip,
         host: &mut [(usize, bool)],
         dev: &Buffer,
         ids: &[usize],
+        keep: &[usize],
     ) -> Result<(), HipError> {
+        self.relieve(hip, host, keep)?;
         for &id in ids {
             let Some(&(_, on_host)) = host.get(id) else {
                 return Err(HipError::Invalid(format!("expert {id} outside its table")));
@@ -235,8 +292,10 @@ impl HostExpertCache {
     }
 
     fn take_slot(&mut self, hip: &Hip, host: &mut [(usize, bool)]) -> Result<usize, HipError> {
-        if let Some(slot) = self.free.pop() {
-            return Ok(slot);
+        while let Some(slot) = self.free.pop() {
+            if self.slot_addr[slot] != 0 {
+                return Ok(slot);
+            }
         }
         if self.grow(hip)?
             && let Some(slot) = self.free.pop()
@@ -244,9 +303,10 @@ impl HostExpertCache {
             return Ok(slot);
         }
         while let Some(slot) = self.lru.pop_front() {
-            if let Some(old) = self.slot_expert[slot].take()
-                && self.slot_of[old] == Some(slot)
-            {
+            if self.slot_addr[slot] == 0 {
+                continue;
+            }
+            if let Some(old) = self.slot_expert[slot].take() {
                 self.slot_of[old] = None;
                 host[old] = (self.dummy, true);
                 return Ok(slot);
@@ -272,19 +332,82 @@ impl HostExpertCache {
             return Ok(false);
         }
         let slots = ((granted as usize) / self.stride).clamp(1, CHUNK_SLOTS);
+        // Give the sub-stride remainder straight back: the chunk below is exactly `slots * stride` bytes, and `shrink`
+        // releases that same figure, so the policy's `granted` stays exact.
+        let used = (slots * self.stride) as u64;
+        hip.host_expert_cache_release(granted.saturating_sub(used));
         // SAFETY: a fresh zeroed chunk of `slots * stride` bytes; the slots are written by `copy` before the table
         // publishes them.
         let buf = hip.buffer_host(&vec![0u8; slots * self.stride])?;
         let base = buf.address();
+        let first = self.slot_addr.len();
         for j in 0..slots {
-            let slot = self.slot_addr.len();
+            let slot = first + j;
             self.slot_addr.push(base + j * self.stride);
             self.slot_expert.push(None);
             self.last.push(0);
             self.free.push(slot);
         }
-        self.chunks.push(buf);
+        self.chunks.push(Chunk { buf, first, slots });
         Ok(true)
+    }
+
+    /// Frees pinned memory when `MemAvailable` has fallen under the reserve: reads `/proc/meminfo` at most once
+    /// every [`CHECK_EVERY`] lookups and drops whole chunks until the reserve is covered again.
+    fn relieve(
+        &mut self,
+        hip: &Hip,
+        host: &mut [(usize, bool)],
+        keep: &[usize],
+    ) -> Result<(), HipError> {
+        self.since_check = self.since_check.saturating_add(1);
+        if self.since_check < CHECK_EVERY {
+            return Ok(());
+        }
+        self.since_check = 0;
+        let need = hip.host_expert_cache_relief();
+        if need > 0 {
+            self.shrink(hip, host, keep, need)?;
+        }
+        Ok(())
+    }
+
+    /// Drops whole chunks, newest first, until at least `need` bytes are freed. A chunk holding an expert in `keep`
+    /// is skipped: the running layer's table still points at it. Evicted experts point back at the dummy, and the
+    /// released bytes return to the policy's budget. Returns the bytes freed.
+    fn shrink(
+        &mut self,
+        hip: &Hip,
+        host: &mut [(usize, bool)],
+        keep: &[usize],
+        need: u64,
+    ) -> Result<u64, HipError> {
+        let plan: Vec<(usize, usize, u64)> = self
+            .chunks
+            .iter()
+            .map(|c| (c.first, c.slots, c.buf.bytes() as u64))
+            .collect();
+        let drop = drop_plan(&plan, &self.slot_expert, keep, need);
+        let mut freed = 0u64;
+        for c in drop.into_iter().rev() {
+            let (first, slots, bytes) = plan[c];
+            for s in first..first + slots {
+                if let Some(id) = self.slot_expert[s].take() {
+                    self.slot_of[id] = None;
+                    host[id] = (self.dummy, true);
+                }
+                self.slot_addr[s] = 0;
+                self.last[s] = 0;
+            }
+            self.chunks.remove(c);
+            hip.host_expert_cache_release(bytes);
+            freed = freed.saturating_add(bytes);
+            self.dirty = true;
+        }
+        // The dropped slots are dead: keep them out of the free list and the LRU.
+        self.free.retain(|&s| self.slot_addr[s] != 0);
+        self.lru.retain(|&s| self.slot_addr[s] != 0);
+        Ok(freed)
     }
 
     fn copy(&self, id: usize, slot: usize) -> Result<(), HipError> {
@@ -323,6 +446,46 @@ impl HostExpertCache {
     }
 }
 
+/// Picks the chunks to drop so `need` bytes are freed: newest first, skipping any chunk that still holds an expert in
+/// `keep`. Returns the chosen chunk indices in ascending order, so the caller can remove them back to front.
+///
+/// The plan never drops the cache below [`MIN_LIVE_SLOTS`] (nor below `keep.len()` when that is larger) live slots:
+/// once `MemAvailable` is under the reserve the cache cannot grow again (`grant` returns 0), and a cache with no live
+/// slot left could not reuse one either, so the request would fail instead of slowing down to SSD reads.
+fn drop_plan(
+    plan: &[(usize, usize, u64)],
+    slot_expert: &[Option<usize>],
+    keep: &[usize],
+    need: u64,
+) -> Vec<usize> {
+    let mut live = slot_expert.iter().filter(|e| e.is_some()).count();
+    let floor = MIN_LIVE_SLOTS.max(keep.len());
+    let mut chosen = Vec::new();
+    let mut freed = 0u64;
+    for c in (0..plan.len()).rev() {
+        if freed >= need {
+            break;
+        }
+        let (first, slots, bytes) = plan[c];
+        let mut chunk_live = 0usize;
+        let mut pinned = false;
+        for s in first..first + slots {
+            if let Some(id) = slot_expert.get(s).and_then(|e| *e) {
+                chunk_live += 1;
+                pinned |= keep.contains(&id);
+            }
+        }
+        if pinned || live.saturating_sub(chunk_live) < floor {
+            continue;
+        }
+        live -= chunk_live;
+        chosen.push(c);
+        freed = freed.saturating_add(bytes);
+    }
+    chosen.reverse();
+    chosen
+}
+
 #[cfg(test)]
 impl HostExpertPolicy {
     fn test(soft: u64, hard: u64, reserve: u64, hit_pct: u64) -> Self {
@@ -332,6 +495,7 @@ impl HostExpertPolicy {
             hard,
             reserve,
             hit_pct,
+            prefetch: true,
             granted: 0,
             hits: 0,
             misses: 0,
@@ -346,7 +510,7 @@ impl HostExpertPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::HostExpertPolicy;
+    use super::{HostExpertPolicy, drop_plan};
 
     #[test]
     fn the_soft_ceiling_is_the_default_and_the_hard_one_needs_a_low_hit_rate() {
@@ -386,5 +550,109 @@ mod tests {
         p.set_counts(0, 100);
         assert_eq!(p.grant(10, 100), 10);
         assert_eq!(p.grant(10, 100), 0, "under the warmup even with a low rate");
+    }
+
+    #[test]
+    fn a_released_chunk_returns_to_the_budget() {
+        let mut p = HostExpertPolicy::test(40, 75, 0, 80);
+        assert_eq!(p.grant(30, 100), 30);
+        assert_eq!(p.grant(30, 100), 10, "granted reaches the soft ceiling");
+        p.release(20);
+        assert_eq!(p.grant(30, 100), 20, "the released bytes are usable again");
+    }
+
+    #[test]
+    fn release_never_underflows() {
+        let mut p = HostExpertPolicy::test(40, 75, 0, 80);
+        p.release(1_000);
+        assert_eq!(p.grant(30, 100), 30, "granted stays at zero, not wrapped");
+    }
+
+    #[test]
+    fn the_relief_is_the_shortfall_below_the_reserve() {
+        let p = HostExpertPolicy::test(40, 75, 30, 80);
+        assert_eq!(p.relief(40), 0, "above the reserve: nothing to free");
+        assert_eq!(p.relief(30), 0, "exactly at the reserve");
+        assert_eq!(p.relief(10), 20, "10 available against a 30 reserve");
+        assert_eq!(p.relief(0), 30);
+    }
+
+    #[test]
+    fn the_off_policy_never_prefetches_or_frees() {
+        let p = HostExpertPolicy::off();
+        assert!(!p.prefetch());
+        assert_eq!(p.relief(0), 0);
+    }
+
+    /// One chunk's `(first slot, slots, bytes)` in the shrink plan.
+    type PlanChunk = (usize, usize, u64);
+
+    /// Six chunks of two slots (twelve live slots, so the eight-slot floor leaves two chunks of headroom).
+    fn plan_six() -> ([PlanChunk; 6], [Option<usize>; 12]) {
+        let plan = [
+            (0, 2, 100),
+            (2, 2, 100),
+            (4, 2, 100),
+            (6, 2, 100),
+            (8, 2, 100),
+            (10, 2, 100),
+        ];
+        let slots = std::array::from_fn(Some);
+        (plan, slots)
+    }
+
+    #[test]
+    fn the_drop_plan_frees_newest_chunks_until_the_need_is_met() {
+        let (plan, slots) = plan_six();
+        assert!(drop_plan(&plan, &slots, &[], 0).is_empty());
+        assert_eq!(drop_plan(&plan, &slots, &[], 100), vec![5]);
+        assert_eq!(
+            drop_plan(&plan, &slots, &[], 150),
+            vec![4, 5],
+            "two newest, ascending so the caller can remove back to front"
+        );
+        assert_eq!(
+            drop_plan(&plan, &slots, &[], 1_000),
+            vec![4, 5],
+            "never below the floor of a live chunk"
+        );
+    }
+
+    #[test]
+    fn the_drop_plan_never_evicts_a_kept_expert() {
+        let (plan, slots) = plan_six();
+        assert_eq!(
+            drop_plan(&plan, &slots, &[10], 150),
+            vec![3, 4],
+            "the newest chunk holds a kept expert; the two below it cover the need"
+        );
+        assert!(
+            drop_plan(&plan, &slots, &(0..12).collect::<Vec<_>>(), 1_000).is_empty(),
+            "a fully kept cache frees nothing"
+        );
+    }
+
+    #[test]
+    fn the_drop_plan_keeps_a_floor_of_live_slots() {
+        let (plan, slots) = plan_six();
+        // A keep set larger than one chunk raises the floor to its own size: three kept experts, three live slots
+        // minimum, so both chunks that hold none of them can still go.
+        assert_eq!(drop_plan(&plan, &slots, &[0, 2, 4], 1_000), vec![4, 5]);
+        // A cache already at the floor frees nothing, so the request degrades to SSD reads instead of failing.
+        let one = [(0, 2, 100)];
+        let two = [Some(0), Some(1)];
+        assert!(drop_plan(&one, &two, &[], 1_000).is_empty());
+    }
+
+    #[test]
+    fn the_drop_plan_ignores_dead_slots() {
+        let (plan, _) = plan_six();
+        // Slots 0-3 are dead (their chunk was dropped earlier), so the cache holds eight live slots: at the floor.
+        let slots: [Option<usize>; 12] = std::array::from_fn(|s| (s >= 4).then_some(s));
+        assert_eq!(
+            drop_plan(&plan, &slots, &[4], 100),
+            vec![1],
+            "two dead chunks go even though the live slots are at the floor"
+        );
     }
 }

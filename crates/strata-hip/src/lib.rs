@@ -1074,6 +1074,34 @@ impl Hip {
             .stats()
     }
 
+    /// Whether the next layer's predicted experts are staged during the current layer's device work (Q5).
+    #[must_use]
+    pub fn host_expert_prefetch_enabled(&self) -> bool {
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefetch()
+    }
+
+    /// Bytes the host cache should free to keep its reserve free, 0 when memory is not tight (Q5).
+    pub(crate) fn host_expert_cache_relief(&self) -> u64 {
+        let Some(available) = self.host_mem_available_bytes() else {
+            return 0;
+        };
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .relief(available)
+    }
+
+    /// Returns `bytes` to the host cache's budget after a shrink, so growth can use the space again (Q5).
+    pub(crate) fn host_expert_cache_release(&self, bytes: u64) {
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(bytes);
+    }
+
     /// Opens a request on this handle (ADR 0021 D7). While the returned guard lives, an expert swap pass
     /// ([`crate::moe::HipMoe::expert_swap_pass`] and its siblings) is refused with
     /// [`HipError::RequestOpen`]. The engine has no request notion of its own: a server holds one around each

@@ -1,7 +1,8 @@
 # qwen4exp storage/quant queue
 
-Queued after the "could we stream from SSD / what do these links contain" discussion. Status: Q1-Q6 and
-Q4b are done and measured; Q7 (UD-IQ1_M A/B), Q8 (the small agentic quality gate) and Q9 (docs) remain. The 68 GB
+Queued after the "could we stream from SSD / what do these links contain" discussion. Status: Q1-Q6, Q4b
+and the Q5 prefetch/shrink follow-up (Q5b) are done and measured; Q7 (UD-IQ1_M A/B), Q8 (the small agentic quality
+gate) and Q9 (docs) remain. The 68 GB
 Swift IQ2_XS pack is the speed/headroom option at 23.9 decode tok/s (64-token prompt, warmed; 48 of 48 layers, 8 GB
 expert cache, profile + adaptive tier, Q8_0 scratch reuse); the 84 GB IQ3_S is the quality option at 19.9 decode tok/s
 (KLD 0.145 vs 0.341; Q4b). Q5's host LRU cache is now the default for per-expert `qwen4exp` placements and has only
@@ -28,7 +29,7 @@ been measured on IQ2_XS (not IQ3_S; see the Q5 section).
 | Q2 | **DONE.PLE baseline with the 68 GB pack** | Measure the current pack with Q1 on and off; confirm whether freeing the PLE cache changes speed or only headroom. | Q1 | Two-run A/B, same prompt/context, 48/48, 8 GB expert cache, profile+adapt; report tok/s, hit rate, `MemAvailable`, page-fault counts. |
 | Q3 | **DONE.Grouped expert verify for n > 1** | Lower the grouped expert launch threshold so a 2-8 token verify window (MTP or lookup) reads each selected expert once per tile, not once per token. This is the Edge0 "spread the weight read over more output tokens" idea. | Q1/Q2 optional; independent engine change in `model4.rs`/`moe` grouped path. | 2/4/8-token verify windows: grouped vs per-slot launches, output within the fast-mode tolerance, draft acceptance, decode tok/s with `--mtp` and prompt lookup, on the 68 GB pack. |
 | Q4 | **DONE; pack-specific profile trained, steady state unchanged (Q4b).84 GB IQ3_S with PLE on SSD** | Run a higher-quality IQ3_S (Swift GSQ-RCO or ISTA GSQ-RCO; verify the exact repo/size) with the 28.8 GB PLE table on SSD and the non-PLE ~55 GB in RAM+VRAM. Expected to fit; estimate ~15-20 tok/s, unmeasured. | Q1; disk 84 GB (1001 GB free); a profile trained for the pack (routing differs from Swift IQ2_XS). | Load 48/48 or a measured split; `MemAvailable`, VRAM, prefill/decode tok/s, hit rate; fixed-prompt text and a small code/math spot check. If the non-PLE set does not fit, record the overflow and whether cold experts hit SSD. |
-| Q5 | **DONE.Host LRU cold-expert tier** (the prefetch pass is the remaining follow-up) | If Q4 does not fit, or Q6/Q7 needs it, add a third expert tier: cold experts file-backed on SSD, staged into a pinned host buffer before the matvec, with a double-buffered prefetch of the next layer's expected experts. | Q4 result; engine work in `expert_place`/`Mat`/`model4` (the table already points at host/device, add a file/staging tier). | Cold fraction, prefetch hit rate, SSD bytes/token, decode tok/s vs the all-host placement; text within fast-mode tolerance. |
+| Q5 | **DONE; prefetch and shrink follow-up DONE (Q5b).Host LRU cold-expert tier** | If Q4 does not fit, or Q6/Q7 needs it, add a third expert tier: cold experts file-backed on SSD, staged into a pinned host buffer before the matvec, with a double-buffered prefetch of the next layer's expected experts. | Q4 result; engine work in `expert_place`/`Mat`/`model4` (the table already points at host/device, add a file/staging tier). | Cold fraction, prefetch hit rate, SSD bytes/token, decode tok/s vs the all-host placement; text within fast-mode tolerance. The prefetch was measured and is **off by default** (no effect on the cold set); shrink is unit-tested only (Q5b). |
 | Q6 | **DONE.UD-Q4_K_XL 111.3 GB stress test** (test only, not a supported config) | Download the official-base Unsloth UD-Q4_K_XL (111.3 GB; the Swift GSQ-RCO repo has no Q4 tier), attempt load and a minimal run, and record where it breaks. Expected: ~5 tok/s if it runs at all; the non-PLE ~82 GB exceeds the ~70 GB RAM+VRAM budget. | Q5 ideally; disk 111.3 GB (1001 GB free); keep the pack after recording. | Load result (success/typed refusal/OOM), peak RAM/VRAM, prefill/decode tok/s on 8-16 tokens, page-fault/SSD bytes, text sanity. Record as a measured limit, **not** as a working configuration. |
 | Q7 | **UD-IQ1_M A/B** | Compare the official-base 1-bit Unsloth quant (68.0 GB current HF shards; 74.5 GB in Unsloth docs/Kaitchup — verify the revision) against Swift IQ2_XS on speed and a few prompts. The official UD-IQ1_M is untested locally and its HC down/up are Q8_0, so the BF16 fast kernel matters less. | Disk 68 GB (1001 GB free); run after Q4 or before it; the packs can coexist. | Same 5-6 prompts (math/code/general), same template/sampling; decode/prefill tok/s, memory, output sanity; no KLD ranking across different references. |
 | Q8 | **Quality gate for agentic coding** | Use 3-5 small code/agent tasks (same prompts, greedy or the model's recommended sampling) to compare Swift IQ2_XS, UD-IQ1_M, IQ3_S, and Q4 if Q6 runs. Kaitchup's public summary says even Q2 degrades on agentic coding; Q4_K_XL and GSQ-RCO IQ3_S are on par, IQ3_S recommended. | Q4/Q6/Q7 as available. | Pass/fail per task, tokens used, wall time; note harness/prompt/template; do not treat KLD/top-1 as task accuracy. |
@@ -359,6 +360,62 @@ device tests, 9 skipped; 1,885 tests total).
 (~25 GB) would leave about 14 GB more on SSD than IQ2_S does, with a lower hit rate and more SSD traffic; the 75%
 expansion would only engage if the host hit rate stays below 80%. Measure IQ3_S (and consider a pack-specific profile)
 before switching the daily service to the host-cache path.
+
+### Q5b: prefetch and shrink follow-up
+
+Two gaps from the Q5 section were built and measured: the double-buffered prefetch of the next layer's experts and a
+shrink path for later memory pressure.
+
+**Prefetch.** After a layer's last device call, `model4.rs` stages the *next* layer's predicted experts with the same
+`Mat::ensure_host` path the layer itself uses. The prediction is the previous token's routing for that layer (stored per
+layer in `HipQwen4::prefetch`), and the current layer's ids are the keep set, so a wrong prediction cannot evict what is
+in flight. `STRATA_HOST_EXPERT_PREFETCH` (registered in `strata-config/src/env.rs`) switches it; **it is off by
+default**.
+
+Real-pack A/B (Swift IQ2_XS, 48/48 profile/table placement, 64k context, Q8 KV, 32 threads, `--cpu-set none`, 8 GB
+expert cache, 4096 MiB layer budget, PLE stream on with cache 0, profile + adapt 128, `strata bench --url`, one
+128-token warmup first):
+
+| Prompt / gen / reps | Prefetch on | Prefetch off |
+| --- | ---: | ---: |
+| 128 / 128 / 6 (twice on: 19.76 and 19.65) | 19.76 (17.78-21.04) | 19.76 (18.37-21.26) |
+| 512 / 64 / 3, forward pair | 16.85 | 16.02 |
+| 512 / 64 / 3, reverse pair | 18.27 | 18.17 |
+
+**Reading: a wash.** The two on-runs of the 128-token row differ by 0.6%, which is the noise level at 6 reps. The
+reverse 512 pair, which is the controlled one (both runs in the same machine state), is +0.5%, inside that noise; the
+forward pair's +5% came with a +14% prefill difference, i.e. drift, not prefetch. The reason
+is visible in the counters: the misses are **identical to the digit** with prefetch on and off (128-token run:
+29,298 / 29,796 / 30,510 cumulative misses after requests 1-3; 512-token run: 36,123 / 36,900), while the hits exactly
+double (852,993 -> 1,711,764 after request 3). The prefetch therefore staged **zero** cold experts: it predicts the
+previous token's routing for the same layer, which the LRU still holds (hits are 95-98% of lookups), so every predicted
+expert is already resident and the staging is a duplicate lookup. It can only hide a read that is not happening, so it
+cannot help this engine; keeping it default-on would just add ~1 lookup per real one. The switch stays as an opt-in.
+
+**Shrink.** `HostExpertCache::relieve` reads `/proc/meminfo` at most once per 64 lookups; when `MemAvailable` is under
+the reserve it calls `shrink`, which drops whole chunks newest first (skipping any chunk that holds an expert in the
+running layer's keep set), points the evicted experts back at the dummy, and returns the bytes to the policy budget so
+the cache can grow again later. Two safety rules: a dropped chunk never takes the cache below one live chunk
+(`MIN_LIVE_SLOTS`) and never below `keep.len()` live slots, because a shrunk cache cannot grow while it is under the
+reserve and a cache with no live slot left could not evict one either, so the request would fail instead of slowing down
+to SSD reads. `release` also returns the sub-chunk remainder of a growth grant, so the accounting stays exact.
+
+Unit tests: `the_relief_is_the_shortfall_below_the_reserve`, `the_drop_plan_frees_newest_chunks_until_the_need_is_met`,
+`the_drop_plan_never_evicts_a_kept_expert`, `the_drop_plan_keeps_a_floor_of_live_slots`,
+`the_drop_plan_ignores_dead_slots`, `a_released_chunk_returns_to_the_budget`, `release_never_underflows`.
+
+**The shrink was not observed on the real pack, and it cannot be reached by the cache alone.** `grant` bounds growth by
+`MemAvailable - reserve`, so the cache stops growing exactly where `MemAvailable` reaches the reserve; only *another*
+process taking memory can push it under. With the 2048 MiB default on this 62 GB machine that would need ~45 GB of
+external pressure, so the path is unit-tested only. The honest statement is: the cache gives memory back when the
+desktop takes it, not before, and it stops at one chunk rather than failing the request.
+
+**Follow-ups (not done):** measure on IQ3_S (its 39.8 GiB cold set would make misses common enough to test the shrink
+under load, and the host hit rate is lower); a prediction that is *not* the last routing (e.g. the next layer's ids from
+the previous token are always resident, so the only useful prediction would be a layer further ahead or a
+frequency-based set, and that is unmeasured); and a load-time refusal when the reserve is above `MemAvailable`, which
+today leaves the cache unable to grow at all (the first request fails with `no slot and the cache cannot grow` instead
+of starting without the cache).
 
 ### Q6: measured (test only, not a supported configuration)
 

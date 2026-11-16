@@ -129,6 +129,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Host LRU hit-rate threshold in percent (1-100): at the soft ceiling, the cache may grow toward the hard ceiling while the measured host hit rate stays below this value.",
     },
     EnvVar {
+        name: "STRATA_HOST_EXPERT_PREFETCH",
+        default: "off",
+        doc: "1 turns on the Q5 prefetch: each layer stages the next layer's predicted experts (the previous token's routing) while the current layer's device work runs. Off by default because the real-pack A/B was a wash: the prediction is recent enough that the LRU still holds it, so it staged no cold expert. Only applies when the host LRU expert cache is on.",
+    },
+    EnvVar {
         name: "STRATA_INSTALL_DIR",
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",

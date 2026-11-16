@@ -949,6 +949,7 @@ impl<'a> HipQwen4<'a> {
             routes,
             placed,
             host_select: false,
+            prefetch: vec![Vec::new(); h.n_layer],
         };
         model.reset()?;
         Ok(model)
@@ -1664,6 +1665,9 @@ pub struct HipQwen4<'a> {
     routes: Option<RouteCounts>,
     /// The per-expert placement's accounting (ADR 0021 D9); `None` for the per-tensor placement.
     placed: Option<expert_place::Account>,
+    /// Q5 prefetch: per layer, the routed experts the previous token (or chunk) selected, used to stage the next
+    /// layer's set while the current layer's device work runs. Empty without the host cache.
+    prefetch: Vec<Vec<usize>>,
 }
 
 impl HipQwen4<'_> {
@@ -2449,13 +2453,16 @@ impl HipQwen4<'_> {
             } else {
                 None
             };
+            let mut unique: Vec<usize> = Vec::new();
             if let Some(ids) = &host_ids {
-                let mut unique: Vec<usize> = ids.iter().map(|&x| x as usize).collect();
+                unique = ids.iter().map(|&x| x as usize).collect();
                 unique.sort_unstable();
                 unique.dedup();
-                moe.gate.ensure_host(hip, &unique)?;
-                moe.up.ensure_host(hip, &unique)?;
-                moe.down.ensure_host(hip, &unique)?;
+                // The layer's own set is the keep set: a shrink during this layer must not evict what it is about
+                // to read.
+                moe.gate.ensure_host(hip, &unique, &unique)?;
+                moe.up.ensure_host(hip, &unique, &unique)?;
+                moe.down.ensure_host(hip, &unique, &unique)?;
             }
             if n > 1 && c.grouped {
                 // a prompt chunk or a verify window (ADR 0034): the pairs sorted by expert and cut into tiles, each
@@ -2519,6 +2526,23 @@ impl HipQwen4<'_> {
             // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
             hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
             hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
+            // Q5 prefetch: while this layer's kernels run, stage the next layer's experts from the previous token's
+            // routing (the best prediction available). The current layer's ids are the keep set, so a wrong
+            // prediction cannot evict what is in flight.
+            if hip.host_expert_prefetch_enabled() && !unique.is_empty() {
+                if let Some(next) = self.layers.get(il + 1).and_then(Option::as_ref) {
+                    let predicted = self.prefetch.get(il + 1).map(Vec::as_slice).unwrap_or(&[]);
+                    if !predicted.is_empty() {
+                        next.moe.gate.ensure_host(hip, predicted, &unique)?;
+                        next.moe.up.ensure_host(hip, predicted, &unique)?;
+                        next.moe.down.ensure_host(hip, predicted, &unique)?;
+                    }
+                }
+                if let Some(slot) = self.prefetch.get_mut(il) {
+                    slot.clear();
+                    slot.extend_from_slice(&unique);
+                }
+            }
         }
         self.last_selections.clear();
         // the device layers all succeeded: commit the token history they were given

@@ -1159,12 +1159,33 @@ the pinned path; `MemAvailable` 41-42 GB vs 23.4 GB. The cost is the cold first 
 misses (494-token: ~16.5 vs 20.2 tok/s).
 
 **Limits.** Not measured on IQ3_S (its ~39.8 GiB cold set would keep ~14 GB more on SSD under the same soft
-ceiling, so expect a lower hit rate and more SSD traffic). Prefetch (double-buffered staging of the next
-layer's expected experts) is not implemented; the cache does not shrink under later memory pressure (the
-reserve bounds growth only). `qwen4exp` is the only model that turns it on: the server enables it only with
-`device.expert_cache_mib` and `device.expert_profile`, i.e. a per-expert placement. `host_cache.rs` is in
-the unsafe allowlist because the pinned slots are written from the GGUF mapping; the server's `Loaded` owns
-the `GgufSet` and drops the model before the set. Code: `crates/strata-hip/src/host_cache.rs`,
-`Mat::ensure_host`, `HipQwen4::step_rows` (the per-layer id download), and `strata-server/src/hip.rs`.
-Spec: S08, "Host LRU cold-expert tier"; measured table and commands: `ai-docs/research/qwen4exp-ssd-queue.md`
-(Q5).
+ceiling, so expect a lower hit rate and more SSD traffic). `qwen4exp` is the only model that turns it on: the
+server enables it only with `device.expert_cache_mib` and `device.expert_profile`, i.e. a per-expert
+placement. `host_cache.rs` is in the unsafe allowlist because the pinned slots are written from the GGUF
+mapping; the server's `Loaded` owns the `GgufSet` and drops the model before the set. Code:
+`crates/strata-hip/src/host_cache.rs`, `Mat::ensure_host`, `HipQwen4::step_rows` (the per-layer id
+download), and `strata-server/src/hip.rs`. Spec: S08, "Host LRU cold-expert tier"; measured table and
+commands: `ai-docs/research/qwen4exp-ssd-queue.md` (Q5).
+
+**Addendum: prefetch and shrink (Q5b).** Both gaps are closed, one with a negative result.
+
+*Prefetch* stages layer `il+1`'s predicted experts right after layer `il`'s `hc_combine_rows` launch, so the
+staging overlaps the next layer's setup; the prediction is the previous token's routing for that layer and
+`il`'s ids are the keep set. It is **off by default** (`STRATA_HOST_EXPERT_PREFETCH`): on the real IQ2_XS
+pack it is a wash (19.76 vs 19.76 tok/s at 128/128 and 6 reps; 18.27 vs 18.17 in the controlled reverse
+512-token pair, inside the ±0.6% noise) because the cumulative miss counts are identical to the digit with it
+on and off (29,298 / 29,796 / 30,510 after requests 1-3). The prediction is one token old for the same
+layer, which the LRU still holds, so every prefetch lookup hits and nothing cold is staged; it can only hide
+a read that is not happening.
+
+*Shrink* is built: `relieve` samples `/proc/meminfo` at most once per 64 lookups, and `shrink` drops whole
+chunks newest first, skipping any chunk that holds an expert in the running layer's keep set, pointing the
+evicted experts back at the dummy and returning the bytes to the policy budget. It never drops below one
+live chunk (nor below `keep.len()` live slots): a cache under the reserve cannot grow again, so emptying it
+would turn the next miss into `no slot and the cache cannot grow` instead of a slow SSD read. The
+sub-chunk remainder of a growth grant is released too, so `granted` stays exact. It is unit-tested only,
+because the reserve also bounds growth (`grant` uses `MemAvailable - reserve`): the cache alone cannot push
+`MemAvailable` under the reserve, so only another process taking memory can trigger the shrink (~45 GB of
+external pressure at the 2048 MiB default on this 62 GB machine). Follow-ups: measurement on IQ3_S, a
+prediction that is not the last routing, and a load-time refusal when the reserve is above `MemAvailable`
+(today that leaves the cache unable to grow at all).
