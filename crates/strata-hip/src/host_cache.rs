@@ -135,8 +135,12 @@ impl HostExpertPolicy {
         self.granted = self.granted.saturating_sub(bytes);
     }
 
-    /// Bytes the cache may still add: below the soft ceiling, else toward the hard ceiling only while the host hit
-    /// rate is under the threshold, and never past `MemAvailable - reserve`.
+    /// Bytes the cache may still add: up to the soft ceiling, else toward the hard ceiling only while the host hit
+    /// rate is under the threshold, and never more than the `MemAvailable - reserve` headroom at once.
+    ///
+    /// The reserve is a floor on what stays free, not a cap on the cache: `available` already excludes the bytes the
+    /// cache holds, so requiring `granted <= available - reserve` would converge to about half of RAM (the old rule
+    /// stopped a 39.8 GiB cold set at 28.7 GB on this 62 GiB machine, Q7/Q8).
     pub(crate) fn grant(&mut self, want: u64, available: u64) -> u64 {
         if !self.enabled || want == 0 {
             return 0;
@@ -153,8 +157,8 @@ impl HostExpertPolicy {
         } else {
             self.hard
         };
-        let allowed = limit.min(available.saturating_sub(self.reserve));
-        let grant = want.min(allowed.saturating_sub(self.granted));
+        let headroom = available.saturating_sub(self.reserve);
+        let grant = want.min(limit.saturating_sub(self.granted)).min(headroom);
         self.granted = self.granted.saturating_add(grant);
         grant
     }
@@ -535,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn the_memavailable_reserve_wins_over_both_ceilings() {
+    fn the_memavailable_reserve_bounds_each_grant() {
         let mut p = HostExpertPolicy::test(40, 75, 30, 80);
         assert_eq!(p.grant(100, 40), 10, "40 available - 30 reserve");
         assert_eq!(
@@ -543,6 +547,37 @@ mod tests {
             30,
             "granted is already 10; the soft ceiling is 40"
         );
+    }
+
+    #[test]
+    fn the_soft_ceiling_binds_before_the_reserve_when_memory_is_free() {
+        // The reserve is a floor on free memory, not a cap on the cache: with plenty of headroom the ceiling must be
+        // what stops growth, not `MemAvailable - reserve` (the old rule stopped IQ3_S at ~28.7 GB, Q7/Q8).
+        let mut p = HostExpertPolicy::test(400, 800, 10, 80);
+        let mut granted = 0;
+        for _ in 0..100 {
+            granted += p.grant(10, 1000);
+        }
+        assert_eq!(
+            granted, 400,
+            "stops at the soft ceiling, not at half of RAM"
+        );
+        assert_eq!(p.grant(10, 1000), 0, "and never past it");
+    }
+
+    #[test]
+    fn growth_stops_when_the_reserve_is_all_that_is_left() {
+        // available falls as the cache grows: growth must stop with the reserve still free (10 here), never below it.
+        let mut p = HostExpertPolicy::test(2000, 3000, 10, 80);
+        let mut granted = 0;
+        loop {
+            let step = p.grant(10, 1000 - granted);
+            if step == 0 {
+                break;
+            }
+            granted += step;
+        }
+        assert_eq!(granted, 990, "grew until only the 10-byte reserve was left");
     }
 
     #[test]

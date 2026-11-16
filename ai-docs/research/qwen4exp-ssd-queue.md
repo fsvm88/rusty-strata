@@ -48,7 +48,7 @@ PLE streaming on (`STRATA_PLE_CACHE_MIB=0`), a per-pack expert profile with `dev
 | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
 | Swift IQ2_XS | 68.15 GB | 64k / Q8 (int8) | **19.4-20.9** | 67-78 | 37.8-38.2 GB | 15.62 GB | 4/5 |
 | unsloth UD-IQ1_M | 68.01 GB | 64k / Q8 | **19.4-20.8** | **83-86** | 37.5-37.7 GB | 15.97 GB | 5/5 (at 2048) |
-| Swift IQ3_S | 83.74 GB | 64k / Q8 | **19.4-19.9** | 84-86 | 40.2 GB | not recorded (16.66 GB on the pinned path, Q4b) | 5/5 |
+| Swift IQ3_S | 83.74 GB | 64k / Q8 | **19.4-19.9** | 84-86 | 40.2 GB | 16.68 GB (sweep, f16 KV) | 5/5 |
 
 - Decode/prefill ranges: the IQ2_XS and IQ1_M figures are Q7's two warm runs each; IQ3_S is Q7's bench rows (prefill) and
   Q8's run (RSS, quality). The **honest 64k Q8 band under the host cache is 17.4-20.9 tok/s**: Q5's cold-start 6-rep run
@@ -61,6 +61,8 @@ PLE streaming on (`STRATA_PLE_CACHE_MIB=0`), a per-pack expert profile with `dev
 - KV Q8 at 64k is the stable default (IQ2_XS 20.19, IQ3_S 21.09 tok/s in Q4d); Q4 KV is rejected for its output quality
   by the user and is only used where VRAM forces it (128k).
 - Prefill-heavy use: UD-IQ1_M is the better pack (Q7), at the same disk size.
+- The freshbench sweep ("Freshbench sweep of the three packs") gives the cold-server view of the same three: 16.4 / 13.4
+  / 17.2 tok/s at 8k with f16 KV, all 7/7 on freshbench, and 128k/256k failing for all three at f16 (HIP OOM).
 
 **Works with caveats.** The prefetch (`STRATA_HOST_EXPERT_PREFETCH`) is off by default and measured as a wash; the host
 cache shrink is unit-tested only (both Q5b). A pack-specific profile for IQ3_S lifts the cold hit rate but not steady
@@ -604,6 +606,64 @@ phase (fresh load, no warmup pass), so they are not a speed comparison — the w
 **Verdict.** No quality reason from this gate to drop IQ2_XS or UD-IQ1_M; IQ3_S and UD-Q4_K_XL are clean and the 4-bit
 pack is on par (consistent with Kaitchup's summary). Recorded as a measured, narrow result, not as an agentic-coding
 benchmark.
+
+### Freshbench sweep of the three packs (Q7 follow-up)
+
+Request (user): "do the freshbench sweep with both Swift and Unsloth models". The pipeline is
+`~/src/local-setup/freshbench/rusty-strata-eval/rs_bench.py` (the same harness as the runs;
+results in `results/Qwen3.8-Flash-Next_*.json`, scratch, not committed). Method deviations, all deliberate:
+
+- **Daily placement instead of the flat 12288 MiB cap.** With the harness's default the `qwen4exp` packs load in the
+  strict-planner mode (16/48 layers, Q4d's 6.8-7.1 tok/s diagnostic), not the configuration we serve. Added a repeatable
+  `--set` and ran `device.vram_budget_mib=4096` + `device.expert_cache_mib=8192` + the pack's profile + adapt 128, KV
+  separate, as Q4d/Q5/Q7.
+- **`--warm-passes 2`.** The harness measures two 256/512-token scenarios after a 16-token warmup; for an SSD-streamed
+  expert cache that is the cold fill (a smoke run read **3.1 / 6.7 tok/s**). The measured pass now runs after two
+  discarded passes, so the numbers are the steady state of the harness's own scenarios.
+- `--ctxs` and `--start-timeout` added for the same reason (long-context loads can hang instead of failing fast).
+
+All three: 48 of 48 layers, 64k context, **f16 KV** (the sweep's format), 32 threads, host LRU on, 2 warm passes.
+
+| pack (disk) | weights VRAM | tok/s @8k/32k/64k | 128k/256k | quality check | HellaSwag/WinoGrande (gen. MC) | freshbench | RWS | wall |
+| --- | ---: | --- | --- | --- | --- | --- | ---: | ---: |
+| Swift IQ2_XS (68.15 GB) | 13.57 GB | 16.4 / 16.1 / 16.5 | fail / fail | 76 s, pass | 96.8 / 84.3 | **7/7** | 88.2 | 41 min |
+| Swift IQ3_S (83.74 GB) | 14.76 GB | 13.4 / 13.6 / 13.5 | fail / fail | 82 s, pass | **97.0 / 87.3** | **7/7** | 88.4 | 49 min |
+| unsloth UD-IQ1_M (68.01 GB) | 14.24 GB | **17.2 / 17.2 / 17.3** | fail / fail | **58 s**, pass | **97.0** / 85.3 | **7/7** | **90.8** | 42 min |
+
+Peak VRAM at 64k: 15.80 / 16.68 / 16.15 GB. The weights-alone figures exceed the 12 GB budget because they include the
+KV cache and scratch at context 2048 (the artifact measures the same way). **128k and 256k fail for all three at f16 and
+at the f32 fallback**: `error: --device hip: device: HIP malloc failed (2): out of memory`. f16 KV at 128k needs ~23 GB
+(Q4d's incident); the practical 128k config stays KV Q4 (Q4d), which the sweep does not test.
+
+**Reading.** The three packs are flat 8k-64k (48/48 layers everywhere: nothing moves to the CPU). IQ1_M is the quickest
+(+5% over IQ2_XS at 8k, +7% at 64k) and has the fastest quality check; IQ3_S is the slowest of the three at this
+protocol (-18% vs IQ2_XS) but the best on both MC columns and ties 7/7 on freshbench. These speed rows are **not** Q7's
+19-20 tok/s: the harness's two scenarios after a fresh load never warm a 40 GB host cache, so what they measure is
+"fresh-server responsiveness" — the state a server is in right after a restart. Q7's longer warmup remains the number
+for a settled server.
+
+**Policy change the sweep forced (defaults and the grant rule).** At the old soft ceiling (40% of `MemTotal`
+= 25.7 GB) IQ3_S's 39.8 GiB cold set could not fit, and a *distinct-prompt* workload thrashed it: 4200 misses and 6-11 s
+TTFT per 250-token MC request against 95 misses and 1.2 s for IQ2_XS (whose 25.6 GiB set just fits). At 40% the IQ3_S
+speed rows read 12.2 / 11.5 / 11.7; raising the ceilings to **65% / 85%** (user's call: ~16-22 GB stays free, and 85%
+under pressure) made them 13.2 / 13.6 / 13.5 and halved the MC wall time. The second half of the fix is in the grant
+rule: the soft/hard percentages only bind if the cache can reach them, and `grant` used to require
+`MemAvailable - reserve >= granted`, which converges to about **half of RAM** because `MemAvailable` already excludes
+what the cache holds. It stopped IQ3_S at 28.7 GB. `grant` now bounds each chunk by that headroom (the reserve stays
+free) and caps the total at the ceiling: the cache reached **39,706 MiB of the 41,728 MiB ceiling** — the whole cold
+set — and the MC phase dropped from 39 to 31 min. IQ2_XS (25.6 GiB) and IQ1_M (25.0 GiB) never reached the old clamp,
+so their rows were unaffected, and their speed numbers are unchanged within noise across the three policy runs
+(16.6/16.7/16.4 -> 16.4/16.1/16.5).
+
+**RWS caveat.** The RWS column is only comparable within this harness (generative MC, no logprobs) and its patience term
+uses the quality-check wall time: IQ2_XS's 88.2 vs 88.4 moved only because the qc request took 76 s instead of 51 s in
+the earlier run. Treat it as +/-3.
+
+**Verdict on "IQ3_S is a very good quant with reasonable memory and sort-of-fast responsiveness":** yes, with the
+ceiling fix. It is the best of the three on quality (KLD 0.145, MC 97.0/87.3, 7/7, Q8 5/5), holds its whole expert set in
+the new 65% ceiling (39.7 of 41.7 GB, RSS ~40 GB), and delivers 19.4-19.9 tok/s on a settled server or 13.5 tok/s
+right after a fresh load. The caveats stand: it is the slowest of the three in a cold-server sweep, it needs the 65%
+ceiling (i.e. ~40 GB of pinned RAM), and 128k still requires KV Q4.
 
 ## Disk plan
 

@@ -1158,6 +1158,17 @@ System RAM in use ~20-21 GB and process RSS 26.2-27.7 GB, against ~39-40 GB used
 the pinned path; `MemAvailable` 41-42 GB vs 23.4 GB. The cost is the cold first request and the larger-prompt
 misses (494-token: ~16.5 vs 20.2 tok/s).
 
+**Addendum: the ceilings and the grant rule (forced by the freshbench sweep).** The 40% soft ceiling
+(25.7 GB here) is smaller than the Swift IQ3_S cold set (39.8 GiB), so that pack thrashed on a distinct-prompt
+workload: 4,200 misses and 6-11 s TTFT per 250-token request against 95 misses and 1.2 s for IQ2_XS, whose 25.6 GiB set
+just fits. The defaults are now **soft 65% / hard 85% of `MemTotal`** (~22 GB and ~9 GB left on this 62 GiB machine).
+Raising them was not enough on its own: `grant` also required `MemAvailable - reserve >= granted`, and `MemAvailable`
+already excludes what the cache holds, so that rule converges to about half of RAM and stopped IQ3_S at 28.7 GB.
+`grant` now treats the reserve as a floor on free memory (each chunk must fit above it) and lets the ceiling cap the
+cache; IQ3_S then reached 39,706 MiB of the 41,728 MiB ceiling (the whole cold set) and its MC phase went 39 -> 31 min.
+IQ2_XS (25.6 GiB) and IQ1_M (25.0 GiB) never reached the old clamp, so only IQ3_S changed. Sweep numbers and caveats:
+`ai-docs/research/qwen4exp-ssd-queue.md`, "Freshbench sweep of the three packs".
+
 **Limits.** Not measured on IQ3_S (its ~39.8 GiB cold set would keep ~14 GB more on SSD under the same soft
 ceiling, so expect a lower hit rate and more SSD traffic). `qwen4exp` is the only model that turns it on: the
 server enables it only with `device.expert_cache_mib` and `device.expert_profile`, i.e. a per-expert
