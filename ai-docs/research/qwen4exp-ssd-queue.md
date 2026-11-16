@@ -1,20 +1,20 @@
 # qwen4exp storage/quant queue
 
-Queued after the "could we stream from SSD / what do these links contain" discussion. Status: Q1-Q8, Q4b
-and the Q5 prefetch/shrink follow-up (Q5b) are done and measured; only Q9 (docs and limits) remains, which is the
-write-up of the results already recorded here. The 68 GB
-Swift IQ2_XS pack is the speed/headroom option at 23.9 decode tok/s (64-token prompt, warmed; 48 of 48 layers, 8 GB
-expert cache, profile + adaptive tier, Q8_0 scratch reuse); the 84 GB IQ3_S is the quality option at 19.9 decode tok/s
-(KLD 0.145 vs 0.341; Q4b). Q5's host LRU cache is now the default for per-expert `qwen4exp` placements and has only
-been measured on IQ2_XS (not IQ3_S; see the Q5 section).
+Queued after the "could we stream from SSD / what do these links contain" discussion. **Status: Q1-Q9 are
+done.** Every item has a measured result below or a typed refusal/limit, and the supported configurations are listed in
+"Supported configurations" under the queue. Short version for daily use at 64k context, Q8 KV, 48 of 48 layers, 8 GB
+device expert cache + the host LRU on SSD: **Swift IQ2_XS** (68.15 GB) warm decode 19.4-20.9 tok/s / prefill 67-78;
+**unsloth UD-IQ1_M** (68.01 GB) the same decode and 9-17% more prefill; **Swift IQ3_S** (83.74 GB) 19.4-19.9 decode with
+the lower KLD. Q7 and Q8 are the additions (the official 1-bit pack and the quality gate); Q5's host LRU is
+the default for per-expert `qwen4exp` placements.
 
 ## Constraints on this machine
 
 - 62.7 GiB RAM (about 54 GiB available after the desktop and the engine), 16 GB VRAM (about 14.5 GiB free), NVMe
   measured at about 4.6 GB/s sequential.
-- cleanup, `/data` had **1001 GB free**; after downloading IQ3_S and the Q4 test pack it has
-  **~895 GB**. Kept: the Swift IQ2_XS pack, Swift IQ3_S, Qwen3.8 UD-Q4_K_XL (test fixture), Qwen3-4B Q4_K_M and
-  Qwen3.5-9B Q4_K_M; `/data/rusty-strata-models` was removed (809 GB freed). The 68 GB UD-IQ1_M still fits.
+- cleanup, `/data` had **1001 GB free**; after the IQ3_S, UD-Q4_K_XL and UD-IQ1_M downloads
+  (Q4, Q6, Q7) it has **866 GB** (the disk plan has the itemized list). `/data/rusty-strata-models` was removed
+  (809 GB freed).
 - The PLE/ngram table is 28.8 GB and is read 16 rows per token (about 1.4 KB/token). The routed experts are 35.5 GB
   in the 68 GB pack. The 68 GB pack fits RAM+VRAM; the 84 GB pack's non-PLE part is about 55 GB and fits only if the
   PLE table is actually kept on SSD; the 111.3 GB pack's non-PLE part is about 82 GB and does not fit.
@@ -28,12 +28,54 @@ been measured on IQ2_XS (not IQ3_S; see the Q5 section).
 | Q1 | **DONE.PLE SSD streamer** | Keep `per_layer_token_embd.weight` on SSD with an explicit row path (`pread` or mmap + `madvise(MADV_RANDOM)`/`MADV_DONTNEED`), plus a small row cache. Stop the OS page cache from absorbing the whole 28.8 GB table. | None; engine change in `strata-gguf`/`strata-hip`/`strata-engine` (PLE gather paths). | 68 GB Swift pack: same text on a fixed prompt, `MemAvailable` before/after, decode tok/s, PLE read bytes/token; page-cache share of the PLE range measured (mincore/fincore or equivalent). |
 | Q2 | **DONE.PLE baseline with the 68 GB pack** | Measure the current pack with Q1 on and off; confirm whether freeing the PLE cache changes speed or only headroom. | Q1 | Two-run A/B, same prompt/context, 48/48, 8 GB expert cache, profile+adapt; report tok/s, hit rate, `MemAvailable`, page-fault counts. |
 | Q3 | **DONE.Grouped expert verify for n > 1** | Lower the grouped expert launch threshold so a 2-8 token verify window (MTP or lookup) reads each selected expert once per tile, not once per token. This is the Edge0 "spread the weight read over more output tokens" idea. | Q1/Q2 optional; independent engine change in `model4.rs`/`moe` grouped path. | 2/4/8-token verify windows: grouped vs per-slot launches, output within the fast-mode tolerance, draft acceptance, decode tok/s with `--mtp` and prompt lookup, on the 68 GB pack. |
-| Q4 | **DONE; pack-specific profile trained, steady state unchanged (Q4b).84 GB IQ3_S with PLE on SSD** | Run a higher-quality IQ3_S (Swift GSQ-RCO or ISTA GSQ-RCO; verify the exact repo/size) with the 28.8 GB PLE table on SSD and the non-PLE ~55 GB in RAM+VRAM. Expected to fit; estimate ~15-20 tok/s, unmeasured. | Q1; disk 84 GB (1001 GB free); a profile trained for the pack (routing differs from Swift IQ2_XS). | Load 48/48 or a measured split; `MemAvailable`, VRAM, prefill/decode tok/s, hit rate; fixed-prompt text and a small code/math spot check. If the non-PLE set does not fit, record the overflow and whether cold experts hit SSD. |
+| Q4 | **DONE; pack-specific profile trained, steady state unchanged (Q4b).84 GB IQ3_S with PLE on SSD** | Run a higher-quality IQ3_S (Swift GSQ-RCO or ISTA GSQ-RCO; verify the exact repo/size) with the 28.8 GB PLE table on SSD and the non-PLE ~55 GB in RAM+VRAM. Expected to fit; estimate ~15-20 tok/s at the time of queuing (measured: 19.4-19.9 warm, Q4/Q4b/Q7). | Q1; disk 84 GB (1001 GB free); a profile trained for the pack (routing differs from Swift IQ2_XS). | Load 48/48 or a measured split; `MemAvailable`, VRAM, prefill/decode tok/s, hit rate; fixed-prompt text and a small code/math spot check. If the non-PLE set does not fit, record the overflow and whether cold experts hit SSD. |
 | Q5 | **DONE; prefetch and shrink follow-up DONE (Q5b).Host LRU cold-expert tier** | If Q4 does not fit, or Q6/Q7 needs it, add a third expert tier: cold experts file-backed on SSD, staged into a pinned host buffer before the matvec, with a double-buffered prefetch of the next layer's expected experts. | Q4 result; engine work in `expert_place`/`Mat`/`model4` (the table already points at host/device, add a file/staging tier). | Cold fraction, prefetch hit rate, SSD bytes/token, decode tok/s vs the all-host placement; text within fast-mode tolerance. The prefetch was measured and is **off by default** (no effect on the cold set); shrink is unit-tested only (Q5b). |
 | Q6 | **DONE.UD-Q4_K_XL 111.3 GB stress test** (test only, not a supported config) | Download the official-base Unsloth UD-Q4_K_XL (111.3 GB; the Swift GSQ-RCO repo has no Q4 tier), attempt load and a minimal run, and record where it breaks. Expected: ~5 tok/s if it runs at all; the non-PLE ~82 GB exceeds the ~70 GB RAM+VRAM budget. | Q5 ideally; disk 111.3 GB (1001 GB free); keep the pack after recording. | Load result (success/typed refusal/OOM), peak RAM/VRAM, prefill/decode tok/s on 8-16 tokens, page-fault/SSD bytes, text sanity. Record as a measured limit, **not** as a working configuration. |
 | Q7 | **DONE.UD-IQ1_M A/B** | Compare the official-base 1-bit Unsloth quant (68.0 GB current HF shards; 74.5 GB in Unsloth docs/Kaitchup — verify the revision) against Swift IQ2_XS on speed and a few prompts. The official UD-IQ1_M is untested locally and its HC down/up are Q8_0, so the BF16 fast kernel matters less. | Disk 68 GB (1001 GB free); run after Q4 or before it; the packs can coexist. | Same 5-6 prompts (math/code/general), same template/sampling; decode/prefill tok/s, memory, output sanity; no KLD ranking across different references. |
 | Q8 | **DONE.Quality gate for agentic coding** | Use 3-5 small code/agent tasks (same prompts, greedy or the model's recommended sampling) to compare Swift IQ2_XS, UD-IQ1_M, IQ3_S, and Q4 if Q6 runs. Kaitchup's public summary says even Q2 degrades on agentic coding; Q4_K_XL and GSQ-RCO IQ3_S are on par, IQ3_S recommended. | Q4/Q6/Q7 as available. | Pass/fail per task, tokens used, wall time; note harness/prompt/template; do not treat KLD/top-1 as task accuracy. |
-| Q9 | **Docs and limits** | Record every measured result and the supported/unsupported configurations in `ai-docs/research/` and `ai-docs/README.md`; keep the honesty markers (estimated vs measured). | Q1-Q8. | Queue file updated with results; README/research notes linked; no claim that Q4 is supported unless Q6 passes and is measured. |
+| Q9 | **DONE.Docs and limits** | Record every measured result and the supported/unsupported configurations in `ai-docs/research/` and `ai-docs/README.md`; keep the honesty markers (estimated vs measured). | Q1-Q8. | Queue file updated with results; README/research notes linked; no claim that Q4 is supported unless Q6 passes and is measured. |
+
+## Supported configurations (as measured on this machine)
+
+The machine is 62.7 GiB RAM, a 16 GB RX 9070 XT and ~4.6 GB/s NVMe; "works" below means a real pack loaded and ran, not
+a synthetic file.
+
+**Works (measured).** All of these are `--device hip`, 48 of 48 layers, the host LRU cold-expert tier on (the default),
+PLE streaming on (`STRATA_PLE_CACHE_MIB=0`), a per-pack expert profile with `device.expert_adapt_every=128`,
+`device.vram_budget_mib=4096`, `device.expert_cache_mib=8192`, 32 threads, `--cpu-set none`.
+
+| Pack | Disk | Context / KV | Decode (warm) | Prefill | Host RSS | VRAM | Q8 gate |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| Swift IQ2_XS | 68.15 GB | 64k / Q8 (int8) | **19.4-20.9** | 67-78 | 37.8-38.2 GB | 15.62 GB | 4/5 |
+| unsloth UD-IQ1_M | 68.01 GB | 64k / Q8 | **19.4-20.8** | **83-86** | 37.5-37.7 GB | 15.97 GB | 5/5 (at 2048) |
+| Swift IQ3_S | 83.74 GB | 64k / Q8 | **19.4-19.9** | 84-86 | 40.2 GB | not recorded (16.66 GB on the pinned path, Q4b) | 5/5 |
+
+- Decode/prefill ranges: the IQ2_XS and IQ1_M figures are Q7's two warm runs each; IQ3_S is Q7's bench rows (prefill) and
+  Q8's run (RSS, quality). The **honest 64k Q8 band under the host cache is 17.4-20.9 tok/s**: Q5's cold-start 6-rep run
+  read 17.4-19.6 (median 18.35), Q5b/Q7's runs after a full warmup pass read 19.4-20.9. The pinned path (host cache off)
+  reads 20-22, so the host cache costs ~3-6% of warm decode for ~19 GB of RAM. The spread is warming, not a config.
+- **128k context is only supported with KV Q4**: IQ2_XS Q4 19.89 tok/s (VRAM 16.01 GB) and IQ3_S Q4 20.26 (16.38 GB)
+  loaded 48/48; IQ2_XS Q8 128k technically loads at 19.92 tok/s but leaves ~0.3 GB of VRAM. **f16 KV at 128k must not be
+  run**: it needs ~23 GB of KV plus weights and exhausted the card (desktop GPU VMs killed, no reset).
+  f16 fits 64k only barely (16.85/16.91 GB).
+- KV Q8 at 64k is the stable default (IQ2_XS 20.19, IQ3_S 21.09 tok/s in Q4d); Q4 KV is rejected for its output quality
+  by the user and is only used where VRAM forces it (128k).
+- Prefill-heavy use: UD-IQ1_M is the better pack (Q7), at the same disk size.
+
+**Works with caveats.** The prefetch (`STRATA_HOST_EXPERT_PREFETCH`) is off by default and measured as a wash; the host
+cache shrink is unit-tested only (both Q5b). A pack-specific profile for IQ3_S lifts the cold hit rate but not steady
+state (Q4b); IQ1_M ran with the Swift profile (Q7). The 9 GB expert cache helps IQ2_XS only at long context (Q4c).
+
+**Does not work (measured limits, not configurations to use).**
+- **UD-Q4_K_XL 111.3 GB**: the 48/48 per-expert placement refuses at load (`pinned homes 73450 MiB do not fit
+  MemAvailable 57699 MiB`); the layer split runs 6 of 48 layers at **prefill 1.23 / decode 2.09 tok/s** (Q6). Kept only
+  as a test fixture; no claim that it is supported.
+- **f16 KV at 128k** (see above), and IQ3_S Q8 at 128k (HIP malloc OOM, Q4d).
+- **`STRATA_PLAN_KV_EXCLUDED=1`** (strict planner budget): a diagnostic, 16/48 and 11/48 layers at 6.8-7.1 / 5.6-6.2
+  tok/s.
+- **MTP and prompt-lookup drafting**: `--mtp mtp-q2_0.gguf --lookup-draft 3` read 2.8-6.2 tok/s with 11-161 s TTFT on
+  both packs (Q4c); the lookup window is functional (84% acceptance) but slower than plain decode (Q3).
+- Qwen4 on the CPU engine or on wgpu is out of scope for these packs (the fast device path is HIP-only).
 
 ## Results
 
@@ -352,14 +394,20 @@ LRU; the rest of the 35.5 GB expert set stays on SSD.
 load time drops, and repeated queries recover to within ~3-6% of the pinned-home speed. The cost is the cold first
 request and the larger-prompt misses (494-token: ~16.5 vs 20.2). The 40% ceiling is a ceiling, not a target; the 75%
 expansion is mostly dormant on IQ2_S because the whole cold set is only ~25.6 GB. Prefetch (double-buffered staging of
-the next layer's expected experts) is **not implemented yet**; that is the remaining Q5 follow-up. The cache does not
-shrink under later memory pressure; the reserve bounds growth only. The gate is `scripts/ci.sh` exit 0 (259 s; 770
+the next layer's expected experts) is built since Q5b: it measured as a wash and is **off by default**, and the shrink
+path is unit-tested only (see Q5b). The gate is `scripts/ci.sh` exit 0 (259 s; 770
 device tests, 9 skipped; 1,885 tests total).
 
 **Not measured: IQ3_S.** The daily quality pack's cold set is ~39.8 GiB, so the same 40%-of-`MemTotal` soft ceiling
 (~25 GB) would leave about 14 GB more on SSD than IQ2_S does, with a lower hit rate and more SSD traffic; the 75%
 expansion would only engage if the host hit rate stays below 80%. Measure IQ3_S (and consider a pack-specific profile)
 before switching the daily service to the host-cache path.
+
+*Partial answer from Q7/Q8.* IQ3_S did run under the host cache at 64k Q8 with its pack-specific profile:
+decode 19.4-19.9 tok/s, prefill 84-86, **the cache filled to the 25,679 MiB soft ceiling** (5,276,433 hits / 118,227
+misses, 97.8%, so the 75% expansion never engaged) and process RSS 40.2 GB; the Q8 gate passed 5/5. That is the
+speed/quality side only: a dedicated memory A/B (a settled `MemAvailable`, the working-set size, the cold first request)
+was not run, so the "~14 GB more on SSD" expectation is still unconfirmed.
 
 ### Q5b: prefetch and shrink follow-up
 
@@ -410,12 +458,13 @@ process taking memory can push it under. With the 2048 MiB default on this 62 GB
 external pressure, so the path is unit-tested only. The honest statement is: the cache gives memory back when the
 desktop takes it, not before, and it stops at one chunk rather than failing the request.
 
-**Follow-ups (not done):** measure on IQ3_S (its 39.8 GiB cold set would make misses common enough to test the shrink
-under load, and the host hit rate is lower); a prediction that is *not* the last routing (e.g. the next layer's ids from
-the previous token are always resident, so the only useful prediction would be a layer further ahead or a
-frequency-based set, and that is unmeasured); and a load-time refusal when the reserve is above `MemAvailable`, which
-today leaves the cache unable to grow at all (the first request fails with `no slot and the cache cannot grow` instead
-of starting without the cache).
+**Follow-ups (not done):** a dedicated IQ3_S memory A/B (its 39.8 GiB cold set would make misses common enough to test
+the shrink under load; Q7/Q8 only gave its speed and quality under the cache, and it did fill to the 25.7 GB soft
+ceiling with 118,227 misses); a prediction that is *not* the last routing (e.g. the next layer's ids from the previous
+token are always resident, so the only useful prediction would be a layer further ahead or a frequency-based set, and
+that is unmeasured); and a load-time refusal when the reserve is above `MemAvailable`, which today leaves the cache
+unable to grow at all (the first request fails with `no slot and the cache cannot grow` instead of starting without the
+cache).
 
 ### Q6: measured (test only, not a supported configuration)
 
