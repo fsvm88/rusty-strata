@@ -47,7 +47,7 @@ As written (share the quantisation in `mmvq_ids`) it targets a path decode does 
 
 ## Item 4 result: the exact kernels are not the limit, reverted
 
-First correction: qwen4exp decode does **not** run `moe4` (that is `deepseek4`'s FFN; the item-1 edit above touched the wrong function, which is why it changed nothing). It runs the chunk path in `model4.rs` (~2470): `matvec_slots` for gate/up and `matvec_rows_pre` for down, one launch per matrix for all `used` experts, on tabled matrices, so the launches are `k_matvec_q8k_exact` (gate/up, 2 per layer-token, 96 us) and `k_matvec_q80act_exact` (down, 119 us).
+First correction: qwen4exp decode does **not** run `moe4` (`moe4` is the one-token path, used only past the indexer window; the item-1 edit touched it, which is why it changed nothing at short context). It runs the chunk path in `model4.rs` (~2470): `matvec_slots` for gate/up and `matvec_rows_pre` for down, one launch per matrix for all `used` experts, on tabled matrices, so the launches are `k_matvec_q8k_exact` (gate/up, 2 per layer-token, 96 us) and `k_matvec_q80act_exact` (down, 119 us).
 
 Tried: a pointer-table argument for `native_mmvq_ids_kernel` and `iq_mmvq_ids`'s `mmvq_ids_kernel` (FFI, `Hip::mmvq_ids_table`, an `ids` scratch on tabled matrices), so tabled decode takes the coalesced native kernel. It ran and was visible in the profile (`mmvq_ids_kernel<18>` 93.6 us, `<22>` 73.3 us, native Q4_0-family `<20>` 152 us per call) but total kernel time stayed 26.2 s and decode was 17.77 vs 17.78 tok/s (base vs change, 2 interleaved rounds x 6 reps, KV Q8): no gain, and the text changed (Q8_1 activation instead of Q8_K/Q8_0). The grouped prompt kernel at n=1 was worse (14.8 tok/s). All reverted.
 
