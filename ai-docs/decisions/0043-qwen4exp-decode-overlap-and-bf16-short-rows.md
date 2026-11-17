@@ -40,6 +40,9 @@ Status: accepted (user goal: work the qwen4exp speed queue until nothing is left
 
 Method note (user direction): sub-noise changes must be judged as a stack, and a single-server paired measurement (a file-toggled switch flipped between short benches, rotated order, 16-20 cycles; standard error 0.3-0.8%) resolves 1% where fresh-server A/B (+-1% run to run) cannot. Of the changes that this method kept, the unused-quantise guard (item 12) was worth +7.5%, which separate A/B runs had missed because each of its parts looked like +0.5%.
 
+## Latest head-to-head (after items 11-16)
+Fresh-server A/B, 3 interleaved rounds x 6 reps, IQ3_S, KV Q8, 8k, 128/128 over HTTP, 200-token greedy text identical in all six runs: baseline `a22e465` 17.46 / 17.06 / 17.35 tok/s, current 25.90 / 26.13 / 26.57 (+51%). A GDN layer went from 58 to 38 launches.
+
 ## Result (IQ3_S, KV Q8, 8k, 128/128 over HTTP, interleaved A/B, 2 rounds x 6 reps, same text)
 Baseline `a22e465` 16.91 / 17.63 tok/s median; overlap 18.31 / 18.01; overlap + BF16 short 18.56 / 18.39 (about +5% and +7%). Item 3 alone (host dt/a), same method: 19.3 / 19.8 vs 16.7 / 18.5 for items 1-2; item 4 (device gates): 21.3 / 21.3 vs 20.1 / 19.9, 200-token text identical. Cumulative about 17.3 -> 22.2 tok/s (+28%; the last step, item 5, was measured in its own 3-round A/B at 21.0 -> 22.2). One machine, one pack; the baseline itself drifted 16.8-17.9 between sessions, so the figures are only comparable inside one interleaved run.
 
