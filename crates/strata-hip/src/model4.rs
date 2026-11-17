@@ -2176,6 +2176,11 @@ impl HipQwen4<'_> {
         if n == 0 || n > c.cap {
             return false;
         }
+        // one token past the dense window: the device selection (`qsa_select`) runs inside the chunk step; the host
+        // reference selection and the selection recorder keep the one-token path
+        if n == 1 && !self.host_select && !self.record_selections {
+            return true;
+        }
         match self.index_hp {
             Some((_, _, top_k)) => {
                 let narrowest = self
@@ -2390,20 +2395,76 @@ impl HipQwen4<'_> {
                         pos0,
                         n,
                     )?;
-                    hip.attention_rows_gated(
-                        &c.q,
-                        &cache.k,
-                        &cache.v,
-                        &c.gate_a,
-                        pos0 + 1,
-                        hp.n_head,
-                        hp.n_head_kv,
-                        hp.head_dim,
-                        &c.scores,
-                        pos0 + n,
-                        &c.att,
-                        n,
-                    )?;
+                    // one token past the indexer's window: the sparse selection over the pooled blocks (the one-token
+                    // path's `device_layer` does the same with its own buffers), attention over the chosen cells only
+                    let (heads, dim, top_k) = self.index_hp.unwrap_or((0, 0, 0));
+                    let ratio = self.ratios.get(il).copied().unwrap_or(0).max(1);
+                    let width = top_k + ratio.saturating_sub(1);
+                    let n_cells = pos0 + 1;
+                    match &a.index {
+                        Some(idx) if n == 1 && n_cells > width => {
+                            let w = &self.work;
+                            idx.q_proj
+                                .matvec_rows(hip, None, &c.hc_cur, a8, &w.idx_q, 1)?;
+                            hip.qk_norm_rope(
+                                &w.idx_q,
+                                &idx.q_norm,
+                                heads,
+                                dim,
+                                hp.n_rot,
+                                hp.eps,
+                                pos0 as u32,
+                                self.theta_scale,
+                                self.sections.as_ref(),
+                                &w.idx_qn,
+                            )?;
+                            let n_blocks = n_cells / ratio;
+                            hip.indexer_scores(
+                                &w.idx_qn,
+                                &idx.pooled,
+                                n_blocks,
+                                heads,
+                                dim,
+                                &idx.scores,
+                            )?;
+                            let n_sel = hip.qsa_select(
+                                &idx.scores,
+                                &idx.rank,
+                                &w.cells,
+                                n_cells,
+                                ratio,
+                                width,
+                            )?;
+                            self.qsa_calls += 1;
+                            hip.attention(
+                                &c.q,
+                                &cache.k,
+                                &cache.v,
+                                Some(&c.gate_a),
+                                Some(&w.cells),
+                                n_sel,
+                                hp.n_head,
+                                hp.n_head_kv,
+                                hp.head_dim,
+                                &c.scores,
+                                &c.att,
+                            )?;
+                        }
+                        _ => hip.attention_rows_gated(
+                            &c.q,
+                            &cache.k,
+                            &cache.v,
+                            &c.gate_a,
+                            pos0 + 1,
+                            hp.n_head,
+                            hp.n_head_kv,
+                            hp.head_dim,
+                            &c.scores,
+                            pos0 + n,
+                            &c.att,
+                            n,
+                        )?,
+                    }
                     hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim / 2)?;
                     a.o.matvec_rows(hip, None, &c.att, b8, &c.block, n)?;
                 }
