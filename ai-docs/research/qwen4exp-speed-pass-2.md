@@ -37,7 +37,15 @@ more reps and a warm pass, and a gain below the observed spread is "not shown", 
 5. **A smarter host-cache prefetch for IQ3_S** (the last-routing prediction measured as a wash; a layer-ahead or
    frequency-based set is untested; IQ3_S's 39.8 GiB cold set misses a lot, 118,227 misses in the Q7/Q8 sweep).
 
-## Blocker found: `rocprofv3` is broken on this machine
+## Profiler status (updated): `rocprofv3` works again
+
+The blocker below was cleared by the `rocprofiler-sdk` 10.1-2 -> 10.1-3 update (`rocprofv3 --kernel-trace --stats -- /bin/true` exits 0). Baseline kernel profile, `d3a31bc`, IQ3_S, KV Q8, warmup + 3x 128/128 (all phases): `k_matvec_bf16_fast_u4` 19.4%, `k_matvec_q8k_exact` 18.0%, `k_matvec_q80act_exact` 11.1% (**the exact kernels are 29%: item 4 confirmed**), `native_q6_k_mmvq` 8.5%, `k_quantize_q8_0` 5.7%, `k_attention` 3.9%, `mmvq_grouped` (prefill) about 8%. `mmvq_ids` does not appear: decode never takes it on a per-expert placement.
+
+## Item 1 result: not shown, reverted
+
+As written (share the quantisation in `mmvq_ids`) it targets a path decode does not run. The real redundancy is in `moe4` (`model4.rs`): the expert input is re-quantised for every expert and the shared expert because the gate's inner activation reuses the one Q8_0 scratch. A second scratch removes 7 of about 18 quantise launches per layer; output text identical. A/B, interleaved, 2 rounds x 6 reps, 128/128 KV Q8: base 17.85 / 17.79, change 17.97 / 17.87 tok/s decode (+0.5%, far inside the +-10% spread). Not kept.
+
+## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
 (rocprofv3 1.4.1; `librocprofiler-sdk` loads the system `abseil-cpp 20260817.0-2` while carrying its own copy). It is
