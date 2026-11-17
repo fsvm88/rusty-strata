@@ -343,12 +343,13 @@ __device__ float dot_f32_order_fn(F a, const float* b, int n) {
     return sumf;
 }
 
-// `dot_f32_order_fn` for the int8 value cache of the decode attention: term `at` is `weights[at] * (v[cell(at)][d] * scale)`.
-// The arithmetic (the 32 interleaved accumulators, the same reduction, the same tails) is `dot_f32_order_fn`'s; the main loop
-// loads the 32 values, scales and weights of a step into registers before any multiply-add, so the loads overlap instead of
-// one memory round trip per term.
-__device__ float dot_f32_order_i8_values(const int8_t* v8, const float* vscale, size_t cell_stride_rows, size_t kvh, int hd,
-                                         int d, const float* b, const int* cells, int n) {
+// `dot_f32_order_fn` with the loads of a step batched: the term of position `at` is `term(at) * b[at]`. The arithmetic (the 32
+// interleaved accumulators, the same reduction, the same tails) is `dot_f32_order_fn`'s; the main loop evaluates the 32 terms
+// and weights of a step into registers before any multiply-add, so the memory loads overlap instead of costing one round
+// trip per term (a packed KV cache dequantises on read: one dependent load chain per element made the decode attention
+// 4x slower than it needs to be).
+template <class F>
+__device__ float dot_f32_order_batched(F term, const float* b, int n) {
     const int np = n & ~31;
     float acc[4][8];
     #pragma unroll
@@ -358,11 +359,6 @@ __device__ float dot_f32_order_i8_values(const int8_t* v8, const float* vscale, 
             acc[j][l] = 0.0f;
         }
     }
-    auto term = [&](int at) {
-        const int cell = cells == nullptr ? at : cells[at];
-        const size_t row = size_t(cell) * cell_stride_rows + kvh;
-        return fmul(float(v8[row * size_t(hd) + size_t(d)]), vscale[row]);
-    };
     for (int i = 0; i < np; i += 32) {
         float a[32], w[32];
         #pragma unroll
@@ -411,6 +407,34 @@ __device__ __forceinline__ float kv_get(const unsigned char* base, const float* 
     const unsigned char byte = base[row * size_t((hd + 1) / 2) + size_t(i / 2)];
     const int nib = (i & 1) != 0 ? (byte >> 4) : (byte & 15);
     return fmul(fadd(float(nib), -8.0f), scale[row]);
+}
+
+// The packed read of `kv_get` with the format fixed at compile time (the decode attention dispatches on it once per row, so the
+// per-element loop has no format branches and its loads can be batched).
+template <int CODE>
+__device__ __forceinline__ float kv_get_c(const unsigned char* base, float scale, size_t row, int i, int hd) {
+    if constexpr (CODE == 1) {
+        return f16_to_f32(reinterpret_cast<const uint16_t*>(base)[row * size_t(hd) + size_t(i)]);
+    } else if constexpr (CODE == 2) {
+        return fmul(float(reinterpret_cast<const int8_t*>(base)[row * size_t(hd) + size_t(i)]), scale);
+    } else {
+        const unsigned char byte = base[row * size_t((hd + 1) / 2) + size_t(i / 2)];
+        const int nib = (i & 1) != 0 ? (byte >> 4) : (byte & 15);
+        return fmul(fadd(float(nib), -8.0f), scale);
+    }
+}
+
+// `kv_get` with the row scale given (loaded once by a caller that reads many values of one row).
+__device__ __forceinline__ float kv_get_scaled(const unsigned char* base, float scale, size_t row, int i, int hd, int code) {
+    if (code == 1) {
+        return f16_to_f32(reinterpret_cast<const uint16_t*>(base)[row * size_t(hd) + size_t(i)]);
+    }
+    if (code == 2) {
+        return fmul(float(reinterpret_cast<const int8_t*>(base)[row * size_t(hd) + size_t(i)]), scale);
+    }
+    const unsigned char byte = base[row * size_t((hd + 1) / 2) + size_t(i / 2)];
+    const int nib = (i & 1) != 0 ? (byte >> 4) : (byte & 15);
+    return fmul(fadd(float(nib), -8.0f), scale);
 }
 
 // Four consecutive values of a KV head row (`row` = cell * kv_heads + head): a float4 load from an f32 cache, or four packed reads (`mode` >= 10 is
@@ -1591,19 +1615,17 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
             // A packed cache: dequantise the head row as the CPU's `KvStore::read` does, one element at a time. A
             // per-thread `float kf[256]` row would spill to local memory (256 threads x up to 1 KiB) and cost more
             // than the dot itself; the lambda keeps the same arithmetic order without the array.
+            // packed keys: the row scale is loaded once, the loads of a step are batched, the order is the generic dot's
+            const size_t krow_i = size_t(cell) * size_t(nkv) + size_t(kvh);
+            const unsigned char* kb = reinterpret_cast<const unsigned char*>(kc);
             if (kmode == 12) {
-                // int8 keys: the row scale is loaded once and the values are read as bytes, in the order of the generic dot
-                const size_t krow_i = size_t(cell) * size_t(nkv) + size_t(kvh);
-                const int8_t* kb8 = reinterpret_cast<const int8_t*>(kc) + krow_i * size_t(hd);
                 const float ksc = kscale[krow_i];
-                s = dot_f32_order_fn([&](int i) { return fmul(float(kb8[i]), ksc); }, qh, hd);
+                s = dot_f32_order_batched([&](int i) { return kv_get_c<2>(kb, ksc, krow_i, i, hd); }, qh, hd);
+            } else if (kmode == 13) {
+                const float ksc = kscale[krow_i];
+                s = dot_f32_order_batched([&](int i) { return kv_get_c<3>(kb, ksc, krow_i, i, hd); }, qh, hd);
             } else {
-                s = dot_f32_order_fn(
-                    [&](int i) {
-                        return kv_get(reinterpret_cast<const unsigned char*>(kc), kscale,
-                                      size_t(cell) * size_t(nkv) + size_t(kvh), i, hd, kmode - 10);
-                    },
-                    qh, hd);
+                s = dot_f32_order_batched([&](int i) { return kv_get_c<1>(kb, 0.0f, krow_i, i, hd); }, qh, hd);
             }
         } else {
             // a windowed cache: the newest cells are in the ring, the older ones in the host mirror
@@ -1670,20 +1692,37 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     // 5. V: one output dimension per thread, the serial cell sum in cell order
     for (int d = t; d < hd; d += nt) {
         const float* col = vc + size_t(kvh) * size_t(hd) + size_t(d);
-        float value = vmode == 12
-                          ? dot_f32_order_i8_values(reinterpret_cast<const int8_t*>(vc), vscale, size_t(nkv), size_t(kvh), hd, d, sc,
-                                                    cells, n_pos)
-                      : vmode >= 10
-                          ? dot_f32_order_fn(
-                                [&](int at) {
-                                    const int cell = cells == nullptr ? at : cells[at];
-                                    return kv_get(reinterpret_cast<const unsigned char*>(vc), vscale,
-                                                  size_t(cell) * size_t(nkv) + size_t(kvh), d, hd, vmode - 10);
-                                },
-                                sc, n_pos)
-                      : ring != 0 ? dot_f32_order_win(vc, vh, ring, win_start, nkv * hd, kvh * hd + d, sc, n_pos)
-                      : cells == nullptr ? dot_f32_order_strided(col, nkv * hd, sc, n_pos)
-                                         : dot_f32_order_cells(col, nkv * hd, sc, cells, n_pos);
+        float value;
+        if (vmode >= 10) {
+            const unsigned char* vb = reinterpret_cast<const unsigned char*>(vc);
+            const size_t vrows = size_t(nkv);
+            if (vmode == 12) {
+                value = dot_f32_order_batched(
+                    [&](int at) {
+                        const size_t row = size_t(cells == nullptr ? at : cells[at]) * vrows + size_t(kvh);
+                        return kv_get_c<2>(vb, vscale[row], row, d, hd);
+                    },
+                    sc, n_pos);
+            } else if (vmode == 13) {
+                value = dot_f32_order_batched(
+                    [&](int at) {
+                        const size_t row = size_t(cells == nullptr ? at : cells[at]) * vrows + size_t(kvh);
+                        return kv_get_c<3>(vb, vscale[row], row, d, hd);
+                    },
+                    sc, n_pos);
+            } else {
+                value = dot_f32_order_batched(
+                    [&](int at) {
+                        const size_t row = size_t(cells == nullptr ? at : cells[at]) * vrows + size_t(kvh);
+                        return kv_get_c<1>(vb, 0.0f, row, d, hd);
+                    },
+                    sc, n_pos);
+            }
+        } else {
+            value = ring != 0 ? dot_f32_order_win(vc, vh, ring, win_start, nkv * hd, kvh * hd + d, sc, n_pos)
+                    : cells == nullptr ? dot_f32_order_strided(col, nkv * hd, sc, n_pos)
+                                       : dot_f32_order_cells(col, nkv * hd, sc, cells, n_pos);
+        }
         if (gate != nullptr) {
             value = fmul(value, sigmoid_libm(gate[(size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(hd) + size_t(d)]));
         }
