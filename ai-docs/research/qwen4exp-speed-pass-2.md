@@ -79,6 +79,10 @@ After the advisor review of the first pass (the GPU was idle about 40% of the pr
 
 **Not done / open (ranked by expected value):** (1) expert residency: about 0.6 tok/s per GiB of device expert tier, so the 12 GB cap is the biggest lever, and the adaptive tier under the host cache (+3-5% est.); (2) launch count: about 740 quantise launches per token (`quantize_q8_0` 438, `native_quantize_q8_1` 301) could share quantisations between matrices that read one activation; (3) staging the misses on parallel threads; (4) the `hc` down BF16 rows (2 per layer, 330 GB/s) and the indexer projections.
 
+## Launch-count fusions (user request): not shown, reverted
+
+Profile of a GDN layer on the final binary: 58 launches, 686 us busy in a 899 us span (24% in launch gaps), 256 us of that busy time the three exact expert launches. Built five bit-identical fusions that remove 5-6 launches per layer: `silu_mul` + `quantize_q8_0` (shared and routed experts), `silu_scale` + `quantize_q8_0` (the `hc` up input), and the delta-net q/k L2 norms + q scale in one launch (q and k heads are contiguous). Same 200-token text. A/B, 3 rounds x 6 reps, IQ3_S KV Q8: adaptive build 22.21 / 22.77 / 22.77, with fusions 22.47 / 22.68 / 22.94 tok/s (+0.5%, inside the run-to-run noise). Reverted. Reading: at about 5 us per removed launch the expected gain was 2-3%, and none is visible, so the remaining time is the expert reads and the per-layer synchronisation, not launch overhead. Fusing more small kernels is unlikely to pay; sharing the `native_quantize_q8_1` work (301 launches per token) is the only untried launch lever and would remove fewer launches than the fusions above.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
