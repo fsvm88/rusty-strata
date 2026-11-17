@@ -87,6 +87,10 @@ Profile of a GDN layer on the final binary: 58 launches, 686 us busy in a 899 us
 
 Two more hot spots from the profile were checked by building them. (1) `k_kv_append` (125-150 us per attention layer, one thread per KV head packing a 256-value int8/q4 row): a warp-per-row pack kept the bytes identical and gave +5.3% (kept, ADR 0043 item 10). (2) `k_attention` at long context: phase 1 (the per-cell scores) spread over `ceil(n_pos/256)` blocks per head (`k_attn_scores`, bit-identical) measured 13.2 / 12.5 vs 13.8 / 13.1 tok/s at a 4096 context (no gain, reverted). The 945 us per call in the long-context profile averaged prefill rows (dense attention over thousands of cells) with decode, so it overstated the decode cost; the sparse decode attention is not a bottleneck.
 
+## Item 2, measured on a proxy for coding traffic
+
+No real agent traffic exists to train on, so a coding-domain profile was trained from this repo's own source: 40 files of `strata-engine`, `strata-gguf` and `strata-config` (2-7k characters each, prompt "review this Rust file", 48 tokens generated), starting from `iq3s-profile.bin` with the adaptive pass on, saved with `device.expert_profile_save` (189,676 bytes, 15 min). Held-out test: 14 files of `strata-hip` and `strata-server`, fresh server per run, 2 rounds, same bench settings. Total wall time for the 14 prompts (672 generated tokens): original profile 366.9 / 382.8 s, coding profile 429.5 / 404.0 s, i.e. no gain and probably 5-10% slower. Both runs start with a cold host cache and are dominated by prefill of 2-3k-token prompts, so the profile (which only decides the 8 GiB device tier at load, and the adaptive pass then re-learns it) is a minor term. Conclusion: a domain profile from code prompts does not help over the pack profile; real traffic could differ, but there is no evidence for it. Not kept.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
