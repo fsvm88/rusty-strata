@@ -1,0 +1,27 @@
+# Opportunistic VRAM cap for a running strata server (ADR 0043 item 8): while nobody touches the keyboard or pointer for
+# IDLE_SECONDS the expert tier grows into the free card memory (16 GB), and it shrinks back to leave the desktop its 4 GiB
+# the moment input resumes.
+#
+# Install (user service, needs the Wayland session):
+#   cargo build --release --manifest-path tools/idle-watch/Cargo.toml
+#   install -Dm755 tools/idle-watch/target/release/idle-watch ~/.local/bin/idle-watch
+#   install -Dm755 scripts/vram-opportunistic.sh ~/.local/bin/vram-opportunistic.sh
+#   install -Dm644 scripts/strata-idle-watch.service ~/.config/systemd/user/strata-idle-watch.service
+#   systemctl --user daemon-reload && systemctl --user enable --now strata-idle-watch.service
+# Edit STRATA_URL (and STRATA_API_KEY) below to the server's address first.
+[Unit]
+Description=Grow or shrink the strata expert tier with desktop activity
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Environment=STRATA_URL=http://127.0.0.1:8080
+Environment=IDLE_RESERVE_MIB=512
+Environment=ACTIVE_RESERVE_MIB=4096
+# 300 s without keyboard or pointer input counts as idle
+ExecStart=%h/.local/bin/idle-watch 300 '%h/.local/bin/vram-opportunistic.sh idle' '%h/.local/bin/vram-opportunistic.sh active'
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,13 @@
+[package]
+name = "idle-watch"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Runs a command when the Wayland session goes idle or becomes active (ext-idle-notify-v1); used with scripts/vram-opportunistic.sh"
+
+# standalone: not a member of the strata workspace (it needs wayland libraries the engine does not)
+[workspace]
+
+[dependencies]
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
