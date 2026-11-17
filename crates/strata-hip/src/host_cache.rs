@@ -415,6 +415,22 @@ impl HostExpertCache {
         Ok(freed)
     }
 
+    /// Queues the file reads of every expert in `ids` that the cache would have to stage (on the host tier and not in a
+    /// slot), without waiting: the later `ensure` copies then overlap the reads instead of taking one page fault stream
+    /// per expert in turn. Best effort: a refused hint changes nothing.
+    pub(crate) fn hint(&self, host: &[(usize, bool)], ids: &[usize]) {
+        // SAFETY: as in `copy`: the set outlives the cache.
+        let set = unsafe { &*(self.set as *const GgufSet) };
+        for &id in ids {
+            let missing = host.get(id).is_some_and(|&(_, on_host)| on_host)
+                && self.slot_of.get(id).is_some_and(Option::is_none);
+            if missing && let Some(offset) = id.checked_mul(self.per_expert) {
+                let _ =
+                    set.will_need_tensor_range(&self.name, offset as u64, self.per_expert as u64);
+            }
+        }
+    }
+
     fn copy(&self, id: usize, slot: usize) -> Result<(), HipError> {
         // SAFETY: `self.set` is the `GgufSet` the model was loaded from; `Loaded` owns the mapping and drops the
         // model (`seq`) before the set, so the pointer is live for every call on this cache.

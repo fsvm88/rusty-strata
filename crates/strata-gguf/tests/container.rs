@@ -328,7 +328,10 @@ fn page_cache_advice_is_a_no_op_on_an_owned_set() {
     let set = GgufSet::from_bytes(write(3, &[], &[q8_tensor("t", 2, 64)], 32)).unwrap();
     set.advise_tensor("t", TensorAdvice::Random).unwrap();
     set.drop_tensor_range("t", 0, 4).unwrap();
+    set.will_need_tensor_range("t", 0, 4).unwrap();
     assert!(set.drop_tensor_range("t", 0, 1 << 30).is_err());
+    assert!(set.will_need_tensor_range("t", 0, 1 << 30).is_err());
+    assert!(set.will_need_tensor_range("missing", 0, 4).is_err());
     assert!(set.advise_tensor("missing", TensorAdvice::Random).is_err());
 }
 
@@ -343,5 +346,7 @@ fn page_cache_advice_on_a_mapped_file_checks_the_range() {
     let set = GgufSet::open(f.path()).unwrap();
     set.advise_tensor("t", TensorAdvice::Random).unwrap();
     set.drop_tensor_range("t", 0, 4).unwrap();
+    set.will_need_tensor_range("t", 0, 4).unwrap();
     assert!(set.drop_tensor_range("t", 0, 1 << 30).is_err());
+    assert!(set.will_need_tensor_range("t", 0, 1 << 30).is_err());
 }

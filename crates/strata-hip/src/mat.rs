@@ -1053,6 +1053,21 @@ impl Mat {
             .ensure(hip, &mut host, &t.dev, ids, keep)
     }
 
+    /// Queues the file reads of the experts in `ids` that [`Self::ensure_host`] would stage (see `HostExpertCache::hint`).
+    pub(crate) fn hint_host(&self, ids: &[usize]) {
+        let (Some(cache), Some(t)) = (&self.host_cache, &self.table) else {
+            return;
+        };
+        let host = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hint(&host, ids);
+    }
+
     /// Whether this expert matrix has an expert-bucketed kernel (Q4_K, Q5_K, Q6_K).
     pub(crate) fn bucketable(&self) -> bool {
         self.per_expert > 0 && matches!(self.kind, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)

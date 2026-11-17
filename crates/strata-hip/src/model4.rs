@@ -2515,6 +2515,9 @@ impl HipQwen4<'_> {
                 unique.dedup();
                 // The layer's own set is the keep set: a shrink during this layer must not evict what it is about
                 // to read.
+                moe.gate.hint_host(&unique);
+                moe.up.hint_host(&unique);
+                moe.down.hint_host(&unique);
                 moe.gate.ensure_host(hip, &unique, &unique)?;
                 moe.up.ensure_host(hip, &unique, &unique)?;
                 moe.down.ensure_host(hip, &unique, &unique)?;

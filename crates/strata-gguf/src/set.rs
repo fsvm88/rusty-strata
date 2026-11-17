@@ -212,16 +212,24 @@ impl GgufSet {
     /// [`GgufError::NoSuchTensor`], [`GgufError::DataOutOfRange`] for a range outside the tensor, or
     /// [`GgufError::Advise`].
     pub fn drop_tensor_range(&self, name: &str, offset: u64, len: u64) -> Result<()> {
+        self.advise_range(name, offset, len, TensorAdvice::DontNeed)
+    }
+
+    /// Asks the kernel to read `len` bytes at `offset` of tensor `name` ahead (`MADV_WILLNEED`), without waiting: a later
+    /// copy of the range finds the pages in memory, or at least with the reads already queued. A non-mapped set is a no-op.
+    ///
+    /// # Errors
+    /// As [`Self::drop_tensor_range`].
+    pub fn will_need_tensor_range(&self, name: &str, offset: u64, len: u64) -> Result<()> {
+        self.advise_range(name, offset, len, TensorAdvice::WillNeed)
+    }
+
+    fn advise_range(&self, name: &str, offset: u64, len: u64, advice: TensorAdvice) -> Result<()> {
         let &(s, t) = self
             .index
             .get(name)
             .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
-        self.shards[s].advise_tensor_range(
-            &self.shards[s].tensors()[t],
-            offset,
-            len,
-            TensorAdvice::DontNeed,
-        )
+        self.shards[s].advise_tensor_range(&self.shards[s].tensors()[t], offset, len, advice)
     }
 }
 
