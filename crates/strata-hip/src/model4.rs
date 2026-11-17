@@ -2649,9 +2649,9 @@ impl HipQwen4<'_> {
                             hp.n_head_kv,
                             hp.head_dim,
                             &c.scores,
-                            // the scratch holds `context + cap` floats per (row, head): a stride that wide leaves the
-                            // split-KV kernel its partials (it needs `ceil(cells / 256) * (head_dim + 2)`)
-                            s.context + c.cap,
+                            // exactly the cells attended: the split-KV kernel (it needs a wider stride for its partials) sums
+                            // the softmax in another order, which changed the greedy text on the IQ2_XS pack for +0.7% speed
+                            pos0 + n,
                             &c.att,
                             n,
                         )?,

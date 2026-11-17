@@ -5668,6 +5668,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "a 4M-value sweep, run by hand: cargo test -p strata-hip --lib -- --ignored gate_scalar_sweep --nocapture"]
+    fn gate_scalar_sweep() {
+        let Some(hip) = hip() else { return };
+        let (nv, rows) = (1000usize, 4000usize);
+        let n = nv * rows;
+        let braw = rand_floats(71, n, 14.0);
+        let araw = rand_floats(72, n, 24.0);
+        let dt = rand_floats(73, nv, 3.0);
+        let a = rand_floats(74, nv, 2.0);
+        let b = |v: &[f32]| f32_buffer_of(&hip, v).expect("upload");
+        let (bb, ab, db, aa) = (b(&braw), b(&araw), b(&dt), b(&a));
+        let (beta, g) = (
+            f32_buffer(&hip, n).expect("beta"),
+            f32_buffer(&hip, n).expect("g"),
+        );
+        hip.gdn_gates_rows(&bb, &ab, &db, &aa, &beta, &g, nv, rows)
+            .expect("launch");
+        let (gb, gg) = (
+            hip.download_f32(&beta, n).expect("beta"),
+            hip.download_f32(&g, n).expect("g"),
+        );
+        let (mut mb, mut mg, mut worst) = (0usize, 0usize, 0i64);
+        for r in 0..rows {
+            for h in 0..nv {
+                let at = r * nv + h;
+                let wb = 1.0 / (1.0 + (-braw[at]).exp());
+                let xx = araw[at] + dt[h];
+                let sp = if xx > 20.0 { xx } else { (1.0 + xx.exp()).ln() };
+                let wg = sp * a[h];
+                let ulps = |x: f32, y: f32| {
+                    (i64::from(x.to_bits() as i32) - i64::from(y.to_bits() as i32)).abs()
+                };
+                mb += usize::from(gb[at].to_bits() != wb.to_bits());
+                mg += usize::from(gg[at].to_bits() != wg.to_bits());
+                worst = worst.max(ulps(gb[at], wb)).max(ulps(gg[at], wg));
+            }
+        }
+        eprintln!(
+            "gate scalars over {n} values: beta differs {mb}, g differs {mg}, worst {worst} ulp"
+        );
+    }
+
+    #[test]
     fn the_exact_f32_matvec_matches_the_dot_order() {
         let Some(hip) = hip() else { return };
         // deterministic pseudo-random values
