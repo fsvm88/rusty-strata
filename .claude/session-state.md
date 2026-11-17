@@ -2,6 +2,9 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## night, after the user's reboot (COSMIC compositor hit -ENOMEM pinning framebuffers with the card full of desktop/game buffers; strata.service was unloaded and its journal shows no VRAM use, so no link to our work was found)
+- Goal "work the qwen4exp queue until nothing is left": open item 3 (parallel host-cache miss staging) measured -11% +- 6% (null +4% +- 7.7%, disturbed run), reverted, documented (`808a5a9`). Item 4 (`hc` BF16 rows) is already on the short-row kernel and launch-floor bound. Item 1 (raise the 12 GB cap) is the user's decision. Nothing safe and measurable is left. Tree clean; benches need the desktop idle (the paired run takes the card to 16.2 of 17 GB).
+
 ## resume here: qwen4exp speed pass 2 (DONE for now: ADR 0043 items 1-17 kept, CI exit 0 at `3693225`)
 - later: user asked for the adaptive tier (done, ADR 0043 items 7-8, committed) and the opportunistic VRAM cap (engine + `scripts/vram-opportunistic.sh` done; idle source built: `tools/idle-watch` + `scripts/strata-idle-watch.service`, tested on COSMIC; NOT installed in the user's systemd, the user decides) and launch-count reduction (done and measured: +0.5%, reverted, see the speed-pass doc).
 - Item 2 measured on a coding proxy (this repo's sources): no gain (see the speed-pass doc). Idle watcher built and committed, not installed.
