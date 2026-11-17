@@ -5297,6 +5297,57 @@ __global__ void k_matvec_bf16_fast_u4_silu(const uint4* __restrict__ w, const fl
     }
 }
 
+// `k_hc_sum` and the 128-thread BF16 matvec `k_matvec_bf16_fast_u4` (the `hc` inject projection, `n_in` = h * e inputs read from
+// the same `xn`, `n_out` rows) in one launch for one token row: blocks `0 .. ceil(e / 256) - 1` run the sum, the next `n_out`
+// blocks one matvec row each. The two are independent, and each role runs its own kernel's arithmetic unchanged (the matvec
+// uses the first 128 threads, the other waves only take part in the barrier), so both outputs are bit-identical.
+__global__ void k_hc_sum_inject(const float* xn, const float* gate, int e, int h, float* out, const uint4* __restrict__ w,
+                                float* y_inj, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int sum_blocks = (e + 255) / 256;
+    const int t = threadIdx.x;
+    if (int(blockIdx.x) < sum_blocks) {
+        const int i = int(blockIdx.x) * 256 + t;
+        if (i < e) {
+            float mixed = 0.0f;
+            for (int c = 0; c < h; ++c) {
+                const float g = fmul(xn[size_t(c) * size_t(e) + size_t(i)],
+                                     sigmoid_libm(gate[size_t(c) * size_t(e) + size_t(i)]));
+                mixed = c == 0 ? g : fadd(mixed, g);
+            }
+            out[i] = fmul(mixed, 1.0f / float(h));
+        }
+        return;
+    }
+    const int r = int(blockIdx.x) - sum_blocks;
+    const int n8 = n_in >> 3;
+    const uint4* wr = w + size_t(r) * size_t(n8);
+    float s = 0.0f;
+    if (t < 128) {
+        for (int i = t; i < n8; i += 128) {
+            const uint4 a = wr[i];
+            const int base = i << 3;
+            const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+            s = fmaf(bf16_to_f32(uint16_t(v0 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 0])), s);
+            s = fmaf(bf16_to_f32(uint16_t(v0 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 1])), s);
+            s = fmaf(bf16_to_f32(uint16_t(v1 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 2])), s);
+            s = fmaf(bf16_to_f32(uint16_t(v1 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 3])), s);
+            s = fmaf(bf16_to_f32(uint16_t(v2 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 4])), s);
+            s = fmaf(bf16_to_f32(uint16_t(v2 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 5])), s);
+            s = fmaf(bf16_to_f32(uint16_t(v3 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 6])), s);
+            s = fmaf(bf16_to_f32(uint16_t(v3 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 7])), s);
+        }
+        s = wave32_sum(s);
+        if ((t & 31) == 0) {
+            wave_part[t >> 5] = s;
+        }
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_inj[r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
 __global__ void k_matvec_f16_fast_u4(const uint4* __restrict__ w, const float* __restrict__ x_all,
                                      float* __restrict__ y_all, int n_in, int n_out) {
     __shared__ float wave_part[4];
@@ -6037,6 +6088,17 @@ int strata_hip_hc_combine_norm_rows(float* res, const float* block_out, const fl
     STRATA_REQUIRE(val::product_fits(e, h), val::kOverflow);
     k_hc_combine_norm<<<dim3(h, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(res, block_out, inject, norm, e, h,
                                                                                        eps, xn);
+    return int(hipGetLastError());
+}
+
+int strata_hip_hc_sum_inject(const float* xn, const float* gate, int e, int h, float* out, const uint16_t* w, float* y_inj,
+                             int n_out, void* stream) {
+    STRATA_REQUIRE(xn != nullptr && gate != nullptr && out != nullptr && w != nullptr && y_inj != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(e) && val::positive(h) && val::positive(n_out), val::kPositive);
+    STRATA_REQUIRE(val::product_fits(e, h) && (e * h) % 8 == 0, val::kAlignment);
+    const int sum_blocks = (e + 255) / 256;
+    k_hc_sum_inject<<<sum_blocks + n_out, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        xn, gate, e, h, out, reinterpret_cast<const uint4*>(w), y_inj, e * h, n_out);
     return int(hipGetLastError());
 }
 

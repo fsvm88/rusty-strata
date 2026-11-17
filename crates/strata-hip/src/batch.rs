@@ -1469,6 +1469,51 @@ impl Hip {
         })
     }
 
+    /// [`Self::hc_sum_rows`] for one token row and the BF16 `hc` inject projection (`n_out` rows of `h * e` inputs read from
+    /// `xn`) in one launch: both outputs equal the two launches' bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_sum_inject(
+        &self,
+        xn: &Buffer,
+        gate: &Buffer,
+        e: usize,
+        h: usize,
+        out: &Buffer,
+        w: &Buffer,
+        y_inj: &Buffer,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let he = h.saturating_mul(e);
+        if !(he * 2).is_multiple_of(16)
+            || !crate::f32_fits(0, he, xn.bytes)
+            || !crate::f32_fits(0, he, gate.bytes)
+            || !crate::f32_fits(0, e, out.bytes)
+            || w.bytes < he.saturating_mul(n_out).saturating_mul(2)
+            || !crate::f32_fits(0, n_out, y_inj.bytes)
+        {
+            return Err(HipError::Invalid(
+                "hc sum+inject: a buffer is smaller than its shape".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its shape.
+        check("hc_sum_inject", unsafe {
+            ffi::strata_hip_hc_sum_inject(
+                xn.ptr.cast(),
+                gate.ptr.cast(),
+                e as i32,
+                h as i32,
+                out.ptr.cast(),
+                w.ptr.cast(),
+                y_inj.ptr.cast(),
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The gated stream sum of `rows` token rows.
     ///
     /// # Errors

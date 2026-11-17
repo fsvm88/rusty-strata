@@ -1256,6 +1256,16 @@ impl Mat {
         self.cols
     }
 
+    /// The output rows of the matrix.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The weight buffer of a plain (untabled, single-copy) matrix.
+    pub(crate) fn weights(&self) -> &Buffer {
+        &self.buf
+    }
+
     /// One token: `y = W * x` on `xq`, the Q8_1 row [`Hip::quantize_q8_1_native`] made of `x`. Equal to
     /// [`Self::matvec_rows`] with one row on a matrix where [`Self::fast_q81_ok`] holds.
     ///

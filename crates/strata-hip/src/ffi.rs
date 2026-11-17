@@ -786,6 +786,17 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_hc_sum_inject(
+        xn: *const f32,
+        gate: *const f32,
+        e: c_int,
+        h: c_int,
+        out: *mut f32,
+        w: *const u16,
+        y_inj: *mut f32,
+        n_out: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_hc_sum_rows(
         xn: *const f32,
         gate: *const f32,

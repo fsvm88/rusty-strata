@@ -2218,12 +2218,34 @@ fn hc_mix_rows(
         hc_lo_silu(hip, hc, c, s, n)?;
     }
     hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
-    hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
-    if let Some(inj) = &hc.inject {
-        // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
-        inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
-    } else {
-        hip.fill_zero(&c.hc_inject, n * s.hc)?;
+    match &hc.inject {
+        // one launch for the stream sum and the inject projection (independent, both read `xn`)
+        Some(inj)
+            if crate::exp_flag("sumfuse")
+                && n == 1
+                && inj.silu_epilogue_ok()
+                && inj.rows() == s.hc =>
+        {
+            hip.hc_sum_inject(
+                &c.xn,
+                &c.hc_gate,
+                s.e,
+                s.hc,
+                &c.hc_cur,
+                inj.weights(),
+                &c.hc_inject,
+                s.hc,
+            )?;
+        }
+        Some(inj) => {
+            hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
+            // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
+            inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
+        }
+        None => {
+            hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
+            hip.fill_zero(&c.hc_inject, n * s.hc)?;
+        }
     }
     Ok(())
 }

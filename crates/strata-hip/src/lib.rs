@@ -5445,6 +5445,43 @@ mod tests {
     }
 
     #[test]
+    fn the_fused_hc_sum_and_inject_equal_the_two_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        let (e, h, n_out) = (512usize, 4usize, 4usize);
+        let he = h * e;
+        let b = |seed: u32, n: usize, scale: f32| {
+            f32_buffer_of(&hip, &rand_floats(seed, n, scale)).expect("upload")
+        };
+        let (xn, gate) = (b(31, he, 2.0), b(32, he, 3.0));
+        let w16: Vec<u8> = rand_floats(33, he * n_out, 0.3)
+            .iter()
+            .flat_map(|v| strata_gguf::f32_to_bf16(*v).to_le_bytes())
+            .collect();
+        let w = hip.buffer(&w16).expect("w");
+        let (out_a, out_b) = (
+            f32_buffer(&hip, e).expect("a"),
+            f32_buffer(&hip, e).expect("b"),
+        );
+        let (inj_a, inj_b) = (
+            f32_buffer(&hip, n_out).expect("a"),
+            f32_buffer(&hip, n_out).expect("b"),
+        );
+        hip.hc_sum_rows(&xn, &gate, e, h, &out_a, 1).expect("sum");
+        hip.matvec_half_fast_rows(GgmlType::Bf16, &w, &xn, &inj_a, he, n_out, 1)
+            .expect("inject");
+        hip.hc_sum_inject(&xn, &gate, e, h, &out_b, &w, &inj_b, n_out)
+            .expect("fused");
+        assert_eq!(
+            hip.download(&out_a, e * 4).expect("a"),
+            hip.download(&out_b, e * 4).expect("b")
+        );
+        assert_eq!(
+            hip.download(&inj_a, n_out * 4).expect("a"),
+            hip.download(&inj_b, n_out * 4).expect("b")
+        );
+    }
+
+    #[test]
     fn the_exact_f32_matvec_matches_the_dot_order() {
         let Some(hip) = hip() else { return };
         // deterministic pseudo-random values
