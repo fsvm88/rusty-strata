@@ -57,6 +57,18 @@ Reading (not measured directly): with the host expert cache on, most expert byte
 
 Same binary and settings as the baseline (IQ3_S, KV Q8, 8k), one server per mode, 1 warmup + 4 reps of 128/128 over HTTP: plain 17.40 tok/s (15.42-19.59); `--lookup-draft 3` 11.31 (10.59-15.02; the bench prompts do not repeat, so it never accepts and pays the verify window); `--mtp mtp-q2_0.gguf --lookup-draft 3` **5.26** (4.72-5.62), TTFT 12.4 s. So 0.30x plain with the fast kernels (was 0.23x on the exact path): still no speed path. No code change.
 
+## Items 2 and 5, and what is left
+
+Sensitivity of decode to the device expert tier (same binary, IQ3_S, KV Q8, 8k, one server each, 128/128): `device.expert_cache_mib=8192` (baseline) 17.7-17.8 tok/s; `4096` **15.5** (12.6-17.3). So about 0.6 tok/s per GiB of VRAM tier around this point (-13% for halving it). The decode kernels read expert bytes at about 45-57 GB/s (gate 4.2 MB in 73-94 us, down 7.4 MB in 152 us), i.e. PCIe-class: the host-resident experts are what bounds decode, not kernel efficiency.
+
+- **Host cache off** (`STRATA_HOST_EXPERT_CACHE=0`, pinned path) on IQ3_S: not viable here. The load pinned the 39.8 GiB set, left 0 free / 12 GB available of 62 GB, and had not finished after more than 10 minutes; killed. (The 20-22 tok/s pinned path in the Q-tables is IQ2_XS.)
+- **Item 2 (domain-trained profile)**: needs routing counts from the user's real agent/coding traffic; none is available to train on. Not done. The adaptive pass cannot substitute: it is disabled while the host cache is on (`strata-server/src/hip.rs`), see below.
+- **Item 5 (smarter prefetch)**: not attempted. The previous pass showed the last-routing prediction stages zero cold experts, and the server log of this pass shows about 82-90% host-cache hits after the first request (29.8k misses in request 1, then +2.0k and +0.8k), so the SSD tier is already warm in steady state and a prefetch has little left to remove. Not measured beyond that.
+- **Not built, estimated small and large to build**: enabling the adaptive VRAM tier under the host cache (the swap pass has no pinned home to copy from; it would need the host LRU slot as its source). On IQ2_XS before the host cache the adaptive pass raised the hit rate 0.73 -> 0.80 and decode 23.4 -> 26.1; applying the 0.6 tok/s per GiB slope above, a comparable gain here is roughly +3-5%. Needs an ADR-sized change in `expert_place` plus the host cache; not started.
+- **Biggest lever, a user decision**: the 12 GB VRAM test cap. By the slope, each extra GiB of expert tier is about +0.6 tok/s (about +3.4%).
+
+Net result of the pass so far: no engine change kept; every measured candidate was within +-0.5% of the baseline median or worse (items 1, 3, 4).
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`

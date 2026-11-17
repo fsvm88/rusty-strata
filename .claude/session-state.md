@@ -2,12 +2,11 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
-## resume here: qwen4exp speed pass 2 (paused after the baseline)
-- User asked for qwen4exp speedups first (Qwen3 later), one item at a time: implement, A/B benchmark, keep only if it helps, record the decision, commit, next. Baseline measured at 8k context with KV Q8 and Q4 (IQ3_S daily placement): decode 16.5 / 16.2 tok/s at 128/128, 14.4 / 12.5 at 512/64. All numbers, the item order and the method rule are in `ai-docs/research/qwen4exp-speed-pass-2.md`; harness `scripts/qwen4-bench.sh`.
-- Done today: `d3a31bc` `lifecycle.lazy_load` on HIP and wgpu (CI exit 0). No engine speed change yet.
-- Blocker: `rocprofv3` crashes (abseil clash), so no kernel profile. Open question for the user: fix the profiler, or start with item 1 (share the Q8_1 quantisation for gate/up) and add our own launch timing before item 4.
-- Machine state: `strata.service` was unloaded with the user's OK and is not reloaded; the card is free. Reload with `POST /load` on :8080 when done benchmarking.
-- Saved baseline binary was in the session scratchpad (gone on cleanup): rebuild it from `d3a31bc` with `cargo build --release -p strata-cli --features hip`.
+## resume here: qwen4exp speed pass 2 (items run, no engine change kept)
+- Autonomous run done (user goal: work the queue until nothing is left). Results, all in `ai-docs/research/qwen4exp-speed-pass-2.md`: item 1 (share Q8 quantisation) +0.5%, reverted (and it edited `moe4`, which is deepseek4's FFN, not qwen4exp's decode path); item 3 (MTP) 0.30x plain, still a loss; item 4 (table-aware `mmvq_ids`) built and measured, 17.77 vs 17.78 tok/s, reverted; items 2 and 5 not doable without real traffic / little left to remove. `rocprofv3` works again (rocprofiler-sdk 10.1-3).
+- Finding: decode is bound by expert bytes over PCIe (45-57 GB/s per expert launch); device tier sensitivity about 0.6 tok/s per GiB (8192 -> 4096 MiB: 17.8 -> 15.5).
+- Open decisions for the user: (1) raise the 12 GB VRAM cap for qwen4exp runs (about +3.4% per GiB by the slope), (2) build the adaptive device tier under the host cache (est. +3-5%, ADR-sized), (3) provide real traffic to train a domain profile.
+- Machine state: `strata.service` still unloaded (card free); reload with `POST /load` on :8080. No bench process is running. Scratch binaries are in the session scratchpad only.
 
 ## non-Rust boundary validation (ADR 0041)
 - User request: validate every user-supplied input in the HIP/WGSL/non-Rust code, so a corrupt weight file can never reach a launch, with uniquely identifying error text.
