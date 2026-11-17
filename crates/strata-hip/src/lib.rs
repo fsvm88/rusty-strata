@@ -2730,6 +2730,58 @@ impl Hip {
         })
     }
 
+    /// The delta-net gate scalars of `rows` token rows of `nv` heads: `beta = 1 / (1 + exp(-braw))` and
+    /// `g = softplus(araw + dt[h]) * a[h]` (softplus is the identity above 20), with the host libm's `expf` and a
+    /// double-precision logarithm.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a buffer is too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_gates_rows(
+        &self,
+        braw: &Buffer,
+        araw: &Buffer,
+        dt: &Buffer,
+        a: &Buffer,
+        beta: &Buffer,
+        g: &Buffer,
+        nv: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        let total = nv
+            .checked_mul(rows)
+            .ok_or_else(|| HipError::Invalid("gate scalar count overflows".into()))?;
+        for (what, buf, need) in [
+            ("beta_raw", braw, total),
+            ("alpha_raw", araw, total),
+            ("beta", beta, total),
+            ("g", g, total),
+            ("dt_bias", dt, nv),
+            ("a", a, nv),
+        ] {
+            if buf.bytes < need * 4 {
+                return Err(HipError::Invalid(format!(
+                    "gdn gates: {what} holds {} bytes, {need} values needed",
+                    buf.bytes
+                )));
+            }
+        }
+        // SAFETY: every buffer holds the values checked above.
+        check("gdn_gates", unsafe {
+            ffi::strata_hip_gdn_gates(
+                braw.ptr.cast(),
+                araw.ptr.cast(),
+                dt.ptr.cast(),
+                a.ptr.cast(),
+                beta.ptr.cast(),
+                g.ptr.cast(),
+                i32::try_from(nv).map_err(|_| HipError::Invalid("nv too large".into()))?,
+                i32::try_from(rows).map_err(|_| HipError::Invalid("rows too large".into()))?,
+                self.stream,
+            )
+        })
+    }
+
     /// Sets `n` f32 values to zero.
     ///
     /// # Errors
@@ -4852,6 +4904,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_device_gate_scalars_match_the_host_formula_to_a_few_ulps() {
+        let Some(hip) = hip() else { return };
+        let mut s = 0xC0FF_EE11u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        let (nv, rows) = (32usize, 3usize);
+        // beta_raw over a wide range, alpha_raw crossing the softplus identity branch at 20
+        let braw: Vec<f32> = (0..nv * rows).map(|_| next() * 12.0).collect();
+        let araw: Vec<f32> = (0..nv * rows).map(|_| next() * 25.0).collect();
+        let dt: Vec<f32> = (0..nv).map(|_| next() * 2.0).collect();
+        let a: Vec<f32> = (0..nv).map(|_| -next().abs() * 3.0 - 0.01).collect();
+        let b = |v: &[f32]| f32_buffer_of(&hip, v).expect("upload");
+        let (bb, ab, db, aa) = (b(&braw), b(&araw), b(&dt), b(&a));
+        let (beta, g) = (
+            f32_buffer(&hip, nv * rows).expect("beta"),
+            f32_buffer(&hip, nv * rows).expect("g"),
+        );
+        hip.gdn_gates_rows(&bb, &ab, &db, &aa, &beta, &g, nv, rows)
+            .expect("launch");
+        let (got_beta, got_g) = (
+            hip.download_f32(&beta, nv * rows).expect("beta"),
+            hip.download_f32(&g, nv * rows).expect("g"),
+        );
+        let ulps =
+            |x: f32, y: f32| (i64::from(x.to_bits() as i32) - i64::from(y.to_bits() as i32)).abs();
+        let mut worst = 0;
+        for r in 0..rows {
+            for h in 0..nv {
+                let at = r * nv + h;
+                let want_beta = 1.0 / (1.0 + (-braw[at]).exp());
+                let xx = araw[at] + dt[h];
+                let sp = if xx > 20.0 { xx } else { (1.0 + xx.exp()).ln() };
+                let want_g = sp * a[h];
+                worst = worst
+                    .max(ulps(got_beta[at], want_beta))
+                    .max(ulps(got_g[at], want_g));
+                assert!(
+                    ulps(got_beta[at], want_beta) <= 4,
+                    "beta {} vs {want_beta}",
+                    got_beta[at]
+                );
+                assert!(ulps(got_g[at], want_g) <= 4, "g {} vs {want_g}", got_g[at]);
+            }
+        }
+        eprintln!(
+            "device gate scalars: worst difference {worst} ulp over {} values",
+            2 * nv * rows
+        );
     }
 
     #[test]

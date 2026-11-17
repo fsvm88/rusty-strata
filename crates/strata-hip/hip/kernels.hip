@@ -6129,6 +6129,34 @@ int strata_hip_router(const float* logits, int n, int k, int norm, float* probs,
     return int(hipGetLastError());
 }
 
+// The delta-net gate scalars of a token row, on the device (the host used to read `beta_raw`/`alpha_raw` back, compute these
+// with the CPU's `exp`/`ln` and upload them: two synchronising downloads and two uploads per recurrent layer and token).
+// `beta = sigmoid(braw)`, `g = softplus(araw + dt) * a`, with the libm `expf` port and the logarithm taken in double.
+__global__ void k_gdn_gates(const float* __restrict__ braw, const float* __restrict__ araw, const float* __restrict__ dt,
+                            const float* __restrict__ a, float* __restrict__ beta, float* __restrict__ g, int nv, int total) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i >= total) {
+        return;
+    }
+    const int h = i % nv;
+    beta[i] = 1.0f / (1.0f + expf_libm(-braw[i]));
+    const float xx = araw[i] + dt[h];
+    const float sp = xx > 20.0f ? xx : float(log(double(1.0f + expf_libm(xx))));
+    g[i] = sp * a[h];
+}
+
+int strata_hip_gdn_gates(const float* braw, const float* araw, const float* dt, const float* a, float* beta, float* g, int nv,
+                         int rows, void* stream) {
+    STRATA_REQUIRE(braw != nullptr && araw != nullptr && dt != nullptr && a != nullptr && beta != nullptr && g != nullptr,
+                   val::kNull);
+    STRATA_REQUIRE(val::positive(nv) && val::positive(rows), val::kPositive);
+    const long long total = (long long)nv * (long long)rows;
+    STRATA_REQUIRE(total <= (1ll << 30), val::kOverflow);
+    k_gdn_gates<<<(unsigned)((total + 127) / 128), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(braw, araw, dt, a, beta, g,
+                                                                                                  nv, int(total));
+    return int(hipGetLastError());
+}
+
 int strata_hip_silu_mul(float* gate, const float* up, int n, void* stream) {
     STRATA_REQUIRE(gate != nullptr && up != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n), val::kPositive);

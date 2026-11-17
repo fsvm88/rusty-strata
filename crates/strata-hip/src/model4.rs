@@ -88,8 +88,13 @@ struct Linear4 {
     qkv: Mat,
     gate: Mat,
     conv_w: Buffer,
-    dt_bias: Buffer,
-    a: Buffer,
+    /// The per-head `ssm_dt.bias` and `ssm_a`, kept on the host: the gate scalars are computed there each token
+    /// (the CPU's `exp`/`ln`), so reading them back from the device cost two synchronising downloads per layer.
+    dt_bias: Vec<f32>,
+    a: Vec<f32>,
+    /// The same two vectors on the device, for the token-batched gate kernel.
+    dt_dev: Buffer,
+    a_dev: Buffer,
     beta: Mat,
     alpha: Mat,
     norm: Buffer,
@@ -572,8 +577,10 @@ impl<'a> HipQwen4<'a> {
                                     h.conv_kernel * shape.conv_dim,
                                 )?,
                             )?,
-                            dt_bias: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_dt.bias"), h.n_v)?)?,
-                            a: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_a"), h.n_v)?)?,
+                            dt_bias: f32_vec(set, &t("ssm_dt.bias"), h.n_v)?,
+                            a: f32_vec(set, &t("ssm_a"), h.n_v)?,
+                            dt_dev: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_dt.bias"), h.n_v)?)?,
+                            a_dev: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_a"), h.n_v)?)?,
                             beta: Mat::load(&hip, set, &t("ssm_beta.weight"), h.n_embd, h.n_v, 1)?,
                             alpha: Mat::load(
                                 &hip,
@@ -1440,8 +1447,7 @@ fn device_layer(
             l.alpha.matvec(hip, None, &w.hc_cur, q8, &w.alpha_raw)?;
             let braw = hip.download_f32(&w.beta_raw, hp.n_v)?;
             let araw = hip.download_f32(&w.alpha_raw, hp.n_v)?;
-            let dt = hip.download_f32(&l.dt_bias, hp.n_v)?;
-            let aa = hip.download_f32(&l.a, hp.n_v)?;
+            let (dt, aa) = (&l.dt_bias, &l.a);
             let mut beta = vec![0f32; hp.n_v];
             let mut g = vec![0f32; hp.n_v];
             for h in 0..hp.n_v {
@@ -2409,22 +2415,16 @@ impl HipQwen4<'_> {
                     l.alpha
                         .matvec_rows(hip, None, &c.hc_cur, a8, &c.alpha_raw, n)?;
                     let nv = hp.n_v;
-                    let braw = hip.download_f32(&c.beta_raw, n * nv)?;
-                    let araw = hip.download_f32(&c.alpha_raw, n * nv)?;
-                    let dt = hip.download_f32(&l.dt_bias, nv)?;
-                    let aa = hip.download_f32(&l.a, nv)?;
-                    let (mut beta, mut g) = (vec![0f32; n * nv], vec![0f32; n * nv]);
-                    for r in 0..n {
-                        for h in 0..nv {
-                            let at = r * nv + h;
-                            beta[at] = 1.0 / (1.0 + (-braw[at]).exp());
-                            let xx = araw[at] + dt[h];
-                            let sp = if xx > 20.0 { xx } else { (1.0 + xx.exp()).ln() };
-                            g[at] = sp * aa[h];
-                        }
-                    }
-                    hip.upload_f32(&c.beta, &beta)?;
-                    hip.upload_f32(&c.g, &g)?;
+                    hip.gdn_gates_rows(
+                        &c.beta_raw,
+                        &c.alpha_raw,
+                        &l.dt_dev,
+                        &l.a_dev,
+                        &c.beta,
+                        &c.g,
+                        nv,
+                        n,
+                    )?;
                     let State4::Linear(st) = self.states[il].as_ref().expect("linear state") else {
                         return Err(HipError::Invalid("linear state kind".into()));
                     };

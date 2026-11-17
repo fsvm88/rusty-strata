@@ -795,6 +795,17 @@ unsafe extern "C" {
         n: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_gdn_gates(
+        braw: *const f32,
+        araw: *const f32,
+        dt: *const f32,
+        a: *const f32,
+        beta: *mut f32,
+        g: *mut f32,
+        nv: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_fill_zero(a: *mut f32, n: c_int, stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_add_inplace(
         a: *mut f32,
