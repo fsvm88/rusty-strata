@@ -1130,6 +1130,50 @@ impl Hip {
         })
     }
 
+    /// [`Self::gdn_l2_rows`] over `heads` contiguous heads, then the scale `scale` on the first `nscale` of them, in one
+    /// launch: the q and k heads of the delta-net are adjacent, q is scaled after its normalisation.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range is outside `x` or `nscale > heads`; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_l2_scale_rows(
+        &self,
+        x: &Buffer,
+        heads: usize,
+        cols: usize,
+        eps: f32,
+        stride: usize,
+        rows: usize,
+        nscale: usize,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let end = (rows - 1)
+            .saturating_mul(stride)
+            .saturating_add(heads.saturating_mul(cols));
+        if nscale > heads || !crate::f32_fits(0, end, x.bytes) {
+            return Err(HipError::Invalid(
+                "gdn l2+scale rows outside the buffer".into(),
+            ));
+        }
+        // SAFETY: the checked range is inside `x`.
+        check("gdn_l2_scale_rows", unsafe {
+            ffi::strata_hip_gdn_l2_scale_rows(
+                x.ptr.cast::<f32>(),
+                heads as i32,
+                cols as i32,
+                eps,
+                stride as i32,
+                rows as i32,
+                nscale as i32,
+                scale,
+                self.stream,
+            )
+        })
+    }
+
     /// L2-normalises `heads` groups of `cols` values at element `at + row * stride + head * cols` of every token row.
     ///
     /// # Errors

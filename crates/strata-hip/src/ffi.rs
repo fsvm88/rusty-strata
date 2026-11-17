@@ -58,6 +58,23 @@ unsafe extern "C" {
     pub(crate) fn strata_hip_event_destroy(ev: *mut c_void) -> c_int;
 
     pub(crate) fn strata_hip_q8_1_bytes(n_in: c_int, ncols: c_int) -> usize;
+    pub(crate) fn strata_hip_quantize_q8_1_native(
+        x: *const f32,
+        scratch: *mut c_void,
+        n_in: c_int,
+        ncols: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_mmvq_pre(
+        ty: c_int,
+        weights: *const c_void,
+        xq: *const c_void,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        ncols: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_mmvq_f32(
         ty: c_int,
         weights: *const c_void,
@@ -804,6 +821,33 @@ unsafe extern "C" {
         g: *mut f32,
         nv: c_int,
         rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_silu_mul_quant(
+        gate: *mut f32,
+        up: *const f32,
+        n: c_int,
+        d: *mut u16,
+        qs: *mut i8,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_silu_scale_quant(
+        x: *mut f32,
+        n: c_int,
+        scale: f32,
+        d: *mut u16,
+        qs: *mut i8,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_l2_scale_rows(
+        x: *mut f32,
+        heads: c_int,
+        cols: c_int,
+        eps: f32,
+        stride: c_int,
+        rows: c_int,
+        nscale: c_int,
+        scale: f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_fill_zero(a: *mut f32, n: c_int, stream: HipStream) -> c_int;

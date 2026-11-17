@@ -1204,6 +1204,38 @@ impl Mat {
         self.wants_q8_0() && !self.fast.as_ref().is_some_and(|f| f.ids.is_some())
     }
 
+    /// Whether a one-token call can run on a Q8_1 row quantised once for several matrices: a plain device matrix on the
+    /// native matvec (see [`Self::matvec_pre_q81`]).
+    pub(crate) fn fast_q81_ok(&self) -> bool {
+        self.table.is_none()
+            && self.fast.as_ref().is_some_and(|f| f.plain.is_some())
+            && self.buf.bytes / self.per_expert.max(1) == 1
+    }
+
+    /// The input width of the matrix.
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// One token: `y = W * x` on `xq`, the Q8_1 row [`Hip::quantize_q8_1_native`] made of `x`. Equal to
+    /// [`Self::matvec_rows`] with one row on a matrix where [`Self::fast_q81_ok`] holds.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a matrix that is not [`Self::fast_q81_ok`]; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn matvec_pre_q81(
+        &self,
+        hip: &Hip,
+        xq: &Buffer,
+        y: &Buffer,
+    ) -> Result<(), HipError> {
+        if !self.fast_q81_ok() {
+            return Err(HipError::Invalid(
+                "a shared Q8_1 row needs a plain native matrix".into(),
+            ));
+        }
+        hip.mmvq_pre(self.kind, &self.buf, 0, xq, y, self.cols, self.rows)
+    }
+
     /// Whether the batched matvec quantises its input to Q8_K (the K-quant and IQ kinds with scratch).
     pub(crate) fn wants_q8_k(&self) -> bool {
         !matches!(

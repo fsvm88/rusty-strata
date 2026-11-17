@@ -2730,6 +2730,84 @@ impl Hip {
         })
     }
 
+    /// [`Self::silu_mul`] and [`Self::quantize_q8_0`] of the result in one launch: `gate = silu(gate) * up` for `n` values
+    /// (a multiple of 32), and `gate`'s Q8_0 blocks into `d` / `qs`. Both outputs equal the two launches' bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is not a multiple of 32 or a buffer is too small; [`HipError::Hip`] on a launch failure.
+    pub fn silu_mul_quant(
+        &self,
+        gate: &Buffer,
+        up: &Buffer,
+        n: usize,
+        d: &Buffer,
+        qs: &Buffer,
+    ) -> Result<(), HipError> {
+        self.check_quant_fusion("silu_mul_quant", &[gate, up], n, d, qs)?;
+        // SAFETY: the checks above prove every buffer holds `n` values and the quantised blocks.
+        check("silu_mul_quant", unsafe {
+            ffi::strata_hip_silu_mul_quant(
+                gate.ptr.cast(),
+                up.ptr.cast(),
+                n as i32,
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::silu_scale`] and [`Self::quantize_q8_0`] of the result in one launch (`n` a multiple of 32).
+    ///
+    /// # Errors
+    /// As [`Self::silu_mul_quant`].
+    pub fn silu_scale_quant(
+        &self,
+        x: &Buffer,
+        n: usize,
+        scale: f32,
+        d: &Buffer,
+        qs: &Buffer,
+    ) -> Result<(), HipError> {
+        self.check_quant_fusion("silu_scale_quant", &[x], n, d, qs)?;
+        // SAFETY: the checks above prove every buffer holds `n` values and the quantised blocks.
+        check("silu_scale_quant", unsafe {
+            ffi::strata_hip_silu_scale_quant(
+                x.ptr.cast(),
+                n as i32,
+                scale,
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    fn check_quant_fusion(
+        &self,
+        what: &str,
+        floats: &[&Buffer],
+        n: usize,
+        d: &Buffer,
+        qs: &Buffer,
+    ) -> Result<(), HipError> {
+        if n == 0 || !n.is_multiple_of(32) {
+            return Err(HipError::Invalid(format!(
+                "{what}: Q8_0 needs whole 32-blocks, not {n}"
+            )));
+        }
+        let blocks = n / 32;
+        if floats.iter().any(|b| b.bytes() < n.saturating_mul(4))
+            || d.bytes() < blocks * 2
+            || qs.bytes() < blocks * 32
+        {
+            return Err(HipError::Invalid(format!(
+                "{what}({n}): a buffer is smaller than its {n} values or {blocks} quantised blocks"
+            )));
+        }
+        Ok(())
+    }
+
     /// The delta-net gate scalars of `rows` token rows of `nv` heads: `beta = 1 / (1 + exp(-braw))` and
     /// `g = softplus(araw + dt[h]) * a[h]` (softplus is the identity above 20), with the host libm's `expf` and a
     /// double-precision logarithm.
@@ -2863,6 +2941,83 @@ impl Hip {
                 i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
                 i32::try_from(n_out).map_err(|_| HipError::Invalid("n_out".into()))?,
                 ncols as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Quantises one row of `n_in` values (a multiple of 32) to Q8_1 into `scratch` with the quantiser the fast matvec uses,
+    /// for [`Self::mmvq_pre`] calls that share the row.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn quantize_q8_1_native(
+        &self,
+        x: &Buffer,
+        scratch: &Buffer,
+        n_in: usize,
+    ) -> Result<(), HipError> {
+        if !n_in.is_multiple_of(32)
+            || x.bytes < n_in * 4
+            || scratch.bytes < Self::q8_1_bytes(n_in, 1)
+        {
+            return Err(HipError::Invalid(format!(
+                "quantize_q8_1_native({n_in}): a buffer is too small or the row is not whole 32-blocks"
+            )));
+        }
+        // SAFETY: the checks above prove both buffers hold the row.
+        check("native q8_1", unsafe {
+            ffi::strata_hip_quantize_q8_1_native(
+                x.ptr.cast(),
+                scratch.ptr,
+                i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
+                1,
+                self.stream,
+            )
+        })
+    }
+
+    /// One-column native matvec on an activation already quantised by [`Self::quantize_q8_1_native`]: the result equals
+    /// `mmvq_at` with `ncols = 1` on the same row.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmvq_pre(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        w_off: usize,
+        xq: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
+        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
+        let w_need = row
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
+        if !crate::fits(w_off, w_need, weights.bytes)
+            || xq.bytes < Self::q8_1_bytes(n_in, 1)
+            || !crate::f32_fits(0, n_out, y.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "mmvq_pre: a buffer is too small for {n_out} rows of {n_in} values"
+            )));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the checks above prove the weights, the quantised row and the output hold the shapes.
+        check("native mmvq pre", unsafe {
+            ffi::strata_hip_mmvq_pre(
+                ty,
+                weights.ptr.cast::<u8>().add(w_off).cast(),
+                xq.ptr,
+                y.ptr.cast::<f32>(),
+                i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
+                i32::try_from(n_out).map_err(|_| HipError::Invalid("n_out".into()))?,
+                1,
                 self.stream,
             )
         })
@@ -4959,6 +5114,134 @@ mod tests {
             "device gate scalars: worst difference {worst} ulp over {} values",
             2 * nv * rows
         );
+    }
+
+    fn rand_floats(seed: u32, n: usize, scale: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                ((s as f32 / u32::MAX as f32) * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_fused_launches_equal_the_launches_they_replace_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        let n = 640usize;
+        let blocks = n / 32;
+        let (g0, u0) = (rand_floats(7, n, 6.0), rand_floats(9, n, 3.0));
+        let bufs = |v: &[f32]| f32_buffer_of(&hip, v).expect("upload");
+        let q = |what: &str| {
+            (
+                hip.alloc(blocks * 2).expect(what),
+                hip.alloc(blocks * 32).expect(what),
+            )
+        };
+        // silu(gate) * up, then Q8_0
+        let (ga, ua) = (bufs(&g0), bufs(&u0));
+        let (da, qa) = q("a");
+        hip.silu_mul(&ga, &ua, n).expect("silu_mul");
+        hip.quantize_q8_0(&ga, &da, &qa, n).expect("quantize");
+        let (gb, ub) = (bufs(&g0), bufs(&u0));
+        let (db, qb) = q("b");
+        hip.silu_mul_quant(&gb, &ub, n, &db, &qb).expect("fused");
+        assert_eq!(
+            hip.download(&ga, n * 4).expect("d"),
+            hip.download(&gb, n * 4).expect("d")
+        );
+        assert_eq!(
+            hip.download(&da, blocks * 2).expect("d"),
+            hip.download(&db, blocks * 2).expect("d")
+        );
+        assert_eq!(
+            hip.download(&qa, n).expect("d"),
+            hip.download(&qb, n).expect("d")
+        );
+        // silu(x * scale), then Q8_0
+        let (xa, xb) = (bufs(&g0), bufs(&g0));
+        let (dc, qc) = q("c");
+        let (dd, qd) = q("d");
+        hip.silu_scale(&xa, n, 0.25).expect("silu_scale");
+        hip.quantize_q8_0(&xa, &dc, &qc, n).expect("quantize");
+        hip.silu_scale_quant(&xb, n, 0.25, &dd, &qd).expect("fused");
+        assert_eq!(
+            hip.download(&xa, n * 4).expect("d"),
+            hip.download(&xb, n * 4).expect("d")
+        );
+        assert_eq!(
+            hip.download(&dc, blocks * 2).expect("d"),
+            hip.download(&dd, blocks * 2).expect("d")
+        );
+        assert_eq!(
+            hip.download(&qc, n).expect("d"),
+            hip.download(&qd, n).expect("d")
+        );
+    }
+
+    #[test]
+    fn the_fused_l2_and_scale_equal_the_separate_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        // 3 q heads then 3 k heads of 128 values, two token rows with a stride past the heads
+        let (nk, cols, rows, stride) = (3usize, 128usize, 2usize, 6 * 128 + 64);
+        let v = rand_floats(11, rows * stride, 4.0);
+        let (a, b) = (
+            f32_buffer_of(&hip, &v).expect("a"),
+            f32_buffer_of(&hip, &v).expect("b"),
+        );
+        let scale = 1.0 / (cols as f32).sqrt();
+        hip.gdn_l2_rows(&a, 0, nk, cols, 1e-6, stride, rows)
+            .expect("q");
+        hip.gdn_l2_rows(&a, nk * cols, nk, cols, 1e-6, stride, rows)
+            .expect("k");
+        hip.gdn_scale_rows(&a, 0, nk * cols, scale, stride, rows)
+            .expect("scale");
+        hip.gdn_l2_scale_rows(&b, 2 * nk, cols, 1e-6, stride, rows, nk, scale)
+            .expect("fused");
+        assert_eq!(
+            hip.download(&a, rows * stride * 4).expect("a"),
+            hip.download(&b, rows * stride * 4).expect("b")
+        );
+    }
+
+    #[test]
+    fn a_shared_q8_1_row_gives_the_matvec_of_the_per_call_quantisation() {
+        let Some(hip) = hip() else { return };
+        for (kind, n_in, n_out) in [
+            (GgmlType::Q6K, 512usize, 33usize),
+            (GgmlType::Q4K, 768, 17),
+            (GgmlType::Iq4Xs, 512, 9),
+        ] {
+            // arbitrary block bytes: both launches must read them identically, whatever they decode to
+            let row = crate::mat::Mat::row_bytes_checked(kind, n_in).expect("row bytes");
+            let w: Vec<u8> = rand_floats(100, row * n_out, 1.0)
+                .iter()
+                .map(|v| (v.to_bits() >> 8) as u8)
+                .collect();
+            let wb = hip.buffer(&w).expect("w");
+            let x = f32_buffer_of(&hip, &rand_floats(5, n_in, 2.0)).expect("x");
+            let scratch = hip.alloc(Hip::q8_1_bytes(n_in, 8)).expect("scratch");
+            let (ya, yb) = (
+                f32_buffer(&hip, n_out).expect("ya"),
+                f32_buffer(&hip, n_out).expect("yb"),
+            );
+            hip.mmvq_at(kind, &wb, 0, &x, 0, &scratch, &ya, 0, n_in, n_out, 1)
+                .expect("per call");
+            let shared = hip.alloc(Hip::q8_1_bytes(n_in, 1)).expect("shared");
+            hip.quantize_q8_1_native(&x, &shared, n_in)
+                .expect("quantise");
+            hip.mmvq_pre(kind, &wb, 0, &shared, &yb, n_in, n_out)
+                .expect("pre");
+            assert_eq!(
+                hip.download(&ya, n_out * 4).expect("ya"),
+                hip.download(&yb, n_out * 4).expect("yb"),
+                "{}",
+                kind.name()
+            );
+        }
     }
 
     #[test]

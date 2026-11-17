@@ -1076,6 +1076,38 @@ __global__ void k_gdn_l2_rows(float* x, int cols, float eps, int stride) {
     }
 }
 
+// `k_gdn_l2_rows` over the q and k heads in one launch (they are contiguous: heads 0..nscale-1 are q), with the q scale
+// (`k_gdn_scale_rows`) applied right after the normalisation by the same thread: the same two roundings per element.
+__global__ void k_gdn_l2_scale_rows(float* x, int cols, float eps, int stride, int nscale, float scale) {
+    __shared__ double red[128];
+    const int t = threadIdx.x;
+    float* v = x + size_t(blockIdx.y) * size_t(stride) + size_t(blockIdx.x) * size_t(cols);
+    double sum = 0.0;
+    for (int i = t; i < cols; i += blockDim.x) {
+        sum += double(fmul(v[i], v[i]));
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int h = 64; h > 0; h >>= 1) {
+        if (t < h) {
+            red[t] += red[t + h];
+        }
+        __syncthreads();
+    }
+    const float n = float(cols);
+    const float mean = float(red[0] / double(cols));
+    const float s = 1.0f / sqrtf(fadd(mean, __fdiv_rn(eps, n)));
+    const float tscale = 1.0f / sqrtf(n);
+    const bool q = int(blockIdx.x) < nscale;
+    for (int i = t; i < cols; i += blockDim.x) {
+        float r = fmul(fmul(v[i], s), tscale);
+        if (q) {
+            r = fmul(r, scale);
+        }
+        v[i] = r;
+    }
+}
+
 __global__ void k_gdn_scale_rows(float* x, int n, float scale, int stride) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -3229,6 +3261,52 @@ __global__ void k_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n) 
     }
 }
 
+// `k_silu_mul` followed by `k_quantize_q8_0` in one launch (`n` a multiple of 32): one thread per 32-block computes the
+// 32 products, stores them in `gate` (the float matvecs still read it) and quantises those same values, so both outputs equal
+// the two launches' bit for bit.
+__global__ void k_silu_mul_quant(float* gate, const float* up, int n, uint16_t* d, int8_t* qs) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b * 32 >= n) {
+        return;
+    }
+    float v[32];
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const int at = b * 32 + j;
+        v[j] = fmul(silu_ggml(gate[at]), up[at]);
+        gate[at] = v[j];
+        amax = fmaxf(amax, fabsf(v[j]));
+    }
+    const float dd = __fdiv_rn(amax, 127.0f);
+    const float id = (dd != 0.0f) ? __fdiv_rn(1.0f, dd) : 0.0f;
+    d[b] = f32_to_f16(dd);
+    for (int j = 0; j < 32; ++j) {
+        qs[b * 32 + j] = int8_t(roundf(fmul(v[j], id)));
+    }
+}
+
+// `k_silu_scale` followed by `k_quantize_q8_0`, the same way.
+__global__ void k_silu_scale_quant(float* x, int n, float scale, uint16_t* d, int8_t* qs) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b * 32 >= n) {
+        return;
+    }
+    float v[32];
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const int at = b * 32 + j;
+        v[j] = silu_libm(fmul(x[at], scale));
+        x[at] = v[j];
+        amax = fmaxf(amax, fabsf(v[j]));
+    }
+    const float dd = __fdiv_rn(amax, 127.0f);
+    const float id = (dd != 0.0f) ? __fdiv_rn(1.0f, dd) : 0.0f;
+    d[b] = f32_to_f16(dd);
+    for (int j = 0; j < 32; ++j) {
+        qs[b * 32 + j] = int8_t(roundf(fmul(v[j], id)));
+    }
+}
+
 __device__ __forceinline__ int nearest_int(float x) {
     const uint32_t v = __float_as_uint(fadd(x, 12'582'912.0f));
     return int(v & 0x007FFFFFu) - 0x00400000;
@@ -4696,6 +4774,35 @@ size_t strata_hip_q8_1_bytes(int n_in, int ncols) {
     return strata::kernels::native_q8_1_bytes(n_in, ncols);
 }
 
+// One activation row quantised to Q8_1 for several matvecs that read it (the `_f32` entry below quantises per call).
+int strata_hip_quantize_q8_1_native(const float* x, void* scratch, int n_in, int ncols, void* stream) {
+    STRATA_REQUIRE(x != nullptr && scratch != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && n_in % 32 == 0, val::kAlignment);
+    STRATA_REQUIRE(val::within(ncols, 1, 8), val::kRange);
+    try {
+        strata::kernels::native_quantize_q8_1(x, scratch, n_in, ncols, reinterpret_cast<hipStream_t>(stream));
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
+// The matvec of `strata_hip_mmvq_f32` on an activation already quantised by `strata_hip_quantize_q8_1_native`.
+int strata_hip_mmvq_pre(int ty, const void* weights, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    STRATA_REQUIRE(weights != nullptr && xq != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out), val::kPositive);
+    STRATA_REQUIRE(val::within(ncols, 1, 8), val::kRange);
+    try {
+        if (!strata::kernels::native_mmvq_supported(ty)) {
+            return val::kKind;
+        }
+        strata::kernels::native_mmvq(ty, weights, xq, y, n_in, n_out, ncols, reinterpret_cast<hipStream_t>(stream));
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
 int strata_hip_mmvq_f32(int ty, const void* weights, const float* x, void* scratch, float* y, int n_in, int n_out,
                         int ncols, void* stream) {
     STRATA_REQUIRE(weights != nullptr && x != nullptr && scratch != nullptr && y != nullptr, val::kNull);
@@ -5892,6 +5999,16 @@ int strata_hip_gdn_l2_rows(float* x, int heads, int cols, float eps, int stride,
     return int(hipGetLastError());
 }
 
+int strata_hip_gdn_l2_scale_rows(float* x, int heads, int cols, float eps, int stride, int rows, int nscale, float scale,
+                                 void* stream) {
+    STRATA_REQUIRE(x != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(heads) && val::positive(cols) && val::positive(rows), val::kPositive);
+    STRATA_REQUIRE(stride >= cols && val::within(nscale, 0, heads), val::kStride);
+    k_gdn_l2_scale_rows<<<dim3(heads, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, cols, eps, stride, nscale,
+                                                                                                scale);
+    return int(hipGetLastError());
+}
+
 int strata_hip_gdn_scale_rows(float* x, int n, float scale, int stride, int rows, void* stream) {
     STRATA_REQUIRE(x != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n) && val::positive(rows), val::kPositive);
@@ -6434,6 +6551,22 @@ int strata_hip_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n, voi
     STRATA_REQUIRE(val::positive(n) && n % 32 == 0, val::kAlignment);
     const int blocks = n / 32;
     k_quantize_q8_0<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, d, qs, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_silu_mul_quant(float* gate, const float* up, int n, uint16_t* d, int8_t* qs, void* stream) {
+    STRATA_REQUIRE(gate != nullptr && up != nullptr && d != nullptr && qs != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n) && n % 32 == 0, val::kAlignment);
+    const int blocks = n / 32;
+    k_silu_mul_quant<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(gate, up, n, d, qs);
+    return int(hipGetLastError());
+}
+
+int strata_hip_silu_scale_quant(float* x, int n, float scale, uint16_t* d, int8_t* qs, void* stream) {
+    STRATA_REQUIRE(x != nullptr && d != nullptr && qs != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n) && n % 32 == 0, val::kAlignment);
+    const int blocks = n / 32;
+    k_silu_scale_quant<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, scale, d, qs);
     return int(hipGetLastError());
 }
 

@@ -1599,6 +1599,11 @@ fn hc_mix(hip: &Hip, hc: &Hc4, w: &mut Work4, s: &Shape4, eps: f32) -> Result<()
     Ok(())
 }
 
+/// Whether one Q8_1 row of width `e` can serve all of `mats` (each a plain native matrix reading `e` inputs).
+fn share_q81(mats: &[&Mat], e: usize) -> bool {
+    e.is_multiple_of(32) && mats.iter().all(|m| m.fast_q81_ok() && m.cols() == e)
+}
+
 /// The shared expert of `n` token rows into the given scratch: `out.0` is its FFN output, `out.1` the gate scalar the
 /// caller applies with `axpy_silu_gate`. `bufs` is (gate, up, Q8_0 scratch of the inner activation).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1608,15 +1613,27 @@ fn shared_expert(
     hc_cur: &Buffer,
     a8: Option<(&Buffer, &Buffer)>,
     bufs: (&Buffer, &Buffer, (&Buffer, &Buffer)),
+    q81: &Buffer,
     out: (&Buffer, &Buffer),
     n_sh: usize,
     n: usize,
 ) -> Result<(), HipError> {
     let (gate, up, (q8d, q8s)) = bufs;
-    moe.sh_gate.matvec_rows(hip, None, hc_cur, a8, gate, n)?;
-    moe.sh_up.matvec_rows(hip, None, hc_cur, a8, up, n)?;
-    silu_mul_rows(hip, gate, up, n_sh, n)?;
-    hip.quantize_q8_0(gate, q8d, q8s, n * n_sh)?;
+    let e = moe.sh_gate.cols();
+    if n == 1 && share_q81(&[&moe.sh_gate, &moe.sh_up], e) {
+        hip.quantize_q8_1_native(hc_cur, q81, e)?;
+        moe.sh_gate.matvec_pre_q81(hip, q81, gate)?;
+        moe.sh_up.matvec_pre_q81(hip, q81, up)?;
+    } else {
+        moe.sh_gate.matvec_rows(hip, None, hc_cur, a8, gate, n)?;
+        moe.sh_up.matvec_rows(hip, None, hc_cur, a8, up, n)?;
+    }
+    if n_sh.is_multiple_of(8) && (n * n_sh).is_multiple_of(32) {
+        hip.silu_mul_quant(gate, up, n * n_sh, q8d, q8s)?;
+    } else {
+        silu_mul_rows(hip, gate, up, n_sh, n)?;
+        hip.quantize_q8_0(gate, q8d, q8s, n * n_sh)?;
+    }
     moe.sh_down
         .matvec_rows(hip, None, gate, Some((q8d, q8s)), out.0, n)?;
     moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
@@ -2176,9 +2193,13 @@ fn hc_mix_rows(
     hip.hc_norm_rows(&c.res, &hc.norm, s.e, s.hc, eps, &c.xn, n)?;
     hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
     hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
-    hip.silu_scale(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32)?;
     if s.rank.is_multiple_of(32) {
-        hip.quantize_q8_0(&c.hc_lo, &c.q8c_d, &c.q8c_s, n * s.rank)?;
+        hip.silu_scale_quant(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32, &c.q8c_d, &c.q8c_s)?;
+    } else {
+        hip.silu_scale(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32)?;
+        if s.rank.is_multiple_of(32) {
+            hip.quantize_q8_0(&c.hc_lo, &c.q8c_d, &c.q8c_s, n * s.rank)?;
+        }
     }
     hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
     hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
@@ -2392,9 +2413,16 @@ impl HipQwen4<'_> {
                             }
                         }
                     }
-                    a.q.matvec_rows(hip, None, &c.hc_cur, a8, &c.qfull, n)?;
-                    a.k.matvec_rows(hip, None, &c.hc_cur, a8, &c.kraw, n)?;
-                    a.v.matvec_rows(hip, None, &c.hc_cur, a8, &c.vraw, n)?;
+                    if n == 1 && share_q81(&[&a.q, &a.k, &a.v], s.e) {
+                        hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
+                        a.q.matvec_pre_q81(hip, &c.q81x, &c.qfull)?;
+                        a.k.matvec_pre_q81(hip, &c.q81x, &c.kraw)?;
+                        a.v.matvec_pre_q81(hip, &c.q81x, &c.vraw)?;
+                    } else {
+                        a.q.matvec_rows(hip, None, &c.hc_cur, a8, &c.qfull, n)?;
+                        a.k.matvec_rows(hip, None, &c.hc_cur, a8, &c.kraw, n)?;
+                        a.v.matvec_rows(hip, None, &c.hc_cur, a8, &c.vraw, n)?;
+                    }
                     hip.split_qgate_rows(&c.qfull, &c.q, &c.gate_a, hp.n_head, hp.head_dim, n)?;
                     hip.qk_norm_rope_rows(
                         &c.q,
@@ -2569,8 +2597,15 @@ impl HipQwen4<'_> {
                     a.o.matvec_rows(hip, None, &c.att, b8, &c.block, n)?;
                 }
                 Mixer4::Linear(l) => {
-                    l.qkv.matvec_rows(hip, None, &c.hc_cur, a8, &c.qkv, n)?;
-                    l.gate.matvec_rows(hip, None, &c.hc_cur, a8, &c.z, n)?;
+                    if n == 1 && share_q81(&[&l.qkv, &l.gate], s.e) {
+                        // both read `hc_cur`: one Q8_1 quantisation for the pair
+                        hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
+                        l.qkv.matvec_pre_q81(hip, &c.q81x, &c.qkv)?;
+                        l.gate.matvec_pre_q81(hip, &c.q81x, &c.z)?;
+                    } else {
+                        l.qkv.matvec_rows(hip, None, &c.hc_cur, a8, &c.qkv, n)?;
+                        l.gate.matvec_rows(hip, None, &c.hc_cur, a8, &c.z, n)?;
+                    }
                     l.beta
                         .matvec_rows(hip, None, &c.hc_cur, a8, &c.beta_raw, n)?;
                     l.alpha
@@ -2599,10 +2634,18 @@ impl HipQwen4<'_> {
                         n,
                     )?;
                     let key = hp.n_k * hp.ssm_head;
-                    hip.gdn_l2_rows(&c.conv_out, 0, hp.n_k, hp.ssm_head, hp.eps, s.conv_dim, n)?;
-                    hip.gdn_l2_rows(&c.conv_out, key, hp.n_k, hp.ssm_head, hp.eps, s.conv_dim, n)?;
                     let scale = 1.0 / (hp.ssm_head as f32).sqrt();
-                    hip.gdn_scale_rows(&c.conv_out, 0, key, scale, s.conv_dim, n)?;
+                    // q and k are adjacent: one launch normalises both and scales q
+                    hip.gdn_l2_scale_rows(
+                        &c.conv_out,
+                        2 * hp.n_k,
+                        hp.ssm_head,
+                        hp.eps,
+                        s.conv_dim,
+                        n,
+                        hp.n_k,
+                        scale,
+                    )?;
                     hip.gdn_delta_rows(
                         &st.s,
                         &c.conv_out,
@@ -2659,6 +2702,7 @@ impl HipQwen4<'_> {
                     &c.hc_cur,
                     a8,
                     (&c.sgate, &c.sup, (&c.q8s_d, &c.q8s_s)),
+                    &c.q81x,
                     (&c.stmp, &c.sscalar),
                     hp.n_sh,
                     n,
@@ -2706,9 +2750,16 @@ impl HipQwen4<'_> {
                     .matvec_slots(hip, &c.ids, &c.hc_cur, a8, None, &c.pgate, s.used)?;
                 moe.up
                     .matvec_slots(hip, &c.ids, &c.hc_cur, a8, None, &c.pup, s.used)?;
-                silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, s.used)?;
-                if moe.down.wants_q8_0() {
-                    hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, s.used * hp.n_ff)?;
+                if moe.down.wants_q8_0()
+                    && hp.n_ff.is_multiple_of(8)
+                    && (s.used * hp.n_ff).is_multiple_of(32)
+                {
+                    hip.silu_mul_quant(&c.pgate, &c.pup, s.used * hp.n_ff, &c.q8b_d, &c.q8b_s)?;
+                } else {
+                    silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, s.used)?;
+                    if moe.down.wants_q8_0() {
+                        hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, s.used * hp.n_ff)?;
+                    }
                 }
                 // row r of `pgate` is slot r's activation (not a broadcast); the expert of row r is `ids[r]`
                 moe.down.matvec_rows_pre(
@@ -2745,6 +2796,7 @@ impl HipQwen4<'_> {
                     &c.hc_cur,
                     a8,
                     (&c.gate, &c.up, (&c.q8b_d, &c.q8b_s)),
+                    &c.q81x,
                     (&c.tmp, &c.scalar),
                     hp.n_sh,
                     n,
