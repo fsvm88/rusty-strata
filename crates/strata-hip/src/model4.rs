@@ -2823,10 +2823,17 @@ impl HipQwen4<'_> {
                 } else {
                     None
                 };
-                moe.gate
-                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pgate, s.used)?;
-                moe.up
-                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pup, s.used)?;
+                match q8k {
+                    Some(q) if moe.gate.pairs_with(&moe.up) => moe
+                        .gate
+                        .matvec_slots_pair(&moe.up, hip, &c.ids, q, &c.pgate, &c.pup, s.used)?,
+                    _ => {
+                        moe.gate
+                            .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pgate, s.used)?;
+                        moe.up
+                            .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pup, s.used)?;
+                    }
+                }
                 if moe.down.wants_q8_0()
                     && hp.n_ff.is_multiple_of(8)
                     && (s.used * hp.n_ff).is_multiple_of(32)

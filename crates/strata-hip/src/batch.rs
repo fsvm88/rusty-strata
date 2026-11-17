@@ -106,7 +106,78 @@ fn weight_row_bytes(kind: GgmlType, n_in: usize) -> Option<usize> {
     }
 }
 
+/// The kind id the exact Q8_K kernels switch on (GGML's ids, except IQ4_XS is 30 and IQ1_M 29).
+fn exact_q8k_id(kind: GgmlType) -> i32 {
+    match kind {
+        GgmlType::Q2K => 10,
+        GgmlType::Q3K => 11,
+        GgmlType::Q4K => 12,
+        GgmlType::Q5K => 13,
+        GgmlType::Q6K => 14,
+        GgmlType::Iq2Xxs => 16,
+        GgmlType::Iq2Xs => 17,
+        GgmlType::Iq3Xxs => 18,
+        GgmlType::Iq3S => 21,
+        GgmlType::Iq2S => 22,
+        GgmlType::Iq4Xs => 30,
+        _ => 29,
+    }
+}
+
 impl Hip {
+    /// Two routed K-quant/IQ matrices of one shape that read the same Q8_K activation row and the same expert ids, in one
+    /// launch (`sel1` and `sel2` are their [`RowSel`]s: broadcast activation, expert ids): the outputs equal two
+    /// [`Self::matvec_rows`] calls bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a kind this launch does not take or a weight range outside a buffer; [`HipError::Hip`] on a
+    /// launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_q8k_pair_rows(
+        &self,
+        kind: GgmlType,
+        (w1, w2): (&Buffer, &Buffer),
+        (xd, xq): (&Buffer, &Buffer),
+        (y1, y2): (&Buffer, &Buffer),
+        n_in: usize,
+        n_out: usize,
+        (sel1, sel2): (&RowSel, &RowSel),
+    ) -> Result<(), HipError> {
+        let ty = exact_q8k_id(kind);
+        let row = weight_row_bytes(kind, n_in).ok_or_else(|| {
+            HipError::Invalid(format!(
+                "{} rows of {n_in} values are not a whole number of blocks",
+                kind.name()
+            ))
+        })?;
+        let need = row
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid(format!("{n_out} rows of {row} bytes overflow")))?;
+        if need > w1.bytes || need > w2.bytes {
+            return Err(HipError::Invalid(format!(
+                "pair matvec: {n_out} rows of {row} bytes do not fit the weight buffers"
+            )));
+        }
+        // SAFETY: the buffers are sized by the caller for `sel1` / `sel2` as for two `matvec_rows` calls; the launch checks the
+        // shapes and strides.
+        check("matvec_q8k_pair_rows", unsafe {
+            ffi::strata_hip_matvec_q8k_pair_rows(
+                ty,
+                w1.ptr.cast(),
+                w2.ptr.cast(),
+                xd.ptr.cast(),
+                xq.ptr.cast(),
+                y1.ptr.cast(),
+                y2.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                sel1,
+                sel2,
+                self.stream,
+            )
+        })
+    }
+
     /// A token-batched exact matvec: `y[r] = W(expert of row r) * x[r]` for every row of `sel`, over the weights at
     /// `offset` bytes of `w`. The kind picks the kernel and the activation form it needs.
     ///
@@ -245,20 +316,7 @@ impl Hip {
                 | GgmlType::Iq4Xs,
                 RowsAct::Q8K(d, qs),
             ) => {
-                let id = match kind {
-                    GgmlType::Q2K => 10,
-                    GgmlType::Q3K => 11,
-                    GgmlType::Q4K => 12,
-                    GgmlType::Q5K => 13,
-                    GgmlType::Q6K => 14,
-                    GgmlType::Iq2Xxs => 16,
-                    GgmlType::Iq2Xs => 17,
-                    GgmlType::Iq3Xxs => 18,
-                    GgmlType::Iq3S => 21,
-                    GgmlType::Iq2S => 22,
-                    GgmlType::Iq4Xs => 30,
-                    _ => 29,
-                };
+                let id = exact_q8k_id(kind);
                 // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
                 check("matvec_q8k_rows", unsafe {
                     ffi::strata_hip_matvec_q8k_rows(

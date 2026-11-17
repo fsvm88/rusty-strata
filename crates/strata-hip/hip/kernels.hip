@@ -3878,8 +3878,8 @@ __device__ __forceinline__ void q8k_block_contrib(int ty, const uint8_t* blk, fl
 // Each thread computes its block's contributions (exact integer sums, then the block's float terms); the thread of
 // block 0 then runs the row's float chain in block order, which is the only order-sensitive step. A workgroup is
 // `blockDim.x / nb` rows; dynamic shared memory holds eight floats per thread.
-__global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
-                                   float* y_all, int n_in, int n_out, RowSel sel) {
+__device__ __forceinline__ void q8k_exact_body(int ty, const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
+                                               float* y_all, int n_in, int n_out, const RowSel& sel) {
     extern __shared__ float contrib[];
     const uint8_t* w = sel_weights(w_all, sel);
     const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
@@ -3942,6 +3942,23 @@ __global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd
             neg = fadd(neg, row_c[j * 8 + 1]);
         }
         y[r] = __fsub_rn(sumf, neg);
+    }
+}
+
+__global__ void k_matvec_q8k_exact(int ty, const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
+                                   float* y_all, int n_in, int n_out, RowSel sel) {
+    q8k_exact_body(ty, w_all, xd_all, xq_all, y_all, n_in, n_out, sel);
+}
+
+// Two routed matrices that read the same activation and the same expert ids (the gate and up of an MoE layer) in one
+// launch: `blockIdx.z` picks the matrix, and each block runs `k_matvec_q8k_exact`'s body on its own weights and output, so the
+// results equal two launches' bit for bit while the card sees both matrices' rows at once.
+__global__ void k_matvec_q8k_exact_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* xd, const int8_t* xq,
+                                        float* y1, float* y2, int n_in, int n_out, RowSel sel1, RowSel sel2) {
+    if (blockIdx.z == 0) {
+        q8k_exact_body(ty, w1, xd, xq, y1, n_in, n_out, sel1);
+    } else {
+        q8k_exact_body(ty, w2, xd, xq, y2, n_in, n_out, sel2);
     }
 }
 
@@ -6731,6 +6748,34 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
     return int(hipGetLastError());
 }
 
+int launch_q8k_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* xd, const int8_t* xq, float* y1, float* y2,
+                    int n_in, int n_out, const RowSel& sel1, const RowSel& sel2, void* stream) {
+    if (w1 == nullptr || w2 == nullptr || xd == nullptr || xq == nullptr || y1 == nullptr || y2 == nullptr) {
+        return val::kNull;
+    }
+    if (n_in % 256 != 0) {
+        return val::kAlignment;
+    }
+    if (n_out < 1 || sel1.rows < 1 || sel1.rows != sel2.rows) {
+        return val::kPositive;
+    }
+    // the pair is for the routed, broadcast-activation form only
+    if (sel1.eids == nullptr || sel2.eids == nullptr || sel1.x_stride != 0 || sel2.x_stride != 0 ||
+        sel1.eid_stride < 1 || sel2.eid_stride < 1 || sel1.y_stride < n_out || sel2.y_stride < n_out) {
+        return val::kStride;
+    }
+    const int nb = n_in / 256;
+    if (nb < 1 || nb > 256 || ty == 14) {
+        return val::kRange;
+    }
+    const int threads = 256;
+    const int rows = threads / nb;
+    const int groups = (n_out + rows - 1) / rows;
+    k_matvec_q8k_exact_pair<<<dim3(groups, sel1.rows, 2), threads, size_t(threads) * 8 * sizeof(float),
+                              reinterpret_cast<hipStream_t>(stream)>>>(ty, w1, w2, xd, xq, y1, y2, n_in, n_out, sel1, sel2);
+    return int(hipGetLastError());
+}
+
 int launch_q80act(int ty, const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out,
                   const RowSel& sel, void* stream) {
     if (w == nullptr || xd == nullptr || xq == nullptr || y == nullptr) {
@@ -6885,6 +6930,15 @@ int strata_hip_matvec_q8k_rows(int ty, const uint8_t* w, const float* xd, const 
     STRATA_REQUIRE(sel->rows >= 1, val::kPositive);
     STRATA_REQUIRE(sel->y_stride >= 1, val::kStride);
     return launch_q8k(ty, w, xd, xq, y, n_in, n_out, *sel, stream);
+}
+
+int strata_hip_matvec_q8k_pair_rows(int ty, const uint8_t* w1, const uint8_t* w2, const float* xd, const int8_t* xq, float* y1,
+                                    float* y2, int n_in, int n_out, const RowSel* sel1, const RowSel* sel2, void* stream) {
+    STRATA_REQUIRE(w1 != nullptr && w2 != nullptr && xd != nullptr && xq != nullptr && y1 != nullptr && y2 != nullptr &&
+                       sel1 != nullptr && sel2 != nullptr,
+                   val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out), val::kPositive);
+    return launch_q8k_pair(ty, w1, w2, xd, xq, y1, y2, n_in, n_out, *sel1, *sel2, stream);
 }
 
 int strata_hip_matvec_q80act_rows(int ty, const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in,

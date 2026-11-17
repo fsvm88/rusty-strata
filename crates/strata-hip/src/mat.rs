@@ -1350,6 +1350,61 @@ impl Mat {
         self.matvec_rows_impl(hip, Some((ids, 0, 1)), x, q8, q8k, y, ntok, true)
     }
 
+    /// The routed matrices `self` and `other` (the gate and up of a layer) on one broadcast Q8_K row and one set of expert ids,
+    /// in a single launch: `ntok` slots, `y` and `y_other` the outputs. Equal to two [`Self::matvec_slots`] calls with the
+    /// same `q8k`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the pair does not qualify (see [`Self::pairs_with`]); [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_slots_pair(
+        &self,
+        other: &Mat,
+        hip: &Hip,
+        ids: &Buffer,
+        q8k: (&Buffer, &Buffer),
+        y: &Buffer,
+        y_other: &Buffer,
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        if !self.pairs_with(other) || ntok == 0 || ntok > CHUNK_ROWS {
+            return Err(HipError::Invalid(
+                "the matrices do not form a routed pair of one shape".into(),
+            ));
+        }
+        let sel = |m: &Mat| {
+            let s = RowSel::rows(ntok, 0, 0, m.rows).with_experts(ids, 0, 1, m.per_expert);
+            match &m.table {
+                Some(t) => s.with_table(&t.dev),
+                None => s,
+            }
+        };
+        hip.matvec_q8k_pair_rows(
+            self.kind,
+            (&self.buf, &other.buf),
+            q8k,
+            (y, y_other),
+            self.cols,
+            self.rows,
+            (&sel(self), &sel(other)),
+        )
+    }
+
+    /// Whether [`Self::matvec_slots_pair`] takes `self` and `other`: routed matrices of the same Q8_K kind (not Q6_K) and
+    /// shape, both with their own tables or both without.
+    pub(crate) fn pairs_with(&self, other: &Mat) -> bool {
+        self.wants_q8_k()
+            && self.kind == other.kind
+            && self.kind != GgmlType::Q6K
+            && self.cols == other.cols
+            && self.rows == other.rows
+            && self.per_expert == other.per_expert
+            && self.cols.is_multiple_of(256)
+            && self.table.is_some() == other.table.is_some()
+            && self.fast.as_ref().is_none_or(|f| f.ids.is_none())
+            && other.fast.as_ref().is_none_or(|f| f.ids.is_none())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn matvec_rows_impl(
         &self,

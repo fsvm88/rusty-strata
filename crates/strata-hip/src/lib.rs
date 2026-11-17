@@ -5341,6 +5341,110 @@ mod tests {
     }
 
     #[test]
+    fn the_routed_pair_launch_equals_two_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        for kind in [
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
+            GgmlType::Iq4Xs,
+            GgmlType::Q4K,
+        ] {
+            let (experts, used, n_in, n_out) = (40usize, 8usize, 2560usize, 640usize);
+            let row = crate::mat::Mat::row_bytes_checked(kind, n_in).expect("row bytes");
+            let per = row * n_out;
+            let bytes = |seed: u32| -> Vec<u8> {
+                rand_floats(seed, per * experts, 1.0)
+                    .iter()
+                    .map(|v| (v.to_bits() >> 8) as u8)
+                    .collect()
+            };
+            let (w1, w2) = (
+                hip.buffer(&bytes(1)).expect("w1"),
+                hip.buffer(&bytes(2)).expect("w2"),
+            );
+            let x = f32_buffer_of(&hip, &rand_floats(3, n_in, 2.0)).expect("x");
+            let (xd, xq) = (
+                hip.alloc(n_in / 256 * 4).expect("xd"),
+                hip.alloc(n_in).expect("xq"),
+            );
+            hip.quantize_q8_k(&x, &xd, &xq, n_in).expect("q8k");
+            let ids: Vec<i32> = (0..used).map(|i| ((i * 5 + 1) % experts) as i32).collect();
+            let idb = hip
+                .buffer(
+                    &ids.iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+                .expect("ids");
+            // a pointer table per matrix (ADR 0021), as the placed model uses: each expert's address
+            let table = |w: &Buffer| {
+                hip.buffer(
+                    &(0..experts)
+                        .flat_map(|e| ((w.address() + e * per) as u64).to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+                .expect("table")
+            };
+            let (t1, t2) = (table(&w1), table(&w2));
+            let sel = |w: &Buffer| {
+                let t = if std::ptr::eq(w, &w1) { &t1 } else { &t2 };
+                RowSel::rows(used, 0, 0, n_out)
+                    .with_experts(&idb, 0, 1, per)
+                    .with_table(t)
+            };
+            let ys: Vec<Buffer> = (0..4)
+                .map(|_| f32_buffer(&hip, used * n_out).expect("y"))
+                .collect();
+            hip.matvec_rows(
+                kind,
+                &w1,
+                0,
+                RowsAct::Q8K(&xd, &xq),
+                &ys[0],
+                n_in,
+                n_out,
+                &sel(&w1),
+            )
+            .expect("gate");
+            hip.matvec_rows(
+                kind,
+                &w2,
+                0,
+                RowsAct::Q8K(&xd, &xq),
+                &ys[1],
+                n_in,
+                n_out,
+                &sel(&w2),
+            )
+            .expect("up");
+            hip.matvec_q8k_pair_rows(
+                kind,
+                (&w1, &w2),
+                (&xd, &xq),
+                (&ys[2], &ys[3]),
+                n_in,
+                n_out,
+                (&sel(&w1), &sel(&w2)),
+            )
+            .expect("pair");
+            let n = used * n_out * 4;
+            assert_eq!(
+                hip.download(&ys[0], n).expect("y0"),
+                hip.download(&ys[2], n).expect("y2"),
+                "{} gate",
+                kind.name()
+            );
+            assert_eq!(
+                hip.download(&ys[1], n).expect("y1"),
+                hip.download(&ys[3], n).expect("y3"),
+                "{} up",
+                kind.name()
+            );
+        }
+    }
+
+    #[test]
     fn the_exact_f32_matvec_matches_the_dot_order() {
         let Some(hip) = hip() else { return };
         // deterministic pseudo-random values
