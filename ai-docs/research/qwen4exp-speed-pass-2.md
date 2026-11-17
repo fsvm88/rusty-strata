@@ -53,6 +53,10 @@ Tried: a pointer-table argument for `native_mmvq_ids_kernel` and `iq_mmvq_ids`'s
 
 Reading (not measured directly): with the host expert cache on, most expert bytes are read from pinned host memory over PCIe (hit rate in the server log: about 80% host-cache hits, and the VRAM tier is 8 GiB of a 40 GiB set), so kernel efficiency is not what bounds decode; expert residency and PCIe bytes per token are. Per-kernel decode time is about 47 of 56 ms per token, so the GPU is busy, but busy waiting on remote reads.
 
+## Item 3 result: MTP is still a loss, kept off
+
+Same binary and settings as the baseline (IQ3_S, KV Q8, 8k), one server per mode, 1 warmup + 4 reps of 128/128 over HTTP: plain 17.40 tok/s (15.42-19.59); `--lookup-draft 3` 11.31 (10.59-15.02; the bench prompts do not repeat, so it never accepts and pays the verify window); `--mtp mtp-q2_0.gguf --lookup-draft 3` **5.26** (4.72-5.62), TTFT 12.4 s. So 0.30x plain with the fast kernels (was 0.23x on the exact path): still no speed path. No code change.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
