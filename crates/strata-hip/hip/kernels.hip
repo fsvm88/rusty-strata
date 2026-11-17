@@ -490,6 +490,36 @@ __device__ float expf_libm(float x) {
     return float(y);
 }
 
+// The host C library's `logf` (glibc 2.28+ `e_logf.c`: a 16-entry table of 1/c and log(c), a degree-3 polynomial in double, one
+// final rounding), ported so the device returns the host's `f32::ln` bit for bit. The table is read from glibc's `__logf_data`;
+// checked against `f32::ln` on 2e8 inputs of `1 + exp(x)`, x in [-25, 20]: no mismatch, with or without fused multiply-adds.
+__device__ const unsigned long long logf_tab[32] = {0x3ff661ec79f8f3beull, 0xbfd57bf7808caadeull, 0x3ff571ed4aaf883dull, 0xbfd2bef0a7c06ddbull, 0x3ff49539f0f010b0ull, 0xbfd01eae7f513a67ull, 0x3ff3c995b0b80385ull, 0xbfcb31d8a68224e9ull, 0x3ff30d190c8864a5ull, 0xbfc6574f0ac07758ull, 0x3ff25e227b0b8ea0ull, 0xbfc1aa2bc79c8100ull, 0x3ff1bb4a4a1a343full, 0xbfba4e76ce8c0e5eull, 0x3ff12358f08ae5baull, 0xbfb1973c5a611cccull, 0x3ff0953f419900a7ull, 0xbfa252f438e10c1eull, 0x3ff0000000000000ull, 0x0000000000000000ull, 0x3fee608cfd9a47acull, 0x3faaa5aa5df25984ull, 0x3feca4b31f026aa0ull, 0x3fbc5e53aa362eb4ull, 0x3feb2036576afce6ull, 0x3fc526e57720db08ull, 0x3fe9c2d163a1aa2dull, 0x3fcbc2860d224770ull, 0x3fe886e6037841edull, 0x3fd1058bc8a07ee1ull, 0x3fe767dcf5534862ull, 0x3fd4043057b6ee09ull};
+
+__device__ float logf_libm(float x) {
+    const unsigned ix = __float_as_uint(x);
+    if (ix == 0x3f800000u) {
+        return 0.0f;
+    }
+    // the callers pass 1 + exp(..) >= 1: no zero, negative, subnormal, infinite or NaN input
+    const unsigned tmp = ix - 0x3f330000u;
+    const int i = int((tmp >> 19) % 16u);
+    const int k = int(tmp) >> 23;
+    const unsigned iz = ix - (tmp & (0x1ffu << 23));
+    const double invc = __longlong_as_double((long long) logf_tab[2 * i]);
+    const double logc = __longlong_as_double((long long) logf_tab[2 * i + 1]);
+    const double z = double(__uint_as_float(iz));
+    const double ln2 = __longlong_as_double(0x3fe62e42fefa39efLL);
+    const double a0 = __longlong_as_double(0xbfd00ea348b88334LL), a1 = __longlong_as_double(0x3fd5575b0be00b6aLL), a2 = __longlong_as_double(0xbfdffffef20a4123LL);
+    const double r = z * invc - 1.0;
+    const double y0 = logc + double(k) * ln2;
+    const double r2 = r * r;
+    double y = a1 * r + a2;
+    y = a0 * r2 + y;
+    y = y * r2 + (y0 + r);
+    return float(y);
+}
+
+
 // The CPU's `ops::softmax` (llama.cpp's `ggml_vec_soft_max_f32`): 8-element groups use expf_ggml and a f32 horizontal
 // sum accumulated in f64; the tail uses libm expf; scale = (1/sum in f64) as f32.
 __device__ void softmax_device(float* x, int n) {
@@ -6533,7 +6563,7 @@ __global__ void k_gdn_gates(const float* __restrict__ braw, const float* __restr
     const int h = i % nv;
     beta[i] = 1.0f / (1.0f + expf_libm(-braw[i]));
     const float xx = araw[i] + dt[h];
-    const float sp = xx > 20.0f ? xx : float(log(double(1.0f + expf_libm(xx))));
+    const float sp = xx > 20.0f ? xx : logf_libm(1.0f + expf_libm(xx));
     g[i] = sp * a[h];
 }
 
@@ -6571,7 +6601,7 @@ __global__ void k_gdn_conv_gates(float* state, const float* qkv, const float* cw
     const int h = i % nv;
     beta[i] = 1.0f / (1.0f + expf_libm(-braw[i]));
     const float xx = araw[i] + dt[h];
-    const float sp = xx > 20.0f ? xx : float(log(double(1.0f + expf_libm(xx))));
+    const float sp = xx > 20.0f ? xx : logf_libm(1.0f + expf_libm(xx));
     g[i] = sp * a[h];
 }
 

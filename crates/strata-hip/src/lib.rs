@@ -5231,7 +5231,7 @@ mod tests {
     }
 
     #[test]
-    fn the_device_gate_scalars_match_the_host_formula_to_a_few_ulps() {
+    fn the_device_gate_scalars_equal_the_host_formula_bit_for_bit() {
         let Some(hip) = hip() else { return };
         let mut s = 0xC0FF_EE11u32;
         let mut next = || {
