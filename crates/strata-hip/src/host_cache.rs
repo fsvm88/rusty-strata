@@ -415,6 +415,46 @@ impl HostExpertCache {
         Ok(freed)
     }
 
+    /// The pinned slot address that holds expert `id` now, if it is staged.
+    pub(crate) fn slot_addr_of(&self, id: usize) -> Option<usize> {
+        self.slot_of
+            .get(id)
+            .copied()
+            .flatten()
+            .map(|slot| self.slot_addr[slot])
+    }
+
+    /// The bytes of expert `id` as the GGUF stores them.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range is outside the tensor.
+    pub(crate) fn file_bytes(&self, id: usize) -> Result<&[u8], HipError> {
+        // SAFETY: as in `copy`: the set outlives the cache.
+        let set = unsafe { &*(self.set as *const GgufSet) };
+        let data = set
+            .tensor_data(&self.name)
+            .map_err(|e| HipError::Invalid(format!("{}: {e}", self.name)))?;
+        let offset = id
+            .checked_mul(self.per_expert)
+            .ok_or_else(|| HipError::Invalid("expert offset overflows".into()))?;
+        data.get(offset..offset + self.per_expert).ok_or_else(|| {
+            HipError::Invalid(format!(
+                "{}: expert {id} outside {} bytes",
+                self.name,
+                data.len()
+            ))
+        })
+    }
+
+    /// Gives expert `id`'s slot back (the expert moved to a device segment): the slot is free for the next miss and
+    /// the expert is no longer staged. A no-op for an expert that holds no slot. The caller publishes the table.
+    pub(crate) fn release_expert(&mut self, id: usize) {
+        if let Some(slot) = self.slot_of.get_mut(id).and_then(Option::take) {
+            self.slot_expert[slot] = None;
+            self.free.push(slot);
+        }
+    }
+
     /// Queues the file reads of every expert in `ids` that the cache would have to stage (on the host tier and not in a
     /// slot), without waiting: the later `ensure` copies then overlap the reads instead of taking one page fault stream
     /// per expert in turn. Best effort: a refused hint changes nothing.

@@ -789,26 +789,20 @@ impl Mat {
     /// [`HipError::Invalid`] when `hot` is resident, `cold` is not, an index is out of range, the matrix has no table,
     /// or its home is not pinned host memory; [`HipError::Hip`] when the copy fails.
     pub(crate) fn swap_into_slot(
-        &mut self,
+        &self,
         hip: &Hip,
         hot: usize,
         cold: usize,
     ) -> Result<(), HipError> {
-        if self.host_cache.is_some() {
-            return Err(HipError::Unsupported(
-                "host expert cache: device expert swaps are disabled".into(),
-            ));
-        }
         if !self.buf.is_host() {
             return Err(HipError::Invalid(
                 "a placed matrix's home is not pinned host memory".into(),
             ));
         }
         let per = self.per_expert;
-        let home = self.buf.address();
         let t = self
             .table
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| HipError::Invalid("a placed matrix has no expert table".into()))?;
         let mut entries = t
             .host
@@ -836,10 +830,47 @@ impl Mat {
         // is `per` bytes, so the range is inside it; homes are never written after load.
         let dst = Buffer::borrowed(slot as *mut std::os::raw::c_void, per, false);
         hip.swap_copy_check()?;
-        hip.upload_from_pinned(&dst, home + hot * per, per)?;
+        self.upload_expert(hip, &dst, hot)?;
         entries[hot] = (slot, false);
-        entries[cold] = (home + cold * per, true);
+        entries[cold] = self.demoted_entry(cold);
+        self.release_staged(hot);
         Ok(())
+    }
+
+    /// The table entry of an expert that is not on the device: its pinned home row, or with the host LRU cache the shared
+    /// dummy (the next `ensure_host` that needs it stages it).
+    fn demoted_entry(&self, e: usize) -> (usize, bool) {
+        if self.host_cache.is_some() {
+            (self.buf.address(), true)
+        } else {
+            (self.buf.address() + e * self.per_expert, true)
+        }
+    }
+
+    /// Copies expert `e`'s bytes into the device buffer `dst`: from its pinned home row, from its staged host slot, or with
+    /// the host cache from the GGUF mapping when it is not staged.
+    fn upload_expert(&self, hip: &Hip, dst: &Buffer, e: usize) -> Result<(), HipError> {
+        let per = self.per_expert;
+        let Some(cache) = &self.host_cache else {
+            return hip.upload_from_pinned(dst, self.buf.address() + e * per, per);
+        };
+        let cache = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.slot_addr_of(e) {
+            Some(addr) => hip.upload_from_pinned(dst, addr, per),
+            None => hip.upload(dst, cache.file_bytes(e)?),
+        }
+    }
+
+    /// With the host cache: expert `e` just moved to the device, so its staged slot (if any) is free again.
+    fn release_staged(&self, e: usize) {
+        if let Some(cache) = &self.host_cache {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_expert(e);
+        }
     }
 
     /// The device segments of a placed matrix (ADR 0021 stage 5): for each, its allocated bytes and the experts whose
@@ -894,18 +925,17 @@ impl Mat {
         &mut self,
         index: usize,
     ) -> Result<(Buffer, Vec<usize>), HipError> {
-        if self.host_cache.is_some() {
-            return Err(HipError::Unsupported(
-                "host expert cache: device segment shrinks are disabled".into(),
-            ));
-        }
         if !self.buf.is_host() {
             return Err(HipError::Invalid(
                 "a placed matrix's home is not pinned host memory".into(),
             ));
         }
-        let home = self.buf.address();
-        let per = self.per_expert;
+        let home = if self.host_cache.is_some() {
+            None
+        } else {
+            Some(self.buf.address())
+        };
+        let (per, dummy) = (self.per_expert, self.buf.address());
         let t = self
             .table
             .as_mut()
@@ -928,7 +958,7 @@ impl Mat {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (e, entry) in entries.iter_mut().enumerate() {
             if !entry.1 && entry.0 >= lo && entry.0 < hi {
-                *entry = (home + e * per, true);
+                *entry = (home.map_or(dummy, |h| h + e * per), true);
                 demoted.push(e);
             }
         }
@@ -943,11 +973,6 @@ impl Mat {
     /// [`HipError::Invalid`] for a matrix that was not placed per expert, an expert that is resident or out of range, or an
     /// empty list; [`HipError::Hip`] when the allocation or a copy fails.
     pub(crate) fn prepare_segment(&self, hip: &Hip, experts: &[usize]) -> Result<Buffer, HipError> {
-        if self.host_cache.is_some() {
-            return Err(HipError::Unsupported(
-                "host expert cache: device segment grows are disabled".into(),
-            ));
-        }
         let t = self
             .table
             .as_ref()
@@ -969,7 +994,7 @@ impl Mat {
                 }
             }
         }
-        let (per, stride, home) = (self.per_expert, t.stride, self.buf.address());
+        let (per, stride) = (self.per_expert, t.stride);
         let seg = hip.alloc_segment(experts.len() * stride)?;
         for (j, &e) in experts.iter().enumerate() {
             hip.swap_copy_check()?;
@@ -979,7 +1004,7 @@ impl Mat {
                 per,
                 false,
             );
-            hip.upload_from_pinned(&dst, home + e * per, per)?;
+            self.upload_expert(hip, &dst, e)?;
         }
         Ok(seg)
     }
@@ -987,8 +1012,8 @@ impl Mat {
     /// Publishes a segment made by [`Self::prepare_segment`]: `experts[j]` now points at slot `j` of it, and the segment
     /// joins the list. The device table is uploaded by [`Self::upload_table`], on the stream after the copies.
     pub(crate) fn publish_segment(&mut self, seg: Buffer, experts: &[usize]) {
-        if self.host_cache.is_some() {
-            return;
+        for &e in experts {
+            self.release_staged(e);
         }
         let t = self.table.as_mut().expect("prepared on a placed matrix");
         let mut entries = t

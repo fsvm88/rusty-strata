@@ -362,9 +362,7 @@ Implemented and **on by default for `qwen4exp`** when the model is placed per ex
   toward the hard ceiling only after 4096 host lookups when the host hit rate is below **80%**. Every
   grant is also bounded by `MemAvailable - reserve` (the practical version of `total - used`: page cache
   is reclaimable and the cold-expert path drops its own pages).
-- The **adaptive device tier is disabled** while the host cache is on (its pinned-home swap path has no
-  pinned home to swap from); the pack-specific profile still sets the device placement. `/v1/vram` segment
-  resize/swap is refused in this mode.
+- ~~The adaptive device tier is disabled while the host cache is on~~ **Superseded (ADR 0043 item 7):** the swap, shrink and grow passes now take an expert's bytes from its staged host slot or, if it is not staged, from the GGUF mapping, and a demoted expert points at the shared dummy slot until `ensure_host` stages it. The adaptive pass and the in-place `/v1/vram` resize work in this mode.
 - Code: `crates/strata-hip/src/host_cache.rs` (policy + cache), `Mat::load_planned`/`Mat::ensure_host` in
   `mat.rs`, the per-layer id download + `ensure_host` in `model4.rs`, and the `qwen4exp` opt-in in
   `strata-server/src/hip.rs`. Env switches: `STRATA_HOST_EXPERT_CACHE`,

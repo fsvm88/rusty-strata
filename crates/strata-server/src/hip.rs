@@ -183,13 +183,6 @@ impl LoadedModel {
     fn device_layers(&self) -> usize {
         each_model!(self, m => m.device_layers())
     }
-    /// Whether `qwen4exp` is using the host LRU expert cache (Q5); other families are always false.
-    fn host_expert_cache_enabled(&self) -> bool {
-        match self {
-            LoadedModel::Qwen4(m) => m.host_expert_cache_enabled(),
-            _ => false,
-        }
-    }
     /// The per-token phase split since the last call (S23-R010), for every HIP family. Each device run ends at a readback
     /// (a sync), so the host timer sees the device work. `qwen4exp` interleaves CPU layers with device layers (a
     /// readback and an upload per CPU layer); its model times each run between those syncs, so the device work before a
@@ -702,15 +695,6 @@ struct Loaded {
 }
 
 impl Loaded {
-    /// Whether the loaded `qwen4exp` uses the host LRU expert cache (Q5).
-    fn host_expert_cache_enabled(&self) -> bool {
-        self.seq
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .model
-            .host_expert_cache_enabled()
-    }
-
     /// The checks that need only the file's header: a known architecture the HIP engine runs, and no Hadamard fold.
     fn check_supported(set: &GgufSet) -> Result<Arch, HipLoadError> {
         let arch = Arch::from_gguf(set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
@@ -1286,18 +1270,6 @@ impl HipEngine {
                 tier.fast,
             )?))
         };
-        if loaded
-            .as_ref()
-            .is_some_and(|l| l.host_expert_cache_enabled())
-        {
-            // The cold experts are staged from the file by the host LRU, so the pinned-home swap pass would have
-            // nothing to swap from.
-            tier.adapt_every = None;
-            tracing::warn!(
-                target: "strata::engine",
-                "host expert cache is on: the adaptive device tier is disabled"
-            );
-        }
         Ok(Self {
             tok,
             template,
@@ -1919,14 +1891,6 @@ impl Engine for HipEngine {
             self.tier.fast,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
-        if self.tier.adapt_every.is_some() && loaded.host_expert_cache_enabled() {
-            // as at an eager open: the cold experts are staged from the file, so the swap pass has nothing to swap from
-            self.adapt_disabled.store(true, Ordering::Relaxed);
-            tracing::warn!(
-                target: "strata::engine",
-                "host expert cache is on: the adaptive device tier is disabled"
-            );
-        }
         tracing::info!(target: "strata::load", model = %self.name, device = "hip",
             seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
         *self
