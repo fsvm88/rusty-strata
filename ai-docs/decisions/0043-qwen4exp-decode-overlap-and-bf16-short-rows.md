@@ -36,6 +36,8 @@ Status: accepted (user goal: work the qwen4exp speed queue until nothing is left
 
 15. **The routed gate and up as one exact launch** (`k_matvec_q8k_exact_pair`, `Hip::matvec_q8k_pair_rows`, `Mat::matvec_slots_pair`): the two matrices read the same Q8_K row and the same expert ids, so one launch with `blockIdx.z` choosing the matrix runs both, each block executing the single-matrix body unchanged (bit-identical; a unit test covers IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and Q4_K with pointer tables). Paired, 20 cycles: +1.28% +- 0.60%, text identical. A first build faulted on the GPU: the exact kernels switch on their own kind ids (IQ4_XS is 30, IQ1_M 29), and the pair launch passed GGML's raw ids; `exact_q8k_id` now serves both launches.
 
+16. **`hc_sum` and the `hc` inject projection in one launch** (`k_hc_sum_inject`, one token row): they are independent and both read `xn`; blocks `0 .. ceil(e/256)-1` run the sum and the next `n_out` blocks one BF16 matvec row each with the 128-thread kernel's arithmetic, so both outputs are bit-identical (unit test). Paired, 20 cycles: +0.88% +- 0.60%, text identical.
+
 Method note (user direction): sub-noise changes must be judged as a stack, and a single-server paired measurement (a file-toggled switch flipped between short benches, rotated order, 16-20 cycles; standard error 0.3-0.8%) resolves 1% where fresh-server A/B (+-1% run to run) cannot. Of the changes that this method kept, the unused-quantise guard (item 12) was worth +7.5%, which separate A/B runs had missed because each of its parts looked like +0.5%.
 
 ## Result (IQ3_S, KV Q8, 8k, 128/128 over HTTP, interleaved A/B, 2 rounds x 6 reps, same text)

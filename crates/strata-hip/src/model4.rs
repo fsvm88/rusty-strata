@@ -2220,12 +2220,7 @@ fn hc_mix_rows(
     hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
     match &hc.inject {
         // one launch for the stream sum and the inject projection (independent, both read `xn`)
-        Some(inj)
-            if crate::exp_flag("sumfuse")
-                && n == 1
-                && inj.silu_epilogue_ok()
-                && inj.rows() == s.hc =>
-        {
+        Some(inj) if n == 1 && inj.silu_epilogue_ok() && inj.rows() == s.hc => {
             hip.hc_sum_inject(
                 &c.xn,
                 &c.hc_gate,
