@@ -4872,6 +4872,18 @@ int strata_hip_quantize_q8_1_native(const float* x, void* scratch, int n_in, int
 }
 
 // The matvec of `strata_hip_mmvq_f32` on an activation already quantised by `strata_hip_quantize_q8_1_native`.
+int strata_hip_silu_mul_quantize_q8_1(const float* gate, const float* up, void* scratch, int n_in, int ncols, void* stream) {
+    STRATA_REQUIRE(gate != nullptr && up != nullptr && scratch != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && n_in % 32 == 0, val::kAlignment);
+    STRATA_REQUIRE(val::within(ncols, 1, 8), val::kRange);
+    try {
+        strata::kernels::native_silu_mul_quantize_q8_1(gate, up, scratch, n_in, ncols, reinterpret_cast<hipStream_t>(stream));
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
 int strata_hip_mmvq_pre(int ty, const void* weights, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     STRATA_REQUIRE(weights != nullptr && xq != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out), val::kPositive);

@@ -3127,6 +3127,40 @@ impl Hip {
         })
     }
 
+    /// `silu(gate) * up` quantised to one Q8_1 row for [`Self::mmvq_pre`], in one launch (`n_in` a multiple of 32): the row
+    /// equals [`Self::silu_mul`] followed by [`Self::quantize_q8_1_native`] bit for bit, and `gate` is left untouched.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn silu_mul_quantize_q8_1(
+        &self,
+        gate: &Buffer,
+        up: &Buffer,
+        scratch: &Buffer,
+        n_in: usize,
+    ) -> Result<(), HipError> {
+        if !n_in.is_multiple_of(32)
+            || gate.bytes < n_in * 4
+            || up.bytes < n_in * 4
+            || scratch.bytes < Self::q8_1_bytes(n_in, 1)
+        {
+            return Err(HipError::Invalid(format!(
+                "silu_mul_quantize_q8_1({n_in}): a buffer is too small or the row is not whole 32-blocks"
+            )));
+        }
+        // SAFETY: the checks above prove the buffers hold the row.
+        check("silu mul q8_1", unsafe {
+            ffi::strata_hip_silu_mul_quantize_q8_1(
+                gate.ptr.cast(),
+                up.ptr.cast(),
+                scratch.ptr,
+                i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
+                1,
+                self.stream,
+            )
+        })
+    }
+
     /// One-column native matvec on an activation already quantised by [`Self::quantize_q8_1_native`]: the result equals
     /// `mmvq_at` with `ncols = 1` on the same row.
     ///
@@ -5707,6 +5741,38 @@ mod tests {
         }
         eprintln!(
             "gate scalars over {n} values: beta differs {mb}, g differs {mg}, worst {worst} ulp"
+        );
+    }
+
+    #[test]
+    fn silu_mul_into_a_q8_1_row_equals_silu_mul_then_the_native_quantiser_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        // a wide range (the exp special-case paths at |n| > 126 and > 192 included)
+        let n = 1280usize;
+        let mut g = rand_floats(81, n, 30.0);
+        g[0] = -200.0;
+        g[1] = 200.0;
+        g[2] = 0.0;
+        let u = rand_floats(82, n, 3.0);
+        let (ga, ua) = (
+            f32_buffer_of(&hip, &g).expect("g"),
+            f32_buffer_of(&hip, &u).expect("u"),
+        );
+        let (gb, ub) = (
+            f32_buffer_of(&hip, &g).expect("g"),
+            f32_buffer_of(&hip, &u).expect("u"),
+        );
+        let (qa, qb) = (
+            hip.alloc(Hip::q8_1_bytes(n, 1)).expect("qa"),
+            hip.alloc(Hip::q8_1_bytes(n, 1)).expect("qb"),
+        );
+        hip.silu_mul(&ga, &ua, n).expect("silu_mul");
+        hip.quantize_q8_1_native(&ga, &qa, n).expect("quantise");
+        hip.silu_mul_quantize_q8_1(&gb, &ub, &qb, n).expect("fused");
+        let bytes = Hip::q8_1_bytes(n, 1);
+        assert_eq!(
+            hip.download(&qa, bytes).expect("qa"),
+            hip.download(&qb, bytes).expect("qb")
         );
     }
 

@@ -1629,16 +1629,22 @@ fn shared_expert(
         moe.sh_up.matvec_rows(hip, None, hc_cur, a8, up, n)?;
     }
     let down_q8 = moe.sh_down.needs_q8_0_input();
-    if down_q8 && n_sh.is_multiple_of(8) && (n * n_sh).is_multiple_of(32) {
-        hip.silu_mul_quant(gate, up, n * n_sh, q8d, q8s)?;
+    if n == 1 && !down_q8 && n_sh.is_multiple_of(32) && share_q81(&[&moe.sh_down], n_sh) {
+        // silu(gate) * up straight into the Q8_1 row the native down matvec reads (the input row in `q81` is spent)
+        hip.silu_mul_quantize_q8_1(gate, up, q81, n_sh)?;
+        moe.sh_down.matvec_pre_q81(hip, q81, out.0)?;
     } else {
-        silu_mul_rows(hip, gate, up, n_sh, n)?;
-        if down_q8 {
-            hip.quantize_q8_0(gate, q8d, q8s, n * n_sh)?;
+        if down_q8 && n_sh.is_multiple_of(8) && (n * n_sh).is_multiple_of(32) {
+            hip.silu_mul_quant(gate, up, n * n_sh, q8d, q8s)?;
+        } else {
+            silu_mul_rows(hip, gate, up, n_sh, n)?;
+            if down_q8 {
+                hip.quantize_q8_0(gate, q8d, q8s, n * n_sh)?;
+            }
         }
+        moe.sh_down
+            .matvec_rows(hip, None, gate, Some((q8d, q8s)), out.0, n)?;
     }
-    moe.sh_down
-        .matvec_rows(hip, None, gate, Some((q8d, q8s)), out.0, n)?;
     moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
 }
 

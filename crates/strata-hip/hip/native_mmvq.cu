@@ -181,6 +181,51 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+// The engine's `silu_ggml(g) * up` (kernels.hip: ggml's AVX2 `expf` per lane, then a correctly rounded division) feeding the
+// Q8_1 quantiser above, so the shared expert's activation never goes through memory as floats. The arithmetic is copied from
+// kernels.hip's `expf_ggml` / `silu_ggml` expression for expression (both files compile with -ffp-contract=off), so the
+// quantised blocks equal `silu_mul` followed by `native_quantize_q8_1` bit for bit.
+__device__ __forceinline__ float silu_ggml_exact(float x0) {
+    const float x = -x0;
+    const float r = 12'582'912.0f;
+    const float z = fmaf(x, __uint_as_float(0x3fb8aa3bu), r);
+    const float n = __fadd_rn(z, -r);
+    const float inner = fmaf(-n, 0.693145751953125f, x);
+    const float b = fmaf(-n, 1.428606765330187e-06f, inner);
+    const uint32_t e = __float_as_uint(z) << 23;
+    const float k = __uint_as_float(e + 0x3f80'0000u);
+    const bool c = fabsf(n) > 126.0f;
+    const float u = __fmul_rn(b, b);
+    const float t1 = fmaf(0.008247390389442444f, b, __uint_as_float(0x3d2b9f17u));
+    const float t2 = fmaf(0.16668395698070526f, b, 0.4999912679195404f);
+    const float j = fmaf(fmaf(t1, u, t2), u, __fmul_rn(0.9999994039535522f, b));
+    float ex;
+    if (!c) {
+        ex = fmaf(j, k, k);
+    } else {
+        const uint32_t g = (n <= 0.0f) ? 0x8200'0000u : 0u;
+        const float s1 = __uint_as_float(g + 0x7f00'0000u);
+        const float s2 = __uint_as_float(e - g);
+        const bool d = fabsf(n) > 192.0f;
+        ex = d ? __fmul_rn(s1, s1) : __fmul_rn(fmaf(s2, j, s2), s1);
+    }
+    return __fdiv_rn(x0, __fadd_rn(1.0f, ex));
+}
+
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_silu_mul_quantize_q8_1_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                     Q81Block* __restrict__ y, int n_in) {
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    const float xi = __fmul_rn(silu_ggml_exact(gate[i]), up[i]);
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
@@ -2091,6 +2136,19 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     native_swiglu_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
                                          static_cast<cudaStream_t>(stream)>>>(
+        gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_check();
+}
+
+void native_silu_mul_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream) {
+    validate_shape(n_in, ncols);
+    validate_pointer(gate);
+    validate_pointer(up);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    const int n_total = n_in * ncols;
+    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+    native_silu_mul_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
         gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
 }
