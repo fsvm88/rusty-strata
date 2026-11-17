@@ -1,0 +1,57 @@
+# qwen4exp speed pass 2 (started, paused)
+
+Goal (user): make qwen4exp faster on this machine. One item at a time: implement, A/B benchmark against
+the baseline, keep it only if it measurably helps, then record the decision (ADR or a section here) and commit.
+Qwen3 (`qwen3moe`, Qwen3-4B) comes after this pass. Status: **only the baseline is done; no engine change is made yet.**
+
+## Baseline (measured, commit `d3a31bc`)
+
+Swift 1.5 GSQ-RCO IQ3_S (the daily-driver pack), `--device hip`, 48/48 layers, context 8192, 16 threads,
+`--cpu-set none`, `device.vram_budget_mib=4096`, `device.expert_cache_mib=8192`, pack profile (`iq3s-profile.bin`),
+`device.expert_adapt_every=128`, `STRATA_PLE_STREAM=1`, `STRATA_PLE_CACHE_MIB=1024`, host expert cache at its
+defaults (65/85%). Harness: `scripts/qwen4-bench.sh` (one fresh server per KV format, two warmups 128/128 and 512/64,
+then `strata bench --url` 128/128 x 6 reps and 512/64 x 3 reps). The 12 GB test cap applies (see the vram-cap note).
+
+| KV | decode 128/128 | decode 512/64 | prefill 128/128 | prefill 512/64 |
+| --- | ---: | ---: | ---: | ---: |
+| Q8 (`int8`) | 16.5 (15.6-19.3) | 14.4 (10.0-16.1) | 48.2 | 63.6 |
+| Q4 (`q4_0`) | 16.2 (12.7-20.5) | 12.5 (10.5-17.7) | 51.9 | 51.1 |
+
+Median (min-max). One run each, one machine. These are **lower than the 20-21 tok/s warm numbers** in the Q4d/Q7
+tables because every server start begins with a cold host expert cache and the bench's prompts are not cached after
+rep 1; the spread (up to about +-25%) is larger than the few-percent gains some items below can offer. **Method rule
+for this pass:** a candidate is compared to a saved baseline binary in interleaved runs on the same machine state, with
+more reps and a warm pass, and a gain below the observed spread is "not shown", not "shown".
+
+## Candidate items, in the agreed order
+
+1. **Share the Q8_1 activation quantisation between gate and up** (`mmvq_ids`; the pair quantises the same activation
+   twice). Docs estimate a few percent. Smallest change; do first.
+2. **Domain-trained expert profile plus the adaptive pass** (hit rate 0.73 on the mixed profile). No code; needs real
+   agent/coding traffic to train on.
+3. **Re-measure MTP with the fast kernels** (0.23x plain on the exact path). Measurement only.
+4. **Table-aware `mmvq_ids` for single-token decode** (`mat.rs` `matvec_rows_impl`: the fast ids scratch exists only for
+   matrices with no pointer table, so decode on a per-expert placement runs the exact kernels; prefill already has the
+   table-aware `strata_hip_mmvq_grouped`). Documented as the largest remaining lever. Needs a kernel change in
+   `hip/native_mmvq.cu` / `iq_kernels.cu` and should be preceded by timing the expert launches to confirm the share.
+5. **A smarter host-cache prefetch for IQ3_S** (the last-routing prediction measured as a wash; a layer-ahead or
+   frequency-based set is untested; IQ3_S's 39.8 GiB cold set misses a lot, 118,227 misses in the Q7/Q8 sweep).
+
+## Blocker found: `rocprofv3` is broken on this machine
+
+`rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
+(rocprofv3 1.4.1; `librocprofiler-sdk` loads the system `abseil-cpp 20260817.0-2` while carrying its own copy). It is
+not our code, and the profiles that gave the 74% / 22% shares predate it. Options: downgrade or rebuild
+`abseil-cpp`, find a rocprofiler build without the clash, or add our own per-launch timing (hip events around the
+expert, dense and attention launches behind an env switch) before item 4. Not decided.
+
+## Machine state left behind
+
+`strata.service` (upstream Strata, IQ3_S loaded) was unloaded with `POST /unload` with the user's
+agreement, to free the card (it held 16.4 of 17.1 GB). It was **not** reloaded: a request or
+`curl -X POST -H 'Content-Type: application/json' -d '{}' localhost:8080/load` brings it back (20 s to 3 min).
+It runs `lazy_load = true`, `idle_unload_s = 900`. No benchmark process of ours is left running.
+
+## Related, same day: `lifecycle.lazy_load` on the device engines
+
+HIP and wgpu now honour it (`d3a31bc`, S13-R005, S19-R072): the engine starts unloaded and the first request loads it.

@@ -2,6 +2,13 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## resume here: qwen4exp speed pass 2 (paused after the baseline)
+- User asked for qwen4exp speedups first (Qwen3 later), one item at a time: implement, A/B benchmark, keep only if it helps, record the decision, commit, next. Baseline measured at 8k context with KV Q8 and Q4 (IQ3_S daily placement): decode 16.5 / 16.2 tok/s at 128/128, 14.4 / 12.5 at 512/64. All numbers, the item order and the method rule are in `ai-docs/research/qwen4exp-speed-pass-2.md`; harness `scripts/qwen4-bench.sh`.
+- Done today: `d3a31bc` `lifecycle.lazy_load` on HIP and wgpu (CI exit 0). No engine speed change yet.
+- Blocker: `rocprofv3` crashes (abseil clash), so no kernel profile. Open question for the user: fix the profiler, or start with item 1 (share the Q8_1 quantisation for gate/up) and add our own launch timing before item 4.
+- Machine state: `strata.service` was unloaded with the user's OK and is not reloaded; the card is free. Reload with `POST /load` on :8080 when done benchmarking.
+- Saved baseline binary was in the session scratchpad (gone on cleanup): rebuild it from `d3a31bc` with `cargo build --release -p strata-cli --features hip`.
+
 ## non-Rust boundary validation (ADR 0041)
 - User request: validate every user-supplied input in the HIP/WGSL/non-Rust code, so a corrupt weight file can never reach a launch, with uniquely identifying error text.
 - Commits: `66bdcdb` (HIP C ABI: 129 entry points, codes 2001..2011, `validate.h`, `hip/README.md`, raw-ABI tests), `ebca677` (tensor geometry + copy size on every load path, checked offload arithmetic), `2135a54` (`ModelError::DeviceNonFinite` in the shared device host layer), `76e607e` (scripts/tools/build.rs), `81fe625` (WGSL dispatch shape gate + device-index guards), plus a follow-up for the group-tile capacity and the docs commit.
