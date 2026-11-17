@@ -50,6 +50,9 @@ The IQ3_S text is `716e2455` in every build.
 
 Speed on the Swift IQ2_XS pack (3 rounds x 6 reps, KV Q8, 8k, 128/128, before the `logf` port): baseline 17.99 / 18.81 / 18.78 tok/s, current 28.97 / 32.83 / 32.28 (about +70%).
 
+## Final binary, both packs, byte-identical text (light desktop load)
+Fresh-server A/B, 3 interleaved rounds x 6 reps, KV Q8, 8k, 128/128, current build (`3693225`, bit-exact gate scalars, exact attention). **IQ2_XS**: baseline 17.47 / 17.99 / 18.15 tok/s, current 29.40 / 30.86 / 31.14 (about +70%), greedy text `dbb124c2` in all six runs (identical to baseline). **IQ3_S**: current 24.69 / 25.57 / 25.23; the baseline arm was disturbed by the user's desktop load (9.73 / 15.24 / 15.95) so its ratio is not citable (idle baseline: about 17.3, so about +46%), greedy text `716e2455` in all six runs (identical). The IQ3_S figures sit about 4% under the earlier idle-machine 26.2: part of that is the desktop load, part the reverted split-KV attention (+0.7%) and the `logf` port.
+
 ## Latest head-to-head (after items 11-16)
 Fresh-server A/B, 3 interleaved rounds x 6 reps, IQ3_S, KV Q8, 8k, 128/128 over HTTP, 200-token greedy text identical in all six runs: baseline `a22e465` 17.46 / 17.06 / 17.35 tok/s, current 25.90 / 26.13 / 26.57 (+51%). A GDN layer went from 58 to 38 launches.
 
