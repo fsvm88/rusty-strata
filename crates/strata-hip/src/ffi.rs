@@ -115,6 +115,16 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_matvec_bf16_silu_fast_rows(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        rows: c_int,
+        scale: f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_matvec_bf16_fast_rows(
         w: *const u16,
         x: *const f32,

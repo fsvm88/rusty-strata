@@ -3297,28 +3297,29 @@ __global__ void k_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n) 
     }
 }
 
-// `k_silu_mul` followed by `k_quantize_q8_0` in one launch (`n` a multiple of 32): one thread per 32-block computes the
-// 32 products, stores them in `gate` (the float matvecs still read it) and quantises those same values, so both outputs equal
-// the two launches' bit for bit.
+// `k_silu_mul` followed by `k_quantize_q8_0` in one launch (`n` a multiple of 32), one wave per 32-block: lane `j` owns
+// element `j` and stores the product in `gate` (the float matvecs still read it); the block maximum is order independent, so
+// the scale and the quantised values equal the two launches' bit for bit.
 __global__ void k_silu_mul_quant(float* gate, const float* up, int n, uint16_t* d, int8_t* qs) {
-    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int b = int(blockIdx.x) * (int(blockDim.x) / 32) + (threadIdx.x >> 5);
     if (b * 32 >= n) {
         return;
     }
-    float v[32];
-    float amax = 0.0f;
-    for (int j = 0; j < 32; ++j) {
-        const int at = b * 32 + j;
-        v[j] = fmul(silu_ggml(gate[at]), up[at]);
-        gate[at] = v[j];
-        amax = fmaxf(amax, fabsf(v[j]));
+    const int at = b * 32 + lane;
+    const float v = fmul(silu_ggml(gate[at]), up[at]);
+    gate[at] = v;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, off, 32));
     }
     const float dd = __fdiv_rn(amax, 127.0f);
     const float id = (dd != 0.0f) ? __fdiv_rn(1.0f, dd) : 0.0f;
-    d[b] = f32_to_f16(dd);
-    for (int j = 0; j < 32; ++j) {
-        qs[b * 32 + j] = int8_t(roundf(fmul(v[j], id)));
+    if (lane == 0) {
+        d[b] = f32_to_f16(dd);
     }
+    qs[at] = int8_t(roundf(fmul(v, id)));
 }
 
 // `k_silu_scale` followed by `k_quantize_q8_0`, the same way.
@@ -5244,6 +5245,41 @@ __global__ void k_matvec_bf16_fast_short(const uint4* __restrict__ w, const floa
     }
 }
 
+// `k_matvec_bf16_fast_u4` with `k_silu_scale` applied to each result as it is written: the stored values equal the two
+// launches' (the sum is rounded to f32 before the scaled silu in both).
+__global__ void k_matvec_bf16_fast_u4_silu(const uint4* __restrict__ w, const float* __restrict__ x_all,
+                                           float* __restrict__ y_all, int n_in, int n_out, float scale) {
+    __shared__ float wave_part[4];
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const int n8 = n_in >> 3;
+    const uint4* wr = w + size_t(r) * size_t(n8);
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    float s = 0.0f;
+    for (int i = t; i < n8; i += 128) {
+        const uint4 a = wr[i];
+        const int base = i << 3;
+        const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+        s = fmaf(bf16_to_f32(uint16_t(v0 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 0])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v0 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 1])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v1 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 2])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v1 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 3])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v2 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 4])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v2 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 5])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v3 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 6])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v3 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 7])), s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] =
+            silu_libm(fmul((wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]), scale));
+    }
+}
+
 __global__ void k_matvec_f16_fast_u4(const uint4* __restrict__ w, const float* __restrict__ x_all,
                                      float* __restrict__ y_all, int n_in, int n_out) {
     __shared__ float wave_part[4];
@@ -5416,6 +5452,16 @@ int strata_hip_matvec_bf16_fast_rows(const uint16_t* w, const float* x, float* y
     } else {
         k_matvec_bf16_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
     }
+    return int(hipGetLastError());
+}
+
+int strata_hip_matvec_bf16_silu_fast_rows(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows, float scale,
+                                          void* stream) {
+    STRATA_REQUIRE(w != nullptr && x != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
+    STRATA_REQUIRE(n_in % 8 == 0 && n_in > 1024, val::kAlignment);
+    k_matvec_bf16_fast_u4_silu<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        reinterpret_cast<const uint4*>(w), x, y, n_in, n_out, scale);
     return int(hipGetLastError());
 }
 
@@ -6604,7 +6650,7 @@ int strata_hip_silu_mul_quant(float* gate, const float* up, int n, uint16_t* d, 
     STRATA_REQUIRE(gate != nullptr && up != nullptr && d != nullptr && qs != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n) && n % 32 == 0, val::kAlignment);
     const int blocks = n / 32;
-    k_silu_mul_quant<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(gate, up, n, d, qs);
+    k_silu_mul_quant<<<(blocks + 3) / 4, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(gate, up, n, d, qs);
     return int(hipGetLastError());
 }
 

@@ -1211,6 +1211,38 @@ impl Mat {
         self.wants_q8_0() && !self.fast.as_ref().is_some_and(|f| f.ids.is_some())
     }
 
+    /// Whether [`Self::matvec_rows_silu_scale`] takes this matrix: a plain BF16 matrix with rows of more than 1024 inputs.
+    pub(crate) fn silu_epilogue_ok(&self) -> bool {
+        self.table.is_none()
+            && self.kind == GgmlType::Bf16
+            && self.cols > 1024
+            && self.cols.is_multiple_of(8)
+            && self
+                .fast
+                .as_ref()
+                .is_some_and(|f| f.float_fast == Some(GgmlType::Bf16))
+    }
+
+    /// `y = silu(W * x * ...)`: [`Self::matvec_rows`] followed by `silu(y * scale)` in the matvec's own write.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when [`Self::silu_epilogue_ok`] does not hold; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn matvec_rows_silu_scale(
+        &self,
+        hip: &Hip,
+        x: &Buffer,
+        y: &Buffer,
+        ntok: usize,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if !self.silu_epilogue_ok() {
+            return Err(HipError::Invalid(
+                "the silu epilogue needs a plain BF16 matrix of more than 1024 inputs".into(),
+            ));
+        }
+        hip.matvec_bf16_silu_fast_rows(&self.buf, x, y, self.cols, self.rows, ntok, scale)
+    }
+
     /// Whether a one-token call can run on a Q8_1 row quantised once for several matrices: a plain device matrix on the
     /// native matvec (see [`Self::matvec_pre_q81`]).
     pub(crate) fn fast_q81_ok(&self) -> bool {

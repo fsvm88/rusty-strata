@@ -2209,11 +2209,13 @@ fn hc_mix_rows(
     if hc.down.needs_q8_0_input() || hc.inject.as_ref().is_some_and(Mat::needs_q8_0_input) {
         hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
     }
-    hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
-    if s.rank.is_multiple_of(32) && hc.up.needs_q8_0_input() {
-        hip.silu_scale_quant(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32, &c.q8c_d, &c.q8c_s)?;
+    if hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input() {
+        // the scaled silu of the rank vector rides on the down matvec's write
+        hc.down
+            .matvec_rows_silu_scale(hip, &c.xn, &c.hc_lo, n, 1.0 / s.hc as f32)?;
     } else {
-        hip.silu_scale(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32)?;
+        hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
+        hc_lo_silu(hip, hc, c, s, n)?;
     }
     hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
     hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
@@ -2222,6 +2224,16 @@ fn hc_mix_rows(
         inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
     } else {
         hip.fill_zero(&c.hc_inject, n * s.hc)?;
+    }
+    Ok(())
+}
+
+/// The scaled silu of the rank vector (and its Q8_0 copy when the up matrix reads one).
+fn hc_lo_silu(hip: &Hip, hc: &Hc4, c: &Chunk4, s: &Shape4, n: usize) -> Result<(), HipError> {
+    if s.rank.is_multiple_of(32) && hc.up.needs_q8_0_input() {
+        hip.silu_scale_quant(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32, &c.q8c_d, &c.q8c_s)?;
+    } else {
+        hip.silu_scale(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32)?;
     }
     Ok(())
 }
@@ -2620,7 +2632,9 @@ impl HipQwen4<'_> {
                             hp.n_head_kv,
                             hp.head_dim,
                             &c.scores,
-                            pos0 + n,
+                            // the scratch holds `context + cap` floats per (row, head): a stride that wide leaves the
+                            // split-KV kernel its partials (it needs `ceil(cells / 256) * (head_dim + 2)`)
+                            s.context + c.cap,
                             &c.att,
                             n,
                         )?,

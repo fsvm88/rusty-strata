@@ -1682,6 +1682,49 @@ impl Hip {
         })
     }
 
+    /// [`Self::matvec_half_fast_rows`] for a BF16 matrix with rows of more than 1024 inputs (a multiple of 8), then
+    /// `silu(y * scale)` on every result as it is written: the stored values equal the matvec followed by `silu_scale`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer or a row the kernel does not take; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_bf16_silu_fast_rows(
+        &self,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if n_in <= 1024 || !n_in.is_multiple_of(8) || rows == 0 || n_out == 0 {
+            return Err(HipError::Invalid(format!(
+                "bf16 matvec + silu: {n_out} x {n_in} x {rows} is not a shape this kernel takes"
+            )));
+        }
+        if w.bytes < n_in * n_out * 2 || x.bytes < rows * n_in * 4 || y.bytes < rows * n_out * 4 {
+            return Err(HipError::Invalid(
+                "bf16 matvec + silu: a buffer is smaller than its shape".into(),
+            ));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the checks above prove the buffers hold the shapes.
+        check("matvec_bf16_silu_fast", unsafe {
+            ffi::strata_hip_matvec_bf16_silu_fast_rows(
+                w.ptr.cast(),
+                x.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                rows as i32,
+                scale,
+                self.stream,
+            )
+        })
+    }
+
     /// The fast-mode BF16/F16 matvec of `rows` activation rows: one 128-thread block per output row with coalesced
     /// 16-bit weight loads (the dense BF16/F16 matrices of `qwen4exp`, which would otherwise take the exact
     /// one-thread-per-row kernel).
