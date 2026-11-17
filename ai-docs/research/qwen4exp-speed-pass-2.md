@@ -95,6 +95,12 @@ No real agent traffic exists to train on, so a coding-domain profile was trained
 
 Fresh-server A/B runs resolve about +-1%, so every +0.5% step looked like noise. A **paired in-server** measurement (one running server; a file-toggled switch flipped between 2-repetition benches; conditions rotated per cycle; 16-20 cycles; paired differences with standard errors of 0.3-0.8%) resolves 1% and judges stacks. Kept (ADR 0043 items 11-14): unused Q8_0 quantises skipped +7.5% +- 0.7%; fused silu+quantise, L2+scale, shared Q8_1 +1.0% +- 0.3-0.6%; hc_combine into hc_norm plus a shared Q8_K row +1.2% +- 0.3%; split-KV attention stride, wave `silu_mul_quant` and the silu epilogue on the hc down matvec +1.1% +- 0.3% (and +0.7% +- 0.7% for the stride). Measured and dropped: `combine_pairs` fused with the shared expert's gated add -0.02% +- 0.60%. Short-context decode in the warm paired runs went from about 28.8 to about 32.4 tok/s across these steps. After them a GDN layer is 40 launches with about 3.6 us of GPU idle between every dependent pair (142 us of a 707 us layer under the tracer); further gains need fewer launches (counting kernel into the router, shared-expert silu into the Q8_1 quantise, the exact expert gate/up as one launch) or a lower per-launch gap (HIP graphs).
 
+## HIP graphs and the route-count fold, measured
+
+- **HIP graphs**: a microbenchmark of 40 dependent tiny kernels (one decode layer's launch count, gfx1201): plain stream launches 117.9 us (2.95 us per kernel), the same kernels as one instantiated graph 102.9 us (2.57 us per kernel), and capture + instantiate + launch each time 369 us per segment. A graph would shave about 0.4 us per dependent kernel (roughly 2% of a layer at best), and the arguments change every token (position, cache cells), so a per-token capture costs far more than it saves. Not worth building; the per-launch GPU idle (about 2.6-3 us) is the dispatch latency itself.
+- **Route counting inside the router kernel** (one launch less per layer when the adaptive tier counts): paired +0.02% +- 0.43%, ids and counts identical (same swap counts). Reverted.
+- **Shared-expert silu into its Q8_1 quantise**: not built: that chain runs while the host waits for the routed ids (the overlap of ADR 0043 item 1), so removing launches from it does not shorten the layer.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
