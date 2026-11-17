@@ -776,6 +776,42 @@ __device__ void kv_pack_row(const float* src, unsigned char* dst, float* scale_o
     }
 }
 
+// `kv_pack_row` with the 32 lanes of one wave sharing a row (see `kv_store_cell_ex`). Every lane of the wave calls it.
+__device__ void kv_pack_row_warp(const float* src, unsigned char* dst, float* scale_out, int hd, int code, int lane) {
+    if (code == 1) {
+        for (int i = lane; i < hd; i += 32) {
+            reinterpret_cast<uint16_t*>(dst)[i] = f32_to_f16(src[i]);
+        }
+        return;
+    }
+    const float lim = code == 2 ? 127.0f : 7.0f;
+    float mx = 0.0f;
+    for (int i = lane; i < hd; i += 32) {
+        mx = fmaxf(mx, fabsf(src[i]));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+    }
+    const float scale = __fdiv_rn(mx, lim);
+    const float inv = scale > 0.0f ? __fdiv_rn(1.0f, scale) : 0.0f;
+    if (lane == 0 && scale_out != nullptr) {
+        *scale_out = scale;
+    }
+    auto quant = [&](int i) { return int(fminf(fmaxf(roundf(fmul(src[i], inv)), -lim), lim)); };
+    if (code == 2) {
+        for (int i = lane; i < hd; i += 32) {
+            reinterpret_cast<int8_t*>(dst)[i] = int8_t(quant(i));
+        }
+        return;
+    }
+    for (int p = lane; p < (hd + 1) / 2; p += 32) {
+        const int lo = quant(2 * p) + 8;
+        const int hi = 2 * p + 1 < hd ? quant(2 * p + 1) + 8 : 8;
+        dst[p] = (unsigned char)(lo | (hi << 4));
+    }
+}
+
 __device__ size_t kv_row_bytes(int code, int hd) { return code == 1 ? size_t(2 * hd) : code == 2 ? size_t(hd) : size_t((hd + 1) / 2); }
 
 // One cell of keys and values into caches that may be packed (`mode >= 10`: stored with format `mode - 10`) or plain f32
@@ -796,6 +832,27 @@ __device__ void kv_store_cell_ex(const float* k, const float* v, void* kc, void*
         for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
             kd[i] = f32_to_f16(k[i]);
             vd[i] = f32_to_f16(v[i]);
+        }
+        return;
+    }
+    if (blockDim.x % 32 == 0) {
+        // one warp per (head, key or value) row: the row maximum is order independent and every stored value depends only
+        // on its own element and the row scale, so the warp-parallel pack equals `kv_pack_row`'s serial loop bit for bit
+        const int warp = int(threadIdx.x) / 32, lane = int(threadIdx.x) % 32, nwarps = int(blockDim.x) / 32;
+        for (int job = warp; job < 2 * nkv; job += nwarps) {
+            const int h = job >> 1;
+            const bool is_v = (job & 1) != 0;
+            const int mode = is_v ? vmode : kmode;
+            const size_t row = cell * size_t(nkv) + size_t(h);
+            const float* src = (is_v ? v : k) + size_t(h) * size_t(hd);
+            void* cache = is_v ? vc : kc;
+            if (mode >= 10) {
+                float* scales = is_v ? vs : ks;
+                kv_pack_row_warp(src, reinterpret_cast<unsigned char*>(cache) + row * kv_row_bytes(mode - 10, hd),
+                                 scales != nullptr ? scales + row : nullptr, hd, mode - 10, lane);
+            } else if (lane == 0) {
+                kv_store_row(src, reinterpret_cast<float*>(cache) + row * size_t(hd), hd, mode);
+            }
         }
         return;
     }
