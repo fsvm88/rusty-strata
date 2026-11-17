@@ -5777,6 +5777,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "timing, run by hand: cargo test -p strata-hip --release --lib -- --ignored attention_timing --nocapture"]
+    fn attention_timing() {
+        let Some(hip) = hip() else { return };
+        let (nh, nkv, hd) = (16usize, 2usize, 256usize);
+        hip.set_kv_format(2, 2);
+        for cells in [300usize, 1000, 2000] {
+            let kb = f32_buffer_of(&hip, &rand_floats(1, cells * nkv * hd, 1.0)).expect("k");
+            let vb = f32_buffer_of(&hip, &rand_floats(2, cells * nkv * hd, 1.0)).expect("v");
+            let kc = hip
+                .kv_cache_buffer(cells, nkv, hd, crate::KvSide::Keys)
+                .expect("kc");
+            let vc = hip
+                .kv_cache_buffer(cells, nkv, hd, crate::KvSide::Values)
+                .expect("vc");
+            hip.kv_append_rows(&kb, &vb, &kc, &vc, nkv, hd, 0, cells)
+                .expect("append");
+            let q = f32_buffer_of(&hip, &rand_floats(3, nh * hd, 1.0)).expect("q");
+            let gate = f32_buffer_of(&hip, &rand_floats(4, nh * hd, 1.0)).expect("gate");
+            let sc = f32_buffer(&hip, nh * cells).expect("scores");
+            let out = f32_buffer(&hip, nh * hd).expect("out");
+            let run = || {
+                hip.attention(
+                    &q,
+                    &kc,
+                    &vc,
+                    Some(&gate),
+                    None,
+                    cells,
+                    nh,
+                    nkv,
+                    hd,
+                    &sc,
+                    &out,
+                )
+                .expect("attention")
+            };
+            for _ in 0..20 {
+                run();
+            }
+            hip.sync().expect("sync");
+            let t = std::time::Instant::now();
+            for _ in 0..300 {
+                run();
+            }
+            hip.sync().expect("sync");
+            let us = t.elapsed().as_secs_f64() * 1e6 / 300.0;
+            let bits: u32 = hip
+                .download_f32(&out, nh * hd)
+                .expect("out")
+                .iter()
+                .fold(0u32, |a, v| a.rotate_left(5) ^ v.to_bits());
+            eprintln!(
+                "exact attention, int8 KV, {cells} cells: {us:.1} us per launch (output hash {bits:08x})"
+            );
+        }
+    }
+
+    #[test]
     fn the_exact_f32_matvec_matches_the_dot_order() {
         let Some(hip) = hip() else { return };
         // deterministic pseudo-random values

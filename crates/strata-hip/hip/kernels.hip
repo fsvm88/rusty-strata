@@ -343,6 +343,61 @@ __device__ float dot_f32_order_fn(F a, const float* b, int n) {
     return sumf;
 }
 
+// `dot_f32_order_fn` for the int8 value cache of the decode attention: term `at` is `weights[at] * (v[cell(at)][d] * scale)`.
+// The arithmetic (the 32 interleaved accumulators, the same reduction, the same tails) is `dot_f32_order_fn`'s; the main loop
+// loads the 32 values, scales and weights of a step into registers before any multiply-add, so the loads overlap instead of
+// one memory round trip per term.
+__device__ float dot_f32_order_i8_values(const int8_t* v8, const float* vscale, size_t cell_stride_rows, size_t kvh, int hd,
+                                         int d, const float* b, const int* cells, int n) {
+    const int np = n & ~31;
+    float acc[4][8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            acc[j][l] = 0.0f;
+        }
+    }
+    auto term = [&](int at) {
+        const int cell = cells == nullptr ? at : cells[at];
+        const size_t row = size_t(cell) * cell_stride_rows + kvh;
+        return fmul(float(v8[row * size_t(hd) + size_t(d)]), vscale[row]);
+    };
+    for (int i = 0; i < np; i += 32) {
+        float a[32], w[32];
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            a[k] = term(i + k);
+            w[k] = b[i + k];
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                acc[j][l] = fmaf(a[j * 8 + l], w[j * 8 + l], acc[j][l]);
+            }
+        }
+    }
+    float r[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r[l] = fadd(fadd(acc[0][l], acc[2][l]), fadd(acc[1][l], acc[3][l]));
+    }
+    float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+    int i = np;
+    while (i + 8 <= n) {
+        for (int j = 0; j < 8; ++j) {
+            sumf = fadd(sumf, fmul(term(i + j), b[i + j]));
+        }
+        i += 8;
+    }
+    while (i < n) {
+        sumf = fmaf(term(i), b[i], sumf);
+        ++i;
+    }
+    return sumf;
+}
+
 // A packed KV value: `code` 1 f16, 2 int8 (value = q * row scale), 3 q4 (value = (nibble - 8) * row scale); `row` is the
 // cell * kv_heads + head index, `i` the position in the head row. The CPU's `KvStore::read`.
 __device__ __forceinline__ float kv_get(const unsigned char* base, const float* scale, size_t row, int i, int hd,
@@ -1536,12 +1591,20 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
             // A packed cache: dequantise the head row as the CPU's `KvStore::read` does, one element at a time. A
             // per-thread `float kf[256]` row would spill to local memory (256 threads x up to 1 KiB) and cost more
             // than the dot itself; the lambda keeps the same arithmetic order without the array.
-            s = dot_f32_order_fn(
-                [&](int i) {
-                    return kv_get(reinterpret_cast<const unsigned char*>(kc), kscale,
-                                  size_t(cell) * size_t(nkv) + size_t(kvh), i, hd, kmode - 10);
-                },
-                qh, hd);
+            if (kmode == 12) {
+                // int8 keys: the row scale is loaded once and the values are read as bytes, in the order of the generic dot
+                const size_t krow_i = size_t(cell) * size_t(nkv) + size_t(kvh);
+                const int8_t* kb8 = reinterpret_cast<const int8_t*>(kc) + krow_i * size_t(hd);
+                const float ksc = kscale[krow_i];
+                s = dot_f32_order_fn([&](int i) { return fmul(float(kb8[i]), ksc); }, qh, hd);
+            } else {
+                s = dot_f32_order_fn(
+                    [&](int i) {
+                        return kv_get(reinterpret_cast<const unsigned char*>(kc), kscale,
+                                      size_t(cell) * size_t(nkv) + size_t(kvh), i, hd, kmode - 10);
+                    },
+                    qh, hd);
+            }
         } else {
             // a windowed cache: the newest cells are in the ring, the older ones in the host mirror
             const float* krow =
@@ -1607,7 +1670,10 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     // 5. V: one output dimension per thread, the serial cell sum in cell order
     for (int d = t; d < hd; d += nt) {
         const float* col = vc + size_t(kvh) * size_t(hd) + size_t(d);
-        float value = vmode >= 10
+        float value = vmode == 12
+                          ? dot_f32_order_i8_values(reinterpret_cast<const int8_t*>(vc), vscale, size_t(nkv), size_t(kvh), hd, d, sc,
+                                                    cells, n_pos)
+                      : vmode >= 10
                           ? dot_f32_order_fn(
                                 [&](int at) {
                                     const int cell = cells == nullptr ? at : cells[at];
