@@ -1,8 +1,8 @@
-# qwen4exp speed pass 2 (started, paused)
+# qwen4exp speed pass 2 (started, run)
 
 Goal (user): make qwen4exp faster on this machine. One item at a time: implement, A/B benchmark against
 the baseline, keep it only if it measurably helps, then record the decision (ADR or a section here) and commit.
-Qwen3 (`qwen3moe`, Qwen3-4B) comes after this pass. Status: **only the baseline is done; no engine change is made yet.**
+Qwen3 (`qwen3moe`, Qwen3-4B) comes after this pass. Status: **done for now; five changes kept (ADR 0043), decode on the IQ3_S daily placement 17.5 -> 22.0 tok/s (+26%), text identical.** The sections below are in the order they were run; the item-1/item-4 notes and the "PCIe-bound" reading were superseded by the profile-guided work in "Kept changes".
 
 ## Baseline (measured, commit `d3a31bc`)
 
@@ -72,6 +72,10 @@ Net result of the pass so far: no engine change kept; every measured candidate w
 ## Kept changes (ADR 0043)
 
 After the advisor review of the first pass (the GPU was idle about 40% of the profiled window), two changes were kept; both are bit-identical (same greedy text) and the full A/B is in ADR 0043: the **shared expert now runs while the routed ids come back** (pinned read-back + event, host cache on, one token), and a **one-wave-per-row BF16 matvec for rows up to 1024 inputs** (`hc` up 47.3 -> 21.5 us in a microbenchmark). Interleaved A/B on IQ3_S KV Q8: base 16.91 / 17.63, overlap 18.31 / 18.01, overlap + BF16 18.56 / 18.39 tok/s. The earlier "PCIe-bound, nothing left" reading above was too strong: the kernels read at PCIe-like rates for host-resident experts, but a large part of the wall time was launch gaps and the per-layer sync.
+
+**Final interleaved A/B (3 rounds x 6 reps, one server per run, IQ3_S, KV Q8, 8k, 128/128 over HTTP, base = `a22e465`):** base 17.26 / 17.41 / 17.76 tok/s median, final 21.65 / 22.11 / 22.33; the 200-token greedy text is identical in all six runs. Steps, in order: shared-expert overlap with the id read-back (+5%), one-wave BF16 short rows (+2%), host `dt`/`ssm_a` (+9%), device gate scalars (+6.5%), batched WILLNEED for host-cache misses (+5.7%; measured as 21.0 -> 22.2). The profile after the last step: GPU busy 59% of a decode window under the tracer, the exact expert kernels (about 35% of kernel time, 45 GB/s per expert launch) and about 2,300 launches per token remain.
+
+**Not done / open (ranked by expected value):** (1) expert residency: about 0.6 tok/s per GiB of device expert tier, so the 12 GB cap is the biggest lever, and the adaptive tier under the host cache (+3-5% est.); (2) launch count: about 740 quantise launches per token (`quantize_q8_0` 438, `native_quantize_q8_1` 301) could share quantisations between matrices that read one activation; (3) staging the misses on parallel threads; (4) the `hc` down BF16 rows (2 per layer, 330 GB/s) and the indexer projections.
 
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
