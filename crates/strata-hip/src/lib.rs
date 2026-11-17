@@ -4789,6 +4789,25 @@ unsafe impl Send for Buffer {}
 // API guards by taking `&Buffer` (device memory is interior-mutable by design, and models serialize their calls).
 unsafe impl Sync for Buffer {}
 
+/// EXPERIMENT SUPPORT (temporary): whether the file `/tmp/strata-exp/<name>` exists, looked up at most every 50 ms per
+/// thread, so a benchmark can switch a change on and off inside one running server.
+#[allow(dead_code)]
+pub(crate) fn exp_flag(name: &str) -> bool {
+    thread_local! {
+        static CACHE: std::cell::RefCell<(std::time::Instant, std::collections::HashMap<String, bool>)> =
+            std::cell::RefCell::new((std::time::Instant::now(), std::collections::HashMap::new()));
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0.elapsed() > std::time::Duration::from_millis(50) {
+            c.0 = std::time::Instant::now();
+            c.1.clear();
+        }
+        *c.1.entry(name.to_owned())
+            .or_insert_with(|| std::path::Path::new("/tmp/strata-exp").join(name).exists())
+    })
+}
+
 /// A reusable asynchronous device-to-host fetch: a pinned landing buffer and an event. [`Self::begin`] queues the copy
 /// and records the event right behind it, [`Self::finish_i32`] waits for that event only, so work queued after `begin`
 /// (another matrix chain) keeps the device busy while the host reads the value and decides what to launch next.

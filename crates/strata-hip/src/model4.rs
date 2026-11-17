@@ -1628,11 +1628,14 @@ fn shared_expert(
         moe.sh_gate.matvec_rows(hip, None, hc_cur, a8, gate, n)?;
         moe.sh_up.matvec_rows(hip, None, hc_cur, a8, up, n)?;
     }
-    if n_sh.is_multiple_of(8) && (n * n_sh).is_multiple_of(32) {
+    let down_q8 = moe.sh_down.needs_q8_0_input();
+    if down_q8 && n_sh.is_multiple_of(8) && (n * n_sh).is_multiple_of(32) {
         hip.silu_mul_quant(gate, up, n * n_sh, q8d, q8s)?;
     } else {
         silu_mul_rows(hip, gate, up, n_sh, n)?;
-        hip.quantize_q8_0(gate, q8d, q8s, n * n_sh)?;
+        if down_q8 {
+            hip.quantize_q8_0(gate, q8d, q8s, n * n_sh)?;
+        }
     }
     moe.sh_down
         .matvec_rows(hip, None, gate, Some((q8d, q8s)), out.0, n)?;
@@ -2191,15 +2194,14 @@ fn hc_mix_rows(
     let b = Some((&c.q8b_d, &c.q8b_s));
     let r = Some((&c.q8c_d, &c.q8c_s));
     hip.hc_norm_rows(&c.res, &hc.norm, s.e, s.hc, eps, &c.xn, n)?;
-    hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
+    if hc.down.needs_q8_0_input() || hc.inject.as_ref().is_some_and(Mat::needs_q8_0_input) {
+        hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
+    }
     hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
-    if s.rank.is_multiple_of(32) {
+    if s.rank.is_multiple_of(32) && hc.up.needs_q8_0_input() {
         hip.silu_scale_quant(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32, &c.q8c_d, &c.q8c_s)?;
     } else {
         hip.silu_scale(&c.hc_lo, n * s.rank, 1.0 / s.hc as f32)?;
-        if s.rank.is_multiple_of(32) {
-            hip.quantize_q8_0(&c.hc_lo, &c.q8c_d, &c.q8c_s, n * s.rank)?;
-        }
     }
     hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
     hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
@@ -2379,7 +2381,21 @@ impl HipQwen4<'_> {
             }
             let layer = self.layers[il].as_ref().expect("device layer weights");
             hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n)?;
-            hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            // the Q8_0 copy of `hc_cur` is read only by matrices of the Q8_0 family that the native matvec does not take
+            let mixer_needs_a8 = match &layer.mixer {
+                Mixer4::Attn(a) => {
+                    [&a.q, &a.k, &a.v].iter().any(|m| m.needs_q8_0_input())
+                        || a.index.as_ref().is_some_and(|i| {
+                            i.k_proj.needs_q8_0_input() || i.q_proj.needs_q8_0_input()
+                        })
+                }
+                Mixer4::Linear(l) => [&l.qkv, &l.gate, &l.beta, &l.alpha]
+                    .iter()
+                    .any(|m| m.needs_q8_0_input()),
+            };
+            if mixer_needs_a8 {
+                hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            }
             let a8 = Some((&c.q8a_d, &c.q8a_s));
             let b8 = Some((&c.q8b_d, &c.q8b_s));
             match &layer.mixer {
@@ -2593,7 +2609,9 @@ impl HipQwen4<'_> {
                             n,
                         )?,
                     }
-                    hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim / 2)?;
+                    if a.o.needs_q8_0_input() {
+                        hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim / 2)?;
+                    }
                     a.o.matvec_rows(hip, None, &c.att, b8, &c.block, n)?;
                 }
                 Mixer4::Linear(l) => {
@@ -2670,14 +2688,28 @@ impl HipQwen4<'_> {
                         &c.normed,
                         n,
                     )?;
-                    hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * s.vdim)?;
+                    if l.out.needs_q8_0_input() {
+                        hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * s.vdim)?;
+                    }
                     l.out.matvec_rows(hip, None, &c.normed, b8, &c.block, n)?;
                 }
             }
             hip.hc_combine_rows(&c.res, &c.block, &c.hc_inject, s.e, s.hc, n)?;
             // the FFN half
             hc_mix_rows(hip, &layer.hc_ffn, c, s, hp.eps, n)?;
-            hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            if [
+                &layer.moe.router,
+                &layer.moe.gate,
+                &layer.moe.up,
+                &layer.moe.sh_gate,
+                &layer.moe.sh_up,
+                &layer.moe.sh_gate_inp,
+            ]
+            .iter()
+            .any(|m| m.needs_q8_0_input())
+            {
+                hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            }
             let a8 = Some((&c.q8a_d, &c.q8a_s));
             let b8 = Some((&c.q8b_d, &c.q8b_s));
             let moe = &layer.moe;

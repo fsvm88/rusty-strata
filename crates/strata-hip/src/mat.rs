@@ -1142,6 +1142,13 @@ impl Mat {
         )
     }
 
+    /// Whether a token-batched call on this matrix reads the Q8_0 quantisation of its input: a Q8_0-family kind that the native
+    /// fast matvec does not take (that one, and the float kinds, read the f32 activation). Conservative: `true` whenever the
+    /// quantised copy might be read.
+    pub(crate) fn needs_q8_0_input(&self) -> bool {
+        self.wants_q8_0() && !self.fast.as_ref().is_some_and(|f| f.plain.is_some())
+    }
+
     /// Whether the grouped expert launch ([`Self::matvec_grouped`]) can run this routed matrix: resident without a pointer table, in fast
     /// mode, of a kind with a grouped kernel and whole 32-blocks per row.
     pub(crate) fn grouped_ok(&self) -> bool {
