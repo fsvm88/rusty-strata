@@ -1133,7 +1133,26 @@ impl<'a> HipQwen4<'a> {
         let mut rest = tokens;
         while !rest.is_empty() {
             let cap = self.chunk.as_ref().map_or(1, |c| c.cap);
-            let take = rest.len().min(cap);
+            let mut take = rest.len().min(cap);
+            // end a chunk exactly at the narrowest indexer window, so the next one starts past it and runs the
+            // per-token selection as a whole chunk instead of one token at a time
+            if let Some((_, _, top_k)) = self.index_hp {
+                let narrowest = self
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        matches!(l.as_ref().map(|x| &x.mixer), Some(Mixer4::Attn(a)) if a.index.is_some())
+                    })
+                    .map(|(il, _)| top_k + self.ratios.get(il).copied().unwrap_or(0).max(1) - 1)
+                    .min();
+                if let Some(w) = narrowest
+                    && self.pos < w
+                    && self.pos + take > w
+                {
+                    take = w - self.pos;
+                }
+            }
             if take > 1 && self.chunk_ok(take) {
                 self.step_rows(&rest[..take], false)?;
                 rest = &rest[take..];
