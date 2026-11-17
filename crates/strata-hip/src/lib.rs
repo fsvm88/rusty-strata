@@ -4582,6 +4582,90 @@ unsafe impl Send for Buffer {}
 // API guards by taking `&Buffer` (device memory is interior-mutable by design, and models serialize their calls).
 unsafe impl Sync for Buffer {}
 
+/// A reusable asynchronous device-to-host fetch: a pinned landing buffer and an event. [`Self::begin`] queues the copy
+/// and records the event right behind it, [`Self::finish_i32`] waits for that event only, so work queued after `begin`
+/// (another matrix chain) keeps the device busy while the host reads the value and decides what to launch next.
+pub(crate) struct PinnedFetch {
+    host: Buffer,
+    ev: *mut std::os::raw::c_void,
+}
+
+// SAFETY: the event handle is only used through `&self` calls that HIP allows from any thread; the buffer is `Send`.
+unsafe impl Send for PinnedFetch {}
+// SAFETY: as above; `begin`/`finish_i32` are used by one request at a time (the model is behind a lock).
+unsafe impl Sync for PinnedFetch {}
+
+impl PinnedFetch {
+    /// A fetch of up to `bytes` bytes.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the pinned allocation or the event fails.
+    pub(crate) fn new(hip: &Hip, bytes: usize) -> Result<Self, HipError> {
+        let host = hip.buffer_host(&vec![0u8; bytes.max(4)])?;
+        let mut ev: *mut std::os::raw::c_void = std::ptr::null_mut();
+        // SAFETY: `ev` is a valid out pointer.
+        check("event create", unsafe {
+            ffi::strata_hip_event_create(&mut ev)
+        })?;
+        Ok(Self { host, ev })
+    }
+
+    /// Queues the copy of the first `bytes` bytes of `src` and the event behind it.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `bytes` exceeds either buffer; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn begin(&self, hip: &Hip, src: &Buffer, bytes: usize) -> Result<(), HipError> {
+        if bytes > src.bytes || bytes > self.host.bytes {
+            return Err(HipError::Invalid(format!(
+                "fetch of {bytes} bytes from a {}-byte buffer into a {}-byte landing buffer",
+                src.bytes, self.host.bytes
+            )));
+        }
+        // SAFETY: both ranges are inside their allocations (checked above); the landing buffer outlives the copy
+        // because `finish_i32` waits for the event before the next `begin` and `Drop` waits too.
+        check("fetch d2h", unsafe {
+            ffi::strata_hip_memcpy_d2h(self.host.ptr, src.ptr, bytes, hip.stream)
+        })?;
+        // SAFETY: the event is live until drop.
+        check("fetch event", unsafe {
+            ffi::strata_hip_event_record(self.ev, hip.stream)
+        })
+    }
+
+    /// Waits for the event of the last [`Self::begin`] and returns its first `n` values as i32.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` values do not fit; [`HipError::Hip`] when the wait fails.
+    pub(crate) fn finish_i32(&self, n: usize) -> Result<Vec<i32>, HipError> {
+        if n * 4 > self.host.bytes {
+            return Err(HipError::Invalid(format!(
+                "{n} values from a {}-byte landing buffer",
+                self.host.bytes
+            )));
+        }
+        // SAFETY: the event is live until drop.
+        check("fetch wait", unsafe { ffi::strata_hip_event_sync(self.ev) })?;
+        // SAFETY: the copy is complete (the event fired) and the landing buffer holds at least `n * 4` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(self.host.ptr.cast::<u8>(), n * 4) };
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect())
+    }
+}
+
+impl Drop for PinnedFetch {
+    fn drop(&mut self) {
+        // SAFETY: the event was created in `new`; waiting first makes sure no queued copy still targets the buffer.
+        unsafe {
+            let _ = ffi::strata_hip_event_sync(self.ev);
+            let _ = ffi::strata_hip_event_destroy(self.ev);
+        }
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         count_buffer(-1);
@@ -4692,6 +4776,82 @@ mod tests {
         let b = f32_buffer_of(&hip, &[1.5, -2.25, 0.0, 7.0]).expect("upload");
         let got = hip.download_f32(&b, 4).expect("download");
         assert_eq!(got, vec![1.5, -2.25, 0.0, 7.0]);
+    }
+
+    /// The fast BF16 matvec's arithmetic, on the host: thread `t` of a 128-thread row sums the 16-byte groups `t`,
+    /// `t + 128`, ... (eight fmas each, the activation rounded to BF16), each wave of 32 is reduced by the XOR tree, and the
+    /// four wave sums are added `(w0 + w1) + (w2 + w3)`. The one-wave-per-row kernel for short rows must give these bits.
+    fn bf16_fast_row_reference(w: &[u16], x: &[f32]) -> f32 {
+        let n8 = x.len() / 8;
+        let bf = |b: u16| f32::from_bits(u32::from(b) << 16);
+        let mut per_thread = [0.0f32; 128];
+        for (t, acc) in per_thread.iter_mut().enumerate() {
+            let mut i = t;
+            while i < n8 {
+                for k in 0..8 {
+                    let xv = bf(strata_gguf::f32_to_bf16(x[i * 8 + k]));
+                    *acc = bf(w[i * 8 + k]).mul_add(xv, *acc);
+                }
+                i += 128;
+            }
+        }
+        let wave = |lanes: &[f32]| {
+            let mut v = lanes.to_vec();
+            for off in [16usize, 8, 4, 2, 1] {
+                v = (0..32).map(|l| v[l] + v[l ^ off]).collect();
+            }
+            v[0]
+        };
+        let w: Vec<f32> = per_thread.chunks(32).map(wave).collect();
+        (w[0] + w[1]) + (w[2] + w[3])
+    }
+
+    #[test]
+    fn the_fast_bf16_matvec_keeps_its_reduction_order_for_short_and_long_rows() {
+        let Some(hip) = hip() else { return };
+        let mut s = 0x9E37_79B9u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        // short rows (one wave per row: groups of 8 up to 128 per row, n_out not a multiple of the 4 rows per block) and
+        // rows past the limit (the 128-thread kernel), two activation rows each
+        for (n_in, n_out, rows) in [
+            (96usize, 5usize, 2usize),
+            (320, 41, 2),
+            (1024, 9, 2),
+            (1032, 3, 2),
+            (2560, 7, 1),
+        ] {
+            let w: Vec<u16> = (0..n_in * n_out)
+                .map(|_| strata_gguf::f32_to_bf16(next() * 0.2))
+                .collect();
+            let x: Vec<f32> = (0..n_in * rows).map(|_| next() * 3.0).collect();
+            let wb = hip
+                .buffer(&w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
+                .expect("w");
+            let xb = f32_buffer_of(&hip, &x).expect("x");
+            let yb = f32_buffer(&hip, n_out * rows).expect("y");
+            hip.matvec_half_fast_rows(GgmlType::Bf16, &wb, &xb, &yb, n_in, n_out, rows)
+                .expect("launch");
+            let got = hip.download_f32(&yb, n_out * rows).expect("y");
+            for r in 0..rows {
+                for o in 0..n_out {
+                    let want = bf16_fast_row_reference(
+                        &w[o * n_in..(o + 1) * n_in],
+                        &x[r * n_in..(r + 1) * n_in],
+                    );
+                    assert_eq!(
+                        got[r * n_out + o].to_bits(),
+                        want.to_bits(),
+                        "n_in {n_in} n_out {n_out} row {r} out {o}: {} vs {want}",
+                        got[r * n_out + o]
+                    );
+                }
+            }
+        }
     }
 
     #[test]

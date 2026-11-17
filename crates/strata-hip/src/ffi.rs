@@ -52,6 +52,10 @@ unsafe extern "C" {
         bytes: usize,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_event_create(ev: *mut *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_event_record(ev: *mut c_void, stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_event_sync(ev: *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_event_destroy(ev: *mut c_void) -> c_int;
 
     pub(crate) fn strata_hip_q8_1_bytes(n_in: c_int, ncols: c_int) -> usize;
     pub(crate) fn strata_hip_mmvq_f32(

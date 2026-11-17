@@ -1570,6 +1570,29 @@ fn hc_mix(hip: &Hip, hc: &Hc4, w: &mut Work4, s: &Shape4, eps: f32) -> Result<()
     Ok(())
 }
 
+/// The shared expert of `n` token rows into the given scratch: `out.0` is its FFN output, `out.1` the gate scalar the
+/// caller applies with `axpy_silu_gate`. `bufs` is (gate, up, Q8_0 scratch of the inner activation).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn shared_expert(
+    hip: &Hip,
+    moe: &Moe35,
+    hc_cur: &Buffer,
+    a8: Option<(&Buffer, &Buffer)>,
+    bufs: (&Buffer, &Buffer, (&Buffer, &Buffer)),
+    out: (&Buffer, &Buffer),
+    n_sh: usize,
+    n: usize,
+) -> Result<(), HipError> {
+    let (gate, up, (q8d, q8s)) = bufs;
+    moe.sh_gate.matvec_rows(hip, None, hc_cur, a8, gate, n)?;
+    moe.sh_up.matvec_rows(hip, None, hc_cur, a8, up, n)?;
+    silu_mul_rows(hip, gate, up, n_sh, n)?;
+    hip.quantize_q8_0(gate, q8d, q8s, n * n_sh)?;
+    moe.sh_down
+        .matvec_rows(hip, None, gate, Some((q8d, q8s)), out.0, n)?;
+    moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
+}
+
 /// The MoE half, duplicated from `model35`'s shape (the work buffers are structurally identical).
 #[allow(clippy::too_many_arguments)]
 fn moe4(
@@ -1999,6 +2022,15 @@ struct Chunk4 {
     q8b_s: Buffer,
     q8c_d: Buffer,
     q8c_s: Buffer,
+    /// The shared expert's own scratch for the one-token overlap (it runs while the host reads the routed ids back).
+    sgate: Buffer,
+    sup: Buffer,
+    stmp: Buffer,
+    sscalar: Buffer,
+    q8s_d: Buffer,
+    q8s_s: Buffer,
+    /// The routed ids' asynchronous read-back.
+    fetch: crate::PinnedFetch,
     /// The grouped expert launch (ADR 0034): the pairs sorted by expert, the tile table and its count, the Q8_1 rows of the token and pair
     /// activations.
     perm: Buffer,
@@ -2077,6 +2109,13 @@ impl Chunk4 {
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
             q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
+            sgate: f(s.ff)?,
+            sup: f(s.ff)?,
+            stmp: f(s.e)?,
+            sscalar: f(1)?,
+            q8s_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
+            q8s_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
+            fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
             q8c_d: hip.alloc(s.rank.div_ceil(32) * 2 * cap.max(s.used))?,
             q8c_s: hip.alloc(s.rank.div_ceil(32) * 32 * cap.max(s.used))?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
@@ -2448,7 +2487,23 @@ impl HipQwen4<'_> {
             }
             // Q5: the host LRU stages every selected expert that is not device-resident; the ids have to come back
             // once per layer for the cache to know what to load.
-            let host_ids = if hip.host_expert_cache_enabled() {
+            // one token on the host cache: the ids come back through an event so the shared expert (independent of
+            // them) runs on the device while the host stages the routed experts and queues their launches
+            let overlap = n == 1 && s.used <= CHUNK_ROWS && hip.host_expert_cache_enabled();
+            let host_ids = if overlap {
+                c.fetch.begin(hip, &c.ids, s.used * 4)?;
+                shared_expert(
+                    hip,
+                    moe,
+                    &c.hc_cur,
+                    a8,
+                    (&c.sgate, &c.sup, (&c.q8s_d, &c.q8s_s)),
+                    (&c.stmp, &c.sscalar),
+                    hp.n_sh,
+                    n,
+                )?;
+                Some(c.fetch.finish_i32(s.used)?)
+            } else if hip.host_expert_cache_enabled() {
                 Some(hip.download_i32(&c.ids, n * s.used)?)
             } else {
                 None
@@ -2515,16 +2570,23 @@ impl HipQwen4<'_> {
                     hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
                 }
             }
-            moe.sh_gate
-                .matvec_rows(hip, None, &c.hc_cur, a8, &c.gate, n)?;
-            moe.sh_up.matvec_rows(hip, None, &c.hc_cur, a8, &c.up, n)?;
-            silu_mul_rows(hip, &c.gate, &c.up, hp.n_sh, n)?;
-            hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_sh)?;
-            moe.sh_down.matvec_rows(hip, None, &c.gate, b8, &c.tmp, n)?;
-            moe.sh_gate_inp
-                .matvec_rows(hip, None, &c.hc_cur, a8, &c.scalar, n)?;
             // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
-            hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
+            if overlap {
+                // already computed while the ids came back
+                hip.axpy_silu_gate(&c.ffn, &c.stmp, &c.sscalar, s.e, n)?;
+            } else {
+                shared_expert(
+                    hip,
+                    moe,
+                    &c.hc_cur,
+                    a8,
+                    (&c.gate, &c.up, (&c.q8b_d, &c.q8b_s)),
+                    (&c.tmp, &c.scalar),
+                    hp.n_sh,
+                    n,
+                )?;
+                hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
+            }
             hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
             // Q5 prefetch: while this layer's kernels run, stage the next layer's experts from the previous token's
             // routing (the best prediction available). The current layer's ids are the keep set, so a wrong

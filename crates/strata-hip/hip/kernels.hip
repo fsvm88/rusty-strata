@@ -4602,6 +4602,27 @@ int strata_hip_memcpy_d2h(void* dst, const void* src, size_t bytes, void* stream
     return int(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, reinterpret_cast<hipStream_t>(stream)));
 }
 
+// Events for a partial wait: the host waits for one point in the stream, not for everything queued behind it.
+int strata_hip_event_create(void** ev) {
+    STRATA_REQUIRE(ev != nullptr, val::kNull);
+    return int(hipEventCreateWithFlags(reinterpret_cast<hipEvent_t*>(ev), hipEventDisableTiming));
+}
+
+int strata_hip_event_record(void* ev, void* stream) {
+    STRATA_REQUIRE(ev != nullptr, val::kNull);
+    return int(hipEventRecord(reinterpret_cast<hipEvent_t>(ev), reinterpret_cast<hipStream_t>(stream)));
+}
+
+int strata_hip_event_sync(void* ev) {
+    STRATA_REQUIRE(ev != nullptr, val::kNull);
+    return int(hipEventSynchronize(reinterpret_cast<hipEvent_t>(ev)));
+}
+
+int strata_hip_event_destroy(void* ev) {
+    STRATA_REQUIRE(ev != nullptr, val::kNull);
+    return int(hipEventDestroy(reinterpret_cast<hipEvent_t>(ev)));
+}
+
 int strata_hip_memcpy_d2d(void* dst, const void* src, size_t bytes, void* stream) {
     STRATA_REQUIRE(bytes == 0 || (dst != nullptr && src != nullptr), val::kNull);
     return int(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, reinterpret_cast<hipStream_t>(stream)));
@@ -4979,6 +5000,50 @@ __global__ void k_matvec_bf16_fast_u4(const uint4* __restrict__ w, const float* 
     }
 }
 
+// One wave per row, four rows per block, for BF16 rows of at most 128 16-byte groups (`n_in` <= 1024, a multiple of 8).
+// The 128-thread kernel above gives a short row to the first threads only (one group each, the other threads idle), so a
+// 640-byte row (the `hc` up projection) paid a whole block. Here lane `l` of the row's wave computes the groups `l`, `l + 32`,
+// `l + 64`, `l + 96` the way threads `l`, `l + 32`, ... do there (each from a zero start, the same eight fmas), and the four
+// wave sums are added in the same tree, so the result is bit-identical to `k_matvec_bf16_fast_u4`.
+__device__ __forceinline__ float bf16_dot8(const uint4 a, const float* __restrict__ xr, int base) {
+    float s = 0.0f;
+    const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+    s = fmaf(bf16_to_f32(uint16_t(v0 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 0])), s);
+    s = fmaf(bf16_to_f32(uint16_t(v0 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 1])), s);
+    s = fmaf(bf16_to_f32(uint16_t(v1 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 2])), s);
+    s = fmaf(bf16_to_f32(uint16_t(v1 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 3])), s);
+    s = fmaf(bf16_to_f32(uint16_t(v2 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 4])), s);
+    s = fmaf(bf16_to_f32(uint16_t(v2 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 5])), s);
+    s = fmaf(bf16_to_f32(uint16_t(v3 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 6])), s);
+    s = fmaf(bf16_to_f32(uint16_t(v3 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 7])), s);
+    return s;
+}
+
+__global__ void k_matvec_bf16_fast_short(const uint4* __restrict__ w, const float* __restrict__ x_all,
+                                         float* __restrict__ y_all, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int r = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (r >= n_out) {
+        return;
+    }
+    const int n8 = n_in >> 3;
+    const uint4* wr = w + size_t(r) * size_t(n8);
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    float p[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = lane + 32 * k;
+        p[k] = 0.0f;
+        if (i < n8) {
+            p[k] = bf16_dot8(wr[i], xr, i << 3);
+        }
+    }
+    const float s0 = wave32_sum(p[0]), s1 = wave32_sum(p[1]), s2 = wave32_sum(p[2]), s3 = wave32_sum(p[3]);
+    if (lane == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (s0 + s1) + (s2 + s3);
+    }
+}
+
 __global__ void k_matvec_f16_fast_u4(const uint4* __restrict__ w, const float* __restrict__ x_all,
                                      float* __restrict__ y_all, int n_in, int n_out) {
     __shared__ float wave_part[4];
@@ -5142,7 +5207,10 @@ int strata_hip_matvec_bf16_fast_rows(const uint16_t* w, const float* x, float* y
                                      void* stream) {
     STRATA_REQUIRE(w != nullptr && x != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
-    if (n_in % 8 == 0) {
+    if (n_in % 8 == 0 && n_in <= 1024) {
+        k_matvec_bf16_fast_short<<<dim3((n_out + 3) / 4, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+            reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
+    } else if (n_in % 8 == 0) {
         k_matvec_bf16_fast_u4<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
             reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
     } else {

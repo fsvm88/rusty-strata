@@ -69,6 +69,10 @@ Sensitivity of decode to the device expert tier (same binary, IQ3_S, KV Q8, 8k, 
 
 Net result of the pass so far: no engine change kept; every measured candidate was within +-0.5% of the baseline median or worse (items 1, 3, 4).
 
+## Kept changes (ADR 0043)
+
+After the advisor review of the first pass (the GPU was idle about 40% of the profiled window), two changes were kept; both are bit-identical (same greedy text) and the full A/B is in ADR 0043: the **shared expert now runs while the routed ids come back** (pinned read-back + event, host cache on, one token), and a **one-wave-per-row BF16 matvec for rows up to 1024 inputs** (`hc` up 47.3 -> 21.5 us in a microbenchmark). Interleaved A/B on IQ3_S KV Q8: base 16.91 / 17.63, overlap 18.31 / 18.01, overlap + BF16 18.56 / 18.39 tok/s. The earlier "PCIe-bound, nothing left" reading above was too strong: the kernels read at PCIe-like rates for host-resident experts, but a large part of the wall time was launch gaps and the per-layer sync.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
