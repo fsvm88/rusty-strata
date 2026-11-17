@@ -750,6 +750,18 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_hc_combine_norm_rows(
+        res: *mut f32,
+        block_out: *const f32,
+        inject: *const f32,
+        norm: *const f32,
+        e: c_int,
+        h: c_int,
+        eps: f32,
+        xn: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_hc_sum_rows(
         xn: *const f32,
         gate: *const f32,

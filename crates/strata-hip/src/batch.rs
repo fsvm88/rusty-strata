@@ -1439,6 +1439,52 @@ impl Hip {
         })
     }
 
+    /// [`Self::hc_combine_rows`] and then [`Self::hc_norm_rows`] on the updated `res`, in one launch: `res` and `xn` equal the
+    /// two launches' results bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small for `rows` token rows; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm_rows(
+        &self,
+        res: &Buffer,
+        block_out: &Buffer,
+        inject: &Buffer,
+        norm: &Buffer,
+        e: usize,
+        h: usize,
+        eps: f32,
+        xn: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        let stream_vals = h.saturating_mul(e).saturating_mul(rows);
+        if !crate::f32_fits(0, stream_vals, res.bytes)
+            || !crate::f32_fits(0, stream_vals, xn.bytes)
+            || !crate::f32_fits(0, e.saturating_mul(rows), block_out.bytes)
+            || !crate::f32_fits(0, h.saturating_mul(rows), inject.bytes)
+            || !crate::f32_fits(0, h.saturating_mul(e), norm.bytes)
+        {
+            return Err(HipError::Invalid(
+                "hc combine+norm: a buffer is smaller than its rows".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its rows.
+        check("hc_combine_norm_rows", unsafe {
+            ffi::strata_hip_hc_combine_norm_rows(
+                res.ptr.cast(),
+                block_out.ptr.cast(),
+                inject.ptr.cast(),
+                norm.ptr.cast(),
+                e as i32,
+                h as i32,
+                eps,
+                xn.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The write-back of a block's output into the streams of `rows` token rows.
     ///
     /// # Errors

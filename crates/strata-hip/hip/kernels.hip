@@ -1376,6 +1376,42 @@ __global__ void k_hc_norm(const float* res, const float* norm, int e, int h, flo
     }
 }
 
+// `k_hc_combine` followed by `k_hc_norm` for the same stream block: stream `c` of the token row is updated
+// (`res += block_out * w_c`) and normalised by one 256-thread block. The combine is elementwise, so each thread
+// updates, stores and then squares exactly the values the unfused norm would read; the reduction and the output loop are
+// `k_hc_norm`'s, so `res` and `xn` equal the two launches' bit for bit.
+__global__ void k_hc_combine_norm(float* res_all, const float* block_all, const float* inject_all, const float* norm, int e,
+                                  int h, float eps, float* xn) {
+    __shared__ double red[256];
+    const int c = blockIdx.x;
+    const int t = threadIdx.x;
+    const size_t row = size_t(blockIdx.y) * size_t(h) * size_t(e);
+    float* src = res_all + row + size_t(c) * size_t(e);
+    float* dst = xn + row + size_t(c) * size_t(e);
+    const float* block_out = block_all + size_t(blockIdx.y) * size_t(e);
+    const float* inject = inject_all + size_t(blockIdx.y) * size_t(h);
+    const float w = fmul(sigmoid_libm(fmul(inject[c], 1.0f / float(h))), 2.0f);
+    double sum = 0.0;
+    for (int i = t; i < e; i += blockDim.x) {
+        const float r = fadd(src[i], fmul(block_out[i], w));
+        src[i] = r;
+        sum += double(fmul(r, r));
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int sh = 128; sh > 0; sh >>= 1) {
+        if (t < sh) {
+            red[t] += red[t + sh];
+        }
+        __syncthreads();
+    }
+    const float mean = float(red[0] / double(e));
+    const float s = 1.0f / sqrtf(fadd(mean, eps));
+    for (int i = t; i < e; i += blockDim.x) {
+        dst[i] = fmul(fmul(src[i], s), norm[size_t(c) * size_t(e) + size_t(i)]);
+    }
+}
+
 __global__ void k_silu_scale(float* x, int n, float scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -5928,6 +5964,16 @@ int strata_hip_hc_norm_rows(const float* res, const float* norm, int e, int h, f
     STRATA_REQUIRE(res != nullptr && norm != nullptr && xn != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(e) && val::positive(h) && val::positive(rows), val::kPositive);
     k_hc_norm<<<dim3(h, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(res, norm, e, h, eps, xn);
+    return int(hipGetLastError());
+}
+
+int strata_hip_hc_combine_norm_rows(float* res, const float* block_out, const float* inject, const float* norm, int e, int h,
+                                    float eps, float* xn, int rows, void* stream) {
+    STRATA_REQUIRE(res != nullptr && block_out != nullptr && inject != nullptr && norm != nullptr && xn != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(e) && val::positive(h) && val::positive(rows), val::kPositive);
+    STRATA_REQUIRE(val::product_fits(e, h), val::kOverflow);
+    k_hc_combine_norm<<<dim3(h, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(res, block_out, inject, norm, e, h,
+                                                                                       eps, xn);
     return int(hipGetLastError());
 }
 

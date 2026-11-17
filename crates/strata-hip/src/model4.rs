@@ -2071,6 +2071,9 @@ struct Chunk4 {
     q8b_s: Buffer,
     q8c_d: Buffer,
     q8c_s: Buffer,
+    /// One Q8_K row of the expert input, shared by the routed gate and up launches.
+    q8k_d: Buffer,
+    q8k_s: Buffer,
     /// The shared expert's own scratch for the one-token overlap (it runs while the host reads the routed ids back).
     sgate: Buffer,
     sup: Buffer,
@@ -2158,6 +2161,8 @@ impl Chunk4 {
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
             q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
+            q8k_d: hip.alloc((s.e.div_ceil(256) * 4).max(4))?,
+            q8k_s: hip.alloc(s.e.next_multiple_of(256))?,
             sgate: f(s.ff)?,
             sup: f(s.ff)?,
             stmp: f(s.e)?,
@@ -2190,10 +2195,17 @@ fn hc_mix_rows(
     s: &Shape4,
     eps: f32,
     n: usize,
+    combine: Option<(&Buffer, &Buffer)>,
 ) -> Result<(), HipError> {
     let b = Some((&c.q8b_d, &c.q8b_s));
     let r = Some((&c.q8c_d, &c.q8c_s));
-    hip.hc_norm_rows(&c.res, &hc.norm, s.e, s.hc, eps, &c.xn, n)?;
+    match combine {
+        // the previous block's write-back into the streams, fused with the norm that follows it
+        Some((block, inject)) => {
+            hip.hc_combine_norm_rows(&c.res, block, inject, &hc.norm, s.e, s.hc, eps, &c.xn, n)?
+        }
+        None => hip.hc_norm_rows(&c.res, &hc.norm, s.e, s.hc, eps, &c.xn, n)?,
+    }
     if hc.down.needs_q8_0_input() || hc.inject.as_ref().is_some_and(Mat::needs_q8_0_input) {
         hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
     }
@@ -2326,6 +2338,7 @@ impl HipQwen4<'_> {
             }
             self.cpu.advance(&mut view, token);
         }
+        let mut carry = false;
         for il in 0..hp.n_layer {
             if let (Some(ple), Some(hist), Some(ph)) = (&self.ple, &self.ple_hist, &self.ple_hp)
                 && ph.layer == il
@@ -2380,7 +2393,10 @@ impl HipQwen4<'_> {
                 hip.ple_add(&c.res, &c.ple_gated, &c.ple_conv, n * s.hc * s.e)?;
             }
             let layer = self.layers[il].as_ref().expect("device layer weights");
-            hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n)?;
+            // the previous layer's write-back was left for this norm when no PLE step sits between them
+            let carried = std::mem::take(&mut carry);
+            let prev = carried.then_some((&c.ffn, &c.hc_inject));
+            hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n, prev)?;
             // the Q8_0 copy of `hc_cur` is read only by matrices of the Q8_0 family that the native matvec does not take
             let mixer_needs_a8 = match &layer.mixer {
                 Mixer4::Attn(a) => {
@@ -2694,9 +2710,16 @@ impl HipQwen4<'_> {
                     l.out.matvec_rows(hip, None, &c.normed, b8, &c.block, n)?;
                 }
             }
-            hip.hc_combine_rows(&c.res, &c.block, &c.hc_inject, s.e, s.hc, n)?;
-            // the FFN half
-            hc_mix_rows(hip, &layer.hc_ffn, c, s, hp.eps, n)?;
+            // the FFN half: the attention block's write-back and the norm in one launch
+            hc_mix_rows(
+                hip,
+                &layer.hc_ffn,
+                c,
+                s,
+                hp.eps,
+                n,
+                Some((&c.block, &c.hc_inject)),
+            )?;
             if [
                 &layer.moe.router,
                 &layer.moe.gate,
@@ -2778,10 +2801,18 @@ impl HipQwen4<'_> {
             } else if n == 1 && s.used <= CHUNK_ROWS {
                 // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
                 // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
+                // both read the same input: one Q8_K quantisation for the pair when they take that form
+                let q8k = if moe.gate.wants_q8_k() && moe.up.wants_q8_k() && s.e.is_multiple_of(256)
+                {
+                    hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
+                    Some((&c.q8k_d, &c.q8k_s))
+                } else {
+                    None
+                };
                 moe.gate
-                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, None, &c.pgate, s.used)?;
+                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pgate, s.used)?;
                 moe.up
-                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, None, &c.pup, s.used)?;
+                    .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pup, s.used)?;
                 if moe.down.wants_q8_0()
                     && hp.n_ff.is_multiple_of(8)
                     && (s.used * hp.n_ff).is_multiple_of(32)
@@ -2835,7 +2866,13 @@ impl HipQwen4<'_> {
                 )?;
                 hip.axpy_silu_gate(&c.ffn, &c.tmp, &c.scalar, s.e, n)?;
             }
-            hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
+            let next_has_ple =
+                self.ple.is_some() && self.ple_hp.as_ref().is_some_and(|ph| ph.layer == il + 1);
+            if il + 1 < hp.n_layer && !next_has_ple {
+                carry = true;
+            } else {
+                hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
+            }
             // Q5 prefetch: while this layer's kernels run, stage the next layer's experts from the previous token's
             // routing (the best prediction available). The current layer's ids are the keep set, so a wrong
             // prediction cannot evict what is in flight.
@@ -2871,7 +2908,7 @@ impl HipQwen4<'_> {
                 )));
             }
             let c = self.chunk.as_ref().expect("checked");
-            hc_mix_rows(hip, &self.head_hc, c, s, hp.eps, n)?;
+            hc_mix_rows(hip, &self.head_hc, c, s, hp.eps, n, None)?;
             hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             let a8 = Some((&c.q8a_d, &c.q8a_s));
             self.output

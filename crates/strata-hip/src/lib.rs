@@ -5264,6 +5264,40 @@ mod tests {
     }
 
     #[test]
+    fn the_fused_hc_combine_norm_equals_the_two_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        let (e, h, rows) = (320usize, 4usize, 3usize);
+        let b = |seed: u32, n: usize, scale: f32| {
+            f32_buffer_of(&hip, &rand_floats(seed, n, scale)).expect("upload")
+        };
+        let (res_a, res_b) = (b(21, rows * h * e, 3.0), b(21, rows * h * e, 3.0));
+        let (blk, inj, norm) = (
+            b(22, rows * e, 2.0),
+            b(23, rows * h, 4.0),
+            b(24, h * e, 1.5),
+        );
+        let (xn_a, xn_b) = (
+            f32_buffer(&hip, rows * h * e).expect("xn a"),
+            f32_buffer(&hip, rows * h * e).expect("xn b"),
+        );
+        hip.hc_combine_rows(&res_a, &blk, &inj, e, h, rows)
+            .expect("combine");
+        hip.hc_norm_rows(&res_a, &norm, e, h, 1e-6, &xn_a, rows)
+            .expect("norm");
+        hip.hc_combine_norm_rows(&res_b, &blk, &inj, &norm, e, h, 1e-6, &xn_b, rows)
+            .expect("fused");
+        let n = rows * h * e * 4;
+        assert_eq!(
+            hip.download(&res_a, n).expect("res a"),
+            hip.download(&res_b, n).expect("res b")
+        );
+        assert_eq!(
+            hip.download(&xn_a, n).expect("xn a"),
+            hip.download(&xn_b, n).expect("xn b")
+        );
+    }
+
+    #[test]
     fn the_exact_f32_matvec_matches_the_dot_order() {
         let Some(hip) = hip() else { return };
         // deterministic pseudo-random values
