@@ -1243,6 +1243,41 @@ impl Mat {
         hip.matvec_bf16_silu_fast_rows(&self.buf, x, y, self.cols, self.rows, ntok, scale)
     }
 
+    /// Whether [`Self::matvec_rows_pair_bf16`] takes `self` and `other`: plain BF16 matrices of one shape on the float fast path.
+    pub(crate) fn pair_bf16_ok(&self, other: &Mat) -> bool {
+        self.silu_epilogue_ok()
+            && other.silu_epilogue_ok()
+            && self.cols == other.cols
+            && self.rows == other.rows
+    }
+
+    /// `self` and `other` on the same activation rows in one launch (equal to two [`Self::matvec_rows`] calls).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the pair does not qualify; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn matvec_rows_pair_bf16(
+        &self,
+        other: &Mat,
+        hip: &Hip,
+        x: &Buffer,
+        (y, y_other): (&Buffer, &Buffer),
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        if !self.pair_bf16_ok(other) {
+            return Err(HipError::Invalid(
+                "the matrices do not form a plain BF16 pair of one shape".into(),
+            ));
+        }
+        hip.matvec_bf16_pair_rows(
+            (&self.buf, &other.buf),
+            x,
+            (y, y_other),
+            self.cols,
+            self.rows,
+            ntok,
+        )
+    }
+
     /// Whether a one-token call can run on a Q8_1 row quantised once for several matrices: a plain device matrix on the
     /// native matvec (see [`Self::matvec_pre_q81`]).
     pub(crate) fn fast_q81_ok(&self) -> bool {

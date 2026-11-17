@@ -859,6 +859,7 @@ unsafe extern "C" {
         n: c_int,
         stream: HipStream,
     ) -> c_int;
+    #[allow(dead_code)]
     pub(crate) fn strata_hip_gdn_gates(
         braw: *const f32,
         araw: *const f32,
@@ -895,6 +896,34 @@ unsafe extern "C" {
         rows: c_int,
         nscale: c_int,
         scale: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_matvec_bf16_pair_rows(
+        w1: *const u16,
+        w2: *const u16,
+        x: *const f32,
+        y1: *mut f32,
+        y2: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_conv_gates(
+        state: *mut f32,
+        qkv: *const f32,
+        cw: *const f32,
+        conv_out: *mut f32,
+        channels: c_int,
+        kernel: c_int,
+        rows: c_int,
+        braw: *const f32,
+        araw: *const f32,
+        dt: *const f32,
+        a: *const f32,
+        beta: *mut f32,
+        g: *mut f32,
+        nv: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_fill_zero(a: *mut f32, n: c_int, stream: HipStream) -> c_int;

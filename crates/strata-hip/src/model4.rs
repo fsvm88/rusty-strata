@@ -2671,31 +2671,37 @@ impl HipQwen4<'_> {
                         l.qkv.matvec_rows(hip, None, &c.hc_cur, a8, &c.qkv, n)?;
                         l.gate.matvec_rows(hip, None, &c.hc_cur, a8, &c.z, n)?;
                     }
-                    l.beta
-                        .matvec_rows(hip, None, &c.hc_cur, a8, &c.beta_raw, n)?;
-                    l.alpha
-                        .matvec_rows(hip, None, &c.hc_cur, a8, &c.alpha_raw, n)?;
+                    if l.beta.pair_bf16_ok(&l.alpha) {
+                        l.beta.matvec_rows_pair_bf16(
+                            &l.alpha,
+                            hip,
+                            &c.hc_cur,
+                            (&c.beta_raw, &c.alpha_raw),
+                            n,
+                        )?;
+                    } else {
+                        l.beta
+                            .matvec_rows(hip, None, &c.hc_cur, a8, &c.beta_raw, n)?;
+                        l.alpha
+                            .matvec_rows(hip, None, &c.hc_cur, a8, &c.alpha_raw, n)?;
+                    }
                     let nv = hp.n_v;
-                    hip.gdn_gates_rows(
-                        &c.beta_raw,
-                        &c.alpha_raw,
-                        &l.dt_dev,
-                        &l.a_dev,
-                        &c.beta,
-                        &c.g,
-                        nv,
-                        n,
-                    )?;
                     let State4::Linear(st) = self.states[il].as_ref().expect("linear state") else {
                         return Err(HipError::Invalid("linear state kind".into()));
                     };
-                    hip.gdn_conv_rows(
-                        &st.conv,
-                        &c.qkv,
-                        &l.conv_w,
-                        &c.conv_out,
-                        s.conv_dim,
-                        hp.conv_kernel,
+                    // the conv (reads `qkv`) and the gate scalars (read `beta`/`alpha`) are independent: one launch
+                    hip.gdn_conv_gates_rows(
+                        (&st.conv, &c.qkv, &l.conv_w, &c.conv_out),
+                        (s.conv_dim, hp.conv_kernel),
+                        (
+                            &c.beta_raw,
+                            &c.alpha_raw,
+                            &l.dt_dev,
+                            &l.a_dev,
+                            &c.beta,
+                            &c.g,
+                        ),
+                        nv,
                         n,
                     )?;
                     let key = hp.n_k * hp.ssm_head;

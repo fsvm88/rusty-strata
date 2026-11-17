@@ -38,6 +38,8 @@ Status: accepted (user goal: work the qwen4exp speed queue until nothing is left
 
 16. **`hc_sum` and the `hc` inject projection in one launch** (`k_hc_sum_inject`, one token row): they are independent and both read `xn`; blocks `0 .. ceil(e/256)-1` run the sum and the next `n_out` blocks one BF16 matvec row each with the 128-thread kernel's arithmetic, so both outputs are bit-identical (unit test). Paired, 20 cycles: +0.88% +- 0.60%, text identical.
 
+17. **The delta-net `beta`/`alpha` BF16 matvecs as one launch, and the conv with the gate scalars as one launch** (`k_matvec_bf16_fast_u4_pair`, `k_gdn_conv_gates`; bitwise unit tests). Paired, 16 cycles: each alone about 0 (-0.24% +- 0.88%, -0.04% +- 0.49%), both +0.80% +- 0.28%, text identical. A null run with four identical conditions (no flags) read the non-first arms 0.35-0.98% *slower* than the first, so the ordering bias works against the tested arm and these gains are conservative.
+
 Method note (user direction): sub-noise changes must be judged as a stack, and a single-server paired measurement (a file-toggled switch flipped between short benches, rotated order, 16-20 cycles; standard error 0.3-0.8%) resolves 1% where fresh-server A/B (+-1% run to run) cannot. Of the changes that this method kept, the unused-quantise guard (item 12) was worth +7.5%, which separate A/B runs had missed because each of its parts looked like +0.5%.
 
 ## Latest head-to-head (after items 11-16)

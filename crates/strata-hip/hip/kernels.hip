@@ -5348,6 +5348,43 @@ __global__ void k_hc_sum_inject(const float* xn, const float* gate, int e, int h
     }
 }
 
+// `k_matvec_bf16_fast_u4` for two matrices that read the same activation rows (`blockIdx.z` picks the matrix): each block runs
+// the single-matrix kernel's arithmetic unchanged, so both outputs equal two launches' bit for bit.
+__global__ void k_matvec_bf16_fast_u4_pair(const uint4* __restrict__ w1, const uint4* __restrict__ w2,
+                                           const float* __restrict__ x_all, float* __restrict__ y1,
+                                           float* __restrict__ y2, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const uint4* w = blockIdx.z == 0 ? w1 : w2;
+    float* y_all = blockIdx.z == 0 ? y1 : y2;
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const int n8 = n_in >> 3;
+    const uint4* wr = w + size_t(r) * size_t(n8);
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    float s = 0.0f;
+    for (int i = t; i < n8; i += 128) {
+        const uint4 a = wr[i];
+        const int base = i << 3;
+        const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+        s = fmaf(bf16_to_f32(uint16_t(v0 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 0])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v0 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 1])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v1 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 2])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v1 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 3])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v2 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 4])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v2 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 5])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v3 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 6])), s);
+        s = fmaf(bf16_to_f32(uint16_t(v3 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 7])), s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
 __global__ void k_matvec_f16_fast_u4(const uint4* __restrict__ w, const float* __restrict__ x_all,
                                      float* __restrict__ y_all, int n_in, int n_out) {
     __shared__ float wave_part[4];
@@ -6162,6 +6199,16 @@ int strata_hip_gdn_conv_rows(float* state, const float* qkv, const float* w, flo
     return int(hipGetLastError());
 }
 
+int strata_hip_matvec_bf16_pair_rows(const uint16_t* w1, const uint16_t* w2, const float* x, float* y1, float* y2, int n_in,
+                                     int n_out, int rows, void* stream) {
+    STRATA_REQUIRE(w1 != nullptr && w2 != nullptr && x != nullptr && y1 != nullptr && y2 != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
+    STRATA_REQUIRE(n_in % 8 == 0 && n_in > 1024, val::kAlignment);
+    k_matvec_bf16_fast_u4_pair<<<dim3(n_out, rows, 2), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        reinterpret_cast<const uint4*>(w1), reinterpret_cast<const uint4*>(w2), x, y1, y2, n_in, n_out);
+    return int(hipGetLastError());
+}
+
 int strata_hip_gdn_l2_rows(float* x, int heads, int cols, float eps, int stride, int rows, void* stream) {
     STRATA_REQUIRE(x != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(heads) && val::positive(cols) && val::positive(rows), val::kPositive);
@@ -6488,6 +6535,60 @@ __global__ void k_gdn_gates(const float* __restrict__ braw, const float* __restr
     const float xx = araw[i] + dt[h];
     const float sp = xx > 20.0f ? xx : float(log(double(1.0f + expf_libm(xx))));
     g[i] = sp * a[h];
+}
+
+// `k_gdn_conv_rows` and `k_gdn_gates` in one launch (independent: the conv reads `qkv`, the gates the `beta`/`alpha` projections):
+// blocks `0 .. conv_blocks - 1` run the conv for 256 channels each, the rest the gate scalars, each with its own kernel's arithmetic.
+__global__ void k_gdn_conv_gates(float* state, const float* qkv, const float* cw, float* conv_out, int channels, int kernel,
+                                 int rows, const float* __restrict__ braw, const float* __restrict__ araw,
+                                 const float* __restrict__ dt, const float* __restrict__ a, float* __restrict__ beta,
+                                 float* __restrict__ g, int nv, int total) {
+    const int conv_blocks = (channels + 255) / 256;
+    if (int(blockIdx.x) < conv_blocks) {
+        const int ch = int(blockIdx.x) * 256 + int(threadIdx.x);
+        if (ch >= channels) {
+            return;
+        }
+        for (int r = 0; r < rows; ++r) {
+            const float xin = qkv[size_t(r) * size_t(channels) + ch];
+            float acc = 0.0f;
+            for (int k = 0; k < kernel - 1; ++k) {
+                acc = fadd(acc, fmul(state[k * channels + ch], cw[ch * kernel + k]));
+            }
+            acc = fadd(acc, fmul(xin, cw[ch * kernel + kernel - 1]));
+            conv_out[size_t(r) * size_t(channels) + ch] = silu_libm(acc);
+            for (int k = 0; k < kernel - 2; ++k) {
+                state[k * channels + ch] = state[(k + 1) * channels + ch];
+            }
+            state[(kernel - 2) * channels + ch] = xin;
+        }
+        return;
+    }
+    const int i = (int(blockIdx.x) - conv_blocks) * 256 + int(threadIdx.x);
+    if (i >= total) {
+        return;
+    }
+    const int h = i % nv;
+    beta[i] = 1.0f / (1.0f + expf_libm(-braw[i]));
+    const float xx = araw[i] + dt[h];
+    const float sp = xx > 20.0f ? xx : float(log(double(1.0f + expf_libm(xx))));
+    g[i] = sp * a[h];
+}
+
+int strata_hip_gdn_conv_gates(float* state, const float* qkv, const float* cw, float* conv_out, int channels, int kernel,
+                              int rows, const float* braw, const float* araw, const float* dt, const float* a, float* beta,
+                              float* g, int nv, void* stream) {
+    STRATA_REQUIRE(state != nullptr && qkv != nullptr && cw != nullptr && conv_out != nullptr, val::kNull);
+    STRATA_REQUIRE(braw != nullptr && araw != nullptr && dt != nullptr && a != nullptr && beta != nullptr && g != nullptr,
+                   val::kNull);
+    STRATA_REQUIRE(val::positive(channels) && kernel >= 2 && val::positive(rows) && val::positive(nv), val::kPositive);
+    const long long total = (long long)nv * (long long)rows;
+    STRATA_REQUIRE(total <= (1ll << 30), val::kOverflow);
+    const int conv_blocks = (channels + 255) / 256;
+    const int gate_blocks = int((total + 255) / 256);
+    k_gdn_conv_gates<<<conv_blocks + gate_blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        state, qkv, cw, conv_out, channels, kernel, rows, braw, araw, dt, a, beta, g, nv, int(total));
+    return int(hipGetLastError());
 }
 
 int strata_hip_gdn_gates(const float* braw, const float* araw, const float* dt, const float* a, float* beta, float* g, int nv,

@@ -2851,13 +2851,120 @@ impl Hip {
         Ok(())
     }
 
+    /// Two BF16 matrices of one shape (more than 1024 inputs, a multiple of 8) on the same activation rows in one launch:
+    /// both outputs equal two [`Self::matvec_half_fast_rows`] calls bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a shape the kernel does not take or a buffer too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_bf16_pair_rows(
+        &self,
+        (w1, w2): (&Buffer, &Buffer),
+        x: &Buffer,
+        (y1, y2): (&Buffer, &Buffer),
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if n_in <= 1024 || !n_in.is_multiple_of(8) || n_out == 0 || rows == 0 {
+            return Err(HipError::Invalid(format!(
+                "bf16 pair matvec: {n_out} x {n_in} x {rows} is not a shape this kernel takes"
+            )));
+        }
+        let w_need = n_in.saturating_mul(n_out).saturating_mul(2);
+        if w1.bytes < w_need
+            || w2.bytes < w_need
+            || x.bytes < rows.saturating_mul(n_in).saturating_mul(4)
+            || y1.bytes < rows.saturating_mul(n_out).saturating_mul(4)
+            || y2.bytes < rows.saturating_mul(n_out).saturating_mul(4)
+        {
+            return Err(HipError::Invalid(
+                "bf16 pair matvec: a buffer is smaller than its shape".into(),
+            ));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the checks above prove the buffers hold the shapes.
+        check("matvec_bf16_pair", unsafe {
+            ffi::strata_hip_matvec_bf16_pair_rows(
+                w1.ptr.cast(),
+                w2.ptr.cast(),
+                x.ptr.cast(),
+                y1.ptr.cast(),
+                y2.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The delta-net conv of `rows` tokens and the gate scalars from the `beta`/`alpha` projections in one launch (they are
+    /// independent): `conv_out`, the conv `state`, `beta` and `g` equal [`Self::gdn_conv_rows`] followed by
+    /// [`Self::gdn_gates_rows`] bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_conv_gates_rows(
+        &self,
+        (state, qkv, cw, conv_out): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (channels, kernel): (usize, usize),
+        (braw, araw, dt, a, beta, g): (&Buffer, &Buffer, &Buffer, &Buffer, &Buffer, &Buffer),
+        nv: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        let total = nv.saturating_mul(rows);
+        let conv_rows = channels.saturating_mul(rows);
+        if kernel < 2
+            || channels == 0
+            || nv == 0
+            || rows == 0
+            || state.bytes < (kernel - 1).saturating_mul(channels).saturating_mul(4)
+            || cw.bytes < channels.saturating_mul(kernel).saturating_mul(4)
+            || qkv.bytes < conv_rows.saturating_mul(4)
+            || conv_out.bytes < conv_rows.saturating_mul(4)
+            || [braw, araw, beta, g]
+                .iter()
+                .any(|b| b.bytes < total.saturating_mul(4))
+            || dt.bytes < nv.saturating_mul(4)
+            || a.bytes < nv.saturating_mul(4)
+        {
+            return Err(HipError::Invalid(
+                "gdn conv+gates: a buffer is smaller than its shape".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its shape.
+        check("gdn_conv_gates", unsafe {
+            ffi::strata_hip_gdn_conv_gates(
+                state.ptr.cast(),
+                qkv.ptr.cast(),
+                cw.ptr.cast(),
+                conv_out.ptr.cast(),
+                channels as i32,
+                kernel as i32,
+                rows as i32,
+                braw.ptr.cast(),
+                araw.ptr.cast(),
+                dt.ptr.cast(),
+                a.ptr.cast(),
+                beta.ptr.cast(),
+                g.ptr.cast(),
+                nv as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The delta-net gate scalars of `rows` token rows of `nv` heads: `beta = 1 / (1 + exp(-braw))` and
     /// `g = softplus(araw + dt[h]) * a[h]` (softplus is the identity above 20), with the host libm's `expf` and a
     /// double-precision logarithm.
     ///
     /// # Errors
     /// [`HipError::Invalid`] when a buffer is too small; [`HipError::Hip`] on a launch failure.
-    #[allow(clippy::too_many_arguments)]
+    // the step runs the fused conv+gates launch; this one stays as the reference its unit test compares against
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn gdn_gates_rows(
         &self,
         braw: &Buffer,
@@ -5479,6 +5586,85 @@ mod tests {
             hip.download(&inj_a, n_out * 4).expect("a"),
             hip.download(&inj_b, n_out * 4).expect("b")
         );
+    }
+
+    #[test]
+    fn the_bf16_pair_and_the_conv_gates_launches_equal_the_launches_they_replace_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        // two BF16 matrices on the same activation row
+        let (n_in, n_out, rows) = (2560usize, 32usize, 2usize);
+        let bf = |seed: u32| -> Vec<u8> {
+            rand_floats(seed, n_in * n_out, 0.3)
+                .iter()
+                .flat_map(|v| strata_gguf::f32_to_bf16(*v).to_le_bytes())
+                .collect()
+        };
+        let (w1, w2) = (
+            hip.buffer(&bf(41)).expect("w1"),
+            hip.buffer(&bf(42)).expect("w2"),
+        );
+        let x = f32_buffer_of(&hip, &rand_floats(43, rows * n_in, 2.0)).expect("x");
+        let ys: Vec<Buffer> = (0..4)
+            .map(|_| f32_buffer(&hip, rows * n_out).expect("y"))
+            .collect();
+        hip.matvec_half_fast_rows(GgmlType::Bf16, &w1, &x, &ys[0], n_in, n_out, rows)
+            .expect("a");
+        hip.matvec_half_fast_rows(GgmlType::Bf16, &w2, &x, &ys[1], n_in, n_out, rows)
+            .expect("b");
+        hip.matvec_bf16_pair_rows((&w1, &w2), &x, (&ys[2], &ys[3]), n_in, n_out, rows)
+            .expect("pair");
+        let n = rows * n_out * 4;
+        assert_eq!(
+            hip.download(&ys[0], n).expect("y0"),
+            hip.download(&ys[2], n).expect("y2")
+        );
+        assert_eq!(
+            hip.download(&ys[1], n).expect("y1"),
+            hip.download(&ys[3], n).expect("y3")
+        );
+        // the delta-net conv and the gate scalars
+        let (channels, kernel, nv) = (700usize, 4usize, 32usize);
+        let b = |seed: u32, n: usize, sc: f32| {
+            f32_buffer_of(&hip, &rand_floats(seed, n, sc)).expect("buf")
+        };
+        let mk = || {
+            (
+                b(51, (kernel - 1) * channels, 1.0),
+                b(52, rows * channels, 2.0),
+                b(53, channels * kernel, 0.5),
+                f32_buffer(&hip, rows * channels).expect("out"),
+                b(54, rows * nv, 6.0),
+                b(55, rows * nv, 12.0),
+                f32_buffer(&hip, rows * nv).expect("beta"),
+                f32_buffer(&hip, rows * nv).expect("g"),
+            )
+        };
+        let (dt, a) = (b(56, nv, 2.0), b(57, nv, 1.0));
+        let (s1, q1, c1, o1, br1, ar1, be1, g1) = mk();
+        let (s2, q2, c2, o2, br2, ar2, be2, g2) = mk();
+        hip.gdn_conv_rows(&s1, &q1, &c1, &o1, channels, kernel, rows)
+            .expect("conv");
+        hip.gdn_gates_rows(&br1, &ar1, &dt, &a, &be1, &g1, nv, rows)
+            .expect("gates");
+        hip.gdn_conv_gates_rows(
+            (&s2, &q2, &c2, &o2),
+            (channels, kernel),
+            (&br2, &ar2, &dt, &a, &be2, &g2),
+            nv,
+            rows,
+        )
+        .expect("fused");
+        for (x, y, len) in [
+            (&o1, &o2, rows * channels),
+            (&s1, &s2, (kernel - 1) * channels),
+            (&be1, &be2, rows * nv),
+            (&g1, &g2, rows * nv),
+        ] {
+            assert_eq!(
+                hip.download(x, len * 4).expect("x"),
+                hip.download(y, len * 4).expect("y")
+            );
+        }
     }
 
     #[test]
