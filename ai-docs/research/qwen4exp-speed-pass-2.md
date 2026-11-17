@@ -83,6 +83,10 @@ After the advisor review of the first pass (the GPU was idle about 40% of the pr
 
 Profile of a GDN layer on the final binary: 58 launches, 686 us busy in a 899 us span (24% in launch gaps), 256 us of that busy time the three exact expert launches. Built five bit-identical fusions that remove 5-6 launches per layer: `silu_mul` + `quantize_q8_0` (shared and routed experts), `silu_scale` + `quantize_q8_0` (the `hc` up input), and the delta-net q/k L2 norms + q scale in one launch (q and k heads are contiguous). Same 200-token text. A/B, 3 rounds x 6 reps, IQ3_S KV Q8: adaptive build 22.21 / 22.77 / 22.77, with fusions 22.47 / 22.68 / 22.94 tok/s (+0.5%, inside the run-to-run noise). Reverted. Reading: at about 5 us per removed launch the expected gain was 2-3%, and none is visible, so the remaining time is the expert reads and the per-layer synchronisation, not launch overhead. Fusing more small kernels is unlikely to pay; sharing the `native_quantize_q8_1` work (301 launches per token) was not built: it would remove about 2 launches per layer, fewer than the 5-6 whose removal measured +0.5%, so its expected gain is below the noise floor.
 
+## Attention score split and KV append (after the stop-hook review)
+
+Two more hot spots from the profile were checked by building them. (1) `k_kv_append` (125-150 us per attention layer, one thread per KV head packing a 256-value int8/q4 row): a warp-per-row pack kept the bytes identical and gave +5.3% (kept, ADR 0043 item 10). (2) `k_attention` at long context: phase 1 (the per-cell scores) spread over `ceil(n_pos/256)` blocks per head (`k_attn_scores`, bit-identical) measured 13.2 / 12.5 vs 13.8 / 13.1 tok/s at a 4096 context (no gain, reverted). The 945 us per call in the long-context profile averaged prefill rows (dense attention over thousands of cells) with decode, so it overstated the decode cost; the sparse decode attention is not a bottleneck.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
