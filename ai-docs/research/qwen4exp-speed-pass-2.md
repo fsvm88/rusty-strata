@@ -101,6 +101,8 @@ Fresh-server A/B runs resolve about +-1%, so every +0.5% step looked like noise.
 - **Route counting inside the router kernel** (one launch less per layer when the adaptive tier counts): paired +0.02% +- 0.43%, ids and counts identical (same swap counts). Reverted.
 - **Shared-expert silu into its Q8_1 quantise**: not built: that chain runs while the host waits for the routed ids (the overlap of ADR 0043 item 1), so removing launches from it does not shorten the layer.
 
+- **Parallel host-cache miss staging** (open item 3; the gate/up/down `ensure_host` calls on three scoped threads, flag-gated, 14 paired cycles, after the reboot): -11.0% +- 6.0% against a null (second baseline) of +4.0% +- 7.7%. The run was disturbed (SE 6-8% instead of the usual 0.3-0.8%; the card showed 16.2 GB used, the desktop was sharing it), so the size is unreliable, but the sign is not in favour: the three copies read one mmap'd file and one memory bus, so threads add contention and spawn cost, not bandwidth. Not kept; reverted. A cleaner re-run would need the desktop idle.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
