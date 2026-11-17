@@ -1137,6 +1137,10 @@ impl<'a> HipQwen4<'a> {
             if take > 1 && self.chunk_ok(take) {
                 self.step_rows(&rest[..take], false)?;
                 rest = &rest[take..];
+            } else if self.chunk_ok(1) {
+                // past the indexer window one token still takes the chunk step (batched FFN, device selection)
+                self.step_rows(&rest[..1], false)?;
+                rest = &rest[1..];
             } else {
                 self.step(rest[0], false)?;
                 rest = &rest[1..];
@@ -2178,8 +2182,26 @@ impl HipQwen4<'_> {
         }
         // one token past the dense window: the device selection (`qsa_select`) runs inside the chunk step; the host
         // reference selection and the selection recorder keep the one-token path
-        if n == 1 && !self.host_select && !self.record_selections {
-            return true;
+        if !self.host_select && !self.record_selections {
+            if n == 1 {
+                return true;
+            }
+            // a chunk whose every token is past every indexer's window: the selection runs per token inside the step
+            let widest = self
+                .layers
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    matches!(l.as_ref().map(|x| &x.mixer), Some(Mixer4::Attn(a)) if a.index.is_some())
+                })
+                .map(|(il, _)| {
+                    let top_k = self.index_hp.map_or(0, |(_, _, k)| k);
+                    top_k + self.ratios.get(il).copied().unwrap_or(0).max(1) - 1
+                })
+                .max();
+            if widest.is_some_and(|w| self.pos + 1 > w) {
+                return true;
+            }
         }
         match self.index_hp {
             Some((_, _, top_k)) => {
@@ -2449,6 +2471,65 @@ impl HipQwen4<'_> {
                                 &c.scores,
                                 &c.att,
                             )?;
+                        }
+                        Some(idx) if n_cells > width => {
+                            // a chunk past the window: each token selects and attends over its own cells with the
+                            // one-token buffers; the projections, the KV append and everything after stay batched
+                            let w = &self.work;
+                            let qd = s.qdim / 2;
+                            for t in 0..n {
+                                let cells_t = n_cells + t;
+                                hip.copy_range(&c.hc_cur, t * s.e, &w.hc_cur, s.e)?;
+                                hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
+                                let q1 = Some((&w.q8d, &w.q8s));
+                                idx.q_proj
+                                    .matvec_rows(hip, None, &w.hc_cur, q1, &w.idx_q, 1)?;
+                                hip.qk_norm_rope(
+                                    &w.idx_q,
+                                    &idx.q_norm,
+                                    heads,
+                                    dim,
+                                    hp.n_rot,
+                                    hp.eps,
+                                    (pos0 + t) as u32,
+                                    self.theta_scale,
+                                    self.sections.as_ref(),
+                                    &w.idx_qn,
+                                )?;
+                                hip.indexer_scores(
+                                    &w.idx_qn,
+                                    &idx.pooled,
+                                    cells_t / ratio,
+                                    heads,
+                                    dim,
+                                    &idx.scores,
+                                )?;
+                                let n_sel = hip.qsa_select(
+                                    &idx.scores,
+                                    &idx.rank,
+                                    &w.cells,
+                                    cells_t,
+                                    ratio,
+                                    width,
+                                )?;
+                                self.qsa_calls += 1;
+                                hip.copy_range(&c.q, t * qd, &w.q, qd)?;
+                                hip.copy_range(&c.gate_a, t * qd, &w.gate_a, qd)?;
+                                hip.attention(
+                                    &w.q,
+                                    &cache.k,
+                                    &cache.v,
+                                    Some(&w.gate_a),
+                                    Some(&w.cells),
+                                    n_sel,
+                                    hp.n_head,
+                                    hp.n_head_kv,
+                                    hp.head_dim,
+                                    &w.scores,
+                                    &w.att,
+                                )?;
+                                hip.copy_at(&w.att, &c.att, t * qd, qd)?;
+                            }
                         }
                         _ => hip.attention_rows_gated(
                             &c.q,
