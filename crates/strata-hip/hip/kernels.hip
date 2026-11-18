@@ -5384,28 +5384,57 @@ __device__ __forceinline__ float bf16_dot8(const uint4 a, const float* __restric
     return s;
 }
 
+// Four rows per wave: the wave's `x` slices (rounded to bf16 once) stay in registers for all four rows, and the four rows'
+// weight loads are issued together, so more bytes are in flight per wave than with one row. Each row's arithmetic is the
+// same as before (per-group zero-start fma chain, four wave sums added as (s0 + s1) + (s2 + s3)), so it is bit-identical.
+#define BF16_SHORT_RPW 4
 __global__ void k_matvec_bf16_fast_short(const uint4* __restrict__ w, const float* __restrict__ x_all,
                                          float* __restrict__ y_all, int n_in, int n_out) {
     const int lane = threadIdx.x & 31;
-    const int r = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
-    if (r >= n_out) {
+    const int r0 = (int(blockIdx.x) * 4 + (threadIdx.x >> 5)) * BF16_SHORT_RPW;
+    if (r0 >= n_out) {
         return;
     }
     const int n8 = n_in >> 3;
-    const uint4* wr = w + size_t(r) * size_t(n8);
     const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
-    float p[4];
+    float xb[4][8];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int i = lane + 32 * k;
-        p[k] = 0.0f;
-        if (i < n8) {
-            p[k] = bf16_dot8(wr[i], xr, i << 3);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            xb[k][e] = (i < n8) ? bf16_to_f32(f32_to_bf16(xr[(i << 3) + e])) : 0.0f;
         }
     }
-    const float s0 = wave32_sum(p[0]), s1 = wave32_sum(p[1]), s2 = wave32_sum(p[2]), s3 = wave32_sum(p[3]);
-    if (lane == 0) {
-        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (s0 + s1) + (s2 + s3);
+    uint4 a[BF16_SHORT_RPW][4];
+#pragma unroll
+    for (int j = 0; j < BF16_SHORT_RPW; ++j) {
+        const int r = r0 + j;
+        const uint4* wr = w + size_t(r < n_out ? r : r0) * size_t(n8);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = lane + 32 * k;
+            a[j][k] = (i < n8) ? wr[i] : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < BF16_SHORT_RPW; ++j) {
+        float p[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t v[4] = {a[j][k].x, a[j][k].y, a[j][k].z, a[j][k].w};
+            float acc = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                acc = fmaf(bf16_to_f32(uint16_t(v[q] & 0xffffu)), xb[k][2 * q], acc);
+                acc = fmaf(bf16_to_f32(uint16_t(v[q] >> 16)), xb[k][2 * q + 1], acc);
+            }
+            p[k] = acc;
+        }
+        const float s0 = wave32_sum(p[0]), s1 = wave32_sum(p[1]), s2 = wave32_sum(p[2]), s3 = wave32_sum(p[3]);
+        if (lane == 0 && r0 + j < n_out) {
+            y_all[size_t(blockIdx.y) * size_t(n_out) + r0 + j] = (s0 + s1) + (s2 + s3);
+        }
     }
 }
 
@@ -5696,7 +5725,7 @@ int strata_hip_matvec_bf16_fast_rows(const uint16_t* w, const float* x, float* y
     STRATA_REQUIRE(w != nullptr && x != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
     if (n_in % 8 == 0 && n_in <= 1024) {
-        k_matvec_bf16_fast_short<<<dim3((n_out + 3) / 4, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        k_matvec_bf16_fast_short<<<dim3((n_out + 4 * BF16_SHORT_RPW - 1) / (4 * BF16_SHORT_RPW), rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
             reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
     } else if (n_in % 8 == 0) {
         k_matvec_bf16_fast_u4<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
