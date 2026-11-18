@@ -157,6 +157,28 @@ sweep and a separate rerun, GPU idle at 60 MB). Evidence, in order:
   allocate the post-closure scratch before the experts, or move it into the closure, so the expert budget absorbs it.
   Until then the working setting is a smaller expert cache at 64k on IQ3_S.
 
+### Short sweep after the hc-to-Q8_0 default (labels `-r4`, HEAD `b8224c0`)
+
+User: "run a short sweep with 32k/64k, and validate the numbers". `run_r4.sh` (local-setup harness): phases `vram,speed,qc`,
+contexts 32k and 64k, f16 KV, the same daily placement and 2 warm passes; single runs; compared with the `-r3` rows above.
+
+| pack | tok/s 32k / 64k (now) | tok/s 32k / 64k (`-r3`) | peak VRAM 32k / 64k (now, GB) | peak VRAM (`-r3`) | quality check |
+| --- | --- | --- | --- | --- | --- |
+| Swift IQ2_XS | 27.7 / 26.8 | 27.2 / 27.2 | **14.08 / 14.99** | 14.88 / 15.79 | 31 s, pass |
+| Swift IQ3_S | 22.2 / **22.4** | 21.9 / start failed | **14.95 / 15.87** | 15.76 / - | 58 s, pass |
+| unsloth UD-IQ1_M (control) | 27.1 / 27.0 | 27.3 / 27.0 | 15.23 / 16.14 | 15.23 / 16.00 | 32 s, pass |
+
+- **Footprint:** both Swift packs drop by **0.80-0.81 GB** at both contexts (the 768 MiB of the hc matrices); the unsloth
+  pack, whose hc matrices were already Q8_0, is unchanged at 32k (15.23 = 15.23) and +0.14 GB at 64k (noise), so the
+  saving is the requantisation and not the sweep.
+- **Speed:** every cell is within +-2% of `-r3` (27.7/26.8 against 27.2/27.2 is run-to-run spread), and the IQ3_S 64k row
+  now exists: 22.4 tok/s at 64k f16 with the 8192 MiB cache.
+- **Quality:** the quality-check task passes on all three; MC and freshbench were **not** rerun (a short sweep). The
+  quality evidence for the change is the KLD measurement (`research/vram-reduction.md` 8.2: +0.0245 mean KLD, top-1 94.2%).
+- One column does not validate: "weights VRAM" for UD-IQ1_M read 14.25 GB against 13.74 in `-r3` although its code path
+  did not change (no BF16 hc matrices), so that column is not stable between runs at +-0.5 GB; the peak-VRAM columns
+  above are the ones to trust.
+
 ## Quality and the GPU fault
 - HellaSwag/WinoGrande re-ran for five models: maximum change 0.3 points (Qwen3-4B 62.3 -> 62.0 winogrande, Ling 82.0 -> 81.8 hellaswag, LFM2 63.2 -> 63.0); freshbench item-for-item identical; RWS identical. Qwen3.5-9B got its first complete quality run: 93.5 / 70.7, freshbench 4/7 (zigzag_merge, max_gapped_sum, siblings_ages missed), RWS 78.2. gpt-oss MC still cannot complete.
 - **The Nov-12 GPU fault is now understood, and it is no longer a hang.** Replaying the 278-token HellaSwag prompt that faulted gives a clean `503` in ~1 s: `HIP backend: non-finite value in the attention output of layer 21; the model produced garbage and the request was stopped` (`ModelError::NonFinite`, `ensure_finite` in `strata-engine/src/model.rs:70` / `blocks.rs:551`). The pass-9 all-NaN guard in `k_router_fast` (`kernels.hip:4661-4770`) closes the `bi = 0x7fffffff` out-of-bounds write that matches the old `Memory access fault ... Page not present` signature, and `ensure_finite` turns a bad activation into a refused request instead of a wedged queue. No GPU resets occurred during either sweep.
