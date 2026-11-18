@@ -261,7 +261,12 @@ impl HostExpertCache {
             }
             hip.note_host_expert(false);
             let slot = self.take_slot(hip, host)?;
+            let t0 = std::time::Instant::now();
             self.copy(id, slot)?;
+            hip.note_host_copy(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                self.per_expert as u64,
+            );
             self.slot_of[id] = Some(slot);
             self.slot_expert[slot] = Some(id);
             host[id] = (self.slot_addr[slot], true);
@@ -341,9 +346,10 @@ impl HostExpertCache {
         // releases that same figure, so the policy's `granted` stays exact.
         let used = (slots * self.stride) as u64;
         hip.host_expert_cache_release(granted.saturating_sub(used));
-        // SAFETY: a fresh zeroed chunk of `slots * stride` bytes; the slots are written by `copy` before the table
-        // publishes them.
-        let buf = hip.buffer_host(&vec![0u8; slots * self.stride])?;
+        // The slots are written by `copy` before the table publishes them, so the chunk needs no zero fill.
+        let t0 = std::time::Instant::now();
+        let buf = hip.buffer_host_uninit(slots * self.stride)?;
+        hip.note_host_grow(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let base = buf.address();
         let first = self.slot_addr.len();
         for j in 0..slots {

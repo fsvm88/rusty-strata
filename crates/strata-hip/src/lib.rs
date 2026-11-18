@@ -338,6 +338,8 @@ pub struct Hip {
     /// Host LRU expert cache policy (Q5): cold experts stay in the GGUF and are staged into pinned host slots
     /// on demand. Off in the library; the server turns it on from the environment before a `qwen4exp` load.
     host_cache: std::sync::Mutex<host_cache::HostExpertPolicy>,
+    /// Nanoseconds and bytes spent staging missed experts from the GGUF into the host cache (`take_host_copy`).
+    host_copy: [std::sync::atomic::AtomicU64; 3],
     /// Whether a model loaded on this handle was planned per expert.
     expert_placed: std::sync::atomic::AtomicBool,
     /// The published placement of the planned model (test support; see [`expert_place::PlacementReport`]).
@@ -520,6 +522,7 @@ impl Hip {
             expert_segment: std::sync::atomic::AtomicU64::new(expert_place::DEFAULT_SEGMENT_BYTES),
             host_mem_available_override: std::sync::Mutex::new(None),
             host_cache: std::sync::Mutex::new(host_cache::HostExpertPolicy::off()),
+            host_copy: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
             expert_placed: std::sync::atomic::AtomicBool::new(false),
             placement_report: std::sync::Mutex::new(expert_place::PlacementReport::default()),
             segment_fault_at: std::sync::atomic::AtomicU64::new(0),
@@ -1106,6 +1109,30 @@ impl Hip {
             .note(hit);
     }
 
+    /// Adds one staged expert's copy time (`ns`) and size to the counters of [`Self::take_host_copy`].
+    pub(crate) fn note_host_copy(&self, ns: u64, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.host_copy[0].fetch_add(ns, Relaxed);
+        self.host_copy[1].fetch_add(bytes, Relaxed);
+    }
+
+    /// Adds the time of one pinned chunk allocation to the counters of [`Self::take_host_copy`].
+    pub(crate) fn note_host_grow(&self, ns: u64) {
+        self.host_copy[2].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `(copy nanoseconds, copied bytes, chunk-allocation nanoseconds)` of the host cache since the last call (then
+    /// reset): staging missed experts from the GGUF, and allocating the pinned chunks.
+    #[must_use]
+    pub fn take_host_copy(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.host_copy[0].swap(0, Relaxed),
+            self.host_copy[1].swap(0, Relaxed),
+            self.host_copy[2].swap(0, Relaxed),
+        )
+    }
+
     /// `(hits, misses, granted bytes, soft ceiling)` of the host cache.
     #[must_use]
     pub fn host_expert_cache_stats(&self) -> (u64, u64, u64, u64) {
@@ -1379,6 +1406,28 @@ impl Hip {
         // SAFETY: the allocation holds `data.len()` bytes and nothing else aliases it yet.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u8>(), data.len()) };
         Ok(b)
+    }
+
+    /// `bytes` of pinned host memory with unspecified contents (no staging copy): for a buffer the caller fills before
+    /// any kernel reads it.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the pinned allocation fails.
+    pub fn buffer_host_uninit(&self, bytes: usize) -> Result<Buffer, HipError> {
+        let mut p = std::ptr::null_mut();
+        // SAFETY: `p` is a valid out-pointer.
+        check("host_alloc", unsafe {
+            ffi::strata_hip_host_alloc(&mut p, bytes, 0)
+        })?;
+        count_buffer(1);
+        Ok(Buffer {
+            ptr: p,
+            bytes,
+            host: true,
+            packed: false,
+            pack_code: 0,
+            aux: None,
+        })
     }
 
     /// Allocates and uploads `data`.

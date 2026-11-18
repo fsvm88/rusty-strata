@@ -991,8 +991,17 @@ impl<'a> HipQwen4<'a> {
                     .map(|&r| if r { 'L' } else { 'A' })
                     .collect(),
             };
+            // A server loads the model again after every idle unload: never truncate an earlier dump, start
+            // `DIR/run-<unix seconds>` instead.
+            let mut path = std::path::PathBuf::from(&dir);
+            if path.join("acts.bin").exists() {
+                let t = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                path = path.join(format!("run-{t}"));
+            }
             model.dump = Some(
-                strata_engine::actdump::ActWriter::create(std::path::Path::new(&dir), meta)
+                strata_engine::actdump::ActWriter::create(&path, meta)
                     .map_err(HipError::Invalid)?,
             );
         }

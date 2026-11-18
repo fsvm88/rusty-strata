@@ -658,11 +658,16 @@ impl DeviceSeq for Seq {
         let stats = self.model.take_expert_stats();
         if self.model.hip().host_expert_cache_enabled() {
             let (hits, misses, granted, soft) = self.model.hip().host_expert_cache_stats();
+            let (copy_ns, copy_bytes, grow_ns) = self.model.hip().take_host_copy();
             tracing::info!(
                 target: "strata::engine",
-                "host expert cache: {hits} hits, {misses} misses, {} MiB resident, soft {} MiB",
+                "host expert cache: {hits} hits, {misses} misses, {} MiB resident, soft {} MiB; \
+                 staged {} MiB from the file in {:.2} s, pinned chunk allocation {:.2} s",
                 granted >> 20,
-                soft >> 20
+                soft >> 20,
+                copy_bytes >> 20,
+                copy_ns as f64 / 1e9,
+                grow_ns as f64 / 1e9
             );
         }
         stats
