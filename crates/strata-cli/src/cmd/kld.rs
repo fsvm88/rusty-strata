@@ -265,8 +265,9 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
                 failure = Some(e.into());
                 return;
             }
-            for (x, c) in ref_row.iter_mut().zip(bytes.chunks_exact(4)) {
-                *x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let (words, _) = bytes.as_chunks::<4>();
+            for (x, c) in ref_row.iter_mut().zip(words) {
+                *x = f32::from_le_bytes(*c);
             }
             if i >= last || i < a.skip {
                 return;
@@ -302,7 +303,9 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         w.flush()?;
         drop(w);
         // patch the vocabulary into the header (offset 12)
-        let path = a.save.as_ref().expect("save mode");
+        let Some(path) = a.save.as_ref() else {
+            return Ok(());
+        };
         let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
         use std::io::{Seek, SeekFrom};
         f.seek(SeekFrom::Start(12))?;
