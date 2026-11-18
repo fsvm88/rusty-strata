@@ -139,6 +139,16 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 keeps the BF16 hyper-connection down/up matrices of `qwen4exp` packs as the file stores them; any other value (or unset) requantises them to Q8_0 at load (the Swift packs store them as BF16; the official unsloth packs already use Q8_0, so nothing changes for those). Saves 768 MiB of video memory on the IQ3_S pack and adds a measured mean KLD of 0.0245 against the unmodified pack (top-1 agreement 94.2%); not bit-identical. Applies in the fast matvec mode only (the exact kernels keep every weight as stored, bit for bit with the CPU engine). Read by `strata-hip` at open; process-wide (ai-docs/research/vram-reduction.md).",
     },
     EnvVar {
+        name: "STRATA_DUMP_ACT",
+        default: "unset (no dump)",
+        doc: "A directory: the HIP `qwen4exp` engine writes the activation dump of the `strata actstat` analysis there (every token's router record and, for the sampled tokens, the mixer, output-projection and FFN inputs and the selected experts' gate/up outputs, as f16; about 2.3 MB per sampled token). A developer tool for `strata kld --dump-only`; only the batched path may run under it. Read by `strata-hip` at model load.",
+    },
+    EnvVar {
+        name: "STRATA_DUMP_STRIDE",
+        default: "2",
+        doc: "With `STRATA_DUMP_ACT`: a token whose position is a multiple of this has its activations dumped (1 = every token); the router records are always written for every token.",
+    },
+    EnvVar {
         name: "STRATA_INSTALL_DIR",
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",
