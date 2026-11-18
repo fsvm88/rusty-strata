@@ -113,6 +113,8 @@ Fresh-server A/B runs resolve about +-1%, so every +0.5% step looked like noise.
 
 - **Host-read ceiling, measured directly:** the link trains at PCIe 5.0 x16 (32 GT/s, 16 lanes), yet a read-only kernel over pinned host memory tops out at **28.8 GB/s** for 256 to 16,384 blocks, and a pinned `hipMemcpyAsync` host-to-device copy gives 28.7 GB/s. With about 84% of expert bytes read from host memory (8 GiB of 49,988 MiB on the device), the expert kernels' 45-57 GB/s per launch is the blend of device-resident reads and this host ceiling. So the expert kernels sit at the host-read ceiling; kernel changes cannot help, only fewer host bytes per token (more device residency, a better hit rate). The microbenchmarks were throw-away files in the session scratchpad (a pinned `hipMemcpyAsync` loop and a `uint4` read-sum kernel).
 
+- **KV format at 8k, int8 vs f16** (current binary, IQ3_S, PLE cache 0, 128/128 x6, 3 interleaved fresh-server rounds): decode int8 29.01 / 28.75 / 29.77 (mean 29.17), f16 27.95 / 27.93 / 27.66 (27.85); int8 faster in every round (about +4.7%); prefill 101-112 vs 102-103. The config already runs int8; Q4 KV stays excluded by the quality rule. No change.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
