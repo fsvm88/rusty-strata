@@ -115,6 +115,8 @@ Fresh-server A/B runs resolve about +-1%, so every +0.5% step looked like noise.
 
 - **KV format at 8k, int8 vs f16** (current binary, IQ3_S, PLE cache 0, 128/128 x6, 3 interleaved fresh-server rounds): decode int8 29.01 / 28.75 / 29.77 (mean 29.17), f16 27.95 / 27.93 / 27.66 (27.85); int8 faster in every round (about +4.7%); prefill 101-112 vs 102-103. The config already runs int8; Q4 KV stays excluded by the quality rule. No change.
 
+- **Dense/expert split at constant knob total, run (correcting the "no slack" arithmetic):** `vram_budget_mib` + `expert_cache_mib` = 12,288 MiB in every arm, 8k context, KV Q8, PLE cache 0, 2-3 interleaved fresh-server rounds. Decode: 4096+8192 29.29 / 29.28 (3 rounds earlier: mean 28.95); 3584+8704 29.86 / 29.93 (earlier 3 rounds mean 29.64, about +2%); 3072+9216 29.63 / 30.17; 2560+9728 failed (`HIP malloc failed (2): out of memory`). All of 4096/3584/3072 keep 48 of 48 layers on the device. But the real card footprint (`mem_info_vram_used` after a warm bench, desktop 0.2 GB at idle in that boot) is **14,455 / 14,986 / 15,480 MiB**: it grows one-for-one with the expert cache (+531, +1,025 MiB). The dense budget is not a reclaimable allocation, so the +2% is the same trade as raising the cap (about +2% per 0.5-1 GiB), not a free gain. Not adopted. The same table shows the knob pair under-counts the footprint by about 2.2 GiB (KV, scratch, staging).
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
