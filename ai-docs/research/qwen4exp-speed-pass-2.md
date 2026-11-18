@@ -109,6 +109,8 @@ Fresh-server A/B runs resolve about +-1%, so every +0.5% step looked like noise.
 - Dense side: 3,531 MiB dense + 510 MiB output head = about 4,041 MiB against `vram_budget_mib=4096`, all 48 layers on the device; no slack to hand to the expert tier. The 27.8 GiB of PLE tensors are streamed. So the budget split is already tight; no rebalancing inside the 4096 + 8192 MiB is left.
 - The knob pair is not the whole footprint: the card read 16.2 GB used during benches (desktop about 1.4 GB), i.e. about 14.8 GB for the server.
 
+- **PLE row cache 0 vs 1024 MiB** (`STRATA_PLE_CACHE_MIB`, host RAM, not VRAM; the bench scripts set 1024, the measured default is 0), current binary, IQ3_S, KV Q8, 8k, 128/128 x6, 4 interleaved fresh-server rounds: decode 25.60 / 27.31 / 27.81 / 26.87 (mean 26.90) at 0 vs 25.66 / 25.65 / 26.97 / 27.65 (26.48) at 1024; prefill 88.7 vs 88.2. No difference beyond the round-to-round spread (about +-5%); 0 saves 1 GiB of host RAM. Not changed in the scripts; either value is fine.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
