@@ -5267,6 +5267,7 @@ __global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_a
     const float4* x4 = reinterpret_cast<const float4*>(x_all + size_t(blockIdx.y) * size_t(n_in));
     const float4* w4 = reinterpret_cast<const float4*>(w + size_t(r) * size_t(n_in));
     float s = 0.0f;
+    _Pragma("unroll 4")
     for (int i = t; i < n_in / 4; i += 128) {
         const float4 a = w4[i];
         const float4 b = x4[i];
@@ -5342,6 +5343,7 @@ __global__ void k_matvec_bf16_fast_u4(const uint4* __restrict__ w, const float* 
     const uint4* wr = w + size_t(r) * size_t(n8);
     const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
     float s = 0.0f;
+    _Pragma("unroll 4")
     for (int i = t; i < n8; i += 128) {
         const uint4 a = wr[i];
         const int base = i << 3;
@@ -5449,6 +5451,7 @@ __global__ void k_matvec_bf16_fast_u4_silu(const uint4* __restrict__ w, const fl
     const uint4* wr = w + size_t(r) * size_t(n8);
     const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
     float s = 0.0f;
+    _Pragma("unroll 4")
     for (int i = t; i < n8; i += 128) {
         const uint4 a = wr[i];
         const int base = i << 3;
@@ -5500,6 +5503,7 @@ __global__ void k_hc_sum_inject(const float* xn, const float* gate, int e, int h
     const uint4* wr = w + size_t(r) * size_t(n8);
     float s = 0.0f;
     if (t < 128) {
+        _Pragma("unroll 4")
         for (int i = t; i < n8; i += 128) {
             const uint4 a = wr[i];
             const int base = i << 3;
@@ -5538,6 +5542,7 @@ __global__ void k_matvec_bf16_fast_u4_pair(const uint4* __restrict__ w1, const u
     const uint4* wr = w + size_t(r) * size_t(n8);
     const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
     float s = 0.0f;
+    _Pragma("unroll 4")
     for (int i = t; i < n8; i += 128) {
         const uint4 a = wr[i];
         const int base = i << 3;
@@ -5570,6 +5575,7 @@ __global__ void k_matvec_f16_fast_u4(const uint4* __restrict__ w, const float* _
     const uint4* wr = w + size_t(r) * size_t(n8);
     const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
     float s = 0.0f;
+    _Pragma("unroll 4")
     for (int i = t; i < n8; i += 128) {
         const uint4 a = wr[i];
         const int base = i << 3;
