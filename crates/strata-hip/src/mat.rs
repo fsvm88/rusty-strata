@@ -269,6 +269,50 @@ impl Mat {
         })
     }
 
+    /// A 2-D matrix of a 16-bit float kind (BF16/F16) requantised to Q8_0 at load: 8.5 bits per weight instead of 16
+    /// (opt-in VRAM saving, `STRATA_HC_Q8_0`). The result is **not** bit-identical to the file's weights. Any other kind,
+    /// or a width that is not a whole number of 32-blocks, loads as the file stores it ([`Self::load`]).
+    pub(crate) fn load_as_q8_0(
+        hip: &Hip,
+        set: &GgufSet,
+        name: &str,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Self, HipError> {
+        let info = set
+            .tensor_info(name)
+            .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
+        let kind = info.ty;
+        if !matches!(kind, GgmlType::Bf16 | GgmlType::F16)
+            || !cols.is_multiple_of(32)
+            || info.dims != [cols as u64, rows as u64]
+        {
+            return Self::load(hip, set, name, cols, rows, 1);
+        }
+        let data = set
+            .tensor_data(name)
+            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        check_finite_values(name, kind, data)?;
+        let rb = Self::row_bytes_checked(kind, cols)?;
+        if data.len() != rows * rb {
+            return Err(HipError::Invalid(format!(
+                "{name}: {} bytes, expected {rows} x {rb}",
+                data.len()
+            )));
+        }
+        let bytes = requantize_rows_q8_0(kind, data, cols, rows)
+            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        let per_expert = bytes.len();
+        Self::assemble(
+            hip,
+            GgmlType::Q8_0,
+            (cols, rows, 1),
+            (hip.buffer(&bytes)?, None),
+            per_expert,
+            false,
+        )
+    }
+
     /// A routed-expert tensor: in video memory while the expert budget lasts (see [`Hip::set_expert_vram_budget`]), else
     /// in pinned host memory.
     pub(crate) fn load_expert(
@@ -1741,6 +1785,33 @@ pub(crate) const CHUNK_ROWS: usize = 16;
 /// a multi-gigabyte weight matrix is not scanned (the runtime `DeviceNonFinite` gate catches a poisoned value there).
 const FINITE_SCAN_MAX: usize = 64 << 20;
 
+/// `rows` rows of `cols` values of a 16-bit float `kind` (BF16 or F16) as Q8_0 blocks (`d` as f16, then 32 `i8`):
+/// 34 bytes per 32 values. `cols` must be a multiple of 32.
+fn requantize_rows_q8_0(
+    kind: GgmlType,
+    data: &[u8],
+    cols: usize,
+    rows: usize,
+) -> Result<Vec<u8>, String> {
+    let rb = cols * 2;
+    if !cols.is_multiple_of(32) || data.len() != rows * rb {
+        return Err(format!(
+            "{} bytes is not {rows} rows of {cols} 16-bit values in whole 32-blocks",
+            data.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(rows * (cols / 32) * 34);
+    let mut w = vec![0f32; cols];
+    for r in 0..rows {
+        dequantize_row(kind, &data[r * rb..][..rb], &mut w).map_err(|e| e.to_string())?;
+        for b in strata_engine::quant::quantize_q8_0(&w) {
+            bytes.extend_from_slice(&b.d.to_le_bytes());
+            bytes.extend(b.qs.iter().map(|&q| q as u8));
+        }
+    }
+    Ok(bytes)
+}
+
 /// Refuses a small tensor whose values are not finite (ADR 0041/0042): a NaN or infinite norm, bias, router, sink or
 /// dense weight is a corrupt file, and catching it at load names the tensor instead of poisoning a layer later. F32,
 /// F16 and BF16 are scanned from their raw bits; MXFP4's E8M0 scale byte 0xFF is NaN by definition (the dot maps it to
@@ -2039,6 +2110,51 @@ mod tests {
             panic!("a short copy must be refused");
         };
         assert!(e.to_string().contains("30"), "{e}");
+    }
+
+    // the opt-in hc requantisation (`STRATA_HC_Q8_0`): the size is exactly 34 bytes per 32 values and every value
+    // comes back within half a quantisation step of its block, plus the f16 rounding of the block scale (up to ~6% of a step)
+    #[test]
+    fn requantising_16_bit_rows_to_q8_0_is_within_half_a_step() {
+        for kind in [GgmlType::Bf16, GgmlType::F16] {
+            let (rows, cols) = (5usize, 96usize);
+            let values: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 37) % 211) as f32 - 105.0) * 0.0173)
+                .collect();
+            let data: Vec<u8> = values
+                .iter()
+                .flat_map(|v| match kind {
+                    GgmlType::Bf16 => strata_gguf::f32_to_bf16(*v).to_le_bytes(),
+                    _ => strata_gguf::f32_to_f16(*v).to_le_bytes(),
+                })
+                .collect();
+            let q = requantize_rows_q8_0(kind, &data, cols, rows).unwrap();
+            assert_eq!(
+                q.len(),
+                rows * cols / 32 * 34,
+                "{kind:?}: 34 bytes per block"
+            );
+            let rb = Mat::row_bytes(GgmlType::Q8_0, cols);
+            let mut back = vec![0f32; cols];
+            let mut src = vec![0f32; cols];
+            for r in 0..rows {
+                dequantize_row(GgmlType::Q8_0, &q[r * rb..][..rb], &mut back).unwrap();
+                dequantize_row(kind, &data[r * cols * 2..][..cols * 2], &mut src).unwrap();
+                for (b, (x, y)) in src.chunks(32).zip(back.chunks(32)).enumerate() {
+                    let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let step = amax / 127.0;
+                    for (a, c) in x.iter().zip(y) {
+                        assert!(
+                            (a - c).abs() <= step * 0.56 + 1e-6,
+                            "{kind:?} row {r} block {b}: {a} became {c} (step {step})"
+                        );
+                    }
+                }
+            }
+            // a width that is not a whole number of blocks, and a short buffer, are refused
+            assert!(requantize_rows_q8_0(kind, &data, 100, rows).is_err());
+            assert!(requantize_rows_q8_0(kind, &data[..10], cols, rows).is_err());
+        }
     }
 
     #[test]

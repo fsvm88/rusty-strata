@@ -134,6 +134,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "1 turns on the Q5 prefetch: each layer stages the next layer's predicted experts (the previous token's routing) while the current layer's device work runs. Off by default because the real-pack A/B was a wash: the prediction is recent enough that the LRU still holds it, so it staged no cold expert. Only applies when the host LRU expert cache is on.",
     },
     EnvVar {
+        name: "STRATA_HC_Q8_0",
+        default: "off",
+        doc: "1 requantises the BF16 hyper-connection down/up matrices of `qwen4exp` packs (the Swift packs store them as BF16; the official unsloth packs already use Q8_0) to Q8_0 at load. Saves 768 MiB of video memory on the IQ3_S pack and adds a measured mean KLD of 0.0245 against the unmodified pack (top-1 agreement 94.2%); not bit-identical. Read by `strata-hip` at model load; process-wide (ai-docs/research/vram-reduction.md).",
+    },
+    EnvVar {
         name: "STRATA_INSTALL_DIR",
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",

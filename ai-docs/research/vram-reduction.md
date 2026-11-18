@@ -123,3 +123,76 @@ Consequence for the plan: the lossless saving left on the list is candidate 2b (
 2 and 3 need a KLD measurement, and **the repo has no tool that computes KLD** (the KLD figures in these docs are the
 vendors' own, `qwen4exp-ssd-queue.md`); the server has no logprobs.
 
+## 8. The KLD tool, step 2 (hc to Q8_0) and the 2b / 3 re-estimates
+
+### 8.1 `strata kld` (new developer command, commit `445387b`)
+
+`strata kld --model GGUF [--vram-budget-mib N --expert-cache-mib N --expert-profile F --kv q8] --text F... --save REF`
+writes the token ids and the full f32 logits of every position (HIP engine only, `Engine::teacher_logits`, windows of 8
+tokens); `--reference REF` reruns the same tokens and prints mean/median/p90/p99/max KLD of the reference distribution
+against this run, top-1 agreement and the largest absolute logit difference. The reference is about 1 MB per token
+(4,374 tokens = 4.3 GB) and must not sit on a tmpfs (`/tmp` is one here): it lives in `~/src/kld-work/`
+(five 1-5 KB documents: two Rust files, two Markdown, one shell script; not committed). **The reference is the
+unmodified IQ3_S pack, not BF16** (no BF16 file is local), so every number is KLD *added* to IQ3_S; KLD does not add
+across steps, and the vendor's 0.145 (vs BF16) cannot be summed with it, so the user's 0.2 budget cannot be checked
+directly from these figures.
+
+Validation, both required before trusting a number:
+
+| run | mean KLD | p99 | top-1 | max abs logit diff |
+| --- | ---: | ---: | ---: | ---: |
+| noise floor: IQ3_S vs IQ3_S in a fresh load | **0.000000** | 0 | 100.00% | **0** (bit-identical) |
+| positive control: IQ2_XS vs the IQ3_S reference | **0.2399** | 2.664 | 82.88% | 17.5 |
+
+The floor is exactly zero, so any later difference is the change under test, and `--reference` doubles as a
+bit-identity check. The control lands where the vendors' cards put the gap (IQ2_XS 0.341 and IQ3_S 0.145 vs BF16).
+
+### 8.2 Step 2: hyper-connection down/up to Q8_0 (opt-in `STRATA_HC_Q8_0=1`, off by default)
+
+`Mat::load_as_q8_0` requantises the BF16 `hc_{attn,ffn}_{down,up}` and `output_hc_{down,up}` at load with the reference
+Q8_0 quantiser (the `inject` matrices stay BF16, as in the official unsloth packs, which store exactly `down`/`up` as
+Q8_0). Unit test: `requantising_16_bit_rows_to_q8_0_is_within_half_a_step`.
+
+| arm (IQ3_S, 8k, KV Q8, fresh server, 3 interleaved rounds) | card used after warm | decode tok/s | prefill tok/s @512 |
+| --- | ---: | ---: | ---: |
+| base, 8192 MiB cache | 14,325 MiB | 27.69 (sd 0.56) | 101.2 (sd 2.0) |
+| `STRATA_HC_Q8_0=1`, 8192 MiB cache | **13,557 MiB (-768)** | 27.79 (sd 0.15) | 106.1 (sd 4.2) |
+| `STRATA_HC_Q8_0=1`, cache raised to 8750 MiB | 14,118 MiB (-207) | **28.37 (sd 0.30)** | 107.2 (sd 1.3) |
+
+- **Footprint -768 MiB**, more than the 563 MiB of weight bytes (1.26 GB x 8.5/16); the difference is not explained
+  (not chased). **Decode is flat** at the same knobs (no kernel penalty from the Q8_0 path). Spending the saving on the
+  cache gives **+2.5%**, with n = 3 and sd 0.3-0.6, so it is at the edge of the noise.
+- **Quality: added mean KLD 0.0245** (median 0.0035, p90 0.058, p99 0.237, max 5.04), **top-1 agreement 94.2%**, max logit
+  difference 12.1, against the 0.2399 / 82.9% of dropping a whole quant tier. About a tenth of the IQ3_S->IQ2_XS gap,
+  but 5.8% of positions flip their top choice. Part of it is the Q8_0 quantisation of the hc input activations that the
+  Q8_0 path adds (not separated from the weight error).
+- **Acceptance check passed:** IQ3_S at 64k f16 with the 8192 MiB cache now starts (it failed before) and decodes at
+  22.2 tok/s, peak 15.86 GB (`-r3e`; the last good run peaked at 16.68 GB).
+- Reading: 768 MiB buys +2.5% decode or a 64k start for 0.0245 KLD. The same VRAM can be had losslessly only by giving
+  up expert cache (-1.5%). It stays **opt-in**.
+
+### 8.3 Step 2b re-estimated (not built)
+
+Offline measurement on all 98 BF16 hc down/up tensors of the IQ3_S pack: the biased exponent has **2.84 bits** of entropy
+(41 distinct values, no zeros), 99.8% of 32-element blocks fit a 4-bit exponent delta (99.5% at 64, 99.1% at 128) and
+61% fit 3 bits. A fixed-length layout (sign + 7 mantissa bits in a byte, a 4-bit delta, an 8-bit block base) is
+**12.25 bits per weight, 76.6% of raw: about 0.29 GB saved on the 1.26 GB**, not the 0.43 GB of an ideal Huffman coder.
+It is also invasive: 81 BF16 mentions in `kernels.hip` and every hc launch variant (single-row matvec, the row-batched
+prefill kernels, the pair launch, the four-rows-per-wave `up` with the fused combine, the GEMM dequantiser for prefill)
+would need a compressed-format twin. And it competes with step 2 on the same tensors (Q8_0 saves more, 0.59 GB of
+weights). **Not built: about 0.3 GB for five kernel variants, below what any run here can resolve.**
+
+### 8.4 Step 3 re-estimated (not built)
+
+Q6_K -> Q5_K on the attention/SSM matrices saves 1.36 GB x (1 - 5.5/6.56) = **about 0.22 GB** (0.30 GB with the 0.52 GB
+output head, the sensitive one). The repo has no Q5_K quantiser (only Q8_0 and Q8_K); a faithful k-quant scale/min
+search is a real implementation, requantising from Q6_K without an importance matrix compounds error, and the gain is
+about +0.4% decode. **Not built.**
+
+### 8.5 What is left
+
+Step 1 (scratch arena): measured, dead (section 7). Step 2: built and measured, opt-in. Steps 2b and 3: re-estimated at
+0.29 GB and 0.22-0.30 GB for substantial work and (3) a lossy change, so they were stopped before the work and are
+recorded here with the numbers that decide them. Cheaper levers than these remain: expert pruning (`moe-pruning.md`), and
+the `Chunk4`/post-`load_placed` allocation order (`local-setup-benchmarks.md`, "IQ3_S at 64k").
+
