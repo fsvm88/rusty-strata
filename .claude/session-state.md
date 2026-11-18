@@ -5,6 +5,11 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 ## night, after the user's reboot (COSMIC compositor hit -ENOMEM pinning framebuffers with the card full of desktop/game buffers; strata.service was unloaded and its journal shows no VRAM use, so no link to our work was found)
 - Goal "work the qwen4exp queue until nothing is left": open item 3 (parallel host-cache miss staging) measured -11% +- 6% (null +4% +- 7.7%, disturbed run), reverted, documented (`808a5a9`). Item 4 (`hc` BF16 rows) is already on the short-row kernel and launch-floor bound. Item 1 (raise the 12 GB cap) is the user's decision. Nothing safe and measurable is left. Tree clean; benches need the desktop idle (the paired run takes the card to 16.2 of 17 GB).
 
+## follow-up (stop-hook rounds): ADR 0043 item 20 (hc-up four rows per wave, unroll), `f29e5f2`
+- Fresh decode profile found the real targets (see ADR 0043 item 20); greedy text identical old vs new (3 prompts); paired A/B +3.1% +- 2.1% (noisy). Indexer projections 0.13% of GPU time (ruled out by measurement); parallel miss staging negative; `u4_silu` left (overlap inflates its duration, split-K would change summation order).
+- Finding: the "12 GB" knob config really occupies about 14.8 GB of the card (16.2 GB used with the desktop). Raising the knobs is not an option; the opportunistic cap script is the intended way to use more when the desktop is idle.
+- Dense layers are 48/48 on the device and the host cache hits about 93%: no rebalancing left inside the budget.
+
 ## resume here: qwen4exp speed pass 2 (DONE for now: ADR 0043 items 1-17 kept, CI exit 0 at `3693225`)
 - later: user asked for the adaptive tier (done, ADR 0043 items 7-8, committed) and the opportunistic VRAM cap (engine + `scripts/vram-opportunistic.sh` done; idle source built: `tools/idle-watch` + `scripts/strata-idle-watch.service`, tested on COSMIC; NOT installed in the user's systemd, the user decides) and launch-count reduction (done and measured: +0.5%, reverted, see the speed-pass doc).
 - Item 2 measured on a coding proxy (this repo's sources): no gain (see the speed-pass doc). Idle watcher built and committed, not installed.
