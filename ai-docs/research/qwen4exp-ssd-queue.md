@@ -653,6 +653,8 @@ set — and the MC phase dropped from 39 to 31 min. IQ2_XS (25.6 GiB) and IQ1_M 
 so their rows were unaffected, and their speed numbers are unchanged within noise across the three policy runs
 (16.6/16.7/16.4 -> 16.4/16.1/16.5).
 
+**Rerun (HEAD `905ad75`, after speed pass 2):** the same three rows now read 27.5/27.2/27.2 (IQ2_XS), 21.9/21.9/start failed (IQ3_S) and 27.5/27.3/27.0 (UD-IQ1_M) tok/s, with MC and freshbench unchanged item for item; the table above is the state. Details, and the IQ3_S 64k start failure (VRAM margin, 7680 MiB cache works): `research/local-setup-benchmarks.md` ("Third run").
+
 **RWS caveat.** The RWS column is only comparable within this harness (generative MC, no logprobs) and its patience term
 uses the quality-check wall time: IQ2_XS's 88.2 vs 88.4 moved only because the qc request took 76 s instead of 51 s in
 the earlier run. Treat it as +/-3.

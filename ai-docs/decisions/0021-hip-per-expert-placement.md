@@ -1200,3 +1200,29 @@ because the reserve also bounds growth (`grant` uses `MemAvailable - reserve`): 
 external pressure at the 2048 MiB default on this 62 GB machine). Follow-ups: measurement on IQ3_S, a
 prediction that is not the last routing, and a load-time refusal when the reserve is above `MemAvailable`
 (today that leaves the cache unable to grow at all).
+
+## Addendum: the replan shrinks geometrically and also absorbs other out-of-memory allocations (HIP)
+
+Trigger: the real IQ3_S pack at 64k context (8192 MiB expert cache, f16 KV) fails to start on the 16 GB card when the
+margin is about 140 MiB (`research/local-setup-benchmarks.md`, "IQ3_S at 64k"). The log showed expert-segment replans
+dropping one segment (44-65 MB) each, then a load error.
+
+- **Shrink rule** (`expert_place::replan_shrink`): the failed segment's bytes times `2^n` for the `n`th earlier replan
+  (capped at `2^16`, saturating): 1, 2, 4, 8, ... The first replan is unchanged, so the synthetic test
+  `a_failed_segment_allocation_replans_to_a_plan_that_fits` (one replan, reduced budget = resident - failed) still
+  holds; unit test `the_replan_shrink_doubles_per_earlier_replan`. Cost: a late replan may drop more experts than the
+  minimum (at most twice the shortfall's worth).
+- **Other out-of-memory allocations:** `Hip::alloc` now records the bytes of any allocation that fails with code 2;
+  `load_placed` uses that when no segment failed and an expert is still resident (nothing is left to give back at zero).
+  Before, only a recorded segment failure replanned and any other error passed through. **Not covered by a synthetic
+  test** (the fault switches inject segment failures only); the real run did take the new path once (a 134,217,728-byte
+  failure replanned with a ~1 GB shrink).
+- **What this does not fix:** the 64k start still fails (`-r3d`). `HipQwen4::load_split` allocates `Work4`, the output
+  matrix, the head and `Chunk4` after `load_placed` has returned, so a failure there bypasses the replan (trace:
+  `Chunk4::new`, 132,162,912 bytes, 688 MB nominally free). Options, not built: allocate those before the experts so the
+  budget absorbs them; or move them into the closure; or have the server retry the whole load with a smaller budget
+  (the `Hip` handle is consumed by `load_split`, so that needs a fresh handle). The same shape exists in `model35.rs`
+  and `moe.rs` (not checked).
+- **Working setting:** `device.expert_cache_mib=7680` starts at 64k on IQ3_S (21.7 tok/s, peak 16.15 GB).
+- Gate: `scripts/ci.sh` finished (269 s); no GPU-hardware replan test was added.
+

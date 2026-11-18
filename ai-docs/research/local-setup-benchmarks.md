@@ -1,4 +1,4 @@
-# local-setup benchmarks on the rusty-strata server (opened; second run)
+# local-setup benchmarks on the rusty-strata server (opened; second run; qwen4exp packs rerun)
 
 Request (user): look at `~/src/local-setup/` (the testing methodology) and run the same benchmarks with the models rusty-strata can now run.
 Second request: re-run the pipeline on the current HEAD (144 commits later: hardening passes 3-10 and the DRY follow-up) and say whether anything improved or regressed.
@@ -111,6 +111,52 @@ and after rows use the same counting, so the delta is real. Qwen3.5-9B is unchan
 its attention is not the bottleneck. Prefill on the f16 path still takes the generic row kernel (620 against 928 tok/s f32 at 2048); the
 split prompt path is f32-only (noted in S24-R031), which the benchmark's decode numbers do not measure.
 
+## Third run: the three qwen4exp packs at HEAD (`905ad75`, labels `-r3`)
+
+Request (user): "run a freshbench pass and lets retest the numbers. The machine is free". Same protocol as the
+sweep (`research/qwen4exp-ssd-queue.md`, "Freshbench sweep of the three packs"): `run_qwen38.sh` copied as
+`run_qwen38_r3.sh` with `-r3` labels (daily placement 4096 MiB dense + 8192 MiB expert cache + profile + adapt 128, f16 KV,
+2 warm passes, 64k context server, 48/48 layers). `strata.service` was stopped for the run (the machine was free); the
+binary was rebuilt from HEAD with `--features hip`. Single runs. Results are scratch in `local-setup/.../results/*-r3.json`.
+
+| pack | tok/s 8k/32k/64k | vs | peak VRAM 8k/32k/64k (GB) | quality check | MC (HellaSwag / WinoGrande) | freshbench | RWS | wall |
+| --- | --- | --- | --- | --- | --- | --- | ---: | ---: |
+| Swift IQ2_XS | **27.5 / 27.2 / 27.2** | 16.4/16.1/16.5 (**+67%**) | 14.19 / 14.88 / 15.79 | 32 s, pass | 96.8 / 84.3 | 7/7 | 93.8 | 31 min |
+| Swift IQ3_S | **21.9 / 21.9 / start failed** | 13.4/13.6/13.5 (**+63%** at 8k) | 15.07 / 15.76 / - | 52 s, pass | 97.0 / 87.3 | 7/7 | 92.1 | 38 min |
+| unsloth UD-IQ1_M | **27.5 / 27.3 / 27.0** | 17.2/17.2/17.3 (**+60%**) | 14.54 / 15.23 / 16.00 | 30 s, pass | 97.0 / 85.3 | 7/7 | 94.4 | 31 min |
+
+- **Speed:** +60-67% decode on all three, consistent with the speed pass 2 work (ADR 0043: the kept kernel changes and
+  the removed redundant quantisations). The caveat still applies: these are the harness's two scenarios on a
+  freshly loaded server (the 2 warm passes only partly warm a 40 GB host cache), not a settled-server number.
+- **Quality unchanged:** MC and freshbench match the sweep item for item (the quality check passes in a
+  shorter time because decode is faster). **RWS is not quality**: its patience term uses the quality-check wall time, so
+  88.2/88.4/90.8 -> 93.8/92.1/94.4 is the speed change (the column is +-3 anyway).
+- **Missing cells:** 128k and 256k fail to start for all three at f16 and at the f32 fallback (`HIP malloc failed (2):
+  out of memory`), as then (f16 KV at 128k needs ~23 GB). **IQ3_S 64k also failed to start this time**
+  (13.5 tok/s, peak 16.68 GB).
+
+### IQ3_S at 64k: a VRAM-margin failure, not a regression in the code
+
+The run peaked at 16.68 GB on a card with 16,048 MiB free: about 140 MiB of margin. Reproduced twice (the
+sweep and a separate rerun, GPU idle at 60 MB). Evidence, in order:
+
+- **Not a code regression:** `a3b8cd3` (before the 11-16 cache-policy change), `0a814ad` and `a2757a7` each failed the
+  same 64k start when built in a separate worktree and run with the same flags. (A first bisect was **invalid**: its
+  test script could not import the harness's `problems` module, so every step counted as "bad"; redone with direct
+  endpoint builds.) The difference to is therefore not in the engine commits after `a3b8cd3`; what changed in
+  the environment was not identified.
+- **Margin confirmed:** the same 64k config with `device.expert_cache_mib=7680` (512 MiB less) starts and decodes at
+  **21.7 tok/s**, peak 16.15 GB (`-r3c`).
+- **Where the allocation fails:** a temporary trace (removed) showed `Chunk4::new` (a 132 MB prefill-chunk buffer)
+  failing with 688 MB nominally free. `Chunk4`, `Work4`, the output matrix and the head allocate **after**
+  `expert_place::load_placed` returns, so its replan never sees them; the harness runs also showed expert-segment
+  failures first (44.5/44.5/65.4 MB, then a 134 MB non-segment one).
+- **Replan loop changed (same day, ADR 0021 addendum):** the shrink per replan doubles (1, 2, 4, ... times the failed
+  bytes) and an out-of-memory allocation of anything else inside the load closure now replans too. This did **not**
+  fix the 64k start (`-r3d`: still `server did not start`), because the final failure is after the closure. Open:
+  allocate the post-closure scratch before the experts, or move it into the closure, so the expert budget absorbs it.
+  Until then the working setting is a smaller expert cache at 64k on IQ3_S.
+
 ## Quality and the GPU fault
 - HellaSwag/WinoGrande re-ran for five models: maximum change 0.3 points (Qwen3-4B 62.3 -> 62.0 winogrande, Ling 82.0 -> 81.8 hellaswag, LFM2 63.2 -> 63.0); freshbench item-for-item identical; RWS identical. Qwen3.5-9B got its first complete quality run: 93.5 / 70.7, freshbench 4/7 (zigzag_merge, max_gapped_sum, siblings_ages missed), RWS 78.2. gpt-oss MC still cannot complete.
 - **The Nov-12 GPU fault is now understood, and it is no longer a hang.** Replaying the 278-token HellaSwag prompt that faulted gives a clean `503` in ~1 s: `HIP backend: non-finite value in the attention output of layer 21; the model produced garbage and the request was stopped` (`ModelError::NonFinite`, `ensure_finite` in `strata-engine/src/model.rs:70` / `blocks.rs:551`). The pass-9 all-NaN guard in `k_router_fast` (`kernels.hip:4661-4770`) closes the `bi = 0x7fffffff` out-of-bounds write that matches the old `Memory access fault ... Page not present` signature, and `ensure_finite` turns a bad activation into a refused request instead of a wedged queue. No GPU resets occurred during either sweep.
@@ -122,4 +168,5 @@ split prompt path is f32-only (noted in S24-R031), which the benchmark's decode 
 3. ~~Speed gap between the server path and the direct engine (Qwen3-4B 62 tok/s here against 96-106 direct).~~ **Resolved:** not the server; the sweep's `--kv f16` cache. The packed split-KV fix (S24-R031) raises the harness rows to 86.2/86.4/86.5 at 8k/32k/64k (see "The f16 KV slowdown").
 4. LFM2.5's first-run weights-VRAM entry is missing (harness bug, fixed); the second run measures 5.83 GB.
 5. Comparisons to the Lemonade table are indicative only: other engine, other quants (Q4_K_M here against UD-Q3_K_XL / Q6_K / Q8_0 / IQ3_S there), other KV format, other VRAM cap, generative MC.
-6. Not started (no baseline, unchanged): GLM-4.7-Flash UD-IQ2_M, Qwen3-Coder-30B UD-IQ2_XXS, Gemma 4 UD-Q4_K_M, Nemotron-3 Q4_K_M, Ornith-1.5, Qwen3.5-35B (`run_all.sh` lists the first four).
+6. **IQ3_S cannot start a 64k f16 server at the 8192 MiB expert cache** (see the third run): post-`load_placed` allocations are outside the replan. Works at 7680 MiB.
+7. Not started (no baseline, unchanged): GLM-4.7-Flash UD-IQ2_M, Qwen3-Coder-30B UD-IQ2_XXS, Gemma 4 UD-Q4_K_M, Nemotron-3 Q4_K_M, Ornith-1.5, Qwen3.5-35B (`run_all.sh` lists the first four).
