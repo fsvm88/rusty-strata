@@ -103,6 +103,12 @@ Fresh-server A/B runs resolve about +-1%, so every +0.5% step looked like noise.
 
 - **Parallel host-cache miss staging** (open item 3; the gate/up/down `ensure_host` calls on three scoped threads, flag-gated, 14 paired cycles, after the reboot): -11.0% +- 6.0% against a null (second baseline) of +4.0% +- 7.7%. The run was disturbed (SE 6-8% instead of the usual 0.3-0.8%; the card showed 16.2 GB used, the desktop was sharing it), so the size is unreliable, but the sign is not in favour: the three copies read one mmap'd file and one memory bus, so threads add contention and spawn cost, not bandwidth. Not kept; reverted. A cleaner re-run would need the desktop idle.
 
+## Expert kernels and the in-budget split, measured by arithmetic on the profile
+
+- A layer's routed gate+up for 10 experts is 10 x 2 x (2560 x 640 weights, IQ2_S-class 2.56 bit) = about 10.5 MB; the decode profile's `k_matvec_q8k_exact_pair` averages 221 us per call: 47 GB/s, the PCIe-read rate (45-57 GB/s per launch, close to a PCIe 5.0 x16 link's practical limit), not VRAM speed (which would be about 18 us). 8 GiB of a 49,988 MiB expert set is on the device (about 16%), so most expert bytes cross the bus. The earlier item-4 experiment (a coalesced native kernel: kernel total and decode unchanged) is the direct evidence that kernel efficiency is not the limit.
+- Dense side: 3,531 MiB dense + 510 MiB output head = about 4,041 MiB against `vram_budget_mib=4096`, all 48 layers on the device; no slack to hand to the expert tier. The 27.8 GiB of PLE tensors are streamed. So the budget split is already tight; no rebalancing inside the 4096 + 8192 MiB is left.
+- The knob pair is not the whole footprint: the card read 16.2 GB used during benches (desktop about 1.4 GB), i.e. about 14.8 GB for the server.
+
 ## Blocker found (historical, now cleared): `rocprofv3` was broken on this machine
 
 `rocprofv3 --kernel-trace --stats -- /bin/true` exits with `absl::log_internal::SetTimeZone() has already been called`
