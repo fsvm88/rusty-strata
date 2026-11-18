@@ -433,6 +433,21 @@ pub trait Engine: Send + Sync + 'static {
     fn tokenizer(&self) -> &Tokenizer;
     /// The chat template.
     fn chat_template(&self) -> &ChatTemplate;
+    /// Teacher-forced logits (the `strata kld` developer command): feeds `tokens` from an empty sequence and calls
+    /// `sink(i, logits)` with the logits after token `i` (the prediction of token `i + 1`), for every `i`. Only the
+    /// HIP engine implements it; the default refuses.
+    ///
+    /// # Errors
+    /// [`EngineError`]: unsupported by this engine, a context overflow, or a device error.
+    fn teacher_logits(
+        &self,
+        _tokens: &[u32],
+        _sink: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Failed(
+            "this engine cannot return teacher-forced logits (only the HIP engine can)".into(),
+        ))
+    }
     /// Generates tokens, calling `on_token` for each (not for the end-of-turn token). Must poll `cancel` between tokens.
     ///
     /// # Errors

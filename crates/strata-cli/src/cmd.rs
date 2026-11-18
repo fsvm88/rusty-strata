@@ -5,6 +5,7 @@ pub(crate) mod config;
 pub(crate) mod connect;
 pub(crate) mod doctor;
 pub(crate) mod generate;
+pub(crate) mod kld;
 pub(crate) mod launch;
 pub(crate) mod mcp;
 pub(crate) mod models;
