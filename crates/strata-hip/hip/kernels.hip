@@ -3432,6 +3432,26 @@ __global__ void k_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n) 
     }
 }
 
+// EXPERIMENT (STRATA_EMU_UP_TAU, a quality-analysis switch): zeroes `gate[i]` where |up[i]| < tau, so the SwiGLU product
+// silu(gate) * up of that channel is exactly 0, as if the channel's gate row, up row and down column were never read.
+// `g_up_mask_count` = {channels zeroed, channels seen}, summed over every launch since the last reset.
+__device__ unsigned long long g_up_mask_count[2];
+
+__global__ void k_up_mask(float* gate, const float* up, int n, float tau) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    const bool live = i < n;
+    const bool zero = live && fabsf(up[i]) < tau;
+    if (zero) {
+        gate[i] = 0.0f;
+    }
+    const unsigned long long zeroed = __popcll(__ballot(zero));
+    const unsigned long long seen = __popcll(__ballot(live));
+    if ((threadIdx.x & (warpSize - 1)) == 0) {
+        atomicAdd(&g_up_mask_count[0], zeroed);
+        atomicAdd(&g_up_mask_count[1], seen);
+    }
+}
+
 // `k_silu_mul` followed by `k_quantize_q8_0` in one launch (`n` a multiple of 32), one wave per 32-block: lane `j` owns
 // element `j` and stores the product in `gate` (the float matvecs still read it); the block maximum is order independent, so
 // the scale and the quantised values equal the two launches' bit for bit.
@@ -7006,6 +7026,28 @@ int strata_hip_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n, voi
     const int blocks = n / 32;
     k_quantize_q8_0<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, d, qs, n);
     return int(hipGetLastError());
+}
+
+int strata_hip_up_mask(float* gate, const float* up, int n, float tau, void* stream) {
+    STRATA_REQUIRE(gate != nullptr && up != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n), val::kAlignment);
+    k_up_mask<<<(n + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(gate, up, n, tau);
+    return int(hipGetLastError());
+}
+
+// Reads `{zeroed, seen}` of `k_up_mask` into `out[2]` after the device has finished; `reset != 0` zeroes them.
+int strata_hip_up_mask_counts(unsigned long long* out, int reset) {
+    STRATA_REQUIRE(out != nullptr, val::kNull);
+    int rc = int(hipDeviceSynchronize());
+    if (rc != 0) {
+        return rc;
+    }
+    rc = int(hipMemcpyFromSymbol(out, HIP_SYMBOL(g_up_mask_count), 2 * sizeof(unsigned long long)));
+    if (rc == 0 && reset != 0) {
+        const unsigned long long zero[2] = {0, 0};
+        rc = int(hipMemcpyToSymbol(HIP_SYMBOL(g_up_mask_count), zero, sizeof(zero)));
+    }
+    return rc;
 }
 
 int strata_hip_silu_mul_quant(float* gate, const float* up, int n, uint16_t* d, int8_t* qs, void* stream) {

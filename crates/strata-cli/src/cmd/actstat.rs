@@ -20,6 +20,7 @@ use clap::Args;
 use strata_engine::actdump::{ActReader, ActRec, Kind, Meta, RouteRec};
 use strata_gguf::{GgufSet, dequantize_row};
 
+use super::actstat_tau::{TauAcc, read_taus, write_taus};
 use crate::CliError;
 
 /// `strata actstat` arguments.
@@ -42,6 +43,16 @@ pub(crate) struct ActstatArgs {
     /// Linear-attention head width (the SSM state size; not recorded in the dump).
     #[arg(long, default_value_t = 128)]
     ssm_head: usize,
+    /// Calibrate the per-layer `|up|` thresholds of `STRATA_EMU_UP_TAU` on this dump: writes `PREFIX-sNN.txt` per
+    /// `--tau-sparsity` (NN = percent) and reports the kept energy and zeroed fraction of each.
+    #[arg(long, value_name = "PREFIX")]
+    tau_out: Option<PathBuf>,
+    /// The channel sparsities (0..1, comma separated) `--tau-out` calibrates for.
+    #[arg(long, value_delimiter = ',', default_values_t = [0.3, 0.4, 0.5])]
+    tau_sparsity: Vec<f64>,
+    /// Scores an existing threshold file on this dump (the held-out check of a `--tau-out` calibration).
+    #[arg(long, value_name = "FILE")]
+    tau_eval: Vec<PathBuf>,
 }
 
 const TAUS: [f64; 4] = [0.02, 0.05, 0.10, 0.20];
@@ -379,6 +390,7 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
         .collect();
     let mut denses: Vec<[DenseAcc; 3]> = (0..nl).map(|_| Default::default()).collect();
     let mut gate_hold: Option<(usize, usize, usize, Vec<f32>)> = None;
+    let mut tau = TauAcc::new(nl);
     let stride = meta.stride.max(1);
     let mut sampled_tokens = 0usize;
     rd.for_each_act(|rec: &ActRec| {
@@ -401,6 +413,7 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
                 {
                     let parity = (rec.pos / stride) % 2;
                     pair(&mut pairs[l], st, &g, &rec.data, parity);
+                    tau.add(l, &g, &rec.data);
                 }
             }
             Kind::MixIn | Kind::FfnIn | Kind::MixOutIn => {
@@ -460,6 +473,7 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
         }
     }
     Ok(Report {
+        tau,
         routes,
         pairs,
         statics,
@@ -471,6 +485,7 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
 }
 
 struct Report {
+    tau: TauAcc,
     routes: Vec<RouteAcc>,
     pairs: Vec<PairAcc>,
     statics: Vec<Vec<ExpertStatic>>,
@@ -933,11 +948,60 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
     out
 }
 
+/// The `--tau-out` / `--tau-eval` section: thresholds per sparsity and what the rule keeps (token-weighted over layers).
+fn tau_section(a: &ActstatArgs, acc: &TauAcc) -> Result<String, CliError> {
+    let mut out = String::new();
+    let mut sets: Vec<(String, Vec<f32>)> = Vec::new();
+    if let Some(prefix) = &a.tau_out {
+        for &s in &a.tau_sparsity {
+            let t = acc.taus(s);
+            let name = format!(
+                "{}-s{:02}.txt",
+                prefix.display(),
+                (s * 100.0).round() as u32
+            );
+            write_taus(std::path::Path::new(&name), &t)?;
+            sets.push((format!("calibrated {name}"), t));
+        }
+    }
+    for f in &a.tau_eval {
+        sets.push((
+            format!("loaded {}", f.display()),
+            read_taus(f).map_err(cerr)?,
+        ));
+    }
+    if sets.is_empty() {
+        return Ok(out);
+    }
+    out.push_str("\n## Channel dropping by |up| (STRATA_EMU_UP_TAU)\n\n");
+    out.push_str("Per layer rule: zero the channels with |up| under the layer threshold. Means over layers, on this dump.\n\n");
+    out.push_str("| thresholds | zeroed channels | kept energy mean | kept energy worst layer (index) |\n| --- | ---: | ---: | --- |\n");
+    for (name, t) in &sets {
+        let z = acc.zeroed_fraction(t);
+        let k = acc.kept_energy(t);
+        let n = k.len().max(1) as f64;
+        let (wi, wv) = k
+            .iter()
+            .copied()
+            .enumerate()
+            .fold((0, 1.0f64), |m, (i, v)| if v < m.1 { (i, v) } else { m });
+        let _ = writeln!(
+            out,
+            "| {name} | {} | {} | {} (L{wi}) |",
+            pct(z.iter().sum::<f64>() / n),
+            pct(k.iter().sum::<f64>() / n),
+            pct(wv)
+        );
+    }
+    Ok(out)
+}
+
 pub(crate) fn actstat_cmd(a: &ActstatArgs) -> Result<(), CliError> {
     let rd = ActReader::open(&a.dir).map_err(cerr)?;
     let meta = rd.meta.clone();
     let rep = read_all(a, &meta, &rd)?;
-    let text = render(a, &meta, &rep);
+    let mut text = render(a, &meta, &rep);
+    text.push_str(&tau_section(a, &rep.tau)?);
     match &a.out {
         Some(p) => std::fs::write(p, text)?,
         None => print!("{text}"),

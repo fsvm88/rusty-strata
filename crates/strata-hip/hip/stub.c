@@ -164,4 +164,5 @@ int strata_hip_f32_to_f16(const float* x, void* out, size_t n, void* stream) { (
 int strata_hip_blas_create(void** out, void* stream) { (void)out; (void)stream; return STUB; }
 void strata_hip_blas_destroy(void* h) { (void)h; }
 int strata_hip_gemm_f16(void* h, int m, int n, int k, const void* a, const void* b, void* c) { (void)h; (void)m; (void)n; (void)k; (void)a; (void)b; (void)c; return STUB; }
-
+int strata_hip_up_mask(float* gate, const float* up, int n, float tau, void* stream) { (void)gate; (void)up; (void)n; (void)tau; (void)stream; return STUB; }
+int strata_hip_up_mask_counts(unsigned long long* out, int reset) { (void)out; (void)reset; return STUB; }

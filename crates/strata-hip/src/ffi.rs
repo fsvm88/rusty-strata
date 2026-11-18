@@ -887,6 +887,14 @@ unsafe extern "C" {
         qs: *mut i8,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_up_mask(
+        gate: *mut f32,
+        up: *const f32,
+        n: c_int,
+        tau: f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_up_mask_counts(out: *mut u64, reset: c_int) -> c_int;
     pub(crate) fn strata_hip_silu_scale_quant(
         x: *mut f32,
         n: c_int,

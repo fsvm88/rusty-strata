@@ -966,6 +966,7 @@ impl<'a> HipQwen4<'a> {
             host_select: false,
             prefetch: vec![Vec::new(); h.n_layer],
             dump: None,
+            emu_tau: None,
         };
         if let Some(dir) = std::env::var_os("STRATA_DUMP_ACT") {
             let stride = std::env::var("STRATA_DUMP_STRIDE")
@@ -1004,6 +1005,17 @@ impl<'a> HipQwen4<'a> {
                 strata_engine::actdump::ActWriter::create(&path, meta)
                     .map_err(HipError::Invalid)?,
             );
+        }
+        if let Some(path) = std::env::var_os("STRATA_EMU_UP_TAU") {
+            let taus = read_up_taus(std::path::Path::new(&path)).map_err(HipError::Invalid)?;
+            if taus.len() != model.hp.n_layer {
+                return Err(HipError::Invalid(format!(
+                    "STRATA_EMU_UP_TAU has {} thresholds for {} layers",
+                    taus.len(),
+                    model.hp.n_layer
+                )));
+            }
+            model.emu_tau = Some(taus);
         }
         model.reset()?;
         Ok(model)
@@ -1133,6 +1145,12 @@ impl<'a> HipQwen4<'a> {
         Ok(())
     }
 
+    /// Whether `STRATA_EMU_UP_TAU` is on for this model.
+    #[must_use]
+    pub fn emu_up_tau_active(&self) -> bool {
+        self.emu_tau.is_some()
+    }
+
     /// Runs one token.
     ///
     /// # Errors
@@ -1141,9 +1159,10 @@ impl<'a> HipQwen4<'a> {
         if self.chunk_ok(1) {
             return self.step_rows(&[token], true);
         }
-        if self.dump.is_some() {
+        if self.dump.is_some() || self.emu_tau.is_some() {
             return Err(HipError::Unsupported(
-                "STRATA_DUMP_ACT records the batched path only; this token needs the one-token path".into(),
+                "STRATA_DUMP_ACT and STRATA_EMU_UP_TAU cover the batched path only; this token needs the one-token path"
+                    .into(),
             ));
         }
         self.step(token, true)
@@ -1232,6 +1251,11 @@ impl<'a> HipQwen4<'a> {
     }
 
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
+        if self.dump.is_some() || self.emu_tau.is_some() {
+            return Err(HipError::Unsupported(
+                "STRATA_DUMP_ACT and STRATA_EMU_UP_TAU cover the batched path only".into(),
+            ));
+        }
         let s = &self.shape;
         if token as usize >= s.vocab {
             return Err(HipError::Invalid(format!(
@@ -1801,6 +1825,10 @@ pub struct HipQwen4<'a> {
     /// The activation dump of the `strata actstat` analysis (`STRATA_DUMP_ACT=DIR`, a developer tool; `None` otherwise).
     /// With it on, only the batched path may run, so no token is missing from the dump.
     dump: Option<strata_engine::actdump::ActWriter>,
+    /// EXPERIMENT (`STRATA_EMU_UP_TAU=FILE`, a quality-analysis switch): per layer, the routed experts' channels with
+    /// `|up| < tau` are zeroed before the SiLU, emulating a skipped read of their gate, up and down rows. Only the
+    /// batched expert paths apply it; the others refuse to run so no token escapes it.
+    emu_tau: Option<Vec<f32>>,
 }
 
 impl HipQwen4<'_> {
@@ -2246,6 +2274,31 @@ impl Chunk4 {
             ))?,
         })
     }
+}
+
+/// The per-layer thresholds of `strata actstat --tau-out` (`strata-up-tau v1`, `n_layer N`, then N values).
+fn read_up_taus(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut lines = text.lines();
+    if lines.next() != Some("strata-up-tau v1") {
+        return Err(format!("{}: not a strata-up-tau v1 file", path.display()));
+    }
+    let n: usize = lines
+        .next()
+        .and_then(|l| l.strip_prefix("n_layer "))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| format!("{}: no n_layer line", path.display()))?;
+    let taus: Vec<f32> = lines
+        .map(|l| l.trim().parse::<f32>().map_err(|e| format!("{l}: {e}")))
+        .collect::<Result<_, _>>()?;
+    if taus.len() != n || taus.iter().any(|t| !t.is_finite() || *t < 0.0) {
+        return Err(format!(
+            "{}: {} thresholds for n_layer {n}, or a bad value",
+            path.display(),
+            taus.len()
+        ));
+    }
+    Ok(taus)
 }
 
 /// The sampled rows of a dense activation buffer (`n` rows of `width`) into the dump (`strata actstat`).
@@ -3022,6 +3075,9 @@ impl HipQwen4<'_> {
                         &c.pup,
                     )?;
                 }
+                if let Some(t) = self.emu_tau.as_ref() {
+                    hip.up_mask(&c.pgate, &c.pup, np * hp.n_ff, t[il])?;
+                }
                 silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, np)?;
                 hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff, np)?;
                 moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
@@ -3059,6 +3115,9 @@ impl HipQwen4<'_> {
                         &c.pup,
                     )?;
                 }
+                if let Some(t) = self.emu_tau.as_ref() {
+                    hip.up_mask(&c.pgate, &c.pup, s.used * hp.n_ff, t[il])?;
+                }
                 if moe.down.wants_q8_0()
                     && hp.n_ff.is_multiple_of(8)
                     && (s.used * hp.n_ff).is_multiple_of(32)
@@ -3094,6 +3153,9 @@ impl HipQwen4<'_> {
                     moe.gate
                         .matvec_rows(hip, route, &c.hc_cur, a8, &c.gate, n)?;
                     moe.up.matvec_rows(hip, route, &c.hc_cur, a8, &c.up, n)?;
+                    if let Some(t) = self.emu_tau.as_ref() {
+                        hip.up_mask(&c.gate, &c.up, n * hp.n_ff, t[il])?;
+                    }
                     silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff, n)?;
                     hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff)?;
                     moe.down.matvec_rows(hip, route, &c.gate, b8, &c.tmp, n)?;
@@ -3180,5 +3242,31 @@ impl HipQwen4<'_> {
         // the whole model is on the device: the embedding, the layers and the head end at this readback (S23-R010)
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod emu_tau_tests {
+    use super::read_up_taus;
+
+    fn file(name: &str, text: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("strata-up-tau-{}-{name}", std::process::id()));
+        std::fs::write(&p, text).expect("write");
+        p
+    }
+
+    #[test]
+    fn a_threshold_file_is_read_and_checked() {
+        let ok = file("ok", "strata-up-tau v1\nn_layer 2\n1.5e-2\n0.0\n");
+        assert_eq!(read_up_taus(&ok).expect("parse"), vec![0.015, 0.0]);
+        for (name, text) in [
+            ("hdr", "v0\nn_layer 1\n1.0\n"),
+            ("count", "strata-up-tau v1\nn_layer 2\n1.0\n"),
+            ("neg", "strata-up-tau v1\nn_layer 1\n-1.0\n"),
+            ("nan", "strata-up-tau v1\nn_layer 1\nNaN\n"),
+            ("junk", "strata-up-tau v1\nn_layer 1\nabc\n"),
+        ] {
+            assert!(read_up_taus(&file(name, text)).is_err(), "{name}");
+        }
     }
 }

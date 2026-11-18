@@ -224,6 +224,13 @@ impl LoadedModel {
     fn hip(&self) -> &Hip {
         each_model!(self, m => m.hip())
     }
+    /// `(zeroed, seen)` expert channels of `STRATA_EMU_UP_TAU` since the last call (`qwen4exp` with the switch on).
+    fn qwen4_emu_counts(&self) -> Option<Result<(u64, u64), strata_hip::HipError>> {
+        match self {
+            Self::Qwen4(m) if m.emu_up_tau_active() => Some(m.hip().take_up_mask_counts()),
+            _ => None,
+        }
+    }
     /// One token with its residual stream (`qwen4exp` only).
     fn forward_residual(
         &mut self,
@@ -2029,6 +2036,14 @@ impl Engine for HipEngine {
                 sink(at + i, row);
             }
             at += chunk.len();
+        }
+        if let Some(m) = seq.model.qwen4_emu_counts() {
+            let (zeroed, seen) = m.map_err(|e| seq.engine_error(e))?;
+            tracing::info!(
+                target: "strata::engine",
+                "STRATA_EMU_UP_TAU: zeroed {zeroed} of {seen} routed expert channels ({:.2}%)",
+                zeroed as f64 * 100.0 / seen.max(1) as f64
+            );
         }
         Ok(())
     }

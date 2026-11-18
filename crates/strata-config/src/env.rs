@@ -149,6 +149,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "With `STRATA_DUMP_ACT`: a token whose position is a multiple of this has its activations dumped (1 = every token); the router records are always written for every token.",
     },
     EnvVar {
+        name: "STRATA_EMU_UP_TAU",
+        default: "unset (off)",
+        doc: "A file of per-layer thresholds (`strata-up-tau v1`, written by `strata actstat --tau-out`): the HIP `qwen4exp` engine zeroes every routed expert channel whose |up| is under its layer's threshold before the SiLU, emulating a skipped read of that channel's gate, up and down rows. A quality-analysis switch for `strata kld`, not a speed-up; only the batched path may run under it, and the measured zeroed fraction is logged after a scoring run. Read by `strata-hip` at model load.",
+    },
+    EnvVar {
         name: "STRATA_INSTALL_DIR",
         default: "the data directory's models folder",
         doc: "Directory `strata models list` searches exclusively when set.",

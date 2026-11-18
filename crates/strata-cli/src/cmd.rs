@@ -1,4 +1,5 @@
 pub(crate) mod actstat;
+pub(crate) mod actstat_tau;
 pub(crate) mod assets;
 pub(crate) mod bench;
 pub(crate) mod common;

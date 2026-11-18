@@ -2890,6 +2890,42 @@ impl Hip {
         })
     }
 
+    /// EXPERIMENT (`STRATA_EMU_UP_TAU`): zeroes `gate[i]` where `|up[i]| < tau` (`n` values), so the following SwiGLU
+    /// product of that channel is exactly 0. Counts the zeroed and seen channels ([`Self::take_up_mask_counts`]).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a buffer holds fewer than `n` values; [`HipError::Hip`] on a launch failure.
+    pub fn up_mask(&self, gate: &Buffer, up: &Buffer, n: usize, tau: f32) -> Result<(), HipError> {
+        if n == 0 || gate.bytes < n * 4 || up.bytes < n * 4 {
+            return Err(HipError::Invalid(format!(
+                "up_mask({n}): a buffer is too small or n is 0"
+            )));
+        }
+        // SAFETY: the check above proves both buffers hold `n` f32 values.
+        check("up_mask", unsafe {
+            ffi::strata_hip_up_mask(
+                gate.ptr.cast(),
+                up.ptr.cast(),
+                i32::try_from(n).map_err(|_| HipError::Invalid("n".into()))?,
+                tau,
+                self.stream,
+            )
+        })
+    }
+
+    /// `(channels zeroed, channels seen)` by [`Self::up_mask`] since the last call, then reset to zero.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the device read fails.
+    pub fn take_up_mask_counts(&self) -> Result<(u64, u64), HipError> {
+        let mut out = [0u64; 2];
+        // SAFETY: `out` holds the two counters the call writes.
+        check("up_mask_counts", unsafe {
+            ffi::strata_hip_up_mask_counts(out.as_mut_ptr(), 1)
+        })?;
+        Ok((out[0], out[1]))
+    }
+
     /// [`Self::silu_scale`] and [`Self::quantize_q8_0`] of the result in one launch (`n` a multiple of 32).
     ///
     /// # Errors
