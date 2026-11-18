@@ -60,6 +60,7 @@ struct RouteAcc {
     tokens: u64,
     pos_sum: u64,
     usage: Vec<u64>,
+    usage_mass: Vec<f64>,
     rank_sum: Vec<f64>,
     below: [u64; 4],
     mass_below: [f64; 4],
@@ -303,6 +304,7 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
     let mut routes = vec![RouteAcc::default(); nl];
     for r in &mut routes {
         r.usage = vec![0; meta.n_expert];
+        r.usage_mass = vec![0f64; meta.n_expert];
         r.rank_sum = vec![0f64; meta.used];
     }
     rd.for_each_route(|rec: &RouteRec| {
@@ -315,6 +317,9 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
         for (i, (&id, &w)) in rec.ids.iter().zip(&rec.wts).enumerate() {
             if let Some(u) = r.usage.get_mut(usize::from(id)) {
                 *u += 1;
+            }
+            if let Some(m) = r.usage_mass.get_mut(usize::from(id)) {
+                *m += f64::from(w);
             }
             if let Some(s) = r.rank_sum.get_mut(i) {
                 *s += f64::from(w);
@@ -479,8 +484,9 @@ struct Report {
 #[derive(Default)]
 struct Summary {
     b1: Vec<[f64; 4]>,
-    b2: Vec<[f64; 8]>,
+    b2: Vec<[f64; 11]>,
     c1: Vec<[f64; 3]>,
+    c1b: Vec<[f64; 4]>,
     c2: Vec<[f64; 7]>,
     c3: [Vec<[f64; 5]>; 3],
 }
@@ -510,9 +516,12 @@ impl Summary {
         );
         let _ = writeln!(
             o,
-            "- B2 expert intermediate vector: 95% of the energy sits in {}% of the channels but in {}% of the 32-channel groups. Keeping half the channels keeps {}% of the energy by oracle |h|, {}% chosen by |up|, {}% as whole groups; keeping 30%: {}% / {}% / {}%.",
+            "- B2 expert intermediate vector: 95% of the energy sits in {}% of the channels but in {}% of the 32-channel groups. Keeping 70% of the channels (s=30%) keeps {}% of the energy by oracle |h|, {}% chosen by |up|, {}% as whole groups; keeping half: {}% / {}% / {}%; keeping 30%: {}% / {}% / {}%.",
             pct(mean(&self.b2, 0)),
             pct(mean(&self.b2, 1)),
+            pct(mean(&self.b2, 8)),
+            pct(mean(&self.b2, 9)),
+            pct(mean(&self.b2, 10)),
             pct(mean(&self.b2, 2)),
             pct(mean(&self.b2, 3)),
             pct(mean(&self.b2, 4)),
@@ -527,6 +536,14 @@ impl Summary {
             mean(&self.c1, 0),
             pct(mean(&self.c1, 1)),
             pct(mean(&self.c1, 2))
+        );
+        let _ = writeln!(
+            o,
+            "  The least-used 35% of experts take {}% of the selections and {}% of the gate mass; the least-used 50% take {}% / {}% (the pruning go/no-go: stop if the 35% figure is above about 5%).",
+            pct(mean(&self.c1b, 0)),
+            pct(mean(&self.c1b, 1)),
+            pct(mean(&self.c1b, 2)),
+            pct(mean(&self.c1b, 3))
         );
         let _ = writeln!(
             o,
@@ -645,7 +662,7 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
     );
     let _ = writeln!(
         o,
-        "| layer | kind | pairs | channels need 95% | groups need 95% | kept s=50% h | u | grp | kept s=70% h | u | grp | `\\|h\\|<0.25 rms` share |\n| ---: | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| layer | kind | pairs | channels need 95% | groups need 95% | kept s=30% h | u | grp | kept s=50% h | u | grp | kept s=70% h | u | grp | `\\|h\\|<0.25 rms` share |\n| ---: | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
     for (l, p) in r.pairs.iter().enumerate() {
         let n = p.n as f64;
@@ -661,14 +678,20 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
             p.ret_h[2] / n,
             p.ret_u[2] / n,
             p.ret_grp[2] / n,
+            p.ret_h[0] / n,
+            p.ret_u[0] / n,
+            p.ret_grp[0] / n,
         ]);
         let _ = writeln!(
             o,
-            "| {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             kind(l),
             p.n,
             pct(p.ch_need[1] / n),
             pct(p.grp_need[1] / n),
+            pct(p.ret_h[0] / n),
+            pct(p.ret_u[0] / n),
+            pct(p.ret_grp[0] / n),
             pct(p.ret_h[1] / n),
             pct(p.ret_u[1] / n),
             pct(p.ret_grp[1] / n),
@@ -686,7 +709,7 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
     let _ = writeln!(o, "### C1. Expert usage\n");
     let _ = writeln!(
         o,
-        "| layer | kind | experts never selected | top-10% experts' share of selections | top-20% share | usage entropy (bits, max {:.1}) |\n| ---: | :-: | ---: | ---: | ---: | ---: |",
+        "| layer | kind | experts never selected | top-10% experts' share of selections | top-20% share | usage entropy (bits, max {:.1}) | least-used 35% of experts: selections % / gate mass % | least-used 50%: selections % / gate mass % |\n| ---: | :-: | ---: | ---: | ---: | ---: | ---: | ---: |",
         (meta.n_expert as f64).log2()
     );
     for (l, rt) in r.routes.iter().enumerate() {
@@ -716,14 +739,30 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
             share(0.10),
             share(0.20),
         ]);
+        // the least-used experts by selection count: their share of the selections and of the gate mass
+        let mut order: Vec<usize> = (0..rt.usage.len()).collect();
+        order.sort_unstable_by_key(|&i| rt.usage[i]);
+        let mass_total: f64 = rt.usage_mass.iter().sum();
+        let bottom = |f: f64| -> (f64, f64) {
+            let k = (f * order.len() as f64).round() as usize;
+            let sel: u64 = order.iter().take(k).map(|&i| rt.usage[i]).sum();
+            let ms: f64 = order.iter().take(k).map(|&i| rt.usage_mass[i]).sum();
+            (sel as f64 / total as f64, ms / mass_total.max(1e-30))
+        };
+        let (b35, b50) = (bottom(0.35), bottom(0.50));
+        sm.c1b.push([b35.0, b35.1, b50.0, b50.1]);
         let _ = writeln!(
             o,
-            "| {l} | {} | {} | {} | {} | {:.2} |",
+            "| {l} | {} | {} | {} | {} | {:.2} | {} / {} | {} / {} |",
             kind(l),
             rt.usage.iter().filter(|&&c| c == 0).count(),
             pct(share(0.10)),
             pct(share(0.20)),
-            ent
+            ent,
+            pct(b35.0),
+            pct(b35.1),
+            pct(b50.0),
+            pct(b50.1)
         );
     }
     let _ = writeln!(
