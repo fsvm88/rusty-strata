@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use strata_engine::sampler::SamplerParams;
 
+use cmd::actstat::{ActstatArgs, actstat_cmd};
 use cmd::assets::{AssetsArgs, assets};
 use cmd::bench::{BenchArgs, bench_cmd};
 use cmd::config::{ConfigCmd, config_import};
@@ -213,6 +214,9 @@ enum Cmd {
     /// Developer measurement: teacher-forced logits of a fixed text on the HIP engine, saved (`--save`) or compared
     /// with a saved run (`--reference`): mean/p99 KL divergence, top-1 agreement and the largest logit difference.
     Kld(Box<KldArgs>),
+    /// Developer analysis: per-layer statistics of an activation dump (`STRATA_DUMP_ACT`): bandwidth findings (per token)
+    /// and capacity findings (static, held out), with Wanda-style importance when `--gguf` names the model.
+    Actstat(Box<ActstatArgs>),
     /// Measure thread, prefill and device settings on this machine and recommend one (spec S14-R024). Writes nothing
     /// unless --write and --config are given (then a timestamped backup of the config is kept).
     Tune(Box<TuneArgs>),
@@ -398,6 +402,7 @@ fn main() -> ExitCode {
         } => mcp(state_dir, models_dir, catalog),
         Cmd::Bench(a) => bench_cmd(&a),
         Cmd::Kld(a) => kld_cmd(&a),
+        Cmd::Actstat(a) => actstat_cmd(&a),
         Cmd::Tune(a) => tune_cmd(&a),
         Cmd::Update(a) => update_cmd(&a),
     };

@@ -1,0 +1,907 @@
+//! `strata actstat DIR`: per-layer statistics of an activation dump (`STRATA_DUMP_ACT`, developer analysis of
+//! See `ai-docs/research/ram-bandwidth.md`).
+//!
+//! The report keeps two kinds of finding apart:
+//!
+//! * **bandwidth** findings are per token: an input-dependent choice (skip a low-weight expert, skip the channels of an
+//!   expert's intermediate vector that are negligible for this token) saves bytes that would be *read*, but frees no
+//!   storage, because the next token needs other channels;
+//! * **capacity** findings are static: an expert, a channel, a group or a head that is negligible for nearly every token
+//!   can be *removed*, which frees video memory. The static expert-channel numbers are held out (the ranking is made on
+//!   the tokens at even sample positions and scored on the odd ones, and the other way round).
+//!
+//! The dense-input capacity numbers also use a Wanda-style importance (input rms times the norm of the weight column),
+//! when `--gguf` names the model, because an activation statistic alone says nothing about how much the weights use it.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use clap::Args;
+use strata_engine::actdump::{ActReader, ActRec, Kind, Meta, RouteRec};
+use strata_gguf::{GgufSet, dequantize_row};
+
+use crate::CliError;
+
+/// `strata actstat` arguments.
+#[derive(Args)]
+pub(crate) struct ActstatArgs {
+    /// The dump directory.
+    dir: PathBuf,
+    /// The model the dump was made with: adds the Wanda-style importance of the dense input channels.
+    #[arg(long, value_name = "GGUF")]
+    gguf: Option<PathBuf>,
+    /// The token count the run fed (`strata kld` prints it): a dump with another count is refused as incomplete.
+    #[arg(long)]
+    expect_tokens: Option<u64>,
+    /// A (layer, expert) pair with fewer sampled activations than this gets no static verdict.
+    #[arg(long, default_value_t = 100)]
+    min_samples: usize,
+    /// Write the report here (default: standard output).
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Linear-attention head width (the SSM state size; not recorded in the dump).
+    #[arg(long, default_value_t = 128)]
+    ssm_head: usize,
+}
+
+const TAUS: [f64; 4] = [0.02, 0.05, 0.10, 0.20];
+const COVER: [f64; 3] = [0.90, 0.95, 0.99];
+const SPARS: [f64; 3] = [0.30, 0.50, 0.70];
+const BELOW: [f64; 3] = [0.10, 0.25, 0.50];
+const GROUP: usize = 32;
+
+fn cerr(e: impl std::fmt::Display) -> CliError {
+    CliError::Engine(e.to_string())
+}
+
+/// Per-layer router statistics.
+#[derive(Default, Clone)]
+struct RouteAcc {
+    tokens: u64,
+    pos_sum: u64,
+    usage: Vec<u64>,
+    rank_sum: Vec<f64>,
+    below: [u64; 4],
+    mass_below: [f64; 4],
+    slots: u64,
+}
+
+/// Per-layer statistics of the expert intermediate vector `h = silu(gate) * up`.
+#[derive(Default, Clone)]
+struct PairAcc {
+    n: u64,
+    ch_need: [f64; 3],
+    grp_need: [f64; 3],
+    ret_h: [f64; 3],
+    ret_u: [f64; 3],
+    ret_grp: [f64; 3],
+    below_frac: [f64; 3],
+    below_lost: [f64; 3],
+}
+
+/// Channel energy of one (layer, expert), split by sample parity for the held-out static ranking.
+#[derive(Default, Clone)]
+struct ExpertStatic {
+    n: [u32; 2],
+    sum: [Vec<f32>; 2],
+}
+
+/// Per-(layer, dense kind) statistics.
+#[derive(Default, Clone)]
+struct DenseAcc {
+    width: usize,
+    n: u64,
+    sum_x2: Vec<f64>,
+    nonneg: Vec<u32>,
+    ch_need: [f64; 3],
+    grp_need: [f64; 3],
+    head_need95: f64,
+    below_frac: [f64; 3],
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// How many of the descending `e2` (summing to `total`) are needed to reach each coverage in [`COVER`].
+fn needed(e2_desc: &[f32], total: f64) -> [usize; 3] {
+    let mut out = [e2_desc.len(); 3];
+    let mut acc = 0f64;
+    let mut c = 0;
+    for (i, &v) in e2_desc.iter().enumerate() {
+        acc += f64::from(v);
+        while c < 3 && acc >= COVER[c] * total {
+            out[c] = i + 1;
+            c += 1;
+        }
+        if c == 3 {
+            break;
+        }
+    }
+    out
+}
+
+fn sorted_desc(v: &[f32]) -> Vec<f32> {
+    let mut s = v.to_vec();
+    s.sort_unstable_by(|a, b| b.total_cmp(a));
+    s
+}
+
+fn group_energy(e2: &[f32], g: usize) -> Vec<f32> {
+    e2.chunks(g).map(|c| c.iter().sum()).collect()
+}
+
+fn pair(acc: &mut PairAcc, st: &mut ExpertStatic, gate: &[f32], up: &[f32], parity: usize) {
+    let n = gate.len();
+    let h: Vec<f32> = gate.iter().zip(up).map(|(&g, &u)| silu(g) * u).collect();
+    let e2: Vec<f32> = h.iter().map(|v| v * v).collect();
+    let total: f64 = e2.iter().map(|&v| f64::from(v)).sum();
+    if total <= 0.0 || !total.is_finite() {
+        return;
+    }
+    acc.n += 1;
+    let sd = sorted_desc(&e2);
+    let nd = needed(&sd, total);
+    let ge = group_energy(&e2, GROUP);
+    let gd = sorted_desc(&ge);
+    let gn = needed(&gd, total);
+    for c in 0..3 {
+        acc.ch_need[c] += nd[c] as f64 / n as f64;
+        acc.grp_need[c] += gn[c] as f64 / ge.len() as f64;
+    }
+    // by |up| (the FloE predictor): the channels with the largest |u|
+    let mut by_u: Vec<usize> = (0..n).collect();
+    by_u.sort_unstable_by(|&a, &b| up[b].abs().total_cmp(&up[a].abs()));
+    let mut pref_h = vec![0f64; n + 1];
+    for (i, &v) in sd.iter().enumerate() {
+        pref_h[i + 1] = pref_h[i] + f64::from(v);
+    }
+    let mut pref_u = vec![0f64; n + 1];
+    for (i, &j) in by_u.iter().enumerate() {
+        pref_u[i + 1] = pref_u[i] + f64::from(e2[j]);
+    }
+    let mut pref_g = vec![0f64; gd.len() + 1];
+    for (i, &v) in gd.iter().enumerate() {
+        pref_g[i + 1] = pref_g[i] + f64::from(v);
+    }
+    for (s, &sp) in SPARS.iter().enumerate() {
+        let k = (((1.0 - sp) * n as f64).round() as usize).min(n);
+        let kg = (((1.0 - sp) * gd.len() as f64).round() as usize).min(gd.len());
+        acc.ret_h[s] += pref_h[k] / total;
+        acc.ret_u[s] += pref_u[k] / total;
+        acc.ret_grp[s] += pref_g[kg] / total;
+    }
+    let rms = (total / n as f64).sqrt();
+    for (b, &f) in BELOW.iter().enumerate() {
+        let thr = (f * rms) as f32;
+        let mut cnt = 0usize;
+        let mut lost = 0f64;
+        for (&hv, &ev) in h.iter().zip(&e2) {
+            if hv.abs() < thr {
+                cnt += 1;
+                lost += f64::from(ev);
+            }
+        }
+        acc.below_frac[b] += cnt as f64 / n as f64;
+        acc.below_lost[b] += lost / total;
+    }
+    // the static channel energy of this expert, on this parity
+    if st.sum[parity].is_empty() {
+        st.sum[parity] = vec![0f32; n];
+    }
+    for (s, &v) in st.sum[parity].iter_mut().zip(&e2) {
+        *s += v / total as f32;
+    }
+    st.n[parity] += 1;
+}
+
+fn dense(acc: &mut DenseAcc, x: &[f32], head: usize) {
+    let n = x.len();
+    if acc.sum_x2.is_empty() {
+        acc.width = n;
+        acc.sum_x2 = vec![0f64; n];
+        acc.nonneg = vec![0u32; n];
+    }
+    if acc.width != n {
+        return;
+    }
+    let e2: Vec<f32> = x.iter().map(|v| v * v).collect();
+    let total: f64 = e2.iter().map(|&v| f64::from(v)).sum();
+    if total <= 0.0 || !total.is_finite() {
+        return;
+    }
+    acc.n += 1;
+    let rms = (total / n as f64).sqrt();
+    let t01 = (0.1 * rms) as f32;
+    for (j, (&v, &e)) in x.iter().zip(&e2).enumerate() {
+        acc.sum_x2[j] += f64::from(e);
+        if v.abs() > t01 {
+            acc.nonneg[j] += 1;
+        }
+    }
+    let nd = needed(&sorted_desc(&e2), total);
+    let ge = group_energy(&e2, GROUP);
+    let gn = needed(&sorted_desc(&ge), total);
+    for c in 0..3 {
+        acc.ch_need[c] += nd[c] as f64 / n as f64;
+        acc.grp_need[c] += gn[c] as f64 / ge.len() as f64;
+    }
+    let he = group_energy(&e2, head.max(1));
+    let hn = needed(&sorted_desc(&he), total);
+    acc.head_need95 += hn[1] as f64 / he.len() as f64;
+    for (b, &f) in BELOW.iter().enumerate() {
+        let thr = (f * rms) as f32;
+        acc.below_frac[b] += x.iter().filter(|v| v.abs() < thr).count() as f64 / n as f64;
+    }
+}
+
+/// The share of channels (or groups) that can go while the removed `mass` stays below `limit` of the total: the lowest
+/// first.
+fn removable(mass: &[f64], limit: f64) -> f64 {
+    let total: f64 = mass.iter().sum();
+    if total <= 0.0 || mass.is_empty() {
+        return 0.0;
+    }
+    let mut s: Vec<f64> = mass.to_vec();
+    s.sort_by(f64::total_cmp);
+    let mut acc = 0f64;
+    let mut k = 0usize;
+    for v in &s {
+        if acc + v > limit * total {
+            break;
+        }
+        acc += v;
+        k += 1;
+    }
+    k as f64 / s.len() as f64
+}
+
+fn grouped(mass: &[f64], g: usize) -> Vec<f64> {
+    mass.chunks(g.max(1)).map(|c| c.iter().sum()).collect()
+}
+
+fn pct(x: f64) -> String {
+    format!("{:.1}", 100.0 * x)
+}
+
+/// The squared norm of every column (input channel) of a `[cols, rows]` tensor, summed over the tensors named.
+fn col_norm2(
+    set: &GgufSet,
+    names: &[(String, Option<usize>)],
+    cols: usize,
+) -> Result<Vec<f64>, CliError> {
+    let mut out = vec![0f64; cols];
+    for (name, expert) in names {
+        let Some(info) = set.tensor_info(name) else {
+            continue;
+        };
+        let c = info.dims.first().copied().unwrap_or(0) as usize;
+        let r = info.dims.get(1).copied().unwrap_or(1) as usize;
+        if c != cols {
+            continue;
+        }
+        let kind = info.ty;
+        let data = set.tensor_data(name).map_err(cerr)?;
+        let rb = c / kind.block_elems() * kind.block_bytes();
+        let base = expert.map_or(0, |e| e * r * rb);
+        let mut w = vec![0f32; c];
+        for row in 0..r {
+            let Some(src) = data.get(base + row * rb..base + (row + 1) * rb) else {
+                break;
+            };
+            dequantize_row(kind, src, &mut w).map_err(cerr)?;
+            for (o, &v) in out.iter_mut().zip(&w) {
+                *o += f64::from(v) * f64::from(v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliError> {
+    let nl = meta.n_layer;
+    let mut routes = vec![RouteAcc::default(); nl];
+    for r in &mut routes {
+        r.usage = vec![0; meta.n_expert];
+        r.rank_sum = vec![0f64; meta.used];
+    }
+    rd.for_each_route(|rec: &RouteRec| {
+        let Some(r) = routes.get_mut(rec.layer) else {
+            return;
+        };
+        r.tokens += 1;
+        r.pos_sum += rec.pos as u64;
+        let wmax = f64::from(rec.wts.first().copied().unwrap_or(0.0)).max(1e-30);
+        for (i, (&id, &w)) in rec.ids.iter().zip(&rec.wts).enumerate() {
+            if let Some(u) = r.usage.get_mut(usize::from(id)) {
+                *u += 1;
+            }
+            if let Some(s) = r.rank_sum.get_mut(i) {
+                *s += f64::from(w);
+            }
+            r.slots += 1;
+            for (t, &tau) in TAUS.iter().enumerate() {
+                if f64::from(w) < tau * wmax {
+                    r.below[t] += 1;
+                    r.mass_below[t] += f64::from(w);
+                }
+            }
+        }
+    })
+    .map_err(cerr)?;
+    // completeness: every layer saw every token
+    let summary = rd.summary();
+    let seen = summary
+        .as_ref()
+        .and_then(|s| s.iter().find(|(k, _)| k == "tokens").map(|(_, v)| *v));
+    let want = a.expect_tokens.or(seen);
+    let mut problems = Vec::new();
+    let first = routes.first().map_or((0, 0), |r| (r.tokens, r.pos_sum));
+    for (l, r) in routes.iter().enumerate() {
+        if (r.tokens, r.pos_sum) != first {
+            problems.push(format!(
+                "layer {l} has {} route records (position sum {}), layer 0 has {} ({})",
+                r.tokens, r.pos_sum, first.0, first.1
+            ));
+        }
+        if let Some(w) = want
+            && r.tokens != w
+        {
+            problems.push(format!(
+                "layer {l} has {} route records, {w} tokens were fed",
+                r.tokens
+            ));
+        }
+    }
+    if summary.is_none() {
+        problems.push("summary.txt is missing: the engine did not finish the dump".into());
+    }
+    if let Some(s) = &summary
+        && s.iter().any(|(k, v)| k == "nonfinite_f16" && *v > 0)
+    {
+        problems.push("f16 overflow or NaN in the dumped activations (nonfinite_f16 > 0)".into());
+    }
+    if !problems.is_empty() {
+        return Err(CliError::Engine(format!(
+            "the dump is incomplete or damaged:\n  {}",
+            problems.join("\n  ")
+        )));
+    }
+    // the activations
+    let mut pairs = vec![PairAcc::default(); nl];
+    let mut statics: Vec<Vec<ExpertStatic>> = (0..nl)
+        .map(|_| vec![ExpertStatic::default(); meta.n_expert])
+        .collect();
+    let mut denses: Vec<[DenseAcc; 3]> = (0..nl).map(|_| Default::default()).collect();
+    let mut gate_hold: Option<(usize, usize, usize, Vec<f32>)> = None;
+    let stride = meta.stride.max(1);
+    let mut sampled_tokens = 0usize;
+    rd.for_each_act(|rec: &ActRec| {
+        let l = rec.layer;
+        if l >= nl {
+            return;
+        }
+        if l == 0 && rec.kind == Kind::FfnIn {
+            sampled_tokens += 1;
+        }
+        match rec.kind {
+            Kind::Gate => gate_hold = Some((l, rec.pos, rec.slot, rec.data.clone())),
+            Kind::Up => {
+                if let Some((gl, gp, gs, g)) = gate_hold.take()
+                    && gl == l
+                    && gp == rec.pos
+                    && gs == rec.slot
+                    && let Some(ex) = rec.expert
+                    && let Some(st) = statics.get_mut(l).and_then(|v| v.get_mut(ex))
+                {
+                    let parity = (rec.pos / stride) % 2;
+                    pair(&mut pairs[l], st, &g, &rec.data, parity);
+                }
+            }
+            Kind::MixIn | Kind::FfnIn | Kind::MixOutIn => {
+                let k = rec.kind as usize;
+                let head = match (rec.kind, meta.layer_kinds.as_bytes().get(l)) {
+                    (Kind::MixOutIn, Some(b'L')) => a.ssm_head,
+                    (Kind::MixOutIn, _) => meta.head_dim,
+                    _ => GROUP,
+                };
+                let slot = match rec.kind {
+                    Kind::MixIn => 0,
+                    Kind::MixOutIn => 1,
+                    _ => 2,
+                };
+                let _ = k;
+                dense(&mut denses[l][slot], &rec.data, head);
+            }
+        }
+    })
+    .map_err(cerr)?;
+    // Wanda column norms
+    let mut colnorm: Vec<[Vec<f64>; 3]> = Vec::new();
+    if let Some(p) = &a.gguf {
+        let set = GgufSet::open(p)?;
+        for l in 0..nl {
+            let attn = meta.layer_kinds.as_bytes().get(l) == Some(&b'A');
+            let n = |s: &str| (format!("blk.{l}.{s}.weight"), None);
+            let mix_in: Vec<_> = if attn {
+                ["attn_q", "attn_k", "attn_v"]
+                    .iter()
+                    .map(|s| n(s))
+                    .collect()
+            } else {
+                ["attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta"]
+                    .iter()
+                    .map(|s| n(s))
+                    .collect()
+            };
+            let mix_out: Vec<_> = vec![if attn { n("attn_output") } else { n("ssm_out") }];
+            let mut ffn: Vec<_> = ["ffn_gate_inp", "ffn_gate_shexp", "ffn_up_shexp"]
+                .iter()
+                .map(|s| n(s))
+                .collect();
+            for e in (0..meta.n_expert).step_by((meta.n_expert / 8).max(1)) {
+                ffn.push((format!("blk.{l}.ffn_gate_exps.weight"), Some(e)));
+                ffn.push((format!("blk.{l}.ffn_up_exps.weight"), Some(e)));
+            }
+            colnorm.push([
+                col_norm2(&set, &mix_in, meta.e)?,
+                col_norm2(
+                    &set,
+                    &mix_out,
+                    if attn { meta.att_width } else { meta.vdim },
+                )?,
+                col_norm2(&set, &ffn, meta.e)?,
+            ]);
+        }
+    }
+    Ok(Report {
+        routes,
+        pairs,
+        statics,
+        denses,
+        colnorm,
+        sampled_tokens,
+        tokens: first.0,
+    })
+}
+
+struct Report {
+    routes: Vec<RouteAcc>,
+    pairs: Vec<PairAcc>,
+    statics: Vec<Vec<ExpertStatic>>,
+    denses: Vec<[DenseAcc; 3]>,
+    colnorm: Vec<[Vec<f64>; 3]>,
+    sampled_tokens: usize,
+    tokens: u64,
+}
+
+/// The per-layer rows kept for the summary (means over layers).
+#[derive(Default)]
+struct Summary {
+    b1: Vec<[f64; 4]>,
+    b2: Vec<[f64; 8]>,
+    c1: Vec<[f64; 3]>,
+    c2: Vec<[f64; 7]>,
+    c3: [Vec<[f64; 5]>; 3],
+}
+
+fn mean<const N: usize>(rows: &[[f64; N]], i: usize) -> f64 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    rows.iter().map(|r| r[i]).sum::<f64>() / rows.len() as f64
+}
+
+impl Summary {
+    fn render(&self, a: &ActstatArgs) -> String {
+        let mut o =
+            String::from("## Summary (means over layers; read the tables for the spread)\n\n");
+        let _ = writeln!(
+            o,
+            "**Bandwidth (per token; saves bytes read, frees no storage)**\n"
+        );
+        let _ = writeln!(
+            o,
+            "- B1 router: ranks 7-10 carry {}% of the gate weight; {}% of the selected experts are below 10% of the top weight and {}% below 20% (together {}% of the gate mass).",
+            pct(mean(&self.b1, 0)),
+            pct(mean(&self.b1, 1)),
+            pct(mean(&self.b1, 2)),
+            pct(mean(&self.b1, 3))
+        );
+        let _ = writeln!(
+            o,
+            "- B2 expert intermediate vector: 95% of the energy sits in {}% of the channels but in {}% of the 32-channel groups. Keeping half the channels keeps {}% of the energy by oracle |h|, {}% chosen by |up|, {}% as whole groups; keeping 30%: {}% / {}% / {}%.",
+            pct(mean(&self.b2, 0)),
+            pct(mean(&self.b2, 1)),
+            pct(mean(&self.b2, 2)),
+            pct(mean(&self.b2, 3)),
+            pct(mean(&self.b2, 4)),
+            pct(mean(&self.b2, 5)),
+            pct(mean(&self.b2, 6)),
+            pct(mean(&self.b2, 7))
+        );
+        let _ = writeln!(o, "\n**Capacity (static; can free storage)**\n");
+        let _ = writeln!(
+            o,
+            "- C1 usage: {:.0} experts per layer were never selected; the top 10% / 20% of experts take {}% / {}% of the selections.",
+            mean(&self.c1, 0),
+            pct(mean(&self.c1, 1)),
+            pct(mean(&self.c1, 2))
+        );
+        let _ = writeln!(
+            o,
+            "- C2 static expert channels (held out, {:.0} eligible experts per layer, >= {} samples): keeping 70% / 50% / 30% of an expert's channels keeps {}% / {}% / {}% of the held-out energy, as whole groups {}% / {}% / {}%.",
+            mean(&self.c2, 0),
+            a.min_samples,
+            pct(mean(&self.c2, 1)),
+            pct(mean(&self.c2, 2)),
+            pct(mean(&self.c2, 3)),
+            pct(mean(&self.c2, 4)),
+            pct(mean(&self.c2, 5)),
+            pct(mean(&self.c2, 6))
+        );
+        for (k, name) in ["mixer input", "output-projection input", "ffn input"]
+            .iter()
+            .enumerate()
+        {
+            let r = &self.c3[k];
+            let _ = writeln!(
+                o,
+                "- C3 {name}: {}% dead channels; {}% / {}% of the channels removable at 1% / 5% of the activation energy; a token needs {}% of the channels for 95% of its energy{}.",
+                pct(mean(r, 0)),
+                pct(mean(r, 1)),
+                pct(mean(r, 2)),
+                pct(mean(r, 3)),
+                if k == 1 {
+                    format!(" and {}% of the heads", pct(mean(r, 4)))
+                } else {
+                    String::new()
+                }
+            );
+        }
+        o
+    }
+}
+
+fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
+    let mut o = String::new();
+    let mut sm = Summary::default();
+    let kind = |l: usize| char::from(meta.layer_kinds.as_bytes().get(l).copied().unwrap_or(b'?'));
+    let _ = writeln!(
+        o,
+        "# strata actstat\n\nTokens fed: {}; tokens with sampled activations: {} (stride {}); {} layers, {} experts, top-{}.\nThe dump passed the completeness checks (every layer saw every token, no f16 overflow).\n",
+        r.tokens, r.sampled_tokens, meta.stride, meta.n_layer, meta.n_expert, meta.used
+    );
+    // ---------------- bandwidth
+    let _ = writeln!(
+        o,
+        "## Bandwidth findings (per token: they save bytes that would be read, they free no storage)\n"
+    );
+    let _ = writeln!(
+        o,
+        "### B1. Router gate weights: skipping low-weight experts\n"
+    );
+    let _ = writeln!(
+        o,
+        "Tail mass = gate weight carried by ranks 7-10. `<x%` = share of selected experts whose weight is below x% of the token's largest weight; `mass` = the gate weight those carry.\n"
+    );
+    let _ = writeln!(
+        o,
+        "| layer | kind | tail mass % | <2% | <5% | <10% | <20% | mass <10% | mass <20% |\n| ---: | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    let mut agg = [[0f64; 8]; 2];
+    let mut agg_n = [0f64; 2];
+    for (l, rt) in r.routes.iter().enumerate() {
+        let t = rt.tokens as f64;
+        if t == 0.0 {
+            continue;
+        }
+        let tail: f64 = rt.rank_sum.iter().skip(6).sum::<f64>() / t;
+        let sl = rt.slots as f64;
+        let v = [
+            tail,
+            rt.below[0] as f64 / sl,
+            rt.below[1] as f64 / sl,
+            rt.below[2] as f64 / sl,
+            rt.below[3] as f64 / sl,
+            rt.mass_below[2] / t,
+            rt.mass_below[3] / t,
+            0.0,
+        ];
+        let _ = writeln!(
+            o,
+            "| {l} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            kind(l),
+            pct(v[0]),
+            pct(v[1]),
+            pct(v[2]),
+            pct(v[3]),
+            pct(v[4]),
+            pct(v[5]),
+            pct(v[6])
+        );
+        sm.b1.push([v[0], v[3], v[4], v[6]]);
+        let g = usize::from(kind(l) == 'A');
+        for (a_, b_) in agg[g].iter_mut().zip(&v) {
+            *a_ += b_;
+        }
+        agg_n[g] += 1.0;
+    }
+    for (g, name) in [(0usize, "mean linear"), (1, "mean attention")] {
+        if agg_n[g] > 0.0 {
+            let m: Vec<String> = agg[g].iter().take(7).map(|x| pct(x / agg_n[g])).collect();
+            let _ = writeln!(o, "| | {name} | {} |", m.join(" | "));
+        }
+    }
+    let _ = writeln!(
+        o,
+        "\n### B2. The expert intermediate vector h = silu(gate) * up, per token and expert\n"
+    );
+    let _ = writeln!(
+        o,
+        "`need` = share of the {} channels (or of the {} groups of {GROUP}) needed to hold 95% of the vector's energy. `kept` = share of the energy kept when only the top (1 - s) of the channels is read (`h` = oracle by |h|; `u` = chosen by |up| alone, the FloE predictor; `grp` = whole groups of {GROUP}, by group energy).\n",
+        meta.n_ff,
+        meta.n_ff / GROUP
+    );
+    let _ = writeln!(
+        o,
+        "| layer | kind | pairs | channels need 95% | groups need 95% | kept s=50% h | u | grp | kept s=70% h | u | grp | `\\|h\\|<0.25 rms` share |\n| ---: | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for (l, p) in r.pairs.iter().enumerate() {
+        let n = p.n as f64;
+        if n == 0.0 {
+            continue;
+        }
+        sm.b2.push([
+            p.ch_need[1] / n,
+            p.grp_need[1] / n,
+            p.ret_h[1] / n,
+            p.ret_u[1] / n,
+            p.ret_grp[1] / n,
+            p.ret_h[2] / n,
+            p.ret_u[2] / n,
+            p.ret_grp[2] / n,
+        ]);
+        let _ = writeln!(
+            o,
+            "| {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            kind(l),
+            p.n,
+            pct(p.ch_need[1] / n),
+            pct(p.grp_need[1] / n),
+            pct(p.ret_h[1] / n),
+            pct(p.ret_u[1] / n),
+            pct(p.ret_grp[1] / n),
+            pct(p.ret_h[2] / n),
+            pct(p.ret_u[2] / n),
+            pct(p.ret_grp[2] / n),
+            pct(p.below_frac[1] / n)
+        );
+    }
+    // ---------------- capacity
+    let _ = writeln!(
+        o,
+        "\n## Capacity findings (static: they can free storage)\n"
+    );
+    let _ = writeln!(o, "### C1. Expert usage\n");
+    let _ = writeln!(
+        o,
+        "| layer | kind | experts never selected | top-10% experts' share of selections | top-20% share | usage entropy (bits, max {:.1}) |\n| ---: | :-: | ---: | ---: | ---: | ---: |",
+        (meta.n_expert as f64).log2()
+    );
+    for (l, rt) in r.routes.iter().enumerate() {
+        let total: u64 = rt.usage.iter().sum();
+        if total == 0 {
+            continue;
+        }
+        let mut u = rt.usage.clone();
+        u.sort_unstable_by(|a, b| b.cmp(a));
+        let share = |f: f64| {
+            u.iter()
+                .take(((f * u.len() as f64).round() as usize).max(1))
+                .sum::<u64>() as f64
+                / total as f64
+        };
+        let ent: f64 = rt
+            .usage
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| {
+                let p = c as f64 / total as f64;
+                -p * p.log2()
+            })
+            .sum();
+        sm.c1.push([
+            rt.usage.iter().filter(|&&c| c == 0).count() as f64,
+            share(0.10),
+            share(0.20),
+        ]);
+        let _ = writeln!(
+            o,
+            "| {l} | {} | {} | {} | {} | {:.2} |",
+            kind(l),
+            rt.usage.iter().filter(|&&c| c == 0).count(),
+            pct(share(0.10)),
+            pct(share(0.20)),
+            ent
+        );
+    }
+    let _ = writeln!(
+        o,
+        "\n### C2. Static expert channels (held out: ranked on one half of the samples, scored on the other)\n"
+    );
+    let _ = writeln!(
+        o,
+        "Only (layer, expert) pairs with at least {} sampled activations per half... (total >= {}) count. `kept` = share of the held-out activation energy held by the top channels (or groups of {GROUP}) of the expert's own static ranking, keeping 70% / 50% / 30% of them.\n",
+        a.min_samples / 2,
+        a.min_samples
+    );
+    let _ = writeln!(
+        o,
+        "| layer | kind | eligible experts | mean samples | kept 70% ch | 50% ch | 30% ch | kept 70% grp | 50% grp | 30% grp |\n| ---: | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for (l, row) in r.statics.iter().enumerate() {
+        let mut el = 0usize;
+        let mut samples = 0f64;
+        let mut chk = [0f64; 3];
+        let mut grk = [0f64; 3];
+        let mut touched = 0usize;
+        for st in row {
+            let n = st.n[0] + st.n[1];
+            if n > 0 {
+                touched += 1;
+            }
+            if (n as usize) < a.min_samples || st.n[0] == 0 || st.n[1] == 0 {
+                continue;
+            }
+            el += 1;
+            samples += f64::from(n);
+            for half in 0..2 {
+                let (rank, eval) = (&st.sum[half], &st.sum[1 - half]);
+                let tot: f64 = eval.iter().map(|&v| f64::from(v)).sum();
+                if tot <= 0.0 {
+                    continue;
+                }
+                let mut idx: Vec<usize> = (0..rank.len()).collect();
+                idx.sort_unstable_by(|&a_, &b_| rank[b_].total_cmp(&rank[a_]));
+                let gr: Vec<f64> = rank
+                    .chunks(GROUP)
+                    .map(|c| c.iter().map(|&v| f64::from(v)).sum())
+                    .collect();
+                let ge: Vec<f64> = eval
+                    .chunks(GROUP)
+                    .map(|c| c.iter().map(|&v| f64::from(v)).sum())
+                    .collect();
+                let mut gi: Vec<usize> = (0..gr.len()).collect();
+                gi.sort_unstable_by(|&a_, &b_| gr[b_].total_cmp(&gr[a_]));
+                for (s, keep) in [0.7f64, 0.5, 0.3].iter().enumerate() {
+                    let k = (keep * idx.len() as f64).round() as usize;
+                    chk[s] +=
+                        idx.iter().take(k).map(|&j| f64::from(eval[j])).sum::<f64>() / tot / 2.0;
+                    let kg = (keep * gi.len() as f64).round() as usize;
+                    grk[s] += gi.iter().take(kg).map(|&j| ge[j]).sum::<f64>() / tot / 2.0;
+                }
+            }
+        }
+        let _ = touched;
+        if el == 0 {
+            let _ = writeln!(o, "| {l} | {} | 0 | - | - | - | - | - | - | - |", kind(l));
+        } else {
+            let e = el as f64;
+            sm.c2.push([
+                el as f64,
+                chk[0] / e,
+                chk[1] / e,
+                chk[2] / e,
+                grk[0] / e,
+                grk[1] / e,
+                grk[2] / e,
+            ]);
+            let _ = writeln!(
+                o,
+                "| {l} | {} | {el} | {:.0} | {} | {} | {} | {} | {} | {} |",
+                kind(l),
+                samples / e,
+                pct(chk[0] / e),
+                pct(chk[1] / e),
+                pct(chk[2] / e),
+                pct(grk[0] / e),
+                pct(grk[1] / e),
+                pct(grk[2] / e)
+            );
+        }
+    }
+    let _ = writeln!(
+        o,
+        "\n### C3. Dense matrix inputs (the matrices that live in video memory)\n"
+    );
+    let _ = writeln!(
+        o,
+        "Static = over every sampled token. `rm x%` = the share of channels removable while the removed energy stays under x% of the total: by activation energy alone, and (with `--gguf`) by the Wanda-style importance (input rms x weight-column norm). `dead` = channels that exceed 0.1 of their token's rms in under 1% of tokens. Heads = {} wide (attention) or {} wide (linear). `dyn 95%` = the share of channels one token needs for 95% of its own energy (a per-token, bandwidth-type number).\n",
+        meta.head_dim, a.ssm_head
+    );
+    let _ = writeln!(
+        o,
+        "| layer | kind | input | width | dead ch % | rm 1% act | rm 5% act | rm 1% wanda | rm 5% wanda | rm 1% wanda grp{GROUP} | rm 1% wanda heads | dyn 95% ch | dyn 95% heads |\n| ---: | :-: | :-- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    let names = ["mixer in", "mixer out-proj in", "ffn in"];
+    for (l, d3) in r.denses.iter().enumerate() {
+        for (k, d) in d3.iter().enumerate() {
+            if d.n == 0 {
+                continue;
+            }
+            let n = d.n as f64;
+            let head = match (k, kind(l)) {
+                (1, 'L') => a.ssm_head,
+                (1, _) => meta.head_dim,
+                _ => GROUP,
+            };
+            let dead = d
+                .nonneg
+                .iter()
+                .filter(|&&c| (f64::from(c) / n) < 0.01)
+                .count() as f64
+                / d.width as f64;
+            let mean_e: Vec<f64> = d.sum_x2.iter().map(|&v| v / n).collect();
+            let act1 = removable(&mean_e, 0.01);
+            let act5 = removable(&mean_e, 0.05);
+            sm.c3[k].push([
+                dead,
+                act1,
+                act5,
+                d.ch_need[1] / n,
+                if k == 1 { d.head_need95 / n } else { 0.0 },
+            ]);
+            let (w1, w5, wg, wh) = if let Some(cn) = r.colnorm.get(l) {
+                let imp: Vec<f64> = mean_e.iter().zip(&cn[k]).map(|(&e, &c)| e * c).collect();
+                (
+                    pct(removable(&imp, 0.01)),
+                    pct(removable(&imp, 0.05)),
+                    pct(removable(&grouped(&imp, GROUP), 0.01)),
+                    if k == 1 {
+                        pct(removable(&grouped(&imp, head), 0.01))
+                    } else {
+                        "-".into()
+                    },
+                )
+            } else {
+                ("-".into(), "-".into(), "-".into(), "-".into())
+            };
+            let _ = writeln!(
+                o,
+                "| {l} | {} | {} | {} | {} | {} | {} | {w1} | {w5} | {wg} | {wh} | {} | {} |",
+                kind(l),
+                names[k],
+                d.width,
+                pct(dead),
+                pct(act1),
+                pct(act5),
+                pct(d.ch_need[1] / n),
+                if k == 1 {
+                    pct(d.head_need95 / n)
+                } else {
+                    "-".into()
+                }
+            );
+        }
+    }
+    let mut out = String::new();
+    let (head, body) = o.split_once("## Bandwidth findings").unwrap_or(("", ""));
+    out.push_str(head);
+    out.push_str(&sm.render(a));
+    out.push_str("\n## Bandwidth findings");
+    out.push_str(body);
+    out
+}
+
+pub(crate) fn actstat_cmd(a: &ActstatArgs) -> Result<(), CliError> {
+    let rd = ActReader::open(&a.dir).map_err(cerr)?;
+    let meta = rd.meta.clone();
+    let rep = read_all(a, &meta, &rd)?;
+    let text = render(a, &meta, &rep);
+    match &a.out {
+        Some(p) => std::fs::write(p, text)?,
+        None => print!("{text}"),
+    }
+    Ok(())
+}
