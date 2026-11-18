@@ -89,3 +89,37 @@ cache; with #2 about 1 GiB. These are estimates from the table above, not measur
    if the added KLD is well inside the 0.2 budget with IQ3_S's 0.145 already spent.
 3. Leave expert-tier compression and delta sharing for after the pruning measurements, since they interact (a pruned
    expert set changes what is worth compressing).
+
+## 7. Step 1 measured: the scratch arena is not worth building
+
+The plan was to share one scratch arena between decode (`Work4`) and prefill (`Chunk4`) and save ~0.3-0.5 GiB. The
+allocation attribution (a temporary backtrace on every device allocation of 4 MiB or more, IQ3_S, 8k, KV Q8, 4096 +
+8192 MiB knobs, loaded and warmed; the trace code was removed) shows that estimate was wrong:
+
+| allocation (>= 4 MiB each) | MiB | note |
+| --- | ---: | --- |
+| expert tier (`Mat::load_routed`) | 8,191 | the cache knob |
+| dense weights (`Mat::load_in`, three sites) | 3,868 | |
+| `Chunk4::new` (prefill chunk scratch, 16 buffers) | 230 | sized by `cap` rows: `min(256, 128 MiB / ((context + 256) x heads x 4))` = 165 at 8k, 21 at 64k |
+| `gemm::Inner::ensure` (f16 GEMM dequant buffers, lazy, high-water) | 110 | allocated at the first prefill, not at load |
+| KV cache (24 buffers) | 96 | Q8 at 8k; grows with context |
+| per-layer state (12 buffers) | 48 | |
+
+`Work4` (decode scratch) is under 10 MiB in total, so aliasing it with `Chunk4` saves almost nothing: **the arena idea
+is dead**. The only size knob is `Chunk4`'s row count. Measured with a temporary `STRATA_CHUNK_SCORES_MIB` override
+(128 default; fresh server per setting, 3 reps, interleaved repeats; the knob was reverted):
+
+| score budget | cap at 8k | card used after warm | prefill tok/s @512 / @2048 | decode |
+| ---: | ---: | ---: | --- | --- |
+| 128 MiB (default) | 165 | 14,345 / 14,336 MiB | 90.9 / 100.1 and 102.0 / 108.4 | 20.2-21.3 |
+| 64 MiB | 82 | 14,194 / 14,188 MiB (-150) | 80.5 / 88.9 and 87.4 / 85.6 (-12 to -20%) | 19.5-21.0 |
+| 32 MiB | 41 | 14,115 MiB (-230) | 70.2 / 76.1 (-25%) | 19.6 / 15.6 |
+
+Halving the chunk saves about 150 MiB and costs 12-20% of prefill speed (each chunk re-dequantises the weights for the
+GEMM, so rows per chunk matter), decode unchanged within the run-to-run noise. 150 MiB is worth about +0.3% decode
+through the expert cache at the 2%-per-GiB slope, so this is a bad trade; the default stays at 128 MiB.
+
+Consequence for the plan: the lossless saving left on the list is candidate 2b (about 0.43 GB). The lossy candidates
+2 and 3 need a KLD measurement, and **the repo has no tool that computes KLD** (the KLD figures in these docs are the
+vendors' own, `qwen4exp-ssd-queue.md`); the server has no logprobs.
+
