@@ -1,6 +1,7 @@
 //! Model execution engine: sampling (S05), reference CPU model for `qwen35moe` (S04/S17); more architectures,
 //! state management and backends follow (S07-S11).
 
+pub mod actdump;
 pub mod arch;
 pub mod attention;
 pub mod bailingmoe3;

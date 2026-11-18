@@ -26,6 +26,15 @@ pub(crate) struct KldArgs {
     /// A text document to read (repeatable). Needed with `--save`; `--reference` reads its tokens from the file.
     #[arg(long, value_name = "FILE")]
     text: Vec<PathBuf>,
+    /// Every regular file of DIR is one more document (sorted by name).
+    #[arg(long, value_name = "DIR")]
+    text_dir: Option<PathBuf>,
+    /// Parse special tokens in the text (chat-template markers such as `<|im_start|>`).
+    #[arg(long)]
+    special: bool,
+    /// Run the documents and keep neither logits nor a comparison (for `STRATA_DUMP_ACT`, which records activations).
+    #[arg(long)]
+    dump_only: bool,
     /// Write the token ids and the logits of every position to FILE.
     #[arg(long, value_name = "FILE")]
     save: Option<PathBuf>,
@@ -105,9 +114,15 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
             )));
         }
     };
-    if a.save.is_some() == a.reference.is_some() {
+    if a.dump_only {
+        if a.save.is_some() || a.reference.is_some() {
+            return Err(CliError::Usage(
+                "--dump-only keeps no logits: drop --save and --reference".into(),
+            ));
+        }
+    } else if a.save.is_some() == a.reference.is_some() {
         return Err(CliError::Usage(
-            "give exactly one of --save FILE (write the reference) or --reference FILE (compare with it)".into(),
+            "give exactly one of --save FILE (write the reference), --reference FILE (compare with it) or --dump-only".into(),
         ));
     }
     let kv = KvFormat::parse(&a.kv).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
@@ -185,20 +200,30 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     let docs = if a.reference.is_some() {
         docs
     } else {
-        if a.text.is_empty() {
+        let mut files = a.text.clone();
+        if let Some(dir) = &a.text_dir {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(dir)?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            found.sort();
+            files.extend(found);
+        }
+        if files.is_empty() {
             return Err(CliError::Usage(
-                "--save needs at least one --text FILE".into(),
+                "--save and --dump-only need at least one --text FILE or --text-dir DIR".into(),
             ));
         }
         let tok = engine.tokenizer();
         let mut docs = Vec::new();
-        for p in &a.text {
+        for p in &files {
             let text = std::fs::read_to_string(p)?;
             let mut ids = Vec::new();
             if let Some(b) = tok.add_bos_id() {
                 ids.push(b);
             }
-            ids.extend(tok.encode(&text, false)?);
+            ids.extend(tok.encode(&text, a.special)?);
             ids.truncate(a.max_tokens);
             if ids.len() < 2 {
                 return Err(CliError::Usage(format!(
@@ -299,6 +324,13 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         result.map_err(|e| CliError::Engine(e.to_string()))?;
     }
     let seconds = started.elapsed().as_secs_f64();
+    if a.dump_only {
+        println!(
+            "ran {} documents, {total_tokens} tokens, {seconds:.1} s (nothing kept; STRATA_DUMP_ACT records the activations)",
+            docs.len()
+        );
+        return Ok(());
+    }
     if let Some(mut w) = writer {
         w.flush()?;
         drop(w);

@@ -27,6 +27,7 @@ use crate::shared_impl::{expert_slots_fn, take_expert_stats_fn, take_route_count
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
 };
+use strata_engine::actdump::Kind;
 
 /// Most tokens one verify window may carry (the head's `head_logits` buffer is this many vocab rows).
 const MAX_VERIFY_ROWS: usize = 8;
@@ -964,7 +965,37 @@ impl<'a> HipQwen4<'a> {
             placed,
             host_select: false,
             prefetch: vec![Vec::new(); h.n_layer],
+            dump: None,
         };
+        if let Some(dir) = std::env::var_os("STRATA_DUMP_ACT") {
+            let stride = std::env::var("STRATA_DUMP_STRIDE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(2);
+            let meta = strata_engine::actdump::Meta {
+                n_layer: model.hp.n_layer,
+                e: model.shape.e,
+                n_ff: model.hp.n_ff,
+                used: model.shape.used,
+                n_expert: model.shape.experts,
+                att_width: model.shape.qdim / 2,
+                vdim: model.shape.vdim,
+                head_dim: model.hp.head_dim,
+                stride,
+                layer_kinds: model
+                    .cpu
+                    .hp
+                    .recurrent
+                    .iter()
+                    .map(|&r| if r { 'L' } else { 'A' })
+                    .collect(),
+            };
+            model.dump = Some(
+                strata_engine::actdump::ActWriter::create(std::path::Path::new(&dir), meta)
+                    .map_err(HipError::Invalid)?,
+            );
+        }
         model.reset()?;
         Ok(model)
     }
@@ -1100,6 +1131,11 @@ impl<'a> HipQwen4<'a> {
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, HipError> {
         if self.chunk_ok(1) {
             return self.step_rows(&[token], true);
+        }
+        if self.dump.is_some() {
+            return Err(HipError::Unsupported(
+                "STRATA_DUMP_ACT records the batched path only; this token needs the one-token path".into(),
+            ));
         }
         self.step(token, true)
     }
@@ -1753,6 +1789,9 @@ pub struct HipQwen4<'a> {
     /// Q5 prefetch: per layer, the routed experts the previous token (or chunk) selected, used to stage the next
     /// layer's set while the current layer's device work runs. Empty without the host cache.
     prefetch: Vec<Vec<usize>>,
+    /// The activation dump of the `strata actstat` analysis (`STRATA_DUMP_ACT=DIR`, a developer tool; `None` otherwise).
+    /// With it on, only the batched path may run, so no token is missing from the dump.
+    dump: Option<strata_engine::actdump::ActWriter>,
 }
 
 impl HipQwen4<'_> {
@@ -2200,6 +2239,111 @@ impl Chunk4 {
     }
 }
 
+/// The sampled rows of a dense activation buffer (`n` rows of `width`) into the dump (`strata actstat`).
+#[allow(clippy::too_many_arguments)]
+fn dump_dense(
+    d: &mut strata_engine::actdump::ActWriter,
+    hip: &Hip,
+    kind: Kind,
+    layer: usize,
+    pos0: usize,
+    n: usize,
+    width: usize,
+    buf: &Buffer,
+) -> Result<(), HipError> {
+    let stride = d.stride();
+    if !(0..n).any(|i| strata_engine::actdump::sampled(pos0 + i, stride)) {
+        return Ok(());
+    }
+    let v = hip.download_f32(buf, n * width)?;
+    for i in 0..n {
+        if strata_engine::actdump::sampled(pos0 + i, stride) {
+            d.act(
+                kind,
+                layer,
+                0,
+                pos0 + i,
+                None,
+                &v[i * width..(i + 1) * width],
+            )
+            .map_err(HipError::Invalid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Every token's router record of one layer into the dump; returns the selected ids (`n * used`).
+#[allow(clippy::too_many_arguments)]
+fn dump_route(
+    d: &mut strata_engine::actdump::ActWriter,
+    hip: &Hip,
+    layer: usize,
+    pos0: usize,
+    n: usize,
+    used: usize,
+    ids: &Buffer,
+    wts: &Buffer,
+) -> Result<Vec<i32>, HipError> {
+    let idv = hip.download_i32(ids, n * used)?;
+    let wv = hip.download_f32(wts, n * used)?;
+    for i in 0..n {
+        d.route(
+            layer,
+            pos0 + i,
+            &idv[i * used..(i + 1) * used],
+            &wv[i * used..(i + 1) * used],
+        )
+        .map_err(HipError::Invalid)?;
+    }
+    Ok(idv)
+}
+
+/// The gate and up outputs (before the SiLU) of every selected expert of the sampled tokens into the dump.
+fn dump_pairs(
+    d: &mut strata_engine::actdump::ActWriter,
+    hip: &Hip,
+    (layer, pos0, n, used): (usize, usize, usize, usize),
+    width: usize,
+    ids: &[i32],
+    gate: &Buffer,
+    up: &Buffer,
+) -> Result<(), HipError> {
+    let stride = d.stride();
+    if !(0..n).any(|i| strata_engine::actdump::sampled(pos0 + i, stride)) {
+        return Ok(());
+    }
+    let g = hip.download_f32(gate, n * used * width)?;
+    let u = hip.download_f32(up, n * used * width)?;
+    for i in 0..n {
+        if !strata_engine::actdump::sampled(pos0 + i, stride) {
+            continue;
+        }
+        for slot in 0..used {
+            let p = i * used + slot;
+            let ex = Some(ids[p] as usize);
+            d.act(
+                Kind::Gate,
+                layer,
+                slot,
+                pos0 + i,
+                ex,
+                &g[p * width..(p + 1) * width],
+            )
+            .map_err(HipError::Invalid)?;
+            d.act(
+                Kind::Up,
+                layer,
+                slot,
+                pos0 + i,
+                ex,
+                &u[p * width..(p + 1) * width],
+            )
+            .map_err(HipError::Invalid)?;
+        }
+    }
+    Ok(())
+}
+
 /// The hyper-connection read of `n` token rows (see [`hc_mix`]).
 fn hc_mix_rows(
     hip: &Hip,
@@ -2439,6 +2583,9 @@ impl HipQwen4<'_> {
             let carried = std::mem::take(&mut carry);
             let prev = carried.then_some((&c.ffn, &c.hc_inject));
             hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n, prev)?;
+            if let Some(d) = self.dump.as_mut() {
+                dump_dense(d, hip, Kind::MixIn, il, pos0, n, s.e, &c.hc_cur)?;
+            }
             // the Q8_0 copy of `hc_cur` is read only by matrices of the Q8_0 family that the native matvec does not take
             let mixer_needs_a8 = match &layer.mixer {
                 Mixer4::Attn(a) => {
@@ -2669,6 +2816,9 @@ impl HipQwen4<'_> {
                             n,
                         )?,
                     }
+                    if let Some(d) = self.dump.as_mut() {
+                        dump_dense(d, hip, Kind::MixOutIn, il, pos0, n, s.qdim / 2, &c.att)?;
+                    }
                     if a.o.needs_q8_0_input() {
                         hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * s.qdim / 2)?;
                     }
@@ -2754,6 +2904,9 @@ impl HipQwen4<'_> {
                         &c.normed,
                         n,
                     )?;
+                    if let Some(d) = self.dump.as_mut() {
+                        dump_dense(d, hip, Kind::MixOutIn, il, pos0, n, s.vdim, &c.normed)?;
+                    }
                     if l.out.needs_q8_0_input() {
                         hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * s.vdim)?;
                     }
@@ -2791,6 +2944,11 @@ impl HipQwen4<'_> {
             hip.router_rows(
                 &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
             )?;
+            let mut dump_ids: Option<Vec<i32>> = None;
+            if let Some(d) = self.dump.as_mut() {
+                dump_dense(d, hip, Kind::FfnIn, il, pos0, n, s.e, &c.hc_cur)?;
+                dump_ids = Some(dump_route(d, hip, il, pos0, n, s.used, &c.ids, &c.wts)?);
+            }
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
@@ -2844,6 +3002,17 @@ impl HipQwen4<'_> {
                     .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?;
                 moe.up
                     .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?;
+                if let (Some(d), Some(ids)) = (self.dump.as_mut(), dump_ids.as_deref()) {
+                    dump_pairs(
+                        d,
+                        hip,
+                        (il, pos0, n, s.used),
+                        hp.n_ff,
+                        ids,
+                        &c.pgate,
+                        &c.pup,
+                    )?;
+                }
                 silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, np)?;
                 hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff, np)?;
                 moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
@@ -2870,6 +3039,17 @@ impl HipQwen4<'_> {
                             .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pup, s.used)?;
                     }
                 }
+                if let (Some(d), Some(ids)) = (self.dump.as_mut(), dump_ids.as_deref()) {
+                    dump_pairs(
+                        d,
+                        hip,
+                        (il, pos0, n, s.used),
+                        hp.n_ff,
+                        ids,
+                        &c.pgate,
+                        &c.pup,
+                    )?;
+                }
                 if moe.down.wants_q8_0()
                     && hp.n_ff.is_multiple_of(8)
                     && (s.used * hp.n_ff).is_multiple_of(32)
@@ -2893,6 +3073,12 @@ impl HipQwen4<'_> {
                 )?;
                 hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
             } else {
+                if self.dump.is_some() {
+                    return Err(HipError::Unsupported(
+                        "STRATA_DUMP_ACT records the grouped and one-token expert paths only"
+                            .into(),
+                    ));
+                }
                 hip.fill_zero(&c.ffn, n * s.e)?;
                 for slot in 0..s.used {
                     let route = Some((&c.ids, slot, s.used));
