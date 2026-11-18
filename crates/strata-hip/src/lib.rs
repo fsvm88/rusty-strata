@@ -353,6 +353,8 @@ pub struct Hip {
     /// Bytes of the last allocation of any kind that ran out of memory in the current placement attempt (the replan
     /// takes it when no expert segment failed: a KV, scratch or dense allocation that did not fit beside the experts).
     alloc_failure: std::sync::Mutex<Option<u64>>,
+    /// Whether the BF16 hyper-connection down/up matrices are requantised to Q8_0 at load ([`Self::set_hc_q8_0`]).
+    hc_q8_0: std::sync::atomic::AtomicBool,
     /// Requests open on this handle ([`Self::begin_request`]); a swap pass is refused while any is (ADR 0021 D7).
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test switch (ADR 0021 stage 4): the swap copy that fails once, counted from the arming (0 is off).
@@ -525,6 +527,10 @@ impl Hip {
             segment_allocs: std::sync::atomic::AtomicU64::new(0),
             segment_failure: std::sync::Mutex::new(None),
             alloc_failure: std::sync::Mutex::new(None),
+            // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
+            hc_q8_0: std::sync::atomic::AtomicBool::new(
+                std::env::var_os("STRATA_HC_Q8_0").is_none_or(|v| v != "0"),
+            ),
             requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             swap_fault_at: std::sync::atomic::AtomicU64::new(0),
             swap_copies: std::sync::atomic::AtomicU64::new(0),
@@ -755,6 +761,20 @@ impl Hip {
         } else {
             16
         }
+    }
+
+    /// Requantises the BF16 hyper-connection down/up matrices of the models loaded from now on to Q8_0 (the default,
+    /// unless `STRATA_HC_Q8_0=0`; fast matvec mode only), or keeps them as the file stores them.
+    pub fn set_hc_q8_0(&self, on: bool) {
+        self.hc_q8_0.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the hyper-connection matrices are requantised to Q8_0 at load ([`Self::set_hc_q8_0`]): only in the fast
+    /// matvec mode, which already trades CPU bit-identity for speed (ADR 0029). The exact kernels keep every weight as
+    /// the file stores it, so their bit-for-bit comparison with the CPU engine still holds.
+    #[must_use]
+    pub(crate) fn hc_q8_0(&self) -> bool {
+        self.fast_matvec() && self.hc_q8_0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the fast matvec mode is on (see [`Self::set_fast_matvec`]).

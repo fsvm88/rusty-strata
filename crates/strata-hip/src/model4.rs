@@ -31,15 +31,8 @@ use crate::{
 /// Most tokens one verify window may carry (the head's `head_logits` buffer is this many vocab rows).
 const MAX_VERIFY_ROWS: usize = 8;
 
-/// Whether the hyper-connection down/up matrices (BF16 in the Swift packs) are requantised to Q8_0 at load
-/// (`STRATA_HC_Q8_0=1`; off by default). Saves 0.59 GB on the IQ3_S pack at a small, measured quality cost
-/// (`ai-docs/research/vram-reduction.md`); the official unsloth packs already store them as Q8_0.
-fn hc_q8_0_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STRATA_HC_Q8_0").is_some_and(|v| v == "1"))
-}
-
-/// One hyper-connection down/up matrix: as the file stores it, or requantised to Q8_0 ([`hc_q8_0_enabled`]).
+/// One hyper-connection down/up matrix: as the file stores it, or requantised to Q8_0 ([`Hip::set_hc_q8_0`]; on by
+/// default in the fast matvec mode only, 768 MiB on the IQ3_S pack; the official unsloth packs already store Q8_0, so it changes nothing there).
 fn hc_load(
     hip: &Hip,
     set: &GgufSet,
@@ -47,7 +40,7 @@ fn hc_load(
     cols: usize,
     rows: usize,
 ) -> Result<Mat, HipError> {
-    if hc_q8_0_enabled() {
+    if hip.hc_q8_0() {
         Mat::load_as_q8_0(hip, set, name, cols, rows)
     } else {
         Mat::load(hip, set, name, cols, rows, 1)

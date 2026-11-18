@@ -135,8 +135,8 @@ pub static REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         name: "STRATA_HC_Q8_0",
-        default: "off",
-        doc: "1 requantises the BF16 hyper-connection down/up matrices of `qwen4exp` packs (the Swift packs store them as BF16; the official unsloth packs already use Q8_0) to Q8_0 at load. Saves 768 MiB of video memory on the IQ3_S pack and adds a measured mean KLD of 0.0245 against the unmodified pack (top-1 agreement 94.2%); not bit-identical. Read by `strata-hip` at model load; process-wide (ai-docs/research/vram-reduction.md).",
+        default: "on",
+        doc: "0 keeps the BF16 hyper-connection down/up matrices of `qwen4exp` packs as the file stores them; any other value (or unset) requantises them to Q8_0 at load (the Swift packs store them as BF16; the official unsloth packs already use Q8_0, so nothing changes for those). Saves 768 MiB of video memory on the IQ3_S pack and adds a measured mean KLD of 0.0245 against the unmodified pack (top-1 agreement 94.2%); not bit-identical. Applies in the fast matvec mode only (the exact kernels keep every weight as stored, bit for bit with the CPU engine). Read by `strata-hip` at open; process-wide (ai-docs/research/vram-reduction.md).",
     },
     EnvVar {
         name: "STRATA_INSTALL_DIR",

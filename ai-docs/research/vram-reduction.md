@@ -147,7 +147,7 @@ Validation, both required before trusting a number:
 The floor is exactly zero, so any later difference is the change under test, and `--reference` doubles as a
 bit-identity check. The control lands where the vendors' cards put the gap (IQ2_XS 0.341 and IQ3_S 0.145 vs BF16).
 
-### 8.2 Step 2: hyper-connection down/up to Q8_0 (opt-in `STRATA_HC_Q8_0=1`, off by default)
+### 8.2 Step 2: hyper-connection down/up to Q8_0 (**on by default in fast mode**, `STRATA_HC_Q8_0=0` turns it off)
 
 `Mat::load_as_q8_0` requantises the BF16 `hc_{attn,ffn}_{down,up}` and `output_hc_{down,up}` at load with the reference
 Q8_0 quantiser (the `inject` matrices stay BF16, as in the official unsloth packs, which store exactly `down`/`up` as
@@ -168,8 +168,18 @@ Q8_0). Unit test: `requantising_16_bit_rows_to_q8_0_is_within_half_a_step`.
   Q8_0 path adds (not separated from the weight error).
 - **Acceptance check passed:** IQ3_S at 64k f16 with the 8192 MiB cache now starts (it failed before) and decodes at
   22.2 tok/s, peak 15.86 GB (`-r3e`; the last good run peaked at 16.68 GB).
-- Reading: 768 MiB buys +2.5% decode or a 64k start for 0.0245 KLD. The same VRAM can be had losslessly only by giving
-  up expert cache (-1.5%). It stays **opt-in**.
+- Reading: 768 MiB buys +2.5% decode (if spent on the cache) or a 64k start for 0.0245 KLD.
+- **Decision (user): adopt it as the default, keep the cache at 8192 MiB.** The user accepts the quality cost
+  (about 0.145 -> 0.17 against BF16 if the two simply added, which is only an approximation: KLD does not add, and the
+  0.0245 is against the IQ3_S pack, not BF16), prefers the freed 768 MiB as headroom to a +2.5% / 207 MiB trade, and
+  27.79 tok/s is good enough. So the arm in use is the middle row of the table.
+- **Where it applies:** only in the fast matvec mode (`Hip::hc_q8_0()` = fast and not `STRATA_HC_Q8_0=0`), the mode the
+  server runs. The exact kernels (the default of `Hip::open`, "CPU bit for bit", ADR 0029) keep every weight as stored,
+  which keeps the synthetic device-vs-CPU comparisons valid (flipping the default first broke three of them; fixed by
+  this scoping, not by editing the tests). The official unsloth packs already store these matrices as Q8_0, so nothing
+  changes for them. Verified on the real pack after the change: card used 13,567 MiB by default against 14,331 MiB with
+  `STRATA_HC_Q8_0=0`, decode equal within noise (25.46 vs 25.64 in a post-build session, both slower than the earlier
+  27.7 because they ran right after a build and a CI run).
 
 ### 8.3 Step 2b re-estimated (not built)
 
