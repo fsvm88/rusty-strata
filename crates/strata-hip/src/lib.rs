@@ -350,6 +350,9 @@ pub struct Hip {
     segment_allocs: std::sync::atomic::AtomicU64,
     /// Bytes of the segment allocation that failed in the current placement attempt; the replan takes it.
     segment_failure: std::sync::Mutex<Option<u64>>,
+    /// Bytes of the last allocation of any kind that ran out of memory in the current placement attempt (the replan
+    /// takes it when no expert segment failed: a KV, scratch or dense allocation that did not fit beside the experts).
+    alloc_failure: std::sync::Mutex<Option<u64>>,
     /// Requests open on this handle ([`Self::begin_request`]); a swap pass is refused while any is (ADR 0021 D7).
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test switch (ADR 0021 stage 4): the swap copy that fails once, counted from the arming (0 is off).
@@ -521,6 +524,7 @@ impl Hip {
             segment_fault_persistent: std::sync::atomic::AtomicBool::new(false),
             segment_allocs: std::sync::atomic::AtomicU64::new(0),
             segment_failure: std::sync::Mutex::new(None),
+            alloc_failure: std::sync::Mutex::new(None),
             requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             swap_fault_at: std::sync::atomic::AtomicU64::new(0),
             swap_copies: std::sync::atomic::AtomicU64::new(0),
@@ -557,7 +561,15 @@ impl Hip {
     pub fn alloc(&self, bytes: usize) -> Result<Buffer, HipError> {
         let mut p = std::ptr::null_mut();
         // SAFETY: `p` is a valid out-pointer.
-        check("malloc", unsafe { ffi::strata_hip_malloc(&mut p, bytes) })?;
+        if let Err(e) = check("malloc", unsafe { ffi::strata_hip_malloc(&mut p, bytes) }) {
+            if matches!(e, HipError::Hip { code: 2, .. }) {
+                *self
+                    .alloc_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes as u64);
+            }
+            return Err(e);
+        }
         count_buffer(1);
         count_device_bytes(bytes as i64);
         // Diagnostic (ADR 0042): with STRATA_HIP_POISON set, a fresh allocation holds a NaN pattern, so a kernel that
@@ -662,9 +674,18 @@ impl Hip {
             .take()
     }
 
-    /// Clears the failure record at the start of a placement attempt.
+    /// Takes the bytes of the last allocation that ran out of memory in this attempt, if one did.
+    pub(crate) fn take_alloc_failure(&self) -> Option<u64> {
+        self.alloc_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Clears the failure records at the start of a placement attempt.
     pub(crate) fn clear_segment_failure(&self) {
         let _ = self.take_segment_failure();
+        let _ = self.take_alloc_failure();
     }
 
     /// Free video memory right now, in bytes (the device query, not the snapshot taken at open).

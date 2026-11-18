@@ -292,18 +292,21 @@ pub fn mem_total_of(meminfo: &str) -> Option<u64> {
 ///
 /// `load` loads the whole model against the plan it is given, and allocates only through `hip`. A failed segment
 /// allocation (S08-R015) is not an error here: `load` returns, its partial allocations are freed as its values drop, and
-/// the planner runs again with a budget below the failed plan's resident bytes by at least the failed segment's bytes.
+/// the planner runs again with a budget below the failed plan's resident bytes by the failed segment's bytes times
+/// `2^n` for the `n`th earlier replan (1, 2, 4, ... times, so a large shortfall is absorbed in a few attempts).
 /// Each replan drops at least one resident expert, so the loop ends. With no resident expert left, no segment is
 /// allocated and every expert is read from its pinned home, which is valid: the output does not depend on the placement
-/// (D8). Any other error from `load` passes through unchanged. The reduction rule is not S08-R015's halving of slots
+/// (D8). An out-of-memory allocation of anything else while experts are still resident (the KV cache, scratch) replans the
+/// same way, by the failed allocation's bytes (the real IQ3_S 64k start). Any other error from `load` passes
+/// through unchanged. The reduction rule is not S08-R015's halving of slots
 /// (`expert_plan::replan_after_alloc_failure`), because the budget here is in bytes and that rule keeps a fixed
 /// fraction of the ranking whatever the failed size was; the wgpu engine's retry drops a layer instead (ADR 0021).
 ///
 /// # Errors
 /// [`HipError::Invalid`] when the test switch of stage 1 is also set, when no expert budget is set, when the profile
 /// does not match the model, when the homes do not fit the available host memory, or when a routed tensor has an unexpected shape;
-/// [`HipError::Unsupported`] for a kind without an exact kernel; and whatever `load` returns that is not a segment
-/// allocation failure.
+/// [`HipError::Unsupported`] for a kind without an exact kernel; and whatever `load` returns that is not an
+/// out-of-memory allocation failure (or any of them once no expert is resident).
 pub fn load_placed<T>(
     hip: &Hip,
     set: &GgufSet,
@@ -365,10 +368,21 @@ pub fn load_placed<T>(
                 return Ok((value, Some(plan)));
             }
             Err(e) => {
-                let Some(failed) = hip.take_segment_failure() else {
+                // a failed expert segment, or else an out-of-memory allocation of anything else beside the experts
+                // (the KV cache, scratch, a dense matrix): shrinking the expert budget frees room for either; with
+                // no resident expert left there is nothing to give back and the error is the caller's
+                let other = hip.take_alloc_failure();
+                let Some(failed) = hip
+                    .take_segment_failure()
+                    .or(other.filter(|_| plan.resident_bytes > 0))
+                else {
                     return Err(e);
                 };
-                let next = plan.resident_bytes.min(budget).saturating_sub(failed);
+                // the first replan drops the failed segment's bytes (S08-R015); every later one drops twice the
+                // previous multiple of it, so a card that is short by hundreds of MiB converges in a handful of
+                // attempts instead of one segment (about 50-70 MiB) per attempt
+                let shrink = replan_shrink(failed, replans);
+                let next = plan.resident_bytes.min(budget).saturating_sub(shrink);
                 replans += 1;
                 tracing::warn!(
                     target: "strata::device",
@@ -382,6 +396,12 @@ pub fn load_placed<T>(
             }
         }
     }
+}
+
+/// Bytes the budget drops by on the replan that follows `earlier` replans of one load, after a segment of `failed` bytes
+/// did not allocate: the failed segment's bytes, doubled for each earlier replan (capped at 2^16 times, saturating).
+fn replan_shrink(failed: u64, earlier: u32) -> u64 {
+    failed.saturating_mul(1u64 << earlier.min(16))
 }
 
 /// The geometry of one routed tensor `name` of `n_expert` experts: dims `[cols, rows, experts]`, an exact kernel.
@@ -1204,6 +1224,34 @@ pub(crate) struct MatResized {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // covers S08-R015: the first replan drops the failed segment, later ones double, and a large shortfall converges
+    #[test]
+    fn the_replan_shrink_doubles_per_earlier_replan() {
+        let seg = 64 << 20;
+        let steps: Vec<u64> = (0..5).map(|n| replan_shrink(seg, n)).collect();
+        assert_eq!(steps, [seg, 2 * seg, 4 * seg, 8 * seg, 16 * seg]);
+        assert_eq!(
+            steps.iter().sum::<u64>(),
+            31 * seg,
+            "five replans drop 31 segments"
+        );
+        assert_eq!(
+            replan_shrink(seg, 1_000),
+            seg << 16,
+            "the doubling is capped"
+        );
+        assert_eq!(
+            replan_shrink(u64::MAX, 3),
+            u64::MAX,
+            "saturates instead of wrapping"
+        );
+        assert_eq!(
+            replan_shrink(0, 3),
+            0,
+            "a zero-byte failure drops nothing, as before"
+        );
+    }
 
     fn profile(n_layers: u32, n_expert: u32, ranked: &[(u16, u16)]) -> Profile {
         Profile {
