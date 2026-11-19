@@ -121,3 +121,47 @@ bin edges), calibrated on the 33,331-token training dump, then scored with `stra
   (input-block-major) and a two-phase launch, neither built; the ceiling is about 2/3 x s of an expert's bytes, i.e. up to ~20% at
   30%. PCIe was only ~40% of a token (section 1), so the decode gain is a few percent at best, which has to be set against the
   KLD of 0.0287. **Not built, not a recommendation to build.**
+
+## 7. Gather-bandwidth microbenchmark: does a mask-driven fetch keep the PCIe rate?
+
+Question (user): besides KLD, does the saving need a repack, and would a gathered read actually run at the link rate? Section 6
+measured quality only; every expert byte was still read. This section measures the fetch side with a **synthetic** layout
+(`tools/gather-bench/gather.hip`, `hipcc --offload-arch=gfx1201 -O3`, run with `strata.service` unloaded; nothing in the engine changed).
+
+Why a repack is needed: the stock `down` blocks run along the input (channel) dimension, so one 32-channel group is a strided
+18-byte piece in each of 2,560 rows, and a per-channel mask at s = 30% essentially never empties a whole group (0.3^32). The
+bench's layout is the lossless one: the `down` scales (one fp16 per 32-channel group and row, ~11% of `down`) stay in a separate
+block that is always read in full, and the 4-bit codes are stored channel-major (one 1,280 B column per channel, read only when the
+channel is kept); the `gate` rows are already contiguous per channel (1,152 B rows here); `up` is always read in full because it
+produces the mask.
+
+Setup: 10 experts per layer x 48 layers (1.15 GB pinned via `hipHostMalloc`, so every token reads cold, uncached bytes), 640
+channels, 2.396 MB per expert (a little above the real 2.05 MB average), Bernoulli(s) masks per channel, best of 5 runs of 4 tokens,
+block count per expert swept (8..64). V0 is a plain contiguous read-sum; V1 one gathered launch (mask known); V2 two launches (up,
+then masked gate + scales + codes), which is what the real data dependency needs.
+
+| s | bytes read | V1 speedup | V2 speedup | ideal (bytes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 (control) | 100.0% | 0.98x | 0.97x | 1.00x |
+| 0.20 | 87.0% | 1.12x | 1.11x | 1.15x |
+| 0.30 | 80.5% | 1.21x | 1.20x | 1.24x |
+| 0.40 | 74.0% | 1.31x | 1.30x | 1.35x |
+| 0.50 | 67.5% | 1.43x | 1.42x | 1.48x |
+
+V0 is 40.5 ms per 48-layer token = 28.4 GB/s, the documented host-read ceiling. Result: **segments of 1.1-1.3 KB gathered by
+mask run at the link rate; the saving is within 2-4% of the byte ideal, and splitting into two launches costs ~1%.** The
+bandwidth question is answered favourably; the earlier worry (small scattered fetches losing the saving) does not materialise.
+
+What this does not show (all unmeasured):
+- **The compute side.** The bench only sums bytes. A channel-major `down` turns the matvec into a reduction over channels
+  (atomics or per-row accumulators across waves) with a different kernel shape than today's row-per-wave `mmvq`; its speed, and
+  the dequantisation from separated scales, are not measured. The same holds for the `up`-then-mask kernel before the gather.
+- **Real masks and quant mixes.** Masks here are i.i.d.; the pack mixes IQ2_S/IQ3_S/IQ4_NL-class types per tensor with different
+  block layouts, each needing its own repack.
+- **End-to-end gain.** Only host-resident bytes (about a third of the activations) cross PCIe, and PCIe was ~40% of a token
+  (section 1). At s = 30% the host bytes fall by 19.5%, so the decode gain is estimated at ~7-8% (14 ms x 0.195 = 2.7 ms of ~36 ms),
+  against KLD 0.0287; at 20% about 4-5% for KLD 0.0182. Estimates, not measurements. The device tier and the SSD miss path (whole-expert reads) are unchanged.
+- The repack itself (offline tool, a second pack file or in-load transform, host LRU granularity) is not designed.
+
+Verdict: the fetch side is not the blocker. Whether to build is now a product call: roughly +4-8% decode for KLD 0.018-0.029 plus a
+new `down` kernel and a repacked pack format. Not built.
