@@ -13,6 +13,7 @@ sha2 = "0.10.9"
 strata-gguf = { path = "../strata-gguf" }
 strata-reference = { path = "../strata-reference" }
 thiserror = "2.0.12"
+tracing = "0.1"
 
 [dev-dependencies]
 # the tokenizer for the real-file end-to-end tests (`qwen35moe_real.rs`); no cycle: `strata-tok` depends on `strata-gguf`

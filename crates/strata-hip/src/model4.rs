@@ -966,8 +966,10 @@ impl<'a> HipQwen4<'a> {
             host_select: false,
             prefetch: vec![Vec::new(); h.n_layer],
             dump: None,
+            trace: None,
             emu_tau: None,
         };
+        model.trace = route_trace_from_env(&model);
         if let Some(dir) = std::env::var_os("STRATA_DUMP_ACT") {
             let stride = std::env::var("STRATA_DUMP_STRIDE")
                 .ok()
@@ -1089,6 +1091,12 @@ impl<'a> HipQwen4<'a> {
     #[doc(hidden)]
     pub fn debug_host_selection(&mut self, on: bool) {
         self.host_select = on;
+    }
+
+    /// Starts (or, with `None`, stops) the router trace in `dir` with a size cap, as `STRATA_ROUTE_TRACE` does at load
+    /// (test hook: the environment cannot be set from a test).
+    pub fn debug_route_trace(&mut self, dir: Option<&std::path::Path>, cap_bytes: u64) {
+        self.trace = dir.and_then(|d| open_route_trace(self, d, cap_bytes));
     }
 
     /// Records the QSA selections of each token (diagnostic; the inference path records nothing by default).
@@ -1825,6 +1833,8 @@ pub struct HipQwen4<'a> {
     /// The activation dump of the `strata actstat` analysis (`STRATA_DUMP_ACT=DIR`, a developer tool; `None` otherwise).
     /// With it on, only the batched path may run, so no token is missing from the dump.
     dump: Option<strata_engine::actdump::ActWriter>,
+    /// The always-on router trace (`STRATA_ROUTE_TRACE=DIR`, ADR 0044; `None` otherwise). Never fails a request.
+    trace: Option<RouteTrace>,
     /// EXPERIMENT (`STRATA_EMU_UP_TAU=FILE`, a quality-analysis switch): per layer, the routed experts' channels with
     /// `|up| < tau` are zeroed before the SiLU, emulating a skipped read of their gate, up and down rows. Only the
     /// batched expert paths apply it; the others refuse to run so no token escapes it.
@@ -2301,6 +2311,54 @@ fn read_up_taus(path: &std::path::Path) -> Result<Vec<f32>, String> {
     Ok(taus)
 }
 
+/// The router trace of a model: the file writer and a device staging buffer. Each layer copies its ids and gate weights
+/// into the buffer without a synchronisation (`[layer][ids n*used | weights n*used]`), and the step reads the whole buffer
+/// once after its logits readback, so tracing adds no stall inside the layer loop.
+struct RouteTrace {
+    w: strata_engine::routetrace::TraceWriter,
+    dev: Buffer,
+}
+
+/// The router trace of `STRATA_ROUTE_TRACE=DIR` (cap `STRATA_ROUTE_TRACE_MAX_GIB`, default 200). A failure to open it is
+/// reported and the model loads without a trace: a trace must never keep a service from starting.
+fn route_trace_from_env(model: &HipQwen4) -> Option<RouteTrace> {
+    let dir = std::env::var_os("STRATA_ROUTE_TRACE").filter(|d| !d.is_empty())?;
+    let gib = std::env::var("STRATA_ROUTE_TRACE_MAX_GIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(200);
+    open_route_trace(model, std::path::Path::new(&dir), gib << 30)
+}
+
+fn open_route_trace(model: &HipQwen4, dir: &std::path::Path, cap_bytes: u64) -> Option<RouteTrace> {
+    let Some(c) = model.chunk.as_ref() else {
+        tracing::warn!(target: "strata::device", "route trace disabled: this model has no token-batched path");
+        return None;
+    };
+    let w = match strata_engine::routetrace::TraceWriter::open(
+        dir,
+        model.hp.n_layer,
+        model.shape.used,
+        model.shape.experts,
+        cap_bytes,
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(target: "strata::device", "route trace disabled: {e}");
+            return None;
+        }
+    };
+    let bytes = 2 * 4 * model.hp.n_layer * c.cap * model.shape.used;
+    match model.hip.alloc(bytes) {
+        Ok(dev) => Some(RouteTrace { w, dev }),
+        Err(e) => {
+            tracing::warn!(target: "strata::device", "route trace disabled: staging buffer: {e}");
+            None
+        }
+    }
+}
+
 /// The sampled rows of a dense activation buffer (`n` rows of `width`) into the dump (`strata actstat`).
 #[allow(clippy::too_many_arguments)]
 fn dump_dense(
@@ -2525,7 +2583,39 @@ impl HipQwen4<'_> {
     /// The token-batched step (see `HipQwen35::step_rows`) for the hyper-connected model: matvecs, norms, rope,
     /// attention and the MoE across the token rows; the delta-net, PLE conv and indexer pooling run the tokens in order;
     /// the exact host gates are one download per layer per chunk.
+    /// The token-batched step plus its router trace: the trace of a step is written only after the step succeeded, so a
+    /// failed (uncommitted) step leaves nothing in it, and a trace failure never fails the step.
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
+        let pos0 = self.pos;
+        let out = self.step_rows_inner(tokens, want_logits)?;
+        self.write_trace(pos0, tokens);
+        Ok(out)
+    }
+
+    fn write_trace(&mut self, pos0: usize, tokens: &[u32]) {
+        let Some(t) = self.trace.as_mut().filter(|t| t.w.alive()) else {
+            return;
+        };
+        let (n, used, layers) = (tokens.len(), self.shape.used, self.hp.n_layer);
+        let Ok(all) = self.hip.download(&t.dev, layers * 2 * n * used * 4) else {
+            self.trace = None;
+            tracing::warn!(target: "strata::device", "route trace stopped: staging read-back failed");
+            return;
+        };
+        let word = |k: usize| [all[4 * k], all[4 * k + 1], all[4 * k + 2], all[4 * k + 3]];
+        t.w.begin_rows(pos0, tokens);
+        let m = n * used;
+        for il in 0..layers {
+            let at = il * 2 * m;
+            let ids: Vec<i32> = (0..m).map(|k| i32::from_le_bytes(word(at + k))).collect();
+            let wts: Vec<f32> = (0..m)
+                .map(|k| f32::from_le_bytes(word(at + m + k)))
+                .collect();
+            t.w.layer_rows(il, pos0, &ids, &wts);
+        }
+    }
+
+    fn step_rows_inner(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
         let n = tokens.len();
         if !self.chunk_ok(n) {
             return Err(HipError::Unsupported(
@@ -3013,6 +3103,11 @@ impl HipQwen4<'_> {
             }
             if let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
+            }
+            if let Some(t) = self.trace.as_ref().filter(|t| t.w.alive()) {
+                let at = il * 2 * n * s.used;
+                hip.copy_at(&c.ids, &t.dev, at, n * s.used)?;
+                hip.copy_at(&c.wts, &t.dev, at + n * s.used, n * s.used)?;
             }
             // Q5: the host LRU stages every selected expert that is not device-resident; the ids have to come back
             // once per layer for the cache to know what to load.

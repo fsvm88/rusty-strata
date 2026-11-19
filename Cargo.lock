@@ -2560,6 +2560,7 @@ dependencies = [
  "strata-testkit",
  "strata-tok",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
