@@ -83,3 +83,17 @@ Caveats: one model, one 33k-token corpus (mostly code and technical prose plus 2
 activations of the quantised IQ3_S model, not of the BF16 source; the energy figures are not KLD; the held-out
 split for C2 divides the same corpus by position parity (documents are shared across the halves), so it is a mild
 held-out; the router is per-token top-10 with normalised weights.
+
+## Follow-up: the emulated channel dropping, scored
+
+The per-token channel-dropping candidate (the only bandwidth finding above) was emulated and scored with KLD on held-out text:
+20/30/40/50% zeroed channels cost a mean KLD of 0.0182 / 0.0287 / 0.0434 / 0.0785 (top-1 96.2 / 95.1 / 94.6 / 92.5%). Table,
+method, and the caveat that the zeroed fraction was taken from the calibration and not measured during scoring:
+`ram-bandwidth.md` section 6. The 30% point is slightly above the 0.0245 the user accepted for the hc change, and the saving
+is a few percent of decode at most, so the repacked-layout work is not started.
+
+The live-dump experiment on the service (`STRATA_DUMP_ACT` in a systemd drop-in, stride 16, driving real opencode requests):
+the dump works on the server paths (`run-<unix>` subdirectories now keep each load's dump), but a 13,405-token prompt
+(opencode's system prompt and tools) ran over 13 minutes with one server thread at 99% CPU and the GPU idle, against +8% on a
+2,459-token prompt. The cost is nonlinear in the prompt length and **was not profiled**; the drop-in was removed again
+(`dump.conf.off`). `dump_live` holds 2.7 GB from the 523-token and 2.4k-token requests only.

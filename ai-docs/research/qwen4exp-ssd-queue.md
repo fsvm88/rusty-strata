@@ -694,3 +694,30 @@ ceiling (i.e. ~40 GB of pinned RAM), and 128k still requires KV Q4.
   placement; 68 GB pack, 8 GB expert cache, 48/48, context 8192, f16 KV. The Q1/Q2 A/B: PLE gather 0.278 s
   (off) -> 0.006 s (on) for 1,600 rows, server decode 22.2 -> 23.4 tok/s, shard-1 resident 5.73 -> 4.64 GB after three
   requests.
+
+## Cold-start decomposition and the pre-pin experiment
+
+Question: why is the first request after a load slow (TTFT 74-83 s for 2,459 tokens, against 36-40 s warm)? New counters
+(committed in `012d78e`, printed in the `host expert cache:` log line) split it on IQ3_S, dump off:
+
+| part | seconds |
+| --- | ---: |
+| staging missed experts from the GGUF (29.5 GB) | 7-9 (about 4 GB/s: the SSD, file layout and btrfs are not the limit; the files carry the no-compress attribute, are 100% uncompressed and 16 extents long) |
+| allocating the pinned host chunks (hipHostMalloc of 8 slots, ~5.6 MiB each) | 31 originally, 20-26 after dropping the zero-filled `Vec` and copy (`Hip::buffer_host_uninit`) |
+| the rest of the cold gap | ~12 s, **not identified** |
+| warm prefill | 56-69 tok/s |
+
+Experiments that did **not** pay (all reverted, nothing of them is in the tree):
+- Standalone pinning benchmark (hipcc): with free memory a single thread pins 4.4-6.3 GB/s (5.6 MiB chunks 30% slower than 32-512
+  MiB); with the page cache full, 2.0-2.5 GB/s whatever the thread count or chunk size. An early "4 threads = 4x" reading was a
+  measurement artefact (the first run paid the page-cache reclaim); the claim was withdrawn.
+- Dropping the tensor's page cache before the first chunk doubled the benchmark rate (4.3 vs 2.2 GB/s) but not the service's
+  pinned allocation (22.5 s, inside the 20-26 s noise).
+- A background pre-pin pool started by the first request (chunks of 32 slots): 4 threads **harmed**: 29 GB took 243 thread-seconds
+  (0.5 GB/s aggregate, kernel memory-lock contention, swapping), cold TTFT 127 s; pinning the whole 41 GB soft cap swapped and the
+  request failed after 326 s; 1 thread pinned 29 GB in 7.4 s but cold TTFT stayed 73 s (no gain). Decision: not built.
+- The user accepts ~60 s with 2-3 stutters on a cold first request; a shortened-to-nothing alternative was not found.
+
+Harness note: opencode (`Strata/swift-1.5-iq3_s`) sends ~13.4k tokens of system prompt and tools; its first turn took 818 s to first token cold (16 tok/s)
+and later turns 38-187 s. A delegated 150-line Rust module (T1, calibration histogram) was not produced within the 25-minute cap
+and was written directly. For this machine, delegation needs short, self-contained prompts.

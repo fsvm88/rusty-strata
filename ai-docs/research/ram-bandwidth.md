@@ -92,3 +92,32 @@ or launch change:
 
 Everything above would be a new opt-in analysis switch (environment variable, off by default), measured on `ref_iq3s_a.bin`
 the same way as the hc change (`vram-reduction.md` 8.1).
+
+## 6. Result: channel dropping by |up| scored with KLD
+
+Built the plan's candidate A as an emulation (commit `838afba`): `STRATA_EMU_UP_TAU=FILE` (per-layer thresholds, `strata-up-tau v1`)
+makes `k_up_mask` zero the gate of every routed expert channel whose `|up|` is under its layer threshold before the SiLU, so
+the channel's term is exactly 0 (the shared expert is not masked; every unmasked one-token path refuses to run). The
+thresholds come from `strata actstat DUMP --tau-out PREFIX --tau-sparsity ...` (a log-scale histogram per layer; thresholds are
+bin edges), calibrated on the 33,331-token training dump, then scored with `strata kld` on the **20 held-out documents**
+(11,879 positions, never in the calibration) against a reference of the unmodified IQ3_S saved with the same configuration
+(`ref_heldout.bin`, daily config, Q8 KV; the plan above names the old pre-hc-Q8_0 reference, which is not the right one).
+
+| zeroed channels (calibration value) | kept intermediate energy (train dump, mean over layers) | held-out mean KLD | median | p99 | top-1 agreement |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20% | 99.7% | **0.0182** | 0.00027 | 0.27 | 96.2% |
+| 30% | 99.0% | **0.0287** | 0.00049 | 0.40 | 95.1% |
+| 40% | 97.6% | **0.0434** | 0.00078 | 0.67 | 94.6% |
+| 50% | not printed | **0.0785** | 0.00135 | 1.28 | 92.5% |
+
+- The cost sits in the tail: the median stays under 0.002 while the p99 grows from 0.27 to 1.28 and the worst position is 5-9
+  at every level. For scale: the hc Q8_0 change the user accepted cost 0.0245, the IQ2_XS pack 0.24.
+- **Measured against the calibration, not during scoring:** the zeroed fractions in the first column are the calibration values
+  on the training dump. The device counter exists (`take_up_mask_counts`) and its log line is wired into `teacher_logits`, but
+  `strata kld` did not print it (no subscriber output), so the fraction actually zeroed during the held-out runs is **not
+  measured**. One run with the counter visible should confirm it before the curve is relied on.
+- Single model, single corpus, mean KLD of one run each (no repeat); KLD does not add across steps.
+- **Benefit is bandwidth only and small.** Nothing becomes free in VRAM. A byte saving needs a repacked `down` layout
+  (input-block-major) and a two-phase launch, neither built; the ceiling is about 2/3 x s of an expert's bytes, i.e. up to ~20% at
+  30%. PCIe was only ~40% of a token (section 1), so the decode gain is a few percent at best, which has to be set against the
+  KLD of 0.0287. **Not built, not a recommendation to build.**
