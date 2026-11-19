@@ -142,3 +142,59 @@ Search-derived and unverified beyond the abstracts; see the inline links above. 
 `/var/lib/strata/Strata-data/models/{swift-IQ2_XS,swift-iq3_s,unsloth-iq1_m,qwen38-flash-next-q4_k_xl}`; IQ3_S KLD 0.1447
 and IQ2_XS 0.3413 from the Swift card, UD-IQ1_M 0.3147 from Unsloth's card (`qwen4exp-ssd-queue.md`, different
 references, not a ranking).
+
+## 5. Why the live expert-cache hit rate is ~46%, and what pruning half the experts would and would not buy
+
+Trigger: two benchmark passes through the live `strata.service` (Swift IQ3_S, 8,192 MiB device tier, 4,191 of 24,576 experts = 17.1%)
+gave a measured hit rate of **45% and 46.5%** (`strata_expert_cache_hits/misses_total`; per-expert placement, so counted on the
+device, not derived), against the 62-68% in `qwen4exp-ssd-queue.md` (Q4, repeated prompts, "warmed"). Analysis only, from the saved
+routing records (`route.bin`) dumps (`tools/analysis/route_hit_model.py`, `route_prune_transfer.py`); nothing was
+built or run on the engine, and no quality (KLD) was measured.
+
+**The 46% is what the routing skew allows, not a bug.** The usage CDF of the 33k-token training corpus: the top 10/17/20/34/50% of
+experts take 35.5/48.6/53.3/70.8/84.6% of the selections. A tier holding the best 17.1% therefore tops out near 49% on that corpus and
+45-51% on held-out documents; the measured 46.5% sits at that ceiling (the adaptive swaps are doing their job). The 62-68% was a
+repeated-prompt, in-sample figure (ADR 0021 shows the same gap: 79% in-sample, 42.5% held out).
+
+**Hit rate is a property of the traffic's domain.** Same 4,191-expert budget, hit rate by placement source and traffic:
+
+| placement from | on training corpus | on held-out docs | on the agent-prompt dump (1,836 tokens, one session) |
+| --- | ---: | ---: | ---: |
+| the shipped `iq3s-profile.bin` (IQ2_XS-era) | 27.5% | 28.4% | 48.4% |
+| top-4,191 of the training corpus | 48.7% | 51.1% | 22.6% |
+| top-4,191 of the same traffic (in-sample) | 48.7% | 59.4% | 75.5% |
+| agent prompt, first half -> second half | | | 64.7% |
+
+So a coherent single-domain session (a coding agent) can reach ~65% held out, general chat ~45-50%, and a placement from the wrong
+domain 20-23%. The shipped profile is poor on general text (27%) and is rescued by the online swaps.
+
+**Pruning half the experts (keep the top 50% per layer by usage), what the routing records say** (mass lost = the share of
+selections that land on a removed expert and would have to be re-routed; "tier hit" = 8 GiB tier hit rate among the kept
+selections, ignoring where the lost ones would go):
+
+| calibrate -> evaluate | mass lost at keep 80/65/50% | tier hit, no pruning -> keep 50% |
+| --- | --- | --- |
+| general docs, even -> odd | 4.1 / 10.2 / 19.3% | 45.0 -> 55.8% |
+| general docs, first half -> second half (topic drift) | 6.0 / 14.7 / 26.5% | 34.8 -> 47.4% |
+| agent prompt, first half -> second half | 2.8 / 5.7 / 10.5% | 64.7 -> 72.3% |
+| general corpus -> agent prompt (wrong domain) | 16.3 / 30.4 / 44.3% | 22.6 -> 40.6% |
+| agent prompt -> general corpus (wrong domain) | 13.4 / 25.7 / 41.1% | 20.7 -> 35.1% |
+
+Reading:
+- **Capacity: yes, that is the real gain.** Keeping 50% halves the pack: ~25 GB of experts instead of ~50 GB, ~20 GiB of host RAM
+  freed (IQ3_S leaves 7.6-9.9 GB `MemAvailable` today), half the pin-and-stage cold start, no SSD miss path. Or the same bytes at a
+  higher quant (the Q4_K_XL study above: 35% pruned reaches IQ3_S size).
+- **Speed: about +5-6%, not 2x.** Pruning lifts the tier hit rate by only 7-11 points (the tier covers 34% of the kept experts
+  instead of 17%, on a skewed distribution), so host-resident reads fall about 20% (55% -> 44% of activations), the same order as the
+  channel-dropping estimate (`ram-bandwidth.md` section 7). Estimate, not measured.
+- **Quality risk is domain-dependent and unmeasured.** 10% of selections re-routed in-domain is the optimistic case; calibrated
+  on the wrong domain 41-44% are lost. Usage is only a proxy for saliency (REAP weights by activation norm), and the literature's
+  50% results (section 1) are coding-calibrated one-shot prunes that the authors call family-specific. A pruned pack is a domain
+  specialist, not a general model.
+- Caveats: the agent-prompt dump is one 1,836-token session; the train/held-out split is by document; "tier hit among kept" ignores
+  re-routing (a removed expert's token goes to the next-best expert, which changes both the loss and the hit rate).
+
+**Decisive next experiment (cheap, not built):** mask the least-used X% of experts per layer in the router (`-inf` logits; same
+shape as the `STRATA_EMU_UP_TAU` emulation) with masks calibrated on (a) the general corpus and (b) a coding-only corpus, and score
+`strata kld` on held-out general and held-out coding text. That gives the quality cost of each prune level and the true re-routed hit
+rate before any repacking tool exists.
