@@ -29,5 +29,8 @@ The trace holds token ids, which are the prompts and outputs in a different enco
 ## What would invalidate it
 A measured decode slowdown on the daily config (see below), or a trace that grows faster than the cap allows over the 7-14 day window.
 
-## Measured
-(filled in after the first live run; see `.claude/session-state.md`)
+## Measured (live service, Swift IQ3_S, 48 layers x 10 of 512 experts)
+- **Size:** 2,173 bytes per token (43.6 MB for 20,062 token rows), 48 layer records per token as expected. Continuous decode at 22 tok/s would write about 4.1 GB a day, so 14 days stay near 58 GB, well under the 200 GiB cap; real use is intermittent.
+- **Decode speed:** 21.7-25.2 tok/s on four warm requests with the trace on (1,231 to 3,762 tokens), against the untraced 22.7 tok/s of; the 8,000-token request at a longer context ran 17.1 tok/s. No A/B on the same prompt was run, so a slowdown under about 5% is not excluded. The first two requests after load ran 4.9 and 13.3 tok/s (cold expert cache), not a trace effect.
+- **Not yet checked:** a read-back of the token ids against the prompts (the writer's round trip and the synthetic HIP test cover the format; the real-pack file was only decoded for record counts and sequence steps).
+- A load that fails (a 17 GB VM left 38.9 GB of `MemAvailable` against the 48 GB the IQ3_S pinned homes need) leaves no trace file; the trace only opens after the load succeeds.

@@ -2,6 +2,12 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## evening, router trace deployed (ADR 0044, `eeb0efa`; local-setup `6b498a1`)
+- User: step 1 of the pruning plan, "have the service write ALL routing decisions to /var/lib/strata/traces", used for 7-14 days. `STRATA_ROUTE_TRACE` is set in `/etc/systemd/system/strata.service` (copy in local-setup); new binary installed in `/usr/local/bin/strata` (built `--features gpu,hip`; the first release build without `hip` had no device engine). Directory is mode 700, cap 200 GiB. Format and reader: `strata-engine/src/routetrace.rs`.
+- Measured on the real pack: 2,173 B/token, decode 21.7-25.2 tok/s warm (ADR 0044 "Measured"). Five Rust problems through the service: 3 of 5 pass as generated (word-frequency and interval-merge implementations are right, but the model's own test expectations were wrong; the email problem spent all 8,000 tokens in reasoning and returned no answer; inverted index and key=value parser pass 5/5 and 8/8). The model thinks for 1-8k tokens first, so a delegate needs a large `max_tokens`.
+- A VM (qemu, 17 GB shared memory) made the first load fail (`MemAvailable` 38.9 GB < 48 GB); the user shut it down. Keep VMs off while the IQ3_S service is loaded.
+- Next (not started): read the traces after 7-14 days, then plan steps 2-3 (router-mask KLD, task gate) in `ai-docs/research/moe-pruning.md`.
+
 ## night, after the user's reboot (COSMIC compositor hit -ENOMEM pinning framebuffers with the card full of desktop/game buffers; strata.service was unloaded and its journal shows no VRAM use, so no link to our work was found)
 - Goal "work the qwen4exp queue until nothing is left": open item 3 (parallel host-cache miss staging) measured -11% +- 6% (null +4% +- 7.7%, disturbed run), reverted, documented (`808a5a9`). Item 4 (`hc` BF16 rows) is already on the short-row kernel and launch-floor bound. Item 1 (raise the 12 GB cap) is the user's decision. Nothing safe and measurable is left. Tree clean; benches need the desktop idle (the paired run takes the card to 16.2 of 17 GB).
 
