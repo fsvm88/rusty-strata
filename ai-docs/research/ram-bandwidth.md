@@ -163,5 +163,9 @@ What this does not show (all unmeasured):
   against KLD 0.0287; at 20% about 4-5% for KLD 0.0182. Estimates, not measurements. The device tier and the SSD miss path (whole-expert reads) are unchanged.
 - The repack itself (offline tool, a second pack file or in-load transform, host LRU granularity) is not designed.
 
-Verdict: the fetch side is not the blocker. Whether to build is now a product call: roughly +4-8% decode for KLD 0.018-0.029 plus a
-new `down` kernel and a repacked pack format. Not built.
+Verdict (user and assistant agreed): **do not build.** Estimate on IQ3_S (22 tok/s, 45 ms per token, ~12-13 ms of it host PCIe
+reads, a derived figure): 20% dropped about +4% (KLD 0.018), 30% about +5.5% (0.029), 50% about +9% (0.079, top-1 -7.5 points), all before
+the extra up-then-mask launch, the unmeasured channel-major `down` kernel and compute/PCIe overlap, so realistically +3-5% at 30%. The
+user's bar was 10% at acceptable quality; no accepted KLD level reaches it, and it would need a new kernel and a repacked pack format.
+If PCIe were 60% of a token instead of ~28%, 30% dropped would still be only about +12%. Levers that move more: device tier size
+(~3.4% per GiB), tiered precision (candidate C, unscored).
