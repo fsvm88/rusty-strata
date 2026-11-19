@@ -19,7 +19,7 @@ use crate::expert_place::{mem_total_of, padded_stride};
 use crate::{Buffer, Hip, HipError};
 
 /// Slots added per growth step for one matrix. The first request fills only what it needs.
-const CHUNK_SLOTS: usize = 8;
+pub(crate) const CHUNK_SLOTS: usize = 8;
 
 /// Host lookups before the hard ceiling may be used: the first request fills toward the soft ceiling only.
 const WARMUP_LOOKUPS: u64 = 4096;
@@ -128,6 +128,15 @@ impl HostExpertPolicy {
             return 0;
         }
         self.reserve().saturating_sub(available)
+    }
+
+    /// Bytes the cache could hold right now: its soft ceiling, or the `MemAvailable - reserve` headroom when that is
+    /// smaller. Zero when the cache is off. (What a load can count on; the cache still grows and shrinks on demand.)
+    pub(crate) fn capacity(&self, available: u64) -> u64 {
+        if !self.enabled {
+            return 0;
+        }
+        self.soft.min(available.saturating_sub(self.reserve))
     }
 
     /// Returns `bytes` to the budget after the cache drops chunks, so growth can use the space again.

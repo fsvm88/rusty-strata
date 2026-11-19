@@ -721,6 +721,35 @@ fn a_per_expert_placement_is_refused_without_a_budget_or_when_the_homes_do_not_f
             .is_none_or(|e| !e.to_string().contains("available host memory")),
         "a large faked MemAvailable does not refuse the homes: {r:?}"
     );
+    // with the host LRU cache on nothing is pinned up front: a MemAvailable under the homes is not a refusal, but one
+    // under the cache floor (reserve included) is, with its own message (the VM start)
+    let hip = Hip::open().expect("HIP opens");
+    hip.set_host_expert_cache_from_env();
+    if hip.host_expert_cache_enabled() {
+        hip.set_expert_vram_budget(u64::MAX / 4);
+        hip.set_expert_profile(Some(random_profile(n, 8, 1)));
+        hip.set_host_mem_available_bytes(Some(1 << 20));
+        let e = load_error(Arch::Qwen3, hip, &set, n).expect("refused");
+        assert!(
+            e.to_string().contains("host expert cache could hold")
+                && !e
+                    .to_string()
+                    .contains("do not fit the available host memory"),
+            "the cache's floor, not the all-pinned homes: {e}"
+        );
+        let hip = Hip::open().expect("HIP opens");
+        hip.set_host_expert_cache_from_env();
+        hip.set_expert_vram_budget(u64::MAX / 4);
+        hip.set_expert_profile(Some(random_profile(n, 8, 1)));
+        // room for the 2 GiB reserve plus a little: the homes (a few KiB here) would fit anyway, so this checks the
+        // cache path loads
+        hip.set_host_mem_available_bytes(Some((2 << 30) + (64 << 20)));
+        let r = load_error(Arch::Qwen3, hip, &set, n);
+        assert!(
+            r.as_ref().is_none_or(|e| !e.to_string().contains("host")),
+            "enough for the cache floor: {r:?}"
+        );
+    }
     // the stage 1 test switch and a profile are exclusive
     let hip = Hip::open().expect("HIP opens");
     hip.set_expert_vram_budget(u64::MAX / 4);

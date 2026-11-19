@@ -357,10 +357,26 @@ pub fn load_placed<T>(
     let segment = hip.expert_segment_bytes();
     let mut budget = budget0;
     let mut replans = 0u32;
+    // With the host LRU cache on, no home is pinned up front (a one-expert dummy per matrix; the cache starts empty,
+    // grows on demand under its ceilings and `MemAvailable`, and shrinks when memory runs low), so the all-pinned
+    // refusal does not apply: the load takes what the machine can give and says so (the VM start: 38.9 GB
+    // available against 47.9 GB of homes refused a load the cache could have served).
+    let cache_mode = hip.host_expert_cache_enabled();
+    let mut checked = false;
     loop {
         let plan = build(
-            budget, host_avail, &profile, device, n_expert, segment, &geom,
+            budget,
+            if cache_mode { u64::MAX } else { host_avail },
+            &profile,
+            device,
+            n_expert,
+            segment,
+            &geom,
         )?;
+        if cache_mode && !checked {
+            checked = true;
+            check_host_cache_room(&plan, hip.host_expert_cache_capacity(), host_avail)?;
+        }
         hip.begin_placement_attempt();
         match load(Some(&plan)) {
             Ok(value) => {
@@ -396,6 +412,44 @@ pub fn load_placed<T>(
             }
         }
     }
+}
+
+/// Pinned bytes the host cache needs at the very least: two growth chunks per matrix of every device layer (a layer
+/// has to keep a token's routed experts resident while it runs; below this a request fails with "no slot and the cache
+/// cannot grow").
+fn host_cache_floor(plan: &Plan) -> u64 {
+    let slots = (2 * crate::host_cache::CHUNK_SLOTS).min(plan.n_expert) as u64;
+    plan.layers
+        .iter()
+        .flatten()
+        .map(|lp| lp.geom.iter().map(|g| g.stride as u64).sum::<u64>() * slots)
+        .sum()
+}
+
+/// The host-cache load check: refuse when the cache could not even hold its floor, warn when it cannot hold the whole
+/// cold set (the rest is read from the GGUF on every miss, so decode is slower), and say nothing when it can.
+fn check_host_cache_room(plan: &Plan, capacity: u64, available: u64) -> Result<(), HipError> {
+    let floor = host_cache_floor(plan);
+    if capacity < floor {
+        return Err(HipError::Invalid(format!(
+            "the host expert cache could hold {} MiB ({} MiB MemAvailable) and needs at least {} MiB; free memory (a VM, \
+             a browser) or lower STRATA_HOST_EXPERT_CACHE_RESERVE_MIB",
+            capacity >> 20,
+            available >> 20,
+            floor >> 20
+        )));
+    }
+    if capacity < plan.offloaded {
+        tracing::warn!(
+            target: "strata::device",
+            capacity_mib = capacity >> 20,
+            cold_set_mib = plan.offloaded >> 20,
+            available_mib = available >> 20,
+            "host expert cache smaller than the cold expert set: loading anyway, misses read from the GGUF (slower \
+             decode until memory frees up; the cache grows by itself when it does)"
+        );
+    }
+    Ok(())
 }
 
 /// Bytes the budget drops by on the replan that follows `earlier` replans of one load, after a segment of `failed` bytes
@@ -1420,6 +1474,24 @@ mod tests {
         )
         .expect_err("eight experts, four in the profile");
         assert!(e.to_string().contains("x 8"), "{e}");
+    }
+
+    // the host-cache load check: a floor below which the load is refused, a warning (not an error) below the cold set
+    #[test]
+    fn the_host_cache_needs_its_floor_but_not_the_whole_cold_set() {
+        let p = profile(1, 4, &[(0, 0)]);
+        let plan =
+            build(u64::MAX, u64::MAX, &p, &[true], 4, 64 << 20, &geom_of(300)).expect("plan");
+        // 4 experts, so the floor is min(16, 4) = 4 slots x 3 matrices x 512 bytes
+        assert_eq!(host_cache_floor(&plan), 6144);
+        let e = check_host_cache_room(&plan, 6143, 1 << 30).expect_err("one byte under the floor");
+        assert!(
+            e.to_string().contains("host expert cache could hold"),
+            "{e}"
+        );
+        check_host_cache_room(&plan, 6144, 1 << 30)
+            .expect("exactly the floor loads (with a warning)");
+        check_host_cache_room(&plan, u64::MAX, 1 << 30).expect("room for everything");
     }
 
     #[test]

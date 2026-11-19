@@ -1101,6 +1101,16 @@ impl Hip {
             .grant(want, available)
     }
 
+    /// Bytes the host cache could hold now (see `HostExpertPolicy::capacity`); 0 when it is off or `MemAvailable` is
+    /// unknown.
+    pub(crate) fn host_expert_cache_capacity(&self) -> u64 {
+        let available = self.host_mem_available_bytes().unwrap_or(0);
+        self.host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity(available)
+    }
+
     /// Counts one host-cache lookup (hit or miss) for the adaptive ceiling.
     pub(crate) fn note_host_expert(&self, hit: bool) {
         self.host_cache
