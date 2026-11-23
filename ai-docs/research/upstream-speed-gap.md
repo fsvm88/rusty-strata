@@ -150,3 +150,36 @@ answers (decode tok/s; pass 1 cold, pass 2 warm):
   14 s sooner and the peak memory is unchanged. Not run at the service's 65% soft ceiling.
 - A failed preload is logged and the model serves without it (a copy that fails mid-way still publishes the staged
   experts' table entries). The adaptive tier's synthesized cold-start ranking is not preloaded (it carries no heat).
+
+## Upstream's learned profile across restarts (`--expert-profile-save`): built as a blended placement
+
+Upstream keeps what the adaptive tier learned across restarts. Ours placed every load and reload by the pack profile
+(ADR 0021: "a reload replans from the initial ranking"), and `device.expert_profile_save` wrote only ranks, never read
+back. Offline replay of the service's router trace (ADR 0044; five loads, about 140k tokens of the
+user's real traffic; device tier 4,200 experts, preload 8,400 more, IQ3_S sizes; static coverage of routed lookups):
+
+| Held-out session (chronological: trained on the earlier ones) | Pack: device / +preload | Learned only | Learned + 0.5 x pack prior |
+|---|---|---|---|
+| 2 (2.6k tokens) | 0.238 / 0.571 | 0.583 / 0.903 | 0.536 / 0.874 |
+| 3 (29k) | 0.300 / 0.710 | 0.227 / 0.628 | 0.257 / 0.676 |
+| 4 (55k) | 0.295 / 0.690 | 0.394 / 0.794 | 0.395 / 0.779 |
+| 5 (33k) | 0.321 / 0.709 | 0.453 / 0.830 | 0.445 / 0.826 |
+| token-weighted | 0.302 / 0.698 | 0.374 / 0.766 | 0.378 / 0.769 |
+
+The prior is the pack ranking given the learned data's own rank-frequency shape, so weight 1 trusts both equally;
+weights 0, 0.25, 0.5, 1 and 4 gave token-weighted device coverage 0.374, 0.380, 0.378, 0.368, 0.333, and 0.5 keeps the
+domain-shift case (session 3, trained on 22k tokens of a different task) closest to the pack. Over only the first 512 /
+2,048 tokens after a load (before the adaptive pass can move much of the tier), the blend beats the pack on 3 of 4
+sessions (device +0.07 to +0.31) and ties on the fourth. Static coverage is not the adaptive tier's hit rate and not
+tok/s: the gain lands on the first requests after each (re)load, which the service's 15-minute idle unload makes common.
+
+Built: `Profile::blend` (`strata-engine::expert_plan`), `counts_to_bytes`/`counts_from_bytes` (`STRC` v1), the server
+seeds its route totals from `<expert_profile_save>.counts` at open and places every load and reload by the blend once
+counts exist (`placement_profile`); the preload follows the same ranking. Real-pack smoke run (IQ2_XS, two requests,
+`/unload`, two requests): the reload preloaded a different set of 11,939 experts, the counts file was written, and all
+four answers equal the baseline text. **Not measured: tok/s after a reload with vs without the blend** (bench prompts
+would favour it unfairly; the evidence is the replay). The service needs `device.expert_profile_save` set to keep the
+counts across restarts; in-process reloads use them without it.
+
+Preload cost depends on the page cache: about 10 s for 16 GiB from an empty cache, once 35 s when 36 GB of another
+model's pages had to be reclaimed inside the bench's 38 GB cgroup.

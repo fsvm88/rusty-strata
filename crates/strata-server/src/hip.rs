@@ -1062,8 +1062,8 @@ pub const DEFAULT_EXPERT_ADAPT_MAX_SWAPS: usize = 8;
 ///
 /// The per-expert placement (ADR 0021 stage 2) is on when `profile` is set, and the adaptive pass (stage 4) needs it: with
 /// `adapt_every` and no `profile`, `open` sets the cold-start profile (every expert ranked expert by expert, so every layer gets slots), so the engine
-/// adapts from a cold start. That profile is rebuilt from the file's dimensions and kept in this struct, so a reload
-/// places from the same initial ranking (the learned counts carry, the placement does not).
+/// adapts from a cold start. That profile is rebuilt from the file's dimensions and kept in this struct. A reload places
+/// by the learned counts blended over it (`placement_profile`), and `profile_save` also keeps the counts across restarts.
 #[derive(Debug, Clone, Default)]
 pub struct HipTier {
     /// Where the learned profile is saved on unload and on drop (`device.expert_profile_save`); `None` saves nothing.
@@ -1320,6 +1320,8 @@ impl HipEngine {
             // a cold start: every expert ranked expert by expert, so every layer starts with about the same number of slots
             tier.profile = Some(Arc::new(cold_start_profile(&set)?));
         }
+        let routes = seeded_routes(&tier, &set);
+        let placement = placement_profile(&tier, &routes);
         let tok = Tokenizer::from_gguf(&set).map_err(|e| HipLoadError::Failed(e.to_string()))?;
         let template =
             ChatTemplate::from_gguf(&set).map_err(|e| HipLoadError::Failed(e.to_string()))?;
@@ -1346,7 +1348,7 @@ impl HipEngine {
                 kv_format,
                 rope,
                 tier.counts(),
-                tier.profile.clone(),
+                placement,
                 tier.segment_mib,
                 tier.fast,
             )?))
@@ -1372,7 +1374,7 @@ impl HipEngine {
             snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
             mtp_subset: Mutex::new(None),
             load_info: Mutex::new(None),
-            routes: Mutex::new(RouteTotals::default()),
+            routes: Mutex::new(routes),
             route_reads: AtomicU64::new(0),
             last_profile_save: Mutex::new(Instant::now()),
             expert_swaps: AtomicU64::new(0),
@@ -1552,7 +1554,16 @@ impl HipEngine {
             t.slots as u32,
             &t.counts,
         );
+        let counts = strata_engine::expert_plan::counts_to_bytes(
+            t.n_layers as u32,
+            t.n_expert as u32,
+            &t.counts,
+        );
         drop(t);
+        // the counts first: a restart reads them to go on learning (the profile file keeps only ranks)
+        if let Err(e) = strata_engine::expert_plan::write_atomic(&counts_path(path), &counts) {
+            tracing::warn!(target: "strata::engine", path = %path.display(), why, "expert route counts not saved: {e}");
+        }
         match strata_engine::expert_plan::write_atomic(path, &profile.to_bytes()) {
             Ok(()) => tracing::info!(target: "strata::engine", path = %path.display(), why,
                 "expert profile saved"),
@@ -1967,7 +1978,10 @@ impl Engine for HipEngine {
             self.kv_format,
             self.rope,
             self.tier.counts(),
-            self.tier.profile.clone(),
+            placement_profile(
+                &self.tier,
+                &self.routes.lock().unwrap_or_else(PoisonError::into_inner),
+            ),
             self.tier.segment_mib,
             self.tier.fast,
         )
@@ -2161,6 +2175,75 @@ impl Engine for HipEngine {
         // the HIP sequence counts its own device steps (`Seq::adapt_tokens`)
         run_request(&ctx, seq, req, cancel, on_token, &mut 0)
     }
+}
+
+/// The weight of the base profile against the learned counts in a placement ([`Profile::blend`]); 0.5 measured best of
+/// 0, 0.25, 0.5, 1 and 4 on four days of real routing (`research/upstream-speed-gap.md`).
+///
+/// [`Profile::blend`]: strata_engine::expert_plan::Profile::blend
+const LEARNED_BLEND_WEIGHT: f64 = 0.5;
+
+/// The learned route-counts file beside `device.expert_profile_save`.
+fn counts_path(profile_save: &Path) -> PathBuf {
+    let mut p = profile_save.as_os_str().to_owned();
+    p.push(".counts");
+    PathBuf::from(p)
+}
+
+/// The route totals a new engine starts from: the counts an earlier run saved beside `device.expert_profile_save`
+/// (upstream's `--expert-profile-save` keeps what the tier learned across restarts), when their dimensions are the
+/// model's; otherwise empty. A missing or unreadable file only logs.
+fn seeded_routes(tier: &HipTier, set: &GgufSet) -> RouteTotals {
+    let Some(save) = &tier.profile_save else {
+        return RouteTotals::default();
+    };
+    let path = counts_path(save);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RouteTotals::default(),
+        Err(e) => {
+            tracing::warn!(target: "strata::engine", path = %path.display(), "learned route counts not read: {e}");
+            return RouteTotals::default();
+        }
+    };
+    let dims = cold_start_profile(set)
+        .ok()
+        .map(|p| (p.n_layers, p.n_expert));
+    match strata_engine::expert_plan::counts_from_bytes(&bytes) {
+        Ok((l, e, counts)) if Some((l, e)) == dims => {
+            tracing::info!(target: "strata::engine", path = %path.display(),
+                routed = counts.iter().sum::<u64>(), "learned route counts loaded");
+            RouteTotals {
+                n_layers: l as usize,
+                n_expert: e as usize,
+                slots: 0,
+                counts,
+            }
+        }
+        Ok((l, e, _)) => {
+            tracing::warn!(target: "strata::engine", path = %path.display(),
+                "learned route counts are for {l} x {e} experts, not this model: ignored");
+            RouteTotals::default()
+        }
+        Err(e) => {
+            tracing::warn!(target: "strata::engine", path = %path.display(), "learned route counts ignored: {e}");
+            RouteTotals::default()
+        }
+    }
+}
+
+/// The ranking a load places by: once counts are learned (this process's, which carry across an idle unload, or a
+/// saved run's), the decayed counts blended over the configured profile; otherwise the configured profile.
+fn placement_profile(
+    tier: &HipTier,
+    routes: &RouteTotals,
+) -> Option<Arc<strata_engine::expert_plan::Profile>> {
+    let base = tier.profile.as_ref()?;
+    let dims = base.n_layers as usize * base.n_expert as usize;
+    if routes.counts.len() != dims || routes.counts.iter().all(|&c| c == 0) {
+        return Some(Arc::clone(base));
+    }
+    Some(Arc::new(base.blend(&routes.counts, LEARNED_BLEND_WEIGHT)))
 }
 
 /// The cold-start profile of the adaptive tier (ADR 0021 stage 4): every expert of every layer, ranked expert by expert

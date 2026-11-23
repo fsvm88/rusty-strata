@@ -759,7 +759,8 @@ fn a_failed_pass_reloads_the_model_and_no_later_pass_runs() {
     let dir = tempfile::tempdir().unwrap();
     let path = model_file(dir.path(), 109);
     let resident = HipEngine::open(&path, "hip", 64).expect("resident");
-    let engine = adaptive(&path, 2 << 20, 8, None, None).expect("open");
+    let prof = dir.path().join("learned.bin");
+    let engine = adaptive(&path, 2 << 20, 8, None, Some(prof.clone())).expect("open");
     let (r1, r2, r3) = (
         request_default(vec![5, 17, 3, 90], 6),
         request_default(vec![40, 41, 42], 6),
@@ -794,11 +795,21 @@ fn a_failed_pass_reloads_the_model_and_no_later_pass_runs() {
         0,
         "a failed pass counts no swap"
     );
+    // the fresh load places by the learned counts blended over the cold start (a reload is a fresh plan, never the
+    // half-changed one); the unload saved those counts, so an engine opened on them places the same way
+    let reloaded = resident_mask(&engine, 2, 8);
     assert_eq!(
-        resident_mask(&engine, 2, 8),
-        start,
-        "the fresh load has the cold start's placement"
+        reloaded.iter().filter(|&&r| r).count(),
+        start.iter().filter(|&&r| r).count(),
+        "the fresh load fills the same budget"
     );
+    let restarted = adaptive(&path, 2 << 20, 8, None, Some(prof.clone())).expect("restart");
+    assert_eq!(
+        resident_mask(&restarted, 2, 8),
+        reloaded,
+        "a restart on the saved counts places as the reload did"
+    );
+    drop(restarted);
     // the failed pass unloaded the model, and the request loaded it again; a later due point must not pass
     assert!(engine.is_loaded(), "the request reloaded the model");
     let (got3, _, _) = probed(&engine, &r3);
@@ -814,8 +825,8 @@ fn a_failed_pass_reloads_the_model_and_no_later_pass_runs() {
     );
     assert_eq!(
         resident_mask(&engine, 2, 8),
-        start,
-        "the placement is still the cold start's"
+        reloaded,
+        "no pass moved the placement after the failure"
     );
 }
 

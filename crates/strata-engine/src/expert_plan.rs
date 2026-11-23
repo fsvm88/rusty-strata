@@ -205,6 +205,111 @@ impl Profile {
             ranked,
         }
     }
+
+    /// The placement ranking of learned traffic over a base profile (upstream's `--expert-profile-save`, which keeps
+    /// what the adaptive tier learned across restarts): each expert scores its share of the learned `counts` plus
+    /// `weight` times a prior from the base ranking, the share the learned data gives to the same rank (so both terms
+    /// are on one scale and `weight` 1 trusts the base as much as the counts). Every expert of `self` or `counts` is
+    /// ranked; ties keep the base order, then go to the lower layer and expert. Without any count it is `self`'s ranking.
+    ///
+    /// Measured offline on four days of real routing (`research/upstream-speed-gap.md`): `weight` 0.5
+    /// ranked the experts of a later session better than the pack profile on 3 of 4 sessions and no worse than 5
+    /// points on the fourth.
+    ///
+    /// # Panics
+    /// If `counts` does not have `n_layers * n_expert` entries.
+    #[must_use]
+    pub fn blend(&self, counts: &[u64], weight: f64) -> Self {
+        let pairs = self.n_layers as usize * self.n_expert as usize;
+        assert_eq!(counts.len(), pairs, "one count per expert");
+        let total: u64 = counts.iter().sum();
+        if total == 0 {
+            return self.clone();
+        }
+        let share: Vec<f64> = counts.iter().map(|&c| c as f64 / total as f64).collect();
+        let mut shape = share.clone();
+        shape.sort_by(|a, b| b.total_cmp(a));
+        let mut score = share;
+        let mut base_rank = vec![usize::MAX; pairs];
+        let n = self.n_expert as usize;
+        for (r, &(l, e)) in self.ranked.iter().enumerate() {
+            let i = l as usize * n + e as usize;
+            score[i] += weight * shape[r];
+            base_rank[i] = r;
+        }
+        // ranked: every counted or base-ranked expert; equal scores (the uncounted tail) keep the base order
+        let mut idx: Vec<usize> = (0..pairs)
+            .filter(|&i| score[i] > 0.0 || base_rank[i] != usize::MAX)
+            .collect();
+        idx.sort_by(|&a, &b| {
+            score[b]
+                .total_cmp(&score[a])
+                .then(base_rank[a].cmp(&base_rank[b]))
+                .then(a.cmp(&b))
+        });
+        Self {
+            n_layers: self.n_layers,
+            n_expert: self.n_expert,
+            slots: self.slots,
+            ranked: idx
+                .into_iter()
+                .map(|i| ((i / n) as u16, (i % n) as u16))
+                .collect(),
+        }
+    }
+}
+
+/// Magic of a learned route-counts file (`<device.expert_profile_save>.counts`).
+const COUNTS_MAGIC: &[u8; 4] = b"STRC";
+
+/// A learned route-counts file: `STRC`, `u32` version 1, `u32 n_layers`, `u32 n_expert`, then one `u64` count per
+/// `(layer, expert)`, layer-major, all little endian. The profile file keeps only ranks; this keeps the counts, so a
+/// restart can go on adding to them.
+#[must_use]
+pub fn counts_to_bytes(n_layers: u32, n_expert: u32, counts: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + counts.len() * 8);
+    out.extend_from_slice(COUNTS_MAGIC);
+    for v in [1u32, n_layers, n_expert] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for c in counts {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out
+}
+
+/// Reads a learned route-counts file (see [`counts_to_bytes`]): `(n_layers, n_expert, counts)`.
+///
+/// # Errors
+/// [`ProfileError`] for a bad magic, version, dimensions or length.
+pub fn counts_from_bytes(b: &[u8]) -> Result<(u32, u32, Vec<u64>), ProfileError> {
+    if b.len() < 16 || b.get(..4) != Some(COUNTS_MAGIC.as_slice()) {
+        return Err(ProfileError::Magic);
+    }
+    let version = u32_at(b, 4);
+    if version != 1 {
+        return Err(ProfileError::Version(version));
+    }
+    let (n_layers, n_expert) = (u32_at(b, 8), u32_at(b, 12));
+    if n_layers == 0 || n_expert == 0 || n_layers > 65_535 || n_expert > 65_535 {
+        return Err(ProfileError::Dims(format!(
+            "{n_layers} layers x {n_expert} experts"
+        )));
+    }
+    let expected = 16 + u64::from(n_layers) * u64::from(n_expert) * 8;
+    if b.len() as u64 != expected {
+        return Err(ProfileError::Length {
+            expected,
+            found: b.len(),
+        });
+    }
+    let counts = b[16..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    Ok((n_layers, n_expert, counts))
 }
 
 /// Writes `bytes` to `path` atomically (S08-R013): a temporary file in the same directory is created exclusively,
@@ -524,6 +629,50 @@ impl ResidencyTable {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_blend_without_counts_is_the_base_and_counts_lead_otherwise() {
+        // 1 layer x 4 experts; the base ranks 3, 2, 1 (expert 0 unranked)
+        let base = Profile::from_counts(1, 4, 0, &[0, 1, 2, 3]);
+        assert_eq!(base.blend(&[0; 4], 0.5), base, "no counts: the base");
+        // all the traffic on expert 0: with a small weight it leads, and the base order follows
+        let b = base.blend(&[100, 0, 0, 0], 0.5);
+        assert_eq!(b.ranked, vec![(0, 0), (0, 3), (0, 2), (0, 1)]);
+        // with a large weight the base's top expert keeps the lead (score 0 + 10 * 1.0 against 1.0)
+        let b = base.blend(&[100, 0, 0, 0], 10.0);
+        assert_eq!(b.ranked[0], (0, 3));
+        // an expert neither counted nor in the base stays unranked
+        let base = Profile::from_counts(1, 4, 0, &[0, 0, 2, 3]);
+        let b = base.blend(&[0, 5, 0, 0], 0.5);
+        assert_eq!(b.ranked.len(), 3);
+        assert!(!b.ranked.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn route_counts_round_trip_and_bad_files_are_refused() {
+        let counts = vec![0, 7, u64::MAX, 3, 1, 2];
+        let b = counts_to_bytes(2, 3, &counts);
+        assert_eq!(counts_from_bytes(&b).expect("round trip"), (2, 3, counts));
+        assert!(matches!(
+            counts_from_bytes(b"STRP\x01\0\0\0"),
+            Err(ProfileError::Magic)
+        ));
+        let mut v2 = b.clone();
+        v2[4] = 2;
+        assert!(matches!(
+            counts_from_bytes(&v2),
+            Err(ProfileError::Version(2))
+        ));
+        assert!(matches!(
+            counts_from_bytes(&b[..b.len() - 1]),
+            Err(ProfileError::Length { .. })
+        ));
+        let zero = counts_to_bytes(0, 3, &[]);
+        assert!(matches!(
+            counts_from_bytes(&zero),
+            Err(ProfileError::Dims(_))
+        ));
+    }
 
     /// A fresh directory under the system temp dir, removed on drop (the engine crate has no `tempfile`).
     struct Scratch(std::path::PathBuf);
