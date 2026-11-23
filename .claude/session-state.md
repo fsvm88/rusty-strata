@@ -10,7 +10,7 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Preload follow-up done: non-fatal on failure, skips the synthesized cold-start ranking, IQ3_S 64k measured (TTFT 108 -> 83 s on a 2.6k prompt).
 - Learned placement built (blend 0.5 of decayed counts over the pack profile; counts file beside `expert_profile_save`); offline replay evidence; sim scripts in scratchpad `sim/` (gone after reboot; method in `upstream-speed-gap.md`). Suggest to user: add `expert_profile_save` to the service config.
 - Placement uses never-decayed lifetime totals (decayed ones replayed worse); `xtask trace-counts` seeds the counts file from the router trace. Commits 09e870a..HEAD, CI exit 0.
-- Open for the user: install the new binary + add `expert_profile_save` to /etc/strata/strata.toml (+ seed with trace-counts); CPU expert pool (upstream's core hybrid, ~10%) is a new subsystem: ask first; MTP only after checking window vs step logits at the first divergence.
+- Open for the user: install the new binary + add `expert_profile_save` to /etc/strata/strata.toml (+ seed with trace-counts); CPU expert pool probed: our CPU expert ~560 us vs ~30 us over PCIe, not worth it without faster CPU i-quant kernels (doc); MTP only after checking window vs step logits at the first divergence.
 
 ## upstream speed gap investigation (`ai-docs/research/upstream-speed-gap.md`)
 - User goal: find why our numbers differ from upstream's. Result: plain decode is within about 1.2-1.3x of upstream's engine on the same Swift IQ2_XS pack (warm 37-41 vs 48-54 tok/s); the big gap is MTP (upstream 63-77, ours 3-5 before this session). Their IQ3_S 46-53 rows are an RTX 5070 + Ryzen 7600 on the original model; no upstream IQ3_S row exists for our card.

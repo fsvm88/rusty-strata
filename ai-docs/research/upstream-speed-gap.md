@@ -193,3 +193,23 @@ sums every routed expert of the trace files into that counts file (checked: the 
 
 Preload cost depends on the page cache: about 10 s for 16 GiB from an empty cache, once 35 s when 36 GB of another
 model's pages had to be reclaimed inside the bench's 38 GB cgroup.
+
+## Upstream's CPU expert pool: not worth building with our CPU kernels (probe)
+
+Upstream keeps every expert in pinned RAM and has the CPU compute some of the experts the GPU does not hold while the GPU
+works (`--pcie-frac`; worth about 10% on this machine, see the table above). Probe (a throwaway example, not kept): one
+token through layer 10 of the Swift IQ3_S pack (IQ2_S gate/up 640x2560, Q2_0 down, 1.44 MiB per expert), pages warm,
+our `Matrix::matvec_seq` (Q8_K activations):
+
+| Experts at once (16 threads, one expert per thread) | Time | Expert bytes per second |
+|---|---|---|
+| 1 | 560-590 us | 2.6-2.7 GB/s |
+| 4 | 796 us | 7.6 GB/s |
+| 8 | 1,059 us | 11.4 GB/s |
+| 16 | 1,140 us | 21.2 GB/s |
+
+The GPU reads the same expert from pinned memory in about 30 us (45-57 GB/s per expert launch), and a whole layer takes
+about 0.5 ms of a warm ~26 ms token. A CPU expert at about 560 us is slower than the layer itself, so a pool could take at
+most about one expert per layer off the bus (about 30 us of PCIe each, about 1.4 ms per token, a few percent) and would
+add a per-layer join. Upstream's gain comes with ggml's AVX2/AVX-512 i-quant kernels, which are several times faster per
+thread. Conclusion: faster CPU i-quant dot kernels come first (S08-R014 is still "not implemented as a pool"); not built.
