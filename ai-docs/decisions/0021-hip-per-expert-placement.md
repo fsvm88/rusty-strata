@@ -766,7 +766,7 @@ Not done, and what is uncertain:
   choice; a re-enable after a successful reload is not built.
 - **A reload replans from the initial ranking.** The learned placement is not restored on a reload or a resize; the
   counts are. The next pass moves the placement back, after `device.expert_adapt_every` device tokens.
-  **Superseded:** a load now places by the learned (decayed) counts blended over the initial ranking
+  **Superseded:** a load now places by the learned never-decayed route totals blended over the initial ranking
   (`Profile::blend`, weight 0.5, `placement_profile` in `strata-server/src/hip.rs`), and `device.expert_profile_save`
   also writes the counts (`<path>.counts`, `STRC` v1) that the next start seeds from (upstream's `--expert-profile-save`).
   Evidence: an offline replay of four days of real routing (`research/upstream-speed-gap.md`); the test

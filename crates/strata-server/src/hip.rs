@@ -1106,8 +1106,13 @@ struct RouteTotals {
     n_expert: usize,
     /// Expert slots the placement held at the last fold (the profile's `slots`, informative).
     slots: u64,
-    /// `n_layers * n_expert` counts, layer-major; empty until the first fold that read a model.
+    /// `n_layers * n_expert` counts, layer-major; empty until the first fold that read a model. Decayed at each
+    /// adaptive pass: the pass and the saved profile rank recent traffic.
     counts: Vec<u64>,
+    /// The same counts never decayed (plus a saved run's): the placement of each load blends these over the configured
+    /// profile. Recent-only counts placed worse than the pack profile on later sessions of real traffic, totals better
+    /// (`research/upstream-speed-gap.md`).
+    lifetime: Vec<u64>,
 }
 
 impl HipEngine {
@@ -1532,8 +1537,14 @@ impl HipEngine {
             t.n_expert = flat.len() / n_layers.max(1);
             t.counts = vec![0; flat.len()];
         }
+        if t.lifetime.len() != flat.len() {
+            t.lifetime = vec![0; flat.len()];
+        }
         for (total, add) in t.counts.iter_mut().zip(&flat) {
             *total += add;
+        }
+        for (total, add) in t.lifetime.iter_mut().zip(&flat) {
+            *total = total.saturating_add(*add);
         }
         t.slots = slots;
     }
@@ -1557,7 +1568,7 @@ impl HipEngine {
         let counts = strata_engine::expert_plan::counts_to_bytes(
             t.n_layers as u32,
             t.n_expert as u32,
-            &t.counts,
+            &t.lifetime,
         );
         drop(t);
         // the counts first: a restart reads them to go on learning (the profile file keeps only ranks)
@@ -2190,7 +2201,7 @@ fn counts_path(profile_save: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// The route totals a new engine starts from: the counts an earlier run saved beside `device.expert_profile_save`
+/// The route totals a new engine starts from: the lifetime counts an earlier run saved beside `device.expert_profile_save`
 /// (upstream's `--expert-profile-save` keeps what the tier learned across restarts), when their dimensions are the
 /// model's; otherwise empty. A missing or unreadable file only logs.
 fn seeded_routes(tier: &HipTier, set: &GgufSet) -> RouteTotals {
@@ -2213,11 +2224,13 @@ fn seeded_routes(tier: &HipTier, set: &GgufSet) -> RouteTotals {
         Ok((l, e, counts)) if Some((l, e)) == dims => {
             tracing::info!(target: "strata::engine", path = %path.display(),
                 routed = counts.iter().sum::<u64>(), "learned route counts loaded");
+            // only the never-decayed totals: the adaptive pass's recent counts start empty, as before
             RouteTotals {
                 n_layers: l as usize,
                 n_expert: e as usize,
                 slots: 0,
-                counts,
+                counts: Vec::new(),
+                lifetime: counts,
             }
         }
         Ok((l, e, _)) => {
@@ -2233,17 +2246,17 @@ fn seeded_routes(tier: &HipTier, set: &GgufSet) -> RouteTotals {
 }
 
 /// The ranking a load places by: once counts are learned (this process's, which carry across an idle unload, or a
-/// saved run's), the decayed counts blended over the configured profile; otherwise the configured profile.
+/// saved run's), their never-decayed totals blended over the configured profile; otherwise the configured profile.
 fn placement_profile(
     tier: &HipTier,
     routes: &RouteTotals,
 ) -> Option<Arc<strata_engine::expert_plan::Profile>> {
     let base = tier.profile.as_ref()?;
     let dims = base.n_layers as usize * base.n_expert as usize;
-    if routes.counts.len() != dims || routes.counts.iter().all(|&c| c == 0) {
+    if routes.lifetime.len() != dims || routes.lifetime.iter().all(|&c| c == 0) {
         return Some(Arc::clone(base));
     }
-    Some(Arc::new(base.blend(&routes.counts, LEARNED_BLEND_WEIGHT)))
+    Some(Arc::new(base.blend(&routes.lifetime, LEARNED_BLEND_WEIGHT)))
 }
 
 /// The cold-start profile of the adaptive tier (ADR 0021 stage 4): every expert of every layer, ranked expert by expert

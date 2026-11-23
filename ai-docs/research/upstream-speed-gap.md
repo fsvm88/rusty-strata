@@ -173,9 +173,15 @@ domain-shift case (session 3, trained on 22k tokens of a different task) closest
 sessions (device +0.07 to +0.31) and ties on the fourth. Static coverage is not the adaptive tier's hit rate and not
 tok/s: the gain lands on the first requests after each (re)load, which the service's 15-minute idle unload makes common.
 
+**Which counts matter.** The server's route totals decay by 7/8 at each adaptive pass (every 128 tokens in the service
+config: a use's weight halves in about 640 tokens). Replayed with that decay, the learned ranking is mixed over the first
+2,048 tokens of the next session (device 0.599 / 0.294 / 0.346 / 0.270 against the pack's 0.240 / 0.322 / 0.321 / 0.304),
+while undecayed totals give 0.547 / 0.321 / 0.407 / 0.461. So the placement uses separate never-decayed totals
+(`RouteTotals::lifetime`), and the adaptive pass keeps its decayed ones.
+
 Built: `Profile::blend` (`strata-engine::expert_plan`), `counts_to_bytes`/`counts_from_bytes` (`STRC` v1), the server
-seeds its route totals from `<expert_profile_save>.counts` at open and places every load and reload by the blend once
-counts exist (`placement_profile`); the preload follows the same ranking. Real-pack smoke run (IQ2_XS, two requests,
+keeps never-decayed lifetime totals beside the decayed ones, seeds them from `<expert_profile_save>.counts` at open and
+places every load and reload by their blend once any exist (`placement_profile`); the preload follows the same ranking. Real-pack smoke run (IQ2_XS, two requests,
 `/unload`, two requests): the reload preloaded a different set of 11,939 experts, the counts file was written, and all
 four answers equal the baseline text. **Not measured: tok/s after a reload with vs without the blend** (bench prompts
 would favour it unfairly; the evidence is the replay). The service needs `device.expert_profile_save` set to keep the
