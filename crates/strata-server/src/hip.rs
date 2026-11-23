@@ -1976,6 +1976,11 @@ impl Engine for HipEngine {
         let _load =
             tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
         let began = std::time::Instant::now();
+        // computed first, so the route totals are not locked for the whole load
+        let placement = placement_profile(
+            &self.tier,
+            &self.routes.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         let loaded = Loaded::open(
             &self.file,
             self.context,
@@ -1989,10 +1994,7 @@ impl Engine for HipEngine {
             self.kv_format,
             self.rope,
             self.tier.counts(),
-            placement_profile(
-                &self.tier,
-                &self.routes.lock().unwrap_or_else(PoisonError::into_inner),
-            ),
+            placement,
             self.tier.segment_mib,
             self.tier.fast,
         )
@@ -2188,8 +2190,9 @@ impl Engine for HipEngine {
     }
 }
 
-/// The weight of the base profile against the learned counts in a placement ([`Profile::blend`]); 0.5 measured best of
-/// 0, 0.25, 0.5, 1 and 4 on four days of real routing (`research/upstream-speed-gap.md`).
+/// The weight of the base profile against the learned counts in a placement ([`Profile::blend`]). In the replay of four
+/// days of real routing (`research/upstream-speed-gap.md`) 0.25 and 0.5 tied on the mean (0.380 / 0.378
+/// device coverage against the pack's 0.302); 0.5 kept the domain-shift session closest to the pack, so it is the default.
 ///
 /// [`Profile::blend`]: strata_engine::expert_plan::Profile::blend
 const LEARNED_BLEND_WEIGHT: f64 = 0.5;
@@ -2252,6 +2255,9 @@ fn placement_profile(
     routes: &RouteTotals,
 ) -> Option<Arc<strata_engine::expert_plan::Profile>> {
     let base = tier.profile.as_ref()?;
+    if std::env::var_os("STRATA_EXPERT_LEARNED_PLACEMENT").is_some_and(|v| v == "0") {
+        return Some(Arc::clone(base));
+    }
     let dims = base.n_layers as usize * base.n_expert as usize;
     if routes.lifetime.len() != dims || routes.lifetime.iter().all(|&c| c == 0) {
         return Some(Arc::clone(base));

@@ -352,6 +352,9 @@ pub struct DeviceCfg {
     pub expert_adapt_max_swaps: Option<u64>,
     /// File the learned routing profile is saved to (`expert_profile_save`, S08-R013) when the model unloads or the
     /// engine is dropped; read back as an `expert_plan::Profile`. Needs `expert_cache_mib`. Unset: nothing is saved.
+    /// On HIP it also writes `<path>.counts`, the never-decayed route totals, which the next start seeds its placement
+    /// from (blended over `expert_profile`). Keep `expert_profile` on the pack's file and save to another path: the
+    /// saved profile ranks the adaptive pass's decayed counts, which placed worse than the pack in replay.
     pub expert_profile_save: Option<String>,
     /// Minutes between periodic saves of the learned profile to `expert_profile_save` (S08-R013), as upstream's
     /// `expert_profile_save_every` (which defaults to 10 there). Unset and `0` are off: the profile is then saved only on

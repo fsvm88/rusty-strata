@@ -134,6 +134,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "MiB of the expert profile's hottest non-resident experts staged into the host LRU expert cache at load (upstream's `--resident-budget-gib`), so the first requests after a load do not stage them one miss at a time; 0 disables. Bounded by the cache's ceilings and `MemAvailable` reserve like any growth. Measured on Swift IQ2_XS 8k from an empty page cache: first-pass decode 15.0/18.5 -> 24.0/27.1 tok/s, load ~10 s longer, five requests 7 s sooner; warm decode unchanged. Only applies when the host LRU expert cache is on.",
     },
     EnvVar {
+        name: "STRATA_EXPERT_LEARNED_PLACEMENT",
+        default: "on",
+        doc: "0 places every HIP load and reload by `device.expert_profile` alone, as before. Otherwise, once route counts exist (this process's, or `<device.expert_profile_save>.counts` from an earlier run), the placement blends their never-decayed totals over the profile (weight 0.5). Evidence is an offline replay of real routing (device coverage 0.302 -> 0.378); tok/s was not measured.",
+    },
+    EnvVar {
         name: "STRATA_HOST_EXPERT_PREFETCH",
         default: "off",
         doc: "1 turns on the Q5 prefetch: each layer stages the next layer's predicted experts (the previous token's routing) while the current layer's device work runs. Off by default because the real-pack A/B was a wash: the prediction is recent enough that the LRU still holds it, so it staged no cold expert. Only applies when the host LRU expert cache is on.",
