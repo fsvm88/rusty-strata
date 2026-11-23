@@ -719,7 +719,7 @@ Experiments that did **not** pay (all reverted, nothing of them is in the tree):
 - The user accepts ~60 s with 2-3 stutters on a cold first request; a shortened-to-nothing alternative was not found.
 - a different approach did pay: staging the profile's hottest cold experts at load
   (`STRATA_HOST_EXPERT_PRELOAD_MIB`, default 16 GiB; `upstream-speed-gap.md`, "resident budget"): IQ2_XS first-pass decode
-  +50% from an empty page cache, five requests 7 s sooner, load ~10 s longer. Not measured on IQ3_S.
+  +50% from an empty page cache, five requests 7 s sooner, load ~10 s longer; IQ3_S 64k: a 2,644-token first prompt's TTFT 108 -> 83 s, same peak memory.
 
 Harness note: opencode (`Strata/swift-1.5-iq3_s`) sends ~13.4k tokens of system prompt and tools; its first turn took 818 s to first token cold (16 tok/s)
 and later turns 38-187 s. A delegated 150-line Rust module (T1, calibration histogram) was not produced within the 25-minute cap

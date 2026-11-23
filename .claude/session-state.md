@@ -7,7 +7,8 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - User goal: keep improving performance, take any working technique from upstream (covers device-side MTP rollback). Machine handed over: "don't push it too hard".
 - Bench harness (scratchpad, recreate from here): one server per arm in `systemd-run --user --scope -p MemoryMax=38G -p MemorySwapMax=0`, `STRATA_HOST_EXPERT_CACHE_SOFT_PCT=40 HARD_PCT=45`, IQ2_XS 8k, 8 GiB device tier, profile `swift-IQ2_XS/expert-profile.bin`, adapt 128, port 8090, warm-up + 2 passes x 2 prompts x 256 greedy tokens, decode tok/s = (n-1)/(seconds - ttft) from `request finished`; pswpin watchdog; `drop_caches` before an arm for the cold-SSD case.
 - Done: live adaptive tier measured slower, parked on branch `exp/live-adapt` (`324174c`), doc section. Host-cache preload (upstream resident budget) built, tested, default 16 GiB, CI exit 0 (239 s); doc in `upstream-speed-gap.md`.
-- Next candidates: device-side MTP rollback (snapshot ~110 ms/window + 140 ms/reject), MTP head on device; IQ3_S preload check if the user wants it.
+- Preload follow-up done: non-fatal on failure, skips the synthesized cold-start ranking, IQ3_S 64k measured (TTFT 108 -> 83 s on a 2.6k prompt).
+- Next candidates (advisor): carry the learned placement across reloads (upstream `--expert-profile-save`; measure a reload ranked by carried counts vs the pack profile); MTP only after checking window vs step logits at the first divergence.
 
 ## upstream speed gap investigation (`ai-docs/research/upstream-speed-gap.md`)
 - User goal: find why our numbers differ from upstream's. Result: plain decode is within about 1.2-1.3x of upstream's engine on the same Swift IQ2_XS pack (warm 37-41 vs 48-54 tok/s); the big gap is MTP (upstream 63-77, ours 3-5 before this session). Their IQ3_S 46-53 rows are an RTX 5070 + Ryzen 7600 on the original model; no upstream IQ3_S row exists for our card.

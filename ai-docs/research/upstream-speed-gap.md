@@ -138,5 +138,15 @@ answers (decode tok/s; pass 1 cold, pass 2 warm):
   a clear gain. The standalone `hipHostMalloc` rate is 0.12 s/GB with free memory (re-measured today).
 - Warm decode is unchanged: the warm requests staged the same 132/323 MiB in both arms.
 - Greedy text identical to the arm without the preload (4 of 4 answers).
-- **Not measured on IQ3_S (the service's pack, 64k, 65% soft ceiling).** 16 GiB is below what its first request stages
-  anyway (29.5 GB), so it should not raise its peak memory, but that is an expectation, not a measurement.
+- IQ3_S, 64k, the service's profile (`iq3s-profile.bin`), host cache capped at 40/45% (not the service's 65%), empty
+  page cache, a 2,644-token first request (128 tokens out) then the short pair twice, one run per arm:
+
+  | Arm | Server ready | Long TTFT | Long done | All done | Short decode | Peak RSS / min `MemAvailable` |
+  |---|---|---|---|---|---|---|
+  | no preload | 21.1 s | 108.3 s | +140.5 s | +207.7 s | 12.9 / 19.1 / 16.3 / 22.8 | 40.4 / 27.2 GiB |
+  | 16 GiB preload | 32.5 s | 83.4 s | +126.1 s | +192.0 s | 14.5 / 18.5 / 15.8 / 22.1 | 40.3 / 26.8 GiB |
+
+  The preload (8,407 experts in 11.4 s) shortens the long prompt's TTFT by 25 s for 11 s of load: the first answer comes
+  14 s sooner and the peak memory is unchanged. Not run at the service's 65% soft ceiling.
+- A failed preload is logged and the model serves without it (a copy that fails mid-way still publishes the staged
+  experts' table entries). The adaptive tier's synthesized cold-start ranking is not preloaded (it carries no heat).

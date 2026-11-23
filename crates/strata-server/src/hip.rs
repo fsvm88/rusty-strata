@@ -832,6 +832,11 @@ impl Loaded {
         }
         let host_cache =
             matches!(arch, Arch::Qwen4Exp) && expert_vram.is_some() && profile.is_some();
+        // the adaptive tier's synthesized cold start ranks expert by expert, which says nothing about heat: preloading in
+        // that order would pin the budget for arbitrary experts
+        let informed = profile
+            .as_ref()
+            .is_some_and(|p| cold_start_profile(&set).map_or(true, |c| c.ranked != p.ranked));
         if let Some(profile) = profile {
             // ADR 0021 stage 2: each expert placed by the profile's ranking within the budget (the loaders plan it); this
             // also turns the route counters on, so the placement's hit counts come from them
@@ -863,8 +868,12 @@ impl Loaded {
             Arch::Qwen4Exp => {
                 let mask = strata_hip::model4::plan_layers(&set, context, budget).map_err(map)?;
                 let m = HipQwen4::load_split(hip, static_set, context, &mask).map_err(map)?;
-                if host_cache {
-                    preload_host_experts(&m).map_err(map)?;
+                if host_cache
+                    && informed
+                    && let Err(e) = preload_host_experts(&m)
+                {
+                    // an optimisation only: the misses stage what the preload did not
+                    tracing::warn!(target: "strata::device", error = %e, "host expert cache preload failed; serving without it");
                 }
                 LoadedModel::Qwen4(m)
             }

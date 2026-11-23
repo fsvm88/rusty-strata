@@ -385,6 +385,7 @@ impl HostExpertCache {
             self.grow_by(hip, todo.len() - free_now)?;
         }
         let mut staged = 0;
+        let mut failed = None;
         for &id in todo.iter().rev() {
             let Some(slot) = self.free.pop() else {
                 break;
@@ -392,21 +393,30 @@ impl HostExpertCache {
             if self.slot_addr[slot] == 0 {
                 continue;
             }
-            self.copy(id, slot)?;
+            if let Err(e) = self.copy(id, slot) {
+                self.free.push(slot);
+                failed = Some(e);
+                break;
+            }
             self.slot_of[id] = Some(slot);
             self.slot_expert[slot] = Some(id);
             host[id] = (self.slot_addr[slot], true);
             self.touch(slot);
             staged += 1;
         }
+        // published even when a copy failed: the experts staged so far are in `slot_of`, so `ensure` counts them as
+        // hits and never re-publishes; a table left pointing at the dummy would give wrong logits
         if staged > 0 {
             let bytes: Vec<u8> = host
                 .iter()
                 .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
                 .collect();
-            hip.upload(dev, &bytes)?;
+            if let Err(e) = hip.upload(dev, &bytes) {
+                self.dirty = true;
+                return Err(e);
+            }
         }
-        Ok(staged)
+        failed.map_or(Ok(staged), Err)
     }
 
     /// Adds one pinned chunk of up to `max_slots` slots, as far as the policy grants. `false` when it grants less than
