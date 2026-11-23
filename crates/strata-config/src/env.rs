@@ -129,6 +129,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Host LRU hit-rate threshold in percent (1-100): at the soft ceiling, the cache may grow toward the hard ceiling while the measured host hit rate stays below this value.",
     },
     EnvVar {
+        name: "STRATA_HOST_EXPERT_PRELOAD_MIB",
+        default: "16384",
+        doc: "MiB of the expert profile's hottest non-resident experts staged into the host LRU expert cache at load (upstream's `--resident-budget-gib`), so the first requests after a load do not stage them one miss at a time; 0 disables. Bounded by the cache's ceilings and `MemAvailable` reserve like any growth. Measured on Swift IQ2_XS 8k from an empty page cache: first-pass decode 15.0/18.5 -> 24.0/27.1 tok/s, load ~10 s longer, five requests 7 s sooner; warm decode unchanged. Only applies when the host LRU expert cache is on.",
+    },
+    EnvVar {
         name: "STRATA_HOST_EXPERT_PREFETCH",
         default: "off",
         doc: "1 turns on the Q5 prefetch: each layer stages the next layer's predicted experts (the previous token's routing) while the current layer's device work runs. Off by default because the real-pack A/B was a wash: the prediction is recent enough that the LRU still holds it, so it staged no cold expert. Only applies when the host LRU expert cache is on.",

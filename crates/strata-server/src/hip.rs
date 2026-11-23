@@ -862,9 +862,11 @@ impl Loaded {
         let model = match arch {
             Arch::Qwen4Exp => {
                 let mask = strata_hip::model4::plan_layers(&set, context, budget).map_err(map)?;
-                LoadedModel::Qwen4(
-                    HipQwen4::load_split(hip, static_set, context, &mask).map_err(map)?,
-                )
+                let m = HipQwen4::load_split(hip, static_set, context, &mask).map_err(map)?;
+                if host_cache {
+                    preload_host_experts(&m).map_err(map)?;
+                }
+                LoadedModel::Qwen4(m)
             }
             Arch::Deepseek2 | Arch::Deepseek32 => {
                 let split = strata_hip::deepseek2::plan_split(&set, context, budget, kv_format)
@@ -997,6 +999,33 @@ pub struct HipEngine {
 
 /// Prompt tokens read per `prefill` call, so a cancel is seen between pieces.
 const PREFILL_PIECE: usize = 256;
+
+/// The default host-cache preload: measured on Swift IQ2_XS 8k (8 GiB device tier), where the cache settles
+/// at 16-19 GiB; from an empty page cache the first pass decodes 15.0/18.5 -> 24.0/27.1 tok/s, the load takes ~10 s
+/// more, and five requests finish 7 s sooner. Bounded by the cache's ceilings and `MemAvailable` reserve.
+const DEFAULT_HOST_EXPERT_PRELOAD_MIB: u64 = 16384;
+
+/// Stages the profile's hottest non-resident experts into the host cache at load (`STRATA_HOST_EXPERT_PRELOAD_MIB`,
+/// upstream's `--resident-budget-gib`), so the first requests after a (re)load do not stage them one miss at a time.
+fn preload_host_experts(m: &HipQwen4<'_>) -> Result<(), strata_hip::HipError> {
+    let mib = std::env::var("STRATA_HOST_EXPERT_PRELOAD_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HOST_EXPERT_PRELOAD_MIB);
+    if mib == 0 {
+        return Ok(());
+    }
+    let began = std::time::Instant::now();
+    let r = m.preload_host_experts(mib << 20)?;
+    tracing::info!(
+        target: "strata::device",
+        experts = r.experts,
+        mib = r.bytes >> 20,
+        seconds = began.elapsed().as_secs_f64(),
+        "host expert cache preloaded from the profile"
+    );
+    Ok(())
+}
 
 /// Decoding options of the HIP engine.
 #[derive(Debug, Clone, Default)]

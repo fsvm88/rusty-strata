@@ -1059,6 +1059,31 @@ impl<'a> HipQwen4<'a> {
 
     take_route_counts_fn!();
 
+    /// Stages the profile's hottest non-resident experts into the host cache, up to `budget` bytes (see
+    /// `expert_place::preload_host`). Nothing without a per-expert placement or with the host cache off.
+    ///
+    /// # Errors
+    /// [`HipError`] on an allocation, copy or upload failure.
+    pub fn preload_host_experts(
+        &self,
+        budget: u64,
+    ) -> Result<expert_place::PreloadReport, HipError> {
+        let Some(placed) = &self.placed else {
+            return Ok(expert_place::PreloadReport::default());
+        };
+        let mats: Vec<(usize, [&Mat; 3])> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(l, layer)| {
+                layer
+                    .as_ref()
+                    .map(|x| (l, [&x.moe.gate, &x.moe.up, &x.moe.down]))
+            })
+            .collect();
+        expert_place::preload_host(&self.hip, placed, &mats, budget)
+    }
+
     expert_slots_fn! {
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
     /// layer. Zero unless counting is on.

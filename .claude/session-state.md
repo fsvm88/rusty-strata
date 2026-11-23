@@ -2,6 +2,13 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## night, after the crash (resume here)
+- Crash UTC: kernel panic (systemd killed) after nvme0n1 dropped during a memory stall while a live-adapt bench ran. Temps normal (GreptimeDB, memory `greptime-host-metrics`); drives mostly idle with bursts, APST likely; user may add `nvme_core.default_ps_max_latency_us=15000`.
+- User goal: keep improving performance, take any working technique from upstream (covers device-side MTP rollback). Machine handed over: "don't push it too hard".
+- Bench harness (scratchpad, recreate from here): one server per arm in `systemd-run --user --scope -p MemoryMax=38G -p MemorySwapMax=0`, `STRATA_HOST_EXPERT_CACHE_SOFT_PCT=40 HARD_PCT=45`, IQ2_XS 8k, 8 GiB device tier, profile `swift-IQ2_XS/expert-profile.bin`, adapt 128, port 8090, warm-up + 2 passes x 2 prompts x 256 greedy tokens, decode tok/s = (n-1)/(seconds - ttft) from `request finished`; pswpin watchdog; `drop_caches` before an arm for the cold-SSD case.
+- Done: live adaptive tier measured slower, parked on branch `exp/live-adapt` (`324174c`), doc section. Host-cache preload (upstream resident budget) built, tested, default 16 GiB, CI exit 0 (239 s); doc in `upstream-speed-gap.md`.
+- Next candidates: device-side MTP rollback (snapshot ~110 ms/window + 140 ms/reject), MTP head on device; IQ3_S preload check if the user wants it.
+
 ## upstream speed gap investigation (`ai-docs/research/upstream-speed-gap.md`)
 - User goal: find why our numbers differ from upstream's. Result: plain decode is within about 1.2-1.3x of upstream's engine on the same Swift IQ2_XS pack (warm 37-41 vs 48-54 tok/s); the big gap is MTP (upstream 63-77, ours 3-5 before this session). Their IQ3_S 46-53 rows are an RTX 5070 + Ryzen 7600 on the original model; no upstream IQ3_S row exists for our card.
 - Fixed: MTP verify window ran as N one-token `step` calls (`feed_traced` -> `forward_residual`); now one `step_rows` chunk with residual rows (`window_residual`). MTP 4.4 -> 8.5 tok/s warm, still under plain (38). `STRATA_SPEC_TIMING=1` prints per-request phase timing. CI exit 0 (282 s).

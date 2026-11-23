@@ -1,0 +1,134 @@
+//! The host LRU expert cache preload (`HipQwen4::preload_host_experts`, upstream's `--resident-budget-gib`): the profile's
+//! hottest non-resident experts are staged at load. Synthetic `qwen4exp` fixture; skips without a HIP device.
+//!
+//! What is checked:
+//! - the logits of every step are bit-equal with and without the preload (a staged expert is the bytes a miss stages);
+//! - the preload stages exactly the profile's hottest non-resident experts that fit the budget, and never a resident one;
+//! - with the whole cold set preloaded, the steps take no host-cache miss, while the on-demand run takes some;
+//! - a zero budget stages nothing.
+
+#![allow(missing_docs)]
+
+mod common;
+use common::{Arch, CTX, PREFILL, Quant, Rng, hip_enabled_for, n_experts, slot_bytes};
+#[path = "common/expert.rs"]
+mod expert;
+use expert::fixture_set;
+
+use strata_engine::expert_plan::Profile;
+use strata_gguf::GgufSet;
+use strata_hip::Hip;
+use strata_hip::expert_place::PreloadReport;
+use strata_hip::model4::HipQwen4;
+
+const TOKENS: [u32; 13] = [5, 17, 3, 90, 41, 41, 8, 63, 12, 7, 22, 30, 58];
+
+fn profile(n_layer: usize, n_expert: usize) -> Profile {
+    let mut rng = Rng::new(7);
+    let counts: Vec<u64> = (0..n_layer * n_expert)
+        .map(|_| rng.below(1000) + 1)
+        .collect();
+    Profile::from_counts(n_layer as u32, n_expert as u32, 0, &counts)
+}
+
+struct Run {
+    steps: Vec<Vec<f32>>,
+    preload: PreloadReport,
+    /// Host-cache misses of the prefill and steps (after the preload).
+    misses: u64,
+    resident: Vec<(u16, u16)>,
+}
+
+fn run(set: &GgufSet, n_layer: usize, prof: &Profile, budget: u64, preload: u64) -> Run {
+    let hip = Hip::open().expect("HIP opens");
+    hip.set_expert_vram_budget(budget);
+    hip.set_expert_profile(Some(prof.clone()));
+    hip.set_host_mem_available_bytes(Some(u64::MAX / 4));
+    hip.set_host_expert_cache_from_env();
+    assert!(hip.host_expert_cache_enabled(), "the host cache is on");
+    let mask = vec![true; n_layer];
+    let mut m = HipQwen4::load_split(hip, set, CTX, &mask).expect("load");
+    let report = m.preload_host_experts(preload).expect("preload");
+    let (_, before, _, _) = m.hip().host_expert_cache_stats();
+    m.prefill(&TOKENS[..PREFILL]).expect("prefill");
+    let steps = TOKENS[PREFILL..]
+        .iter()
+        .map(|&t| m.forward(t).expect("forward"))
+        .collect();
+    let (_, after, _, _) = m.hip().host_expert_cache_stats();
+    Run {
+        steps,
+        preload: report,
+        misses: after - before,
+        resident: m.hip().expert_placement_report().resident,
+    }
+}
+
+fn same(a: &Run, b: &Run, what: &str) {
+    for (i, (x, y)) in a.steps.iter().zip(&b.steps).enumerate() {
+        let bad = x
+            .iter()
+            .zip(y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        assert_eq!(bad, 0, "{what}: step {i} has {bad} logits that differ");
+    }
+}
+
+#[test]
+fn the_preload_stages_the_hottest_cold_experts_and_changes_no_logit() {
+    if !hip_enabled_for("the_preload_stages_the_hottest_cold_experts_and_changes_no_logit") {
+        return;
+    }
+    if std::env::var_os("STRATA_HOST_EXPERT_CACHE").is_some_and(|v| v == "0") {
+        eprintln!("SKIP: STRATA_HOST_EXPERT_CACHE=0");
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
+    let n_expert = n_experts(&set);
+    let prof = profile(n_layer, n_expert);
+    // about a quarter of the experts on the device
+    let budget = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64 / 4;
+    let base = run(&set, n_layer, &prof, budget, 0);
+    assert_eq!(
+        base.preload,
+        PreloadReport::default(),
+        "a zero budget stages nothing"
+    );
+    assert!(base.misses > 0, "the on-demand run misses");
+    let cold = n_layer * n_expert - base.resident.len();
+    assert!(cold > 0 && !base.resident.is_empty(), "partial residency");
+
+    // everything: no miss afterwards
+    let all = run(&set, n_layer, &prof, budget, u64::MAX / 4);
+    same(&base, &all, "whole cold set preloaded");
+    assert_eq!(all.preload.experts, cold, "every cold expert staged");
+    assert_eq!(all.misses, 0, "a fully preloaded cache takes no miss");
+
+    // a partial budget: exactly the profile's hottest cold experts that fit
+    let per = |l: u16| -> u64 {
+        // the host slot of one expert over its three matrices (padded like a device slot)
+        slot_bytes(&set, usize::from(l))
+    };
+    let half = all.preload.bytes / 2;
+    let some = run(&set, n_layer, &prof, budget, half);
+    same(&base, &some, "half the cold set preloaded");
+    let mut want = 0usize;
+    let mut used = 0u64;
+    for &(l, e) in &prof.ranked {
+        if base.resident.contains(&(l, e)) {
+            continue;
+        }
+        if used + per(l) > half {
+            break;
+        }
+        used += per(l);
+        want += 1;
+    }
+    assert_eq!(
+        some.preload.experts, want,
+        "the hottest cold experts that fit"
+    );
+    assert_eq!(some.preload.bytes, used, "their bytes");
+    assert!(some.misses <= base.misses, "a preload never adds misses");
+}

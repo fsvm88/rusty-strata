@@ -82,3 +82,61 @@ Per-phase timers around the decode loop (env-gated, printed once per request). W
   (which crashed their server).
 - No upstream IQ3_S run on our machine exists: they publish no Swift IQ3_S pack.
 - Everything above is single-machine, a handful of runs.
+
+## Upstream's live adaptive tier (`--adapt-every`), tried: slower here, not kept
+
+Upstream swaps experts into the VRAM tier *during* a request: every 4 verify windows, the top 96 swaps by decayed-count
+gain (decay 0.7; a candidate needs 2.0 uses and must beat its victim by 1.5), copied from its pinned RAM copy on a side
+stream and applied a window later. Our analogue (`STRATA_ADAPT_LIVE=every,swaps`, a per-layer cap, a pass after a device
+sync, copies on the single stream) is on branch `exp/live-adapt` (`324174c`). Greedy text was identical to the arm
+without it on all four requests, so the in-request pass is correct. Speed, IQ2_XS 8k, 8 GiB device tier, host cache
+capped at 40/45%, one fresh server per arm, decode tok/s for pass 1 (cold) and pass 2 (warm), two prompts each:
+
+| Arm | Cold | Warm |
+|---|---|---|
+| no live tier | 15.5 / 17.6 | 37.5 / 35.5 |
+| `8,2` (<= 96 swaps per pass) | 10.3 / 12.3 | 17.9 / 17.1 |
+| `32,1` (<= 48) | 18.3 / 17.3 | 33.8 / 31.4 |
+| `8,2` + upstream's hysteresis | 16.5 / 18.1 | 21.1 / 19.8 |
+
+Every pass hit or nearly hit its cap (8-token windows leave most resident experts at zero count, so even the
+hysteresis is easily beaten). The pass itself takes about 9 ms of host time, but each swap copies the hot expert from the
+pageable GGUF mapping on the engine's only stream (about 400 MB per 96-swap pass), which the next steps wait for. To
+match upstream the copies would need a pinned source (the host LRU slot when present) and a side stream with deferred
+table commits; even then the counts of one request are a noisy signal for an 8 GiB tier. One run per arm: the cold
+column is inside the noise; the warm loss is not.
+
+## Upstream's resident budget (`--resident-budget-gib`): built as the host-cache preload, kept
+
+Upstream copies the hottest experts the GPU tier does not hold into RAM at start, ranked by the expert profile. Ours:
+`STRATA_HOST_EXPERT_PRELOAD_MIB` (default 16384; 0 disables) walks `hip.expert_profile().ranked`, skips the experts the
+per-expert placement put on the device, and stages the rest into the host LRU cache up to the budget: one pinned chunk per
+matrix for all of them, the copies, one table upload per matrix, the coldest first so the hottest is the last the LRU
+evicts (`expert_place::preload_host`, `HostExpertCache::preload`, `HipQwen4::preload_host_experts`, called by the server
+after a `qwen4exp` load with the host cache on). The cache's ceilings and `MemAvailable` reserve bound every allocation,
+as for any growth. Test: `crates/strata-hip/tests/host_preload_hip.rs` (synthetic `qwen4exp`: logits bit-equal with and
+without the preload, exactly the profile's hottest cold experts that fit are staged, no miss once the whole cold set is
+staged; the mutant that skips the table upload fails it).
+
+This is not the pre-pin experiment (`qwen4exp-ssd-queue.md`, end), which pinned *empty* chunks in the
+background and did not pay: the preload stages the experts, so the first requests take far fewer misses.
+
+Measured, IQ2_XS 8k, 8 GiB device tier, host cache capped at 40/45% of RAM, one fresh server per arm, 256-token greedy
+answers (decode tok/s; pass 1 cold, pass 2 warm):
+
+| Arm | Page cache | Cold | Warm | Server ready | 5 requests done |
+|---|---|---|---|---|---|
+| no preload | full (38-43 GB of the file) | 15.5 / 17.6, 17.1 / 20.1 | 37.5 / 35.5, 36.3 / 34.8 | 4 s | 59-62 s |
+| 16 GiB preload | full | 20.4 / 23.7, 21.1 / 25.2 | 33.1 / 34.4, 35.1 / 35.2 | 11-14 s | 57-63 s |
+| no preload | dropped (cold SSD) | 15.0 / 18.5 | 37.5 / 35.9 | 20 s | 80.0 s |
+| 16 GiB preload | dropped | 24.0 / 27.1 | 37.7 / 36.1 | 31 s | 72.9 s |
+
+- First-pass misses fall from about 36k to 7k (11,948 experts, 16 GiB, staged in about 10 s: about 4.5 s of pinned
+  allocation and 5 s of reading the file). The first answer comes 5 s later; the sequence is ahead from the second request.
+- With the page cache full, the pinned allocation runs at about 0.5 s/GB (reclaim inside the bench's 38 GB cgroup) and the
+  preload mostly moves the cost to load time; from an empty page cache (the case after an idle unload or a reboot) it is
+  a clear gain. The standalone `hipHostMalloc` rate is 0.12 s/GB with free memory (re-measured today).
+- Warm decode is unchanged: the warm requests staged the same 132/323 MiB in both arms.
+- Greedy text identical to the arm without the preload (4 of 4 answers).
+- **Not measured on IQ3_S (the service's pack, 64k, 65% soft ceiling).** 16 GiB is below what its first request stages
+  anyway (29.5 GB), so it should not raise its peak memory, but that is an expectation, not a measurement.

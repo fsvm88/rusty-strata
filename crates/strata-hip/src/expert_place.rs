@@ -710,6 +710,76 @@ impl Account {
     }
 }
 
+/// What [`preload_host`] staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PreloadReport {
+    /// `(layer, expert)` pairs staged (all three matrices each).
+    pub experts: usize,
+    /// Pinned bytes those experts took.
+    pub bytes: u64,
+}
+
+/// Stages the profile's hottest non-resident experts of the device layers into the host LRU cache at load, up to
+/// `budget` bytes: upstream's resident budget (`--resident-budget-gib`), which copies the experts the GPU tier does not
+/// hold into RAM at start, so the first requests do not stage them one miss at a time. The cache policy's ceilings and
+/// `MemAvailable` reserve still bound every allocation, so the budget is an upper limit. Output never changes: a staged
+/// expert is the same bytes a miss would stage.
+///
+/// # Errors
+/// [`HipError`] on an allocation, copy or upload failure.
+pub(crate) fn preload_host(
+    hip: &Hip,
+    placed: &Account,
+    mats: &[(usize, [&Mat; 3])],
+    budget: u64,
+) -> Result<PreloadReport, HipError> {
+    let Some(profile) = hip.expert_profile() else {
+        return Ok(PreloadReport::default());
+    };
+    let n = placed.n_expert();
+    let mask = placed.resident_mask();
+    let mut by_layer: Vec<Option<(&[&Mat; 3], u64)>> = vec![None; mask.len() / n.max(1)];
+    for (layer, ms) in mats {
+        let per: Option<usize> = ms.iter().map(|m| m.host_slot_bytes()).sum();
+        if let (Some(slot), Some(per)) = (by_layer.get_mut(*layer), per) {
+            *slot = Some((ms, per as u64));
+        }
+    }
+    let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); by_layer.len()];
+    let mut bytes = 0u64;
+    for &(l, e) in &profile.ranked {
+        let (l, e) = (usize::from(l), usize::from(e));
+        let Some(Some((_, per))) = by_layer.get(l) else {
+            continue;
+        };
+        if mask.get(l * n + e).copied().unwrap_or(true) {
+            continue;
+        }
+        if bytes.saturating_add(*per) > budget {
+            break;
+        }
+        bytes += per;
+        chosen[l].push(e);
+    }
+    let mut report = PreloadReport::default();
+    for (l, ids) in chosen.iter().enumerate() {
+        if ids.is_empty() {
+            continue;
+        }
+        if let Some((ms, per)) = by_layer[l] {
+            // a matrix the policy stopped granting stages fewer: count the experts all three hold
+            let mut least = usize::MAX;
+            for m in ms {
+                least = least.min(m.preload_host(hip, ids)?);
+            }
+            report.experts += least;
+            report.bytes += least as u64 * per;
+        }
+    }
+    hip.sync()?;
+    Ok(report)
+}
+
 /// The result of one swap pass (ADR 0021 stage 3).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SwapReport {

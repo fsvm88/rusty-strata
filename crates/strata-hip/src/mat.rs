@@ -1122,6 +1122,34 @@ impl Mat {
             .ensure(hip, &mut host, &t.dev, ids, keep)
     }
 
+    /// The pinned bytes one expert takes in the host cache; `None` for a matrix without one.
+    pub(crate) fn host_slot_bytes(&self) -> Option<usize> {
+        self.host_cache.as_ref().map(|c| {
+            c.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .slot_bytes()
+        })
+    }
+
+    /// Stages `ids` (hottest first) into the host cache at load (see `HostExpertCache::preload`); 0 for a matrix
+    /// without a host cache.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on an allocation, copy or upload failure.
+    pub(crate) fn preload_host(&self, hip: &Hip, ids: &[usize]) -> Result<usize, HipError> {
+        let (Some(cache), Some(t)) = (&self.host_cache, &self.table) else {
+            return Ok(0);
+        };
+        let mut host = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preload(hip, &mut host, &t.dev, ids)
+    }
+
     /// Queues the file reads of the experts in `ids` that [`Self::ensure_host`] would stage (see `HostExpertCache::hint`).
     pub(crate) fn hint_host(&self, ids: &[usize]) {
         let (Some(cache), Some(t)) = (&self.host_cache, &self.table) else {

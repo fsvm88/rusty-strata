@@ -345,12 +345,79 @@ impl HostExpertCache {
     }
 
     fn grow(&mut self, hip: &Hip) -> Result<bool, HipError> {
-        let want = (CHUNK_SLOTS * self.stride) as u64;
+        self.grow_by(hip, CHUNK_SLOTS)
+    }
+
+    /// The pinned bytes of one slot (the padded expert size).
+    pub(crate) fn slot_bytes(&self) -> usize {
+        self.stride
+    }
+
+    /// Stages `ids` (hottest first) at load, upstream's resident budget (`--resident-budget-gib`): one pinned chunk
+    /// for all of them as far as the policy grants, then the copies, and one table upload. The coldest is staged
+    /// first, so the hottest is the most recently used and the last the LRU evicts. Device-resident and already
+    /// cached experts are skipped. Returns the experts staged.
+    pub(crate) fn preload(
+        &mut self,
+        hip: &Hip,
+        host: &mut [(usize, bool)],
+        dev: &Buffer,
+        ids: &[usize],
+    ) -> Result<usize, HipError> {
+        let todo: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                host.get(id).is_some_and(|&(_, on_host)| on_host)
+                    && self.slot_of.get(id).is_some_and(Option::is_none)
+            })
+            .collect();
+        if todo.is_empty() {
+            return Ok(0);
+        }
+        self.hint(host, &todo);
+        let free_now = self
+            .free
+            .iter()
+            .filter(|&&s| self.slot_addr[s] != 0)
+            .count();
+        if todo.len() > free_now {
+            self.grow_by(hip, todo.len() - free_now)?;
+        }
+        let mut staged = 0;
+        for &id in todo.iter().rev() {
+            let Some(slot) = self.free.pop() else {
+                break;
+            };
+            if self.slot_addr[slot] == 0 {
+                continue;
+            }
+            self.copy(id, slot)?;
+            self.slot_of[id] = Some(slot);
+            self.slot_expert[slot] = Some(id);
+            host[id] = (self.slot_addr[slot], true);
+            self.touch(slot);
+            staged += 1;
+        }
+        if staged > 0 {
+            let bytes: Vec<u8> = host
+                .iter()
+                .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
+                .collect();
+            hip.upload(dev, &bytes)?;
+        }
+        Ok(staged)
+    }
+
+    /// Adds one pinned chunk of up to `max_slots` slots, as far as the policy grants. `false` when it grants less than
+    /// one slot.
+    fn grow_by(&mut self, hip: &Hip, max_slots: usize) -> Result<bool, HipError> {
+        let want = (max_slots.max(1) * self.stride) as u64;
         let granted = hip.host_expert_cache_grant(want);
         if granted < self.stride as u64 {
             return Ok(false);
         }
-        let slots = ((granted as usize) / self.stride).clamp(1, CHUNK_SLOTS);
+        let slots = ((granted as usize) / self.stride).clamp(1, max_slots.max(1));
         // Give the sub-stride remainder straight back: the chunk below is exactly `slots * stride` bytes, and `shrink`
         // releases that same figure, so the policy's `granted` stays exact.
         let used = (slots * self.stride) as u64;
