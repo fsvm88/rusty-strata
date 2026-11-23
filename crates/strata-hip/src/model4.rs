@@ -1182,11 +1182,37 @@ impl<'a> HipQwen4<'a> {
     /// # Errors
     /// As [`Self::forward`].
     pub fn forward_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), HipError> {
-        self.keep_residual = true;
-        let r = self.step(token, true);
-        self.keep_residual = false;
-        let logits = r?;
-        Ok((logits, self.residual.take().unwrap_or_default()))
+        self.window_residual(&[token])
+    }
+
+    /// Runs `tokens` as one verify window and returns the logits after every token with the residual stream of every
+    /// token (`hc * e` values each), row after row: the batched twin of [`Self::forward_residual`] (a window of n
+    /// tokens is one chunk step, not n one-token steps). A chunk the batched path cannot take falls back to one token
+    /// at a time.
+    ///
+    /// # Errors
+    /// As [`Self::forward`]; a window larger than the engine's chunk capacity is [`HipError::Unsupported`].
+    pub fn window_residual(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), HipError> {
+        if tokens.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if self.chunk_ok(tokens.len()) {
+            self.keep_residual = true;
+            self.residual = None;
+            let r = self.step_rows(tokens, true);
+            self.keep_residual = false;
+            let logits = r?;
+            return Ok((logits, self.residual.take().unwrap_or_default()));
+        }
+        let (mut rows, mut residuals) = (Vec::new(), Vec::new());
+        for &t in tokens {
+            self.keep_residual = true;
+            let r = self.step(t, true);
+            self.keep_residual = false;
+            rows.extend(r?);
+            residuals.extend(self.residual.take().unwrap_or_default());
+        }
+        Ok((rows, residuals))
     }
 
     /// Reads `tokens` into the sequence without computing logits (prompt prefill: the hyper-connection head and the
@@ -3305,6 +3331,10 @@ impl HipQwen4<'_> {
         self.cpu_state.pos = view.pos;
         self.cpu_state.prev = view.prev;
         self.pos += n;
+        if self.keep_residual {
+            // the residual stream of every row after the last layer, before the head (the MTP draft head's input)
+            self.residual = Some(hip.download_f32(&c.res, n * s.hc * s.e)?);
+        }
         if !want_logits {
             return Ok(Vec::new());
         }

@@ -82,6 +82,20 @@ pub trait DeviceSeq {
             "only qwen4exp has a residual stream for the MTP draft head",
         ))
     }
+    /// A verify window with the residual stream of every token: the logits after every token and the residual of every
+    /// token, row after row. The default feeds the tokens one by one through [`Self::step_residual`].
+    ///
+    /// # Errors
+    /// As [`Self::step_residual`].
+    fn window_residual(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), Self::Error> {
+        let (mut rows, mut residuals) = (Vec::new(), Vec::new());
+        for &t in tokens {
+            let (l, r) = self.step_residual(t)?;
+            rows.extend_from_slice(&l);
+            residuals.extend_from_slice(&r);
+        }
+        Ok((rows, residuals))
+    }
     /// The MTP head's main model (`qwen4exp` only), a handle on the weights the engine can still be stepped beside.
     ///
     /// # Errors
@@ -618,23 +632,17 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
             };
             return Ok((logits, None));
         }
-        let (mut rows, mut residuals, mut last) = (Vec::new(), Vec::new(), Vec::new());
-        for &t in tokens {
-            match self.seq.step_residual(t) {
-                Ok((l, r)) => {
-                    finite(&l, "logits")?;
-                    finite(&r, "residual")?;
-                    if all_rows {
-                        rows.extend_from_slice(&l);
-                    }
-                    residuals.extend_from_slice(&r);
-                    last = l;
-                }
-                Err(e) => return Err(self.fail(e)),
+        match self.seq.window_residual(tokens) {
+            Ok((rows, residuals)) => {
+                finite(&rows, "logits")?;
+                finite(&residuals, "residual")?;
+                let n = rows.len().checked_div(tokens.len()).unwrap_or(0);
+                let last = rows[rows.len() - n..].to_vec();
+                self.seq.set_last(last.clone());
+                Ok((if all_rows { rows } else { last }, Some(residuals)))
             }
+            Err(e) => Err(self.fail(e)),
         }
-        self.seq.set_last(last.clone());
-        Ok((if all_rows { rows } else { last }, Some(residuals)))
     }
 
     fn checkpoint(&self) -> RunCheckpoint {

@@ -406,6 +406,83 @@ fn accept_token(
     }
 }
 
+/// Temporary per-request timing of the speculative loop (`STRATA_SPEC_TIMING=1`), printed on drop.
+struct SpecTiming {
+    on: bool,
+    propose: f64,
+    rounds: usize,
+    plain: f64,
+    plain_n: usize,
+    window: f64,
+    window_n: usize,
+    window_tokens: usize,
+    start: std::time::Instant,
+    observe: f64,
+    sample: f64,
+    restore: f64,
+    replay: f64,
+    rejects: usize,
+    replay_tokens: usize,
+}
+
+impl SpecTiming {
+    fn new() -> Self {
+        Self {
+            on: std::env::var_os("STRATA_SPEC_TIMING").is_some(),
+            propose: 0.0,
+            rounds: 0,
+            plain: 0.0,
+            plain_n: 0,
+            window: 0.0,
+            window_n: 0,
+            window_tokens: 0,
+            start: std::time::Instant::now(),
+            observe: 0.0,
+            sample: 0.0,
+            restore: 0.0,
+            replay: 0.0,
+            rejects: 0,
+            replay_tokens: 0,
+        }
+    }
+}
+
+impl Drop for SpecTiming {
+    fn drop(&mut self) {
+        if self.on {
+            eprintln!(
+                "spec-timing: propose {:.2}s over {} rounds ({:.0} ms each); plain feed {:.2}s over {} ({:.0} ms each); window feed {:.2}s over {} windows, {} tokens ({:.0} ms per window, {:.0} ms per token)",
+                self.propose,
+                self.rounds,
+                1e3 * self.propose / self.rounds.max(1) as f64,
+                self.plain,
+                self.plain_n,
+                1e3 * self.plain / self.plain_n.max(1) as f64,
+                self.window,
+                self.window_n,
+                self.window_tokens,
+                1e3 * self.window / self.window_n.max(1) as f64,
+                1e3 * self.window / self.window_tokens.max(1) as f64
+            );
+            eprintln!(
+                "spec-timing: total {:.2}s; observe_residuals+on_round {:.2}s; sampling {:.2}s",
+                self.start.elapsed().as_secs_f64(),
+                self.observe,
+                self.sample
+            );
+            eprintln!(
+                "spec-timing: {} rejected windows: restore {:.2}s ({:.0} ms each), replay feed {:.2}s over {} tokens ({:.0} ms per token)",
+                self.rejects,
+                self.restore,
+                1e3 * self.restore / self.rejects.max(1) as f64,
+                self.replay,
+                self.replay_tokens,
+                1e3 * self.replay / self.replay_tokens.max(1) as f64
+            );
+        }
+    }
+}
+
 /// Generates up to `max_new` tokens after `prompt` (whose last logits are `logits`), calling `on_token` for each.
 /// With `max_draft > 0` the drafts that `drafter` proposes are verified in one pass per step. The tokens emitted are
 /// the same with or without drafts, whatever the drafter proposes (spec S06-R001/R002/R016): a draft is kept only when
@@ -440,6 +517,7 @@ pub fn decode<D: Decoder>(
     // a token already decided by the residual of S06-R021, for the next position (it is not sampled again)
     let mut pending: Option<u32> = None;
     let prob = p.accept == DraftAccept::Prob && p.sampling.temperature > 0.0;
+    let mut timing = SpecTiming::new();
     while produced < p.max_new {
         if cancelled() {
             return Ok((produced, Ending::Cancelled));
@@ -449,7 +527,11 @@ pub fn decode<D: Decoder>(
             None => {
                 let t = std::time::Instant::now();
                 let tok = sample_token(&logits, &history, p.sampling, produced as u64)?;
-                d.note_sample(t.elapsed().as_secs_f64());
+                {
+                    let e = t.elapsed().as_secs_f64();
+                    timing.sample += e;
+                    d.note_sample(e);
+                }
                 tok
             }
         };
@@ -470,14 +552,18 @@ pub fn decode<D: Decoder>(
             sampling: p.sampling,
             first_row: produced as u64,
         };
+        let t_prop = std::time::Instant::now();
         let mut drafts = if drafting {
             drafter.propose_detailed(p.max_draft, Some(&ctx))
         } else {
             Vec::new()
         };
+        timing.propose += t_prop.elapsed().as_secs_f64();
+        timing.rounds += 1;
         drafts.truncate(p.max_new - produced);
         let residuals = drafting && drafter.wants_residuals();
         if drafts.is_empty() {
+            let t_f = std::time::Instant::now();
             logits = if residuals {
                 let (l, res) = d.feed_traced(&[next], false)?;
                 if let Some(res) = res {
@@ -487,17 +573,23 @@ pub fn decode<D: Decoder>(
             } else {
                 d.feed(&[next])?
             };
+            timing.plain += t_f.elapsed().as_secs_f64();
+            timing.plain_n += 1;
             continue;
         }
         // verify window (S06-R003): [next, drafts...] in one pass, each row judged as plain decoding would
         let ck = d.checkpoint();
         let mut window = vec![next];
         window.extend(drafts.iter().map(|d| d.token));
+        let t_w = std::time::Instant::now();
         let (rows, window_res) = if residuals {
             d.feed_traced(&window, true)?
         } else {
             (d.feed_all(&window)?, None)
         };
+        timing.window += t_w.elapsed().as_secs_f64();
+        timing.window_n += 1;
+        timing.window_tokens += window.len();
         let nv = rows.len() / window.len();
         let mut kept = 0;
         while kept < drafts.len() && produced < p.max_new {
@@ -513,7 +605,11 @@ pub fn decode<D: Decoder>(
                 let draw = p.sampling.counter.wrapping_add(produced as u64);
                 let t = std::time::Instant::now();
                 let (ids, ex) = sample_distribution(row, &history, p.sampling)?;
-                d.note_sample(t.elapsed().as_secs_f64());
+                {
+                    let e = t.elapsed().as_secs_f64();
+                    timing.sample += e;
+                    d.note_sample(e);
+                }
                 let plist: Vec<(u32, f64)> = ids.into_iter().zip(ex).collect();
                 let u_accept = philox_uniform(p.sampling.seed, draw | SPEC_CTR_ACCEPT);
                 let u_resid = philox_uniform(p.sampling.seed, draw | SPEC_CTR_RESID);
@@ -536,7 +632,11 @@ pub fn decode<D: Decoder>(
             }
             let t = std::time::Instant::now();
             let pick = sample_token(row, &history, p.sampling, produced as u64)?;
-            d.note_sample(t.elapsed().as_secs_f64());
+            {
+                let e = t.elapsed().as_secs_f64();
+                timing.sample += e;
+                d.note_sample(e);
+            }
             if pick != draft || p.stop.contains(&pick) {
                 break;
             }
@@ -548,6 +648,7 @@ pub fn decode<D: Decoder>(
             }
             kept += 1;
         }
+        let t_obs = std::time::Instant::now();
         if let Some(res) = window_res {
             // only the committed rows 0..=kept: row t is the residual of window[t], which sits at the position of
             // the token committed as t. Rows of rejected drafts are never reported (S06-R017).
@@ -556,13 +657,20 @@ pub fn decode<D: Decoder>(
         }
         let committed: Vec<u32> = drafts[..kept].iter().map(|d| d.token).collect();
         drafter.on_round(kept, &committed);
+        timing.observe += t_obs.elapsed().as_secs_f64();
         if kept == drafts.len() {
             logits = rows[kept * nv..(kept + 1) * nv].to_vec();
         } else {
             // a draft was wrong: go back and process only what was kept (S06-R004). The drafts were truncated to the
             // remaining token budget above, so `kept < drafts.len()` means at least one more token fits.
+            let t_r = std::time::Instant::now();
             d.restore(&ck);
+            timing.restore += t_r.elapsed().as_secs_f64();
+            let t_rf = std::time::Instant::now();
             logits = d.feed(&window[..=kept])?;
+            timing.replay += t_rf.elapsed().as_secs_f64();
+            timing.rejects += 1;
+            timing.replay_tokens += kept + 1;
         }
     }
     Ok((produced, Ending::Length))

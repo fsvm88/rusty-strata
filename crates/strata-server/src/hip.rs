@@ -243,6 +243,18 @@ impl LoadedModel {
             )),
         }
     }
+    /// A verify window with the residual stream of every token (`qwen4exp` only).
+    fn window_residual(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
+        match self {
+            Self::Qwen4(m) => m.window_residual(tokens),
+            _ => Err(strata_hip::HipError::Unsupported(
+                "only qwen4exp has a residual stream for the MTP draft head".into(),
+            )),
+        }
+    }
     /// Whether this is one of the attention-only models: position rollback and slot files exist for them.
     fn is_dense(&self) -> bool {
         matches!(self, Self::Moe(_) | Self::Deepseek2(_) | Self::GptOss(_))
@@ -583,6 +595,25 @@ impl DeviceSeq for Seq {
             Ok(r) => {
                 self.history.push(token);
                 self.adapt_tokens += 1;
+                Ok(r)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// A verify window with the residual stream of every token, one chunk step; the sequence is marked failed on an
+    /// error.
+    fn window_residual(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
+        match self.model.window_residual(tokens) {
+            Ok(r) => {
+                self.history.extend_from_slice(tokens);
+                self.adapt_tokens += tokens.len() as u64;
                 Ok(r)
             }
             Err(e) => {

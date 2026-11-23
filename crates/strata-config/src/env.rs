@@ -149,6 +149,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "A directory: the HIP `qwen4exp` engine appends **every** router decision (per token and layer the selected expert ids and gate weights as f16, plus a token record with the token id) to `DIR/route-<unix seconds>-<n>.bin`, one file per model load and a new one every 1 GiB; about 2.2 KB per token on the 48-layer, 10-expert Swift pack. Meant to stay on under a live service (ADR 0044): it never fails a request (an I/O error stops the trace and is logged once), it stops at the size cap, and the chunk and one-token device paths are both covered; the CPU-layer one-token path (`step`) is not. The trace holds token ids, so it is a record of what was asked: keep the directory private. Read back with `strata_engine::routetrace::read`. Read by `strata-hip` at model load.",
     },
     EnvVar {
+        name: "STRATA_SPEC_TIMING",
+        default: "unset (no timing)",
+        doc: "Any value: the speculative decode loop prints one `spec-timing:` block per request on stderr (time in the draft proposal, the verify window, single-token feeds, the checkpoint restore and replay, and the loop total). A diagnostic for MTP and prompt-lookup speed (`ai-docs/research/upstream-speed-gap.md`).",
+    },
+    EnvVar {
         name: "STRATA_ROUTE_TRACE_MAX_GIB",
         default: "200",
         doc: "With `STRATA_ROUTE_TRACE`: the cap, in GiB, on the bytes under the trace directory (earlier runs count). The trace stops, with one log line, when the next record would pass it.",
