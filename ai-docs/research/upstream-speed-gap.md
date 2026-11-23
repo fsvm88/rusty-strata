@@ -187,5 +187,9 @@ four answers equal the baseline text. **Not measured: tok/s after a reload with 
 would favour it unfairly; the evidence is the replay). The service needs `device.expert_profile_save` set to keep the
 counts across restarts; in-process reloads use them without it.
 
+Seeding from the router trace: `cargo run -p xtask -- trace-counts /var/lib/strata/traces <expert_profile_save>.counts`
+sums every routed expert of the trace files into that counts file (checked: the service's six files give 6.74M layer rows,
+48 x 512, and a lazily opened server logs `learned route counts loaded ... routed=67379040` without loading the model).
+
 Preload cost depends on the page cache: about 10 s for 16 GiB from an empty cache, once 35 s when 36 GB of another
 model's pages had to be reclaimed inside the bench's 38 GB cgroup.

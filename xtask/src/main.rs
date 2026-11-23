@@ -10,8 +10,11 @@ fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("spec-coverage") => spec_coverage(),
         Some("hip-layout") => hip_layout(),
+        Some("trace-counts") => trace_counts(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
-            eprintln!("usage: xtask spec-coverage|hip-layout");
+            eprintln!(
+                "usage: xtask spec-coverage|hip-layout|trace-counts <trace dir or files...> <out.counts>"
+            );
             ExitCode::from(2)
         }
     }
@@ -158,9 +161,143 @@ fn spec_coverage() -> ExitCode {
     }
 }
 
+/// Sums the routed experts of router traces (ADR 0044, `STRATA_ROUTE_TRACE`) into a learned route-counts file, the
+/// `<device.expert_profile_save>.counts` a HIP server seeds its placement from: a service starts from the traffic it
+/// already served instead of relearning it.
+fn trace_counts(args: &[String]) -> ExitCode {
+    let Some((out, inputs)) = args.split_last().filter(|(_, i)| !i.is_empty()) else {
+        eprintln!("usage: xtask trace-counts <trace dir or files...> <out.counts>");
+        return ExitCode::from(2);
+    };
+    let mut files = Vec::new();
+    for i in inputs {
+        let p = Path::new(i);
+        if p.is_dir() {
+            match fs::read_dir(p) {
+                Ok(rd) => files.extend(rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| {
+                    f.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("route-") && n.ends_with(".bin"))
+                })),
+                Err(e) => {
+                    eprintln!("trace-counts: {}: {e}", p.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            files.push(p.to_path_buf());
+        }
+    }
+    files.sort();
+    match sum_traces(&files) {
+        Ok((n_layer, n_expert, counts, rows)) => {
+            let bytes = strata_engine::expert_plan::counts_to_bytes(n_layer, n_expert, &counts);
+            if let Err(e) = strata_engine::expert_plan::write_atomic(Path::new(out), &bytes) {
+                eprintln!("trace-counts: {out}: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "trace-counts: {} files, {rows} layer rows, {n_layer} x {n_expert} experts -> {out}",
+                files.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("trace-counts: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `(n_layer, n_expert, counts, layer rows)` over `files`; every file must have the same dimensions. A file with only a
+/// header counts nothing.
+fn sum_traces(files: &[PathBuf]) -> Result<(u32, u32, Vec<u64>, u64), String> {
+    let mut dims: Option<(u16, u16)> = None;
+    let mut counts = Vec::new();
+    let mut rows = 0u64;
+    for f in files {
+        let t = strata_engine::routetrace::read(f)?;
+        let d = (t.n_layer, t.n_expert);
+        match dims {
+            None => {
+                dims = Some(d);
+                counts = vec![0u64; usize::from(d.0) * usize::from(d.1)];
+            }
+            Some(have) if have != d => {
+                return Err(format!(
+                    "{}: {} x {} experts, the others {} x {}",
+                    f.display(),
+                    d.0,
+                    d.1,
+                    have.0,
+                    have.1
+                ));
+            }
+            Some(_) => {}
+        }
+        for r in &t.recs {
+            if let strata_engine::routetrace::Rec::Layer { layer, ids, .. } = r {
+                rows += 1;
+                for &e in ids {
+                    if *layer as u16 >= d.0 || e >= d.1 {
+                        return Err(format!(
+                            "{}: layer {layer} expert {e} outside the model",
+                            f.display()
+                        ));
+                    }
+                    counts[usize::from(*layer) * usize::from(d.1) + usize::from(e)] += 1;
+                }
+            }
+        }
+    }
+    let (l, e) = dims.ok_or("no trace files")?;
+    Ok((u32::from(l), u32::from(e), counts, rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_counts_sum_the_routed_experts_and_refuse_mixed_models() {
+        let dir = std::env::temp_dir().join(format!("xtask-trace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut w =
+                strata_engine::routetrace::TraceWriter::open(&dir, 2, 2, 4, 1 << 20).expect("open");
+            w.begin_rows(0, &[7, 8]);
+            w.layer_rows(0, 0, &[1, 2, 1, 3], &[0.5; 4]);
+            w.layer_rows(1, 0, &[0, 3, 0, 3], &[0.5; 4]);
+            w.flush();
+        }
+        let files: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        let (l, e, counts, rows) = sum_traces(&files).expect("sum");
+        assert_eq!((l, e, rows), (2, 4, 4));
+        assert_eq!(counts, vec![0, 2, 1, 1, 2, 0, 0, 2]);
+        let other = dir.join("other");
+        {
+            let mut w = strata_engine::routetrace::TraceWriter::open(&other, 3, 2, 4, 1 << 20)
+                .expect("open");
+            w.begin_rows(0, &[1]);
+            w.layer_rows(0, 0, &[0, 1], &[0.5; 2]);
+            w.flush();
+        }
+        let mut mixed = files.clone();
+        mixed.extend(
+            fs::read_dir(&other)
+                .expect("dir")
+                .map(|e| e.expect("entry").path()),
+        );
+        assert!(
+            sum_traces(&mixed)
+                .expect_err("mixed")
+                .contains("x 4 experts")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn requirement_ids_are_found_exactly_at_their_boundaries() {
