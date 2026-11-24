@@ -968,6 +968,7 @@ impl<'a> HipQwen4<'a> {
             prefetch: vec![Vec::new(); h.n_layer],
             cpu_inflight: None,
             cpu_gen: 0,
+            fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
             cpu_experts: crate::cpu_pool::from_env(),
             dump: None,
             trace: None,
@@ -1857,6 +1858,8 @@ pub struct HipQwen4<'a> {
     /// The CPU pool's job in flight; first, so it drops (and waits for the worker) before the data it reads.
     cpu_inflight: Option<crate::cpu_pool::Inflight>,
     cpu_gen: u32,
+    /// One launch for the decode FFN input quantisations (`STRATA_FUSE_QUANT`, on unless `0`).
+    fuse_quant: bool,
     cpu: Qwen4Exp<'a>,
     cpu_state: strata_engine::model4::SeqState4,
     /// The device-side rollback point of [`Self::mark`] (shadow copies of the recurrent state), `None` until taken.
@@ -3319,10 +3322,10 @@ impl HipQwen4<'_> {
             // one decode token on the host cache without the CPU pool: the Q8_0, Q8_1 and Q8_K rows of the FFN input come from
             // one launch instead of three
             let fuse3 = n == 1
+                && self.fuse_quant
                 && s.used <= CHUNK_ROWS
                 && hip.host_expert_cache_enabled()
                 && !(self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none())
-                && any_q80
                 && share_q81(&[&layer.moe.sh_gate, &layer.moe.sh_up], s.e)
                 && layer.moe.gate.wants_q8_k()
                 && layer.moe.up.wants_q8_k()
@@ -3331,7 +3334,7 @@ impl HipQwen4<'_> {
                 hip.quantize_triple(
                     &c.hc_cur,
                     s.e,
-                    Some((&c.q8a_d, &c.q8a_s)),
+                    any_q80.then_some((&c.q8a_d, &c.q8a_s)),
                     Some(&c.q81x),
                     Some((&c.q8k_d, &c.q8k_s)),
                 )?;

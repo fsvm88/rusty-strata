@@ -441,5 +441,8 @@ while our decode-only figure is 42.2. Decode-step to decode-step the gap was the
 count (about 1,400 per token against a fused step) and the CPU pool matter more than I had credited.
 `Hip::quantize_triple` (`k_quant3`) makes the Q8_0, native Q8_1 and Q8_K rows of the decode FFN input in one launch instead of
 three: each output is bit-identical to its own kernel (`tests/quantize_triple_hip.rs`: random rows, zero blocks, values beyond
-the half range, Q8_K ties). Converged decode 42.2 -> 43.5 tok/s (+3%), text identical, two runs. Next fusions of this kind: the
-attention-stage pair (Q8_0 + Q8_1 of `hc_cur`), the `hc` kernels, the copies.
+the half range, Q8_K ties). **Correction:** the first version of the switch never engaged (its condition required a Q8_0 row that the decode FFN stage does not
+make: only Q8_1 and Q8_K are quantised there), and the "+3%" I first recorded was the machine drifting from 42.2 to 43.4 tok/s between
+runs. With the condition fixed (`STRATA_FUSE_QUANT=0` turns it off), three interleaved pairs give 43.70 / 43.75 / 43.85 with it against
+43.38 / 43.48 / 43.48 without: **+0.7%**, text identical. Run-to-run drift of the same binary on this machine is about +-3% across
+sessions, so only interleaved pairs mean anything here. Fusions of this size are worth one or two launches per layer each.
