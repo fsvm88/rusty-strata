@@ -348,7 +348,7 @@ pub struct DeviceCfg {
     /// The adaptive expert tier (S08-R013): tokens the device steps between two passes that swap hot non-resident
     /// experts for cold resident ones. Unset (the default) is off; needs `expert_cache_mib`. Checked between requests.
     pub expert_adapt_every: Option<u64>,
-    /// Swaps per device layer and pass (S08-R013). Unset is 16 on HIP. Used only with `expert_adapt_every`.
+    /// Swaps per device layer and pass (S08-R013). Unset is 32 on HIP. Used only with `expert_adapt_every`.
     pub expert_adapt_max_swaps: Option<u64>,
     /// File the learned routing profile is saved to (`expert_profile_save`, S08-R013) when the model unloads or the
     /// engine is dropped; read back as an `expert_plan::Profile`. Needs `expert_cache_mib`. Unset: nothing is saved.

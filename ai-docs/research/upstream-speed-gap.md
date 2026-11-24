@@ -547,3 +547,11 @@ parameter-update plumbing; (b) a persistent per-layer kernel that runs the atten
 upstream's `wait_flag_ge_kernel` and fused `gr_*` kernels amount to): removes the gaps entirely, but it is a rewrite of the layer
 kernels, not an increment; (c) a higher tier hit rate (0.82 against the workload ceiling 0.84, and upstream's 0.83) is worth about +1.5% per
 point of misses removed, so about +3% at the ceiling. None of these is a small change, and none has been started.
+
+**Tier knobs on the converged benchmark.** `expert_adapt_every` (tokens between passes) and `expert_adapt_max_swaps`, five-pass
+runs, mean of the last four requests (decode tok/s, hit): 128/16 44.9 (0.816); 128/64 44.8 (0.816); 64/32 45.4 (0.817); 256/64 45.9 (0.825);
+512/64 46.1 (0.820); 512/128 46.0 (0.820); 1024/128 45.8 (0.814); 256/32 46.2 (0.825). Interleaved, three pairs: 256/32 **46.05 / 46.27 /
+46.42 (hit 0.825) against 128/16 46.00 / 45.62 / 45.85 (0.816): +0.9%**. Counts gathered over a longer interval make a steadier signal
+(about one pass per 256-token request); the swap cap matters little between 32 and 64. The code default for the cap is now 32;
+`expert_adapt_every` is the service's setting (`/etc/strata/strata.toml`, 128 today): **256 is the better value** and is the user's
+file to change.

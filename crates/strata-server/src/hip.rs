@@ -1091,9 +1091,10 @@ pub struct HipOptions {
     pub mtp_draft_vocab: Option<PathBuf>,
 }
 
-/// The default swaps per layer and adaptive pass (S08-R013). 16 (8 before, the wgpu engine's): on the real Swift
+/// The default swaps per layer and adaptive pass (S08-R013). 32 (16 earlier then, 8 before, the wgpu engine's;
+/// at `expert_adapt_every = 256`: 46.25 tok/s and hit 0.825 against 45.82 and 0.816 at 128 and 16, three interleaved pairs). 16 had measured: on the real Swift
 /// IQ2_XS pack warm decode was 37.4 tok/s at 8, 38.6 at 16, 38.3 at 32 and 38.2 at 64, one run each (`upstream-speed-gap.md`).
-pub const DEFAULT_EXPERT_ADAPT_MAX_SWAPS: usize = 16;
+pub const DEFAULT_EXPERT_ADAPT_MAX_SWAPS: usize = 32;
 
 /// The expert tier's settings of a HIP engine (S08-R013, ADR 0021). They are fixed at open, not through `HipOptions`: the
 /// routed-expert counters are enabled when the model loads, and the first load happens inside `open`.
