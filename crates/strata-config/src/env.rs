@@ -144,6 +144,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Experimental CPU expert pool (S08-R014, upstream's CPU pool): on a one-token `qwen4exp` HIP step with the host expert cache on, the CPU computes up to this many of each layer's host-resident routed experts (the highest slots) while the device computes the rest. The CPU sums in another order, so text can differ from the pool-off path. Measured slower so far (IQ2_XS 8k warm decode 36 -> 30 tok/s at 2): the CPU work sits on the host's critical path.",
     },
     EnvVar {
+        name: "STRATA_FUSE_QUANT",
+        default: "on",
+        doc: "0 makes the decode FFN input's Q8_1 and Q8_K rows with their own launches again; otherwise one fused launch (`Hip::quantize_triple`) makes them, bit for bit the same bytes. One-token `qwen4exp` HIP step on the host expert cache without the CPU pool. About +0.7% decode (interleaved pairs, `research/upstream-speed-gap.md`).",
+    },
+    EnvVar {
         name: "STRATA_HOST_EXPERT_PREFETCH",
         default: "off",
         doc: "1 turns on the Q5 prefetch: each layer stages the next layer's predicted experts (the previous token's routing) while the current layer's device work runs. Off by default because the real-pack A/B was a wash: the prediction is recent enough that the LRU still holds it, so it staged no cold expert. Only applies when the host LRU expert cache is on.",
