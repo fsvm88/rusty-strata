@@ -621,3 +621,9 @@ generated text byte-identical in all six comparisons; `scripts/ci.sh` exit 0 (`D
 about 46, so MTP is now level with it instead of 28% under; the spent head time is hidden, the remaining loss is the acceptance rate (75 of 89 at
 4/0.8) against windows that cost more than the tokens they save (+11-16 ms per extra token). Next: interleaved re-sweep of window and min_p now the
 head is off the critical path (a longer head-heavy chain is cheaper than before), then the window kernels.
+
+**Window/min_p re-sweep with the overlap on (two rounds, configurations interleaved, en vocabulary).** draft/min_p: 4/0.8 44.5, 44.7; 6/0.8 43.6, 43.6;
+4/0.5 44.9, 44.7; 3/0.8 44.6, 45.5; 8/0.65 43.1, 43.7; 6/0.9 44.0, 44.1 tok/s. Flat within drift (about 1 tok/s): the setting no longer matters, and every
+one is level with plain decode (about 46). With the head hidden, MTP can only win if a window token costs well under a plain step; today a window
+token costs 18 ms against 23 (see the window sections above), so the acceptance-weighted gain is about zero. The lever is now the n > 1 dense and
+grouped kernels, not the head.

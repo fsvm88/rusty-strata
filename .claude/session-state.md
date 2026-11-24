@@ -2,6 +2,10 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## night: MTP 26.7 -> 44-45 tok/s (resume here)
+- Done: verify windows use the one-token expert path (`STRATA_WINDOW_SEQ`, +2%); `--mtp-draft-vocab draft_vocab_en.bin` takes the CPU head from 7 to 1.3 ms (26.7 -> 33); the decode loop proposes on a second thread while the decoder feeds the sampled token (`STRATA_SPEC_OVERLAP`, default on, `Drafter: Send`, text identical, 33.4 -> 44.6). MTP is now level with plain (about 46); window/min_p settings are flat.
+- Next: window tokens must cost well under a plain step to make MTP win: the multi-column dense kernels in place (IQ4_XS 63.7 us against 25.8 us single) and the 4-row output head (1.43 ms against 0.64). Interleaved upstream-vs-ours on the same prompts (port 8091) is still the way to size the true gap. A GPU draft head is no longer needed (the head is hidden); not started.
+
 ## later, MTP device rollback (resume here; user goal: keep working towards upstream speed parity)
 - Done, committed, CI exit 0 (276 s): `HipQwen4::mark/rollback` (device-to-device copy of conv/s/PLE history, KV/indexer by position), `DeviceSeq::device_mark/device_rollback`, `RunCheckpoint::Device`; test `strata-hip/tests/mark_rollback_hip.rs` + a mock test. Restore per rejected window 118 ms -> 0.
 - Measured (`upstream-speed-gap.md`, last section): MTP (needs `--mtp .../mtp-q2_0.gguf`; `--lookup-draft` alone is prompt lookup) 8.5-9.3 -> 10.4-12.4 tok/s, `--spec-min-p 0.5/0.8` (upstream's setting) 14.4-17.2, plain 33.5-35. Still a loss: a verify window costs per token what plain decode costs (grouped expert kernel 470 us vs 150 us single-token), the CPU draft head is 14-42 ms per round, and **any idle GPU gap costs about 10 ms on the next step** (26.6 -> 37.2 ms with a 15 ms sleep before the step; plain decode, temporary code). Decode runs at 3.29 GHz sclk, 100% busy, PCIe Gen4 x16.
