@@ -555,3 +555,17 @@ runs, mean of the last four requests (decode tok/s, hit): 128/16 44.9 (0.816); 1
 (about one pass per 256-token request); the swap cap matters little between 32 and 64. The code default for the cap is now 32;
 `expert_adapt_every` is the service's setting (`/etc/strata/strata.toml`, 128 today): **256 is the better value** and is the user's
 file to change.
+
+**MTP on the converged build, and what it would take to pay.** With the fused decode step and the adapted tier, `--mtp mtp-q2_0.gguf
+--lookup-draft 3 --spec-min-p 0.8` decodes at **26.7 tok/s** (it was 14-17 before today), 92% of drafts accepted (102 of 111); `--lookup-draft 1`
+23.9. `STRATA_SPEC_TIMING` for a 256-token request (9.2 s): the CPU draft head (`MtpDrafter`) 3.45 s (154 rounds x 22 ms, 37% of the time),
+one-token feeds 2.2 s (95 x 23 ms: plain decode, 46 tok/s), verify windows 3.14 s (59 windows, 169 tokens, 53 ms each, 19 ms per token). The
+numbers that matter: (1) a window token costs 19 ms against 23 ms for a plain one, so windows save only about 4 ms per token (0.7 s of
+5.6 s); (2) the head costs more than everything the windows save. Even a free head would leave MTP at about 5.75 s against plain's 5.6 s.
+To reach upstream's 1.2x from MTP (53 against 44 on these prompts) both must change: the window's per-extra-token cost from about 15 ms to
+about 9 ms (dense kernels amortise already, IQ4_XS 31.4 us for one column and 33.2 for two, Q8_0 5.1 and 5.4: the cost is the unfused
+n>1 path, whose expert launches are the ADR 0034 grouped kernels at 190-470 us a call), and the draft head from 22 ms to about 3 ms on the GPU.
+The head (`mtp.rs`: embedding and hidden projections, three hyper-connection mixes, one attention layer with its own KV, a routed and
+a shared expert, the draft-vocab head) is one attention layer of the main architecture plus the projections, so a device port can reuse the
+HIP layer kernels; it is a new subsystem of about the size of the layer code and is not started. Order of work if it is: the n > 1
+expert path first (a window then costs about 1.4 plain tokens for two), then the head.
