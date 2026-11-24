@@ -446,3 +446,13 @@ make: only Q8_1 and Q8_K are quantised there), and the "+3%" I first recorded wa
 runs. With the condition fixed (`STRATA_FUSE_QUANT=0` turns it off), three interleaved pairs give 43.70 / 43.75 / 43.85 with it against
 43.38 / 43.48 / 43.48 without: **+0.7%**, text identical. Run-to-run drift of the same binary on this machine is about +-3% across
 sessions, so only interleaved pairs mean anything here. Fusions of this size are worth one or two launches per layer each.
+
+**Two more nulls, interleaved on the converged tier.** (1) Folding the Q8_0 quantisation of the hyper-connection norm
+output into `k_hc_combine_norm` (bit-identical, tested; 96 launches less per token): 43.35 / 43.67 / 43.90 fused against 43.78 / 43.88 /
+43.85 unfused, i.e. no gain (reverted). Removing a launch is worth about 6 us on paper and almost nothing measured here, so the
+launch-count explanation for the decode-step gap to upstream is weak; the GPU is busy about 90% of the step (21.7 of 24 ms), so the
+gap is in busy time, not in gaps. (2) The CPU pool restricted to layers with at least 3 or 4 host-resident experts (where the CPU's
+79 us beats the link's 46 us per expert): 38.6 and 40.2 tok/s against 41.7 with the pool off; the pool path's per-layer overhead (extra
+read-backs, no shared-expert overlap, the join) outweighs a saving that exists in only a quarter of the layers.
+So the 17% decode-step gap is not launch gaps, not the kernels' bandwidth, not the tier size, and not the CPU pool as built here;
+upstream's busy time per token is about 3 ms lower and I have not located where.
