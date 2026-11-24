@@ -428,3 +428,9 @@ growing with size (launch-bound at one expert). The fast table-less `mmvq_ids` k
 one prompt's text (the speculative-window rounding, as before). (3) The CPU pool cannot win at this hit rate: one expert takes
 about 79 us on 16 threads against about 46 us of link time for the same bytes. What remains against upstream's plain decode is its
 CPU pool with faster kernels, its slightly higher hit rate (0.83-0.89 on its own prompts), and its fused step.
+
+**`device.vram_budget_mib` does not bind on this pack.** Budgets of 4096, 3584, 3072, 2560, 2048, 1792 and 1536 MiB all load
+"48 of 48 layers on the device", and the card shows 13,232 MiB used at 4096 and at 1536 alike: the dense budget moves nothing for
+`qwen4exp`, so there is no dense slack to hand to the expert tier. The non-expert part of that 13.2 GB is about 5 GB (dense
+weights, KV, chunk scratch, runtime), the same order as upstream's footprint (its cache 7.85 GiB, 2.8 GiB left free of 15.6).
+More experts on the card therefore means a larger `expert_cache_mib`, which is the 12 GB-cap decision (about +3.4% per GiB).
