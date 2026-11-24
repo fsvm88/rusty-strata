@@ -622,7 +622,9 @@ pub fn decode<D: Decoder>(
                 drafter.observe(pick);
                 kept += 1;
             }
-            if let Some(res) = window_res {
+            if let Some(res) = window_res
+                && kept > 0
+            {
                 let row_len = res.len() / window.len();
                 drafter.observe_residuals(&res[..kept * row_len]);
             }

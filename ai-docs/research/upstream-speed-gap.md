@@ -636,3 +636,14 @@ chunks (`HipQwen4::prefill_residual`, one residual download per chunk, `Seq::pre
 client figure 34-35 -> **39.2-40.6**. The MTP text now equals plain decoding's for both prompts (before, prompt 0 differed from plain: the per-token prompt path and the
 chunked prefill are not bit-identical in the KV they leave, and plain decode uses the chunked one). `scripts/ci.sh` exit 0. Remaining gap to upstream MTP (54): the 0.3 s of
 time to first token still above plain (the last token and the first round), and a window token costing 18 ms against upstream's much cheaper one.
+
+**CORRECTION: the "MTP 44.6 tok/s" of the overlap section was plain decoding.** The overlapped round passed an empty residual slice to the drafter when the first draft
+was rejected (`kept == 0`), `observe_residuals` treats an empty slice as a protocol error and marks the drafter `broken` for the rest of the request, and a broken drafter proposes nothing.
+The text stayed identical (drafts never change it), so the identity check could not see it; the spec timing did (9-11 windows in 236 rounds, 28 drafts proposed even at `min_p 0.01`).
+Fixed (`kept > 0` guard). Real numbers, client figure (256 tokens, incl. time to first token), same prompts, en draft vocabulary: serial round 30.5 tok/s, **overlapped 36.4-37.1** at
+`--lookup-draft 4 --spec-min-p 0.8` (47 windows, 78 drafted, 69 accepted); plain 43.8; upstream with MTP 52.5-56. Sweep with the overlap on: 4/0.5 31.4 (167 drafted, 112 accepted),
+4/0.2 22.4, 4/0.01 21.2, 3/0.2 24.6, 4/0.2 without the vocabulary 14.4. Lower `min_p` drafts more and accepts a smaller share (33% at 0.01) and a longer chain's head (about 6 ms a cell) no longer
+hides behind one feed (22 ms). So the earlier sweeps ("settings are flat", "level with plain") and the 26.7-33 serial figures before the fix of the empty-slice case are void for MTP;
+the draft-vocabulary and prompt-prefill gains stand (they were measured with drafting alive in the serial path). What makes a drafting round pay: tokens per round x plain cost against
+feed + window. Today a drafting round (feed 23 + window 33-37 ms for about 2.6 tokens) is break-even with plain decode at 22 ms a token, so MTP only wins with a higher acceptance or a window that costs
+under about 1.3 plain steps for 3 tokens (ours 1.6). Plain decode on the client figure is at upstream's (43-45).
