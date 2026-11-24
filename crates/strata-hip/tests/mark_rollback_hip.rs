@@ -78,9 +78,10 @@ fn a_window_through_the_per_token_expert_path_equals_the_token_by_token_logits()
         .iter()
         .flat_map(|&t| bits(&single.forward(t).expect("forward")))
         .collect();
-    for seq in [0usize, 4] {
+    for (seq, ov) in [(0usize, false), (4, false), (4, true)] {
         let mut m = load();
         m.set_window_seq(seq);
+        m.set_window_overlap(ov);
         m.prefill(&PREFIX).expect("prefill");
         let (rows, _) = m.window_residual(&REPLAY).expect("window");
         assert_eq!(bits(&rows), want, "window_seq {seq}");

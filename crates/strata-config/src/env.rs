@@ -154,6 +154,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Speculative decoding with an MTP drafter proposes on a second thread while the decoder feeds the token just sampled, then verifies the drafts against that feed's logits and a window of the drafts alone (S06). The emitted text is identical; 0 restores the serial round (propose, then feed [token, drafts...]).",
     },
     EnvVar {
+        name: "STRATA_WINDOW_OVERLAP",
+        default: "1",
+        doc: "A speculative verify window on the per-token expert path (`STRATA_WINDOW_SEQ`) reads its routed ids back while the shared expert runs for every row, as a one-token step does. Bit-identical; 0 keeps the blocking read-back.",
+    },
+    EnvVar {
         name: "STRATA_WINDOW_SEQ",
         default: "8",
         doc: "The longest speculative verify window (tokens) whose routed experts run token by token through the one-token expert path (`qwen4exp` HIP, the fused pair launch, SwiGLU quantisation, down and combine of plain decode) instead of the grouped tile kernels (ADR 0034). Each token's expert output is the bytes plain decode makes; 0 keeps the grouped kernels for every window. See `research/upstream-speed-gap.md` (MTP on the converged build).",

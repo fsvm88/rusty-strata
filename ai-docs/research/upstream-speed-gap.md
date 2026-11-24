@@ -647,3 +647,13 @@ hides behind one feed (22 ms). So the earlier sweeps ("settings are flat", "leve
 the draft-vocabulary and prompt-prefill gains stand (they were measured with drafting alive in the serial path). What makes a drafting round pay: tokens per round x plain cost against
 feed + window. Today a drafting round (feed 23 + window 33-37 ms for about 2.6 tokens) is break-even with plain decode at 22 ms a token, so MTP only wins with a higher acceptance or a window that costs
 under about 1.3 plain steps for 3 tokens (ours 1.6). Plain decode on the client figure is at upstream's (43-45).
+
+**What upstream's MTP round costs, and verify-window overlap.** Upstream's own log for the same prompts (`up.log`): 256 tokens in 3.9-4.3 s decode (60-65 tok/s), drafts accepted 125 of 181 (69%),
+which is about 131 rounds of 1.95 tokens, every round drafting, a round about 30 ms against its 20 ms plain step (1.5x). Ours at `--lookup-draft 4 --spec-min-p 0.5` (en vocabulary): 78 windows
+and 65 plain rounds, 112 of 167 accepted (67%, the same acceptance), window(2-3 tokens) 37 ms and a feed of 23 ms in front of it. The acceptance is not the gap; the window is: ours n=2 39.8 ms,
+n=3 50.6, against upstream's about 30 for 2.4 tokens (about 1.3x a plain step, ours 1.7x), and the draft head costs us 6 ms a cell on the CPU where upstream's is a device layer.
+Per drafting round the two structures tie (serial: head + window(k+1); overlapped: feed + window(k)), so the structure is not the lever; the window and the head are.
+Verify windows on the per-token expert path now overlap their routed-id read-back with the shared expert (`STRATA_WINDOW_OVERLAP`, default on, bit-identical, same text in 6 of 6
+comparisons): window 37 ms against 38-43, 17 against 18-20 ms a token, about 4%; client MTP 29 tok/s at 4/0.5 (above, with the broken round fixed, 4/0.8 gives 37). Open: the n > 1 dense
+multi-column kernels (63 us against 33 us for the same matrix at one column in place), about 10 ms of idle inside a window step, and the head (a device port needs a go-ahead as a new
+subsystem; cheaper first: the CPU cell is 5.7 ms for about 40 MB of weights, 7 GB/s, so its matvecs are far from memory bound and could be split across threads).

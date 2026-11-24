@@ -968,6 +968,7 @@ impl<'a> HipQwen4<'a> {
             prefetch: vec![Vec::new(); h.n_layer],
             cpu_inflight: None,
             cpu_gen: 0,
+            window_overlap: !std::env::var("STRATA_WINDOW_OVERLAP").is_ok_and(|v| v.trim() == "0"),
             window_seq: std::env::var("STRATA_WINDOW_SEQ")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -1910,6 +1911,8 @@ pub struct HipQwen4<'a> {
     /// Verify windows of up to this many tokens run their routed experts token by token through the one-token path
     /// (`STRATA_WINDOW_SEQ`, 0 = the grouped kernels).
     window_seq: usize,
+    /// Verify windows read their routed ids back while the shared expert runs (`STRATA_WINDOW_OVERLAP`, default on).
+    window_overlap: bool,
     /// One launch for the decode FFN input quantisations (`STRATA_FUSE_QUANT`, on unless `0`).
     fuse_quant: bool,
     cpu: Qwen4Exp<'a>,
@@ -2095,6 +2098,11 @@ impl HipQwen4<'_> {
     }
 
     /// Sets the longest verify window run token by token (what `STRATA_WINDOW_SEQ` sets at load; 0 is the grouped kernels).
+    pub fn set_window_overlap(&mut self, on: bool) {
+        self.window_overlap = on;
+    }
+
+    /// Sets the longest verify window run token by token (see `STRATA_WINDOW_SEQ`).
     pub fn set_window_seq(&mut self, n: usize) {
         self.window_seq = n;
     }
@@ -2530,10 +2538,10 @@ impl Chunk4 {
             q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
             q8k_d: hip.alloc((s.e.div_ceil(256) * 4).max(4))?,
             q8k_s: hip.alloc(s.e.next_multiple_of(256))?,
-            sgate: f(s.ff)?,
-            sup: f(s.ff)?,
-            stmp: f(s.e)?,
-            sscalar: f(1)?,
+            sgate: f(s.ff * cap)?,
+            sup: f(s.ff * cap)?,
+            stmp: f(s.e * cap)?,
+            sscalar: f(cap)?,
             q8s_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
             q8s_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
             fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
@@ -3559,13 +3567,35 @@ impl HipQwen4<'_> {
             // once per layer for the cache to know what to load.
             // one token on the host cache: the ids come back through an event so the shared expert (independent of
             // them) runs on the device while the host stages the routed experts and queues their launches
-            let overlap = n == 1 && s.used <= CHUNK_ROWS && hip.host_expert_cache_enabled();
+            // a verify window on the per-token expert path overlaps the same way: its ids read back while the shared
+            // expert runs for every row
+            let win_overlap = n > 1
+                && n <= self.window_seq
+                && s.used <= CHUNK_ROWS
+                && self.cpu_experts == 0
+                && self.dump.is_none()
+                && self.emu_tau.is_none()
+                && s.e.is_multiple_of(256)
+                && moe.gate.wants_q8_k()
+                && moe.up.wants_q8_k()
+                && moe.gate.pairs_with(&moe.up)
+                && moe.down.wants_q8_0()
+                && hp.n_ff.is_multiple_of(8)
+                && (s.used * hp.n_ff).is_multiple_of(32)
+                && hip.host_expert_cache_enabled()
+                && self.window_overlap;
+            let overlap =
+                (n == 1 && s.used <= CHUNK_ROWS && hip.host_expert_cache_enabled()) || win_overlap;
             // the CPU expert pool (S08-R014) needs the weights and the input on the host too, fetched with the ids
-            let pool =
-                overlap && self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none();
+            let pool = overlap
+                && n == 1
+                && self.cpu_experts > 0
+                && self.dump.is_none()
+                && self.emu_tau.is_none();
             // the expert input's Q8_K quantisation does not depend on the routing: queue it before the host waits for the ids,
             // so one launch fewer sits between the ids arriving and the expert launches
             let q8k_queued = overlap
+                && n == 1
                 && !pool
                 && moe.gate.wants_q8_k()
                 && moe.up.wants_q8_k()
@@ -3578,7 +3608,7 @@ impl HipQwen4<'_> {
                 c.fetch.begin(
                     hip,
                     &c.ids,
-                    s.used * 4,
+                    n * s.used * 4,
                     count_fused
                         .then(|| self.routes.as_ref().map(|r| (r, il)))
                         .flatten(),
@@ -3593,12 +3623,12 @@ impl HipQwen4<'_> {
                     &c.hc_cur,
                     a8,
                     (&c.sgate, &c.sup, (&c.q8s_d, &c.q8s_s)),
-                    (&c.q81x, fuse3, self.fuse_quant),
+                    (&c.q81x, fuse3, self.fuse_quant && n == 1),
                     (&c.stmp, &c.sscalar),
                     hp.n_sh,
                     n,
                 )?;
-                Some(c.fetch.finish_i32(s.used)?)
+                Some(c.fetch.finish_i32(n * s.used)?)
             } else if hip.host_expert_cache_enabled() {
                 Some(hip.download_i32(&c.ids, n * s.used)?)
             } else {
@@ -3750,7 +3780,7 @@ impl HipQwen4<'_> {
                     &c.pout,
                     r_used,
                 )?;
-                if overlap && !pool && self.fuse_quant {
+                if overlap && n == 1 && !pool && self.fuse_quant {
                     // the shared expert's gated add rides on the combine (one launch, the same bytes)
                     hip.combine_pairs_gate(
                         &c.ffn, &c.pout, r_wts, r_used, s.e, n, &c.stmp, &c.sscalar,
