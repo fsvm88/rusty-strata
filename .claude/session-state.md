@@ -9,8 +9,8 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Machine: no bench server running, `strata.service` untouched.
 
 ## late, upstream-gap findings (resume here)
-- Plain decode is PCIe-bound (expert phase 290 of 490 us per layer), launch gaps 3.8 us x 1300 kernels; graphs save only 0.6 us per kernel. Cross-layer prefetch (probe: 65% of misses predicted) built on branch `exp/prefetch`, bit-identical but slower (26 vs 35 tok/s: a second stream slows main-stream launches by 15-20 us). All in `ai-docs/research/upstream-speed-gap.md` (last sections). Reverted experiments: window experts token by token, upstream multi-column layout.
-- Left for the user (not blockers): `STRATA_CPU_EXPERTS=3` in the service (+4%), the 12 GB VRAM cap (+3.4%/GiB), a GPU MTP head. Next measured levers: kernel fusion (~400 launches = +6%), prefetch issued from the main stream.
+- Plain decode is PCIe-bound (expert phase 290 of 490 us per layer), launch gaps 3.8 us x 1300 kernels; graphs save only 0.6 us per kernel. Cross-layer prefetch (probe: 65% of misses predicted) built on branch `exp/prefetch`, bit-identical, expert kernels -35%, net about +1% (cross-stream events cost 200 us per layer; device flags fixed that). All in `ai-docs/research/upstream-speed-gap.md` (last sections). Reverted experiments: window experts token by token, upstream multi-column layout.
+- Left for the user (not blockers): `STRATA_CPU_EXPERTS=3` in the service (+4%), the 12 GB VRAM cap (+3.4%/GiB), a GPU MTP head. Next measured levers: kernel fusion (~400 launches = +6%).
 
 ## night, async CPU pool built (resume here)
 - `cpu_pool::spawn` (rayon worker) + `k_cpu_join` device kernel waiting on a pinned flag; `STRATA_CPU_EXPERTS=3`: +4.2% decode (35.5 -> 37.0 tok/s, 3 paired runs, IQ2_XS 8k); opt-in, off by default (low bits change). Doc: `cpu-kernels.md` last section; test `strata-hip/tests/cpu_pool_hip.rs`. Next ideas: turn it on in the service config if the user agrees; remaining gap to upstream plain decode is about 1.15x (37 vs 48-54 with all their tricks); device MTP head + cheaper window kernel is the other lever.

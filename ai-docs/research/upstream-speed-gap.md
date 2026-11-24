@@ -318,7 +318,7 @@ kernel (about 0.8 ms per token, 3%), not the 5 ms; only fewer, fatter kernels (f
 about 400 launches is worth about 1.5 ms (+6%), each fusion bit-identical-checkable; the bigger fixed cost remains the
 expert bytes over PCIe (about 60% of the step).
 
-## Cross-layer expert prefetch: predicts well, bit-identical, but slower; parked on `exp/prefetch`
+## Cross-layer expert prefetch: predicts well, bit-identical, expert kernels 35% faster, net about +1%; parked on `exp/prefetch`
 
 Idea: the PCIe link is idle during a layer's dense half (about 200 us of 490 us) and saturated during its expert phase, so
 run the next layer's router early and copy its predicted, non-resident experts into a small VRAM ring during the idle half.
@@ -327,22 +327,34 @@ run the next layer's router early and copy its predicted, non-resident experts i
   67.5% of the next layer's experts, **65.2% of the actual misses** (3.65 misses per layer), at a cost of 1.94 predicted
   host experts per layer that are not used. The previous token's routing covers only 21% of misses (offline, the router
   traces).
-- **Built** (branch `exp/prefetch`): next-layer router on `hc_cur`, ids fetched with the layer's own; staging ring of 2 sets
-  x N expert slots per matrix; copy on a second stream (a gather kernel reading the pinned host slot, or DMA);
-  per-layer patch of the device pointer-table entries of predicted-and-used experts to their staged copies and restore
-  afterwards (no id remapping, so nothing indexed by expert id sees a new id); ordering by events. Synthetic fixture test:
-  bit-identical logits with the prefetch on, 18 expert reads from the ring. Real pack: **greedy text identical on both
-  prompts**, 1.33 (2 slots) to 2.07 (4 slots) staged experts used per layer.
-- **Result: slower.** Decode 35.4 tok/s off, 26.2 with the gather (2, 4 or 6 slots alike, so it is not the bytes), 21.8 with
-  DMA (a host API call per copy). Skipping the copies altogether or the joins changed nothing (still 26); the `rocprofv3`
-  step timeline shows the cause: with a second stream active, **dependent launches on the main stream wait 15-20 us
-  instead of 3.8 us** (7.0 ms per step in gaps over 15 us, step 33 ms against 24 ms), and each gather kernel itself ran
-  176 us.
+- **Built** (branch `exp/prefetch`, `prefetch.rs`): next-layer router on `hc_cur`, its ids written by the router kernel
+  straight into pinned host memory and read after the layer's own id fetch; a staging ring of 2 sets x N expert slots per
+  matrix; a gather kernel on a second stream reads the predicted experts' pinned host-cache slots into the ring; a device
+  kernel points the table entries of the predicted-and-used experts at their staged copies for that layer's launches, a
+  second one points them back (no id remapping, so nothing indexed by expert id sees a new id). Synthetic fixture test:
+  bit-identical logits, 18 expert reads from the ring. Real pack: **greedy text identical on both prompts**; with 4 slots
+  2.07 staged experts are used per layer (57% of the misses).
+- **Result: expert kernels 35% faster, the step not.** `k_matvec_q8k_exact_pair` 146 -> 99 us and `k_matvec_q80act_exact`
+  69 -> 48 us per layer (about 3.7 ms per token), but decode is 35.7/34.7 tok/s against 35.4/34.4 off (4 slots; 8 slots
+  35.1/34.0): the saving is eaten by the prefetch's own launches (the early router matvec and top-k, the patch, restore and
+  start kernels, about 4 more launches per layer, about 50 us) and the remaining misses. Not worth its complexity.
+- **How it got there (each step measured by switching parts off):**
+  1. First version (stream events, `hip.upload` of the lists, host-side hit calculation and patch): 26 tok/s. The host work
+     between the id read-back and the expert launches sits on the critical path, but moving the patch onto the device
+     changed nothing.
+  2. Bisecting `issue()` (prediction only 34.4 tok/s; with the issue 23.9; without the gather 25.7; events only 26.8;
+     uploads only 34.0): **a cross-stream event record plus `hipStreamWaitEvent` costs about 200 us per layer on this
+     stack.** Replacing the events by device flags (a start word the main stream writes, a done word the gather publishes
+     in pinned host memory that the patch kernel and the host wait on, bounded spins) removed it (26 -> 35 tok/s).
+  3. The small lists as H2D copies are blit kernels on the compute queue (about 14 us each): read in place from pinned
+     host memory instead.
+  4. A second stream running continuously costs only about 2.5 us per dependent launch on the main stream
+     (micro-benchmark, scratchpad `conc.cpp`: 4.2 -> 6.3-6.9 us, DMA or kernel alike); the earlier "15-20 us" was the events.
 - **Bugs found on the way (worth keeping in mind):** the host expert cache's real expert size (422,400 B for gate/up) is not
-  `Mat.per_expert` (524,800, the padded device stride) and it varies per layer in this pack (mixed quantisation); a
-  prefetch that sized from layer 0 read past the last slot of a pinned chunk (a GPU page fault, and `hipMemcpyAsync`
-  "invalid argument").
-- **Reading:** the miss coverage is real, so the headroom is real, but the second stream's launch-latency penalty (a
-  property of this driver and queue arbitration, not measured in isolation) eats it. Two untried ways round it: issue the
-  copy from the main stream as extra blocks of a dense kernel (no second queue), or fewer, larger transfers by
-  restructuring the host cache so a layer's predicted experts are contiguous. Neither is a small change.
+  `Mat.per_expert` (524,800, the padded device stride), and it varies per layer in this pack (mixed quantisation): a
+  prefetch sized from layer 0 read past the last slot of a pinned chunk (a GPU page fault; `hipMemcpyAsync`
+  "invalid argument"). A compute-stream wait is needed whenever a plan exists, even with no hit, or the next issue
+  overwrites lists a running gather still reads.
+- **Reading:** the headroom is real but small once the launches it adds are paid; the cheaper variants (reuse the layer's
+  own router to also rank the next layer, fuse the early router into the previous layer's kernels, hide the start word in
+  an existing kernel) would each save a launch or two, about 10-20 us per layer, of a possible 100 us. Not pursued.
