@@ -277,3 +277,7 @@ and speculation cannot pay on this engine without (a) a dense multi-row kernel w
 (decode each weight block once, dot it against all rows, as ggml's mmq does) and (b) a window whose experts overlap. That is
 a kernel project, not a policy knob. Upstream's measured MTP gain over its own plain decode is 1.3-1.5x, so even there
 the window is far cheaper than its tokens.
+
+Also tried the same night: the dense multi-column kernels in their "upstream layout" (`g_multi_exact = false`, a temporary
+`STRATA_MULTI_UPSTREAM` switch, reverted): window decode 14.3/14.9 -> 14.1/14.9 tok/s, window cost 27 ms per token both ways.
+The layout is not the limit either.
