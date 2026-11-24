@@ -243,6 +243,15 @@ impl LoadedModel {
             )),
         }
     }
+    /// The prompt's residual rows, in chunks (`qwen4exp` only).
+    fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
+        match self {
+            Self::Qwen4(m) => m.prefill_residual(tokens),
+            _ => Err(strata_hip::HipError::Unsupported(
+                "only qwen4exp has a residual stream".into(),
+            )),
+        }
+    }
     /// A verify window with the residual stream of every token (`qwen4exp` only).
     fn window_residual(
         &mut self,
@@ -613,6 +622,21 @@ impl DeviceSeq for Seq {
             Ok(r) => {
                 self.history.push(token);
                 self.adapt_tokens += 1;
+                Ok(r)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// The prompt's residual rows in chunks; the sequence is marked failed on an error.
+    fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
+        match self.model.prefill_residual(tokens) {
+            Ok(r) => {
+                self.history.extend_from_slice(tokens);
+                self.adapt_tokens += tokens.len() as u64;
                 Ok(r)
             }
             Err(e) => {

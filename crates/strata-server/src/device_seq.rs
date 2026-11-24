@@ -96,6 +96,18 @@ pub trait DeviceSeq {
             "only qwen4exp has a residual stream for the MTP draft head",
         ))
     }
+    /// Reads `tokens` without logits and returns the residual stream of each, row after row. The default feeds them one
+    /// by one through [`Self::step_residual`].
+    ///
+    /// # Errors
+    /// As [`Self::step_residual`].
+    fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, Self::Error> {
+        let mut out = Vec::new();
+        for &t in tokens {
+            out.extend(self.step_residual(t)?.1);
+        }
+        Ok(out)
+    }
     /// A verify window with the residual stream of every token: the logits after every token and the residual of every
     /// token, row after row. The default feeds the tokens one by one through [`Self::step_residual`].
     ///
@@ -381,7 +393,23 @@ pub fn run_request<S: DeviceSeq>(
         .pin
         .filter(|&p| req.checkpoint && p < n && p > reused && !mtp_active);
     if let Some(d) = mtp_drafter.as_mut() {
-        // the draft head sees every prompt token's residual stream: one token at a time with the residual
+        // the draft head sees every prompt token's residual stream: the prompt but its last token in pieces (chunked,
+        // no logits), then the last token with its logits
+        while at + 1 < n {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(cancelled());
+            }
+            let stop = (n - 1).min(at.saturating_add(seq.prefill_piece()));
+            let r = seq
+                .prefill_residual(&req.ids[at..stop])
+                .map_err(|e| seq.engine_error(e))?;
+            finite(&r, "residual").map_err(|e| EngineError::Failed(e.to_string()))?;
+            d.observe_residuals(&r);
+            req.progress
+                .fetch_add((stop - at) as u64, Ordering::Relaxed);
+            at = stop;
+            req.prefill.advance(at);
+        }
         while at < n {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(cancelled());

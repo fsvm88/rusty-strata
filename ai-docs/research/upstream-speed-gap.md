@@ -627,3 +627,12 @@ head is off the critical path (a longer head-heavy chain is cheaper than before)
 one is level with plain decode (about 46). With the head hidden, MTP can only win if a window token costs well under a plain step; today a window
 token costs 18 ms against 23 (see the window sections above), so the acceptance-weighted gain is about zero. The lever is now the n > 1 dense and
 grouped kernels, not the head.
+
+**A like-for-like client comparison, and the MTP prompt phase.** The earlier "MTP level with plain" used the server's decode figure. On the bench client's figure (256
+tokens, includes time to first token), run on the same prompts: **upstream with MTP (`up.json`, `--spec 4 --spec-min-p 0.5`) 52.5-56.0 tok/s; ours plain 43.4-43.9; ours MTP
+34-35** (upstream plain is 43-45 on this figure, so plain decode is at parity on it). The MTP gap was largely the prompt phase: the server fed the MTP prompt one token at a
+time with its residual (`step_residual`, about 21 ms a token, 1.7 s of time to first token for 66 tokens against 0.35 s plain). `prefill_residual` now takes the prompt but its last token in
+chunks (`HipQwen4::prefill_residual`, one residual download per chunk, `Seq::prefill_residual`, default one token at a time for other backends): time to first token 1.7 -> 0.64 s,
+client figure 34-35 -> **39.2-40.6**. The MTP text now equals plain decoding's for both prompts (before, prompt 0 differed from plain: the per-token prompt path and the
+chunked prefill are not bit-identical in the KV they leave, and plain decode uses the chunked one). `scripts/ci.sh` exit 0. Remaining gap to upstream MTP (54): the 0.3 s of
+time to first token still above plain (the last token and the first round), and a window token costing 18 ms against upstream's much cheaper one.

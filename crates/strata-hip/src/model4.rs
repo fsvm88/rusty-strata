@@ -1249,6 +1249,46 @@ impl<'a> HipQwen4<'a> {
         Ok((rows, residuals))
     }
 
+    /// Reads `tokens` like [`Self::prefill`] (no logits) and returns the residual stream of every token (`hc * e` values
+    /// each), row after row: the MTP draft head's prompt input, taken in chunks instead of one token at a time.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    pub fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, HipError> {
+        if self.pos + tokens.len() > self.context {
+            return Err(HipError::Invalid(format!(
+                "context {} is full",
+                self.context
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape.vocab) {
+            return Err(HipError::Invalid(format!(
+                "token {t} outside the vocabulary {}",
+                self.shape.vocab
+            )));
+        }
+        let mut out = Vec::with_capacity(tokens.len() * self.shape.hc * self.shape.e);
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            let cap = self.chunk.as_ref().map_or(1, |c| c.cap);
+            let take = rest.len().min(cap);
+            if take > 1 && self.chunk_ok(take) {
+                self.keep_residual = true;
+                self.residual = None;
+                let r = self.step_rows(&rest[..take], false);
+                self.keep_residual = false;
+                r?;
+                out.extend(self.residual.take().unwrap_or_default());
+                rest = &rest[take..];
+            } else {
+                let (_, res) = self.window_residual(&rest[..1])?;
+                out.extend(res);
+                rest = &rest[1..];
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads `tokens` into the sequence without computing logits (prompt prefill: the hyper-connection head and the
     /// output matvec are skipped; the state ends exactly as after [`Self::forward`] on each token).
     ///
