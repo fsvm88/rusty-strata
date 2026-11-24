@@ -535,3 +535,15 @@ in the delta kernel's epilogue (each wave32 of the 128-thread head block is one 
 at 45.77 / 45.80 / 45.65, as with eight fusions (45.75-45.77), against 42.92 / 42.80 / 43.10 unfused. Dropped: 36 launches fewer
 per token measure as nothing once the step is down to about 1,300 launches; the remaining gap to upstream is not in launch count at this
 granularity. Converged decode with the eight kept fusions: 45.7 tok/s.
+
+**Where the remaining ~9% sits, and what the structural step would buy (analysis from the measurements above).** Wall per token is
+about 21.9 ms at 45.7 tok/s; kernel time per token is about 19.5-21 ms (the profile inflates it), upstream's about 20.9 ms of GPU time with
+wall equal to it. The gap is therefore roughly 2 ms of idle between our kernels against none in upstream's device-driven step, plus
+the expert reads that both engines spend about 6-7 ms on (link-bound at this hit rate). Estimates for the ways to close the idle:
+(a) per-segment HIP graphs (a DeltaNet layer's attention-side segment of about 20 kernels has fixed arguments except the publish
+kernel's generation word, which needs `hipGraphExecKernelNodeSetParams`): the micro-benchmark gives 3.47 us per dependent kernel
+in a graph against 4.08 us on a stream, so about 0.6 us x 1,300 launches, under 1 ms (about +3%), for a large amount of capture and
+parameter-update plumbing; (b) a persistent per-layer kernel that runs the attention-side chain with device-side barriers (what
+upstream's `wait_flag_ge_kernel` and fused `gr_*` kernels amount to): removes the gaps entirely, but it is a rewrite of the layer
+kernels, not an increment; (c) a higher tier hit rate (0.82 against the workload ceiling 0.84, and upstream's 0.83) is worth about +1.5% per
+point of misses removed, so about +3% at the ceiling. None of these is a small change, and none has been started.
