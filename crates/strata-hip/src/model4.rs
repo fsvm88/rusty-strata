@@ -3337,30 +3337,42 @@ impl HipQwen4<'_> {
                             scale,
                         )?;
                     }
-                    hip.gdn_delta_rows(
-                        &st.s,
-                        &c.conv_out,
-                        (0, key, 2 * key),
-                        s.conv_dim,
-                        &c.g,
-                        &c.beta,
-                        &c.delta,
-                        nv,
-                        hp.n_k,
-                        hp.ssm_head,
-                        n,
-                    )?;
-                    hip.gdn_norm_gate_rows(
-                        &c.delta,
-                        &c.z,
-                        &l.norm,
-                        hp.eps,
-                        nv,
-                        hp.ssm_head,
-                        true,
-                        &c.normed,
-                        n,
-                    )?;
+                    if self.fuse_quant && n == 1 && hp.ssm_head == 128 {
+                        // one decode token: the delta rule with the gated head norm as its epilogue
+                        hip.gdn_delta_norm_gate(
+                            (&st.s, &c.conv_out),
+                            (0, key, 2 * key, s.conv_dim),
+                            (&c.g, &c.beta, &c.z, &l.norm),
+                            (hp.eps, true),
+                            &c.normed,
+                            (nv, hp.n_k),
+                        )?;
+                    } else {
+                        hip.gdn_delta_rows(
+                            &st.s,
+                            &c.conv_out,
+                            (0, key, 2 * key),
+                            s.conv_dim,
+                            &c.g,
+                            &c.beta,
+                            &c.delta,
+                            nv,
+                            hp.n_k,
+                            hp.ssm_head,
+                            n,
+                        )?;
+                        hip.gdn_norm_gate_rows(
+                            &c.delta,
+                            &c.z,
+                            &l.norm,
+                            hp.eps,
+                            nv,
+                            hp.ssm_head,
+                            true,
+                            &c.normed,
+                            n,
+                        )?;
+                    }
                     if let Some(d) = self.dump.as_mut() {
                         dump_dense(d, hip, Kind::MixOutIn, il, pos0, n, s.vdim, &c.normed)?;
                     }

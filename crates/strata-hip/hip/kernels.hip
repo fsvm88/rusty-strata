@@ -1291,7 +1291,8 @@ __device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], co
 // across all the token rows (one global read and write of the state per call instead of per token): the arithmetic is the
 // same operation for operation, so the result is bit-identical.
 __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
-                                      const float* g, const float* beta, float* out, int n_v, int n_k, int rows) {
+                                      const float* g, const float* beta, float* out, int n_v, int n_k, int rows,
+                                      const float* z, const float* normw, float eps, int sigmoid_gate, float* out2) {
     const int h = blockIdx.x;
     const int j = threadIdx.x;  // 128 threads, one state row each
     float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128;
@@ -1317,7 +1318,28 @@ __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off
         for (int i = 0; i < 128; ++i) {
             row[i] = fadd(row[i], fmul(kk[i], d));
         }
-        out[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = dot_f32_order_regs128(row, qh);
+        const float ov = dot_f32_order_regs128(row, qh);
+        if (out2 == nullptr) {
+            out[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = ov;
+        } else {
+            // one decode token: `k_gdn_norm_gate` on this head's outputs (one per thread) as an epilogue, bit for bit: the squared
+            // sum in double with the same tree, the RMS scale, the norm weight and the gate
+            __shared__ double red[128];
+            red[j] = double(fmul(ov, ov));
+            __syncthreads();
+            for (int sh = 64; sh > 0; sh >>= 1) {
+                if (j < sh) {
+                    red[j] += red[j + sh];
+                }
+                __syncthreads();
+            }
+            const float mean = float(red[0] / double(128));
+            const float sc = 1.0f / sqrtf(fadd(mean, eps));
+            const float nv_ = fmul(fmul(ov, sc), normw[j]);
+            const float zz = z[h * 128 + j];
+            const float gate = sigmoid_gate != 0 ? sigmoid_libm(zz) : silu_libm(zz);
+            out2[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = fmul(nv_, gate);
+        }
     }
     #pragma unroll
     for (int i = 0; i < 128; ++i) {
@@ -6664,11 +6686,27 @@ int strata_hip_gdn_delta_rows(float* state, const float* conv, int q_off, int k_
     STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k) && val::positive(hd) && val::positive(rows), val::kPositive);
     if (hd == 128) {
         k_gdn_delta_rows_regs<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
-                                                                                    g, beta, out, n_v, n_k, rows);
+                                                                                    g, beta, out, n_v, n_k, rows, nullptr, nullptr,
+                                                                                    0.0f, 0, nullptr);
         return int(hipGetLastError());
     }
     k_gdn_delta_rows<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
                                                                              g, beta, out, n_v, n_k, hd, rows);
+    return int(hipGetLastError());
+}
+
+// `strata_hip_gdn_delta_rows` for one decode token with `k_gdn_norm_gate` as its epilogue: `out` receives the normalised, gated
+// head outputs (128-wide heads only). Bit-identical to the delta launch followed by the norm-gate launch.
+int strata_hip_gdn_delta_norm_gate(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
+                                   const float* beta, const float* z, const float* normw, float eps, int sigmoid_gate, float* out,
+                                   int n_v, int n_k, void* stream) {
+    STRATA_REQUIRE(state != nullptr && conv != nullptr && g != nullptr && beta != nullptr && z != nullptr && normw != nullptr &&
+                       out != nullptr, val::kNull);
+    STRATA_REQUIRE(val::non_negative(q_off) && val::non_negative(k_off) && val::non_negative(v_off), val::kNonNegative);
+    STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k), val::kPositive);
+    k_gdn_delta_rows_regs<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g,
+                                                                                beta, nullptr, n_v, n_k, 1, z, normw, eps,
+                                                                                sigmoid_gate, out);
     return int(hipGetLastError());
 }
 

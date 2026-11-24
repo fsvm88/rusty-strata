@@ -521,3 +521,11 @@ in double, the tree of `k_gdn_l2_scale_rows` per 128 group, the q scale), so `k_
 conv + gates + l2 launches (`the_conv_gates_l2_launch_equals_the_conv_gates_then_the_l2_scale_launch`, conv output, state, beta and g).
 Interleaved with all seven fusions on `STRATA_FUSE_QUANT`: 45.48 / 45.67 / 46.00 against 43.58 / 43.60 / 43.80 (+4.7%); this one is
 worth about +0.3%. (A Q8_1 tail inside the combine-norm kernel, tried between the sixth and this one, gave nothing and was reverted.)
+
+**Eighth fusion kept: the gated head norm as the delta kernel's epilogue.** The 128-thread block of `k_gdn_delta_rows_regs` holds
+one head's 128 outputs, one per thread, which is exactly what `k_gdn_norm_gate` reads; for one decode token the block now runs that norm
+(the squared sum in double with the same tree, the RMS scale, the norm weight, then `sigmoid`/`silu` of `z`) on its own outputs and writes
+the normalised, gated row, so the 36 per-token norm-gate launches and the `delta` buffer round trip are gone. Bit-identical to the two
+launches, outputs and recurrent state (`the_delta_launch_with_the_norm_gate_epilogue_equals_the_two_launches`, both gate kinds, two head
+counts). Interleaved with all eight fusions on: 44.98 (first value disturbed) / 45.77 / 45.75 against 43.27 / 43.02 / 43.30; text and hit
+rates identical. Its own share over the seven-fusion build is a few tenths of a percent.

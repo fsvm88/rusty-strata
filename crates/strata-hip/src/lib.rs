@@ -3229,6 +3229,61 @@ impl Hip {
         })
     }
 
+    /// One decode token of the delta rule with 128-wide heads and the gated head norm as its epilogue: `out` (`n_v * 128` values)
+    /// equals [`Self::gdn_delta_rows`] then [`Self::gdn_norm_gate_rows`] bit for bit, and the state advances the same.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_delta_norm_gate(
+        &self,
+        (state, conv): (&Buffer, &Buffer),
+        (q_off, k_off, v_off, stride): (usize, usize, usize, usize),
+        (g, beta, z, normw): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (eps, sigmoid_gate): (f32, bool),
+        out: &Buffer,
+        (n_v, n_k): (usize, usize),
+    ) -> Result<(), HipError> {
+        let head = 128usize;
+        if n_v == 0
+            || n_k == 0
+            || !n_v.is_multiple_of(n_k)
+            || state.bytes < n_v * head * head * 4
+            || [q_off + n_k * head, k_off + n_k * head, v_off + n_v * head]
+                .iter()
+                .any(|&end| end > stride || conv.bytes < end * 4)
+            || [g, beta].iter().any(|b| b.bytes < n_v * 4)
+            || z.bytes < n_v * head * 4
+            || normw.bytes < head * 4
+            || out.bytes < n_v * head * 4
+        {
+            return Err(HipError::Invalid(
+                "gdn delta+norm-gate: a buffer is smaller than its shape".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its shape.
+        check("gdn_delta_norm_gate", unsafe {
+            ffi::strata_hip_gdn_delta_norm_gate(
+                state.ptr.cast(),
+                conv.ptr.cast(),
+                q_off as i32,
+                k_off as i32,
+                v_off as i32,
+                stride as i32,
+                g.ptr.cast(),
+                beta.ptr.cast(),
+                z.ptr.cast(),
+                normw.ptr.cast(),
+                eps,
+                i32::from(sigmoid_gate),
+                out.ptr.cast(),
+                n_v as i32,
+                n_k as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The delta-net gate scalars of `rows` token rows of `nv` heads: `beta = 1 / (1 + exp(-braw))` and
     /// `g = softplus(araw + dt[h]) * a[h]` (softplus is the identity above 20), with the host libm's `expf` and a
     /// double-precision logarithm.
@@ -5864,6 +5919,73 @@ mod tests {
                     hip.download(x, len).unwrap(),
                     hip.download(y, len).unwrap(),
                     "{what}, channels {channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_delta_launch_with_the_norm_gate_epilogue_equals_the_two_launches() {
+        let Some(hip) = hip() else { return };
+        let mut seed = 77u32;
+        let mut rnd = |scale: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((seed >> 8) % 20001) as f32 - 10000.0) / 10000.0 * scale
+        };
+        for &(n_v, n_k) in &[(4usize, 2usize), (32, 16)] {
+            let head = 128usize;
+            let key = n_k * head;
+            let stride = 2 * key + n_v * head;
+            let mk = |v: Vec<f32>| f32_buffer_of(&hip, &v).unwrap();
+            let state: Vec<f32> = (0..n_v * head * head).map(|_| rnd(0.3)).collect();
+            let conv: Vec<f32> = (0..stride).map(|_| rnd(1.0)).collect();
+            let g: Vec<f32> = (0..n_v).map(|_| rnd(1.0) - 0.5).collect();
+            let beta: Vec<f32> = (0..n_v).map(|_| rnd(0.5) + 0.5).collect();
+            let z: Vec<f32> = (0..n_v * head).map(|_| rnd(3.0)).collect();
+            let normw: Vec<f32> = (0..head).map(|_| rnd(1.0) + 1.0).collect();
+            let (s1, s2) = (mk(state.clone()), mk(state));
+            let (cb, gb, bb, zb, nb) = (mk(conv), mk(g), mk(beta), mk(z), mk(normw));
+            let delta = f32_buffer(&hip, n_v * head).unwrap();
+            let (o1, o2) = (
+                f32_buffer(&hip, n_v * head).unwrap(),
+                f32_buffer(&hip, n_v * head).unwrap(),
+            );
+            for sigmoid in [true, false] {
+                hip.gdn_delta_rows(
+                    &s1,
+                    &cb,
+                    (0, key, 2 * key),
+                    stride,
+                    &gb,
+                    &bb,
+                    &delta,
+                    n_v,
+                    n_k,
+                    head,
+                    1,
+                )
+                .unwrap();
+                hip.gdn_norm_gate_rows(&delta, &zb, &nb, 1e-6, n_v, head, sigmoid, &o1, 1)
+                    .unwrap();
+                hip.gdn_delta_norm_gate(
+                    (&s2, &cb),
+                    (0, key, 2 * key, stride),
+                    (&gb, &bb, &zb, &nb),
+                    (1e-6, sigmoid),
+                    &o2,
+                    (n_v, n_k),
+                )
+                .unwrap();
+                hip.sync().unwrap();
+                assert_eq!(
+                    hip.download(&o1, n_v * head * 4).unwrap(),
+                    hip.download(&o2, n_v * head * 4).unwrap(),
+                    "out, n_v {n_v} sigmoid {sigmoid}"
+                );
+                assert_eq!(
+                    hip.download(&s1, n_v * head * head * 4).unwrap(),
+                    hip.download(&s2, n_v * head * head * 4).unwrap(),
+                    "state, n_v {n_v} sigmoid {sigmoid}"
                 );
             }
         }
