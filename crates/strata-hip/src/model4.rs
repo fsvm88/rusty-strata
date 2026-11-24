@@ -1752,7 +1752,7 @@ fn shared_expert(
     hc_cur: &Buffer,
     a8: Option<(&Buffer, &Buffer)>,
     bufs: (&Buffer, &Buffer, (&Buffer, &Buffer)),
-    q81: &Buffer,
+    (q81, q81_ready): (&Buffer, bool),
     out: (&Buffer, &Buffer),
     n_sh: usize,
     n: usize,
@@ -1760,7 +1760,9 @@ fn shared_expert(
     let (gate, up, (q8d, q8s)) = bufs;
     let e = moe.sh_gate.cols();
     if n == 1 && share_q81(&[&moe.sh_gate, &moe.sh_up], e) {
-        hip.quantize_q8_1_native(hc_cur, q81, e)?;
+        if !q81_ready {
+            hip.quantize_q8_1_native(hc_cur, q81, e)?;
+        }
         moe.sh_gate.matvec_pre_q81(hip, q81, gate)?;
         moe.sh_up.matvec_pre_q81(hip, q81, up)?;
     } else {
@@ -3304,7 +3306,7 @@ impl HipQwen4<'_> {
                 n,
                 Some((&c.block, &c.hc_inject)),
             )?;
-            if [
+            let any_q80 = [
                 &layer.moe.router,
                 &layer.moe.gate,
                 &layer.moe.up,
@@ -3313,8 +3315,27 @@ impl HipQwen4<'_> {
                 &layer.moe.sh_gate_inp,
             ]
             .iter()
-            .any(|m| m.needs_q8_0_input())
-            {
+            .any(|m| m.needs_q8_0_input());
+            // one decode token on the host cache without the CPU pool: the Q8_0, Q8_1 and Q8_K rows of the FFN input come from
+            // one launch instead of three
+            let fuse3 = n == 1
+                && s.used <= CHUNK_ROWS
+                && hip.host_expert_cache_enabled()
+                && !(self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none())
+                && any_q80
+                && share_q81(&[&layer.moe.sh_gate, &layer.moe.sh_up], s.e)
+                && layer.moe.gate.wants_q8_k()
+                && layer.moe.up.wants_q8_k()
+                && s.e.is_multiple_of(256);
+            if fuse3 {
+                hip.quantize_triple(
+                    &c.hc_cur,
+                    s.e,
+                    Some((&c.q8a_d, &c.q8a_s)),
+                    Some(&c.q81x),
+                    Some((&c.q8k_d, &c.q8k_s)),
+                )?;
+            } else if any_q80 {
                 hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             }
             let a8 = Some((&c.q8a_d, &c.q8a_s));
@@ -3353,7 +3374,7 @@ impl HipQwen4<'_> {
                 && moe.gate.wants_q8_k()
                 && moe.up.wants_q8_k()
                 && s.e.is_multiple_of(256);
-            if q8k_queued {
+            if q8k_queued && !fuse3 {
                 hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
             }
             let host_ids = if overlap {
@@ -3368,7 +3389,7 @@ impl HipQwen4<'_> {
                     &c.hc_cur,
                     a8,
                     (&c.sgate, &c.sup, (&c.q8s_d, &c.q8s_s)),
-                    &c.q81x,
+                    (&c.q81x, fuse3),
                     (&c.stmp, &c.sscalar),
                     hp.n_sh,
                     n,
@@ -3562,7 +3583,7 @@ impl HipQwen4<'_> {
                     &c.hc_cur,
                     a8,
                     (&c.gate, &c.up, (&c.q8b_d, &c.q8b_s)),
-                    &c.q81x,
+                    (&c.q81x, false),
                     (&c.tmp, &c.scalar),
                     hp.n_sh,
                     n,

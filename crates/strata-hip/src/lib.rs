@@ -3238,7 +3238,7 @@ impl Hip {
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a launch failure.
-    pub(crate) fn quantize_q8_1_native(
+    pub fn quantize_q8_1_native(
         &self,
         x: &Buffer,
         scratch: &Buffer,
@@ -4538,6 +4538,56 @@ impl Hip {
         // SAFETY: `x` holds `n` values and `out` at least one i32.
         check("argmax", unsafe {
             ffi::strata_hip_argmax(x.ptr.cast(), n as i32, out.ptr.cast(), self.stream)
+        })
+    }
+
+    /// The decode FFN input's activation quantisations in one launch: Q8_0 (`q80` = scales, quants), the native Q8_1 row (`q81`)
+    /// and Q8_K (`q8k` = scales, quants), whichever are given. Each output equals the one its own launch
+    /// ([`Self::quantize_q8_0`], [`Self::quantize_q8_1_native`], [`Self::quantize_q8_k`]) makes, bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is not a multiple of 256, no format is asked for, or a buffer is too small;
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn quantize_triple(
+        &self,
+        x: &Buffer,
+        n: usize,
+        q80: Option<(&Buffer, &Buffer)>,
+        q81: Option<&Buffer>,
+        q8k: Option<(&Buffer, &Buffer)>,
+    ) -> Result<(), HipError> {
+        let flags = i32::from(q80.is_some())
+            | (i32::from(q81.is_some()) << 1)
+            | (i32::from(q8k.is_some()) << 2);
+        if flags == 0 || n == 0 || !n.is_multiple_of(256) || x.bytes() < n * 4 {
+            return Err(HipError::Invalid(format!(
+                "quantize_triple({n}, formats {flags}): bad width or source"
+            )));
+        }
+        let small = |b: &Buffer, need: usize| b.bytes() < need;
+        if q80.is_some_and(|(d, q)| small(d, n / 32 * 2) || small(q, n))
+            || q81.is_some_and(|b| small(b, n / 32 * 36))
+            || q8k.is_some_and(|(d, q)| small(d, n / 256 * 4) || small(q, n))
+        {
+            return Err(HipError::Invalid(format!(
+                "quantize_triple({n}): a destination is too small"
+            )));
+        }
+        let ptr = |b: &Buffer| b.ptr;
+        let none = std::ptr::null_mut::<std::os::raw::c_void>();
+        // SAFETY: every destination was checked against the sizes the kernel writes for `n` values.
+        check("quantize_triple", unsafe {
+            ffi::strata_hip_quantize_triple(
+                x.ptr.cast(),
+                n as i32,
+                flags,
+                q80.map_or(none, |(d, _)| ptr(d)).cast(),
+                q80.map_or(none, |(_, q)| ptr(q)).cast(),
+                q81.map_or(none, ptr),
+                q8k.map_or(none, |(d, _)| ptr(d)).cast(),
+                q8k.map_or(none, |(_, q)| ptr(q)).cast(),
+                self.stream,
+            )
         })
     }
 

@@ -28,6 +28,7 @@
 #include "strata/kernels/block_layout.h"
 
 #include "include/strata/kernels/validate.h"
+#include "strata/kernels/q8_1_finite.hpp"
 
 namespace val = strata::validate;
 
@@ -7113,6 +7114,93 @@ int strata_hip_silu_scale_quant(float* x, int n, float scale, uint16_t* d, int8_
     STRATA_REQUIRE(val::positive(n) && n % 32 == 0, val::kAlignment);
     const int blocks = n / 32;
     k_silu_scale_quant<<<(blocks + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, scale, d, qs);
+    return int(hipGetLastError());
+}
+
+// The three activation quantisations of one decode FFN input (Q8_0, the native Q8_1, Q8_K) in one launch: each output is the
+// bit pattern of its own kernel (`k_quantize_q8_0`, `native_quantize_q8_1_kernel`, `k_quantize_q8_k`), the same arithmetic on
+// the same groups (the block max is order independent, the Q8_1 sum uses the native kernel's xor butterfly, the Q8_K scale is
+// the block's first element of largest magnitude). `flags` picks the formats: 1 = Q8_0, 2 = Q8_1, 4 = Q8_K. `n` is a
+// multiple of 256; one block of 256 threads per 256 values (eight wave32 groups of 32 for the first two formats).
+struct Q81Out {
+    half2 ds;
+    int8_t qs[32];
+};
+
+__device__ __forceinline__ float q3_wmax(float x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, off, 32));
+    return x;
+}
+
+__device__ __forceinline__ float q3_wsum(float x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) x += __shfl_xor_sync(0xffffffff, x, off, 32);
+    return x;
+}
+
+__global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, Q81Out* q81, float* kd, int8_t* kq) {
+    const int b = blockIdx.x;
+    const int t = threadIdx.x;
+    const int i = b * 256 + t;
+    if (i >= n) return;
+    const float v = x[i];
+    const int lane = t & 31;
+    const float amax = q3_wmax(fabsf(v));
+    if (flags & 1) {
+        const float dd = __fdiv_rn(amax, 127.0f);
+        const float id = (dd != 0.0f) ? __fdiv_rn(1.0f, dd) : 0.0f;
+        if (lane == 0) d8[i / 32] = f32_to_f16(dd);
+        q8[i] = int8_t(roundf(fmul(v, id)));
+    }
+    if (flags & 2) {
+        const float sum = q3_wsum(v);
+        const float d = strata::kernels::q8_1_finite(amax / 127.0f);
+        q81[i / 32].qs[i % 32] = strata::kernels::q8_1_quant(v, d, amax);
+        if (lane == 0) q81[i / 32].ds = strata::kernels::q8_1_ds(d, sum);
+    }
+    if (flags & 4) {
+        __shared__ float sa[256];
+        __shared__ int si[256];
+        sa[t] = fabsf(v);
+        si[t] = t;
+        __syncthreads();
+        for (int s2 = 128; s2 > 0; s2 >>= 1) {
+            if (t < s2) {
+                const float a0 = sa[t];
+                const float a1 = sa[t + s2];
+                const int i1 = si[t + s2];
+                if (a1 > a0 || (a1 == a0 && i1 < si[t])) {
+                    sa[t] = a1;
+                    si[t] = i1;
+                }
+            }
+            __syncthreads();
+        }
+        const float kmax = sa[0];
+        const int at = si[0];
+        if (kmax == 0.0f) {
+            kq[b * 256 + t] = 0;
+            if (t == 0) kd[b] = 0.0f;
+        } else {
+            const float mx = x[b * 256 + at];
+            const float iscale = __fdiv_rn(-127.0f, mx);
+            int q = nearest_int(fmul(iscale, v));
+            if (q > 127) q = 127;
+            kq[b * 256 + t] = int8_t(q);
+            if (t == 0) kd[b] = __fdiv_rn(1.0f, iscale);
+        }
+    }
+}
+
+int strata_hip_quantize_triple(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, void* q81, float* kd, int8_t* kq,
+                               void* stream) {
+    STRATA_REQUIRE(x != nullptr && stream != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n) && flags >= 1 && flags <= 7, val::kPositive);
+    STRATA_REQUIRE(n % 256 == 0 && n <= (1 << 24), val::kRange);
+    STRATA_REQUIRE(((flags & 1) == 0 || (d8 != nullptr && q8 != nullptr)) && ((flags & 2) == 0 || q81 != nullptr) &&
+                       ((flags & 4) == 0 || (kd != nullptr && kq != nullptr)), val::kNull);
+    k_quant3<<<n / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, flags, d8, q8, static_cast<Q81Out*>(q81), kd, kq);
     return int(hipGetLastError());
 }
 

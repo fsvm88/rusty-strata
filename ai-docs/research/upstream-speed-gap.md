@@ -434,3 +434,12 @@ CPU pool with faster kernels, its slightly higher hit rate (0.83-0.89 on its own
 `qwen4exp`, so there is no dense slack to hand to the expert tier. The non-expert part of that 13.2 GB is about 5 GB (dense
 weights, KV, chunk scratch, runtime), the same order as upstream's footprint (its cache 7.85 GiB, 2.8 GiB left free of 15.6).
 More experts on the card therefore means a larger `expert_cache_mib`, which is the 12 GB-cap decision (about +3.4% per GiB).
+
+**A correction to the comparison, and the first fusion that paid.** Upstream's own log gives its plain decode as 49-51 tok/s
+(`256 generated in 5051 ms`, prompt phase excluded); the 43-45 I quoted is the client figure including its 0.65 s prompt phase,
+while our decode-only figure is 42.2. Decode-step to decode-step the gap was therefore about 17%, not 6%, which makes the launch
+count (about 1,400 per token against a fused step) and the CPU pool matter more than I had credited.
+`Hip::quantize_triple` (`k_quant3`) makes the Q8_0, native Q8_1 and Q8_K rows of the decode FFN input in one launch instead of
+three: each output is bit-identical to its own kernel (`tests/quantize_triple_hip.rs`: random rows, zero blocks, values beyond
+the half range, Q8_K ties). Converged decode 42.2 -> 43.5 tok/s (+3%), text identical, two runs. Next fusions of this kind: the
+attention-stage pair (Q8_0 + Q8_1 of `hc_cur`), the `hc` kernels, the copies.

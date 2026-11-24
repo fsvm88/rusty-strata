@@ -33,6 +33,17 @@ unsafe extern "C" {
         gen_: u32,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_quantize_triple(
+        x: *const f32,
+        n: c_int,
+        flags: c_int,
+        d8: *mut u16,
+        q8: *mut i8,
+        q81: *mut c_void,
+        kd: *mut f32,
+        kq: *mut i8,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     pub(crate) fn strata_hip_host_alloc(
