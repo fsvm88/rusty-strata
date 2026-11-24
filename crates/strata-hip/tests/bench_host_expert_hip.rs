@@ -75,7 +75,7 @@ fn exact_pair_kernel_host_and_device_bandwidth() {
         return;
     };
     let kind = GgmlType::Iq2Xs;
-    let (cols, rows, ne, ntok, reps) = (2560usize, 640usize, 32usize, 10usize, 300usize);
+    let (cols, rows, ne, ntok0, reps) = (2560usize, 640usize, 32usize, 10usize, 300usize);
     let per = (cols / kind.block_elems()) * kind.block_bytes() * rows;
     let mut data = vec![0u8; per * ne * 2];
     let mut s = 12345u32;
@@ -83,57 +83,59 @@ fn exact_pair_kernel_host_and_device_bandwidth() {
         s = s.wrapping_mul(1664525).wrapping_add(1013904223);
         *b = (s >> 24) as u8;
     }
-    let ids_host: Vec<i32> = (0..ntok as i32).collect();
-    let ids = hip
-        .buffer(
-            &ids_host
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        )
-        .unwrap();
-    let x = strata_hip::f32_buffer_of(&hip, &vec![0.5f32; cols]).unwrap();
-    let qd = hip.alloc(cols / 256 * 4).unwrap();
-    let qs = hip.alloc(cols).unwrap();
-    hip.quantize_q8_k(&x, &qd, &qs, cols).unwrap();
-    let y1 = strata_hip::f32_buffer(&hip, ntok * rows).unwrap();
-    let y2 = strata_hip::f32_buffer(&hip, ntok * rows).unwrap();
-    for (name, host) in [("host", true), ("device", false)] {
-        let w1 = if host {
-            hip.buffer_host(&data[..per * ne]).unwrap()
-        } else {
-            hip.buffer(&data[..per * ne]).unwrap()
-        };
-        let w2 = if host {
-            hip.buffer_host(&data[per * ne..]).unwrap()
-        } else {
-            hip.buffer(&data[per * ne..]).unwrap()
-        };
-        let sel = RowSel::rows(ntok, 0, 0, rows).with_experts(&ids, 0, 1, per);
-        for r in 0..2 {
-            let t = Instant::now();
-            let n = if r == 0 { 20 } else { reps };
-            for _ in 0..n {
-                hip.matvec_q8k_pair_rows(
-                    kind,
-                    (&w1, &w2),
-                    (&qd, &qs),
-                    (&y1, &y2),
-                    cols,
-                    rows,
-                    (&sel, &sel),
-                )
-                .unwrap();
-            }
-            hip.sync().unwrap();
-            let secs = t.elapsed().as_secs_f64();
-            if r == 1 {
-                let bytes = 2.0 * per as f64 * ntok as f64 * n as f64;
-                println!(
-                    "exact pair {name}: {:.1} us per launch, {:.1} GB/s",
-                    secs / n as f64 * 1e6,
-                    bytes / secs / 1e9
-                );
+    for ntok in [1usize, 2, 4, ntok0] {
+        let ids_host: Vec<i32> = (0..ntok as i32).collect();
+        let ids = hip
+            .buffer(
+                &ids_host
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .unwrap();
+        let x = strata_hip::f32_buffer_of(&hip, &vec![0.5f32; cols]).unwrap();
+        let qd = hip.alloc(cols / 256 * 4).unwrap();
+        let qs = hip.alloc(cols).unwrap();
+        hip.quantize_q8_k(&x, &qd, &qs, cols).unwrap();
+        let y1 = strata_hip::f32_buffer(&hip, ntok * rows).unwrap();
+        let y2 = strata_hip::f32_buffer(&hip, ntok * rows).unwrap();
+        for (name, host) in [("host", true), ("device", false)] {
+            let w1 = if host {
+                hip.buffer_host(&data[..per * ne]).unwrap()
+            } else {
+                hip.buffer(&data[..per * ne]).unwrap()
+            };
+            let w2 = if host {
+                hip.buffer_host(&data[per * ne..]).unwrap()
+            } else {
+                hip.buffer(&data[per * ne..]).unwrap()
+            };
+            let sel = RowSel::rows(ntok, 0, 0, rows).with_experts(&ids, 0, 1, per);
+            for r in 0..2 {
+                let t = Instant::now();
+                let n = if r == 0 { 20 } else { reps };
+                for _ in 0..n {
+                    hip.matvec_q8k_pair_rows(
+                        kind,
+                        (&w1, &w2),
+                        (&qd, &qs),
+                        (&y1, &y2),
+                        cols,
+                        rows,
+                        (&sel, &sel),
+                    )
+                    .unwrap();
+                }
+                hip.sync().unwrap();
+                let secs = t.elapsed().as_secs_f64();
+                if r == 1 {
+                    let bytes = 2.0 * per as f64 * ntok as f64 * n as f64;
+                    println!(
+                        "exact pair {name}: {:.1} us per launch, {:.1} GB/s",
+                        secs / n as f64 * 1e6,
+                        bytes / secs / 1e9
+                    );
+                }
             }
         }
     }

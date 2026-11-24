@@ -419,3 +419,12 @@ opens the gate. Text identical on both prompts, synthetic tests pass, but conver
 with the gate off. So the ~37 us of device idle between the router and the expert kernels is not the launch latency of the
 chain (it was queued in advance and nothing improved); what is left in that window is the publish kernel, the host's wake-up and
 the dependency itself. The remaining distance to upstream's plain decode (42.2 against 44-45) is not in this part of the step.
+
+**Checks that closed the kernel side.** (1) `exact_pair_kernel_host_and_device_bandwidth` (hand-run) with 1, 2, 4 and 10 routed
+experts: pinned-host reads run at 22.5 / 24.1 / 26.3 / 27.3 GB/s (the link's 28.7), so the expert kernels are link-bound at every
+count and a layer with only 1-2 host-resident experts is not memory-level-parallelism-starved; device reads reach 85-277 GB/s,
+growing with size (launch-bound at one expert). The fast table-less `mmvq_ids` kernel reads device memory at 172 GB/s, no better.
+(2) Prompt-lookup drafting (`--lookup-draft 2`/`4`) on the converged tier: 41.3 / 40.9 tok/s mean against 42.1, and it changes
+one prompt's text (the speculative-window rounding, as before). (3) The CPU pool cannot win at this hit rate: one expert takes
+about 79 us on 16 threads against about 46 us of link time for the same bytes. What remains against upstream's plain decode is its
+CPU pool with faster kernels, its slightly higher hit rate (0.83-0.89 on its own prompts), and its fused step.
