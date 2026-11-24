@@ -19,16 +19,16 @@ computed any way that is exact; the cross-block float order stays the scalar one
 
 ## Results (GB/s of weight bytes, one thread, hot rows)
 
-| Type (pack use) | Before | After step 1 | ggml |
+| Type (pack use) | Before | Now | ggml |
 |---|---|---|---|
 | IQ2_S (gate/up, 54 layers) | 2.62 | 5.20 | 5.90 |
 | IQ3_XXS (gate/up, 17) | 2.17 | 4.45 | 5.08 |
 | IQ2_XXS (gate/up, 11) | 1.78 | 3.60 | 4.74 |
 | IQ3_S (gate/up, 10) | 2.59 | 4.05 | 4.60 |
 | IQ1_M (gate/up, 3) | 1.27 | | 4.08 |
-| IQ4_NL (down, 39) | 7.15 | | 12.67 |
-| IQ4_XS (1) | 7.10 | | 16.93 |
-| Q2_0 (down, 57) | 2.80 | | 2.16 |
+| IQ4_NL (down, 39) | 7.15 | 11.2 | 12.67 |
+| IQ4_XS (1) | 7.10 | 10.0-10.6 | 16.93 |
+| Q2_0 (down, 57) | 2.80 | 3.99 | 2.16 |
 
 Step 1 (IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S; `strata-gguf/src/simd.rs`): after ggml's AVX2 kernels (MIT), one i32
 accumulator pair per block fed by `madd` of the scaled pair sums and a single horizontal sum per block, instead of two
@@ -41,4 +41,14 @@ Tried and dropped: a branchless f16 conversion (slower: IQ4_XS 7.3 -> 4.1 GB/s t
 an F16C block driver (IQ2_S 5.25 -> 4.87); a closure per group inside the `target_feature` function (not inlined: IQ2_S
 4.4 -> 1.9; written as `#[inline]` target-feature functions instead).
 
-Not yet done: IQ4_NL, IQ4_XS, IQ1_M, Q2_0; the multithreaded expert matvec and the engine-level effect.
+Step 2 (IQ4_NL, IQ4_XS, Q2_0): the scalar float work per 32-value block was the cost, not the integer part (a
+four-block IQ4_NL integer kernel alone was slower, 7.15 -> 6.52). Now four blocks (Q8_0 types) or one block's eight
+sub-blocks (IQ4_XS) at a time: exact integer sums through one `hadd` tree (`hsum4`), the products `d_w * d_a * s` as
+4- or 8-lane multiplies (IEEE multiplies and the i32 -> f32 conversion are lane-wise identical to the scalar ones, F16C
+for the four block scales), and only the final `sumf +=` chain in scalar order (the `0.0 +` start of Q2_0's `sumi` kept,
+so a `-0.0` product rounds as in the scalar loop). IQ4 values through `maddubs(|y|, sign(x, y))` (exact: `|x| <= 127`).
+Q2_0's 2-bit fields are unpacked with one `srlv_epi32` per half and the activations transposed 4x4 inside each lane to
+match. SIMD now needs F16C as well (every AVX2 CPU has it). IQ4_XS stays at 10-10.6 against ggml's 16.9: its eight
+in-order adds per block are a floor of the bit-identity contract, and it is one layer of one pack.
+
+Not yet done: IQ1_M; the multithreaded expert matvec and the engine-level effect.

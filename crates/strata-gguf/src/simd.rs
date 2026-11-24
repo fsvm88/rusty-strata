@@ -28,8 +28,10 @@ fn disabled_by_env() -> bool {
 
 #[cfg(target_arch = "x86_64")]
 fn cpu_has_avx2() -> bool {
-    // every AVX2 x86-64 CPU has FMA; the llama-order Q8_0 kernel needs it
-    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    // every AVX2 x86-64 CPU has FMA and F16C; the llama-order Q8_0 kernel needs FMA, the four-block drivers F16C
+    std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+        && std::is_x86_feature_detected!("f16c")
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -65,7 +67,8 @@ pub(crate) fn vec_dot_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Op
         if !enabled() {
             return None;
         }
-        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2, the only feature `dispatch_q8_0` requires.
+        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2, FMA and F16C, the features `dispatch_q8_0`
+        // requires.
         unsafe { x86::dispatch_q8_0(ty, row, d, qs) }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -109,9 +112,8 @@ mod x86 {
     };
     use crate::vecdot::{
         iq1_m_dot_with, iq2_s_dot_with, iq2_xs_dot_with, iq2_xxs_dot_with, iq3_s_dot_with,
-        iq3_xxs_dot_with, iq4_xs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with,
-        pq2_0_q8_k_with, q2_0_dot_with, q2_k_dot_with, q8_0_dot_with, q8_0_x4_dot_with,
-        q8_1_style_dot_with, unpack_scales_mins,
+        iq3_xxs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with, pq2_0_q8_k_with,
+        q2_k_dot_with, q8_0_dot_with, q8_0_x4_dot_with, q8_1_style_dot_with, unpack_scales_mins,
     };
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
@@ -124,7 +126,7 @@ mod x86 {
             GgmlType::Q4K => k_dot_with(row, d, qs, 144, |b, q8| k_block(b, q8, false)),
             GgmlType::Q5K => k_dot_with(row, d, qs, 176, |b, q8| k_block(b, q8, true)),
             GgmlType::Q6K => lanes_dot_with(row, d, qs, 210, 208, |b, q8| q6_block(b, q8)),
-            GgmlType::Iq4Xs => iq4_xs_dot_with(row, d, qs, |q4, q8| iq4_xs_sums(q4, q8)),
+            GgmlType::Iq4Xs => iq4_xs_row(row, d, qs),
             GgmlType::Iq2Xxs => iq2_xxs_dot_with(row, d, qs, |b, q8| iq2_xxs_bsum(b, q8)),
             GgmlType::Iq3Xxs => iq3_xxs_dot_with(row, d, qs, |b, q8| iq3_xxs_bsum(b, q8)),
             GgmlType::Iq2Xs => iq2_xs_dot_with(row, d, qs, |b, q8| iq2_xs_bsum(b, q8)),
@@ -137,11 +139,11 @@ mod x86 {
     }
 
     /// Entry point for the Q8_0-activation types: only called after `enabled()` confirmed AVX2.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) fn dispatch_q8_0(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
         Some(match ty {
             GgmlType::Q8_0 => q8_0_llama(row, d, qs),
-            GgmlType::Iq4Nl => q8_0_dot_with(row, d, qs, 18, |b, q8| iq4_nl_sum(b, q8)),
+            GgmlType::Iq4Nl => iq4_nl_row(row, d, qs),
             GgmlType::Q4_0 => q8_0_dot_with(row, d, qs, 18, |b, q8| q4_0_sum_avx(b, q8)),
             GgmlType::Q5_0 => q8_0_dot_with(row, d, qs, 22, |b, q8| q5_0_sum_avx(b, q8)),
             GgmlType::Q4_1 => {
@@ -150,7 +152,7 @@ mod x86 {
             GgmlType::Q5_1 => {
                 q8_1_style_dot_with(row, d, qs, 24, |b, q8, bb| q8_1_sums_avx(b, q8, bb))
             }
-            GgmlType::Q2_0 => q2_0_dot_with(row, d, qs, |b, q8| q2_0_sums(b, q8)),
+            GgmlType::Q2_0 => q2_0_row(row, d, qs),
             GgmlType::Pq2_0 => q8_0_x4_dot_with::<34>(row, d, qs, 0, |b, q8| pq2_0_sums(b, q8)),
             GgmlType::Ptq1_0 => q8_0_x4_dot_with::<28>(row, d, qs, 26, |b, q8| ptq1_0_sums(b, q8)),
             GgmlType::Mxfp4 => mxfp4_dot_with(row, d, qs, |b, q8| mxfp4_sum(b, q8)),
@@ -361,28 +363,6 @@ mod x86 {
         out
     }
 
-    /// IQ4_XS: the eight 16-value half-groups `kk` (`q4[kk*16..]`, `q8[kk*32..]`), each `sum_j y[j]*kv[lo_j] +
-    /// y[j+16]*kv[hi_j]` with `kv` the IQ4_NL table, computed with `pshufb` lookups (exact i32).
-    #[target_feature(enable = "avx2")]
-    fn iq4_xs_sums(q4: &[u8], q8: &[i8]) -> [i32; 8] {
-        let table = load16_i8(&KVALUES_IQ4NL);
-        let m4 = _mm_set1_epi8(0x0F);
-        let mut out = [0i32; 8];
-        for (kk, o) in out.iter_mut().enumerate() {
-            let q = load16_u8(&q4[kk * 16..]);
-            let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, m4));
-            let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), m4));
-            let y_lo = _mm256_cvtepi8_epi16(load16_i8(&q8[kk * 32..]));
-            let y_hi = _mm256_cvtepi8_epi16(load16_i8(&q8[kk * 32 + 16..]));
-            let s = _mm256_add_epi32(
-                _mm256_madd_epi16(y_lo, _mm256_cvtepi8_epi16(lo)),
-                _mm256_madd_epi16(y_hi, _mm256_cvtepi8_epi16(hi)),
-            );
-            *o = hsum(s);
-        }
-        out
-    }
-
     /// Sum of the four i32 lanes of a 128-bit vector.
     #[target_feature(enable = "avx2")]
     fn hsum128(v: __m128i) -> i32 {
@@ -523,6 +503,277 @@ mod x86 {
         r = _mm_add_ps(r, _mm_movehl_ps(r, r));
         r = _mm_add_ss(r, _mm_movehdup_ps(r));
         _mm_cvtss_f32(r)
+    }
+
+    /// The four i32 lane sums of `v[0..4]` as one vector (`[sum v0, sum v1, sum v2, sum v3]`): one `hadd` tree for four
+    /// blocks instead of four horizontal sums.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hsum4(v: [__m256i; 4]) -> __m128i {
+        let a = _mm256_hadd_epi32(v[0], v[1]);
+        let b = _mm256_hadd_epi32(v[2], v[3]);
+        let c = _mm256_hadd_epi32(a, b);
+        _mm_add_epi32(_mm256_castsi256_si128(c), _mm256_extracti128_si256::<1>(c))
+    }
+
+    /// The 32 signed IQ4_NL weights of one block, low nibbles in bytes 0..16, high nibbles in 16..32.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn iq4_nl_values(b: &[u8]) -> __m256i {
+        iq4_values16(&b[2..18])
+    }
+
+    /// `sum(x * y)` over 32 lanes as i32x8, exact for every `y` (`-128` included) and `|x| <= 127`: `maddubs` of `|y|`
+    /// (as u8) with `x` carrying `y`'s sign (`-x` fits in i8 because `x != -128`); each pair is at most 2 * 128 * 127.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn dot32_signed(x: __m256i, y: __m256i) -> __m256i {
+        _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(y), _mm256_sign_epi8(x, y)),
+            _mm256_set1_epi16(1),
+        )
+    }
+
+    /// `f16(w[k]) * d[k] * (s[k] as f32)` for four blocks, each product rounded exactly as the scalar
+    /// `dall * sum as f32` (`dall = f16 * d`): IEEE multiplies and the i32 -> f32 conversion are the same in SIMD.
+    /// F16C quiets a signalling-NaN scale where the software conversion keeps it, but the multiply by `d` that
+    /// follows quiets it in the scalar path too, so the products' bits are equal.
+    #[target_feature(enable = "avx2,f16c")]
+    #[inline]
+    fn block_products(w: [u16; 4], d: &[f32], s: __m128i) -> [f32; 4] {
+        let wh = _mm_set_epi16(
+            0,
+            0,
+            0,
+            0,
+            w[3] as i16,
+            w[2] as i16,
+            w[1] as i16,
+            w[0] as i16,
+        );
+        let dv = _mm_setr_ps(d[0], d[1], d[2], d[3]);
+        let dall = _mm_mul_ps(_mm_cvtph_ps(wh), dv);
+        let p = _mm_mul_ps(dall, _mm_cvtepi32_ps(s));
+        let mut out = [0f32; 4];
+        // SAFETY: `out` is a live 16-byte array; an unaligned store needs no further alignment.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), p) };
+        out
+    }
+
+    /// `sumf + p[0] + p[1] + p[2] + p[3]`, left to right: the scalar loop's order.
+    #[inline]
+    fn add4_in_order(sumf: f32, p: [f32; 4]) -> f32 {
+        (((sumf + p[0]) + p[1]) + p[2]) + p[3]
+    }
+
+    /// The 32 signed IQ4 weights of 16 nibble bytes (low nibbles first), as IQ4_NL and each IQ4_XS sub-block store them.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn iq4_values16(q4: &[u8]) -> __m256i {
+        let table = load16_i8(&KVALUES_IQ4NL);
+        let q = load16_u8(q4);
+        let m4 = _mm_set1_epi8(0x0F);
+        let lo = _mm_shuffle_epi8(table, _mm_and_si128(q, m4));
+        let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16::<4>(q), m4));
+        _mm256_set_m128i(hi, lo)
+    }
+
+    /// Sub-block `k` of an IQ4_XS block `b` against its 32 activations: exact i32x8 partial sums.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn iq4_sub(b: &[u8], q8: &[i8], k: usize) -> __m256i {
+        dot32_signed(iq4_values16(&b[8 + 16 * k..]), load32_i8(&q8[32 * k..]))
+    }
+
+    /// IQ4_XS row against Q8_K, bit-identical to `vecdot::iq4_xs_dot_with`: the eight exact sub-block sums of a block
+    /// through two `hsum4` trees, the eight products `(d4d8 * (ls - 32) as f32) * s as f32` in one 8-lane multiply
+    /// chain (the scalar's operand order), then the adds in sub-block order.
+    #[target_feature(enable = "avx2")]
+    fn iq4_xs_row(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+        let mut sumf = 0f32;
+        for (i, b) in row.as_chunks::<136>().0.iter().enumerate() {
+            let d4d8 = crate::f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+            let h = u16::from_le_bytes([b[2], b[3]]);
+            let q8 = &qs[256 * i..256 * (i + 1)];
+            let lo = hsum4([
+                iq4_sub(b, q8, 0),
+                iq4_sub(b, q8, 1),
+                iq4_sub(b, q8, 2),
+                iq4_sub(b, q8, 3),
+            ]);
+            let hi = hsum4([
+                iq4_sub(b, q8, 4),
+                iq4_sub(b, q8, 5),
+                iq4_sub(b, q8, 6),
+                iq4_sub(b, q8, 7),
+            ]);
+            let sums = _mm256_set_m128i(hi, lo);
+            // ls[k] - 32: low nibble of scale byte k / 2 (k even) or its high nibble (k odd), with bits 2k, 2k + 1
+            // of `h` as bits 4 and 5
+            let sl = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let h = u32::from(h);
+            let ls = |k: u32| -> i32 {
+                let nib = (sl >> (4 * k)) & 0xF;
+                (nib | (((h >> (2 * k)) & 3) << 4)) as i32 - 32
+            };
+            let lsv = _mm256_setr_epi32(ls(0), ls(1), ls(2), ls(3), ls(4), ls(5), ls(6), ls(7));
+            let p = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_set1_ps(d4d8), _mm256_cvtepi32_ps(lsv)),
+                _mm256_cvtepi32_ps(sums),
+            );
+            let mut out = [0f32; 8];
+            // SAFETY: `out` is a live 32-byte array; an unaligned store needs no further alignment.
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr(), p) };
+            for v in out {
+                sumf += v;
+            }
+        }
+        sumf
+    }
+
+    /// `sum((field - 1) * y)` over one 32-value half of a Q2_0 block (`w` = its 8 code bytes, weight `j` in bits
+    /// `2 * (j % 4)` of byte `j / 4`) as i32x8 partial sums, exact. Each 128-bit lane holds four code bytes repeated in
+    /// its four 32-bit slots, shifted by 0, 2, 4, 6 (`srlv`), so lane byte `4p + c` is weight `4c + p` of that lane;
+    /// the activations are transposed the same way inside each lane (`pshufb`), which pairs every weight with its own
+    /// activation.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn q2_0_half(w: u64, y: __m256i) -> __m256i {
+        let (lo, hi) = (w as u32 as i32, (w >> 32) as u32 as i32);
+        let rep = _mm256_setr_epi32(lo, lo, lo, lo, hi, hi, hi, hi);
+        let f = _mm256_and_si256(
+            _mm256_srlv_epi32(rep, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)),
+            _mm256_set1_epi8(3),
+        );
+        let x = _mm256_sub_epi8(f, _mm256_set1_epi8(1));
+        let t = _mm256_setr_epi8(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6,
+            10, 14, 3, 7, 11, 15,
+        );
+        dot32_signed(x, _mm256_shuffle_epi8(y, t))
+    }
+
+    /// Half `k` of Q2_0 block `blk` in `row` against its activations.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn q2_0_at(row: &[u8], qs: &[i8], blk: usize, k: usize) -> __m256i {
+        q2_0_half(
+            u64_at(row, 18 * blk + 2 + 8 * k),
+            load32_i8(&qs[64 * blk + 32 * k..]),
+        )
+    }
+
+    /// `f16(w[k]) * v[k]` for four lanes, each the scalar product's bits (`d0 * sumi`). F16C quiets a signalling-NaN
+    /// scale where the software conversion keeps it; the product is NaN either way and the multiply quiets the scalar
+    /// one too, so the bits agree.
+    #[target_feature(enable = "avx2,f16c")]
+    #[inline]
+    fn scaled_by_f16(w: [u16; 4], v: __m128) -> [f32; 4] {
+        let wh = _mm_set_epi16(
+            0,
+            0,
+            0,
+            0,
+            w[3] as i16,
+            w[2] as i16,
+            w[1] as i16,
+            w[0] as i16,
+        );
+        let p = _mm_mul_ps(_mm_cvtph_ps(wh), v);
+        let mut out = [0f32; 4];
+        // SAFETY: `out` is a live 16-byte array; an unaligned store needs no further alignment.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), p) };
+        out
+    }
+
+    /// Q2_0 row against Q8_0, bit-identical to `vecdot::q2_0_dot_with`: four blocks per step, their eight exact half
+    /// sums through two `hsum4` trees, the products `d[2i + k] * s` in one 8-lane multiply, then per block the scalar
+    /// order (`0 + p0`, `+ p1`, then `sumf += d0 * sumi`).
+    #[target_feature(enable = "avx2,f16c")]
+    fn q2_0_row(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+        let blocks = row.len() / 18;
+        let mut sumf = 0f32;
+        let mut i = 0;
+        while i + 4 <= blocks {
+            // first halves of the four blocks, then second halves
+            let s0 = hsum4([
+                q2_0_at(row, qs, i, 0),
+                q2_0_at(row, qs, i + 1, 0),
+                q2_0_at(row, qs, i + 2, 0),
+                q2_0_at(row, qs, i + 3, 0),
+            ]);
+            let s1 = hsum4([
+                q2_0_at(row, qs, i, 1),
+                q2_0_at(row, qs, i + 1, 1),
+                q2_0_at(row, qs, i + 2, 1),
+                q2_0_at(row, qs, i + 3, 1),
+            ]);
+            let dv = &d[2 * i..2 * i + 8];
+            let p0 = _mm_mul_ps(_mm_setr_ps(dv[0], dv[2], dv[4], dv[6]), _mm_cvtepi32_ps(s0));
+            let p1 = _mm_mul_ps(_mm_setr_ps(dv[1], dv[3], dv[5], dv[7]), _mm_cvtepi32_ps(s1));
+            // `let mut sumi = 0.0; sumi += p0; sumi += p1;` lane by lane (the `0.0 +` keeps a `-0.0` product's sign
+            // as the scalar loop does)
+            let sumi = _mm_add_ps(_mm_add_ps(_mm_setzero_ps(), p0), p1);
+            let w: [u16; 4] = [
+                u16::from_le_bytes([row[18 * i], row[18 * i + 1]]),
+                u16::from_le_bytes([row[18 * (i + 1)], row[18 * (i + 1) + 1]]),
+                u16::from_le_bytes([row[18 * (i + 2)], row[18 * (i + 2) + 1]]),
+                u16::from_le_bytes([row[18 * (i + 3)], row[18 * (i + 3) + 1]]),
+            ];
+            sumf = add4_in_order(sumf, scaled_by_f16(w, sumi));
+            i += 4;
+        }
+        // the tail blocks continue the same accumulator, as the scalar loop does
+        while i < blocks {
+            let blk = &row[18 * i..18 * (i + 1)];
+            let d0 = crate::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let s = q2_0_sums(blk, &qs[64 * i..64 * (i + 1)]);
+            let mut sumi = 0f32;
+            for k in 0..2 {
+                sumi += d[2 * i + k] * s[k] as f32;
+            }
+            sumf += d0 * sumi;
+            i += 1;
+        }
+        sumf
+    }
+
+    /// IQ4_NL row against Q8_0 activations, bit-identical to `vecdot::q8_0_dot_with` with `iq4_nl_sum`: the exact
+    /// integer sums of four blocks at a time, then the scalar float combination in block order.
+    #[target_feature(enable = "avx2,f16c")]
+    fn iq4_nl_row(row: &[u8], d: &[f32], qs: &[i8]) -> f32 {
+        let blocks = row.len() / 18;
+        let mut sumf = 0f32;
+        let mut i = 0;
+        while i + 4 <= blocks {
+            let v: [__m256i; 4] = [
+                dot32_signed(iq4_nl_values(&row[18 * i..]), load32_i8(&qs[32 * i..])),
+                dot32_signed(
+                    iq4_nl_values(&row[18 * (i + 1)..]),
+                    load32_i8(&qs[32 * (i + 1)..]),
+                ),
+                dot32_signed(
+                    iq4_nl_values(&row[18 * (i + 2)..]),
+                    load32_i8(&qs[32 * (i + 2)..]),
+                ),
+                dot32_signed(
+                    iq4_nl_values(&row[18 * (i + 3)..]),
+                    load32_i8(&qs[32 * (i + 3)..]),
+                ),
+            ];
+            let scales: [u16; 4] = std::array::from_fn(|k| {
+                u16::from_le_bytes([row[18 * (i + k)], row[18 * (i + k) + 1]])
+            });
+            sumf = add4_in_order(sumf, block_products(scales, &d[i..i + 4], hsum4(v)));
+            i += 4;
+        }
+        while i < blocks {
+            let b = &row[18 * i..18 * (i + 1)];
+            let dall = crate::f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * d[i];
+            sumf += dall * iq4_nl_sum(b, &qs[32 * i..32 * (i + 1)]) as f32;
+            i += 1;
+        }
+        sumf
     }
 
     /// Exact integer sum of one IQ4_NL block: nibbles mapped through the IQ4_NL table with `pshufb`.
@@ -943,7 +1194,11 @@ mod x86 {
             |k: u64| IQ3S_GRID[(((q >> (8 * k)) & 0xFF) | (((h >> k) & 1) << 8)) as usize] as i32;
         let grid = _mm256_set_epi32(gw(7), gw(6), gw(5), gw(4), gw(3), gw(2), gw(1), gw(0));
         let sbyte = b[106 + ib / 2];
-        let nib = if ib.is_multiple_of(2) { sbyte & 0xF } else { sbyte >> 4 };
+        let nib = if ib.is_multiple_of(2) {
+            sbyte & 0xF
+        } else {
+            sbyte >> 4
+        };
         let sc = _mm256_set1_epi16(2 * i16::from(nib) + 1);
         let sg = u32::from_le_bytes(b[74 + 4 * ib..78 + 4 * ib].try_into().unwrap_or([0; 4]));
         grid_group_v(grid, sign_mask(sg), &q8[32 * ib..], sc)
