@@ -51,4 +51,25 @@ Q2_0's 2-bit fields are unpacked with one `srlv_epi32` per half and the activati
 match. SIMD now needs F16C as well (every AVX2 CPU has it). IQ4_XS stays at 10-10.6 against ggml's 16.9: its eight
 in-order adds per block are a floor of the bit-identity contract, and it is one layer of one pack.
 
-Not yet done: IQ1_M; the multithreaded expert matvec and the engine-level effect.
+Also tried: the four-block float driver for the grid i-quants (one `hadd` tree and lane-wise products per four
+256-value blocks): a wash (IQ2_S 5.2 -> 5.0, IQ3_XXS 4.45 -> 4.56), reverted; their float part is one per 256 values.
+
+Not yet done: IQ1_M (3 layers of one pack).
+
+## Whole experts on 16 threads (the CPU-pool question)
+
+`cargo run --release -p strata-engine --example expert_cpu_bench -- <pack.gguf> [layer]`: one token through `k` routed
+experts of one layer (gate, up, SiLU * up, down), rayon tasks of 80 rows, pages warm, "cold" = distinct experts each
+repetition (bytes from RAM). Each task re-quantises the activation, so this overstates the cost slightly.
+
+| Layer 10 | 1 expert | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| IQ3_S pack (IQ2_S gate/up, Q2_0 down, 1.44 MiB) | 79 us (19 GB/s) | 139 us (22) | 216 us (28) | 373 us (32) | 680 us (36) |
+| IQ2_XS pack (IQ2_XXS gate/up, Q2_0 down, 1.25 MiB) | 78 us (17) | 135 us (19) | 222 us (24) | 369 us (28) | 640 us (33) |
+
+Before the kernel work the same expert took about 560 us on one thread and 16 experts 1,140 us
+(`upstream-speed-gap.md`). The GPU reads a host expert over PCIe 4.0 at no more than about 26 GB/s in practice, so the
+CPU is now in the same range: a pool that computes part of each layer's host-resident experts while the GPU reads the
+rest could cut the host-expert time that dominates warm decode (about 356 host lookups, roughly 390 MB, per IQ2_XS
+token). Both read the same DRAM (dual-channel DDR4, about 45-50 GB/s), so the combined rate is bounded by it; that is
+an estimate until measured.
