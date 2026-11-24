@@ -149,6 +149,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 turns off two launch fusions of the one-token `qwen4exp` HIP step (host expert cache, no CPU pool): the decode FFN input's Q8_1 and Q8_K rows from one launch (`Hip::quantize_triple`), and the shared expert's gated add inside the routed combine (`Hip::combine_pairs_gate`). Both give the same bytes as the separate launches (tests in `tests/quantize_triple_hip.rs`). About +1.1% decode together (interleaved pairs, `research/upstream-speed-gap.md`).",
     },
     EnvVar {
+        name: "STRATA_WINDOW_SEQ",
+        default: "8",
+        doc: "The longest speculative verify window (tokens) whose routed experts run token by token through the one-token expert path (`qwen4exp` HIP, the fused pair launch, SwiGLU quantisation, down and combine of plain decode) instead of the grouped tile kernels (ADR 0034). Each token's expert output is the bytes plain decode makes; 0 keeps the grouped kernels for every window. See `research/upstream-speed-gap.md` (MTP on the converged build).",
+    },
+    EnvVar {
         name: "STRATA_HOST_EXPERT_PREFETCH",
         default: "off",
         doc: "1 turns on the Q5 prefetch: each layer stages the next layer's predicted experts (the previous token's routing) while the current layer's device work runs. Off by default because the real-pack A/B was a wash: the prediction is recent enough that the LRU still holds it, so it staged no cold expert. Only applies when the host LRU expert cache is on.",

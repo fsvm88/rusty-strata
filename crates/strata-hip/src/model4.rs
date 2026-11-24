@@ -968,6 +968,10 @@ impl<'a> HipQwen4<'a> {
             prefetch: vec![Vec::new(); h.n_layer],
             cpu_inflight: None,
             cpu_gen: 0,
+            window_seq: std::env::var("STRATA_WINDOW_SEQ")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(8),
             fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
             cpu_experts: crate::cpu_pool::from_env(),
             dump: None,
@@ -1863,6 +1867,9 @@ pub struct HipQwen4<'a> {
     /// The CPU pool's job in flight; first, so it drops (and waits for the worker) before the data it reads.
     cpu_inflight: Option<crate::cpu_pool::Inflight>,
     cpu_gen: u32,
+    /// Verify windows of up to this many tokens run their routed experts token by token through the one-token path
+    /// (`STRATA_WINDOW_SEQ`, 0 = the grouped kernels).
+    window_seq: usize,
     /// One launch for the decode FFN input quantisations (`STRATA_FUSE_QUANT`, on unless `0`).
     fuse_quant: bool,
     cpu: Qwen4Exp<'a>,
@@ -2045,6 +2052,11 @@ impl HipQwen4<'_> {
     /// Sets the experts per layer the CPU pool may take (what `STRATA_CPU_EXPERTS` sets at load; 0 is off).
     pub fn set_cpu_experts(&mut self, k: usize) {
         self.cpu_experts = k.min(64);
+    }
+
+    /// Sets the longest verify window run token by token (what `STRATA_WINDOW_SEQ` sets at load; 0 is the grouped kernels).
+    pub fn set_window_seq(&mut self, n: usize) {
+        self.window_seq = n;
     }
 
     /// The CPU pool jobs started so far (wrapping; 0 when the pool never ran).
@@ -2399,6 +2411,11 @@ struct Chunk4 {
     gtiles: Buffer,
     n_gtiles: Buffer,
     q81x: Buffer,
+    /// One window token's routing, input and FFN sum, for the window's per-token expert path.
+    ids1: Buffer,
+    wts1: Buffer,
+    x1: Buffer,
+    ffn1: Buffer,
     q81a: Buffer,
 }
 
@@ -2499,6 +2516,10 @@ impl Chunk4 {
             )))?,
             n_gtiles: hip.alloc(4)?,
             q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
+            ids1: hip.alloc(4 * s.used)?,
+            wts1: hip.alloc(4 * s.used)?,
+            x1: f(s.e)?,
+            ffn1: f(s.e)?,
             q81a: hip.alloc(Hip::q8_1_rows_bytes(
                 n_ff_exp.next_multiple_of(32),
                 (s.used * cap).max(1),
@@ -2686,6 +2707,48 @@ fn dump_pairs(
 }
 
 /// The hyper-connection read of `n` token rows (see [`hc_mix`]).
+/// A verify window's routed experts, token by token through the one-token path (the pair launch for gate and up, the fused SwiGLU
+/// quantisation, the down matrices, the weighted combine): each token's row is the bytes the plain decode step makes for it, and the
+/// window pays the single-token kernels instead of the grouped tile kernels (ADR 0034), which at two to four tokens cost far
+/// more than the single-token launches they replace.
+fn window_experts_seq(
+    hip: &Hip,
+    moe: &Moe35,
+    c: &Chunk4,
+    s: &Shape4,
+    hp: &Hp4,
+    n: usize,
+) -> Result<(), HipError> {
+    for t in 0..n {
+        hip.copy_range(&c.ids, t * s.used, &c.ids1, s.used)?;
+        hip.copy_range(&c.wts, t * s.used, &c.wts1, s.used)?;
+        hip.copy_range(&c.hc_cur, t * s.e, &c.x1, s.e)?;
+        hip.quantize_q8_k(&c.x1, &c.q8k_d, &c.q8k_s, s.e)?;
+        moe.gate.matvec_slots_pair(
+            &moe.up,
+            hip,
+            &c.ids1,
+            (&c.q8k_d, &c.q8k_s),
+            &c.pgate,
+            &c.pup,
+            s.used,
+        )?;
+        hip.silu_mul_quant(&c.pgate, &c.pup, s.used * hp.n_ff, &c.q8b_d, &c.q8b_s)?;
+        moe.down.matvec_rows_pre(
+            hip,
+            Some((&c.ids1, 0, 1)),
+            &c.pgate,
+            Some((&c.q8b_d, &c.q8b_s)),
+            None,
+            &c.pout,
+            s.used,
+        )?;
+        hip.combine_pairs(&c.ffn1, &c.pout, &c.wts1, s.used, s.e, 1)?;
+        hip.copy_at(&c.ffn1, &c.ffn, t * s.e, s.e)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hc_mix_rows(
     hip: &Hip,
@@ -3540,7 +3603,22 @@ impl HipQwen4<'_> {
                 Some((cids, _, _)) => (&c.ids_g, &c.wts_g, s.used - cids.len()),
                 None => (&c.ids, &c.wts, s.used),
             };
-            if n > 1 && c.grouped {
+            let win_seq = n > 1
+                && n <= self.window_seq
+                && s.used <= CHUNK_ROWS
+                && cpu.is_none()
+                && self.dump.is_none()
+                && self.emu_tau.is_none()
+                && s.e.is_multiple_of(256)
+                && moe.gate.wants_q8_k()
+                && moe.up.wants_q8_k()
+                && moe.gate.pairs_with(&moe.up)
+                && moe.down.wants_q8_0()
+                && hp.n_ff.is_multiple_of(8)
+                && (s.used * hp.n_ff).is_multiple_of(32);
+            if win_seq {
+                window_experts_seq(hip, moe, c, s, hp, n)?;
+            } else if n > 1 && c.grouped {
                 // a prompt chunk or a verify window (ADR 0034): the pairs sorted by expert and cut into tiles, each
                 // weight part decoded once per tile, so one expert read serves several tokens
                 let np = n * s.used;

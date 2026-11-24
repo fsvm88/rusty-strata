@@ -60,3 +60,29 @@ fn a_device_rollback_point_restores_the_recurrent_state_bit_for_bit() {
         .collect();
     assert_eq!(third, reference, "a second rollback to the same point");
 }
+
+#[test]
+fn a_window_through_the_per_token_expert_path_equals_the_token_by_token_logits() {
+    if !hip_enabled_for(
+        "a_window_through_the_per_token_expert_path_equals_the_token_by_token_logits",
+    ) {
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
+    let mask = vec![true; n_layer];
+    let load =
+        || HipQwen4::load_split(Hip::open().expect("HIP opens"), &set, CTX, &mask).expect("load");
+    let mut single = load();
+    single.prefill(&PREFIX).expect("prefill");
+    let want: Vec<u32> = REPLAY
+        .iter()
+        .flat_map(|&t| bits(&single.forward(t).expect("forward")))
+        .collect();
+    for seq in [0usize, 4] {
+        let mut m = load();
+        m.set_window_seq(seq);
+        m.prefill(&PREFIX).expect("prefill");
+        let (rows, _) = m.window_residual(&REPLAY).expect("window");
+        assert_eq!(bits(&rows), want, "window_seq {seq}");
+    }
+}

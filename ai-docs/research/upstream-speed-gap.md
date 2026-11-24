@@ -569,3 +569,13 @@ The head (`mtp.rs`: embedding and hidden projections, three hyper-connection mix
 a shared expert, the draft-vocab head) is one attention layer of the main architecture plus the projections, so a device port can reuse the
 HIP layer kernels; it is a new subsystem of about the size of the layer code and is not started. Order of work if it is: the n > 1
 expert path first (a window then costs about 1.4 plain tokens for two), then the head.
+
+**Cheaper windows, first step: the per-token expert path for verify windows (`STRATA_WINDOW_SEQ`, default 8).** For a window of 2 to 8
+tokens each token's routed experts now run through plain decode's fused one-token path (pair launch, fused SwiGLU quantisation, down,
+combine; ids, weights and input copied into one-row scratch) instead of the grouped tile kernels. Bit-identical to the token-by-token
+logits (`a_window_through_the_per_token_expert_path_equals_the_token_by_token_logits`, with and without it). Three interleaved pairs, MTP
+`--lookup-draft 3 --spec-min-p 0.8` on the converged tier: **27.18 / 27.23 / 27.75 tok/s against 26.68 / 26.70 / 21.50 (the last disturbed)**, window cost
+per token 18 ms against 19 ms, text identical. A real but small gain: a window still costs about 47 ms for 2.6 tokens, so about 15 ms per extra
+token remains outside the expert launches (the n > 1 attention, DeltaNet, hyper-connection and head paths are the unfused row kernels;
+the rest of the step runs the fused one-token kernels), and the CPU draft head is still 22 ms a round. Next in that order: the
+fused one-token kernels for the other n > 1 stages, then the head.
