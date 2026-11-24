@@ -14,8 +14,9 @@ use strata_gguf::GgmlType;
 
 use crate::{Buffer, Hip, HipError, ffi};
 
-/// The largest matrix (in values) the GEMM path dequantises into its scratch: 64 Mi values, 128 MiB of fp16.
-pub(crate) const MAX_ELEMS: usize = 64 << 20;
+/// The largest matrix (in values) the GEMM path dequantises into its scratch: 96 Mi values, 192 MiB of fp16 (a 27B dense
+/// model's FFN matrices are 89 Mi values).
+pub(crate) const MAX_ELEMS: usize = 96 << 20;
 /// The fewest token rows for which the GEMM beats the multi-column native launches.
 pub(crate) const MIN_ROWS: usize = 32;
 

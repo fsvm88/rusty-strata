@@ -961,20 +961,17 @@ impl<'a> HipQwen35<'a> {
                     // the two gate matrices are never folded: they read the raw normed activation (loader-checked float kinds)
                     l.beta.matvec(hip, None, &w.cur, q8, &w.beta_raw)?;
                     l.alpha.matvec(hip, None, &w.cur, q8, &w.alpha_raw)?;
-                    let braw = hip.download_f32(&w.beta_raw, self.hp.n_v_heads)?;
-                    let araw = hip.download_f32(&w.alpha_raw, self.hp.n_v_heads)?;
-                    let dt = hip.download_f32(&l.dt_bias, self.hp.n_v_heads)?;
-                    let aa = hip.download_f32(&l.a, self.hp.n_v_heads)?;
-                    let mut beta = vec![0f32; self.hp.n_v_heads];
-                    let mut g = vec![0f32; self.hp.n_v_heads];
-                    for h in 0..self.hp.n_v_heads {
-                        beta[h] = 1.0 / (1.0 + (-braw[h]).exp());
-                        let x = araw[h] + dt[h];
-                        let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
-                        g[h] = sp * aa[h];
-                    }
-                    hip.upload_f32(&w.beta, &beta)?;
-                    hip.upload_f32(&w.g, &g)?;
+                    // the gates stay on the device (the glibc `exp`/`log` port: bit-identical to the host values)
+                    hip.gdn_gates_rows(
+                        &w.beta_raw,
+                        &w.alpha_raw,
+                        &l.dt_bias,
+                        &l.a,
+                        &w.beta,
+                        &w.g,
+                        self.hp.n_v_heads,
+                        1,
+                    )?;
                     let state = gdns[il].as_ref().expect("GDN layer state");
                     hip.gdn_conv(
                         &state.conv,
@@ -1793,24 +1790,18 @@ impl HipQwen35<'_> {
                     l.beta.matvec_rows(hip, None, &c.cur, q8a, &c.beta_raw, n)?;
                     l.alpha
                         .matvec_rows(hip, None, &c.cur, q8a, &c.alpha_raw, n)?;
-                    // the gates use the host's `exp`/`ln`: one download and one upload per layer per chunk
                     let nv = hp.n_v_heads;
-                    let braw = hip.download_f32(&c.beta_raw, n * nv)?;
-                    let araw = hip.download_f32(&c.alpha_raw, n * nv)?;
-                    let dt = hip.download_f32(&l.dt_bias, nv)?;
-                    let aa = hip.download_f32(&l.a, nv)?;
-                    let (mut beta, mut g) = (vec![0f32; n * nv], vec![0f32; n * nv]);
-                    for r in 0..n {
-                        for h in 0..nv {
-                            let at = r * nv + h;
-                            beta[at] = 1.0 / (1.0 + (-braw[at]).exp());
-                            let xx = araw[at] + dt[h];
-                            let sp = if xx > 20.0 { xx } else { (1.0 + xx.exp()).ln() };
-                            g[at] = sp * aa[h];
-                        }
-                    }
-                    hip.upload_f32(&c.beta, &beta)?;
-                    hip.upload_f32(&c.g, &g)?;
+                    // the gates stay on the device (the glibc `exp`/`log` port: bit-identical to the host values)
+                    hip.gdn_gates_rows(
+                        &c.beta_raw,
+                        &c.alpha_raw,
+                        &l.dt_bias,
+                        &l.a,
+                        &c.beta,
+                        &c.g,
+                        nv,
+                        n,
+                    )?;
                     let state = self.gdn[il].as_ref().expect("GDN layer state");
                     hip.gdn_conv_rows(
                         &state.conv,
