@@ -281,3 +281,29 @@ the window is far cheaper than its tokens.
 Also tried the same night: the dense multi-column kernels in their "upstream layout" (`g_multi_exact = false`, a temporary
 `STRATA_MULTI_UPSTREAM` switch, reverted): window decode 14.3/14.9 -> 14.1/14.9 tok/s, window cost 27 ms per token both ways.
 The layout is not the limit either.
+
+## What upstream's own log says about where its plain decode comes from
+
+From `/var/lib/strata/strata/strata-swift-iq2_xs.log` (their engine on this card) and a per-layer kernel trace of
+our warm decode (`rocprofv3`, IQ2_XS 8k, 8 GiB tier):
+
+- **Same cache size and policy, so not the placement.** Their expert cache is 5,854 slots, 7.85 GiB, "PROFILE, ranked by
+  routing frequency, no eviction", like our tier; they leave 2.8 GiB of VRAM free. Their decode hit rates are 71-84%
+  (hits plus the 5.7-14% "read by the GPU over PCIe"), ours 61-68% (`/metrics` `hit_rate`) on different prompts. Their
+  shipped `expert-profile.bin` is worse than ours on our prompts (tier hit rate 0.43-0.55 against 0.61-0.66, decode 22-32
+  against 27-35 tok/s, same binary), so swapping profiles is not a lever.
+- **Where our token goes.** A warm one-token step is about 23.7 ms wall, 18.6 ms GPU-busy: per layer about 490 us, of which
+  the routed-expert kernels are about 290 us (`k_matvec_q8k_exact_pair` 201 us, `k_matvec_q80act_exact` 89 us, about 8.5 MB
+  of expert bytes at roughly 40 GB/s, so mostly PCIe-bound misses), and the other 25 kernels about 160-200 us (a
+  DeltaNet-layer sequence is gdn l2/delta/norm, three quantises, an IQ4_XS matvec at 22 us, two small Q8_0 matvecs, the
+  `hc` kernels, the router, the f32 matvec at 17 us), with 2-5 us between them.
+- **What upstream does that we do not** (their log): the whole decode token is a device-resident graph ("token graph hit
+  path: 5854 resident experts, decided on the device": routing and the hit test run on the GPU, no per-layer host read-back);
+  verify windows of 1-6 tokens are captured graphs ("strata verify: captured the 4-token window"); misses go to a CPU
+  pool (15 workers) or over PCIe; the MTP head runs on the GPU. Our step reads the routing ids back every layer (the
+  host stages host-cache misses and queues the launches), and every host gap costs about 10 ms of the next step (above).
+- **Reading.** The remaining plain-decode gap (37 against 48-54) and the MTP gap are the same missing piece: a decode step
+  with the routing decided on the device and no per-layer host synchronisation (a captured graph, or a persistent
+  kernel), plus a GPU MTP head. That is a re-architecture of `step_rows_inner` (the host-cache miss path would have to move
+  to the device, or misses be served only from device-resident and pinned-host memory by device-side pointer tables), not a
+  kernel tweak. Not started.
