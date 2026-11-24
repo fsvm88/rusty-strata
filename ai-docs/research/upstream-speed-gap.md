@@ -259,3 +259,21 @@ Arithmetic with a device head and a window at plain cost: round about 3 ms head 
 94% acceptance is parity, not a gain. MTP only wins when the window is cheaper than its tokens, so the lever is the
 grouped expert kernel (and the experts' reuse inside a window), not the rollback. Not built: device head, a cheaper
 grouped kernel. The default stays plain decode.
+
+
+## Window experts token by token: no gain, reverted
+
+Profile of a draft-length-1 run (`rocprofv3`, 2-token windows): the grouped expert kernels took 23.7 s (about 37 ms per
+window) where two single-token expert passes cost about 22 ms, so the batched window looked like the loss. Built: a
+window of up to `STRATA_WINDOW_SEQ` tokens ran its routed experts token by token through the one-token pair path (copy the
+token's ids/weights/input into scratch, `matvec_slots_pair`, `combine_pairs`, copy the sum back). Result: GPU time of the
+run 56.3 -> 47.5 s, but decode did not move (draft 3, min_p 0.5: 14.5/15.1 -> 14.0/15.2 tok/s; min_p 0.8: 17.2/17.1,
+as before), window cost per token 25-27 ms against 27 plain. Reverted (unmeasurable gain, extra code).
+
+What the profile says about amortisation: the batched dense kernels do not share a weight read across rows either
+(`native_mmvq_multi_kernel<IQ4XS,2 rows>` 41 us per call against 24 us for one row, so 2 rows cost 1.7 single rows), and
+every extra token reads its own experts over PCIe. A verify window therefore costs about its token count in plain steps,
+and speculation cannot pay on this engine without (a) a dense multi-row kernel whose cost is nearly flat in the row count
+(decode each weight block once, dot it against all rows, as ggml's mmq does) and (b) a window whose experts overlap. That is
+a kernel project, not a policy knob. Upstream's measured MTP gain over its own plain decode is 1.3-1.5x, so even there
+the window is far cheaper than its tokens.
