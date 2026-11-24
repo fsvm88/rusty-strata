@@ -194,7 +194,7 @@ sums every routed expert of the trace files into that counts file (checked: the 
 Preload cost depends on the page cache: about 10 s for 16 GiB from an empty cache, once 35 s when 36 GB of another
 model's pages had to be reclaimed inside the bench's 38 GB cgroup.
 
-## Upstream's CPU expert pool: not worth building with our CPU kernels (probe)
+## Upstream's CPU expert pool: not worth building with our CPU kernels (probe, superseded below)
 
 Upstream keeps every expert in pinned RAM and has the CPU compute some of the experts the GPU does not hold while the GPU
 works (`--pcie-frac`; worth about 10% on this machine, see the table above). Probe (a throwaway example, not kept): one
@@ -213,3 +213,8 @@ about 0.5 ms of a warm ~26 ms token. A CPU expert at about 560 us is slower than
 most about one expert per layer off the bus (about 30 us of PCIe each, about 1.4 ms per token, a few percent) and would
 add a per-layer join. Upstream's gain comes with ggml's AVX2/AVX-512 i-quant kernels, which are several times faster per
 thread. Conclusion: faster CPU i-quant dot kernels come first (S08-R014 is still "not implemented as a pool"); not built.
+
+**Superseded the same night (`cpu-kernels.md`):** after the kernel work one cold expert takes 79 us on 16 threads (four
+216 us, sixteen 680 us, 28-36 GB/s), so the CPU is now in the range of the GPU's PCIe reads. The "about 30 us over PCIe"
+above is inconsistent with PCIe 4.0 x16 (about 26 GB/s in practice would be about 55 us for 1.44 MiB); the profile in
+`cpu-kernels.md` ("Pool go/no-go") is the measured figure.
