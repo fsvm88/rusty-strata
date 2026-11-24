@@ -888,6 +888,22 @@ pub(crate) fn swap_pass(
         by_layer[layer].as_ref().expect("touched")[matrix].upload_table(hip)?;
     }
     hip.sync()?;
+    // The demoted experts leave video memory: stage them in the host cache now, between requests, as `ensure` would on
+    // first use. Left cold, the next request reads each from the file inside its decode (measured: 3 GB staged in-request
+    // after a large pass, decode 35 -> 27 tok/s even at a higher tier hit rate). A matrix without a host cache is a no-op.
+    let mut demoted: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for &(layer, _, cold) in &swaps {
+        demoted.entry(layer).or_default().push(cold);
+    }
+    for (layer, colds) in &demoted {
+        if let Some(ms) = by_layer.get(*layer).and_then(Option::as_ref) {
+            for m in ms {
+                m.ensure_host(hip, colds, colds)?;
+            }
+        }
+    }
+    hip.sync()?;
     for &(layer, hot, cold) in &swaps {
         placed.swap(layer, hot, cold);
     }

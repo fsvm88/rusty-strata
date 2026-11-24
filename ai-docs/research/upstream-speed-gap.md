@@ -358,3 +358,33 @@ run the next layer's router early and copy its predicted, non-resident experts i
 - **Reading:** the headroom is real but small once the launches it adds are paid; the cheaper variants (reuse the layer's
   own router to also rank the next layer, fuse the early router into the previous layer's kernels, hide the start word in
   an existing kernel) would each save a launch or two, about 10-20 us per layer, of a possible 100 us. Not pursued.
+
+## Where the plain-decode gap really was: the hit rate, and a bug in the adaptive pass
+
+Measured on this card, same two bench prompts, IQ2_XS 8k, 8 GiB tier (5,949 resident experts of 24,576; upstream's cache is 5,854
+slots, the same size):
+
+- **Upstream's engine on our prompts (`up0.json`, no MTP, `--spec 2`):** 43-45 tok/s from the client (49-50 by its own log); with
+  MTP 53-54. Its decode hit rate is 83-89% (`hits / routed`), against our 61-66%. Its default sends 45% of host-resident work to a CPU
+  pool (`pcie_frac 0.55`; its PCIe probe finds 28.7 GB/s, the same as a kernel read of pinned memory here).
+- **The link is not slack.** Microbenchmark (`bench_host_expert_hip.rs`, `exact_pair_kernel_host_and_device_bandwidth`, hand-run):
+  our exact pair kernel reads pinned host memory at 25.1 GB/s of the link's 28.7 (87%), and device memory at only 156 GB/s. So
+  decode time is the miss bytes over the link; the lever is the miss count.
+- **Why upstream's hit rate is higher: its tier tracks the workload.** Routing trace of the bench prompts (`STRATA_ROUTE_TRACE`),
+  coverage of decode routing by the top 5,949 experts of: our profile 63% (the metric said 0.61-0.66), upstream's shipped profile 49%
+  (we measured 0.43-0.55 with it), **the trace's own top 5,949 82.7%** (upstream's 83%). A profile built from the trace's counts and
+  loaded as `expert_profile` gives hit 0.84 and **42.5 tok/s against 35.4** with identical text: within about 5% of upstream's plain
+  decode on this benchmark. The benchmark repeats two prompts, which flatters any adaptive tier; a varied workload would see less.
+- **Our adaptive pass (`expert_adapt_every`) was working against itself.** A pass swaps the hot experts in from the pinned home, but
+  the demoted experts landed in a cold host cache, so the next request read them from the GGUF inside its decode: 3 GB staged
+  in-request after a large pass (host-cache misses 4.8k -> 17k) and decode 27-33 tok/s at a *higher* hit rate (0.75-0.80).
+  Fix (`expert_place::swap_pass`): after the swaps, stage every demoted expert into the host cache (`ensure_host`), between
+  requests. Pass cost 0.1 s for 384 swaps, 0.4 s for 1,536.
+- **After the fix** (warm requests 4 and 5, decode tok/s; hit rate): no adaptation 34.4 / 36.2 (0.61-0.66); `expert_adapt_every = 128`
+  with 8 swaps per layer 36.8 / 38.0 (0.75); 16: 37.1 / 40.2; 32: 37.5 / 39.2 (0.77-0.80); 64: 36.1 / 40.3. A request right after a
+  large pass can dip (hit 0.44-0.6 on the request after the switch to the other prompt, since the prompts alternate); the steady
+  warm requests gain 6-10%. The service config already sets `expert_adapt_every = 128`; `expert_adapt_max_swaps` (default 8) is
+  the knob. One run per arm, text identical in all.
+- **Reading.** Upstream's plain-decode advantage on this benchmark is mostly workload adaptation (and its CPU pool), not a faster
+  step. The remaining distance to the workload oracle (0.80 against 0.84, and the dip after a switch) is how fast and how
+  stably the tier follows the counts: decay, the swap cap, and a gain threshold are the dials.
