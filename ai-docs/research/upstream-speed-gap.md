@@ -602,3 +602,11 @@ matrix at about 600 GB/s is already 23 us), so a window's dense cost has a floor
 extra column arithmetic; the kernels sit at about 1.5x that floor. Tuning them (row-block shape, activation staging in LDS, the output head's
 four-row case) is a vendored-kernel project with a ceiling of a few ms per window, about 10% of a window; with the CPU head's 22 ms a round it
 does not change the verdict that MTP pays only with the GPU draft head.
+
+**The CPU draft head, timed, and the draft vocabulary.** A temporary timer in `MtpDrafter::cell_body` (not kept) split an 11.7 ms draft step into
+hyper-connection mix 0.4, attention 2.9 (total), routed+shared FFN 0.9, and the full-vocabulary head 7.2 ms (61%). The runs above had no draft
+vocabulary. With upstream's `draft_vocab_en.bin` (`--mtp-draft-vocab`) the head drops to 1.3 ms, the step to 5.7 ms, propose to 10 ms a round (22 before),
+and MTP runs **30.95 tok/s (full draft_vocab.bin) / 33.9 (en)** against 26.7 without. Window/min_p sweep with the en vocabulary (4 pairs-worth of last-4 means,
+sequential not interleaved): draft 3 min_p 0.5 28.4, 3/0.65 32.1, **4/0.8 33.4** (75 of 89 accepted), 4/0.65 31.5, 6/0.65 30.5. Still below plain decode
+(46.3 on this harness), so MTP is not yet a win on this prompt set; the head is now 10 ms a round against 23 ms for a plain step, which a GPU head
+would cut to a few ms. Note the en vocabulary is a language-specific subset: drafts for other languages are rejected more often (draft-only, text unchanged).
