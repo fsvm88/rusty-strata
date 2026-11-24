@@ -411,3 +411,11 @@ launch (was 41): the host work in between is about 1 us (`hint_host` 0.2 us, `en
 launch latency of the expert chain. Queuing the Q8_K quantisation before the wait changed nothing. Removing that latency needs the expert
 kernels queued before the ids are known (a device-side gate that spins until the host has validated the table, with the table updates
 applied by the gate kernel instead of stream-ordered uploads); not built, about 1 ms per token (+4%).
+
+**Decode gate: built, no gain, parked on `exp/decode-gate`.** The one-token expert chain is queued behind a device-side
+wait kernel (`k_wait_word`, spinning on a pinned word) before the host has read the routing; the host reads the ids by polling,
+validates the host-cache table (its uploads, when a miss makes the table dirty, go out on a side stream that is waited for), then
+opens the gate. Text identical on both prompts, synthetic tests pass, but converged decode is 40.6-41.6 tok/s against 42.1-42.2
+with the gate off. So the ~37 us of device idle between the router and the expert kernels is not the launch latency of the
+chain (it was queued in advance and nothing improved); what is left in that window is the publish kernel, the host's wake-up and
+the dependency itself. The remaining distance to upstream's plain decode (42.2 against 44-45) is not in this part of the step.
