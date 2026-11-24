@@ -1083,7 +1083,7 @@ struct Q20Traits {
 // PQ2_0: the Q2_0 decode at 128 values per block, so four 32-value chunks per block (one thread each).
 struct PQ20Traits {
     using Block = PQ20Block;
-    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4;
+    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4, TUNED1 = 202;
     __device__ static int kqs(int tid) { return tid % 4; }
     struct W { int qx[4], qy[4]; float d2; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
@@ -1115,39 +1115,66 @@ struct PQ20Traits {
 };
 // PTQ1_0: trit `n` of a byte `v` is `(((v * 3^n) & 255) * 3 >> 8) - 1`; elements 0..79 are `qs[0..16]` (trit n of byte m is
 // element 16 n + m), 80..119 are `qs[16..24]` (80 + 8 n + m), 120..127 are `qh` (120 + 2 n + h); the f16 scale is last.
+// Four bytes decode at once in 16-bit lanes (a byte times 3^n stays below 2^16): `t + 1` of each byte lands in a byte of one
+// int, and `sum a (t + 1) - sum a` (two `dp4a`) is the integer dot with the trits. Thread `iqs` of four owns the stage-1 group
+// of bytes 4 iqs..4 iqs + 3 (20 weights); threads 0 and 1 also the stage-2 group, thread 2 the `qh` bytes.
 struct PTQ10Traits {
     using Block = PTQ10Block;
-    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4;
+    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4, TUNED1 = 102;
     __device__ static int kqs(int tid) { return tid % 4; }
-    struct W { int q[8]; float d; };
-    __device__ static int trit(const Block* __restrict__ w, int e) {
-        unsigned v;
-        int n;
-        if (e < 80) { v = w->qs[e & 15]; n = e >> 4; }
-        else if (e < 120) { const int e2 = e - 80; v = w->qs[16 + (e2 & 7)]; n = e2 >> 3; }
-        else { const int e3 = e - 120; v = w->qh[e3 & 1]; n = e3 >> 1; }
-        const unsigned p3 = n == 0 ? 1u : n == 1 ? 3u : n == 2 ? 9u : n == 3 ? 27u : 81u;
-        return int((((v * p3) & 0xFFu) * 3u) >> 8) - 1;
+    struct W { uint32_t w1, w2; uint32_t qh; float d; };
+    // `t + 1` of the four bytes of `w` at trit position with `p3 = 3^n`, one per byte of the result
+    __device__ __forceinline__ static uint32_t trits4(uint32_t w, uint32_t p3) {
+        uint32_t we = ((w & 0x00FF00FFu) * p3) & 0x00FF00FFu;
+        uint32_t wo = (((w >> 8) & 0x00FF00FFu) * p3) & 0x00FF00FFu;
+        we = ((we * 3u) >> 8) & 0x00030003u;
+        wo = ((wo * 3u) >> 8) & 0x00030003u;
+        return we | (wo << 8);
     }
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
         r.d = __half2float(w->d);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int e = iqs * 32 + j * 4;
-            r.q[j] = (trit(w, e) & 0xFF) | ((trit(w, e + 1) & 0xFF) << 8) | ((trit(w, e + 2) & 0xFF) << 16) |
-                     ((trit(w, e + 3) & 0xFF) << 24);
-        }
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(w->qs);
+        r.w1 = q[iqs];
+        r.w2 = iqs < 2 ? q[4 + iqs] : 0u;
+        r.qh = iqs == 2 ? (uint32_t(w->qh[0]) | (uint32_t(w->qh[1]) << 8)) : 0u;
         return r;
     }
+    __device__ __forceinline__ static int a4(const Q81Block* __restrict__ x, int e) {
+        return *reinterpret_cast<const int*>(x[e >> 5].qs + (e & 31));
+    }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        const Q81Block* chunk = x + iqs;
-        const int* q8 = reinterpret_cast<const int*>(chunk->qs);
-        int sumi = 0;
+        constexpr uint32_t P3[5] = {1u, 3u, 9u, 27u, 81u};
+        int s[4] = {0, 0, 0, 0};
 #pragma unroll
-        for (int j = 0; j < 8; ++j) sumi = STRATA_DP4A(q8[j], r.q[j], sumi);
-        const float d8 = __low2float(chunk->ds);
-        return r.d * d8 * sumi;
+        for (int n = 0; n < 5; ++n) {
+            const int a = a4(x, 16 * n + 4 * iqs);
+            const int t = int(trits4(r.w1, P3[n]));
+            s[(16 * n + 4 * iqs) >> 5] += STRATA_DP4A(a, t, 0) - STRATA_DP4A(a, 0x01010101, 0);
+        }
+        if (iqs < 2) {
+#pragma unroll
+            for (int n = 0; n < 5; ++n) {
+                const int e = 80 + 8 * n + 4 * iqs;
+                const int a = a4(x, e);
+                const int t = int(trits4(r.w2, P3[n]));
+                s[e >> 5] += STRATA_DP4A(a, t, 0) - STRATA_DP4A(a, 0x01010101, 0);
+            }
+        } else if (iqs == 2) {
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int v = int((r.qh >> (8 * h)) & 0xFFu);
+                    const int t = int((((uint32_t(v) * P3[n]) & 0xFFu) * 3u) >> 8) - 1;
+                    s[3] += int(x[3].qs[24 + 2 * n + h]) * t;
+                }
+            }
+        }
+        float acc = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc += __low2float(x[c].ds) * float(s[c]);
+        return r.d * acc;
     }
 };
 struct Q3KTraits {
@@ -1496,6 +1523,40 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
     if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+}
+
+// One-column launch with a chosen layout for the Ternary Bonsai decode: NW warps per workgroup (one warp tiles every Bonsai
+// K exactly: 8 or 16 blocks per iteration against 32 or 64 for four warps, so no iteration runs a quarter full) and ROWS rows
+// per workgroup. `STRATA_MMVQ1=NW,ROWS` (NW 1, 2 or 4; ROWS 1, 2, 4 or 8) picks it; the default is the measured best.
+template<typename F, int NW, int ROWS>
+static void launch_cfg1(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const typename F::Block* const no_w2 = nullptr;
+    float* const no_y2 = nullptr;
+    const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+    launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, false>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
+               no_w2, no_y2);
+}
+
+template<typename F, int DEFAULT_CFG>
+static void launch_tuned1(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    static const int cfg = [] {
+        const char* v = std::getenv("STRATA_MMVQ1");
+        int nw = 0, rows = 0;
+        if (v != nullptr && std::sscanf(v, "%d,%d", &nw, &rows) == 2) return nw * 100 + rows;
+        return DEFAULT_CFG;
+    }();
+    switch (cfg) {
+        case 102: launch_cfg1<F, 1, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 104: launch_cfg1<F, 1, 4>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 108: launch_cfg1<F, 1, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 101: launch_cfg1<F, 1, 1>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 202: launch_cfg1<F, 2, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 204: launch_cfg1<F, 2, 4>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 402: launch_cfg1<F, 4, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
+        default: launch_cfg1<F, 1, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
+    }
 }
 
 template<typename F>
@@ -2413,10 +2474,10 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
     static const bool multi1 = [] {
         const char* v = std::getenv("STRATA_Q20_MULTI1");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || v[0] != '0';
     }();
     if (multi1) {
-        launch_multi_n<Q20Traits, 1>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
+        launch_tuned1<Q20Traits, 202>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
         launch_check();
         return;
     }
@@ -2819,7 +2880,7 @@ void traits_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, in
     validate_pointer(y);
     validate_stream(stream);
     if (ncols > 1) launch_multi<F>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-    else launch_multi_n<F, 1>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
+    else launch_tuned1<F, F::TUNED1>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
     launch_check();
 }
 
