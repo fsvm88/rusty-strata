@@ -3354,7 +3354,13 @@ impl HipQwen4<'_> {
                 dump_dense(d, hip, Kind::FfnIn, il, pos0, n, s.e, &c.hc_cur)?;
                 dump_ids = Some(dump_route(d, hip, il, pos0, n, s.used, &c.ids, &c.wts)?);
             }
-            if let Some(r) = &self.routes {
+            // one decode token on the host cache without the pool: the ids' publish kernel does the counting (one launch less)
+            let count_fused = n == 1
+                && s.used <= CHUNK_ROWS
+                && hip.host_expert_cache_enabled()
+                && !(self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none())
+                && self.fuse_quant;
+            if !count_fused && let Some(r) = &self.routes {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
             if let Some(t) = self.trace.as_ref().filter(|t| t.w.alive()) {
@@ -3382,10 +3388,17 @@ impl HipQwen4<'_> {
             }
             let mut axpy_done = false;
             let host_ids = if overlap {
-                c.fetch.begin(hip, &c.ids, s.used * 4)?;
+                c.fetch.begin(
+                    hip,
+                    &c.ids,
+                    s.used * 4,
+                    count_fused
+                        .then(|| self.routes.as_ref().map(|r| (r, il)))
+                        .flatten(),
+                )?;
                 if pool {
-                    c.fetch_w.begin(hip, &c.wts, s.used * 4)?;
-                    c.fetch_x.begin(hip, &c.hc_cur, s.e * 4)?;
+                    c.fetch_w.begin(hip, &c.wts, s.used * 4, None)?;
+                    c.fetch_x.begin(hip, &c.hc_cur, s.e * 4, None)?;
                 }
                 shared_expert(
                     hip,

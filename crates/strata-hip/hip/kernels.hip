@@ -4944,8 +4944,14 @@ int strata_hip_memcpy_h2d(void* dst, const void* src, size_t bytes, void* stream
 
 // Publishes `n` words to pinned host memory and then the generation `gen` into `flag`: the host polls the flag instead of
 // waiting on an event (the copy blit plus event wake-up left the device idle for about 40 us per layer). One block.
-__global__ void k_pub_words(const int* src, int* dst, int n, unsigned* flag, unsigned gen) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+__global__ void k_pub_words(const int* src, int* dst, int n, unsigned* flag, unsigned gen, unsigned* counts, int layer_off,
+                            int n_expert) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int v = src[i];
+        dst[i] = v;
+        // the route counters (`k_count_routes`) when the words are expert ids: one increment per routed slot
+        if (counts != nullptr && v >= 0 && v < n_expert) atomicAdd(counts + layer_off + v, 1u);
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
@@ -4953,11 +4959,13 @@ __global__ void k_pub_words(const int* src, int* dst, int n, unsigned* flag, uns
     }
 }
 
-int strata_hip_pub_words(const int* src, int* dst, int n, unsigned* flag, unsigned gen, void* stream) {
+int strata_hip_pub_words(const int* src, int* dst, int n, unsigned* flag, unsigned gen, unsigned* counts, int layer_off,
+                         int n_expert, void* stream) {
     STRATA_REQUIRE(src != nullptr && dst != nullptr && flag != nullptr && stream != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n), val::kPositive);
     STRATA_REQUIRE(n <= (1 << 20), val::kRange);
-    k_pub_words<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(src, dst, n, flag, gen);
+    STRATA_REQUIRE(counts == nullptr || (val::positive(n_expert) && val::non_negative(layer_off)), val::kRange);
+    k_pub_words<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(src, dst, n, flag, gen, counts, layer_off, n_expert);
     return int(hipGetLastError());
 }
 

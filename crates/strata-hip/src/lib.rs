@@ -5257,12 +5257,23 @@ impl PinnedFetch {
     ///
     /// # Errors
     /// [`HipError::Invalid`] when `bytes` exceeds either buffer or is not whole words; [`HipError::Hip`] on a launch failure.
-    pub(crate) fn begin(&self, hip: &Hip, src: &Buffer, bytes: usize) -> Result<(), HipError> {
+    pub(crate) fn begin(
+        &self,
+        hip: &Hip,
+        src: &Buffer,
+        bytes: usize,
+        counts: Option<(&RouteCounts, usize)>,
+    ) -> Result<(), HipError> {
         if bytes > src.bytes || bytes > self.data_bytes || !bytes.is_multiple_of(4) || bytes == 0 {
             return Err(HipError::Invalid(format!(
                 "fetch of {bytes} bytes from a {}-byte buffer into a {}-byte landing buffer",
                 src.bytes, self.data_bytes
             )));
+        }
+        if counts.is_some_and(|(r, layer)| layer >= r.layers || bytes / 4 > 64) {
+            return Err(HipError::Invalid(
+                "route counts: a layer outside the counters, or more than 64 ids".into(),
+            ));
         }
         let mut g = self
             .gen_
@@ -5281,6 +5292,9 @@ impl PinnedFetch {
                 (bytes / 4) as i32,
                 self.host.ptr.cast::<u8>().add(self.data_bytes).cast(),
                 g,
+                counts.map_or(std::ptr::null_mut(), |(r, _)| r.buf.ptr.cast()),
+                counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
+                counts.map_or(0, |(r, _)| r.n_expert as i32),
                 hip.stream,
             )
         })

@@ -476,3 +476,10 @@ device-driven, graph-captured step. Not attempted in this session.
 `k_axpy_silu_gate`, element by element with the same operations (bit-identical, tested, including the zero-gate branch); 48 launches
 less per token. With the FFN quantisation fusion, three interleaved pairs: 43.90 / 43.83 / 43.35 fused against 43.52 / 43.25 / 42.90
 unfused, **+1.1%**, text identical. Both ride on `STRATA_FUSE_QUANT` (default on).
+
+**Third fusion: the route counting inside the ids publish kernel.** `k_pub_words` now also increments the route counters
+(`k_count_routes`'s exact semantics: one atomic add per routed slot) when it publishes the ids of a decode layer, so the separate
+counting launch (48 per token, on whenever `expert_adapt_every` is set) is gone. Hit rates per request are identical with and without
+(0.817 / 0.810 / 0.819 / 0.818), text identical. Three interleaved pairs with all three fusions on `STRATA_FUSE_QUANT`: 44.17 /
+44.23 / 44.27 against 43.35 / (41.35, disturbed) / 43.30: **about +2.0%** together. Converged decode is now about 44.2 tok/s
+against upstream's 49-51.

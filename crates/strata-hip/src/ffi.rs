@@ -31,6 +31,9 @@ unsafe extern "C" {
         n: c_int,
         flag: *mut u32,
         gen_: u32,
+        counts: *mut u32,
+        layer_off: c_int,
+        n_expert: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_quantize_triple(
