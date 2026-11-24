@@ -591,3 +591,14 @@ the per-token expert path (1.3 ms), the BF16 hc matvec (+1.2 ms), the DeltaNet d
 multi-column launches cost more in place (cold weights, other kernels' cache pressure) than hot in a loop; that is the next thing to measure
 (`rocprofv3` counters on one window), and the n > 1 hyper-connection and shared-expert stages are where the fused one-token kernels do not
 apply yet (they are written for one row).
+
+**The window's dense cost, by launch (`rocprofv3`, n=3-4 windows against n=1 steps).** The extra time is the multi-column exact kernels
+(`native_mmvq_multi_kernel`, two rows per block, grid y = the 4-warp block): Q8_0 (hyper-connection up/down and shared-expert matrices) 96 launches
+per window at 27.1 us and 5,120-block ones at 14.2 us; IQ4_XS qkv-size matrices 34 launches at 63.7 us (the single-token kernel takes 25.8 us on
+the same matrix, the hot-loop microbenchmark gives 40.9 us at four columns), 38 at 32.4 us, 21 at 39.4 us, 11 at 75.2 us, and the output head
+1.43 ms against 0.64 ms for one row. Sum about 11 ms a window against about 4.4 ms for a one-token step: the dense work grows about 1.8x for
+3-4 tokens instead of staying flat. In place the multi-column kernels run slower than in the hot loop (cold weights, 13.9 MB per large
+matrix at about 600 GB/s is already 23 us), so a window's dense cost has a floor near one single-token step (about 4.4 ms) plus the
+extra column arithmetic; the kernels sit at about 1.5x that floor. Tuning them (row-block shape, activation staging in LDS, the output head's
+four-row case) is a vendored-kernel project with a ceiling of a few ms per window, about 10% of a window; with the CPU head's 22 ms a round it
+does not change the verdict that MTP pays only with the GPU draft head.
