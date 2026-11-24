@@ -6820,6 +6820,37 @@ int strata_hip_fill_zero(float* a, int n, void* stream) {
     return int(hipGetLastError());
 }
 
+// The CPU expert pool's join: waits (bounded) until the host stores `want` into `flag` (after writing `y`), then adds `y`
+// into `a`. The host keeps queueing layers meanwhile; a missed deadline sets `*err` and adds nothing.
+__global__ void k_cpu_join(float* a, const float* y, const unsigned* flag, unsigned want, unsigned* err, int n) {
+    __shared__ int ok;
+    if (threadIdx.x == 0) {
+        int got = 0;
+        for (unsigned long long spins = 0; spins < (1ull << 26); ++spins) {
+            if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == want) {
+                got = 1;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(2);
+        }
+        if (!got && blockIdx.x == 0) __hip_atomic_store(err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        ok = got;
+    }
+    __syncthreads();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ok && i < n) {
+        const unsigned bits = __hip_atomic_load(reinterpret_cast<const unsigned*>(y) + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        a[i] += __uint_as_float(bits);
+    }
+}
+
+int strata_hip_cpu_join(float* a, const float* y, const unsigned* flag, unsigned want, unsigned* err, int n, void* stream) {
+    STRATA_REQUIRE(a != nullptr && y != nullptr && flag != nullptr && err != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n), val::kPositive);
+    k_cpu_join<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(a, y, flag, want, err, n);
+    return int(hipGetLastError());
+}
+
 int strata_hip_add_inplace(float* a, const float* b, int n, void* stream) {
     STRATA_REQUIRE(a != nullptr && b != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n), val::kPositive);

@@ -8,6 +8,9 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Next if continued: (a) device MTP head + cheaper grouped window kernel (the only way MTP wins; large); (b) CPU pool redone async (persistent worker, result in mapped host memory, a GPU wait-flag kernel so the host keeps queueing layers; est. +3-6%, upstream gets ~10%); (c) the 12 GB VRAM cap is the user's call (+3.4% per GiB). Bench harness is in the scratchpad (`bench.toml`, `arm.sh`, `bench.py`); gone after a reboot, method in the doc.
 - Machine: no bench server running, `strata.service` untouched.
 
+## night, async CPU pool built (resume here)
+- `cpu_pool::spawn` (rayon worker) + `k_cpu_join` device kernel waiting on a pinned flag; `STRATA_CPU_EXPERTS=3`: +4.2% decode (35.5 -> 37.0 tok/s, 3 paired runs, IQ2_XS 8k); opt-in, off by default (low bits change). Doc: `cpu-kernels.md` last section; test `strata-hip/tests/cpu_pool_hip.rs`. Next ideas: turn it on in the service config if the user agrees; remaining gap to upstream plain decode is about 1.15x (37 vs 48-54 with all their tricks); device MTP head + cheaper window kernel is the other lever.
+
 ## CPU kernels and a first CPU pool (resume here; stopped on the user's request)
 - Done and committed: AVX2 dot rewrites (IQ2_S/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S, IQ4_NL, IQ4_XS, Q2_0), bit-identical to scalar (simd_parity); `vecdot_bench` and `expert_cpu_bench` examples; numbers in `ai-docs/research/cpu-kernels.md`. ggml comparison harness lived in the scratchpad (rebuild from the doc's method).
 - CPU pool (`STRATA_CPU_EXPERTS`, off by default, `strata-hip/src/cpu_pool.rs`): committed as experimental, measured slower (warm 37/35 -> 29/30 tok/s at k=2). Next: time the CPU call per layer, persistent pool, start CPU work before staging, k=1, synthetic tolerance test. IQ1_M kernel not done.

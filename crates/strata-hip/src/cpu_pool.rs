@@ -7,6 +7,8 @@
 //! routed ids (the highest host-resident slots), never timing, so a run is deterministic.
 
 use rayon::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use strata_engine::linear::{Matrix, QAct};
 
 use crate::HipError;
@@ -138,6 +140,89 @@ pub(crate) fn experts(
         }
     }
     Ok(y)
+}
+
+/// A CPU job in flight: the worker reads the model's staged expert bytes, so the model must not go away before it ends.
+/// Dropping the handle waits for it (the model declares the handle before the data the worker borrows).
+pub(crate) struct Inflight {
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        while !self.done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// A raw pointer the worker may carry (the borrowed data outlives it, see [`Inflight`]).
+struct Carry<T>(*const T);
+// SAFETY: the pointee is read-only for the job's duration and outlives it ([`Inflight`] waits in its drop).
+unsafe impl<T> Send for Carry<T> {}
+
+/// Starts the CPU experts of one layer on a pool thread and returns at once. The worker writes the weighted sum into
+/// `cell` (`e` values, then the flag word, then the error word: the layout of `Hip::cpu_join`), then stores `want` into
+/// the flag with release order, which is what the queued device kernel waits for. A failure or panic leaves zeros in the
+/// sum and `2` in the error word (the model reports it at the end of the step); the flag is published either way.
+///
+/// # Safety
+/// `cell` must point to `e + 2` words of pinned host memory that outlives the returned handle, and `gate`, `up` and
+/// `down` must outlive it too (the handle's drop waits for the worker).
+// SAFETY: an `unsafe fn` states its contract in the `# Safety` section above.
+pub(crate) unsafe fn spawn(
+    mats: [&Mat; 3],
+    job: (Vec<usize>, Vec<f32>, Vec<f32>),
+    cell: *mut f32,
+    e: usize,
+    want: u32,
+) -> Inflight {
+    let done = Arc::new(AtomicBool::new(false));
+    let (g, u, d) = (
+        Carry(mats[0] as *const Mat),
+        Carry(mats[1] as *const Mat),
+        Carry(mats[2] as *const Mat),
+    );
+    let cell = Carry(cell.cast_const());
+    let flag_done = Arc::clone(&done);
+    rayon::spawn(move || {
+        let (g, u, d, cell) = (g, u, d, cell);
+        let (ids, w, x) = job;
+        // SAFETY: see `spawn`'s contract.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            experts(&*g.0, &*u.0, &*d.0, &ids, &w, &x)
+        }));
+        let cell = cell.0 as *mut f32;
+        // SAFETY: `cell` holds `e + 2` words (see `spawn`); the device reads them only after the flag below.
+        unsafe {
+            let ok = match result {
+                Ok(Ok(y)) if y.len() == e => {
+                    std::ptr::copy_nonoverlapping(y.as_ptr(), cell, e);
+                    true
+                }
+                _ => {
+                    std::ptr::write_bytes(cell, 0, e);
+                    false
+                }
+            };
+            if !ok {
+                (*(cell.add(e + 1).cast::<AtomicU32>())).store(2, Ordering::Relaxed);
+            }
+            (*(cell.add(e).cast::<AtomicU32>())).store(want, Ordering::Release);
+        }
+        flag_done.store(true, Ordering::Release);
+    });
+    Inflight { done }
+}
+
+/// The error word of a join cell (`0` ok, `1` the device kernel gave up waiting, `2` the CPU job failed).
+///
+/// # Safety
+/// `cell` must point to `e + 2` words of live pinned host memory.
+// SAFETY: an `unsafe fn` states its contract in the `# Safety` section above.
+pub(crate) unsafe fn error_word(cell: *const f32, e: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { (*(cell.add(e + 1).cast::<AtomicU32>())).load(Ordering::Acquire) }
 }
 
 #[cfg(test)]

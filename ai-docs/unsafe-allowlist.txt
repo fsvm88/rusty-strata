@@ -12,7 +12,9 @@ crates/strata-cli/tests/download.rs     flock(2) in a test
 crates/strata-hip/tests/common/mod.rs   reads live device/host expert ranges named by the placement report (`Hip::read_address` is `unsafe` for that reason)
 crates/strata-hip/tests/expert_swap_hip.rs  reads and poisons live expert slots named by the placement report
 crates/strata-hip/src/batch.rs   token-batched kernel launches and pinned-host-memory access (every unsafe block has a SAFETY comment)
+crates/strata-hip/src/cpu_pool.rs   the CPU expert pool's worker reads staged expert bytes and writes a pinned join cell (every unsafe item has a SAFETY comment)
 crates/strata-hip/src/ffi.rs   HIP runtime FFI and the C ABI of our kernels
+crates/strata-hip/src/model4.rs   starts the CPU pool job on the layer's matrices and reads the pool's pinned error word (SAFETY comments at each block)
 crates/strata-hip/src/gemm.rs   the prefill GEMM calls the dequantise, conversion and BLAS entry points on device buffers (every unsafe block has a SAFETY comment)
 crates/strata-hip/src/lib.rs   the safe HIP layer calls the runtime directly (every unsafe block has a SAFETY comment)
 crates/strata-server/src/hip.rs   the HIP engine keeps the model beside the mmap it borrows (drop order documented)

@@ -943,6 +943,15 @@ unsafe extern "C" {
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_fill_zero(a: *mut f32, n: c_int, stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_cpu_join(
+        a: *mut f32,
+        y: *const f32,
+        flag: *const u32,
+        want: u32,
+        err: *mut u32,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_add_inplace(
         a: *mut f32,
         b: *const f32,

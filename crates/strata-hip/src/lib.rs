@@ -3409,6 +3409,31 @@ impl Hip {
         unsafe { ffi::strata_hip_mmvq_supported(kind.id() as i32) != 0 }
     }
 
+    /// Queues `a += y` after the host publishes generation `want` (see `cpu_pool::Slot`): the kernel waits, on the
+    /// device, for the flag word in `cell` (a pinned host buffer of `n` result values, then the flag, then the error
+    /// word), so the host does not block while a CPU worker fills `y`. A missed deadline sets the error word.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `cell` is too small or not host memory; [`HipError::Hip`] on a launch failure.
+    pub fn cpu_join(&self, a: &Buffer, cell: &Buffer, want: u32, n: usize) -> Result<(), HipError> {
+        if !cell.host || cell.bytes < (n + 2) * 4 || a.bytes < n * 4 {
+            return Err(HipError::Invalid("cpu_join: buffers too small".into()));
+        }
+        let y = cell.ptr.cast::<f32>();
+        // SAFETY: the checked sizes: `y` holds `n` values, the flag and error words follow it.
+        check("cpu_join", unsafe {
+            ffi::strata_hip_cpu_join(
+                a.ptr.cast(),
+                y,
+                y.add(n).cast::<u32>(),
+                want,
+                y.add(n + 1).cast::<u32>(),
+                n as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// `a += b`.
     ///
     /// # Errors

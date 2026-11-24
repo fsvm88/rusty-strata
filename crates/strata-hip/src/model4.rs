@@ -966,6 +966,8 @@ impl<'a> HipQwen4<'a> {
             placed,
             host_select: false,
             prefetch: vec![Vec::new(); h.n_layer],
+            cpu_inflight: None,
+            cpu_gen: 0,
             cpu_experts: crate::cpu_pool::from_env(),
             dump: None,
             trace: None,
@@ -1850,6 +1852,9 @@ struct Mark4 {
 
 /// A `qwen4exp` model on the HIP device with the PLE layer on the CPU.
 pub struct HipQwen4<'a> {
+    /// The CPU pool's job in flight; first, so it drops (and waits for the worker) before the data it reads.
+    cpu_inflight: Option<crate::cpu_pool::Inflight>,
+    cpu_gen: u32,
     cpu: Qwen4Exp<'a>,
     cpu_state: strata_engine::model4::SeqState4,
     /// The device-side rollback point of [`Self::mark`] (shadow copies of the recurrent state), `None` until taken.
@@ -2025,6 +2030,17 @@ impl HipQwen4<'_> {
             ple_hist,
             prev: self.cpu_state.prev.clone(),
         })
+    }
+
+    /// Sets the experts per layer the CPU pool may take (what `STRATA_CPU_EXPERTS` sets at load; 0 is off).
+    pub fn set_cpu_experts(&mut self, k: usize) {
+        self.cpu_experts = k.min(64);
+    }
+
+    /// The CPU pool jobs started so far (wrapping; 0 when the pool never ran).
+    #[must_use]
+    pub fn cpu_pool_jobs(&self) -> u32 {
+        self.cpu_gen
     }
 
     /// Whether [`Self::mark`] can take a device-side rollback point: every layer on the device. The sparse indexer's
@@ -2365,7 +2381,8 @@ struct Chunk4 {
     fetch_x: crate::PinnedFetch,
     ids_g: Buffer,
     wts_g: Buffer,
-    cpu_y: Buffer,
+    /// The pool's join cell: pinned host memory holding `e` result values, then the flag and error words.
+    cpu_cell: Buffer,
     /// The grouped expert launch (ADR 0034): the pairs sorted by expert, the tile table and its count, the Q8_1 rows of the token and pair
     /// activations.
     perm: Buffer,
@@ -2457,7 +2474,12 @@ impl Chunk4 {
             fetch_x: crate::PinnedFetch::new(hip, 4 * s.e)?,
             ids_g: hip.alloc(4 * s.used)?,
             wts_g: hip.alloc(4 * s.used)?,
-            cpu_y: f(s.e)?,
+            cpu_cell: {
+                let b = hip.buffer_host_uninit((s.e + 2) * 4)?;
+                // SAFETY: a fresh pinned allocation of `e + 2` words nothing else reads yet.
+                unsafe { std::ptr::write_bytes(b.ptr.cast::<u8>(), 0, (s.e + 2) * 4) };
+                b
+            },
             q8c_d: hip.alloc(s.rank.div_ceil(32) * 2 * cap.max(s.used))?,
             q8c_s: hip.alloc(s.rank.div_ceil(32) * 32 * cap.max(s.used))?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
@@ -2777,6 +2799,24 @@ impl HipQwen4<'_> {
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
         let pos0 = self.pos;
         let out = self.step_rows_inner(tokens, want_logits)?;
+        if self.cpu_gen != 0 {
+            // SAFETY: the cell of the live chunk; the logits read above ended every queued launch.
+            let word = unsafe {
+                self.chunk.as_ref().map_or(0, |c| {
+                    crate::cpu_pool::error_word(c.cpu_cell.ptr.cast::<f32>(), self.shape.e)
+                })
+            };
+            if word != 0 {
+                return Err(HipError::Invalid(format!(
+                    "CPU expert pool failed ({})",
+                    if word == 1 {
+                        "the device gave up waiting for the CPU"
+                    } else {
+                        "the CPU job failed"
+                    }
+                )));
+            }
+        }
         self.write_trace(pos0, tokens);
         Ok(out)
     }
@@ -3481,12 +3521,23 @@ impl HipQwen4<'_> {
                     hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
                 }
             }
-            // the CPU pool's experts, computed while the device runs the queued launches, then added
-            if let Some((cids, cw, x)) = &cpu {
-                let y = crate::cpu_pool::experts(&moe.gate, &moe.up, &moe.down, cids, cw, x)?;
-                let bytes: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
-                hip.upload(&c.cpu_y, &bytes)?;
-                hip.add_inplace(&c.ffn, &c.cpu_y, s.e)?;
+            // the CPU pool's experts: a pool thread computes them while the device runs the queued launches, and a device
+            // kernel waits for the result, so the host goes on queueing the next layer
+            if let Some(job) = cpu {
+                self.cpu_gen = self.cpu_gen.wrapping_add(1).max(1);
+                // SAFETY: the cell is `e + 2` words of pinned memory in the chunk, the matrices are in `self.layers`;
+                // the handle is stored in the model's first field, so it drops (and waits) before either.
+                let handle = unsafe {
+                    crate::cpu_pool::spawn(
+                        [&moe.gate, &moe.up, &moe.down],
+                        job,
+                        c.cpu_cell.ptr.cast::<f32>(),
+                        s.e,
+                        self.cpu_gen,
+                    )
+                };
+                hip.cpu_join(&c.ffn, &c.cpu_cell, self.cpu_gen, s.e)?;
+                self.cpu_inflight = Some(handle);
             }
             // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
             if overlap {

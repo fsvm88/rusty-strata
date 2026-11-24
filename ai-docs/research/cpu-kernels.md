@@ -102,3 +102,25 @@ remaining work for the layer (two host experts' PCIe reads are only about 50-60 
 CPU call per layer; a persistent spinning pool instead of rayon's wake per layer; start the CPU work as soon as the ids
 arrive (before staging the device's experts); `k = 1`; and only then a tolerance test on synthetic logits. No
 synthetic test exists for the pool yet (only the `pick` rule unit test).
+
+
+## The pool made asynchronous: now a small gain
+
+The first pool's CPU call ran on the host thread and the next layer could not be queued until it returned, so the GPU
+idled between layers (and idle gaps cost: `upstream-speed-gap.md`, last section). Now `cpu_pool::spawn` runs the job on
+a rayon pool thread and returns at once; the host goes on queueing. A device kernel (`k_cpu_join`, `Hip::cpu_join`)
+waits, bounded (about 7 s, then it sets an error word and adds nothing), for a flag word in coherent pinned host memory
+that the worker stores with release order after writing the `e` result values into the same cell; it then adds them to
+the layer's FFN sum. One job is in flight at a time (the next layer's routing depends on the join). The job handle is the
+model's first field, so dropping the model waits for the worker; a failed or panicked job publishes zeros and error
+word 2, and every step reads the error word after its logits (an error fails the request).
+
+Measured (IQ2_XS 8k, 8 GiB cache, one fresh server per arm, three alternating pairs, decode tok/s from `request finished`):
+pool off 34.9 35.0 35.0 36.4 35.0 36.5 (mean 35.5), `STRATA_CPU_EXPERTS=3` 35.7 37.8 36.2 38.3 36.3 37.8 (mean 37.0):
+**+4.2%, every pair positive**. The first, synchronous pool was 29.4 against 37.0. Single runs of k = 1, 2, 4, 6 were
+34-36, 34-36, 33.5, 32.6-34.3 (inside the noise of an off-run of 31-35), so 3 is the setting with a measured gain; the
+CPU can only take host-resident experts (a layer has about 2-3 of them), which bounds the gain. Text differs from the
+pool-off run on one of two prompts (the CPU kernels sum in another order); two pool runs are bit-identical (fixed rule).
+Test: `tests/cpu_pool_hip.rs` (synthetic `qwen4exp`, a quarter of the experts on the device: logits within 2e-3 of scale of
+the pool-off run, two pool runs bit-equal, the pool actually took experts). Still opt-in and off by default: it changes
+the low bits of the output and uses the CPU threads.
