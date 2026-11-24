@@ -2545,6 +2545,59 @@ impl Hip {
         })
     }
 
+    /// The `hc` mix's up matvec (Q8_0 weights `w` of `h * e` rows of `rank` inputs against the Q8_1 row `q81`), its stream sum into
+    /// `out` (`e` values) and the inject projection (`inj_w`: BF16, `inj_rows` rows of `h * e` inputs, into `y_inj`) in one launch
+    /// for one token; `out` and `y_inj` equal what the up matvec, the `hc` gate buffer and [`Self::hc_sum_inject`] make, bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for `h != 4` or a buffer smaller than its rows; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hc_up_sum_inject(
+        &self,
+        w: &Buffer,
+        q81: &Buffer,
+        xn: &Buffer,
+        out: &Buffer,
+        (e, h, rank): (usize, usize, usize),
+        inj_w: &Buffer,
+        y_inj: &Buffer,
+        inj_rows: usize,
+    ) -> Result<(), HipError> {
+        let rows = e.saturating_mul(h);
+        if h != 4
+            || rank == 0
+            || !rank.is_multiple_of(32)
+            || !rows.is_multiple_of(8)
+            || w.bytes < rows.saturating_mul(rank / 32).saturating_mul(34)
+            || q81.bytes < rank / 32 * 36
+            || !f32_fits(0, rows, xn.bytes)
+            || !f32_fits(0, e, out.bytes)
+            || inj_w.bytes < inj_rows.saturating_mul(rows).saturating_mul(2)
+            || !f32_fits(0, inj_rows, y_inj.bytes)
+            || inj_rows == 0
+        {
+            return Err(HipError::Invalid(format!(
+                "hc_up_sum_inject: h {h} is not 4, or a buffer is too small for e {e}, rank {rank}"
+            )));
+        }
+        // SAFETY: the checks above prove every buffer holds its rows.
+        check("hc_up_sum_inject", unsafe {
+            ffi::strata_hip_hc_up_sum_inject(
+                w.ptr,
+                q81.ptr,
+                xn.ptr.cast(),
+                out.ptr.cast(),
+                e as i32,
+                h as i32,
+                rank as i32,
+                inj_w.ptr,
+                y_inj.ptr.cast(),
+                inj_rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// [`Self::silu_scale`] and the native Q8_1 row of its result ([`Self::quantize_q8_1_native`]) in one launch: `x` ends as
     /// `silu(x * scale)` and `q81` holds the bytes the two launches would make.
     ///
@@ -5577,6 +5630,117 @@ mod tests {
                     hip.download(b, n_out * 4).unwrap(),
                     "n_in {n_in} n_out {n_out}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_hc_up_sum_inject_launch_equals_the_up_matvec_then_the_sum_inject_launch() {
+        let Some(hip) = hip() else { return };
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as u8
+        };
+        for &(e, rank) in &[(256usize, 64usize), (2560, 320), (2560, 512)] {
+            let h = 4usize;
+            let rows = e * h;
+            let blocks = rows * rank / 32;
+            let mut w = Vec::with_capacity(blocks * 34);
+            for _ in 0..blocks {
+                let d = (u16::from(next() & 0x2f) << 8) | u16::from(next());
+                w.extend_from_slice(&d.to_le_bytes());
+                for _ in 0..32 {
+                    w.push(next());
+                }
+            }
+            let wb = hip.buffer(&w).unwrap();
+            let x: Vec<f32> = (0..rank)
+                .map(|i| ((i * 29 % 97) as f32 - 48.0) / 9.0)
+                .collect();
+            let xb = f32_buffer_of(&hip, &x).unwrap();
+            let q = hip.alloc(Hip::q8_1_bytes(rank, 1)).unwrap();
+            hip.quantize_q8_1_native(&xb, &q, rank).unwrap();
+            let xn: Vec<f32> = (0..rows)
+                .map(|i| ((i * 13 % 211) as f32 - 100.0) / 31.0)
+                .collect();
+            let xnb = f32_buffer_of(&hip, &xn).unwrap();
+            // BF16 inject weights: finite values from random 16-bit patterns with a small exponent
+            let mut inj = Vec::new();
+            for _ in 0..4 * rows {
+                let b = (u16::from(next() & 0x3f) << 8) | u16::from(next());
+                inj.extend_from_slice(&b.to_le_bytes());
+            }
+            let ib = hip.buffer(&inj).unwrap();
+            let gate = f32_buffer(&hip, rows).unwrap();
+            let (o1, y1) = (f32_buffer(&hip, e).unwrap(), f32_buffer(&hip, 4).unwrap());
+            let (o2, y2) = (f32_buffer(&hip, e).unwrap(), f32_buffer(&hip, 4).unwrap());
+            hip.mmvq_pre(GgmlType::Q8_0, &wb, 0, &q, &gate, rank, rows)
+                .unwrap();
+            hip.hc_sum_inject(&xnb, &gate, e, h, &o1, &ib, &y1, 4)
+                .unwrap();
+            hip.hc_up_sum_inject(&wb, &q, &xnb, &o2, (e, h, rank), &ib, &y2, 4)
+                .unwrap();
+            hip.sync().unwrap();
+            assert_eq!(
+                hip.download(&o1, e * 4).unwrap(),
+                hip.download(&o2, e * 4).unwrap(),
+                "out, e {e} rank {rank}"
+            );
+            assert_eq!(
+                hip.download(&y1, 16).unwrap(),
+                hip.download(&y2, 16).unwrap(),
+                "inject, e {e} rank {rank}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "hand-run timing"]
+    fn hc_up_sum_inject_timing() {
+        let Some(hip) = hip() else { return };
+        let (e, h, rank) = (2560usize, 4usize, 320usize);
+        let rows = e * h;
+        let w = vec![0x11u8; rows * rank / 32 * 34];
+        let mut wv = w.clone();
+        for b in wv.chunks_mut(34) {
+            b[0] = 0;
+            b[1] = 0x2c; // a finite half scale
+        }
+        let wb = hip.buffer(&wv).unwrap();
+        let x: Vec<f32> = (0..rank).map(|i| (i % 7) as f32 - 3.0).collect();
+        let xb = f32_buffer_of(&hip, &x).unwrap();
+        let q = hip.alloc(Hip::q8_1_bytes(rank, 1)).unwrap();
+        hip.quantize_q8_1_native(&xb, &q, rank).unwrap();
+        let xn = f32_buffer_of(&hip, &vec![0.5f32; rows]).unwrap();
+        let ib = hip.buffer(&vec![0x3cu8; 4 * rows * 2]).unwrap();
+        let gate = f32_buffer(&hip, rows).unwrap();
+        let (o1, y1) = (f32_buffer(&hip, e).unwrap(), f32_buffer(&hip, 4).unwrap());
+        for round in 0..2 {
+            let n = 2000;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                hip.mmvq_pre(GgmlType::Q8_0, &wb, 0, &q, &gate, rank, rows)
+                    .unwrap();
+            }
+            hip.sync().unwrap();
+            let a = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                hip.hc_sum_inject(&xn, &gate, e, h, &o1, &ib, &y1, 4)
+                    .unwrap();
+            }
+            hip.sync().unwrap();
+            let b = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                hip.hc_up_sum_inject(&wb, &q, &xn, &o1, (e, h, rank), &ib, &y1, 4)
+                    .unwrap();
+            }
+            hip.sync().unwrap();
+            let c = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+            if round == 1 {
+                println!("up {a:.1} us, sum_inject {b:.1} us, fused {c:.1} us");
             }
         }
     }

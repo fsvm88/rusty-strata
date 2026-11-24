@@ -496,3 +496,14 @@ the rank vector went `silu_scale` -> (the up matvec quantising its input to Q8_1
 (`tests/quantize_triple_hip.rs`, four widths, zero/huge values). Three interleaved pairs with all five fusions: 44.73 / 44.55 / 44.95
 against 43.38 / 43.55 / 43.55, **+2.9% in all**, text and hit rates identical; this one is worth about +1.4% of it. Converged decode
 is now about 44.7 tok/s against upstream's 49-51.
+
+**Sixth fusion: the hyper-connection mix's up matvec, stream sum and inject projection in one launch.** `k_hc_up_sum_inject`:
+blocks run column `col` of the mix (the up matvec's four rows `c * e + col`, one per stream, with the small-K Q8_0 kernel's arithmetic
+copied row for row, then `k_hc_sum`'s sum on the four results from registers, so the `hc_gate` buffer goes away) and the first
+`inj_rows` blocks the inject rows (`k_hc_sum_inject`'s arithmetic). Bit-identical to up matvec + `hc_sum_inject`
+(`the_hc_up_sum_inject_launch_equals_the_up_matvec_then_the_sum_inject_launch`, three shapes). Two things went wrong first and are worth
+remembering: the inject blocks last in the grid serialised a tail behind 2,560 up blocks (fused 57 us against 19 us separate), and
+one thread computing the four double-precision sigmoids in sequence was the rest of it; with the inject blocks first and one
+sigmoid per lane the launch takes 20.5 us (the two it replaces take 19.0), so the gain is the launch. Interleaved with all six fusions on
+`STRATA_FUSE_QUANT`: 45.23 / 45.45 / 45.48 against 43.48 / 43.55 / 42.65: **+5.0% in all**, text and hit rates identical.
+Converged decode is about 45.4 tok/s against upstream's 49-51.

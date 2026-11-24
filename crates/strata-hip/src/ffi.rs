@@ -76,6 +76,19 @@ unsafe extern "C" {
         q81: *mut c_void,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_hc_up_sum_inject(
+        w: *const c_void,
+        xq: *const c_void,
+        xn: *const f32,
+        out: *mut f32,
+        e: c_int,
+        h: c_int,
+        rank: c_int,
+        inj_w: *const c_void,
+        y_inj: *mut f32,
+        inj_rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     pub(crate) fn strata_hip_host_alloc(

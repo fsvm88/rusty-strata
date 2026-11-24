@@ -5592,6 +5592,146 @@ __global__ void k_hc_sum_inject(const float* xn, const float* gate, int e, int h
     }
 }
 
+struct Q81Out {
+    half2 ds;
+    int8_t qs[32];
+};
+
+__device__ __forceinline__ float q3_wmax(float x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, off, 32));
+    return x;
+}
+
+__device__ __forceinline__ float q3_wsum(float x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) x += __shfl_xor_sync(0xffffffff, x, off, 32);
+    return x;
+}
+
+// The `hc` mix's up matvec, its stream sum and the inject projection in one launch (one decode token). Blocks `0 .. e - 1` run
+// column `blockIdx.x` of the mix: the up matvec's four rows `c * e + col` (one per stream, Q8_0 weights against the Q8_1 row of the
+// rank vector, the small-K Q8_0 kernel's per-row arithmetic unchanged: the same dot, the same cross-warp adds, the same
+// xor-butterfly sum), then `k_hc_sum`'s stream sum on those four values (held in registers instead of a `gate` buffer). The next
+// `inj_rows` blocks run one inject row each, as in `k_hc_sum_inject`. Both outputs equal the separate launches' bit for bit.
+// Block shape (32, 4); requires `h == 4`.
+struct HcQ80Block {
+    half d;
+    int8_t qs[32];
+};
+
+__device__ __forceinline__ int hc_load_b2(const void* ptr, int i32) {
+    const auto* x = static_cast<const uint16_t*>(ptr);
+    int value = x[2 * i32] << 0;
+    value |= x[2 * i32 + 1] << 16;
+    return value;
+}
+
+__device__ __forceinline__ float hc_q8_dot(const HcQ80Block* __restrict__ w, const Q81Out* __restrict__ x, int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v = hc_load_b2(w->qs, iqs + i);
+        const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
+        sumi = __dp4a(v, u, sumi);
+    }
+    const float d0 = __half2float(w->d);
+    const float d1 = __low2float(x->ds);
+    return d0 * d1 * float(sumi);
+}
+
+__global__ __launch_bounds__(128, 1) void k_hc_up_sum_inject(const HcQ80Block* __restrict__ w, const Q81Out* __restrict__ x,
+                                                             const float* xn, float* out, int e, int h, int rank,
+                                                             const uint4* __restrict__ inj_w, float* y_inj, int inj_rows) {
+    __shared__ float partial[3][4][32];
+    __shared__ float wave_part[4];
+    const int tid = 32 * int(threadIdx.y) + int(threadIdx.x);
+    // the inject blocks come first so they start with the first wave instead of after 2,560 up blocks
+    if (int(blockIdx.x) >= inj_rows) {
+        const int col = int(blockIdx.x) - inj_rows;
+        const int blocks_per_row = rank / 32;
+        float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int kbx = tid / 4; kbx < blocks_per_row; kbx += 32) {
+            const int kqs = 2 * (tid % 4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const size_t block = size_t(i * e + col) * size_t(blocks_per_row) + size_t(kbx);
+                tmp[i] += hc_q8_dot(w + block, x + kbx, kqs);
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
+        }
+        __syncthreads();
+        if (threadIdx.y > 0) return;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int l = 0; l < 3; ++l) tmp[i] += partial[l][i][threadIdx.x];
+            tmp[i] = q3_wsum(tmp[i]);
+        }
+        // lane `c` (< 4) computes stream c's gated term, so the four sigmoids run in parallel; lane 0 adds them in stream order
+        float t_c = tmp[0];
+        if (threadIdx.x == 1) t_c = tmp[1];
+        if (threadIdx.x == 2) t_c = tmp[2];
+        if (threadIdx.x == 3) t_c = tmp[3];
+        float gl = 0.0f;
+        if (threadIdx.x < 4) {
+            gl = fmul(xn[size_t(threadIdx.x) * size_t(e) + size_t(col)], sigmoid_libm(t_c));
+        }
+        const float g1 = __shfl(gl, 1, 32);
+        const float g2 = __shfl(gl, 2, 32);
+        const float g3 = __shfl(gl, 3, 32);
+        if (threadIdx.x == 0) {
+            const float mixed = fadd(fadd(fadd(gl, g1), g2), g3);
+            out[col] = fmul(mixed, 1.0f / float(h));
+        }
+        return;
+    }
+    const int r = int(blockIdx.x);
+    const int n_in = h * e;
+    const int n8 = n_in >> 3;
+    const uint4* wr = inj_w + size_t(r) * size_t(n8);
+    float sacc = 0.0f;
+    {
+        _Pragma("unroll 4")
+        for (int i = tid; i < n8; i += 128) {
+            const uint4 a = wr[i];
+            const int base = i << 3;
+            const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+            sacc = fmaf(bf16_to_f32(uint16_t(v0 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 0])), sacc);
+            sacc = fmaf(bf16_to_f32(uint16_t(v0 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 1])), sacc);
+            sacc = fmaf(bf16_to_f32(uint16_t(v1 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 2])), sacc);
+            sacc = fmaf(bf16_to_f32(uint16_t(v1 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 3])), sacc);
+            sacc = fmaf(bf16_to_f32(uint16_t(v2 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 4])), sacc);
+            sacc = fmaf(bf16_to_f32(uint16_t(v2 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 5])), sacc);
+            sacc = fmaf(bf16_to_f32(uint16_t(v3 & 0xffffu)), bf16_to_f32(f32_to_bf16(xn[base + 6])), sacc);
+            sacc = fmaf(bf16_to_f32(uint16_t(v3 >> 16)), bf16_to_f32(f32_to_bf16(xn[base + 7])), sacc);
+        }
+    }
+    sacc = wave32_sum(sacc);
+    if ((tid & 31) == 0) {
+        wave_part[tid >> 5] = sacc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        y_inj[r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
+int strata_hip_hc_up_sum_inject(const void* w, const void* xq, const float* xn, float* out, int e, int h, int rank, const void* inj_w,
+                                float* y_inj, int inj_rows, void* stream) {
+    STRATA_REQUIRE(w != nullptr && xq != nullptr && xn != nullptr && out != nullptr && inj_w != nullptr && y_inj != nullptr &&
+                       stream != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(e) && val::positive(inj_rows) && h == 4, val::kPositive);
+    STRATA_REQUIRE(rank > 0 && rank % 32 == 0 && val::product_fits(e, h) && (e * h) % 8 == 0, val::kAlignment);
+    k_hc_up_sum_inject<<<dim3(e + inj_rows), dim3(32, 4), 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        static_cast<const HcQ80Block*>(w), static_cast<const Q81Out*>(xq), xn, out, e, h, rank, static_cast<const uint4*>(inj_w),
+        y_inj, inj_rows);
+    return int(hipGetLastError());
+}
+
 // `k_matvec_bf16_fast_u4` for two matrices that read the same activation rows (`blockIdx.z` picks the matrix): each block runs
 // the single-matrix kernel's arithmetic unchanged, so both outputs equal two launches' bit for bit.
 __global__ void k_matvec_bf16_fast_u4_pair(const uint4* __restrict__ w1, const uint4* __restrict__ w2,
@@ -7180,23 +7320,6 @@ int strata_hip_silu_scale_quant(float* x, int n, float scale, uint16_t* d, int8_
 // the same groups (the block max is order independent, the Q8_1 sum uses the native kernel's xor butterfly, the Q8_K scale is
 // the block's first element of largest magnitude). `flags` picks the formats: 1 = Q8_0, 2 = Q8_1, 4 = Q8_K. `n` is a
 // multiple of 256; one block of 256 threads per 256 values (eight wave32 groups of 32 for the first two formats).
-struct Q81Out {
-    half2 ds;
-    int8_t qs[32];
-};
-
-__device__ __forceinline__ float q3_wmax(float x) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, off, 32));
-    return x;
-}
-
-__device__ __forceinline__ float q3_wsum(float x) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) x += __shfl_xor_sync(0xffffffff, x, off, 32);
-    return x;
-}
-
 __global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, Q81Out* q81, float* kd, int8_t* kq) {
     const int b = blockIdx.x;
     const int t = threadIdx.x;

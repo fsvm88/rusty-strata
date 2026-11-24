@@ -2710,6 +2710,7 @@ fn hc_mix_rows(
         hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
     }
     let mut up_done = false;
+    let mut sum_done = false;
     if hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input() {
         // the scaled silu of the rank vector rides on the down matvec's write
         hc.down
@@ -2723,7 +2724,31 @@ fn hc_mix_rows(
         // the scaled silu and the Q8_1 row the up matvec reads, one launch; the up matvec takes that row as it is
         hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
         hip.silu_scale_q81(&c.hc_lo, s.rank, 1.0 / s.hc as f32, &c.q81x)?;
-        hc.up.matvec_pre_q81(hip, &c.q81x, &c.hc_gate)?;
+        match &hc.inject {
+            // the up matvec, the stream sum and the inject projection in one launch
+            Some(inj)
+                if s.hc == 4
+                    && hc.up.kind() == GgmlType::Q8_0
+                    && hc.up.cols() == s.rank
+                    && hc.up.rows() == s.hc * s.e
+                    && inj.silu_epilogue_ok()
+                    && inj.rows() == s.hc
+                    && (s.e * s.hc).is_multiple_of(8) =>
+            {
+                hip.hc_up_sum_inject(
+                    hc.up.weights(),
+                    &c.q81x,
+                    &c.xn,
+                    &c.hc_cur,
+                    (s.e, s.hc, s.rank),
+                    inj.weights(),
+                    &c.hc_inject,
+                    s.hc,
+                )?;
+                sum_done = true;
+            }
+            _ => hc.up.matvec_pre_q81(hip, &c.q81x, &c.hc_gate)?,
+        }
         up_done = true;
     } else {
         hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
@@ -2731,6 +2756,9 @@ fn hc_mix_rows(
     }
     if !up_done {
         hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
+    }
+    if sum_done {
+        return Ok(());
     }
     match &hc.inject {
         // one launch for the stream sum and the inject projection (independent, both read `xn`)
