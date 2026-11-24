@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 strata-engine = { path = "../strata-engine" }
+# the CPU expert pool (`cpu_pool.rs`): the same version strata-engine uses
+rayon = "1.10.0"
 strata-gguf = { path = "../strata-gguf" }
 tracing = "0.1"
 

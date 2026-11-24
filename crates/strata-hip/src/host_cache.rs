@@ -516,6 +516,17 @@ impl HostExpertCache {
             .map(|slot| self.slot_addr[slot])
     }
 
+    /// The staged bytes of expert `id` in its pinned slot (`per_expert` bytes, the GGUF's layout), or `None` when it is
+    /// not cached. For the CPU expert pool: the borrow ties the slice to this cache, so nothing can evict or shrink the
+    /// slot while it is read (every eviction and shrink needs `&mut self`).
+    pub(crate) fn staged_bytes(&self, id: usize) -> Option<&[u8]> {
+        let addr = self.slot_addr_of(id)?;
+        // SAFETY: `addr` is the start of a live slot of `stride >= per_expert` bytes inside a chunk this cache owns
+        // (`grow_by` allocated it, `copy` wrote all `per_expert` bytes before `slot_of` named it), and the returned
+        // borrow of `self` keeps the chunk alive and the slot unchanged: freeing or reusing a slot takes `&mut self`.
+        Some(unsafe { std::slice::from_raw_parts(addr as *const u8, self.per_expert) })
+    }
+
     /// The bytes of expert `id` as the GGUF stores them.
     ///
     /// # Errors

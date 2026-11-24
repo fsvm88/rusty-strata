@@ -2594,6 +2594,7 @@ dependencies = [
 name = "strata-hip"
 version = "0.0.1"
 dependencies = [
+ "rayon",
  "strata-engine",
  "strata-gguf",
  "strata-reference",

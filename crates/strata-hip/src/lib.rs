@@ -15,6 +15,7 @@ mod ffi;
 pub mod bailing;
 mod batch;
 mod chunk;
+mod cpu_pool;
 pub mod deepseek2;
 pub mod expert_place;
 mod gemm;
@@ -5198,6 +5199,20 @@ impl PinnedFetch {
             .0
             .iter()
             .map(|c| i32::from_le_bytes(*c))
+            .collect())
+    }
+}
+
+impl PinnedFetch {
+    /// As [`Self::finish_i32`], for `n` f32 values.
+    ///
+    /// # Errors
+    /// As [`Self::finish_i32`].
+    pub(crate) fn finish_f32(&self, n: usize) -> Result<Vec<f32>, HipError> {
+        Ok(self
+            .finish_i32(n)?
+            .into_iter()
+            .map(|v| f32::from_bits(v as u32))
             .collect())
     }
 }

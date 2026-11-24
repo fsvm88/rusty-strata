@@ -73,3 +73,32 @@ CPU is now in the same range: a pool that computes part of each layer's host-res
 rest could cut the host-expert time that dominates warm decode (about 356 host lookups, roughly 390 MB, per IQ2_XS
 token). Both read the same DRAM (dual-channel DDR4, about 45-50 GB/s), so the combined rate is bounded by it; that is
 an estimate until measured.
+
+## Pool go/no-go and the first pool
+
+Measured before building (all on this machine):
+- **CPU reads of pinned host memory:** `hipHostMalloc(Mapped)` (with or without `Coherent`) streams at the same rate as
+  `malloc` memory, 43-49 GB/s on 1-15 threads, so the CPU can read the host cache's slots directly.
+- **Share of the token:** `rocprofv3` of a warm IQ2_XS 8k decode: GPU kernel time about 28.9 ms per token (decode is GPU
+  bound); the routed expert launches are 10.9 ms (37.6%: gate/up `k_matvec_q8k_exact_pair` 7.4 ms, down
+  `k_matvec_q80act_exact` 3.5 ms), device- and host-resident experts mixed. The other large block is dense VRAM matvecs
+  (`native_iq4_xs_mmvq` 6.7 ms, small Q8_0 mmvq 2.8 ms): a separate GPU-kernel topic.
+- **DRAM contention:** warm decode with `expert_cpu_bench` looping on 14 threads: 40.1 / 40.4 tok/s against 40.1 / 41.1
+  alone; the probe still got about 19.5 GB/s (4 experts in about 265 us against 222 us alone).
+
+Built (opt-in, `STRATA_CPU_EXPERTS=k`, off by default; `strata-hip/src/cpu_pool.rs`): on a one-token step with the host
+cache on, the routing weights and the expert input come back with the ids (same event path), the CPU takes the `k`
+highest host-resident slots (a fixed rule, so runs are deterministic), the device runs only its own slots (compacted ids
+and weights uploaded), and the CPU's weighted sum is uploaded and added after the device combine. The CPU reads the
+staged experts from the pinned slots (`HostExpertCache::staged_bytes`, borrowed under the cache lock) through
+`Matrix::rows_with` against one quantised activation per matrix type.
+
+**First result: slower.** IQ2_XS 8k, one fresh server per arm: pool off 22.4 / 26.1 cold, 37.0 / 35.3 warm; `k = 2`
+21.9 / 25.2 cold, 29.4 / 29.9 warm. Text differs from pool-off on one of two prompts (expected: other summation
+order). Reading, not yet measured: the CPU call runs on the host thread after the layer's launches are queued, and the
+next layer cannot be queued until it returns, so its time (two experts are about 135 us in the probe, plus the rayon
+wake-up, allocations and the per-call quantisation) adds to the critical path whenever it exceeds the device's
+remaining work for the layer (two host experts' PCIe reads are only about 50-60 us). Next steps if continued: time the
+CPU call per layer; a persistent spinning pool instead of rayon's wake per layer; start the CPU work as soon as the ids
+arrive (before staging the device's experts); `k = 1`; and only then a tolerance test on synthetic logits. No
+synthetic test exists for the pool yet (only the `pick` rule unit test).

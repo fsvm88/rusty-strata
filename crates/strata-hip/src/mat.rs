@@ -1122,6 +1122,31 @@ impl Mat {
             .ensure(hip, &mut host, &t.dev, ids, keep)
     }
 
+    /// The weight type.
+    pub(crate) fn kind(&self) -> GgmlType {
+        self.kind
+    }
+
+    /// Whether expert `id` of this tabled matrix lives in host memory (not in a device slot). `false` for a matrix
+    /// without a table or an id outside it.
+    pub(crate) fn expert_on_host(&self, id: usize) -> bool {
+        self.table.as_ref().is_some_and(|t| {
+            t.host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .is_some_and(|&(_, on_host)| on_host)
+        })
+    }
+
+    /// The host LRU cache of this matrix, locked: the CPU expert pool reads staged experts through it
+    /// (`HostExpertCache::staged_bytes`), and holding the guard keeps them in place. `None` without a host cache.
+    pub(crate) fn host_cache(&self) -> Option<std::sync::MutexGuard<'_, HostExpertCache>> {
+        self.host_cache
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// The pinned bytes one expert takes in the host cache; `None` for a matrix without one.
     pub(crate) fn host_slot_bytes(&self) -> Option<usize> {
         self.host_cache.as_ref().map(|c| {

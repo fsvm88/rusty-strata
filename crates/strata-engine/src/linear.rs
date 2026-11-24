@@ -20,8 +20,9 @@ use crate::ops::dot;
 use crate::quant::{ActQuant, quantize_q8_0, quantize_q8_k};
 
 /// An activation row quantised the way the weight type's integer kernel reads it: Q8_K (256-value blocks) or Q8_0
-/// (32-value blocks), as flat scales and quants.
-struct QAct {
+/// (32-value blocks), as flat scales and quants. Public for callers that reuse one quantisation across many row
+/// ranges ([`Matrix::rows_with`], the HIP engine's CPU expert pool).
+pub struct QAct {
     d: Vec<f32>,
     qs: Vec<i8>,
     q8_0: bool,
@@ -29,7 +30,8 @@ struct QAct {
 
 impl QAct {
     /// `None` when `ty` has no integer kernel.
-    fn for_type(ty: GgmlType, x: &[f32]) -> Option<Self> {
+    #[must_use]
+    pub fn for_type(ty: GgmlType, x: &[f32]) -> Option<Self> {
         // PQ2_0 reads Q8_K activations when the row is a whole number of 256-value blocks and Q8_0 otherwise (ggml's rule,
         // S01-R033); every other type has one activation kind
         let q8k = has_kernel(ty) && !(ty == GgmlType::Pq2_0 && !x.len().is_multiple_of(256));
@@ -220,6 +222,27 @@ impl<'a> Matrix<'a> {
                 s.spawn(move |_| m.matvec(x, out));
             }
         });
+    }
+
+    /// `out[i] = dot(row r0 + i, x)` against an activation already quantised for this matrix's type
+    /// ([`QAct::for_type`] with the same `ty`): each value is the one [`Self::matvec`]'s integer path gives for that row,
+    /// bit for bit.
+    /// `false` (nothing written) for a matrix with a folded transform, whose activation must be transformed first, or a
+    /// range outside the matrix.
+    pub fn rows_with(&self, act: &QAct, r0: usize, out: &mut [f32]) -> bool {
+        if self.pre.is_some() || r0 + out.len() > self.rows {
+            return false;
+        }
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = act.dot(self.ty, self.row_bytes_of(r0 + k));
+        }
+        true
+    }
+
+    /// The weight type.
+    #[must_use]
+    pub fn ty(&self) -> GgmlType {
+        self.ty
     }
 
     /// [`Self::matvec`] on the calling thread, with no parallel region: every `out[r]` is the same value, bit for bit

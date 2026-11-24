@@ -1,0 +1,156 @@
+//! The CPU expert pool (S08-R014; upstream's CPU pool, `--pcie-frac`): for one decode token, the CPU computes some of a
+//! layer's routed experts that live in the host LRU cache while the device computes the rest, so their bytes are read
+//! from RAM by the CPU instead of over PCIe by the GPU (`ai-docs/research/cpu-kernels.md`).
+//!
+//! Opt-in (`STRATA_CPU_EXPERTS=k`, the experts per layer the CPU may take; unset or 0 is off). The CPU kernels sum in
+//! another order than the device's, so the text can differ from the pool-off path; the split is a fixed rule on the
+//! routed ids (the highest host-resident slots), never timing, so a run is deterministic.
+
+use rayon::prelude::*;
+use strata_engine::linear::{Matrix, QAct};
+
+use crate::HipError;
+use crate::mat::Mat;
+
+/// Rows per parallel task.
+const CHUNK: usize = 80;
+
+/// The experts per layer the CPU may take, from `STRATA_CPU_EXPERTS` (0 when unset, malformed or 0: off).
+pub(crate) fn from_env() -> usize {
+    std::env::var("STRATA_CPU_EXPERTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(64)
+}
+
+/// The slots (indexes into `ids`) the CPU takes: up to `max` host-resident ones, from the highest slot down, returned in
+/// slot order. `on_host(id)` says whether an expert is host-resident.
+pub(crate) fn pick(ids: &[usize], max: usize, on_host: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut slots: Vec<usize> = (0..ids.len())
+        .rev()
+        .filter(|&k| on_host(ids[k]))
+        .take(max)
+        .collect();
+    slots.reverse();
+    slots
+}
+
+/// The staged host bytes of expert `id` in `c`.
+fn staged(c: &crate::host_cache::HostExpertCache, id: usize) -> Result<&[u8], HipError> {
+    c.staged_bytes(id)
+        .ok_or_else(|| HipError::Invalid(format!("CPU expert pool: expert {id} is not staged")))
+}
+
+/// One expert matrix of a tabled `Mat`, read from its staged host bytes.
+fn matrix<'a>(m: &Mat, bytes: &'a [u8]) -> Result<Matrix<'a>, HipError> {
+    Matrix::new(bytes, m.kind(), m.rows(), m.cols())
+        .map_err(|e| HipError::Invalid(format!("CPU expert pool: {e}")))
+}
+
+/// The activation quantised for `ty`'s CPU kernel.
+fn act(ty: strata_gguf::GgmlType, x: &[f32]) -> Result<QAct, HipError> {
+    QAct::for_type(ty, x).ok_or_else(|| {
+        HipError::Unsupported(format!("CPU expert pool: no CPU kernel for {}", ty.name()))
+    })
+}
+
+/// `sum over k (in order, from 0.0) of w[k] * down_k(silu(gate_k(x)) * up_k(x))` for the host-cached experts `ids`:
+/// gate and up rows in parallel tasks against one quantised activation each, then down.
+///
+/// # Errors
+/// [`HipError::Invalid`] when an expert is not staged in the host cache or a matrix shape does not fit;
+/// [`HipError::Unsupported`] for a weight type without a CPU kernel.
+pub(crate) fn experts(
+    gate: &Mat,
+    up: &Mat,
+    down: &Mat,
+    ids: &[usize],
+    w: &[f32],
+    x: &[f32],
+) -> Result<Vec<f32>, HipError> {
+    let (Some(gc), Some(uc), Some(dc)) = (gate.host_cache(), up.host_cache(), down.host_cache())
+    else {
+        return Err(HipError::Invalid(
+            "CPU expert pool: the routed matrices have no host cache".into(),
+        ));
+    };
+    let mut mats = Vec::with_capacity(ids.len());
+    for &id in ids {
+        mats.push([
+            matrix(gate, staged(&gc, id)?)?,
+            matrix(up, staged(&uc, id)?)?,
+            matrix(down, staged(&dc, id)?)?,
+        ]);
+    }
+    let (ff, e) = (gate.rows(), down.rows());
+    let ax = [act(gate.kind(), x)?, act(up.kind(), x)?];
+    // gate and up: (expert, matrix, row chunk) tasks
+    let jobs: Vec<(usize, usize, usize)> = (0..ids.len())
+        .flat_map(|k| (0..2).flat_map(move |m| (0..ff.div_ceil(CHUNK)).map(move |c| (k, m, c))))
+        .collect();
+    let parts: Vec<Vec<f32>> = jobs
+        .par_iter()
+        .map(|&(k, m, c)| {
+            let r0 = c * CHUNK;
+            let mut out = vec![0f32; CHUNK.min(ff - r0)];
+            mats[k][m].rows_with(&ax[m], r0, &mut out);
+            out
+        })
+        .collect();
+    let mut h = vec![vec![0f32; ff]; ids.len()];
+    let mut g = vec![0f32; ff];
+    for (k, hk) in h.iter_mut().enumerate() {
+        for m in 0..2 {
+            let dst = if m == 0 { &mut g } else { &mut *hk };
+            for c in 0..ff.div_ceil(CHUNK) {
+                let part = &parts[(k * 2 + m) * ff.div_ceil(CHUNK) + c];
+                dst[c * CHUNK..c * CHUNK + part.len()].copy_from_slice(part);
+            }
+        }
+        for (v, &a) in hk.iter_mut().zip(&g) {
+            *v *= a / (1.0 + (-a).exp());
+        }
+    }
+    let ah: Vec<QAct> = h
+        .iter()
+        .map(|hk| act(down.kind(), hk))
+        .collect::<Result<_, _>>()?;
+    let djobs: Vec<(usize, usize)> = (0..ids.len())
+        .flat_map(|k| (0..e.div_ceil(CHUNK)).map(move |c| (k, c)))
+        .collect();
+    let dparts: Vec<Vec<f32>> = djobs
+        .par_iter()
+        .map(|&(k, c)| {
+            let r0 = c * CHUNK;
+            let mut out = vec![0f32; CHUNK.min(e - r0)];
+            mats[k][2].rows_with(&ah[k], r0, &mut out);
+            out
+        })
+        .collect();
+    let mut y = vec![0f32; e];
+    for (k, &wk) in w.iter().enumerate().take(ids.len()) {
+        for c in 0..e.div_ceil(CHUNK) {
+            let part = &dparts[k * e.div_ceil(CHUNK) + c];
+            for (yv, &v) in y[c * CHUNK..].iter_mut().zip(part) {
+                *yv += wk * v;
+            }
+        }
+    }
+    Ok(y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick;
+
+    #[test]
+    fn the_pick_takes_the_highest_host_slots_in_slot_order() {
+        let ids = [7, 3, 9, 4, 1];
+        let host = |id: usize| id != 9;
+        assert_eq!(pick(&ids, 2, host), vec![3, 4]);
+        assert_eq!(pick(&ids, 0, host), Vec::<usize>::new());
+        assert_eq!(pick(&ids, 10, host), vec![0, 1, 3, 4]);
+        assert_eq!(pick(&ids, 3, |_| false), Vec::<usize>::new());
+    }
+}

@@ -965,6 +965,7 @@ impl<'a> HipQwen4<'a> {
             placed,
             host_select: false,
             prefetch: vec![Vec::new(); h.n_layer],
+            cpu_experts: crate::cpu_pool::from_env(),
             dump: None,
             trace: None,
             emu_tau: None,
@@ -1881,6 +1882,9 @@ pub struct HipQwen4<'a> {
     /// Q5 prefetch: per layer, the routed experts the previous token (or chunk) selected, used to stage the next
     /// layer's set while the current layer's device work runs. Empty without the host cache.
     prefetch: Vec<Vec<usize>>,
+    /// The CPU expert pool (S08-R014, `STRATA_CPU_EXPERTS`): host-resident routed experts per layer the CPU computes on
+    /// a one-token step; 0 is off.
+    cpu_experts: usize,
     /// The activation dump of the `strata actstat` analysis (`STRATA_DUMP_ACT=DIR`, a developer tool; `None` otherwise).
     /// With it on, only the batched path may run, so no token is missing from the dump.
     dump: Option<strata_engine::actdump::ActWriter>,
@@ -2233,6 +2237,13 @@ struct Chunk4 {
     q8s_s: Buffer,
     /// The routed ids' asynchronous read-back.
     fetch: crate::PinnedFetch,
+    /// The CPU expert pool's read-backs of the routing weights and the expert input, its device-side id and weight
+    /// lists of the slots the device keeps, and the CPU's weighted sum.
+    fetch_w: crate::PinnedFetch,
+    fetch_x: crate::PinnedFetch,
+    ids_g: Buffer,
+    wts_g: Buffer,
+    cpu_y: Buffer,
     /// The grouped expert launch (ADR 0034): the pairs sorted by expert, the tile table and its count, the Q8_1 rows of the token and pair
     /// activations.
     perm: Buffer,
@@ -2320,6 +2331,11 @@ impl Chunk4 {
             q8s_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
             q8s_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
             fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
+            fetch_w: crate::PinnedFetch::new(hip, 4 * s.used)?,
+            fetch_x: crate::PinnedFetch::new(hip, 4 * s.e)?,
+            ids_g: hip.alloc(4 * s.used)?,
+            wts_g: hip.alloc(4 * s.used)?,
+            cpu_y: f(s.e)?,
             q8c_d: hip.alloc(s.rank.div_ceil(32) * 2 * cap.max(s.used))?,
             q8c_s: hip.alloc(s.rank.div_ceil(32) * 32 * cap.max(s.used))?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
@@ -3165,8 +3181,15 @@ impl HipQwen4<'_> {
             // one token on the host cache: the ids come back through an event so the shared expert (independent of
             // them) runs on the device while the host stages the routed experts and queues their launches
             let overlap = n == 1 && s.used <= CHUNK_ROWS && hip.host_expert_cache_enabled();
+            // the CPU expert pool (S08-R014) needs the weights and the input on the host too, fetched with the ids
+            let pool =
+                overlap && self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none();
             let host_ids = if overlap {
                 c.fetch.begin(hip, &c.ids, s.used * 4)?;
+                if pool {
+                    c.fetch_w.begin(hip, &c.wts, s.used * 4)?;
+                    c.fetch_x.begin(hip, &c.hc_cur, s.e * 4)?;
+                }
                 shared_expert(
                     hip,
                     moe,
@@ -3198,6 +3221,31 @@ impl HipQwen4<'_> {
                 moe.up.ensure_host(hip, &unique, &unique)?;
                 moe.down.ensure_host(hip, &unique, &unique)?;
             }
+            // the CPU's slots (a fixed rule on the ids) and the device's list of the others
+            let mut cpu: Option<(Vec<usize>, Vec<f32>, Vec<f32>)> = None;
+            if pool && let Some(ids) = &host_ids {
+                let (w, x) = (c.fetch_w.finish_f32(s.used)?, c.fetch_x.finish_f32(s.e)?);
+                let idsu: Vec<usize> = ids.iter().map(|&v| v as usize).collect();
+                let slots = crate::cpu_pool::pick(&idsu, self.cpu_experts, |id| {
+                    moe.gate.expert_on_host(id)
+                });
+                if !slots.is_empty() {
+                    let keep: Vec<usize> = (0..s.used).filter(|k| !slots.contains(k)).collect();
+                    let kid: Vec<u8> = keep.iter().flat_map(|&k| ids[k].to_le_bytes()).collect();
+                    let kw: Vec<u8> = keep.iter().flat_map(|&k| w[k].to_le_bytes()).collect();
+                    if !keep.is_empty() {
+                        hip.upload(&c.ids_g, &kid)?;
+                        hip.upload(&c.wts_g, &kw)?;
+                    }
+                    let cids: Vec<usize> = slots.iter().map(|&k| idsu[k]).collect();
+                    let cw: Vec<f32> = slots.iter().map(|&k| w[k]).collect();
+                    cpu = Some((cids, cw, x));
+                }
+            }
+            let (r_ids, r_wts, r_used) = match &cpu {
+                Some((cids, _, _)) => (&c.ids_g, &c.wts_g, s.used - cids.len()),
+                None => (&c.ids, &c.wts, s.used),
+            };
             if n > 1 && c.grouped {
                 // a prompt chunk or a verify window (ADR 0034): the pairs sorted by expert and cut into tiles, each
                 // weight part decoded once per tile, so one expert read serves several tokens
@@ -3228,6 +3276,9 @@ impl HipQwen4<'_> {
                 hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff, np)?;
                 moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
                 hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+            } else if n == 1 && s.used <= CHUNK_ROWS && r_used == 0 {
+                // every routed expert went to the CPU pool
+                hip.fill_zero(&c.ffn, s.e)?;
             } else if n == 1 && s.used <= CHUNK_ROWS {
                 // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
                 // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
@@ -3242,12 +3293,12 @@ impl HipQwen4<'_> {
                 match q8k {
                     Some(q) if moe.gate.pairs_with(&moe.up) => moe
                         .gate
-                        .matvec_slots_pair(&moe.up, hip, &c.ids, q, &c.pgate, &c.pup, s.used)?,
+                        .matvec_slots_pair(&moe.up, hip, r_ids, q, &c.pgate, &c.pup, r_used)?,
                     _ => {
                         moe.gate
-                            .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pgate, s.used)?;
+                            .matvec_slots(hip, r_ids, &c.hc_cur, a8, q8k, &c.pgate, r_used)?;
                         moe.up
-                            .matvec_slots(hip, &c.ids, &c.hc_cur, a8, q8k, &c.pup, s.used)?;
+                            .matvec_slots(hip, r_ids, &c.hc_cur, a8, q8k, &c.pup, r_used)?;
                     }
                 }
                 if let (Some(d), Some(ids)) = (self.dump.as_mut(), dump_ids.as_deref()) {
@@ -3262,30 +3313,30 @@ impl HipQwen4<'_> {
                     )?;
                 }
                 if let Some(t) = self.emu_tau.as_ref() {
-                    hip.up_mask(&c.pgate, &c.pup, s.used * hp.n_ff, t[il])?;
+                    hip.up_mask(&c.pgate, &c.pup, r_used * hp.n_ff, t[il])?;
                 }
                 if moe.down.wants_q8_0()
                     && hp.n_ff.is_multiple_of(8)
-                    && (s.used * hp.n_ff).is_multiple_of(32)
+                    && (r_used * hp.n_ff).is_multiple_of(32)
                 {
-                    hip.silu_mul_quant(&c.pgate, &c.pup, s.used * hp.n_ff, &c.q8b_d, &c.q8b_s)?;
+                    hip.silu_mul_quant(&c.pgate, &c.pup, r_used * hp.n_ff, &c.q8b_d, &c.q8b_s)?;
                 } else {
-                    silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, s.used)?;
+                    silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, r_used)?;
                     if moe.down.wants_q8_0() {
-                        hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, s.used * hp.n_ff)?;
+                        hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, r_used * hp.n_ff)?;
                     }
                 }
                 // row r of `pgate` is slot r's activation (not a broadcast); the expert of row r is `ids[r]`
                 moe.down.matvec_rows_pre(
                     hip,
-                    Some((&c.ids, 0, 1)),
+                    Some((r_ids, 0, 1)),
                     &c.pgate,
                     b8,
                     None,
                     &c.pout,
-                    s.used,
+                    r_used,
                 )?;
-                hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+                hip.combine_pairs(&c.ffn, &c.pout, r_wts, r_used, s.e, n)?;
             } else {
                 if self.dump.is_some() {
                     return Err(HipError::Unsupported(
@@ -3307,6 +3358,13 @@ impl HipQwen4<'_> {
                     moe.down.matvec_rows(hip, route, &c.gate, b8, &c.tmp, n)?;
                     hip.axpy_weight_dev(&c.ffn, &c.tmp, &c.wts, slot, s.used, s.e, n)?;
                 }
+            }
+            // the CPU pool's experts, computed while the device runs the queued launches, then added
+            if let Some((cids, cw, x)) = &cpu {
+                let y = crate::cpu_pool::experts(&moe.gate, &moe.up, &moe.down, cids, cw, x)?;
+                let bytes: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
+                hip.upload(&c.cpu_y, &bytes)?;
+                hip.add_inplace(&c.ffn, &c.cpu_y, s.e)?;
             }
             // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
             if overlap {

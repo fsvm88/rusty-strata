@@ -2,6 +2,11 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## CPU kernels and a first CPU pool (resume here; stopped on the user's request)
+- Done and committed: AVX2 dot rewrites (IQ2_S/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S, IQ4_NL, IQ4_XS, Q2_0), bit-identical to scalar (simd_parity); `vecdot_bench` and `expert_cpu_bench` examples; numbers in `ai-docs/research/cpu-kernels.md`. ggml comparison harness lived in the scratchpad (rebuild from the doc's method).
+- CPU pool (`STRATA_CPU_EXPERTS`, off by default, `strata-hip/src/cpu_pool.rs`): committed as experimental, measured slower (warm 37/35 -> 29/30 tok/s at k=2). Next: time the CPU call per layer, persistent pool, start CPU work before staging, k=1, synthetic tolerance test. IQ1_M kernel not done.
+- Machine: no bench server running; `strata.service` untouched (still the old binary; installing the new one is the user's call).
+
 ## night, after the crash (resume here)
 - Crash UTC: kernel panic (systemd killed) after nvme0n1 dropped during a memory stall while a live-adapt bench ran. Temps normal (GreptimeDB, memory `greptime-host-metrics`); drives mostly idle with bursts, APST likely; user may add `nvme_core.default_ps_max_latency_us=15000`.
 - User goal: keep improving performance, take any working technique from upstream (covers device-side MTP rollback). Machine handed over: "don't push it too hard".
