@@ -307,3 +307,13 @@ our warm decode (`rocprofv3`, IQ2_XS 8k, 8 GiB tier):
   kernel), plus a GPU MTP head. That is a re-architecture of `step_rows_inner` (the host-cache miss path would have to move
   to the device, or misses be served only from device-resident and pinned-host memory by device-side pointer tables), not a
   kernel tweak. Not started.
+
+**Correction, same night (measured):** the "no per-layer host synchronisation" reading above overstates it. The idle time in
+a warm plain step (6.3 ms of 26.3 ms wall; 20.0 ms busy) is mostly a uniform 3.8 us gap between dependent kernels (about
+1,300 launches per token, about 5 ms), not host waits: the host waits (copy after the f32 matvec, one id read-back stall per
+layer that misses) are about 0.9 ms per step. A micro-benchmark of 1,300 dependent tiny kernels on this card (scratchpad
+`gap.cpp`): stream launches 4.08 us each, a captured and replayed graph 3.47 us each. So graphs would save about 0.6 us per
+kernel (about 0.8 ms per token, 3%), not the 5 ms; only fewer, fatter kernels (fusion: the 333 `quantize_q8_1` launches,
+`hc_combine_norm`/`hc_sum_inject`/`silu_scale` neighbours, the copies) cut it, at about 3.8 us per launch removed. Fusing
+about 400 launches is worth about 1.5 ms (+6%), each fusion bit-identical-checkable; the bigger fixed cost remains the
+expert bytes over PCIe (about 60% of the step).
