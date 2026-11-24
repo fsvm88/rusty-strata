@@ -22,6 +22,12 @@ pub(crate) fn model_error(e: ModelError) -> HipError {
     HipError::Invalid(e.to_string())
 }
 
+/// Whether a matrix of `kind` can be loaded to the device: an exact kind, or a Ternary Bonsai type (native kernels only;
+/// without the fast matvec it fails at the first launch with a named error).
+pub(crate) fn loadable_kind(kind: GgmlType) -> bool {
+    exact_kind(kind) || matches!(kind, GgmlType::Pq2_0 | GgmlType::Ptq1_0)
+}
+
 /// Whether `kind` is one of the exact matvec kinds.
 pub(crate) fn exact_kind(kind: GgmlType) -> bool {
     matches!(
@@ -378,7 +384,7 @@ impl Mat {
         let kind = info.ty;
         // the same gate as `load_in`: a kind with no exact kernel, a partial block and an overflowing size are all
         // refused before a placed tensor is published or a segment is allocated
-        if !exact_kind(kind) {
+        if !loadable_kind(kind) {
             return Err(HipError::Unsupported(format!(
                 "{name}: weight kind {} has no HIP kernel",
                 kind.name()
@@ -550,7 +556,7 @@ impl Mat {
             )));
         }
         let kind = info.ty;
-        if !exact_kind(kind) {
+        if !loadable_kind(kind) {
             return Err(HipError::Unsupported(format!(
                 "{name}: weight kind {} has no HIP kernel",
                 kind.name()
@@ -806,7 +812,11 @@ impl Mat {
 
     /// Whether this matrix has an exact (CPU-order) kernel, which the token-batched launches need.
     pub(crate) fn exact(&self) -> bool {
+        // the Ternary Bonsai types have no CPU-order kernel: they take the token-batched launches only through the native
+        // (Q8_1) kernels, whose multi-column form serves every chunk size
         exact_kind(self.kind)
+            || (matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Ptq1_0)
+                && self.fast.as_ref().is_some_and(|f| f.plain.is_some()))
     }
 
     /// Whether the matrix sits in pinned host memory (expert offload), and the bytes of one expert's copy (S23-R018).

@@ -72,6 +72,16 @@ struct Q20Block {
     half d;
     uint8_t qs[16];
 };
+// Ternary Bonsai (PrismML, S01-R033): PQ2_0 is the Q2_0 codec at group 128, PTQ1_0 packs 128 trits in 28 bytes.
+struct PQ20Block {
+    half d;
+    uint8_t qs[32];
+};
+struct PTQ10Block {
+    uint8_t qs[24];
+    uint8_t qh[2];
+    half d;
+};
 struct Q3KBlock {
     uint8_t hmask[32];
     uint8_t qs[64];
@@ -115,6 +125,8 @@ struct IQ4NLBlock {
 static_assert(sizeof(Q5KBlock) == 176 && alignof(Q5KBlock) == 4);
 static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
 static_assert(sizeof(Q20Block) == 18 && alignof(Q20Block) == 2 && offsetof(Q20Block, qs) == 2);
+static_assert(sizeof(PQ20Block) == 34 && alignof(PQ20Block) == 2 && offsetof(PQ20Block, qs) == 2);
+static_assert(sizeof(PTQ10Block) == 28 && alignof(PTQ10Block) == 2 && offsetof(PTQ10Block, d) == 26);
 static_assert(sizeof(Q3KBlock) == 110 && alignof(Q3KBlock) == 2 && offsetof(Q3KBlock, qs) == 32 &&
               offsetof(Q3KBlock, scales) == 96 && offsetof(Q3KBlock, d) == 108);
 static_assert(sizeof(IQ4XSBlock) == 136 && alignof(IQ4XSBlock) == 2 &&
@@ -983,6 +995,76 @@ struct Q20Traits {
         }
         const float d8 = __low2float(chunk->ds);
         return r.d2 * d8 * sumi;
+    }
+};
+// PQ2_0: the Q2_0 decode at 128 values per block, so four 32-value chunks per block (one thread each).
+struct PQ20Traits {
+    using Block = PQ20Block;
+    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4;
+    __device__ static int kqs(int tid) { return tid % 4; }
+    struct W { int qx[4], qy[4]; float d2; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+        r.d2 = w->d;
+        const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + iqs * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = qs[j];
+            const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
+            const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
+            r.qx[j] = __byte_perm(qe, qo, 0x5140);
+            r.qy[j] = __byte_perm(qe, qo, 0x7362);
+        }
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        const Q81Block* chunk = x + iqs;
+        const int* q8 = reinterpret_cast<const int*>(chunk->qs);
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = STRATA_DP4A(q8[j * 2], r.qx[j], sumi);
+            sumi = STRATA_DP4A(q8[j * 2 + 1], r.qy[j], sumi);
+        }
+        const float d8 = __low2float(chunk->ds);
+        return r.d2 * d8 * sumi;
+    }
+};
+// PTQ1_0: trit `n` of a byte `v` is `(((v * 3^n) & 255) * 3 >> 8) - 1`; elements 0..79 are `qs[0..16]` (trit n of byte m is
+// element 16 n + m), 80..119 are `qs[16..24]` (80 + 8 n + m), 120..127 are `qh` (120 + 2 n + h); the f16 scale is last.
+struct PTQ10Traits {
+    using Block = PTQ10Block;
+    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4;
+    __device__ static int kqs(int tid) { return tid % 4; }
+    struct W { int q[8]; float d; };
+    __device__ static int trit(const Block* __restrict__ w, int e) {
+        unsigned v;
+        int n;
+        if (e < 80) { v = w->qs[e & 15]; n = e >> 4; }
+        else if (e < 120) { const int e2 = e - 80; v = w->qs[16 + (e2 & 7)]; n = e2 >> 3; }
+        else { const int e3 = e - 120; v = w->qh[e3 & 1]; n = e3 >> 1; }
+        const unsigned p3 = n == 0 ? 1u : n == 1 ? 3u : n == 2 ? 9u : n == 3 ? 27u : 81u;
+        return int((((v * p3) & 0xFFu) * 3u) >> 8) - 1;
+    }
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+        r.d = __half2float(w->d);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = iqs * 32 + j * 4;
+            r.q[j] = (trit(w, e) & 0xFF) | ((trit(w, e + 1) & 0xFF) << 8) | ((trit(w, e + 2) & 0xFF) << 16) |
+                     ((trit(w, e + 3) & 0xFF) << 24);
+        }
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        const Q81Block* chunk = x + iqs;
+        const int* q8 = reinterpret_cast<const int*>(chunk->qs);
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = STRATA_DP4A(q8[j], r.q[j], sumi);
+        const float d8 = __low2float(chunk->ds);
+        return r.d * d8 * sumi;
     }
 };
 struct Q3KTraits {
@@ -2478,7 +2560,7 @@ bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 || ggml_type == 11 || ggml_type == 39 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 142 || ggml_type == 143;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -2496,6 +2578,8 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
+    case 142: block_elems = 128; block_bytes = 34; break;
+    case 143: block_elems = 128; block_bytes = 28; break;
     case 10: case 16: case 17: case 18: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -2586,6 +2670,8 @@ void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, boo
     case 14: ids_launch<Q6KTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
     case 23: ids_launch<IQ4XSTraits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
     case 42: ids_launch<Q20Traits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 142: ids_launch<PQ20Traits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
+    case 143: ids_launch<PTQ10Traits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
     default:
         if (!iq_mmvq_ids_supported(ggml_type)) throw std::invalid_argument("unsupported native MMVQ ids GGML type");
         iq_mmvq_ids(ggml_type, weights, per_expert_bytes, scratch_q8_1, broadcast, y, n_in, n_out, ids, id_stride, id_slot, ntok, stream);
@@ -2593,9 +2679,25 @@ void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, boo
     }
 }
 
+// The Ternary Bonsai types through the generic traits kernels (one column or up to eight).
+template<typename F>
+void traits_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, F::DIV);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    if (ncols > 1) launch_multi<F>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    else launch_multi_n<F, 1>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
+    case 142: traits_mmvq<PQ20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 143: traits_mmvq<PTQ10Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 7: case 39: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;

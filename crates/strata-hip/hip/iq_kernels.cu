@@ -1776,6 +1776,37 @@ __device__ void dq_iq4_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
     }
 }
+// Ternary Bonsai (S01-R033): one 256-value superblock is two 128-value blocks; thread tid writes 8 values.
+struct block_pq2_0 { __half d; uint8_t qs[32]; };
+struct block_ptq1_0 { uint8_t qs[24]; uint8_t qh[2]; __half d; };
+template<typename dst_t>
+__device__ void dq_pq2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_pq2_0* x = (const block_pq2_0*) vx + ibs * 2;
+    const int b = tid / 16, part = tid % 16;
+    const float d = (float) x[b].d;
+    for (int j = 0; j < 8; ++j) {
+        const int i = part * 8 + j;
+        const int code = (x[b].qs[i / 4] >> ((i % 4) * 2)) & 3;
+        yy[b * 128 + i] = cvt<dst_t>(d * (float) (code - 1));
+    }
+}
+template<typename dst_t>
+__device__ void dq_ptq1_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_ptq1_0* x = (const block_ptq1_0*) vx + ibs * 2;
+    const int b = tid / 16, part = tid % 16;
+    const float d = (float) x[b].d;
+    for (int j = 0; j < 8; ++j) {
+        const int e = part * 8 + j;
+        unsigned v;
+        int n;
+        if (e < 80) { v = x[b].qs[e & 15]; n = e >> 4; }
+        else if (e < 120) { const int e2 = e - 80; v = x[b].qs[16 + (e2 & 7)]; n = e2 >> 3; }
+        else { const int e3 = e - 120; v = x[b].qh[e3 & 1]; n = e3 >> 1; }
+        const unsigned p3 = n == 0 ? 1u : n == 1 ? 3u : n == 2 ? 9u : n == 3 ? 27u : 81u;
+        const int t = int((((v * p3) & 0xFFu) * 3u) >> 8) - 1;
+        yy[b * 128 + e] = cvt<dst_t>(d * (float) t);
+    }
+}
 template<typename dst_t>
 __device__ void dq_q2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     // one "superblock" = 256 values = 4 blocks of 64; thread tid writes 8 values
@@ -1954,6 +1985,8 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
         case 42: dq_q2_0(vx, ibs, y, tid); break;
+        case 142: dq_pq2_0(vx, ibs, y, tid); break;
+        case 143: dq_ptq1_0(vx, ibs, y, tid); break;
         case 12: dq_q4_k(vx, ibs, y, tid); break;
         case 13: dq_q5_k(vx, ibs, y, tid); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -1986,7 +2019,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
 
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
+    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 142 || t == 143 || t == 11 ||
 #ifdef STRATA_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8;
 #else
@@ -2784,6 +2817,8 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
+        case 142: return (size_t) (n / 128) * 34;
+        case 143: return (size_t) (n / 128) * 28;
         case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
