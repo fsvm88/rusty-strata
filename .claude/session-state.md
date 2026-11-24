@@ -2,6 +2,12 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## later, MTP device rollback (resume here; user goal: keep working towards upstream speed parity)
+- Done, committed, CI exit 0 (276 s): `HipQwen4::mark/rollback` (device-to-device copy of conv/s/PLE history, KV/indexer by position), `DeviceSeq::device_mark/device_rollback`, `RunCheckpoint::Device`; test `strata-hip/tests/mark_rollback_hip.rs` + a mock test. Restore per rejected window 118 ms -> 0.
+- Measured (`upstream-speed-gap.md`, last section): MTP (needs `--mtp .../mtp-q2_0.gguf`; `--lookup-draft` alone is prompt lookup) 8.5-9.3 -> 10.4-12.4 tok/s, `--spec-min-p 0.5/0.8` (upstream's setting) 14.4-17.2, plain 33.5-35. Still a loss: a verify window costs per token what plain decode costs (grouped expert kernel 470 us vs 150 us single-token), the CPU draft head is 14-42 ms per round, and **any idle GPU gap costs about 10 ms on the next step** (26.6 -> 37.2 ms with a 15 ms sleep before the step; plain decode, temporary code). Decode runs at 3.29 GHz sclk, 100% busy, PCIe Gen4 x16.
+- Next if continued: (a) device MTP head + cheaper grouped window kernel (the only way MTP wins; large); (b) CPU pool redone async (persistent worker, result in mapped host memory, a GPU wait-flag kernel so the host keeps queueing layers; est. +3-6%, upstream gets ~10%); (c) the 12 GB VRAM cap is the user's call (+3.4% per GiB). Bench harness is in the scratchpad (`bench.toml`, `arm.sh`, `bench.py`); gone after a reboot, method in the doc.
+- Machine: no bench server running, `strata.service` untouched.
+
 ## CPU kernels and a first CPU pool (resume here; stopped on the user's request)
 - Done and committed: AVX2 dot rewrites (IQ2_S/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S, IQ4_NL, IQ4_XS, Q2_0), bit-identical to scalar (simd_parity); `vecdot_bench` and `expert_cpu_bench` examples; numbers in `ai-docs/research/cpu-kernels.md`. ggml comparison harness lived in the scratchpad (rebuild from the doc's method).
 - CPU pool (`STRATA_CPU_EXPERTS`, off by default, `strata-hip/src/cpu_pool.rs`): committed as experimental, measured slower (warm 37/35 -> 29/30 tok/s at k=2). Next: time the CPU call per layer, persistent pool, start CPU work before staging, k=1, synthetic tolerance test. IQ1_M kernel not done.
