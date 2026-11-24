@@ -661,3 +661,14 @@ subsystem; cheaper first: the CPU cell is 5.7 ms for about 40 MB of weights, 7 G
 **Null: one `matmul` for the four per-stream `fc_hidden` matvecs of the draft head's `prepare`.** Bit-identical (the 17 `mtp_decode` tests pass) but the client figure at
 4/0.8 stayed at 34.7-35.6 against 36.4-37.1 before (drift band, no gain; propose 4.50 s against 4.33 s over 186 rounds): the CPU cell is not bound by that weight read. Reverted. The head's time
 sits in the cell's attention and routed-FFN matvecs and in contention with the engine's host threads; a device head is what removes it.
+
+**Why MTP cannot beat plain without a device head (measured).** Client figure, en vocabulary, drafting alive: draft/min_p, serial -> overlapped: 2/0.5 22.4 -> 29.8-32.4; 2/0.8 24.6 (serial);
+3/0.65 23.0 (serial); 1/0.5 24.4 (serial); 4/0.5 20 -> 29-30; 4/0.8 30.5 -> 36-37; plain 43.8. A verify window's busy time grows 20.0 -> 43.7 ms for about 2.8 extra rows: expert kernels 12.1 ms
+(4.3 ms a row, the same kernels and launch times as the one-token step: this is upstream's cost too, its window of 2.4 rows is about 30 ms = 20 + 1.4 x 7), the dense multi-column kernels 2.8 + 2.1 ms,
+DeltaNet 1.1, and idle 7.6 ms from 2,048 more launches (about 15 per extra row and layer, 3.8 us each). Window copies removed (rows reach the kernels in place, window 37 -> 36 ms). What it would take, from
+these numbers: a round of 1.4 drafts costs about 37 ms for 1.97 tokens (18.8 ms a token against plain 22) only if the head is free; today the CPU cell is 6 ms (bandwidth-bound: about 250 MB of BF16 weights a cell
+at 40-60 GB/s), so a 2-cell chain adds 12 ms serial or loses the overlap's one-feed split. Upstream's head is a device layer. A device head here = BF16 dense matvecs (kernels exist), the
+`qwen4exp-mtp` attention layer over its own KV (attention kernels exist for the 12 main layers), the hyper-connection mixes (device kernels exist), a router, and a routed-expert path over **Q2_0**
+(ggml id 42, a 2-bit 64-element block: no device kernel yet) for 10 of 512 experts, about 710 MB of expert bytes and 250 MB of BF16 weights: roughly 1 GB of VRAM that the 12 GB test cap does not leave
+(the cap is the user's decision), or the experts staged from pinned host memory like the main model's cold tier. It is a new subsystem (kernels, a device cache, rollback of its KV), not started; it needs the user's
+go-ahead and a VRAM budget. Cheaper stopgap not built: requantise the draft head's BF16 matrices to Q8_0 at load (half the bytes; draft-only), worth about 2-3 ms a cell.
