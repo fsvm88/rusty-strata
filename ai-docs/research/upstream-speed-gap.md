@@ -529,3 +529,9 @@ the normalised, gated row, so the 36 per-token norm-gate launches and the `delta
 launches, outputs and recurrent state (`the_delta_launch_with_the_norm_gate_epilogue_equals_the_two_launches`, both gate kinds, two head
 counts). Interleaved with all eight fusions on: 44.98 (first value disturbed) / 45.77 / 45.75 against 43.27 / 43.02 / 43.30; text and hit
 rates identical. Its own share over the seven-fusion build is a few tenths of a percent.
+
+**Ninth candidate, no gain, reverted.** The native Q8_1 row of the delta/norm-gate output (the out projection's input) made
+in the delta kernel's epilogue (each wave32 of the 128-thread head block is one Q8_1 group; bit-identical, tested): the fused arm stayed
+at 45.77 / 45.80 / 45.65, as with eight fusions (45.75-45.77), against 42.92 / 42.80 / 43.10 unfused. Dropped: 36 launches fewer
+per token measure as nothing once the step is down to about 1,300 launches; the remaining gap to upstream is not in launch count at this
+granularity. Converged decode with the eight kept fusions: 45.7 tok/s.
