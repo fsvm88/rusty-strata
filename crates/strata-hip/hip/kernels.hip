@@ -6281,6 +6281,40 @@ int strata_hip_bucket_matvec(int ty, const uint8_t* w_base, size_t per_expert, c
     return val::kKind;
 }
 
+// `k_combine_pairs` followed by `k_axpy_silu_gate` in one launch: the routed experts' weighted sum (slot order from 0.0), then
+// the shared expert's gated term added to it, element by element with the same operations (the sum is stored in the two-launch
+// version and read back unchanged).
+__global__ void k_combine_pairs_gate(float* out, const float* tmp, const float* wts, int used, int e, int n, const float* stmp,
+                                     const float* z) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * e) {
+        return;
+    }
+    const int t = i / e;
+    const int j = i % e;
+    float acc = 0.0f;
+    for (int slot = 0; slot < used; ++slot) {
+        const int p = t * used + slot;
+        acc = fadd(acc, fmul(tmp[size_t(p) * size_t(e) + size_t(j)], wts[p]));
+    }
+    const float zr = z[t];
+    const float g = zr == 0.0f ? 0.5f : __fdiv_rn(silu_libm(zr), zr);
+    out[i] = fadd(acc, fmul(stmp[i], g));
+}
+
+int strata_hip_combine_pairs_gate(float* out, const float* tmp, const float* wts, int used, int e, int n, const float* stmp,
+                                  const float* z, void* stream) {
+    STRATA_REQUIRE(out != nullptr && tmp != nullptr && wts != nullptr && stmp != nullptr && z != nullptr, val::kNull);
+    STRATA_REQUIRE(val::product_fits(n, e), val::kOverflow);
+    if (used < 1 || e < 1 || n < 1) {
+        return val::kPositive;
+    }
+    const int total = n * e;
+    k_combine_pairs_gate<<<dim3((total + 255) / 256), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(out, tmp, wts, used, e,
+                                                                                                        n, stmp, z);
+    return int(hipGetLastError());
+}
+
 int strata_hip_combine_pairs(float* out, const float* tmp, const float* wts, int used, int e, int n, void* stream) {
     STRATA_REQUIRE(out != nullptr && tmp != nullptr && wts != nullptr, val::kNull);
     STRATA_REQUIRE(val::product_fits(n, e), val::kOverflow);

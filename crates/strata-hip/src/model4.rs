@@ -3380,6 +3380,7 @@ impl HipQwen4<'_> {
             if q8k_queued && !fuse3 {
                 hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
             }
+            let mut axpy_done = false;
             let host_ids = if overlap {
                 c.fetch.begin(hip, &c.ids, s.used * 4)?;
                 if pool {
@@ -3534,7 +3535,15 @@ impl HipQwen4<'_> {
                     &c.pout,
                     r_used,
                 )?;
-                hip.combine_pairs(&c.ffn, &c.pout, r_wts, r_used, s.e, n)?;
+                if overlap && !pool && self.fuse_quant {
+                    // the shared expert's gated add rides on the combine (one launch, the same bytes)
+                    hip.combine_pairs_gate(
+                        &c.ffn, &c.pout, r_wts, r_used, s.e, n, &c.stmp, &c.sscalar,
+                    )?;
+                    axpy_done = true;
+                } else {
+                    hip.combine_pairs(&c.ffn, &c.pout, r_wts, r_used, s.e, n)?;
+                }
             } else {
                 if self.dump.is_some() {
                     return Err(HipError::Unsupported(
@@ -3578,7 +3587,9 @@ impl HipQwen4<'_> {
             // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)
             if overlap {
                 // already computed while the ids came back
-                hip.axpy_silu_gate(&c.ffn, &c.stmp, &c.sscalar, s.e, n)?;
+                if !axpy_done {
+                    hip.axpy_silu_gate(&c.ffn, &c.stmp, &c.sscalar, s.e, n)?;
+                }
             } else {
                 shared_expert(
                     hip,

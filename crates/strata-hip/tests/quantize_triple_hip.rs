@@ -70,3 +70,37 @@ fn the_triple_launch_equals_the_three_launches_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn combine_with_the_shared_gate_equals_the_two_launches() {
+    if !hip_enabled_for("combine_with_the_shared_gate_equals_the_two_launches") {
+        return;
+    }
+    let hip = Hip::open().expect("HIP opens");
+    let mut rng = Rng::new(31);
+    for &(used, e, n) in &[(10usize, 256usize, 1usize), (10, 2560, 1), (8, 2560, 3)] {
+        for kind in 0..3 {
+            let tmp = row(&mut rng, used * e * n, kind);
+            let wts = row(&mut rng, used * n, 0);
+            let stmp = row(&mut rng, e * n, 0);
+            let mut z = row(&mut rng, n, 0);
+            z[0] = 0.0; // the zero-gate branch
+            let mk = |v: &[f32]| strata_hip::f32_buffer_of(&hip, v).unwrap();
+            let (tb, wb, sb, zb) = (mk(&tmp), mk(&wts), mk(&stmp), mk(&z));
+            let (o1, o2) = (
+                strata_hip::f32_buffer(&hip, e * n).unwrap(),
+                strata_hip::f32_buffer(&hip, e * n).unwrap(),
+            );
+            hip.combine_pairs(&o1, &tb, &wb, used, e, n).unwrap();
+            hip.axpy_silu_gate(&o1, &sb, &zb, e, n).unwrap();
+            hip.combine_pairs_gate(&o2, &tb, &wb, used, e, n, &sb, &zb)
+                .unwrap();
+            hip.sync().unwrap();
+            assert_eq!(
+                hip.download(&o1, e * n * 4).unwrap(),
+                hip.download(&o2, e * n * 4).unwrap(),
+                "used {used} e {e} n {n} kind {kind}"
+            );
+        }
+    }
+}

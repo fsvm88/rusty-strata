@@ -471,3 +471,8 @@ decode gate, which only moved the host's part, changed nothing). A launch remove
 parallelism: the FFN quantisation fusion (one wide kernel) gave +0.7%, the hyper-connection one (an 80-thread serial tail inside a
 256-thread block) gave nothing. Closing the gap that way means removing several hundred launches; upstream does it with a
 device-driven, graph-captured step. Not attempted in this session.
+
+**Second fusion: the shared expert's gated add inside the routed combine.** `k_combine_pairs_gate` = `k_combine_pairs` then
+`k_axpy_silu_gate`, element by element with the same operations (bit-identical, tested, including the zero-gate branch); 48 launches
+less per token. With the FFN quantisation fusion, three interleaved pairs: 43.90 / 43.83 / 43.35 fused against 43.52 / 43.25 / 42.90
+unfused, **+1.1%**, text identical. Both ride on `STRATA_FUSE_QUANT` (default on).

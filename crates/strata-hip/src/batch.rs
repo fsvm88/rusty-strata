@@ -973,6 +973,53 @@ impl Hip {
         })
     }
 
+    /// [`Self::combine_pairs`] and the shared expert's gated add ([`Self::axpy_silu_gate`] with `stmp` and the gate scalars `z`, one
+    /// per row) in one launch; `out` equals the two launches' result bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for an empty combine or a buffer smaller than its rows; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn combine_pairs_gate(
+        &self,
+        out: &Buffer,
+        tmp: &Buffer,
+        wts: &Buffer,
+        used: usize,
+        e: usize,
+        n: usize,
+        stmp: &Buffer,
+        z: &Buffer,
+    ) -> Result<(), HipError> {
+        if used == 0 || e == 0 || n == 0 {
+            return Err(HipError::Invalid("empty combine".into()));
+        }
+        let rows_e = n.saturating_mul(e);
+        if !crate::f32_fits(0, rows_e, out.bytes)
+            || !crate::f32_fits(0, rows_e.saturating_mul(used), tmp.bytes)
+            || !crate::f32_fits(0, n.saturating_mul(used), wts.bytes)
+            || !crate::f32_fits(0, rows_e, stmp.bytes)
+            || !crate::f32_fits(0, n, z.bytes)
+        {
+            return Err(HipError::Invalid(
+                "combine+gate: a buffer is smaller than its rows".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its rows.
+        check("combine_pairs_gate", unsafe {
+            ffi::strata_hip_combine_pairs_gate(
+                out.ptr.cast(),
+                tmp.ptr.cast(),
+                wts.ptr.cast(),
+                used as i32,
+                e as i32,
+                n as i32,
+                stmp.ptr.cast(),
+                z.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
     /// `out[t] = sum over slots s of tmp[t * used + s] * wts[t * used + s]` (added in slot order from zero) for the `n`
     /// token rows of `e` values: the routed-expert combine of a bucketed chunk.
     ///

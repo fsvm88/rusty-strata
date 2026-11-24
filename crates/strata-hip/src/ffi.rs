@@ -44,6 +44,17 @@ unsafe extern "C" {
         kq: *mut i8,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_combine_pairs_gate(
+        out: *mut f32,
+        tmp: *const f32,
+        wts: *const f32,
+        used: c_int,
+        e: c_int,
+        n: c_int,
+        stmp: *const f32,
+        z: *const f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     pub(crate) fn strata_hip_host_alloc(

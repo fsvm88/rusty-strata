@@ -146,7 +146,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_FUSE_QUANT",
         default: "on",
-        doc: "0 makes the decode FFN input's Q8_1 and Q8_K rows with their own launches again; otherwise one fused launch (`Hip::quantize_triple`) makes them, bit for bit the same bytes. One-token `qwen4exp` HIP step on the host expert cache without the CPU pool. About +0.7% decode (interleaved pairs, `research/upstream-speed-gap.md`).",
+        doc: "0 turns off two launch fusions of the one-token `qwen4exp` HIP step (host expert cache, no CPU pool): the decode FFN input's Q8_1 and Q8_K rows from one launch (`Hip::quantize_triple`), and the shared expert's gated add inside the routed combine (`Hip::combine_pairs_gate`). Both give the same bytes as the separate launches (tests in `tests/quantize_triple_hip.rs`). About +1.1% decode together (interleaved pairs, `research/upstream-speed-gap.md`).",
     },
     EnvVar {
         name: "STRATA_HOST_EXPERT_PREFETCH",
