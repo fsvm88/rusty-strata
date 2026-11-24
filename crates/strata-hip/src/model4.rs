@@ -2694,6 +2694,7 @@ fn hc_mix_rows(
     eps: f32,
     n: usize,
     combine: Option<(&Buffer, &Buffer)>,
+    fuse: bool,
 ) -> Result<(), HipError> {
     let b = Some((&c.q8b_d, &c.q8b_s));
     let r = Some((&c.q8c_d, &c.q8c_s));
@@ -2707,15 +2708,29 @@ fn hc_mix_rows(
     if hc.down.needs_q8_0_input() || hc.inject.as_ref().is_some_and(Mat::needs_q8_0_input) {
         hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
     }
+    let mut up_done = false;
     if hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input() {
         // the scaled silu of the rank vector rides on the down matvec's write
         hc.down
             .matvec_rows_silu_scale(hip, &c.xn, &c.hc_lo, n, 1.0 / s.hc as f32)?;
+    } else if fuse
+        && n == 1
+        && s.rank.is_multiple_of(32)
+        && hc.up.fast_q81_ok()
+        && !hc.up.needs_q8_0_input()
+    {
+        // the scaled silu and the Q8_1 row the up matvec reads, one launch; the up matvec takes that row as it is
+        hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
+        hip.silu_scale_q81(&c.hc_lo, s.rank, 1.0 / s.hc as f32, &c.q81x)?;
+        hc.up.matvec_pre_q81(hip, &c.q81x, &c.hc_gate)?;
+        up_done = true;
     } else {
         hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
         hc_lo_silu(hip, hc, c, s, n)?;
     }
-    hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
+    if !up_done {
+        hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
+    }
     match &hc.inject {
         // one launch for the stream sum and the inject projection (independent, both read `xn`)
         Some(inj) if n == 1 && inj.silu_epilogue_ok() && inj.rows() == s.hc => {
@@ -2973,7 +2988,7 @@ impl HipQwen4<'_> {
             // the previous layer's write-back was left for this norm when no PLE step sits between them
             let carried = std::mem::take(&mut carry);
             let prev = carried.then_some((&c.ffn, &c.hc_inject));
-            hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n, prev)?;
+            hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n, prev, self.fuse_quant)?;
             if let Some(d) = self.dump.as_mut() {
                 dump_dense(d, hip, Kind::MixIn, il, pos0, n, s.e, &c.hc_cur)?;
             }
@@ -3313,6 +3328,7 @@ impl HipQwen4<'_> {
                 hp.eps,
                 n,
                 Some((&c.block, &c.hc_inject)),
+                self.fuse_quant,
             )?;
             let any_q80 = [
                 &layer.moe.router,
@@ -3668,7 +3684,7 @@ impl HipQwen4<'_> {
                 )));
             }
             let c = self.chunk.as_ref().expect("checked");
-            hc_mix_rows(hip, &self.head_hc, c, s, hp.eps, n, None)?;
+            hc_mix_rows(hip, &self.head_hc, c, s, hp.eps, n, None, self.fuse_quant)?;
             hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             let a8 = Some((&c.q8a_d, &c.q8a_s));
             self.output

@@ -104,3 +104,39 @@ fn combine_with_the_shared_gate_equals_the_two_launches() {
         }
     }
 }
+
+#[test]
+fn silu_scale_with_its_q8_1_row_equals_the_two_launches() {
+    if !hip_enabled_for("silu_scale_with_its_q8_1_row_equals_the_two_launches") {
+        return;
+    }
+    let hip = Hip::open().expect("HIP opens");
+    let mut rng = Rng::new(41);
+    for &n in &[32usize, 320, 512, 2560] {
+        for kind in 0..3 {
+            let x = row(&mut rng, n, kind);
+            let (a, b) = (
+                strata_hip::f32_buffer_of(&hip, &x).unwrap(),
+                strata_hip::f32_buffer_of(&hip, &x).unwrap(),
+            );
+            let (q1, q2) = (
+                hip.alloc(n / 32 * 36).unwrap(),
+                hip.alloc(n / 32 * 36).unwrap(),
+            );
+            hip.silu_scale(&a, n, 0.25).unwrap();
+            hip.quantize_q8_1_native(&a, &q1, n).unwrap();
+            hip.silu_scale_q81(&b, n, 0.25, &q2).unwrap();
+            hip.sync().unwrap();
+            assert_eq!(
+                hip.download(&a, n * 4).unwrap(),
+                hip.download(&b, n * 4).unwrap(),
+                "x, n {n} kind {kind}"
+            );
+            assert_eq!(
+                hip.download(&q1, n / 32 * 36).unwrap(),
+                hip.download(&q2, n / 32 * 36).unwrap(),
+                "q81, n {n} kind {kind}"
+            );
+        }
+    }
+}

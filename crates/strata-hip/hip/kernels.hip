@@ -7251,6 +7251,30 @@ __global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t*
     }
 }
 
+// `k_silu_scale` followed by the native Q8_1 quantiser in one launch: `x` is overwritten with `silu(x * scale)` as before, and the
+// Q8_1 row of the result goes to `q81` (the same arithmetic as `native_quantize_q8_1_kernel`: warp max, xor-butterfly sum).
+// `n` is a multiple of 32.
+__global__ void k_silu_scale_q81(float* x, int n, float scale, Q81Out* q81) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = silu_libm(fmul(x[i], scale));
+    x[i] = v;
+    const int lane = threadIdx.x & 31;
+    const float amax = q3_wmax(fabsf(v));
+    const float sum = q3_wsum(v);
+    const float d = strata::kernels::q8_1_finite(amax / 127.0f);
+    q81[i / 32].qs[i % 32] = strata::kernels::q8_1_quant(v, d, amax);
+    if (lane == 0) q81[i / 32].ds = strata::kernels::q8_1_ds(d, sum);
+}
+
+int strata_hip_silu_scale_q81(float* x, int n, float scale, void* q81, void* stream) {
+    STRATA_REQUIRE(x != nullptr && q81 != nullptr && stream != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n), val::kPositive);
+    STRATA_REQUIRE(n % 32 == 0 && n <= (1 << 24), val::kRange);
+    k_silu_scale_q81<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, scale, static_cast<Q81Out*>(q81));
+    return int(hipGetLastError());
+}
+
 int strata_hip_quantize_triple(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, void* q81, float* kd, int8_t* kq,
                                void* stream) {
     STRATA_REQUIRE(x != nullptr && stream != nullptr, val::kNull);

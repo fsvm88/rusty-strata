@@ -2545,6 +2545,29 @@ impl Hip {
         })
     }
 
+    /// [`Self::silu_scale`] and the native Q8_1 row of its result ([`Self::quantize_q8_1_native`]) in one launch: `x` ends as
+    /// `silu(x * scale)` and `q81` holds the bytes the two launches would make.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` is not a multiple of 32 or a buffer is too small; [`HipError::Hip`] on a launch failure.
+    pub fn silu_scale_q81(
+        &self,
+        x: &Buffer,
+        n: usize,
+        scale: f32,
+        q81: &Buffer,
+    ) -> Result<(), HipError> {
+        if n == 0 || !n.is_multiple_of(32) || x.bytes < n * 4 || q81.bytes < n / 32 * 36 {
+            return Err(HipError::Invalid(format!(
+                "silu_scale_q81({n}): not whole 32-blocks or a buffer is too small"
+            )));
+        }
+        // SAFETY: the checks above prove `x` holds `n` values and `q81` the `n / 32` blocks.
+        check("silu_scale_q81", unsafe {
+            ffi::strata_hip_silu_scale_q81(x.ptr.cast(), n as i32, scale, q81.ptr, self.stream)
+        })
+    }
+
     /// `x = silu(x * scale)`.
     ///
     /// # Errors

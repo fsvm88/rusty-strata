@@ -489,3 +489,10 @@ against upstream's 49-51.
 launches bit for bit (unit test `a_q8_0_pair_on_one_row_equals_two_single_launches_bit_for_bit`, three shapes). With all four fusions
 three interleaved pairs: 43.92 / 44.15 / 44.30 against 43.45 / 43.48 / 43.48, +1.5% (the earlier three-fusion pairs read +2.0% against a
 baseline that drifted lower; the fourth adds at most a few tenths). Text and hit rates identical. All four ride on `STRATA_FUSE_QUANT`.
+
+**Fifth fusion: the hyper-connection mix's scaled silu with the Q8_1 row its up matvec reads.** In `hc_mix_rows` (96 per token)
+the rank vector went `silu_scale` -> (the up matvec quantising its input to Q8_1 itself) -> up matvec; `k_silu_scale_q81` does the silu
+(in place, as before) and writes the Q8_1 row in one launch and the up matvec takes that row (`matvec_pre_q81`). Bit-identical
+(`tests/quantize_triple_hip.rs`, four widths, zero/huge values). Three interleaved pairs with all five fusions: 44.73 / 44.55 / 44.95
+against 43.38 / 43.55 / 43.55, **+2.9% in all**, text and hit rates identical; this one is worth about +1.4% of it. Converged decode
+is now about 44.7 tok/s against upstream's 49-51.

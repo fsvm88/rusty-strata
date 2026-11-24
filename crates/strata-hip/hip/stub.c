@@ -110,6 +110,7 @@ int strata_hip_pub_words(const int* src, int* dst, int n, unsigned* flag, unsign
 int strata_hip_quantize_triple(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, void* q81, float* kd, int8_t* kq, void* stream) { (void)x; (void)n; (void)flags; (void)d8; (void)q8; (void)q81; (void)kd; (void)kq; (void)stream; return STUB; }
 int strata_hip_combine_pairs_gate(float* out, const float* tmp, const float* wts, int used, int e, int n, const float* stmp, const float* z, void* stream) { (void)out; (void)tmp; (void)wts; (void)used; (void)e; (void)n; (void)stmp; (void)z; (void)stream; return STUB; }
 int strata_hip_mmvq_pair_pre(int ty, const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in, int n_out, void* stream) { (void)ty; (void)w1; (void)w2; (void)xq; (void)y1; (void)y2; (void)n_in; (void)n_out; (void)stream; return STUB; }
+int strata_hip_silu_scale_q81(float* x, int n, float scale, void* q81, void* stream) { (void)x; (void)n; (void)scale; (void)q81; (void)stream; return STUB; }
 int strata_hip_add_inplace(float* a, const float* b, int n, void* stream) { (void)a; (void)b; (void)n; (void)stream; return STUB; }
 int strata_hip_axpy_weight(float* out, const float* tmp, float w, int n, void* stream) { (void)out; (void)tmp; (void)w; (void)n; (void)stream; return STUB; }
 int strata_hip_argmax(const float* x, int n, int32_t* out, void* stream) { (void)x; (void)n; (void)out; (void)stream; return STUB; }
