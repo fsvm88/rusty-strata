@@ -2430,7 +2430,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
-    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+    if (ggml_type != 8 || !g_multi_exact || ncols < 1 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto& reg = q8_packed_registry();
@@ -2440,6 +2440,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
+        case 1: q8_0_pair_launch<1>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 4: q8_0_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s); break;

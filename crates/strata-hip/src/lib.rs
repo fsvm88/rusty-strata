@@ -3298,6 +3298,54 @@ impl Hip {
         })
     }
 
+    /// [`Self::mmvq_pre`] for two Q8_0 matrices of one shape on one quantised row, in one launch (each output equals its own
+    /// `mmvq_pre`, bit for bit). Only where the multi-column exact layout applies (`n_in` of at least 1024 values).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer or a kind other than Q8_0; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmvq_pair_pre(
+        &self,
+        (w1, w2): (&Buffer, &Buffer),
+        xq: &Buffer,
+        (y1, y2): (&Buffer, &Buffer),
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        let kind = GgmlType::Q8_0;
+        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
+        let w_need = row
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
+        if n_in < 1024
+            || w1.bytes < w_need
+            || w2.bytes < w_need
+            || xq.bytes < Self::q8_1_bytes(n_in, 1)
+            || !crate::f32_fits(0, n_out, y1.bytes)
+            || !crate::f32_fits(0, n_out, y2.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "mmvq_pair_pre: a buffer is too small or n_in {n_in} is under 1024 for {n_out} rows"
+            )));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the checks above prove the weights, the quantised row and the outputs hold the shapes.
+        check("native mmvq pair pre", unsafe {
+            ffi::strata_hip_mmvq_pair_pre(
+                i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?,
+                w1.ptr,
+                w2.ptr,
+                xq.ptr,
+                y1.ptr.cast::<f32>(),
+                y2.ptr.cast::<f32>(),
+                i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
+                i32::try_from(n_out).map_err(|_| HipError::Invalid("n_out".into()))?,
+                self.stream,
+            )
+        })
+    }
+
     /// One-column native matvec on an activation already quantised by [`Self::quantize_q8_1_native`]: the result equals
     /// `mmvq_at` with `ncols = 1` on the same row.
     ///
@@ -5453,6 +5501,61 @@ mod tests {
             return None;
         }
         Some(Hip::open().expect("open"))
+    }
+
+    #[test]
+    fn a_q8_0_pair_on_one_row_equals_two_single_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        let mut seed = 99u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as u8
+        };
+        for &(n_in, n_out) in &[(1024usize, 64usize), (2560, 640), (4096, 96)] {
+            let blocks = n_in / 32 * n_out;
+            let mk_w = |next: &mut dyn FnMut() -> u8| -> Vec<u8> {
+                let mut w = Vec::with_capacity(blocks * 34);
+                for _ in 0..blocks {
+                    // a finite half scale (exponent bits kept below 0x7c), then 32 random int8 quants
+                    let d = (u16::from(next() & 0x3b) << 8) | u16::from(next());
+                    w.extend_from_slice(&d.to_le_bytes());
+                    for _ in 0..32 {
+                        w.push(next());
+                    }
+                }
+                w
+            };
+            let (wa, wb) = (mk_w(&mut next), mk_w(&mut next));
+            let (ba, bb) = (hip.buffer(&wa).unwrap(), hip.buffer(&wb).unwrap());
+            let x: Vec<f32> = (0..n_in)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+                .collect();
+            let xb = f32_buffer_of(&hip, &x).unwrap();
+            let q = hip.alloc(Hip::q8_1_bytes(n_in, 1)).unwrap();
+            hip.quantize_q8_1_native(&xb, &q, n_in).unwrap();
+            let (s1, s2) = (
+                f32_buffer(&hip, n_out).unwrap(),
+                f32_buffer(&hip, n_out).unwrap(),
+            );
+            let (p1, p2) = (
+                f32_buffer(&hip, n_out).unwrap(),
+                f32_buffer(&hip, n_out).unwrap(),
+            );
+            hip.mmvq_pre(GgmlType::Q8_0, &ba, 0, &q, &s1, n_in, n_out)
+                .unwrap();
+            hip.mmvq_pre(GgmlType::Q8_0, &bb, 0, &q, &s2, n_in, n_out)
+                .unwrap();
+            hip.mmvq_pair_pre((&ba, &bb), &q, (&p1, &p2), n_in, n_out)
+                .unwrap();
+            hip.sync().unwrap();
+            for (a, b) in [(&s1, &p1), (&s2, &p2)] {
+                assert_eq!(
+                    hip.download(a, n_out * 4).unwrap(),
+                    hip.download(b, n_out * 4).unwrap(),
+                    "n_in {n_in} n_out {n_out}"
+                );
+            }
+        }
     }
 
     #[test]

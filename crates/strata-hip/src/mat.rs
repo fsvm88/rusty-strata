@@ -1417,6 +1417,44 @@ impl Mat {
         hip.mmvq_pre(self.kind, &self.buf, 0, xq, y, self.cols, self.rows)
     }
 
+    /// Whether [`Self::matvec_pre_q81_pair`] takes `self` and `other`: two plain Q8_0 native matrices of one shape with at
+    /// least 1024 inputs (the multi-column exact layout, where one column equals the single-column kernel).
+    pub(crate) fn pairs_pre_q81(&self, other: &Mat) -> bool {
+        self.kind == GgmlType::Q8_0
+            && other.kind == GgmlType::Q8_0
+            && self.cols >= 1024
+            && self.cols == other.cols
+            && self.rows == other.rows
+            && self.fast_q81_ok()
+            && other.fast_q81_ok()
+    }
+
+    /// One token on a shared Q8_1 row through two matrices in one launch; each output equals [`Self::matvec_pre_q81`].
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when [`Self::pairs_pre_q81`] does not hold; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn matvec_pre_q81_pair(
+        &self,
+        other: &Mat,
+        hip: &Hip,
+        xq: &Buffer,
+        y: &Buffer,
+        y_other: &Buffer,
+    ) -> Result<(), HipError> {
+        if !self.pairs_pre_q81(other) {
+            return Err(HipError::Invalid(
+                "the matrices do not form a Q8_0 pair on a shared Q8_1 row".into(),
+            ));
+        }
+        hip.mmvq_pair_pre(
+            (&self.buf, &other.buf),
+            xq,
+            (y, y_other),
+            self.cols,
+            self.rows,
+        )
+    }
+
     /// Whether the batched matvec quantises its input to Q8_K (the K-quant and IQ kinds with scratch).
     pub(crate) fn wants_q8_k(&self) -> bool {
         !matches!(

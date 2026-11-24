@@ -1753,7 +1753,7 @@ fn shared_expert(
     hc_cur: &Buffer,
     a8: Option<(&Buffer, &Buffer)>,
     bufs: (&Buffer, &Buffer, (&Buffer, &Buffer)),
-    (q81, q81_ready): (&Buffer, bool),
+    (q81, q81_ready, fuse_pair): (&Buffer, bool, bool),
     out: (&Buffer, &Buffer),
     n_sh: usize,
     n: usize,
@@ -1764,8 +1764,13 @@ fn shared_expert(
         if !q81_ready {
             hip.quantize_q8_1_native(hc_cur, q81, e)?;
         }
-        moe.sh_gate.matvec_pre_q81(hip, q81, gate)?;
-        moe.sh_up.matvec_pre_q81(hip, q81, up)?;
+        if fuse_pair && moe.sh_gate.pairs_pre_q81(&moe.sh_up) {
+            moe.sh_gate
+                .matvec_pre_q81_pair(&moe.sh_up, hip, q81, gate, up)?;
+        } else {
+            moe.sh_gate.matvec_pre_q81(hip, q81, gate)?;
+            moe.sh_up.matvec_pre_q81(hip, q81, up)?;
+        }
     } else {
         moe.sh_gate.matvec_rows(hip, None, hc_cur, a8, gate, n)?;
         moe.sh_up.matvec_rows(hip, None, hc_cur, a8, up, n)?;
@@ -3406,7 +3411,7 @@ impl HipQwen4<'_> {
                     &c.hc_cur,
                     a8,
                     (&c.sgate, &c.sup, (&c.q8s_d, &c.q8s_s)),
-                    (&c.q81x, fuse3),
+                    (&c.q81x, fuse3, self.fuse_quant),
                     (&c.stmp, &c.sscalar),
                     hp.n_sh,
                     n,
@@ -3610,7 +3615,7 @@ impl HipQwen4<'_> {
                     &c.hc_cur,
                     a8,
                     (&c.gate, &c.up, (&c.q8b_d, &c.q8b_s)),
-                    (&c.q81x, false),
+                    (&c.q81x, false, false),
                     (&c.tmp, &c.scalar),
                     hp.n_sh,
                     n,

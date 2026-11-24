@@ -483,3 +483,9 @@ counting launch (48 per token, on whenever `expert_adapt_every` is set) is gone.
 (0.817 / 0.810 / 0.819 / 0.818), text identical. Three interleaved pairs with all three fusions on `STRATA_FUSE_QUANT`: 44.17 /
 44.23 / 44.27 against 43.35 / (41.35, disturbed) / 43.30: **about +2.0%** together. Converged decode is now about 44.2 tok/s
 against upstream's 49-51.
+
+**Fourth fusion: the shared expert's gate and up as one Q8_0 pair launch.** The shared expert's gate/up matrices are Q8_0
+(2560 -> 640); a one-column call of the multi-column exact kernel in its PAIR layout (`strata_hip_mmvq_pair_pre`) equals two single-column
+launches bit for bit (unit test `a_q8_0_pair_on_one_row_equals_two_single_launches_bit_for_bit`, three shapes). With all four fusions
+three interleaved pairs: 43.92 / 44.15 / 44.30 against 43.45 / 43.48 / 43.48, +1.5% (the earlier three-fusion pairs read +2.0% against a
+baseline that drifted lower; the fourth adds at most a few tenths). Text and hit rates identical. All four ride on `STRATA_FUSE_QUANT`.
