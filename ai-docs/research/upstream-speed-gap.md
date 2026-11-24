@@ -218,3 +218,44 @@ thread. Conclusion: faster CPU i-quant dot kernels come first (S08-R014 is still
 216 us, sixteen 680 us, 28-36 GB/s), so the CPU is now in the range of the GPU's PCIe reads. The "about 30 us over PCIe"
 above is inconsistent with PCIe 4.0 x16 (about 26 GB/s in practice would be about 55 us for 1.44 MiB); the profile in
 `cpu-kernels.md` ("Pool go/no-go") is the measured figure.
+
+
+## Device-side MTP rollback and where the MTP round goes now
+
+Built: `HipQwen4::mark`/`rollback` copy the recurrent buffers (`conv`, `s`, the PLE history) device-to-device into shadow
+buffers and reset `pos`/`prev`; KV cells and the indexer's raw/pooled keys past `pos` are dead by position (raw keys are
+written by position, a pooled block only when complete, a pure function of its raw keys). `DeviceSeq::device_mark` /
+`device_rollback` feed `RunCheckpoint::Device`; the snapshot path stays for backends without a point. Test:
+`crates/strata-hip/tests/mark_rollback_hip.rs` (bit-identical replay after a rejected window, two rollbacks to one point).
+Restore per rejected window: 118 ms -> 0.00 s (`STRATA_SPEC_TIMING`).
+
+Measured (IQ2_XS, 8k, 8 GiB cache, one server per arm, 2 passes x 2 prompts x 256 greedy tokens, pass 2 shown; the
+bench.toml harness is the notes' one, drafts need `--mtp .../mtp-q2_0.gguf`; without it `--lookup-draft` is prompt lookup
+only and the earlier "MTP" runs of this session were that, which is why they matched plain):
+
+| Arm | tok/s | draft accepted |
+|---|---|---|
+| plain (`--lookup-draft 0`) | 33.5-35.0 | |
+| MTP window 3, before (snapshot restore) | 8.5-9.3 | 41-52% of drafted |
+| MTP window 3, device rollback | 10.4-12.4 | 41-52% |
+| MTP `--spec-min-p 0.5` (upstream's setting) | 14.4-14.7 | 67% |
+| MTP `--spec-min-p 0.8` | 15.9-17.2 | 94% |
+
+Still 2x under plain. Why (profile with `rocprofv3`, plus per-phase timers):
+
+1. **A verify window costs per token what plain decode costs.** n=4 window about 95-100 ms, n=3 90, n=2 77, n=1 37 (plain
+   26.7). GPU time per token over the run: 63.8 s MTP vs 28.6 s plain; the extra is `mmvq_grouped_kernel` (about 22 s,
+   470 us per call) which the batched window takes instead of the single-token `k_matvec_q8k_exact_pair` (150 us). A window
+   touches about 2.9x the distinct experts, so it reads about 2.9x the bytes; the grouped kernel is about 1.5x worse than
+   that ideal. Upstream's gain needs a window near the cost of one token; ours is not.
+2. **Idle GPU gaps cost about 10 ms per step.** A single-token step takes 26.6 ms back to back and 37.2 ms when 15 ms of
+   host sleep precedes it (`STRATA_DBG_SLEEP` experiment, plain decode, temporary code, reverted). The MTP loop's CPU draft
+   head (14-42 ms per round) leaves the GPU idle every round, so even a one-token step runs 37.5 ms. Cause not isolated
+   (GPU clock ramp or PCIe link power state; setting the DPM level needs root and was not touched). Any host-only phase
+   between device steps pays it.
+3. The CPU draft head is 14-21 ms per round at min_p 0.8 (42 ms at window 3 without min_p).
+
+Arithmetic with a device head and a window at plain cost: round about 3 ms head + 3 x 28 ms window for about 3 tokens at
+94% acceptance is parity, not a gain. MTP only wins when the window is cheaper than its tokens, so the lever is the
+grouped expert kernel (and the experts' reuse inside a window), not the rollback. Not built: device head, a cheaper
+grouped kernel. The default stays plain decode.
