@@ -3346,6 +3346,16 @@ impl HipQwen4<'_> {
             // the CPU expert pool (S08-R014) needs the weights and the input on the host too, fetched with the ids
             let pool =
                 overlap && self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none();
+            // the expert input's Q8_K quantisation does not depend on the routing: queue it before the host waits for the ids,
+            // so one launch fewer sits between the ids arriving and the expert launches
+            let q8k_queued = overlap
+                && !pool
+                && moe.gate.wants_q8_k()
+                && moe.up.wants_q8_k()
+                && s.e.is_multiple_of(256);
+            if q8k_queued {
+                hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
+            }
             let host_ids = if overlap {
                 c.fetch.begin(hip, &c.ids, s.used * 4)?;
                 if pool {
@@ -3447,7 +3457,9 @@ impl HipQwen4<'_> {
                 // both read the same input: one Q8_K quantisation for the pair when they take that form
                 let q8k = if moe.gate.wants_q8_k() && moe.up.wants_q8_k() && s.e.is_multiple_of(256)
                 {
-                    hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
+                    if !q8k_queued {
+                        hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
+                    }
                     Some((&c.q8k_d, &c.q8k_s))
                 } else {
                     None

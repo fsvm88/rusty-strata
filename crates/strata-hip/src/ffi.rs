@@ -25,6 +25,14 @@ unsafe extern "C" {
     pub(crate) fn strata_hip_error_string(code: c_int) -> *const c_char;
     pub(crate) fn strata_hip_stream_create(out: *mut *mut c_void) -> c_int;
     pub(crate) fn strata_hip_stream_destroy(stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_pub_words(
+        src: *const i32,
+        dst: *mut i32,
+        n: c_int,
+        flag: *mut u32,
+        gen_: u32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     pub(crate) fn strata_hip_host_alloc(
@@ -52,10 +60,6 @@ unsafe extern "C" {
         bytes: usize,
         stream: HipStream,
     ) -> c_int;
-    pub(crate) fn strata_hip_event_create(ev: *mut *mut c_void) -> c_int;
-    pub(crate) fn strata_hip_event_record(ev: *mut c_void, stream: HipStream) -> c_int;
-    pub(crate) fn strata_hip_event_sync(ev: *mut c_void) -> c_int;
-    pub(crate) fn strata_hip_event_destroy(ev: *mut c_void) -> c_int;
 
     pub(crate) fn strata_hip_q8_1_bytes(n_in: c_int, ncols: c_int) -> usize;
     pub(crate) fn strata_hip_quantize_q8_1_native(

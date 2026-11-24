@@ -403,3 +403,11 @@ kernel time per token (`rocprofv3`, profiler-inflated): routed-expert pair + dow
 4.2 ms (180 launches, 23 us each, about 600 GB/s, so at memory bandwidth), small Q8_0 matvecs 2.8 ms (237 launches, 11.7 us each),
 `hc` kernels about 2.3 ms. What is left against upstream is its CPU pool (+10% for it, done with multi-token AVX2 gate/up kernels
 and a bandwidth-balanced split) and its fused step; ours has neither at that level.
+
+**Fetch by polling (committed):** the per-layer routing read-back was a copy blit plus an event wait. It is now a one-block
+kernel (`k_pub_words`) that writes the ids and then a generation word into pinned host memory, and the host polls the word. Identical
+text, converged decode 41.3 -> 42.2 tok/s (+2%). The device still idles about 37 us per layer between the router and the expert
+launch (was 41): the host work in between is about 1 us (`hint_host` 0.2 us, `ensure_host` 0.9 us, measured), so the rest is the
+launch latency of the expert chain. Queuing the Q8_K quantisation before the wait changed nothing. Removing that latency needs the expert
+kernels queued before the ids are known (a device-side gate that spins until the host has validated the table, with the table updates
+applied by the gate kernel instead of stream-ordered uploads); not built, about 1 ms per token (+4%).

@@ -5154,70 +5154,102 @@ pub(crate) fn exp_flag(name: &str) -> bool {
     })
 }
 
-/// A reusable asynchronous device-to-host fetch: a pinned landing buffer and an event. [`Self::begin`] queues the copy
-/// and records the event right behind it, [`Self::finish_i32`] waits for that event only, so work queued after `begin`
-/// (another matrix chain) keeps the device busy while the host reads the value and decides what to launch next.
+/// A reusable asynchronous device-to-host fetch: a pinned landing buffer and a generation word. [`Self::begin`] queues a
+/// one-block kernel that writes the words and then the generation into pinned host memory, [`Self::finish_i32`] polls that
+/// word, so work queued after `begin` (another matrix chain) keeps the device busy while the host reads the value and decides
+/// what to launch next. No copy blit and no event: both added about 40 us of device idle per layer (`upstream-speed-gap.md`).
 pub(crate) struct PinnedFetch {
     host: Buffer,
-    ev: *mut std::os::raw::c_void,
+    /// Bytes of data in `host`; the generation word follows, 8-byte aligned.
+    data_bytes: usize,
+    gen_: std::sync::atomic::AtomicU32,
 }
 
-// SAFETY: the event handle is only used through `&self` calls that HIP allows from any thread; the buffer is `Send`.
+// SAFETY: the host buffer is `Send`; the kernel and the host poll only touch it through `&self` calls.
 unsafe impl Send for PinnedFetch {}
 // SAFETY: as above; `begin`/`finish_i32` are used by one request at a time (the model is behind a lock).
 unsafe impl Sync for PinnedFetch {}
 
 impl PinnedFetch {
-    /// A fetch of up to `bytes` bytes.
+    /// A fetch of up to `bytes` bytes (a multiple of 4).
     ///
     /// # Errors
-    /// [`HipError::Hip`] when the pinned allocation or the event fails.
+    /// [`HipError::Invalid`] for a size that is not a multiple of 4; [`HipError::Hip`] when the pinned allocation fails.
     pub(crate) fn new(hip: &Hip, bytes: usize) -> Result<Self, HipError> {
-        let host = hip.buffer_host(&vec![0u8; bytes.max(4)])?;
-        let mut ev: *mut std::os::raw::c_void = std::ptr::null_mut();
-        // SAFETY: `ev` is a valid out pointer.
-        check("event create", unsafe {
-            ffi::strata_hip_event_create(&mut ev)
-        })?;
-        Ok(Self { host, ev })
-    }
-
-    /// Queues the copy of the first `bytes` bytes of `src` and the event behind it.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] when `bytes` exceeds either buffer; [`HipError::Hip`] on a launch failure.
-    pub(crate) fn begin(&self, hip: &Hip, src: &Buffer, bytes: usize) -> Result<(), HipError> {
-        if bytes > src.bytes || bytes > self.host.bytes {
+        if !bytes.is_multiple_of(4) {
             return Err(HipError::Invalid(format!(
-                "fetch of {bytes} bytes from a {}-byte buffer into a {}-byte landing buffer",
-                src.bytes, self.host.bytes
+                "fetch of {bytes} bytes is not whole words"
             )));
         }
-        // SAFETY: both ranges are inside their allocations (checked above); the landing buffer outlives the copy
-        // because `finish_i32` waits for the event before the next `begin` and `Drop` waits too.
-        check("fetch d2h", unsafe {
-            ffi::strata_hip_memcpy_d2h(self.host.ptr, src.ptr, bytes, hip.stream)
-        })?;
-        // SAFETY: the event is live until drop.
-        check("fetch event", unsafe {
-            ffi::strata_hip_event_record(self.ev, hip.stream)
+        let data_bytes = bytes.max(4).div_ceil(8) * 8;
+        let host = hip.buffer_host(&vec![0u8; data_bytes + 8])?;
+        Ok(Self {
+            host,
+            data_bytes,
+            gen_: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
-    /// Waits for the event of the last [`Self::begin`] and returns its first `n` values as i32.
+    fn flag(&self) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: the word at `data_bytes` is inside the allocation (`new` added 8 bytes), 4-byte aligned, and only
+        // touched through this atomic on the host and a release store on the device.
+        unsafe {
+            &*(self
+                .host
+                .ptr
+                .cast::<u8>()
+                .add(self.data_bytes)
+                .cast::<std::sync::atomic::AtomicU32>())
+        }
+    }
+
+    /// Queues the kernel that publishes the first `bytes` bytes of `src` and then the next generation.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] when `n` values do not fit; [`HipError::Hip`] when the wait fails.
-    pub(crate) fn finish_i32(&self, n: usize) -> Result<Vec<i32>, HipError> {
-        if n * 4 > self.host.bytes {
+    /// [`HipError::Invalid`] when `bytes` exceeds either buffer or is not whole words; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn begin(&self, hip: &Hip, src: &Buffer, bytes: usize) -> Result<(), HipError> {
+        if bytes > src.bytes || bytes > self.data_bytes || !bytes.is_multiple_of(4) || bytes == 0 {
             return Err(HipError::Invalid(format!(
-                "{n} values from a {}-byte landing buffer",
-                self.host.bytes
+                "fetch of {bytes} bytes from a {}-byte buffer into a {}-byte landing buffer",
+                src.bytes, self.data_bytes
             )));
         }
-        // SAFETY: the event is live until drop.
-        check("fetch wait", unsafe { ffi::strata_hip_event_sync(self.ev) })?;
-        // SAFETY: the copy is complete (the event fired) and the landing buffer holds at least `n * 4` bytes.
+        let mut g = self
+            .gen_
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        if g == 0 {
+            g = 1;
+        }
+        self.gen_.store(g, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: both ranges are inside their allocations (checked above); the landing buffer outlives the kernel
+        // because `finish_i32` waits for the generation before the next `begin` and `Drop` waits too.
+        check("fetch publish", unsafe {
+            ffi::strata_hip_pub_words(
+                src.ptr.cast(),
+                self.host.ptr.cast(),
+                (bytes / 4) as i32,
+                self.host.ptr.cast::<u8>().add(self.data_bytes).cast(),
+                g,
+                hip.stream,
+            )
+        })
+    }
+
+    /// Waits for the generation of the last [`Self::begin`] and returns its first `n` values as i32.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `n` values do not fit or the kernel has not published after ten seconds.
+    pub(crate) fn finish_i32(&self, n: usize) -> Result<Vec<i32>, HipError> {
+        if n * 4 > self.data_bytes {
+            return Err(HipError::Invalid(format!(
+                "{n} values from a {}-byte landing buffer",
+                self.data_bytes
+            )));
+        }
+        self.wait()?;
+        // SAFETY: the kernel published (the generation matches, acquire order) and the landing buffer holds at least
+        // `n * 4` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(self.host.ptr.cast::<u8>(), n * 4) };
         Ok(bytes
             .as_chunks::<4>()
@@ -5225,6 +5257,26 @@ impl PinnedFetch {
             .iter()
             .map(|c| i32::from_le_bytes(*c))
             .collect())
+    }
+
+    fn wait(&self) -> Result<(), HipError> {
+        let want = self.gen_.load(std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        let mut spins = 0u32;
+        while self.flag().load(std::sync::atomic::Ordering::Acquire) != want {
+            spins += 1;
+            if spins > 20_000 {
+                std::thread::yield_now();
+                if t0.elapsed() > std::time::Duration::from_secs(10) {
+                    return Err(HipError::Invalid(
+                        "the device did not publish a fetch in ten seconds".into(),
+                    ));
+                }
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5244,11 +5296,8 @@ impl PinnedFetch {
 
 impl Drop for PinnedFetch {
     fn drop(&mut self) {
-        // SAFETY: the event was created in `new`; waiting first makes sure no queued copy still targets the buffer.
-        unsafe {
-            let _ = ffi::strata_hip_event_sync(self.ev);
-            let _ = ffi::strata_hip_event_destroy(self.ev);
-        }
+        // a queued publish must not land in freed memory: wait for the last one (the stream is idle at drop in practice)
+        let _ = self.wait();
     }
 }
 
