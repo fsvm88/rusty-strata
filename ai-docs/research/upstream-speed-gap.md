@@ -388,3 +388,9 @@ slots, the same size):
 - **Reading.** Upstream's plain-decode advantage on this benchmark is mostly workload adaptation (and its CPU pool), not a faster
   step. The remaining distance to the workload oracle (0.80 against 0.84, and the dip after a switch) is how fast and how
   stably the tier follows the counts: decay, the swap cap, and a gain threshold are the dials.
+
+**Combined (same session, warm requests 4/5, tok/s):** no adaptation 34.4 / 36.2; adaptive tier at the new default (16 swaps)
+39.3 / 40.2 (+11%); adaptive tier plus `STRATA_CPU_EXPERTS=3` 36.6 / 33.7 and 36.7 / 34.6, i.e. **the CPU pool no longer helps once
+the tier adapts** (fewer host-resident experts per layer, so the pool's join and launches cost more than they save). Use one or the
+other; the adaptive tier is the larger and is already in the service config (`expert_adapt_every = 128`). Upstream's plain decode on
+the same prompts is 43-45 tok/s from the client, so plain decode here is now about 10% under it on this benchmark.
