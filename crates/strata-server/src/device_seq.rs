@@ -69,6 +69,20 @@ pub trait DeviceSeq {
         }
         Ok(rows)
     }
+    /// Takes a device-side rollback point of a recurrent sequence (recurrent buffers copied device-to-device, no host
+    /// transfer); `false` when the backend has none, and the window checkpoint falls back to a full slot snapshot.
+    fn device_mark(&self) -> bool {
+        false
+    }
+    /// Returns to the point of the last successful [`Self::device_mark`], history included.
+    ///
+    /// # Errors
+    /// No point was taken, or a device fault.
+    fn device_rollback(&mut self) -> Result<(), Self::Error> {
+        Err(Self::unsupported(
+            "this backend has no device rollback point",
+        ))
+    }
     /// Whether the model returns a residual stream per token for the MTP draft head (`qwen4exp` only).
     fn has_residual(&self) -> bool {
         false
@@ -546,6 +560,8 @@ enum RunCheckpoint {
     /// A recurrent model: its slot bytes at the checkpoint (`None` when they could not be taken, which fails the
     /// request on the restore).
     Snapshot(Option<Vec<u8>>),
+    /// A recurrent model with a device-side rollback point: the logits after its last token.
+    Device(Vec<f32>),
 }
 
 /// Refuses a values block a device step returned with a NaN or infinity. The CPU engine runs `ensure_finite` inside every
@@ -647,6 +663,9 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
 
     fn checkpoint(&self) -> RunCheckpoint {
         if self.seq.is_recurrent() {
+            if self.seq.device_mark() {
+                return RunCheckpoint::Device(self.seq.last().to_vec());
+            }
             // a recurrent model has no rollback (S19-R101): the checkpoint is a full state snapshot, its own slot bytes,
             // and the restore puts them back (S19-R116)
             RunCheckpoint::Snapshot(self.seq.slot_bytes(self.seq.last()).ok())
@@ -662,6 +681,10 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
                     self.err = Some(e);
                 }
             }
+            RunCheckpoint::Device(logits) => match self.seq.device_rollback() {
+                Ok(()) => self.seq.set_last(logits.clone()),
+                Err(e) => self.err = Some(e),
+            },
             RunCheckpoint::Snapshot(Some(bytes)) => match self.seq.load_slot(bytes) {
                 Ok((_, logits)) => self.seq.set_last(logits),
                 Err(e) => self.err = Some(e),
@@ -703,6 +726,9 @@ mod tests {
         truncate_fails: bool,
         load_fails: bool,
         slot_fails: bool,
+        /// A device rollback point exists (the recurrent model's `device_mark`); the history length it was taken at.
+        device_point: std::cell::Cell<Option<usize>>,
+        device_marks: bool,
         prefill_fails: bool,
         /// Fail the step whose input index (count of tokens fed so far) equals this.
         fail_step_at: Option<usize>,
@@ -765,6 +791,20 @@ mod tests {
         }
         fn has_residual(&self) -> bool {
             self.residual
+        }
+        fn device_mark(&self) -> bool {
+            if self.device_marks {
+                self.device_point.set(Some(self.history.len()));
+            }
+            self.device_marks
+        }
+        fn device_rollback(&mut self) -> Result<(), MockErr> {
+            let n = self
+                .device_point
+                .get()
+                .ok_or_else(|| MockErr("no point".into()))?;
+            self.history.truncate(n);
+            Ok(())
         }
         fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), MockErr> {
             if !self.residual {
@@ -1356,6 +1396,29 @@ mod tests {
         let (last, res) = run.feed_traced(&[5], false).unwrap();
         assert_eq!(last, row(5));
         assert_eq!(res.unwrap(), [0.25; 4]);
+    }
+
+    #[test]
+    fn a_recurrent_model_with_a_device_point_rolls_back_without_a_snapshot() {
+        let mut m = Mock {
+            recurrent: true,
+            device_marks: true,
+            slot_fails: true,
+            history: vec![1, 2],
+            last: row(2),
+            ..Mock::default()
+        };
+        let mut run = Run {
+            seq: &mut m,
+            err: None,
+        };
+        let ck = run.checkpoint();
+        assert!(matches!(&ck, RunCheckpoint::Device(l) if *l == row(2)));
+        run.feed(&[3, 4]).unwrap();
+        run.restore(&ck);
+        assert!(run.err.is_none());
+        assert_eq!(run.seq.history, [1, 2]);
+        assert_eq!(run.seq.last, row(2));
     }
 
     #[test]

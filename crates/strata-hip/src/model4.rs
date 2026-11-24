@@ -933,6 +933,7 @@ impl<'a> HipQwen4<'a> {
         let mut model = Self {
             cpu,
             cpu_state,
+            mark: std::sync::Mutex::new(None),
             hip,
             context,
             mask: mask.to_vec(),
@@ -1834,10 +1835,25 @@ fn moe4(
     Ok(())
 }
 
+/// A rollback point on the device: copies of every recurrent buffer (`conv`, `s`, the PLE history) and the position the
+/// sequence was at. KV cells past the position are ignored, so they need no copy.
+struct Mark4 {
+    /// Shadow `(conv, s)` per layer (`None` for an attention layer).
+    layers: Vec<Option<(Buffer, Buffer)>>,
+    ple_hist: Option<Buffer>,
+    /// Whether the shadows hold a state (set by [`HipQwen4::mark`]).
+    valid: bool,
+    pos: usize,
+    cpu_pos: u32,
+    prev: Vec<i64>,
+}
+
 /// A `qwen4exp` model on the HIP device with the PLE layer on the CPU.
 pub struct HipQwen4<'a> {
     cpu: Qwen4Exp<'a>,
     cpu_state: strata_engine::model4::SeqState4,
+    /// The device-side rollback point of [`Self::mark`] (shadow copies of the recurrent state), `None` until taken.
+    mark: std::sync::Mutex<Option<Mark4>>,
     hip: Hip,
     context: usize,
     mask: Vec<bool>,
@@ -2009,6 +2025,112 @@ impl HipQwen4<'_> {
             ple_hist,
             prev: self.cpu_state.prev.clone(),
         })
+    }
+
+    /// Whether [`Self::mark`] can take a device-side rollback point: every layer on the device. The sparse indexer's
+    /// raw keys are written by position and a pooled block only when it is complete (a pure function of its raw keys), so
+    /// a position truncation undoes them too.
+    #[must_use]
+    pub fn can_mark(&self) -> bool {
+        self.mask.iter().all(|&m| m)
+    }
+
+    /// Takes a rollback point: the recurrent state is copied device-to-device into shadow buffers (allocated on the
+    /// first call), the KV cache is not copied ([`Self::rollback`] truncates it by position).
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] when [`Self::can_mark`] is false; a device error.
+    pub fn mark(&self) -> Result<(), HipError> {
+        if !self.can_mark() {
+            return Err(HipError::Unsupported(
+                "a device rollback point needs every layer on the device".into(),
+            ));
+        }
+        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
+        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let ple_len = self
+            .ple_hp
+            .as_ref()
+            .map(|p| (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e);
+        let mut guard = self
+            .mark
+            .lock()
+            .map_err(|_| HipError::Invalid("mark lock poisoned".into()))?;
+        if guard.is_none() {
+            let mut layers = Vec::with_capacity(self.states.len());
+            for st in &self.states {
+                layers.push(match st {
+                    Some(State4::Linear(_)) => {
+                        Some((self.hip.alloc(conv_len * 4)?, self.hip.alloc(s_len * 4)?))
+                    }
+                    _ => None,
+                });
+            }
+            let ple_hist = match (&self.ple_hist, ple_len) {
+                (Some(_), Some(n)) => Some(self.hip.alloc(n * 4)?),
+                _ => None,
+            };
+            *guard = Some(Mark4 {
+                layers,
+                ple_hist,
+                valid: false,
+                pos: 0,
+                cpu_pos: 0,
+                prev: Vec::new(),
+            });
+        }
+        let m = guard.as_mut().expect("just made");
+        m.valid = false;
+        for (st, sh) in self.states.iter().zip(&m.layers) {
+            if let (Some(State4::Linear(g)), Some((c, s))) = (st, sh) {
+                self.hip.copy_at(&g.conv, c, 0, conv_len)?;
+                self.hip.copy_at(&g.s, s, 0, s_len)?;
+            }
+        }
+        if let (Some(h), Some(sh), Some(n)) = (&self.ple_hist, &m.ple_hist, ple_len) {
+            self.hip.copy_at(h, sh, 0, n)?;
+        }
+        m.pos = self.pos;
+        m.cpu_pos = self.cpu_state.pos;
+        m.prev.clone_from(&self.cpu_state.prev);
+        m.valid = true;
+        Ok(())
+    }
+
+    /// Returns to the state of the last [`Self::mark`]: the recurrent buffers are copied back, the position and the
+    /// token history of the CPU tail are reset (KV cells past the position are dead).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when no rollback point was taken; a device error.
+    pub fn rollback(&mut self) -> Result<(), HipError> {
+        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
+        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let ple_len = self
+            .ple_hp
+            .as_ref()
+            .map(|p| (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e);
+        let guard = self
+            .mark
+            .lock()
+            .map_err(|_| HipError::Invalid("mark lock poisoned".into()))?;
+        let Some(m) = guard.as_ref().filter(|m| m.valid) else {
+            return Err(HipError::Invalid(
+                "no device rollback point was taken".into(),
+            ));
+        };
+        for (st, sh) in self.states.iter().zip(&m.layers) {
+            if let (Some(State4::Linear(g)), Some((c, s))) = (st, sh) {
+                self.hip.copy_at(c, &g.conv, 0, conv_len)?;
+                self.hip.copy_at(s, &g.s, 0, s_len)?;
+            }
+        }
+        if let (Some(h), Some(sh), Some(n)) = (&self.ple_hist, &m.ple_hist, ple_len) {
+            self.hip.copy_at(sh, h, 0, n)?;
+        }
+        self.pos = m.pos;
+        self.cpu_state.pos = m.cpu_pos;
+        self.cpu_state.prev.clone_from(&m.prev);
+        Ok(())
     }
 
     /// Installs a state from [`Self::slot_state`] or a decoded slot.

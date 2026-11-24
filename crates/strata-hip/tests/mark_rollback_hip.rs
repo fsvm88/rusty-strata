@@ -1,0 +1,62 @@
+//! The device-side rollback point of `HipQwen4` (`mark` / `rollback`, the MTP verify window's checkpoint): after a
+//! rollback the same tokens give bit-identical logits, whether they are replayed one at a time or as a window. Synthetic
+//! `qwen4exp` fixture; skips without a HIP device.
+
+#![allow(missing_docs)]
+
+mod common;
+use common::{Arch, CTX, Quant, hip_enabled_for};
+#[path = "common/expert.rs"]
+mod expert;
+use expert::fixture_set;
+
+use strata_hip::Hip;
+use strata_hip::model4::HipQwen4;
+
+const PREFIX: [u32; 6] = [5, 17, 3, 90, 41, 8];
+const REJECTED: [u32; 4] = [63, 12, 7, 22];
+const REPLAY: [u32; 4] = [30, 58, 9, 44];
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn a_device_rollback_point_restores_the_recurrent_state_bit_for_bit() {
+    if !hip_enabled_for("a_device_rollback_point_restores_the_recurrent_state_bit_for_bit") {
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
+    let hip = Hip::open().expect("HIP opens");
+    let mask = vec![true; n_layer];
+    let mut m = HipQwen4::load_split(hip, &set, CTX, &mask).expect("load");
+    assert!(m.can_mark(), "every layer on the device");
+    assert!(m.rollback().is_err(), "no point taken yet");
+    m.prefill(&PREFIX).expect("prefill");
+
+    // reference: the replay straight after the prefix, token by token
+    m.mark().expect("mark");
+    let reference: Vec<Vec<u32>> = REPLAY
+        .iter()
+        .map(|&t| bits(&m.forward(t).expect("forward")))
+        .collect();
+    m.rollback().expect("rollback");
+
+    // a rejected window, then back, then the replay one token at a time
+    m.mark().expect("mark");
+    m.window_residual(&REJECTED).expect("window");
+    m.rollback().expect("rollback");
+    let again: Vec<Vec<u32>> = REPLAY
+        .iter()
+        .map(|&t| bits(&m.forward(t).expect("forward")))
+        .collect();
+    assert_eq!(again, reference, "one-token replay after a rejected window");
+
+    // the second rollback returns to the same point again (a point survives being restored)
+    m.rollback().expect("rollback again");
+    let third: Vec<Vec<u32>> = REPLAY
+        .iter()
+        .map(|&t| bits(&m.forward(t).expect("forward")))
+        .collect();
+    assert_eq!(third, reference, "a second rollback to the same point");
+}

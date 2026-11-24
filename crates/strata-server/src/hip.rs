@@ -255,6 +255,22 @@ impl LoadedModel {
             )),
         }
     }
+    /// Takes a device-side rollback point (`qwen4exp` with every layer on the device); `false` when there is none.
+    fn device_mark(&self) -> bool {
+        match self {
+            Self::Qwen4(m) if m.can_mark() => m.mark().is_ok(),
+            _ => false,
+        }
+    }
+    /// Returns to the last device rollback point.
+    fn device_rollback(&mut self) -> Result<(), strata_hip::HipError> {
+        match self {
+            Self::Qwen4(m) => m.rollback(),
+            _ => Err(strata_hip::HipError::Unsupported(
+                "this architecture has no device rollback point".into(),
+            )),
+        }
+    }
     /// Whether this is one of the attention-only models: position rollback and slot files exist for them.
     fn is_dense(&self) -> bool {
         matches!(self, Self::Moe(_) | Self::Deepseek2(_) | Self::GptOss(_))
@@ -515,6 +531,8 @@ struct Seq {
     /// Device tokens stepped since the last adaptive expert-tier pass (`device.expert_adapt_every`, S08-R013). Not reset
     /// by [`Seq::reset`]: the interval counts tokens, not requests' prefixes, as the wgpu engine's counter does.
     adapt_tokens: u64,
+    /// The history length at the last device rollback point ([`DeviceSeq::device_mark`]).
+    mark_len: std::cell::Cell<usize>,
 }
 
 impl DeviceSeq for Seq {
@@ -661,6 +679,24 @@ impl DeviceSeq for Seq {
 
     fn is_recurrent(&self) -> bool {
         !self.model.is_dense()
+    }
+
+    fn device_mark(&self) -> bool {
+        if self.model.device_mark() {
+            self.mark_len.set(self.history.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn device_rollback(&mut self) -> Result<(), strata_hip::HipError> {
+        if let Err(e) = self.model.device_rollback() {
+            self.failed = true;
+            return Err(e);
+        }
+        self.history.truncate(self.mark_len.get());
+        Ok(())
     }
 
     fn truncate_to(&mut self, n: usize) -> Result<(), strata_hip::HipError> {
@@ -953,6 +989,7 @@ impl Loaded {
                 context,
                 view: static_set,
                 adapt_tokens: 0,
+                mark_len: std::cell::Cell::new(0),
             }),
             probe,
             view: static_set,
