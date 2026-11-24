@@ -507,3 +507,10 @@ one thread computing the four double-precision sigmoids in sequence was the rest
 sigmoid per lane the launch takes 20.5 us (the two it replaces take 19.0), so the gain is the launch. Interleaved with all six fusions on
 `STRATA_FUSE_QUANT`: 45.23 / 45.45 / 45.48 against 43.48 / 43.55 / 42.65: **+5.0% in all**, text and hit rates identical.
 Converged decode is about 45.4 tok/s against upstream's 49-51.
+
+**Seventh candidate, no gain, reverted.** The native Q8_1 row of the normalised streams (97 launches per token) made inside
+`k_hc_combine_norm` with a parallel wave tail (each of the 8 waves takes 32-value groups g, g + 8, ...; bit-identical to the separate
+quantiser, tested) and read by the down matvec: interleaved 44.15 (one disturbed run) / 45.20 / 44.85 against 43.35 / 43.50 / 43.58,
+no better than the six-fusion build (45.2-45.5). A quantiser tail inside a norm kernel costs about what the launch it saves does, even when
+parallel; fusions pay when they merge two standalone kernels of similar width (quantise into the preceding elementwise kernel, a sum into
+a matvec epilogue), not when they add a barrier and a second phase to a kernel that was already latency-bound.
