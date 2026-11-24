@@ -149,6 +149,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 turns off two launch fusions of the one-token `qwen4exp` HIP step (host expert cache, no CPU pool): the decode FFN input's Q8_1 and Q8_K rows from one launch (`Hip::quantize_triple`), and the shared expert's gated add inside the routed combine (`Hip::combine_pairs_gate`). Both give the same bytes as the separate launches (tests in `tests/quantize_triple_hip.rs`). About +1.1% decode together (interleaved pairs, `research/upstream-speed-gap.md`).",
     },
     EnvVar {
+        name: "STRATA_SPEC_OVERLAP",
+        default: "1",
+        doc: "Speculative decoding with an MTP drafter proposes on a second thread while the decoder feeds the token just sampled, then verifies the drafts against that feed's logits and a window of the drafts alone (S06). The emitted text is identical; 0 restores the serial round (propose, then feed [token, drafts...]).",
+    },
+    EnvVar {
         name: "STRATA_WINDOW_SEQ",
         default: "8",
         doc: "The longest speculative verify window (tokens) whose routed experts run token by token through the one-token expert path (`qwen4exp` HIP, the fused pair launch, SwiGLU quantisation, down and combine of plain decode) instead of the grouped tile kernels (ADR 0034). Each token's expert output is the bytes plain decode makes; 0 keeps the grouped kernels for every window. See `research/upstream-speed-gap.md` (MTP on the converged build).",

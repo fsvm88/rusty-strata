@@ -610,3 +610,14 @@ and MTP runs **30.95 tok/s (full draft_vocab.bin) / 33.9 (en)** against 26.7 wit
 sequential not interleaved): draft 3 min_p 0.5 28.4, 3/0.65 32.1, **4/0.8 33.4** (75 of 89 accepted), 4/0.65 31.5, 6/0.65 30.5. Still below plain decode
 (46.3 on this harness), so MTP is not yet a win on this prompt set; the head is now 10 ms a round against 23 ms for a plain step, which a GPU head
 would cut to a few ms. Note the en vocabulary is a language-specific subset: drafts for other languages are rejected more often (draft-only, text unchanged).
+
+**Overlapped draft rounds: MTP 33.4 -> 44.6 tok/s.** The draft head runs on the CPU and a round only needs the committed context and the residual rows
+before the token just sampled, never that token's own feed. `decode` now (when the drafter says `can_overlap`, accept mode is not probabilistic and
+`STRATA_SPEC_OVERLAP` is not 0) proposes on a second thread while the decoder feeds the sampled token, then verifies the drafts against that
+feed's logits (row 0) and a window of the drafts alone (draft k against row k-1), the checkpoint taken after the feed. A round that drafts nothing
+(129 of 181 in the en-vocabulary run) now costs the plain step alone instead of step plus 10 ms of head; a round that drafts pays one plain feed plus a
+window one token shorter. Three interleaved pairs (en vocab, `--lookup-draft 4 --spec-min-p 0.8`): **44.2 / 44.6 / 44.9 against 33.2 / 33.5 / 33.6**,
+generated text byte-identical in all six comparisons; `scripts/ci.sh` exit 0 (`Drafter` is now `Send`). Plain decode on the same harness reads
+about 46, so MTP is now level with it instead of 28% under; the spent head time is hidden, the remaining loss is the acceptance rate (75 of 89 at
+4/0.8) against windows that cost more than the tokens they save (+11-16 ms per extra token). Next: interleaved re-sweep of window and min_p now the
+head is off the critical path (a longer head-heavy chain is cheaper than before), then the window kernels.

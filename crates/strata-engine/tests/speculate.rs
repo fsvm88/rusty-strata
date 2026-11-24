@@ -486,7 +486,7 @@ fn cancellation_is_honoured_between_windows() {
 struct ScriptedDrafter<'a> {
     prompt_len: usize,
     seen: Vec<u32>,
-    script: &'a dyn Fn(&[u32], usize) -> Vec<u32>,
+    script: &'a (dyn Fn(&[u32], usize) -> Vec<u32> + Sync),
     proposed: usize,
     rounds: Vec<(usize, usize)>,
 }
@@ -545,7 +545,10 @@ fn any_drafter_leaves_greedy_and_seeded_output_unchanged() {
         };
 
         for (name, script) in [
-            ("exact", &exact as &dyn Fn(&[u32], usize) -> Vec<u32>),
+            (
+                "exact",
+                &exact as &(dyn Fn(&[u32], usize) -> Vec<u32> + Sync),
+            ),
             ("wrong", &wrong),
         ] {
             for max_draft in [1, 4, 8] {

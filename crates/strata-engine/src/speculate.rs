@@ -151,7 +151,15 @@ pub struct DraftCtx<'a> {
 /// tokens, never the drafts it proposed, so any proposal is safe: the decode loop keeps a draft only when the sampler
 /// picks exactly that token (S06-R001/R002) or the opt-in probabilistic rule keeps it (S06-R021). Drafts cost time,
 /// never output (coupled drafting, S06-R020, included: verification stays exact-match).
-pub trait Drafter {
+pub trait Drafter: Send {
+    /// Whether [`propose_detailed`](Drafter::propose_detailed) may run on another thread while the decoder feeds the
+    /// token just sampled (it reads only committed context and the drafter's own state, never the decoder). Default
+    /// no. [`decode`] then feeds that token while the drafter proposes, so a round that drafts nothing costs the
+    /// decoder's step alone.
+    fn can_overlap(&self) -> bool {
+        false
+    }
+
     /// Appends one committed token of context. The decode loop calls this exactly once per token, in order.
     fn observe(&mut self, token: u32);
 
@@ -483,6 +491,11 @@ impl Drop for SpecTiming {
     }
 }
 
+/// `STRATA_SPEC_OVERLAP=0` turns the overlapped draft round of [`decode`] off.
+fn overlap_enabled() -> bool {
+    std::env::var("STRATA_SPEC_OVERLAP").map_or(true, |v| v.trim() != "0")
+}
+
 /// Generates up to `max_new` tokens after `prompt` (whose last logits are `logits`), calling `on_token` for each.
 /// With `max_draft > 0` the drafts that `drafter` proposes are verified in one pass per step. The tokens emitted are
 /// the same with or without drafts, whatever the drafter proposes (spec S06-R001/R002/R016): a draft is kept only when
@@ -553,6 +566,81 @@ pub fn decode<D: Decoder>(
             first_row: produced as u64,
         };
         let t_prop = std::time::Instant::now();
+        if drafting
+            && !prob
+            && drafter.wants_residuals()
+            && drafter.can_overlap()
+            && overlap_enabled()
+        {
+            // the proposal needs the committed context and the residual rows before `next`, never the feed of `next`:
+            // propose on a second thread while the decoder feeds `next`, then verify the drafts against the feed's
+            // own logits (row 0) and a window of the drafts alone
+            let max_draft = p.max_draft;
+            let (mut drafts, fed) = std::thread::scope(|sc| {
+                let dr = &mut *drafter;
+                let cx = &ctx;
+                let h = sc.spawn(move || dr.propose_detailed(max_draft, Some(cx)));
+                let fed = d.feed_traced(&[next], false);
+                let drafts = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                (drafts, fed)
+            });
+            let (next_logits, next_res) = fed?;
+            if let Some(res) = next_res {
+                drafter.observe_residuals(&res);
+            }
+            timing.propose += t_prop.elapsed().as_secs_f64();
+            timing.rounds += 1;
+            drafts.truncate(p.max_new - produced);
+            if drafts.is_empty() {
+                logits = next_logits;
+                timing.plain += t_prop.elapsed().as_secs_f64();
+                timing.plain_n += 1;
+                continue;
+            }
+            let ck = d.checkpoint();
+            let window: Vec<u32> = drafts.iter().map(|x| x.token).collect();
+            let t_w = std::time::Instant::now();
+            let (rows, window_res) = d.feed_traced(&window, true)?;
+            timing.window += t_w.elapsed().as_secs_f64();
+            timing.window_n += 1;
+            timing.window_tokens += window.len();
+            let nv = rows.len() / window.len();
+            let mut kept = 0;
+            while kept < drafts.len() && produced < p.max_new {
+                let row = if kept == 0 {
+                    &next_logits[..]
+                } else {
+                    &rows[(kept - 1) * nv..kept * nv]
+                };
+                let pick = sample_token(row, &history, p.sampling, produced as u64)?;
+                if pick != window[kept] || p.stop.contains(&pick) {
+                    break;
+                }
+                on_token(pick);
+                produced += 1;
+                history.push(pick as i32);
+                drafter.observe(pick);
+                kept += 1;
+            }
+            if let Some(res) = window_res {
+                let row_len = res.len() / window.len();
+                drafter.observe_residuals(&res[..kept * row_len]);
+            }
+            drafter.on_round(kept, &window[..kept]);
+            if kept == drafts.len() {
+                logits = rows[(kept - 1) * nv..kept * nv].to_vec();
+            } else if kept == 0 {
+                d.restore(&ck);
+                logits = next_logits;
+                timing.rejects += 1;
+            } else {
+                d.restore(&ck);
+                logits = d.feed(&window[..kept])?;
+                timing.rejects += 1;
+                timing.replay_tokens += kept;
+            }
+            continue;
+        }
         let mut drafts = if drafting {
             drafter.propose_detailed(p.max_draft, Some(&ctx))
         } else {

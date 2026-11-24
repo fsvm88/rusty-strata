@@ -440,6 +440,10 @@ fn argmax(v: &[f32]) -> u32 {
 }
 
 impl Drafter for MtpDrafter<'_, '_> {
+    fn can_overlap(&self) -> bool {
+        true
+    }
+
     fn observe(&mut self, token: u32) {
         if self.prompt_left > 0 {
             // a prompt token given by `expect_prompt`: confirm it, do not add it again
