@@ -2459,11 +2459,6 @@ struct Chunk4 {
     gtiles: Buffer,
     n_gtiles: Buffer,
     q81x: Buffer,
-    /// One window token's routing, input and FFN sum, for the window's per-token expert path.
-    ids1: Buffer,
-    wts1: Buffer,
-    x1: Buffer,
-    ffn1: Buffer,
     q81a: Buffer,
 }
 
@@ -2564,10 +2559,6 @@ impl Chunk4 {
             )))?,
             n_gtiles: hip.alloc(4)?,
             q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
-            ids1: hip.alloc(4 * s.used)?,
-            wts1: hip.alloc(4 * s.used)?,
-            x1: f(s.e)?,
-            ffn1: f(s.e)?,
             q81a: hip.alloc(Hip::q8_1_rows_bytes(
                 n_ff_exp.next_multiple_of(32),
                 (s.used * cap).max(1),
@@ -2767,15 +2758,22 @@ fn window_experts_seq(
     hp: &Hp4,
     n: usize,
 ) -> Result<(), HipError> {
+    // one row of a chunk buffer as its own buffer: the kernels take the row in place, with no copy launches
+    let row = |b: &Buffer, at: usize, len: usize| -> std::mem::ManuallyDrop<Buffer> {
+        assert!(4 * (at + len) <= b.bytes, "a window row lies inside its buffer");
+        // SAFETY: the view lies inside `b` (asserted above) and is dropped before the next launch of the window; it frees nothing.
+        Buffer::borrowed(unsafe { b.ptr.cast::<u8>().add(4 * at) }.cast(), 4 * len, false)
+    };
     for t in 0..n {
-        hip.copy_range(&c.ids, t * s.used, &c.ids1, s.used)?;
-        hip.copy_range(&c.wts, t * s.used, &c.wts1, s.used)?;
-        hip.copy_range(&c.hc_cur, t * s.e, &c.x1, s.e)?;
-        hip.quantize_q8_k(&c.x1, &c.q8k_d, &c.q8k_s, s.e)?;
+        let ids1 = row(&c.ids, t * s.used, s.used);
+        let wts1 = row(&c.wts, t * s.used, s.used);
+        let x1 = row(&c.hc_cur, t * s.e, s.e);
+        let ffn1 = row(&c.ffn, t * s.e, s.e);
+        hip.quantize_q8_k(&x1, &c.q8k_d, &c.q8k_s, s.e)?;
         moe.gate.matvec_slots_pair(
             &moe.up,
             hip,
-            &c.ids1,
+            &ids1,
             (&c.q8k_d, &c.q8k_s),
             &c.pgate,
             &c.pup,
@@ -2784,15 +2782,14 @@ fn window_experts_seq(
         hip.silu_mul_quant(&c.pgate, &c.pup, s.used * hp.n_ff, &c.q8b_d, &c.q8b_s)?;
         moe.down.matvec_rows_pre(
             hip,
-            Some((&c.ids1, 0, 1)),
+            Some((&ids1, 0, 1)),
             &c.pgate,
             Some((&c.q8b_d, &c.q8b_s)),
             None,
             &c.pout,
             s.used,
         )?;
-        hip.combine_pairs(&c.ffn1, &c.pout, &c.wts1, s.used, s.e, 1)?;
-        hip.copy_at(&c.ffn1, &c.ffn, t * s.e, s.e)?;
+        hip.combine_pairs(&ffn1, &c.pout, &wts1, s.used, s.e, 1)?;
     }
     Ok(())
 }
