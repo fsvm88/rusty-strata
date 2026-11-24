@@ -317,3 +317,32 @@ kernel (about 0.8 ms per token, 3%), not the 5 ms; only fewer, fatter kernels (f
 `hc_combine_norm`/`hc_sum_inject`/`silu_scale` neighbours, the copies) cut it, at about 3.8 us per launch removed. Fusing
 about 400 launches is worth about 1.5 ms (+6%), each fusion bit-identical-checkable; the bigger fixed cost remains the
 expert bytes over PCIe (about 60% of the step).
+
+## Cross-layer expert prefetch: predicts well, bit-identical, but slower; parked on `exp/prefetch`
+
+Idea: the PCIe link is idle during a layer's dense half (about 200 us of 490 us) and saturated during its expert phase, so
+run the next layer's router early and copy its predicted, non-resident experts into a small VRAM ring during the idle half.
+
+- **Prediction (probe, real IQ2_XS pack, warm decode):** the next layer's router run on this layer's FFN input names
+  67.5% of the next layer's experts, **65.2% of the actual misses** (3.65 misses per layer), at a cost of 1.94 predicted
+  host experts per layer that are not used. The previous token's routing covers only 21% of misses (offline, the router
+  traces).
+- **Built** (branch `exp/prefetch`): next-layer router on `hc_cur`, ids fetched with the layer's own; staging ring of 2 sets
+  x N expert slots per matrix; copy on a second stream (a gather kernel reading the pinned host slot, or DMA);
+  per-layer patch of the device pointer-table entries of predicted-and-used experts to their staged copies and restore
+  afterwards (no id remapping, so nothing indexed by expert id sees a new id); ordering by events. Synthetic fixture test:
+  bit-identical logits with the prefetch on, 18 expert reads from the ring. Real pack: **greedy text identical on both
+  prompts**, 1.33 (2 slots) to 2.07 (4 slots) staged experts used per layer.
+- **Result: slower.** Decode 35.4 tok/s off, 26.2 with the gather (2, 4 or 6 slots alike, so it is not the bytes), 21.8 with
+  DMA (a host API call per copy). Skipping the copies altogether or the joins changed nothing (still 26); the `rocprofv3`
+  step timeline shows the cause: with a second stream active, **dependent launches on the main stream wait 15-20 us
+  instead of 3.8 us** (7.0 ms per step in gaps over 15 us, step 33 ms against 24 ms), and each gather kernel itself ran
+  176 us.
+- **Bugs found on the way (worth keeping in mind):** the host expert cache's real expert size (422,400 B for gate/up) is not
+  `Mat.per_expert` (524,800, the padded device stride) and it varies per layer in this pack (mixed quantisation); a
+  prefetch that sized from layer 0 read past the last slot of a pinned chunk (a GPU page fault, and `hipMemcpyAsync`
+  "invalid argument").
+- **Reading:** the miss coverage is real, so the headroom is real, but the second stream's launch-latency penalty (a
+  property of this driver and queue arbitration, not measured in isolation) eats it. Two untried ways round it: issue the
+  copy from the main stream as extra blocks of a dense kernel (no second queue), or fewer, larger transfers by
+  restructuring the host cache so a layer's predicted experts are contiguous. Neither is a small change.
