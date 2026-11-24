@@ -579,3 +579,15 @@ per token 18 ms against 19 ms, text identical. A real but small gain: a window s
 token remains outside the expert launches (the n > 1 attention, DeltaNet, hyper-connection and head paths are the unfused row kernels;
 the rest of the step runs the fused one-token kernels), and the CPU draft head is still 22 ms a round. Next in that order: the
 fused one-token kernels for the other n > 1 stages, then the head.
+
+**Where a window's extra tokens go (measured).** In-process cost of `window_residual` by window size on the converged tier with the per-token expert path:
+n=1 23.6 ms, n=2 39.8, n=3 50.6, n=4 63.0, so +16, +11, +12 ms per extra token. A kernel-level split of n=4-class windows
+(50-59 ms wall) against n=1 steps (20-29 ms) puts the largest difference in one family of Q8_0 small-matvec launches (the
+hyper-connection and shared-expert matrices on the multi-column kernel): about 450 launches per window against 141, 11.9 ms against 1.2
+(10.7 ms more), then the expert kernels (+8.4 ms for three more tokens, link-bound at about 2.8 ms per token), the 456 `k_copy_at` copies of
+the per-token expert path (1.3 ms), the BF16 hc matvec (+1.2 ms), the DeltaNet delta kernel for 4 rows (+1.0 ms), `k_hc_sum` /
+`k_combine_pairs` / `k_quantize_q8_k` run as separate launches per token (+1.3 ms). Microbenchmarks of those matrices at 1 to 4 columns
+(Q8_0 10240x320 6.9 to 8.7 us, 320x10240 11.8 to 20.2, 2560x640 5.2 to 5.9, 640x2560 6.0 to 8.1) do not explain 26 us per launch, so the
+multi-column launches cost more in place (cold weights, other kernels' cache pressure) than hot in a loop; that is the next thing to measure
+(`rocprofv3` counters on one window), and the n > 1 hyper-connection and shared-expert stages are where the fused one-token kernels do not
+apply yet (they are written for one row).
