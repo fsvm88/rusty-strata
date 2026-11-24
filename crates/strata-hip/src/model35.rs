@@ -703,6 +703,28 @@ impl<'a> HipQwen35<'a> {
         } else {
             None
         };
+        // the decode lane: a folded file fully on the device whose every matrix (the head included) takes the native kernels
+        let lane_ok = hd.is_some()
+            && chunk.is_some()
+            && split == h.n_layer
+            && hip.fast_matvec()
+            && std::env::var_os("STRATA_BONSAI_LANE").is_none_or(|v| v != "0")
+            && output.as_ref().unwrap_or(&tok_embd).has_plain()
+            && layers.iter().all(|l| {
+                let mixer = match &l.mixer {
+                    Mixer35::Attn(a) => [&a.q, &a.k, &a.v, &a.o].iter().all(|m| m.has_plain()),
+                    Mixer35::Linear(x) => [&x.qkv, &x.gate, &x.out].iter().all(|m| m.has_plain()),
+                };
+                mixer
+                    && [&l.moe.gate, &l.moe.up, &l.moe.down]
+                        .iter()
+                        .all(|m| m.has_plain())
+            });
+        let lane = if lane_ok {
+            Some(Lane35::new(&hip, &shape, &h)?)
+        } else {
+            None
+        };
         let mut model = Self {
             cpu,
             cpu_state,
@@ -718,6 +740,7 @@ impl<'a> HipQwen35<'a> {
             tok_embd,
             embed_host,
             hd,
+            lane,
             output_norm,
             output,
             layers,
@@ -1117,6 +1140,32 @@ impl<'a> HipQwen35<'a> {
     }
 }
 
+/// The Ternary Bonsai decode lane (up to eight rows on a folded dense file whose matrices all take the native Q8_1 kernels):
+/// one fused launch per activation (norm or gated activation, Hadamard transform and Q8_1 quantisation) feeds every matrix
+/// that reads it through [`Mat::matvec_pre`]. `STRATA_BONSAI_LANE=0` turns it off.
+struct Lane35 {
+    /// The normed hidden state (width `n_embd`).
+    qe: Buffer,
+    /// The attention output.
+    qatt: Buffer,
+    /// The delta net's gated output.
+    qssm: Buffer,
+    /// The FFN activation.
+    qffn: Buffer,
+}
+
+impl Lane35 {
+    fn new(hip: &Hip, s: &Shape35, h: &Hp35) -> Result<Self, HipError> {
+        let q = |width: usize| hip.alloc(Hip::q8_1_rows_bytes(width, 8));
+        Ok(Self {
+            qe: q(s.e)?,
+            qatt: q(h.head_dim * h.n_head)?,
+            qssm: q(s.vdim)?,
+            qffn: q(h.n_ff_exp)?,
+        })
+    }
+}
+
 /// One Hadamard input transform on the device (S17-R009): the sign vector of the site's width and the block size, plus the
 /// optional value-head reorder of `ssm_out`.
 struct HdSite {
@@ -1327,6 +1376,8 @@ pub struct HipQwen35<'a> {
     embed_host: Option<&'a [u8]>,
     /// The Hadamard transforms of a folded file (`None`: unfolded).
     hd: Option<HdSites>,
+    /// The decode lane of a folded file (see [`Lane35`]).
+    lane: Option<Lane35>,
     output_norm: Option<Buffer>,
     output: Option<Mat>,
     layers: Vec<Layer35>,
@@ -1673,6 +1724,8 @@ impl HipQwen35<'_> {
         let pos0 = self.pos;
         let hip = &self.hip;
         let hp = &self.hp;
+        // the decode lane takes up to eight rows of a folded file that sits wholly on the device
+        let lane = self.lane.as_ref().filter(|_| n <= 8);
         if let Some(data) = self.embed_host {
             let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
             let mut rows = vec![0f32; n * s.e];
@@ -1711,21 +1764,45 @@ impl HipQwen35<'_> {
         let stride = pos0 + n;
         let hd = hp.head_dim;
         for (il, layer) in self.layers.iter().enumerate() {
-            hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
-            let xin = match &self.hd {
-                Some(hd) => {
-                    hd.norm.apply(hip, &c.cur, &c.hx, n)?;
-                    &c.hx
-                }
-                None => &c.cur,
+            let linear = matches!(layer.mixer, Mixer35::Linear(_));
+            let (xin, q8a) = if let (Some(l), Some(h)) = (lane, &self.hd) {
+                // one launch: norm, transform and Q8_1 quantisation; the raw normed row only for the delta net's gate matrices
+                hip.norm_had_q8(
+                    x,
+                    &layer.attn_norm,
+                    hp.eps,
+                    h.norm.signs.as_ref(),
+                    (s.e, h.norm.block),
+                    linear.then_some(&c.cur),
+                    &l.qe,
+                    n,
+                )?;
+                (&c.cur, None)
+            } else {
+                hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
+                let xin = match &self.hd {
+                    Some(hd) => {
+                        hd.norm.apply(hip, &c.cur, &c.hx, n)?;
+                        &c.hx
+                    }
+                    None => &c.cur,
+                };
+                hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
+                (xin, Some((&c.q8a_d, &c.q8a_s)))
             };
-            hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
-            let q8a = Some((&c.q8a_d, &c.q8a_s));
+            // a matrix reads the lane's pre-quantised activation when there is one, else `xin`
+            let mv = |m: &Mat, xq: Option<&Buffer>, y: &Buffer| -> Result<(), HipError> {
+                match xq {
+                    Some(q) => m.matvec_pre(hip, q, y, n),
+                    None => m.matvec_rows(hip, None, xin, q8a, y, n),
+                }
+            };
+            let qe = lane.map(|l| &l.qe);
             match &layer.mixer {
                 Mixer35::Attn(a) => {
-                    a.q.matvec_rows(hip, None, xin, q8a, &c.qfull, n)?;
-                    a.k.matvec_rows(hip, None, xin, q8a, &c.kraw, n)?;
-                    a.v.matvec_rows(hip, None, xin, q8a, &c.vraw, n)?;
+                    mv(&a.q, qe, &c.qfull)?;
+                    mv(&a.k, qe, &c.kraw)?;
+                    mv(&a.v, qe, &c.vraw)?;
                     hip.split_qgate_rows(&c.qfull, &c.q, &c.gate_a, hp.n_head, hd, n)?;
                     hip.qk_norm_rope_rows(
                         &c.q,
@@ -1778,15 +1855,28 @@ impl HipQwen35<'_> {
                         &c.att,
                         n,
                     )?;
-                    if let Some(h) = &self.hd {
-                        h.att.apply(hip, &c.att, &c.att, n)?;
+                    if let (Some(l), Some(h)) = (lane, &self.hd) {
+                        hip.had_q8(
+                            &c.att,
+                            h.att.signs.as_ref(),
+                            (h.att.width, h.att.block),
+                            None,
+                            &l.qatt,
+                            n,
+                        )?;
+                        a.o.matvec_pre(hip, &l.qatt, mixed, n)?;
+                    } else {
+                        if let Some(h) = &self.hd {
+                            h.att.apply(hip, &c.att, &c.att, n)?;
+                        }
+                        hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * hd * hp.n_head)?;
+                        a.o.matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
                     }
-                    hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * hd * hp.n_head)?;
-                    a.o.matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
                 }
                 Mixer35::Linear(l) => {
-                    l.qkv.matvec_rows(hip, None, xin, q8a, &c.qkv, n)?;
-                    l.gate.matvec_rows(hip, None, xin, q8a, &c.z, n)?;
+                    mv(&l.qkv, qe, &c.qkv)?;
+                    mv(&l.gate, qe, &c.z)?;
+                    // the two gate matrices are float kinds that always read the raw normed row
                     l.beta.matvec_rows(hip, None, &c.cur, q8a, &c.beta_raw, n)?;
                     l.alpha
                         .matvec_rows(hip, None, &c.cur, q8a, &c.alpha_raw, n)?;
@@ -1857,24 +1947,72 @@ impl HipQwen35<'_> {
                         &c.normed,
                         n,
                     )?;
-                    let outin = match &self.hd {
-                        Some(h) => {
-                            let dst = if h.ssm.perm.is_some() {
-                                &c.delta
-                            } else {
-                                &c.normed
-                            };
-                            h.ssm.apply(hip, &c.normed, dst, n)?;
-                            dst
-                        }
-                        None => &c.normed,
-                    };
-                    hip.quantize_q8_0(outin, &c.q8b_d, &c.q8b_s, n * hp.value_dim())?;
-                    l.out
-                        .matvec_rows(hip, None, outin, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
+                    if let (Some(ln), Some(h)) = (lane, &self.hd) {
+                        // the reorder, transform and quantisation in one launch (the reorder reads `normed`, so `y` is another buffer)
+                        hip.had_q8(
+                            &c.normed,
+                            h.ssm.signs.as_ref(),
+                            (h.ssm.width, h.ssm.block),
+                            h.ssm.perm,
+                            &ln.qssm,
+                            n,
+                        )?;
+                        l.out.matvec_pre(hip, &ln.qssm, mixed, n)?;
+                    } else {
+                        let outin = match &self.hd {
+                            Some(h) => {
+                                let dst = if h.ssm.perm.is_some() {
+                                    &c.delta
+                                } else {
+                                    &c.normed
+                                };
+                                h.ssm.apply(hip, &c.normed, dst, n)?;
+                                dst
+                            }
+                            None => &c.normed,
+                        };
+                        hip.quantize_q8_0(outin, &c.q8b_d, &c.q8b_s, n * hp.value_dim())?;
+                        l.out.matvec_rows(
+                            hip,
+                            None,
+                            outin,
+                            Some((&c.q8b_d, &c.q8b_s)),
+                            mixed,
+                            n,
+                        )?;
+                    }
                 }
             }
             hip.add_inplace(mixed, x, n * s.e)?;
+            if let (Some(ln), Some(h)) = (lane, &self.hd) {
+                // the dense FFN on the lane: norm + transform + quantise once, gate and up from it, the gated activation
+                // transformed and quantised in one launch, then down
+                let moe = &layer.moe;
+                hip.norm_had_q8(
+                    mixed,
+                    &layer.post_norm,
+                    hp.eps,
+                    h.norm.signs.as_ref(),
+                    (s.e, h.norm.block),
+                    None,
+                    &ln.qe,
+                    n,
+                )?;
+                moe.gate.matvec_pre(hip, &ln.qe, &c.gate, n)?;
+                moe.up.matvec_pre(hip, &ln.qe, &c.up, n)?;
+                hip.silu_had_q8(
+                    &c.gate,
+                    &c.up,
+                    h.ffn.signs.as_ref(),
+                    (h.ffn.width, h.ffn.block),
+                    &ln.qffn,
+                    n,
+                )?;
+                moe.down.matvec_pre(hip, &ln.qffn, &c.ffn, n)?;
+                hip.add_inplace(mixed, &c.ffn, n * s.e)?;
+                std::mem::swap(&mut x, &mut mixed);
+                continue;
+            }
             hip.rms_norm_rows(mixed, &layer.post_norm, s.e, hp.eps, &c.cur, n)?;
             let xin = match &self.hd {
                 Some(hd) => {
@@ -2021,18 +2159,32 @@ impl HipQwen35<'_> {
             .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
         let w = &self.work;
         hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
-        hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;
-        let xin = match &self.hd {
-            Some(hd) => {
-                hd.head.apply(hip, &w.cur, &w.hx, 1)?;
-                &w.hx
-            }
-            None => &w.cur,
-        };
-        hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
-        let q8 = Some((&w.q8d, &w.q8s));
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
-        head.matvec(hip, None, xin, q8, &w.logits)?;
+        if let (Some(ln), Some(h)) = (lane, &self.hd) {
+            hip.norm_had_q8(
+                &w.x,
+                norm,
+                hp.eps,
+                h.head.signs.as_ref(),
+                (s.e, h.head.block),
+                None,
+                &ln.qe,
+                1,
+            )?;
+            head.matvec_pre(hip, &ln.qe, &w.logits, 1)?;
+        } else {
+            hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;
+            let xin = match &self.hd {
+                Some(hd) => {
+                    hd.head.apply(hip, &w.cur, &w.hx, 1)?;
+                    &w.hx
+                }
+                None => &w.cur,
+            };
+            hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
+            let q8 = Some((&w.q8d, &w.q8s));
+            head.matvec(hip, None, xin, q8, &w.logits)?;
+        }
         let logits = hip.download_f32(&w.logits, s.vocab)?;
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         self.pos += n;

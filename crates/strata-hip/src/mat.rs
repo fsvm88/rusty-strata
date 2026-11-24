@@ -1234,6 +1234,25 @@ impl Mat {
         )
     }
 
+    /// The fast native matvec on `ncols` activation rows already quantised to Q8_1 in `xq` (one quantisation serves every matrix
+    /// that reads the same activation). Only for a matrix with a native kernel ([`Self::has_plain`]).
+    pub(crate) fn matvec_pre(
+        &self,
+        hip: &Hip,
+        xq: &Buffer,
+        y: &Buffer,
+        ncols: usize,
+    ) -> Result<(), HipError> {
+        hip.mmvq_pre_cols(self.kind, &self.buf, xq, y, self.cols, self.rows, ncols)
+    }
+
+    /// Whether the matrix is a plain device matrix the native Q8_1 kernels run ([`Self::matvec_pre`] takes it).
+    pub(crate) fn has_plain(&self) -> bool {
+        self.table.is_none()
+            && self.buf.bytes / self.per_expert.max(1) == 1
+            && self.fast.as_ref().is_some_and(|f| f.plain.is_some())
+    }
+
     /// Whether the matrix reads the Q8_0 quantisation of its input (Q8_0, IQ4_NL and Q2_0 weights).
     pub(crate) fn wants_q8_0(&self) -> bool {
         matches!(

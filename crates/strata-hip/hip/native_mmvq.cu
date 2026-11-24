@@ -238,6 +238,79 @@ __global__ void native_silu_mul_quantize_q8_1_kernel(const float* __restrict__ g
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+// Ternary Bonsai decode lane (S17-R009): `H (D v)` and the Q8_1 quantisation in one launch, so a folded weight's activation
+// never goes through memory as floats. `v` is, by MODE: 0 the RMS-normed row `x * rsqrt(mean(x^2) + eps) * gain` (one
+// workgroup per row; the raw normed row is also stored to `raw` when given, for the delta net's unfolded gate matrices),
+// 1 the row of `x` (reordered from [hd, nk, rep] to [hd, rep, nk] when `hd > 0`), 2 `silu(x) * up`. Modes 1 and 2 take one
+// workgroup per (Hadamard block, row). The butterfly, the final scale and the quantiser are the CPU engine's and
+// `native_quantize_q8_1_kernel`'s expressions, so the blocks equal the separate launches' bit for bit (mode 0 sums its
+// squares in a different order than `k_rms_norm_fast`, the usual fast-path rounding).
+template<int MODE>
+__launch_bounds__(512, 1)
+__global__ void native_had_quantize_q8_1_kernel(const float* __restrict__ x, const float* __restrict__ aux,
+                                                float eps, const float* __restrict__ signs, int width, int block, int hd,
+                                                int nk, int rep, float hscale, float* __restrict__ raw,
+                                                Q81Block* __restrict__ y) {
+    extern __shared__ float sh[];
+    const int row = int(blockIdx.y), tid = int(threadIdx.x), nt = int(blockDim.x);
+    const int seg = MODE == 0 ? width : block;
+    const int base = MODE == 0 ? 0 : int(blockIdx.x) * block;
+    const float* xr = x + std::size_t(row) * width;
+    float norm_scale = 1.0f;
+    if constexpr (MODE == 0) {
+        __shared__ float wave_part[16];
+        float sq = 0.0f;
+        for (int i = tid; i < width; i += nt) sq = fmaf(xr[i], xr[i], sq);
+        sq = warp_sum(sq);
+        if ((tid & 31) == 0) wave_part[tid >> 5] = sq;
+        __syncthreads();
+        float total = 0.0f;
+        for (int w = 0; w < nt / 32; ++w) total += wave_part[w];
+        norm_scale = 1.0f / sqrtf(total / float(width) + eps);
+    }
+    for (int i = tid; i < seg; i += nt) {
+        const int g = base + i;
+        float v;
+        if constexpr (MODE == 0) {
+            v = xr[g] * norm_scale * aux[g];
+            if (raw != nullptr) raw[std::size_t(row) * width + g] = v;
+        } else if constexpr (MODE == 1) {
+            int src = g;
+            if (hd > 0) {
+                const int j = g % hd, q = g / hd;
+                const int r = q % rep, k = q / rep;
+                src = hd * (k + nk * r) + j;
+            }
+            v = xr[src];
+        } else {
+            v = __fmul_rn(silu_ggml_exact(xr[g]), aux[std::size_t(row) * width + g]);
+        }
+        if (signs != nullptr) v *= signs[g];
+        sh[i] = v;
+    }
+    __syncthreads();
+    for (int len = 1; len < block; len <<= 1) {
+        for (int pp = tid; pp < seg / 2; pp += nt) {
+            const int i = (pp / len) * 2 * len + (pp % len);
+            const float a = sh[i], c = sh[i + len];
+            sh[i] = a + c;
+            sh[i + len] = a - c;
+        }
+        __syncthreads();
+    }
+    Q81Block* yr = y + std::size_t(row) * (width / Q8K);
+    for (int i = tid; i < seg; i += nt) {
+        const int g = base + i;
+        const float xi = sh[i] * hscale;
+        const float amax = warp_max(fabsf(xi));
+        const float sum = warp_sum(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t q = q8_1_quant(xi, d, amax);
+        yr[g / Q8K].qs[g % Q8K] = q;
+        if (g % Q8K == 0) yr[g / Q8K].ds = q8_1_ds(d, sum);
+    }
+}
+
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
@@ -2205,6 +2278,41 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
                static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
+}
+
+template<int MODE>
+static void had_launch(const float* x, const float* aux, float eps, const float* signs, int width, int block, int hd, int nk,
+                       int rep, float* raw, void* y, int rows, void* stream) {
+    if (width <= 0 || rows <= 0 || block < 2 || block > 4096 || (block & (block - 1)) != 0 || width % block != 0 ||
+        width % Q8K != 0) {
+        throw std::invalid_argument("hadamard quantize: bad shape");
+    }
+    validate_pointer(x);
+    validate_pointer(y);
+    validate_stream(stream);
+    if (MODE != 1) validate_pointer(aux);
+    if (hd > 0 && (MODE != 1 || hd * nk * rep != width || static_cast<const void*>(x) == y))
+        throw std::invalid_argument("hadamard quantize: bad reorder");
+    const int threads = MODE == 0 ? 512 : 256;
+    const std::size_t smem = std::size_t(MODE == 0 ? width : block) * sizeof(float);
+    const dim3 grid(MODE == 0 ? 1u : unsigned(width / block), unsigned(rows));
+    const float hscale = 1.0f / sqrtf(float(block));
+    native_had_quantize_q8_1_kernel<MODE><<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
+        x, aux, eps, signs, width, block, hd, nk, rep, hscale, raw, static_cast<Q81Block*>(y));
+    launch_check();
+}
+
+void native_norm_had_quantize_q8_1(const float* x, const float* gain, float eps, const float* signs, int width, int block,
+                                   float* raw, void* y, int rows, void* stream) {
+    had_launch<0>(x, gain, eps, signs, width, block, 0, 0, 0, raw, y, rows, stream);
+}
+void native_had_quantize_q8_1(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, void* y,
+                              int rows, void* stream) {
+    had_launch<1>(x, nullptr, 0.0f, signs, width, block, hd, nk, rep, nullptr, y, rows, stream);
+}
+void native_silu_had_quantize_q8_1(const float* gate, const float* up, const float* signs, int width, int block, void* y,
+                                   int rows, void* stream) {
+    had_launch<2>(gate, up, 0.0f, signs, width, block, 0, 0, 0, nullptr, y, rows, stream);
 }
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,

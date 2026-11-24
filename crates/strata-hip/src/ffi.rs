@@ -640,6 +640,40 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_norm_had_q8(
+        x: *const f32,
+        gain: *const f32,
+        eps: f32,
+        signs: *const f32,
+        width: c_int,
+        block: c_int,
+        raw: *mut f32,
+        y: *mut c_void,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_had_q8(
+        x: *const f32,
+        signs: *const f32,
+        width: c_int,
+        block: c_int,
+        hd: c_int,
+        nk: c_int,
+        rep: c_int,
+        y: *mut c_void,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_silu_had_q8(
+        gate: *const f32,
+        up: *const f32,
+        signs: *const f32,
+        width: c_int,
+        block: c_int,
+        y: *mut c_void,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_rms_norm_rows(
         x: *const f32,
         w: *const f32,

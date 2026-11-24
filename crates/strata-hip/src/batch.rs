@@ -348,6 +348,141 @@ impl Hip {
         }
     }
 
+    fn had_q8_check(
+        width: usize,
+        block: usize,
+        rows: usize,
+        ins: &[(&Buffer, usize)],
+        y: &Buffer,
+    ) -> Result<(), HipError> {
+        let ok = block >= 2
+            && block <= 4096
+            && block.is_power_of_two()
+            && width.is_multiple_of(block)
+            && width.is_multiple_of(32)
+            && rows > 0;
+        if !ok {
+            return Err(HipError::Invalid(format!(
+                "hadamard quantise: block {block}, width {width}, rows {rows}"
+            )));
+        }
+        let vals = rows * width;
+        if ins.iter().any(|(b, n)| b.bytes < n.max(&vals) * 4)
+            || y.bytes < Self::q8_1_rows_bytes(width, rows)
+        {
+            return Err(HipError::Invalid(
+                "hadamard quantise: buffer too small".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// RMS norm of `rows` rows of `width` values, the Hadamard transform `H (D v)` and the Q8_1 quantisation of the result in
+    /// one launch (Ternary Bonsai decode lane). `raw`, when given, also receives the normed rows (before the transform). `y`
+    /// holds the Q8_1 rows ([`Self::q8_1_rows_bytes`]); the blocks equal [`Self::rms_norm_rows`], [`Self::hadamard_rows`] and
+    /// [`Self::quantize_q8_1`] run separately, up to the norm's sum order.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a bad shape or a short buffer; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn norm_had_q8(
+        &self,
+        x: &Buffer,
+        gain: &Buffer,
+        eps: f32,
+        signs: Option<&Buffer>,
+        (width, block): (usize, usize),
+        raw: Option<&Buffer>,
+        y: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        Self::had_q8_check(width, block, rows, &[(x, 0), (gain, width)], y)?;
+        if width > 16384 || raw.is_some_and(|r| r.bytes < rows * width * 4) {
+            return Err(HipError::Invalid("norm_had_q8: width or raw buffer".into()));
+        }
+        // SAFETY: the buffers hold the shapes checked above.
+        check("norm_had_q8", unsafe {
+            ffi::strata_hip_norm_had_q8(
+                x.ptr.cast(),
+                gain.ptr.cast(),
+                eps,
+                signs.map_or(std::ptr::null(), |s| s.ptr.cast()),
+                width as i32,
+                block as i32,
+                raw.map_or(std::ptr::null_mut(), |r| r.ptr.cast()),
+                y.ptr,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The Hadamard transform and the Q8_1 quantisation of `rows` rows in one launch; `perm` is the optional `(hd, nk, rep)`
+    /// value-head reorder (then `y` and `x` are different buffers by construction).
+    ///
+    /// # Errors
+    /// As [`Self::norm_had_q8`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn had_q8(
+        &self,
+        x: &Buffer,
+        signs: Option<&Buffer>,
+        (width, block): (usize, usize),
+        perm: Option<(usize, usize, usize)>,
+        y: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        Self::had_q8_check(width, block, rows, &[(x, 0)], y)?;
+        let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        if perm.is_some() && hd * nk * rep != width {
+            return Err(HipError::Invalid("had_q8: reorder shape".into()));
+        }
+        // SAFETY: the buffers hold the shapes checked above.
+        check("had_q8", unsafe {
+            ffi::strata_hip_had_q8(
+                x.ptr.cast(),
+                signs.map_or(std::ptr::null(), |s| s.ptr.cast()),
+                width as i32,
+                block as i32,
+                hd as i32,
+                nk as i32,
+                rep as i32,
+                y.ptr,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// `silu(gate) * up`, the Hadamard transform and the Q8_1 quantisation of `rows` rows in one launch.
+    ///
+    /// # Errors
+    /// As [`Self::norm_had_q8`].
+    pub(crate) fn silu_had_q8(
+        &self,
+        gate: &Buffer,
+        up: &Buffer,
+        signs: Option<&Buffer>,
+        (width, block): (usize, usize),
+        y: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        Self::had_q8_check(width, block, rows, &[(gate, 0), (up, 0)], y)?;
+        // SAFETY: the buffers hold the shapes checked above.
+        check("silu_had_q8", unsafe {
+            ffi::strata_hip_silu_had_q8(
+                gate.ptr.cast(),
+                up.ptr.cast(),
+                signs.map_or(std::ptr::null(), |s| s.ptr.cast()),
+                width as i32,
+                block as i32,
+                y.ptr,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The Hadamard input transform `H (D x)` of `rows` rows of `width` values (S17-R009, Ternary Bonsai): `signs` is the
     /// `+1/-1` vector of that width (`None` for identity signs), `block` the Walsh-Hadamard block, `perm` the optional
     /// `(hd, nk, rep)` value-head reorder applied first. `out` may equal `x` only without `perm`. Bit-identical to the CPU

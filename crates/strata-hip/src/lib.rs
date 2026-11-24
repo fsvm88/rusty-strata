@@ -3582,6 +3582,52 @@ impl Hip {
         })
     }
 
+    /// [`Self::mmvq_pre`] for `ncols` (1 to 8) activation rows quantised back to back in `xq`: `y` gets `ncols * n_out` values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer or a column count outside 1..=8; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmvq_pre_cols(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        xq: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        ncols: usize,
+    ) -> Result<(), HipError> {
+        let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
+        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
+        let w_need = row
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
+        if !(1..=8).contains(&ncols)
+            || !crate::fits(0, w_need, weights.bytes)
+            || xq.bytes < Self::q8_1_rows_bytes(n_in, ncols)
+            || !crate::f32_fits(0, n_out * ncols, y.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "mmvq_pre_cols: a buffer is too small for {ncols} x {n_out} rows of {n_in} values"
+            )));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the checks above prove the weights, the quantised rows and the output hold the shapes.
+        check("native mmvq pre cols", unsafe {
+            ffi::strata_hip_mmvq_pre(
+                ty,
+                weights.ptr,
+                xq.ptr,
+                y.ptr.cast::<f32>(),
+                i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
+                i32::try_from(n_out).map_err(|_| HipError::Invalid("n_out".into()))?,
+                ncols as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The expert-indexed native matvec: row `t` of `ntok` (`ids[t * id_stride + id_slot]` names its expert, `per_expert`
     /// bytes apart in `weights`) multiplies the activation row `t` of `x` (all rows read row 0 when `broadcast`), `y` row
     /// `t` gets `n_out` values. One launch; `scratch` holds the Q8_1 rows ([`Self::q8_1_bytes`] of `n_in` and `ntok`).

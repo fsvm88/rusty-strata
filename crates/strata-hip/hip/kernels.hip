@@ -5172,6 +5172,42 @@ int strata_hip_group_build(const int32_t* ids, int n_pairs, int experts, int32_t
 }
 
 // `x` holds f32 rows; they are quantised to Q8_1 into `scratch` first (`ncols` rows of `n_in`), then the grouped launch reads them.
+int strata_hip_norm_had_q8(const float* x, const float* gain, float eps, const float* signs, int width, int block, float* raw,
+                           void* y, int rows, void* stream) {
+    STRATA_REQUIRE(x != nullptr && gain != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
+    try {
+        strata::kernels::native_norm_had_quantize_q8_1(x, gain, eps, signs, width, block, raw, y, rows, stream);
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
+int strata_hip_had_q8(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, void* y, int rows,
+                      void* stream) {
+    STRATA_REQUIRE(x != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
+    try {
+        strata::kernels::native_had_quantize_q8_1(x, signs, width, block, hd, nk, rep, y, rows, stream);
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
+int strata_hip_silu_had_q8(const float* gate, const float* up, const float* signs, int width, int block, void* y, int rows,
+                           void* stream) {
+    STRATA_REQUIRE(gate != nullptr && up != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
+    try {
+        strata::kernels::native_silu_had_quantize_q8_1(gate, up, signs, width, block, y, rows, stream);
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
 int strata_hip_quantize_q8_1(const float* x, void* scratch, int n_in, int ncols, void* stream) {
     STRATA_REQUIRE(x != nullptr && scratch != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(ncols), val::kPositive);
