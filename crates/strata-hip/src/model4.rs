@@ -2686,6 +2686,7 @@ fn dump_pairs(
 }
 
 /// The hyper-connection read of `n` token rows (see [`hc_mix`]).
+#[allow(clippy::too_many_arguments)]
 fn hc_mix_rows(
     hip: &Hip,
     hc: &Hc4,
