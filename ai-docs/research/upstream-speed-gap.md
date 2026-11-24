@@ -657,3 +657,7 @@ Verify windows on the per-token expert path now overlap their routed-id read-bac
 comparisons): window 37 ms against 38-43, 17 against 18-20 ms a token, about 4%; client MTP 29 tok/s at 4/0.5 (above, with the broken round fixed, 4/0.8 gives 37). Open: the n > 1 dense
 multi-column kernels (63 us against 33 us for the same matrix at one column in place), about 10 ms of idle inside a window step, and the head (a device port needs a go-ahead as a new
 subsystem; cheaper first: the CPU cell is 5.7 ms for about 40 MB of weights, 7 GB/s, so its matvecs are far from memory bound and could be split across threads).
+
+**Null: one `matmul` for the four per-stream `fc_hidden` matvecs of the draft head's `prepare`.** Bit-identical (the 17 `mtp_decode` tests pass) but the client figure at
+4/0.8 stayed at 34.7-35.6 against 36.4-37.1 before (drift band, no gain; propose 4.50 s against 4.33 s over 186 rounds): the CPU cell is not bound by that weight read. Reverted. The head's time
+sits in the cell's attention and routed-FFN matvecs and in contention with the engine's host threads; a device head is what removes it.
