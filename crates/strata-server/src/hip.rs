@@ -798,16 +798,13 @@ struct Loaded {
 }
 
 impl Loaded {
-    /// The checks that need only the file's header: a known architecture the HIP engine runs, and no Hadamard fold.
+    /// The checks that need only the file's header: a known architecture the HIP engine runs.
     fn check_supported(set: &GgufSet) -> Result<Arch, HipLoadError> {
         let arch = Arch::from_gguf(set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
         let family = MoeFamily::from_arch(arch);
-        // Hadamard-folded weights (Ternary Bonsai) read a transformed activation that only the CPU engine applies
-        if strata_engine::hadamard::is_folded(set) {
-            return Err(HipLoadError::Unsupported(
-                "Hadamard-folded weights (prism.hadamard.*) run on the CPU engine only".into(),
-            ));
-        }
+        // Hadamard-folded weights (Ternary Bonsai) read a transformed activation: the dense `qwen35` device engine applies
+        // it (S17-R009 device path); `Arch::from_gguf` already refuses a folded file of any other family
+        debug_assert!(!strata_engine::hadamard::is_folded(set) || arch == Arch::Qwen35);
         if !matches!(
             arch,
             Arch::Qwen35Moe

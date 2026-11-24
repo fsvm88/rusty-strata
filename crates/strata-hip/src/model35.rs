@@ -13,6 +13,7 @@
 )]
 
 use strata_engine::attention::KvFormat;
+use strata_engine::hadamard::{Hadamard, Transform};
 use strata_engine::model::{Qwen35Moe, SeqState};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
@@ -160,6 +161,8 @@ struct Work35 {
     token: Buffer,
     x: Buffer,
     cur: Buffer,
+    /// The Hadamard-transformed copy of `cur` (folded files only; `cur` stays raw for the unfolded gate matrices).
+    hx: Buffer,
     mixed: Buffer,
     ffn: Buffer,
     tmp: Buffer,
@@ -215,6 +218,7 @@ impl Work35 {
             token: hip.alloc(4)?,
             x: f(s.e)?,
             cur: f(s.e)?,
+            hx: f(s.e)?,
             mixed: f(s.e)?,
             ffn: f(s.e)?,
             tmp: f(s.e)?,
@@ -435,10 +439,13 @@ impl<'a> HipQwen35<'a> {
                 .max(h.n_ff_shexp),
         };
         let tok_embd = Mat::load(&hip, set, "token_embd.weight", e, nv, 1)?;
-        let embed_host = if matches!(
-            tok_embd.kind,
-            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
-        ) {
+        let hd = HdSites::load(&hip, set, &h)?;
+        // a rotated (latent) embedding table is mapped back on the host, so it never takes the device gather
+        let embed_host = if hd.as_ref().is_none_or(|x| x.embed.is_none())
+            && matches!(
+                tok_embd.kind,
+                GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
+            ) {
             None
         } else {
             Some(
@@ -710,6 +717,7 @@ impl<'a> HipQwen35<'a> {
             sections,
             tok_embd,
             embed_host,
+            hd,
             output_norm,
             output,
             layers,
@@ -858,6 +866,9 @@ impl<'a> HipQwen35<'a> {
                 &mut row,
             )
             .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            if let Some(t) = self.hd.as_ref().and_then(|x| x.embed) {
+                row = t.apply(&row);
+            }
             hip.upload_f32(&w.x, &row)?;
         } else {
             let tok = i32::try_from(token).map_err(|_| HipError::Invalid("token".into()))?;
@@ -877,12 +888,19 @@ impl<'a> HipQwen35<'a> {
         for (il, layer) in layers.iter().enumerate() {
             let q8 = Some((&w.q8d, &w.q8s));
             hip.rms_norm(&w.x, &layer.attn_norm, s.e, self.hp.eps, &w.cur)?;
-            hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+            let xin = match &self.hd {
+                Some(hd) => {
+                    hd.norm.apply(hip, &w.cur, &w.hx, 1)?;
+                    &w.hx
+                }
+                None => &w.cur,
+            };
+            hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
             match &layer.mixer {
                 Mixer35::Attn(a) => {
-                    a.q.matvec(hip, None, &w.cur, q8, &w.qfull)?;
-                    a.k.matvec(hip, None, &w.cur, q8, &w.kraw)?;
-                    a.v.matvec(hip, None, &w.cur, q8, &w.vraw)?;
+                    a.q.matvec(hip, None, xin, q8, &w.qfull)?;
+                    a.k.matvec(hip, None, xin, q8, &w.kraw)?;
+                    a.v.matvec(hip, None, xin, q8, &w.vraw)?;
                     hip.split_qgate(&w.qfull, &w.q, &w.gate_a, self.hp.n_head, self.hp.head_dim)?;
                     hip.qk_norm_rope(
                         &w.q,
@@ -931,12 +949,16 @@ impl<'a> HipQwen35<'a> {
                         &w.scores,
                         &w.att,
                     )?;
+                    if let Some(hd) = &self.hd {
+                        hd.att.apply(hip, &w.att, &w.att, 1)?;
+                    }
                     hip.quantize_q8_0(&w.att, &w.q8d, &w.q8s, self.hp.head_dim * self.hp.n_head)?;
                     a.o.matvec(hip, None, &w.att, q8, &w.mixed)?;
                 }
                 Mixer35::Linear(l) => {
-                    l.qkv.matvec(hip, None, &w.cur, q8, &w.qkv)?;
-                    l.gate.matvec(hip, None, &w.cur, q8, &w.z)?;
+                    l.qkv.matvec(hip, None, xin, q8, &w.qkv)?;
+                    l.gate.matvec(hip, None, xin, q8, &w.z)?;
+                    // the two gate matrices are never folded: they read the raw normed activation (loader-checked float kinds)
                     l.beta.matvec(hip, None, &w.cur, q8, &w.beta_raw)?;
                     l.alpha.matvec(hip, None, &w.cur, q8, &w.alpha_raw)?;
                     let braw = hip.download_f32(&w.beta_raw, self.hp.n_v_heads)?;
@@ -1002,22 +1024,45 @@ impl<'a> HipQwen35<'a> {
                         false,
                         &w.normed,
                     )?;
-                    hip.quantize_q8_0(&w.normed, &w.q8d, &w.q8s, self.hp.value_dim())?;
-                    l.out.matvec(hip, None, &w.normed, q8, &w.mixed)?;
+                    // a folded file reads the reordered, transformed gated output; the reorder needs another buffer
+                    // (`delta` is spent once the gated norm has run)
+                    let outin = match &self.hd {
+                        Some(hd) => {
+                            let dst = if hd.ssm.perm.is_some() {
+                                &w.delta
+                            } else {
+                                &w.normed
+                            };
+                            hd.ssm.apply(hip, &w.normed, dst, 1)?;
+                            dst
+                        }
+                        None => &w.normed,
+                    };
+                    hip.quantize_q8_0(outin, &w.q8d, &w.q8s, self.hp.value_dim())?;
+                    l.out.matvec(hip, None, outin, q8, &w.mixed)?;
                 }
             }
             hip.add_inplace(&w.mixed, &w.x, s.e)?;
             hip.rms_norm(&w.mixed, &layer.post_norm, s.e, self.hp.eps, &w.cur)?;
-            hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+            let xin = match &self.hd {
+                Some(hd) => {
+                    hd.norm.apply(hip, &w.cur, &w.hx, 1)?;
+                    &w.hx
+                }
+                None => &w.cur,
+            };
+            hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
             moe_forward(
                 hip,
                 &layer.moe,
+                xin,
                 w,
                 s,
                 self.hp.n_ff_exp,
                 self.hp.n_ff_shexp,
                 self.hp.n_expert_used,
                 self.routes.as_ref().map(|r| (r, il)),
+                self.hd.as_ref().map(|x| &x.ffn),
             )?;
             hip.add_inplace(&w.mixed, &w.ffn, s.e)?;
             std::mem::swap(&mut w.x, &mut w.mixed);
@@ -1057,14 +1102,156 @@ impl<'a> HipQwen35<'a> {
             .as_ref()
             .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
         hip.rms_norm(&w.x, norm, s.e, self.hp.eps, &w.cur)?;
-        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+        let xin = match &self.hd {
+            Some(hd) => {
+                hd.head.apply(hip, &w.cur, &w.hx, 1)?;
+                &w.hx
+            }
+            None => &w.cur,
+        };
+        hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
         let q8 = Some((&w.q8d, &w.q8s));
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
-        head.matvec(hip, None, &w.cur, q8, &w.logits)?;
+        head.matvec(hip, None, xin, q8, &w.logits)?;
         let logits = hip.download_f32(&w.logits, s.vocab)?;
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         self.pos += 1;
         Ok(logits)
+    }
+}
+
+/// One Hadamard input transform on the device (S17-R009): the sign vector of the site's width and the block size, plus the
+/// optional value-head reorder of `ssm_out`.
+struct HdSite {
+    width: usize,
+    block: usize,
+    signs: Option<Buffer>,
+    perm: Option<(usize, usize, usize)>,
+}
+
+impl HdSite {
+    fn new(hip: &Hip, t: &Transform) -> Result<Self, HipError> {
+        let signs = match t.signs() {
+            Some(v) => Some(f32_buffer_of(hip, v)?),
+            None => None,
+        };
+        Ok(Self {
+            width: t.width(),
+            block: t.block(),
+            signs,
+            perm: t.perm(),
+        })
+    }
+
+    /// `out = H (D x)` for `rows` rows. `out` may be `x` unless the site reorders.
+    fn apply(&self, hip: &Hip, x: &Buffer, out: &Buffer, rows: usize) -> Result<(), HipError> {
+        hip.hadamard_rows(
+            x,
+            self.signs.as_ref(),
+            self.width,
+            self.block,
+            self.perm,
+            out,
+            rows,
+        )
+    }
+}
+
+/// The Hadamard transforms of a folded dense `qwen35` file (Ternary Bonsai), one per distinct activation: the normed
+/// hidden state (attention, delta net and FFN inputs and the head), the attention output, the delta net's gated output
+/// (with the reorder) and the FFN activation.
+struct HdSites {
+    norm: HdSite,
+    att: HdSite,
+    ssm: HdSite,
+    ffn: HdSite,
+    head: HdSite,
+    /// The embedding table is stored in the rotated basis: each looked-up row is mapped back on the host.
+    embed: Option<&'static Transform>,
+}
+
+impl HdSites {
+    /// The sites of `set`, or `None` for an unfolded file.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for a folded MoE file or a folded file where only some weights of one input are folded.
+    fn load(hip: &Hip, set: &GgufSet, h: &Hp35) -> Result<Option<Self>, HipError> {
+        let Some(hd) = Hadamard::from_gguf(set).map_err(model_error)? else {
+            return Ok(None);
+        };
+        if !h.dense {
+            return Err(HipError::Unsupported(
+                "prism.hadamard: folded expert stacks are not implemented (qwen35moe)".into(),
+            ));
+        }
+        let gdn = Some((h.n_v_heads, h.n_k_heads));
+        let e = h.n_embd;
+        let (att_w, ssm_w, ffn_w) = (h.head_dim * h.n_head, h.value_dim(), h.n_ff_exp);
+        let site = |name: &str, width: usize| -> Result<HdSite, HipError> {
+            let t = hd
+                .input_for(name, width, gdn)
+                .map_err(model_error)?
+                .ok_or_else(|| {
+                    HipError::Unsupported(format!(
+                        "prism.hadamard: {name} is not listed as folded, but its input shares a transform"
+                    ))
+                })?;
+            HdSite::new(hip, t)
+        };
+        // every weight that reads one activation must be folded, or the shared transform would corrupt the others; the delta
+        // net's two gate matrices (`ssm_alpha`, `ssm_beta`) are the exception the format makes: float kinds, never folded,
+        // reading the raw normed activation
+        for il in 0..h.n_layer {
+            let t = |n: &str| format!("blk.{il}.{n}.weight");
+            let names: &[(&str, usize)] = if h.is_attention(il) {
+                &[
+                    ("attn_q", e),
+                    ("attn_k", e),
+                    ("attn_v", e),
+                    ("attn_output", att_w),
+                    ("ffn_gate", e),
+                    ("ffn_up", e),
+                    ("ffn_down", ffn_w),
+                ]
+            } else {
+                for n in ["ssm_alpha", "ssm_beta"] {
+                    let name = t(n);
+                    let float = set.tensor_info(&name).is_some_and(|i| {
+                        matches!(i.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+                    });
+                    if !float || hd.input_for(&name, e, gdn).map_err(model_error)?.is_some() {
+                        return Err(HipError::Unsupported(format!(
+                            "prism.hadamard: {name} must be an unfolded float matrix"
+                        )));
+                    }
+                }
+                &[
+                    ("attn_qkv", e),
+                    ("attn_gate", e),
+                    ("ssm_out", ssm_w),
+                    ("ffn_gate", e),
+                    ("ffn_up", e),
+                    ("ffn_down", ffn_w),
+                ]
+            };
+            for (n, w) in names {
+                site(&t(n), *w)?;
+            }
+        }
+        let head_name = if set.tensor_info("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let attn_layer = h.interval.saturating_sub(1);
+        Ok(Some(Self {
+            norm: site("blk.0.ffn_gate.weight", e)?,
+            att: site(&format!("blk.{attn_layer}.attn_output.weight"), att_w)?,
+            ssm: site("blk.0.ssm_out.weight", ssm_w)?,
+            ffn: site("blk.0.ffn_down.weight", ffn_w)?,
+            head: site(head_name, e)?,
+            embed: hd.row_for("token_embd.weight", e).map_err(model_error)?,
+        }))
     }
 }
 
@@ -1073,12 +1260,14 @@ impl<'a> HipQwen35<'a> {
 fn moe_forward(
     hip: &Hip,
     moe: &Moe35,
-    w: &mut Work35,
+    xin: &Buffer,
+    w: &Work35,
     s: &Shape35,
     n_ff: usize,
     n_sh: usize,
     used: usize,
     route: Option<(&RouteCounts, usize)>,
+    hd: Option<&HdSite>,
 ) -> Result<(), HipError> {
     let q8 = Some((&w.q8d, &w.q8s));
     if !moe.dense {
@@ -1100,10 +1289,13 @@ fn moe_forward(
                 s.experts
             )));
         }
-        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
-        moe.gate.matvec(hip, Some(expert), &w.cur, q8, &w.gate)?;
-        moe.up.matvec(hip, Some(expert), &w.cur, q8, &w.up)?;
+        hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
+        moe.gate.matvec(hip, Some(expert), xin, q8, &w.gate)?;
+        moe.up.matvec(hip, Some(expert), xin, q8, &w.up)?;
         hip.silu_mul(&w.gate, &w.up, n_ff)?;
+        if let Some(hd) = hd {
+            hd.apply(hip, &w.gate, &w.gate, 1)?;
+        }
         hip.quantize_q8_0(&w.gate, &w.q8d, &w.q8s, n_ff)?;
         moe.down.matvec(hip, Some(expert), &w.gate, q8, &w.tmp)?;
         hip.axpy_weight(&w.ffn, &w.tmp, weight, s.e)?;
@@ -1136,6 +1328,8 @@ pub struct HipQwen35<'a> {
     sections: Option<Buffer>,
     tok_embd: Mat,
     embed_host: Option<&'a [u8]>,
+    /// The Hadamard transforms of a folded file (`None`: unfolded).
+    hd: Option<HdSites>,
     output_norm: Option<Buffer>,
     output: Option<Mat>,
     layers: Vec<Layer35>,
@@ -1332,6 +1526,7 @@ struct Chunk35 {
     tokens: Buffer,
     x: Buffer,
     cur: Buffer,
+    hx: Buffer,
     mixed: Buffer,
     ffn: Buffer,
     tmp: Buffer,
@@ -1396,6 +1591,7 @@ impl Chunk35 {
             tokens: hip.alloc(4 * cap)?,
             x: f(s.e)?,
             cur: f(s.e)?,
+            hx: f(s.e)?,
             mixed: f(s.e)?,
             ffn: f(s.e)?,
             tmp: f(s.e)?,
@@ -1493,6 +1689,10 @@ impl HipQwen35<'_> {
                     &mut rows[i * s.e..(i + 1) * s.e],
                 )
                 .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+                if let Some(t) = self.hd.as_ref().and_then(|x| x.embed) {
+                    let r = t.apply(&rows[i * s.e..(i + 1) * s.e]);
+                    rows[i * s.e..(i + 1) * s.e].copy_from_slice(&r);
+                }
             }
             hip.upload_f32(&c.x, &rows)?;
         } else {
@@ -1515,13 +1715,20 @@ impl HipQwen35<'_> {
         let hd = hp.head_dim;
         for (il, layer) in self.layers.iter().enumerate() {
             hip.rms_norm_rows(x, &layer.attn_norm, s.e, hp.eps, &c.cur, n)?;
-            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let xin = match &self.hd {
+                Some(hd) => {
+                    hd.norm.apply(hip, &c.cur, &c.hx, n)?;
+                    &c.hx
+                }
+                None => &c.cur,
+            };
+            hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
             let q8a = Some((&c.q8a_d, &c.q8a_s));
             match &layer.mixer {
                 Mixer35::Attn(a) => {
-                    a.q.matvec_rows(hip, None, &c.cur, q8a, &c.qfull, n)?;
-                    a.k.matvec_rows(hip, None, &c.cur, q8a, &c.kraw, n)?;
-                    a.v.matvec_rows(hip, None, &c.cur, q8a, &c.vraw, n)?;
+                    a.q.matvec_rows(hip, None, xin, q8a, &c.qfull, n)?;
+                    a.k.matvec_rows(hip, None, xin, q8a, &c.kraw, n)?;
+                    a.v.matvec_rows(hip, None, xin, q8a, &c.vraw, n)?;
                     hip.split_qgate_rows(&c.qfull, &c.q, &c.gate_a, hp.n_head, hd, n)?;
                     hip.qk_norm_rope_rows(
                         &c.q,
@@ -1574,12 +1781,15 @@ impl HipQwen35<'_> {
                         &c.att,
                         n,
                     )?;
+                    if let Some(h) = &self.hd {
+                        h.att.apply(hip, &c.att, &c.att, n)?;
+                    }
                     hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * hd * hp.n_head)?;
                     a.o.matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
                 }
                 Mixer35::Linear(l) => {
-                    l.qkv.matvec_rows(hip, None, &c.cur, q8a, &c.qkv, n)?;
-                    l.gate.matvec_rows(hip, None, &c.cur, q8a, &c.z, n)?;
+                    l.qkv.matvec_rows(hip, None, xin, q8a, &c.qkv, n)?;
+                    l.gate.matvec_rows(hip, None, xin, q8a, &c.z, n)?;
                     l.beta.matvec_rows(hip, None, &c.cur, q8a, &c.beta_raw, n)?;
                     l.alpha
                         .matvec_rows(hip, None, &c.cur, q8a, &c.alpha_raw, n)?;
@@ -1656,20 +1866,33 @@ impl HipQwen35<'_> {
                         &c.normed,
                         n,
                     )?;
-                    hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * hp.value_dim())?;
-                    l.out.matvec_rows(
-                        hip,
-                        None,
-                        &c.normed,
-                        Some((&c.q8b_d, &c.q8b_s)),
-                        mixed,
-                        n,
-                    )?;
+                    let outin = match &self.hd {
+                        Some(h) => {
+                            let dst = if h.ssm.perm.is_some() {
+                                &c.delta
+                            } else {
+                                &c.normed
+                            };
+                            h.ssm.apply(hip, &c.normed, dst, n)?;
+                            dst
+                        }
+                        None => &c.normed,
+                    };
+                    hip.quantize_q8_0(outin, &c.q8b_d, &c.q8b_s, n * hp.value_dim())?;
+                    l.out
+                        .matvec_rows(hip, None, outin, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
                 }
             }
             hip.add_inplace(mixed, x, n * s.e)?;
             hip.rms_norm_rows(mixed, &layer.post_norm, s.e, hp.eps, &c.cur, n)?;
-            hip.quantize_q8_0(&c.cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            let xin = match &self.hd {
+                Some(hd) => {
+                    hd.norm.apply(hip, &c.cur, &c.hx, n)?;
+                    &c.hx
+                }
+                None => &c.cur,
+            };
+            hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
             let q8a = Some((&c.q8a_d, &c.q8a_s));
             let moe = &layer.moe;
             // a dense layer's one expert is always selected with weight one: the ids and weights are constants set at load
@@ -1702,10 +1925,13 @@ impl HipQwen35<'_> {
                 // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
                 // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
                 moe.gate
-                    .matvec_slots(hip, &c.ids, &c.cur, q8a, None, &c.pgate, s.used)?;
+                    .matvec_slots(hip, &c.ids, xin, q8a, None, &c.pgate, s.used)?;
                 moe.up
-                    .matvec_slots(hip, &c.ids, &c.cur, q8a, None, &c.pup, s.used)?;
+                    .matvec_slots(hip, &c.ids, xin, q8a, None, &c.pup, s.used)?;
                 silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff_exp, s.used)?;
+                if let Some(h) = &self.hd {
+                    h.ffn.apply(hip, &c.pgate, &c.pgate, s.used)?;
+                }
                 if moe.down.wants_q8_0() {
                     hip.quantize_q8_0(&c.pgate, &c.q8b_d, &c.q8b_s, s.used * hp.n_ff_exp)?;
                 }
@@ -1724,9 +1950,12 @@ impl HipQwen35<'_> {
                 hip.fill_zero(&c.ffn, n * s.e)?;
                 for slot in 0..s.used {
                     let route = Some((&c.ids, slot, s.used));
-                    moe.gate.matvec_rows(hip, route, &c.cur, q8a, &c.gate, n)?;
-                    moe.up.matvec_rows(hip, route, &c.cur, q8a, &c.up, n)?;
+                    moe.gate.matvec_rows(hip, route, xin, q8a, &c.gate, n)?;
+                    moe.up.matvec_rows(hip, route, xin, q8a, &c.up, n)?;
                     silu_mul_rows(hip, &c.gate, &c.up, hp.n_ff_exp, n)?;
+                    if let Some(h) = &self.hd {
+                        h.ffn.apply(hip, &c.gate, &c.gate, n)?;
+                    }
                     hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_exp)?;
                     moe.down.matvec_rows(
                         hip,
@@ -1802,10 +2031,17 @@ impl HipQwen35<'_> {
         let w = &self.work;
         hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
         hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;
-        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
+        let xin = match &self.hd {
+            Some(hd) => {
+                hd.head.apply(hip, &w.cur, &w.hx, 1)?;
+                &w.hx
+            }
+            None => &w.cur,
+        };
+        hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
         let q8 = Some((&w.q8d, &w.q8s));
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
-        head.matvec(hip, None, &w.cur, q8, &w.logits)?;
+        head.matvec(hip, None, xin, q8, &w.logits)?;
         let logits = hip.download_f32(&w.logits, s.vocab)?;
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         self.pos += n;

@@ -348,6 +348,62 @@ impl Hip {
         }
     }
 
+    /// The Hadamard input transform `H (D x)` of `rows` rows of `width` values (S17-R009, Ternary Bonsai): `signs` is the
+    /// `+1/-1` vector of that width (`None` for identity signs), `block` the Walsh-Hadamard block, `perm` the optional
+    /// `(hd, nk, rep)` value-head reorder applied first. `out` may equal `x` only without `perm`. Bit-identical to the CPU
+    /// engine's `Transform::apply`.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a bad shape or an in-place reorder; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hadamard_rows(
+        &self,
+        x: &Buffer,
+        signs: Option<&Buffer>,
+        width: usize,
+        block: usize,
+        perm: Option<(usize, usize, usize)>,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        let ok = block >= 2
+            && block <= 4096
+            && block.is_power_of_two()
+            && width.is_multiple_of(block)
+            && rows > 0;
+        if !ok {
+            return Err(HipError::Invalid(format!(
+                "hadamard: block {block}, width {width}, rows {rows}"
+            )));
+        }
+        if x.bytes < rows * width * 4 || out.bytes < rows * width * 4 {
+            return Err(HipError::Invalid("hadamard: buffer too small".into()));
+        }
+        let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        if perm.is_some() && (x.ptr == out.ptr || hd * nk * rep != width) {
+            return Err(HipError::Invalid(
+                "hadamard: a reorder needs a separate output and hd*nk*rep == width".into(),
+            ));
+        }
+        let scale = 1.0 / (block as f32).sqrt();
+        // SAFETY: both buffers hold `rows * width` values (checked above) and `signs` holds `width`.
+        check("hadamard_rows", unsafe {
+            ffi::strata_hip_hadamard_rows(
+                x.ptr.cast(),
+                signs.map_or(std::ptr::null(), |s| s.ptr.cast()),
+                width as i32,
+                block as i32,
+                hd as i32,
+                nk as i32,
+                rep as i32,
+                scale,
+                out.ptr.cast(),
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// RMS norm of `rows` consecutive rows of `n` values.
     ///
     /// # Errors

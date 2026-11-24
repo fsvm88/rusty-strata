@@ -627,6 +627,19 @@ unsafe extern "C" {
         vfmt: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_hadamard_rows(
+        x: *const f32,
+        signs: *const f32,
+        width: c_int,
+        block: c_int,
+        hd: c_int,
+        nk: c_int,
+        rep: c_int,
+        scale: f32,
+        out: *mut f32,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_rms_norm_rows(
         x: *const f32,
         w: *const f32,

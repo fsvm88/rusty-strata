@@ -335,6 +335,36 @@ fn fwht_blocks(x: &mut [f32], block: usize) {
 }
 
 impl Transform {
+    /// The input width this transform applies to.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The Walsh-Hadamard block size.
+    #[must_use]
+    pub fn block(&self) -> usize {
+        self.h.block
+    }
+
+    /// The `+1/-1` sign vector for this width, or `None` for `sign_mode = identity`.
+    #[must_use]
+    pub fn signs(&self) -> Option<&[f32]> {
+        self.h.signs.get(&self.width).map(Vec::as_slice)
+    }
+
+    /// `(hd, nk, rep)` of the value-head reorder applied first (`ssm_out` with `gdn_v_grouped`), if any.
+    #[must_use]
+    pub fn perm(&self) -> Option<(usize, usize, usize)> {
+        self.perm
+    }
+
+    /// Is this the row inverse `D (H z)` (embedding rows) rather than the input transform `H (D x)`?
+    #[must_use]
+    pub fn is_inverse(&self) -> bool {
+        self.inverse
+    }
+
     /// The transformed copy of `x` (`x.len()` is the width this transform was made for).
     ///
     /// # Panics

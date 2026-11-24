@@ -6337,6 +6337,54 @@ int strata_hip_axpy_silu_gate(float* out, const float* tmp, const float* z, int 
     return int(hipGetLastError());
 }
 
+// Hadamard-folded weights (Ternary Bonsai, S17-R009): out = H (D perm(x)) per block of `block` values, one workgroup per
+// (block, row). `hd > 0` first reorders the row from [hd, nk, rep] to [hd, rep, nk] (first index fastest; the CPU engine's
+// `Transform::apply` order: reorder, then signs, then the butterfly). Every stage is one add and one subtract and the
+// final scale one multiply, so the result is bit-identical to the CPU engine's butterfly. `x` may equal `out` only
+// when `hd == 0` (each workgroup reads its own block before writing it).
+__global__ void k_hadamard(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, float scale,
+                           float* out) {
+    extern __shared__ float sh[];
+    const int b = blockIdx.x, row = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
+    const float* xr = x + size_t(row) * width;
+    float* orow = out + size_t(row) * width;
+    for (int i = tid; i < block; i += nt) {
+        const int dst = b * block + i;
+        int src = dst;
+        if (hd > 0) {
+            const int j = dst % hd, q = dst / hd;
+            const int r = q % rep, k = q / rep;
+            src = hd * (k + nk * r) + j;
+        }
+        float v = xr[src];
+        if (signs != nullptr) v *= signs[dst];
+        sh[i] = v;
+    }
+    __syncthreads();
+    for (int len = 1; len < block; len <<= 1) {
+        for (int p = tid; p < block / 2; p += nt) {
+            const int i = (p / len) * 2 * len + (p % len);
+            const float a = sh[i], c = sh[i + len];
+            sh[i] = a + c;
+            sh[i + len] = a - c;
+        }
+        __syncthreads();
+    }
+    for (int i = tid; i < block; i += nt) orow[b * block + i] = sh[i] * scale;
+}
+
+int strata_hip_hadamard_rows(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, float scale,
+                             float* out, int rows, void* stream) {
+    STRATA_REQUIRE(x != nullptr && out != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
+    STRATA_REQUIRE(block >= 2 && block <= 4096 && (block & (block - 1)) == 0 && width % block == 0, val::kShape);
+    STRATA_REQUIRE(hd == 0 || (hd > 0 && nk > 0 && rep > 0 && hd * nk * rep == width), val::kShape);
+    STRATA_REQUIRE(hd == 0 || x != out, val::kShape);
+    k_hadamard<<<dim3(width / block, rows), 256, size_t(block) * sizeof(float), reinterpret_cast<hipStream_t>(stream)>>>(
+        x, signs, width, block, hd, nk, rep, scale, out);
+    return int(hipGetLastError());
+}
+
 int strata_hip_rms_norm_rows(const float* x, const float* w, int n, float eps, float* out, int rows, void* stream) {
     STRATA_REQUIRE(x != nullptr && w != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n) && val::positive(rows), val::kPositive);
