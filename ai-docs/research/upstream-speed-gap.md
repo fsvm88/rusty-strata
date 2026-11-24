@@ -394,3 +394,12 @@ slots, the same size):
 the tier adapts** (fewer host-resident experts per layer, so the pool's join and launches cost more than they save). Use one or the
 other; the adaptive tier is the larger and is already in the service config (`expert_adapt_every = 128`). Upstream's plain decode on
 the same prompts is 43-45 tok/s from the client, so plain decode here is now about 10% under it on this benchmark.
+
+**Convergence (11 requests, the two prompts alternating, `expert_adapt_every = 128`, 16 swaps):** hit rate and decode tok/s by request:
+0.63 / 28.5, 0.60 / 28.1 (first visits), then 0.79 / 40.3, 0.76 / 39.2, 0.81 / 40.9, 0.80 / 40.4, 0.82 / 41.2, 0.81 / 41.0, 0.82 / 41.2,
+0.82 / 41.3: the tier reaches the workload oracle's 0.84 / 42.5 within about 3 passes and plateaus at 0.82 / 41.3, which is 7-8%
+under upstream's plain 44-45 on the same prompts. The CPU pool still hurts on top (k = 1: 38.7, k = 2: 38.5 against 41.3). Converged
+kernel time per token (`rocprofv3`, profiler-inflated): routed-expert pair + down kernels 7.1 ms (was about 11), dense IQ4_XS matvecs
+4.2 ms (180 launches, 23 us each, about 600 GB/s, so at memory bandwidth), small Q8_0 matvecs 2.8 ms (237 launches, 11.7 us each),
+`hc` kernels about 2.3 ms. What is left against upstream is its CPU pool (+10% for it, done with multi-token AVX2 gate/up kernels
+and a bandwidth-balanced split) and its fused step; ours has neither at that level.
