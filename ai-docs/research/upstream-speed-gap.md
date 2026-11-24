@@ -456,3 +456,18 @@ gap is in busy time, not in gaps. (2) The CPU pool restricted to layers with at 
 read-backs, no shared-expert overlap, the join) outweighs a saving that exists in only a quarter of the layers.
 So the 17% decode-step gap is not launch gaps, not the kernels' bandwidth, not the tier size, and not the CPU pool as built here;
 upstream's busy time per token is about 3 ms lower and I have not located where.
+
+**Upstream's own kernel profile on the same prompts (`rocprofv3`, its engine with `--spec 2`, no MTP).** GPU time 20.9 ms
+per token, and its wall time per token (49-51 tok/s, 20 ms) equals it: the GPU is never idle. Structure per layer: `fetch_blobs_kernel`
+(2.6 ms/token: its misses are pulled into a device staging area by a kernel, not read in place), `native_gu_multi` + `gr_up_multi` +
+`gr_down_staged` + `native_down_multi` (4.1 ms: expert compute from video memory), `wait_flag_ge_kernel` (1.8 ms: its device-side
+synchronisation, no host round trip per layer), `native_iq4_xs_mmvq` (3.1 ms), `bf16_f32_mmvf` (1.75 ms, the hyper-connection matvecs).
+The same dense IQ4_XS matrices cost the same per call in both engines (grid 81,920: 23.5 us against our 25.8; 49,152: 19.3 against
+19.9; the 1,986,560-row output head 626 against 640 us), and the expert side is about 7.7 ms against our 7.1. So the kernels are at
+parity; the difference is that our step has about 2-3 ms of idle between kernels (wall 23 ms against about 20 ms of busy) while
+upstream's has none. In our trace that idle is the sum of the 3.8 us dependent-launch gaps across about 1,990 launches (the 37 us
+"idle between the router and the expert launch" is the gaps of the eight shared-expert kernels in that window, which is why the
+decode gate, which only moved the host's part, changed nothing). A launch removed is worth about 6 us if its replacement keeps the
+parallelism: the FFN quantisation fusion (one wide kernel) gave +0.7%, the hyper-connection one (an 80-thread serial tail inside a
+256-thread block) gave nothing. Closing the gap that way means removing several hundred launches; upstream does it with a
+device-driven, graph-captured step. Not attempted in this session.
