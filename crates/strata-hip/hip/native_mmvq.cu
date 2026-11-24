@@ -250,17 +250,25 @@ __launch_bounds__(512, 1)
 __global__ void native_had_quantize_q8_1_kernel(const float* __restrict__ x, const float* __restrict__ aux,
                                                 float eps, const float* __restrict__ signs, int width, int block, int hd,
                                                 int nk, int rep, float hscale, float* __restrict__ raw,
-                                                Q81Block* __restrict__ y) {
+                                                Q81Block* __restrict__ y, const float* __restrict__ res,
+                                                float* __restrict__ sum_out) {
     extern __shared__ float sh[];
     const int row = int(blockIdx.y), tid = int(threadIdx.x), nt = int(blockDim.x);
-    const int seg = MODE == 0 ? width : block;
-    const int base = MODE == 0 ? 0 : int(blockIdx.x) * block;
+    const int seg = block;
+    const int base = int(blockIdx.x) * block;
     const float* xr = x + std::size_t(row) * width;
+    const float* rr = res != nullptr ? res + std::size_t(row) * width : nullptr;
     float norm_scale = 1.0f;
     if constexpr (MODE == 0) {
+        // every workgroup of the row sums the whole row's squares (the same order, so the same bits), then transforms its own
+        // Hadamard block; `res` (the residual stream) is added first: the add is exact, so the row equals the separate
+        // `add_inplace` launch's, and `sum_out` receives it for the next residual add
         __shared__ float wave_part[16];
         float sq = 0.0f;
-        for (int i = tid; i < width; i += nt) sq = fmaf(xr[i], xr[i], sq);
+        for (int i = tid; i < width; i += nt) {
+            const float sv = rr != nullptr ? xr[i] + rr[i] : xr[i];
+            sq = fmaf(sv, sv, sq);
+        }
         sq = warp_sum(sq);
         if ((tid & 31) == 0) wave_part[tid >> 5] = sq;
         __syncthreads();
@@ -272,7 +280,9 @@ __global__ void native_had_quantize_q8_1_kernel(const float* __restrict__ x, con
         const int g = base + i;
         float v;
         if constexpr (MODE == 0) {
-            v = xr[g] * norm_scale * aux[g];
+            const float sv = rr != nullptr ? xr[g] + rr[g] : xr[g];
+            if (sum_out != nullptr) sum_out[std::size_t(row) * width + g] = sv;
+            v = sv * norm_scale * aux[g];
             if (raw != nullptr) raw[std::size_t(row) * width + g] = v;
         } else if constexpr (MODE == 1) {
             int src = g;
@@ -2282,7 +2292,8 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 
 template<int MODE>
 static void had_launch(const float* x, const float* aux, float eps, const float* signs, int width, int block, int hd, int nk,
-                       int rep, float* raw, void* y, int rows, void* stream) {
+                       int rep, float* raw, void* y, int rows, void* stream, const float* res = nullptr,
+                       float* sum_out = nullptr) {
     if (width <= 0 || rows <= 0 || block < 2 || block > 4096 || (block & (block - 1)) != 0 || width % block != 0 ||
         width % Q8K != 0) {
         throw std::invalid_argument("hadamard quantize: bad shape");
@@ -2293,18 +2304,20 @@ static void had_launch(const float* x, const float* aux, float eps, const float*
     if (MODE != 1) validate_pointer(aux);
     if (hd > 0 && (MODE != 1 || hd * nk * rep != width || static_cast<const void*>(x) == y))
         throw std::invalid_argument("hadamard quantize: bad reorder");
-    const int threads = MODE == 0 ? 512 : 256;
-    const std::size_t smem = std::size_t(MODE == 0 ? width : block) * sizeof(float);
-    const dim3 grid(MODE == 0 ? 1u : unsigned(width / block), unsigned(rows));
+    if (sum_out != nullptr && (sum_out == x || sum_out == res))
+        throw std::invalid_argument("hadamard quantize: the sum output must not alias an input");
+    const int threads = 256;
+    const std::size_t smem = std::size_t(block) * sizeof(float);
+    const dim3 grid(unsigned(width / block), unsigned(rows));
     const float hscale = 1.0f / sqrtf(float(block));
     native_had_quantize_q8_1_kernel<MODE><<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
-        x, aux, eps, signs, width, block, hd, nk, rep, hscale, raw, static_cast<Q81Block*>(y));
+        x, aux, eps, signs, width, block, hd, nk, rep, hscale, raw, static_cast<Q81Block*>(y), res, sum_out);
     launch_check();
 }
 
-void native_norm_had_quantize_q8_1(const float* x, const float* gain, float eps, const float* signs, int width, int block,
-                                   float* raw, void* y, int rows, void* stream) {
-    had_launch<0>(x, gain, eps, signs, width, block, 0, 0, 0, raw, y, rows, stream);
+void native_norm_had_quantize_q8_1(const float* x, const float* res, const float* gain, float eps, const float* signs,
+                                   int width, int block, float* raw, float* sum_out, void* y, int rows, void* stream) {
+    had_launch<0>(x, gain, eps, signs, width, block, 0, 0, 0, raw, y, rows, stream, res, sum_out);
 }
 void native_had_quantize_q8_1(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, void* y,
                               int rows, void* stream) {
@@ -2395,6 +2408,15 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     STRATA_WAVE_MMVQ(Q20Traits)
     if (ncols > 1) {
         launch_multi<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        launch_check();
+        return;
+    }
+    static const bool multi1 = [] {
+        const char* v = std::getenv("STRATA_Q20_MULTI1");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (multi1) {
+        launch_multi_n<Q20Traits, 1>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
         launch_check();
         return;
     }

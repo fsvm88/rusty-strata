@@ -41,8 +41,10 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
 // Ternary Bonsai decode lane: the Hadamard transform `H (D v)` and the Q8_1 quantisation of `rows` rows in one launch. `v` is the
 // RMS-normed row (`raw`, when not null, also receives the normed row), the row reordered by [hd, nk, rep] -> [hd, rep, nk]
 // (`hd` > 0; `y` must not alias `x`), or `silu(gate) * up`. `signs` may be null (identity). `y` is Q8_1 rows of `width`.
-void native_norm_had_quantize_q8_1(const float* x, const float* gain, float eps, const float* signs, int width, int block,
-                                   float* raw, void* y, int rows, void* stream);
+// `res`, when not null, is added to `x` first (the residual stream); `sum_out`, when not null, receives that sum (it must not
+// alias `x` or `res`). Every workgroup of a row sums the whole row's squares; each transforms one Hadamard block.
+void native_norm_had_quantize_q8_1(const float* x, const float* res, const float* gain, float eps, const float* signs,
+                                   int width, int block, float* raw, float* sum_out, void* y, int rows, void* stream);
 void native_had_quantize_q8_1(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, void* y,
                               int rows, void* stream);
 void native_silu_had_quantize_q8_1(const float* gate, const float* up, const float* signs, int width, int block, void* y,

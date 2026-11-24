@@ -642,12 +642,14 @@ unsafe extern "C" {
     ) -> c_int;
     pub(crate) fn strata_hip_norm_had_q8(
         x: *const f32,
+        res: *const f32,
         gain: *const f32,
         eps: f32,
         signs: *const f32,
         width: c_int,
         block: c_int,
         raw: *mut f32,
+        sum_out: *mut f32,
         y: *mut c_void,
         rows: c_int,
         stream: HipStream,

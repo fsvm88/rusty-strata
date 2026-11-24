@@ -1761,19 +1761,26 @@ impl HipQwen35<'_> {
             )?;
         }
         let (mut x, mut mixed) = (&c.x, &c.mixed);
+        // the lane's deferred residual add: (the FFN output, the mid-layer stream) of the layer before
+        let mut pending: Option<(&Buffer, &Buffer)> = None;
         let stride = pos0 + n;
         let hd = hp.head_dim;
         for (il, layer) in self.layers.iter().enumerate() {
             let linear = matches!(layer.mixer, Mixer35::Linear(_));
             let (xin, q8a) = if let (Some(l), Some(h)) = (lane, &self.hd) {
                 // one launch: norm, transform and Q8_1 quantisation; the raw normed row only for the delta net's gate matrices
+                // the previous layer's FFN output is added to the residual stream here (no `add_inplace` launch)
+                let (a, res, sum) = match pending {
+                    Some((ffn, mid)) => (ffn, Some(mid), Some(x)),
+                    None => (x, None, None),
+                };
                 hip.norm_had_q8(
-                    x,
+                    (a, res),
                     &layer.attn_norm,
                     hp.eps,
                     h.norm.signs.as_ref(),
                     (s.e, h.norm.block),
-                    linear.then_some(&c.cur),
+                    (linear.then_some(&c.cur), sum),
                     &l.qe,
                     n,
                 )?;
@@ -1983,18 +1990,21 @@ impl HipQwen35<'_> {
                     }
                 }
             }
-            hip.add_inplace(mixed, x, n * s.e)?;
+            if lane.is_none() {
+                hip.add_inplace(mixed, x, n * s.e)?;
+            }
             if let (Some(ln), Some(h)) = (lane, &self.hd) {
                 // the dense FFN on the lane: norm + transform + quantise once, gate and up from it, the gated activation
                 // transformed and quantised in one launch, then down
                 let moe = &layer.moe;
+                // the mixer output plus the stream, normed; the sum (the mid-layer stream) goes to `tmp`
                 hip.norm_had_q8(
-                    mixed,
+                    (mixed, Some(x)),
                     &layer.post_norm,
                     hp.eps,
                     h.norm.signs.as_ref(),
                     (s.e, h.norm.block),
-                    None,
+                    (None, Some(&c.tmp)),
                     &ln.qe,
                     n,
                 )?;
@@ -2009,8 +2019,7 @@ impl HipQwen35<'_> {
                     n,
                 )?;
                 moe.down.matvec_pre(hip, &ln.qffn, &c.ffn, n)?;
-                hip.add_inplace(mixed, &c.ffn, n * s.e)?;
-                std::mem::swap(&mut x, &mut mixed);
+                pending = Some((&c.ffn, &c.tmp));
                 continue;
             }
             hip.rms_norm_rows(mixed, &layer.post_norm, s.e, hp.eps, &c.cur, n)?;
@@ -2158,16 +2167,21 @@ impl HipQwen35<'_> {
             .as_ref()
             .ok_or_else(|| HipError::Invalid("the whole-model head has no output norm".into()))?;
         let w = &self.work;
+        if let Some((ffn, mid)) = pending {
+            // the last layer's FFN output joins the stream before the head reads its last row
+            hip.add_inplace(mid, ffn, n * s.e)?;
+            x = mid;
+        }
         hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
         if let (Some(ln), Some(h)) = (lane, &self.hd) {
             hip.norm_had_q8(
-                &w.x,
+                (&w.x, None),
                 norm,
                 hp.eps,
                 h.head.signs.as_ref(),
                 (s.e, h.head.block),
-                None,
+                (None, None),
                 &ln.qe,
                 1,
             )?;

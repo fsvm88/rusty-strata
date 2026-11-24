@@ -378,38 +378,51 @@ impl Hip {
     }
 
     /// RMS norm of `rows` rows of `width` values, the Hadamard transform `H (D v)` and the Q8_1 quantisation of the result in
-    /// one launch (Ternary Bonsai decode lane). `raw`, when given, also receives the normed rows (before the transform). `y`
-    /// holds the Q8_1 rows ([`Self::q8_1_rows_bytes`]); the blocks equal [`Self::rms_norm_rows`], [`Self::hadamard_rows`] and
-    /// [`Self::quantize_q8_1`] run separately, up to the norm's sum order.
+    /// one launch (Ternary Bonsai decode lane). `res`, when given, is added to `x` first (the residual stream) and `sum_out`,
+    /// when given, receives the sum (a different buffer from `x` and `res`). `raw`, when given, also receives the normed rows
+    /// (before the transform). `y` holds the Q8_1 rows ([`Self::q8_1_rows_bytes`]); the blocks equal [`Self::add_inplace`],
+    /// [`Self::rms_norm_rows`], [`Self::hadamard_rows`] and [`Self::quantize_q8_1`] run separately, up to the norm's sum order.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a bad shape or a short buffer; [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a bad shape, an aliased sum output or a short buffer; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn norm_had_q8(
         &self,
-        x: &Buffer,
+        (x, res): (&Buffer, Option<&Buffer>),
         gain: &Buffer,
         eps: f32,
         signs: Option<&Buffer>,
         (width, block): (usize, usize),
-        raw: Option<&Buffer>,
+        (raw, sum_out): (Option<&Buffer>, Option<&Buffer>),
         y: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(x, 0), (gain, width)], y)?;
-        if width > 16384 || raw.is_some_and(|r| r.bytes < rows * width * 4) {
-            return Err(HipError::Invalid("norm_had_q8: width or raw buffer".into()));
+        let vals = rows * width;
+        if width > 16384
+            || raw.is_some_and(|r| r.bytes < vals * 4)
+            || res.is_some_and(|r| r.bytes < vals * 4)
+            || sum_out.is_some_and(|s| {
+                s.bytes < vals * 4 || s.ptr == x.ptr || res.is_some_and(|r| r.ptr == s.ptr)
+            })
+            || (sum_out.is_some() && res.is_none())
+        {
+            return Err(HipError::Invalid(
+                "norm_had_q8: width, residual, raw or sum buffer".into(),
+            ));
         }
         // SAFETY: the buffers hold the shapes checked above.
         check("norm_had_q8", unsafe {
             ffi::strata_hip_norm_had_q8(
                 x.ptr.cast(),
+                res.map_or(std::ptr::null(), |r| r.ptr.cast()),
                 gain.ptr.cast(),
                 eps,
                 signs.map_or(std::ptr::null(), |s| s.ptr.cast()),
                 width as i32,
                 block as i32,
                 raw.map_or(std::ptr::null_mut(), |r| r.ptr.cast()),
+                sum_out.map_or(std::ptr::null_mut(), |r| r.ptr.cast()),
                 y.ptr,
                 rows as i32,
                 self.stream,

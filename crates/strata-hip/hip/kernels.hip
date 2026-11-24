@@ -5172,12 +5172,12 @@ int strata_hip_group_build(const int32_t* ids, int n_pairs, int experts, int32_t
 }
 
 // `x` holds f32 rows; they are quantised to Q8_1 into `scratch` first (`ncols` rows of `n_in`), then the grouped launch reads them.
-int strata_hip_norm_had_q8(const float* x, const float* gain, float eps, const float* signs, int width, int block, float* raw,
-                           void* y, int rows, void* stream) {
+int strata_hip_norm_had_q8(const float* x, const float* res, const float* gain, float eps, const float* signs, int width,
+                           int block, float* raw, float* sum_out, void* y, int rows, void* stream) {
     STRATA_REQUIRE(x != nullptr && gain != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
     try {
-        strata::kernels::native_norm_had_quantize_q8_1(x, gain, eps, signs, width, block, raw, y, rows, stream);
+        strata::kernels::native_norm_had_quantize_q8_1(x, res, gain, eps, signs, width, block, raw, sum_out, y, rows, stream);
     } catch (...) {
         return int(hipErrorInvalidValue);
     }
