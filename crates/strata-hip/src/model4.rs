@@ -3287,34 +3287,56 @@ impl HipQwen4<'_> {
                     let State4::Linear(st) = self.states[il].as_ref().expect("linear state") else {
                         return Err(HipError::Invalid("linear state kind".into()));
                     };
-                    // the conv (reads `qkv`) and the gate scalars (read `beta`/`alpha`) are independent: one launch
-                    hip.gdn_conv_gates_rows(
-                        (&st.conv, &c.qkv, &l.conv_w, &c.conv_out),
-                        (s.conv_dim, hp.conv_kernel),
-                        (
-                            &c.beta_raw,
-                            &c.alpha_raw,
-                            &l.dt_dev,
-                            &l.a_dev,
-                            &c.beta,
-                            &c.g,
-                        ),
-                        nv,
-                        n,
-                    )?;
                     let key = hp.n_k * hp.ssm_head;
                     let scale = 1.0 / (hp.ssm_head as f32).sqrt();
-                    // q and k are adjacent: one launch normalises both and scales q
-                    hip.gdn_l2_scale_rows(
-                        &c.conv_out,
-                        2 * hp.n_k,
-                        hp.ssm_head,
-                        hp.eps,
-                        s.conv_dim,
-                        n,
-                        hp.n_k,
-                        scale,
-                    )?;
+                    if self.fuse_quant
+                        && n == 1
+                        && hp.ssm_head == 128
+                        && (2 * hp.n_k).is_multiple_of(2)
+                    {
+                        // one decode token: the conv, the gate scalars and the q/k normalisation in one launch
+                        hip.gdn_conv_gates_l2(
+                            (&st.conv, &c.qkv, &l.conv_w, &c.conv_out),
+                            (s.conv_dim, hp.conv_kernel),
+                            (
+                                &c.beta_raw,
+                                &c.alpha_raw,
+                                &l.dt_dev,
+                                &l.a_dev,
+                                &c.beta,
+                                &c.g,
+                            ),
+                            nv,
+                            (2 * hp.n_k, hp.eps, hp.n_k, scale),
+                        )?;
+                    } else {
+                        // the conv (reads `qkv`) and the gate scalars (read `beta`/`alpha`) are independent: one launch
+                        hip.gdn_conv_gates_rows(
+                            (&st.conv, &c.qkv, &l.conv_w, &c.conv_out),
+                            (s.conv_dim, hp.conv_kernel),
+                            (
+                                &c.beta_raw,
+                                &c.alpha_raw,
+                                &l.dt_dev,
+                                &l.a_dev,
+                                &c.beta,
+                                &c.g,
+                            ),
+                            nv,
+                            n,
+                        )?;
+                        // q and k are adjacent: one launch normalises both and scales q
+                        hip.gdn_l2_scale_rows(
+                            &c.conv_out,
+                            2 * hp.n_k,
+                            hp.ssm_head,
+                            hp.eps,
+                            s.conv_dim,
+                            n,
+                            hp.n_k,
+                            scale,
+                        )?;
+                    }
                     hip.gdn_delta_rows(
                         &st.s,
                         &c.conv_out,

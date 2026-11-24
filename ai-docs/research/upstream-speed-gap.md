@@ -514,3 +514,10 @@ quantiser, tested) and read by the down matvec: interleaved 44.15 (one disturbed
 no better than the six-fusion build (45.2-45.5). A quantiser tail inside a norm kernel costs about what the launch it saves does, even when
 parallel; fusions pay when they merge two standalone kernels of similar width (quantise into the preceding elementwise kernel, a sum into
 a matvec epilogue), not when they add a barrier and a second phase to a kernel that was already latency-bound.
+
+**Seventh fusion kept: the DeltaNet l2 normalisation inside the conv+gates launch.** For one decode token (36 DeltaNet layers per
+token) the blocks of `k_gdn_conv_gates` that cover whole pairs of 128-value q/k heads normalise them after their conv (the squared sums
+in double, the tree of `k_gdn_l2_scale_rows` per 128 group, the q scale), so `k_gdn_l2_scale_rows` is gone from the step. Bit-identical to the
+conv + gates + l2 launches (`the_conv_gates_l2_launch_equals_the_conv_gates_then_the_l2_scale_launch`, conv output, state, beta and g).
+Interleaved with all seven fusions on `STRATA_FUSE_QUANT`: 45.48 / 45.67 / 46.00 against 43.58 / 43.60 / 43.80 (+4.7%); this one is
+worth about +0.3%. (A Q8_1 tail inside the combine-norm kernel, tried between the sixth and this one, gave nothing and was reverted.)

@@ -1002,6 +1002,26 @@ unsafe extern "C" {
         nv: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_gdn_conv_gates_l2(
+        state: *mut f32,
+        qkv: *const f32,
+        cw: *const f32,
+        conv_out: *mut f32,
+        channels: c_int,
+        kernel: c_int,
+        braw: *const f32,
+        araw: *const f32,
+        dt: *const f32,
+        a: *const f32,
+        beta: *mut f32,
+        g: *mut f32,
+        nv: c_int,
+        l2_heads: c_int,
+        l2_eps: f32,
+        l2_nscale: c_int,
+        l2_scale: f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_fill_zero(a: *mut f32, n: c_int, stream: HipStream) -> c_int;
     pub(crate) fn strata_hip_cpu_join(
         a: *mut f32,

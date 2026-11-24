@@ -6962,11 +6962,50 @@ __global__ void k_gdn_gates(const float* __restrict__ braw, const float* __restr
 __global__ void k_gdn_conv_gates(float* state, const float* qkv, const float* cw, float* conv_out, int channels, int kernel,
                                  int rows, const float* __restrict__ braw, const float* __restrict__ araw,
                                  const float* __restrict__ dt, const float* __restrict__ a, float* __restrict__ beta,
-                                 float* __restrict__ g, int nv, int total) {
+                                 float* __restrict__ g, int nv, int total, int l2_heads, float l2_eps, int l2_nscale,
+                                 float l2_scale) {
     const int conv_blocks = (channels + 255) / 256;
     if (int(blockIdx.x) < conv_blocks) {
         const int ch = int(blockIdx.x) * 256 + int(threadIdx.x);
-        if (ch >= channels) {
+        // `l2_heads` > 0 (one decode token, 128-value heads, the q and k heads in the first channels): a block that covers two whole
+        // heads normalises them after its conv, as `k_gdn_l2_scale_rows` does (one launch less)
+        const bool l2_block = l2_heads > 0 && rows == 1 && (int(blockIdx.x) + 1) * 256 <= l2_heads * 128;
+        if (!l2_block && ch >= channels) {
+            return;
+        }
+        if (l2_block) {
+            __shared__ double red[256];
+            const int t = int(threadIdx.x);
+            const float xin = qkv[ch];
+            float acc = 0.0f;
+            for (int k = 0; k < kernel - 1; ++k) {
+                acc = fadd(acc, fmul(state[k * channels + ch], cw[ch * kernel + k]));
+            }
+            acc = fadd(acc, fmul(xin, cw[ch * kernel + kernel - 1]));
+            const float v = silu_libm(acc);
+            conv_out[ch] = v;
+            for (int k = 0; k < kernel - 2; ++k) {
+                state[k * channels + ch] = state[(k + 1) * channels + ch];
+            }
+            state[(kernel - 2) * channels + ch] = xin;
+            // the head's squared sum: one element per thread, then the tree of `k_gdn_l2_scale_rows` within each 128 group
+            red[t] = double(fmul(v, v));
+            __syncthreads();
+            for (int hh = 64; hh > 0; hh >>= 1) {
+                if ((t & 127) < hh) {
+                    red[t] += red[t + hh];
+                }
+                __syncthreads();
+            }
+            const float n = 128.0f;
+            const float mean = float(red[t & 128] / double(128));
+            const float sc = 1.0f / sqrtf(fadd(mean, __fdiv_rn(l2_eps, n)));
+            const float tscale = 1.0f / sqrtf(n);
+            float r = fmul(fmul(v, sc), tscale);
+            if (ch / 128 < l2_nscale) {
+                r = fmul(r, l2_scale);
+            }
+            conv_out[ch] = r;
             return;
         }
         for (int r = 0; r < rows; ++r) {
@@ -7007,7 +7046,25 @@ int strata_hip_gdn_conv_gates(float* state, const float* qkv, const float* cw, f
     const int conv_blocks = (channels + 255) / 256;
     const int gate_blocks = int((total + 255) / 256);
     k_gdn_conv_gates<<<conv_blocks + gate_blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        state, qkv, cw, conv_out, channels, kernel, rows, braw, araw, dt, a, beta, g, nv, int(total));
+        state, qkv, cw, conv_out, channels, kernel, rows, braw, araw, dt, a, beta, g, nv, int(total), 0, 0.0f, 0, 0.0f);
+    return int(hipGetLastError());
+}
+
+// As above for one decode token with the q and k heads (the first `l2_heads` heads of 128 values, `l2_heads` even) normalised in the
+// same launch, the first `l2_nscale` of them scaled by `l2_scale` (`k_gdn_l2_scale_rows`'s arithmetic).
+int strata_hip_gdn_conv_gates_l2(float* state, const float* qkv, const float* cw, float* conv_out, int channels, int kernel,
+                                 const float* braw, const float* araw, const float* dt, const float* a, float* beta, float* g,
+                                 int nv, int l2_heads, float l2_eps, int l2_nscale, float l2_scale, void* stream) {
+    STRATA_REQUIRE(state != nullptr && qkv != nullptr && cw != nullptr && conv_out != nullptr, val::kNull);
+    STRATA_REQUIRE(braw != nullptr && araw != nullptr && dt != nullptr && a != nullptr && beta != nullptr && g != nullptr,
+                   val::kNull);
+    STRATA_REQUIRE(val::positive(channels) && kernel >= 2 && val::positive(nv), val::kPositive);
+    STRATA_REQUIRE(l2_heads > 0 && l2_heads % 2 == 0 && l2_heads * 128 <= channels && l2_nscale >= 0 && l2_nscale <= l2_heads,
+                   val::kRange);
+    const int conv_blocks = (channels + 255) / 256;
+    const int gate_blocks = (nv + 255) / 256;
+    k_gdn_conv_gates<<<conv_blocks + gate_blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        state, qkv, cw, conv_out, channels, kernel, 1, braw, araw, dt, a, beta, g, nv, nv, l2_heads, l2_eps, l2_nscale, l2_scale);
     return int(hipGetLastError());
 }
 

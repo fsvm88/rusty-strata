@@ -3170,6 +3170,65 @@ impl Hip {
         })
     }
 
+    /// [`Self::gdn_conv_gates_rows`] for one decode token, with the q and k heads (the first `l2_heads` heads of 128 values, an even
+    /// number) also normalised and the first `l2_nscale` scaled, in the same launch: `conv_out` equals the conv followed by
+    /// [`Self::gdn_l2_scale_rows`] bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small or heads that do not pair into 256-channel blocks; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_conv_gates_l2(
+        &self,
+        (state, qkv, cw, conv_out): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (channels, kernel): (usize, usize),
+        (braw, araw, dt, a, beta, g): (&Buffer, &Buffer, &Buffer, &Buffer, &Buffer, &Buffer),
+        nv: usize,
+        (l2_heads, l2_eps, l2_nscale, l2_scale): (usize, f32, usize, f32),
+    ) -> Result<(), HipError> {
+        if kernel < 2
+            || channels == 0
+            || nv == 0
+            || l2_heads == 0
+            || !l2_heads.is_multiple_of(2)
+            || l2_nscale > l2_heads
+            || l2_heads * 128 > channels
+            || state.bytes < (kernel - 1).saturating_mul(channels).saturating_mul(4)
+            || cw.bytes < channels.saturating_mul(kernel).saturating_mul(4)
+            || qkv.bytes < channels.saturating_mul(4)
+            || conv_out.bytes < channels.saturating_mul(4)
+            || [braw, araw, beta, g, dt, a]
+                .iter()
+                .any(|b| b.bytes < nv.saturating_mul(4))
+        {
+            return Err(HipError::Invalid(
+                "gdn conv+gates+l2: a buffer is smaller than its shape".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its shape.
+        check("gdn_conv_gates_l2", unsafe {
+            ffi::strata_hip_gdn_conv_gates_l2(
+                state.ptr.cast(),
+                qkv.ptr.cast(),
+                cw.ptr.cast(),
+                conv_out.ptr.cast(),
+                channels as i32,
+                kernel as i32,
+                braw.ptr.cast(),
+                araw.ptr.cast(),
+                dt.ptr.cast(),
+                a.ptr.cast(),
+                beta.ptr.cast(),
+                g.ptr.cast(),
+                nv as i32,
+                l2_heads as i32,
+                l2_eps,
+                l2_nscale as i32,
+                l2_scale,
+                self.stream,
+            )
+        })
+    }
+
     /// The delta-net gate scalars of `rows` token rows of `nv` heads: `beta = 1 / (1 + exp(-braw))` and
     /// `g = softplus(araw + dt[h]) * a[h]` (softplus is the identity above 20), with the host libm's `expf` and a
     /// double-precision logarithm.
@@ -5741,6 +5800,71 @@ mod tests {
             let c = t.elapsed().as_secs_f64() / n as f64 * 1e6;
             if round == 1 {
                 println!("up {a:.1} us, sum_inject {b:.1} us, fused {c:.1} us");
+            }
+        }
+    }
+
+    #[test]
+    fn the_conv_gates_l2_launch_equals_the_conv_gates_then_the_l2_scale_launch() {
+        let Some(hip) = hip() else { return };
+        let mut seed = 5u32;
+        let mut rnd = |scale: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((seed >> 8) % 20001) as f32 - 10000.0) / 10000.0 * scale
+        };
+        for &(channels, l2_heads, nscale, nv) in &[
+            (1280usize, 4usize, 2usize, 8usize),
+            (4096 + 2048, 32, 16, 32),
+        ] {
+            let kernel = 4usize;
+            let mk = |v: Vec<f32>| f32_buffer_of(&hip, &v).unwrap();
+            let state: Vec<f32> = (0..(kernel - 1) * channels).map(|_| rnd(1.0)).collect();
+            let qkv: Vec<f32> = (0..channels).map(|_| rnd(2.0)).collect();
+            let cw: Vec<f32> = (0..channels * kernel).map(|_| rnd(0.5)).collect();
+            let braw: Vec<f32> = (0..nv).map(|_| rnd(3.0)).collect();
+            let araw: Vec<f32> = (0..nv).map(|_| rnd(3.0)).collect();
+            let dt: Vec<f32> = (0..nv).map(|_| rnd(1.0)).collect();
+            let a: Vec<f32> = (0..nv).map(|_| rnd(1.0)).collect();
+            let (st1, st2) = (mk(state.clone()), mk(state));
+            let (qb, cb) = (mk(qkv), mk(cw));
+            let (bb, ab, db, avb) = (mk(braw), mk(araw), mk(dt), mk(a));
+            let (o1, o2) = (
+                f32_buffer(&hip, channels).unwrap(),
+                f32_buffer(&hip, channels).unwrap(),
+            );
+            let (be1, g1) = (f32_buffer(&hip, nv).unwrap(), f32_buffer(&hip, nv).unwrap());
+            let (be2, g2) = (f32_buffer(&hip, nv).unwrap(), f32_buffer(&hip, nv).unwrap());
+            hip.gdn_conv_gates_rows(
+                (&st1, &qb, &cb, &o1),
+                (channels, kernel),
+                (&bb, &ab, &db, &avb, &be1, &g1),
+                nv,
+                1,
+            )
+            .unwrap();
+            hip.gdn_l2_scale_rows(&o1, l2_heads, 128, 1e-6, channels, 1, nscale, 0.0884)
+                .unwrap();
+            hip.gdn_conv_gates_l2(
+                (&st2, &qb, &cb, &o2),
+                (channels, kernel),
+                (&bb, &ab, &db, &avb, &be2, &g2),
+                nv,
+                (l2_heads, 1e-6, nscale, 0.0884),
+            )
+            .unwrap();
+            hip.sync().unwrap();
+            for (x, y, what) in [
+                (&o1, &o2, "conv_out"),
+                (&st1, &st2, "state"),
+                (&be1, &be2, "beta"),
+                (&g1, &g2, "g"),
+            ] {
+                let len = x.bytes();
+                assert_eq!(
+                    hip.download(x, len).unwrap(),
+                    hip.download(y, len).unwrap(),
+                    "{what}, channels {channels}"
+                );
             }
         }
     }
