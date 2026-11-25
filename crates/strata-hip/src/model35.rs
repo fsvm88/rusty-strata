@@ -728,6 +728,11 @@ impl<'a> HipQwen35<'a> {
         } else {
             None
         };
+        if lane.is_some() {
+            // a folded Bonsai file runs on the int8 matrix cores already (not bit for bit with the CPU engine), so its attention takes the
+            // half-precision matrix-core kernel for decode and windows as well as prompt chunks
+            hip.set_attn_matrix_core_rows(1);
+        }
         let needs_q8 = output.as_ref().unwrap_or(&tok_embd).needs_q8_0_input()
             || layers.iter().any(|l| {
                 let mixer = match &l.mixer {
@@ -1810,6 +1815,8 @@ impl HipQwen35<'_> {
 /// Buffers of the token-batched path: `cap` token rows of every activation.
 struct Chunk35 {
     cap: usize,
+    /// See [`Chunk35::scores_stride`].
+    stride: usize,
     tokens: Buffer,
     x: Buffer,
     cur: Buffer,
@@ -1860,9 +1867,10 @@ struct Chunk35 {
 }
 
 impl Chunk35 {
-    /// Floats per (row, head) of the attention `scores` scratch (it was allocated for `cap` rows of `context + cap` cells).
-    fn scores_stride(&self, context: usize) -> usize {
-        context + self.cap
+    /// Floats per (row, head) of the attention `scores` scratch: the cells plus the room the split-KV kernel needs for its per-256-cell
+    /// partials (`ceil(n / 256) * (hd + 2)` floats, about `n * 1.008 + 258`).
+    fn scores_stride(&self) -> usize {
+        self.stride
     }
 
     fn new(hip: &Hip, s: &Shape35, hp: &Hp35, grouped: bool) -> Result<Self, HipError> {
@@ -1873,7 +1881,8 @@ impl Chunk35 {
         } else {
             CHUNK_ROWS
         };
-        let per_row = (s.context + rows) * s.n_head * 4;
+        let stride = s.context + rows + s.context / 64 + 1024;
+        let per_row = stride * s.n_head * 4;
         let cap = ((128usize << 20) / per_row.max(1)).clamp(1, rows);
         let f = |n: usize| f32_buffer(hip, n * cap);
         let ff = hp.n_ff_exp.max(hp.n_ff_shexp);
@@ -1896,7 +1905,8 @@ impl Chunk35 {
             vraw: f(s.kvdim)?,
             k: f(s.kvdim)?,
             att: f(s.qdim)?,
-            scores: f32_buffer(hip, cap * s.n_head * (s.context + cap))?,
+            scores: f32_buffer(hip, cap * s.n_head * stride)?,
+            stride,
             qkv: f(s.conv_dim)?,
             z: f(s.vdim)?,
             beta_raw: f(s.n_v)?,
@@ -2039,15 +2049,11 @@ impl HipQwen35<'_> {
         let (mut x, mut mixed) = (&c.x, &c.mixed);
         // the lane's deferred residual add: (the FFN output, the mid-layer stream) of the layer before
         let mut pending: Option<(&Buffer, &Buffer)> = None;
-        // The scores scratch holds `context + cap` floats per (row, head). With that stride the split-KV attention kernel has room for
-        // its per-256-cell partials and takes the single-row decode; on this model's attention shape (24 heads over 4 KV heads, head
-        // size 256) it beats the generic kernel on an f16 cache (decode at 4096 cells 22 -> 46 tok/s) but not on f32 or q8_0
-        // (48 -> 42 and 44 -> 38), which keep the exact stride.
-        let stride = if n > 1 || self.hip.kv_format() == strata_engine::attention::KvFormat::F16 {
-            c.scores_stride(self.shape.context)
-        } else {
-            pos0 + n
-        };
+        // The scores scratch is allocated with room for the split-KV kernels' per-256-cell partials, so every step (decode, windows, prompt
+        // chunks) can take the matrix-core attention (`k_attn_wmma_part`, which reads f32, f16, q8_0 and q4_0 caches): decode at 8192
+        // cells 43 -> 45 (f32), 37 -> 47 (q8_0 and q4_0), 42 -> 47 (f16) tok/s. The per-head split kernel is slower than the generic one
+        // on this shape (24 heads over 4 KV heads, head size 256), so a stride too small for the partials stays the generic fallback.
+        let stride = c.scores_stride();
         let hd = hp.head_dim;
         for (il, layer) in self.layers.iter().enumerate() {
             let linear = matches!(layer.mixer, Mixer35::Linear(_));

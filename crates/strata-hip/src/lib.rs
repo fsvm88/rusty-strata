@@ -308,6 +308,8 @@ pub struct Hip {
     route_counting: std::sync::atomic::AtomicBool,
     /// Fast matvec mode (see [`Hip::set_fast_matvec`]).
     fast_matvec: std::sync::atomic::AtomicBool,
+    /// The fewest query rows for which the split attention takes the matrix-core kernel (see [`Hip::set_attn_matrix_core_rows`]).
+    attn_wmma_rows: std::sync::atomic::AtomicUsize,
     /// Native launches made so far (tests assert the fast path ran).
     fast_launches: std::sync::atomic::AtomicU64,
     /// The prefill GEMM's rocBLAS handle and fp16 scratch buffers (ADR 0030), made on first use.
@@ -506,6 +508,7 @@ impl Hip {
             expert_offload: std::sync::atomic::AtomicBool::new(false),
             route_counting: std::sync::atomic::AtomicBool::new(false),
             fast_matvec: std::sync::atomic::AtomicBool::new(false),
+            attn_wmma_rows: std::sync::atomic::AtomicUsize::new(16),
             fast_launches: std::sync::atomic::AtomicU64::new(0),
             gemm: gemm::GemmState::default(),
             kv_window: std::sync::atomic::AtomicUsize::new(0),
@@ -748,6 +751,23 @@ impl Hip {
     pub fn set_fast_matvec(&self, on: bool) {
         self.fast_matvec
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets the fewest query rows for which the split-KV attention uses the matrix-core kernel (default 16, the prompt chunks).
+    /// With 1 a decode step and a verify window take it too, and the crossovers below which the generic row kernel is faster are the
+    /// ones measured on the Ternary Bonsai 2.5 shape (see `attention_rows`). The matrix-core kernel rounds the queries, keys and
+    /// values to binary16 for its products (f32 accumulation), so a model whose decode is held to the CPU engine's arithmetic keeps
+    /// the default.
+    pub fn set_attn_matrix_core_rows(&self, rows: usize) {
+        self.attn_wmma_rows
+            .store(rows.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The setting of [`Self::set_attn_matrix_core_rows`].
+    #[must_use]
+    pub fn attn_matrix_core_rows(&self) -> usize {
+        self.attn_wmma_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Native (fast mode) matvec launches made on this device so far, plain and expert-indexed.
@@ -2811,6 +2831,7 @@ impl Hip {
                 vc.read_mode(),
                 kc.scale_ptr(),
                 vc.scale_ptr(),
+                self.attn_matrix_core_rows() as i32,
                 self.stream,
             )
         })

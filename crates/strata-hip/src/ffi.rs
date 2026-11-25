@@ -1469,6 +1469,7 @@ unsafe extern "C" {
         vmode: c_int,
         kscale: *const f32,
         vscale: *const f32,
+        wmma_min_rows: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_kv_pack_rows(

@@ -902,8 +902,19 @@ impl Hip {
         }
         // A packed cache takes the split kernel on the single-row (decode) form only: the tiled prompt kernels below
         // read f32 caches (a packed prompt chunk keeps the generic row kernel).
-        let packed_ok = (kc.packed || vc.packed) && rows == 1;
-        let min_cells = if packed_ok { 128 } else { 384 };
+        // Bonsai mode (`set_attn_matrix_core_rows(1)`): decode, windows and packed prompt chunks take the matrix-core kernel, which reads
+        // any cache format. Crossover below which the generic row kernel is faster (the split form costs about 60 us a layer),
+        // measured on Bonsai 2.5 decode (24 heads over 4 KV heads, head size 256): f32 about 3000 cells, q8_0 and q4_0 about
+        // 1500-2000 (a packed cache gains earlier because the generic kernel dequantises every value).
+        let bonsai = self.attn_matrix_core_rows() == 1;
+        let packed_ok = (kc.packed || vc.packed) && (rows == 1 || (bonsai && rows >= 16));
+        let min_cells = if bonsai && rows == 1 {
+            if packed_ok { 1536 } else { 3072 }
+        } else if packed_ok {
+            128
+        } else {
+            384
+        };
         if win.is_none()
             && (packed_ok || (!kc.packed && !vc.packed))
             && self.attn_split_ok(
