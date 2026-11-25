@@ -538,6 +538,7 @@ impl Hip {
     ///
     /// # Errors
     /// As [`Self::norm_had_q8`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn silu_had_q8(
         &self,
         gate: &Buffer,
