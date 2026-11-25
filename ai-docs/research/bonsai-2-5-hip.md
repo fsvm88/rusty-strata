@@ -39,6 +39,21 @@ What got it there after the first table (decode, `Q2_0` tok/s unless noted): fus
 
 Where the time goes now (PQ2_0, per decoded token ~18 ms): matvecs 13.3 ms at about 560 GB/s (88% of the 640 GB/s peak), then norm/Hadamard launches, the delta rule and roughly 20% idle across about 900 launches. Prefill (512 tokens, 680 ms): the int8 kernel 314 ms (about 88 TOPS of the card's ~390: the per-chunk scale application costs about three VALU operations per accumulator element, and the kernel uses all 256 registers), delta rule 127 ms (280 bytes of spill left), attention 25 ms, the rest launches.
 
+## MTP
+The `-mtp` files' draft head now runs: ADR 0045 items 13 and 14. Streamed greedy decode of a 160-token chat answer through the server (client-side token rate, no prefill, 12 GB cap), same session:
+
+| file | plain | MTP, 3 drafts | PrismML fork plain (tg128) |
+|---|---:|---:|---:|
+| Q2_0 | 50.6 | 70.8 | 50.8 |
+| PQ2_0 | 52.9 | 68.2 | 53.2 |
+| PTQ1_0 | 52.9 | 68.2 | 58.8 |
+
+Draft length sweep on `PQ2_0` (300 tokens, end to end incl. a 0.6 s prefill): 2 drafts 63.0, 3 drafts 67.4, 4 drafts 69.9, 5 drafts 70.9, 6 drafts 71.0 tok/s against 51.0 plain; about 70% of drafts are accepted at 2 drafts. Default 3: more rows cost 155 MB of rewind state each. Freshbench with MTP on: 7/7, quality check passes. On a repetitive prompt prompt-lookup drafting (the same windows, no head) reaches 73.6 tok/s against 47.9. The fork reports 1.5 to 1.8x with its MTP on NVIDIA GPUs; its MTP was not measured on this GPU (only `llama-bench` of the fork was built).
+
+Where a 4-row window spends its time (PQ2_0, 32 ms against 18.5 ms for one token): the int8 kernel for few tokens takes 62 us per matrix on average against 33 us for the single-column kernel (per matrix shape: 17408 rows 69 us, the long-K 5120-row matrices 77 us). Tried without effect: prefetching the next step's operands in registers (with and without an LDS-only barrier), a one-wave-per-tile kernel, coalesced LDS staging of the weight bytes (slower). Not tried: split-K for the long-K matrices.
+
+Limits: the head's cache is rebuilt only from tokens fed after a session restore (prefix reuse of a recurrent snapshot), so acceptance is lower for the first tokens of a continued conversation; the draft cache is f32 (8 KB per cell); the head, a state per window row and its cache take about 1.7 GB, hence off by default past a 32768-cell context.
+
 ## Evaluation (local-setup `rusty-strata-eval/rs_bench.py bonsai25-ptq1_0`, PTQ1_0 file, server-default sampling, KV f16 in the sweep)
 - **freshbench 7/7**: five coding problems 5/5 tests each (261 to 2420 tokens) and both reasoning problems correct; the Bonsai 2 run on the PrismML fork scored 7/7 as well (`local-setup/ai-docs/benchmark-results.md`, Round 6-9).
 - Quality check (run-length-encoding bug fix, graded by execution): pass, 334 tokens.
@@ -55,4 +70,4 @@ Where the time goes now (PQ2_0, per decoded token ~18 ms): matvecs 13.3 ms at ab
 ## Known gaps
 - Prefill is 1.6x behind the fork on `Q2_0`/`PQ2_0` (815 against 1319 tok/s). The int8 kernel runs at about a quarter of the matrix cores' peak (scale application and register pressure), the delta rule is sequential per token (a fifth of prefill).
 - `PTQ1_0` decode is 7% behind the fork (54.9 against 58.8) after the repack; the 1.75-bit layout itself decodes slower (47 tok/s with `STRATA_PTQ1_REPACK=0`).
-- MTP: the files carry a one-layer draft head (`blk.64.nextn.*`); this engine ignores it. PrismML reports 1.5 to 1.8x decode on NVIDIA with it. Not started: it needs a draft block for this architecture (own KV, `eh_proj`, shared head), GDN-state mark/rollback on the device and the server loop.
+- MTP is implemented (section above); the window kernel for few tokens runs at about half the single-column bandwidth, which caps the gain at about 1.35x.
