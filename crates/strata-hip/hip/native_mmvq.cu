@@ -3203,21 +3203,21 @@ __global__ void native_quantize_q8_128_kernel(const float* __restrict__ x, Q128B
     if (i == 0) o->d = d;
 }
 
-template<int GK, int NF>
-__launch_bounds__(128, 2)
+template<int GK, int NF, int WV>
+__launch_bounds__(WV * 32, 2)
 __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Block* __restrict__ X, float* __restrict__ Y,
                                      int n_in, int n_out, int ntok) {
     constexpr int BB = GK == 128 ? 34 : 18;
     constexpr int GPS = 128 / GK;
-    constexpr int NT = 16 * NF;
-    constexpr int QB = (NT * 8 + 127) / 128;             // 16-byte activation pieces per thread
+    constexpr int NT = 16 * NF, NTH = WV * 32, ROWS = 16 * WV;   // WV waves of 16 weight rows each
+    constexpr int QB = (NT * 8 + NTH - 1) / NTH;             // 16-byte activation pieces per thread
     // two buffers: the next step is staged while this one is computed, one barrier per step
     __shared__ __align__(16) int8_t Bs[2][NT][144];
     __shared__ float Ds[2][NT];
-    __shared__ float Dw[2][64][2];
+    __shared__ float Dw[2][ROWS][2];
     const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
     // the token tiles that share a weight tile are adjacent in the grid, so they run together and read it from the cache once
-    const int R0 = int(blockIdx.y) * 64, T0 = int(blockIdx.x) * NT;
+    const int R0 = int(blockIdx.y) * ROWS, T0 = int(blockIdx.x) * NT;
     const int steps = n_in / 128, gpr = n_in / GK;
     const int arow = R0 + 16 * wave + l16;
     float acc[NF][8];
@@ -3236,7 +3236,7 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
         Step st;
 #pragma unroll
         for (int q = 0; q < QB; ++q) {
-            const int j = tid + 128 * q, t = j >> 3, c = j & 7;
+            const int j = tid + NTH * q, t = j >> 3, c = j & 7;
             st.v[q] = make_int4(0, 0, 0, 0);
             if (j < NT * 8 && T0 + t < ntok)
                 st.v[q] = *reinterpret_cast<const int4*>(X[std::size_t(T0 + t) * steps + kb].qs + 16 * c);
@@ -3244,7 +3244,7 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
         st.d = 0.0f;
         if (tid < NT && T0 + tid < ntok) st.d = X[std::size_t(T0 + tid) * steps + kb].d;
         st.dw = 0.0f;
-        if (tid < 64 * GPS && R0 + tid / GPS < n_out)
+        if (tid < ROWS * GPS && R0 + tid / GPS < n_out)
             st.dw = __half2float(*reinterpret_cast<const __half*>(W + (std::size_t(R0 + tid / GPS) * gpr + kb * GPS + tid % GPS) * BB));
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
@@ -3256,11 +3256,11 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
     auto stage = [&](const Step& st, int buf) {
 #pragma unroll
         for (int q = 0; q < QB; ++q) {
-            const int j = tid + 128 * q, t = j >> 3, c = j & 7;
+            const int j = tid + NTH * q, t = j >> 3, c = j & 7;
             if (j < NT * 8) *reinterpret_cast<int4*>(&Bs[buf][t][16 * c]) = st.v[q];
         }
         if (tid < NT) Ds[buf][tid] = st.d;
-        if (tid < 64 * GPS) Dw[buf][tid / GPS][tid % GPS] = st.dw;
+        if (tid < ROWS * GPS) Dw[buf][tid / GPS][tid % GPS] = st.dw;
     };
     Step cur = load(0);
     stage(cur, 0);
@@ -3424,7 +3424,18 @@ void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, in
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const Q128Block*>(x_q128);
     const auto s = static_cast<cudaStream_t>(stream);
-#define STRATA_MMQ128(GKV, NFV) native_mmq128_kernel<GKV, NFV><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok)
+#define STRATA_MMQ128(GKV, NFV) native_mmq128_kernel<GKV, NFV, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok)
+    static const bool wide = [] {
+        const char* v = std::getenv("STRATA_MMQ128_WIDE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (wide && nf == 4 && n_out % 128 == 0) {
+        const dim3 g8(grid.x, unsigned(n_out / 128));
+        if (ty == 142) native_mmq128_kernel<128, 4, 8><<<g8, 256, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        else native_mmq128_kernel<64, 4, 8><<<g8, 256, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        launch_check();
+        return;
+    }
     if (ty == 142) {
         if (nf == 1) STRATA_MMQ128(128, 1);
         else if (nf == 2) STRATA_MMQ128(128, 2);

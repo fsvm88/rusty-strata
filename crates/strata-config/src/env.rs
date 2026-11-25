@@ -64,6 +64,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to give the prompt-chunk int8 kernel (STRATA_MMQ) Q8_1 activation blocks of 32 values instead of one scale per 128 values (the CPU engine's Q8_K does the same at 256): the per-128 form scales each accumulator once per step instead of four times (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_MMQ128_WIDE",
+        default: "unset: prompt chunks with 33 or more rows on matrices of 128-row multiples use the 8-wave tile",
+        doc: "Set to 0 to run the per-128 prompt-chunk int8 kernel with 4 waves (64 weight rows) per workgroup instead of 8 waves (128 rows): the wide tile halves the activation staging per output (pp512 +5%, ADR 0045).",
+    },
+    EnvVar {
         name: "STRATA_GDN_SPLIT",
         default: "unset: the delta rule of prompt chunks and verify windows on a folded Ternary Bonsai file splits each state row over four lanes",
         doc: "Set to 0 to run that delta rule with one thread per state row (the CPU engine's summation order); the default has four times the threads and a shorter chain per token and differs only in the order of the dot-product sums (ADR 0045).",
