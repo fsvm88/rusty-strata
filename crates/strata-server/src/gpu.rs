@@ -317,6 +317,13 @@ impl GpuBackedEngine {
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
         set.check_complete().map_err(|e| file_err(&e))?;
         let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
+        // Hadamard-folded weights (Ternary Bonsai) read a transformed activation that the wgpu graphs do not apply: a
+        // supported weight type would run without it and answer garbage, so refuse by name (the HIP and CPU engines run them)
+        if strata_engine::hadamard::is_folded(&set) {
+            return Err(Refusal::Unsupported(
+                "Hadamard-folded weights (prism.hadamard.*) run on the HIP and CPU engines, not on wgpu".into(),
+            ));
+        }
         let gpu = if matches!(arch, Arch::Qwen4Exp | Arch::Qwen35Moe | Arch::Qwen35) {
             Adapter::Leaked(Box::leak(Box::new(gpu)))
         } else {
