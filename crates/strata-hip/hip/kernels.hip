@@ -3441,15 +3441,37 @@ __global__ void k_axpy_weight(float* out, const float* tmp, float w, int n) {
     }
 }
 
+// One workgroup of 1024 threads: each scans a strided slice keeping its first maximum, then a tree reduction picks the larger
+// value, the lower index on a tie (what the old single-thread loop did); a NaN never wins and an all-NaN row gives 0.
+// The serial loop took 5.8 ms over a 248k vocabulary.
 __global__ void k_argmax(const float* x, int n, int32_t* out) {
-    if (threadIdx.x == 0) {
-        int best = 0;
-        for (int i = 1; i < n; ++i) {
-            if (x[i] > x[best]) {
-                best = i;
+    __shared__ float bv[1024];
+    __shared__ int bi[1024];
+    float best = -INFINITY;
+    int idx = 0;
+    for (int i = int(threadIdx.x); i < n; i += int(blockDim.x)) {
+        const float v = x[i];
+        if (v > best) {
+            best = v;
+            idx = i;
+        }
+    }
+    bv[threadIdx.x] = best;
+    bi[threadIdx.x] = idx;
+    __syncthreads();
+    for (int s = int(blockDim.x) / 2; s > 0; s >>= 1) {
+        if (int(threadIdx.x) < s) {
+            const float ov = bv[threadIdx.x + s];
+            const int oi = bi[threadIdx.x + s];
+            if (ov > bv[threadIdx.x] || (ov == bv[threadIdx.x] && oi < bi[threadIdx.x])) {
+                bv[threadIdx.x] = ov;
+                bi[threadIdx.x] = oi;
             }
         }
-        out[0] = best;
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[0] = bi[0];
     }
 }
 
@@ -6451,6 +6473,21 @@ int strata_hip_hadamard_rows(const float* x, const float* signs, int width, int 
     return int(hipGetLastError());
 }
 
+// `out[r] = [a[r], b[r]]` for `rows` rows of `e` values each (the MTP head's `eh_proj` input: embedding half, hidden half).
+__global__ void k_concat_rows(const float* a, const float* b, int e, float* out) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i >= 2 * e) return;
+    const size_t r = blockIdx.y;
+    out[r * size_t(2 * e) + i] = i < e ? a[r * size_t(e) + i] : b[r * size_t(e) + (i - e)];
+}
+
+int strata_hip_concat_rows(const float* a, const float* b, int e, int rows, float* out, void* stream) {
+    STRATA_REQUIRE(a != nullptr && b != nullptr && out != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(e) && val::positive(rows), val::kPositive);
+    k_concat_rows<<<dim3(unsigned((2 * e + 255) / 256), unsigned(rows)), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(a, b, e, out);
+    return int(hipGetLastError());
+}
+
 int strata_hip_rms_norm_rows(const float* x, const float* w, int n, float eps, float* out, int rows, void* stream) {
     STRATA_REQUIRE(x != nullptr && w != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n) && val::positive(rows), val::kPositive);
@@ -7487,7 +7524,7 @@ int strata_hip_axpy_weight(float* out, const float* tmp, float w, int n, void* s
 int strata_hip_argmax(const float* x, int n, int32_t* out, void* stream) {
     STRATA_REQUIRE(x != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n), val::kPositive);
-    k_argmax<<<1, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, out);
+    k_argmax<<<1, 1024, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, out);
     return int(hipGetLastError());
 }
 

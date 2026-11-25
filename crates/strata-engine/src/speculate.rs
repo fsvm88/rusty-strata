@@ -247,6 +247,13 @@ pub trait Decoder {
         let _ = (ck, rows_kept, row);
         false
     }
+    /// Proposes drafts to follow `next` (the token just sampled, not yet fed) from the decoder's own state, for a decoder that has
+    /// a draft head built in (the HIP recurrent engine's MTP head keeps its inputs on the device). `None` (the default): the
+    /// loop asks the drafter instead; `Some` with no tokens: no draft this step.
+    fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
+        let _ = (next, max_draft);
+        None
+    }
     /// Notes the current point.
     fn checkpoint(&self) -> Self::Checkpoint;
     /// Returns to a point noted earlier.
@@ -652,7 +659,10 @@ pub fn decode<D: Decoder>(
             continue;
         }
         let mut drafts = if drafting {
-            drafter.propose_detailed(p.max_draft, Some(&ctx))
+            match d.self_draft(next, p.max_draft) {
+                Some(tokens) => tokens.into_iter().map(Draft::point).collect(),
+                None => drafter.propose_detailed(p.max_draft, Some(&ctx)),
+            }
         } else {
             Vec::new()
         };

@@ -237,6 +237,12 @@ impl<D: Decoder> Decoder for Timed<'_, D> {
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         self.time(all_rows, |d| d.feed_traced(tokens, all_rows))
     }
+    fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
+        self.inner.self_draft(next, max_draft)
+    }
+    fn rewind_window(&mut self, ck: &D::Checkpoint, rows_kept: usize, row: &[f32]) -> bool {
+        self.inner.rewind_window(ck, rows_kept, row)
+    }
     fn checkpoint(&self) -> D::Checkpoint {
         self.inner.checkpoint()
     }

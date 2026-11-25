@@ -719,6 +719,29 @@ impl DeviceSeq for Seq {
         }
     }
 
+    fn self_draft_len(&self) -> usize {
+        match &self.model {
+            LoadedModel::Qwen35(m) => m.mtp_len(),
+            _ => 0,
+        }
+    }
+
+    fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
+        let LoadedModel::Qwen35(m) = &mut self.model else {
+            return None;
+        };
+        if !m.mtp_ready() || self.failed {
+            return None;
+        }
+        match m.mtp_propose(next, max_draft) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(target: "strata::request", "the MTP draft head failed: {e}");
+                Some(Vec::new())
+            }
+        }
+    }
+
     fn rewind_window(&mut self, rows_kept: usize) -> Result<bool, strata_hip::HipError> {
         let LoadedModel::Qwen35(m) = &mut self.model else {
             return Ok(false);
@@ -1008,6 +1031,34 @@ impl Loaded {
                     .unwrap_or(0);
                 if rows >= 2 && m.can_window() {
                     m.arm_window(rows.min(8)).map_err(map)?;
+                }
+                // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off).
+                // Left unset it is best effort (no head in the file, or not enough video memory for the rewind points: the
+                // model then decodes plainly); set explicitly it must load.
+                let explicit = std::env::var("STRATA_QWEN35_MTP")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok());
+                // the head, its rewind points and its cache take about 1.7 GB of video memory: by default only up to a 32768-cell
+                // context (the planner does not count them), a longer one needs the variable set
+                let mtp_k = match explicit {
+                    Some(k) => k,
+                    None if context <= 32768 => 3,
+                    None => {
+                        tracing::info!(
+                            target: "strata::load",
+                            "the MTP draft head is off by default past a 32768-cell context (set STRATA_QWEN35_MTP to force it)"
+                        );
+                        0
+                    }
+                };
+                if mtp_k > 0 && m.can_window() {
+                    match m.arm_mtp(static_set, mtp_k.min(7)) {
+                        Ok(()) => {}
+                        Err(e) if explicit.is_none() => {
+                            tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");
+                        }
+                        Err(e) => return Err(map(e)),
+                    }
                 }
                 LoadedModel::Qwen35(m)
             }

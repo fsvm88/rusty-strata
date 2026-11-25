@@ -686,6 +686,14 @@ unsafe extern "C" {
         ntok: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_concat_rows(
+        a: *const f32,
+        b: *const f32,
+        e: c_int,
+        rows: c_int,
+        out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_rms_norm_rows(
         x: *const f32,
         w: *const f32,

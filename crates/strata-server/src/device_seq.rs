@@ -92,6 +92,14 @@ pub trait DeviceSeq {
             "this backend has no device rollback point",
         ))
     }
+    /// The longest draft the sequence's own draft head proposes (0 = it has none).
+    fn self_draft_len(&self) -> usize {
+        0
+    }
+    /// Drafts to follow `next` from the sequence's own draft head, when it has one (the HIP `qwen35` MTP head); `None` otherwise.
+    fn self_draft(&mut self, _next: u32, _max_draft: usize) -> Option<Vec<u32>> {
+        None
+    }
     /// Whether the model returns a residual stream per token for the MTP draft head (`qwen4exp` only).
     fn has_residual(&self) -> bool {
         false
@@ -483,14 +491,26 @@ pub fn run_request<S: DeviceSeq>(
     drop(prefill_span);
     let _decode_span =
         tracing::debug_span!(target: "strata::engine", "decode", max_new = req.max_new).entered();
-    let drafting = mtp_active || (ctx.spec_draft > 0 && seq.lookup_drafts_ok());
+    // a built-in draft head (the HIP qwen35 MTP head) drafts by default; `--lookup-draft` only shortens its chain
+    let own_draft = seq.self_draft_len();
+    let drafting = mtp_active || own_draft > 0 || (ctx.spec_draft > 0 && seq.lookup_drafts_ok());
     if ctx.spec_draft > 0 && !drafting {
         tracing::info!(
             target: "strata::request",
             "lookup drafts are idle: this engine has no window head (a staged expert-cache engine, S19-R115)"
         );
     }
-    let max_draft = if drafting { ctx.spec_draft } else { 0 };
+    let max_draft = if !drafting {
+        0
+    } else if own_draft > 0 {
+        if ctx.spec_draft > 0 {
+            ctx.spec_draft.min(own_draft)
+        } else {
+            own_draft
+        }
+    } else {
+        ctx.spec_draft
+    };
     let sampling = SamplerParams {
         gumbel: ctx.gumbel,
         ..req.sampling
@@ -696,6 +716,10 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
             }
             Err(e) => Err(self.fail(e)),
         }
+    }
+
+    fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
+        self.seq.self_draft(next, max_draft)
     }
 
     fn rewind_window(&mut self, ck: &RunCheckpoint, rows_kept: usize, row: &[f32]) -> bool {

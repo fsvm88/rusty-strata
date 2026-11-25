@@ -1358,6 +1358,41 @@ impl Hip {
         })
     }
 
+    /// `out[r] = [a[r], b[r]]` for `rows` rows of `e` values (an `eh_proj` input: two halves per row).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a launch failure.
+    pub(crate) fn concat_rows(
+        &self,
+        a: &Buffer,
+        b: &Buffer,
+        e: usize,
+        rows: usize,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        if e == 0
+            || rows == 0
+            || !crate::f32_fits(0, e * rows, a.bytes)
+            || !crate::f32_fits(0, e * rows, b.bytes)
+            || !crate::f32_fits(0, 2 * e * rows, out.bytes)
+        {
+            return Err(HipError::Invalid(
+                "concat_rows: a buffer is too small".into(),
+            ));
+        }
+        // SAFETY: the buffers hold the shapes checked above.
+        check("concat_rows", unsafe {
+            ffi::strata_hip_concat_rows(
+                a.ptr.cast(),
+                b.ptr.cast(),
+                e as i32,
+                rows as i32,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
     /// Copies `n` values from element `src_at` of `src` to element `dst_at` of `dst` (device to device).
     ///
     /// # Errors

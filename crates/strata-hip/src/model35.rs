@@ -12,6 +12,8 @@
     reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
 )]
 
+mod mtp;
+use mtp::Mtp35;
 use strata_engine::attention::KvFormat;
 use strata_engine::hadamard::{Hadamard, Transform};
 use strata_engine::model::{Qwen35Moe, SeqState};
@@ -767,6 +769,7 @@ impl<'a> HipQwen35<'a> {
             hd,
             lane,
             win: None,
+            mtp: None,
             capture_h: false,
             cap_h: Vec::new(),
             needs_q8,
@@ -862,6 +865,7 @@ impl<'a> HipQwen35<'a> {
     /// zeroed memory, and the next token would read whatever the allocation held.
     pub fn reset(&mut self) -> Result<(), HipError> {
         self.pos = 0;
+        self.mtp_reset();
         self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
         for s in self.gdn.iter().flatten() {
             self.hip
@@ -1590,6 +1594,8 @@ pub struct HipQwen35<'a> {
     lane: Option<Lane35>,
     /// The verify-window rewind points ([`Self::arm_window`]); `None` until armed.
     win: Option<Win35>,
+    /// The MTP draft head ([`Self::arm_mtp`]).
+    mtp: Option<Mtp35>,
     /// Keep the final normed hidden state of every row a chunk step reads ([`Self::prefill_h`]).
     capture_h: bool,
     cap_h: Vec<f32>,
@@ -1913,6 +1919,17 @@ impl HipQwen35<'_> {
     /// kernels; the gates that use `exp`/`ln` are computed on the host (one download
     /// per layer per chunk) so they are the CPU's. Equal to `tokens.len()` calls of the one-token path.
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
+        // the draft head's pending rows are about to overflow: turn them into cells first
+        if let Some(mut m) = self.mtp.take() {
+            let full = m.pending() + tokens.len() > mtp::PEND;
+            let r = if full {
+                self.mtp_catch_up_all(&mut m)
+            } else {
+                Ok(())
+            };
+            self.mtp = Some(m);
+            r?;
+        }
         let s = &self.shape;
         let t0 = std::time::Instant::now();
         let c = self
@@ -2429,7 +2446,7 @@ impl HipQwen35<'_> {
             self.pos += n;
             return Ok(logits);
         }
-        if self.capture_h {
+        if self.capture_h || self.mtp.is_some() {
             // the final normed hidden state of every row (the MTP draft head's input for these prompt positions)
             let norm = self.output_norm.as_ref().ok_or_else(|| {
                 HipError::Invalid("the whole-model head has no output norm".into())
@@ -2442,7 +2459,12 @@ impl HipQwen35<'_> {
                 None => (x, false),
             };
             hip.rms_norm_rows(xx, norm, s.e, hp.eps, &c.cur, n)?;
-            self.cap_h.extend(hip.download_f32(&c.cur, n * s.e)?);
+            if self.capture_h {
+                self.cap_h.extend(hip.download_f32(&c.cur, n * s.e)?);
+            }
+            if let Some(m) = self.mtp.as_mut() {
+                m.record(hip, s.e, tokens, pos0, &c.cur)?;
+            }
             if pend && want_logits {
                 // the stream already holds the last layer's FFN output: the head below must not add it again
                 pending = None;
@@ -2466,7 +2488,7 @@ impl HipQwen35<'_> {
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
         // a verify window: every row's logits and its final normed hidden state (the MTP draft head's input)
         if let (Some(wn), Some(ln), Some(h)) = (self.win.as_mut(), lane, &self.hd)
-            && wn.active
+            && (wn.active || self.mtp.is_some())
             && n <= wn.w
         {
             hip.norm_had_q8(
@@ -2480,9 +2502,17 @@ impl HipQwen35<'_> {
                 n,
             )?;
             head.matvec_pre(hip, &ln.qe, &wn.logits, n)?;
+            if let Some(m) = self.mtp.as_mut() {
+                // the draft head's input for these positions stays on the device
+                m.record(hip, s.e, tokens, pos0, &c.cur)?;
+            }
             wn.out_logits = hip.download_f32(&wn.logits, n * s.vocab)?;
-            wn.out_h = hip.download_f32(&c.cur, n * s.e)?;
             let last = wn.out_logits[(n - 1) * s.vocab..].to_vec();
+            if wn.active {
+                wn.out_h = hip.download_f32(&c.cur, n * s.e)?;
+            } else {
+                wn.out_logits = Vec::new();
+            }
             self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
             self.pos += n;
             return Ok(last);

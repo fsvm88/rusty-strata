@@ -1312,6 +1312,16 @@ impl Mat {
         y: &Buffer,
         ncols: usize,
     ) -> Result<(), HipError> {
+        // a window of several rows on the ternary types reads the weights once on the int8 matrix cores (the dp4a columns apply
+        // every column's arithmetic to the same weights: three columns cost half as much again as one)
+        if ncols >= 2
+            && matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Q2_0)
+            && self.cols.is_multiple_of(128)
+            && self.rows.is_multiple_of(64)
+            && Hip::mmq_enabled()
+        {
+            return hip.mmq_rows(self.kind, &self.buf, xq, y, (self.cols, self.rows), ncols);
+        }
         hip.mmvq_pre_cols(self.kind, &self.buf, xq, y, self.cols, self.rows, ncols)
     }
 

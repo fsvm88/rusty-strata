@@ -43,7 +43,14 @@ fn the_int8_matrix_core_product_equals_a_scalar_reference() {
         (GgmlType::Pq2_0, 128usize, 34usize),
         (GgmlType::Q2_0, 64, 18),
     ] {
-        for (n_in, n_out, ntok) in [(256usize, 64usize, 5usize), (384, 128, 130), (640, 64, 257)] {
+        for (n_in, n_out, ntok) in [
+            (256usize, 64usize, 5usize),
+            (384, 128, 130),
+            (640, 64, 257),
+            (256, 128, 1),
+            (512, 128, 16),
+            (384, 64, 17),
+        ] {
             // weights: a finite f16 scale (small exponent, either sign) then random 2-bit codes
             let groups = n_in / group * n_out;
             let mut w = Vec::with_capacity(groups * bytes);

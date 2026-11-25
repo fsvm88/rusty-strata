@@ -3068,8 +3068,9 @@ __global__ void native_mmq_wmma_kernel(const uint8_t* __restrict__ W, const Q81B
     for (int kb = 0; kb < steps; ++kb) {
         // the tokens' quants and scales: NT tokens x 4 blocks of 32 values, NT / 32 blocks per thread
 #pragma unroll
-        for (int q = 0; q < NT / 32; ++q) {
+        for (int q = 0; q < (NT * 4 + 127) / 128; ++q) {
             const int j = tid + 128 * q, t = j >> 2, c = j & 3;
+            if (j >= NT * 4) break;
             int4 lo = make_int4(0, 0, 0, 0), hi = lo;
             float d = 0.0f;
             if (T0 + t < ntok) {
@@ -3168,21 +3169,25 @@ void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    static const int nf = [] {
+    static const int nf_big = [] {
         const char* v = std::getenv("STRATA_MMQ_NF");
         const int n = v != nullptr ? std::atoi(v) : 4;
         return (n == 2 || n == 8) ? n : 4;
     }();
+    // a verify window or a short tail has few tokens: one 16-token fragment (or two) instead of a mostly empty tile
+    const int nf = ntok <= 16 ? 1 : (ntok <= 32 ? 2 : nf_big);
     const dim3 grid(unsigned(n_out / 64), unsigned((ntok + 16 * nf - 1) / (16 * nf)));
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if (ty == 142) {
-        if (nf == 2) native_mmq_wmma_kernel<128, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        if (nf == 1) native_mmq_wmma_kernel<128, 1><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        else if (nf == 2) native_mmq_wmma_kernel<128, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
         else if (nf == 4) native_mmq_wmma_kernel<128, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
         else native_mmq_wmma_kernel<128, 8><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
     } else if (ty == 42) {
-        if (nf == 2) native_mmq_wmma_kernel<64, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        if (nf == 1) native_mmq_wmma_kernel<64, 1><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        else if (nf == 2) native_mmq_wmma_kernel<64, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
         else if (nf == 4) native_mmq_wmma_kernel<64, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
         else native_mmq_wmma_kernel<64, 8><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
     } else {
