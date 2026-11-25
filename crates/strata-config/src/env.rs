@@ -74,6 +74,16 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to run the gated-delta-net convolution of a prompt chunk one row after another per channel block (the same arithmetic, fewer blocks); the row-parallel form is the default (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_ATTN_DECODE_SUB",
+        default: "unset: automatic, about 512 attention workgroups in flight (1 up to 32k cells, up to 8 beyond)",
+        doc: "Forces how many 256-cell chunks one workgroup of the matrix-core decode attention sweeps (Ternary Bonsai on HIP): more chunks per workgroup amortise its fixed costs at long context (128k cells decode 25.2 -> 28.9 tok/s with 4) but leave fewer workgroups in flight (ADR 0045).",
+    },
+    EnvVar {
+        name: "STRATA_HIP_SCORES_MIB",
+        default: "unset: 128",
+        doc: "Memory budget in MiB for the attention partials scratch of a Ternary Bonsai prompt chunk on HIP: it bounds how many rows a prompt chunk may have (at most 256). The partials of a prompt chunk are one record per 2048 cells, so the default keeps 256-row chunks up to 256k cells (ADR 0045).",
+    },
+    EnvVar {
         name: "STRATA_MMQ128_WINDOWS",
         default: "unset: verify windows keep Q8_1 activation blocks of 32 values",
         doc: "Set to 1 to quantise the activations of the verify windows (2 to 8 rows) of the Ternary Bonsai HIP engine with one scale per 128 values instead of Q8_1 blocks of 32: the window kernel is about 8% faster and MTP chat 3-4%, but the window rounds its activations differently from the one-row decode, so the text can leave plain decoding earlier (S06-R001 holds only up to that rounding); off by default (ADR 0045).",

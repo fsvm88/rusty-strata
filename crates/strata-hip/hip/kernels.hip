@@ -6493,7 +6493,15 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
     // any group size up to 16 (a tile of `16 / G` rows fills `G * (16 / G)` of the 16 matrix rows; the rest are masked as the tail rows are)
     const bool use_wmma = wmma_ok && rows >= std::max(1, wmma_min_rows) && G >= 1 && G <= 16 && hd % 16 == 0 && hd <= 256;
     // the matrix-core kernel on a prompt chunk sweeps `wmma_sub` 256-cell chunks per workgroup and writes one record per sweep
-    const int sub = use_wmma && rows >= 16 ? std::max(1, wmma_sub) : 1;
+    // decode and windows: one workgroup per 256 cells is plenty of parallelism up to about 32k cells, beyond that each workgroup sweeps more
+    // chunks (about 512 workgroups stay in flight) so its fixed costs (the query tile, the barriers) are amortised: 128k cells decode
+    // 25.2 -> 28.9 tok/s with a sweep of 4. `STRATA_ATTN_DECODE_SUB` forces a value.
+    static const int decode_sub_env = [] {
+        const char* v = std::getenv("STRATA_ATTN_DECODE_SUB");
+        return v != nullptr ? std::max(1, std::atoi(v)) : 0;
+    }();
+    const int decode_sub = decode_sub_env > 0 ? decode_sub_env : std::min(8, std::max(1, ((n_max + 255) / 256) * nkv / 512));
+    const int sub = use_wmma ? (rows >= 16 ? std::max(1, wmma_sub) : decode_sub) : 1;
     const int chunk_cells = ATT_CH * sub;
     const int n_chunk_abs = (n_max + chunk_cells - 1) / chunk_cells;
     if (n_chunk_abs < 1) {
