@@ -3587,6 +3587,80 @@ __global__ void k_attn_split_merge(const float* part, const float* sinks, const 
     }
 }
 
+// `k_attn_split_merge` with the per-record maxima and sums loaded in parallel into shared memory (the original walks the records one after
+// the other, three times, from 24 workgroups: 76 us per layer at 64k cells). The weights and the sums are accumulated in the same order, with
+// the same expressions, so the result is bit-identical. Dynamic shared memory: `2 * n_chunk` floats.
+__global__ void k_attn_split_merge2(const float* part, const float* sinks, const float* gate, int n_pos0, int n_head, int hd, int stride,
+                                    int n_swa, float* out_all, int chunk_cells) {
+    extern __shared__ float lds[];
+    __shared__ float red[128];
+    __shared__ float inv_s;
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int t = threadIdx.x;
+    const int n_cells = n_pos0 + row;
+    const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
+    const int c0 = lo / chunk_cells;
+    const int n_chunk = (n_cells - 1) / chunk_cells + 1;
+    const int nc = n_chunk - c0;
+    float* lw = lds;        // per record: the maximum, then its weight
+    float* ls = lds + nc;   // per record: the sum
+    const float* base = part + (size_t(row) * n_head + h) * size_t(stride);
+    float mx = sinks != nullptr ? sinks[h] : kNoCells;
+    float mloc = -FLT_MAX;
+    for (int c = t; c < nc; c += 128) {
+        const float* pc = base + size_t(c0 + c) * (hd + 2);
+        const float m = pc[hd];
+        lw[c] = m;
+        ls[c] = pc[hd + 1];
+        mloc = fmaxf(mloc, m);
+    }
+    red[t] = mloc;
+    __syncthreads();
+    for (int o = 64; o > 0; o >>= 1) {
+        if (t < o) {
+            red[t] = fmaxf(red[t], red[t + o]);
+        }
+        __syncthreads();
+    }
+    mx = fmaxf(mx, red[0]);
+    for (int c = t; c < nc; c += 128) {
+        lw[c] = expf(lw[c] - mx);
+    }
+    __syncthreads();
+    if (t == 0) {
+        float total = sinks != nullptr ? expf(sinks[h] - mx) : 0.0f;
+        for (int c = 0; c < nc; ++c) {
+            total += ls[c] * lw[c];
+        }
+        inv_s = total > 0.0f ? 1.0f / total : 0.0f;
+    }
+    __syncthreads();
+    const float inv = inv_s;
+    for (int d = t; d < hd; d += 128) {
+        float acc = 0.0f;
+        int c = 0;
+        for (; c + 3 < nc; c += 4) {
+            const float p0 = base[size_t(c0 + c) * (hd + 2) + d];
+            const float p1 = base[size_t(c0 + c + 1) * (hd + 2) + d];
+            const float p2 = base[size_t(c0 + c + 2) * (hd + 2) + d];
+            const float p3 = base[size_t(c0 + c + 3) * (hd + 2) + d];
+            acc += p0 * lw[c];
+            acc += p1 * lw[c + 1];
+            acc += p2 * lw[c + 2];
+            acc += p3 * lw[c + 3];
+        }
+        for (; c < nc; ++c) {
+            acc += base[size_t(c0 + c) * (hd + 2) + d] * lw[c];
+        }
+        float v = acc * inv;
+        if (gate != nullptr) {
+            v *= 1.0f / (1.0f + expf(-gate[(size_t(row) * n_head + h) * size_t(hd) + d]));
+        }
+        out_all[(size_t(row) * n_head + h) * size_t(hd) + d] = v;
+    }
+}
+
 // Router: softmax over n logits, the k largest (lower index on ties), normalised to sum one with the CPU's floor.
 // Router: the CPU's softmax (llama.cpp's `ggml_vec_soft_max_f32`) with the exponentials computed in parallel and the
 // f64 group sum kept sequential, then k rounds of a parallel arg-max (lowest index on ties), normalised to sum one with the CPU's floor.
@@ -6743,7 +6817,14 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         k_attn_split_part<<<dim3(n_head, n_chunk_abs, rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, n_swa, attn_scale,
                                                                          kmode, vmode, kscale, vscale);
     }
-    k_attn_split_merge<<<dim3(n_head, rows), 128, 0, s>>>(part, sinks, gate, n_pos0, n_head, hd, stride, n_swa, out, chunk_cells);
+    if (wmma_min_rows <= 1) {
+        // Bonsai mode: the merge reads its records in parallel (bit-identical to the one below)
+        const int n_rec = (n_max + chunk_cells - 1) / chunk_cells + 1;
+        k_attn_split_merge2<<<dim3(n_head, rows), 128, size_t(2 * n_rec) * sizeof(float), s>>>(part, sinks, gate, n_pos0, n_head, hd, stride,
+                                                                                            n_swa, out, chunk_cells);
+    } else {
+        k_attn_split_merge<<<dim3(n_head, rows), 128, 0, s>>>(part, sinks, gate, n_pos0, n_head, hd, stride, n_swa, out, chunk_cells);
+    }
     return int(hipGetLastError());
 }
 
