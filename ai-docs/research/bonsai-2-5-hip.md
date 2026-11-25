@@ -39,6 +39,17 @@ What got it there after the first table (decode, `Q2_0` tok/s unless noted): fus
 
 Where the time goes now (PQ2_0, per decoded token ~18 ms): matvecs 13.3 ms at about 560 GB/s (88% of the 640 GB/s peak), then norm/Hadamard launches, the delta rule and roughly 20% idle across about 900 launches. Prefill (512 tokens, 680 ms): the int8 kernel 314 ms (about 88 TOPS of the card's ~390: the per-chunk scale application costs about three VALU operations per accumulator element, and the kernel uses all 256 registers), delta rule 127 ms (280 bytes of spill left), attention 25 ms, the rest launches.
 
+## Final prefill and MTP figures (evening)
+`strata bench --model ... --prompt-tokens 512 --gen 16 --reps 3`, MTP off for the prefill rows (it adds a head pass per chunk), f32 KV, 12000 MiB cap:
+
+| file | pp512 ours | pp512 fork | decode plain ours / fork | chat decode with MTP |
+|---|---:|---:|---:|---:|
+| Q2_0 | 1044 | 1319 | 52.7 / 50.8 | 73 |
+| PQ2_0 | 1100 | 1308 | 54.8 / 53.2 | 74 |
+| PTQ1_0 | 1093 | 192 | 54.9 / 58.8 | 74 |
+
+Chat decode with MTP is the streamed greedy 300-token BST answer through the server (end to end, including the 0.6 s prefill). Freshbench on this build: 7/7, quality check passes, one 22,090-token answer sustained about 63 tok/s; the harness speed rows read 71 chunks/s at 8k and 32k context (peak VRAM 10.0 and 11.6 GB). Prefill steps since the earlier table (PQ2_0 pp512): per-128 activation scale 802 -> 875, four-lane delta rule 889 -> 969, decode lane for chunks 969 -> 1055, double-buffered kernel 1100. What is left in a 512-token prefill (about 420 ms): the int8 kernel about 200 ms (about a third of the matrix cores' peak), the delta rule 70 ms, attention 24 ms, conv+gates 24 ms, the gated norm 14 ms.
+
 ## MTP
 The `-mtp` files' draft head now runs: ADR 0045 items 13 and 14. Streamed greedy decode of a 160-token chat answer through the server (client-side token rate, no prefill, 12 GB cap), same session:
 
@@ -68,6 +79,6 @@ Limits: the head's cache is rebuilt only from tokens fed after a session restore
 - Not done: logit/KL comparison with the PrismML fork or between the CPU and HIP engines (`strata kld` is HIP-only), long contexts, the vision tower, text quality beyond the eval below.
 
 ## Known gaps
-- Prefill is 1.6x behind the fork on `Q2_0`/`PQ2_0` (815 against 1319 tok/s). The int8 kernel runs at about a quarter of the matrix cores' peak (scale application and register pressure), the delta rule is sequential per token (a fifth of prefill).
+- Prefill is 1.2x behind the fork on `Q2_0`/`PQ2_0` (1044/1100 against 1319/1308 tok/s). The int8 kernel runs at about a third of the matrix cores' peak; the delta rule is sequential per token (70 ms of 420).
 - `PTQ1_0` decode is 7% behind the fork (54.9 against 58.8) after the repack; the 1.75-bit layout itself decodes slower (47 tok/s with `STRATA_PTQ1_REPACK=0`).
 - MTP is implemented (section above); the window kernel for few tokens runs at about half the single-column bandwidth, which caps the gain at about 1.35x.
