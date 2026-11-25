@@ -5984,6 +5984,92 @@ mod tests {
     }
 
     #[test]
+    fn the_row_parallel_conv_of_a_prompt_chunk_equals_the_rows_one_at_a_time() {
+        let Some(hip) = hip() else { return };
+        let mut seed = 11u32;
+        let mut rnd = |scale: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((seed >> 8) % 20001) as f32 - 10000.0) / 10000.0 * scale
+        };
+        let (channels, kernel, nv) = (1280usize, 4usize, 8usize);
+        for rows in [16usize, 20, 70] {
+            let mk = |v: &[f32]| f32_buffer_of(&hip, v).unwrap();
+            let state: Vec<f32> = (0..(kernel - 1) * channels).map(|_| rnd(1.0)).collect();
+            let qkv: Vec<f32> = (0..rows * channels).map(|_| rnd(2.0)).collect();
+            let cw: Vec<f32> = (0..channels * kernel).map(|_| rnd(0.5)).collect();
+            let braw: Vec<f32> = (0..rows * nv).map(|_| rnd(3.0)).collect();
+            let araw: Vec<f32> = (0..rows * nv).map(|_| rnd(3.0)).collect();
+            let dt: Vec<f32> = (0..nv).map(|_| rnd(1.0)).collect();
+            let a: Vec<f32> = (0..nv).map(|_| rnd(1.0)).collect();
+            let (st_par, st_seq) = (mk(&state), mk(&state));
+            let (cb, db, avb) = (mk(&cw), mk(&dt), mk(&a));
+            let out_par = f32_buffer(&hip, rows * channels).unwrap();
+            let (be_par, g_par) = (
+                f32_buffer(&hip, rows * nv).unwrap(),
+                f32_buffer(&hip, rows * nv).unwrap(),
+            );
+            hip.gdn_conv_gates_rows(
+                (&st_par, &mk(&qkv), &cb, &out_par),
+                (channels, kernel),
+                (&mk(&braw), &mk(&araw), &db, &avb, &be_par, &g_par),
+                nv,
+                rows,
+            )
+            .unwrap();
+            let (mut out_seq, mut be_seq, mut g_seq) = (Vec::new(), Vec::new(), Vec::new());
+            for r in 0..rows {
+                let one = f32_buffer(&hip, channels).unwrap();
+                let (be, g) = (f32_buffer(&hip, nv).unwrap(), f32_buffer(&hip, nv).unwrap());
+                hip.gdn_conv_gates_rows(
+                    (
+                        &st_seq,
+                        &mk(&qkv[r * channels..(r + 1) * channels]),
+                        &cb,
+                        &one,
+                    ),
+                    (channels, kernel),
+                    (
+                        &mk(&braw[r * nv..(r + 1) * nv]),
+                        &mk(&araw[r * nv..(r + 1) * nv]),
+                        &db,
+                        &avb,
+                        &be,
+                        &g,
+                    ),
+                    nv,
+                    1,
+                )
+                .unwrap();
+                hip.sync().unwrap();
+                out_seq.extend(hip.download(&one, one.bytes()).unwrap());
+                be_seq.extend(hip.download(&be, be.bytes()).unwrap());
+                g_seq.extend(hip.download(&g, g.bytes()).unwrap());
+            }
+            hip.sync().unwrap();
+            for (got, want, what) in [
+                (
+                    hip.download(&out_par, out_par.bytes()).unwrap(),
+                    out_seq,
+                    "conv_out",
+                ),
+                (
+                    hip.download(&st_par, st_par.bytes()).unwrap(),
+                    hip.download(&st_seq, st_seq.bytes()).unwrap(),
+                    "state",
+                ),
+                (
+                    hip.download(&be_par, be_par.bytes()).unwrap(),
+                    be_seq,
+                    "beta",
+                ),
+                (hip.download(&g_par, g_par.bytes()).unwrap(), g_seq, "g"),
+            ] {
+                assert_eq!(got, want, "{what}, rows {rows}");
+            }
+        }
+    }
+
+    #[test]
     fn the_delta_launch_with_the_norm_gate_epilogue_equals_the_two_launches() {
         let Some(hip) = hip() else { return };
         let mut seed = 77u32;
