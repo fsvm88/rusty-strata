@@ -44,6 +44,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Diagnostic for the HIP backend: set to any value to fill every fresh device allocation with 0xFF (a NaN float) before use, so a kernel that reads memory nobody wrote produces a visible non-finite value instead of the allocator's leftovers. Slower; for pointer hunting only.",
     },
     EnvVar {
+        name: "STRATA_HIP_CHUNK_ROWS",
+        default: "unset: 256 token rows per batched prompt chunk (16 without the fast matvec or rocBLAS)",
+        doc: "Token rows per batched launch of the HIP prompt path (32 to 2048). A bigger chunk dequantises each weight once per more tokens but needs bigger chunk buffers; 256, 512 and 1024 prefilled equally fast on Ternary Bonsai 2.5 27B (ADR 0045).",
+    },
+    EnvVar {
         name: "STRATA_BONSAI_LANE",
         default: "unset: a Hadamard-folded dense qwen35 (Ternary Bonsai) on the HIP engine runs windows of up to eight rows on the fused decode lane",
         doc: "Set to 0 to turn off the Ternary Bonsai decode lane on the HIP engine (norm, residual add, Hadamard transform and Q8_1 quantisation in one launch feeding every matrix through the pre-quantised native matvec) and run the unfused path, the reference the lane is checked against (ADR 0045). The one-column launch layout of the Bonsai types is `STRATA_MMVQ1=NW,ROWS` (NW 1, 2 or 4; ROWS 1, 2, 4 or 8; read by the HIP kernels) and `STRATA_Q20_MULTI1=0` restores the older Q2_0 single-column kernel.",
