@@ -52,6 +52,10 @@ pub(super) struct Mtp35 {
     u: Buffer,
     ffn: Buffer,
     scores: Buffer,
+    /// Floats per (row, head) of `scores` for a step of fewer than 16 rows (the split kernels' per-256-cell records: about a float per
+    /// cell) and for 16 rows or more (the matrix-core kernel sweeps 2048 cells per record).
+    stride_dec: usize,
+    stride_prompt: usize,
     last: Buffer,
     /// The normed output of the last draft row: the chain's next hidden input.
     hout: Buffer,
@@ -135,6 +139,9 @@ impl HipQwen35<'_> {
         };
         let ff = hp.n_ff_exp;
         let qdim = self.shape.qdim; // 2 * head_dim * n_head
+        let context = self.shape.context;
+        let stride_dec = context + R + context / 64 + 1024;
+        let stride_prompt = (context.div_ceil(256 * 8) + 1) * (hp.head_dim + 2) + 4096;
         let f = |n: usize| f32_buffer(hip, n);
         let m = Mtp35 {
             eh: Mat::load(hip, set, &name("nextn.eh_proj.weight"), 2 * e, e, 1)?,
@@ -182,8 +189,11 @@ impl HipQwen35<'_> {
             g: f(R * ff)?,
             u: f(R * ff)?,
             ffn: f(R * e)?,
-            // attention scores of up to R rows over up to 4096 cells at a time (longer histories take fewer rows per call)
-            scores: f(R * 4096 * hp.n_head)?,
+            // the attention partials of the head: R rows with the prompt-chunk stride, or up to 8 rows with the full one (a history of
+            // 100k cells used to leave room for one row per call: the head's catch-up ran one token at a time and doubled the prefill)
+            scores: f((R * stride_prompt).max(8 * stride_dec) * hp.n_head)?,
+            stride_dec,
+            stride_prompt,
             last: f(e)?,
             hout: f(e)?,
             prev_h: f(e)?,
@@ -309,7 +319,11 @@ impl HipQwen35<'_> {
             hp.n_head_kv,
             hd,
             &m.scores,
-            q0 - 1 + n,
+            if n >= 16 {
+                m.stride_prompt
+            } else {
+                m.stride_dec
+            },
             &m.att,
             n,
         )?;
@@ -388,11 +402,14 @@ impl HipQwen35<'_> {
         }
         let mut last_pick = None;
         let total = rows.len();
-        // the scores buffer holds `R * 4096` rows of scores per head: fewer rows per call for a long history
-        let per = (R.min((4096 * R) / (pos + R).max(1))).max(1);
+        // a batch is 16 rows or more (the matrix-core prompt kernel, small partials) or at most 8 (the decode-size partials)
+        let per = R;
         let mut at = 0;
         while at < total {
-            let take = (total - at).min(per);
+            let mut take = (total - at).min(per);
+            if take > 8 && take < 16 {
+                take = 8;
+            }
             let chunk = &rows[at..at + take];
             for (j, &(_, _, src)) in chunk.iter().enumerate() {
                 match src {
