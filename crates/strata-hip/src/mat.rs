@@ -23,7 +23,7 @@ pub(crate) fn model_error(e: ModelError) -> HipError {
 }
 
 /// Whether `PTQ1_0` matrices are repacked to the `PQ2_0` layout at load (default yes; `STRATA_PTQ1_REPACK=0` keeps them).
-fn ptq1_repack_enabled() -> bool {
+pub(crate) fn ptq1_repack_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("STRATA_PTQ1_REPACK").is_none_or(|v| v != "0"))
 }

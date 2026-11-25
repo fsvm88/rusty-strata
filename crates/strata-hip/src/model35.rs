@@ -1975,8 +1975,13 @@ impl HipQwen35<'_> {
         let hp = &self.hp;
         // the decode lane takes up to eight rows of a folded file that sits wholly on the device
         // (a prompt chunk of more than 16 rows uses the lane too, with one activation scale per 128 values)
-        let lane = self.lane.as_ref().filter(|_| n <= 8 || n > 16);
-        let q128 = n > 16;
+        // (not with unrepacked PTQ1_0 matrices: the per-128 product takes Q2_0 and PQ2_0 only)
+        let chunk_lane = crate::mat::ptq1_repack_enabled();
+        let lane = self
+            .lane
+            .as_ref()
+            .filter(|_| n <= 8 || (n > 16 && chunk_lane));
+        let q128 = n > 16 && chunk_lane;
         if let Some(data) = self.embed_host {
             let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
             let mut rows = vec![0f32; n * s.e];
