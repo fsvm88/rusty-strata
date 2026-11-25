@@ -1921,72 +1921,76 @@ impl HipQwen35<'_> {
                     l.alpha
                         .matvec_rows(hip, None, &c.cur, q8a, &c.alpha_raw, n)?;
                     let nv = hp.n_v_heads;
-                    // the gates stay on the device (the glibc `exp`/`log` port: bit-identical to the host values)
-                    hip.gdn_gates_rows(
-                        &c.beta_raw,
-                        &c.alpha_raw,
-                        &l.dt_bias,
-                        &l.a,
-                        &c.beta,
-                        &c.g,
-                        nv,
-                        n,
-                    )?;
                     let state = self.gdn[il].as_ref().expect("GDN layer state");
-                    hip.gdn_conv_rows(
-                        &state.conv,
-                        &c.qkv,
-                        &l.conv_w,
-                        &c.conv_out,
-                        s.conv_dim,
-                        hp.conv_kernel,
-                        n,
-                    )?;
                     let key = hp.n_k_heads * hp.ssm_head_dim;
-                    hip.gdn_l2_rows(
-                        &c.conv_out,
-                        0,
-                        hp.n_k_heads,
-                        hp.ssm_head_dim,
-                        hp.eps,
-                        s.conv_dim,
-                        n,
-                    )?;
-                    hip.gdn_l2_rows(
-                        &c.conv_out,
-                        key,
-                        hp.n_k_heads,
-                        hp.ssm_head_dim,
-                        hp.eps,
-                        s.conv_dim,
-                        n,
-                    )?;
                     let scale = 1.0 / (hp.ssm_head_dim as f32).sqrt();
-                    hip.gdn_scale_rows(&c.conv_out, 0, key, scale, s.conv_dim, n)?;
-                    hip.gdn_delta_rows(
-                        &state.s,
-                        &c.conv_out,
-                        (0, key, 2 * key),
-                        s.conv_dim,
-                        &c.g,
-                        &c.beta,
-                        &c.delta,
-                        nv,
-                        hp.n_k_heads,
-                        hp.ssm_head_dim,
-                        n,
-                    )?;
-                    hip.gdn_norm_gate_rows(
-                        &c.delta,
-                        &c.z,
-                        &l.norm,
-                        hp.eps,
-                        nv,
-                        hp.ssm_head_dim,
-                        false,
-                        &c.normed,
-                        n,
-                    )?;
+                    let conv_args = (&state.conv, &c.qkv, &l.conv_w, &c.conv_out);
+                    // the gates stay on the device (the glibc `exp`/`log` port: bit-identical to the host values); the conv, the
+                    // gates and the q/k normalisation share one launch (one token) or the conv and the gates do (a chunk), both
+                    // bit for bit what the separate launches compute
+                    if n == 1 && hp.ssm_head_dim == 128 {
+                        hip.gdn_conv_gates_l2(
+                            conv_args,
+                            (s.conv_dim, hp.conv_kernel),
+                            (&c.beta_raw, &c.alpha_raw, &l.dt_bias, &l.a, &c.beta, &c.g),
+                            nv,
+                            (2 * hp.n_k_heads, hp.eps, hp.n_k_heads, scale),
+                        )?;
+                    } else {
+                        hip.gdn_conv_gates_rows(
+                            conv_args,
+                            (s.conv_dim, hp.conv_kernel),
+                            (&c.beta_raw, &c.alpha_raw, &l.dt_bias, &l.a, &c.beta, &c.g),
+                            nv,
+                            n,
+                        )?;
+                        hip.gdn_l2_scale_rows(
+                            &c.conv_out,
+                            2 * hp.n_k_heads,
+                            hp.ssm_head_dim,
+                            hp.eps,
+                            s.conv_dim,
+                            n,
+                            hp.n_k_heads,
+                            scale,
+                        )?;
+                    }
+                    if n == 1 && hp.ssm_head_dim == 128 {
+                        // one token: the delta rule with the gated head norm as its epilogue
+                        hip.gdn_delta_norm_gate(
+                            (&state.s, &c.conv_out),
+                            (0, key, 2 * key, s.conv_dim),
+                            (&c.g, &c.beta, &c.z, &l.norm),
+                            (hp.eps, false),
+                            &c.normed,
+                            (nv, hp.n_k_heads),
+                        )?;
+                    } else {
+                        hip.gdn_delta_rows(
+                            &state.s,
+                            &c.conv_out,
+                            (0, key, 2 * key),
+                            s.conv_dim,
+                            &c.g,
+                            &c.beta,
+                            &c.delta,
+                            nv,
+                            hp.n_k_heads,
+                            hp.ssm_head_dim,
+                            n,
+                        )?;
+                        hip.gdn_norm_gate_rows(
+                            &c.delta,
+                            &c.z,
+                            &l.norm,
+                            hp.eps,
+                            nv,
+                            hp.ssm_head_dim,
+                            false,
+                            &c.normed,
+                            n,
+                        )?;
+                    }
                     if let (Some(ln), Some(h)) = (lane, &self.hd) {
                         // the reorder, transform and quantisation in one launch (the reorder reads `normed`, so `y` is another buffer)
                         hip.had_q8(
