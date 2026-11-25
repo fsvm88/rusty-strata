@@ -7343,6 +7343,43 @@ __global__ void k_gdn_conv_gates(float* state, const float* qkv, const float* cw
     g[i] = sp * a[h];
 }
 
+// The convolution of a prompt chunk with the rows split over the grid (`k_gdn_conv_gates`'s conv loop runs the rows of a channel one
+// after the other: 40 blocks for a 256-row chunk). Row `r` reads the `kernel - 1` inputs before it, from `state` for the first rows
+// of the chunk and from `qkv` after; the arithmetic of each row is the sequential kernel's. The slice with row 0 alone reads `state`
+// (`per >= kernel - 1`) and writes the new history (the chunk's last `kernel - 1` inputs; `rows >= kernel - 1`), after its own reads.
+__global__ void k_gdn_conv_par(float* state, const float* qkv, const float* cw, float* conv_out, int channels, int kernel,
+                               int rows, int per) {
+    const int ch = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (ch >= channels) {
+        return;
+    }
+    const int r0 = int(blockIdx.y) * per;
+    const int r1 = min(rows, r0 + per);
+    for (int r = r0; r < r1; ++r) {
+        float acc = 0.0f;
+        for (int k = 0; k < kernel - 1; ++k) {
+            const int idx = r - (kernel - 1) + k;
+            const float x = idx < 0 ? state[(kernel - 1 + idx) * channels + ch] : qkv[size_t(idx) * size_t(channels) + ch];
+            acc = fadd(acc, fmul(x, cw[ch * kernel + k]));
+        }
+        acc = fadd(acc, fmul(qkv[size_t(r) * size_t(channels) + ch], cw[ch * kernel + kernel - 1]));
+        conv_out[size_t(r) * size_t(channels) + ch] = silu_libm(acc);
+    }
+    if (blockIdx.y == 0) {
+        for (int k = 0; k < kernel - 1; ++k) {
+            state[k * channels + ch] = qkv[size_t(rows - (kernel - 1) + k) * size_t(channels) + ch];
+        }
+    }
+}
+
+static bool conv_par_off() {
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_CONV_PAR");
+        return v != nullptr && std::atoi(v) == 0;
+    }();
+    return off;
+}
+
 int strata_hip_gdn_conv_gates(float* state, const float* qkv, const float* cw, float* conv_out, int channels, int kernel,
                               int rows, const float* braw, const float* araw, const float* dt, const float* a, float* beta,
                               float* g, int nv, void* stream) {
@@ -7354,6 +7391,14 @@ int strata_hip_gdn_conv_gates(float* state, const float* qkv, const float* cw, f
     STRATA_REQUIRE(total <= (1ll << 30), val::kOverflow);
     const int conv_blocks = (channels + 255) / 256;
     const int gate_blocks = int((total + 255) / 256);
+    if (rows >= 16 && kernel <= 8 && !conv_par_off()) {
+        const int per = 32;
+        k_gdn_conv_par<<<dim3(unsigned(conv_blocks), unsigned((rows + per - 1) / per)), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+            state, qkv, cw, conv_out, channels, kernel, rows, per);
+        k_gdn_gates<<<(unsigned)((total + 127) / 128), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(braw, araw, dt, a, beta, g, nv,
+                                                                                                      int(total));
+        return int(hipGetLastError());
+    }
     k_gdn_conv_gates<<<conv_blocks + gate_blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         state, qkv, cw, conv_out, channels, kernel, rows, braw, araw, dt, a, beta, g, nv, int(total), 0, 0.0f, 0, 0.0f);
     return int(hipGetLastError());

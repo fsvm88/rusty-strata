@@ -69,6 +69,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to run the per-128 prompt-chunk int8 kernel with 4 waves (64 weight rows) per workgroup instead of 8 waves (128 rows): the wide tile halves the activation staging per output (pp512 +5%, ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_CONV_PAR",
+        default: "unset: prompt chunks of 16 or more rows split the gated-delta-net convolution over rows",
+        doc: "Set to 0 to run the gated-delta-net convolution of a prompt chunk one row after another per channel block (the same arithmetic, fewer blocks); the row-parallel form is the default (ADR 0045).",
+    },
+    EnvVar {
         name: "STRATA_GDN_SPLIT",
         default: "unset: the delta rule of prompt chunks and verify windows on a folded Ternary Bonsai file splits each state row over four lanes",
         doc: "Set to 0 to run that delta rule with one thread per state row (the CPU engine's summation order); the default has four times the threads and a shorter chain per token and differs only in the order of the dot-product sums (ADR 0045).",
