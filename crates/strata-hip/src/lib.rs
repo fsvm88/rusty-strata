@@ -2787,11 +2787,35 @@ impl Hip {
         stride: usize,
         min_cells: usize,
     ) -> bool {
+        self.attn_split_ok_chunks(n_max, n_eff, hd, stride, min_cells, 256)
+    }
+
+    /// [`Self::attn_split_ok`] with one partial record per `chunk_cells` cells (256, or 256 times the sweep length of the matrix-core
+    /// prompt kernel).
+    pub(crate) fn attn_split_ok_chunks(
+        &self,
+        n_max: usize,
+        n_eff: usize,
+        hd: usize,
+        stride: usize,
+        min_cells: usize,
+        chunk_cells: usize,
+    ) -> bool {
         self.fast_matvec()
             && hd.is_multiple_of(4)
             && (4..=256).contains(&hd)
             && n_eff >= min_cells
-            && n_max.div_ceil(256) * (hd + 2) <= stride
+            && n_max.div_ceil(chunk_cells) * (hd + 2) <= stride
+    }
+
+    /// Cells swept per workgroup of the matrix-core prompt attention, in units of 256: 8 in Bonsai mode ([`Self::set_attn_matrix_core_rows`]
+    /// = 1), otherwise 1 (one partial record per 256 cells).
+    pub(crate) fn attn_wmma_sub(&self) -> usize {
+        if self.attn_matrix_core_rows() == 1 {
+            8
+        } else {
+            1
+        }
     }
 
     /// The split-KV attention launch; see `k_attn_split_part`. `scores` is the partials scratch (`stride` floats per (row, head)).
@@ -2832,6 +2856,7 @@ impl Hip {
                 kc.scale_ptr(),
                 vc.scale_ptr(),
                 self.attn_matrix_core_rows() as i32,
+                self.attn_wmma_sub() as i32,
                 self.stream,
             )
         })

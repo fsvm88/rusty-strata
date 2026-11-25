@@ -2940,9 +2940,12 @@ typedef float float8_t __attribute__((ext_vector_type(8)));
 // Row tiles per workgroup of the matrix-core prompt attention (the key and value operands of a 16-cell tile are multiplied against every
 // row tile's queries). Two tiles measured no faster than one: the kernel was bound by its value loads, not by re-reading the cache.
 #define ATT_RB 1
+// A workgroup sweeps `sub` consecutive 256-cell chunks (a super-chunk of `256 * sub` cells) with a running maximum and sum (online
+// softmax), and writes ONE partial record for the whole super-chunk: the partials of a long prompt shrink by `sub` (they were one float
+// per cell per head per row, which capped the prompt chunk at a few rows beyond 64k cells). `sub == 1` is one record per 256 cells.
 __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const float* vc, int n_pos0, int n_head, int nkv, int hd, int rows,
                                  int rt_rows, float* part, int stride, int n_swa, float attn_scale, int kmode, int vmode,
-                                 const float* kscale, const float* vscale) {
+                                 const float* kscale, const float* vscale, int sub) {
 #ifdef STRATA_HAVE_WMMA
     // the row tiles that read the same key/value chunk are adjacent in the grid, so they run together and share it through the cache
     const int kvh = blockIdx.z;
@@ -2962,17 +2965,18 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
     const int first_cells = n_pos0 + rbase;
     const int last_cells = n_pos0 + rbase + active - 1;
     const int lo_first = (n_swa > 0 && first_cells > n_swa) ? first_cells - n_swa : 0;
-    const int cbeg = c * ATT_CH;
-    if (active == 0 || cbeg >= last_cells || cbeg + ATT_CH <= lo_first) {
+    const int chunk0 = c * sub;
+    if (active == 0 || chunk0 * ATT_CH >= last_cells || (chunk0 + sub) * ATT_CH <= lo_first) {
         return;
     }
     const int QS = hd + 8;  // padded row of the f16 query tile
-    // the query tiles, then (once the scores are done) the probability tiles: the same 16 x 264 half layout
-    __shared__ _Float16 qp_h[ATT_RB * 16 * 264];
+    __shared__ _Float16 qh[ATT_RB * 16 * 264];
+    __shared__ _Float16 ph[ATT_RB * 16 * 264];
     __shared__ float sc[ATT_RB * 16 * ATT_CH];
     __shared__ _Float16 vs[16 * 264];  // one 16-cell slab of V
-    __shared__ float mrow[ATT_RB * 16];
-    __shared__ float srow[ATT_RB * 16];
+    __shared__ float mrun[ATT_RB * 16];
+    __shared__ float srun[ATT_RB * 16];
+    __shared__ float alp[ATT_RB * 16];
     const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
     for (int i = t; i < ATT_RB * 16 * hd; i += 256) {
         const int b = i / (16 * hd);
@@ -2984,95 +2988,12 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
         if (j < nrb[b]) {
             v = q_all[(size_t(rbase + b * rt_rows + j) * n_head + kvh * G + qv % G) * size_t(hd) + d] * scale;
         }
-        qp_h[(b * 16 + qv) * 264 + d] = _Float16(v);
+        qh[(b * 16 + qv) * 264 + d] = _Float16(v);
     }
-    __syncthreads();
-    const int khalf = lane >> 4;
-    const int l16 = lane & 15;
-    // scores: wave w takes the 16-cell tiles w and w + 8; each key operand feeds every row tile
-    for (int nt = wid; nt < ATT_CH / 16; nt += 8) {
-        float8_t acc[ATT_RB];
-#pragma unroll
-        for (int b = 0; b < ATT_RB; ++b) {
-            acc[b] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
-        }
-        const int cell = cbeg + nt * 16 + l16;
-        const size_t krow_i = size_t(cell) * nkv + kvh;
-        for (int ks = 0; ks < hd / 16; ++ks) {
-            half8_t kb;
-            if (cell < last_cells) {
-                // an f32 cache is two float4 loads; a packed one (f16, int8, q4) is dequantised by `kv_load4`
-                const float4 k0 = kv_load4(kc, kscale, kmode, krow_i, (ks * 16 + khalf * 8) / 4, hd);
-                const float4 k1 = kv_load4(kc, kscale, kmode, krow_i, (ks * 16 + khalf * 8) / 4 + 1, hd);
-                kb[0] = _Float16(k0.x); kb[1] = _Float16(k0.y); kb[2] = _Float16(k0.z); kb[3] = _Float16(k0.w);
-                kb[4] = _Float16(k1.x); kb[5] = _Float16(k1.y); kb[6] = _Float16(k1.z); kb[7] = _Float16(k1.w);
-            } else {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    kb[i] = _Float16(0);
-                }
-            }
-#pragma unroll
-            for (int b = 0; b < ATT_RB; ++b) {
-                half8_t a;
-                const _Float16* qpp = qp_h + (b * 16 + l16) * 264 + ks * 16 + khalf * 8;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    a[i] = qpp[i];
-                }
-                acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, kb, acc[b]);
-            }
-        }
-#pragma unroll
-        for (int b = 0; b < ATT_RB; ++b) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                sc[(b * 16 + 8 * khalf + i) * ATT_CH + nt * 16 + l16] = acc[b][i];
-            }
-        }
+    if (t < ATT_RB * 16) {
+        mrun[t] = -INFINITY;
+        srun[t] = 0.0f;
     }
-    __syncthreads();
-    // softmax statistics: 16 threads per query vector, 16 cells each (two vectors per thread group, one per row tile)
-#pragma unroll
-    for (int b = 0; b < ATT_RB; ++b) {
-        const int qv = t >> 4;
-        const int sub = t & 15;
-        const int j = qv / G;
-        const int n_cells = n_pos0 + rbase + b * rt_rows + j;
-        const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
-        float sv[16];
-        float m = -INFINITY;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const int cell = cbeg + sub + 16 * i;
-            const bool ok = j < nrb[b] && cell >= lo && cell < n_cells;
-            sv[i] = ok ? sc[(b * 16 + qv) * ATT_CH + sub + 16 * i] : -INFINITY;
-            m = fmaxf(m, sv[i]);
-        }
-        for (int o = 8; o > 0; o >>= 1) {
-            m = fmaxf(m, __shfl_xor(m, o, 16));
-        }
-        const float mq = m == -INFINITY ? 0.0f : m;
-        float sum = 0.0f;
-        // (the probability tile overwrites the query tile: no wave needs the queries any more after the barrier above)
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const float e = sv[i] == -INFINITY ? 0.0f : expf(sv[i] - mq);
-            sum += e;
-            qp_h[(b * 16 + qv) * 264 + sub + 16 * i] = _Float16(e);
-        }
-        for (int o = 8; o > 0; o >>= 1) {
-            sum += __shfl_xor(sum, o, 16);
-        }
-        if (sub == 0) {
-            mrow[b * 16 + qv] = m;
-            srow[b * 16 + qv] = sum;
-        }
-    }
-    __syncthreads();
-    // values: each 16-cell slab of V is loaded by the whole workgroup with coalesced vector loads and converted once to half in shared
-    // memory; wave w then takes the 16-dim tiles w and w + 8 and reads its operand (8 cells of one dimension) from there
-    const int cend = min(cbeg + ATT_CH, last_cells);
     float8_t vacc[2][ATT_RB];
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
@@ -3081,47 +3002,158 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
             vacc[u][b] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
         }
     }
-    for (int ks = 0; ks < ATT_CH / 16; ++ks) {
-        if (cbeg + ks * 16 >= cend) {
+    __syncthreads();
+    const int khalf = lane >> 4;
+    const int l16 = lane & 15;
+    for (int si = 0; si < sub; ++si) {
+        const int cbeg = (chunk0 + si) * ATT_CH;
+        if (cbeg >= last_cells) {
             break;
         }
-        for (int idx = t; idx < 16 * (hd / 4); idx += 256) {
-            const int cl = idx / (hd / 4);
-            const int d4 = idx % (hd / 4);
-            const int cell = cbeg + ks * 16 + cl;
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (cell < cend) {
-                v = kv_load4(vc, vscale, vmode, size_t(cell) * nkv + kvh, d4, hd);
-            }
-            _Float16* dst = vs + cl * 264 + d4 * 4;
-            dst[0] = _Float16(v.x);
-            dst[1] = _Float16(v.y);
-            dst[2] = _Float16(v.z);
-            dst[3] = _Float16(v.w);
+        if (cbeg + ATT_CH <= lo_first) {
+            continue;
         }
-        __syncthreads();
+        // scores: wave w takes the 16-cell tiles w and w + 8; each key operand feeds every row tile
+        for (int nt = wid; nt < ATT_CH / 16; nt += 8) {
+            float8_t acc[ATT_RB];
 #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int dt = wid + 8 * u;
-            if (dt < hd / 16) {
-                half8_t vb;
+            for (int b = 0; b < ATT_RB; ++b) {
+                acc[b] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+            }
+            const int cell = cbeg + nt * 16 + l16;
+            const size_t krow_i = size_t(cell) * nkv + kvh;
+            for (int ks = 0; ks < hd / 16; ++ks) {
+                half8_t kb;
+                if (cell < last_cells) {
+                    // an f32 cache is two float4 loads; a packed one (f16, int8, q4) is dequantised by `kv_load4`
+                    const float4 k0 = kv_load4(kc, kscale, kmode, krow_i, (ks * 16 + khalf * 8) / 4, hd);
+                    const float4 k1 = kv_load4(kc, kscale, kmode, krow_i, (ks * 16 + khalf * 8) / 4 + 1, hd);
+                    kb[0] = _Float16(k0.x); kb[1] = _Float16(k0.y); kb[2] = _Float16(k0.z); kb[3] = _Float16(k0.w);
+                    kb[4] = _Float16(k1.x); kb[5] = _Float16(k1.y); kb[6] = _Float16(k1.z); kb[7] = _Float16(k1.w);
+                } else {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    vb[i] = vs[(khalf * 8 + i) * 264 + dt * 16 + l16];
+                    for (int i = 0; i < 8; ++i) {
+                        kb[i] = _Float16(0);
+                    }
                 }
 #pragma unroll
                 for (int b = 0; b < ATT_RB; ++b) {
                     half8_t a;
-                    const _Float16* pp = qp_h + (b * 16 + l16) * 264 + ks * 16 + khalf * 8;
+                    const _Float16* qpp = qh + (b * 16 + l16) * 264 + ks * 16 + khalf * 8;
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        a[i] = pp[i];
+                        a[i] = qpp[i];
                     }
-                    vacc[u][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, vb, vacc[u][b]);
+                    acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, kb, acc[b]);
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < ATT_RB; ++b) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sc[(b * 16 + 8 * khalf + i) * ATT_CH + nt * 16 + l16] = acc[b][i];
                 }
             }
         }
         __syncthreads();
+        // softmax: 16 threads per query vector, 16 cells each; the running maximum moves to max(old, this chunk's) and the older
+        // partial sums (and, below, the accumulated values) are scaled by exp(old - new)
+#pragma unroll
+        for (int b = 0; b < ATT_RB; ++b) {
+            const int qv = t >> 4;
+            const int sub16 = t & 15;
+            const int j = qv / G;
+            const int n_cells = n_pos0 + rbase + b * rt_rows + j;
+            const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
+            float sv[16];
+            float m = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int cell = cbeg + sub16 + 16 * i;
+                const bool ok = j < nrb[b] && cell >= lo && cell < n_cells;
+                sv[i] = ok ? sc[(b * 16 + qv) * ATT_CH + sub16 + 16 * i] : -INFINITY;
+                m = fmaxf(m, sv[i]);
+            }
+            for (int o = 8; o > 0; o >>= 1) {
+                m = fmaxf(m, __shfl_xor(m, o, 16));
+            }
+            const float mprev = mrun[b * 16 + qv];
+            const float mnew = fmaxf(mprev, m);
+            const float mq = mnew == -INFINITY ? 0.0f : mnew;
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float e = sv[i] == -INFINITY ? 0.0f : expf(sv[i] - mq);
+                sum += e;
+                ph[(b * 16 + qv) * 264 + sub16 + 16 * i] = _Float16(e);
+            }
+            for (int o = 8; o > 0; o >>= 1) {
+                sum += __shfl_xor(sum, o, 16);
+            }
+            if (sub16 == 0) {
+                const float alpha = mprev == -INFINITY ? 0.0f : expf(mprev - mnew);
+                alp[b * 16 + qv] = alpha;
+                srun[b * 16 + qv] = srun[b * 16 + qv] * alpha + sum;
+                mrun[b * 16 + qv] = mnew;
+            }
+        }
+        __syncthreads();
+        // the values accumulated so far are scaled to the new maximum
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+#pragma unroll
+            for (int b = 0; b < ATT_RB; ++b) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    vacc[u][b][i] *= alp[b * 16 + 8 * khalf + i];
+                }
+            }
+        }
+        // values: each 16-cell slab of V is loaded by the whole workgroup with coalesced vector loads and converted once to half in
+        // shared memory; wave w then takes the 16-dim tiles w and w + 8 and reads its operand (8 cells of one dimension) from there
+        const int cend = min(cbeg + ATT_CH, last_cells);
+        for (int ks = 0; ks < ATT_CH / 16; ++ks) {
+            if (cbeg + ks * 16 >= cend) {
+                break;
+            }
+            for (int idx = t; idx < 16 * (hd / 4); idx += 256) {
+                const int cl = idx / (hd / 4);
+                const int d4 = idx % (hd / 4);
+                const int cell = cbeg + ks * 16 + cl;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (cell < cend) {
+                    v = kv_load4(vc, vscale, vmode, size_t(cell) * nkv + kvh, d4, hd);
+                }
+                _Float16* dst = vs + cl * 264 + d4 * 4;
+                dst[0] = _Float16(v.x);
+                dst[1] = _Float16(v.y);
+                dst[2] = _Float16(v.z);
+                dst[3] = _Float16(v.w);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int dt = wid + 8 * u;
+                if (dt < hd / 16) {
+                    half8_t vb;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        vb[i] = vs[(khalf * 8 + i) * 264 + dt * 16 + l16];
+                    }
+#pragma unroll
+                    for (int b = 0; b < ATT_RB; ++b) {
+                        half8_t a;
+                        const _Float16* pp = ph + (b * 16 + l16) * 264 + ks * 16 + khalf * 8;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            a[i] = pp[i];
+                        }
+                        vacc[u][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, vb, vacc[u][b]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
@@ -3149,8 +3181,8 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
         if (j < nrb[b]) {
             const int h = kvh * G + qv % G;
             float* pout = part + (size_t(rbase + b * rt_rows + j) * n_head + h) * size_t(stride) + size_t(c) * size_t(hd + 2);
-            pout[hd] = mrow[t] == -INFINITY ? kNoCells : mrow[t];
-            pout[hd + 1] = srow[t];
+            pout[hd] = mrun[t] == -INFINITY ? kNoCells : mrun[t];
+            pout[hd + 1] = srun[t];
         }
     }
 #endif
@@ -3315,13 +3347,13 @@ __global__ void k_topk_select(const float* scores, int n, int k, int* cells) {
 }
 
 __global__ void k_attn_split_merge(const float* part, const float* sinks, const float* gate, int n_pos0, int n_head, int hd, int stride,
-                                   int n_swa, float* out_all) {
+                                   int n_swa, float* out_all, int chunk_cells) {
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int n_cells = n_pos0 + row;
     const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
-    const int c0 = lo / ATT_CH;
-    const int n_chunk = (n_cells - 1) / ATT_CH + 1;  // chunks c0 .. n_chunk - 1 hold the row's cells
+    const int c0 = lo / chunk_cells;
+    const int n_chunk = (n_cells - 1) / chunk_cells + 1;  // records c0 .. n_chunk - 1 hold the row's cells (`chunk_cells` cells each)
     const float* base = part + (size_t(row) * n_head + h) * size_t(stride);
     // the no-sink, no-cell case starts from the finite sentinel so every expf below is 0, not NaN
     float mx = sinks != nullptr ? sinks[h] : kNoCells;
@@ -6426,7 +6458,7 @@ int strata_hip_attention_sink(const float* q, const float* kc, const float* vc, 
 
 int strata_hip_attention_split(const float* q, const float* kc, const float* vc, const float* sinks, const float* gate, int n_pos0,
                                int n_head, int nkv, int hd, float* part, int stride, float* out, int rows, int n_swa, float attn_scale,
-                               int kmode, int vmode, const float* kscale, const float* vscale, int wmma_min_rows, void* stream) {
+                               int kmode, int vmode, const float* kscale, const float* vscale, int wmma_min_rows, int wmma_sub, void* stream) {
     STRATA_REQUIRE(q != nullptr && kc != nullptr && vc != nullptr && part != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_head) && val::positive(nkv), val::kPositive);
     STRATA_REQUIRE(n_head % nkv == 0, val::kShape);
@@ -6436,7 +6468,6 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
     // (or no matrix cores) takes the per-head kernel
     const bool packed_cache = kmode >= 10 || vmode >= 10;
     const int n_max = n_pos0 + rows - 1;
-    const int n_chunk_abs = (n_max + ATT_CH - 1) / ATT_CH;
     if (rows < 1) {
         return val::kPositive;
     }
@@ -6449,12 +6480,6 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
     if (hd > 256) {
         return val::kRange;
     }
-    if (n_chunk_abs < 1) {
-        return val::kShape;
-    }
-    if (n_chunk_abs * (hd + 2) > stride) {
-        return val::kStride;
-    }
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int G = n_head / nkv;
     static const bool wmma_ok = [] {
@@ -6466,11 +6491,22 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         return std::string(prop.gcnArchName).rfind("gfx12", 0) == 0 && std::getenv("STRATA_HIP_NO_WMMA_ATTN") == nullptr;
     }();
     // any group size up to 16 (a tile of `16 / G` rows fills `G * (16 / G)` of the 16 matrix rows; the rest are masked as the tail rows are)
-    if (wmma_ok && rows >= std::max(1, wmma_min_rows) && G >= 1 && G <= 16 && hd % 16 == 0 && hd <= 256) {
+    const bool use_wmma = wmma_ok && rows >= std::max(1, wmma_min_rows) && G >= 1 && G <= 16 && hd % 16 == 0 && hd <= 256;
+    // the matrix-core kernel on a prompt chunk sweeps `wmma_sub` 256-cell chunks per workgroup and writes one record per sweep
+    const int sub = use_wmma && rows >= 16 ? std::max(1, wmma_sub) : 1;
+    const int chunk_cells = ATT_CH * sub;
+    const int n_chunk_abs = (n_max + chunk_cells - 1) / chunk_cells;
+    if (n_chunk_abs < 1) {
+        return val::kShape;
+    }
+    if (n_chunk_abs * (hd + 2) > stride) {
+        return val::kStride;
+    }
+    if (use_wmma) {
         const int rt_rows = 16 / G;
         k_attn_wmma_part<<<dim3((rows + rt_rows * ATT_RB - 1) / (rt_rows * ATT_RB), n_chunk_abs, nkv), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
                                                                                          rt_rows, part, stride, n_swa, attn_scale,
-                                                                                         kmode, vmode, kscale, vscale);
+                                                                                         kmode, vmode, kscale, vscale, sub);
     } else if (!packed_cache && rows >= 8 && G >= 1 && G <= ATT_MAXQV && 256 % (hd / 4) == 0 && 256 / (hd / 4) >= 1) {
         const int rt_rows = ATT_MAXQV / G;
         k_attn_tile_part<<<dim3(nkv, n_chunk_abs, (rows + rt_rows - 1) / rt_rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
@@ -6479,7 +6515,7 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         k_attn_split_part<<<dim3(n_head, n_chunk_abs, rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, n_swa, attn_scale,
                                                                          kmode, vmode, kscale, vscale);
     }
-    k_attn_split_merge<<<dim3(n_head, rows), 128, 0, s>>>(part, sinks, gate, n_pos0, n_head, hd, stride, n_swa, out);
+    k_attn_split_merge<<<dim3(n_head, rows), 128, 0, s>>>(part, sinks, gate, n_pos0, n_head, hd, stride, n_swa, out, chunk_cells);
     return int(hipGetLastError());
 }
 

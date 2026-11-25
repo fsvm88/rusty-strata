@@ -701,8 +701,15 @@ impl<'a> HipQwen35<'a> {
         }
         let placed = planned.as_ref().map(expert_place::Account::new);
         let routes = RouteCounts::new(&hip, h.n_layer, ne)?;
+        // A folded Bonsai file runs on the int8 matrix cores already (not bit for bit with the CPU engine), so its attention takes the
+        // half-precision matrix-core kernel for decode and windows as well as prompt chunks, with one partial record per sweep of
+        // 2048 cells for a prompt chunk (the partials no longer grow by a float per cell: a 128k prompt keeps its 256-row chunks).
+        let bonsai_attn = hd.is_some() && hip.fast_matvec();
+        if bonsai_attn {
+            hip.set_attn_matrix_core_rows(1);
+        }
         let chunk = if exact {
-            Some(Chunk35::new(&hip, &shape, &h, grouped)?)
+            Some(Chunk35::new(&hip, &shape, &h, grouped, bonsai_attn)?)
         } else {
             None
         };
@@ -728,11 +735,6 @@ impl<'a> HipQwen35<'a> {
         } else {
             None
         };
-        if lane.is_some() {
-            // a folded Bonsai file runs on the int8 matrix cores already (not bit for bit with the CPU engine), so its attention takes the
-            // half-precision matrix-core kernel for decode and windows as well as prompt chunks
-            hip.set_attn_matrix_core_rows(1);
-        }
         let needs_q8 = output.as_ref().unwrap_or(&tok_embd).needs_q8_0_input()
             || layers.iter().any(|l| {
                 let mixer = match &l.mixer {
@@ -1817,6 +1819,8 @@ struct Chunk35 {
     cap: usize,
     /// See [`Chunk35::scores_stride`].
     stride: usize,
+    /// The scores stride of a prompt chunk (16 rows or more) in Bonsai attention mode.
+    stride_prompt: usize,
     tokens: Buffer,
     x: Buffer,
     cur: Buffer,
@@ -1869,11 +1873,21 @@ struct Chunk35 {
 impl Chunk35 {
     /// Floats per (row, head) of the attention `scores` scratch: the cells plus the room the split-KV kernel needs for its per-256-cell
     /// partials (`ceil(n / 256) * (hd + 2)` floats, about `n * 1.008 + 258`).
-    fn scores_stride(&self) -> usize {
-        self.stride
+    fn scores_stride(&self, rows: usize, bonsai: bool) -> usize {
+        if bonsai && rows >= 16 {
+            self.stride_prompt
+        } else {
+            self.stride
+        }
     }
 
-    fn new(hip: &Hip, s: &Shape35, hp: &Hp35, grouped: bool) -> Result<Self, HipError> {
+    fn new(
+        hip: &Hip,
+        s: &Shape35,
+        hp: &Hp35,
+        grouped: bool,
+        compact: bool,
+    ) -> Result<Self, HipError> {
         // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030), and a MoE model whose every matrix has a fast
         // kernel through the grouped expert launch (ADR 0034); otherwise the routed paths stay at 16
         let rows = if hp.dense || grouped {
@@ -1881,9 +1895,23 @@ impl Chunk35 {
         } else {
             CHUNK_ROWS
         };
+        // Decode and windows (fewer than 16 rows) need `ceil(n / 256)` partial records per (row, head), about a float per cell; a prompt
+        // chunk of a folded file (`compact`) sweeps 2048 cells per record, so it needs an eighth of that and keeps its full row count
+        // at any context.
         let stride = s.context + rows + s.context / 64 + 1024;
-        let per_row = stride * s.n_head * 4;
-        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, rows);
+        let stride_prompt = if compact {
+            (s.context.div_ceil(256 * 8) + 1) * (hp.head_dim + 2) + 4096
+        } else {
+            stride
+        };
+        let per_row = stride_prompt * s.n_head * 4;
+        let budget_mib = std::env::var("STRATA_HIP_SCORES_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(128);
+        let cap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
+        // the scratch holds the larger of a prompt chunk's partials and the 15 rows a window or decode step may take
+        let score_floats = (cap * stride_prompt).max(15.min(rows) * stride) * s.n_head;
         let f = |n: usize| f32_buffer(hip, n * cap);
         let ff = hp.n_ff_exp.max(hp.n_ff_shexp);
         let wide = s.q8_n.max(s.qdim * 2);
@@ -1905,8 +1933,9 @@ impl Chunk35 {
             vraw: f(s.kvdim)?,
             k: f(s.kvdim)?,
             att: f(s.qdim)?,
-            scores: f32_buffer(hip, cap * s.n_head * stride)?,
+            scores: f32_buffer(hip, score_floats)?,
             stride,
+            stride_prompt,
             qkv: f(s.conv_dim)?,
             z: f(s.vdim)?,
             beta_raw: f(s.n_v)?,
@@ -2053,7 +2082,7 @@ impl HipQwen35<'_> {
         // chunks) can take the matrix-core attention (`k_attn_wmma_part`, which reads f32, f16, q8_0 and q4_0 caches): decode at 8192
         // cells 43 -> 45 (f32), 37 -> 47 (q8_0 and q4_0), 42 -> 47 (f16) tok/s. The per-head split kernel is slower than the generic one
         // on this shape (24 heads over 4 KV heads, head size 256), so a stride too small for the partials stays the generic fallback.
-        let stride = c.scores_stride();
+        let stride = c.scores_stride(n, hip.attn_matrix_core_rows() == 1);
         let hd = hp.head_dim;
         for (il, layer) in self.layers.iter().enumerate() {
             let linear = matches!(layer.mixer, Mixer35::Linear(_));

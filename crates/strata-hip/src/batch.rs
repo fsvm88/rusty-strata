@@ -875,14 +875,8 @@ impl Hip {
                 "{n_head} heads over {nkv} kv heads"
             )));
         }
-        if rows == 0
-            || score_stride
-                .checked_add(1)
-                .is_none_or(|s| s < n_pos0 + rows)
-        {
-            return Err(HipError::Invalid(format!(
-                "score stride {score_stride} for {rows} rows from {n_pos0} cells"
-            )));
+        if rows == 0 {
+            return Err(HipError::Invalid("attention over no rows".into()));
         }
         let score_cells = rows
             .checked_mul(n_head)
@@ -917,12 +911,18 @@ impl Hip {
         };
         if win.is_none()
             && (packed_ok || (!kc.packed && !vc.packed))
-            && self.attn_split_ok(
+            && self.attn_split_ok_chunks(
                 n_pos0 + rows - 1,
                 n_pos0 + rows - 1,
                 hd,
                 score_stride,
                 min_cells,
+                // a prompt chunk on the matrix-core kernel writes one record per sweep of `attn_wmma_sub` chunks
+                if bonsai && rows >= 16 {
+                    256 * self.attn_wmma_sub()
+                } else {
+                    256
+                },
             )
         {
             return self.attention_split(
@@ -934,6 +934,15 @@ impl Hip {
                 out,
                 0.0,
             );
+        }
+        // the generic row kernel keeps one score per cell, so it needs the whole row in the stride (the split forms need only their records)
+        if score_stride
+            .checked_add(1)
+            .is_none_or(|s| s < n_pos0 + rows)
+        {
+            return Err(HipError::Invalid(format!(
+                "score stride {score_stride} for {rows} rows from {n_pos0} cells"
+            )));
         }
         let (kh, vh, ring, win_start) = match win {
             Some((k, v, r, w)) => (
