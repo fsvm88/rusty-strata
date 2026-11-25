@@ -14,7 +14,7 @@ const BLOCK: u32 = 32;
 const WIDTHS: [usize; 2] = [64, 96];
 
 fn hip() -> Option<Hip> {
-    if !Hip::is_available() || std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") {
+    if !Hip::is_available() {
         eprintln!("SKIP: no HIP device");
         return None;
     }
