@@ -74,6 +74,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to run the gated-delta-net convolution of a prompt chunk one row after another per channel block (the same arithmetic, fewer blocks); the row-parallel form is the default (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_MMQ128_WINDOWS",
+        default: "unset: verify windows keep Q8_1 activation blocks of 32 values",
+        doc: "Set to 1 to quantise the activations of the verify windows (2 to 8 rows) of the Ternary Bonsai HIP engine with one scale per 128 values instead of Q8_1 blocks of 32: the window kernel is about 8% faster and MTP chat 3-4%, but the window rounds its activations differently from the one-row decode, so the text can leave plain decoding earlier (S06-R001 holds only up to that rounding); off by default (ADR 0045).",
+    },
+    EnvVar {
         name: "STRATA_GDN_SPLIT",
         default: "unset: the delta rule of prompt chunks and verify windows on a folded Ternary Bonsai file splits each state row over four lanes",
         doc: "Set to 0 to run that delta rule with one thread per state row (the CPU engine's summation order); the default has four times the threads and a shorter chain per token and differs only in the order of the dot-product sums (ADR 0045).",

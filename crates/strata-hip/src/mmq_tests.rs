@@ -184,6 +184,93 @@ fn the_prompt_chunk_product_with_one_activation_scale_per_128_values_equals_a_sc
     }
 }
 
+// covers S17-R009: a verify window on the per-128 activation format, with the K loop split over workgroups
+#[test]
+fn the_few_token_per_128_product_with_split_k_equals_a_scalar_reference() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    hip.set_fast_matvec(true);
+    let mut r = Lcg(77);
+    for (kind, group, bytes) in [
+        (GgmlType::Pq2_0, 128usize, 34usize),
+        (GgmlType::Q2_0, 64, 18),
+    ] {
+        for (n_in, n_out, ntok) in [
+            (640usize, 64usize, 5usize),
+            (6144, 64, 3),
+            (6144, 128, 8),
+            (17408, 128, 7),
+            (1024, 64, 1),
+        ] {
+            let groups = n_in / group * n_out;
+            let mut w = Vec::with_capacity(groups * bytes);
+            for _ in 0..groups {
+                let d = ((r.next() & 0x8000) as u16) | (0x2c00 + (r.next() & 0x03ff) as u16);
+                w.extend_from_slice(&d.to_le_bytes());
+                for _ in 0..bytes - 2 {
+                    w.push((r.next() & 0xff) as u8);
+                }
+            }
+            let x: Vec<f32> = (0..n_in * ntok).map(|_| r.unit() * 3.0).collect();
+            // the activations quantised on the host the way the kernels do: per 128 values d = amax / 127, q = round(x / d), laid
+            // out as the device format (a float scale, 12 bytes of padding, 128 int8 quants)
+            let mut xq = Vec::with_capacity(ntok * n_in / 128 * 144);
+            let mut q = vec![0i64; n_in * ntok];
+            let mut da = vec![0f64; ntok * n_in / 128];
+            for t in 0..ntok {
+                for b in 0..n_in / 128 {
+                    let at = t * n_in + b * 128;
+                    let amax = x[at..at + 128].iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let d = amax / 127.0;
+                    da[t * (n_in / 128) + b] = f64::from(d);
+                    xq.extend_from_slice(&d.to_le_bytes());
+                    xq.extend_from_slice(&[0u8; 12]);
+                    for k in 0..128 {
+                        let v = if amax == 0.0 {
+                            0
+                        } else {
+                            (x[at + k] / d).round().clamp(-127.0, 127.0) as i64
+                        };
+                        q[at + k] = v;
+                        xq.push(v as i8 as u8);
+                    }
+                }
+            }
+            let wb = hip.buffer(&w).unwrap();
+            let xqb = hip.buffer(&xq).unwrap();
+            let y = f32_buffer(&hip, n_out * ntok).unwrap();
+            hip.mmq128_pre(kind, &wb, &xqb, &y, (n_in, n_out), ntok)
+                .unwrap();
+            let got = hip.download_f32(&y, n_out * ntok).unwrap();
+            let mut worst = 0f64;
+            let mut scale = 0f64;
+            for t in 0..ntok {
+                for row in 0..n_out {
+                    let mut sum = 0f64;
+                    for gi in 0..n_in / group {
+                        let gb = &w[(row * (n_in / group) + gi) * bytes..][..bytes];
+                        let dw = f64::from(half_to_f32(u16::from_le_bytes([gb[0], gb[1]])));
+                        let mut isum = 0i64;
+                        for j in 0..group {
+                            let code = i64::from((gb[2 + j / 4] >> (2 * (j % 4))) & 3) - 1;
+                            isum += code * q[t * n_in + gi * group + j];
+                        }
+                        sum += dw * da[t * (n_in / 128) + gi * group / 128] * isum as f64;
+                    }
+                    worst = worst.max((sum - f64::from(got[t * n_out + row])).abs());
+                    scale = scale.max(sum.abs());
+                }
+            }
+            assert!(
+                worst <= 2e-4 * scale.max(1.0),
+                "{kind:?} n_in {n_in} n_out {n_out} tokens {ntok}: worst {worst} against {scale}"
+            );
+        }
+    }
+}
+
 /// Timing only (run with `--ignored --nocapture`): the few-token int8 kernel on one FFN-sized PQ2_0 matrix in isolation, the
 /// achieved weight bandwidth against a device copy of the same bytes.
 #[test]
@@ -264,31 +351,18 @@ fn the_few_token_kernel_in_isolation_reads_weights_at() {
             );
         }
         {
-            // the per-128 activation-scale kernel at one token tile, quantisation included
+            // the per-128 activation-scale kernel at the same token count (activations already quantised: zeros here, timing only)
             let q = hip.alloc(ntok * (n_in / 128) * 144).unwrap();
-            let run = |m: &crate::Buffer| {
-                // SAFETY: the buffers hold the shapes checked by the wrapper's own requirements (n_in 5120, n_out 17408).
-                crate::check("mmq128 bench", unsafe {
-                    crate::ffi::strata_hip_mmq128(
-                        GgmlType::Pq2_0.id() as i32,
-                        m.ptr,
-                        xb.ptr.cast(),
-                        q.ptr,
-                        y.ptr.cast(),
-                        n_in as i32,
-                        n_out as i32,
-                        ntok as i32,
-                        hip.stream,
-                    )
-                })
-            };
             for _ in 0..3 {
-                run(&wb).unwrap();
+                hip.mmq128_pre(GgmlType::Pq2_0, &wb, &q, &y, (n_in, n_out), ntok)
+                    .unwrap();
             }
             hip.sync().unwrap();
             let t = std::time::Instant::now();
             for i in 0..n {
-                run(if i % 7 == 6 { &wb } else { &others[i % 7] }).unwrap();
+                let m = if i % 7 == 6 { &wb } else { &others[i % 7] };
+                hip.mmq128_pre(GgmlType::Pq2_0, m, &q, &y, (n_in, n_out), ntok)
+                    .unwrap();
             }
             hip.sync().unwrap();
             let us = t.elapsed().as_secs_f64() / n as f64 * 1e6;

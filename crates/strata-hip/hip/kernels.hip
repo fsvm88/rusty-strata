@@ -5247,13 +5247,14 @@ int strata_hip_silu_had_q8(const float* gate, const float* up, const float* sign
     return int(hipGetLastError());
 }
 
-int strata_hip_mmq128_pre(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream) {
+int strata_hip_mmq128_pre(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, float* partial,
+                          int split_max, void* stream) {
     STRATA_REQUIRE(weights != nullptr && x_q128 != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(ntok), val::kPositive);
     STRATA_REQUIRE(n_in % 128 == 0 && n_out % 64 == 0, val::kAlignment);
     STRATA_REQUIRE(ty == 42 || ty == 142, val::kKind);
     try {
-        strata::kernels::native_mmq128(ty, weights, x_q128, y, n_in, n_out, ntok, stream);
+        strata::kernels::native_mmq128(ty, weights, x_q128, y, n_in, n_out, ntok, stream, partial, split_max);
     } catch (...) {
         return int(hipErrorInvalidValue);
     }

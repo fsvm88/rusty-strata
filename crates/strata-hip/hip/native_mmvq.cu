@@ -3206,7 +3206,7 @@ __global__ void native_quantize_q8_128_kernel(const float* __restrict__ x, Q128B
 template<int GK, int NF, int WV>
 __launch_bounds__(WV * 32, 2)
 __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Block* __restrict__ X, float* __restrict__ Y,
-                                     int n_in, int n_out, int ntok) {
+                                     int n_in, int n_out, int ntok, int split) {
     constexpr int BB = GK == 128 ? 34 : 18;
     constexpr int GPS = 128 / GK;
     constexpr int NT = 16 * NF, NTH = WV * 32, ROWS = 16 * WV;   // WV waves of 16 weight rows each
@@ -3219,6 +3219,10 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
     // the token tiles that share a weight tile are adjacent in the grid, so they run together and read it from the cache once
     const int R0 = int(blockIdx.y) * ROWS, T0 = int(blockIdx.x) * NT;
     const int steps = n_in / 128, gpr = n_in / GK;
+    // split-K (few tokens): this workgroup takes steps kb0..kb1 and writes its own plane of `Y` (summed by the caller)
+    const int per = (steps + split - 1) / split;
+    const int kb0 = int(blockIdx.z) * per, kb1 = min(steps, kb0 + per);
+    Y += std::size_t(blockIdx.z) * std::size_t(ntok) * std::size_t(n_out);
     const int arow = R0 + 16 * wave + l16;
     float acc[NF][8];
 #pragma unroll
@@ -3262,14 +3266,17 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
         if (tid < NT) Ds[buf][tid] = st.d;
         if (tid < ROWS * GPS) Dw[buf][tid / GPS][tid % GPS] = st.dw;
     };
-    Step cur = load(0);
-    stage(cur, 0);
+    Step cur;
+    if (kb0 < kb1) {
+        cur = load(kb0);
+        stage(cur, 0);
+    }
     __syncthreads();
-    for (int kb = 0; kb < steps; ++kb) {
-        const int buf = kb & 1;
+    for (int kb = kb0; kb < kb1; ++kb) {
+        const int buf = (kb - kb0) & 1;
         // the next step's global loads are in flight during this step's products
         Step nxt;
-        if (kb + 1 < steps) nxt = load(kb + 1);
+        if (kb + 1 < kb1) nxt = load(kb + 1);
         v2i_t a[8];
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
@@ -3324,7 +3331,7 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
             }
         }
         }
-        if (kb + 1 < steps) stage(nxt, buf ^ 1);
+        if (kb + 1 < kb1) stage(nxt, buf ^ 1);
         __syncthreads();
         cur = nxt;
     }
@@ -3433,7 +3440,8 @@ void native_quantize_q8_128(const float* x, void* y, int n_in, int ntok, void* s
 }
 
 // [`native_mmq`] on activations quantised by [`native_quantize_q8_128`] (or by the fused launches' per-128 format).
-void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream) {
+void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream,
+                   float* partial, int split_max) {
     if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 64 != 0 || ntok <= 0)
         throw std::invalid_argument("native_mmq128: n_in must be a multiple of 128, n_out of 64");
     validate_pointer(weights);
@@ -3446,19 +3454,34 @@ void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, in
         return (n == 2 || n == 8) ? n : 4;
     }();
     const int nf = ntok <= 16 ? 1 : (ntok <= 32 ? 2 : nf_big);
-    const dim3 grid(unsigned((ntok + 16 * nf - 1) / (16 * nf)), unsigned(n_out / 64));
+    // few tokens, few waves: split the K loop over extra workgroups (a fixed-order sum of the partial planes follows)
+    int split = 1;
+    if (nf == 1 && partial != nullptr && split_max > 1) {
+        static const int target = [] {
+            const char* v = std::getenv("STRATA_MMQ_WAVES");
+            return v != nullptr ? std::atoi(v) : 1536;
+        }();
+        static const int min_steps = [] {
+            const char* v = std::getenv("STRATA_MMQ_MINSTEPS");
+            return v != nullptr ? std::atoi(v) : 6;
+        }();
+        split = std::min(split_max, std::max(1, target / std::max(n_out / 16, 1)));
+        split = std::min(split, std::max(1, (n_in / 128) / std::max(min_steps, 1)));
+    }
+    const dim3 grid(unsigned((ntok + 16 * nf - 1) / (16 * nf)), unsigned(n_out / 64), unsigned(split));
+    float* const out = split > 1 ? partial : y;
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const Q128Block*>(x_q128);
     const auto s = static_cast<cudaStream_t>(stream);
-#define STRATA_MMQ128(GKV, NFV) native_mmq128_kernel<GKV, NFV, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok)
+#define STRATA_MMQ128(GKV, NFV) native_mmq128_kernel<GKV, NFV, 4><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, NFV == 1 ? split : 1)
     static const bool wide = [] {
         const char* v = std::getenv("STRATA_MMQ128_WIDE");
         return v == nullptr || std::atoi(v) != 0;
     }();
     if (wide && nf == 4 && n_out % 128 == 0) {
         const dim3 g8(grid.x, unsigned(n_out / 128));
-        if (ty == 142) native_mmq128_kernel<128, 4, 8><<<g8, 256, 0, s>>>(w, x, y, n_in, n_out, ntok);
-        else native_mmq128_kernel<64, 4, 8><<<g8, 256, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        if (ty == 142) native_mmq128_kernel<128, 4, 8><<<g8, 256, 0, s>>>(w, x, y, n_in, n_out, ntok, 1);
+        else native_mmq128_kernel<64, 4, 8><<<g8, 256, 0, s>>>(w, x, y, n_in, n_out, ntok, 1);
         launch_check();
         return;
     }
@@ -3476,6 +3499,10 @@ void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, in
         throw std::invalid_argument("native_mmq128: unsupported type");
     }
 #undef STRATA_MMQ128
+        if (split > 1) {
+        const int total = ntok * n_out;
+        native_sum_planes_kernel<<<unsigned((total + 255) / 256), 256, 0, s>>>(partial, y, total, split);
+    }
     launch_check();
 }
 

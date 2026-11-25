@@ -1988,7 +1988,9 @@ impl HipQwen35<'_> {
             .lane
             .as_ref()
             .filter(|_| n <= 8 || (n > 16 && chunk_lane));
-        let q128 = n > 16 && chunk_lane;
+        // (a verify window of 2 to 8 rows takes it too only with `STRATA_MMQ128_WINDOWS=1`)
+        let q128 =
+            chunk_lane && (n > 16 || ((2..=8).contains(&n) && Hip::mmq128_windows_enabled()));
         if let Some(data) = self.embed_host {
             let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
             let mut rows = vec![0f32; n * s.e];

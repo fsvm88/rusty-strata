@@ -113,6 +113,31 @@ impl Hip {
         (n_in, n_out): (usize, usize),
         ntok: usize,
     ) -> Result<(), HipError> {
+        if ntok <= 16 && n_out < SPLIT_MAX_ROWS {
+            // few tokens: the K loop may split over workgroups, each writing a partial plane to the shared scratch
+            let mut g = self
+                .gemm
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Inner::ensure(&mut g.part, self, PART_BYTES)?;
+            let part = g.part.as_ref().expect("scratch just ensured");
+            return self.mmq128_pre_with(kind, weights, xq, y, (n_in, n_out), ntok, Some(part));
+        }
+        self.mmq128_pre_with(kind, weights, xq, y, (n_in, n_out), ntok, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mmq128_pre_with(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        xq: &Buffer,
+        y: &Buffer,
+        (n_in, n_out): (usize, usize),
+        ntok: usize,
+        part: Option<&Buffer>,
+    ) -> Result<(), HipError> {
         if !matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
             || !n_in.is_multiple_of(128)
             || !n_out.is_multiple_of(64)
@@ -141,6 +166,8 @@ impl Hip {
                 n_in as i32,
                 n_out as i32,
                 ntok as i32,
+                part.map_or(std::ptr::null_mut(), |p| p.ptr.cast()),
+                if part.is_some() { SPLIT_MAX as i32 } else { 1 },
                 self.stream,
             )
         })
@@ -151,6 +178,18 @@ impl Hip {
     pub(crate) fn mmq_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("STRATA_MMQ").is_none_or(|v| v != "0"))
+    }
+
+    /// Whether verify windows of 2 to 8 rows use one activation scale per 128 values too (default no; `STRATA_MMQ128_WINDOWS=1`
+    /// turns it on: about 3-4% more MTP chat throughput, but the window then rounds its activations differently from the one-row
+    /// decode, so the text can leave plain decoding's a few hundred tokens earlier than with Q8_1 windows).
+    #[must_use]
+    pub(crate) fn mmq128_windows_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            Self::mmq128_enabled()
+                && std::env::var_os("STRATA_MMQ128_WINDOWS").is_some_and(|v| v == "1")
+        })
     }
 
     /// Whether prompt chunks use one activation scale per 128 values (default yes; `STRATA_MMQ128=0` keeps Q8_1 blocks of 32).
