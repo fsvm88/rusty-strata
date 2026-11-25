@@ -3034,6 +3034,117 @@ void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, boo
     }
 }
 
+// Prompt-chunk matrix product on the ternary types with the gfx12 int8 matrix cores (`wmma_i32_16x16x16_iu8`): `y[t][r] = sum_k w[r][k] x[t][k]`
+// for `ntok` Q8_1 activation rows and `n_out` rows of Q2_0 (group 64) or PQ2_0 (group 128) weights, without dequantising the
+// weights to fp16. A workgroup of four waves owns 64 rows and 128 tokens: per 128 values of K it stages the tokens' Q8_1
+// quants and scales in LDS, each wave decodes its 16 rows' 2-bit codes straight into the A fragments (`code - 1`, the same
+// byte-permute table as the matvec) and runs 8 token tiles; the int32 result of every 32-value chunk is scaled by the
+// weight group scale and the activation block scale and accumulated in f32. Lane layout (gfx12 wave32): A row `lane % 16`,
+// K `8 (lane / 16) + i`; B column `lane % 16`, the same K; C column `lane % 16`, rows `8 (lane / 16) + i` (checked against
+// a scalar reference by `mmq_tests`). Requires `n_in % 128 == 0` and `n_out % 64 == 0`.
+typedef int v2i_t __attribute__((ext_vector_type(2)));
+typedef int v8i_t __attribute__((ext_vector_type(8)));
+
+template<int GK, int NF>
+__launch_bounds__(128, 2)
+__global__ void native_mmq_wmma_kernel(const uint8_t* __restrict__ W, const Q81Block* __restrict__ X, float* __restrict__ Y,
+                                       int n_in, int n_out, int ntok) {
+    constexpr int BB = GK == 128 ? 34 : 18;             // bytes per weight group
+    constexpr int GPS = 128 / GK;                        // weight groups per 128-value step
+    constexpr int NT = 16 * NF;                          // tokens per workgroup
+    __shared__ __align__(16) int8_t Bs[NT][144];
+    __shared__ float Ds[NT][4];
+    __shared__ float Dw[64][2];
+    const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
+    const int R0 = int(blockIdx.x) * 64, T0 = int(blockIdx.y) * NT;
+    const int steps = n_in / 128, gpr = n_in / GK;       // weight groups per row
+    const int xs = n_in / 32;                            // Q8_1 blocks per activation row
+    const int arow = R0 + 16 * wave + l16;
+    float acc[NF][8];
+#pragma unroll
+    for (int f = 0; f < NF; ++f)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[f][i] = 0.0f;
+    for (int kb = 0; kb < steps; ++kb) {
+        // the tokens' quants and scales: NT tokens x 4 blocks of 32 values, NT / 32 blocks per thread
+#pragma unroll
+        for (int q = 0; q < NT / 32; ++q) {
+            const int j = tid + 128 * q, t = j >> 2, c = j & 3;
+            int4 lo = make_int4(0, 0, 0, 0), hi = lo;
+            float d = 0.0f;
+            if (T0 + t < ntok) {
+                const Q81Block* b = X + std::size_t(T0 + t) * xs + kb * 4 + c;
+                const int* qi = reinterpret_cast<const int*>(b->qs);
+                lo = make_int4(qi[0], qi[1], qi[2], qi[3]);
+                hi = make_int4(qi[4], qi[5], qi[6], qi[7]);
+                d = __low2float(b->ds);
+            }
+            int4* dst = reinterpret_cast<int4*>(&Bs[t][c * 32]);
+            dst[0] = lo;
+            dst[1] = hi;
+            Ds[t][c] = d;
+        }
+        // the weight group scales of the 64 rows
+        if (tid < 64 * GPS) {
+            const int r = tid / GPS, g = tid % GPS;
+            float d = 0.0f;
+            if (R0 + r < n_out) {
+                const uint8_t* b = W + (std::size_t(R0 + r) * gpr + kb * GPS + g) * BB;
+                d = __half2float(*reinterpret_cast<const __half*>(b));
+            }
+            Dw[r][g] = d;
+        }
+        __syncthreads();
+        // this lane's A fragments: eight 16-value sub-steps of its row, 8 codes (16 bits) each
+        v2i_t a[8];
+        {
+            const uint8_t* rowp = W + (std::size_t(arow) * gpr + kb * GPS) * BB;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const int kk = ks * 16 + 8 * half;       // value offset in the 128-value step
+                const uint8_t* cp = rowp + (kk / GK) * BB + 2 + (kk % GK) / 4;
+                const int q = *reinterpret_cast<const uint16_t*>(cp);
+                const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
+                const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
+                a[ks] = v2i_t{int(__byte_perm(qe, qo, 0x5140)), int(__byte_perm(qe, qo, 0x7362))};
+            }
+        }
+#pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            // this lane's eight output rows' weight scales for the chunk, shared by the eight token tiles
+            float dwv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dwv[i] = Dw[16 * wave + 8 * half + i][(ch * 32) / GK];
+#pragma unroll
+            for (int f = 0; f < NF; ++f) {
+                const int tl = 16 * f + l16;
+                v8i_t c = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int h2 = 0; h2 < 2; ++h2) {
+                    const int ks = ch * 2 + h2;
+                    const v2i_t b = *reinterpret_cast<const v2i_t*>(&Bs[tl][ks * 16 + 8 * half]);
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a[ks], true, b, c, false);
+                }
+                const float da = Ds[tl][ch];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[f][i] = fmaf(float(c[i]), dwv[i] * da, acc[f][i]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int f = 0; f < NF; ++f) {
+        const int t = T0 + 16 * f + l16;
+        if (t < ntok) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = R0 + 16 * wave + 8 * half + i;
+                if (r < n_out) Y[std::size_t(t) * n_out + r] = acc[f][i];
+            }
+        }
+    }
+}
+
 // The Ternary Bonsai types through the generic traits kernels (one column or up to eight).
 template<typename F>
 void traits_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -3047,6 +3158,39 @@ void traits_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, in
     else launch_tuned1<F, F::TUNED1>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
     launch_check();
 }
+
+// The int8 matrix-core product of a prompt chunk: `ty` 42 (Q2_0) or 142 (PQ2_0) weights, `x_q8_1` the chunk's activation rows
+// quantised to Q8_1, `y[t * n_out + r]`. Needs `n_in % 128 == 0` and `n_out % 64 == 0`.
+void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 64 != 0 || ntok <= 0)
+        throw std::invalid_argument("native_mmq: n_in must be a multiple of 128, n_out of 64");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    static const int nf = [] {
+        const char* v = std::getenv("STRATA_MMQ_NF");
+        const int n = v != nullptr ? std::atoi(v) : 4;
+        return (n == 2 || n == 8) ? n : 4;
+    }();
+    const dim3 grid(unsigned(n_out / 64), unsigned((ntok + 16 * nf - 1) / (16 * nf)));
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ty == 142) {
+        if (nf == 2) native_mmq_wmma_kernel<128, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        else if (nf == 4) native_mmq_wmma_kernel<128, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        else native_mmq_wmma_kernel<128, 8><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+    } else if (ty == 42) {
+        if (nf == 2) native_mmq_wmma_kernel<64, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        else if (nf == 4) native_mmq_wmma_kernel<64, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        else native_mmq_wmma_kernel<64, 8><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+    } else {
+        throw std::invalid_argument("native_mmq: unsupported type");
+    }
+    launch_check();
+}
+
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {

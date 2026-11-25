@@ -54,6 +54,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to keep PTQ1_0 matrices in the file's 1.75-bit layout on the device. The default repacks them at load (the same trits and scales, about 21% more video memory per matrix) because the 2-bit layout decodes faster (ADR 0045); the token embedding is never repacked.",
     },
     EnvVar {
+        name: "STRATA_MMQ",
+        default: "unset: prompt chunks on Q2_0 and PQ2_0 weights run on the int8 matrix cores",
+        doc: "Set to 0 to send prompt chunks of Ternary Bonsai Q2_0/PQ2_0 weights (and PTQ1_0 repacked to PQ2_0) through the fp16 dequantise-and-GEMM path instead of the int8 WMMA kernel that multiplies the quantised weights directly (ADR 0045). The int8 path quantises the activations to Q8_1, like the decode kernels.",
+    },
+    EnvVar {
         name: "STRATA_BONSAI_LANE",
         default: "unset: a Hadamard-folded dense qwen35 (Ternary Bonsai) on the HIP engine runs windows of up to eight rows on the fused decode lane",
         doc: "Set to 0 to turn off the Ternary Bonsai decode lane on the HIP engine (norm, residual add, Hadamard transform and Q8_1 quantisation in one launch feeding every matrix through the pre-quantised native matvec) and run the unfused path, the reference the lane is checked against (ADR 0045). The one-column launch layout of the Bonsai types is `STRATA_MMVQ1=NW,ROWS` (NW 1, 2 or 4; ROWS 1, 2, 4 or 8; read by the HIP kernels) and `STRATA_Q20_MULTI1=0` restores the older Q2_0 single-column kernel.",

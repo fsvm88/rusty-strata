@@ -31,6 +31,8 @@ struct Inner {
     handle: usize,
     w: Option<Buffer>,
     x: Option<Buffer>,
+    /// The Q8_1 rows of the int8 matrix-core path ([`Hip::mmq_f32`]).
+    q: Option<Buffer>,
 }
 
 impl Inner {
@@ -61,6 +63,52 @@ impl Hip {
     pub fn gemm_kind_supported(kind: GgmlType) -> bool {
         // SAFETY: a pure capability query.
         unsafe { ffi::strata_hip_dequant_supported(kind.id() as i32) != 0 }
+    }
+
+    /// Whether the int8 matrix-core path for the ternary types is on (default yes; `STRATA_MMQ=0` keeps the fp16 GEMM).
+    #[must_use]
+    pub(crate) fn mmq_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("STRATA_MMQ").is_none_or(|v| v != "0"))
+    }
+
+    /// `y[t * n_out + r] = sum_k W[r][k] * x[t * n_in + k]` for `ntok` f32 rows through the int8 matrix cores: the rows are
+    /// quantised to Q8_1 into a shared scratch (stream order serialises its use), then multiplied with the Q2_0 or PQ2_0
+    /// weights without dequantising them ([`Self::mmq_rows`]).
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for a kind or shape the path does not take; [`HipError::Invalid`] for a short buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmq_f32(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        n_in: usize,
+        n_out: usize,
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        if !Self::mmq_enabled() || !self.fast_matvec() {
+            return Err(HipError::Unsupported(
+                "the int8 matrix-core path is off".into(),
+            ));
+        }
+        if !crate::f32_fits(0, n_in.saturating_mul(ntok), x.bytes) {
+            return Err(HipError::Invalid(
+                "mmq: the activation buffer is too small".into(),
+            ));
+        }
+        let need = Self::q8_1_rows_bytes(n_in, ntok);
+        let mut g = self
+            .gemm
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Inner::ensure(&mut g.q, self, need)?;
+        let q = g.q.as_ref().expect("scratch just ensured");
+        self.quantize_q8_1(x, q, n_in, ntok)?;
+        self.mmq_rows(kind, weights, q, y, (n_in, n_out), ntok)
     }
 
     /// Whether the prefill GEMM is available on this device (rocBLAS opens and the build has the HIP backend).

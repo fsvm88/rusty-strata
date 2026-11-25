@@ -1,0 +1,100 @@
+//! The int8 matrix-core prompt-chunk product (`native_mmq_wmma_kernel`) against a scalar reference on random Q2_0 and PQ2_0
+//! weights and random Q8_1 rows, with token counts that are not a multiple of the 128-token tile.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use strata_gguf::GgmlType;
+
+use crate::{Hip, f32_buffer, f32_buffer_of};
+
+struct Lcg(u32);
+impl Lcg {
+    fn next(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.0 >> 8
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+fn half_to_f32(h: u16) -> f32 {
+    let (s, e, m) = (
+        (h >> 15) & 1,
+        i32::from((h >> 10) & 31),
+        f32::from(h & 1023),
+    );
+    let v = if e == 0 {
+        m * 2f32.powi(-24)
+    } else {
+        (1.0 + m / 1024.0) * 2f32.powi(e - 15)
+    };
+    if s == 1 { -v } else { v }
+}
+
+// covers S17-R009
+#[test]
+fn the_int8_matrix_core_product_equals_a_scalar_reference() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let mut r = Lcg(99);
+    for (kind, group, bytes) in [
+        (GgmlType::Pq2_0, 128usize, 34usize),
+        (GgmlType::Q2_0, 64, 18),
+    ] {
+        for (n_in, n_out, ntok) in [(256usize, 64usize, 5usize), (384, 128, 130), (640, 64, 257)] {
+            // weights: a finite f16 scale (small exponent, either sign) then random 2-bit codes
+            let groups = n_in / group * n_out;
+            let mut w = Vec::with_capacity(groups * bytes);
+            for _ in 0..groups {
+                let d = ((r.next() & 0x8000) as u16) | (0x2c00 + (r.next() & 0x03ff) as u16);
+                w.extend_from_slice(&d.to_le_bytes());
+                for _ in 0..bytes - 2 {
+                    w.push((r.next() & 0xff) as u8);
+                }
+            }
+            let x: Vec<f32> = (0..n_in * ntok).map(|_| r.unit() * 3.0).collect();
+            let wb = hip.buffer(&w).unwrap();
+            let xb = f32_buffer_of(&hip, &x).unwrap();
+            let xq = hip.alloc(Hip::q8_1_rows_bytes(n_in, ntok)).unwrap();
+            hip.quantize_q8_1(&xb, &xq, n_in, ntok).unwrap();
+            let y = f32_buffer(&hip, n_out * ntok).unwrap();
+            hip.mmq_rows(kind, &wb, &xq, &y, (n_in, n_out), ntok)
+                .unwrap();
+            let got = hip.download_f32(&y, n_out * ntok).unwrap();
+            // reference from the very Q8_1 bytes the kernel read
+            let q = hip.download(&xq, Hip::q8_1_rows_bytes(n_in, ntok)).unwrap();
+            let per_row = n_in / 32;
+            let mut worst = 0f64;
+            let mut scale = 0f64;
+            for t in 0..ntok {
+                for row in 0..n_out {
+                    let mut sum = 0f64;
+                    for b in 0..per_row {
+                        let blk = &q[(t * per_row + b) * 36..][..36];
+                        let da = f64::from(half_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+                        let mut isum = 0i64;
+                        for k in 0..32 {
+                            let e = b * 32 + k;
+                            let g = row * (n_in / group) + e / group;
+                            let gb = &w[g * bytes..][..bytes];
+                            let j = e % group;
+                            let code = i64::from((gb[2 + j / 4] >> (2 * (j % 4))) & 3) - 1;
+                            isum += code * i64::from(blk[4 + k] as i8);
+                        }
+                        let gb = &w[(row * (n_in / group) + b * 32 / group) * bytes..][..2];
+                        let dw = f64::from(half_to_f32(u16::from_le_bytes([gb[0], gb[1]])));
+                        sum += dw * da * isum as f64;
+                    }
+                    worst = worst.max((sum - f64::from(got[t * n_out + row])).abs());
+                    scale = scale.max(sum.abs());
+                }
+            }
+            assert!(
+                worst <= 1e-4 * scale.max(1.0),
+                "{kind:?} n_in {n_in} n_out {n_out} tokens {ntok}: worst {worst} against {scale}"
+            );
+        }
+    }
+}

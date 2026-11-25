@@ -348,6 +348,55 @@ impl Hip {
         }
     }
 
+    /// The prompt-chunk product on Ternary Bonsai weights with the int8 matrix cores: `y[t * n_out + r]` for the `ntok` Q8_1 rows
+    /// of `xq` ([`Self::quantize_q8_1`]) and `n_out` rows of `Q2_0` or `PQ2_0` `weights`. `n_in` must be a multiple of 128 and `n_out`
+    /// of 64.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for another kind or shape; [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a
+    /// launch failure.
+    pub(crate) fn mmq_rows(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        xq: &Buffer,
+        y: &Buffer,
+        (n_in, n_out): (usize, usize),
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        if !matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
+            || !n_in.is_multiple_of(128)
+            || !n_out.is_multiple_of(64)
+            || ntok == 0
+        {
+            return Err(HipError::Unsupported(
+                "the int8 matrix-core path takes Q2_0 or PQ2_0 with n_in % 128 == 0 and n_out % 64 == 0".into(),
+            ));
+        }
+        let w_need = crate::mat::Mat::row_bytes_checked(kind, n_in)?
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmq weight size overflows".into()))?;
+        if weights.bytes < w_need
+            || xq.bytes < Self::q8_1_rows_bytes(n_in, ntok)
+            || !crate::f32_fits(0, n_out * ntok, y.bytes)
+        {
+            return Err(HipError::Invalid("mmq: a buffer is too small".into()));
+        }
+        // SAFETY: the buffers hold the shapes checked above.
+        check("mmq", unsafe {
+            ffi::strata_hip_mmq(
+                kind.id() as i32,
+                weights.ptr,
+                xq.ptr,
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                ntok as i32,
+                self.stream,
+            )
+        })
+    }
+
     fn had_q8_check(
         width: usize,
         block: usize,

@@ -1760,6 +1760,15 @@ impl Mat {
             // fast mode: up to eight rows per native launch (ADR 0029), or for a big batch the fp16 GEMM (ADR 0030). A fast
             // matrix is a plain one-expert tensor, so any expert ids a dense layer passes are all 0 and the rows read the
             // same weights
+            // the ternary types multiply the quantised weights directly on the int8 matrix cores; the rest dequantise to fp16
+            if ntok >= crate::gemm::MIN_ROWS
+                && matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Q2_0)
+                && hip
+                    .mmq_f32(self.kind, &self.buf, x, y, self.cols, self.rows, ntok)
+                    .is_ok()
+            {
+                return Ok(());
+            }
             if ntok >= crate::gemm::MIN_ROWS
                 && hip
                     .gemm_f16(self.kind, &self.buf, 0, x, y, self.cols, self.rows, ntok)

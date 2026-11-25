@@ -676,6 +676,16 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_mmq(
+        ty: c_int,
+        weights: *const c_void,
+        x_q8_1: *const c_void,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        ntok: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_rms_norm_rows(
         x: *const f32,
         w: *const f32,

@@ -50,6 +50,10 @@ void native_had_quantize_q8_1(const float* x, const float* signs, int width, int
 void native_silu_had_quantize_q8_1(const float* gate, const float* up, const float* signs, int width, int block, void* y,
                                    int rows, void* stream);
 
+// The prompt-chunk product on the ternary types with the int8 matrix cores (Q2_0 = type 42, PQ2_0 = 142): `y[t * n_out + r]` for
+// `ntok` Q8_1 activation rows; `n_in % 128 == 0` and `n_out % 64 == 0`.
+void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream);
+
 void native_silu_mul_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream);
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);

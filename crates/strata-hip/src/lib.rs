@@ -5738,6 +5738,9 @@ pub fn f32_buffer_of(hip: &Hip, data: &[f32]) -> Result<Buffer, HipError> {
 mod hadamard_tests;
 
 #[cfg(test)]
+mod mmq_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
