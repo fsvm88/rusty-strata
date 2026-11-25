@@ -3038,12 +3038,8 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
                 }
 #pragma unroll
                 for (int b = 0; b < ATT_RB; ++b) {
-                    half8_t a;
-                    const _Float16* qpp = qh + (b * 16 + l16) * 264 + ks * 16 + khalf * 8;
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        a[i] = qpp[i];
-                    }
+                    // one 16-byte shared-memory read (the row pitch 264 halves and the offsets are multiples of 8 halves)
+                    const half8_t a = *reinterpret_cast<const half8_t*>(qh + (b * 16 + l16) * 264 + ks * 16 + khalf * 8);
                     acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, kb, acc[b]);
                 }
             }
@@ -3142,12 +3138,7 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
                     }
 #pragma unroll
                     for (int b = 0; b < ATT_RB; ++b) {
-                        half8_t a;
-                        const _Float16* pp = ph + (b * 16 + l16) * 264 + ks * 16 + khalf * 8;
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            a[i] = pp[i];
-                        }
+                        const half8_t a = *reinterpret_cast<const half8_t*>(ph + (b * 16 + l16) * 264 + ks * 16 + khalf * 8);
                         vacc[u][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, vb, vacc[u][b]);
                     }
                 }
