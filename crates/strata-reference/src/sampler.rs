@@ -161,8 +161,16 @@ fn penalised_logits<'a>(
     params: &'a SamplerParams,
 ) -> impl Fn(usize) -> f32 + 'a {
     let n = logits.len();
-    // penalty window: the tail of `history`, counted per token id
-    let hlen = (params.penalty_last_n.max(0) as usize).min(history.len());
+    // penalty window: the tail of `history`, counted per token id. Neutral penalties (repeat 1, frequency 0, presence 0)
+    // leave every logit as it is (`penalise` returns `logit * 1`, `logit / 1` and `- 0`), so the window is skipped: the
+    // lookup is a binary search per vocabulary entry and per token, milliseconds on a 248k vocabulary.
+    let neutral =
+        params.penalty_repeat == 1.0 && params.penalty_freq == 0.0 && params.penalty_present == 0.0;
+    let hlen = if neutral {
+        0
+    } else {
+        (params.penalty_last_n.max(0) as usize).min(history.len())
+    };
     let mut window: Vec<u32> = history[history.len() - hlen..]
         .iter()
         .filter(|&&t| t >= 0 && (t as usize) < n)
