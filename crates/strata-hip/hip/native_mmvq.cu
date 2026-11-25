@@ -3146,6 +3146,119 @@ __global__ void native_mmq_wmma_kernel(const uint8_t* __restrict__ W, const Q81B
     }
 }
 
+// Prompt chunks: activations quantised with ONE scale per 128 values (the CPU engine's Q8_K does the same at 256), so the four
+// 32-value chunks of a step chain into a single int32 accumulation and each accumulator is scaled once per step instead of
+// four times (the scaling cost about four times the matrix products in the Q8_1 kernel). Row layout per 128 values: a float
+// scale, 12 bytes of padding (the quants are 16-byte aligned), 128 int8 quants.
+struct Q128Block {
+    float d;
+    int pad[3];
+    int8_t qs[128];
+};
+static_assert(sizeof(Q128Block) == 144 && offsetof(Q128Block, qs) == 16);
+
+__launch_bounds__(128, 4)
+__global__ void native_quantize_q8_128_kernel(const float* __restrict__ x, Q128Block* __restrict__ y, int n_in) {
+    __shared__ float wmax[4];
+    const int t = int(blockIdx.y), b = int(blockIdx.x), i = int(threadIdx.x);
+    const float v = x[std::size_t(t) * n_in + std::size_t(b) * 128 + i];
+    float amax = warp_max(fabsf(v));
+    if ((i & 31) == 0) wmax[i >> 5] = amax;
+    __syncthreads();
+    amax = fmaxf(fmaxf(wmax[0], wmax[1]), fmaxf(wmax[2], wmax[3]));
+    const float d = q8_1_finite(amax / 127.0f);
+    Q128Block* o = y + std::size_t(t) * (n_in / 128) + b;
+    o->qs[i] = q8_1_quant(v, d, amax);
+    if (i == 0) o->d = d;
+}
+
+template<int GK, int NF>
+__launch_bounds__(128, 2)
+__global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Block* __restrict__ X, float* __restrict__ Y,
+                                     int n_in, int n_out, int ntok) {
+    constexpr int BB = GK == 128 ? 34 : 18;
+    constexpr int GPS = 128 / GK;
+    constexpr int NT = 16 * NF;
+    __shared__ __align__(16) int8_t Bs[NT][144];
+    __shared__ float Ds[NT];
+    __shared__ float Dw[64][2];
+    const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
+    const int R0 = int(blockIdx.x) * 64, T0 = int(blockIdx.y) * NT;
+    const int steps = n_in / 128, gpr = n_in / GK;
+    const int arow = R0 + 16 * wave + l16;
+    float acc[NF][8];
+#pragma unroll
+    for (int f = 0; f < NF; ++f)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[f][i] = 0.0f;
+    for (int kb = 0; kb < steps; ++kb) {
+        // each token's 128 quants (eight 16-byte pieces) and its one scale
+        for (int j = tid; j < NT * 8; j += 128) {
+            const int t = j >> 3, c = j & 7;
+            int4 v = make_int4(0, 0, 0, 0);
+            if (T0 + t < ntok) {
+                v = *reinterpret_cast<const int4*>(X[std::size_t(T0 + t) * steps + kb].qs + 16 * c);
+            }
+            *reinterpret_cast<int4*>(&Bs[t][16 * c]) = v;
+        }
+        if (tid < NT) Ds[tid] = T0 + tid < ntok ? X[std::size_t(T0 + tid) * steps + kb].d : 0.0f;
+        if (tid < 64 * GPS) {
+            const int r = tid / GPS, g = tid % GPS;
+            float d = 0.0f;
+            if (R0 + r < n_out)
+                d = __half2float(*reinterpret_cast<const __half*>(W + (std::size_t(R0 + r) * gpr + kb * GPS + g) * BB));
+            Dw[r][g] = d;
+        }
+        __syncthreads();
+        v2i_t a[8];
+        {
+            const uint8_t* rowp = W + (std::size_t(arow) * gpr + kb * GPS) * BB;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const int kk = ks * 16 + 8 * half;
+                const uint8_t* cp = rowp + (kk / GK) * BB + 2 + (kk % GK) / 4;
+                const int q = *reinterpret_cast<const uint16_t*>(cp);
+                const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
+                const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
+                a[ks] = v2i_t{int(__byte_perm(qe, qo, 0x5140)), int(__byte_perm(qe, qo, 0x7362))};
+            }
+        }
+        // one accumulation per weight group (128 values for PQ2_0, 64 for Q2_0), scaled once
+#pragma unroll
+        for (int g = 0; g < GPS; ++g) {
+            float dwv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dwv[i] = Dw[16 * wave + 8 * half + i][g];
+#pragma unroll
+            for (int f = 0; f < NF; ++f) {
+                const int tl = 16 * f + l16;
+                v8i_t c = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int h2 = 0; h2 < 8 / GPS; ++h2) {
+                    const int ks = g * (8 / GPS) + h2;
+                    const v2i_t b = *reinterpret_cast<const v2i_t*>(&Bs[tl][ks * 16 + 8 * half]);
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a[ks], true, b, c, false);
+                }
+                const float da = Ds[tl];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[f][i] = fmaf(float(c[i]), dwv[i] * da, acc[f][i]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int f = 0; f < NF; ++f) {
+        const int t = T0 + 16 * f + l16;
+        if (t < ntok) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = R0 + 16 * wave + 8 * half + i;
+                if (r < n_out) Y[std::size_t(t) * n_out + r] = acc[f][i];
+            }
+        }
+    }
+}
+
 // The Ternary Bonsai types through the generic traits kernels (one column or up to eight).
 template<typename F>
 void traits_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -3193,6 +3306,55 @@ void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n
     } else {
         throw std::invalid_argument("native_mmq: unsupported type");
     }
+    launch_check();
+}
+
+
+// The activation rows of a prompt chunk with one scale per 128 values (`ntok` rows of `n_in`; `y` holds
+// `ntok * n_in / 128` blocks of 144 bytes), for [`native_mmq128`].
+void native_quantize_q8_128(const float* x, void* y, int n_in, int ntok, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || ntok <= 0) throw std::invalid_argument("native_quantize_q8_128: bad shape");
+    validate_pointer(x);
+    validate_pointer(y);
+    validate_stream(stream);
+    native_quantize_q8_128_kernel<<<dim3(unsigned(n_in / 128), unsigned(ntok)), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        x, static_cast<Q128Block*>(y), n_in);
+    launch_check();
+}
+
+// [`native_mmq`] on activations quantised by [`native_quantize_q8_128`].
+void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 64 != 0 || ntok <= 0)
+        throw std::invalid_argument("native_mmq128: n_in must be a multiple of 128, n_out of 64");
+    validate_pointer(weights);
+    validate_pointer(x_q128);
+    validate_pointer(y);
+    validate_stream(stream);
+    static const int nf_big = [] {
+        const char* v = std::getenv("STRATA_MMQ128_NF");
+        const int n = v != nullptr ? std::atoi(v) : 4;
+        return (n == 2 || n == 8) ? n : 4;
+    }();
+    const int nf = ntok <= 16 ? 1 : (ntok <= 32 ? 2 : nf_big);
+    const dim3 grid(unsigned(n_out / 64), unsigned((ntok + 16 * nf - 1) / (16 * nf)));
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q128Block*>(x_q128);
+    const auto s = static_cast<cudaStream_t>(stream);
+#define STRATA_MMQ128(GKV, NFV) native_mmq128_kernel<GKV, NFV><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok)
+    if (ty == 142) {
+        if (nf == 1) STRATA_MMQ128(128, 1);
+        else if (nf == 2) STRATA_MMQ128(128, 2);
+        else if (nf == 8) STRATA_MMQ128(128, 8);
+        else STRATA_MMQ128(128, 4);
+    } else if (ty == 42) {
+        if (nf == 1) STRATA_MMQ128(64, 1);
+        else if (nf == 2) STRATA_MMQ128(64, 2);
+        else if (nf == 8) STRATA_MMQ128(64, 8);
+        else STRATA_MMQ128(64, 4);
+    } else {
+        throw std::invalid_argument("native_mmq128: unsupported type");
+    }
+#undef STRATA_MMQ128
     launch_check();
 }
 

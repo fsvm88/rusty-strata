@@ -5247,6 +5247,21 @@ int strata_hip_silu_had_q8(const float* gate, const float* up, const float* sign
     return int(hipGetLastError());
 }
 
+int strata_hip_mmq128(int ty, const void* weights, const float* x, void* scratch, float* y, int n_in, int n_out, int ntok,
+                      void* stream) {
+    STRATA_REQUIRE(weights != nullptr && x != nullptr && scratch != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(ntok), val::kPositive);
+    STRATA_REQUIRE(n_in % 128 == 0 && n_out % 64 == 0, val::kAlignment);
+    STRATA_REQUIRE(ty == 42 || ty == 142, val::kKind);
+    try {
+        strata::kernels::native_quantize_q8_128(x, scratch, n_in, ntok, stream);
+        strata::kernels::native_mmq128(ty, weights, scratch, y, n_in, n_out, ntok, stream);
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
 int strata_hip_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream) {
     STRATA_REQUIRE(weights != nullptr && x_q8_1 != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(ntok), val::kPositive);
@@ -6843,6 +6858,84 @@ int strata_hip_gdn_delta_rows(float* state, const float* conv, int q_off, int k_
     }
     k_gdn_delta_rows<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
                                                                              g, beta, out, n_v, n_k, hd, rows);
+    return int(hipGetLastError());
+}
+
+// The delta rule of `k_gdn_delta_rows_regs` with every state row split over four lanes (32 columns each): 512 threads per head
+// instead of 128, partial dot products combined by two shuffles. The summation order differs from the CPU engine's (so this
+// is the fast path only), the other arithmetic is the same; `snap`, when not null, receives the state before every row.
+__launch_bounds__(512, 1)
+__global__ void k_gdn_delta_rows_x4(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
+                                    const float* beta, float* out, int n_v, int n_k, int rows, float* snap) {
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    const int j = t >> 2, p = t & 3;                      // state row, quarter of its columns
+    float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128 + size_t(p) * 32;
+    const int kh = h % n_k;
+    __shared__ float ks[2][128], qs[2][128];
+    float row[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) row[i] = srow[i];
+    for (int r = 0; r < rows; ++r) {
+        if (snap != nullptr) {
+            float* sp = snap + size_t(r) * size_t(n_v) * 128 * 128 + size_t(h) * 128 * 128 + size_t(j) * 128 + size_t(p) * 32;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) sp[i] = row[i];
+        }
+        const float* cr = conv + size_t(r) * size_t(stride);
+        if (t < 128) {
+            ks[r & 1][t] = cr[k_off + size_t(kh) * 128 + t];
+        } else if (t < 256) {
+            qs[r & 1][t - 128] = cr[q_off + size_t(kh) * 128 + (t - 128)];
+        }
+        __syncthreads();
+        const float* kk = ks[r & 1] + p * 32;
+        const float* qq = qs[r & 1] + p * 32;
+        const float decay = expf_libm(g[size_t(r) * size_t(n_v) + h]);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; i += 4) {
+            row[i] = fmul(row[i], decay);
+            row[i + 1] = fmul(row[i + 1], decay);
+            row[i + 2] = fmul(row[i + 2], decay);
+            row[i + 3] = fmul(row[i + 3], decay);
+            a0 = fmaf(row[i], kk[i], a0);
+            a1 = fmaf(row[i + 1], kk[i + 1], a1);
+            a2 = fmaf(row[i + 2], kk[i + 2], a2);
+            a3 = fmaf(row[i + 3], kk[i + 3], a3);
+        }
+        float sk = (a0 + a1) + (a2 + a3);
+        sk += __shfl_xor(sk, 1, 32);
+        sk += __shfl_xor(sk, 2, 32);
+        const float d = fmul(fadd(cr[v_off + size_t(h) * 128 + size_t(j)], -sk), beta[size_t(r) * size_t(n_v) + h]);
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; i += 4) {
+            row[i] = fadd(row[i], fmul(kk[i], d));
+            row[i + 1] = fadd(row[i + 1], fmul(kk[i + 1], d));
+            row[i + 2] = fadd(row[i + 2], fmul(kk[i + 2], d));
+            row[i + 3] = fadd(row[i + 3], fmul(kk[i + 3], d));
+            b0 = fmaf(row[i], qq[i], b0);
+            b1 = fmaf(row[i + 1], qq[i + 1], b1);
+            b2 = fmaf(row[i + 2], qq[i + 2], b2);
+            b3 = fmaf(row[i + 3], qq[i + 3], b3);
+        }
+        float ov = (b0 + b1) + (b2 + b3);
+        ov += __shfl_xor(ov, 1, 32);
+        ov += __shfl_xor(ov, 2, 32);
+        if (p == 0) out[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = ov;
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) srow[i] = row[i];
+}
+
+int strata_hip_gdn_delta_rows_x4(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
+                                 const float* beta, float* out, int n_v, int n_k, int rows, float* snap, void* stream) {
+    STRATA_REQUIRE(state != nullptr && conv != nullptr && g != nullptr && beta != nullptr && out != nullptr, val::kNull);
+    STRATA_REQUIRE(val::non_negative(q_off) && val::non_negative(k_off) && val::non_negative(v_off), val::kNonNegative);
+    STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k) && val::positive(rows), val::kPositive);
+    k_gdn_delta_rows_x4<<<n_v, 512, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g, beta,
+                                                                              out, n_v, n_k, rows, snap);
     return int(hipGetLastError());
 }
 

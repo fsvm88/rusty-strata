@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use strata_gguf::GgmlType;
 
-use crate::{Buffer, Hip, HipError, ffi};
+use crate::{Buffer, Hip, HipError, check, ffi};
 
 /// The largest matrix (in values) the GEMM path dequantises into its scratch: 96 Mi values, 192 MiB of fp16 (a 27B dense
 /// model's FFN matrices are 89 Mi values).
@@ -72,6 +72,13 @@ impl Hip {
         *ON.get_or_init(|| std::env::var_os("STRATA_MMQ").is_none_or(|v| v != "0"))
     }
 
+    /// Whether prompt chunks use one activation scale per 128 values (default yes; `STRATA_MMQ128=0` keeps Q8_1 blocks of 32).
+    #[must_use]
+    pub(crate) fn mmq128_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("STRATA_MMQ128").is_none_or(|v| v != "0"))
+    }
+
     /// `y[t * n_out + r] = sum_k W[r][k] * x[t * n_in + k]` for `ntok` f32 rows through the int8 matrix cores: the rows are
     /// quantised to Q8_1 into a shared scratch (stream order serialises its use), then multiplied with the Q2_0 or PQ2_0
     /// weights without dequantising them ([`Self::mmq_rows`]).
@@ -99,12 +106,42 @@ impl Hip {
                 "mmq: the activation buffer is too small".into(),
             ));
         }
-        let need = Self::q8_1_rows_bytes(n_in, ntok);
         let mut g = self
             .gemm
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ntok > 16
+            && matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
+            && n_in.is_multiple_of(128)
+            && n_out.is_multiple_of(64)
+            && Self::mmq128_enabled()
+        {
+            // a prompt chunk: one activation scale per 128 values, one scaling per accumulator per step
+            let need = ntok * (n_in / 128) * 144;
+            Inner::ensure(&mut g.q, self, need)?;
+            let q = g.q.as_ref().expect("scratch just ensured");
+            if y.bytes < n_out * ntok * 4
+                || weights.bytes < crate::mat::Mat::row_bytes_checked(kind, n_in)? * n_out
+            {
+                return Err(HipError::Invalid("mmq128: a buffer is too small".into()));
+            }
+            // SAFETY: the activation, scratch, weight and output buffers hold the shapes checked above.
+            return check("mmq128", unsafe {
+                ffi::strata_hip_mmq128(
+                    kind.id() as i32,
+                    weights.ptr,
+                    x.ptr.cast(),
+                    q.ptr,
+                    y.ptr.cast(),
+                    n_in as i32,
+                    n_out as i32,
+                    ntok as i32,
+                    self.stream,
+                )
+            });
+        }
+        let need = Self::q8_1_rows_bytes(n_in, ntok);
         Inner::ensure(&mut g.q, self, need)?;
         let q = g.q.as_ref().expect("scratch just ensured");
         self.quantize_q8_1(x, q, n_in, ntok)?;

@@ -694,6 +694,17 @@ unsafe extern "C" {
         out: *mut f32,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_mmq128(
+        ty: c_int,
+        weights: *const c_void,
+        x: *const f32,
+        scratch: *mut c_void,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        ntok: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_rms_norm_rows(
         x: *const f32,
         w: *const f32,
@@ -852,6 +863,22 @@ unsafe extern "C" {
         scale: f32,
         stride: c_int,
         rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_gdn_delta_rows_x4(
+        state: *mut f32,
+        conv: *const f32,
+        q_off: c_int,
+        k_off: c_int,
+        v_off: c_int,
+        stride: c_int,
+        g: *const f32,
+        beta: *const f32,
+        out: *mut f32,
+        n_v: c_int,
+        n_k: c_int,
+        rows: c_int,
+        snap: *mut f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_gdn_delta_rows_snap(

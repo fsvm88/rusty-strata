@@ -105,3 +105,78 @@ fn the_int8_matrix_core_product_equals_a_scalar_reference() {
         }
     }
 }
+
+// covers S17-R009
+#[test]
+fn the_prompt_chunk_product_with_one_activation_scale_per_128_values_equals_a_scalar_reference() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    hip.set_fast_matvec(true);
+    let mut r = Lcg(5);
+    for (kind, group, bytes) in [
+        (GgmlType::Pq2_0, 128usize, 34usize),
+        (GgmlType::Q2_0, 64, 18),
+    ] {
+        for (n_in, n_out, ntok) in [(256usize, 64usize, 17usize), (384, 128, 70), (640, 64, 130)] {
+            let groups = n_in / group * n_out;
+            let mut w = Vec::with_capacity(groups * bytes);
+            for _ in 0..groups {
+                let d = ((r.next() & 0x8000) as u16) | (0x2c00 + (r.next() & 0x03ff) as u16);
+                w.extend_from_slice(&d.to_le_bytes());
+                for _ in 0..bytes - 2 {
+                    w.push((r.next() & 0xff) as u8);
+                }
+            }
+            let x: Vec<f32> = (0..n_in * ntok).map(|_| r.unit() * 3.0).collect();
+            let wb = hip.buffer(&w).unwrap();
+            let xb = f32_buffer_of(&hip, &x).unwrap();
+            let y = f32_buffer(&hip, n_out * ntok).unwrap();
+            hip.mmq_f32(kind, &wb, &xb, &y, n_in, n_out, ntok).unwrap();
+            let got = hip.download_f32(&y, n_out * ntok).unwrap();
+            // the reference quantises like the kernel: per 128 values, d = amax / 127, q = round(x / d)
+            let mut worst = 0f64;
+            let mut scale = 0f64;
+            for t in 0..ntok {
+                let xr = &x[t * n_in..(t + 1) * n_in];
+                let mut q = vec![0i64; n_in];
+                let mut da = vec![0f64; n_in / 128];
+                for b in 0..n_in / 128 {
+                    let amax = xr[b * 128..(b + 1) * 128]
+                        .iter()
+                        .fold(0f32, |m, v| m.max(v.abs()));
+                    let d = amax / 127.0;
+                    da[b] = f64::from(d);
+                    for k in 0..128 {
+                        let v = xr[b * 128 + k];
+                        q[b * 128 + k] = if amax == 0.0 {
+                            0
+                        } else {
+                            (v / d).round().clamp(-127.0, 127.0) as i64
+                        };
+                    }
+                }
+                for row in 0..n_out {
+                    let mut sum = 0f64;
+                    for gi in 0..n_in / group {
+                        let gb = &w[(row * (n_in / group) + gi) * bytes..][..bytes];
+                        let dw = f64::from(half_to_f32(u16::from_le_bytes([gb[0], gb[1]])));
+                        let mut isum = 0i64;
+                        for j in 0..group {
+                            let code = i64::from((gb[2 + j / 4] >> (2 * (j % 4))) & 3) - 1;
+                            isum += code * q[gi * group + j];
+                        }
+                        sum += dw * da[gi * group / 128] * isum as f64;
+                    }
+                    worst = worst.max((sum - f64::from(got[t * n_out + row])).abs());
+                    scale = scale.max(sum.abs());
+                }
+            }
+            assert!(
+                worst <= 2e-4 * scale.max(1.0),
+                "{kind:?} n_in {n_in} n_out {n_out} tokens {ntok}: worst {worst} against {scale}"
+            );
+        }
+    }
+}

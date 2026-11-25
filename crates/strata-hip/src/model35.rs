@@ -1334,6 +1334,13 @@ impl<'a> HipQwen35<'a> {
     }
 }
 
+/// Whether the delta rule of chunks and windows on a folded file uses the four-lane split (default yes; `STRATA_GDN_SPLIT=0` keeps
+/// the one-thread-per-row kernel).
+fn gdn_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_GDN_SPLIT").is_none_or(|v| v != "0"))
+}
+
 /// The rewind points of a speculative verify window on a recurrent model (armed by [`HipQwen35::arm_window`]): per delta-net
 /// layer the state before every window row (written by the delta-rule launch), the conv state before the window and the
 /// window's conv inputs, so the model can return to the state after any prefix of the window without running it again.
@@ -2199,7 +2206,18 @@ impl HipQwen35<'_> {
                             (nv, hp.n_k_heads),
                         )?;
                     } else {
-                        if let Some(wn) = snap {
+                        if self.hd.is_some() && hp.ssm_head_dim == 128 && gdn_split() {
+                            // a folded file is never bit-exact with the CPU engine: the faster four-lane split of the state rows
+                            hip.gdn_delta_rows_x4(
+                                (&state.s, &c.conv_out),
+                                (0, key, 2 * key),
+                                s.conv_dim,
+                                (&c.g, &c.beta, &c.delta),
+                                (nv, hp.n_k_heads),
+                                n,
+                                snap.map(|wn| wn.s[il].as_ref().expect("window state")),
+                            )?;
+                        } else if let Some(wn) = snap {
                             hip.gdn_delta_rows_snap(
                                 (&state.s, &c.conv_out),
                                 (0, key, 2 * key),

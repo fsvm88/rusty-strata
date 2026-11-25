@@ -54,6 +54,10 @@ void native_silu_had_quantize_q8_1(const float* gate, const float* up, const flo
 // `ntok` Q8_1 activation rows; `n_in % 128 == 0` and `n_out % 64 == 0`.
 void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream);
 
+// Prompt chunks: activations with one scale per 128 values (144-byte blocks) and the matrix-core product on them.
+void native_quantize_q8_128(const float* x, void* y, int n_in, int ntok, void* stream);
+void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream);
+
 void native_silu_mul_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream);
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);

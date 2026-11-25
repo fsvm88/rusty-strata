@@ -1718,6 +1718,49 @@ impl Hip {
         })
     }
 
+    /// The delta rule of [`Self::gdn_delta_rows`] for 128-wide heads with every state row split over four lanes (four times the
+    /// threads, a shorter chain per token): the same arithmetic except the order of the dot-product sums, so the fast path only.
+    /// `snap`, when given, receives the state before every row (`rows` blocks of `n_v * 128 * 128` floats).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a snapshot buffer that is too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_delta_rows_x4(
+        &self,
+        (state, conv): (&Buffer, &Buffer),
+        offs: (usize, usize, usize),
+        stride: usize,
+        (g, beta, out): (&Buffer, &Buffer, &Buffer),
+        (n_v, n_k): (usize, usize),
+        rows: usize,
+        snap: Option<&Buffer>,
+    ) -> Result<(), HipError> {
+        if snap.is_some_and(|s| s.bytes < rows * n_v * 128 * 128 * 4)
+            || state.bytes < n_v * 128 * 128 * 4
+        {
+            return Err(HipError::Invalid("gdn delta buffer too small".into()));
+        }
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the plain launch; `snap` was checked above.
+        check("gdn_delta_rows_x4", unsafe {
+            ffi::strata_hip_gdn_delta_rows_x4(
+                state.ptr.cast(),
+                conv.ptr.cast(),
+                offs.0 as i32,
+                offs.1 as i32,
+                offs.2 as i32,
+                stride as i32,
+                g.ptr.cast(),
+                beta.ptr.cast(),
+                out.ptr.cast(),
+                n_v as i32,
+                n_k as i32,
+                rows as i32,
+                snap.map_or(std::ptr::null_mut(), |s| s.ptr.cast()),
+                self.stream,
+            )
+        })
+    }
+
     /// [`Self::gdn_delta_rows`] for 128-wide heads that also writes the state before every token row to `snap` (`rows` blocks of
     /// `n_v * 128 * 128` floats): the rewind points of a speculative verify window.
     ///
