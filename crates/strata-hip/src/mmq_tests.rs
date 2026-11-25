@@ -228,12 +228,12 @@ fn the_few_token_kernel_in_isolation_reads_weights_at() {
             bytes as f64 / us / 1e3
         );
     }
-    for ntok in [1usize, 2, 4, 8] {
+    for ntok in [1usize, 2, 4, 8, 256] {
         let x: Vec<f32> = (0..n_in * ntok).map(|_| r.unit() * 3.0).collect();
         let xb = f32_buffer_of(&hip, &x).unwrap();
         let xq = hip.alloc(Hip::q8_1_rows_bytes(n_in, ntok)).unwrap();
         hip.quantize_q8_1(&xb, &xq, n_in, ntok).unwrap();
-        let y = f32_buffer(&hip, n_out * ntok * 8).unwrap();
+        let y = f32_buffer(&hip, n_out * ntok.max(8) * 8).unwrap();
         for _ in 0..3 {
             hip.mmq_rows(GgmlType::Pq2_0, &wb, &xq, &y, (n_in, n_out), ntok)
                 .unwrap();
@@ -248,6 +248,21 @@ fn the_few_token_kernel_in_isolation_reads_weights_at() {
         }
         hip.sync().unwrap();
         let us = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+        if ntok == 1 {
+            // the decode kernel (one column) on the same matrix, as the model runs it
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let m = if i % 7 == 6 { &wb } else { &others[i % 7] };
+                hip.mmvq_pre(GgmlType::Pq2_0, m, 0, &xq, &y, n_in, n_out)
+                    .unwrap();
+            }
+            hip.sync().unwrap();
+            let us = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+            println!(
+                "decode kernel (1 column): {us:.1} us per launch, {:.0} GB/s of weights",
+                bytes as f64 / us / 1e3
+            );
+        }
         {
             // the per-128 activation-scale kernel at one token tile, quantisation included
             let q = hip.alloc(ntok * (n_in / 128) * 144).unwrap();
