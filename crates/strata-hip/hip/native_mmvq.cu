@@ -3278,6 +3278,31 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
             const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
             a[ks] = v2i_t{int(__byte_perm(qe, qo, 0x5140)), int(__byte_perm(qe, qo, 0x7362))};
         }
+        if constexpr (GPS == 2) {
+            // two weight groups per step: the two integer products combine before the activation scale is applied (three operations
+            // per element instead of four)
+            float dw0[8], dw1[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dw0[i] = Dw[buf][16 * wave + 8 * half + i][0];
+                dw1[i] = Dw[buf][16 * wave + 8 * half + i][1];
+            }
+#pragma unroll
+            for (int f = 0; f < NF; ++f) {
+                const int tl = 16 * f + l16;
+                v8i_t c0 = {0, 0, 0, 0, 0, 0, 0, 0}, c1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int h2 = 0; h2 < 4; ++h2) {
+                    const v2i_t b0 = *reinterpret_cast<const v2i_t*>(&Bs[buf][tl][h2 * 16 + 8 * half]);
+                    c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a[h2], true, b0, c0, false);
+                    const v2i_t b1 = *reinterpret_cast<const v2i_t*>(&Bs[buf][tl][(4 + h2) * 16 + 8 * half]);
+                    c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a[4 + h2], true, b1, c1, false);
+                }
+                const float da = Ds[buf][tl];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[f][i] = fmaf(fmaf(float(c0[i]), dw0[i], float(c1[i]) * dw1[i]), da, acc[f][i]);
+            }
+        } else {
 #pragma unroll
         for (int g = 0; g < GPS; ++g) {
             float dwv[8];
@@ -3297,6 +3322,7 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[f][i] = fmaf(float(c[i]), dwv[i] * da, acc[f][i]);
             }
+        }
         }
         if (kb + 1 < steps) stage(nxt, buf ^ 1);
         __syncthreads();

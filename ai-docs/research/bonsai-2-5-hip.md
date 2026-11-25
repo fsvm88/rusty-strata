@@ -42,6 +42,9 @@ Where the time goes now (PQ2_0, per decoded token ~18 ms): matvecs 13.3 ms at ab
 ## Host time inside the measured prefill (late): pp512 1197 -> 1308
 Comparing the profiler's kernel timeline (the prefill kernels ran back to back for about 382 ms, no gaps) with the bench's wall time (449 ms) showed about 65 ms of host time inside the measured prefill. Two causes, both timed with temporary instrumentation: `reset()` rebuilt the CPU engine's whole sequence state on every call (31-34 ms; only the layers from `split` on are ever read, so a model wholly on the device now skips it), and the host embedding gather (dequantise plus the 5120-wide Hadamard of each row, 6 ms per 256-row chunk) now runs one row per rayon task. PQ2_0 pp512 1197 -> 1308 (the fork's 1308), PTQ1_0 1195 -> 1305, Q2_0 1117 -> 1210 (the fork's 1319). Every new request pays the reset, so this also shortens time to first token in the server. Lesson: compare kernel span with wall time before tuning kernels.
 
+## Q2_0 prefill: the two group products combine first (late)
+`Q2_0` has two 64-value weight groups per 128-value step; the per-128 kernel now keeps their two integer products apart and combines `(c0 * d0 + c1 * d1) * da` (three operations per element instead of four): pp512 1210 -> 1232 (the fork's 1319); `PQ2_0` (one group per step) unchanged at 1304-1306. The summation order differs from the previous form by float rounding only; the scalar-reference test passes.
+
 ## Latest MTP chat figures (`d87b8b1`, PQ2_0, 300 tokens greedy, end to end)
 Code answer 77.2 tok/s, prose answer 63.0 tok/s with the default draft length 3 (plain decode 54.7 tok/s on the direct bench; the server's plain decode matches it: 300 tokens in about 5.4 s). With `STRATA_MMQ=0` (the multi-column matrix-vector kernel for the windows instead of the int8 matrix-core kernel) 73.5 and 59.6: the int8 window kernel is still the better one at 4 rows. One run each: indicative only.
 
