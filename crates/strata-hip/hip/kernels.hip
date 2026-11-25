@@ -1294,7 +1294,7 @@ __device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], co
 __launch_bounds__(128, 1)
 __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
                                       const float* g, const float* beta, float* out, int n_v, int n_k, int rows,
-                                      const float* z, const float* normw, float eps, int sigmoid_gate, float* out2) {
+                                      const float* z, const float* normw, float eps, int sigmoid_gate, float* out2, float* snap) {
     const int h = blockIdx.x;
     const int j = threadIdx.x;  // 128 threads, one state row each
     float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128;
@@ -1309,6 +1309,14 @@ __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off
     // token r - 2). Only the source of the operands changes, not one operation or its order.
     __shared__ float ks[2][128], qs[2][128];
     for (int r = 0; r < rows; ++r) {
+        if (snap != nullptr) {
+            // the state before this token row, for a rewind to just after the row before it (speculative verify windows)
+            float* sp = snap + size_t(r) * size_t(n_v) * 128 * 128 + size_t(h) * 128 * 128 + size_t(j) * 128;
+#pragma unroll
+            for (int i = 0; i < 128; ++i) {
+                sp[i] = row[i];
+            }
+        }
         const float* cr = conv + size_t(r) * size_t(stride);
         const float* vv = cr + v_off;
         ks[r & 1][j] = cr[k_off + size_t(kh) * 128 + j];
@@ -6793,11 +6801,24 @@ int strata_hip_gdn_delta_rows(float* state, const float* conv, int q_off, int k_
     if (hd == 128) {
         k_gdn_delta_rows_regs<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
                                                                                     g, beta, out, n_v, n_k, rows, nullptr, nullptr,
-                                                                                    0.0f, 0, nullptr);
+                                                                                    0.0f, 0, nullptr, nullptr);
         return int(hipGetLastError());
     }
     k_gdn_delta_rows<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
                                                                              g, beta, out, n_v, n_k, hd, rows);
+    return int(hipGetLastError());
+}
+
+// `strata_hip_gdn_delta_rows` (128-wide heads) that also writes the state before every token row to `snap` (`rows` consecutive
+// `n_v * 128 * 128` blocks): the rewind points of a speculative verify window.
+int strata_hip_gdn_delta_rows_snap(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
+                                   const float* beta, float* out, int n_v, int n_k, int rows, float* snap, void* stream) {
+    STRATA_REQUIRE(state != nullptr && conv != nullptr && g != nullptr && beta != nullptr && out != nullptr && snap != nullptr, val::kNull);
+    STRATA_REQUIRE(val::non_negative(q_off) && val::non_negative(k_off) && val::non_negative(v_off), val::kNonNegative);
+    STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k) && val::positive(rows), val::kPositive);
+    k_gdn_delta_rows_regs<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g, beta,
+                                                                                out, n_v, n_k, rows, nullptr, nullptr, 0.0f, 0,
+                                                                                nullptr, snap);
     return int(hipGetLastError());
 }
 
@@ -6812,7 +6833,7 @@ int strata_hip_gdn_delta_norm_gate(float* state, const float* conv, int q_off, i
     STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k), val::kPositive);
     k_gdn_delta_rows_regs<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g,
                                                                                 beta, nullptr, n_v, n_k, 1, z, normw, eps,
-                                                                                sigmoid_gate, out);
+                                                                                sigmoid_gate, out, nullptr);
     return int(hipGetLastError());
 }
 

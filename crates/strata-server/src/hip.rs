@@ -125,6 +125,8 @@ impl LoadedModel {
     fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
         match self {
             LoadedModel::Qwen4(m) => m.window(tokens),
+            // a folded dense qwen35 with rewind points: one batched step with the logits of every row
+            LoadedModel::Qwen35(m) if m.window_armed() => m.window_rows(tokens).map(|(l, _)| l),
             _ => {
                 let mut rows = Vec::new();
                 for &t in tokens {
@@ -268,6 +270,8 @@ impl LoadedModel {
     fn device_mark(&self) -> bool {
         match self {
             Self::Qwen4(m) if m.can_mark() => m.mark().is_ok(),
+            // the rewind points are written by the window itself: nothing to copy now
+            Self::Qwen35(m) => m.window_armed(),
             _ => false,
         }
     }
@@ -275,6 +279,7 @@ impl LoadedModel {
     fn device_rollback(&mut self) -> Result<(), strata_hip::HipError> {
         match self {
             Self::Qwen4(m) => m.rollback(),
+            Self::Qwen35(m) => m.rewind_window(0),
             _ => Err(strata_hip::HipError::Unsupported(
                 "this architecture has no device rollback point".into(),
             )),
@@ -714,6 +719,21 @@ impl DeviceSeq for Seq {
         }
     }
 
+    fn rewind_window(&mut self, rows_kept: usize) -> Result<bool, strata_hip::HipError> {
+        let LoadedModel::Qwen35(m) = &mut self.model else {
+            return Ok(false);
+        };
+        if !m.window_armed() {
+            return Ok(false);
+        }
+        if let Err(e) = m.rewind_window(rows_kept) {
+            self.failed = true;
+            return Err(e);
+        }
+        self.history.truncate(self.mark_len.get() + rows_kept);
+        Ok(true)
+    }
+
     fn device_rollback(&mut self) -> Result<(), strata_hip::HipError> {
         if let Err(e) = self.model.device_rollback() {
             self.failed = true;
@@ -979,9 +999,17 @@ impl Loaded {
             Arch::Qwen35Moe | Arch::Qwen35 => {
                 let split = strata_hip::model35::plan_split(&set, context, budget, kv_format)
                     .map_err(map)?;
-                LoadedModel::Qwen35(
-                    HipQwen35::load_split(hip, static_set, context, split).map_err(map)?,
-                )
+                let mut m = HipQwen35::load_split(hip, static_set, context, split).map_err(map)?;
+                // verify windows with rewind points (a rejected draft costs a few copies, not a second pass): rows per window,
+                // 0 = off; about 155 MB of video memory per row on the 27B model
+                let rows = std::env::var("STRATA_QWEN35_WINDOW")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if rows >= 2 && m.can_window() {
+                    m.arm_window(rows.min(8)).map_err(map)?;
+                }
+                LoadedModel::Qwen35(m)
             }
             _ => {
                 // every other architecture was refused above

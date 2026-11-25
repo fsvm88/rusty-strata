@@ -1358,6 +1358,36 @@ impl Hip {
         })
     }
 
+    /// Copies `n` values from element `src_at` of `src` to element `dst_at` of `dst` (device to device).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a range is outside its buffer.
+    pub fn copy_span(
+        &self,
+        src: &Buffer,
+        src_at: usize,
+        dst: &Buffer,
+        dst_at: usize,
+        n: usize,
+    ) -> Result<(), HipError> {
+        if n == 0 {
+            return Ok(());
+        }
+        if !crate::f32_fits(src_at, n, src.bytes) || !crate::f32_fits(dst_at, n, dst.bytes) {
+            return Err(HipError::Invalid("copy span outside the buffers".into()));
+        }
+        // SAFETY: both checked ranges are inside their buffers.
+        check("copy_span", unsafe {
+            ffi::strata_hip_copy_at(
+                src.ptr.cast::<f32>().add(src_at),
+                dst.ptr.cast(),
+                dst_at as i32,
+                n as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// RoPE alone (no QK norm) for the `n_head` heads of `rows` tokens at positions `pos0..pos0 + rows`.
     ///
     /// # Errors
@@ -1648,6 +1678,48 @@ impl Hip {
                 n_k as i32,
                 hd as i32,
                 rows as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::gdn_delta_rows`] for 128-wide heads that also writes the state before every token row to `snap` (`rows` blocks of
+    /// `n_v * 128 * 128` floats): the rewind points of a speculative verify window.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a snapshot buffer that is too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_delta_rows_snap(
+        &self,
+        (state, conv): (&Buffer, &Buffer),
+        offs: (usize, usize, usize),
+        stride: usize,
+        (g, beta, out): (&Buffer, &Buffer, &Buffer),
+        (n_v, n_k): (usize, usize),
+        rows: usize,
+        snap: &Buffer,
+    ) -> Result<(), HipError> {
+        if snap.bytes < rows * n_v * 128 * 128 * 4 || state.bytes < n_v * 128 * 128 * 4 {
+            return Err(HipError::Invalid(
+                "gdn delta snapshot buffer too small".into(),
+            ));
+        }
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the plain launch; `snap` was checked above.
+        check("gdn_delta_rows_snap", unsafe {
+            ffi::strata_hip_gdn_delta_rows_snap(
+                state.ptr.cast(),
+                conv.ptr.cast(),
+                offs.0 as i32,
+                offs.1 as i32,
+                offs.2 as i32,
+                stride as i32,
+                g.ptr.cast(),
+                beta.ptr.cast(),
+                out.ptr.cast(),
+                n_v as i32,
+                n_k as i32,
+                rows as i32,
+                snap.ptr.cast(),
                 self.stream,
             )
         })

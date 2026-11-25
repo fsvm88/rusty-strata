@@ -766,6 +766,9 @@ impl<'a> HipQwen35<'a> {
             embed_host,
             hd,
             lane,
+            win: None,
+            capture_h: false,
+            cap_h: Vec::new(),
             needs_q8,
             output_norm,
             output,
@@ -868,6 +871,167 @@ impl<'a> HipQwen35<'a> {
                 self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim,
             )?;
         }
+        Ok(())
+    }
+
+    /// Whether verify windows (batched rows with rewind points) are available: a folded file on the decode lane, every layer
+    /// on the device.
+    #[must_use]
+    pub fn can_window(&self) -> bool {
+        self.lane.is_some() && self.split == self.hp.n_layer && self.hp.ssm_head_dim == 128
+    }
+
+    /// Allocates the rewind points for windows of up to `w` rows (2 to 8): per delta-net layer `w` states plus the conv
+    /// history, about 155 MB per row of window on the 27B model. Idempotent for the same or a smaller `w`.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] when windows are not available ([`Self::can_window`]); a device allocation failure.
+    pub fn arm_window(&mut self, w: usize) -> Result<(), HipError> {
+        if !self.can_window() || !(2..=8).contains(&w) {
+            return Err(HipError::Unsupported(
+                "verify windows need a folded dense file on the device lane and 2 to 8 rows".into(),
+            ));
+        }
+        if self.win.as_ref().is_some_and(|x| x.w >= w) {
+            return Ok(());
+        }
+        self.win = None;
+        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
+        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
+        let (mut s, mut cp, mut ch) = (Vec::new(), Vec::new(), Vec::new());
+        for g in &self.gdn {
+            if g.is_some() {
+                s.push(Some(self.hip.alloc(w * s_len * 4)?));
+                cp.push(Some(self.hip.alloc(conv_len * 4)?));
+                ch.push(Some(self.hip.alloc(w * self.shape.conv_dim * 4)?));
+            } else {
+                s.push(None);
+                cp.push(None);
+                ch.push(None);
+            }
+        }
+        self.win = Some(Win35 {
+            w,
+            s,
+            conv_pre: cp,
+            conv_hist: ch,
+            logits: self.hip.alloc(w * self.shape.vocab * 4)?,
+            active: false,
+            base: 0,
+            rows: 0,
+            out_logits: Vec::new(),
+            out_h: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Reads `tokens` like [`Self::prefill`] and returns the final normed hidden state of every one of them (`n * n_embd` values,
+    /// row after row): the MTP draft head's input for these positions. Needs the chunk path.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`]; [`HipError::Unsupported`] without the token-batched path.
+    pub fn prefill_h(&mut self, tokens: &[u32]) -> Result<Vec<f32>, HipError> {
+        if self.chunk.is_none() {
+            return Err(HipError::Unsupported(
+                "no token-batched path for this model".into(),
+            ));
+        }
+        self.cap_h.clear();
+        self.capture_h = true;
+        let r = self.prefill(tokens);
+        self.capture_h = false;
+        r?;
+        Ok(std::mem::take(&mut self.cap_h))
+    }
+
+    /// Whether [`Self::arm_window`] has run.
+    #[must_use]
+    pub fn window_armed(&self) -> bool {
+        self.win.is_some()
+    }
+
+    /// A verify window: `tokens` (1 up to the armed size) as one batched step. Returns the logits after every row and the final
+    /// normed hidden state of every row (`n * vocab` and `n * n_embd` values), and keeps the rewind points so
+    /// [`Self::rewind_window`] can return to the state after any prefix of the rows.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] when not armed or the window is too long; as [`Self::forward`].
+    pub fn window_rows(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), HipError> {
+        let n = tokens.len();
+        let base = self.pos;
+        match self.win.as_mut() {
+            Some(w) if (1..=w.w).contains(&n) => {
+                w.active = true;
+                w.base = base;
+                w.rows = n;
+            }
+            _ => {
+                return Err(HipError::Unsupported(
+                    "the verify window is not armed or longer than armed".into(),
+                ));
+            }
+        }
+        let r = self.step_rows(tokens, true);
+        let w = self.win.as_mut().expect("armed above");
+        w.active = false;
+        r?;
+        Ok((
+            std::mem::take(&mut w.out_logits),
+            std::mem::take(&mut w.out_h),
+        ))
+    }
+
+    /// Returns to the state after the first `kept` rows of the last [`Self::window_rows`] (`kept` 0 = before it; the full
+    /// window needs no rewind): the delta-net states and conv states are put back from the rewind points and the position
+    /// is reset (the attention cells past it are dead).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] without a window or for `kept` past its rows; a device error.
+    pub fn rewind_window(&mut self, kept: usize) -> Result<(), HipError> {
+        let hip = &self.hip;
+        let w = self
+            .win
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("no verify window to rewind".into()))?;
+        if w.rows == 0 || kept >= w.rows {
+            return Err(HipError::Invalid(format!(
+                "rewind to {kept} rows of a window of {}",
+                w.rows
+            )));
+        }
+        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
+        let cd = self.shape.conv_dim;
+        let ck = self.hp.conv_kernel - 1;
+        for (il, g) in self.gdn.iter().enumerate() {
+            let Some(g) = g else { continue };
+            hip.copy_span(
+                w.s[il].as_ref().expect("window state"),
+                kept * s_len,
+                &g.s,
+                0,
+                s_len,
+            )?;
+            // the new conv state is rows `kept .. kept + ck` of [conv before the window, the window's conv inputs]
+            let (pre, hist) = (
+                w.conv_pre[il].as_ref().expect("window conv"),
+                w.conv_hist[il].as_ref().expect("window conv"),
+            );
+            let from_pre = ck.saturating_sub(kept).min(ck);
+            if from_pre > 0 {
+                hip.copy_span(pre, kept * cd, &g.conv, 0, from_pre * cd)?;
+            }
+            if from_pre < ck {
+                let first = (kept + from_pre).saturating_sub(ck);
+                hip.copy_span(
+                    hist,
+                    first * cd,
+                    &g.conv,
+                    from_pre * cd,
+                    (ck - from_pre) * cd,
+                )?;
+            }
+        }
+        self.pos = w.base + kept;
         Ok(())
     }
 
@@ -1166,6 +1330,26 @@ impl<'a> HipQwen35<'a> {
     }
 }
 
+/// The rewind points of a speculative verify window on a recurrent model (armed by [`HipQwen35::arm_window`]): per delta-net
+/// layer the state before every window row (written by the delta-rule launch), the conv state before the window and the
+/// window's conv inputs, so the model can return to the state after any prefix of the window without running it again.
+struct Win35 {
+    /// The most rows a window may have.
+    w: usize,
+    s: Vec<Option<Buffer>>,
+    conv_pre: Vec<Option<Buffer>>,
+    conv_hist: Vec<Option<Buffer>>,
+    /// Logits of the rows of a window (`w * vocab` values).
+    logits: Buffer,
+    /// A window is being run: `step_rows` records the rewind points and returns every row's logits and hidden state.
+    active: bool,
+    /// The position the last window started at and its row count.
+    base: usize,
+    rows: usize,
+    out_logits: Vec<f32>,
+    out_h: Vec<f32>,
+}
+
 /// The Ternary Bonsai decode lane (up to eight rows on a folded dense file whose matrices all take the native Q8_1 kernels):
 /// one fused launch per activation (norm or gated activation, Hadamard transform and Q8_1 quantisation) feeds every matrix
 /// that reads it through [`Mat::matvec_pre`]. `STRATA_BONSAI_LANE=0` turns it off.
@@ -1404,6 +1588,11 @@ pub struct HipQwen35<'a> {
     hd: Option<HdSites>,
     /// The decode lane of a folded file (see [`Lane35`]).
     lane: Option<Lane35>,
+    /// The verify-window rewind points ([`Self::arm_window`]); `None` until armed.
+    win: Option<Win35>,
+    /// Keep the final normed hidden state of every row a chunk step reads ([`Self::prefill_h`]).
+    capture_h: bool,
+    cap_h: Vec<f32>,
     /// Does any matrix read a Q8_0 quantisation of its input made outside the matrix (a kind without a native kernel)? When
     /// none does, the dense paths skip those launches: the native kernels quantise their own Q8_1.
     needs_q8: bool,
@@ -1751,6 +1940,12 @@ impl HipQwen35<'_> {
         }
         self.experts.note_rows(n as u64);
         let pos0 = self.pos;
+        // a step that is not a verify window leaves no rewind points behind
+        if let Some(w) = self.win.as_mut()
+            && !w.active
+        {
+            w.rows = 0;
+        }
         let hip = &self.hip;
         let hp = &self.hp;
         // the decode lane takes up to eight rows of a folded file that sits wholly on the device
@@ -1924,6 +2119,27 @@ impl HipQwen35<'_> {
                     let state = self.gdn[il].as_ref().expect("GDN layer state");
                     let key = hp.n_k_heads * hp.ssm_head_dim;
                     let scale = 1.0 / (hp.ssm_head_dim as f32).sqrt();
+                    // a verify window keeps its rewind points: the conv state before it and the conv inputs of its rows
+                    let snap = self
+                        .win
+                        .as_ref()
+                        .filter(|w| w.active && n >= 2 && n <= w.w && hp.ssm_head_dim == 128);
+                    if let Some(wn) = snap {
+                        hip.copy_span(
+                            &state.conv,
+                            0,
+                            wn.conv_pre[il].as_ref().expect("window conv"),
+                            0,
+                            (hp.conv_kernel - 1) * s.conv_dim,
+                        )?;
+                        hip.copy_span(
+                            &c.qkv,
+                            0,
+                            wn.conv_hist[il].as_ref().expect("window conv"),
+                            0,
+                            n * s.conv_dim,
+                        )?;
+                    }
                     let conv_args = (&state.conv, &c.qkv, &l.conv_w, &c.conv_out);
                     // the gates stay on the device (the glibc `exp`/`log` port: bit-identical to the host values); the conv, the
                     // gates and the q/k normalisation share one launch (one token) or the conv and the gates do (a chunk), both
@@ -1966,19 +2182,31 @@ impl HipQwen35<'_> {
                             (nv, hp.n_k_heads),
                         )?;
                     } else {
-                        hip.gdn_delta_rows(
-                            &state.s,
-                            &c.conv_out,
-                            (0, key, 2 * key),
-                            s.conv_dim,
-                            &c.g,
-                            &c.beta,
-                            &c.delta,
-                            nv,
-                            hp.n_k_heads,
-                            hp.ssm_head_dim,
-                            n,
-                        )?;
+                        if let Some(wn) = snap {
+                            hip.gdn_delta_rows_snap(
+                                (&state.s, &c.conv_out),
+                                (0, key, 2 * key),
+                                s.conv_dim,
+                                (&c.g, &c.beta, &c.delta),
+                                (nv, hp.n_k_heads),
+                                n,
+                                wn.s[il].as_ref().expect("window state"),
+                            )?;
+                        } else {
+                            hip.gdn_delta_rows(
+                                &state.s,
+                                &c.conv_out,
+                                (0, key, 2 * key),
+                                s.conv_dim,
+                                &c.g,
+                                &c.beta,
+                                &c.delta,
+                                nv,
+                                hp.n_k_heads,
+                                hp.ssm_head_dim,
+                                n,
+                            )?;
+                        }
                         hip.gdn_norm_gate_rows(
                             &c.delta,
                             &c.z,
@@ -2201,6 +2429,26 @@ impl HipQwen35<'_> {
             self.pos += n;
             return Ok(logits);
         }
+        if self.capture_h {
+            // the final normed hidden state of every row (the MTP draft head's input for these prompt positions)
+            let norm = self.output_norm.as_ref().ok_or_else(|| {
+                HipError::Invalid("the whole-model head has no output norm".into())
+            })?;
+            let (xx, pend) = match pending {
+                Some((ffn, mid)) => {
+                    hip.add_inplace(mid, ffn, n * s.e)?;
+                    (mid, true)
+                }
+                None => (x, false),
+            };
+            hip.rms_norm_rows(xx, norm, s.e, hp.eps, &c.cur, n)?;
+            self.cap_h.extend(hip.download_f32(&c.cur, n * s.e)?);
+            if pend && want_logits {
+                // the stream already holds the last layer's FFN output: the head below must not add it again
+                pending = None;
+                x = xx;
+            }
+        }
         if !want_logits {
             self.pos += n;
             return Ok(Vec::new());
@@ -2215,8 +2463,31 @@ impl HipQwen35<'_> {
             hip.add_inplace(mid, ffn, n * s.e)?;
             x = mid;
         }
-        hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
+        // a verify window: every row's logits and its final normed hidden state (the MTP draft head's input)
+        if let (Some(wn), Some(ln), Some(h)) = (self.win.as_mut(), lane, &self.hd)
+            && wn.active
+            && n <= wn.w
+        {
+            hip.norm_had_q8(
+                (x, None),
+                norm,
+                hp.eps,
+                h.head.signs.as_ref(),
+                (s.e, h.head.block),
+                (Some(&c.cur), None),
+                &ln.qe,
+                n,
+            )?;
+            head.matvec_pre(hip, &ln.qe, &wn.logits, n)?;
+            wn.out_logits = hip.download_f32(&wn.logits, n * s.vocab)?;
+            wn.out_h = hip.download_f32(&c.cur, n * s.e)?;
+            let last = wn.out_logits[(n - 1) * s.vocab..].to_vec();
+            self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
+            self.pos += n;
+            return Ok(last);
+        }
+        hip.copy_range(x, (n - 1) * s.e, &w.x, s.e)?;
         if let (Some(ln), Some(h)) = (lane, &self.hd) {
             hip.norm_had_q8(
                 (&w.x, None),

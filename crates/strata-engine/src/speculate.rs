@@ -239,6 +239,14 @@ pub trait Decoder {
         };
         Ok((logits, None))
     }
+    /// After a verify window fed on top of the checkpoint `ck`, puts the decoder at the state after the first `rows_kept` rows of
+    /// that window without running them again; `row` is the logits after row `rows_kept - 1`. Returns whether it did: `false`
+    /// (the default) makes the loop restore the checkpoint and feed the kept prefix again. A decoder that can rewind (the HIP
+    /// recurrent engine keeps a state per window row) turns a rejected draft from an extra pass into a few copies.
+    fn rewind_window(&mut self, ck: &Self::Checkpoint, rows_kept: usize, row: &[f32]) -> bool {
+        let _ = (ck, rows_kept, row);
+        false
+    }
     /// Notes the current point.
     fn checkpoint(&self) -> Self::Checkpoint;
     /// Returns to a point noted earlier.
@@ -754,13 +762,19 @@ pub fn decode<D: Decoder>(
             // a draft was wrong: go back and process only what was kept (S06-R004). The drafts were truncated to the
             // remaining token budget above, so `kept < drafts.len()` means at least one more token fits.
             let t_r = std::time::Instant::now();
-            d.restore(&ck);
-            timing.restore += t_r.elapsed().as_secs_f64();
-            let t_rf = std::time::Instant::now();
-            logits = d.feed(&window[..=kept])?;
-            timing.replay += t_rf.elapsed().as_secs_f64();
-            timing.rejects += 1;
-            timing.replay_tokens += kept + 1;
+            if d.rewind_window(&ck, kept + 1, &rows[kept * nv..(kept + 1) * nv]) {
+                logits = rows[kept * nv..(kept + 1) * nv].to_vec();
+                timing.restore += t_r.elapsed().as_secs_f64();
+                timing.rejects += 1;
+            } else {
+                d.restore(&ck);
+                timing.restore += t_r.elapsed().as_secs_f64();
+                let t_rf = std::time::Instant::now();
+                logits = d.feed(&window[..=kept])?;
+                timing.replay += t_rf.elapsed().as_secs_f64();
+                timing.rejects += 1;
+                timing.replay_tokens += kept + 1;
+            }
         }
     }
     Ok((produced, Ending::Length))

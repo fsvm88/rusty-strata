@@ -74,6 +74,15 @@ pub trait DeviceSeq {
     fn device_mark(&self) -> bool {
         false
     }
+    /// After a verify window fed since the last [`Self::device_mark`], returns to the state after its first `rows_kept` rows
+    /// (history included) without running them again; `false` when the backend cannot (the caller then rolls back to the mark
+    /// and feeds the kept rows again).
+    ///
+    /// # Errors
+    /// A device fault.
+    fn rewind_window(&mut self, _rows_kept: usize) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     /// Returns to the point of the last successful [`Self::device_mark`], history included.
     ///
     /// # Errors
@@ -686,6 +695,23 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
                 Ok((if all_rows { rows } else { last }, Some(residuals)))
             }
             Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    fn rewind_window(&mut self, ck: &RunCheckpoint, rows_kept: usize, row: &[f32]) -> bool {
+        if !matches!(ck, RunCheckpoint::Device(_)) {
+            return false;
+        }
+        match self.seq.rewind_window(rows_kept) {
+            Ok(true) => {
+                self.seq.set_last(row.to_vec());
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                self.err = Some(e);
+                true
+            }
         }
     }
 
