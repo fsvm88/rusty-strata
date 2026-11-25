@@ -2359,6 +2359,156 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     launch_check();
 }
 
+// The same fused launch for a 1024-value Hadamard block (the Bonsai block size) with 128 threads of 8 consecutive elements each:
+// the first three butterfly stages run in registers, the next five by wave shuffles (a lane's partner is `lane ^ (len / 8)`),
+// and only the last two cross the four waves through LDS (four barriers instead of ten). Every output is the same add or
+// subtract of the same two operands as in the generic kernel, so the Hadamard result is bit-identical; the Q8_1 `sum` is
+// added in a different order (the scale and the quants are exact), which no Bonsai matvec reads.
+template<int MODE>
+__launch_bounds__(128, 4)
+__global__ void native_had_quantize_q8_1_kernel_1024(const float* __restrict__ x, const float* __restrict__ aux, float eps,
+                                                     const float* __restrict__ signs, int width, int hd, int nk, int rep,
+                                                     float hscale, float* __restrict__ raw, Q81Block* __restrict__ y,
+                                                     const float* __restrict__ res, float* __restrict__ sum_out) {
+    __shared__ float sh[1024];
+    __shared__ float wave_part[4];
+    const int row = int(blockIdx.y), tid = int(threadIdx.x), lane = tid & 31;
+    const int base = int(blockIdx.x) * 1024;
+    const float* xr = x + std::size_t(row) * width;
+    const float* rr = res != nullptr ? res + std::size_t(row) * width : nullptr;
+    float norm_scale = 1.0f;
+    if constexpr (MODE == 0) {
+        // the whole row's sum of squares, four values per load and independent loads in flight (a row is 16-byte aligned: its
+        // width is a multiple of 1024 floats)
+        float sq = 0.0f;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* r4 = rr != nullptr ? reinterpret_cast<const float4*>(rr) : nullptr;
+#pragma unroll 5
+        for (int i = tid; i < width / 4; i += 128) {
+            float4 a = x4[i];
+            if (r4 != nullptr) {
+                const float4 b = r4[i];
+                a.x += b.x;
+                a.y += b.y;
+                a.z += b.z;
+                a.w += b.w;
+            }
+            sq = fmaf(a.x, a.x, sq);
+            sq = fmaf(a.y, a.y, sq);
+            sq = fmaf(a.z, a.z, sq);
+            sq = fmaf(a.w, a.w, sq);
+        }
+        sq = warp_sum(sq);
+        if (lane == 0) wave_part[tid >> 5] = sq;
+        __syncthreads();
+        const float total = ((wave_part[0] + wave_part[1]) + wave_part[2]) + wave_part[3];
+        norm_scale = 1.0f / sqrtf(total / float(width) + eps);
+    }
+    float v[8];
+    // eight consecutive elements per thread: two 16-byte loads of each source array (the reorder of mode 1 gathers instead)
+    const int g0 = base + 8 * tid;
+    float xa[8], xb[8], xs[8], xg[8];
+    auto ld8 = [](const float* p, float (&o)[8]) {
+        const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
+        o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w; o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
+    };
+    if (!(MODE == 1 && hd > 0)) ld8(xr + g0, xa);
+    if constexpr (MODE == 0) {
+        if (rr != nullptr) ld8(rr + g0, xb);
+        ld8(aux + g0, xg);
+    } else if constexpr (MODE == 2) {
+        ld8(aux + std::size_t(row) * width + g0, xb);
+    }
+    if (signs != nullptr) ld8(signs + g0, xs);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int g = g0 + k;
+        float t;
+        if constexpr (MODE == 0) {
+            const float sv = rr != nullptr ? xa[k] + xb[k] : xa[k];
+            if (sum_out != nullptr) sum_out[std::size_t(row) * width + g] = sv;
+            t = sv * norm_scale * xg[k];
+            if (raw != nullptr) raw[std::size_t(row) * width + g] = t;
+        } else if constexpr (MODE == 1) {
+            int src = g;
+            if (hd > 0) {
+                const int j = g % hd, q = g / hd;
+                const int r = q % rep, kk = q / rep;
+                src = hd * (kk + nk * r) + j;
+            }
+            t = hd > 0 ? xr[src] : xa[k];
+        } else {
+            t = __fmul_rn(silu_ggml_exact(xa[k]), xb[k]);
+        }
+        if (signs != nullptr) t *= xs[k];
+        v[k] = t;
+    }
+#pragma unroll
+    for (int len = 1; len < 8; len <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; i += 2 * len) {
+#pragma unroll
+            for (int j = i; j < i + len; ++j) {
+                const float a = v[j], c = v[j + len];
+                v[j] = a + c;
+                v[j + len] = a - c;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const bool hi = (lane & m) != 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float p = __shfl_xor_sync(0xffffffff, v[k], m, 32);
+            v[k] = hi ? p - v[k] : v[k] + p;
+        }
+    }
+    // the last two stages (len 256 and 512) pair elements of different waves
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sh[8 * tid + k] = v[k];
+    __syncthreads();
+    float p[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) p[k] = sh[(8 * tid + k) ^ 256];
+    __syncthreads();
+    const bool hi256 = (tid & 32) != 0;   // element bit 8 = thread bit 5
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        v[k] = hi256 ? p[k] - v[k] : v[k] + p[k];
+        sh[8 * tid + k] = v[k];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 8; ++k) p[k] = sh[(8 * tid + k) ^ 512];
+    const bool hi512 = (tid & 64) != 0;   // element bit 9 = thread bit 6
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = (hi512 ? p[k] - v[k] : v[k] + p[k]) * hscale;
+    // one Q8_1 block is four threads: scale from the block's absolute maximum, sum by shuffles
+    float amax = 0.0f, sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        amax = fmaxf(amax, fabsf(v[k]));
+        sum += v[k];
+    }
+#pragma unroll
+    for (int m = 1; m < 4; m <<= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, m, 32));
+        sum += __shfl_xor_sync(0xffffffff, sum, m, 32);
+    }
+    const float d = q8_1_finite(amax / 127.0f);
+    Q81Block* blk = y + std::size_t(row) * (width / Q8K) + (base + 8 * tid) / Q8K;
+    const int off = (8 * tid) % Q8K;
+    int packed[2] = {0, 0};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        packed[k >> 2] |= (int(uint8_t(q8_1_quant(v[k], d, amax)))) << (8 * (k & 3));
+    }
+    *reinterpret_cast<int*>(blk->qs + off) = packed[0];
+    *reinterpret_cast<int*>(blk->qs + off + 4) = packed[1];
+    if (off == 0) blk->ds = q8_1_ds(d, sum);
+}
+
 template<int MODE>
 static void had_launch(const float* x, const float* aux, float eps, const float* signs, int width, int block, int hd, int nk,
                        int rep, float* raw, void* y, int rows, void* stream, const float* res = nullptr,
@@ -2375,10 +2525,16 @@ static void had_launch(const float* x, const float* aux, float eps, const float*
         throw std::invalid_argument("hadamard quantize: bad reorder");
     if (sum_out != nullptr && (sum_out == x || sum_out == res))
         throw std::invalid_argument("hadamard quantize: the sum output must not alias an input");
-    const int threads = 256;
-    const std::size_t smem = std::size_t(block) * sizeof(float);
     const dim3 grid(unsigned(width / block), unsigned(rows));
     const float hscale = 1.0f / sqrtf(float(block));
+    if (block == 1024 && (hd == 0 || MODE == 1)) {
+        native_had_quantize_q8_1_kernel_1024<MODE><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            x, aux, eps, signs, width, hd, nk, rep, hscale, raw, static_cast<Q81Block*>(y), res, sum_out);
+        launch_check();
+        return;
+    }
+    const int threads = 256;
+    const std::size_t smem = std::size_t(block) * sizeof(float);
     native_had_quantize_q8_1_kernel<MODE><<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
         x, aux, eps, signs, width, block, hd, nk, rep, hscale, raw, static_cast<Q81Block*>(y), res, sum_out);
     launch_check();

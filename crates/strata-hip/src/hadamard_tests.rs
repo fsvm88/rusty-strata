@@ -9,9 +9,9 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::{Hip, f32_buffer, f32_buffer_of};
 
-const BLOCK: u32 = 32;
-/// Input widths of the synthetic file: the hidden/attention width and an FFN width of three Hadamard blocks.
-const WIDTHS: [usize; 2] = [64, 96];
+/// The two synthetic files: a block of 32 (the generic kernel) and one of 1024 (the register/shuffle kernel); each has the
+/// hidden/attention width and an FFN width of three blocks (the 3072 one divides into 6 value heads of 512 over 2 key groups).
+const CONFIGS: [(u32, [usize; 2]); 2] = [(32, [64, 96]), (1024, [2048, 3072])];
 
 fn hip() -> Option<Hip> {
     // no device: the test passes without running (as the other in-crate HIP tests do)
@@ -34,21 +34,21 @@ impl Lcg {
 }
 
 /// The metadata-only file a folded model declares (no tensors: the transforms come from the metadata alone).
-fn folded_meta() -> Vec<u8> {
+fn folded_meta(block: u32, widths: [usize; 2]) -> Vec<u8> {
     let names = [
         "blk.0.attn_qkv.weight",
         "blk.0.ssm_out.weight",
         "blk.0.ffn_down.weight",
     ];
     let mut signs = Vec::new();
-    for w in WIDTHS {
+    for w in widths {
         for i in 0..w {
             signs.push(Value::I32(if (i * 7 + w) % 3 == 0 { -1 } else { 1 }));
         }
     }
     let kv: Vec<(String, Value)> = vec![
         ("prism.hadamard.version".into(), Value::U32(1)),
-        ("prism.hadamard.block_size".into(), Value::U32(BLOCK)),
+        ("prism.hadamard.block_size".into(), Value::U32(block)),
         (
             "prism.hadamard.transform".into(),
             Value::Str("normalized-sylvester-walsh-hadamard".into()),
@@ -67,7 +67,7 @@ fn folded_meta() -> Vec<u8> {
         ),
         (
             "prism.hadamard.sign_widths".into(),
-            Value::Array(WIDTHS.iter().map(|&w| Value::I32(w as i32)).collect()),
+            Value::Array(widths.iter().map(|&w| Value::I32(w as i32)).collect()),
         ),
         ("prism.hadamard.sign_values".into(), Value::Array(signs)),
         (
@@ -79,32 +79,64 @@ fn folded_meta() -> Vec<u8> {
     write_gguf(&kv, &[], 32)
 }
 
-fn with_transforms<R>(
-    f: impl FnOnce(&'static Transform, &'static Transform, &'static Transform) -> R,
-) -> R {
-    let bytes = folded_meta();
-    let path =
-        std::env::temp_dir().join(format!("strata-hip-hadamard-{}.gguf", std::process::id()));
-    std::fs::write(&path, &bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let h = Hadamard::from_gguf(&set).unwrap().expect("folded");
-    // 6 value heads over 2 key groups: the 96-wide `ssm_out` input reorders from [16, 2, 3] to [16, 3, 2]
-    let gdn = Some((6usize, 2usize));
-    let plain = h
-        .input_for("blk.0.attn_qkv.weight", 64, gdn)
-        .unwrap()
-        .expect("folded");
-    let reorder = h
-        .input_for("blk.0.ssm_out.weight", 96, gdn)
-        .unwrap()
-        .expect("folded");
-    let wide = h
-        .input_for("blk.0.ffn_down.weight", 96, gdn)
-        .unwrap()
-        .expect("folded");
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    f(plain, reorder, wide)
+fn with_transforms(f: impl Fn(&'static Transform, &'static Transform, &'static Transform)) {
+    for (block, widths) in CONFIGS {
+        let bytes = folded_meta(block, widths);
+        let path = std::env::temp_dir().join(format!(
+            "strata-hip-hadamard-{}-{block}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let set = GgufSet::open(&path).unwrap();
+        let h = Hadamard::from_gguf(&set).unwrap().expect("folded");
+        // 6 value heads over 2 key groups: the wide `ssm_out` input reorders from [hd, 2, 3] to [hd, 3, 2]
+        let gdn = Some((6usize, 2usize));
+        let plain = h
+            .input_for("blk.0.attn_qkv.weight", widths[0], gdn)
+            .unwrap()
+            .expect("folded");
+        let reorder = h
+            .input_for("blk.0.ssm_out.weight", widths[1], gdn)
+            .unwrap()
+            .expect("folded");
+        let wide = h
+            .input_for("blk.0.ffn_down.weight", widths[1], gdn)
+            .unwrap()
+            .expect("folded");
+        drop(set);
+        std::fs::remove_file(&path).unwrap();
+        f(plain, reorder, wide);
+    }
+}
+
+/// Two Q8_1 row buffers are the same quantisation: scale and quants bit for bit, the stored sum (which no ternary matvec
+/// reads, and which the 1024-block kernel adds in another order) to its half-precision rounding.
+fn assert_q81_equal(want: &[u8], got: &[u8], what: &str) {
+    assert_eq!(want.len(), got.len());
+    for (b, (w, g)) in want.chunks(36).zip(got.chunks(36)).enumerate() {
+        assert_eq!(&w[..2], &g[..2], "{what}: scale of block {b}");
+        assert_eq!(&w[4..], &g[4..], "{what}: quants of block {b}");
+        let h = |x: &[u8]| half_to_f32(u16::from_le_bytes([x[2], x[3]]));
+        let (a, c) = (h(w), h(g));
+        assert!(
+            (a - c).abs() <= 2e-3 * a.abs().max(c.abs()) + 2e-3,
+            "{what}: sum of block {b}: {a} vs {c}"
+        );
+    }
+}
+
+fn half_to_f32(h: u16) -> f32 {
+    let (s, e, m) = (
+        (h >> 15) & 1,
+        i32::from((h >> 10) & 31),
+        f32::from(h & 1023),
+    );
+    let v = if e == 0 {
+        m * 2f32.powi(-24)
+    } else {
+        (1.0 + m / 1024.0) * 2f32.powi(e - 15)
+    };
+    if s == 1 { -v } else { v }
 }
 
 fn signs_buffer(hip: &Hip, t: &Transform) -> crate::Buffer {
@@ -161,10 +193,10 @@ fn the_fused_hadamard_quantise_equals_the_separate_launches() {
             hip.had_q8(&xb, Some(&sb), (w, t.block()), t.perm(), &got_q, rows)
                 .unwrap();
             let n = Hip::q8_1_rows_bytes(w, rows);
-            assert_eq!(
-                hip.download(&want_q, n).unwrap(),
-                hip.download(&got_q, n).unwrap(),
-                "had_q8 width {w}"
+            assert_q81_equal(
+                &hip.download(&want_q, n).unwrap(),
+                &hip.download(&got_q, n).unwrap(),
+                &format!("had_q8 width {w}"),
             );
         }
     });
@@ -199,10 +231,10 @@ fn the_fused_gated_activation_and_the_fused_norm_equal_the_separate_launches() {
         let got = hip.alloc(n).unwrap();
         hip.silu_had_q8(&gb, &ub, Some(&sb), (w, wide.block()), &got, rows)
             .unwrap();
-        assert_eq!(
-            hip.download(&want, n).unwrap(),
-            hip.download(&got, n).unwrap(),
-            "silu_had_q8"
+        assert_q81_equal(
+            &hip.download(&want, n).unwrap(),
+            &hip.download(&got, n).unwrap(),
+            "silu_had_q8",
         );
 
         // residual add, RMS norm, transform, quantise: the sum is exact, the norm may differ from the separate launch's by the
