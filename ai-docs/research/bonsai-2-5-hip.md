@@ -39,6 +39,9 @@ What got it there after the first table (decode, `Q2_0` tok/s unless noted): fus
 
 Where the time goes now (PQ2_0, per decoded token ~18 ms): matvecs 13.3 ms at about 560 GB/s (88% of the 640 GB/s peak), then norm/Hadamard launches, the delta rule and roughly 20% idle across about 900 launches. Prefill (512 tokens, 680 ms): the int8 kernel 314 ms (about 88 TOPS of the card's ~390: the per-chunk scale application costs about three VALU operations per accumulator element, and the kernel uses all 256 registers), delta rule 127 ms (280 bytes of spill left), attention 25 ms, the rest launches.
 
+## MTP gain depends on the text (late)
+The 73-74 tok/s chat figures are for a code answer (a binary-search-tree explanation with a Python implementation, 300 tokens, greedy). On a prose answer (an essay on why the sea is salty, 300 tokens) the same build gives about 60 tok/s with the default draft length 3 against about 53 plain (+14%, not +40%): drafts are accepted less on prose. Draft length sweep, PQ2_0, end to end including prefill, code / prose tok/s: k=2 69.0/59.4, k=3 73.4/60.5, k=4 76.5/59.2, k=5 76.8/57.1, k=6 78.4/54.5. Prose peaks at 3 and code keeps gaining, so the default stays 3. Two prompts, one run each: indicative only.
+
 ## Final prefill and MTP figures (evening)
 `strata bench --model ... --prompt-tokens 512 --gen 16 --reps 3`, MTP off for the prefill rows (it adds a head pass per chunk), f32 KV, 12000 MiB cap:
 
