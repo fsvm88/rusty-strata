@@ -248,6 +248,40 @@ fn the_few_token_kernel_in_isolation_reads_weights_at() {
         }
         hip.sync().unwrap();
         let us = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+        {
+            // the per-128 activation-scale kernel at one token tile, quantisation included
+            let q = hip.alloc(ntok * (n_in / 128) * 144).unwrap();
+            let run = |m: &crate::Buffer| {
+                // SAFETY: the buffers hold the shapes checked by the wrapper's own requirements (n_in 5120, n_out 17408).
+                crate::check("mmq128 bench", unsafe {
+                    crate::ffi::strata_hip_mmq128(
+                        GgmlType::Pq2_0.id() as i32,
+                        m.ptr,
+                        xb.ptr.cast(),
+                        q.ptr,
+                        y.ptr.cast(),
+                        n_in as i32,
+                        n_out as i32,
+                        ntok as i32,
+                        hip.stream,
+                    )
+                })
+            };
+            for _ in 0..3 {
+                run(&wb).unwrap();
+            }
+            hip.sync().unwrap();
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                run(if i % 7 == 6 { &wb } else { &others[i % 7] }).unwrap();
+            }
+            hip.sync().unwrap();
+            let us = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+            println!(
+                "ntok {ntok} per-128 kernel: {us:.1} us per launch, {:.0} GB/s of weights",
+                bytes as f64 / us / 1e3
+            );
+        }
         println!(
             "ntok {ntok}: {us:.1} us per launch, {:.0} GB/s of weights ({} MB)",
             bytes as f64 / us / 1e3,
