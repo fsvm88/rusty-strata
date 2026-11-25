@@ -761,7 +761,14 @@ impl Hip {
     #[must_use]
     pub(crate) fn chunk_rows(&self) -> usize {
         if self.fast_matvec() && self.gemm_available() {
-            256
+            // `STRATA_HIP_CHUNK_ROWS` (32 to 2048) overrides: a bigger chunk dequantises each weight once per more tokens
+            static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *ROWS.get_or_init(|| {
+                std::env::var("STRATA_HIP_CHUNK_ROWS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map_or(256, |n| n.clamp(32, 2048))
+            })
         } else {
             16
         }

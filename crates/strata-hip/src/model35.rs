@@ -725,6 +725,31 @@ impl<'a> HipQwen35<'a> {
         } else {
             None
         };
+        let needs_q8 = output.as_ref().unwrap_or(&tok_embd).needs_q8_0_input()
+            || layers.iter().any(|l| {
+                let mixer = match &l.mixer {
+                    Mixer35::Attn(a) => [&a.q, &a.k, &a.v, &a.o]
+                        .iter()
+                        .any(|m| m.needs_q8_0_input()),
+                    Mixer35::Linear(x) => [&x.qkv, &x.gate, &x.beta, &x.alpha, &x.out]
+                        .iter()
+                        .any(|m| m.needs_q8_0_input()),
+                };
+                let m = &l.moe;
+                mixer
+                    || [
+                        &m.router,
+                        &m.gate,
+                        &m.up,
+                        &m.down,
+                        &m.sh_gate,
+                        &m.sh_up,
+                        &m.sh_down,
+                        &m.sh_gate_inp,
+                    ]
+                    .iter()
+                    .any(|m| m.needs_q8_0_input())
+            });
         let mut model = Self {
             cpu,
             cpu_state,
@@ -741,6 +766,7 @@ impl<'a> HipQwen35<'a> {
             embed_host,
             hd,
             lane,
+            needs_q8,
             output_norm,
             output,
             layers,
@@ -1378,6 +1404,9 @@ pub struct HipQwen35<'a> {
     hd: Option<HdSites>,
     /// The decode lane of a folded file (see [`Lane35`]).
     lane: Option<Lane35>,
+    /// Does any matrix read a Q8_0 quantisation of its input made outside the matrix (a kind without a native kernel)? When
+    /// none does, the dense paths skip those launches: the native kernels quantise their own Q8_1.
+    needs_q8: bool,
     output_norm: Option<Buffer>,
     output: Option<Mat>,
     layers: Vec<Layer35>,
@@ -1794,7 +1823,9 @@ impl HipQwen35<'_> {
                     }
                     None => &c.cur,
                 };
-                hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
+                if self.needs_q8 {
+                    hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
+                }
                 (xin, Some((&c.q8a_d, &c.q8a_s)))
             };
             // a matrix reads the lane's pre-quantised activation when there is one, else `xin`
@@ -1876,7 +1907,9 @@ impl HipQwen35<'_> {
                         if let Some(h) = &self.hd {
                             h.att.apply(hip, &c.att, &c.att, n)?;
                         }
-                        hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * hd * hp.n_head)?;
+                        if self.needs_q8 {
+                            hip.quantize_q8_0(&c.att, &c.q8b_d, &c.q8b_s, n * hd * hp.n_head)?;
+                        }
                         a.o.matvec_rows(hip, None, &c.att, Some((&c.q8b_d, &c.q8b_s)), mixed, n)?;
                     }
                 }
@@ -1978,7 +2011,9 @@ impl HipQwen35<'_> {
                             }
                             None => &c.normed,
                         };
-                        hip.quantize_q8_0(outin, &c.q8b_d, &c.q8b_s, n * hp.value_dim())?;
+                        if self.needs_q8 {
+                            hip.quantize_q8_0(outin, &c.q8b_d, &c.q8b_s, n * hp.value_dim())?;
+                        }
                         l.out.matvec_rows(
                             hip,
                             None,
@@ -2030,7 +2065,9 @@ impl HipQwen35<'_> {
                 }
                 None => &c.cur,
             };
-            hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            if self.needs_q8 {
+                hip.quantize_q8_0(xin, &c.q8a_d, &c.q8a_s, n * s.e)?;
+            }
             let q8a = Some((&c.q8a_d, &c.q8a_s));
             let moe = &layer.moe;
             // a dense layer's one expert is always selected with weight one: the ids and weights are constants set at load
@@ -2094,7 +2131,9 @@ impl HipQwen35<'_> {
                     if let Some(h) = &self.hd {
                         h.ffn.apply(hip, &c.gate, &c.gate, n)?;
                     }
-                    hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_exp)?;
+                    if self.needs_q8 {
+                        hip.quantize_q8_0(&c.gate, &c.q8b_d, &c.q8b_s, n * hp.n_ff_exp)?;
+                    }
                     moe.down.matvec_rows(
                         hip,
                         route,
@@ -2195,7 +2234,9 @@ impl HipQwen35<'_> {
                 }
                 None => &w.cur,
             };
-            hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
+            if self.needs_q8 {
+                hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
+            }
             let q8 = Some((&w.q8d, &w.q8s));
             head.matvec(hip, None, xin, q8, &w.logits)?;
         }
