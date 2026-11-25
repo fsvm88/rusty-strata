@@ -652,6 +652,7 @@ unsafe extern "C" {
         sum_out: *mut f32,
         y: *mut c_void,
         rows: c_int,
+        q128: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_had_q8(
@@ -664,6 +665,7 @@ unsafe extern "C" {
         rep: c_int,
         y: *mut c_void,
         rows: c_int,
+        q128: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_silu_had_q8(
@@ -674,6 +676,7 @@ unsafe extern "C" {
         block: c_int,
         y: *mut c_void,
         rows: c_int,
+        q128: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_mmq(
@@ -694,6 +697,16 @@ unsafe extern "C" {
         e: c_int,
         rows: c_int,
         out: *mut f32,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_mmq128_pre(
+        ty: c_int,
+        weights: *const c_void,
+        x_q128: *const c_void,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        ntok: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_mmq128(

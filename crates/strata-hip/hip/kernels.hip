@@ -5212,11 +5212,11 @@ int strata_hip_group_build(const int32_t* ids, int n_pairs, int experts, int32_t
 
 // `x` holds f32 rows; they are quantised to Q8_1 into `scratch` first (`ncols` rows of `n_in`), then the grouped launch reads them.
 int strata_hip_norm_had_q8(const float* x, const float* res, const float* gain, float eps, const float* signs, int width,
-                           int block, float* raw, float* sum_out, void* y, int rows, void* stream) {
+                           int block, float* raw, float* sum_out, void* y, int rows, int q128, void* stream) {
     STRATA_REQUIRE(x != nullptr && gain != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
     try {
-        strata::kernels::native_norm_had_quantize_q8_1(x, res, gain, eps, signs, width, block, raw, sum_out, y, rows, stream);
+        strata::kernels::native_norm_had_quantize_q8_1(x, res, gain, eps, signs, width, block, raw, sum_out, y, rows, stream, q128 != 0);
     } catch (...) {
         return int(hipErrorInvalidValue);
     }
@@ -5224,11 +5224,11 @@ int strata_hip_norm_had_q8(const float* x, const float* res, const float* gain, 
 }
 
 int strata_hip_had_q8(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, void* y, int rows,
-                      void* stream) {
+                      int q128, void* stream) {
     STRATA_REQUIRE(x != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
     try {
-        strata::kernels::native_had_quantize_q8_1(x, signs, width, block, hd, nk, rep, y, rows, stream);
+        strata::kernels::native_had_quantize_q8_1(x, signs, width, block, hd, nk, rep, y, rows, stream, q128 != 0);
     } catch (...) {
         return int(hipErrorInvalidValue);
     }
@@ -5236,11 +5236,24 @@ int strata_hip_had_q8(const float* x, const float* signs, int width, int block, 
 }
 
 int strata_hip_silu_had_q8(const float* gate, const float* up, const float* signs, int width, int block, void* y, int rows,
-                           void* stream) {
+                           int q128, void* stream) {
     STRATA_REQUIRE(gate != nullptr && up != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(width) && val::positive(rows) && val::positive(block), val::kPositive);
     try {
-        strata::kernels::native_silu_had_quantize_q8_1(gate, up, signs, width, block, y, rows, stream);
+        strata::kernels::native_silu_had_quantize_q8_1(gate, up, signs, width, block, y, rows, stream, q128 != 0);
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
+int strata_hip_mmq128_pre(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream) {
+    STRATA_REQUIRE(weights != nullptr && x_q128 != nullptr && y != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(ntok), val::kPositive);
+    STRATA_REQUIRE(n_in % 128 == 0 && n_out % 64 == 0, val::kAlignment);
+    STRATA_REQUIRE(ty == 42 || ty == 142, val::kKind);
+    try {
+        strata::kernels::native_mmq128(ty, weights, x_q128, y, n_in, n_out, ntok, stream);
     } catch (...) {
         return int(hipErrorInvalidValue);
     }

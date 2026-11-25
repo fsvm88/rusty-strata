@@ -99,6 +99,53 @@ impl Hip {
         self.mmq_rows_with(kind, weights, xq, y, (n_in, n_out), ntok, None)
     }
 
+    /// The prompt-chunk product on activation rows already quantised with one scale per 128 values (the fused launches'
+    /// per-128 output): `y[t * n_out + r]` for `ntok` rows of `xq`.
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] for another kind or shape; [`HipError::Invalid`] for a short buffer.
+    pub(crate) fn mmq128_pre(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        xq: &Buffer,
+        y: &Buffer,
+        (n_in, n_out): (usize, usize),
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        if !matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
+            || !n_in.is_multiple_of(128)
+            || !n_out.is_multiple_of(64)
+            || ntok == 0
+        {
+            return Err(HipError::Unsupported(
+                "the int8 matrix-core path takes Q2_0 or PQ2_0 with n_in % 128 == 0 and n_out % 64 == 0".into(),
+            ));
+        }
+        let w_need = crate::mat::Mat::row_bytes_checked(kind, n_in)?
+            .checked_mul(n_out)
+            .ok_or_else(|| HipError::Invalid("mmq weight size overflows".into()))?;
+        if weights.bytes < w_need
+            || xq.bytes < ntok * (n_in / 128) * 144
+            || !crate::f32_fits(0, n_out * ntok, y.bytes)
+        {
+            return Err(HipError::Invalid("mmq128: a buffer is too small".into()));
+        }
+        // SAFETY: the buffers hold the shapes checked above.
+        check("mmq128 pre", unsafe {
+            ffi::strata_hip_mmq128_pre(
+                kind.id() as i32,
+                weights.ptr,
+                xq.ptr,
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                ntok as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// Whether the int8 matrix-core path for the ternary types is on (default yes; `STRATA_MMQ=0` keeps the fp16 GEMM).
     #[must_use]
     pub(crate) fn mmq_enabled() -> bool {

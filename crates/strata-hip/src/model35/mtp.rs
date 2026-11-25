@@ -341,9 +341,10 @@ impl HipQwen35<'_> {
             (Some(&m.hout), None),
             &ln.qe,
             1,
+            false,
         )?;
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
-        head.matvec_pre(hip, &ln.qe, &self.work.logits, 1)?;
+        head.matvec_pre(hip, &ln.qe, &self.work.logits, 1, false)?;
         hip.argmax(&self.work.logits, self.shape.vocab, &m.idx)?;
         let id = hip.download(&m.idx, 4)?;
         Ok(Some(u32::from_le_bytes([id[0], id[1], id[2], id[3]])))

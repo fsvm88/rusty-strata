@@ -459,6 +459,7 @@ impl Hip {
         (raw, sum_out): (Option<&Buffer>, Option<&Buffer>),
         y: &Buffer,
         rows: usize,
+        q128: bool,
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(x, 0), (gain, width)], y)?;
         let vals = rows * width;
@@ -488,6 +489,7 @@ impl Hip {
                 sum_out.map_or(std::ptr::null_mut(), |r| r.ptr.cast()),
                 y.ptr,
                 rows as i32,
+                i32::from(q128),
                 self.stream,
             )
         })
@@ -507,6 +509,7 @@ impl Hip {
         perm: Option<(usize, usize, usize)>,
         y: &Buffer,
         rows: usize,
+        q128: bool,
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(x, 0)], y)?;
         let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
@@ -525,6 +528,7 @@ impl Hip {
                 rep as i32,
                 y.ptr,
                 rows as i32,
+                i32::from(q128),
                 self.stream,
             )
         })
@@ -542,6 +546,7 @@ impl Hip {
         (width, block): (usize, usize),
         y: &Buffer,
         rows: usize,
+        q128: bool,
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(gate, 0), (up, 0)], y)?;
         // SAFETY: the buffers hold the shapes checked above.
@@ -554,6 +559,7 @@ impl Hip {
                 block as i32,
                 y.ptr,
                 rows as i32,
+                i32::from(q128),
                 self.stream,
             )
         })

@@ -193,8 +193,16 @@ fn the_fused_hadamard_quantise_equals_the_separate_launches() {
             hip.quantize_q8_1(&tmp, &want_q, w, rows).unwrap();
             // fused
             let got_q = hip.alloc(Hip::q8_1_rows_bytes(w, rows)).unwrap();
-            hip.had_q8(&xb, Some(&sb), (w, t.block()), t.perm(), &got_q, rows)
-                .unwrap();
+            hip.had_q8(
+                &xb,
+                Some(&sb),
+                (w, t.block()),
+                t.perm(),
+                &got_q,
+                rows,
+                false,
+            )
+            .unwrap();
             let n = Hip::q8_1_rows_bytes(w, rows);
             assert_q81_equal(
                 &hip.download(&want_q, n).unwrap(),
@@ -232,7 +240,7 @@ fn the_fused_gated_activation_and_the_fused_norm_equal_the_separate_launches() {
         let want = hip.alloc(n).unwrap();
         hip.quantize_q8_1(&tmp, &want, w, rows).unwrap();
         let got = hip.alloc(n).unwrap();
-        hip.silu_had_q8(&gb, &ub, Some(&sb), (w, wide.block()), &got, rows)
+        hip.silu_had_q8(&gb, &ub, Some(&sb), (w, wide.block()), &got, rows, false)
             .unwrap();
         assert_q81_equal(
             &hip.download(&want, n).unwrap(),
@@ -266,6 +274,7 @@ fn the_fused_gated_activation_and_the_fused_norm_equal_the_separate_launches() {
             (Some(&raw), Some(&sum)),
             &q,
             rows,
+            false,
         )
         .unwrap();
         let sums = hip.download_f32(&sum, rows * w).unwrap();

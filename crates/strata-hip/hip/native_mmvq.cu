@@ -68,6 +68,13 @@ struct Q81Block {
     half2 ds;
     int8_t qs[32];
 };
+// One scale per 128 values (prompt chunks): a float scale, 12 bytes of padding (the quants are 16-byte aligned), 128 int8 quants.
+struct Q128Block {
+    float d;
+    int pad[3];
+    int8_t qs[128];
+};
+static_assert(sizeof(Q128Block) == 144 && offsetof(Q128Block, qs) == 16);
 struct Q20Block {
     half d;
     uint8_t qs[16];
@@ -2364,12 +2371,13 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 // and only the last two cross the four waves through LDS (four barriers instead of ten). Every output is the same add or
 // subtract of the same two operands as in the generic kernel, so the Hadamard result is bit-identical; the Q8_1 `sum` is
 // added in a different order (the scale and the quants are exact), which no Bonsai matvec reads.
-template<int MODE>
+template<int MODE, bool Q128>
 __launch_bounds__(128, 4)
 __global__ void native_had_quantize_q8_1_kernel_1024(const float* __restrict__ x, const float* __restrict__ aux, float eps,
                                                      const float* __restrict__ signs, int width, int hd, int nk, int rep,
-                                                     float hscale, float* __restrict__ raw, Q81Block* __restrict__ y,
+                                                     float hscale, float* __restrict__ raw, void* __restrict__ yv,
                                                      const float* __restrict__ res, float* __restrict__ sum_out) {
+    Q81Block* __restrict__ y = static_cast<Q81Block*>(yv);
     __shared__ float sh[1024];
     __shared__ float wave_part[4];
     const int row = int(blockIdx.y), tid = int(threadIdx.x), lane = tid & 31;
@@ -2484,6 +2492,24 @@ __global__ void native_had_quantize_q8_1_kernel_1024(const float* __restrict__ x
     const bool hi512 = (tid & 64) != 0;   // element bit 9 = thread bit 6
 #pragma unroll
     for (int k = 0; k < 8; ++k) v[k] = (hi512 ? p[k] - v[k] : v[k] + p[k]) * hscale;
+    if constexpr (Q128) {
+        // one scale per 128 values: sixteen threads, the block's absolute maximum by shuffles
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(v[k]));
+#pragma unroll
+        for (int m = 1; m < 16; m <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, m, 32));
+        const float d = q8_1_finite(amax / 127.0f);
+        Q128Block* b128 = static_cast<Q128Block*>(yv) + std::size_t(row) * (width / 128) + (base + 8 * tid) / 128;
+        const int off = (8 * tid) % 128;
+        int packed[2] = {0, 0};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) packed[k >> 2] |= (int(uint8_t(q8_1_quant(v[k], d, amax)))) << (8 * (k & 3));
+        *reinterpret_cast<int*>(b128->qs + off) = packed[0];
+        *reinterpret_cast<int*>(b128->qs + off + 4) = packed[1];
+        if (off == 0) b128->d = d;
+        return;
+    }
     // one Q8_1 block is four threads: scale from the block's absolute maximum, sum by shuffles
     float amax = 0.0f, sum = 0.0f;
 #pragma unroll
@@ -2512,7 +2538,7 @@ __global__ void native_had_quantize_q8_1_kernel_1024(const float* __restrict__ x
 template<int MODE>
 static void had_launch(const float* x, const float* aux, float eps, const float* signs, int width, int block, int hd, int nk,
                        int rep, float* raw, void* y, int rows, void* stream, const float* res = nullptr,
-                       float* sum_out = nullptr) {
+                       float* sum_out = nullptr, bool q128 = false) {
     if (width <= 0 || rows <= 0 || block < 2 || block > 4096 || (block & (block - 1)) != 0 || width % block != 0 ||
         width % Q8K != 0) {
         throw std::invalid_argument("hadamard quantize: bad shape");
@@ -2528,11 +2554,17 @@ static void had_launch(const float* x, const float* aux, float eps, const float*
     const dim3 grid(unsigned(width / block), unsigned(rows));
     const float hscale = 1.0f / sqrtf(float(block));
     if (block == 1024 && (hd == 0 || MODE == 1)) {
-        native_had_quantize_q8_1_kernel_1024<MODE><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, aux, eps, signs, width, hd, nk, rep, hscale, raw, static_cast<Q81Block*>(y), res, sum_out);
+        if (q128) {
+            native_had_quantize_q8_1_kernel_1024<MODE, true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                x, aux, eps, signs, width, hd, nk, rep, hscale, raw, y, res, sum_out);
+        } else {
+            native_had_quantize_q8_1_kernel_1024<MODE, false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                x, aux, eps, signs, width, hd, nk, rep, hscale, raw, y, res, sum_out);
+        }
         launch_check();
         return;
     }
+    if (q128) throw std::invalid_argument("hadamard quantize: the per-128 format needs the 1024 block");
     const int threads = 256;
     const std::size_t smem = std::size_t(block) * sizeof(float);
     native_had_quantize_q8_1_kernel<MODE><<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
@@ -2541,16 +2573,17 @@ static void had_launch(const float* x, const float* aux, float eps, const float*
 }
 
 void native_norm_had_quantize_q8_1(const float* x, const float* res, const float* gain, float eps, const float* signs,
-                                   int width, int block, float* raw, float* sum_out, void* y, int rows, void* stream) {
-    had_launch<0>(x, gain, eps, signs, width, block, 0, 0, 0, raw, y, rows, stream, res, sum_out);
+                                   int width, int block, float* raw, float* sum_out, void* y, int rows, void* stream,
+                                   bool q128) {
+    had_launch<0>(x, gain, eps, signs, width, block, 0, 0, 0, raw, y, rows, stream, res, sum_out, q128);
 }
 void native_had_quantize_q8_1(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, void* y,
-                              int rows, void* stream) {
-    had_launch<1>(x, nullptr, 0.0f, signs, width, block, hd, nk, rep, nullptr, y, rows, stream);
+                              int rows, void* stream, bool q128) {
+    had_launch<1>(x, nullptr, 0.0f, signs, width, block, hd, nk, rep, nullptr, y, rows, stream, nullptr, nullptr, q128);
 }
 void native_silu_had_quantize_q8_1(const float* gate, const float* up, const float* signs, int width, int block, void* y,
-                                   int rows, void* stream) {
-    had_launch<2>(gate, up, 0.0f, signs, width, block, 0, 0, 0, nullptr, y, rows, stream);
+                                   int rows, void* stream, bool q128) {
+    had_launch<2>(gate, up, 0.0f, signs, width, block, 0, 0, 0, nullptr, y, rows, stream, nullptr, nullptr, q128);
 }
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
@@ -3154,12 +3187,6 @@ __global__ void native_mmq_wmma_kernel(const uint8_t* __restrict__ W, const Q81B
 // 32-value chunks of a step chain into a single int32 accumulation and each accumulator is scaled once per step instead of
 // four times (the scaling cost about four times the matrix products in the Q8_1 kernel). Row layout per 128 values: a float
 // scale, 12 bytes of padding (the quants are 16-byte aligned), 128 int8 quants.
-struct Q128Block {
-    float d;
-    int pad[3];
-    int8_t qs[128];
-};
-static_assert(sizeof(Q128Block) == 144 && offsetof(Q128Block, qs) == 16);
 
 __launch_bounds__(128, 4)
 __global__ void native_quantize_q8_128_kernel(const float* __restrict__ x, Q128Block* __restrict__ y, int n_in) {
@@ -3354,7 +3381,7 @@ void native_quantize_q8_128(const float* x, void* y, int n_in, int ntok, void* s
     launch_check();
 }
 
-// [`native_mmq`] on activations quantised by [`native_quantize_q8_128`].
+// [`native_mmq`] on activations quantised by [`native_quantize_q8_128`] (or by the fused launches' per-128 format).
 void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream) {
     if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 64 != 0 || ntok <= 0)
         throw std::invalid_argument("native_mmq128: n_in must be a multiple of 128, n_out of 64");

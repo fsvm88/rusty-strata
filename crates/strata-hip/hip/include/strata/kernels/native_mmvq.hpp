@@ -44,11 +44,12 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
 // `res`, when not null, is added to `x` first (the residual stream); `sum_out`, when not null, receives that sum (it must not
 // alias `x` or `res`). Every workgroup of a row sums the whole row's squares; each transforms one Hadamard block.
 void native_norm_had_quantize_q8_1(const float* x, const float* res, const float* gain, float eps, const float* signs,
-                                   int width, int block, float* raw, float* sum_out, void* y, int rows, void* stream);
+                                   int width, int block, float* raw, float* sum_out, void* y, int rows, void* stream,
+                                   bool q128 = false);
 void native_had_quantize_q8_1(const float* x, const float* signs, int width, int block, int hd, int nk, int rep, void* y,
-                              int rows, void* stream);
+                              int rows, void* stream, bool q128 = false);
 void native_silu_had_quantize_q8_1(const float* gate, const float* up, const float* signs, int width, int block, void* y,
-                                   int rows, void* stream);
+                                   int rows, void* stream, bool q128 = false);
 
 // The prompt-chunk product on the ternary types with the int8 matrix cores (Q2_0 = type 42, PQ2_0 = 142): `y[t * n_out + r]` for
 // `ntok` Q8_1 activation rows; `n_in % 128 == 0` and `n_out % 64 == 0`.

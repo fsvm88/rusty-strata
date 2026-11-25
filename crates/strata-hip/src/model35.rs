@@ -1377,7 +1377,8 @@ struct Lane35 {
 
 impl Lane35 {
     fn new(hip: &Hip, s: &Shape35, h: &Hp35) -> Result<Self, HipError> {
-        let q = |width: usize| hip.alloc(Hip::q8_1_rows_bytes(width, 8));
+        // up to a whole prompt chunk of rows (Q8_1 for windows, one scale per 128 values for chunks: the same bytes per value)
+        let q = |width: usize| hip.alloc(Hip::q8_1_rows_bytes(width, 256));
         Ok(Self {
             qe: q(s.e)?,
             qatt: q(h.head_dim * h.n_head)?,
@@ -1973,7 +1974,9 @@ impl HipQwen35<'_> {
         let hip = &self.hip;
         let hp = &self.hp;
         // the decode lane takes up to eight rows of a folded file that sits wholly on the device
-        let lane = self.lane.as_ref().filter(|_| n <= 8);
+        // (a prompt chunk of more than 16 rows uses the lane too, with one activation scale per 128 values)
+        let lane = self.lane.as_ref().filter(|_| n <= 8 || n > 16);
+        let q128 = n > 16;
         if let Some(data) = self.embed_host {
             let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
             let mut rows = vec![0f32; n * s.e];
@@ -2031,6 +2034,7 @@ impl HipQwen35<'_> {
                     (linear.then_some(&c.cur), sum),
                     &l.qe,
                     n,
+                    q128,
                 )?;
                 (&c.cur, None)
             } else {
@@ -2050,7 +2054,7 @@ impl HipQwen35<'_> {
             // a matrix reads the lane's pre-quantised activation when there is one, else `xin`
             let mv = |m: &Mat, xq: Option<&Buffer>, y: &Buffer| -> Result<(), HipError> {
                 match xq {
-                    Some(q) => m.matvec_pre(hip, q, y, n),
+                    Some(q) => m.matvec_pre(hip, q, y, n, q128),
                     None => m.matvec_rows(hip, None, xin, q8a, y, n),
                 }
             };
@@ -2120,8 +2124,9 @@ impl HipQwen35<'_> {
                             None,
                             &l.qatt,
                             n,
+                            q128,
                         )?;
-                        a.o.matvec_pre(hip, &l.qatt, mixed, n)?;
+                        a.o.matvec_pre(hip, &l.qatt, mixed, n, q128)?;
                     } else {
                         if let Some(h) = &self.hd {
                             h.att.apply(hip, &c.att, &c.att, n)?;
@@ -2263,8 +2268,9 @@ impl HipQwen35<'_> {
                             h.ssm.perm,
                             &ln.qssm,
                             n,
+                            q128,
                         )?;
-                        l.out.matvec_pre(hip, &ln.qssm, mixed, n)?;
+                        l.out.matvec_pre(hip, &ln.qssm, mixed, n, q128)?;
                     } else {
                         let outin = match &self.hd {
                             Some(h) => {
@@ -2309,9 +2315,10 @@ impl HipQwen35<'_> {
                     (None, Some(&c.tmp)),
                     &ln.qe,
                     n,
+                    q128,
                 )?;
-                moe.gate.matvec_pre(hip, &ln.qe, &c.gate, n)?;
-                moe.up.matvec_pre(hip, &ln.qe, &c.up, n)?;
+                moe.gate.matvec_pre(hip, &ln.qe, &c.gate, n, q128)?;
+                moe.up.matvec_pre(hip, &ln.qe, &c.up, n, q128)?;
                 hip.silu_had_q8(
                     &c.gate,
                     &c.up,
@@ -2319,8 +2326,9 @@ impl HipQwen35<'_> {
                     (h.ffn.width, h.ffn.block),
                     &ln.qffn,
                     n,
+                    q128,
                 )?;
-                moe.down.matvec_pre(hip, &ln.qffn, &c.ffn, n)?;
+                moe.down.matvec_pre(hip, &ln.qffn, &c.ffn, n, q128)?;
                 pending = Some((&c.ffn, &c.tmp));
                 continue;
             }
@@ -2518,8 +2526,9 @@ impl HipQwen35<'_> {
                 (Some(&c.cur), None),
                 &ln.qe,
                 n,
+                false,
             )?;
-            head.matvec_pre(hip, &ln.qe, &wn.logits, n)?;
+            head.matvec_pre(hip, &ln.qe, &wn.logits, n, false)?;
             if let Some(m) = self.mtp.as_mut() {
                 // the draft head's input for these positions stays on the device
                 m.record(hip, s.e, tokens, pos0, &c.cur)?;
@@ -2546,8 +2555,9 @@ impl HipQwen35<'_> {
                 (None, None),
                 &ln.qe,
                 1,
+                false,
             )?;
-            head.matvec_pre(hip, &ln.qe, &w.logits, 1)?;
+            head.matvec_pre(hip, &ln.qe, &w.logits, 1, false)?;
         } else {
             hip.rms_norm(&w.x, norm, s.e, hp.eps, &w.cur)?;
             let xin = match &self.hd {

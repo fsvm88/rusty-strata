@@ -1311,7 +1311,12 @@ impl Mat {
         xq: &Buffer,
         y: &Buffer,
         ncols: usize,
+        q128: bool,
     ) -> Result<(), HipError> {
+        if q128 {
+            // a prompt chunk quantised with one scale per 128 values
+            return hip.mmq128_pre(self.kind, &self.buf, xq, y, (self.cols, self.rows), ncols);
+        }
         // a window of several rows on the ternary types reads the weights once on the int8 matrix cores (the dp4a columns apply
         // every column's arithmetic to the same weights: three columns cost half as much again as one)
         if ncols >= 2
