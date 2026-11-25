@@ -2043,7 +2043,7 @@ impl HipQwen35<'_> {
         // its per-256-cell partials and takes the single-row decode; on this model's attention shape (24 heads over 4 KV heads, head
         // size 256) it beats the generic kernel on an f16 cache (decode at 4096 cells 22 -> 46 tok/s) but not on f32 or q8_0
         // (48 -> 42 and 44 -> 38), which keep the exact stride.
-        let stride = if self.hip.kv_format() == strata_engine::attention::KvFormat::F16 {
+        let stride = if n > 1 || self.hip.kv_format() == strata_engine::attention::KvFormat::F16 {
             c.scores_stride(self.shape.context)
         } else {
             pos0 + n

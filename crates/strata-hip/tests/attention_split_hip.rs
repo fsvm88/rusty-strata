@@ -180,6 +180,10 @@ fn the_split_kv_attention_matches_a_host_reference_for_decode_chunks_windows_sin
         (16, 2, 128),
         (8, 1, 64),
         (4, 1, 256),
+        // group sizes that do not divide 16 (the matrix-core prompt tile fills 12, 15 or 10 of its 16 rows): Bonsai 2.5's own shape
+        (24, 4, 256),
+        (12, 4, 64),
+        (10, 2, 128),
     ];
     let mut rng = Rng(7);
     for &(nh, nkv, hd) in &layouts {

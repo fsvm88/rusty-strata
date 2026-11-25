@@ -2913,9 +2913,10 @@ typedef float float8_t __attribute__((ext_vector_type(8)));
 __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const float* vc, int n_pos0, int n_head, int nkv, int hd, int rows,
                                  int rt_rows, float* part, int stride, int n_swa, float attn_scale) {
 #ifdef STRATA_HAVE_WMMA
-    const int kvh = blockIdx.x;
+    // the row tiles that read the same key/value chunk are adjacent in the grid, so they run together and share it through the cache
+    const int kvh = blockIdx.z;
     const int c = blockIdx.y;
-    const int r0 = blockIdx.z * rt_rows;
+    const int r0 = blockIdx.x * rt_rows;
     const int G = n_head / nkv;
     const int nr = min(rt_rows, rows - r0);
     const int t = threadIdx.x;
@@ -6370,9 +6371,10 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         }
         return std::string(prop.gcnArchName).rfind("gfx12", 0) == 0 && std::getenv("STRATA_HIP_NO_WMMA_ATTN") == nullptr;
     }();
-    if (wmma_ok && rows >= 16 && (G == 1 || G == 2 || G == 4 || G == 8 || G == 16) && hd % 16 == 0 && hd <= 256) {
+    // any group size up to 16 (a tile of `16 / G` rows fills `G * (16 / G)` of the 16 matrix rows; the rest are masked as the tail rows are)
+    if (wmma_ok && rows >= 16 && G >= 1 && G <= 16 && hd % 16 == 0 && hd <= 256) {
         const int rt_rows = 16 / G;
-        k_attn_wmma_part<<<dim3(nkv, n_chunk_abs, (rows + rt_rows - 1) / rt_rows), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
+        k_attn_wmma_part<<<dim3((rows + rt_rows - 1) / rt_rows, n_chunk_abs, nkv), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
                                                                                          rt_rows, part, stride, n_swa, attn_scale);
     } else if (rows >= 8 && G >= 1 && G <= ATT_MAXQV && 256 % (hd / 4) == 0 && 256 / (hd / 4) >= 1) {
         const int rt_rows = ATT_MAXQV / G;
