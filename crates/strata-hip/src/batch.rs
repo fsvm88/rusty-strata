@@ -355,7 +355,12 @@ impl Hip {
     /// # Errors
     /// [`HipError::Unsupported`] for another kind or shape; [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a
     /// launch failure.
-    pub(crate) fn mmq_rows(
+    /// [`Self::mmq_rows`] with the partial-sum planes of the split-K form supplied by the caller.
+    ///
+    /// # Errors
+    /// As [`Self::mmq_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmq_rows_with(
         &self,
         kind: GgmlType,
         weights: &Buffer,
@@ -363,6 +368,7 @@ impl Hip {
         y: &Buffer,
         (n_in, n_out): (usize, usize),
         ntok: usize,
+        part: Option<&Buffer>,
     ) -> Result<(), HipError> {
         if !matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
             || !n_in.is_multiple_of(128)
@@ -392,6 +398,12 @@ impl Hip {
                 n_in as i32,
                 n_out as i32,
                 ntok as i32,
+                part.map_or(std::ptr::null_mut(), |b| b.ptr.cast()),
+                if part.is_some() {
+                    crate::gemm::SPLIT_MAX as i32
+                } else {
+                    1
+                },
                 self.stream,
             )
         })

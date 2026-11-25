@@ -52,7 +52,9 @@ void native_silu_had_quantize_q8_1(const float* gate, const float* up, const flo
 
 // The prompt-chunk product on the ternary types with the int8 matrix cores (Q2_0 = type 42, PQ2_0 = 142): `y[t * n_out + r]` for
 // `ntok` Q8_1 activation rows; `n_in % 128 == 0` and `n_out % 64 == 0`.
-void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream);
+// `partial` (when not null) holds `split_max` planes of `ntok * n_out` floats for the split-K form used with few tokens.
+void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream,
+                float* partial = nullptr, int split_max = 1);
 
 // Prompt chunks: activations with one scale per 128 values (144-byte blocks) and the matrix-core product on them.
 void native_quantize_q8_128(const float* x, void* y, int n_in, int ntok, void* stream);

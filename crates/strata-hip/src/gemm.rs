@@ -19,6 +19,11 @@ use crate::{Buffer, Hip, HipError, check, ffi};
 pub(crate) const MAX_ELEMS: usize = 96 << 20;
 /// The fewest token rows for which the GEMM beats the multi-column native launches.
 pub(crate) const MIN_ROWS: usize = 32;
+/// The most K splits of the few-token int8 kernel, and the widest matrix (in rows) that may split: the partial planes take
+/// `SPLIT_MAX * 16 * SPLIT_MAX_ROWS` floats.
+pub(crate) const SPLIT_MAX: usize = 8;
+pub(crate) const SPLIT_MAX_ROWS: usize = 24576;
+pub(crate) const PART_BYTES: usize = SPLIT_MAX * 16 * SPLIT_MAX_ROWS * 4;
 
 #[derive(Default)]
 pub(crate) struct GemmState {
@@ -33,6 +38,8 @@ struct Inner {
     x: Option<Buffer>,
     /// The Q8_1 rows of the int8 matrix-core path ([`Hip::mmq_f32`]).
     q: Option<Buffer>,
+    /// The partial-sum planes of the split-K form for few tokens ([`Hip::mmq_rows`]).
+    part: Option<Buffer>,
 }
 
 impl Inner {
@@ -63,6 +70,33 @@ impl Hip {
     pub fn gemm_kind_supported(kind: GgmlType) -> bool {
         // SAFETY: a pure capability query.
         unsafe { ffi::strata_hip_dequant_supported(kind.id() as i32) != 0 }
+    }
+
+    /// The prompt-chunk or window product on Ternary Bonsai weights with the int8 matrix cores for `ntok` Q8_1 rows (see
+    /// [`Self::mmq_rows_with`]); a narrow matrix with few tokens splits K over more workgroups through a shared scratch.
+    ///
+    /// # Errors
+    /// As [`Self::mmq_rows_with`].
+    pub(crate) fn mmq_rows(
+        &self,
+        kind: GgmlType,
+        weights: &Buffer,
+        xq: &Buffer,
+        y: &Buffer,
+        (n_in, n_out): (usize, usize),
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        if ntok <= 16 && n_out < SPLIT_MAX_ROWS {
+            let mut g = self
+                .gemm
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Inner::ensure(&mut g.part, self, PART_BYTES)?;
+            let part = g.part.as_ref().expect("scratch just ensured");
+            return self.mmq_rows_with(kind, weights, xq, y, (n_in, n_out), ntok, Some(part));
+        }
+        self.mmq_rows_with(kind, weights, xq, y, (n_in, n_out), ntok, None)
     }
 
     /// Whether the int8 matrix-core path for the ternary types is on (default yes; `STRATA_MMQ=0` keeps the fp16 GEMM).
@@ -145,7 +179,7 @@ impl Hip {
         Inner::ensure(&mut g.q, self, need)?;
         let q = g.q.as_ref().expect("scratch just ensured");
         self.quantize_q8_1(x, q, n_in, ntok)?;
-        self.mmq_rows(kind, weights, q, y, (n_in, n_out), ntok)
+        self.mmq_rows_with(kind, weights, q, y, (n_in, n_out), ntok, None)
     }
 
     /// Whether the prefill GEMM is available on this device (rocBLAS opens and the build has the HIP backend).

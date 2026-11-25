@@ -50,6 +50,9 @@ fn the_int8_matrix_core_product_equals_a_scalar_reference() {
             (256, 128, 1),
             (512, 128, 16),
             (384, 64, 17),
+            // long K on a narrow matrix: the split-K form (three to four splits) and its fixed-order sum
+            (6144, 64, 3),
+            (17408, 128, 7),
         ] {
             // weights: a finite f16 scale (small exponent, either sign) then random 2-bit codes
             let groups = n_in / group * n_out;

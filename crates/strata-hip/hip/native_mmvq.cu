@@ -3048,7 +3048,7 @@ typedef int v8i_t __attribute__((ext_vector_type(8)));
 template<int GK, int NF>
 __launch_bounds__(128, 2)
 __global__ void native_mmq_wmma_kernel(const uint8_t* __restrict__ W, const Q81Block* __restrict__ X, float* __restrict__ Y,
-                                       int n_in, int n_out, int ntok) {
+                                       int n_in, int n_out, int ntok, int split) {
     constexpr int BB = GK == 128 ? 34 : 18;             // bytes per weight group
     constexpr int GPS = 128 / GK;                        // weight groups per 128-value step
     constexpr int NT = 16 * NF;                          // tokens per workgroup
@@ -3057,15 +3057,19 @@ __global__ void native_mmq_wmma_kernel(const uint8_t* __restrict__ W, const Q81B
     __shared__ float Dw[64][2];
     const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
     const int R0 = int(blockIdx.x) * 64, T0 = int(blockIdx.y) * NT;
-    const int steps = n_in / 128, gpr = n_in / GK;       // weight groups per row
+    const int all_steps = n_in / 128, gpr = n_in / GK;   // weight groups per row
     const int xs = n_in / 32;                            // Q8_1 blocks per activation row
+    // split-K: this workgroup takes steps kb0..kb1 and writes its partial result to its own plane of `Y` (summed by the caller)
+    const int per = (all_steps + split - 1) / split;
+    const int kb0 = int(blockIdx.z) * per, kb1 = min(all_steps, kb0 + per);
+    Y += std::size_t(blockIdx.z) * std::size_t(ntok) * std::size_t(n_out);
     const int arow = R0 + 16 * wave + l16;
     float acc[NF][8];
 #pragma unroll
     for (int f = 0; f < NF; ++f)
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[f][i] = 0.0f;
-    for (int kb = 0; kb < steps; ++kb) {
+    for (int kb = kb0; kb < kb1; ++kb) {
         // the tokens' quants and scales: NT tokens x 4 blocks of 32 values, NT / 32 blocks per thread
 #pragma unroll
         for (int q = 0; q < (NT * 4 + 127) / 128; ++q) {
@@ -3273,9 +3277,18 @@ void traits_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, in
     launch_check();
 }
 
+__global__ void native_sum_planes_kernel(const float* __restrict__ p, float* __restrict__ y, int total, int planes) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= total) return;
+    float a = p[i];
+    for (int z = 1; z < planes; ++z) a += p[std::size_t(z) * std::size_t(total) + i];   // a fixed order: deterministic
+    y[i] = a;
+}
+
 // The int8 matrix-core product of a prompt chunk: `ty` 42 (Q2_0) or 142 (PQ2_0) weights, `x_q8_1` the chunk's activation rows
 // quantised to Q8_1, `y[t * n_out + r]`. Needs `n_in % 128 == 0` and `n_out % 64 == 0`.
-void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream) {
+void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream,
+                float* partial, int split_max) {
     if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 64 != 0 || ntok <= 0)
         throw std::invalid_argument("native_mmq: n_in must be a multiple of 128, n_out of 64");
     validate_pointer(weights);
@@ -3289,22 +3302,41 @@ void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n
     }();
     // a verify window or a short tail has few tokens: one 16-token fragment (or two) instead of a mostly empty tile
     const int nf = ntok <= 16 ? 1 : (ntok <= 32 ? 2 : nf_big);
-    const dim3 grid(unsigned(n_out / 64), unsigned((ntok + 16 * nf - 1) / (16 * nf)));
+    // few tokens, few waves: split the K loop over extra workgroups (a fixed-order sum of the partial planes follows)
+    int split = 1;
+    if (nf == 1 && partial != nullptr && split_max > 1) {
+        static const int target = [] {
+            const char* v = std::getenv("STRATA_MMQ_WAVES");
+            return v != nullptr ? std::atoi(v) : 1536;
+        }();
+        split = std::min(split_max, std::max(1, target / std::max(n_out / 16, 1)));
+        static const int min_steps = [] {
+            const char* v = std::getenv("STRATA_MMQ_MINSTEPS");
+            return v != nullptr ? std::atoi(v) : 6;
+        }();
+        split = std::min(split, std::max(1, (n_in / 128) / std::max(min_steps, 1)));
+    }
+    const dim3 grid(unsigned(n_out / 64), unsigned((ntok + 16 * nf - 1) / (16 * nf)), unsigned(split));
+    float* out = split > 1 ? partial : y;
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if (ty == 142) {
-        if (nf == 1) native_mmq_wmma_kernel<128, 1><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
-        else if (nf == 2) native_mmq_wmma_kernel<128, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
-        else if (nf == 4) native_mmq_wmma_kernel<128, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
-        else native_mmq_wmma_kernel<128, 8><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        if (nf == 1) native_mmq_wmma_kernel<128, 1><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, split);
+        else if (nf == 2) native_mmq_wmma_kernel<128, 2><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
+        else if (nf == 4) native_mmq_wmma_kernel<128, 4><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
+        else native_mmq_wmma_kernel<128, 8><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
     } else if (ty == 42) {
-        if (nf == 1) native_mmq_wmma_kernel<64, 1><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
-        else if (nf == 2) native_mmq_wmma_kernel<64, 2><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
-        else if (nf == 4) native_mmq_wmma_kernel<64, 4><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
-        else native_mmq_wmma_kernel<64, 8><<<grid, 128, 0, s>>>(w, x, y, n_in, n_out, ntok);
+        if (nf == 1) native_mmq_wmma_kernel<64, 1><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, split);
+        else if (nf == 2) native_mmq_wmma_kernel<64, 2><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
+        else if (nf == 4) native_mmq_wmma_kernel<64, 4><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
+        else native_mmq_wmma_kernel<64, 8><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
     } else {
         throw std::invalid_argument("native_mmq: unsupported type");
+    }
+    if (split > 1) {
+        const int total = ntok * n_out;
+        native_sum_planes_kernel<<<unsigned((total + 255) / 256), 256, 0, s>>>(partial, y, total, split);
     }
     launch_check();
 }
