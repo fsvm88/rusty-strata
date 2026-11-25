@@ -82,8 +82,11 @@ fn folded_meta(block: u32, widths: [usize; 2]) -> Vec<u8> {
 fn with_transforms(f: impl Fn(&'static Transform, &'static Transform, &'static Transform)) {
     for (block, widths) in CONFIGS {
         let bytes = folded_meta(block, widths);
+        // the three tests run in parallel threads of one process: a name per call
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "strata-hip-hadamard-{}-{block}.gguf",
+            "strata-hip-hadamard-{}-{block}-{n}.gguf",
             std::process::id()
         ));
         std::fs::write(&path, &bytes).unwrap();
