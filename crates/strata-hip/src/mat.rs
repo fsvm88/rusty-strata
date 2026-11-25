@@ -45,16 +45,16 @@ fn repack_ptq1_0_as_pq2_0(data: &[u8]) -> Vec<u8> {
             o[1] = b[27];
             let mut put = |e: usize, code: u8| o[2 + e / 4] |= code << (2 * (e % 4));
             for n in 0..5 {
-                for m in 0..16 {
-                    put(16 * n + m, trit(b[m], n));
+                for (m, &v) in b[..16].iter().enumerate() {
+                    put(16 * n + m, trit(v, n));
                 }
-                for m in 0..8 {
-                    put(80 + 8 * n + m, trit(b[16 + m], n));
+                for (m, &v) in b[16..24].iter().enumerate() {
+                    put(80 + 8 * n + m, trit(v, n));
                 }
             }
             for n in 0..4 {
-                for h in 0..2 {
-                    put(120 + 2 * n + h, trit(b[24 + h], n));
+                for (h, &v) in b[24..26].iter().enumerate() {
+                    put(120 + 2 * n + h, trit(v, n));
                 }
             }
         });
