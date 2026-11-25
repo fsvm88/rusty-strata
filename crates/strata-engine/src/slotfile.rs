@@ -323,8 +323,28 @@ fn header(model_id: &str, kind: u8, ids: &[u32], logits: &[f32]) -> W {
     w
 }
 
+/// Bytes of the body hashed per task by [`body_sum`].
+const SUM_CHUNK: usize = 4 << 20;
+
+/// The trailer of a slot: SHA-256 over a domain tag and the SHA-256 of every 4 MiB chunk of the body (the chunks hash in
+/// parallel: a recurrent session is 150+ MB, and one thread hashing it took about 0.1 s per save). Files written before
+/// this form carry the plain SHA-256 of the body; [`Slot::decode`] still accepts them.
+fn body_sum(body: &[u8]) -> [u8; 32] {
+    use rayon::prelude::*;
+    let parts: Vec<[u8; 32]> = body
+        .par_chunks(SUM_CHUNK)
+        .map(|c| Sha256::digest(c).into())
+        .collect();
+    let mut h = Sha256::new();
+    h.update(b"STRATASLOT-CHUNKED-SHA256");
+    for p in &parts {
+        h.update(p);
+    }
+    h.finalize().into()
+}
+
 fn seal(mut w: W) -> Vec<u8> {
-    let sum = Sha256::digest(&w.0);
+    let sum = body_sum(&w.0);
     w.0.extend(sum);
     w.0
 }
@@ -493,7 +513,8 @@ impl Slot {
             return Err(SlotError::Damaged("wrong magic".into()));
         }
         let (body, sum) = bytes.split_at(bytes.len() - 32);
-        if Sha256::digest(body).as_slice() != sum {
+        // the chunked trailer, or the plain SHA-256 of the body that earlier versions wrote
+        if body_sum(body).as_slice() != sum && Sha256::digest(body).as_slice() != sum {
             return Err(SlotError::Damaged("checksum mismatch".into()));
         }
         let mut r = R(&body[MAGIC.len()..]);

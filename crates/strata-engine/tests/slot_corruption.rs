@@ -96,6 +96,36 @@ fn every_truncated_prefix_is_refused() {
     });
 }
 
+// covers S10-R005: a new file carries the chunked trailer (not the plain SHA-256 of the body), an old file's plain trailer still
+// decodes, and a flipped byte in either is refused
+#[test]
+fn the_chunked_trailer_and_the_legacy_plain_trailer_both_verify() {
+    let bytes = common::tiny_lfm2moe_q8(5);
+    with_file("lfm2-trailer", &bytes, |set| {
+        let m = Lfm2Moe::load(set).unwrap();
+        let ids = [1u32, 2, 3, 4];
+        let mut st = m.new_state();
+        let logits = m.forward_batch(&mut st, &ids).unwrap();
+        let file = Slot::encode_lfm2("m", &ids, &st, &logits);
+        let n = file.len() - SUM;
+        assert_ne!(
+            Sha256::digest(&file[..n]).as_slice(),
+            &file[n..],
+            "a new file does not carry the plain digest"
+        );
+        Slot::decode(&file, "m").unwrap();
+        Slot::decode(&reseal(file.clone()), "m").unwrap();
+        for bad in [file.clone(), reseal(file.clone())] {
+            let mut bad = bad;
+            bad[MAGIC_LEN + 6] ^= 1;
+            assert!(matches!(
+                Slot::decode(&bad, "m"),
+                Err(SlotError::Damaged(_))
+            ));
+        }
+    });
+}
+
 // covers S10-R005/S19-R103
 #[test]
 fn a_damaged_header_length_tag_or_format_is_a_typed_error() {
