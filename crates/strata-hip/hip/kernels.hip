@@ -3188,6 +3188,212 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
 #endif
 }
 
+// Decode attention for one query token, all `G = n_head / nkv` query heads of a KV head at once (flash-decoding style). One thread scores one
+// cell: it reads that cell's whole key row once with wide loads and dots it with every head's query (held in LDS), so the cache is read once per
+// KV head, not once per head; then one thread per dimension accumulates the values with the softmax weights. A workgroup sweeps `sub` 256-cell
+// chunks with an online softmax and writes one record per head and sweep, in the layout of the other split kernels (`k_attn_split_merge`).
+// `MODE`: 0 f32 cache, 11 f16, 12 int8 (value = q * row scale), 13 q4 (value = (nibble - 8) * row scale; the low nibble first).
+#define ATT_DEC_G 8
+template <int MODE>
+__device__ __forceinline__ void att_ld8(const float* base, const float* scale, size_t row, int i, int hd, float (&o)[8]) {
+    if constexpr (MODE == 0) {
+        const float4 a = *reinterpret_cast<const float4*>(base + row * size_t(hd) + size_t(8 * i));
+        const float4 b = *reinterpret_cast<const float4*>(base + row * size_t(hd) + size_t(8 * i) + 4);
+        o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w; o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
+    } else if constexpr (MODE == 11) {
+        const uint4 w = *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(base) + row * size_t(hd) + size_t(8 * i));
+        __half h[8];
+        *reinterpret_cast<uint4*>(h) = w;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            o[j] = __half2float(h[j]);
+        }
+    } else if constexpr (MODE == 12) {
+        const uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(base) + row * size_t(hd) + size_t(8 * i));
+        const float sc = scale[row];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            o[j] = fmul(float(int8_t((w.x >> (8 * j)) & 0xffu)), sc);
+            o[4 + j] = fmul(float(int8_t((w.y >> (8 * j)) & 0xffu)), sc);
+        }
+    } else {
+        const unsigned w = *reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(base) + row * size_t(hd / 2) + size_t(4 * i));
+        const float sc = scale[row];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            o[j] = fmul(fadd(float((w >> (4 * j)) & 15u), -8.0f), sc);
+        }
+    }
+}
+template <int MODE>
+__device__ __forceinline__ float att_ld1(const float* base, const float* scale, size_t row, int d, int hd) {
+    if constexpr (MODE == 0) {
+        return base[row * size_t(hd) + size_t(d)];
+    } else if constexpr (MODE == 11) {
+        return __half2float(reinterpret_cast<const __half*>(base)[row * size_t(hd) + size_t(d)]);
+    } else if constexpr (MODE == 12) {
+        return fmul(float(reinterpret_cast<const int8_t*>(base)[row * size_t(hd) + size_t(d)]), scale[row]);
+    } else {
+        const unsigned char byte = reinterpret_cast<const unsigned char*>(base)[row * size_t(hd / 2) + size_t(d / 2)];
+        return fmul(fadd(float((d & 1) != 0 ? (byte >> 4) : (byte & 15)), -8.0f), scale[row]);
+    }
+}
+template <int MODE>
+__global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __restrict__ kc, const float* __restrict__ vc, int n_pos0,
+                                int n_head, int nkv, int hd, float* __restrict__ part, int stride, float attn_scale,
+                                const float* __restrict__ kscale, const float* __restrict__ vscale, int sub) {
+    const int kvh = blockIdx.x;
+    const int c = blockIdx.y;
+    const int G = n_head / nkv;
+    const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int wave = t >> 5;
+    const int n_cells = n_pos0;
+    const int chunk0 = c * sub;
+    if (chunk0 * ATT_CH >= n_cells) {
+        return;
+    }
+    __shared__ float qs[ATT_DEC_G * 256];
+    __shared__ float sc[ATT_DEC_G * ATT_CH];
+    __shared__ float mrun[ATT_DEC_G];
+    __shared__ float srun[ATT_DEC_G];
+    __shared__ float alp[ATT_DEC_G];
+    const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
+    for (int i = t; i < G * hd; i += 256) {
+        const int h = i / hd;
+        const int d = i % hd;
+        qs[h * 256 + d] = q_all[size_t(kvh * G + h) * size_t(hd) + d] * scale;
+    }
+    if (t < ATT_DEC_G) {
+        mrun[t] = -INFINITY;
+        srun[t] = 0.0f;
+    }
+    float acc[ATT_DEC_G];
+#pragma unroll
+    for (int h = 0; h < ATT_DEC_G; ++h) {
+        acc[h] = 0.0f;
+    }
+    __syncthreads();
+    for (int si = 0; si < sub; ++si) {
+        const int cbeg = (chunk0 + si) * ATT_CH;
+        if (cbeg >= n_cells) {
+            break;
+        }
+        const int cnt = min(ATT_CH, n_cells - cbeg);
+        {
+            float sacc[ATT_DEC_G];
+#pragma unroll
+            for (int h = 0; h < ATT_DEC_G; ++h) {
+                sacc[h] = 0.0f;
+            }
+            if (t < cnt) {
+                const size_t row = size_t(cbeg + t) * nkv + kvh;
+#pragma unroll 4
+                for (int i = 0; i < hd / 8; ++i) {
+                    float kv[8];
+                    att_ld8<MODE>(kc, kscale, row, i, hd, kv);
+#pragma unroll
+                    for (int h = 0; h < ATT_DEC_G; ++h) {
+                        if (h < G) {
+                            const float4 q0 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i]);
+                            const float4 q1 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i + 4]);
+                            sacc[h] += q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] + q1.x * kv[4] + q1.y * kv[5] +
+                                       q1.z * kv[6] + q1.w * kv[7];
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < ATT_DEC_G; ++h) {
+                if (h < G) {
+                    sc[h * ATT_CH + t] = t < cnt ? sacc[h] : -INFINITY;
+                }
+            }
+        }
+        __syncthreads();
+        // softmax: wave h takes head h (cells strided over its 32 lanes); the running maximum moves to max(old, this chunk's)
+        if (wave < G) {
+            const int h = wave;
+            float m = -INFINITY;
+            for (int j = lane; j < ATT_CH; j += 32) {
+                m = fmaxf(m, sc[h * ATT_CH + j]);
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                m = fmaxf(m, __shfl_xor(m, o, 32));
+            }
+            const float mprev = mrun[h];
+            const float mnew = fmaxf(mprev, m);
+            const float mq = mnew == -INFINITY ? 0.0f : mnew;
+            float sum = 0.0f;
+            for (int j = lane; j < ATT_CH; j += 32) {
+                const float v = sc[h * ATT_CH + j];
+                const float e = v == -INFINITY ? 0.0f : expf(v - mq);
+                sc[h * ATT_CH + j] = e;
+                sum += e;
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                sum += __shfl_xor(sum, o, 32);
+            }
+            if (lane == 0) {
+                const float alpha = mprev == -INFINITY ? 0.0f : expf(mprev - mnew);
+                alp[h] = alpha;
+                srun[h] = srun[h] * alpha + sum;
+                mrun[h] = mnew;
+            }
+        }
+        __syncthreads();
+        if (t < hd) {
+#pragma unroll
+            for (int h = 0; h < ATT_DEC_G; ++h) {
+                if (h < G) {
+                    acc[h] *= alp[h];
+                }
+            }
+            int j = 0;
+            // 16 cells' values are requested before any of them is used: the loop is bound by memory latency, not by bytes
+            for (; j + 15 < cnt; j += 16) {
+                float v[16];
+#pragma unroll
+                for (int u = 0; u < 16; ++u) {
+                    v[u] = att_ld1<MODE>(vc, vscale, size_t(cbeg + j + u) * nkv + kvh, t, hd);
+                }
+#pragma unroll
+                for (int h = 0; h < ATT_DEC_G; ++h) {
+                    if (h < G) {
+#pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            acc[h] += sc[h * ATT_CH + j + u] * v[u];
+                        }
+                    }
+                }
+            }
+            for (; j < cnt; ++j) {
+                const float v = att_ld1<MODE>(vc, vscale, size_t(cbeg + j) * nkv + kvh, t, hd);
+#pragma unroll
+                for (int h = 0; h < ATT_DEC_G; ++h) {
+                    if (h < G) {
+                        acc[h] += sc[h * ATT_CH + j] * v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (t < hd) {
+#pragma unroll
+        for (int h = 0; h < ATT_DEC_G; ++h) {
+            if (h < G) {
+                part[size_t(kvh * G + h) * size_t(stride) + size_t(c) * size_t(hd + 2) + t] = acc[h];
+            }
+        }
+    }
+    if (t < G) {
+        float* pout = part + size_t(kvh * G + t) * size_t(stride) + size_t(c) * size_t(hd + 2);
+        pout[hd] = mrun[t] == -INFINITY ? kNoCells : mrun[t];
+        pout[hd + 1] = srun[t];
+    }
+}
+
 // V3.2 lightning indexer, fast mode. LayerNorm with weight and bias of one row (`n` values, one block).
 __global__ void k_layer_norm_bias(const float* x, const float* w, const float* b, int n, float eps, float* out) {
     __shared__ float red[256];
@@ -6501,7 +6707,15 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         return v != nullptr ? std::max(1, std::atoi(v)) : 0;
     }();
     const int decode_sub = decode_sub_env > 0 ? decode_sub_env : std::min(8, std::max(1, ((n_max + 255) / 256) * nkv / 512));
-    const int sub = use_wmma ? (rows >= 16 ? std::max(1, wmma_sub) : decode_sub) : 1;
+    // a single query token (decode) in Bonsai mode takes the flash-decoding kernel: one read of each cache row per KV head
+    static const bool dec_on = [] {
+        const char* v = std::getenv("STRATA_ATTN_DEC_KERNEL");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const int dmode = kmode < 10 ? 0 : kmode;
+    const bool use_dec = dec_on && rows == 1 && wmma_min_rows <= 1 && n_swa == 0 && G <= ATT_DEC_G && hd % 8 == 0 && hd <= 256 &&
+                         kmode == vmode && (dmode == 0 || (dmode >= 11 && dmode <= 13));
+    const int sub = use_dec ? decode_sub : (use_wmma ? (rows >= 16 ? std::max(1, wmma_sub) : decode_sub) : 1);
     const int chunk_cells = ATT_CH * sub;
     const int n_chunk_abs = (n_max + chunk_cells - 1) / chunk_cells;
     if (n_chunk_abs < 1) {
@@ -6510,7 +6724,13 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
     if (n_chunk_abs * (hd + 2) > stride) {
         return val::kStride;
     }
-    if (use_wmma) {
+    if (use_dec) {
+        const dim3 g(nkv, n_chunk_abs);
+        if (dmode == 0) k_attn_dec_part<0><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
+        else if (dmode == 11) k_attn_dec_part<11><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
+        else if (dmode == 12) k_attn_dec_part<12><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
+        else k_attn_dec_part<13><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
+    } else if (use_wmma) {
         const int rt_rows = 16 / G;
         k_attn_wmma_part<<<dim3((rows + rt_rows * ATT_RB - 1) / (rt_rows * ATT_RB), n_chunk_abs, nkv), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, rows,
                                                                                          rt_rows, part, stride, n_swa, attn_scale,

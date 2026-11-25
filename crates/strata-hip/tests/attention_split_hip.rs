@@ -34,6 +34,70 @@ fn floats(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+// covers S24-R031: single-token decode in Bonsai attention mode (the flash-decoding kernel: all query heads of a KV head per cache read, a
+// sweep of several 256-cell chunks per workgroup beyond about 32k cells) against the host reference, in every cache format
+#[test]
+fn the_flash_decoding_kernel_matches_the_reference_in_every_cache_format() {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    hip.set_fast_matvec(true);
+    hip.set_attn_matrix_core_rows(1);
+    let mut rng = Rng(23);
+    // (heads, kv heads, head size, cells): Bonsai 2.5's own shape at a short and a long context (a sweep of 2), and a 4-head group at 70k cells (a sweep of 4)
+    for &(nh, nkv, hd, n0) in &[
+        (24usize, 4usize, 256usize, 4000usize),
+        (24, 4, 256, 70_000),
+        (32, 8, 128, 70_000),
+    ] {
+        let kw = nkv * hd;
+        let ks = rng
+            .floats(n0 * kw)
+            .iter()
+            .map(|x| x * 0.4)
+            .collect::<Vec<_>>();
+        let vs = rng.floats(n0 * kw);
+        let qs = rng
+            .floats(nh * hd)
+            .iter()
+            .map(|x| x * 0.4)
+            .collect::<Vec<_>>();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let want = reference(
+            (&qs, &ks, &vs),
+            (nh, nkv, hd),
+            (n0, 1, 0),
+            scale,
+            None,
+            None,
+        );
+        let q = hip.buffer(&bytes(&qs)).unwrap();
+        let k = hip.buffer(&bytes(&ks)).unwrap();
+        let v = hip.buffer(&bytes(&vs)).unwrap();
+        for (code, tol) in [(0, 2e-4), (1, 3e-3), (2, 5e-2), (3, 2e-1)] {
+            hip.set_kv_format(code, code);
+            let kc = hip.kv_cache_buffer(n0, nkv, hd, KvSide::Keys).unwrap();
+            let vc = hip.kv_cache_buffer(n0, nkv, hd, KvSide::Values).unwrap();
+            hip.kv_append_rows(&k, &v, &kc, &vc, nkv, hd, 0, n0)
+                .unwrap();
+            let stride = n0 + 1024;
+            let sc = hip.alloc(nh * stride * 4).unwrap();
+            let out = hip.alloc(nh * hd * 4).unwrap();
+            hip.attention_rows(&q, &kc, &vc, n0, nh, nkv, hd, &sc, stride, &out, 1)
+                .unwrap();
+            let got = floats(&hip.download(&out, nh * hd * 4).unwrap());
+            let w = worst(&got, &want);
+            eprintln!("flash decoding {nh}/{nkv}x{hd} n0 {n0} code {code}: {w:e}");
+            assert!(
+                w <= tol,
+                "flash decoding {nh}/{nkv}x{hd} n0 {n0} code {code}: worst {w:e}"
+            );
+        }
+    }
+}
+
 /// The reference for row `r` of a chunk that starts with `n0` cells: head `h` attends to cells `lo..n0 + r + 1`... (`n_cells = n0 + r`).
 #[allow(clippy::too_many_arguments)]
 fn reference(

@@ -79,6 +79,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Forces how many 256-cell chunks one workgroup of the matrix-core decode attention sweeps (Ternary Bonsai on HIP): more chunks per workgroup amortise its fixed costs at long context (128k cells decode 25.2 -> 28.9 tok/s with 4) but leave fewer workgroups in flight (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_ATTN_DEC_KERNEL",
+        default: "unset: on",
+        doc: "Set to 0 to run single-token decode attention of a Ternary Bonsai file on the HIP matrix-core kernel instead of the flash-decoding kernel (one thread per cache cell scoring all query heads of a KV head, one thread per dimension accumulating values, online softmax over a sweep of chunks): 64k cells q4_0 decode 37.3 -> 40.9 tok/s (ADR 0045).",
+    },
+    EnvVar {
         name: "STRATA_HIP_SCORES_MIB",
         default: "unset: 128",
         doc: "Memory budget in MiB for the attention partials scratch of a Ternary Bonsai prompt chunk on HIP: it bounds how many rows a prompt chunk may have (at most 256). The partials of a prompt chunk are one record per 2048 cells, so the default keeps 256-row chunks up to 256k cells (ADR 0045).",
