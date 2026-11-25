@@ -367,7 +367,10 @@ impl Hip {
             )));
         }
         let vals = rows * width;
-        if ins.iter().any(|(b, n)| b.bytes < n.max(&vals) * 4)
+        // an entry's length: `n` values (a per-column gain), or one value per row element when `n` is 0
+        if ins
+            .iter()
+            .any(|(b, n)| b.bytes < (if *n == 0 { vals } else { *n }) * 4)
             || y.bytes < Self::q8_1_rows_bytes(width, rows)
         {
             return Err(HipError::Invalid(
