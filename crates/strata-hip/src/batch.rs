@@ -355,8 +355,7 @@ impl Hip {
         ins: &[(&Buffer, usize)],
         y: &Buffer,
     ) -> Result<(), HipError> {
-        let ok = block >= 2
-            && block <= 4096
+        let ok = (2..=4096).contains(&block)
             && block.is_power_of_two()
             && width.is_multiple_of(block)
             && width.is_multiple_of(32)
@@ -517,8 +516,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
-        let ok = block >= 2
-            && block <= 4096
+        let ok = (2..=4096).contains(&block)
             && block.is_power_of_two()
             && width.is_multiple_of(block)
             && rows > 0;
