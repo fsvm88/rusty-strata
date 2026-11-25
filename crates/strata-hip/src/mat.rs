@@ -22,6 +22,45 @@ pub(crate) fn model_error(e: ModelError) -> HipError {
     HipError::Invalid(e.to_string())
 }
 
+/// Whether `PTQ1_0` matrices are repacked to the `PQ2_0` layout at load (default yes; `STRATA_PTQ1_REPACK=0` keeps them).
+fn ptq1_repack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_PTQ1_REPACK").is_none_or(|v| v != "0"))
+}
+
+/// `PTQ1_0` blocks (28 bytes: 24 `qs`, 2 `qh`, the f16 scale) as `PQ2_0` blocks (34 bytes: the same scale, then 2-bit codes
+/// `trit + 1`), the same 128 weights per block. The trit order is the file format's (S01-R033): `qs` in stages of 16 and 8
+/// bytes (trit `n` of byte `m` is element `16 n + m`, then `80 + 8 n + m`), then `qh` (element `120 + 2 n + h`).
+fn repack_ptq1_0_as_pq2_0(data: &[u8]) -> Vec<u8> {
+    use rayon::prelude::*;
+    let trit = |v: u8, n: usize| -> u8 {
+        let p3 = [1u32, 3, 9, 27, 81][n];
+        ((((u32::from(v) * p3) & 0xFF) * 3) >> 8) as u8 // t + 1, 0..=2
+    };
+    let mut out = vec![0u8; data.len() / 28 * 34];
+    out.par_chunks_mut(34)
+        .zip(data.par_chunks(28))
+        .for_each(|(o, b)| {
+            o[0] = b[26];
+            o[1] = b[27];
+            let mut put = |e: usize, code: u8| o[2 + e / 4] |= code << (2 * (e % 4));
+            for n in 0..5 {
+                for m in 0..16 {
+                    put(16 * n + m, trit(b[m], n));
+                }
+                for m in 0..8 {
+                    put(80 + 8 * n + m, trit(b[16 + m], n));
+                }
+            }
+            for n in 0..4 {
+                for h in 0..2 {
+                    put(120 + 2 * n + h, trit(b[24 + h], n));
+                }
+            }
+        });
+    out
+}
+
 /// Whether a matrix of `kind` can be loaded to the device: an exact kind, or a Ternary Bonsai type (native kernels only;
 /// without the fast matvec it fails at the first launch with a named error).
 pub(crate) fn loadable_kind(kind: GgmlType) -> bool {
@@ -573,6 +612,36 @@ impl Mat {
                 "{name}: {} bytes, expected {per_expert} x {experts}",
                 data.len()
             )));
+        }
+        // Ternary Bonsai `PTQ1_0` (1.75 bits) matrices run through the 2-bit `PQ2_0` layout on the device: the same trits and
+        // scales (repacked at load, about 21% more video memory for the matrix), decoded by the faster kernel. The token
+        // embedding stays as stored (the host gathers its rows from the file's bytes). `STRATA_PTQ1_REPACK=0` keeps the 1.75-bit
+        // layout.
+        if kind == GgmlType::Ptq1_0
+            && experts == 1
+            && layout.is_none()
+            && !host
+            && name != "token_embd.weight"
+            && cols.is_multiple_of(128)
+            && ptq1_repack_enabled()
+        {
+            let packed = repack_ptq1_0_as_pq2_0(data);
+            let per = Self::tensor_bytes(GgmlType::Pq2_0, cols, rows, 1)
+                .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+            if packed.len() != per {
+                return Err(HipError::Invalid(format!(
+                    "{name}: repacked {} bytes, expected {per}",
+                    packed.len()
+                )));
+            }
+            return Self::assemble(
+                hip,
+                GgmlType::Pq2_0,
+                (cols, rows, 1),
+                (hip.buffer(&packed)?, None),
+                per,
+                false,
+            );
         }
         let (buf, table) = match layout {
             None => {
