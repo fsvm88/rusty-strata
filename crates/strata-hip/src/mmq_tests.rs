@@ -183,3 +183,75 @@ fn the_prompt_chunk_product_with_one_activation_scale_per_128_values_equals_a_sc
         }
     }
 }
+
+/// Timing only (run with `--ignored --nocapture`): the few-token int8 kernel on one FFN-sized PQ2_0 matrix in isolation, the
+/// achieved weight bandwidth against a device copy of the same bytes.
+#[test]
+#[ignore = "timing"]
+fn the_few_token_kernel_in_isolation_reads_weights_at() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let mut r = Lcg(5);
+    let (n_in, n_out) = (5120usize, 17408usize);
+    let groups = n_in / 128 * n_out;
+    let mut w = Vec::with_capacity(groups * 34);
+    for _ in 0..groups {
+        let d = 0x2c00u16 + (r.next() & 0x03ff) as u16;
+        w.extend_from_slice(&d.to_le_bytes());
+        for _ in 0..32 {
+            w.push((r.next() & 0xff) as u8);
+        }
+    }
+    let wb = hip.buffer(&w).unwrap();
+    let bytes = w.len();
+    // two other matrices so consecutive launches do not hit a warm L2 (the model's layers read 64 different ones)
+    let others: Vec<_> = (0..6).map(|_| hip.buffer(&w).unwrap()).collect();
+    {
+        // reference: a device copy of the same bytes (reads them once, writes them once), as f32 words
+        let words = bytes / 4;
+        let (a, b) = (hip.alloc(words * 4).unwrap(), hip.alloc(words * 4).unwrap());
+        for _ in 0..3 {
+            hip.copy_span(&a, 0, &b, 0, words).unwrap();
+        }
+        hip.sync().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            hip.copy_span(&a, 0, &b, 0, words).unwrap();
+        }
+        hip.sync().unwrap();
+        let us = t.elapsed().as_secs_f64() / 200.0 * 1e6;
+        println!(
+            "copy of the same bytes: {us:.1} us, {:.0} GB/s read + {:.0} GB/s write",
+            bytes as f64 / us / 1e3,
+            bytes as f64 / us / 1e3
+        );
+    }
+    for ntok in [1usize, 2, 4, 8] {
+        let x: Vec<f32> = (0..n_in * ntok).map(|_| r.unit() * 3.0).collect();
+        let xb = f32_buffer_of(&hip, &x).unwrap();
+        let xq = hip.alloc(Hip::q8_1_rows_bytes(n_in, ntok)).unwrap();
+        hip.quantize_q8_1(&xb, &xq, n_in, ntok).unwrap();
+        let y = f32_buffer(&hip, n_out * ntok * 8).unwrap();
+        for _ in 0..3 {
+            hip.mmq_rows(GgmlType::Pq2_0, &wb, &xq, &y, (n_in, n_out), ntok)
+                .unwrap();
+        }
+        hip.sync().unwrap();
+        let n = 200;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let m = if i % 7 == 6 { &wb } else { &others[i % 7] };
+            hip.mmq_rows(GgmlType::Pq2_0, m, &xq, &y, (n_in, n_out), ntok)
+                .unwrap();
+        }
+        hip.sync().unwrap();
+        let us = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+        println!(
+            "ntok {ntok}: {us:.1} us per launch, {:.0} GB/s of weights ({} MB)",
+            bytes as f64 / us / 1e3,
+            bytes >> 20
+        );
+    }
+}
