@@ -3210,9 +3210,11 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
     constexpr int BB = GK == 128 ? 34 : 18;
     constexpr int GPS = 128 / GK;
     constexpr int NT = 16 * NF;
-    __shared__ __align__(16) int8_t Bs[NT][144];
-    __shared__ float Ds[NT];
-    __shared__ float Dw[64][2];
+    constexpr int QB = (NT * 8 + 127) / 128;             // 16-byte activation pieces per thread
+    // two buffers: the next step is staged while this one is computed, one barrier per step
+    __shared__ __align__(16) int8_t Bs[2][NT][144];
+    __shared__ float Ds[2][NT];
+    __shared__ float Dw[2][64][2];
     const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
     const int R0 = int(blockIdx.x) * 64, T0 = int(blockIdx.y) * NT;
     const int steps = n_in / 128, gpr = n_in / GK;
@@ -3222,44 +3224,64 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
     for (int f = 0; f < NF; ++f)
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[f][i] = 0.0f;
-    for (int kb = 0; kb < steps; ++kb) {
-        // each token's 128 quants (eight 16-byte pieces) and its one scale
-        for (int j = tid; j < NT * 8; j += 128) {
-            const int t = j >> 3, c = j & 7;
-            int4 v = make_int4(0, 0, 0, 0);
-            if (T0 + t < ntok) {
-                v = *reinterpret_cast<const int4*>(X[std::size_t(T0 + t) * steps + kb].qs + 16 * c);
-            }
-            *reinterpret_cast<int4*>(&Bs[t][16 * c]) = v;
-        }
-        if (tid < NT) Ds[tid] = T0 + tid < ntok ? X[std::size_t(T0 + tid) * steps + kb].d : 0.0f;
-        if (tid < 64 * GPS) {
-            const int r = tid / GPS, g = tid % GPS;
-            float d = 0.0f;
-            if (R0 + r < n_out)
-                d = __half2float(*reinterpret_cast<const __half*>(W + (std::size_t(R0 + r) * gpr + kb * GPS + g) * BB));
-            Dw[r][g] = d;
-        }
-        __syncthreads();
-        v2i_t a[8];
-        {
-            const uint8_t* rowp = W + (std::size_t(arow) * gpr + kb * GPS) * BB;
+    struct Step {
+        int4 v[QB];                                      // activation pieces
+        float d;                                         // this thread's token scale
+        float dw;                                        // this thread's weight group scale
+        int qraw[8];                                     // this lane's A codes
+    };
+    const uint8_t* arowp = W + std::size_t(arow) * gpr * BB;
+    auto load = [&](int kb) {
+        Step st;
 #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int kk = ks * 16 + 8 * half;
-                const uint8_t* cp = rowp + (kk / GK) * BB + 2 + (kk % GK) / 4;
-                const int q = *reinterpret_cast<const uint16_t*>(cp);
-                const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
-                const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
-                a[ks] = v2i_t{int(__byte_perm(qe, qo, 0x5140)), int(__byte_perm(qe, qo, 0x7362))};
-            }
+        for (int q = 0; q < QB; ++q) {
+            const int j = tid + 128 * q, t = j >> 3, c = j & 7;
+            st.v[q] = make_int4(0, 0, 0, 0);
+            if (j < NT * 8 && T0 + t < ntok)
+                st.v[q] = *reinterpret_cast<const int4*>(X[std::size_t(T0 + t) * steps + kb].qs + 16 * c);
         }
-        // one accumulation per weight group (128 values for PQ2_0, 64 for Q2_0), scaled once
+        st.d = 0.0f;
+        if (tid < NT && T0 + tid < ntok) st.d = X[std::size_t(T0 + tid) * steps + kb].d;
+        st.dw = 0.0f;
+        if (tid < 64 * GPS && R0 + tid / GPS < n_out)
+            st.dw = __half2float(*reinterpret_cast<const __half*>(W + (std::size_t(R0 + tid / GPS) * gpr + kb * GPS + tid % GPS) * BB));
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kk = ks * 16 + 8 * half;
+            st.qraw[ks] = *reinterpret_cast<const uint16_t*>(arowp + (std::size_t(kb) * GPS + kk / GK) * BB + 2 + (kk % GK) / 4);
+        }
+        return st;
+    };
+    auto stage = [&](const Step& st, int buf) {
+#pragma unroll
+        for (int q = 0; q < QB; ++q) {
+            const int j = tid + 128 * q, t = j >> 3, c = j & 7;
+            if (j < NT * 8) *reinterpret_cast<int4*>(&Bs[buf][t][16 * c]) = st.v[q];
+        }
+        if (tid < NT) Ds[buf][tid] = st.d;
+        if (tid < 64 * GPS) Dw[buf][tid / GPS][tid % GPS] = st.dw;
+    };
+    Step cur = load(0);
+    stage(cur, 0);
+    __syncthreads();
+    for (int kb = 0; kb < steps; ++kb) {
+        const int buf = kb & 1;
+        // the next step's global loads are in flight during this step's products
+        Step nxt;
+        if (kb + 1 < steps) nxt = load(kb + 1);
+        v2i_t a[8];
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int q = cur.qraw[ks];
+            const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
+            const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
+            a[ks] = v2i_t{int(__byte_perm(qe, qo, 0x5140)), int(__byte_perm(qe, qo, 0x7362))};
+        }
 #pragma unroll
         for (int g = 0; g < GPS; ++g) {
             float dwv[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) dwv[i] = Dw[16 * wave + 8 * half + i][g];
+            for (int i = 0; i < 8; ++i) dwv[i] = Dw[buf][16 * wave + 8 * half + i][g];
 #pragma unroll
             for (int f = 0; f < NF; ++f) {
                 const int tl = 16 * f + l16;
@@ -3267,15 +3289,17 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
 #pragma unroll
                 for (int h2 = 0; h2 < 8 / GPS; ++h2) {
                     const int ks = g * (8 / GPS) + h2;
-                    const v2i_t b = *reinterpret_cast<const v2i_t*>(&Bs[tl][ks * 16 + 8 * half]);
+                    const v2i_t b = *reinterpret_cast<const v2i_t*>(&Bs[buf][tl][ks * 16 + 8 * half]);
                     c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a[ks], true, b, c, false);
                 }
-                const float da = Ds[tl];
+                const float da = Ds[buf][tl];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[f][i] = fmaf(float(c[i]), dwv[i] * da, acc[f][i]);
             }
         }
+        if (kb + 1 < steps) stage(nxt, buf ^ 1);
         __syncthreads();
+        cur = nxt;
     }
 #pragma unroll
     for (int f = 0; f < NF; ++f) {
