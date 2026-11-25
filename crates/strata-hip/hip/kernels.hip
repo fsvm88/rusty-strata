@@ -1290,6 +1290,8 @@ __device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], co
 // The delta-rule recurrence of `k_gdn_delta_rows` for a 128-wide head with the state row of each thread kept in registers
 // across all the token rows (one global read and write of the state per call instead of per token): the arithmetic is the
 // same operation for operation, so the result is bit-identical.
+// 128 threads (one state row each): without the bound the compiler assumes 1024 and caps the kernel at 192 registers, spilling
+__launch_bounds__(128, 1)
 __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
                                       const float* g, const float* beta, float* out, int n_v, int n_k, int rows,
                                       const float* z, const float* normw, float eps, int sigmoid_gate, float* out2) {
