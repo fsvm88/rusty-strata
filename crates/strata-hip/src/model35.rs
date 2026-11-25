@@ -1860,6 +1860,11 @@ struct Chunk35 {
 }
 
 impl Chunk35 {
+    /// Floats per (row, head) of the attention `scores` scratch (it was allocated for `cap` rows of `context + cap` cells).
+    fn scores_stride(&self, context: usize) -> usize {
+        context + self.cap
+    }
+
     fn new(hip: &Hip, s: &Shape35, hp: &Hp35, grouped: bool) -> Result<Self, HipError> {
         // a dense model batches big prompt chunks through the fp16 GEMM (ADR 0030), and a MoE model whose every matrix has a fast
         // kernel through the grouped expert launch (ADR 0034); otherwise the routed paths stay at 16
@@ -2034,7 +2039,15 @@ impl HipQwen35<'_> {
         let (mut x, mut mixed) = (&c.x, &c.mixed);
         // the lane's deferred residual add: (the FFN output, the mid-layer stream) of the layer before
         let mut pending: Option<(&Buffer, &Buffer)> = None;
-        let stride = pos0 + n;
+        // The scores scratch holds `context + cap` floats per (row, head). With that stride the split-KV attention kernel has room for
+        // its per-256-cell partials and takes the single-row decode; on this model's attention shape (24 heads over 4 KV heads, head
+        // size 256) it beats the generic kernel on an f16 cache (decode at 4096 cells 22 -> 46 tok/s) but not on f32 or q8_0
+        // (48 -> 42 and 44 -> 38), which keep the exact stride.
+        let stride = if self.hip.kv_format() == strata_engine::attention::KvFormat::F16 {
+            c.scores_stride(self.shape.context)
+        } else {
+            pos0 + n
+        };
         let hd = hp.head_dim;
         for (il, layer) in self.layers.iter().enumerate() {
             let linear = matches!(layer.mixer, Mixer35::Linear(_));
