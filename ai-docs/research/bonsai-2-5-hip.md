@@ -29,11 +29,11 @@ Numbers are single runs of 2 to 3 repetitions on a machine that drifts a few per
 ## Final figures (same session, `strata bench --model ... --prompt-tokens 512 --gen 128 --reps 3`, f32 KV, 12000 MiB cap)
 | file | pp512 tok/s (steady rep) | decode tok/s | PrismML fork pp512 / tg128 |
 |---|---:|---:|---|
-| Q2_0 | 532 | 47.3 | 1319 / 50.8 |
-| PQ2_0 | 531 | 49.3 | 1308 / 53.2 |
-| PTQ1_0 | 524 | 42.7 | 192 / 58.8 |
+| Q2_0 | 571 | 49.3 | 1319 / 50.8 |
+| PQ2_0 | 573 | 51.4 | 1308 / 53.2 |
+| PTQ1_0 | 568 | 45.5 | 192 / 58.8 |
 
-The first prefill repetition runs 25% slower (rocBLAS and kernel warm-up); the table gives the steady one. Server path (`strata bench --url`, server clock, 64-token prompt, PTQ1_0): decode 41.1 tok/s; a streamed request measured at the client: 39.5 to 41.8 tok/s for every KV format and budget flag tried.
+Later steps than the table above: delta-rule prefill kernel stages k/q in LDS (pp +3%), PTQ1_0 trits decoded one factor of 3 at a time (decode 42.7 -> 44.6), the Q8_0 quantise launches nothing reads are skipped on the chunk path (pp +4%), and one-row delta-net steps use the fused conv+gates+l2 and delta+norm-gate launches (decode +4.5%: Q2_0 47.3 -> 49.3 to 50.0, PQ2_0 -> 51.4 to 52.2). The first prefill repetition runs 25% slower (rocBLAS warm-up). Chunk rows 256, 512 and 1024 prefill equally fast (`STRATA_HIP_CHUNK_ROWS`). Server path (`strata bench --url`, server clock, PTQ1_0): decode 43.1 tok/s. Matvec kernels run at about 560 GB/s (88% of the measured 640 GB/s) on PQ2_0; what is left of decode is 1.4 ms of norm/Hadamard launches, the delta rule (0.8 ms) and about 21% idle between roughly 900 launches per token.
 
 ## Evaluation (local-setup `rusty-strata-eval/rs_bench.py bonsai25-ptq1_0`, PTQ1_0 file, server-default sampling, KV f16 in the sweep)
 - **freshbench 7/7**: five coding problems 5/5 tests each (261 to 2420 tokens) and both reasoning problems correct; the Bonsai 2 run on the PrismML fork scored 7/7 as well (`local-setup/ai-docs/benchmark-results.md`, Round 6-9).
@@ -49,6 +49,6 @@ The first prefill repetition runs 25% slower (rocBLAS and kernel warm-up); the t
 - Not done: logit/KL comparison with the PrismML fork or between the CPU and HIP engines (`strata kld` is HIP-only), long contexts, the vision tower, text quality beyond the eval below.
 
 ## Known gaps
-- Prefill is 2.5x behind the fork on `Q2_0`/`PQ2_0` (531 against 1319 tok/s; the fork's `PTQ1_0` prefill is 192, ours 518): the fp16 GEMM path dequantises every weight per chunk of 256 rows and the delta net's recurrence is sequential per token.
-- `PTQ1_0` decode is 27% behind the fork (43 against 59), `Q2_0` 6%, `PQ2_0` 7%. The matvecs run at about 70 to 85% of the 640 GB/s peak.
+- Prefill is 2.3x behind the fork on `Q2_0`/`PQ2_0` (571 against 1319 tok/s; the fork's `PTQ1_0` prefill is 192, ours 568): rocBLAS fp16 GEMMs after a per-chunk dequantise (about 80 TFLOPS), and the delta rule is sequential per token (a quarter of prefill; the kernel spills 670 bytes of registers per thread). The fork's speed needs integer matrix kernels on the quantised weights, not built here.
+- `PTQ1_0` decode is 23% behind the fork (45.5 against 58.8); `Q2_0` and `PQ2_0` are within 3% (49.3 against 50.8, 51.4 against 53.2). The PTQ1_0 kernel is ALU-bound (about 5 operations per weight); a lookup-table decode is the next idea.
 - MTP: the files carry a one-layer draft head (`blk.64.nextn.*`); this engine ignores it. PrismML reports 1.5 to 1.8x decode on NVIDIA with it.
