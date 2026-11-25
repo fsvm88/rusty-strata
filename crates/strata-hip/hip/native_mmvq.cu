@@ -3216,7 +3216,8 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
     __shared__ float Ds[2][NT];
     __shared__ float Dw[2][64][2];
     const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
-    const int R0 = int(blockIdx.x) * 64, T0 = int(blockIdx.y) * NT;
+    // the token tiles that share a weight tile are adjacent in the grid, so they run together and read it from the cache once
+    const int R0 = int(blockIdx.y) * 64, T0 = int(blockIdx.x) * NT;
     const int steps = n_in / 128, gpr = n_in / GK;
     const int arow = R0 + 16 * wave + l16;
     float acc[NF][8];
@@ -3419,7 +3420,7 @@ void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, in
         return (n == 2 || n == 8) ? n : 4;
     }();
     const int nf = ntok <= 16 ? 1 : (ntok <= 32 ? 2 : nf_big);
-    const dim3 grid(unsigned(n_out / 64), unsigned((ntok + 16 * nf - 1) / (16 * nf)));
+    const dim3 grid(unsigned((ntok + 16 * nf - 1) / (16 * nf)), unsigned(n_out / 64));
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const Q128Block*>(x_q128);
     const auto s = static_cast<cudaStream_t>(stream);
