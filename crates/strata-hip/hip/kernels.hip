@@ -1302,11 +1302,18 @@ __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off
     for (int i = 0; i < 128; ++i) {
         row[i] = srow[i];
     }
+    // the token's k and q vectors are read by all 128 threads in all three passes: stage them once in LDS (two buffers, one
+    // barrier per token: a thread writes buffer r % 2 only after the barrier of token r - 1, when every thread has finished
+    // token r - 2). Only the source of the operands changes, not one operation or its order.
+    __shared__ float ks[2][128], qs[2][128];
     for (int r = 0; r < rows; ++r) {
         const float* cr = conv + size_t(r) * size_t(stride);
-        const float* kk = cr + k_off + size_t(kh) * 128;
-        const float* qh = cr + q_off + size_t(kh) * 128;
         const float* vv = cr + v_off;
+        ks[r & 1][j] = cr[k_off + size_t(kh) * 128 + j];
+        qs[r & 1][j] = cr[q_off + size_t(kh) * 128 + j];
+        __syncthreads();
+        const float* kk = ks[r & 1];
+        const float* qh = qs[r & 1];
         const float decay = expf_libm(g[size_t(r) * size_t(n_v) + h]);
         #pragma unroll
         for (int i = 0; i < 128; ++i) {

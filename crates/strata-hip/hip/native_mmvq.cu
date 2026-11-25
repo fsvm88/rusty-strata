@@ -1123,14 +1123,20 @@ struct PTQ10Traits {
     static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4, TUNED1 = 102;
     __device__ static int kqs(int tid) { return tid % 4; }
     struct W { uint32_t w1, w2; uint32_t qh; float d; };
-    // `t + 1` of the four bytes of `w` at trit position with `p3 = 3^n`, one per byte of the result
-    __device__ __forceinline__ static uint32_t trits4(uint32_t w, uint32_t p3) {
-        uint32_t we = ((w & 0x00FF00FFu) * p3) & 0x00FF00FFu;
-        uint32_t wo = (((w >> 8) & 0x00FF00FFu) * p3) & 0x00FF00FFu;
-        we = ((we * 3u) >> 8) & 0x00030003u;
-        wo = ((wo * 3u) >> 8) & 0x00030003u;
-        return we | (wo << 8);
-    }
+    // `t + 1` of the four bytes of `w`, trit by trit: with `q_0 = v` and `m = 3 q_n`, trit `n` is `m >> 8` (0..2) and the next
+    // residue `q_{n+1} = m & 255` (`v * 3^n mod 256` built up one factor of 3 at a time). The even bytes (16-bit lanes
+    // 0 and 2) and the odd bytes (shifted down by 8) live in separate lanes so a product never carries into its neighbour,
+    // and the odd half's trit bits are already in place at byte 1 and 3 of the result.
+    struct Trits {
+        uint32_t we, wo;
+        __device__ explicit Trits(uint32_t w) : we(w & 0x00FF00FFu), wo((w >> 8) & 0x00FF00FFu) {}
+        __device__ int next() {
+            const uint32_t me = we * 3u, mo = wo * 3u;
+            we = me & 0x00FF00FFu;
+            wo = mo & 0x00FF00FFu;
+            return int(((me >> 8) & 0x00030003u) | (mo & 0x03000300u));
+        }
+    };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
         r.d = __half2float(w->d);
@@ -1146,18 +1152,20 @@ struct PTQ10Traits {
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         constexpr uint32_t P3[5] = {1u, 3u, 9u, 27u, 81u};
         int s[4] = {0, 0, 0, 0};
+        Trits t1(r.w1);
 #pragma unroll
         for (int n = 0; n < 5; ++n) {
             const int a = a4(x, 16 * n + 4 * iqs);
-            const int t = int(trits4(r.w1, P3[n]));
+            const int t = t1.next();
             s[(16 * n + 4 * iqs) >> 5] += STRATA_DP4A(a, t, 0) - STRATA_DP4A(a, 0x01010101, 0);
         }
         if (iqs < 2) {
+            Trits t2(r.w2);
 #pragma unroll
             for (int n = 0; n < 5; ++n) {
                 const int e = 80 + 8 * n + 4 * iqs;
                 const int a = a4(x, e);
-                const int t = int(trits4(r.w2, P3[n]));
+                const int t = t2.next();
                 s[e >> 5] += STRATA_DP4A(a, t, 0) - STRATA_DP4A(a, 0x01010101, 0);
             }
         } else if (iqs == 2) {
