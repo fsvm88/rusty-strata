@@ -14,6 +14,7 @@
 
 mod mtp;
 use mtp::Mtp35;
+use rayon::prelude::*;
 use strata_engine::attention::KvFormat;
 use strata_engine::hadamard::{Hadamard, Transform};
 use strata_engine::model::{Qwen35Moe, SeqState};
@@ -866,7 +867,13 @@ impl<'a> HipQwen35<'a> {
     pub fn reset(&mut self) -> Result<(), HipError> {
         self.pos = 0;
         self.mtp_reset();
-        self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
+        // the host state is read only for the layers from `split` on (the others are placeholders that keep the layer indexes), so
+        // a model wholly on the device has nothing to rebuild: a fresh state costs about 30 ms per request
+        if self.split < self.hp.n_layer {
+            self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
+        } else {
+            self.cpu_state.pos = 0;
+        }
         for s in self.gdn.iter().flatten() {
             self.hip
                 .fill_zero(&s.conv, (self.hp.conv_kernel - 1) * self.shape.conv_dim)?;
@@ -1985,21 +1992,27 @@ impl HipQwen35<'_> {
         if let Some(data) = self.embed_host {
             let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
             let mut rows = vec![0f32; n * s.e];
-            for (i, &token) in tokens.iter().enumerate() {
-                let at = token as usize * rb;
-                dequantize_row(
-                    self.tok_embd.kind,
-                    data.get(at..at + rb).ok_or_else(|| {
-                        HipError::Invalid(format!("embedding row {token} outside the table"))
-                    })?,
-                    &mut rows[i * s.e..(i + 1) * s.e],
-                )
-                .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
-                if let Some(t) = self.hd.as_ref().and_then(|x| x.embed) {
-                    let r = t.apply(&rows[i * s.e..(i + 1) * s.e]);
-                    rows[i * s.e..(i + 1) * s.e].copy_from_slice(&r);
-                }
-            }
+            let embed_t = self.hd.as_ref().and_then(|x| x.embed);
+            let kind = self.tok_embd.kind;
+            // the rows are independent (a prompt chunk is 256 of them, about 6 ms one after the other): one per task
+            rows.par_chunks_mut(s.e)
+                .zip(tokens.par_iter())
+                .try_for_each(|(out, &token)| -> Result<(), HipError> {
+                    let at = token as usize * rb;
+                    dequantize_row(
+                        kind,
+                        data.get(at..at + rb).ok_or_else(|| {
+                            HipError::Invalid(format!("embedding row {token} outside the table"))
+                        })?,
+                        out,
+                    )
+                    .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+                    if let Some(t) = embed_t {
+                        let r = t.apply(out);
+                        out.copy_from_slice(&r);
+                    }
+                    Ok(())
+                })?;
             hip.upload_f32(&c.x, &rows)?;
         } else {
             let ids: Vec<u8> = tokens
