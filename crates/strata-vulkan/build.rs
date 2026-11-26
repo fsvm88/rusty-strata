@@ -1,5 +1,11 @@
 //! Compiles `shaders/*.comp` (GLSL) to SPIR-V with `glslc` and generates `shaders.rs`, a table of `(name, bytes)`. Without `glslc` the table is
 //! empty (the crate still builds; `shader` answers `None`, like the HIP crate's stub without `hipcc`).
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a build script reports failure by panicking (ADR 0040)"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
