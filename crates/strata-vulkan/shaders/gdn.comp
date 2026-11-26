@@ -4,11 +4,13 @@
 // d = (v[j] - sk) * beta; S[j][:] += k * d; out[j] = S[j] . q, every dot in increasing key order.
 // conv [T][q (n_k*128) | k (n_k*128) | v (n_v*128)]; gb [T][g (n_v) | beta (n_v)]; out [T][n_v][128]; st [n_v][128][128].
 layout(local_size_x = 128) in;
-layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; } pc;
+layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; uint snap; } pc;
 layout(set = 0, binding = 0, std430) buffer BufS { float st[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufC { float conv[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufG { float gb[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { float outv[]; };
+// snap [pc.snap][n_v][128][128]: the state after each of the first pc.snap rows (a verify window's rewind points; the last row is the live state)
+layout(set = 0, binding = 4, std430) writeonly buffer BufP { float snapv[]; };
 shared float qn[128];
 shared float kn[128];
 shared float red_q[128];
@@ -50,6 +52,10 @@ void main() {
         float o = 0.0;
         for (uint i = 0u; i < 128u; ++i) { s[i] += kn[i] * d; o += s[i] * qn[i]; }
         outv[(t * pc.n_v + h) * 128u + j] = o;
+        if (t < pc.snap && t + 1u < pc.T) {
+            const uint pb = t * pc.n_v * 128u * 128u + sb;
+            for (uint i = 0u; i < 128u; ++i) { snapv[pb + i] = s[i]; }
+        }
         barrier();
     }
     for (uint i = 0u; i < 128u; ++i) { st[sb + i] = s[i]; }

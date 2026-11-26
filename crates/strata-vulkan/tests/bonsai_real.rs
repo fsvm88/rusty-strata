@@ -291,3 +291,35 @@ fn an_f16_cache_follows_the_f32_cache() {
     assert_eq!(st.pos as usize, prompt.len() + 1);
     assert_eq!(t1.len(), want.len());
 }
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn a_rewind_to_a_window_row_equals_running_that_prefix() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 256).expect("vulkan load");
+    let base: Vec<u32> = (0..12).map(|i| 900 + 31 * i).collect();
+    let win = [4521u32, 760, 6511, 314, 9338];
+    let next = 369u32;
+    for kept in 1..win.len() {
+        eng.reset().expect("reset");
+        eng.prefill(&base).expect("prefill");
+        eng.mark().expect("mark");
+        eng.window(&win).expect("window");
+        assert!(eng.rewind_rows(kept).expect("rewind"), "kept {kept}");
+        assert_eq!(eng.positions(), base.len() + kept);
+        let got = eng.forward(next).expect("after rewind");
+        eng.reset().expect("reset");
+        eng.prefill(&base).expect("prefill");
+        eng.prefill(&win[..kept]).expect("kept rows");
+        let want = eng.forward(next).expect("plain");
+        eprintln!("kept {kept}: worst relative {:e}", rel(&got, &want));
+        assert_eq!(argmax(&got), argmax(&want));
+        assert!(rel(&got, &want) < 1e-5, "kept {kept}");
+    }
+    // a longer window than the saved rows, and a chunk that is not a window, replay instead
+    eng.reset().expect("reset");
+    eng.prefill(&base).expect("prefill");
+    eng.mark().expect("mark");
+    eng.window(&[1, 2, 3, 4, 5, 6]).expect("window");
+    assert!(!eng.rewind_rows(2).expect("rewind"));
+}

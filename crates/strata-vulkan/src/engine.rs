@@ -25,6 +25,10 @@ pub const CHUNK: usize = 256;
 /// The most rows [`VkBonsai::window`] returns logits for (the logits scratch holds this many vocabularies).
 pub const WINDOW_MAX: usize = 8;
 
+/// Rewind points kept per delta layer: a verify window of up to `SNAP_ROWS + 1` rows saves the recurrent state and conv history after each
+/// of its first rows, so a partly accepted window returns to a row without running the kept rows again (longer windows replay).
+pub const SNAP_ROWS: usize = 4;
+
 /// Chunks of up to this many rows take the multi-row matvec instead of the matrix-core GEMM (whose 64-row tile would be mostly padding).
 const SMALL_ROWS: usize = 8;
 
@@ -72,6 +76,9 @@ enum Mixer {
         /// The rollback point of `hist` and `state` ([`VkBonsai::mark`]).
         hist_mark: Buffer,
         state_mark: Buffer,
+        /// The rewind points of the last verify window ([`SNAP_ROWS`] rows of `hist` and `state`).
+        hist_snap: Buffer,
+        state_snap: Buffer,
     },
     Attn {
         q: Mat,
@@ -178,6 +185,8 @@ pub struct VkBonsai<'a> {
     pos: usize,
     /// The position of the last [`VkBonsai::mark`], if one was taken.
     mark_pos: std::cell::Cell<Option<usize>>,
+    /// The position the last chunk started at and how many rewind points it saved (0 = none: not a window).
+    snap_at: std::cell::Cell<(usize, usize)>,
     /// The KV cells are f16 (else f32).
     kv_f16: bool,
     /// The MTP draft head, when armed ([`VkBonsai::arm_mtp`]).
@@ -323,9 +332,9 @@ impl<'a> VkBonsai<'a> {
             )?,
             split: mk("attn_split", 3, 12, None)?,
             sgate: mk("sigmoid_gate", 2, 4, None)?,
-            conv: mk("delta_conv", 4, 12, None)?,
+            conv: mk("delta_conv", 5, 16, None)?,
             gates: mk("delta_gates", 5, 8, None)?,
-            gdn: mk("gdn", 4, 16, None)?,
+            gdn: mk("gdn", 5, 20, None)?,
             head_gate: mk("delta_head_gate", 4, 8, None)?,
             attn: mk(
                 if kv_f16 {
@@ -451,6 +460,10 @@ impl<'a> VkBonsai<'a> {
                     state: zero(4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64)?,
                     hist_mark: zero(4 * ((hp.linear.conv_kernel - 1) * cd) as u64)?,
                     state_mark: zero(4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64)?,
+                    hist_snap: zero(4 * (SNAP_ROWS * (hp.linear.conv_kernel - 1) * cd) as u64)?,
+                    state_snap: zero(
+                        4 * (SNAP_ROWS * nv * hp.linear.head_dim * hp.linear.head_dim) as u64,
+                    )?,
                 }
             };
             layers.push(Layer {
@@ -527,6 +540,7 @@ impl<'a> VkBonsai<'a> {
             max_ctx,
             pos: 0,
             mark_pos: std::cell::Cell::new(None),
+            snap_at: std::cell::Cell::new((0, 0)),
             kv_f16,
             mtp: None,
             rec_at: std::cell::Cell::new(0),
@@ -817,6 +831,57 @@ impl<'a> VkBonsai<'a> {
         Ok(p)
     }
 
+    /// Returns to the state after the first `rows` rows of the last verify window, without running them again: the delta layers' conv
+    /// history and recurrent state come from the rewind points the window saved, the position moves back (the KV cells past it are
+    /// dead). Returns `false` (nothing changed) when the last chunk was not a window of at most [`SNAP_ROWS`] + 1 rows that started at
+    /// the rollback point, or `rows` is not inside it; the caller then rolls back to the mark and feeds the kept rows again.
+    ///
+    /// # Errors
+    /// [`VkError`] when the copy fails.
+    pub fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
+        let (base, saved) = self.snap_at.get();
+        if rows == 0 || rows > saved || self.mark_pos.get() != Some(base) || self.pos <= base + rows
+        {
+            return Ok(false);
+        }
+        let hp = &self.model.hp;
+        let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
+        let hbytes = 4 * ((hp.linear.conv_kernel - 1) * cd) as u64;
+        let sbytes = 4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64;
+        let mut rec = self.vk.record()?;
+        for l in &self.layers {
+            if let Mixer::Delta {
+                hist,
+                state,
+                hist_snap,
+                state_snap,
+                ..
+            } = &l.mixer
+            {
+                let r = (rows - 1) as u64;
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::range(hist_snap, r * hbytes, hbytes),
+                    Bind::all(hist),
+                    hbytes,
+                );
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::range(state_snap, r * sbytes, sbytes),
+                    Bind::all(state),
+                    sbytes,
+                );
+            }
+        }
+        self.vk.barrier(&mut rec);
+        let done = self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec));
+        self.vk.free_recorder(rec);
+        done?;
+        self.pos = base + rows;
+        self.snap_at.set((base, 0));
+        Ok(true)
+    }
+
     fn copy_delta(&self, to_mark: bool) -> Result<(), VkError> {
         let mut rec = self.vk.record()?;
         for l in &self.layers {
@@ -882,6 +947,8 @@ impl<'a> VkBonsai<'a> {
         self.vk.free_recorder(rec);
         done?;
         self.mtp_after(tokens);
+        self.snap_at
+            .set((pos0, if t <= SNAP_ROWS + 1 { t - 1 } else { 0 }));
         self.pos += t;
         if head_rows > 0 {
             let b = self.sc.hout.read(0, 4 * head_rows * hp.n_vocab)?;
@@ -1093,9 +1160,13 @@ impl<'a> VkBonsai<'a> {
                     norm,
                     hist,
                     state,
+                    hist_snap,
+                    state_snap,
                     ..
                 } => {
                     let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
+                    // a window (a few rows) saves a rewind point after each of its rows but the last
+                    let snap = if t <= SNAP_ROWS + 1 { t - 1 } else { 0 } as u32;
                     self.project(rec, s_norm, &sc.cur, qkv, &sc.qkv_rows, t)?;
                     // the z projection reads the same transformed activation (still in xh/xq)
                     self.gemm(
@@ -1123,8 +1194,9 @@ impl<'a> VkBonsai<'a> {
                             Bind::all(&sc.qkv_rows),
                             Bind::all(conv_w),
                             Bind::all(&sc.conv_out),
+                            Bind::all(hist_snap),
                         ],
-                        &pc(&[cd as u32, hp.linear.conv_kernel as u32, t as u32]),
+                        &pc(&[cd as u32, hp.linear.conv_kernel as u32, t as u32, snap]),
                         [cd.div_ceil(64) as u32, 1, 1],
                     )?;
                     self.d(
@@ -1148,12 +1220,14 @@ impl<'a> VkBonsai<'a> {
                             Bind::all(&sc.conv_out),
                             Bind::all(&sc.gb),
                             Bind::all(&sc.o),
+                            Bind::all(state_snap),
                         ],
                         &pc(&[
                             hp.linear.n_k_heads as u32,
                             nv as u32,
                             t as u32,
                             hp.eps.to_bits(),
+                            snap,
                         ]),
                         [nv as u32, 1, 1],
                     )?;

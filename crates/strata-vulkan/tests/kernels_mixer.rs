@@ -206,6 +206,8 @@ fn the_delta_net_kernels_match_the_cpu_engine_over_a_chunk() {
     st.conv = rng.vec(3 * cd, 1.0);
     let hist0 = st.conv.clone();
     let mut want_conv = vec![0f32; t * cd];
+    // the history after each of the first t-1 rows: the rewind points of a verify window
+    let mut want_hsnap = Vec::new();
     for ti in 0..t {
         conv_step(
             &shape,
@@ -214,25 +216,30 @@ fn the_delta_net_kernels_match_the_cpu_engine_over_a_chunk() {
             &w,
             &mut want_conv[ti * cd..(ti + 1) * cd],
         );
+        if ti + 1 < t {
+            want_hsnap.extend_from_slice(&st.conv);
+        }
     }
-    let (bh, bq, bw, bo) = (
+    let (bh, bq, bw, bo, bp) = (
         buf(&vk, &hist0),
         buf(&vk, &qkv),
         buf(&vk, &w),
         buf(&vk, &vec![0.0; t * cd]),
+        buf(&vk, &vec![0.0; (t - 1) * 3 * cd]),
     );
     let Some(out) = run(
         &vk,
         "delta_conv",
-        &[&bh, &bq, &bw, &bo],
-        &pc(&[cd as u32, 4, t as u32]),
+        &[&bh, &bq, &bw, &bo, &bp],
+        &pc(&[cd as u32, 4, t as u32, (t - 1) as u32]),
         [cd.div_ceil(64) as u32, 1, 1],
-        &[0, 3],
+        &[0, 3, 4],
     ) else {
         return;
     };
     close(&out[0], &st.conv, 1e-6, "conv history");
     close(&out[1], &want_conv, 1e-5, "conv out");
+    close(&out[2], &want_hsnap, 1e-6, "conv history rewind points");
     // gates
     let (braw, araw) = (rng.vec(t * nv, 3.0), rng.vec(t * nv, 3.0));
     let (dt, ag) = (
@@ -274,6 +281,7 @@ fn the_delta_net_kernels_match_the_cpu_engine_over_a_chunk() {
     st2.s = rng.vec(nv * 128 * 128, 0.1);
     let s0 = st2.s.clone();
     let mut want_o = vec![0f32; t * nv * 128];
+    let mut want_ssnap = Vec::new();
     for ti in 0..t {
         let (g, beta) = (
             gb[ti * 2 * nv..][..nv].to_vec(),
@@ -288,25 +296,30 @@ fn the_delta_net_kernels_match_the_cpu_engine_over_a_chunk() {
             eps,
             &mut want_o[ti * nv * 128..(ti + 1) * nv * 128],
         );
+        if ti + 1 < t {
+            want_ssnap.extend_from_slice(&st2.s);
+        }
     }
-    let (bs, bc, bg, bout) = (
+    let (bs, bc, bg, bout, bp) = (
         buf(&vk, &s0),
         buf(&vk, &want_conv),
         buf(&vk, &gb),
         buf(&vk, &vec![0.0; t * nv * 128]),
+        buf(&vk, &vec![0.0; (t - 1) * nv * 128 * 128]),
     );
     let Some(out) = run(
         &vk,
         "gdn",
-        &[&bs, &bc, &bg, &bout],
-        &pc(&[2, nv as u32, t as u32, eps.to_bits()]),
+        &[&bs, &bc, &bg, &bout, &bp],
+        &pc(&[2, nv as u32, t as u32, eps.to_bits(), (t - 1) as u32]),
         [nv as u32, 1, 1],
-        &[0, 3],
+        &[0, 3, 4],
     ) else {
         return;
     };
     close(&out[1], &want_o, 1e-4, "recurrence out");
     close(&out[0], &st2.s, 1e-4, "recurrence state");
+    close(&out[2], &want_ssnap, 1e-4, "recurrence rewind points");
     // head norm: out = ((o * s) * norm) * act(z)
     let (o, z, nm) = (
         rng.vec(t * nv * 128, 1.0),
