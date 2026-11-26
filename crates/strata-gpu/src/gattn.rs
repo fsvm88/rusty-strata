@@ -20,7 +20,7 @@ use strata_engine::rope::{Sections, pair_on_extra_track};
 
 use crate::delta::{MixerMatrix, act_in, quantise};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
-use crate::graph::{Graph, Step};
+use crate::graph::{Copy, Graph, Step};
 use crate::kquant::WeightKind;
 use crate::layer::{check_len, check_matrix};
 use crate::ops::{AttnBuffers, AttnDims, HadamardSite, Ops, pipeline};
@@ -156,6 +156,66 @@ impl Proj {
             w: gpu.upload(&bytes),
             kind,
         }
+    }
+}
+
+/// The scratch of a batched attention chunk of up to `t` tokens ([`GatedAttention::push_chunk`]): the rows of every batched projection, the
+/// rows of the per-token core's result, and the per-token position data (token uniforms and rope angles), one set per model (the layers
+/// share the positions and the rope parameters).
+pub struct AttnChunk {
+    t: usize,
+    e: usize,
+    qdim: usize,
+    kvdim: usize,
+    n_rot: usize,
+    xh: wgpu::Buffer,
+    xq: QuantPair,
+    qfull_rows: wgpu::Buffer,
+    k_rows: wgpu::Buffer,
+    v_rows: wgpu::Buffer,
+    att_rows: wgpu::Buffer,
+    ah: wgpu::Buffer,
+    aq: QuantPair,
+    tok_rows: wgpu::Buffer,
+    cs_rows: wgpu::Buffer,
+}
+
+impl AttnChunk {
+    /// Scratch for chunks of at most `t` tokens (`1..=KQ_MAX_T`) of an attention mixer of `shape`.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a `t` outside the tiled kernels' limits; the errors of the allocations.
+    pub fn new(ops: &Ops, shape: &GattnShape, t: usize) -> Result<Self, GpuError> {
+        if t == 0 || t > crate::kquant::KQ_MAX_T as usize {
+            return Err(GpuError::Shape(format!(
+                "an attention chunk of {t} tokens is outside 1..={}",
+                crate::kquant::KQ_MAX_T
+            )));
+        }
+        let gpu = ops.gpu();
+        let (e, qdim, kvdim) = (
+            shape.embd,
+            shape.n_head * shape.head_dim,
+            shape.n_kv_head * shape.head_dim,
+        );
+        let b = |n: usize| ops.buf_zero(4 * n as u64);
+        Ok(Self {
+            t,
+            e,
+            qdim,
+            kvdim,
+            n_rot: shape.n_rot,
+            xh: b(t * e)?,
+            xq: QuantPair::new_mult(gpu, e, t)?.0,
+            qfull_rows: b(t * 2 * qdim)?,
+            k_rows: b(t * kvdim)?,
+            v_rows: b(t * kvdim)?,
+            att_rows: b(t * qdim)?,
+            ah: b(t * qdim)?,
+            aq: QuantPair::new_mult(gpu, qdim, t)?.0,
+            tok_rows: b(t * 4)?,
+            cs_rows: b(t * shape.n_rot)?,
+        })
     }
 }
 
@@ -322,7 +382,10 @@ impl GatedAttention {
             qn: f32s(qdim)?,
             kn: f32s(kvdim)?,
             q_rot: f32s(qdim)?,
-            sc: ops.buf_zero((nh * s.max_ctx) as u64 * 4)?,
+            // the score scratch of the one-workgroup kernel (a row of `max_ctx` per head) or the records of the split one
+            // (`ceil(max_ctx / 128)` records of `head_dim + 2` per head)
+            sc: ops
+                .buf_zero((nh * s.max_ctx.max(s.max_ctx.div_ceil(128) * (hd + 2))) as u64 * 4)?,
             att: f32s(qdim)?,
             index_ratio: s.indexer.map_or(0, |ix| ix.ratio),
             qsa,
@@ -383,6 +446,201 @@ impl GatedAttention {
             &self.cs,
             &f32_bytes(&rope_pairs(s.n_rot, p, s.rope_base, self.sections.as_ref())),
         );
+        Ok(())
+    }
+
+    /// Writes the positions `pos0 .. pos0 + t` of a chunk into `sc`: each token's uniform `{pos, pos + 1}` and rope angles. The layers
+    /// of a model share them, so one layer writes for all.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the chunk leaves the cache or does not fit the scratch.
+    pub fn write_chunk_positions(
+        &self,
+        ops: &Ops,
+        sc: &AttnChunk,
+        pos0: usize,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        let s = self.shape;
+        if t == 0 || t > sc.t || pos0 + t > s.max_ctx || sc.n_rot != s.n_rot {
+            return Err(GpuError::Shape(format!(
+                "a chunk of {t} tokens at {pos0} does not fit the cache of {} cells or its scratch",
+                s.max_ctx
+            )));
+        }
+        let gpu = ops.gpu();
+        let mut tok = Vec::with_capacity(t * 16);
+        let mut cs = Vec::with_capacity(t * s.n_rot);
+        for i in 0..t {
+            let p = (pos0 + i) as u32;
+            tok.extend([p, p + 1, 0, 0].iter().flat_map(|w| w.to_le_bytes()));
+            cs.extend(rope_pairs(s.n_rot, p, s.rope_base, self.sections.as_ref()));
+        }
+        gpu.write(&sc.tok_rows, &tok);
+        gpu.write(&sc.cs_rows, &f32_bytes(&cs));
+        Ok(())
+    }
+
+    /// Appends the attention of `t` tokens to `g` (S19-R106): the q, k, v projections and the output projection batched through the
+    /// tiled kernels (each weight block read once for the chunk), the per-token core (norms, rope, cache write, attention, gate) run
+    /// token by token on the single-token buffers, fed by copies, with the position data of [`GatedAttention::write_chunk_positions`].
+    /// `input` is `t` rows of `E` normed values, `output` receives `t` rows of `E`; bit-identical per token to [`GatedAttention::push`].
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a layer with a QSA indexer or a chunk above the scratch's size.
+    pub fn push_chunk(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        sc: &AttnChunk,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        let s = self.shape;
+        let (e, hd, nh, nkv) = (s.embd, s.head_dim, s.n_head, s.n_kv_head);
+        let (qdim, kvdim) = (nh * hd, nkv * hd);
+        if self.qsa.is_some()
+            || t == 0
+            || t > sc.t
+            || sc.e != e
+            || sc.qdim != qdim
+            || sc.kvdim != kvdim
+        {
+            return Err(GpuError::Shape(
+                "an attention chunk needs a dense layer and scratch of its shape".into(),
+            ));
+        }
+        let gpu = ops.gpu();
+        let xin = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.norm, input, &sc.xh, t as u32));
+                &sc.xh
+            }
+            None => input,
+        };
+        quantise(
+            ops,
+            g,
+            &sc.xq,
+            xin,
+            &[self.q.kind.act(), self.k.kind.act(), self.v.kind.act()],
+            t * e,
+        );
+        for (proj, y, rows) in [
+            (&self.q, &sc.qfull_rows, 2 * qdim),
+            (&self.k, &sc.k_rows, kvdim),
+            (&self.v, &sc.v_rows, kvdim),
+        ] {
+            let (qa, da) = act_in(&sc.xq, xin, proj.kind.act());
+            g.push(ops.matvec_kind_t(
+                proj.kind,
+                &proj.w,
+                qa,
+                da,
+                y,
+                rows as u32,
+                e as u32,
+                t as u32,
+            )?);
+        }
+        let f = |n: usize| 4 * n as u64;
+        for i in 0..t {
+            let i64_ = i as u64;
+            for (src, per, dst, bytes) in [
+                (&sc.qfull_rows, f(2 * qdim), &self.qfull, f(2 * qdim)),
+                (&sc.k_rows, f(kvdim), &self.kraw, f(kvdim)),
+                (&sc.v_rows, f(kvdim), &self.vraw, f(kvdim)),
+                (&sc.tok_rows, 16, &self.tok, 16),
+                (&sc.cs_rows, f(s.n_rot), &self.cs, f(s.n_rot)),
+            ] {
+                g.push_copy(Copy::new(src, per * i64_, dst, 0, bytes));
+            }
+            // the per-token core: the query and the gate, the per-head norms, the rope, the cache write, the attention, the output gate
+            g.push(Step::new(
+                gpu,
+                &self.kernels.split,
+                &[
+                    (0, &self.qfull),
+                    (1, &self.qraw),
+                    (2, &self.gate),
+                    (3, &gpu.uniform(&[nh as u32, hd as u32, 0, 0])),
+                ],
+                [((qdim as u32).div_ceil(64)).max(1), 1, 1],
+            ));
+            g.push(ops.rmsnorm(
+                &self.qraw,
+                &self.q_norm,
+                &self.qn,
+                hd as u32,
+                nh as u32,
+                s.eps,
+            ));
+            g.push(ops.rmsnorm(
+                &self.kraw,
+                &self.k_norm,
+                &self.kn,
+                hd as u32,
+                nkv as u32,
+                s.eps,
+            ));
+            g.push(self.rope_step(gpu, &self.qn, &self.q_rot, nh, hd, 0));
+            g.push(self.rope_step(gpu, &self.kn, &self.kc, nkv, hd, kvdim));
+            g.push(ops.copy_pos(&self.vraw, &self.vc, &self.tok, kvdim as u32));
+            let dims = AttnDims {
+                n_head: nh as u32,
+                n_kv: nkv as u32,
+                hd: hd as u32,
+                max_ctx: s.max_ctx as u32,
+            };
+            let bufs = AttnBuffers {
+                q: &self.q_rot,
+                kc: &self.kc,
+                vc: &self.vc,
+                sc: &self.sc,
+                out: &self.att,
+            };
+            match ops.attention_flash(&bufs, &self.tok, dims) {
+                Some(steps) => steps.into_iter().for_each(|st| g.push(st)),
+                None => g.push(ops.attention(&bufs, &self.tok, dims)),
+            }
+            g.push(Step::new(
+                gpu,
+                &self.kernels.gate,
+                &[
+                    (0, &self.att),
+                    (1, &self.gate),
+                    (2, &gpu.uniform(&[qdim as u32, 0, 0, 0])),
+                ],
+                [((qdim as u32).div_ceil(64)).max(1), 1, 1],
+            ));
+            g.push_copy(Copy::new(
+                &self.att,
+                0,
+                &sc.att_rows,
+                f(qdim) * i64_,
+                f(qdim),
+            ));
+        }
+        let ain = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.att, &sc.att_rows, &sc.ah, t as u32));
+                &sc.ah
+            }
+            None => &sc.att_rows,
+        };
+        quantise(ops, g, &sc.aq, ain, &[self.o.kind.act()], t * qdim);
+        let (qa, da) = act_in(&sc.aq, ain, self.o.kind.act());
+        g.push(ops.matvec_kind_t(
+            self.o.kind,
+            &self.o.w,
+            qa,
+            da,
+            output,
+            e as u32,
+            qdim as u32,
+            t as u32,
+        )?);
         Ok(())
     }
 
@@ -504,7 +762,10 @@ impl GatedAttention {
                 q.rank_buffer(),
             )),
             // inside the budget (or without an indexer): every cell is attended, the dense kernel
-            _ => g.push(ops.attention(&bufs, &self.tok, dims)),
+            _ => match ops.attention_flash(&bufs, &self.tok, dims) {
+                Some(steps) => steps.into_iter().for_each(|st| g.push(st)),
+                None => g.push(ops.attention(&bufs, &self.tok, dims)),
+            },
         }
         // the output gate, then the output projection (attention.rs: sigmoid(gate) after the weighted sum)
         g.push(Step::new(

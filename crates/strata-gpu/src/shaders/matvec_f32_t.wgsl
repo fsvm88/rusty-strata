@@ -29,9 +29,25 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     var acc: array<f32, 16>;
     if (valid) {
         let base = r * p.cols;
-        for (var ti = 0u; ti < n; ti++) {
-            for (var c = lane; c < p.cols; c += 8u) {
-                acc[ti] += w[base + c] * x[ti * p.cols + c];
+        // eight weights of the lane's columns are loaded once and applied to every token's activation, the columns in increasing order
+        // per token (the one-token kernel's order); the weight row is read once for the chunk and the loads of a batch are in flight
+        // together (a load-then-add loop per token waited a memory latency per column: 1.8 ms for a 48 x 5120 matrix at 16 tokens)
+        var c = lane;
+        for (; c + 56u < p.cols; c += 64u) {
+            let w0 = w[base + c];
+            let w1 = w[base + c + 8u];
+            let w2 = w[base + c + 16u];
+            let w3 = w[base + c + 24u];
+            let w4 = w[base + c + 32u];
+            let w5 = w[base + c + 40u];
+            let w6 = w[base + c + 48u];
+            let w7 = w[base + c + 56u];
+__TOKENS__
+        }
+        for (; c < p.cols; c += 8u) {
+            let wv = w[base + c];
+            for (var ti = 0u; ti < n; ti++) {
+                acc[ti] += wv * x[ti * p.cols + c];
             }
         }
     }

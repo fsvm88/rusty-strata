@@ -310,6 +310,8 @@ pub struct Ops<'g> {
     bias_add: wgpu::ComputePipeline,
     bias_add_t: wgpu::ComputePipeline,
     hadamard: wgpu::ComputePipeline,
+    attention_part: wgpu::ComputePipeline,
+    attention_merge: wgpu::ComputePipeline,
     /// One entry per gather pipeline, indexed by [`EmbedMeta::pipe`]: 0 is the dense gather, then Q2_0, IQ4_NL,
     /// IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS, Q2_K and Q3_K.
     gather: [wgpu::ComputePipeline; 12],
@@ -400,6 +402,26 @@ pub(crate) fn pipeline(gpu: &Gpu, label: &str, src: &str, entry: &str) -> wgpu::
             compilation_options: Default::default(),
             cache: None,
         })
+}
+
+/// `matvec_f32_t.wgsl` with its per-token statements written out for the sixteen tokens (constant indices keep the accumulators in
+/// registers), each guarded by the chunk's real token count.
+fn matvec_f32_t_src() -> String {
+    use std::fmt::Write;
+    let mut tokens = String::new();
+    for ti in 0..16 {
+        let _ = writeln!(tokens, "            if ({ti}u < n) {{");
+        let _ = writeln!(tokens, "                let xb = {ti}u * p.cols + c;");
+        for k in 0..8 {
+            let _ = writeln!(
+                tokens,
+                "                acc[{ti}u] += w{k} * x[xb + {}u];",
+                8 * k
+            );
+        }
+        let _ = writeln!(tokens, "            }}");
+    }
+    include_str!("shaders/matvec_f32_t.wgsl").replace("__TOKENS__", &tokens)
 }
 
 fn with_common(src: &str) -> String {
@@ -623,12 +645,7 @@ impl<'g> Ops<'g> {
                 include_str!("shaders/matvec_f32.wgsl"),
                 "main",
             ),
-            matvec_f32_t: pipeline(
-                gpu,
-                "matvec_f32_t",
-                include_str!("shaders/matvec_f32_t.wgsl"),
-                "main",
-            ),
+            matvec_f32_t: pipeline(gpu, "matvec_f32_t", &matvec_f32_t_src(), "main"),
             matvec_f32_expert: pipeline(
                 gpu,
                 "matvec_f32_expert",
@@ -658,6 +675,18 @@ impl<'g> Ops<'g> {
                 "hadamard",
                 include_str!("shaders/hadamard.wgsl"),
                 "main",
+            ),
+            attention_part: pipeline(
+                gpu,
+                "attention_part",
+                &with_common(include_str!("shaders/attention_flash.wgsl")),
+                "part_main",
+            ),
+            attention_merge: pipeline(
+                gpu,
+                "attention_merge",
+                &with_common(include_str!("shaders/attention_flash.wgsl")),
+                "merge_main",
             ),
             gather: [
                 pipeline(gpu, "gather", include_str!("shaders/gather.wgsl"), "main"),
@@ -1327,6 +1356,63 @@ impl<'g> Ops<'g> {
             &[(0, x), (1, &site.signs), (2, y), (3, &p)],
             [site.width / site.block, rows.max(1), 1],
         )
+    }
+
+    /// The dense single-token attention split over the cells (`attention_flash.wgsl`), as two steps for the graph: the per-chunk records
+    /// and their merge. The same arithmetic as [`Ops::attention`] (scores, `exp_ggml` softmax, weighted values) with a different
+    /// summation order across chunks. `bufs.sc` is the records' scratch: it must hold `n_head * ceil(max_ctx / 128) * (hd + 2)` f32.
+    /// `None` for a shape the kernel does not take (head width over 256 or not a multiple of 4, a group of more than 8 query heads, a
+    /// scratch too small): the caller then uses [`Ops::attention`].
+    #[must_use]
+    pub fn attention_flash(
+        &self,
+        bufs: &AttnBuffers,
+        tok: &wgpu::Buffer,
+        dims: AttnDims,
+    ) -> Option<[Step; 2]> {
+        if attn_shape_error(dims).is_some()
+            || !dims.hd.is_multiple_of(4)
+            || dims.n_head / dims.n_kv > 8
+            || std::env::var_os("STRATA_GPU_FLASH_ATTN").is_some_and(|v| v == "0")
+        {
+            return None;
+        }
+        let n_chunks = dims.max_ctx.div_ceil(128);
+        let need = u64::from(dims.n_head) * u64::from(n_chunks) * u64::from(dims.hd + 2) * 4;
+        if bufs.sc.size() < need {
+            return None;
+        }
+        let scale = 1.0 / (dims.hd as f32).sqrt();
+        let p = self.gpu.uniform(&[
+            dims.n_head,
+            dims.n_kv,
+            dims.hd,
+            dims.max_ctx,
+            scale.to_bits(),
+            n_chunks,
+            0,
+            0,
+        ]);
+        let part = Step::new(
+            self.gpu,
+            &self.attention_part,
+            &[
+                (0, bufs.q),
+                (1, bufs.kc),
+                (2, bufs.vc),
+                (3, bufs.sc),
+                (5, &p),
+                (6, tok),
+            ],
+            [dims.n_kv, n_chunks, 1],
+        );
+        let merge = Step::new(
+            self.gpu,
+            &self.attention_merge,
+            &[(3, bufs.sc), (4, bufs.out), (5, &p), (6, tok)],
+            [dims.n_head, 1, 1],
+        );
+        Some([part, merge])
     }
 
     /// [`Ops::matvec_f32`] pushed into the graph `g` (an F32 weight matrix and an unrounded input, as the engine's F32 matrix does).
@@ -2801,6 +2887,54 @@ impl<'g> Ops<'g> {
         let mut g = Graph::new();
         g.push(self.attention(&bufs, &tok, dims));
         self.run_read_f32(&g, &out, (dims.n_head * dims.hd) as usize)
+    }
+
+    /// Host runner: [`Ops::attention_host`] through the cell-split kernel ([`Ops::attention_flash`]); `None` when the shape does not take it.
+    ///
+    /// # Errors
+    /// Read-back failures.
+    pub fn attention_flash_host(
+        &self,
+        q: &[f32],
+        kc: &[f32],
+        vc: &[f32],
+        dims: AttnDims,
+        n_cells: usize,
+    ) -> Result<Option<Vec<f32>>, GpuError> {
+        if n_cells == 0 {
+            return Err(GpuError::Shape(
+                "attention_flash_host needs at least one cache cell".into(),
+            ));
+        }
+        let qb = self.buf_f32(q)?;
+        let kb = self.buf_f32(kc)?;
+        let vb = self.buf_f32(vc)?;
+        let records = u64::from(dims.n_head)
+            * u64::from(dims.max_ctx.div_ceil(128))
+            * u64::from(dims.hd + 2)
+            * 4;
+        let sc =
+            self.buf_zero(records.max(u64::from(dims.n_head) * u64::from(dims.max_ctx) * 4))?;
+        let out = self.buf_zero(u64::from(dims.n_head) * u64::from(dims.hd) * 4)?;
+        let tok = self
+            .gpu
+            .uniform(&[n_cells as u32 - 1, n_cells as u32, n_cells as u32 - 1, 0]);
+        let bufs = AttnBuffers {
+            q: &qb,
+            kc: &kb,
+            vc: &vb,
+            sc: &sc,
+            out: &out,
+        };
+        let Some(steps) = self.attention_flash(&bufs, &tok, dims) else {
+            return Ok(None);
+        };
+        let mut g = Graph::new();
+        for st in steps {
+            g.push(st);
+        }
+        self.run_read_f32(&g, &out, (dims.n_head * dims.hd) as usize)
+            .map(Some)
     }
 
     /// Host runner: elementwise `a + b`.

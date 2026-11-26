@@ -436,7 +436,31 @@ fn matvec_src(kind: &str) -> String {
 /// The tiled (chunk) matvec source of a kind (S19-R107): the same item file (which also defines `WItem`, `kload` and
 /// `ksum`), with the tiled main.
 fn matvec_t_src(kind: &str) -> String {
-    format!("{COMMON}\n{BLOCK_COMMON}\n{kind}\n{KMAIN_T}")
+    use std::fmt::Write;
+    // the per-assignment statements are written out for the sixteen assignments (constant indices keep the accumulators in registers; a
+    // loop over a dynamically indexed private array did not), guarded by the chunk's real assignment count
+    let (mut acc, mut store, mut add) = (String::new(), String::new(), String::new());
+    for k in 0..16 {
+        let _ = writeln!(
+            acc,
+            "            if ({k}u < na) {{ acc[{k}u] += ksum(wi, act_row(am[{k}u]) * p.blocks + b); }}"
+        );
+    }
+    for k in 0..8 {
+        let _ = writeln!(
+            store,
+            "        red8[t * 8u + {k}u] = select(acc[8u + {k}u], acc[{k}u], half == 0u);"
+        );
+        let _ = writeln!(
+            add,
+            "                red8[t * 8u + {k}u] = red8[t * 8u + {k}u] + red8[(t + h) * 8u + {k}u];"
+        );
+    }
+    let main_t = KMAIN_T
+        .replace("__ACC__", &acc)
+        .replace("__STORE__", &store)
+        .replace("__ADD__", &add);
+    format!("{COMMON}\n{BLOCK_COMMON}\n{kind}\n{main_t}")
 }
 
 /// Compiled pipelines of the K-quant ops (spec S19-R022..R028). The Q8_0 matvec is `ops::Ops::matvec` (its own kernel).

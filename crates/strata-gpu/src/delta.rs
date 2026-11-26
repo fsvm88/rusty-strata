@@ -13,7 +13,7 @@ use strata_engine::deltanet::LinearShape;
 
 use crate::gdn::recurrence_pipeline;
 use crate::gpu::{Gpu, GpuError};
-use crate::graph::{Graph, Step};
+use crate::graph::{Copy, Graph, Step};
 use crate::kquant::{ActKind, WeightKind};
 use crate::layer::{check_len, check_matrix};
 use crate::ops::{HadamardSite, Ops, pipeline};
@@ -245,6 +245,57 @@ impl Proj {
             w: gpu.upload(&bytes),
             kind,
         }
+    }
+}
+
+/// The scratch of a batched delta-net chunk of up to `t` tokens ([`DeltaMixer::push_chunk`]): the rows of every batched projection and of the
+/// per-token core's result. One per model (every delta-net layer has the same shape).
+pub struct DeltaChunk {
+    t: usize,
+    e: usize,
+    vd: usize,
+    xh: wgpu::Buffer,
+    xr: wgpu::Buffer,
+    xq: QuantPair,
+    qkv_rows: wgpu::Buffer,
+    z_rows: wgpu::Buffer,
+    alpha_rows: wgpu::Buffer,
+    beta_rows: wgpu::Buffer,
+    normed_rows: wgpu::Buffer,
+    nh: wgpu::Buffer,
+    oq: QuantPair,
+}
+
+impl DeltaChunk {
+    /// Scratch for chunks of at most `t` tokens (`1..=KQ_MAX_T`) of a delta-net mixer of `shape` at model width `e`.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a `t` outside the tiled kernels' limits; the errors of the allocations.
+    pub fn new(ops: &Ops, shape: &LinearShape, e: usize, t: usize) -> Result<Self, GpuError> {
+        if t == 0 || t > crate::kquant::KQ_MAX_T as usize {
+            return Err(GpuError::Shape(format!(
+                "a delta-net chunk of {t} tokens is outside 1..={}",
+                crate::kquant::KQ_MAX_T
+            )));
+        }
+        let gpu = ops.gpu();
+        let (cd, vd, nv) = (shape.conv_dim(), shape.value_dim(), shape.n_v_heads);
+        let b = |n: usize| ops.buf_zero(4 * n as u64);
+        Ok(Self {
+            t,
+            e,
+            vd,
+            xh: b(t * e)?,
+            xr: b(t * e)?,
+            xq: QuantPair::new_mult(gpu, e, t)?.0,
+            qkv_rows: b(t * cd)?,
+            z_rows: b(t * vd)?,
+            alpha_rows: b(t * nv)?,
+            beta_rows: b(t * nv)?,
+            normed_rows: b(t * vd)?,
+            nh: b(t * vd)?,
+            oq: QuantPair::new_mult(gpu, vd, t)?.0,
+        })
     }
 }
 
@@ -562,6 +613,181 @@ impl DeltaMixer {
         quantise(ops, g, &self.oq, nin, &[self.out.kind.act()], vd);
         let (qa, da) = act_in(&self.oq, nin, self.out.kind.act());
         g.push(ops.matvec_kind(self.out.kind, &self.out.w, qa, da, output, e, vd as u32));
+    }
+
+    /// Appends the delta-net mixer of `t` tokens to `g` (S19-R106): the qkv, gate, alpha, beta and output projections batched through the
+    /// tiled kernels (each weight block read once for the chunk), the state-carrying core (conv, gates, recurrence, head gate) run token
+    /// by token on the single-token buffers, fed by copies. `input` is `t` rows of `E` normed values, `output` receives `t` rows of `E`;
+    /// bit-identical per token to [`DeltaMixer::push`].
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a chunk above the scratch's size or scratch of another shape.
+    pub fn push_chunk(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        sc: &DeltaChunk,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        let gpu = ops.gpu();
+        let (cd, vd, nv) = (
+            self.shape.conv_dim(),
+            self.shape.value_dim(),
+            self.shape.n_v_heads,
+        );
+        let e = self.embd;
+        if t == 0 || t > sc.t || sc.e != e || sc.vd != vd {
+            return Err(GpuError::Shape(
+                "a delta-net chunk needs scratch of the mixer's shape".into(),
+            ));
+        }
+        let mut acts = vec![self.qkv.kind.act(), self.zproj.kind.act()];
+        if let Some(ab) = &self.ab_q {
+            acts.extend([ab[0].kind.act(), ab[1].kind.act()]);
+        }
+        let xin = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.norm, input, &sc.xh, t as u32));
+                &sc.xh
+            }
+            None => input,
+        };
+        quantise(ops, g, &sc.xq, xin, &acts, t * e);
+        for (proj, y, rows) in [(&self.qkv, &sc.qkv_rows, cd), (&self.zproj, &sc.z_rows, vd)] {
+            let (qa, da) = act_in(&sc.xq, xin, proj.kind.act());
+            g.push(ops.matvec_kind_t(
+                proj.kind,
+                &proj.w,
+                qa,
+                da,
+                y,
+                rows as u32,
+                e as u32,
+                t as u32,
+            )?);
+        }
+        // alpha and beta read the raw normed input (a folded file refuses quantised ones, so `xin` is `input` there)
+        if let Some(ab) = &self.ab_q {
+            for (p, out) in [(&ab[0], &sc.alpha_rows), (&ab[1], &sc.beta_rows)] {
+                let (qa, da) = act_in(&sc.xq, xin, p.kind.act());
+                g.push(
+                    ops.matvec_kind_t(p.kind, &p.w, qa, da, out, nv as u32, e as u32, t as u32)?,
+                );
+            }
+        } else if self.alpha_f32 {
+            g.push(ops.matvec_f32_t(
+                &self.w_alpha,
+                input,
+                &sc.alpha_rows,
+                nv as u32,
+                e as u32,
+                t as u32,
+            )?);
+            g.push(ops.matvec_f32_t(
+                &self.w_beta,
+                input,
+                &sc.beta_rows,
+                nv as u32,
+                e as u32,
+                t as u32,
+            )?);
+        } else {
+            g.push(ops.round_act(input, &sc.xr, (t * e) as u32, self.half_bf16));
+            g.push(ops.matvec_f32_t(
+                &self.w_alpha,
+                &sc.xr,
+                &sc.alpha_rows,
+                nv as u32,
+                e as u32,
+                t as u32,
+            )?);
+            g.push(ops.matvec_f32_t(
+                &self.w_beta,
+                &sc.xr,
+                &sc.beta_rows,
+                nv as u32,
+                e as u32,
+                t as u32,
+            )?);
+        }
+        let k = &self.kernels;
+        let f = |n: usize| 4 * n as u64;
+        for i in 0..t {
+            let i64_ = i as u64;
+            for (src, per, dst) in [
+                (&sc.qkv_rows, f(cd), &self.qkv_v),
+                (&sc.z_rows, f(vd), &self.z),
+                (&sc.alpha_rows, f(nv), &self.alpha_raw),
+                (&sc.beta_rows, f(nv), &self.beta_raw),
+            ] {
+                g.push_copy(Copy::new(src, per * i64_, dst, 0, per));
+            }
+            g.push(k.conv(
+                gpu,
+                &self.shape,
+                &self.hist,
+                &self.qkv_v,
+                &self.conv_w,
+                &self.conv_out,
+            ));
+            g.push(k.gates(
+                gpu,
+                nv as u32,
+                &self.beta_raw,
+                &self.alpha_raw,
+                &self.dt_bias,
+                &self.a_gain,
+                &self.gb,
+            ));
+            g.push(k.recurrence(
+                gpu,
+                &self.shape,
+                self.eps,
+                &self.s,
+                &self.conv_out,
+                &self.gb,
+                &self.o,
+            ));
+            g.push(k.head_gate(
+                gpu,
+                &self.shape,
+                &self.o,
+                &self.z,
+                &self.norm,
+                &self.normed,
+                self.eps,
+                self.gate,
+            ));
+            g.push_copy(Copy::new(
+                &self.normed,
+                0,
+                &sc.normed_rows,
+                f(vd) * i64_,
+                f(vd),
+            ));
+        }
+        let nin = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.ssm, &sc.normed_rows, &sc.nh, t as u32));
+                &sc.nh
+            }
+            None => &sc.normed_rows,
+        };
+        quantise(ops, g, &sc.oq, nin, &[self.out.kind.act()], t * vd);
+        let (qa, da) = act_in(&sc.oq, nin, self.out.kind.act());
+        g.push(ops.matvec_kind_t(
+            self.out.kind,
+            &self.out.w,
+            qa,
+            da,
+            output,
+            e as u32,
+            vd as u32,
+            t as u32,
+        )?);
+        Ok(())
     }
 
     /// Zeroes the conv history and the recurrent state, for a new sequence. Takes effect at the next graph execution.

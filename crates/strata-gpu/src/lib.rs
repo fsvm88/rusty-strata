@@ -71,7 +71,7 @@ pub use kquant::{
 };
 pub use layer::{AttnArch, AttnBias, DenseLayer, LayerShape, LayerTrace, LayerWeights};
 pub use layer4::{Layer4, Layer4Error, load_layer4};
-pub use layer35::{Layer35, load_layer35};
+pub use layer35::{Layer35, LayerChunk, load_layer35};
 pub use matvec::{Call, DeviceMatrix, MatvecKernels, Weights, batch_wall_ns, gpu_spans_ns};
 pub use model::{EmbedSpec, LayerSpec, LoadError, MemoryPlan, SharedSpec, Spec};
 pub use moe_block::FfnChunkScratch;

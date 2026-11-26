@@ -30,12 +30,12 @@ use crate::engine4::{
     UNIFORM_ALLOWANCE, UPLOAD_PAD, greedy, layer_state_of, map_layer, mixer_state_of, pair_bytes,
 };
 use crate::gpu::{Gpu, GpuError, f32_bytes};
-use crate::graph::{Copy, Graph};
+use crate::graph::Graph;
 use crate::hdplan::HdPlan;
 use crate::head35::DeviceHead;
-use crate::layer35::{Layer35, load_layer35_with, moe_shape};
+use crate::layer35::{Layer35, LayerChunk, load_layer35_with, moe_shape};
 use crate::model::LoadError;
-use crate::moe_block::{FfnChunkScratch, MoeBlockScratch};
+use crate::moe_block::MoeBlockScratch;
 use crate::ops::Ops;
 use crate::scratch::Scratch;
 
@@ -97,7 +97,10 @@ fn plan_of(set: &GgufSet, model: &Qwen35Moe<'_>, kv: usize, k: usize) -> Plan35 
             // query, key and gate; the score scratch of `nh` heads by `kv` cells
             p.per_layer += pair_bytes(e)
                 + pair_bytes(qdim)
-                + 4 * (hp.n_rot as u64 + 7 * qdim + 3 * kvdim + nh * kv);
+                + 4 * (hp.n_rot as u64
+                    + 7 * qdim
+                    + 3 * kvdim
+                    + nh * kv.max(kv.div_ceil(128) * (hd + 2)));
         } else {
             let sh = hp.linear;
             let (cd, vd, nv) = (
@@ -146,12 +149,12 @@ struct Device35<'a> {
     graph: std::sync::OnceLock<Graph>,
 }
 
-/// The buffers of a chunked prefill of up to [`crate::KQ_MAX_T`] tokens: the residual rows, the rows after the mixers, and the
-/// batched FFN's scratch.
+/// The buffers of a chunked prefill of up to [`crate::KQ_MAX_T`] tokens: the residual rows, the scratch of the layers' blocks, and the
+/// graph of each layer for a full chunk (built on the first one: a layer's steps for a chunk depend on the tokens only through buffers).
 struct ChunkBufs {
     rb: wgpu::Buffer,
-    hb: wgpu::Buffer,
-    sc: FfnChunkScratch,
+    lc: LayerChunk,
+    graphs: Vec<std::sync::OnceLock<Graph>>,
 }
 
 /// Builds the device layers `0..k` at `kv` cells, then the residual buffers (S19-R099).
@@ -182,8 +185,8 @@ fn build_device<'a>(
         let (e, t) = (model.hp.n_embd, crate::KQ_MAX_T as usize);
         Some(ChunkBufs {
             rb: ops.buf_zero(4 * (t * e) as u64)?,
-            hb: ops.buf_zero(4 * (t * e) as u64)?,
-            sc: FfnChunkScratch::new(&ops, e, model.hp.n_ff, t)?,
+            lc: LayerChunk::new(&ops, &model.hp, kv, t)?,
+            graphs: (0..k).map(|_| std::sync::OnceLock::new()).collect(),
         })
     } else {
         None
@@ -689,28 +692,33 @@ impl<'a> Hybrid35Engine<'a> {
             rows.extend(self.model.embed(tok, None).map_err(EngineError::Cpu)?);
         }
         gpu.write(&c.rb, &f32_bytes(&rows));
-        let row = 4 * e as u64;
-        for layer in &d.layers {
-            for i in 0..t {
-                let mut g = Graph::new();
-                g.push_copy(Copy::new(&c.rb, row * i as u64, &d.stream, 0, row));
-                layer
-                    .push_mixer(&d.ops, &mut g, &d.stream, self.pos + i)
-                    .map_err(EngineError::from)?;
-                g.push_copy(Copy::new(
-                    layer.mixer_output(),
-                    0,
-                    &c.hb,
-                    row * i as u64,
-                    row,
-                ));
-                g.execute(gpu, None).map_err(EngineError::from)?;
-            }
-            let mut g = Graph::new();
-            layer
-                .push_ffn_chunk(&d.ops, &mut g, &c.sc, &c.hb, &c.rb, t)
+        if let Some(l) = d.layers.iter().find(|l| l.is_attention()) {
+            l.write_chunk_positions(&d.ops, &c.lc, self.pos, t)
                 .map_err(EngineError::from)?;
-            g.execute(gpu, None).map_err(EngineError::from)?;
+        }
+        let full = t == crate::KQ_MAX_T as usize;
+        for (layer, cache) in d.layers.iter().zip(&c.graphs) {
+            // a full chunk's layer graph is built once and run for every chunk; a partial one is built for its token count
+            let fresh;
+            let graph = if full {
+                if let Some(g) = cache.get() {
+                    g
+                } else {
+                    let mut g = Graph::new();
+                    layer
+                        .push_chunk(&d.ops, &mut g, &c.lc, &c.rb, t)
+                        .map_err(EngineError::from)?;
+                    cache.get_or_init(|| g)
+                }
+            } else {
+                let mut g = Graph::new();
+                layer
+                    .push_chunk(&d.ops, &mut g, &c.lc, &c.rb, t)
+                    .map_err(EngineError::from)?;
+                fresh = g;
+                &fresh
+            };
+            graph.execute(gpu, None).map_err(EngineError::from)?;
         }
         gpu.check().map_err(EngineError::from)?;
         for &tok in tokens {

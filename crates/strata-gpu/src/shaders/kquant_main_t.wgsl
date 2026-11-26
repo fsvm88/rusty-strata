@@ -39,7 +39,8 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
 @group(0) @binding(5) var<uniform> p: Params;
 
-var<workgroup> red: array<f32, 256>;
+// the lane partials of eight assignments at a time: [thread][8]
+var<workgroup> red8: array<f32, 2048>;
 
 // Bit j of n (j < 4) to byte j of the result: 0xFF where the bit is set, 0 elsewhere. Used to split signs: a signed
 // sum over packed bytes is dot(g, a) - 2 * dot(g, a & expand4(mask)) (the kinds' sign rule, ADR 0011).
@@ -100,23 +101,25 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         for (var it = lane; it < items; it += LANES) {
             let b = it / ITEMS;
             let wi = kload(base + b * BLOCK_BYTES, it - b * ITEMS);
-            for (var m = 0u; m < na; m++) {
-                acc[m] += ksum(wi, act_row(am[m]) * p.blocks + b);
-            }
+__ACC__
         }
     }
-    // One tree reduction per assignment, in the one-token kernel's order.
-    for (var m = 0u; m < na; m++) {
-        red[t] = acc[m];
+    // One tree reduction per assignment, in the one-token kernel's order, eight assignments at a time (the same pairings per assignment,
+    // five barriers per eight instead of per one).
+    for (var half = 0u; half * 8u < na; half++) {
+        let nm = min(8u, na - half * 8u);
+__STORE__
         workgroupBarrier();
         for (var h = LANES / 2u; h > 0u; h = h >> 1u) {
             if (lane < h) {
-                red[t] = red[t] + red[t + h];
+__ADD__
             }
             workgroupBarrier();
         }
         if (lane == 0u && valid) {
-            y[am[m] * p.rows + r] = red[t];
+            for (var mm = 0u; mm < nm; mm++) {
+                y[am[half * 8u + mm] * p.rows + r] = red8[t * 8u + mm];
+            }
         }
         workgroupBarrier();
     }

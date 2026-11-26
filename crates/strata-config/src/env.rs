@@ -49,6 +49,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Token rows per batched launch of the HIP prompt path (32 to 2048). A bigger chunk dequantises each weight once per more tokens but needs bigger chunk buffers; 256, 512 and 1024 prefilled equally fast on Ternary Bonsai 2.5 27B (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_GPU_FLASH_ATTN",
+        default: "unset: the dense single-token attention of the wgpu engine runs split over 128-cell chunks",
+        doc: "Set to 0 to run the wgpu engine's dense single-token attention with the one-workgroup-per-query-head kernel instead of the cell-split one (`attention_flash.wgsl`: a workgroup per KV head and 128 cells serves all the query heads of its group, with a merge step). The split kernel keeps decode of the 27B Ternary Bonsai at 48 tok/s from a 64 to a 2,048-token context (31 tok/s with the one-workgroup kernel) (ADR 0046).",
+    },
+    EnvVar {
         name: "STRATA_PQ2X",
         default: "unset: Q2_0, PQ2_0 and PTQ1_0 matrices of a width that is a multiple of 128 run in the aligned device form on wgpu",
         doc: "Set to 0 to keep Q2_0 and PQ2_0 matrices in their file layouts on the wgpu engine (and PTQ1_0 repacked to the PQ2_0 layout only). The aligned form is a 36-byte word-aligned block of 128 values with the codes transposed inside each 16-weight word (`kq_pq2x.wgsl`): a third of the kernel arithmetic and no unaligned reads, RADV decode of the 27B Ternary Bonsai 42.6 -> 44.8 tok/s (Q2_0), 34 -> 44.8 (PTQ1_0) (ADR 0046).",

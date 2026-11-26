@@ -16,8 +16,8 @@
 use strata_engine::model::{Hparams, Qwen35Moe};
 use strata_gguf::GgufSet;
 
-use crate::delta::OutGate;
-use crate::gattn::GattnShape;
+use crate::delta::{DeltaChunk, OutGate};
+use crate::gattn::{AttnChunk, GattnShape};
 use crate::gpu::GpuError;
 use crate::graph::Graph;
 use crate::hdplan::HdPlan;
@@ -194,10 +194,55 @@ impl Layer35 {
         &self.h
     }
 
-    /// Whether the feed-forward half can run as a chunk ([`Layer35::push_ffn_chunk`]): the dense one-expert form.
+    /// Whether the layer can run as a chunk ([`Layer35::push_chunk`]): the dense one-expert FFN and a mixer without a QSA indexer.
     #[must_use]
     pub fn supports_chunk(&self) -> bool {
-        self.moe.supports_chunk()
+        self.moe.supports_chunk() && self.mixer.position_independent()
+    }
+
+    /// Writes the positions `pos0 .. pos0 + t` of a chunk into the scratch (an attention layer's job: the layers share the positions).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the chunk leaves the cache or does not fit the scratch; `Ok` for a delta-net layer (nothing to write).
+    pub fn write_chunk_positions(
+        &self,
+        ops: &Ops,
+        sc: &LayerChunk,
+        pos0: usize,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        match &self.mixer {
+            Mixer4::Attn(a) => a.write_chunk_positions(ops, &sc.attn, pos0, t),
+            Mixer4::Delta(_) => Ok(()),
+        }
+    }
+
+    /// The whole layer for `t` tokens (S19-R106): `rb` holds the `t` rows of the residual stream (`[t][E]`) and is updated in place. The
+    /// attention-block norm, the mixer (its projections batched, its state-carrying core token by token), the residual, and the batched
+    /// feed-forward block; bit-identical per token to [`Layer35::push`]. The positions must have been written
+    /// ([`Layer35::write_chunk_positions`] by an attention layer).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a layer that does not support chunks or a chunk above the scratch's size.
+    pub fn push_chunk(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        sc: &LayerChunk,
+        rb: &wgpu::Buffer,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        if !self.supports_chunk() {
+            return Err(GpuError::Shape("this layer does not run as a chunk".into()));
+        }
+        let e = self.n_embd as u32;
+        g.push(ops.rmsnorm(rb, &self.attn_norm, &sc.cur, e, t as u32, self.eps));
+        match &self.mixer {
+            Mixer4::Attn(a) => a.push_chunk(ops, g, &sc.attn, &sc.cur, &sc.mixed, t)?,
+            Mixer4::Delta(d) => d.push_chunk(ops, g, &sc.delta, &sc.cur, &sc.mixed, t)?,
+        }
+        g.push(ops.add(&sc.mixed, rb, &sc.hb, e * t as u32));
+        self.push_ffn_chunk(ops, g, &sc.ffn, &sc.hb, rb, t)
     }
 
     /// The feed-forward half of `t` tokens: `hb` holds the `t` rows of the stream after the mixers (`[t][E]`), `out` receives the rows
@@ -228,6 +273,47 @@ impl Layer35 {
     /// [`Layer4Error::Gpu`] for a shape the MoE block does not validate, or an allocation failure.
     pub fn scratch(ops: &Ops, hp: &Hparams) -> Result<MoeBlockScratch, Layer4Error> {
         Ok(MoeBlockScratch::new(ops, &moe_shape(hp))?)
+    }
+}
+
+/// The scratch of a chunked prefill of up to [`crate::KQ_MAX_T`] tokens ([`Layer35::push_chunk`]): the residual rows after the norm and
+/// after the mixer, and the scratch of each block. One per model, shared by its layers.
+pub struct LayerChunk {
+    cur: wgpu::Buffer,
+    mixed: wgpu::Buffer,
+    hb: wgpu::Buffer,
+    pub(crate) attn: AttnChunk,
+    delta: DeltaChunk,
+    ffn: FfnChunkScratch,
+}
+
+impl LayerChunk {
+    /// The scratch for chunks of at most `t` tokens of the dense model `hp` at a KV cache of `max_ctx` cells.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a `t` outside the tiled kernels' limits; the errors of the allocations.
+    pub fn new(ops: &Ops, hp: &Hparams, max_ctx: usize, t: usize) -> Result<Self, GpuError> {
+        let e = hp.n_embd;
+        let shape = GattnShape {
+            embd: e,
+            n_head: hp.n_head,
+            n_kv_head: hp.n_head_kv,
+            head_dim: hp.head_dim,
+            n_rot: hp.n_rot,
+            eps: hp.eps,
+            rope_base: hp.rope_base,
+            max_ctx,
+            indexer: None,
+        };
+        let b = |n: usize| ops.buf_zero(4 * n as u64);
+        Ok(Self {
+            cur: b(t * e)?,
+            mixed: b(t * e)?,
+            hb: b(t * e)?,
+            attn: AttnChunk::new(ops, &shape, t)?,
+            delta: DeltaChunk::new(ops, &hp.linear, e, t)?,
+            ffn: FfnChunkScratch::new(ops, e, hp.n_ff, t)?,
+        })
     }
 }
 
