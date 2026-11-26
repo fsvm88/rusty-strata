@@ -104,6 +104,15 @@ pub struct Pipeline {
     module: vk::ShaderModule,
     n_buffers: u32,
     dev: ash::Device,
+    /// A name for the profile ([`Vulkan::record_profiled`]).
+    label: String,
+}
+
+impl Pipeline {
+    /// Names the pipeline for [`Vulkan::profile`].
+    pub fn set_label(&mut self, label: &str) {
+        self.label = label.to_owned();
+    }
 }
 
 impl Drop for Pipeline {
@@ -230,6 +239,8 @@ impl HostBuffer {
 pub struct Recorder {
     cb: vk::CommandBuffer,
     dispatches: u32,
+    /// Per-dispatch timestamps ([`Vulkan::record_profiled`]): the query pool and each dispatch's label.
+    prof: Option<(vk::QueryPool, Vec<String>)>,
 }
 
 impl Recorder {
@@ -468,7 +479,7 @@ impl Vulkan {
                 dst.size
             )));
         }
-        let stage = self.host_buffer(data.len() as u64)?;
+        let stage = self.host_buffer(data.len() as u64, false)?;
         // SAFETY: the staging memory is host-visible and coherent, mapped for its whole size, and `data` fits it.
         unsafe {
             let ptr = self
@@ -494,7 +505,7 @@ impl Vulkan {
                 src.size
             )));
         }
-        let stage = self.host_buffer(size)?;
+        let stage = self.host_buffer(size, true)?;
         let r = self.copy(src, &stage, size);
         let out = r.and_then(|()| {
             // SAFETY: the copy finished (waited for); the staging memory is host-visible and coherent and holds `size` bytes.
@@ -514,7 +525,7 @@ impl Vulkan {
     }
 
     /// A host-visible, host-coherent buffer (the staging side of [`Vulkan::upload`] and [`Vulkan::download`]).
-    fn host_buffer(&self, size: u64) -> Result<Buffer, VkError> {
+    fn host_buffer(&self, size: u64, cached: bool) -> Result<Buffer, VkError> {
         let bci = vk::BufferCreateInfo::default()
             .size(size.max(4))
             .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
@@ -525,7 +536,17 @@ impl Vulkan {
         // SAFETY: `raw` was just created on this device.
         let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
         let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let Some(ty) = self.memory_type(req.memory_type_bits, want) else {
+        // read-back buffers: cached memory when there is some (uncached/write-combined host memory reads at a fraction of a GB/s)
+        let ty = cached
+            .then(|| {
+                self.memory_type(
+                    req.memory_type_bits,
+                    want | vk::MemoryPropertyFlags::HOST_CACHED,
+                )
+            })
+            .flatten()
+            .or_else(|| self.memory_type(req.memory_type_bits, want));
+        let Some(ty) = ty else {
             // SAFETY: the buffer is unused.
             unsafe { self.device.destroy_buffer(raw, None) };
             return Err(VkError("no host-visible memory type".into()));
@@ -671,6 +692,7 @@ impl Vulkan {
             module,
             n_buffers,
             dev: self.device.clone(),
+            label: String::new(),
         })
     }
 
@@ -824,7 +846,19 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when the buffer, its memory or the mapping fails.
     pub fn host_buffer_mapped(&self, size: u64) -> Result<HostBuffer, VkError> {
-        let buf = self.host_buffer(size)?;
+        self.host_buffer_mapped_with(size, false)
+    }
+
+    /// As [`Vulkan::host_buffer_mapped`] for data the CPU reads back (logits): host-cached memory when the device has it.
+    ///
+    /// # Errors
+    /// As [`Vulkan::host_buffer_mapped`].
+    pub fn host_readback_mapped(&self, size: u64) -> Result<HostBuffer, VkError> {
+        self.host_buffer_mapped_with(size, true)
+    }
+
+    fn host_buffer_mapped_with(&self, size: u64, cached: bool) -> Result<HostBuffer, VkError> {
+        let buf = self.host_buffer(size, cached)?;
         // SAFETY: the memory is host-visible and was just allocated; it stays mapped until `free_host_buffer`.
         let ptr = unsafe {
             self.device
@@ -858,7 +892,67 @@ impl Vulkan {
         // SAFETY: a fresh command buffer in the initial state.
         unsafe { self.device.begin_command_buffer(cb, &bi) }
             .map_err(|e| vk_err("begin_command_buffer", e))?;
-        Ok(Recorder { cb, dispatches: 0 })
+        Ok(Recorder {
+            cb,
+            dispatches: 0,
+            prof: None,
+        })
+    }
+
+    /// As [`Vulkan::record`], with a timestamp before and after each of up to `max_dispatches` dispatches; read them with
+    /// [`Vulkan::profile`] after the submission.
+    ///
+    /// # Errors
+    /// [`VkError`] when the command buffer or the query pool cannot be created.
+    pub fn record_profiled(&self, max_dispatches: u32) -> Result<Recorder, VkError> {
+        let mut rec = self.record()?;
+        let qpci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2 * max_dispatches);
+        // SAFETY: a live device; the pool is reset before its first use inside the recording command buffer.
+        let qp = unsafe {
+            let qp = self
+                .device
+                .create_query_pool(&qpci, None)
+                .map_err(|e| vk_err("create_query_pool", e))?;
+            self.device
+                .cmd_reset_query_pool(rec.cb, qp, 0, 2 * max_dispatches);
+            qp
+        };
+        rec.prof = Some((qp, Vec::new()));
+        Ok(rec)
+    }
+
+    /// The labelled durations in nanoseconds of every dispatch of a submitted profiled recorder, in order.
+    ///
+    /// # Errors
+    /// [`VkError`] when the recorder is not a profiled one or the results cannot be read.
+    pub fn profile(&self, rec: &Recorder) -> Result<Vec<(String, f64)>, VkError> {
+        let Some((qp, labels)) = &rec.prof else {
+            return Err(VkError("not a profiled recorder".into()));
+        };
+        let mut ts = vec![0u64; 2 * labels.len()];
+        // SAFETY: the pool holds the timestamps written by the finished submission.
+        unsafe {
+            self.device.get_query_pool_results(
+                *qp,
+                0,
+                &mut ts,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .map_err(|e| vk_err("query results", e))?;
+        let period = f64::from(self.props.limits.timestamp_period);
+        Ok(labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                (
+                    l.clone(),
+                    ts[2 * i + 1].wrapping_sub(ts[2 * i]) as f64 * period,
+                )
+            })
+            .collect())
     }
 
     /// Records one dispatch of `pipeline` over the bound ranges with push constants `push`.
@@ -902,6 +996,15 @@ impl Vulkan {
         // SAFETY: the command buffer is in the recording state; the handles live as long as the command buffer is used (the caller keeps the
         // buffers and pipelines until it frees the recorder).
         unsafe {
+            if let Some((qp, labels)) = rec.prof.as_mut() {
+                self.device.cmd_write_timestamp(
+                    rec.cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    *qp,
+                    2 * labels.len() as u32,
+                );
+                labels.push(pipeline.label.clone());
+            }
             self.device
                 .cmd_bind_pipeline(rec.cb, vk::PipelineBindPoint::COMPUTE, pipeline.raw);
             self.push_desc.cmd_push_descriptor_set(
@@ -922,6 +1025,14 @@ impl Vulkan {
             }
             self.device
                 .cmd_dispatch(rec.cb, groups[0], groups[1], groups[2]);
+            if let Some((qp, labels)) = rec.prof.as_ref() {
+                self.device.cmd_write_timestamp(
+                    rec.cb,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    *qp,
+                    2 * labels.len() as u32 - 1,
+                );
+            }
         }
         rec.dispatches += 1;
         Ok(())
@@ -1008,6 +1119,10 @@ impl Vulkan {
     pub fn free_recorder(&self, rec: Recorder) {
         // SAFETY: no submission of it is pending (every submit waits).
         unsafe { self.device.free_command_buffers(self.pool, &[rec.cb]) };
+        if let Some((qp, _)) = rec.prof {
+            // SAFETY: as above; the pool's results were read or are no longer wanted.
+            unsafe { self.device.destroy_query_pool(qp, None) };
+        }
     }
 
     /// Fills a device-local buffer with zeros and waits.

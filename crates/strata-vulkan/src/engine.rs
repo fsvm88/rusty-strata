@@ -187,6 +187,9 @@ pub struct VkBonsai<'a> {
     mark_pos: std::cell::Cell<Option<usize>>,
     /// The position the last chunk started at and how many rewind points it saved (0 = none: not a window).
     snap_at: std::cell::Cell<(usize, usize)>,
+    /// Per-dispatch timing of the next chunk ([`VkBonsai::profile_chunk`]).
+    profiling: std::cell::Cell<bool>,
+    prof_out: std::cell::RefCell<Vec<(String, f64)>>,
     /// The KV cells are f16 (else f32).
     kv_f16: bool,
     /// The MTP draft head, when armed ([`VkBonsai::arm_mtp`]).
@@ -310,7 +313,9 @@ impl<'a> VkBonsai<'a> {
             })
         };
         let mk = |name: &str, nb: u32, push: u32, sg: Option<u32>| -> Result<Pipeline, VkError> {
-            vk.pipeline(sh(name)?, nb, push, sg)
+            let mut p = vk.pipeline(sh(name)?, nb, push, sg)?;
+            p.set_label(name);
+            Ok(p)
         };
         let pipes = Pipes {
             gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
@@ -523,7 +528,7 @@ impl<'a> VkBonsai<'a> {
             cs: vk.host_buffer_mapped(4 * t * hp.n_rot as u64)?,
             hin: vk.host_buffer_mapped(4 * t * e as u64)?,
             logits: vk.buffer(4 * (WINDOW_MAX * hp.n_vocab) as u64)?,
-            hout: vk.host_buffer_mapped(4 * (WINDOW_MAX * hp.n_vocab) as u64)?,
+            hout: vk.host_readback_mapped(4 * (WINDOW_MAX * hp.n_vocab) as u64)?,
         };
         let rope_sections = model.rope_sections();
         Ok(Self {
@@ -541,6 +546,8 @@ impl<'a> VkBonsai<'a> {
             pos: 0,
             mark_pos: std::cell::Cell::new(None),
             snap_at: std::cell::Cell::new((0, 0)),
+            profiling: std::cell::Cell::new(false),
+            prof_out: std::cell::RefCell::new(Vec::new()),
             kv_f16,
             mtp: None,
             rec_at: std::cell::Cell::new(0),
@@ -806,6 +813,30 @@ impl<'a> VkBonsai<'a> {
         self.run_chunk(tokens, tokens.len())
     }
 
+    /// Runs `tokens` as one chunk (like [`VkBonsai::window`] but any length up to the context) with a timestamp around every dispatch and
+    /// returns `(pipeline, dispatches, total ns)` per pipeline, the largest total first. The chunk is a real one: it advances the
+    /// sequence (take a [`VkBonsai::mark`] first to undo it).
+    ///
+    /// # Errors
+    /// As [`VkBonsai::prefill`].
+    pub fn profile_chunk(&mut self, tokens: &[u32]) -> Result<Vec<(String, u32, f64)>, VkError> {
+        self.profiling.set(true);
+        let r = self.prefill(tokens);
+        self.profiling.set(false);
+        r?;
+        let mut agg: Vec<(String, u32, f64)> = Vec::new();
+        for (l, ns) in self.prof_out.borrow().iter() {
+            if let Some(a) = agg.iter_mut().find(|a| &a.0 == l) {
+                a.1 += 1;
+                a.2 += ns;
+            } else {
+                agg.push((l.clone(), 1, *ns));
+            }
+        }
+        agg.sort_by(|a, b| b.2.total_cmp(&a.2));
+        Ok(agg)
+    }
+
     /// Takes a device-side rollback point: the delta layers' conv history and recurrent state are copied device to device (no host
     /// transfer) and the position is remembered; the KV cells need nothing, since [`VkBonsai::rollback`] only moves the position back
     /// and the cells past it are dead.
@@ -939,11 +970,18 @@ impl<'a> VkBonsai<'a> {
         }
         self.sc.cs.write(0, &cs)?;
         self.mtp_prepare(t, pos0)?;
-        let mut rec = self.vk.record()?;
+        let mut rec = if self.profiling.get() {
+            self.vk.record_profiled(16384)?
+        } else {
+            self.vk.record()?
+        };
         let r = self.record(&mut rec, t, pos0, head_rows);
         let done = r
             .and_then(|()| self.vk.finish(&rec))
             .and_then(|()| self.vk.submit(&rec));
+        if self.profiling.get() && done.is_ok() {
+            *self.prof_out.borrow_mut() = self.vk.profile(&rec)?;
+        }
         self.vk.free_recorder(rec);
         done?;
         self.mtp_after(tokens);

@@ -323,3 +323,27 @@ fn a_rewind_to_a_window_row_equals_running_that_prefix() {
     eng.window(&[1, 2, 3, 4, 5, 6]).expect("window");
     assert!(!eng.rewind_rows(2).expect("rewind"));
 }
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn the_window_profile() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 1024).expect("vulkan load");
+    let toks: Vec<u32> = (0..64u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    eng.prefill(&toks).expect("prefill");
+    for n in [1usize, 4] {
+        let w: Vec<u32> = (0..n as u32).map(|i| 2000 + i).collect();
+        for _ in 0..2 {
+            eng.mark().expect("mark");
+            let p = eng.profile_chunk(&w).expect("profile");
+            eng.rollback().expect("rollback");
+            if n == 1 || true {
+                let total: f64 = p.iter().map(|x| x.2).sum();
+                eprintln!("--- {n} row(s): {:.2} ms in dispatches", total / 1e6);
+                for (name, count, ns) in p.iter().take(14) {
+                    eprintln!("{name:34} x{count:4} {:8.1} us", ns / 1e3);
+                }
+            }
+        }
+    }
+}
