@@ -784,6 +784,13 @@ impl DeviceSeq for Seq {
         self.model.slot_bytes(&self.model_id, &self.history, logits)
     }
 
+    fn slot_bytes_estimate(&self) -> usize {
+        match &self.model {
+            LoadedModel::Qwen35(m) => m.slot_bytes_estimate(),
+            _ => 0,
+        }
+    }
+
     fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), strata_hip::HipError> {
         let id = self.model_id.clone();
         let (ids, logits) = self.model.load_slot(&id, bytes)?;

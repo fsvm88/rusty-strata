@@ -1673,6 +1673,26 @@ impl HipQwen35<'_> {
         }
     }
 
+    /// A lower bound of the bytes a saved session of the sequence takes ([`Self::slot_state`] reads the attention caches back
+    /// as f32 whatever their device format): `pos` cells of keys and values for every device attention layer, the recurrent
+    /// state of every device delta-net layer, and the logits.
+    #[must_use]
+    pub fn slot_bytes_estimate(&self) -> usize {
+        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
+        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
+        let attn = (0..self.split.min(self.kv.len()))
+            .filter(|&l| self.kv[l].is_some())
+            .count();
+        let gdn = (0..self.split.min(self.gdn.len()))
+            .filter(|&l| self.gdn[l].is_some())
+            .count();
+        attn.saturating_mul(2 * self.pos)
+            .saturating_mul(self.shape.kvdim)
+            .saturating_mul(4)
+            .saturating_add(gdn.saturating_mul((conv_len + s_len) * 4))
+            .saturating_add(self.shape.vocab * 4)
+    }
+
     /// The sequence as one host state over all layers: device layers `0..split` read back (attention KV cells and the
     /// GDN conv/recurrent state), the others taken from the CPU tail. For slot files and saved sessions (S19-R104 on
     /// HIP); the recurrent state cannot be rolled back, so a session is restored rather than truncated.

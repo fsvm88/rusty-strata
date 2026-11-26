@@ -171,6 +171,12 @@ pub trait DeviceSeq {
     /// # Errors
     /// The state could not be read back.
     fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, Self::Error>;
+    /// A lower bound of the bytes [`Self::slot_bytes`] would produce for the sequence as it is now (0 = not known, which
+    /// never skips a save). Lets the decode loop skip a save that the session cache would drop for being over its budget:
+    /// reading a long recurrent session back (the whole KV cache expanded to f32) costs seconds and gigabytes of host memory.
+    fn slot_bytes_estimate(&self) -> usize {
+        0
+    }
     /// Installs slot bytes; returns the session's token ids and its stored logits. Sets the history.
     ///
     /// # Errors
@@ -468,6 +474,7 @@ pub fn run_request<S: DeviceSeq>(
         // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares the
         // prefix can restore it instead of reading it again (S10-R011)
         if pin == Some(at)
+            && save_fits(seq)
             && let Ok(bytes) = seq.slot_bytes(&logits)
         {
             lock(ctx.snapshots).push(req.ids[..at].to_vec(), bytes, true);
@@ -482,6 +489,7 @@ pub fn run_request<S: DeviceSeq>(
     if seq.is_recurrent()
         && req.checkpoint
         && !logits.is_empty()
+        && save_fits(seq)
         && let Ok(bytes) = seq.slot_bytes(&logits)
     {
         lock(ctx.snapshots).push(req.ids.clone(), bytes, false);
@@ -566,6 +574,7 @@ pub fn run_request<S: DeviceSeq>(
     if seq.is_recurrent()
         && req.checkpoint
         && !seq.is_failed()
+        && save_fits(seq)
         && let Ok(bytes) = seq.slot_bytes(seq.last())
     {
         lock(ctx.snapshots).push(seq.history().to_vec(), bytes, false);
@@ -600,6 +609,14 @@ pub fn run_request<S: DeviceSeq>(
             Ending::Cancelled => Finish::Cancelled,
         },
     })
+}
+
+/// Whether a saved session of the sequence can fit the session cache at all ([`DeviceSeq::slot_bytes_estimate`] against
+/// [`SNAPSHOT_BYTES`]): a session over the budget is dropped by the cache, so reading it back first only costs time and memory
+/// (a 33k-token Bonsai session read back as f32 is about 4 GB and took about 4 s, at the prompt end and again at the end of
+/// the reply).
+fn save_fits<S: DeviceSeq>(seq: &S) -> bool {
+    seq.slot_bytes_estimate() <= SNAPSHOT_BYTES
 }
 
 /// The decode loop's view of the sequence: one token per step, a window as the backend's `window`. A device error is
@@ -804,6 +821,8 @@ mod tests {
         truncate_fails: bool,
         load_fails: bool,
         slot_fails: bool,
+        /// What `slot_bytes_estimate` answers (0 = unknown).
+        slot_estimate: usize,
         /// A device rollback point exists (the recurrent model's `device_mark`); the history length it was taken at.
         device_point: std::cell::Cell<Option<usize>>,
         device_marks: bool,
@@ -933,6 +952,9 @@ mod tests {
             }
             self.history.truncate(n);
             Ok(())
+        }
+        fn slot_bytes_estimate(&self) -> usize {
+            self.slot_estimate
         }
         fn slot_bytes(&self, _logits: &[f32]) -> Result<Vec<u8>, MockErr> {
             if self.slot_fails {
@@ -1474,6 +1496,29 @@ mod tests {
         let (last, res) = run.feed_traced(&[5], false).unwrap();
         assert_eq!(last, row(5));
         assert_eq!(res.unwrap(), [0.25; 4]);
+    }
+
+    // covers S19-R105 (a saved session is built only when the session cache can keep it)
+    #[test]
+    fn a_session_over_the_cache_budget_is_not_read_back() {
+        let small = Mock::default();
+        assert!(
+            save_fits(&small),
+            "an unknown or small estimate never skips a save"
+        );
+        let at_budget = Mock {
+            slot_estimate: SNAPSHOT_BYTES,
+            ..Mock::default()
+        };
+        assert!(save_fits(&at_budget));
+        let over = Mock {
+            slot_estimate: SNAPSHOT_BYTES + 1,
+            ..Mock::default()
+        };
+        assert!(
+            !save_fits(&over),
+            "a session the cache would drop is not built"
+        );
     }
 
     #[test]
