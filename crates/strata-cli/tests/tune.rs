@@ -285,9 +285,17 @@ fn devices_and_windows_are_parsed_and_only_built_kinds_are_offered() {
     assert!(
         device_built("auto", false, false, false)
             .unwrap_err()
-            .contains("neither")
+            .contains("none of")
     );
     assert!(device_built("auto", true, false, false).is_ok());
+    // the Vulkan engine (ADR 0047) is a kind of its own and makes `auto` possible
+    assert!(device_built("auto", false, false, true).is_ok());
+    let e = device_built("vulkan", true, true, false).unwrap_err();
+    assert!(e.contains("--features vulkan"), "{e}");
+    assert_eq!(
+        parse_devices("vulkan", false, false, true).unwrap(),
+        vec!["vulkan".to_owned()]
+    );
     assert!(
         parse_devices("tpu", true, true, true)
             .unwrap_err()
