@@ -54,6 +54,8 @@ struct Site {
     perm: Option<(usize, usize, usize)>,
 }
 
+// one per layer, built once: the size difference between the two mixers is a few hundred bytes
+#[allow(clippy::large_enum_variant)]
 enum Mixer {
     Delta {
         qkv: Mat,
