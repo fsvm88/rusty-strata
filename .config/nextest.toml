@@ -5,5 +5,5 @@
 device = { max-threads = 8 }
 
 [[profile.default.overrides]]
-filter = 'package(strata-gpu) | package(strata-hip) | binary(hip_expert_tier) | binary(hip_backed) | binary(device_select) | binary(gpu_expert_counts) | binary(gpu_backed) | binary(gpu_expert_tier)'
+filter = 'package(strata-gpu) | package(strata-hip) | package(strata-vulkan) | binary(hip_expert_tier) | binary(hip_backed) | binary(device_select) | binary(gpu_expert_counts) | binary(gpu_backed) | binary(gpu_expert_tier)'
 test-group = 'device'
