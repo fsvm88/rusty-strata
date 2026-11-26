@@ -561,7 +561,12 @@ fn bench_kquant() {
         );
     }
     let mut peak_proc = proc0;
-    for (rows, cols) in [(2048usize, 4096usize), (512, 2048), (17408, 5120), (5120, 17408)] {
+    for (rows, cols) in [
+        (2048usize, 4096usize),
+        (512, 2048),
+        (17408, 5120),
+        (5120, 17408),
+    ] {
         for kind in WeightKind::ALL {
             // STRATA_BENCH_KIND=Q4K,IQ2_S... (Debug names) runs only those kinds; one process per kind keeps the process
             // VRAM for one kind's weights (wgpu does not give dropped buffers back to this process's count)
