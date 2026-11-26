@@ -1,0 +1,20 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+// Groups the rotated queries of each KV head's heads into contiguous f16 rows for the cooperative-matrix attention:
+// qrot f32 [T][n_head][hd] -> qg f16 [n_kv][Rpad][hd], row r = t * G + g (G = n_head / n_kv); rows from R = T * G to Rpad are zero.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint hd; uint T; uint Rpad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufG { float16_t qg[]; };
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_kv * pc.Rpad * pc.hd) { return; }
+    const uint G = pc.n_head / pc.n_kv;
+    const uint d = i % pc.hd;
+    const uint r = (i / pc.hd) % pc.Rpad;
+    const uint kvh = i / (pc.hd * pc.Rpad);
+    float v = 0.0;
+    if (r < pc.T * G) { v = q[((r / G) * pc.n_head + kvh * G + (r % G)) * pc.hd + d]; }
+    qg[i] = float16_t(v);
+}

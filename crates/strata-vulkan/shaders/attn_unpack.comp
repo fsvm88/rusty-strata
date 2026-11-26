@@ -1,0 +1,18 @@
+#version 450
+// att[t][h][d] = og[kvh][t * G + g][d] * sigmoid(gate[t][h][d]) (h = kvh * G + g): the cooperative-matrix attention's grouped output back to
+// the token-major layout with the mixer's output gate applied.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint hd; uint T; uint Rpad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufO { float og[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufG { float gate[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufA { float att[]; };
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * pc.n_head * pc.hd) { return; }
+    const uint G = pc.n_head / pc.n_kv;
+    const uint d = i % pc.hd;
+    const uint h = (i / pc.hd) % pc.n_head;
+    const uint t = i / (pc.hd * pc.n_head);
+    const uint kvh = h / G;
+    att[i] = og[(kvh * pc.Rpad + t * G + (h % G)) * pc.hd + d] * (1.0 / (1.0 + exp(-gate[i])));
+}

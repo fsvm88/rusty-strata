@@ -77,6 +77,7 @@ struct Layer {
 
 struct Pipes {
     gemm: Pipeline,
+    matvec: Pipeline,
     rmsnorm: Pipeline,
     hadamard: Pipeline,
     to_f16: Pipeline,
@@ -90,6 +91,9 @@ struct Pipes {
     gdn: Pipeline,
     head_gate: Pipeline,
     attn: Pipeline,
+    q_pack: Pipeline,
+    attn_coop: Pipeline,
+    attn_unpack: Pipeline,
     mv32: Pipeline,
     copy_rows: Pipeline,
 }
@@ -124,9 +128,10 @@ struct Scratch {
     kn: Buffer,
     qrot: Buffer,
     att: Buffer,
+    qg: Buffer,
+    og: Buffer,
     cs: HostBuffer,
     hin: HostBuffer,
-    head_in: Buffer,
     logits: Buffer,
     hout: HostBuffer,
 }
@@ -254,6 +259,7 @@ impl<'a> VkBonsai<'a> {
         };
         let pipes = Pipes {
             gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
+            matvec: mk("matvec_pq2x", 3, 8, Some(32))?,
             rmsnorm: mk("rmsnorm", 3, 12, None)?,
             hadamard: mk("hadamard", 3, 32, None)?,
             to_f16: mk("to_f16", 2, 4, None)?,
@@ -267,6 +273,9 @@ impl<'a> VkBonsai<'a> {
             gdn: mk("gdn", 4, 16, None)?,
             head_gate: mk("delta_head_gate", 4, 8, None)?,
             attn: mk("attention_prompt", 4, 24, None)?,
+            q_pack: mk("q_pack", 2, 20, None)?,
+            attn_coop: mk("attention_coop", 4, 28, Some(32))?,
+            attn_unpack: mk("attn_unpack", 3, 20, None)?,
             mv32: mk("matvec_f32_t", 3, 12, None)?,
             copy_rows: mk("copy_rows", 2, 12, None)?,
         };
@@ -382,6 +391,7 @@ impl<'a> VkBonsai<'a> {
             hp.linear.n_v_heads,
         );
         let (qdim, kvdim) = (hp.n_head * hp.head_dim, hp.n_head_kv * hp.head_dim);
+        let rpad = (CHUNK * (hp.n_head / hp.n_head_kv.max(1))).div_ceil(64) * 64;
         let wide = e.max(ffn_w).max(cd).max(qdim * 2);
         let sc = Scratch {
             res: f(e)?,
@@ -412,10 +422,11 @@ impl<'a> VkBonsai<'a> {
             kn: f(kvdim)?,
             qrot: f(qdim)?,
             att: f(qdim)?,
+            qg: vk.buffer(2 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
+            og: vk.buffer(4 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
             cs: vk.host_buffer_mapped(4 * t * hp.n_rot as u64)?,
             hin: vk.host_buffer_mapped(4 * t * e as u64)?,
-            head_in: vk.buffer(4 * 64 * e as u64)?,
-            logits: vk.buffer(4 * 64 * hp.n_vocab as u64)?,
+            logits: vk.buffer(4 * hp.n_vocab as u64)?,
             hout: vk.host_buffer_mapped(4 * hp.n_vocab as u64)?,
         };
         let rope_sections = model.rope_sections();
@@ -609,15 +620,26 @@ impl<'a> VkBonsai<'a> {
         )
     }
 
-    /// `y[t][r] = sum_k x16[t][k] * w[r][k]` for the first `t` rows (the GEMM tile is padded to 64 rows).
+    /// `y[t][r] = sum_k x[t][k] * w[r][k]` for the first `t` rows. One token runs the matvec on the f32 activation `x32`; a chunk runs the
+    /// matrix-core GEMM on the f16 activation `x16` (its tile padded to 64 rows).
     fn gemm(
         &self,
         rec: &mut Recorder,
         w: &Mat,
         x16: Bind<'_>,
+        x32: Bind<'_>,
         y: Bind<'_>,
         t: usize,
     ) -> Result<(), VkError> {
+        if t == 1 {
+            return self.d(
+                rec,
+                &self.pipes.matvec,
+                &[Bind::all(&w.buf), x32, y],
+                &pc(&[w.n as u32, w.k as u32]),
+                [(w.n / 8) as u32, 1, 1],
+            );
+        }
         let mpad = t.div_ceil(64) * 64;
         self.d(
             rec,
@@ -656,8 +678,17 @@ impl<'a> VkBonsai<'a> {
         t: usize,
     ) -> Result<(), VkError> {
         self.hadamard(rec, s, x, &self.sc.xh, t)?;
-        self.to_f16(rec, Bind::all(&self.sc.xh), &self.sc.xq, t * s.width)?;
-        self.gemm(rec, w, Bind::all(&self.sc.xq), Bind::all(y), t)
+        if t > 1 {
+            self.to_f16(rec, Bind::all(&self.sc.xh), &self.sc.xq, t * s.width)?;
+        }
+        self.gemm(
+            rec,
+            w,
+            Bind::all(&self.sc.xq),
+            Bind::all(&self.sc.xh),
+            Bind::all(y),
+            t,
+        )
     }
 
     fn record(
@@ -696,7 +727,14 @@ impl<'a> VkBonsai<'a> {
                     let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
                     self.project(rec, s_norm, &sc.cur, qkv, &sc.qkv_rows, t)?;
                     // the z projection reads the same transformed activation (still in xh/xq)
-                    self.gemm(rec, z, Bind::all(&sc.xq), Bind::all(&sc.z_rows), t)?;
+                    self.gemm(
+                        rec,
+                        z,
+                        Bind::all(&sc.xq),
+                        Bind::all(&sc.xh),
+                        Bind::all(&sc.z_rows),
+                        t,
+                    )?;
                     for (w, y) in [(alpha, &sc.alpha), (beta, &sc.beta)] {
                         self.d(
                             rec,
@@ -775,8 +813,22 @@ impl<'a> VkBonsai<'a> {
                     let (nh, nkv, hdim) = (hp.n_head, hp.n_head_kv, hp.head_dim);
                     let (qdim, kvdim) = (nh * hdim, nkv * hdim);
                     self.project(rec, s_norm, &sc.cur, q, &sc.qfull, t)?;
-                    self.gemm(rec, k, Bind::all(&sc.xq), Bind::all(&sc.kraw), t)?;
-                    self.gemm(rec, v, Bind::all(&sc.xq), Bind::all(&sc.vraw), t)?;
+                    self.gemm(
+                        rec,
+                        k,
+                        Bind::all(&sc.xq),
+                        Bind::all(&sc.xh),
+                        Bind::all(&sc.kraw),
+                        t,
+                    )?;
+                    self.gemm(
+                        rec,
+                        v,
+                        Bind::all(&sc.xq),
+                        Bind::all(&sc.xh),
+                        Bind::all(&sc.vraw),
+                        t,
+                    )?;
                     self.d(
                         rec,
                         &self.pipes.split,
@@ -826,39 +878,87 @@ impl<'a> VkBonsai<'a> {
                         [(t * kvdim).div_ceil(256) as u32, 1, 1],
                     )?;
                     let scale = 1.0 / (hdim as f32).sqrt();
-                    self.d(
-                        rec,
-                        &self.pipes.attn,
-                        &[
-                            Bind::all(&sc.qrot),
-                            Bind::all(kc),
-                            Bind::all(vc),
-                            Bind::all(&sc.att),
-                        ],
-                        &pc(&[
+                    if t > 1 && hdim == 256 && nh % nkv == 0 {
+                        let g = nh / nkv;
+                        let (r, rpad) = (t * g, (t * g).div_ceil(64) * 64);
+                        let pk = pc(&[nh as u32, nkv as u32, hdim as u32, t as u32, rpad as u32]);
+                        self.d(
+                            rec,
+                            &self.pipes.q_pack,
+                            &[Bind::all(&sc.qrot), Bind::all(&sc.qg)],
+                            &pk,
+                            [(nkv * rpad * hdim).div_ceil(256) as u32, 1, 1],
+                        )?;
+                        let pa = pc(&[
                             nh as u32,
                             nkv as u32,
-                            hdim as u32,
                             pos0 as u32,
-                            scale.to_bits(),
                             t as u32,
-                        ]),
-                        [nh as u32, t as u32, 1],
-                    )?;
-                    self.d(
-                        rec,
-                        &self.pipes.sgate,
-                        &[Bind::all(&sc.att), Bind::all(&sc.gate)],
-                        &pc(&[(t * qdim) as u32]),
-                        [(t * qdim).div_ceil(64) as u32, 1, 1],
-                    )?;
+                            r as u32,
+                            rpad as u32,
+                            scale.to_bits(),
+                        ]);
+                        self.d(
+                            rec,
+                            &self.pipes.attn_coop,
+                            &[
+                                Bind::all(&sc.qg),
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&sc.og),
+                            ],
+                            &pa,
+                            [nkv as u32, (rpad / 64) as u32, 1],
+                        )?;
+                        self.d(
+                            rec,
+                            &self.pipes.attn_unpack,
+                            &[Bind::all(&sc.og), Bind::all(&sc.gate), Bind::all(&sc.att)],
+                            &pk,
+                            [(t * qdim).div_ceil(256) as u32, 1, 1],
+                        )?;
+                    } else {
+                        self.d(
+                            rec,
+                            &self.pipes.attn,
+                            &[
+                                Bind::all(&sc.qrot),
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&sc.att),
+                            ],
+                            &pc(&[
+                                nh as u32,
+                                nkv as u32,
+                                hdim as u32,
+                                pos0 as u32,
+                                scale.to_bits(),
+                                t as u32,
+                            ]),
+                            [nh as u32, t as u32, 1],
+                        )?;
+                        self.d(
+                            rec,
+                            &self.pipes.sgate,
+                            &[Bind::all(&sc.att), Bind::all(&sc.gate)],
+                            &pc(&[(t * qdim) as u32]),
+                            [(t * qdim).div_ceil(64) as u32, 1, 1],
+                        )?;
+                    }
                     self.project(rec, s_att, &sc.att, o, &sc.mixed, t)?;
                 }
             }
             self.add(rec, &sc.mixed, &sc.res, &sc.h, t * e)?;
             self.rmsnorm(rec, Bind::all(&sc.h), &l.post_norm, &sc.cur2, e, t)?;
             self.project(rec, s_norm, &sc.cur2, &l.gate, &sc.g, t)?;
-            self.gemm(rec, &l.up, Bind::all(&sc.xq), Bind::all(&sc.u), t)?;
+            self.gemm(
+                rec,
+                &l.up,
+                Bind::all(&sc.xq),
+                Bind::all(&sc.xh),
+                Bind::all(&sc.u),
+                t,
+            )?;
             let nff = hp.n_ff;
             self.d(
                 rec,
@@ -875,11 +975,11 @@ impl<'a> VkBonsai<'a> {
             self.rmsnorm(rec, last, &self.out_norm, &sc.cur, e, 1)?;
             let hs = &self.head_site;
             self.hadamard(rec, hs, &sc.cur, &sc.xh, 1)?;
-            self.to_f16(rec, Bind::all(&sc.xh), &sc.head_in, e)?;
             self.gemm(
                 rec,
                 &self.head,
-                Bind::all(&sc.head_in),
+                Bind::all(&sc.xq),
+                Bind::all(&sc.xh),
                 Bind::all(&sc.logits),
                 1,
             )?;

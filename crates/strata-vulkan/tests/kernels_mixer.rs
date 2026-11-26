@@ -435,3 +435,124 @@ fn prompt_attention_matches_a_cpu_softmax_over_the_cache() {
         );
     }
 }
+
+#[test]
+fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
+    let Some(vk) = device() else { return };
+    let (Some(s_pack), Some(s_att), Some(s_unpack)) = (
+        shader("q_pack"),
+        shader("attention_coop"),
+        shader("attn_unpack"),
+    ) else {
+        return;
+    };
+    let p_pack = vk.pipeline(s_pack, 2, 20, None).expect("q_pack");
+    let p_att = vk.pipeline(s_att, 4, 28, Some(32)).expect("attention_coop");
+    let p_unpack = vk.pipeline(s_unpack, 3, 20, None).expect("attn_unpack");
+    let mut rng = Rng(77);
+    let (n_head, n_kv, hd) = (24usize, 4usize, 256usize);
+    let g = n_head / n_kv;
+    // (pos0, T): short, ragged row counts, a history across 32-cell blocks, a full chunk
+    for (pos0, t) in [(0usize, 5usize), (0, 11), (300, 70), (37, 64), (700, 256)] {
+        let cells = pos0 + t;
+        let r = t * g;
+        let rpad = r.div_ceil(64) * 64;
+        let q = rng.vec(t * n_head * hd, 1.0);
+        let k = rng.vec(cells * n_kv * hd, 1.0);
+        let v = rng.vec(cells * n_kv * hd, 1.0);
+        let gate = vec![40.0f32; t * n_head * hd];
+        let (bq, bk, bv, bgate) = (buf(&vk, &q), buf(&vk, &k), buf(&vk, &v), buf(&vk, &gate));
+        let bqg = vk.buffer((n_kv * rpad * hd * 2) as u64).expect("qg");
+        let bog = vk.buffer((n_kv * rpad * hd * 4) as u64).expect("og");
+        let batt = buf(&vk, &vec![0.0; t * n_head * hd]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = vk.record().expect("record");
+        let pk = pc(&[n_head as u32, n_kv as u32, hd as u32, t as u32, rpad as u32]);
+        vk.dispatch(
+            &mut rec,
+            &p_pack,
+            &[Bind::all(&bq), Bind::all(&bqg)],
+            &pk,
+            [(n_kv * rpad * hd).div_ceil(256) as u32, 1, 1],
+        )
+        .expect("pack");
+        vk.barrier(&mut rec);
+        let pa = pc(&[
+            n_head as u32,
+            n_kv as u32,
+            pos0 as u32,
+            t as u32,
+            r as u32,
+            rpad as u32,
+            scale.to_bits(),
+        ]);
+        vk.dispatch(
+            &mut rec,
+            &p_att,
+            &[
+                Bind::all(&bqg),
+                Bind::all(&bk),
+                Bind::all(&bv),
+                Bind::all(&bog),
+            ],
+            &pa,
+            [n_kv as u32, (rpad / 64) as u32, 1],
+        )
+        .expect("attention");
+        vk.barrier(&mut rec);
+        vk.dispatch(
+            &mut rec,
+            &p_unpack,
+            &[Bind::all(&bog), Bind::all(&bgate), Bind::all(&batt)],
+            &pk,
+            [(t * n_head * hd).div_ceil(256) as u32, 1, 1],
+        )
+        .expect("unpack");
+        vk.finish(&rec).expect("finish");
+        vk.submit(&rec).expect("submit");
+        vk.free_recorder(rec);
+        let got = floats(
+            &vk.download(&batt, (t * n_head * hd * 4) as u64)
+                .expect("download"),
+        );
+        let mut want = vec![0f32; t * n_head * hd];
+        for ti in 0..t {
+            for h in 0..n_head {
+                let kvh = h / g;
+                let n = pos0 + ti + 1;
+                let sc: Vec<f64> = (0..n)
+                    .map(|c| {
+                        (0..hd)
+                            .map(|d| {
+                                f64::from(q[(ti * n_head + h) * hd + d])
+                                    * f64::from(k[(c * n_kv + kvh) * hd + d])
+                            })
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let mx = sc.iter().fold(f64::MIN, |a, &b| a.max(b));
+                let ex: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let tot: f64 = ex.iter().sum();
+                for d in 0..hd {
+                    let o: f64 = (0..n)
+                        .map(|c| ex[c] * f64::from(v[(c * n_kv + kvh) * hd + d]))
+                        .sum();
+                    want[(ti * n_head + h) * hd + d] = (o / tot) as f32;
+                }
+            }
+        }
+        close(
+            &got,
+            &want,
+            5e-3,
+            &format!("coop attention pos0 {pos0} T {t}"),
+        );
+        for b in [bq, bk, bv, bgate, bqg, bog, batt] {
+            vk.free_buffer(b);
+        }
+    }
+    vk.free_pipeline(p_pack);
+    vk.free_pipeline(p_att);
+    vk.free_pipeline(p_unpack);
+}

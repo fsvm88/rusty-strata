@@ -1,0 +1,41 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// y[r] = sum_k W[r][k] * x[k] for one token, W in the device layout of `strata_gguf::pq2x` (36-byte blocks of 128 values), x f32.
+// One subgroup of 32 lanes per row, 8 rows per workgroup; lanes take 32-weight units (a quarter block: two words and one of the two
+// scales) in turn, so adjacent lanes read adjacent words and every row length of the model (a multiple of 128) splits evenly.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint k; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+void main() {
+    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= pc.n) { return; }
+    const uint lane = gl_SubgroupInvocationID;
+    const uint units = pc.k / 32u;
+    const uint rowWords = (pc.k / 128u) * 9u;
+    float acc = 0.0;
+    for (uint u = lane; u < units; u += 32u) {
+        const uint blk = u >> 2u;
+        const uint q = u & 3u;
+        const uint base = row * rowWords + blk * 9u;
+        const float d = unpackHalf2x16(w[base])[q >> 1u];
+        const uint w0 = w[base + 1u + 2u * q];
+        const uint w1 = w[base + 2u + 2u * q];
+        const uint e0 = blk * 128u + 32u * q;   // first element of the unit
+        float s = 0.0;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint f0 = (w0 >> (2u * j)) & 0x03030303u;
+            const uint f1 = (w1 >> (2u * j)) & 0x03030303u;
+            // word 0 covers elements e0 + 4j + (0..3), word 1 covers e0 + 16 + 4j + (0..3)
+            const vec4 c0 = vec4(float(f0 & 0xFFu), float((f0 >> 8u) & 0xFFu), float((f0 >> 16u) & 0xFFu), float(f0 >> 24u)) - 1.0;
+            const vec4 c1 = vec4(float(f1 & 0xFFu), float((f1 >> 8u) & 0xFFu), float((f1 >> 16u) & 0xFFu), float(f1 >> 24u)) - 1.0;
+            s += dot(c0, x4[(e0 + 4u * j) >> 2u]);
+            s += dot(c1, x4[(e0 + 16u + 4u * j) >> 2u]);
+        }
+        acc += d * s;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { y[row] = acc; }
+}

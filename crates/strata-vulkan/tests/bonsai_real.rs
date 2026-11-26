@@ -78,7 +78,7 @@ fn the_vulkan_engine_speed() {
     let toks: Vec<u32> = (0..2048u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     for n in [256usize, 1024, 2048] {
         eng.reset().expect("reset");
-        let _ = eng.prefill(&toks[..64]).expect("warm");
+        let _ = eng.prefill(&toks[..256]).expect("warm");
         eng.reset().expect("reset");
         let t = Instant::now();
         let _ = eng.prefill(&toks[..n]).expect("prefill");
