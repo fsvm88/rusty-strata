@@ -140,6 +140,10 @@ struct Device35<'a> {
     head: Option<DeviceHead>,
     /// The chunked prefill's buffers (all `N` layers on the device, the dense FFN form; S19-R106).
     chunk: Option<ChunkBufs>,
+    /// The graph of one decode token (all layers, and the head when it is on the device), built on the first token and run for every
+    /// token after the position data is written: a layer's steps do not depend on the position (S19-R043), and pushing 1,700 steps
+    /// again each token cost about 15 ms of host time on the 27B model.
+    graph: std::sync::OnceLock<Graph>,
 }
 
 /// The buffers of a chunked prefill of up to [`crate::KQ_MAX_T`] tokens: the residual rows, the rows after the mixers, and the
@@ -199,6 +203,7 @@ fn build_device<'a>(
         staging,
         head,
         chunk,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -736,15 +741,38 @@ fn device_token(
     let gpu = d.ops.gpu();
     gpu.check().map_err(EngineError::from)?;
     gpu.write(&d.stream, &f32_bytes(x));
+    let graph = token_graph(d, pos)?;
+    graph
+        .execute(gpu, Some((&d.stream, &d.staging, 4 * n_embd as u64)))
+        .map_err(EngineError::from)?;
+    gpu.map_read_f32(&d.staging, n_embd)
+        .map_err(EngineError::from)
+}
+
+/// The graph of one decode token, with the position `pos` written to the device: cached after the first token when every layer's steps
+/// are position-independent (they are for a layer without a QSA indexer), pushed again each token otherwise (the cache is then not used).
+fn token_graph<'a>(d: &'a Device35<'_>, pos: usize) -> Result<&'a Graph, EngineError> {
+    let cacheable = d.layers.iter().all(Layer35::position_independent);
+    if !cacheable {
+        return Err(EngineError::Gpu(GpuError::Unsupported(
+            "a layer whose steps depend on the position".into(),
+        )));
+    }
+    for l in &d.layers {
+        l.write_position(&d.ops, pos).map_err(EngineError::from)?;
+    }
+    if let Some(g) = d.graph.get() {
+        return Ok(g);
+    }
     let mut g = Graph::new();
     for l in &d.layers {
         l.push(&d.ops, &mut g, &d.scratch, &d.stream, pos)
             .map_err(EngineError::from)?;
     }
-    g.execute(gpu, Some((&d.stream, &d.staging, 4 * n_embd as u64)))
-        .map_err(EngineError::from)?;
-    gpu.map_read_f32(&d.staging, n_embd)
-        .map_err(EngineError::from)
+    if let Some(head) = &d.head {
+        head.push(&d.ops, &mut g, &d.stream);
+    }
+    Ok(d.graph.get_or_init(|| g))
 }
 
 /// As [`device_token`] with the head on the device: the layers, the final norm and the output projection in one graph, and the
@@ -763,14 +791,10 @@ fn device_token_logits(
     };
     gpu.check().map_err(EngineError::from)?;
     gpu.write(&d.stream, &f32_bytes(x));
-    let mut g = Graph::new();
-    for l in &d.layers {
-        l.push(&d.ops, &mut g, &d.scratch, &d.stream, pos)
-            .map_err(EngineError::from)?;
-    }
-    head.push(&d.ops, &mut g, &d.stream);
+    let graph = token_graph(d, pos)?;
     let (logits, staging, bytes) = head.readback();
-    g.execute(gpu, Some((logits, staging, bytes)))
+    graph
+        .execute(gpu, Some((logits, staging, bytes)))
         .map_err(EngineError::from)?;
     gpu.map_read_f32(staging, head.vocab())
         .map_err(EngineError::from)

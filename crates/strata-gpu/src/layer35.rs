@@ -147,6 +147,21 @@ impl Layer35 {
         Ok(())
     }
 
+    /// Writes the token position for a graph built once ([`GatedAttention::write_position`]), so that [`Layer35::push`]'s steps can run
+    /// for every token without being pushed again; `false` from [`Layer35::position_independent`] means they cannot.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when `pos` is outside the cache of an attention layer.
+    pub fn write_position(&self, ops: &Ops, pos: usize) -> Result<(), GpuError> {
+        self.mixer.write_position(ops, pos)
+    }
+
+    /// Whether the steps of [`Layer35::push`] are the same for every position (no QSA indexer in the mixer).
+    #[must_use]
+    pub fn position_independent(&self) -> bool {
+        self.mixer.position_independent()
+    }
+
     /// The mixer half of [`Layer35::push`] for one token: `res` (`E` f32) is normed, mixed and added back into [`Layer35::mixer_output`]
     /// (`res` itself is left as it is). The chunked prefill (S19-R106) runs this per token and the feed-forward half once per chunk
     /// ([`Layer35::push_ffn_chunk`]). Like `push`, the graph must run before the next push (the position is written now).

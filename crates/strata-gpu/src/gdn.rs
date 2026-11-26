@@ -8,8 +8,47 @@ use crate::gpu::{Gpu, GpuError, f32_bytes};
 /// The compiled recurrence step (`shaders/gdn_step.wgsl`) for head dimension `dk`, bindings as in that shader: state,
 /// conv output `[q | k | v]`, gb `[g | beta]`, out, params. Shared by [`GdnStep`] and the graph ops of `delta.rs`.
 pub(crate) fn recurrence_pipeline(gpu: &Gpu, dk: usize) -> wgpu::ComputePipeline {
+    if dk == 128 {
+        return crate::ops::pipeline(gpu, "gdn_step128", &unrolled_128(), "main");
+    }
     let src = include_str!("shaders/gdn_step.wgsl").replace("__DK__", &format!("{dk}u"));
     crate::ops::pipeline(gpu, "gdn_step", &src, "main")
+}
+
+/// `gdn_step128.wgsl` with its generated statements: the row's 32 vec4 loads, the decay and the `sk` dot (in key order), and the
+/// update with the `out` dot and the stores.
+fn unrolled_128() -> String {
+    use std::fmt::Write;
+    let (mut loads, mut sk, mut upd) = (String::new(), String::new(), String::new());
+    for c in 0..32 {
+        let _ = writeln!(loads, "    let r{c} = st[b4 + {c}u];");
+    }
+    for c in 0..32 {
+        let k = 4 * c;
+        let _ = writeln!(sk, "    let s{c} = r{c} * decay;");
+        for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+            let _ = writeln!(sk, "    skj += s{c}.{comp} * kn[{}u];", k + i);
+        }
+    }
+    for c in 0..32 {
+        let k = 4 * c;
+        let _ = writeln!(
+            upd,
+            "    let u{c} = s{c} + vec4<f32>(kn[{}u], kn[{}u], kn[{}u], kn[{}u]) * d;",
+            k,
+            k + 1,
+            k + 2,
+            k + 3
+        );
+        for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+            let _ = writeln!(upd, "    o += u{c}.{comp} * qn[{}u];", k + i);
+        }
+        let _ = writeln!(upd, "    st[b4 + {c}u] = u{c};");
+    }
+    include_str!("shaders/gdn_step128.wgsl")
+        .replace("__LOADS__", &loads)
+        .replace("__SK__", &sk)
+        .replace("__UPD__", &upd)
 }
 
 /// One layer's recurrent state and step kernel.

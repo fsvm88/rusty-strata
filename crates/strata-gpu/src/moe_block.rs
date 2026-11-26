@@ -342,6 +342,12 @@ impl MoeBlock {
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
         let k = shape.n_used as u64;
+        let (ids, wts) = (gpu.buffer(k * 4, usage)?, gpu.buffer(k * 4, usage)?);
+        if shape.n_expert == 1 && shape.n_used == 1 && shape.norm {
+            // the dense form's routing, fixed: expert 0 with weight 1.0 (`push` does not run the router for it)
+            gpu.write(&ids, &0u32.to_le_bytes());
+            gpu.write(&wts, &1.0f32.to_le_bytes());
+        }
         Ok(Self {
             shape,
             kinds,
@@ -359,8 +365,8 @@ impl MoeBlock {
                     up: gpu.upload(&f.1.1),
                     down: gpu.upload(&f.2.1),
                 }),
-            ids: gpu.buffer(k * 4, usage)?,
-            wts: gpu.buffer(k * 4, usage)?,
+            ids,
+            wts,
             hd: None,
         })
     }
@@ -502,10 +508,15 @@ impl MoeBlock {
             None => input,
         };
         sc.quantise(ops, g, Input::H2, &h_types, xin, e);
-        g.push(ops.matvec_f32(&self.router, input, &sc.logits, ne as u32, e as u32));
-        g.push(ops.route(
-            &sc.logits, &sc.probs, &self.ids, &self.wts, ne as u32, k as u32, s.norm,
-        ));
+        // the dense form routes one token to its one expert with weight 1 (the softmax over one logit): the router matvec and the
+        // route step would write the constants that `new` stored in `ids` and `wts`, and the stub's matvec alone cost 141 us a layer
+        // on a single workgroup (9 ms a token on the 27B model)
+        if !(ne == 1 && k == 1 && s.norm) {
+            g.push(ops.matvec_f32(&self.router, input, &sc.logits, ne as u32, e as u32));
+            g.push(ops.route(
+                &sc.logits, &sc.probs, &self.ids, &self.wts, ne as u32, k as u32, s.norm,
+            ));
+        }
         let dims_gu = ExpertDims {
             rows: f as u32,
             cols: e as u32,

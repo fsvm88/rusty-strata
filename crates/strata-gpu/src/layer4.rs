@@ -172,6 +172,22 @@ impl Mixer4 {
             Self::Attn(a) => a.push(ops, g, input, output, pos),
         }
     }
+
+    /// Writes the token position for a graph built once ([`GatedAttention::write_position`]); a delta-net mixer has none.
+    pub(crate) fn write_position(&self, ops: &Ops, pos: usize) -> Result<(), GpuError> {
+        match self {
+            Self::Delta(_) => Ok(()),
+            Self::Attn(a) => a.write_position(ops, pos),
+        }
+    }
+
+    /// Whether the mixer's steps are the same for every position.
+    pub(crate) fn position_independent(&self) -> bool {
+        match self {
+            Self::Delta(_) => true,
+            Self::Attn(a) => a.position_independent(),
+        }
+    }
 }
 
 /// One qwen4exp layer on the device (spec S19-R093): its blocks, the per-layer intermediates, and the weights' byte

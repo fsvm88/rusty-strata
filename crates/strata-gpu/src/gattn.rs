@@ -358,6 +358,40 @@ impl GatedAttention {
         Ok(self)
     }
 
+    /// Writes the token position to the device: the token uniform `{pos, pos + 1}` and the rope angles. The steps of
+    /// [`GatedAttention::push`] read both from persistent buffers and nothing else depends on the position (a layer without a QSA
+    /// indexer), so a graph built once can run for every token after this write.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when `pos` is outside the cache (`pos >= max_ctx`); nothing is written then.
+    pub fn write_position(&self, ops: &Ops, pos: usize) -> Result<(), GpuError> {
+        let s = self.shape;
+        if pos >= s.max_ctx {
+            return Err(GpuError::Shape(format!(
+                "position {pos} is outside the cache of {} cells",
+                s.max_ctx
+            )));
+        }
+        let gpu = ops.gpu();
+        let p = pos as u32;
+        let tok: Vec<u8> = [p, p + 1, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        gpu.write(&self.tok, &tok);
+        gpu.write(
+            &self.cs,
+            &f32_bytes(&rope_pairs(s.n_rot, p, s.rope_base, self.sections.as_ref())),
+        );
+        Ok(())
+    }
+
+    /// Whether the steps of [`GatedAttention::push`] are the same for every position (no QSA indexer).
+    #[must_use]
+    pub fn position_independent(&self) -> bool {
+        self.qsa.is_none()
+    }
+
     /// Appends one token's mixer to `g`: `input` (`embd` f32, the normed input of the layer) to `output` (`embd` f32, the
     /// output projection, without a residual). `pos` is the token's position: the rope angles and the token uniform are
     /// written to the device now, so the graph must run before the next push.
@@ -382,16 +416,7 @@ impl GatedAttention {
         let gpu = ops.gpu();
         let (e, hd, nh, nkv) = (s.embd, s.head_dim, s.n_head, s.n_kv_head);
         let (qdim, kvdim) = (nh * hd, nkv * hd);
-        let p = pos as u32;
-        let tok: Vec<u8> = [p, p + 1, 0, 0]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        gpu.write(&self.tok, &tok);
-        gpu.write(
-            &self.cs,
-            &f32_bytes(&rope_pairs(s.n_rot, p, s.rope_base, self.sections.as_ref())),
-        );
+        self.write_position(ops, pos)?;
 
         // a folded file: q, k and v read the transformed normed input
         let input = match &self.hd {
