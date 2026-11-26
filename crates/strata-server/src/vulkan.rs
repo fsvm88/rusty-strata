@@ -33,6 +33,8 @@ pub struct VulkanOptions {
     pub spec_adaptive: bool,
     /// The upstream sampled/MTP tuning switches.
     pub mtp_tuning: MtpTuning,
+    /// The KV cells are f16 (`--kv f16`), else f32.
+    pub kv_f16: bool,
 }
 
 /// The live sequence: the engine and the token history it holds (the engine keeps only positions).
@@ -135,7 +137,8 @@ impl VulkanBackedEngine {
     }
 
     fn build(&self) -> Result<Live, Refusal> {
-        let mut eng = VkBonsai::load(self.set, self.context).map_err(refusal)?;
+        let mut eng =
+            VkBonsai::load_with(self.set, self.context, self.options.kv_f16).map_err(refusal)?;
         // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
         // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
         let explicit = std::env::var("STRATA_QWEN35_MTP")

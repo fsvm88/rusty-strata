@@ -472,9 +472,9 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
 
 /// The Vulkan choice (ADR 0047): the checks that need no device, then the engine.
 fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    if req.kv != KvFormat::F32 {
+    if !matches!(req.kv, KvFormat::F32 | KvFormat::F16) {
         return Err(Refusal::Option(format!(
-            "a KV format other than f32 ({:?}) on the Vulkan engine",
+            "a KV format other than f32 or f16 ({:?}) on the Vulkan engine",
             req.kv
         )));
     }
@@ -489,7 +489,7 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
     ] {
         if set {
             return Err(Refusal::Option(format!(
-                "{key} on the Vulkan engine (it runs the whole dense model with a full f32 KV cache; no MTP head yet, ADR 0047)"
+                "{key} on the Vulkan engine (it runs the whole dense model with a full f32 or f16 KV cache; no --mtp path (the head comes from the main file), ADR 0047)"
             )));
         }
     }
@@ -515,6 +515,7 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
                 spec_draft: req.lookup_draft,
                 spec_adaptive: req.spec_adaptive,
                 mtp_tuning: req.mtp_tuning,
+                kv_f16: req.kv == KvFormat::F16,
             },
             req.before_load,
         )?;
