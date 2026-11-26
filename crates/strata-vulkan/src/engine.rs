@@ -1,0 +1,896 @@
+//! The dense Ternary Bonsai (`qwen35`, Hadamard-folded) sequence engine on the native Vulkan layer (ADR 0047 stage 3): every matrix of the
+//! 2-bit layers runs on the matrix cores (`gemm_pq2x_f16`), the mixers and norms on the kernels of `shaders/`, with the embedding rows and
+//! the sampler on the host. A token or a chunk of up to [`CHUNK`] tokens is one recorded command buffer; a single token goes through the
+//! same path with the GEMM tile padded to 64 rows (it reads each weight once, so it is bandwidth-bound like a matvec).
+//!
+//! The op order is the wgpu engine's (`layer35.rs`, `delta.rs`, `gattn.rs`); the activations entering a GEMM are rounded to f16.
+
+use rayon::prelude::*;
+use strata_engine::hadamard::Hadamard;
+use strata_engine::model::Qwen35Moe;
+use strata_engine::rope::{Sections, pair_on_extra_track};
+use strata_gguf::pq2x::{PQ2X_BYTES, pack_block};
+use strata_gguf::{GgmlType, GgufSet};
+
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
+
+/// The most tokens one recorded chunk carries (the scratch is sized for it).
+pub const CHUNK: usize = 256;
+
+fn err(s: impl Into<String>) -> VkError {
+    VkError(s.into())
+}
+
+fn pc(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// One 2-bit matrix in the device layout: `n` rows of `k` weights.
+struct Mat {
+    buf: Buffer,
+    n: usize,
+    k: usize,
+}
+
+/// One Hadamard transform site.
+struct Site {
+    signs: Buffer,
+    width: usize,
+    block: usize,
+    perm: Option<(usize, usize, usize)>,
+}
+
+enum Mixer {
+    Delta {
+        qkv: Mat,
+        z: Mat,
+        out: Mat,
+        alpha: Buffer,
+        beta: Buffer,
+        conv_w: Buffer,
+        dt_bias: Buffer,
+        a_gain: Buffer,
+        norm: Buffer,
+        hist: Buffer,
+        state: Buffer,
+    },
+    Attn {
+        q: Mat,
+        k: Mat,
+        v: Mat,
+        o: Mat,
+        q_norm: Buffer,
+        k_norm: Buffer,
+        kc: Buffer,
+        vc: Buffer,
+    },
+}
+
+struct Layer {
+    attn_norm: Buffer,
+    post_norm: Buffer,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+    mixer: Mixer,
+}
+
+struct Pipes {
+    gemm: Pipeline,
+    rmsnorm: Pipeline,
+    hadamard: Pipeline,
+    to_f16: Pipeline,
+    add: Pipeline,
+    silu_mul: Pipeline,
+    rope: Pipeline,
+    split: Pipeline,
+    sgate: Pipeline,
+    conv: Pipeline,
+    gates: Pipeline,
+    gdn: Pipeline,
+    head_gate: Pipeline,
+    attn: Pipeline,
+    mv32: Pipeline,
+    copy_rows: Pipeline,
+}
+
+/// Scratch buffers, sized for [`CHUNK`] tokens.
+struct Scratch {
+    res: Buffer,
+    cur: Buffer,
+    xh: Buffer,
+    xq: Buffer,
+    qkv_rows: Buffer,
+    z_rows: Buffer,
+    alpha: Buffer,
+    beta: Buffer,
+    conv_out: Buffer,
+    gb: Buffer,
+    o: Buffer,
+    normed: Buffer,
+    mixed: Buffer,
+    h: Buffer,
+    cur2: Buffer,
+    g: Buffer,
+    u: Buffer,
+    act: Buffer,
+    ffn: Buffer,
+    qfull: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    qraw: Buffer,
+    gate: Buffer,
+    qn: Buffer,
+    kn: Buffer,
+    qrot: Buffer,
+    att: Buffer,
+    cs: HostBuffer,
+    hin: HostBuffer,
+    head_in: Buffer,
+    logits: Buffer,
+    hout: HostBuffer,
+}
+
+/// The engine: the device, the model's weights and state on it, the CPU model for the embedding rows.
+pub struct VkBonsai<'a> {
+    vk: Vulkan,
+    model: Qwen35Moe<'a>,
+    pipes: Pipes,
+    layers: Vec<Layer>,
+    sites: [Site; 4],
+    head_site: Site,
+    out_norm: Buffer,
+    head: Mat,
+    sc: Scratch,
+    rope_sections: Option<Sections>,
+    max_ctx: usize,
+    pos: usize,
+}
+
+fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
+    let theta_scale = freq_base.powf(-2.0 / n_rot as f32);
+    let mut theta = pos as f32;
+    let mut out = Vec::with_capacity(n_rot);
+    for pair in 0..n_rot / 2 {
+        if sections.is_some_and(|s| pair_on_extra_track(pair, s)) {
+            out.extend([1.0, 0.0]);
+        } else {
+            out.extend([theta.cos(), theta.sin()]);
+        }
+        theta *= theta_scale;
+    }
+    out
+}
+
+/// The device form of a 2-bit tensor: 36-byte blocks of 128 values.
+fn pq2x_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, VkError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| err(format!("{name}: missing")))?;
+    if info.dims != [k as u64, n as u64] {
+        return Err(err(format!(
+            "{name}: dims {:?}, want [{k}, {n}]",
+            info.dims
+        )));
+    }
+    if !k.is_multiple_of(128) {
+        return Err(err(format!("{name}: {k} columns is not a multiple of 128")));
+    }
+    let bytes = set
+        .tensor_data(name)
+        .map_err(|e| err(format!("{name}: {e}")))?;
+    let mut out = vec![0u8; n * k / 128 * PQ2X_BYTES];
+    match info.ty {
+        GgmlType::Q2_0 => out
+            .par_chunks_mut(PQ2X_BYTES)
+            .zip(bytes.par_chunks(36))
+            .for_each(|(o, pair)| pack_block(o, &[(&pair[..18], 0), (&pair[18..], 64)])),
+        GgmlType::Pq2_0 => out
+            .par_chunks_mut(PQ2X_BYTES)
+            .zip(bytes.par_chunks(34))
+            .for_each(|(o, b)| pack_block(o, &[(b, 0)])),
+        GgmlType::Ptq1_0 => out
+            .par_chunks_mut(PQ2X_BYTES)
+            .zip(bytes.par_chunks(28))
+            .for_each(|(o, b)| {
+                let mut pq = [0u8; 34];
+                strata_gguf::ptq1_0_block_as_pq2_0(b, &mut pq);
+                pack_block(o, &[(&pq, 0)]);
+            }),
+        other => {
+            return Err(err(format!(
+                "{name}: {other:?} is not a 2-bit Bonsai packing"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, VkError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| err(format!("{name}: missing")))?;
+    if info.ty != GgmlType::F32 || info.dims.iter().product::<u64>() != len as u64 {
+        return Err(err(format!(
+            "{name}: want {len} f32 values, have {:?} {:?}",
+            info.ty, info.dims
+        )));
+    }
+    let b = set
+        .tensor_data(name)
+        .map_err(|e| err(format!("{name}: {e}")))?;
+    Ok(b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect())
+}
+
+impl<'a> VkBonsai<'a> {
+    /// Loads a Hadamard-folded dense `qwen35` file onto the device with a KV cache of `max_ctx` cells.
+    ///
+    /// # Errors
+    /// [`VkError`] for a file this engine does not run (unfolded, MoE, a tensor type other than the 2-bit packings), a missing device or
+    /// `glslc` at build time, or an allocation failure.
+    pub fn load(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
+        let hp = model.hp.clone();
+        if hp.n_expert != 0 {
+            return Err(err("the Vulkan engine runs dense qwen35 only"));
+        }
+        let hd = Hadamard::from_gguf(set)
+            .map_err(|e| err(e.to_string()))?
+            .ok_or_else(|| err("the Vulkan engine runs Hadamard-folded files only"))?;
+        let vk = Vulkan::new()?;
+        let sh = |name: &str| {
+            shader(name).ok_or_else(|| {
+                err(format!(
+                    "shader {name}: glslc was not available at build time"
+                ))
+            })
+        };
+        let mk = |name: &str, nb: u32, push: u32, sg: Option<u32>| -> Result<Pipeline, VkError> {
+            vk.pipeline(sh(name)?, nb, push, sg)
+        };
+        let pipes = Pipes {
+            gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
+            rmsnorm: mk("rmsnorm", 3, 12, None)?,
+            hadamard: mk("hadamard", 3, 32, None)?,
+            to_f16: mk("to_f16", 2, 4, None)?,
+            add: mk("add", 3, 4, None)?,
+            silu_mul: mk("silu_mul", 3, 4, None)?,
+            rope: mk("rope_neox", 3, 24, None)?,
+            split: mk("attn_split", 3, 12, None)?,
+            sgate: mk("sigmoid_gate", 2, 4, None)?,
+            conv: mk("delta_conv", 4, 12, None)?,
+            gates: mk("delta_gates", 5, 8, None)?,
+            gdn: mk("gdn", 4, 16, None)?,
+            head_gate: mk("delta_head_gate", 4, 8, None)?,
+            attn: mk("attention_prompt", 4, 24, None)?,
+            mv32: mk("matvec_f32_t", 3, 12, None)?,
+            copy_rows: mk("copy_rows", 2, 12, None)?,
+        };
+        let e = hp.n_embd;
+        let (att_w, ssm_w, ffn_w) = (hp.head_dim * hp.n_head, hp.linear.value_dim(), hp.n_ff);
+        let gdn_shape = Some((hp.linear.n_v_heads, hp.linear.n_k_heads));
+        let site = |name: &str, width: usize| -> Result<Site, VkError> {
+            let t = hd
+                .input_for(name, width, gdn_shape)
+                .map_err(|e| err(e.to_string()))?
+                .ok_or_else(|| err(format!("{name}: not folded")))?;
+            let signs = vec![1.0f32; t.width()];
+            let signs: Vec<f32> = t.signs().map_or(signs, <[f32]>::to_vec);
+            let b = vk.buffer(4 * signs.len() as u64)?;
+            vk.upload(
+                &b,
+                &signs
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )?;
+            Ok(Site {
+                signs: b,
+                width: t.width(),
+                block: t.block(),
+                perm: t.perm(),
+            })
+        };
+        let attn_layer = hp.full_attention_interval.saturating_sub(1);
+        let sites = [
+            site("blk.0.ffn_gate.weight", e)?,
+            site(&format!("blk.{attn_layer}.attn_output.weight"), att_w)?,
+            site("blk.0.ssm_out.weight", ssm_w)?,
+            site("blk.0.ffn_down.weight", ffn_w)?,
+        ];
+        let head_name = if set.tensor_info("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let head_site = site(head_name, e)?;
+        let up = |name: &str, n: usize, k: usize| -> Result<Mat, VkError> {
+            let bytes = pq2x_bytes(set, name, n, k)?;
+            let buf = vk.buffer(bytes.len() as u64)?;
+            vk.upload(&buf, &bytes)?;
+            Ok(Mat { buf, n, k })
+        };
+        let f32b = |name: &str, len: usize| -> Result<Buffer, VkError> {
+            let v = f32_tensor(set, name, len)?;
+            let b = vk.buffer(4 * len as u64)?;
+            vk.upload(
+                &b,
+                &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            )?;
+            Ok(b)
+        };
+        let zero = |bytes: u64| -> Result<Buffer, VkError> {
+            let b = vk.buffer(bytes)?;
+            vk.fill_zero(&b)?;
+            Ok(b)
+        };
+        let mut layers = Vec::with_capacity(hp.n_layer);
+        for il in 0..hp.n_layer {
+            let t = |s: &str| format!("blk.{il}.{s}");
+            let mixer = if model.is_attention_layer(il) {
+                let (qdim, kvdim) = (hp.n_head * hp.head_dim, hp.n_head_kv * hp.head_dim);
+                Mixer::Attn {
+                    q: up(&t("attn_q.weight"), 2 * qdim, e)?,
+                    k: up(&t("attn_k.weight"), kvdim, e)?,
+                    v: up(&t("attn_v.weight"), kvdim, e)?,
+                    o: up(&t("attn_output.weight"), e, qdim)?,
+                    q_norm: f32b(&t("attn_q_norm.weight"), hp.head_dim)?,
+                    k_norm: f32b(&t("attn_k_norm.weight"), hp.head_dim)?,
+                    kc: zero(4 * (max_ctx * kvdim) as u64)?,
+                    vc: zero(4 * (max_ctx * kvdim) as u64)?,
+                }
+            } else {
+                let (cd, vd, nv) = (
+                    hp.linear.conv_dim(),
+                    hp.linear.value_dim(),
+                    hp.linear.n_v_heads,
+                );
+                Mixer::Delta {
+                    qkv: up(&t("attn_qkv.weight"), cd, e)?,
+                    z: up(&t("attn_gate.weight"), vd, e)?,
+                    out: up(&t("ssm_out.weight"), e, vd)?,
+                    alpha: f32b(&t("ssm_alpha.weight"), nv * e)?,
+                    beta: f32b(&t("ssm_beta.weight"), nv * e)?,
+                    conv_w: f32b(&t("ssm_conv1d.weight"), hp.linear.conv_kernel * cd)?,
+                    dt_bias: f32b(&t("ssm_dt.bias"), nv)?,
+                    a_gain: f32b(&t("ssm_a"), nv)?,
+                    norm: f32b(&t("ssm_norm.weight"), hp.linear.head_dim)?,
+                    hist: zero(4 * ((hp.linear.conv_kernel - 1) * cd) as u64)?,
+                    state: zero(4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64)?,
+                }
+            };
+            layers.push(Layer {
+                attn_norm: f32b(&t("attn_norm.weight"), e)?,
+                post_norm: f32b(&t("post_attention_norm.weight"), e)?,
+                gate: up(&t("ffn_gate.weight"), ffn_w, e)?,
+                up: up(&t("ffn_up.weight"), ffn_w, e)?,
+                down: up(&t("ffn_down.weight"), e, ffn_w)?,
+                mixer,
+            });
+        }
+        let out_norm = f32b("output_norm.weight", e)?;
+        let head = up(head_name, hp.n_vocab, e)?;
+        let t = CHUNK as u64;
+        let f = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * t * n as u64) };
+        let (cd, vd, nv) = (
+            hp.linear.conv_dim(),
+            hp.linear.value_dim(),
+            hp.linear.n_v_heads,
+        );
+        let (qdim, kvdim) = (hp.n_head * hp.head_dim, hp.n_head_kv * hp.head_dim);
+        let wide = e.max(ffn_w).max(cd).max(qdim * 2);
+        let sc = Scratch {
+            res: f(e)?,
+            cur: f(e)?,
+            xh: f(wide)?,
+            xq: vk.buffer(2 * t * wide as u64)?,
+            qkv_rows: f(cd)?,
+            z_rows: f(vd)?,
+            alpha: f(nv)?,
+            beta: f(nv)?,
+            conv_out: f(cd)?,
+            gb: f(2 * nv)?,
+            o: f(vd)?,
+            normed: f(vd)?,
+            mixed: f(e)?,
+            h: f(e)?,
+            cur2: f(e)?,
+            g: f(ffn_w)?,
+            u: f(ffn_w)?,
+            act: f(ffn_w)?,
+            ffn: f(e)?,
+            qfull: f(2 * qdim)?,
+            kraw: f(kvdim)?,
+            vraw: f(kvdim)?,
+            qraw: f(qdim)?,
+            gate: f(qdim)?,
+            qn: f(qdim)?,
+            kn: f(kvdim)?,
+            qrot: f(qdim)?,
+            att: f(qdim)?,
+            cs: vk.host_buffer_mapped(4 * t * hp.n_rot as u64)?,
+            hin: vk.host_buffer_mapped(4 * t * e as u64)?,
+            head_in: vk.buffer(4 * 64 * e as u64)?,
+            logits: vk.buffer(4 * 64 * hp.n_vocab as u64)?,
+            hout: vk.host_buffer_mapped(4 * hp.n_vocab as u64)?,
+        };
+        let rope_sections = model.rope_sections();
+        Ok(Self {
+            vk,
+            model,
+            pipes,
+            layers,
+            sites,
+            head_site,
+            out_norm,
+            head,
+            sc,
+            rope_sections,
+            max_ctx,
+            pos: 0,
+        })
+    }
+
+    /// The vocabulary size.
+    #[must_use]
+    pub fn vocab(&self) -> usize {
+        self.model.hp.n_vocab
+    }
+
+    /// Positions held.
+    #[must_use]
+    pub fn positions(&self) -> usize {
+        self.pos
+    }
+
+    /// Starts a new sequence: the conv history, recurrent state and position are cleared (the KV cells are overwritten as they are used).
+    ///
+    /// # Errors
+    /// [`VkError`] when a clear fails.
+    pub fn reset(&mut self) -> Result<(), VkError> {
+        for l in &self.layers {
+            if let Mixer::Delta { hist, state, .. } = &l.mixer {
+                self.vk.fill_zero(hist)?;
+                self.vk.fill_zero(state)?;
+            }
+        }
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// Feeds `tokens` (up to the cache) and returns the logits after the last one.
+    ///
+    /// # Errors
+    /// [`VkError`] for an empty list, a context overflow, a bad token, or a device failure.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        if tokens.is_empty() {
+            return Err(err("no tokens"));
+        }
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err(err(format!(
+                "{} + {} tokens leave the cache of {} cells",
+                self.pos,
+                tokens.len(),
+                self.max_ctx
+            )));
+        }
+        let mut last = Vec::new();
+        let n_chunks = tokens.len().div_ceil(CHUNK);
+        for (ci, chunk) in tokens.chunks(CHUNK).enumerate() {
+            last = self.run_chunk(chunk, ci + 1 == n_chunks)?;
+        }
+        Ok(last)
+    }
+
+    /// One token (the same path with a chunk of one).
+    ///
+    /// # Errors
+    /// As [`VkBonsai::prefill`].
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        self.prefill(&[token])
+    }
+
+    fn run_chunk(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
+        let hp = self.model.hp.clone();
+        let (e, t, pos0) = (hp.n_embd, tokens.len(), self.pos);
+        let mut hin = Vec::with_capacity(t * e * 4);
+        for &tok in tokens {
+            let row = self
+                .model
+                .embed(tok, None)
+                .map_err(|e| err(e.to_string()))?;
+            hin.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        self.sc.hin.write(0, &hin)?;
+        let mut cs = Vec::with_capacity(t * hp.n_rot * 4);
+        for i in 0..t {
+            for v in rope_pairs(
+                hp.n_rot,
+                (pos0 + i) as u32,
+                hp.rope_base,
+                self.rope_sections.as_ref(),
+            ) {
+                cs.extend(v.to_le_bytes());
+            }
+        }
+        self.sc.cs.write(0, &cs)?;
+        let mut rec = self.vk.record()?;
+        let r = self.record(&mut rec, t, pos0, want_logits);
+        let done = r
+            .and_then(|()| self.vk.finish(&rec))
+            .and_then(|()| self.vk.submit(&rec));
+        self.vk.free_recorder(rec);
+        done?;
+        self.pos += t;
+        if want_logits {
+            let b = self.sc.hout.read(0, 4 * hp.n_vocab)?;
+            return Ok(b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect());
+        }
+        Ok(Vec::new())
+    }
+
+    fn d(
+        &self,
+        rec: &mut Recorder,
+        p: &Pipeline,
+        binds: &[Bind<'_>],
+        push: &[u8],
+        groups: [u32; 3],
+    ) -> Result<(), VkError> {
+        self.vk.dispatch(rec, p, binds, push, groups)?;
+        self.vk.barrier(rec);
+        Ok(())
+    }
+
+    fn rmsnorm(
+        &self,
+        rec: &mut Recorder,
+        x: Bind<'_>,
+        g: &Buffer,
+        y: &Buffer,
+        n: usize,
+        rows: usize,
+    ) -> Result<(), VkError> {
+        let eps = self.model.hp.eps;
+        self.d(
+            rec,
+            &self.pipes.rmsnorm,
+            &[x, Bind::all(g), Bind::all(y)],
+            &pc(&[n as u32, rows as u32, eps.to_bits()]),
+            [rows as u32, 1, 1],
+        )
+    }
+
+    fn hadamard(
+        &self,
+        rec: &mut Recorder,
+        s: &Site,
+        x: &Buffer,
+        y: &Buffer,
+        rows: usize,
+    ) -> Result<(), VkError> {
+        let (hd, nk, rep) = s.perm.unwrap_or((0, 0, 0));
+        let scale = 1.0 / (s.block as f32).sqrt();
+        let push = pc(&[
+            s.width as u32,
+            s.block as u32,
+            rows as u32,
+            1,
+            hd as u32,
+            nk as u32,
+            rep as u32,
+            scale.to_bits(),
+        ]);
+        self.d(
+            rec,
+            &self.pipes.hadamard,
+            &[Bind::all(x), Bind::all(&s.signs), Bind::all(y)],
+            &push,
+            [(s.width / s.block) as u32, rows as u32, 1],
+        )
+    }
+
+    fn to_f16(&self, rec: &mut Recorder, x: Bind<'_>, y: &Buffer, n: usize) -> Result<(), VkError> {
+        self.d(
+            rec,
+            &self.pipes.to_f16,
+            &[x, Bind::all(y)],
+            &pc(&[n as u32]),
+            [n.div_ceil(256) as u32, 1, 1],
+        )
+    }
+
+    /// `y[t][r] = sum_k x16[t][k] * w[r][k]` for the first `t` rows (the GEMM tile is padded to 64 rows).
+    fn gemm(
+        &self,
+        rec: &mut Recorder,
+        w: &Mat,
+        x16: Bind<'_>,
+        y: Bind<'_>,
+        t: usize,
+    ) -> Result<(), VkError> {
+        let mpad = t.div_ceil(64) * 64;
+        self.d(
+            rec,
+            &self.pipes.gemm,
+            &[Bind::all(&w.buf), x16, y],
+            &pc(&[mpad as u32, w.n as u32, w.k as u32]),
+            [(w.n / 64) as u32, (mpad / 64) as u32, 1],
+        )
+    }
+
+    fn add(
+        &self,
+        rec: &mut Recorder,
+        a: &Buffer,
+        b: &Buffer,
+        o: &Buffer,
+        n: usize,
+    ) -> Result<(), VkError> {
+        self.d(
+            rec,
+            &self.pipes.add,
+            &[Bind::all(a), Bind::all(b), Bind::all(o)],
+            &pc(&[n as u32]),
+            [n.div_ceil(64) as u32, 1, 1],
+        )
+    }
+
+    /// Hadamard site, f16 conversion and GEMM: the shape every folded projection takes.
+    fn project(
+        &self,
+        rec: &mut Recorder,
+        s: &Site,
+        x: &Buffer,
+        w: &Mat,
+        y: &Buffer,
+        t: usize,
+    ) -> Result<(), VkError> {
+        self.hadamard(rec, s, x, &self.sc.xh, t)?;
+        self.to_f16(rec, Bind::all(&self.sc.xh), &self.sc.xq, t * s.width)?;
+        self.gemm(rec, w, Bind::all(&self.sc.xq), Bind::all(y), t)
+    }
+
+    fn record(
+        &self,
+        rec: &mut Recorder,
+        t: usize,
+        pos0: usize,
+        want_logits: bool,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let (e, sc) = (hp.n_embd, &self.sc);
+        self.vk.copy_range(
+            rec,
+            Bind::all(sc.hin.buffer()),
+            Bind::all(&sc.res),
+            4 * (t * e) as u64,
+        );
+        self.vk.barrier(rec);
+        let [s_norm, s_att, s_ssm, s_ffn] = &self.sites;
+        for l in &self.layers {
+            self.rmsnorm(rec, Bind::all(&sc.res), &l.attn_norm, &sc.cur, e, t)?;
+            match &l.mixer {
+                Mixer::Delta {
+                    qkv,
+                    z,
+                    out,
+                    alpha,
+                    beta,
+                    conv_w,
+                    dt_bias,
+                    a_gain,
+                    norm,
+                    hist,
+                    state,
+                } => {
+                    let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
+                    self.project(rec, s_norm, &sc.cur, qkv, &sc.qkv_rows, t)?;
+                    // the z projection reads the same transformed activation (still in xh/xq)
+                    self.gemm(rec, z, Bind::all(&sc.xq), Bind::all(&sc.z_rows), t)?;
+                    for (w, y) in [(alpha, &sc.alpha), (beta, &sc.beta)] {
+                        self.d(
+                            rec,
+                            &self.pipes.mv32,
+                            &[Bind::all(w), Bind::all(&sc.cur), Bind::all(y)],
+                            &pc(&[nv as u32, e as u32, t as u32]),
+                            [nv as u32, t as u32, 1],
+                        )?;
+                    }
+                    self.d(
+                        rec,
+                        &self.pipes.conv,
+                        &[
+                            Bind::all(hist),
+                            Bind::all(&sc.qkv_rows),
+                            Bind::all(conv_w),
+                            Bind::all(&sc.conv_out),
+                        ],
+                        &pc(&[cd as u32, hp.linear.conv_kernel as u32, t as u32]),
+                        [cd.div_ceil(64) as u32, 1, 1],
+                    )?;
+                    self.d(
+                        rec,
+                        &self.pipes.gates,
+                        &[
+                            Bind::all(&sc.beta),
+                            Bind::all(&sc.alpha),
+                            Bind::all(dt_bias),
+                            Bind::all(a_gain),
+                            Bind::all(&sc.gb),
+                        ],
+                        &pc(&[nv as u32, t as u32]),
+                        [(nv * t).div_ceil(64) as u32, 1, 1],
+                    )?;
+                    self.d(
+                        rec,
+                        &self.pipes.gdn,
+                        &[
+                            Bind::all(state),
+                            Bind::all(&sc.conv_out),
+                            Bind::all(&sc.gb),
+                            Bind::all(&sc.o),
+                        ],
+                        &pc(&[
+                            hp.linear.n_k_heads as u32,
+                            nv as u32,
+                            t as u32,
+                            hp.eps.to_bits(),
+                        ]),
+                        [nv as u32, 1, 1],
+                    )?;
+                    self.d(
+                        rec,
+                        &self.pipes.head_gate,
+                        &[
+                            Bind::all(&sc.o),
+                            Bind::all(&sc.z_rows),
+                            Bind::all(norm),
+                            Bind::all(&sc.normed),
+                        ],
+                        &pc(&[1, hp.eps.to_bits()]),
+                        [(t * nv) as u32, 1, 1],
+                    )?;
+                    self.project(rec, s_ssm, &sc.normed, out, &sc.mixed, t)?;
+                }
+                Mixer::Attn {
+                    q,
+                    k,
+                    v,
+                    o,
+                    q_norm,
+                    k_norm,
+                    kc,
+                    vc,
+                } => {
+                    let (nh, nkv, hdim) = (hp.n_head, hp.n_head_kv, hp.head_dim);
+                    let (qdim, kvdim) = (nh * hdim, nkv * hdim);
+                    self.project(rec, s_norm, &sc.cur, q, &sc.qfull, t)?;
+                    self.gemm(rec, k, Bind::all(&sc.xq), Bind::all(&sc.kraw), t)?;
+                    self.gemm(rec, v, Bind::all(&sc.xq), Bind::all(&sc.vraw), t)?;
+                    self.d(
+                        rec,
+                        &self.pipes.split,
+                        &[
+                            Bind::all(&sc.qfull),
+                            Bind::all(&sc.qraw),
+                            Bind::all(&sc.gate),
+                        ],
+                        &pc(&[nh as u32, hdim as u32, t as u32]),
+                        [(t * qdim).div_ceil(64) as u32, 1, 1],
+                    )?;
+                    self.rmsnorm(rec, Bind::all(&sc.qraw), q_norm, &sc.qn, hdim, t * nh)?;
+                    self.rmsnorm(rec, Bind::all(&sc.kraw), k_norm, &sc.kn, hdim, t * nkv)?;
+                    let rp = |rows: usize, stride: usize, pos: usize| {
+                        pc(&[
+                            rows as u32,
+                            hdim as u32,
+                            hp.n_rot as u32,
+                            stride as u32,
+                            pos as u32,
+                            t as u32,
+                        ])
+                    };
+                    self.d(
+                        rec,
+                        &self.pipes.rope,
+                        &[
+                            Bind::all(&sc.qn),
+                            Bind::all(sc.cs.buffer()),
+                            Bind::all(&sc.qrot),
+                        ],
+                        &rp(nh, qdim, 0),
+                        [(t * qdim).div_ceil(64) as u32, 1, 1],
+                    )?;
+                    self.d(
+                        rec,
+                        &self.pipes.rope,
+                        &[Bind::all(&sc.kn), Bind::all(sc.cs.buffer()), Bind::all(kc)],
+                        &rp(nkv, kvdim, pos0),
+                        [(t * kvdim).div_ceil(64) as u32, 1, 1],
+                    )?;
+                    self.d(
+                        rec,
+                        &self.pipes.copy_rows,
+                        &[Bind::all(&sc.vraw), Bind::all(vc)],
+                        &pc(&[(t * kvdim) as u32, kvdim as u32, pos0 as u32]),
+                        [(t * kvdim).div_ceil(256) as u32, 1, 1],
+                    )?;
+                    let scale = 1.0 / (hdim as f32).sqrt();
+                    self.d(
+                        rec,
+                        &self.pipes.attn,
+                        &[
+                            Bind::all(&sc.qrot),
+                            Bind::all(kc),
+                            Bind::all(vc),
+                            Bind::all(&sc.att),
+                        ],
+                        &pc(&[
+                            nh as u32,
+                            nkv as u32,
+                            hdim as u32,
+                            pos0 as u32,
+                            scale.to_bits(),
+                            t as u32,
+                        ]),
+                        [nh as u32, t as u32, 1],
+                    )?;
+                    self.d(
+                        rec,
+                        &self.pipes.sgate,
+                        &[Bind::all(&sc.att), Bind::all(&sc.gate)],
+                        &pc(&[(t * qdim) as u32]),
+                        [(t * qdim).div_ceil(64) as u32, 1, 1],
+                    )?;
+                    self.project(rec, s_att, &sc.att, o, &sc.mixed, t)?;
+                }
+            }
+            self.add(rec, &sc.mixed, &sc.res, &sc.h, t * e)?;
+            self.rmsnorm(rec, Bind::all(&sc.h), &l.post_norm, &sc.cur2, e, t)?;
+            self.project(rec, s_norm, &sc.cur2, &l.gate, &sc.g, t)?;
+            self.gemm(rec, &l.up, Bind::all(&sc.xq), Bind::all(&sc.u), t)?;
+            let nff = hp.n_ff;
+            self.d(
+                rec,
+                &self.pipes.silu_mul,
+                &[Bind::all(&sc.g), Bind::all(&sc.u), Bind::all(&sc.act)],
+                &pc(&[(t * nff) as u32]),
+                [(t * nff).div_ceil(64) as u32, 1, 1],
+            )?;
+            self.project(rec, s_ffn, &sc.act, &l.down, &sc.ffn, t)?;
+            self.add(rec, &sc.ffn, &sc.h, &sc.res, t * e)?;
+        }
+        if want_logits {
+            let last = Bind::range(&sc.res, 4 * ((t - 1) * e) as u64, 4 * e as u64);
+            self.rmsnorm(rec, last, &self.out_norm, &sc.cur, e, 1)?;
+            let hs = &self.head_site;
+            self.hadamard(rec, hs, &sc.cur, &sc.xh, 1)?;
+            self.to_f16(rec, Bind::all(&sc.xh), &sc.head_in, e)?;
+            self.gemm(
+                rec,
+                &self.head,
+                Bind::all(&sc.head_in),
+                Bind::all(&sc.logits),
+                1,
+            )?;
+            self.vk.copy_range(
+                rec,
+                Bind::all(&sc.logits),
+                Bind::all(sc.hout.buffer()),
+                4 * self.model.hp.n_vocab as u64,
+            );
+            self.vk.barrier(rec);
+        }
+        Ok(())
+    }
+}

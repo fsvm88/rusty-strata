@@ -8,6 +8,9 @@ use std::ffi::CStr;
 
 use ash::{khr, vk};
 
+pub mod engine;
+pub use engine::{CHUNK, VkBonsai};
+
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
 /// The SPIR-V of the shader `name` (a file of `shaders/`, without `.comp`), or `None` when `glslc` was not available at build time.
@@ -968,6 +971,22 @@ impl Vulkan {
     pub fn free_recorder(&self, rec: Recorder) {
         // SAFETY: no submission of it is pending (every submit waits).
         unsafe { self.device.free_command_buffers(self.pool, &[rec.cb]) };
+    }
+
+    /// Fills a device-local buffer with zeros and waits.
+    ///
+    /// # Errors
+    /// [`VkError`] when the fill fails.
+    pub fn fill_zero(&self, b: &Buffer) -> Result<(), VkError> {
+        let rec = self.record()?;
+        // SAFETY: the command buffer is in the recording state; the buffer is live and its size is a whole number of words for the fill.
+        unsafe {
+            self.device
+                .cmd_fill_buffer(rec.cb, b.raw, 0, vk::WHOLE_SIZE, 0)
+        };
+        let r = self.finish(&rec).and_then(|()| self.submit(&rec));
+        self.free_recorder(rec);
+        r
     }
 
     /// Frees a buffer.

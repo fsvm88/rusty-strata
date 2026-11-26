@@ -1,0 +1,9 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+// y = f16(x) over n values: the activations the matrix-core GEMM reads.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufY { float16_t y[]; };
+void main() { const uint i = gl_GlobalInvocationID.x; if (i < pc.n) { y[i] = float16_t(x[i]); } }

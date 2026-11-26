@@ -2679,6 +2679,7 @@ name = "strata-vulkan"
 version = "0.0.1"
 dependencies = [
  "ash",
+ "rayon",
  "strata-engine",
  "strata-gguf",
 ]

@@ -1,0 +1,17 @@
+#version 450
+// Y[t][r] = sum_k W[r][k] * X[t][k] with f32 weights (the delta net's alpha and beta, 48 rows). One workgroup per (row, token).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint k; uint T; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+shared float red[256];
+void main() {
+    const uint r = gl_WorkGroupID.x; const uint t = gl_WorkGroupID.y; const uint i = gl_LocalInvocationID.x;
+    float a = 0.0;
+    for (uint c = i; c < pc.k; c += 256u) { a += w[r * pc.k + c] * x[t * pc.k + c]; }
+    red[i] = a;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) { if (i < s) { red[i] += red[i + s]; } barrier(); }
+    if (i == 0u) { y[t * pc.n + r] = red[0]; }
+}
