@@ -11,6 +11,7 @@ use strata_engine::deltanet::LinearState;
 use strata_engine::hadamard::Hadamard;
 use strata_engine::model::{LayerState, Qwen35Moe, SeqState};
 use strata_engine::rope::{Sections, pair_on_extra_track};
+use strata_engine::slotfile::Slot;
 use strata_gguf::pq2x::{PQ2X_BYTES, pack_block};
 use strata_gguf::{GgmlType, GgufSet};
 
@@ -152,6 +153,7 @@ pub struct VkBonsai<'a> {
     rope_sections: Option<Sections>,
     max_ctx: usize,
     pos: usize,
+    model_id: String,
 }
 
 fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
@@ -445,6 +447,7 @@ impl<'a> VkBonsai<'a> {
             rope_sections,
             max_ctx,
             pos: 0,
+            model_id: set.model_id().to_string(),
         })
     }
 
@@ -518,6 +521,54 @@ impl<'a> VkBonsai<'a> {
             pos: self.pos as u32,
             layers,
         })
+    }
+
+    /// The session as a `qwen35` slot file (the CPU engine's own kind, so any engine restores it): the token ids, the `logits` after
+    /// the last one and the state at the current position.
+    ///
+    /// # Errors
+    /// [`VkError`] on a readback failure.
+    pub fn slot_bytes(&self, ids: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
+        let st = self.state()?;
+        Ok(Slot::encode_qwen35(&self.model_id, ids, &st, logits))
+    }
+
+    /// Installs a slot file; returns its token ids and stored logits.
+    ///
+    /// # Errors
+    /// [`VkError`] for a foreign or damaged file, one longer than the cache, or an upload failure.
+    pub fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
+        let slot = Slot::decode(bytes, &self.model_id).map_err(|e| err(e.to_string()))?;
+        let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
+        let st = slot
+            .into_qwen35(&self.model)
+            .map_err(|e| err(e.to_string()))?;
+        self.install_state(&st)?;
+        Ok((ids, logits))
+    }
+
+    /// Layers of the model (all on the device).
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The cache length in cells.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.max_ctx
+    }
+
+    /// Bytes of KV cache written so far (f32 keys and values of every attention layer).
+    #[must_use]
+    pub fn kv_bytes(&self) -> u64 {
+        let hp = &self.model.hp;
+        let attn = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Attn { .. }))
+            .count() as u64;
+        attn * 2 * 4 * (self.pos * hp.n_head_kv * hp.head_dim) as u64
     }
 
     /// Replaces the sequence with `st` (from [`VkBonsai::state`] or a slot of any engine): uploads the delta layers' state and the KV

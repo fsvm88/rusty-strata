@@ -26,7 +26,7 @@ TEST_ALLOW="-A clippy::unwrap_used -A clippy::expect_used -A clippy::panic -A cl
 # shellcheck disable=SC2086
 step clippy-default cargo clippy --workspace --all-targets -- -D warnings $TEST_ALLOW
 # shellcheck disable=SC2086
-step clippy-panic-policy cargo clippy --workspace --lib --bins --features "gpu,strata-server/hip,strata-cli/hip" -- -D warnings $PANIC_LINTS
+step clippy-panic-policy cargo clippy --workspace --lib --bins --features "gpu,strata-server/hip,strata-cli/hip,strata-server/vulkan,strata-cli/vulkan" -- -D warnings $PANIC_LINTS
 # cargo-nextest runs the test binaries in parallel (.config/nextest.toml caps the device tests); it does not run doctests
 step test-default cargo nextest run --workspace --no-tests=pass
 step test-doc cargo test --workspace --doc
@@ -34,12 +34,13 @@ step test-doc cargo test --workspace --doc
 # The optional device paths. Both features are exercised in ONE build and ONE test pass (they unify), instead of one
 # pass per feature: the optional wgpu path (S19-R068..R074; skips cleanly without an adapter or with STRATA_TEST_GPU=0)
 # and the native AMD path (S11-R013, ADR 0019; builds a stub without ROCm's hipcc and skips without a device).
-DEV="gpu,strata-server/hip,strata-cli/hip"
+DEV="gpu,strata-server/hip,strata-cli/hip,strata-server/vulkan,strata-cli/vulkan"
 # shellcheck disable=SC2086
 step clippy-device cargo clippy -p strata-hip -p strata-server -p strata-cli --all-targets --features "$DEV" -- -D warnings $TEST_ALLOW
 # each feature must still build alone (features unify above, so a missing `cfg` or dependency would hide there)
 step check-gpu-alone cargo check -q -p strata-server -p strata-cli --features gpu
 step check-hip-alone cargo check -q -p strata-server -p strata-cli --features strata-server/hip,strata-cli/hip
+step check-vulkan-alone cargo check -q -p strata-server -p strata-cli --features strata-server/vulkan,strata-cli/vulkan
 # strata-hip has no features, so its tests already ran in test-default: not repeated here
 step test-device cargo nextest run -p strata-server -p strata-cli --features "$DEV" --no-tests=pass
 

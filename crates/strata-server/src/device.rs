@@ -24,10 +24,12 @@ pub enum DeviceKind {
     Auto,
     /// The HIP (ROCm) engine (spec S11-R013): a whole `qwen3moe` model on an AMD GPU.
     Hip,
+    /// The native Vulkan engine (ADR 0047): the dense Ternary Bonsai family on cooperative matrices.
+    Vulkan,
 }
 
 impl DeviceKind {
-    /// Parses `cpu`, `gpu`, `auto` or `hip`.
+    /// Parses `cpu`, `gpu`, `auto`, `hip` or `vulkan`.
     ///
     /// # Errors
     /// A message naming the valid spellings.
@@ -37,8 +39,9 @@ impl DeviceKind {
             "gpu" => Ok(Self::Gpu),
             "auto" => Ok(Self::Auto),
             "hip" => Ok(Self::Hip),
+            "vulkan" => Ok(Self::Vulkan),
             other => Err(format!(
-                "unknown device {other:?}: choose cpu, gpu, auto or hip"
+                "unknown device {other:?}: choose cpu, gpu, auto, hip or vulkan"
             )),
         }
     }
@@ -51,6 +54,7 @@ impl DeviceKind {
             Self::Gpu => "gpu",
             Self::Auto => "auto",
             Self::Hip => "hip",
+            Self::Vulkan => "vulkan",
         }
     }
 }
@@ -78,6 +82,9 @@ pub enum Refusal {
     /// This binary was built without the `hip` feature.
     #[error("this build has no HIP support (rebuild strata-cli with --features hip)")]
     NotBuiltHip,
+    /// This binary was built without the `vulkan` feature.
+    #[error("this build has no Vulkan support (rebuild strata-cli with --features vulkan)")]
+    NotBuiltVulkan,
     /// No AMD GPU visible to the ROCm runtime.
     #[error("no AMD GPU visible to the ROCm runtime")]
     NoHipDevice,
@@ -250,6 +257,14 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
                 skipped: Vec::new(),
             })
         }
+        DeviceKind::Vulkan => {
+            let (engine, summary) = vulkan_attempt(req)?;
+            Ok(Choice::Device {
+                engine,
+                summary,
+                skipped: Vec::new(),
+            })
+        }
         DeviceKind::Gpu => {
             let (engine, summary) = attempt(req, probe)?;
             Ok(Choice::Device {
@@ -275,6 +290,23 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
                     backend: "hip",
                     reason,
                 }),
+            }
+            #[cfg(feature = "vulkan")]
+            {
+                // the native Vulkan engine runs the dense Ternary Bonsai family faster than the wgpu one (ADR 0047)
+                match vulkan_attempt(req) {
+                    Ok((engine, summary)) => {
+                        return Ok(Choice::Device {
+                            engine,
+                            summary,
+                            skipped,
+                        });
+                    }
+                    Err(reason) => skipped.push(Skipped {
+                        backend: "vulkan",
+                        reason,
+                    }),
+                }
             }
             let wgpu_req = DeviceRequest {
                 before_load: if hook_ran.get() { &[] } else { req.before_load },
@@ -430,6 +462,59 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
                     .map_or(crate::gpu::DEFAULT_EXPERT_ADAPT_MAX_SWAPS, |n| n as usize),
                 expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
                 expert_profile_save_every: profile_every,
+            },
+            req.before_load,
+        )?;
+        let summary = engine.describe();
+        Ok((Arc::new(engine), summary))
+    }
+}
+
+/// The Vulkan choice (ADR 0047): the checks that need no device, then the engine.
+fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    if req.kv != KvFormat::F32 {
+        return Err(Refusal::Option(format!(
+            "a KV format other than f32 ({:?}) on the Vulkan engine",
+            req.kv
+        )));
+    }
+    if req.rope_scaling {
+        return Err(Refusal::RopeScaling);
+    }
+    for (set, key) in [
+        (req.expert_profile.is_some(), "device.expert_profile"),
+        (req.expert_cache_mib.is_some(), "device.expert_cache_mib"),
+        (req.kv_resident.is_some(), "device.kv_resident"),
+        (req.mtp_path.is_some(), "--mtp"),
+    ] {
+        if set {
+            return Err(Refusal::Option(format!(
+                "{key} on the Vulkan engine (it runs the whole dense model with a full f32 KV cache; no MTP head yet, ADR 0047)"
+            )));
+        }
+    }
+    let arch = architecture(req.path)?;
+    if arch != Arch::Qwen35 {
+        return Err(Refusal::Architecture(format!(
+            "{} has no Vulkan path; the Vulkan engine runs the dense Ternary Bonsai qwen35 family (ADR 0047)",
+            arch.name()
+        )));
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        Err(Refusal::NotBuiltVulkan)
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        let engine = crate::vulkan::VulkanBackedEngine::open(
+            req.path,
+            req.name,
+            req.context,
+            crate::vulkan::VulkanOptions {
+                gumbel: req.gumbel,
+                spec_draft: req.lookup_draft,
+                spec_adaptive: req.spec_adaptive,
+                mtp_tuning: req.mtp_tuning,
             },
             req.before_load,
         )?;

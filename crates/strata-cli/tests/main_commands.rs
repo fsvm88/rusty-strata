@@ -47,7 +47,7 @@ fn serve_refuses_bad_settings_before_it_opens_the_model() {
         ),
         (
             &["--device", "bogus"],
-            "error: --device: unknown device \"bogus\": choose cpu, gpu, auto or hip",
+            "error: --device: unknown device \"bogus\": choose cpu, gpu, auto, hip or vulkan",
         ),
         (&["--threads", "0"], "error: threads must be at least 1"),
     ];

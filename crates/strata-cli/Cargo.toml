@@ -16,6 +16,8 @@ path = "src/main.rs"
 gpu = ["strata-server/gpu"]
 # The HIP (ROCm) engine behind `--device hip` (spec S11-R013). Off by default: no ROCm link in the default binary.
 hip = ["strata-server/hip"]
+# The native Vulkan engine behind `--device vulkan` (ADR 0047). Off by default.
+vulkan = ["strata-server/vulkan"]
 
 [dependencies]
 clap = { version = "4.5.40", features = ["derive", "env"] }

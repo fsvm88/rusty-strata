@@ -23,6 +23,8 @@ doc = false
 gpu = ["dep:strata-gpu"]
 # The HIP (ROCm) engine (spec S11-R013): a whole qwen3moe model on an AMD GPU via strata-hip.
 hip = ["dep:strata-hip"]
+# The native Vulkan engine (ADR 0047): the dense Ternary Bonsai family through strata-vulkan (ash, cooperative matrices).
+vulkan = ["dep:strata-vulkan"]
 
 [dependencies]
 axum = { version = "0.8.4", features = ["json"] }
@@ -37,6 +39,7 @@ strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
 strata-gpu = { path = "../strata-gpu", optional = true }
 strata-hip = { path = "../strata-hip", optional = true }
+strata-vulkan = { path = "../strata-vulkan", optional = true }
 strata-template = { path = "../strata-template" }
 strata-tok = { path = "../strata-tok" }
 thiserror = "2.0.12"

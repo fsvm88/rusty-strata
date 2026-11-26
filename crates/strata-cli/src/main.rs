@@ -118,8 +118,9 @@ enum Cmd {
         gumbel: bool,
         /// Where the model runs: cpu (default), gpu (the device engine, or a refusal to start with the reason) or auto
         /// (the device engine when it can run the model, else the CPU engine, with the reason on stderr). Also config
-        /// device.kind (spec S19-R068). Needs a build with the gpu feature for gpu and auto, and the hip feature for hip.
-        #[arg(long, value_name = "cpu|gpu|hip|auto")]
+        /// device.kind (spec S19-R068). Needs a build with the gpu feature for gpu and auto, the hip feature for hip and the vulkan feature for vulkan
+        /// (the dense Ternary Bonsai family on the native Vulkan engine, ADR 0047).
+        #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
         device: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
         /// settings page becomes read-only).

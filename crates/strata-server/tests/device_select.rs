@@ -80,8 +80,32 @@ fn device_kind_has_four_spellings_cpu_is_the_default() {
     assert_eq!(DeviceKind::parse(" gpu "), Ok(DeviceKind::Gpu));
     assert_eq!(DeviceKind::parse("auto"), Ok(DeviceKind::Auto));
     assert_eq!(DeviceKind::parse("hip"), Ok(DeviceKind::Hip));
+    assert_eq!(DeviceKind::parse("vulkan"), Ok(DeviceKind::Vulkan));
     let e = DeviceKind::parse("rocm").unwrap_err();
-    assert!(e.contains("cpu, gpu, auto or hip"), "{e}");
+    assert!(e.contains("cpu, gpu, auto, hip or vulkan"), "{e}");
+}
+
+// ADR 0047: the Vulkan engine runs the dense qwen35 family only, and refuses anything else by name before it opens a device
+#[test]
+fn vulkan_refuses_other_architectures_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Vulkan, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
+    assert!(r.to_string().contains("Vulkan"), "{r}");
+}
+
+// ADR 0047
+#[cfg(not(feature = "vulkan"))]
+#[test]
+fn vulkan_without_the_feature_refuses_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Vulkan, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    assert!(r.to_string().contains("--features vulkan"), "{r}");
 }
 
 // covers S11-R013
@@ -517,8 +541,14 @@ fn auto_names_every_backend_it_skipped_in_order() {
     let (reason, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
     // the HIP engine first, then the wgpu engine; the CPU choice's reason is the last one's (S19-R069)
     let names: Vec<_> = skipped.iter().map(|s| s.backend).collect();
-    assert_eq!(names, ["hip", "gpu"]);
-    assert_eq!(skipped[1].reason, reason);
+    // the Vulkan step sits between them in builds with that feature (ADR 0047)
+    let want: &[&str] = if cfg!(feature = "vulkan") {
+        &["hip", "vulkan", "gpu"]
+    } else {
+        &["hip", "gpu"]
+    };
+    assert_eq!(names, want);
+    assert_eq!(skipped[skipped.len() - 1].reason, reason);
     let hip = if cfg!(feature = "hip") {
         Refusal::NoHipDevice
     } else {
@@ -540,9 +570,13 @@ fn auto_on_a_file_neither_backend_runs_keeps_the_architecture_reason() {
     let hook: Vec<String> = Vec::new();
     let (reason, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
     assert!(matches!(reason, Refusal::Architecture(_)), "{reason:?}");
-    assert_eq!(skipped.len(), 2);
-    assert_eq!(skipped[0].backend, "hip");
-    assert_eq!(skipped[1].backend, "gpu");
+    let names: Vec<_> = skipped.iter().map(|s| s.backend).collect();
+    let want: &[&str] = if cfg!(feature = "vulkan") {
+        &["hip", "vulkan", "gpu"]
+    } else {
+        &["hip", "gpu"]
+    };
+    assert_eq!(names, want);
 }
 
 // covers S19-R117

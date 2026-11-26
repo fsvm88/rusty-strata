@@ -1,0 +1,422 @@
+//! The native Vulkan engine as a server engine (ADR 0047): the dense Hadamard-folded `qwen35` family (Ternary Bonsai) on
+//! `strata_vulkan::VkBonsai`, built only with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared
+//! request path (`device_seq.rs`); sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy
+//! that chooses it is `device.rs`. Not built: MTP, a device rollback point (a rejected window restores a slot snapshot), a window
+//! kernel (a verify window feeds one token at a time).
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use strata_engine::arch::Arch;
+use strata_engine::attention::KvUsage;
+use strata_engine::mtp::MtpTuning;
+use strata_gguf::GgufSet;
+use strata_template::ChatTemplate;
+use strata_tok::{SpecialTokens, Tokenizer};
+use strata_vulkan::{VkBonsai, VkError};
+
+use crate::device::Refusal;
+use crate::device_seq::{
+    DeviceSeq, RequestCtx, SNAPSHOT_BYTES, SNAPSHOT_ENTRIES, check_request, run_request,
+};
+use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
+use crate::spec_support::SnapshotCache;
+
+/// How the Vulkan engine is built.
+#[derive(Debug, Clone, Default)]
+pub struct VulkanOptions {
+    /// Sampled tokens by Gumbel-max.
+    pub gumbel: bool,
+    /// Longest prompt-lookup draft verified per step (0 = off).
+    pub spec_draft: usize,
+    /// The adaptive draft length.
+    pub spec_adaptive: bool,
+    /// The upstream sampled/MTP tuning switches.
+    pub mtp_tuning: MtpTuning,
+}
+
+/// The live sequence: the engine and the token history it holds (the engine keeps only positions).
+struct Live {
+    eng: VkBonsai<'static>,
+    history: Vec<u32>,
+    failed: bool,
+}
+
+/// A model on the Vulkan device behind the server's `Engine` trait.
+pub struct VulkanBackedEngine {
+    /// Declared before `set`: the device buffers drop first.
+    live: Mutex<Option<Live>>,
+    set: &'static GgufSet,
+    name: String,
+    path: String,
+    context: usize,
+    options: VulkanOptions,
+    tok: Tokenizer,
+    template: ChatTemplate,
+    stop: Vec<u32>,
+    /// The logits after the last fed token, for a slot save.
+    session: Mutex<Option<Vec<f32>>>,
+    /// Saved sessions (the recurrent state cannot be truncated, so a prefix is restored instead).
+    snapshots: Mutex<SnapshotCache>,
+    load_info: Mutex<Option<LoadInfo>>,
+    mtp_subset: Mutex<Option<std::sync::Arc<strata_engine::mtp::MtpSubsetHead>>>,
+    before_load: Vec<String>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl VulkanBackedEngine {
+    /// Opens the file and loads it onto the Vulkan device.
+    ///
+    /// # Errors
+    /// The [`Refusal`] that keeps the Vulkan engine from starting: a file other than a dense folded `qwen35`, no device, or a
+    /// failed load.
+    pub fn open(
+        path: &Path,
+        name: &str,
+        context: usize,
+        options: VulkanOptions,
+        before_load: &[String],
+    ) -> Result<Self, Refusal> {
+        let began = std::time::Instant::now();
+        run_before_load(before_load).map_err(Refusal::Failed)?;
+        let file_err =
+            |e: &dyn std::fmt::Display| Refusal::Failed(format!("{}: {e}", path.display()));
+        let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
+        set.check_complete().map_err(|e| file_err(&e))?;
+        let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
+        if arch != Arch::Qwen35 || !strata_engine::hadamard::is_folded(&set) {
+            return Err(Refusal::Architecture(format!(
+                "{} is not a dense Hadamard-folded qwen35 model; the Vulkan engine runs that family only (ADR 0047)",
+                arch.name()
+            )));
+        }
+        let set: &'static GgufSet = Box::leak(Box::new(set));
+        let tok = Tokenizer::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
+        let template = ChatTemplate::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
+        let special =
+            SpecialTokens::from_gguf(set, &tok).map_err(|e| Refusal::Failed(e.to_string()))?;
+        for w in &special.warnings {
+            tracing::warn!(target: "strata::load", "{w}");
+        }
+        let engine = Self {
+            live: Mutex::new(None),
+            set,
+            name: name.to_owned(),
+            path: path.display().to_string(),
+            context,
+            options,
+            tok,
+            template,
+            stop: special.eog,
+            session: Mutex::new(None),
+            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
+            load_info: Mutex::new(None),
+            mtp_subset: Mutex::new(None),
+            before_load: before_load.to_vec(),
+        };
+        let live = engine.build()?;
+        engine.record_load(began.elapsed().as_secs_f64());
+        *lock(&engine.live) = Some(live);
+        Ok(engine)
+    }
+
+    /// One line for the start-up log.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "{}: the whole model on the Vulkan engine (native, cooperative matrices), context {}",
+            self.name, self.context
+        )
+    }
+
+    fn build(&self) -> Result<Live, Refusal> {
+        let eng = VkBonsai::load(self.set, self.context).map_err(refusal)?;
+        Ok(Live {
+            eng,
+            history: Vec::new(),
+            failed: false,
+        })
+    }
+
+    fn record_load(&self, seconds: f64) {
+        *lock(&self.load_info) = Some(LoadInfo {
+            arch: Arch::Qwen35.name().to_owned(),
+            device: "vulkan",
+            seconds,
+            quant: crate::engine::dominant_quant(self.set),
+            oom_retries: None,
+        });
+    }
+}
+
+/// Runs the `lifecycle.before_load` program (S13-R006), logging what it prints.
+fn run_before_load(argv: &[String]) -> Result<(), String> {
+    if !argv.is_empty() {
+        let out = crate::hook::run(argv, std::time::Duration::from_secs(120))?;
+        if !out.trim().is_empty() {
+            tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
+        }
+    }
+    Ok(())
+}
+
+fn refusal(e: VkError) -> Refusal {
+    if e.0.contains("no Vulkan") || e.0.contains("no device") {
+        return Refusal::NoAdapter;
+    }
+    Refusal::Failed(e.to_string())
+}
+
+impl Engine for VulkanBackedEngine {
+    fn model_name(&self) -> &str {
+        &self.name
+    }
+    fn max_context(&self) -> usize {
+        self.context
+    }
+    fn model_path(&self) -> Option<String> {
+        Some(self.path.clone())
+    }
+    fn is_loaded(&self) -> bool {
+        lock(&self.live).is_some()
+    }
+    fn load_info(&self) -> Option<LoadInfo> {
+        lock(&self.load_info).clone()
+    }
+    fn load(&self) -> Result<(), EngineError> {
+        let mut g = lock(&self.live);
+        if g.is_none() {
+            run_before_load(&self.before_load).map_err(EngineError::Failed)?;
+            let began = std::time::Instant::now();
+            let live = self
+                .build()
+                .map_err(|r| EngineError::Failed(r.to_string()))?;
+            self.record_load(began.elapsed().as_secs_f64());
+            *g = Some(live);
+            tracing::info!(target: "strata::load", model = %self.name, device = "vulkan",
+                seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
+            *lock(&self.session) = None;
+        }
+        Ok(())
+    }
+    fn unload(&self) -> bool {
+        let freed = lock(&self.live).take().is_some();
+        if freed {
+            *lock(&self.session) = None;
+            lock(&self.snapshots).clear();
+        }
+        *lock(&self.load_info) = None;
+        freed
+    }
+    fn slot_save(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let guard = lock(&self.live);
+        let Some(l) = guard.as_ref() else {
+            return Err(SlotFail::Refused(
+                "there is no session to save: the model is not loaded".into(),
+            ));
+        };
+        if l.history.is_empty() {
+            return Err(SlotFail::Refused("there is no session to save yet".into()));
+        }
+        let logits = lock(&self.session).clone().unwrap_or_default();
+        let bytes = l
+            .eng
+            .slot_bytes(&l.history, &logits)
+            .map_err(|e| SlotFail::Failed(e.to_string()))?;
+        crate::slots::write_atomic(path, &bytes)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        Ok(SlotInfo {
+            tokens: l.history.len(),
+            bytes: bytes.len() as u64,
+        })
+    }
+    fn slot_restore(&self, path: &Path) -> Result<SlotInfo, SlotFail> {
+        let mut guard = lock(&self.live);
+        let Some(l) = guard.as_mut() else {
+            return Err(SlotFail::Refused(
+                "there is no session to restore into: the model is not loaded".into(),
+            ));
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
+        let (ids, logits) = l
+            .eng
+            .load_slot(&bytes)
+            .map_err(|e| SlotFail::Refused(e.to_string()))?;
+        l.history.clone_from(&ids);
+        l.failed = false;
+        *lock(&self.session) = Some(logits);
+        lock(&self.snapshots).push(ids.clone(), bytes.clone(), false);
+        Ok(SlotInfo {
+            tokens: ids.len(),
+            bytes: bytes.len() as u64,
+        })
+    }
+    fn tokenizer(&self) -> &Tokenizer {
+        &self.tok
+    }
+    fn chat_template(&self) -> &ChatTemplate {
+        &self.template
+    }
+    fn generate(
+        &self,
+        req: &GenRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<GenStats, EngineError> {
+        self.load()?;
+        check_request(req, self.context)?;
+        let mut guard = lock(&self.live);
+        let live = guard
+            .as_mut()
+            .ok_or_else(|| EngineError::Failed("the Vulkan engine is not loaded".into()))?;
+        let ctx = RequestCtx {
+            stop: &self.stop,
+            gumbel: self.options.gumbel,
+            spec_draft: self.options.spec_draft,
+            spec_adaptive: self.options.spec_adaptive,
+            mtp_tuning: self.options.mtp_tuning,
+            mtp: None,
+            mtp_subset: &self.mtp_subset,
+            snapshots: &self.snapshots,
+        };
+        let mut seq = VkSeq {
+            live,
+            last: lock(&self.session).clone().unwrap_or_default(),
+        };
+        let mut device_steps = 0;
+        let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
+        if out.is_ok() {
+            *lock(&self.session) = Some(seq.last);
+        }
+        out
+    }
+}
+
+/// One live Vulkan sequence for the shared request path.
+struct VkSeq<'a> {
+    live: &'a mut Live,
+    last: Vec<f32>,
+}
+
+impl DeviceSeq for VkSeq<'_> {
+    type Error = VkError;
+
+    fn engine_error(&self, e: VkError) -> EngineError {
+        EngineError::Failed(e.to_string())
+    }
+
+    fn unsupported(msg: &str) -> VkError {
+        VkError(msg.to_owned())
+    }
+
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        if self.live.failed {
+            return Err(VkError("an earlier step failed; reset the sequence".into()));
+        }
+        match self.live.eng.forward(token) {
+            Ok(l) => {
+                self.live.history.push(token);
+                Ok(l)
+            }
+            Err(e) => {
+                self.live.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Chunks of up to `CHUNK` tokens go through the matrix-core GEMM path.
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
+        if self.live.failed {
+            return Err(VkError("an earlier step failed; reset the sequence".into()));
+        }
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        match self.live.eng.prefill(tokens) {
+            Ok(_) => {
+                self.live.history.extend_from_slice(tokens);
+                Ok(())
+            }
+            Err(e) => {
+                self.live.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn prefill_piece(&self) -> usize {
+        strata_vulkan::CHUNK
+    }
+
+    fn reset(&mut self) {
+        self.live.failed = self.live.eng.reset().is_err();
+        self.live.history.clear();
+        self.last.clear();
+    }
+
+    fn history(&self) -> &[u32] {
+        &self.live.history
+    }
+
+    fn is_failed(&self) -> bool {
+        self.live.failed
+    }
+
+    fn mark_failed(&mut self) {
+        self.live.failed = true;
+    }
+
+    fn is_recurrent(&self) -> bool {
+        true
+    }
+
+    fn truncate_to(&mut self, _n: usize) -> Result<(), VkError> {
+        Err(Self::unsupported(
+            "this architecture has recurrent state that cannot be rolled back",
+        ))
+    }
+
+    fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, VkError> {
+        self.live.eng.slot_bytes(&self.live.history, logits)
+    }
+
+    fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
+        let (ids, logits) = self.live.eng.load_slot(bytes)?;
+        self.live.history.clone_from(&ids);
+        self.live.failed = false;
+        Ok((ids, logits))
+    }
+
+    fn last(&self) -> &[f32] {
+        &self.last
+    }
+
+    fn set_last(&mut self, logits: Vec<f32>) {
+        self.last = logits;
+    }
+
+    fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
+        None
+    }
+
+    fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
+        None
+    }
+
+    fn layers_on_device(&self) -> usize {
+        self.live.eng.layer_count()
+    }
+
+    fn kv_usage(&self) -> KvUsage {
+        KvUsage {
+            device: Some(self.live.eng.kv_bytes()),
+            host: Some(0),
+        }
+    }
+}
