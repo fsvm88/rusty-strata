@@ -1,0 +1,42 @@
+#version 450
+// The Hadamard transform sites of folded Bonsai weights (port of strata-gpu hadamard.wgsl; bit-identical to the CPU butterfly).
+// One workgroup per (block, row). mode bit 0: signs before the butterfly; bit 1: after it. hd != 0: value-head reorder (hd, nk, rep).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint width; uint block; uint rows; uint mode; uint hd; uint nk; uint rep; float scale; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufS { float signs[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+shared float sh[4096];
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint blk = pc.block;
+    const uint row = gl_WorkGroupID.y;
+    const uint base = gl_WorkGroupID.x * blk;
+    for (uint e = t; e < blk; e += 256u) {
+        const uint c = base + e;
+        uint src = c;
+        if (pc.hd != 0u) {
+            const uint g = c / pc.hd; const uint w = c % pc.hd;
+            const uint r = g % pc.rep; const uint k = g / pc.rep;
+            src = pc.hd * (k + pc.nk * r) + w;
+        }
+        float v = x[row * pc.width + src];
+        if ((pc.mode & 1u) != 0u) { v = v * signs[c]; }
+        sh[e] = v;
+    }
+    barrier();
+    for (uint len = 1u; len < blk; len *= 2u) {
+        for (uint pair = t; pair < blk / 2u; pair += 256u) {
+            const uint i = (pair / len) * (2u * len) + (pair % len);
+            const float a = sh[i]; const float c = sh[i + len];
+            sh[i] = a + c; sh[i + len] = a - c;
+        }
+        barrier();
+    }
+    for (uint e = t; e < blk; e += 256u) {
+        const uint c = base + e;
+        float v = sh[e] * pc.scale;
+        if ((pc.mode & 2u) != 0u) { v = v * signs[c]; }
+        y[row * pc.width + c] = v;
+    }
+}

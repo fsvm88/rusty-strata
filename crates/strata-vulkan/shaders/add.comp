@@ -1,0 +1,8 @@
+#version 450
+// o = a + b over n values (port of strata-gpu ewise.wgsl `add`).
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint n; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float b[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufO { float o[]; };
+void main() { const uint i = gl_GlobalInvocationID.x; if (i < pc.n) { o[i] = a[i] + b[i]; } }

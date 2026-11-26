@@ -1,0 +1,241 @@
+//! Each ported kernel of the native Vulkan engine (ADR 0047 stage 3) against a CPU reference on the same inputs.
+#![allow(missing_docs)]
+
+use strata_vulkan::{Bind, Vulkan, shader};
+
+struct Rng(u64);
+impl Rng {
+    fn unit(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+fn bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn floats(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+fn pc(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Runs the shader `name` over three f32 input/output buffers (a, b, o) and returns `o`.
+fn run3(
+    vk: &Vulkan,
+    name: &str,
+    a: &[f32],
+    b: &[f32],
+    out_len: usize,
+    push: &[u8],
+    groups: [u32; 3],
+) -> Option<Vec<f32>> {
+    let spv = shader(name)?;
+    let pipe = vk
+        .pipeline(spv, 3, push.len() as u32, None)
+        .expect("pipeline");
+    let ba = vk.buffer((a.len() * 4) as u64).expect("a");
+    let bb = vk.buffer((b.len().max(1) * 4) as u64).expect("b");
+    let bo = vk.buffer((out_len * 4) as u64).expect("o");
+    vk.upload(&ba, &bytes(a)).expect("up a");
+    if !b.is_empty() {
+        vk.upload(&bb, &bytes(b)).expect("up b");
+    }
+    let mut rec = vk.record().expect("rec");
+    vk.dispatch(
+        &mut rec,
+        &pipe,
+        &[Bind::all(&ba), Bind::all(&bb), Bind::all(&bo)],
+        push,
+        groups,
+    )
+    .expect("dispatch");
+    vk.finish(&rec).expect("finish");
+    vk.submit(&rec).expect("submit");
+    let out = floats(&vk.download(&bo, (out_len * 4) as u64).expect("down"));
+    vk.free_recorder(rec);
+    vk.free_pipeline(pipe);
+    vk.free_buffer(ba);
+    vk.free_buffer(bb);
+    vk.free_buffer(bo);
+    Some(out)
+}
+
+fn device() -> Option<Vulkan> {
+    let vk = Vulkan::new().ok();
+    if vk.is_none() {
+        eprintln!("SKIP: no Vulkan device with cooperative matrices");
+    }
+    vk
+}
+
+#[test]
+fn rmsnorm_matches_the_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(5);
+    for (n, rows) in [(512usize, 1usize), (5120, 3), (1000, 2)] {
+        let x: Vec<f32> = (0..n * rows).map(|_| rng.unit() * 4.0).collect();
+        let g: Vec<f32> = (0..n).map(|_| 0.5 + rng.unit().abs()).collect();
+        let eps = 1e-6f32;
+        let Some(got) = run3(
+            &vk,
+            "rmsnorm",
+            &x,
+            &g,
+            n * rows,
+            &pc(&[n as u32, rows as u32, eps.to_bits()]),
+            [rows as u32, 1, 1],
+        ) else {
+            return;
+        };
+        let mut worst = 0f64;
+        for r in 0..rows {
+            let row = &x[r * n..(r + 1) * n];
+            let ss: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let s = 1.0 / (ss / n as f64 + f64::from(eps)).sqrt();
+            for i in 0..n {
+                let want = f64::from(row[i]) * s * f64::from(g[i]);
+                worst = worst.max((f64::from(got[r * n + i]) - want).abs() / want.abs().max(1e-3));
+            }
+        }
+        eprintln!("rmsnorm n {n} rows {rows}: worst relative {worst:.2e}");
+        assert!(worst < 1e-5);
+    }
+}
+
+/// `strata_engine::hadamard::fwht_blocks`.
+fn fwht(x: &mut [f32], block: usize) {
+    let scale = 1.0 / (block as f32).sqrt();
+    for b in x.chunks_mut(block) {
+        let mut len = 1;
+        while len < block {
+            for i in (0..block).step_by(2 * len) {
+                for j in i..i + len {
+                    let (a, c) = (b[j], b[j + len]);
+                    b[j] = a + c;
+                    b[j + len] = a - c;
+                }
+            }
+            len *= 2;
+        }
+        for v in b.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
+
+#[test]
+fn hadamard_is_bit_identical_to_the_cpu_butterfly() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(9);
+    // (width, block, mode, reorder (hd, nk, rep), rows)
+    let cases = [
+        (512usize, 128usize, 1u32, None, 1usize),
+        (5120, 128, 1, None, 2),
+        (6144, 128, 1, Some((128usize, 16usize, 3usize)), 2),
+        (1024, 256, 2, None, 3),
+        (4096, 4096, 1, None, 1),
+    ];
+    for (width, block, mode, perm, rows) in cases {
+        let signs: Vec<f32> = (0..width)
+            .map(|_| if rng.unit() < 0.0 { -1.0 } else { 1.0 })
+            .collect();
+        let x: Vec<f32> = (0..width * rows).map(|_| rng.unit() * 3.0).collect();
+        let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        let scale = 1.0 / (block as f32).sqrt();
+        let push = pc(&[
+            width as u32,
+            block as u32,
+            rows as u32,
+            mode,
+            hd as u32,
+            nk as u32,
+            rep as u32,
+            scale.to_bits(),
+        ]);
+        let Some(got) = run3(
+            &vk,
+            "hadamard",
+            &x,
+            &signs,
+            width * rows,
+            &push,
+            [(width / block) as u32, rows as u32, 1],
+        ) else {
+            return;
+        };
+        for r in 0..rows {
+            let mut v = x[r * width..(r + 1) * width].to_vec();
+            if mode == 2 {
+                fwht(&mut v, block);
+                for (a, s) in v.iter_mut().zip(&signs) {
+                    *a *= s;
+                }
+            } else {
+                if hd != 0 {
+                    let mut o = vec![0f32; width];
+                    for rr in 0..rep {
+                        for k in 0..nk {
+                            o[hd * (rr + rep * k)..][..hd]
+                                .copy_from_slice(&v[hd * (k + nk * rr)..][..hd]);
+                        }
+                    }
+                    v = o;
+                }
+                for (a, s) in v.iter_mut().zip(&signs) {
+                    *a *= s;
+                }
+                fwht(&mut v, block);
+            }
+            assert!(
+                got[r * width..(r + 1) * width]
+                    .iter()
+                    .zip(&v)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "width {width} block {block} mode {mode} reorder {perm:?} row {r}: not bit-identical"
+            );
+        }
+        eprintln!(
+            "hadamard width {width} block {block} mode {mode} reorder {perm:?}: bit-identical"
+        );
+    }
+}
+
+#[test]
+fn add_and_silu_mul_match_the_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(21);
+    let n = 5000usize;
+    let a: Vec<f32> = (0..n).map(|_| rng.unit() * 6.0).collect();
+    let b: Vec<f32> = (0..n).map(|_| rng.unit() * 2.0).collect();
+    let groups = [n.div_ceil(64) as u32, 1, 1];
+    let Some(sum) = run3(&vk, "add", &a, &b, n, &pc(&[n as u32]), groups) else {
+        return;
+    };
+    assert!(
+        sum.iter()
+            .zip(a.iter().zip(&b))
+            .all(|(s, (x, y))| s.to_bits() == (x + y).to_bits())
+    );
+    let Some(act) = run3(&vk, "silu_mul", &a, &b, n, &pc(&[n as u32]), groups) else {
+        return;
+    };
+    let mut worst = 0f64;
+    for i in 0..n {
+        let x = f64::from(a[i]);
+        let want = x / (1.0 + (-x).exp()) * f64::from(b[i]);
+        worst = worst.max((f64::from(act[i]) - want).abs() / want.abs().max(1e-3));
+    }
+    eprintln!("silu_mul worst relative {worst:.2e}");
+    assert!(worst < 1e-5);
+}

@@ -1,0 +1,22 @@
+#version 450
+// y[r][i] = (x[r][i] * s_r) * g[i], s_r = 1 / sqrt(mean(x[r]^2) + eps). One workgroup per row (port of strata-gpu rmsnorm.wgsl).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint rows; float eps; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufG { float g[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+shared float red[256];
+void main() {
+    const uint base = gl_WorkGroupID.x * pc.n;
+    const uint t = gl_LocalInvocationID.x;
+    float s = 0.0;
+    for (uint i = t; i < pc.n; i += 256u) { float v = x[base + i]; s += v * v; }
+    red[t] = s;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (t < k) { red[t] += red[t + k]; }
+        barrier();
+    }
+    const float scale = 1.0 / sqrt(red[0] / float(pc.n) + pc.eps);
+    for (uint i = t; i < pc.n; i += 256u) { y[base + i] = (x[base + i] * scale) * g[i]; }
+}
