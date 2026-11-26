@@ -127,6 +127,16 @@ fn the_shader_and_hip_copies_of_the_block_table_match_it() {
             continue;
         };
         let (stem, prefix) = stem;
+        if stem == "pq2x" && prefix == "kq" {
+            // the device form of the 2-bit Bonsai packings (`kquant::device_form`): a 36-byte block of 128 values, not a file type
+            let text = fs::read_to_string(&path).expect("read a shader");
+            assert_eq!(
+                wgsl_const(&text, "BLOCK_BYTES"),
+                Some(36),
+                "{file}: the device form is 36 bytes"
+            );
+            continue;
+        }
         let ty = SHADERS
             .iter()
             .find(|(s, _)| *s == stem)
