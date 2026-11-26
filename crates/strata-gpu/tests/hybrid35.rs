@@ -13,7 +13,7 @@ use common::qwen35::{Cfg35, set_of};
 use common::{gpu_or_skip, rel_err};
 use shared::{Fake, KV_STREAM, LOGIT_BOUND, RESERVE, START, TOKENS, bits, opts};
 use strata_engine::model::Qwen35Moe;
-use strata_gguf::GgmlType;
+use strata_gguf::{GgmlType, Value};
 use strata_gpu::{EngineError, EngineOptions, GpuError, Hybrid35Engine, Ops, Plan35, Split};
 
 /// The two configurations of the qwen35moe layer tests (`tests/layer35.rs`): A with BF16 `ssm_alpha`/`ssm_beta` and the
@@ -181,6 +181,96 @@ fn a_dense_qwen35_runs_as_one_expert_layers_and_matches_the_cpu_engine() {
         println!(
             "hybrid35 dense K={k}: {TOKENS} tokens, {} agree, {} flips, worst logit rel err {:.3e}",
             s.agree, s.flips, s.max_rel
+        );
+    }
+}
+
+/// The `prism.hadamard.*` metadata of a folded dense fixture: every layer matrix of `c` is listed as folded (the weights are random
+/// bytes, so the file is not a true fold: the test compares the device against the CPU engine on the same file, and both must apply
+/// the same transforms), `ssm_alpha`/`ssm_beta` are not, two sign widths (the model width and the FFN width), value heads in grouped
+/// order (the `ssm_out` reorder).
+fn folded_meta(c: &Cfg35, block: u32) -> Vec<(String, Value)> {
+    let mut names: Vec<Value> = Vec::new();
+    for il in 0..c.n_layer {
+        let t = |n: &str| Value::Str(format!("blk.{il}.{n}.weight"));
+        let ms: &[&str] = if (il + 1).is_multiple_of(c.interval) {
+            &["attn_q", "attn_k", "attn_v", "attn_output"]
+        } else {
+            &["attn_qkv", "attn_gate", "ssm_out"]
+        };
+        names.extend(ms.iter().map(|n| t(n)));
+        names.extend(["ffn_gate", "ffn_up", "ffn_down"].iter().map(|n| t(n)));
+    }
+    let widths = [c.e, c.ff];
+    let mut signs = Vec::new();
+    for w in widths {
+        for i in 0..w {
+            signs.push(Value::I32(if (i * 7 + w) % 3 == 0 { -1 } else { 1 }));
+        }
+    }
+    let kv = |k: &str, v: Value| (format!("prism.hadamard.{k}"), v);
+    vec![
+        kv("version", Value::U32(1)),
+        kv("block_size", Value::U32(block)),
+        kv(
+            "transform",
+            Value::Str("normalized-sylvester-walsh-hadamard".into()),
+        ),
+        kv("axis", Value::Str("input-last-dimension".into())),
+        kv("sign_mode", Value::Str("explicit".into())),
+        kv("weight_names", Value::Array(names)),
+        kv(
+            "sign_widths",
+            Value::Array(widths.iter().map(|&w| Value::I32(w as i32)).collect()),
+        ),
+        kv("sign_values", Value::Array(signs)),
+        kv("gdn_v_grouped", Value::Bool(true)),
+    ]
+}
+
+// covers S19-R073
+// covers S19-R099
+#[test]
+fn a_folded_dense_qwen35_applies_the_hadamard_transforms_on_the_device_like_the_cpu_engine() {
+    // Ternary Bonsai on wgpu (ADR 0046): the four transform sites of the layers (normed input, attention output, delta-net output with the
+    // value-head reorder, FFN activation) against the CPU engine on a synthetic folded dense file, whole model on the device and with a CPU tail
+    let Some(gpu) = gpu_or_skip(
+        "a_folded_dense_qwen35_applies_the_hadamard_transforms_on_the_device_like_the_cpu_engine",
+    ) else {
+        return;
+    };
+    let mut cfg = Cfg35 {
+        dense: true,
+        ff: 512,
+        // seed 3: the random fixture sometimes flips an activation's int8 rounding between two engines that differ by one ulp upstream
+        // (about one in three seeds, folded or not, 1e-3 of the logit scale); this seed does not, so the check is tight (below 1e-6)
+        ..Cfg35::base(3, Kinds4::a(), GgmlType::F32)
+    };
+    cfg.extra_meta = folded_meta(&cfg, 64);
+    let set = set_of(&cfg);
+    assert!(
+        strata_engine::hadamard::is_folded(&set),
+        "the fixture is folded"
+    );
+    let cpu = Qwen35Moe::load(&set).expect("cpu");
+    for k in [cfg.n_layer, 2] {
+        let mut eng = Hybrid35Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(k))
+            .unwrap_or_else(|e| panic!("folded dense K={k}: load: {e}"));
+        let s = teacher_forced(
+            &format!("folded dense K={k}"),
+            &mut eng,
+            &cpu,
+            START,
+            LOGIT_BOUND,
+        );
+        println!(
+            "hybrid35 folded dense K={k}: {TOKENS} tokens, {} agree, {} flips, worst logit rel err {:.3e}",
+            s.agree, s.flips, s.max_rel
+        );
+        assert!(
+            s.max_rel < 1e-5,
+            "folded dense K={k}: worst {:.3e}",
+            s.max_rel
         );
     }
 }

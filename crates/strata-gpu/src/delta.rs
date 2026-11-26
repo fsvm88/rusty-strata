@@ -236,6 +236,18 @@ struct Proj {
     kind: WeightKind,
 }
 
+impl Proj {
+    /// Uploads a matrix of file kind `kind` in its device form (a PTQ1_0 matrix is repacked to PQ2_0, see
+    /// `kquant::device_form`).
+    fn of(gpu: &Gpu, kind: WeightKind, bytes: &[u8]) -> Self {
+        let (kind, bytes) = crate::kquant::device_form(kind, bytes);
+        Self {
+            w: gpu.upload(&bytes),
+            kind,
+        }
+    }
+}
+
 /// The gated delta-net mixer of one linear layer on the device (spec S19-R090), with its persistent state.
 pub struct DeltaMixer {
     shape: LinearShape,
@@ -386,18 +398,9 @@ impl DeltaMixer {
             eps,
             gate,
             kernels,
-            qkv: Proj {
-                w: gpu.upload(w.qkv.bytes),
-                kind: w.qkv.kind,
-            },
-            zproj: Proj {
-                w: gpu.upload(w.gate.bytes),
-                kind: w.gate.kind,
-            },
-            out: Proj {
-                w: gpu.upload(w.out.bytes),
-                kind: w.out.kind,
-            },
+            qkv: Proj::of(gpu, w.qkv.kind, w.qkv.bytes),
+            zproj: Proj::of(gpu, w.gate.kind, w.gate.bytes),
+            out: Proj::of(gpu, w.out.kind, w.out.bytes),
             w_alpha: if w.alpha_beta_q.is_some() {
                 ops.buf_zero(4)?
             } else {
@@ -412,14 +415,8 @@ impl DeltaMixer {
             alpha_f32: w.alpha_f32,
             ab_q: w.alpha_beta_q.map(|ab| {
                 [
-                    Proj {
-                        w: gpu.upload(ab[0].bytes),
-                        kind: ab[0].kind,
-                    },
-                    Proj {
-                        w: gpu.upload(ab[1].bytes),
-                        kind: ab[1].kind,
-                    },
+                    Proj::of(gpu, ab[0].kind, ab[0].bytes),
+                    Proj::of(gpu, ab[1].kind, ab[1].bytes),
                 ]
             }),
             conv_w: ops.buf_f32(w.conv_w)?,

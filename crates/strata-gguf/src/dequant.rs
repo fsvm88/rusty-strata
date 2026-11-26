@@ -228,6 +228,26 @@ pub(crate) fn ptq1_0_trits(b: &[u8]) -> [i8; 128] {
     out
 }
 
+/// One PTQ1_0 block (28 bytes: 24 `qs`, 2 `qh`, the f16 scale) as one PQ2_0 block (34 bytes: the same scale, then 2-bit codes
+/// `trit + 1`), the same 128 weights. The trit order is the file format's (S01-R033, [`ptq1_0_trits`]). The device engines repack a
+/// PTQ1_0 matrix once at load so that it runs the 2-bit kernels (decoding five trits per byte costs more arithmetic than a
+/// weight read saves).
+///
+/// # Panics
+/// If `b` is not 28 bytes or `o` not 34.
+pub fn ptq1_0_block_as_pq2_0(b: &[u8], o: &mut [u8]) {
+    assert!(
+        b.len() == 28 && o.len() == 34,
+        "a PTQ1_0 block is 28 bytes and a PQ2_0 block 34"
+    );
+    o[0] = b[26];
+    o[1] = b[27];
+    o[2..].fill(0);
+    for (e, t) in ptq1_0_trits(b).iter().enumerate() {
+        o[2 + e / 4] |= ((*t + 1) as u8) << (2 * (e % 4));
+    }
+}
+
 fn ptq1_0(b: &[u8], y: &mut [f32]) {
     let d = rd_f16(b, 26);
     for (o, t) in y.iter_mut().zip(ptq1_0_trits(b)) {

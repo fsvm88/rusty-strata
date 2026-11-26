@@ -28,36 +28,14 @@ pub(crate) fn ptq1_repack_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("STRATA_PTQ1_REPACK").is_none_or(|v| v != "0"))
 }
 
-/// `PTQ1_0` blocks (28 bytes: 24 `qs`, 2 `qh`, the f16 scale) as `PQ2_0` blocks (34 bytes: the same scale, then 2-bit codes
-/// `trit + 1`), the same 128 weights per block. The trit order is the file format's (S01-R033): `qs` in stages of 16 and 8
-/// bytes (trit `n` of byte `m` is element `16 n + m`, then `80 + 8 n + m`), then `qh` (element `120 + 2 n + h`).
+/// `PTQ1_0` blocks (28 bytes) as `PQ2_0` blocks (34 bytes), the same 128 weights per block
+/// ([`strata_gguf::ptq1_0_block_as_pq2_0`]).
 fn repack_ptq1_0_as_pq2_0(data: &[u8]) -> Vec<u8> {
     use rayon::prelude::*;
-    let trit = |v: u8, n: usize| -> u8 {
-        let p3 = [1u32, 3, 9, 27, 81][n];
-        ((((u32::from(v) * p3) & 0xFF) * 3) >> 8) as u8 // t + 1, 0..=2
-    };
     let mut out = vec![0u8; data.len() / 28 * 34];
     out.par_chunks_mut(34)
         .zip(data.par_chunks(28))
-        .for_each(|(o, b)| {
-            o[0] = b[26];
-            o[1] = b[27];
-            let mut put = |e: usize, code: u8| o[2 + e / 4] |= code << (2 * (e % 4));
-            for n in 0..5 {
-                for (m, &v) in b[..16].iter().enumerate() {
-                    put(16 * n + m, trit(v, n));
-                }
-                for (m, &v) in b[16..24].iter().enumerate() {
-                    put(80 + 8 * n + m, trit(v, n));
-                }
-            }
-            for n in 0..4 {
-                for (h, &v) in b[24..26].iter().enumerate() {
-                    put(120 + 2 * n + h, trit(v, n));
-                }
-            }
-        });
+        .for_each(|(o, b)| strata_gguf::ptq1_0_block_as_pq2_0(b, o));
     out
 }
 

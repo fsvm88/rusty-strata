@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 pollster = "0.4.0"
+rayon = "1.10.0"
 strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
 tracing = "0.1"
@@ -16,7 +17,6 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulka
 
 [dev-dependencies]
 strata-reference = { path = "../strata-reference" }
-rayon = "1.10.0"
 serde_json = { version = "1.0.140", features = ["preserve_order"] }
 strata-template = { path = "../strata-template" }
 strata-testkit = { path = "../strata-testkit" }

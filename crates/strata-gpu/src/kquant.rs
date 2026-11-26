@@ -21,6 +21,11 @@ pub enum WeightKind {
     Q8_0,
     /// Q2_0: 18-byte blocks of 64 values (two 32-value sub-blocks), Q8_0 activations (`kq_q2_0.wgsl`).
     Q2_0,
+    /// PTQ1_0 (Ternary Bonsai): 28-byte blocks of 128 values (five trits per byte), Q8_0 activations (`kq_ptq1_0.wgsl`).
+    Ptq1_0,
+    /// PQ2_0 (Ternary Bonsai): two 34-byte blocks of 128 values modelled as one 68-byte block of 256, Q8_K activations like the
+    /// CPU's (`kq_pq2_0.wgsl`); widths that are not a multiple of 256 are refused.
+    Pq2_0,
     /// IQ4_NL: 18-byte blocks of 32 values, Q8_0 activations (`kq_iq4_nl.wgsl`).
     Iq4Nl,
     /// IQ2_S: 82-byte blocks of 256, Q8_K activations (S19-R025).
@@ -47,6 +52,26 @@ pub enum WeightKind {
     Q5K,
     /// Q6_K: 210-byte blocks of 256, Q8_K activations (S19-R027).
     Q6K,
+}
+
+/// The form a weight matrix takes on the device: a PTQ1_0 matrix is repacked to the PQ2_0 layout (its five-trits-per-byte decode costs
+/// several times a 2-bit kernel's arithmetic: RADV decode 2.9 against 11.3 tok/s on Bonsai 27B), every other kind keeps its file bytes.
+/// `STRATA_PTQ1_REPACK=0` keeps PTQ1_0 (the HIP engine's switch).
+pub(crate) fn device_form(
+    kind: WeightKind,
+    bytes: &[u8],
+) -> (WeightKind, std::borrow::Cow<'_, [u8]>) {
+    use rayon::prelude::*;
+    if kind != WeightKind::Ptq1_0
+        || std::env::var_os("STRATA_PTQ1_REPACK").is_some_and(|v| v == "0")
+    {
+        return (kind, std::borrow::Cow::Borrowed(bytes));
+    }
+    let mut out = vec![0u8; bytes.len() / 28 * 34];
+    out.par_chunks_mut(34)
+        .zip(bytes.par_chunks(28))
+        .for_each(|(o, b)| strata_gguf::ptq1_0_block_as_pq2_0(b, o));
+    (WeightKind::Pq2_0, std::borrow::Cow::Owned(out))
 }
 
 /// The activation quantisation a weight kind consumes (S19-R021).
@@ -123,10 +148,12 @@ macro_rules! meta {
     };
 }
 
-static META: [Meta; 16] = [
+static META: [Meta; 18] = [
     meta!(F32, 1, 4, F32, F32, &[], NO_PIPE),
     meta!(Q8_0, 32, 34, Q8_0, Q8_0, &[], NO_PIPE),
     meta!(Q2_0, 64, 18, Q2_0, Q8_0, &[], 0),
+    meta!(Ptq1_0, 128, 28, Ptq1_0, Q8_0, &[], 14),
+    meta!(Pq2_0, 256, 68, Pq2_0, Q8K, &[], 15),
     meta!(Iq4Nl, 32, 18, Iq4Nl, Q8_0, &[(6, Table::KValues)], 1),
     meta!(Iq2S, 256, 82, Iq2S, Q8K, &[(6, Table::Iq2sGrid)], 2),
     meta!(
@@ -175,9 +202,11 @@ impl WeightKind {
     }
 
     /// Every integer kind with a device kernel, Q8_0 included (F32 is not an integer kind and is not listed).
-    pub const ALL: [WeightKind; 15] = [
+    pub const ALL: [WeightKind; 17] = [
         Self::Q8_0,
         Self::Q2_0,
+        Self::Ptq1_0,
+        Self::Pq2_0,
         Self::Iq4Nl,
         Self::Iq2S,
         Self::Iq2Xxs,
@@ -327,7 +356,7 @@ pub(crate) struct KPipes {
     pub swiglu_q8k: wgpu::ComputePipeline,
     /// One entry per pipelined kind, indexed by [`Meta::pipe`] (Q2_0, IQ4_NL, IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS,
     /// IQ3_S, IQ1_M, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K). Q8_0 and F32 have their own kernels.
-    pipes: [wgpu::ComputePipeline; 14],
+    pipes: [wgpu::ComputePipeline; 16],
     /// The tiled (chunk) siblings of the fourteen matvec pipelines (S19-R107).
     pub t: KTiled,
 }
@@ -344,7 +373,7 @@ impl KPipes {
 /// The tiled (chunk) matvec pipelines of the fourteen K kinds (S19-R107).
 #[derive(Clone)]
 pub(crate) struct KTiled {
-    pipes: [wgpu::ComputePipeline; 14],
+    pipes: [wgpu::ComputePipeline; 16],
 }
 
 impl KTiled {
@@ -369,6 +398,8 @@ impl KTiled {
                 mk("matvec_t_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
                 mk("matvec_t_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
                 mk("matvec_t_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+                mk("matvec_t_ptq1_0", include_str!("shaders/kq_ptq1_0.wgsl")),
+                mk("matvec_t_pq2_0", include_str!("shaders/kq_pq2_0.wgsl")),
             ],
         }
     }
@@ -413,6 +444,8 @@ impl KPipes {
                 mk("matvec_q4_k", include_str!("shaders/kq_q4_k.wgsl")),
                 mk("matvec_q5_k", include_str!("shaders/kq_q5_k.wgsl")),
                 mk("matvec_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
+                mk("matvec_ptq1_0", include_str!("shaders/kq_ptq1_0.wgsl")),
+                mk("matvec_pq2_0", include_str!("shaders/kq_pq2_0.wgsl")),
             ],
             t: KTiled::new(gpu),
         }
@@ -542,12 +575,24 @@ mod tests {
         use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0};
         for kind in WeightKind::ALL {
             let t = kind.ggml();
-            assert_eq!(kind.block(), t.block_elems(), "{kind:?} block size");
-            assert_eq!(kind.block_bytes(), t.block_bytes(), "{kind:?} block bytes");
+            // the device models two PQ2_0 blocks as one (the unit of the Q8_K activation the CPU reads for it)
+            let blocks = if kind == WeightKind::Pq2_0 { 2 } else { 1 };
+            assert_eq!(
+                kind.block(),
+                blocks * t.block_elems(),
+                "{kind:?} block size"
+            );
+            assert_eq!(
+                kind.block_bytes(),
+                blocks * t.block_bytes(),
+                "{kind:?} block bytes"
+            );
             let is_q8k = kind.act() == ActKind::Q8K;
             assert_eq!(is_q8k, has_kernel(t), "{kind:?} Q8_K activation rule");
             let is_q80 = kind.act() == ActKind::Q8_0;
-            if kind != WeightKind::Q8_0 {
+            // PQ2_0 has both CPU kernels (Q8_0 for rows that are not a multiple of 256); the device keeps the Q8_K one and
+            // refuses the other widths (`check_cols` with its 256-value block)
+            if kind != WeightKind::Q8_0 && kind != WeightKind::Pq2_0 {
                 assert_eq!(is_q80, has_kernel_q8_0(t), "{kind:?} Q8_0 activation rule");
             }
         }
@@ -561,6 +606,12 @@ mod tests {
         assert!(WeightKind::Q4K.check_cols(128, "w").is_err());
         assert!(WeightKind::Iq4Nl.check_cols(96, "w").is_ok());
         assert!(WeightKind::Iq4Nl.check_cols(0, "w").is_err());
+        assert!(WeightKind::Pq2_0.check_cols(5120, "w").is_ok());
+        assert!(
+            WeightKind::Pq2_0.check_cols(128, "w").is_err(),
+            "the device PQ2_0 unit is 256 values"
+        );
+        assert!(WeightKind::Ptq1_0.check_cols(128, "w").is_ok());
     }
 }
 
@@ -577,7 +628,7 @@ mod meta_tests {
         assert_eq!(WeightKind::Q8_0.meta().pipe, NO_PIPE);
         for kind in WeightKind::ALL {
             if kind != WeightKind::Q8_0 {
-                assert!(kind.meta().pipe < 14, "{kind:?}");
+                assert!(kind.meta().pipe < 16, "{kind:?}");
             }
             assert_eq!(kind.block_bytes(), kind.meta().bytes);
             assert_eq!(kind.ggml(), kind.meta().ggml);

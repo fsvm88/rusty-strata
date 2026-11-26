@@ -38,6 +38,8 @@ fn kind_name(c: &Cfg35, il: usize) -> &'static str {
 fn configs() -> Vec<(&'static str, Cfg35)> {
     vec![
         ("A", Cfg35::base(41, Kinds4::a(), GgmlType::Bf16)),
+        // F32 ssm_alpha and ssm_beta (Ternary Bonsai): the plain f32 dot, the input unrounded
+        ("C f32 alpha", Cfg35::base(47, Kinds4::a(), GgmlType::F32)),
         (
             "B",
             Cfg35 {
@@ -204,30 +206,24 @@ fn layer35_refuses_16_bit_or_quantised_routers_and_names_the_tensor() {
 
 // covers S19-R098
 #[test]
-fn layer35_refuses_f32_ssm_alpha_f16_projections_and_out_of_range_arguments() {
-    let Some(gpu) =
-        gpu_or_skip("layer35_refuses_f32_ssm_alpha_f16_projections_and_out_of_range_arguments")
+fn layer35_refuses_f16_projections_and_out_of_range_arguments() {
+    let Some(gpu) = gpu_or_skip("layer35_refuses_f16_projections_and_out_of_range_arguments")
     else {
         return;
     };
     let ops = Ops::new(&gpu);
-    // F32 ssm_alpha (and beta): the device's dense matvec takes BF16 or F16 (layer 0 is linear)
+    // F32 ssm_alpha (and beta) load: the exact values are multiplied densely, the input unrounded (Ternary Bonsai stores them F32;
+    // the parity of the whole layer is `layer35_matches_engine_per_token_and_chained`, configuration C)
     let c = Cfg35 {
         half: GgmlType::F32,
         ..Cfg35::base(53, Kinds4::a(), GgmlType::Bf16)
     };
     let set = set_of(&c);
     let model = Qwen35Moe::load(&set).expect("engine load (F32 alpha)");
-    match load_layer35(&ops, &set, &model, 0, MAX_CTX) {
-        Err(Layer4Error::Unsupported(m)) => {
-            assert!(
-                m.contains("blk.0.ssm_alpha.weight"),
-                "names the tensor: {m}"
-            );
-            assert!(m.contains("F32"), "names the type: {m}");
-        }
-        other => panic!("F32 ssm_alpha must be refused, got {:?}", other.map(|_| ())),
-    }
+    assert!(
+        load_layer35(&ops, &set, &model, 0, MAX_CTX).is_ok(),
+        "F32 ssm_alpha and ssm_beta must load"
+    );
     // an F16 mixer projection: no integer kernel for it (layer 0's attn_qkv)
     let c = Cfg35 {
         proj_type: Some(GgmlType::F16),

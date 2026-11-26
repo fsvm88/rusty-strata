@@ -147,6 +147,18 @@ struct Proj {
     kind: WeightKind,
 }
 
+impl Proj {
+    /// Uploads a matrix of file kind `kind` in its device form (a PTQ1_0 matrix is repacked to PQ2_0, see
+    /// `kquant::device_form`).
+    fn of(gpu: &Gpu, kind: WeightKind, bytes: &[u8]) -> Self {
+        let (kind, bytes) = crate::kquant::device_form(kind, bytes);
+        Self {
+            w: gpu.upload(&bytes),
+            kind,
+        }
+    }
+}
+
 /// The gated full-attention mixer of one layer on the device (spec S19-R091), with its KV cache.
 pub struct GatedAttention {
     shape: GattnShape,
@@ -290,22 +302,10 @@ impl GatedAttention {
             shape,
             sections,
             kernels,
-            q: Proj {
-                w: gpu.upload(w.q.bytes),
-                kind: w.q.kind,
-            },
-            k: Proj {
-                w: gpu.upload(w.k.bytes),
-                kind: w.k.kind,
-            },
-            v: Proj {
-                w: gpu.upload(w.v.bytes),
-                kind: w.v.kind,
-            },
-            o: Proj {
-                w: gpu.upload(w.o.bytes),
-                kind: w.o.kind,
-            },
+            q: Proj::of(gpu, w.q.kind, w.q.bytes),
+            k: Proj::of(gpu, w.k.kind, w.k.bytes),
+            v: Proj::of(gpu, w.v.kind, w.v.bytes),
+            o: Proj::of(gpu, w.o.kind, w.o.bytes),
             q_norm: ops.buf_f32(w.q_norm)?,
             k_norm: ops.buf_f32(w.k_norm)?,
             kc: ops.buf_zero(cache_bytes)?,

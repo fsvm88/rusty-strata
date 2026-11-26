@@ -19,6 +19,7 @@
 
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
+use crate::kquant::device_form;
 use crate::kquant::{ActKind, WeightKind};
 use crate::layer::check_len;
 use crate::moe_layer::check_kind;
@@ -255,10 +256,29 @@ impl MoeBlock {
         shape.validate()?;
         check_weights(&shape, &kinds, w)?;
         let gpu = ops.gpu();
+        // a PTQ1_0 stack runs as PQ2_0 (repacked once here, see `kquant::device_form`)
+        let (kg, bg) = device_form(kinds.gate, w.gate);
+        let (ku, bu) = device_form(kinds.up, w.up);
+        let (kd, bd) = device_form(kinds.down, w.down);
+        let shared_forms = w.shared.as_ref().map(|sh| {
+            (
+                device_form(kinds.sh_gate, sh.gate),
+                device_form(kinds.sh_up, sh.up),
+                device_form(kinds.sh_down, sh.down),
+            )
+        });
+        let kinds = MoeBlockKinds {
+            gate: kg,
+            up: ku,
+            down: kd,
+            sh_gate: shared_forms.as_ref().map_or(kinds.sh_gate, |f| f.0.0),
+            sh_up: shared_forms.as_ref().map_or(kinds.sh_up, |f| f.1.0),
+            sh_down: shared_forms.as_ref().map_or(kinds.sh_down, |f| f.2.0),
+        };
         for (name, bytes) in [
-            ("gate stack", w.gate),
-            ("up stack", w.up),
-            ("down stack", w.down),
+            ("gate stack", &bg[..]),
+            ("up stack", &bu[..]),
+            ("down stack", &bd[..]),
         ] {
             if bytes.len() as u64 > gpu.max_storage_binding() {
                 return Err(GpuError::Shape(format!(
@@ -276,15 +296,19 @@ impl MoeBlock {
             shape,
             kinds,
             router: gpu.upload(w.router),
-            wgate: gpu.upload(w.gate),
-            wup: gpu.upload(w.up),
-            wdown: gpu.upload(w.down),
-            shared: w.shared.map(|sh| SharedDev {
-                gate_inp: gpu.upload(&f32_bytes(sh.gate_inp)),
-                gate: gpu.upload(sh.gate),
-                up: gpu.upload(sh.up),
-                down: gpu.upload(sh.down),
-            }),
+            wgate: gpu.upload(&bg),
+            wup: gpu.upload(&bu),
+            wdown: gpu.upload(&bd),
+            shared: w
+                .shared
+                .as_ref()
+                .zip(shared_forms.as_ref())
+                .map(|(sh, f)| SharedDev {
+                    gate_inp: gpu.upload(&f32_bytes(sh.gate_inp)),
+                    gate: gpu.upload(&f.0.1),
+                    up: gpu.upload(&f.1.1),
+                    down: gpu.upload(&f.2.1),
+                }),
             ids: gpu.buffer(k * 4, usage)?,
             wts: gpu.buffer(k * 4, usage)?,
             hd: None,
