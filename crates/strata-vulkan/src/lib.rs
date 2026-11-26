@@ -9,7 +9,7 @@ use std::ffi::CStr;
 use ash::{khr, vk};
 
 pub mod engine;
-pub use engine::{CHUNK, VkBonsai};
+pub use engine::{CHUNK, VkBonsai, WINDOW_MAX};
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 

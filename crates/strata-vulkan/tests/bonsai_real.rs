@@ -132,3 +132,42 @@ fn the_state_moves_between_the_cpu_and_the_vulkan_engine() {
     );
     assert_eq!(argmax(&got_cpu), argmax(&want));
 }
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn a_window_returns_the_logits_of_every_row() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 256).expect("vulkan load");
+    let prompt = [760u32, 6511, 314, 9338];
+    let win = [369u32, 11, 220, 2192, 4521];
+    eng.prefill(&prompt).expect("prefill");
+    let rows = eng.window(&win).expect("window");
+    let n = eng.vocab();
+    assert_eq!(rows.len(), win.len() * n);
+    assert_eq!(eng.positions(), prompt.len() + win.len());
+    eng.reset().expect("reset");
+    eng.prefill(&prompt).expect("prefill");
+    for (i, &t) in win.iter().enumerate() {
+        let one = eng.forward(t).expect("forward");
+        let row = &rows[i * n..(i + 1) * n];
+        eprintln!("row {i}: worst relative {:e}", rel(row, &one));
+        assert_eq!(argmax(row), argmax(&one), "row {i}");
+    }
+}
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn a_rollback_returns_to_the_marked_state() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 256).expect("vulkan load");
+    let prompt = [760u32, 6511, 314, 9338];
+    eng.prefill(&prompt).expect("prefill");
+    eng.mark().expect("mark");
+    let want = eng.forward(369).expect("forward");
+    eng.window(&[11, 220, 2192]).expect("window");
+    assert_eq!(eng.positions(), prompt.len() + 4);
+    assert_eq!(eng.rollback().expect("rollback"), prompt.len());
+    let got = eng.forward(369).expect("forward again");
+    eprintln!("after rollback: worst relative {:e}", rel(&got, &want));
+    assert!(rel(&got, &want) < 1e-6, "the state must come back exactly");
+}

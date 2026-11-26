@@ -20,6 +20,9 @@ use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shade
 /// The most tokens one recorded chunk carries (the scratch is sized for it).
 pub const CHUNK: usize = 256;
 
+/// The most rows [`VkBonsai::window`] returns logits for (the logits scratch holds this many vocabularies).
+pub const WINDOW_MAX: usize = 8;
+
 fn err(s: impl Into<String>) -> VkError {
     VkError(s.into())
 }
@@ -56,6 +59,9 @@ enum Mixer {
         norm: Buffer,
         hist: Buffer,
         state: Buffer,
+        /// The rollback point of `hist` and `state` ([`VkBonsai::mark`]).
+        hist_mark: Buffer,
+        state_mark: Buffer,
     },
     Attn {
         q: Mat,
@@ -153,6 +159,8 @@ pub struct VkBonsai<'a> {
     rope_sections: Option<Sections>,
     max_ctx: usize,
     pos: usize,
+    /// The position of the last [`VkBonsai::mark`], if one was taken.
+    mark_pos: std::cell::Cell<Option<usize>>,
     model_id: String,
 }
 
@@ -374,6 +382,8 @@ impl<'a> VkBonsai<'a> {
                     norm: f32b(&t("ssm_norm.weight"), hp.linear.head_dim)?,
                     hist: zero(4 * ((hp.linear.conv_kernel - 1) * cd) as u64)?,
                     state: zero(4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64)?,
+                    hist_mark: zero(4 * ((hp.linear.conv_kernel - 1) * cd) as u64)?,
+                    state_mark: zero(4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64)?,
                 }
             };
             layers.push(Layer {
@@ -430,8 +440,8 @@ impl<'a> VkBonsai<'a> {
             og: vk.buffer(4 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
             cs: vk.host_buffer_mapped(4 * t * hp.n_rot as u64)?,
             hin: vk.host_buffer_mapped(4 * t * e as u64)?,
-            logits: vk.buffer(4 * hp.n_vocab as u64)?,
-            hout: vk.host_buffer_mapped(4 * hp.n_vocab as u64)?,
+            logits: vk.buffer(4 * (WINDOW_MAX * hp.n_vocab) as u64)?,
+            hout: vk.host_buffer_mapped(4 * (WINDOW_MAX * hp.n_vocab) as u64)?,
         };
         let rope_sections = model.rope_sections();
         Ok(Self {
@@ -447,6 +457,7 @@ impl<'a> VkBonsai<'a> {
             rope_sections,
             max_ctx,
             pos: 0,
+            mark_pos: std::cell::Cell::new(None),
             model_id: set.model_id().to_string(),
         })
     }
@@ -644,9 +655,76 @@ impl<'a> VkBonsai<'a> {
         let mut last = Vec::new();
         let n_chunks = tokens.len().div_ceil(CHUNK);
         for (ci, chunk) in tokens.chunks(CHUNK).enumerate() {
-            last = self.run_chunk(chunk, ci + 1 == n_chunks)?;
+            last = self.run_chunk(chunk, usize::from(ci + 1 == n_chunks))?;
         }
         Ok(last)
+    }
+
+    /// A verify window: feeds `tokens` (at most [`WINDOW_MAX`]) as one chunk and returns the logits after every token, row after row. The
+    /// weights are read once for the whole window, so it costs little more than one decode step.
+    ///
+    /// # Errors
+    /// As [`VkBonsai::prefill`]; also for an empty or longer window.
+    pub fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        if tokens.is_empty() || tokens.len() > WINDOW_MAX {
+            return Err(err(format!(
+                "a window holds 1..={WINDOW_MAX} tokens, not {}",
+                tokens.len()
+            )));
+        }
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err(err("the window leaves the cache"));
+        }
+        self.run_chunk(tokens, tokens.len())
+    }
+
+    /// Takes a device-side rollback point: the delta layers' conv history and recurrent state are copied device to device (no host
+    /// transfer) and the position is remembered; the KV cells need nothing, since [`VkBonsai::rollback`] only moves the position back
+    /// and the cells past it are dead.
+    ///
+    /// # Errors
+    /// [`VkError`] when the copy fails.
+    pub fn mark(&self) -> Result<(), VkError> {
+        self.copy_delta(true)?;
+        self.mark_pos.set(Some(self.pos));
+        Ok(())
+    }
+
+    /// Returns to the last [`VkBonsai::mark`]; returns the position it restored.
+    ///
+    /// # Errors
+    /// [`VkError`] when no point was taken or the copy fails.
+    pub fn rollback(&mut self) -> Result<usize, VkError> {
+        let Some(p) = self.mark_pos.get() else {
+            return Err(err("no rollback point was taken"));
+        };
+        self.copy_delta(false)?;
+        self.pos = p;
+        Ok(p)
+    }
+
+    fn copy_delta(&self, to_mark: bool) -> Result<(), VkError> {
+        let mut rec = self.vk.record()?;
+        for l in &self.layers {
+            if let Mixer::Delta {
+                hist,
+                state,
+                hist_mark,
+                state_mark,
+                ..
+            } = &l.mixer
+            {
+                for (live, mark) in [(hist, hist_mark), (state, state_mark)] {
+                    let (src, dst) = if to_mark { (live, mark) } else { (mark, live) };
+                    self.vk
+                        .copy_range(&mut rec, Bind::all(src), Bind::all(dst), live.size());
+                }
+            }
+        }
+        self.vk.barrier(&mut rec);
+        let done = self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec));
+        self.vk.free_recorder(rec);
+        done
     }
 
     /// One token (the same path with a chunk of one).
@@ -657,7 +735,7 @@ impl<'a> VkBonsai<'a> {
         self.prefill(&[token])
     }
 
-    fn run_chunk(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
+    fn run_chunk(&mut self, tokens: &[u32], head_rows: usize) -> Result<Vec<f32>, VkError> {
         let hp = self.model.hp.clone();
         let (e, t, pos0) = (hp.n_embd, tokens.len(), self.pos);
         let mut hin = Vec::with_capacity(t * e * 4);
@@ -682,15 +760,15 @@ impl<'a> VkBonsai<'a> {
         }
         self.sc.cs.write(0, &cs)?;
         let mut rec = self.vk.record()?;
-        let r = self.record(&mut rec, t, pos0, want_logits);
+        let r = self.record(&mut rec, t, pos0, head_rows);
         let done = r
             .and_then(|()| self.vk.finish(&rec))
             .and_then(|()| self.vk.submit(&rec));
         self.vk.free_recorder(rec);
         done?;
         self.pos += t;
-        if want_logits {
-            let b = self.sc.hout.read(0, 4 * hp.n_vocab)?;
+        if head_rows > 0 {
+            let b = self.sc.hout.read(0, 4 * head_rows * hp.n_vocab)?;
             return Ok(b
                 .as_chunks::<4>()
                 .0
@@ -848,7 +926,7 @@ impl<'a> VkBonsai<'a> {
         rec: &mut Recorder,
         t: usize,
         pos0: usize,
-        want_logits: bool,
+        head_rows: usize,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let (e, sc) = (hp.n_embd, &self.sc);
@@ -875,6 +953,7 @@ impl<'a> VkBonsai<'a> {
                     norm,
                     hist,
                     state,
+                    ..
                 } => {
                     let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
                     self.project(rec, s_norm, &sc.cur, qkv, &sc.qkv_rows, t)?;
@@ -1122,24 +1201,28 @@ impl<'a> VkBonsai<'a> {
             self.project(rec, s_ffn, &sc.act, &l.down, &sc.ffn, t)?;
             self.add(rec, &sc.ffn, &sc.h, &sc.res, t * e)?;
         }
-        if want_logits {
-            let last = Bind::range(&sc.res, 4 * ((t - 1) * e) as u64, 4 * e as u64);
-            self.rmsnorm(rec, last, &self.out_norm, &sc.cur, e, 1)?;
+        if head_rows > 0 {
+            let n = head_rows;
+            let tail = Bind::range(&sc.res, 4 * ((t - n) * e) as u64, 4 * (n * e) as u64);
+            self.rmsnorm(rec, tail, &self.out_norm, &sc.cur, e, n)?;
             let hs = &self.head_site;
-            self.hadamard(rec, hs, &sc.cur, &sc.xh, 1)?;
+            self.hadamard(rec, hs, &sc.cur, &sc.xh, n)?;
+            if n > 1 {
+                self.to_f16(rec, Bind::all(&sc.xh), &sc.xq, n * hs.width)?;
+            }
             self.gemm(
                 rec,
                 &self.head,
                 Bind::all(&sc.xq),
                 Bind::all(&sc.xh),
                 Bind::all(&sc.logits),
-                1,
+                n,
             )?;
             self.vk.copy_range(
                 rec,
                 Bind::all(&sc.logits),
                 Bind::all(sc.hout.buffer()),
-                4 * self.model.hp.n_vocab as u64,
+                4 * (n * self.model.hp.n_vocab) as u64,
             );
             self.vk.barrier(rec);
         }

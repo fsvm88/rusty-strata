@@ -41,6 +41,8 @@ struct Live {
     eng: VkBonsai<'static>,
     history: Vec<u32>,
     failed: bool,
+    /// The history length at the last device rollback point ([`DeviceSeq::device_mark`]).
+    mark_len: std::cell::Cell<usize>,
 }
 
 /// A model on the Vulkan device behind the server's `Engine` trait.
@@ -139,6 +141,7 @@ impl VulkanBackedEngine {
             eng,
             history: Vec::new(),
             failed: false,
+            mark_len: std::cell::Cell::new(0),
         })
     }
 
@@ -352,6 +355,44 @@ impl DeviceSeq for VkSeq<'_> {
 
     fn prefill_piece(&self) -> usize {
         strata_vulkan::CHUNK
+    }
+
+    /// A verify window: the weights are read once for the whole window (`VkBonsai::window`), in pieces of at most
+    /// `WINDOW_MAX` tokens.
+    fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        if self.live.failed {
+            return Err(VkError("an earlier step failed; reset the sequence".into()));
+        }
+        let mut rows = Vec::with_capacity(tokens.len() * self.live.eng.vocab());
+        for piece in tokens.chunks(strata_vulkan::WINDOW_MAX) {
+            match self.live.eng.window(piece) {
+                Ok(r) => {
+                    self.live.history.extend_from_slice(piece);
+                    rows.extend(r);
+                }
+                Err(e) => {
+                    self.live.failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// A device-side rollback point: the recurrent state copied device to device (no host transfer).
+    fn device_mark(&self) -> bool {
+        if self.live.eng.mark().is_ok() {
+            self.live.mark_len.set(self.live.history.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn device_rollback(&mut self) -> Result<(), VkError> {
+        self.live.eng.rollback()?;
+        self.live.history.truncate(self.live.mark_len.get());
+        Ok(())
     }
 
     fn reset(&mut self) {
