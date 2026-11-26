@@ -11,5 +11,8 @@ build = "build.rs"
 [dependencies]
 ash = "0.38"
 
+[dev-dependencies]
+strata-gguf = { path = "../strata-gguf" }
+
 [lints]
 workspace = true

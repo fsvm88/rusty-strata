@@ -47,7 +47,7 @@ fn the_matrix_cores_reach_a_useful_rate_from_glsl() {
                 &pc,
                 [n / 64, m / 64, 1],
                 2,
-                0x3C00_3C00,
+                Some(0x3C00_3C00),
             )
             .expect("warm");
         let iters = 10;
@@ -58,7 +58,7 @@ fn the_matrix_cores_reach_a_useful_rate_from_glsl() {
                 &pc,
                 [n / 64, m / 64, 1],
                 iters,
-                0x3C00_3C00,
+                Some(0x3C00_3C00),
             )
             .expect("run");
         let flops = 2.0 * f64::from(m) * f64::from(n) * f64::from(k) * f64::from(iters);

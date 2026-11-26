@@ -1,6 +1,6 @@
 # 0047: A native Vulkan backend for the Ternary Bonsai path
 
-Date:. Status: stage 1 built (runtime and a matrix-core probe); the engine is not started.
+Date:. Status: stages 1 and 2 built (the runtime, and the prompt GEMM of the 2-bit weights at 61-70 TFLOP/s); the kernel set and the engine are not started.
 
 ## Context
 
@@ -12,6 +12,7 @@ A new crate `strata-vulkan`: the Vulkan API through `ash` (the version wgpu-hal 
 
 1. **Runtime and probe (built).** Instance, device (compute queue; the features the kernels need: 16- and 8-bit storage, float16 and int8 arithmetic, the Vulkan memory model, subgroup size control, integer dot product, push descriptors), device-local buffers, compute pipelines with push descriptors and a required subgroup size, timestamps; `coop_shapes()` reports the device's cooperative-matrix configurations. Findings on the RX 9070 XT (RADV): f16 x f16 -> f32 and f16 -> f16, bf16 and fp8 inputs, and **int8 (signed and unsigned) x int8 -> int32 saturating or not, all 16x16x16**, subgroup sizes 32 and 64. A deliberately naive GLSL kernel (global-memory `coopMatLoad`, 64x64 workgroup tile, no shared memory) reaches **37 TFLOP/s f16** at 4096^3 and 22 at the 4096 x 17408 x 5120 shape (`tests/coopmat_bench.rs`, hand-run). The Bonsai prompt costs about 54 GFLOP per token, so 37 TFLOP/s is about 690 tok/s before any tuning and the int8 form should do better.
 2. **Prompt GEMM kernels.** The 2-bit Bonsai matrices (the `Pq2x` form of ADR 0046 item 9, or an int8-tile form of it) as the A operand dequantised in shared memory, activations as f16 or Q8 tiles, int32/f32 accumulation with the per-group scales applied per tile; shared-memory tiling and double buffering; checked against the CPU kernels on identical quants.
+   **Stage 2 built:** `gemm_pq2x_f16.comp` (`tests/gemm_pq2x.rs`): `Y[t][r] = sum_k X[t][k] (f16) * W[r][k]` with `W` in the shared aligned layout (`strata_gguf::pq2x`, moved out of the wgpu loaders so both engines use one definition): a 64 x 64 tile per workgroup of 4 subgroups, each k step of 64 dequantises the weight tile into shared memory as f16 (exact), activation tiles load straight from global memory into the cooperative-matrix operand, f32 accumulation. Correct against a CPU reference on the unpacked weights and the f16 activations (relative error 1e-6, three shapes). Rate on the 27B model's layer shapes (hand-run `the_pq2x_gemm_rate`): 256 x 17408 x 5120 **61.5 TFLOP/s**, 256 x 5120 x 17408 64.1, 512 tokens 68.6 / 70.2, with plain single-buffered shared-memory tiling: the GEMMs alone are about 1,200 tok/s of prefill at 27B x 2 flops a token, so the stage-2 criterion (about 400 tok/s) is met with room for the rest of the prompt path. Not yet done in the kernel: int8 tiles (the device also exposes them), double buffering, bigger tiles.
 3. **The kernel set and the engine.** GLSL ports of what the wgpu engine runs per token (RMS norm, Hadamard, activation quantisation, the 2-bit matvec, the cell-split attention, rope, the delta-net conv, gates and recurrence, the head), the GGUF loader and weight upload, the sequence engine (`Hybrid35Engine`'s role: embedding and the sampler on the host, everything else on the device, a cached command buffer per token), the chunked prompt path on the GEMM kernels, slot save and restore, `--device vulkan` in the CLI and server with the refusal list of S19-R073.
 4. **Parity and tuning**: against the CPU engine on the real files (teacher forced, as `bonsai_real_gpu`), against the fork's Vulkan backend on speed, then the decode kernels (subgroup operations and the int8 dot product).
 
@@ -27,4 +28,4 @@ A driver where `VK_KHR_cooperative_matrix` is absent (the crate then reports no 
 
 ## Not done
 
-Everything after stage 1.
+Everything after stage 2: the kernel set (norms, Hadamard, quantisation, the decode matvec, attention, the delta net, rope), the loader, the engine, the CLI and server wiring, parity and speed against the fork.

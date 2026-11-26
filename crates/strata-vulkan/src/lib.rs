@@ -308,6 +308,141 @@ impl Vulkan {
         })
     }
 
+    /// Copies `data` into the device-local buffer `dst` (at offset 0) through a host-visible staging buffer; waits for the copy.
+    ///
+    /// # Errors
+    /// [`VkError`] when `data` is larger than the buffer or an API call fails.
+    pub fn upload(&self, dst: &Buffer, data: &[u8]) -> Result<(), VkError> {
+        if data.len() as u64 > dst.size {
+            return Err(VkError(format!(
+                "{} bytes into a buffer of {}",
+                data.len(),
+                dst.size
+            )));
+        }
+        let stage = self.host_buffer(data.len() as u64)?;
+        // SAFETY: the staging memory is host-visible and coherent, mapped for its whole size, and `data` fits it.
+        unsafe {
+            let ptr = self
+                .device
+                .map_memory(stage.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                .map_err(|e| vk_err("map_memory", e))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+            self.device.unmap_memory(stage.mem);
+        }
+        let r = self.copy(&stage, dst, data.len() as u64);
+        self.free_buffer(stage);
+        r
+    }
+
+    /// Reads `size` bytes from the start of the device-local buffer `src` through a host-visible staging buffer.
+    ///
+    /// # Errors
+    /// [`VkError`] when `size` is larger than the buffer or an API call fails.
+    pub fn download(&self, src: &Buffer, size: u64) -> Result<Vec<u8>, VkError> {
+        if size > src.size {
+            return Err(VkError(format!(
+                "{size} bytes from a buffer of {}",
+                src.size
+            )));
+        }
+        let stage = self.host_buffer(size)?;
+        let r = self.copy(src, &stage, size);
+        let out = r.and_then(|()| {
+            // SAFETY: the copy finished (waited for); the staging memory is host-visible and coherent and holds `size` bytes.
+            unsafe {
+                let ptr = self
+                    .device
+                    .map_memory(stage.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .map_err(|e| vk_err("map_memory", e))?;
+                let mut v = vec![0u8; size as usize];
+                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), v.as_mut_ptr(), size as usize);
+                self.device.unmap_memory(stage.mem);
+                Ok(v)
+            }
+        });
+        self.free_buffer(stage);
+        out
+    }
+
+    /// A host-visible, host-coherent buffer (the staging side of [`Vulkan::upload`] and [`Vulkan::download`]).
+    fn host_buffer(&self, size: u64) -> Result<Buffer, VkError> {
+        let bci = vk::BufferCreateInfo::default()
+            .size(size.max(4))
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: a live device and a valid create info.
+        let raw = unsafe { self.device.create_buffer(&bci, None) }
+            .map_err(|e| vk_err("create_buffer", e))?;
+        // SAFETY: `raw` was just created on this device.
+        let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let Some(ty) = self.memory_type(req.memory_type_bits, want) else {
+            // SAFETY: the buffer is unused.
+            unsafe { self.device.destroy_buffer(raw, None) };
+            return Err(VkError("no host-visible memory type".into()));
+        };
+        let ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty);
+        // SAFETY: a live device and a valid allocate info.
+        let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: the buffer is unused.
+                unsafe { self.device.destroy_buffer(raw, None) };
+                return Err(vk_err("allocate_memory", e));
+            }
+        };
+        // SAFETY: the memory was sized and typed from the buffer's requirements.
+        unsafe { self.device.bind_buffer_memory(raw, mem, 0) }
+            .map_err(|e| vk_err("bind_buffer_memory", e))?;
+        Ok(Buffer {
+            raw,
+            mem,
+            size: size.max(4),
+        })
+    }
+
+    /// Copies `size` bytes between two buffers and waits.
+    fn copy(&self, src: &Buffer, dst: &Buffer, size: u64) -> Result<(), VkError> {
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: a live device and pool.
+        let cb = unsafe { self.device.allocate_command_buffers(&cbai) }
+            .map_err(|e| vk_err("allocate_command_buffers", e))?[0];
+        let region = [vk::BufferCopy::default().size(size)];
+        let bi = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let cbs = [cb];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        // SAFETY: the command buffer is recorded once with live buffers that outlive its execution, which is waited for before returning.
+        let r = unsafe {
+            self.device
+                .begin_command_buffer(cb, &bi)
+                .and_then(|()| {
+                    self.device.cmd_copy_buffer(cb, src.raw, dst.raw, &region);
+                    self.device.end_command_buffer(cb)
+                })
+                .and_then(|()| {
+                    let fence = self
+                        .device
+                        .create_fence(&vk::FenceCreateInfo::default(), None)?;
+                    let r = self
+                        .device
+                        .queue_submit(self.queue, &submit, fence)
+                        .and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX));
+                    self.device.destroy_fence(fence, None);
+                    r
+                })
+        };
+        // SAFETY: the submission finished (or never started).
+        unsafe { self.device.free_command_buffers(self.pool, &cbs) };
+        r.map_err(|e| vk_err("copy", e))
+    }
+
     /// A compute pipeline from `spirv` (entry `main`) with `n_buffers` storage buffers at set 0 and `push_bytes` bytes of push constants,
     /// requiring a full subgroup of `subgroup` lanes when given.
     ///
@@ -390,7 +525,8 @@ impl Vulkan {
     }
 
     /// Runs `iters` dispatches of `pipeline` over `buffers` with push constants `push` and the grid `groups`, returning the GPU time of
-    /// the whole run in nanoseconds (timestamp queries around it). The buffers are filled with the 32-bit pattern `fill` first.
+    /// the whole run in nanoseconds (timestamp queries around it). With `fill`, the buffers are filled with that 32-bit pattern first (a
+    /// throughput probe with no real data); `None` leaves their contents.
     ///
     /// # Errors
     /// [`VkError`] when recording, submitting or the wait fails.
@@ -401,7 +537,7 @@ impl Vulkan {
         push: &[u8],
         groups: [u32; 3],
         iters: u32,
-        fill: u32,
+        fill: Option<u32>,
     ) -> Result<f64, VkError> {
         if buffers.len() as u32 != pipeline.n_buffers {
             return Err(VkError(format!(
@@ -452,9 +588,11 @@ impl Vulkan {
             self.device
                 .begin_command_buffer(cb, &bi)
                 .map_err(|e| vk_err("begin_command_buffer", e))?;
-            for b in buffers {
-                self.device
-                    .cmd_fill_buffer(cb, b.raw, 0, vk::WHOLE_SIZE, fill);
+            if let Some(fill) = fill {
+                for b in buffers {
+                    self.device
+                        .cmd_fill_buffer(cb, b.raw, 0, vk::WHOLE_SIZE, fill);
+                }
             }
             self.device.cmd_pipeline_barrier(
                 cb,

@@ -1,0 +1,95 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Prompt GEMM for the 2-bit Ternary Bonsai weights on the matrix cores (ADR 0047, stage 2):
+//   Y[t][r] (f32) = sum_k X[t][k] (f16) * W[r][k]        t < M tokens, r < N weight rows, k < K
+// with W in the aligned device form `strata_gguf::pq2x` (36-byte blocks of 128 values per row: word 0 the two f16 scales, words 1..8 the
+// transposed 2-bit codes). A workgroup (4 subgroups of 32 lanes in a 2 x 2 arrangement) computes a 64 x 64 tile of Y; each k step of 64
+// dequantises the 64 x 64 weight tile into shared memory as f16 (value = (code - 1) * scale: +-scale or 0, exact in f16), and every
+// subgroup multiplies its 32 x 32 part with 16 x 16 x 16 cooperative matrices (activation tiles straight from global memory, weight tiles from
+// shared memory), accumulating in f32. M, N and K are multiples of 64 (K of 128 for the block layout).
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform Pc {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float16_t x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 64u;
+const uint SB_STRIDE = BK + 8u;   // halves per weight row of the shared tile (padded against bank conflicts)
+
+shared float16_t sb[BN * SB_STRIDE];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint sgRow = sg >> 1u;     // token half
+    const uint sgCol = sg & 1u;      // weight-row half
+    const uint tok0 = gl_WorkGroupID.y * BM + sgRow * 32u;
+    const uint row0 = gl_WorkGroupID.x * BN + sgCol * 32u;
+    // the dequantising thread: weight row (t >> 1) of the tile, words 2 * (t & 1) and 2 * (t & 1) + 1 of the half-block
+    const uint dr = t >> 1u;
+    const uint dpart = t & 1u;
+    const uint rowWords = (pc.K / 128u) * 9u;
+    const uint wbase = (gl_WorkGroupID.x * BN + dr) * rowWords;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    for (uint ks = 0u; ks < pc.K / BK; ++ks) {
+        const uint kb = ks >> 1u;
+        const uint half_ = ks & 1u;
+        const uint blk = wbase + kb * 9u;
+        const float d = unpackHalf2x16(w[blk])[half_];
+        [[unroll]] for (uint wi = 0u; wi < 2u; ++wi) {
+            const uint word = w[blk + 1u + 4u * half_ + 2u * dpart + wi];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint f = (word >> (2u * j)) & 0x03030303u;
+                const uint e0 = 16u * (2u * dpart + wi) + 4u * j;
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    sb[dr * SB_STRIDE + e0 + b] = float16_t((float(int((f >> (8u * b)) & 0xFFu)) - 1.0) * d);
+                }
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[2];
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                coopMatLoad(ma[i], x, (tok0 + i * 16u) * pc.K + ks * BK + kk * 16u, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                // B[k][n] = W[row n][k]: the shared tile is [n][k], i.e. column major with stride SB_STRIDE
+                coopMatLoad(mb[j], sb, (sgCol * 32u + j * 16u) * SB_STRIDE + kk * 16u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], y, (tok0 + i * 16u) * pc.N + row0 + j * 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

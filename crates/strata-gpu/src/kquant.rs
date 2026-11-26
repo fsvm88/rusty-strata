@@ -89,14 +89,16 @@ pub(crate) fn device_form(
             let mut out = vec![0u8; bytes.len() / 36 * 36];
             out.par_chunks_mut(36)
                 .zip(bytes.par_chunks(36))
-                .for_each(|(o, pair)| pack_pq2x(o, &[(&pair[..18], 0), (&pair[18..], 64)]));
+                .for_each(|(o, pair)| {
+                    strata_gguf::pq2x::pack_block(o, &[(&pair[..18], 0), (&pair[18..], 64)])
+                });
             (WeightKind::Pq2x, std::borrow::Cow::Owned(out))
         }
         WeightKind::Pq2_0 if x => {
             let mut out = vec![0u8; bytes.len() / 34 * 36];
             out.par_chunks_mut(36)
                 .zip(bytes.par_chunks(34))
-                .for_each(|(o, b)| pack_pq2x(o, &[(b, 0)]));
+                .for_each(|(o, b)| strata_gguf::pq2x::pack_block(o, &[(b, 0)]));
             (WeightKind::Pq2x, std::borrow::Cow::Owned(out))
         }
         WeightKind::Ptq1_0 if !off("STRATA_PTQ1_REPACK") && x => {
@@ -106,7 +108,7 @@ pub(crate) fn device_form(
                 .for_each(|(o, b)| {
                     let mut pq = [0u8; 34];
                     strata_gguf::ptq1_0_block_as_pq2_0(b, &mut pq);
-                    pack_pq2x(o, &[(&pq, 0)]);
+                    strata_gguf::pq2x::pack_block(o, &[(&pq, 0)]);
                 });
             (WeightKind::Pq2x, std::borrow::Cow::Owned(out))
         }
@@ -127,39 +129,6 @@ pub(crate) fn device_form(
 pub fn device_layout(kind: WeightKind, bytes: &[u8], cols: usize) -> (WeightKind, Vec<u8>) {
     let (k, b) = device_form(kind, bytes, cols);
     (k, b.into_owned())
-}
-
-/// One [`WeightKind::Pq2x`] block (36 bytes) from its source blocks: each `(block, first weight)` is a Q2_0 block of 64 values (18 bytes:
-/// f16 scale, 16 bytes of codes, two bits each, weight `4 i + p` in bits `2 p` of byte `i`) or a PQ2_0 block of 128 (34 bytes, the same
-/// layout over 32 bytes). Word 0 takes the scale of the weights 0..63 in its low half and that of 64..127 in its high half; word `1 + w`
-/// holds weights `16 w .. 16 w + 15` with the code of weight `16 w + 4 j + b` in bits `2 j` of byte `b`.
-fn pack_pq2x(out: &mut [u8], src: &[(&[u8], usize)]) {
-    let mut codes = [0u8; 128];
-    let mut scales = [0u16; 2];
-    for &(b, first) in src {
-        let d = u16::from_le_bytes([b[0], b[1]]);
-        let n = (b.len() - 2) * 4;
-        for (e, c) in codes[first..first + n].iter_mut().enumerate() {
-            *c = (b[2 + e / 4] >> (2 * (e % 4))) & 3;
-        }
-        if first == 0 {
-            scales = [d, d];
-        }
-        if first == 64 {
-            scales[1] = d;
-        }
-    }
-    out[0..2].copy_from_slice(&scales[0].to_le_bytes());
-    out[2..4].copy_from_slice(&scales[1].to_le_bytes());
-    for w in 0..8 {
-        let mut word = 0u32;
-        for b in 0..4 {
-            for j in 0..4 {
-                word |= u32::from(codes[16 * w + 4 * j + b]) << (8 * b + 2 * j);
-            }
-        }
-        out[4 + 4 * w..8 + 4 * w].copy_from_slice(&word.to_le_bytes());
-    }
 }
 
 /// The activation quantisation a weight kind consumes (S19-R021).
