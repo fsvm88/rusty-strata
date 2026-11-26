@@ -1240,7 +1240,10 @@ impl<'g> Ops<'g> {
         perm: Option<(usize, usize, usize)>,
         inverse: bool,
     ) -> Result<HadamardSite, GpuError> {
-        if !block.is_power_of_two() || block > 4096 || block < 2 || width == 0 || width % block != 0
+        if !block.is_power_of_two()
+            || !(2..=4096).contains(&block)
+            || width == 0
+            || !width.is_multiple_of(block)
         {
             return Err(GpuError::Shape(format!(
                 "hadamard block {block} must be a power of two in 2..=4096 dividing the width {width}"
