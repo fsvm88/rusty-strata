@@ -6,8 +6,10 @@
 //! The op order is the wgpu engine's (`layer35.rs`, `delta.rs`, `gattn.rs`); the activations entering a GEMM are rounded to f16.
 
 use rayon::prelude::*;
+use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::deltanet::LinearState;
 use strata_engine::hadamard::Hadamard;
-use strata_engine::model::Qwen35Moe;
+use strata_engine::model::{LayerState, Qwen35Moe, SeqState};
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_gguf::pq2x::{PQ2X_BYTES, pack_block};
 use strata_gguf::{GgmlType, GgufSet};
@@ -470,6 +472,105 @@ impl<'a> VkBonsai<'a> {
             }
         }
         self.pos = 0;
+        Ok(())
+    }
+
+    /// The sequence as the CPU engine's state (every layer is on the device): the conv history and recurrent state of the delta layers
+    /// and the first `positions()` KV cells of the attention layers, all f32, so [`strata_engine::slotfile::Slot::encode_qwen35`] writes a
+    /// slot any engine can restore.
+    ///
+    /// # Errors
+    /// [`VkError`] on a readback failure.
+    pub fn state(&self) -> Result<SeqState, VkError> {
+        let hp = &self.model.hp;
+        let width = hp.n_head_kv * hp.head_dim;
+        let f32s = |b: &Buffer, n: usize| -> Result<Vec<f32>, VkError> {
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let raw = self.vk.download(b, 4 * n as u64)?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect())
+        };
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            layers.push(match &l.mixer {
+                Mixer::Delta { hist, state, .. } => LayerState::Linear(LinearState {
+                    conv: f32s(hist, (hp.linear.conv_kernel - 1) * hp.linear.conv_dim())?,
+                    s: f32s(
+                        state,
+                        hp.linear.n_v_heads * hp.linear.head_dim * hp.linear.head_dim,
+                    )?,
+                }),
+                Mixer::Attn { kc, vc, .. } => LayerState::Attn(KvCache {
+                    format: KvFormat::F32,
+                    k: KvStore::from_f32(KvFormat::F32, &f32s(kc, self.pos * width)?, width),
+                    v: KvStore::values_from_f32(KvFormat::F32, &f32s(vc, self.pos * width)?, width),
+                    index: Default::default(),
+                }),
+            });
+        }
+        Ok(SeqState {
+            pos: self.pos as u32,
+            layers,
+        })
+    }
+
+    /// Replaces the sequence with `st` (from [`VkBonsai::state`] or a slot of any engine): uploads the delta layers' state and the KV
+    /// cells, and sets the position. Cells past the position stay dead.
+    ///
+    /// # Errors
+    /// [`VkError`] for a state that does not fit this model (layer kinds or sizes, a position past the cache) or an upload failure.
+    pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let width = hp.n_head_kv * hp.head_dim;
+        if st.layers.len() != self.layers.len() {
+            return Err(err(format!(
+                "the state has {} layers, the model {}",
+                st.layers.len(),
+                self.layers.len()
+            )));
+        }
+        if st.pos as usize > self.max_ctx {
+            return Err(err(format!(
+                "the state holds {} positions, the cache {}",
+                st.pos, self.max_ctx
+            )));
+        }
+        let up = |b: &Buffer, x: &[f32]| -> Result<(), VkError> {
+            if x.is_empty() {
+                return Ok(());
+            }
+            let raw: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.vk.upload(b, &raw)
+        };
+        for (l, ls) in self.layers.iter().zip(&st.layers) {
+            match (&l.mixer, ls) {
+                (Mixer::Delta { hist, state, .. }, LayerState::Linear(s)) => {
+                    if 4 * s.conv.len() as u64 != hist.size()
+                        || 4 * s.s.len() as u64 != state.size()
+                    {
+                        return Err(err("a delta layer's state has the wrong size"));
+                    }
+                    up(hist, &s.conv)?;
+                    up(state, &s.s)?;
+                }
+                (Mixer::Attn { kc, vc, .. }, LayerState::Attn(c)) => {
+                    let (k, v) = (c.k.to_f32(), c.v.to_f32());
+                    if k.len() != st.pos as usize * width || v.len() != k.len() {
+                        return Err(err("an attention layer's KV is not the state's position"));
+                    }
+                    up(kc, &k)?;
+                    up(vc, &v)?;
+                }
+                _ => return Err(err("the state's layer kinds are not this model's")),
+            }
+        }
+        self.pos = st.pos as usize;
         Ok(())
     }
 

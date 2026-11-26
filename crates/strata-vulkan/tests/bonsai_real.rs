@@ -96,3 +96,39 @@ fn the_vulkan_engine_speed() {
     let s = t.elapsed().as_secs_f64();
     eprintln!("decode 32 tokens: {:.1} tok/s", 32.0 / s);
 }
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn the_state_moves_between_the_cpu_and_the_vulkan_engine() {
+    let Some(set) = open() else { return };
+    let cpu = Qwen35Moe::load(&set).expect("cpu");
+    let mut eng = VkBonsai::load(&set, 256).expect("vulkan load");
+    let prompt = [760u32, 6511, 314, 9338, 369, 11, 220, 2192];
+    let next = 4521u32;
+    // CPU state in, Vulkan continues
+    let mut st = cpu.new_state();
+    for &t in &prompt {
+        cpu.forward(&mut st, t, None).expect("cpu forward");
+    }
+    eng.reset().expect("reset");
+    eng.install_state(&st).expect("install");
+    assert_eq!(eng.positions(), prompt.len());
+    let mut st_cpu = st.clone();
+    let want = cpu.forward(&mut st_cpu, next, None).expect("cpu next");
+    let got = eng.forward(next).expect("vulkan next");
+    eprintln!("cpu state -> vulkan: worst relative {:e}", rel(&got, &want));
+    assert_eq!(argmax(&got), argmax(&want));
+    // Vulkan state out, CPU continues
+    eng.reset().expect("reset");
+    eng.prefill(&prompt).expect("prefill");
+    let mut out = eng.state().expect("state");
+    assert_eq!(out.pos as usize, prompt.len());
+    let got_cpu = cpu
+        .forward(&mut out, next, None)
+        .expect("cpu from vulkan state");
+    eprintln!(
+        "vulkan state -> cpu: worst relative {:e}",
+        rel(&got_cpu, &want)
+    );
+    assert_eq!(argmax(&got_cpu), argmax(&want));
+}
