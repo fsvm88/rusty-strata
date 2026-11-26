@@ -266,6 +266,17 @@ fn u32_words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// One Hadamard transform site on the device (see [`Ops::hadamard_site`]).
+pub struct HadamardSite {
+    width: u32,
+    block: u32,
+    signs: wgpu::Buffer,
+    has_signs: bool,
+    perm: [u32; 3],
+    inverse: bool,
+    scale_bits: u32,
+}
+
 /// Compiled pipelines of the G1 ops, and the device they run on.
 pub struct Ops<'g> {
     gpu: &'g Gpu,
@@ -289,6 +300,7 @@ pub struct Ops<'g> {
     matvec_f32_expert_t: wgpu::ComputePipeline,
     bias_add: wgpu::ComputePipeline,
     bias_add_t: wgpu::ComputePipeline,
+    hadamard: wgpu::ComputePipeline,
     /// One entry per gather pipeline, indexed by [`EmbedMeta::pipe`]: 0 is the dense gather, then Q2_0, IQ4_NL,
     /// IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ1_M, IQ4_XS, Q2_K and Q3_K.
     gather: [wgpu::ComputePipeline; 12],
@@ -631,6 +643,12 @@ impl<'g> Ops<'g> {
                 "bias_add_t",
                 include_str!("shaders/bias_add.wgsl"),
                 "main_t",
+            ),
+            hadamard: pipeline(
+                gpu,
+                "hadamard",
+                include_str!("shaders/hadamard.wgsl"),
+                "main",
             ),
             gather: [
                 pipeline(gpu, "gather", include_str!("shaders/gather.wgsl"), "main"),
@@ -1205,6 +1223,111 @@ impl<'g> Ops<'g> {
     ) {
         g.push(self.round_act(x, xr, cols, bf16));
         g.push(self.matvec_f32(w, xr, y, rows, cols));
+    }
+
+    /// A Hadamard transform site (S17-R009): `width` values per row in blocks of `block` (a power of two up to 4096, dividing
+    /// `width`), the sign vector of the width (`None` = identity), the value-head reorder `(hd, nk, rep)` of an `ssm_out` input, and
+    /// whether it is the row inverse of a latent embedding (`D (H z)`) rather than the input transform (`H (D x)`).
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a block that is not a power of two up to 4096, a width it does not divide, a sign vector of another
+    /// length, or a reorder that does not cover the width.
+    pub fn hadamard_site(
+        &self,
+        width: usize,
+        block: usize,
+        signs: Option<&[f32]>,
+        perm: Option<(usize, usize, usize)>,
+        inverse: bool,
+    ) -> Result<HadamardSite, GpuError> {
+        if !block.is_power_of_two() || block > 4096 || block < 2 || width == 0 || width % block != 0
+        {
+            return Err(GpuError::Shape(format!(
+                "hadamard block {block} must be a power of two in 2..=4096 dividing the width {width}"
+            )));
+        }
+        if let Some(sg) = signs
+            && sg.len() != width
+        {
+            return Err(GpuError::Shape(format!(
+                "hadamard signs: {} values for the width {width}",
+                sg.len()
+            )));
+        }
+        if let Some((hd, nk, rep)) = perm
+            && (hd == 0 || hd * nk * rep != width)
+        {
+            return Err(GpuError::Shape(format!(
+                "hadamard reorder ({hd}, {nk}, {rep}) does not cover the width {width}"
+            )));
+        }
+        if inverse && perm.is_some() {
+            return Err(GpuError::Shape(
+                "a row inverse takes no value-head reorder".into(),
+            ));
+        }
+        let ones;
+        let sg = match signs {
+            Some(sg) => sg,
+            None => {
+                ones = vec![1.0f32; width];
+                &ones
+            }
+        };
+        Ok(HadamardSite {
+            width: width as u32,
+            block: block as u32,
+            signs: self.buf_f32(sg)?,
+            has_signs: signs.is_some(),
+            perm: perm.map_or([0, 0, 0], |(a, b, c)| [a as u32, b as u32, c as u32]),
+            inverse,
+            scale_bits: (1.0 / (block as f32).sqrt()).to_bits(),
+        })
+    }
+
+    /// `y = H (D x)` (or `D (H x)` for an inverse site) for `rows` rows of `x`; `y` must not alias `x`.
+    #[must_use]
+    pub fn hadamard(
+        &self,
+        site: &HadamardSite,
+        x: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+    ) -> Step {
+        let mode = match (site.inverse, site.has_signs) {
+            (_, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+        };
+        let p = self.gpu.uniform(&[
+            site.width,
+            site.block,
+            rows,
+            mode,
+            site.perm[0],
+            site.perm[1],
+            site.perm[2],
+            site.scale_bits,
+        ]);
+        Step::new(
+            self.gpu,
+            &self.hadamard,
+            &[(0, x), (1, &site.signs), (2, y), (3, &p)],
+            [site.width / site.block, rows.max(1), 1],
+        )
+    }
+
+    /// [`Ops::matvec_f32`] pushed into the graph `g` (an F32 weight matrix and an unrounded input, as the engine's F32 matrix does).
+    pub fn push_matvec_f32(
+        &self,
+        g: &mut Graph,
+        w: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        rows: u32,
+        cols: u32,
+    ) {
+        g.push(self.matvec_f32(w, x, y, rows, cols));
     }
 
     /// In-place bias add `x[i] += b[i]` for `i < n` (S19-R052); `b` is read only and `x` read and written.

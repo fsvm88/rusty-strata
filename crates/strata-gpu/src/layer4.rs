@@ -617,7 +617,17 @@ pub(crate) fn load_delta(
     check_dims(set, &beta_n, &[e as u64, nv as u64])?;
     // BF16 or F16 alpha and beta are dequantised once and multiplied densely; any other kind with a device matvec (Q8_0 in Qwen3.5-9B) stays
     // quantised and runs through the same matvec as the other projections
+    // F32 alpha and beta (Ternary Bonsai): the exact values, multiplied densely without rounding the input
+    let alpha_f32 = [&alpha_n, &beta_n]
+        .iter()
+        .all(|n| set.tensor_info(n).is_some_and(|i| i.ty == GgmlType::F32));
     let (half_bf16, alpha, beta, alpha_beta_q) = match half_kind(set, &[&alpha_n, &beta_n]) {
+        _ if alpha_f32 => (
+            false,
+            f32_of(set, &alpha_n, nv * e)?,
+            f32_of(set, &beta_n, nv * e)?,
+            None,
+        ),
         Ok(h) => (
             h,
             f32_of(set, &alpha_n, nv * e)?,
@@ -646,6 +656,7 @@ pub(crate) fn load_delta(
         alpha: &alpha,
         beta: &beta,
         half_bf16,
+        alpha_f32,
         alpha_beta_q,
         conv_w: &conv_w,
         dt_bias: &dt_bias,

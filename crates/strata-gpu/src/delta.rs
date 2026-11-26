@@ -53,6 +53,9 @@ pub struct MixerWeights<'a> {
     pub beta: &'a [f32],
     /// Whether `alpha` and `beta` are BF16 (`true`) or F16 (`false`): the input is rounded to that type first.
     pub half_bf16: bool,
+    /// `alpha` and `beta` are the exact values of F32 tensors (Ternary Bonsai stores them F32): the input is then NOT rounded
+    /// first, as the engine's F32 matrix does not round it, and `half_bf16` is not used.
+    pub alpha_f32: bool,
     /// `ssm_alpha` and `ssm_beta` as quantised matrices of a device kind (a file that stores them Q8_0, as Qwen3.5-9B does): they then
     /// run through the same quantised matvec as the other projections, and `alpha`, `beta` and `half_bf16` are not used.
     pub alpha_beta_q: Option<[MixerMatrix<'a>; 2]>,
@@ -246,6 +249,7 @@ pub struct DeltaMixer {
     w_alpha: wgpu::Buffer,
     w_beta: wgpu::Buffer,
     half_bf16: bool,
+    alpha_f32: bool,
     /// The quantised alpha and beta projections (see [`MixerWeights::alpha_beta_q`]).
     ab_q: Option<[Proj; 2]>,
     conv_w: wgpu::Buffer,
@@ -358,6 +362,7 @@ impl DeltaMixer {
                 ops.buf_f32(w.beta)?
             },
             half_bf16: w.half_bf16,
+            alpha_f32: w.alpha_f32,
             ab_q: w.alpha_beta_q.map(|ab| {
                 [
                     Proj {
@@ -431,6 +436,10 @@ impl DeltaMixer {
                 let (qa, da) = act_in(&self.xq, input, p.kind.act());
                 g.push(ops.matvec_kind(p.kind, &p.w, qa, da, out, nv as u32, e));
             }
+        } else if self.alpha_f32 {
+            // F32 alpha and beta: the plain f32 dot of the engine's F32 matrix, the input unrounded
+            ops.push_matvec_f32(g, &self.w_alpha, input, &self.alpha_raw, nv as u32, e);
+            ops.push_matvec_f32(g, &self.w_beta, input, &self.beta_raw, nv as u32, e);
         } else {
             ops.matvec_dense16(
                 g,

@@ -75,7 +75,9 @@ pub use moe_block::{
 pub use moe_layer::{
     MoeLayer, MoeLayerTrace, MoeLayerWeights, MoeShape, RouterType, SharedWeights,
 };
-pub use ops::{AttnBuffers, AttnDims, EmbedKind, ExpertDims, Ops, RopeStyle, rope_table};
+pub use ops::{
+    AttnBuffers, AttnDims, EmbedKind, ExpertDims, HadamardSite, Ops, RopeStyle, rope_table,
+};
 pub use ple::{PleBlock, PleForm, PleShape, PleStages, PleWeights};
 pub use qsa::{QsaDev, QsaMatrix, QsaSelect, QsaShape, QsaWeights};
 pub use stack::{
