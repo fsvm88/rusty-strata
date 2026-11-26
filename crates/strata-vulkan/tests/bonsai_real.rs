@@ -386,3 +386,21 @@ fn the_state_readback_time() {
         b.len() >> 20
     );
 }
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn a_long_session_reads_back_through_a_bounded_staging_buffer() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 4096).expect("vulkan load");
+    let toks: Vec<u32> = (0..3000u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    eng.prefill(&toks).expect("prefill");
+    let st = eng.state().expect("state");
+    assert_eq!(st.pos as usize, toks.len());
+    // restore into a fresh sequence and continue: the next logits equal those of the original
+    let want = eng.forward(777).expect("next");
+    eng.reset().expect("reset");
+    eng.install_state(&st).expect("install");
+    let got = eng.forward(777).expect("next after restore");
+    assert_eq!(argmax(&got), argmax(&want));
+    assert!(rel(&got, &want) < 1e-5, "{}", rel(&got, &want));
+}

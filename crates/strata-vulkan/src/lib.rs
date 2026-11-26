@@ -68,6 +68,9 @@ pub struct Vulkan {
     readback: std::cell::RefCell<Option<HostBuffer>>,
 }
 
+/// The most host-visible memory [`Vulkan::download_many`] keeps as its staging buffer.
+pub const READBACK_STAGE: u64 = 128 << 20;
+
 /// A device-local buffer.
 ///
 /// It frees itself when dropped, so it must be dropped before the [`Vulkan`] it came from (declare the device first in a struct or scope).
@@ -527,52 +530,74 @@ impl Vulkan {
         out
     }
 
-    /// Reads the first `size` bytes of each `(buffer, size)` in one submission through one staging buffer (a zero size gives an empty
-    /// vector).
+    /// Reads the first `size` bytes of each `(buffer, size)` through one kept staging buffer of at most [`READBACK_STAGE`] bytes: a
+    /// submission per staging-full of data (small buffers share one), so the host-visible memory held stays bounded however large the
+    /// session is. A zero size gives an empty vector.
     ///
     /// # Errors
     /// [`VkError`] when a size is larger than its buffer or an API call fails.
     pub fn download_many(&self, parts: &[(&Buffer, u64)]) -> Result<Vec<Vec<u8>>, VkError> {
-        let mut offs = Vec::with_capacity(parts.len());
-        let mut total = 0u64;
         for (b, n) in parts {
             if *n > b.size {
                 return Err(VkError(format!("{n} bytes from a buffer of {}", b.size)));
             }
-            offs.push(total);
-            total += n.next_multiple_of(16);
         }
-        if total == 0 {
-            return Ok(parts.iter().map(|_| Vec::new()).collect());
-        }
-        let mut cache = self.readback.borrow_mut();
-        if cache.as_ref().is_none_or(|h| h.buf.size < total) {
-            *cache = None;
-            *cache = Some(self.host_readback_mapped(total.next_power_of_two())?);
-        }
-        let Some(stage) = cache.as_ref() else {
-            return Err(VkError("no staging buffer".into()));
-        };
-        let mut rec = self.record()?;
-        for ((b, n), off) in parts.iter().zip(&offs) {
-            if *n > 0 {
-                self.copy_range(
-                    &mut rec,
-                    Bind::all(b),
-                    Bind::range(&stage.buf, *off, *n),
-                    *n,
-                );
+        // (part, source offset, length, offset in the output) pieces of at most the staging size
+        let mut pieces: Vec<(usize, u64, u64)> = Vec::new();
+        for (i, (_, n)) in parts.iter().enumerate() {
+            let mut off = 0;
+            while off < *n {
+                let len = (*n - off).min(READBACK_STAGE);
+                pieces.push((i, off, len));
+                off += len;
             }
         }
-        self.barrier(&mut rec);
-        let done = self.finish(&rec).and_then(|()| self.submit(&rec));
-        self.free_recorder(rec);
-        done?;
-        parts
+        let mut out: Vec<Vec<u8>> = parts
             .iter()
-            .zip(&offs)
-            .map(|((_, n), off)| stage.read(*off as usize, *n as usize))
-            .collect()
+            .map(|(_, n)| Vec::with_capacity(*n as usize))
+            .collect();
+        let mut at = 0;
+        while at < pieces.len() {
+            // the pieces of this submission
+            let (mut end, mut total) = (at, 0u64);
+            while end < pieces.len() && total + pieces[end].2.next_multiple_of(16) <= READBACK_STAGE
+            {
+                total += pieces[end].2.next_multiple_of(16);
+                end += 1;
+            }
+            let mut cache = self.readback.borrow_mut();
+            if cache.as_ref().is_none_or(|h| h.buf.size < total) {
+                *cache = None;
+                // grow in steps of 16 MiB up to the cap
+                let size = total.next_multiple_of(16 << 20).min(READBACK_STAGE);
+                *cache = Some(self.host_readback_mapped(size)?);
+            }
+            let Some(stage) = cache.as_ref() else {
+                return Err(VkError("no staging buffer".into()));
+            };
+            let mut rec = self.record()?;
+            let mut off = 0u64;
+            for &(i, src, len) in &pieces[at..end] {
+                self.copy_range(
+                    &mut rec,
+                    Bind::range(parts[i].0, src, len),
+                    Bind::range(&stage.buf, off, len),
+                    len,
+                );
+                off += len.next_multiple_of(16);
+            }
+            self.barrier(&mut rec);
+            let done = self.finish(&rec).and_then(|()| self.submit(&rec));
+            self.free_recorder(rec);
+            done?;
+            let mut off = 0u64;
+            for &(i, _, len) in &pieces[at..end] {
+                out[i].extend_from_slice(&stage.read(off as usize, len as usize)?);
+                off += len.next_multiple_of(16);
+            }
+            at = end;
+        }
+        Ok(out)
     }
 
     /// A host-visible, host-coherent buffer (the staging side of [`Vulkan::upload`] and [`Vulkan::download`]).
