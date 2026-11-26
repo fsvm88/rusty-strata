@@ -901,7 +901,9 @@ impl Hip {
         // measured on Bonsai 2.5 decode (24 heads over 4 KV heads, head size 256): f32 about 3000 cells, q8_0 and q4_0 about
         // 1500-2000 (a packed cache gains earlier because the generic kernel dequantises every value).
         let bonsai = self.attn_matrix_core_rows() == 1;
-        let packed_ok = (kc.packed || vc.packed) && (rows == 1 || (bonsai && rows >= 16));
+        // (a verify window of 2 to 15 rows reads a packed cache through the same kernel: without this it took the generic per-head
+        // kernel, whose cost grows with every cached cell and took the MTP gain away beyond a few thousand cells on a q4_0 cache)
+        let packed_ok = (kc.packed || vc.packed) && (rows == 1 || bonsai);
         let min_cells = if bonsai && rows == 1 {
             if packed_ok { 1536 } else { 3072 }
         } else if packed_ok {

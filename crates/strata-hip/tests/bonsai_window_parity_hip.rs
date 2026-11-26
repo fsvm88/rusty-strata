@@ -40,10 +40,15 @@ fn bonsai_windows_match_single_steps_across_chunk_boundaries() {
     let dump = std::env::var_os("STRATA_BONSAI_PARITY_DUMP");
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
     let context = 4096;
-    let split = plan_split(&set, context, budget_mib << 20, KvFormat::F32).expect("plan");
+    // the cache format of the run (`STRATA_BONSAI_PARITY_KV`: f32 (default), f16, int8, q4)
+    let kv = std::env::var("STRATA_BONSAI_PARITY_KV")
+        .map_or(KvFormat::F32, |v| KvFormat::parse(&v).expect("a KV format"));
+    let split = plan_split(&set, context, budget_mib << 20, kv).expect("plan");
     // the server's fast mode (the native Bonsai kernels and the decode lane need it)
     let hip = Hip::open().expect("hip");
     hip.set_fast_matvec(true);
+    let (kf, vf) = strata_hip::format_codes(kv);
+    hip.set_kv_format(kf, vf);
     let mut model = HipQwen35::load_split(hip, &set, context, split).expect("load");
     assert!(model.can_window(), "this file cannot run verify windows");
     model.arm_window(4).expect("arm");
