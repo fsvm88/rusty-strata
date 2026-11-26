@@ -61,6 +61,8 @@ fn the_shader_and_hip_copies_of_the_block_table_match_it() {
         ("iq3_xxs", GgmlType::Iq3Xxs),
         ("iq4_nl", GgmlType::Iq4Nl),
         ("iq4_xs", GgmlType::Iq4Xs),
+        ("pq2_0", GgmlType::Pq2_0),
+        ("ptq1_0", GgmlType::Ptq1_0),
         ("q2_0", GgmlType::Q2_0),
         ("q2_k", GgmlType::Q2K),
         ("q3_k", GgmlType::Q3K),
@@ -133,9 +135,11 @@ fn the_shader_and_hip_copies_of_the_block_table_match_it() {
         let text = fs::read_to_string(&path).expect("read a shader");
         let bytes = wgsl_const(&text, "BLOCK_BYTES")
             .unwrap_or_else(|| panic!("{file} declares no BLOCK_BYTES"));
+        // the device models two PQ2_0 blocks as one (the unit of the Q8_K activation the CPU reads for it)
+        let per_device_block = if stem == "pq2_0" { 2 } else { 1 };
         assert_eq!(
             bytes as usize,
-            ty.block_bytes(),
+            per_device_block * ty.block_bytes(),
             "{file}: BLOCK_BYTES disagrees with GgmlType::layout"
         );
         if prefix == "gq" {
@@ -162,6 +166,8 @@ fn the_shader_and_hip_copies_of_the_block_table_match_it() {
     // the gather path has no Q4_K/Q5_K/Q6_K item (the K kinds gather through the quantiser)
     let want_g: Vec<_> = want_k
         .iter()
+        // the Ternary Bonsai kinds have no device gather (the hybrid engine reads the embedding rows on the CPU)
+        .filter(|s| *s != "pq2_0" && *s != "ptq1_0")
         .filter(|s| !s.ends_with("_k") || *s == "q2_k" || *s == "q3_k")
         .cloned()
         .collect();
