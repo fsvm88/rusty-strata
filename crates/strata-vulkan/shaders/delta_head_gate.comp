@@ -1,0 +1,26 @@
+#version 450
+// Gated head norm of the delta net, head dimension 128, one workgroup per (token, value head) (port of delta_head_gate.wgsl):
+// out = ((o * s) * norm[j]) * act(z), s = 1 / sqrt(mean(o^2) + eps); act = silu(z) when silu != 0, else sigmoid(z).
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Pc { uint silu; float eps; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufO { float o[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufZ { float z[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufN { float norm[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufR { float outv[]; };
+shared float red[128];
+void main() {
+    const uint j = gl_LocalInvocationID.x;
+    const uint idx = gl_WorkGroupID.x * 128u + j;
+    const float v = o[idx];
+    red[j] = v * v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (j < s) { red[j] = red[j] + red[j + s]; }
+        barrier();
+    }
+    const float scale = 1.0 / sqrt(red[0] / 128.0 + pc.eps);
+    const float zv = z[idx];
+    const float sg = 1.0 / (1.0 + exp(-zv));
+    const float act = pc.silu != 0u ? zv / (1.0 + exp(-zv)) : sg;
+    outv[idx] = ((v * scale) * norm[j]) * act;
+}

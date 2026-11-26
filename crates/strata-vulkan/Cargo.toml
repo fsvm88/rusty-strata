@@ -13,6 +13,7 @@ ash = "0.38"
 
 [dev-dependencies]
 strata-gguf = { path = "../strata-gguf" }
+strata-engine = { path = "../strata-engine" }
 
 [lints]
 workspace = true

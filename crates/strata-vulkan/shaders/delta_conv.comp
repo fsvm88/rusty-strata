@@ -1,0 +1,23 @@
+#version 450
+// Causal depthwise conv over [history | qkv] with SiLU, over T tokens in order, shifting the history as it goes (port of delta_conv.wgsl).
+// One thread per channel; hist [kernel-1][conv_dim] oldest first; qkv/out [T][conv_dim]; w [conv_dim][kernel].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint conv_dim; uint kernel; uint T; } pc;
+layout(set = 0, binding = 0, std430) buffer BufH { float hist[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { float qkv[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float outv[]; };
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    if (ch >= pc.conv_dim) { return; }
+    const uint cd = pc.conv_dim; const uint km1 = pc.kernel - 1u;
+    for (uint t = 0u; t < pc.T; ++t) {
+        float acc = 0.0;
+        for (uint k = 0u; k < km1; ++k) { acc += hist[k * cd + ch] * w[ch * pc.kernel + k]; }
+        const float x = qkv[t * cd + ch];
+        acc += x * w[ch * pc.kernel + km1];
+        outv[t * cd + ch] = acc / (1.0 + exp(-acc));
+        for (uint k = 0u; k + 1u < km1; ++k) { hist[k * cd + ch] = hist[(k + 1u) * cd + ch]; }
+        if (km1 > 0u) { hist[(km1 - 1u) * cd + ch] = x; }
+    }
+}

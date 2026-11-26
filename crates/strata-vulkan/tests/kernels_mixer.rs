@@ -1,0 +1,358 @@
+//! The mixer kernels of the native Vulkan engine (ADR 0047 stage 3): rope, the query/gate split, the sigmoid gate, the delta-net conv, gates,
+//! head norm and recurrence (over a chunk of tokens in one dispatch) against the CPU engine's own functions (`strata_engine::deltanet`).
+#![allow(missing_docs)]
+
+use strata_engine::deltanet::{LinearShape, conv_step, delta_step};
+use strata_vulkan::{Bind, Buffer, Vulkan, shader};
+
+struct Rng(u64);
+impl Rng {
+    fn unit(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+    fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| self.unit() * scale).collect()
+    }
+}
+
+fn bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+fn floats(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+fn pc(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn device() -> Option<Vulkan> {
+    let vk = Vulkan::new().ok();
+    if vk.is_none() {
+        eprintln!("SKIP: no Vulkan device with cooperative matrices");
+    }
+    vk
+}
+
+fn buf(vk: &Vulkan, data: &[f32]) -> Buffer {
+    let b = vk.buffer((data.len().max(1) * 4) as u64).expect("buffer");
+    if !data.is_empty() {
+        vk.upload(&b, &bytes(data)).expect("upload");
+    }
+    b
+}
+
+/// One dispatch of `name` over `bufs` (in binding order), then reads back buffer `read` (all f32).
+fn run(
+    vk: &Vulkan,
+    name: &str,
+    bufs: &[&Buffer],
+    push: &[u8],
+    groups: [u32; 3],
+    read: &[usize],
+) -> Option<Vec<Vec<f32>>> {
+    let spv = shader(name)?;
+    let pipe = vk
+        .pipeline(spv, bufs.len() as u32, push.len() as u32, None)
+        .expect("pipeline");
+    let binds: Vec<Bind> = bufs.iter().map(|b| Bind::all(b)).collect();
+    let mut rec = vk.record().expect("record");
+    vk.dispatch(&mut rec, &pipe, &binds, push, groups)
+        .expect("dispatch");
+    vk.finish(&rec).expect("finish");
+    vk.submit(&rec).expect("submit");
+    let out = read
+        .iter()
+        .map(|&i| floats(&vk.download(bufs[i], bufs[i].size()).expect("download")))
+        .collect();
+    vk.free_recorder(rec);
+    vk.free_pipeline(pipe);
+    Some(out)
+}
+
+fn close(got: &[f32], want: &[f32], tol: f64, what: &str) {
+    let scale = want
+        .iter()
+        .fold(0f64, |a, &b| a.max(f64::from(b.abs())))
+        .max(1e-6);
+    let worst = got
+        .iter()
+        .zip(want)
+        .fold(0f64, |a, (&g, &w)| a.max(f64::from((g - w).abs())));
+    eprintln!("{what}: worst abs {worst:.2e} of scale {scale:.2e}");
+    assert!(worst / scale < tol, "{what}: {:.2e}", worst / scale);
+}
+
+#[test]
+fn rope_split_and_gate_match_the_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(3);
+    let (rows, hd, n_rot, t, pos0) = (4usize, 64usize, 32usize, 3usize, 5usize);
+    let src = rng.vec(t * rows * hd, 2.0);
+    let cs = rng.vec(t * n_rot, 1.0);
+    let stride = rows * hd;
+    let dst = buf(&vk, &vec![0.0; (pos0 + t) * stride]);
+    let (bs, bc) = (buf(&vk, &src), buf(&vk, &cs));
+    let push = pc(&[
+        rows as u32,
+        hd as u32,
+        n_rot as u32,
+        stride as u32,
+        pos0 as u32,
+        t as u32,
+    ]);
+    let Some(out) = run(
+        &vk,
+        "rope_neox",
+        &[&bs, &bc, &dst],
+        &push,
+        [(t * rows * hd).div_ceil(64) as u32, 1, 1],
+        &[2],
+    ) else {
+        return;
+    };
+    let mut want = vec![0f32; (pos0 + t) * stride];
+    for ti in 0..t {
+        for r in 0..rows {
+            for j in 0..hd {
+                let at = ti * rows * hd + r * hd;
+                let half = n_rot / 2;
+                let v = if j < half {
+                    src[at + j] * cs[ti * n_rot + 2 * j]
+                        - src[at + j + half] * cs[ti * n_rot + 2 * j + 1]
+                } else if j < n_rot {
+                    let i = j - half;
+                    src[at + i] * cs[ti * n_rot + 2 * i + 1] + src[at + j] * cs[ti * n_rot + 2 * i]
+                } else {
+                    src[at + j]
+                };
+                want[(pos0 + ti) * stride + r * hd + j] = v;
+            }
+        }
+    }
+    close(&out[0], &want, 1e-6, "rope");
+
+    let (nh, hd2, t2) = (3usize, 16usize, 2usize);
+    let qfull = rng.vec(t2 * nh * 2 * hd2, 1.0);
+    let (bq, bo, bg) = (
+        buf(&vk, &qfull),
+        buf(&vk, &vec![0.0; t2 * nh * hd2]),
+        buf(&vk, &vec![0.0; t2 * nh * hd2]),
+    );
+    let Some(out) = run(
+        &vk,
+        "attn_split",
+        &[&bq, &bo, &bg],
+        &pc(&[nh as u32, hd2 as u32, t2 as u32]),
+        [(t2 * nh * hd2).div_ceil(64) as u32, 1, 1],
+        &[1, 2],
+    ) else {
+        return;
+    };
+    for ti in 0..t2 {
+        for h in 0..nh {
+            for d in 0..hd2 {
+                let base = (ti * nh + h) * 2 * hd2;
+                assert_eq!(out[0][(ti * nh + h) * hd2 + d], qfull[base + d]);
+                assert_eq!(out[1][(ti * nh + h) * hd2 + d], qfull[base + hd2 + d]);
+            }
+        }
+    }
+
+    let n = 1000usize;
+    let (o, g) = (rng.vec(n, 2.0), rng.vec(n, 4.0));
+    let (bo, bg) = (buf(&vk, &o), buf(&vk, &g));
+    let Some(out) = run(
+        &vk,
+        "sigmoid_gate",
+        &[&bo, &bg],
+        &pc(&[n as u32]),
+        [n.div_ceil(64) as u32, 1, 1],
+        &[0],
+    ) else {
+        return;
+    };
+    let want: Vec<f32> = o
+        .iter()
+        .zip(&g)
+        .map(|(&a, &b)| a * (1.0 / (1.0 + (-b).exp())))
+        .collect();
+    close(&out[0], &want, 1e-6, "sigmoid gate");
+}
+
+#[test]
+fn the_delta_net_kernels_match_the_cpu_engine_over_a_chunk() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(17);
+    let shape = LinearShape {
+        conv_kernel: 4,
+        head_dim: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+    };
+    let (cd, nv, t) = (shape.conv_dim(), shape.n_v_heads, 5usize);
+    let eps = 1e-6f32;
+    // conv
+    let w = rng.vec(cd * 4, 0.5);
+    let qkv = rng.vec(t * cd, 1.0);
+    let mut st = shape.new_state();
+    st.conv = rng.vec(3 * cd, 1.0);
+    let hist0 = st.conv.clone();
+    let mut want_conv = vec![0f32; t * cd];
+    for ti in 0..t {
+        conv_step(
+            &shape,
+            &mut st,
+            &qkv[ti * cd..(ti + 1) * cd],
+            &w,
+            &mut want_conv[ti * cd..(ti + 1) * cd],
+        );
+    }
+    let (bh, bq, bw, bo) = (
+        buf(&vk, &hist0),
+        buf(&vk, &qkv),
+        buf(&vk, &w),
+        buf(&vk, &vec![0.0; t * cd]),
+    );
+    let Some(out) = run(
+        &vk,
+        "delta_conv",
+        &[&bh, &bq, &bw, &bo],
+        &pc(&[cd as u32, 4, t as u32]),
+        [cd.div_ceil(64) as u32, 1, 1],
+        &[0, 3],
+    ) else {
+        return;
+    };
+    close(&out[0], &st.conv, 1e-6, "conv history");
+    close(&out[1], &want_conv, 1e-5, "conv out");
+    // gates
+    let (braw, araw) = (rng.vec(t * nv, 3.0), rng.vec(t * nv, 3.0));
+    let (dt, ag) = (
+        rng.vec(nv, 1.0),
+        rng.vec(nv, 1.0)
+            .iter()
+            .map(|v| -v.abs() - 0.1)
+            .collect::<Vec<_>>(),
+    );
+    let (b0, b1, b2, b3, b4) = (
+        buf(&vk, &braw),
+        buf(&vk, &araw),
+        buf(&vk, &dt),
+        buf(&vk, &ag),
+        buf(&vk, &vec![0.0; t * 2 * nv]),
+    );
+    let Some(out) = run(
+        &vk,
+        "delta_gates",
+        &[&b0, &b1, &b2, &b3, &b4],
+        &pc(&[nv as u32, t as u32]),
+        [(t * nv).div_ceil(64) as u32, 1, 1],
+        &[4],
+    ) else {
+        return;
+    };
+    let mut gb = vec![0f32; t * 2 * nv];
+    for ti in 0..t {
+        for h in 0..nv {
+            let x = araw[ti * nv + h] + dt[h];
+            let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+            gb[ti * 2 * nv + h] = sp * ag[h];
+            gb[ti * 2 * nv + nv + h] = 1.0 / (1.0 + (-braw[ti * nv + h]).exp());
+        }
+    }
+    close(&out[0], &gb, 1e-5, "gates");
+    // recurrence over the chunk
+    let mut st2 = shape.new_state();
+    st2.s = rng.vec(nv * 128 * 128, 0.1);
+    let s0 = st2.s.clone();
+    let mut want_o = vec![0f32; t * nv * 128];
+    for ti in 0..t {
+        let (g, beta) = (
+            gb[ti * 2 * nv..][..nv].to_vec(),
+            gb[ti * 2 * nv + nv..][..nv].to_vec(),
+        );
+        delta_step(
+            &shape,
+            &mut st2,
+            &want_conv[ti * cd..(ti + 1) * cd],
+            &g,
+            &beta,
+            eps,
+            &mut want_o[ti * nv * 128..(ti + 1) * nv * 128],
+        );
+    }
+    let (bs, bc, bg, bout) = (
+        buf(&vk, &s0),
+        buf(&vk, &want_conv),
+        buf(&vk, &gb),
+        buf(&vk, &vec![0.0; t * nv * 128]),
+    );
+    let Some(out) = run(
+        &vk,
+        "gdn",
+        &[&bs, &bc, &bg, &bout],
+        &pc(&[2, nv as u32, t as u32, eps.to_bits()]),
+        [nv as u32, 1, 1],
+        &[0, 3],
+    ) else {
+        return;
+    };
+    close(&out[1], &want_o, 1e-4, "recurrence out");
+    close(&out[0], &st2.s, 1e-4, "recurrence state");
+    // head norm: out = ((o * s) * norm) * act(z)
+    let (o, z, nm) = (
+        rng.vec(t * nv * 128, 1.0),
+        rng.vec(t * nv * 128, 2.0),
+        rng.vec(128, 1.0),
+    );
+    for silu in [1u32, 0] {
+        let (bo, bz, bn, br) = (
+            buf(&vk, &o),
+            buf(&vk, &z),
+            buf(&vk, &nm),
+            buf(&vk, &vec![0.0; t * nv * 128]),
+        );
+        let Some(out) = run(
+            &vk,
+            "delta_head_gate",
+            &[&bo, &bz, &bn, &br],
+            &pc(&[silu, eps.to_bits()]),
+            [(t * nv) as u32, 1, 1],
+            &[3],
+        ) else {
+            return;
+        };
+        let mut want = vec![0f32; o.len()];
+        for r in 0..t * nv {
+            let row = &o[r * 128..(r + 1) * 128];
+            let s = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / 128.0 + eps).sqrt();
+            for j in 0..128 {
+                let zv = z[r * 128 + j];
+                let act = if silu != 0 {
+                    zv / (1.0 + (-zv).exp())
+                } else {
+                    1.0 / (1.0 + (-zv).exp())
+                };
+                want[r * 128 + j] = ((row[j] * s) * nm[j]) * act;
+            }
+        }
+        close(
+            &out[0],
+            &want,
+            1e-5,
+            if silu != 0 {
+                "head gate (silu)"
+            } else {
+                "head gate (sigmoid)"
+            },
+        );
+    }
+}

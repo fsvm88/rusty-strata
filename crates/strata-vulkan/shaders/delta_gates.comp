@@ -1,0 +1,19 @@
+#version 450
+// Delta-net gates per value head and token (port of delta_gates.wgsl): beta = sigmoid(b); g = softplus(alpha + dt_bias) * a.
+// beta_raw/alpha_raw [T][n]; dt_bias/a_gain [n]; gb [T][g (n) | beta (n)].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint n; uint T; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufB { float beta_raw[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufA { float alpha_raw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufD { float dt_bias[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufG { float a_gain[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufO { float gb[]; };
+void main() {
+    const uint gi = gl_GlobalInvocationID.x;
+    if (gi >= pc.n * pc.T) { return; }
+    const uint t = gi / pc.n; const uint h = gi % pc.n;
+    gb[t * 2u * pc.n + pc.n + h] = 1.0 / (1.0 + exp(-beta_raw[gi]));
+    const float x = alpha_raw[gi] + dt_bias[h];
+    const float sp = x > 20.0 ? x : log(1.0 + exp(x));
+    gb[t * 2u * pc.n + h] = sp * a_gain[h];
+}

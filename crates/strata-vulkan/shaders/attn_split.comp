@@ -1,0 +1,16 @@
+#version 450
+// Query/gate split of the gated attention mixer over T tokens (port of gattn_split.wgsl): qfull [T][n_head][2 hd] -> q, gate [T][n_head][hd].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint n_head; uint hd; uint T; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { float qfull[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufO { float qout[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufG { float gout[]; };
+void main() {
+    const uint per = pc.n_head * pc.hd;
+    const uint gi = gl_GlobalInvocationID.x;
+    if (gi >= per * pc.T) { return; }
+    const uint t = gi / per; const uint idx = gi % per;
+    const uint h = idx / pc.hd; const uint d = idx % pc.hd;
+    qout[gi] = qfull[(t * pc.n_head + h) * 2u * pc.hd + d];
+    gout[gi] = qfull[(t * pc.n_head + h) * 2u * pc.hd + pc.hd + d];
+}
