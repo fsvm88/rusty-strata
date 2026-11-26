@@ -58,7 +58,7 @@ impl DeviceHead {
         {
             return Ok(None);
         }
-        let (kind, bytes) = device_form(m.kind, m.bytes);
+        let (kind, bytes) = device_form(m.kind, m.bytes, hp.n_embd);
         if bytes.len() as u64 > gpu.max_storage_binding() {
             return Ok(None);
         }

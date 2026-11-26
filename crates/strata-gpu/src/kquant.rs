@@ -26,6 +26,9 @@ pub enum WeightKind {
     /// PQ2_0 (Ternary Bonsai): two 34-byte blocks of 128 values modelled as one 68-byte block of 256, Q8_K activations like the
     /// CPU's (`kq_pq2_0.wgsl`); widths that are not a multiple of 256 are refused.
     Pq2_0,
+    /// The device form of the 2-bit Ternary Bonsai packings (`device_form`; never a file type): 36-byte blocks of 128 values, word-aligned
+    /// with transposed codes, Q8_0 activations (`kq_pq2x.wgsl`). Not in [`WeightKind::ALL`], which lists the file kinds.
+    Pq2x,
     /// IQ4_NL: 18-byte blocks of 32 values, Q8_0 activations (`kq_iq4_nl.wgsl`).
     Iq4Nl,
     /// IQ2_S: 82-byte blocks of 256, Q8_K activations (S19-R025).
@@ -54,24 +57,109 @@ pub enum WeightKind {
     Q6K,
 }
 
-/// The form a weight matrix takes on the device: a PTQ1_0 matrix is repacked to the PQ2_0 layout (its five-trits-per-byte decode costs
-/// several times a 2-bit kernel's arithmetic: RADV decode 2.9 against 11.3 tok/s on Bonsai 27B), every other kind keeps its file bytes.
-/// `STRATA_PTQ1_REPACK=0` keeps PTQ1_0 (the HIP engine's switch).
+/// The form a weight matrix takes on the device. The three Ternary Bonsai 2-bit packings (Q2_0, PQ2_0, and PTQ1_0 after its repack
+/// to the PQ2_0 layout) become [`WeightKind::Pq2x`]: word-aligned 36-byte blocks of 128 values with the codes transposed inside each
+/// 16-weight word, which the 2-bit kernel reads with aligned loads and a third of the arithmetic (`kq_pq2x.wgsl`; RADV decode of the
+/// 27B model 22 against 17 tok/s with the five-trits-per-byte PTQ1_0 kernel, whose decode costs several times a 2-bit kernel's
+/// arithmetic). A matrix whose width `cols` is not a multiple of 128, and every other kind, keeps its file bytes.
+/// `STRATA_PTQ1_REPACK=0` keeps PTQ1_0 native, `STRATA_PQ2X=0` keeps Q2_0 and PQ2_0 native.
 pub(crate) fn device_form(
     kind: WeightKind,
     bytes: &[u8],
+    cols: usize,
 ) -> (WeightKind, std::borrow::Cow<'_, [u8]>) {
     use rayon::prelude::*;
-    if kind != WeightKind::Ptq1_0
-        || std::env::var_os("STRATA_PTQ1_REPACK").is_some_and(|v| v == "0")
-    {
-        return (kind, std::borrow::Cow::Borrowed(bytes));
+    let native = || (kind, std::borrow::Cow::Borrowed(bytes));
+    let off = |name: &str| std::env::var_os(name).is_some_and(|v| v == "0");
+    if !cols.is_multiple_of(128) || cols == 0 {
+        return if kind == WeightKind::Ptq1_0 && !off("STRATA_PTQ1_REPACK") {
+            // no 2-bit transposed form for this width: the PQ2_0 layout alone
+            let mut out = vec![0u8; bytes.len() / 28 * 34];
+            out.par_chunks_mut(34)
+                .zip(bytes.par_chunks(28))
+                .for_each(|(o, b)| strata_gguf::ptq1_0_block_as_pq2_0(b, o));
+            (WeightKind::Pq2_0, std::borrow::Cow::Owned(out))
+        } else {
+            native()
+        };
     }
-    let mut out = vec![0u8; bytes.len() / 28 * 34];
-    out.par_chunks_mut(34)
-        .zip(bytes.par_chunks(28))
-        .for_each(|(o, b)| strata_gguf::ptq1_0_block_as_pq2_0(b, o));
-    (WeightKind::Pq2_0, std::borrow::Cow::Owned(out))
+    let x = !off("STRATA_PQ2X");
+    match kind {
+        WeightKind::Q2_0 if x => {
+            let mut out = vec![0u8; bytes.len() / 36 * 36];
+            out.par_chunks_mut(36)
+                .zip(bytes.par_chunks(36))
+                .for_each(|(o, pair)| pack_pq2x(o, &[(&pair[..18], 0), (&pair[18..], 64)]));
+            (WeightKind::Pq2x, std::borrow::Cow::Owned(out))
+        }
+        WeightKind::Pq2_0 if x => {
+            let mut out = vec![0u8; bytes.len() / 34 * 36];
+            out.par_chunks_mut(36)
+                .zip(bytes.par_chunks(34))
+                .for_each(|(o, b)| pack_pq2x(o, &[(b, 0)]));
+            (WeightKind::Pq2x, std::borrow::Cow::Owned(out))
+        }
+        WeightKind::Ptq1_0 if !off("STRATA_PTQ1_REPACK") && x => {
+            let mut out = vec![0u8; bytes.len() / 28 * 36];
+            out.par_chunks_mut(36)
+                .zip(bytes.par_chunks(28))
+                .for_each(|(o, b)| {
+                    let mut pq = [0u8; 34];
+                    strata_gguf::ptq1_0_block_as_pq2_0(b, &mut pq);
+                    pack_pq2x(o, &[(&pq, 0)]);
+                });
+            (WeightKind::Pq2x, std::borrow::Cow::Owned(out))
+        }
+        WeightKind::Ptq1_0 if !off("STRATA_PTQ1_REPACK") => {
+            let mut out = vec![0u8; bytes.len() / 28 * 34];
+            out.par_chunks_mut(34)
+                .zip(bytes.par_chunks(28))
+                .for_each(|(o, b)| strata_gguf::ptq1_0_block_as_pq2_0(b, o));
+            (WeightKind::Pq2_0, std::borrow::Cow::Owned(out))
+        }
+        _ => native(),
+    }
+}
+
+/// [`device_form`] with owned bytes, for the tests and tools that upload a matrix themselves: the kind the matrix runs as on the device and
+/// its bytes in that form.
+#[must_use]
+pub fn device_layout(kind: WeightKind, bytes: &[u8], cols: usize) -> (WeightKind, Vec<u8>) {
+    let (k, b) = device_form(kind, bytes, cols);
+    (k, b.into_owned())
+}
+
+/// One [`WeightKind::Pq2x`] block (36 bytes) from its source blocks: each `(block, first weight)` is a Q2_0 block of 64 values (18 bytes:
+/// f16 scale, 16 bytes of codes, two bits each, weight `4 i + p` in bits `2 p` of byte `i`) or a PQ2_0 block of 128 (34 bytes, the same
+/// layout over 32 bytes). Word 0 takes the scale of the weights 0..63 in its low half and that of 64..127 in its high half; word `1 + w`
+/// holds weights `16 w .. 16 w + 15` with the code of weight `16 w + 4 j + b` in bits `2 j` of byte `b`.
+fn pack_pq2x(out: &mut [u8], src: &[(&[u8], usize)]) {
+    let mut codes = [0u8; 128];
+    let mut scales = [0u16; 2];
+    for &(b, first) in src {
+        let d = u16::from_le_bytes([b[0], b[1]]);
+        let n = (b.len() - 2) * 4;
+        for (e, c) in codes[first..first + n].iter_mut().enumerate() {
+            *c = (b[2 + e / 4] >> (2 * (e % 4))) & 3;
+        }
+        if first == 0 {
+            scales = [d, d];
+        }
+        if first == 64 {
+            scales[1] = d;
+        }
+    }
+    out[0..2].copy_from_slice(&scales[0].to_le_bytes());
+    out[2..4].copy_from_slice(&scales[1].to_le_bytes());
+    for w in 0..8 {
+        let mut word = 0u32;
+        for b in 0..4 {
+            for j in 0..4 {
+                word |= u32::from(codes[16 * w + 4 * j + b]) << (8 * b + 2 * j);
+            }
+        }
+        out[4 + 4 * w..8 + 4 * w].copy_from_slice(&word.to_le_bytes());
+    }
 }
 
 /// The activation quantisation a weight kind consumes (S19-R021).
@@ -148,12 +236,14 @@ macro_rules! meta {
     };
 }
 
-static META: [Meta; 18] = [
+static META: [Meta; 19] = [
     meta!(F32, 1, 4, F32, F32, &[], NO_PIPE),
     meta!(Q8_0, 32, 34, Q8_0, Q8_0, &[], NO_PIPE),
     meta!(Q2_0, 64, 18, Q2_0, Q8_0, &[], 0),
     meta!(Ptq1_0, 128, 28, Ptq1_0, Q8_0, &[], 14),
     meta!(Pq2_0, 256, 68, Pq2_0, Q8K, &[], 15),
+    // the device form; its `ggml` is only a placeholder (it is not a file kind: `WeightKind::ALL` does not list it)
+    meta!(Pq2x, 128, 36, Q2_0, Q8_0, &[], 16),
     meta!(Iq4Nl, 32, 18, Iq4Nl, Q8_0, &[(6, Table::KValues)], 1),
     meta!(Iq2S, 256, 82, Iq2S, Q8K, &[(6, Table::Iq2sGrid)], 2),
     meta!(
@@ -356,7 +446,7 @@ pub(crate) struct KPipes {
     pub swiglu_q8k: wgpu::ComputePipeline,
     /// One entry per pipelined kind, indexed by [`Meta::pipe`] (Q2_0, IQ4_NL, IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS,
     /// IQ3_S, IQ1_M, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K). Q8_0 and F32 have their own kernels.
-    pipes: [wgpu::ComputePipeline; 16],
+    pipes: [wgpu::ComputePipeline; 17],
     /// The tiled (chunk) siblings of the fourteen matvec pipelines (S19-R107).
     pub t: KTiled,
 }
@@ -373,7 +463,7 @@ impl KPipes {
 /// The tiled (chunk) matvec pipelines of the fourteen K kinds (S19-R107).
 #[derive(Clone)]
 pub(crate) struct KTiled {
-    pipes: [wgpu::ComputePipeline; 16],
+    pipes: [wgpu::ComputePipeline; 17],
 }
 
 impl KTiled {
@@ -400,6 +490,7 @@ impl KTiled {
                 mk("matvec_t_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
                 mk("matvec_t_ptq1_0", include_str!("shaders/kq_ptq1_0.wgsl")),
                 mk("matvec_t_pq2_0", include_str!("shaders/kq_pq2_0.wgsl")),
+                mk("matvec_t_pq2x", include_str!("shaders/kq_pq2x.wgsl")),
             ],
         }
     }
@@ -446,6 +537,7 @@ impl KPipes {
                 mk("matvec_q6_k", include_str!("shaders/kq_q6_k.wgsl")),
                 mk("matvec_ptq1_0", include_str!("shaders/kq_ptq1_0.wgsl")),
                 mk("matvec_pq2_0", include_str!("shaders/kq_pq2_0.wgsl")),
+                mk("matvec_pq2x", include_str!("shaders/kq_pq2x.wgsl")),
             ],
             t: KTiled::new(gpu),
         }
@@ -628,7 +720,7 @@ mod meta_tests {
         assert_eq!(WeightKind::Q8_0.meta().pipe, NO_PIPE);
         for kind in WeightKind::ALL {
             if kind != WeightKind::Q8_0 {
-                assert!(kind.meta().pipe < 16, "{kind:?}");
+                assert!(kind.meta().pipe < 17, "{kind:?}");
             }
             assert_eq!(kind.block_bytes(), kind.meta().bytes);
             assert_eq!(kind.ggml(), kind.meta().ggml);

@@ -150,8 +150,8 @@ struct Proj {
 impl Proj {
     /// Uploads a matrix of file kind `kind` in its device form (a PTQ1_0 matrix is repacked to PQ2_0, see
     /// `kquant::device_form`).
-    fn of(gpu: &Gpu, kind: WeightKind, bytes: &[u8]) -> Self {
-        let (kind, bytes) = crate::kquant::device_form(kind, bytes);
+    fn of(gpu: &Gpu, kind: WeightKind, bytes: &[u8], cols: usize) -> Self {
+        let (kind, bytes) = crate::kquant::device_form(kind, bytes, cols);
         Self {
             w: gpu.upload(&bytes),
             kind,
@@ -302,10 +302,10 @@ impl GatedAttention {
             shape,
             sections,
             kernels,
-            q: Proj::of(gpu, w.q.kind, w.q.bytes),
-            k: Proj::of(gpu, w.k.kind, w.k.bytes),
-            v: Proj::of(gpu, w.v.kind, w.v.bytes),
-            o: Proj::of(gpu, w.o.kind, w.o.bytes),
+            q: Proj::of(gpu, w.q.kind, w.q.bytes, e),
+            k: Proj::of(gpu, w.k.kind, w.k.bytes, e),
+            v: Proj::of(gpu, w.v.kind, w.v.bytes, e),
+            o: Proj::of(gpu, w.o.kind, w.o.bytes, qdim),
             q_norm: ops.buf_f32(w.q_norm)?,
             k_norm: ops.buf_f32(w.k_norm)?,
             kc: ops.buf_zero(cache_bytes)?,

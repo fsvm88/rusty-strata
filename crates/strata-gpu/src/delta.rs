@@ -239,8 +239,8 @@ struct Proj {
 impl Proj {
     /// Uploads a matrix of file kind `kind` in its device form (a PTQ1_0 matrix is repacked to PQ2_0, see
     /// `kquant::device_form`).
-    fn of(gpu: &Gpu, kind: WeightKind, bytes: &[u8]) -> Self {
-        let (kind, bytes) = crate::kquant::device_form(kind, bytes);
+    fn of(gpu: &Gpu, kind: WeightKind, bytes: &[u8], cols: usize) -> Self {
+        let (kind, bytes) = crate::kquant::device_form(kind, bytes, cols);
         Self {
             w: gpu.upload(&bytes),
             kind,
@@ -398,9 +398,9 @@ impl DeltaMixer {
             eps,
             gate,
             kernels,
-            qkv: Proj::of(gpu, w.qkv.kind, w.qkv.bytes),
-            zproj: Proj::of(gpu, w.gate.kind, w.gate.bytes),
-            out: Proj::of(gpu, w.out.kind, w.out.bytes),
+            qkv: Proj::of(gpu, w.qkv.kind, w.qkv.bytes, embd),
+            zproj: Proj::of(gpu, w.gate.kind, w.gate.bytes, embd),
+            out: Proj::of(gpu, w.out.kind, w.out.bytes, vd),
             w_alpha: if w.alpha_beta_q.is_some() {
                 ops.buf_zero(4)?
             } else {
@@ -415,8 +415,8 @@ impl DeltaMixer {
             alpha_f32: w.alpha_f32,
             ab_q: w.alpha_beta_q.map(|ab| {
                 [
-                    Proj::of(gpu, ab[0].kind, ab[0].bytes),
-                    Proj::of(gpu, ab[1].kind, ab[1].bytes),
+                    Proj::of(gpu, ab[0].kind, ab[0].bytes, embd),
+                    Proj::of(gpu, ab[1].kind, ab[1].bytes, embd),
                 ]
             }),
             conv_w: ops.buf_f32(w.conv_w)?,

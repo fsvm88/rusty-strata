@@ -307,14 +307,15 @@ impl MoeBlock {
         check_weights(&shape, &kinds, w)?;
         let gpu = ops.gpu();
         // a PTQ1_0 stack runs as PQ2_0 (repacked once here, see `kquant::device_form`)
-        let (kg, bg) = device_form(kinds.gate, w.gate);
-        let (ku, bu) = device_form(kinds.up, w.up);
-        let (kd, bd) = device_form(kinds.down, w.down);
+        let (e_cols, f_cols) = (shape.n_embd, shape.ffn);
+        let (kg, bg) = device_form(kinds.gate, w.gate, e_cols);
+        let (ku, bu) = device_form(kinds.up, w.up, e_cols);
+        let (kd, bd) = device_form(kinds.down, w.down, f_cols);
         let shared_forms = w.shared.as_ref().map(|sh| {
             (
-                device_form(kinds.sh_gate, sh.gate),
-                device_form(kinds.sh_up, sh.up),
-                device_form(kinds.sh_down, sh.down),
+                device_form(kinds.sh_gate, sh.gate, e_cols),
+                device_form(kinds.sh_up, sh.up, e_cols),
+                device_form(kinds.sh_down, sh.down, shape.shared_ffn),
             )
         });
         let kinds = MoeBlockKinds {
