@@ -98,6 +98,68 @@ fn the_flash_decoding_kernel_matches_the_reference_in_every_cache_format() {
     }
 }
 
+// covers S24-R031: prompt chunks in Bonsai attention mode (the matrix-core kernel sweeping 2048 cells per workgroup with an online softmax,
+// one partial record per sweep) against the host reference, in every cache format, with row counts that leave the second row tile empty
+#[test]
+fn the_sweeping_prompt_attention_matches_the_reference_in_every_cache_format() {
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    hip.set_fast_matvec(true);
+    hip.set_attn_matrix_core_rows(1);
+    let mut rng = Rng(31);
+    let (nh, nkv, hd) = (24usize, 4usize, 256usize);
+    for &(n0, rows) in &[(3000usize, 17usize), (5000, 40), (2047, 33), (4500, 256)] {
+        let n_max = n0 + rows;
+        let kw = nkv * hd;
+        let ks = rng
+            .floats(n_max * kw)
+            .iter()
+            .map(|x| x * 0.4)
+            .collect::<Vec<_>>();
+        let vs = rng.floats(n_max * kw);
+        let qs = rng
+            .floats(rows * nh * hd)
+            .iter()
+            .map(|x| x * 0.4)
+            .collect::<Vec<_>>();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let want = reference(
+            (&qs, &ks, &vs),
+            (nh, nkv, hd),
+            (n0, rows, 0),
+            scale,
+            None,
+            None,
+        );
+        let q = hip.buffer(&bytes(&qs)).unwrap();
+        let k = hip.buffer(&bytes(&ks)).unwrap();
+        let v = hip.buffer(&bytes(&vs)).unwrap();
+        for (code, tol) in [(0, 5e-4), (1, 3e-3), (2, 5e-2), (3, 2e-1)] {
+            hip.set_kv_format(code, code);
+            let kc = hip.kv_cache_buffer(n_max, nkv, hd, KvSide::Keys).unwrap();
+            let vc = hip.kv_cache_buffer(n_max, nkv, hd, KvSide::Values).unwrap();
+            hip.kv_append_rows(&k, &v, &kc, &vc, nkv, hd, 0, n_max)
+                .unwrap();
+            // one record per 2048 cells (plus slack): far less than a float per cell
+            let stride = (n_max.div_ceil(2048) + 1) * (hd + 2) + 512;
+            let sc = hip.alloc(rows * nh * stride * 4).unwrap();
+            let out = hip.alloc(rows * nh * hd * 4).unwrap();
+            hip.attention_rows(&q, &kc, &vc, n0, nh, nkv, hd, &sc, stride, &out, rows)
+                .unwrap();
+            let got = floats(&hip.download(&out, rows * nh * hd * 4).unwrap());
+            let w = worst(&got, &want);
+            eprintln!("sweeping prompt attention n0 {n0} rows {rows} code {code}: {w:e}");
+            assert!(
+                w <= tol,
+                "sweeping prompt attention n0 {n0} rows {rows} code {code}: worst {w:e}"
+            );
+        }
+    }
+}
+
 /// The reference for row `r` of a chunk that starts with `n0` cells: head `h` attends to cells `lo..n0 + r + 1`... (`n_cells = n0 + r`).
 #[allow(clippy::too_many_arguments)]
 fn reference(
@@ -261,6 +323,15 @@ fn the_split_kv_attention_matches_a_host_reference_for_decode_chunks_windows_sin
             (700, 40, 0, true, false),
             (1100, 1, 600, true, false),
             (1100, 48, 600, true, false),
+            // row counts that leave the second row tile of a workgroup partly or wholly empty, and cell counts on and around the 128- and
+            // 256-cell chunk boundaries
+            (900, 17, 0, false, false),
+            (901, 35, 0, false, true),
+            (127, 21, 0, false, false),
+            (129, 19, 0, false, false),
+            (255, 37, 0, false, false),
+            (257, 130, 0, false, true),
+            (2000, 18, 0, false, false),
         ] {
             let n_max = n0 + rows - 1;
             let kw = nkv * hd;
