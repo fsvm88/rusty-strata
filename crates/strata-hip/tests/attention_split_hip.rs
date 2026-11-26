@@ -110,8 +110,16 @@ fn the_sweeping_prompt_attention_matches_the_reference_in_every_cache_format() {
     hip.set_fast_matvec(true);
     hip.set_attn_matrix_core_rows(1);
     let mut rng = Rng(31);
-    let (nh, nkv, hd) = (24usize, 4usize, 256usize);
-    for &(n0, rows) in &[(3000usize, 17usize), (5000, 40), (2047, 33), (4500, 256)] {
+    let hd = 256usize;
+    // head layouts: Bonsai 2.5's group of 6, a group of 8, and one query head per KV head (the vector-packed kernel serves any group size)
+    for (nh, nkv, n0, rows) in [
+        (24usize, 4usize, 3000usize, 17usize),
+        (24, 4, 5000, 40),
+        (24, 4, 2047, 33),
+        (24, 4, 4500, 256),
+        (16, 2, 3500, 50),
+        (8, 8, 2100, 19),
+    ] {
         let n_max = n0 + rows;
         let kw = nkv * hd;
         let ks = rng
@@ -157,6 +165,78 @@ fn the_sweeping_prompt_attention_matches_the_reference_in_every_cache_format() {
                 "sweeping prompt attention n0 {n0} rows {rows} code {code}: worst {w:e}"
             );
         }
+    }
+}
+
+// Hand-run timing (`cargo test -p strata-hip --release --test attention_split_hip prompt_attention_rate -- --ignored --nocapture`): the Bonsai
+// prompt-chunk attention (the matrix-core kernel) on a q4_0 cache at several depths and chunk sizes, in microseconds per call and as
+// TFLOP/s (4 * head size flops per (row, cell, head)). The rate the kernel must beat is the one the PrismML fork's flash attention reaches
+// at 32k cells (about 63 TFLOP/s implied by its pp512).
+#[test]
+#[ignore = "timing; hand-run"]
+fn prompt_attention_rate_at_depth() {
+    if !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    hip.set_fast_matvec(true);
+    hip.set_attn_matrix_core_rows(1);
+    let mut rng = Rng(5);
+    let (nh, nkv, hd) = (24usize, 4usize, 256usize);
+    let code: i32 = std::env::var("BENCH_KV")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    for &(n0, rows) in &[
+        (8192usize, 128usize),
+        (16384, 128),
+        (32768, 128),
+        (32768, 256),
+        (65536, 128),
+    ] {
+        let n_max = n0 + rows;
+        let kw = nkv * hd;
+        let ks = rng
+            .floats(n_max * kw)
+            .iter()
+            .map(|x| x * 0.4)
+            .collect::<Vec<_>>();
+        let vs = rng.floats(n_max * kw);
+        let qs = rng
+            .floats(rows * nh * hd)
+            .iter()
+            .map(|x| x * 0.4)
+            .collect::<Vec<_>>();
+        let q = hip.buffer(&bytes(&qs)).unwrap();
+        let k = hip.buffer(&bytes(&ks)).unwrap();
+        let v = hip.buffer(&bytes(&vs)).unwrap();
+        hip.set_kv_format(code, code);
+        let kc = hip.kv_cache_buffer(n_max, nkv, hd, KvSide::Keys).unwrap();
+        let vc = hip.kv_cache_buffer(n_max, nkv, hd, KvSide::Values).unwrap();
+        hip.kv_append_rows(&k, &v, &kc, &vc, nkv, hd, 0, n_max)
+            .unwrap();
+        let stride = (n_max.div_ceil(2048) + 1) * (hd + 2) + 512;
+        let sc = hip.alloc(rows * nh * stride * 4).unwrap();
+        let out = hip.alloc(rows * nh * hd * 4).unwrap();
+        for _ in 0..3 {
+            hip.attention_rows(&q, &kc, &vc, n0, nh, nkv, hd, &sc, stride, &out, rows)
+                .unwrap();
+        }
+        hip.sync().unwrap();
+        let iters = 20;
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            hip.attention_rows(&q, &kc, &vc, n0, nh, nkv, hd, &sc, stride, &out, rows)
+                .unwrap();
+        }
+        hip.sync().unwrap();
+        let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+        let flops = 4.0 * hd as f64 * nh as f64 * rows as f64 * (n0 as f64 + rows as f64 / 2.0);
+        eprintln!(
+            "prompt attention kv code {code} depth {n0} rows {rows}: {us:.0} us per call, {:.1} TFLOP/s",
+            flops / us / 1e6
+        );
     }
 }
 
