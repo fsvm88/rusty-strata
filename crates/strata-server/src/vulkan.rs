@@ -136,12 +136,12 @@ impl VulkanBackedEngine {
 
     fn build(&self) -> Result<Live, Refusal> {
         let mut eng = VkBonsai::load(self.set, self.context).map_err(refusal)?;
-        // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (1..=7), as the HIP engine. Off unless set
-        // (ADR 0047): the verify window costs more than a plain step here until the few-row matvec is faster, so the head loses speed.
+        // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
+        // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
         let explicit = std::env::var("STRATA_QWEN35_MTP")
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
-        let k = explicit.unwrap_or(0);
+        let k = explicit.unwrap_or(3);
         if k > 0 {
             match eng.arm_mtp(self.set, k.min(7)) {
                 Ok(()) => {}
@@ -401,6 +401,22 @@ impl DeviceSeq for VkSeq<'_> {
         } else {
             false
         }
+    }
+
+    /// After a verify window with rejected rows: back to the rollback point, then the kept rows in one chunk (the weights are read once for
+    /// them, so a partly accepted window costs about a plain step more instead of one step per kept row).
+    fn rewind_window(&mut self, rows_kept: usize) -> Result<bool, VkError> {
+        let mark = self.live.mark_len.get();
+        if self.live.history.len() < mark + rows_kept {
+            return Ok(false);
+        }
+        let kept: Vec<u32> = self.live.history[mark..mark + rows_kept].to_vec();
+        self.live.eng.rollback()?;
+        self.live.history.truncate(mark);
+        if !kept.is_empty() {
+            self.prefill(&kept)?;
+        }
+        Ok(true)
     }
 
     fn device_rollback(&mut self) -> Result<(), VkError> {

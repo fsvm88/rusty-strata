@@ -4,7 +4,7 @@
 //! One extra decoder block predicts the token after the one just sampled: its input row at position `q` is
 //! `eh_proj([enorm(embed(token_q)), hnorm(h_{q-1})])` with `h` the main model's final normed hidden state, then a gated attention layer with
 //! its **own KV cache** (cell `q - 1`: position 0 has no row), a SwiGLU FFN, the head's own norm and the main output matrix. The block's
-//! matrices are Q4_0 (the main model's are 2-bit): `matvec_q4_rows.comp`. The engine keeps the final hidden rows it has fed (position, token,
+//! matrices are Q4_0 (the main model's are 2-bit): `matvec_q4_q8.comp`. The engine keeps the final hidden rows it has fed (position, token,
 //! hidden state) on the device, so a round's proposal is one batched call over the rows since the last one plus the anchor (the sampled
 //! token), then single-row chain steps on the head's own output. Verification by the main model decides every emitted token: a poor draft
 //! costs speed, never output.
@@ -21,7 +21,7 @@ pub(super) const PEND: usize = 256;
 /// Bytes of one repacked Q4_0 block (one scale word and four words of nibbles).
 const Q4_BLOCK: usize = 20;
 
-/// A Q4_0 matrix in the device layout of `matvec_q4_rows.comp`: `n` rows of `k` weights.
+/// A Q4_0 matrix in the device layout of `matvec_q4_q8.comp`: `n` rows of `k` weights.
 pub(super) struct Q4Mat {
     buf: Buffer,
     n: usize,
@@ -54,6 +54,9 @@ fn q4_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, Vk
 /// The draft head's weights, scratch and the bookkeeping of the rows it has seen.
 pub(super) struct Mtp {
     mv: Pipeline,
+    argmax: Pipeline,
+    /// The greedy token of the last pick, written by `argmax_f32.comp` and read by the host.
+    idx: HostBuffer,
     eh: Q4Mat,
     q: Q4Mat,
     k: Q4Mat,
@@ -175,13 +178,22 @@ impl VkBonsai<'_> {
         let rpad = (R * g).div_ceil(64) * 64;
         let m = Mtp {
             mv: vk.pipeline(
-                crate::shader("matvec_q4_rows").ok_or_else(|| {
-                    err("shader matvec_q4_rows: glslc was not available at build time")
+                crate::shader("matvec_q4_q8").ok_or_else(|| {
+                    err("shader matvec_q4_q8: glslc was not available at build time")
                 })?,
-                3,
+                4,
                 12,
                 Some(32),
             )?,
+            argmax: vk.pipeline(
+                crate::shader("argmax_f32").ok_or_else(|| {
+                    err("shader argmax_f32: glslc was not available at build time")
+                })?,
+                2,
+                4,
+                None,
+            )?,
+            idx: vk.host_buffer_mapped(16)?,
             eh: q4("nextn.eh_proj.weight", e, 2 * e)?,
             q: q4("attn_q.weight", 2 * qdim, e)?,
             k: q4("attn_k.weight", kvdim, e)?,
@@ -340,11 +352,18 @@ impl VkBonsai<'_> {
             );
         }
         self.vk.barrier(&mut rec);
-        let mv = |rec: &mut crate::Recorder, w: &Q4Mat, x: &Buffer, y: &Buffer| {
+        // the activations are quantised to int8 once per use (`qz`), then every matrix reads them (`mv`)
+        let qz = |rec: &mut crate::Recorder, x: &Buffer, width: usize| self.quant(rec, x, n, width);
+        let mv = |rec: &mut crate::Recorder, w: &Q4Mat, y: &Buffer| {
             self.d(
                 rec,
                 &m.mv,
-                &[Bind::all(&w.buf), Bind::all(x), Bind::all(y)],
+                &[
+                    Bind::all(&w.buf),
+                    Bind::all(&self.sc.xq8),
+                    Bind::all(&self.sc.xmeta),
+                    Bind::all(y),
+                ],
                 &pc(&[w.n as u32, w.k as u32, n as u32]),
                 [(w.n / 8) as u32, n as u32, 1],
             )
@@ -366,12 +385,14 @@ impl VkBonsai<'_> {
             );
         }
         self.vk.barrier(&mut rec);
-        mv(&mut rec, &m.eh, &m.cat, &m.cur)?;
+        qz(&mut rec, &m.cat, 2 * e)?;
+        mv(&mut rec, &m.eh, &m.cur)?;
         // attention with its own cache: cell `q - 1` holds position `q`
         self.rmsnorm(&mut rec, Bind::all(&m.cur), &m.attn_norm, &m.xn, e, n)?;
-        mv(&mut rec, &m.q, &m.xn, &m.qfull)?;
-        mv(&mut rec, &m.k, &m.xn, &m.kraw)?;
-        mv(&mut rec, &m.v, &m.xn, &m.vraw)?;
+        qz(&mut rec, &m.xn, e)?;
+        mv(&mut rec, &m.q, &m.qfull)?;
+        mv(&mut rec, &m.k, &m.kraw)?;
+        mv(&mut rec, &m.v, &m.vraw)?;
         self.d(
             &mut rec,
             &self.pipes.split,
@@ -488,11 +509,13 @@ impl VkBonsai<'_> {
                 [(n * qdim).div_ceil(64) as u32, 1, 1],
             )?;
         }
-        mv(&mut rec, &m.o, &m.att, &m.mixed)?;
+        qz(&mut rec, &m.att, qdim)?;
+        mv(&mut rec, &m.o, &m.mixed)?;
         self.add(&mut rec, &m.mixed, &m.cur, &m.mixed2, n * e)?;
         self.rmsnorm(&mut rec, Bind::all(&m.mixed2), &m.post_norm, &m.xn, e, n)?;
-        mv(&mut rec, &m.gate, &m.xn, &m.g)?;
-        mv(&mut rec, &m.up, &m.xn, &m.u)?;
+        qz(&mut rec, &m.xn, e)?;
+        mv(&mut rec, &m.gate, &m.g)?;
+        mv(&mut rec, &m.up, &m.u)?;
         self.d(
             &mut rec,
             &self.pipes.silu_mul,
@@ -500,7 +523,8 @@ impl VkBonsai<'_> {
             &pc(&[(n * ff) as u32]),
             [(n * ff).div_ceil(64) as u32, 1, 1],
         )?;
-        mv(&mut rec, &m.down, &m.act, &m.ffn)?;
+        qz(&mut rec, &m.act, ff)?;
+        mv(&mut rec, &m.down, &m.ffn)?;
         self.add(&mut rec, &m.ffn, &m.mixed2, &m.ffn2, n * e)?;
         // the head: its own norm (kept as the next chain input), the main head's transform, the main output matrix
         let last = Bind::range(&m.ffn2, (n as u64 - 1) * rb, rb);
@@ -508,6 +532,7 @@ impl VkBonsai<'_> {
         if pick {
             let sc = &self.sc;
             self.hadamard(&mut rec, &self.head_site, &m.hout, &m.xh1, 1)?;
+            self.quant(&mut rec, &m.xh1, 1, e)?;
             self.gemm(
                 &mut rec,
                 &self.head,
@@ -516,12 +541,13 @@ impl VkBonsai<'_> {
                 Bind::all(&sc.logits),
                 1,
             )?;
-            self.vk.copy_range(
+            self.d(
                 &mut rec,
-                Bind::all(&sc.logits),
-                Bind::all(sc.hout.buffer()),
-                4 * hp.n_vocab as u64,
-            );
+                &m.argmax,
+                &[Bind::all(&sc.logits), Bind::all(m.idx.buffer())],
+                &pc(&[hp.n_vocab as u32]),
+                [1, 1, 1],
+            )?;
             self.vk.barrier(&mut rec);
         }
         let done = self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec));
@@ -530,15 +556,8 @@ impl VkBonsai<'_> {
         if !pick {
             return Ok(None);
         }
-        let raw = self.sc.hout.read(0, 4 * hp.n_vocab)?;
-        let mut best = (0usize, f32::MIN);
-        for (i, c) in raw.as_chunks::<4>().0.iter().enumerate() {
-            let v = f32::from_le_bytes(*c);
-            if v > best.1 {
-                best = (i, v);
-            }
-        }
-        Ok(Some(best.0 as u32))
+        let raw = m.idx.read(0, 4)?;
+        Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
     }
 
     /// Turns the pending rows (and, with `anchor`, the sampled token at the current position) into cells, in calls of at most [`R`] rows;

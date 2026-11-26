@@ -67,10 +67,23 @@ pub struct Vulkan {
 }
 
 /// A device-local buffer.
+///
+/// It frees itself when dropped, so it must be dropped before the [`Vulkan`] it came from (declare the device first in a struct or scope).
 pub struct Buffer {
     raw: vk::Buffer,
     mem: vk::DeviceMemory,
     size: u64,
+    dev: ash::Device,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: every submission is waited for, so no GPU work uses the buffer; the device outlives it (see the type's documentation).
+        unsafe {
+            self.dev.destroy_buffer(self.raw, None);
+            self.dev.free_memory(self.mem, None);
+        }
+    }
 }
 
 impl Buffer {
@@ -82,12 +95,28 @@ impl Buffer {
 }
 
 /// A compute pipeline over `n_buffers` storage buffers (set 0, bindings `0..n`) and a push-constant block.
+///
+/// It frees itself when dropped, so it must be dropped before the [`Vulkan`] it came from.
 pub struct Pipeline {
     raw: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     module: vk::ShaderModule,
     n_buffers: u32,
+    dev: ash::Device,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // SAFETY: the pipeline's work has completed (every submission is waited for); the device outlives it.
+        unsafe {
+            self.dev.destroy_pipeline(self.raw, None);
+            self.dev.destroy_pipeline_layout(self.layout, None);
+            self.dev
+                .destroy_descriptor_set_layout(self.set_layout, None);
+            self.dev.destroy_shader_module(self.module, None);
+        }
+    }
 }
 
 fn cstr_eq(a: &[std::ffi::c_char], b: &CStr) -> bool {
@@ -144,6 +173,13 @@ pub struct HostBuffer {
 // SAFETY: the mapping is only touched through `&self`/`&mut self` methods that bound-check; the raw pointer is a plain address of
 // host-coherent memory that Vulkan keeps mapped until `free_host_buffer`.
 unsafe impl Send for HostBuffer {}
+
+impl Drop for HostBuffer {
+    fn drop(&mut self) {
+        // SAFETY: the memory is mapped (since creation) and no GPU work uses it; `buf` frees it right after.
+        unsafe { self.buf.dev.unmap_memory(self.buf.mem) };
+    }
+}
 
 impl HostBuffer {
     /// The buffer, for binding it to a pipeline.
@@ -416,6 +452,7 @@ impl Vulkan {
             raw,
             mem,
             size: size.max(4),
+            dev: self.device.clone(),
         })
     }
 
@@ -512,6 +549,7 @@ impl Vulkan {
             raw,
             mem,
             size: size.max(4),
+            dev: self.device.clone(),
         })
     }
 
@@ -632,6 +670,7 @@ impl Vulkan {
             set_layout,
             module,
             n_buffers,
+            dev: self.device.clone(),
         })
     }
 
@@ -800,9 +839,7 @@ impl Vulkan {
 
     /// Frees a persistent host buffer.
     pub fn free_host_buffer(&self, b: HostBuffer) {
-        // SAFETY: the mapping is dropped with the memory; no GPU work still uses it (every submission here is waited for).
-        unsafe { self.device.unmap_memory(b.buf.mem) };
-        self.free_buffer(b.buf);
+        drop(b);
     }
 
     /// Starts recording a command buffer.
@@ -991,23 +1028,12 @@ impl Vulkan {
 
     /// Frees a buffer.
     pub fn free_buffer(&self, b: Buffer) {
-        // SAFETY: the buffer's work has completed (every submission here is waited for).
-        unsafe {
-            self.device.destroy_buffer(b.raw, None);
-            self.device.free_memory(b.mem, None);
-        }
+        drop(b);
     }
 
-    /// Frees a pipeline.
+    /// Frees a pipeline (dropping it does the same).
     pub fn free_pipeline(&self, p: Pipeline) {
-        // SAFETY: the pipeline's work has completed.
-        unsafe {
-            self.device.destroy_pipeline(p.raw, None);
-            self.device.destroy_pipeline_layout(p.layout, None);
-            self.device
-                .destroy_descriptor_set_layout(p.set_layout, None);
-            self.device.destroy_shader_module(p.module, None);
-        }
+        drop(p);
     }
 }
 

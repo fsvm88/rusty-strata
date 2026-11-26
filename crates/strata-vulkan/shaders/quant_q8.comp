@@ -1,0 +1,28 @@
+#version 450
+// Quantises f32 activation rows to int8 per 32-value unit (the Q8_1 of the HIP lane, without the f16 scale): x [rows][k] f32 ->
+// xq [rows][k/4] uint (4 packed int8, element 4j + b in byte b), meta [rows][k/32] vec2 (scale d = max|x| / 127, sum of the int8 values).
+// One thread per unit.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint units; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { vec4 x4[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQ { uint xq[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufM { vec2 meta[]; };
+void main() {
+    const uint u = gl_GlobalInvocationID.x;
+    if (u >= pc.units) { return; }
+    vec4 v[8];
+    float m = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        v[i] = x4[u * 8u + i];
+        m = max(m, max(max(abs(v[i].x), abs(v[i].y)), max(abs(v[i].z), abs(v[i].w))));
+    }
+    const float d = m / 127.0;
+    const float inv = m > 0.0 ? 127.0 / m : 0.0;
+    int sum = 0;
+    for (uint i = 0u; i < 8u; ++i) {
+        const ivec4 q = clamp(ivec4(round(v[i] * inv)), ivec4(-127), ivec4(127));
+        sum += q.x + q.y + q.z + q.w;
+        xq[u * 8u + i] = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8u) | ((uint(q.z) & 0xFFu) << 16u) | ((uint(q.w) & 0xFFu) << 24u);
+    }
+    meta[u] = vec2(d, float(sum));
+}

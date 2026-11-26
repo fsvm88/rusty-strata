@@ -1,0 +1,29 @@
+#version 450
+// The index of the largest value of x[0..n) (the lowest on a tie, as `sampler::greedy`), one workgroup.
+layout(local_size_x = 1024) in;
+layout(push_constant) uniform Pc { uint n; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufO { uint idx[]; };
+shared float sv[1024];
+shared uint si[1024];
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    float best = -3.4e38;
+    uint bi = 0u;
+    for (uint i = tid; i < pc.n; i += 1024u) {
+        const float v = x[i];
+        if (v > best) { best = v; bi = i; }
+    }
+    sv[tid] = best;
+    si[tid] = bi;
+    barrier();
+    for (uint s = 512u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const float ov = sv[tid + s];
+            const uint oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) { sv[tid] = ov; si[tid] = oi; }
+        }
+        barrier();
+    }
+    if (tid == 0u) { idx[0] = si[0]; }
+}

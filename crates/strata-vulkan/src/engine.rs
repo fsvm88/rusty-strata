@@ -28,6 +28,9 @@ pub const WINDOW_MAX: usize = 8;
 /// Chunks of up to this many rows take the multi-row matvec instead of the matrix-core GEMM (whose 64-row tile would be mostly padding).
 const SMALL_ROWS: usize = 8;
 
+/// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's 16.
+const QUANT_ROWS: usize = 16;
+
 fn err(s: impl Into<String>) -> VkError {
     VkError(s.into())
 }
@@ -91,9 +94,10 @@ struct Layer {
 
 struct Pipes {
     gemm: Pipeline,
-    matvec: Pipeline,
-    /// The multi-row matvec for 2..=8 rows, indexed by `rows - 2`.
-    matvec_rows: Vec<Pipeline>,
+    /// The int8-activation matvec for 1..=8 rows, indexed by `rows - 1`.
+    matvec_q8: Vec<Pipeline>,
+    /// f32 activation rows to int8 per 32-value unit.
+    quant: Pipeline,
     rmsnorm: Pipeline,
     hadamard: Pipeline,
     to_f16: Pipeline,
@@ -120,6 +124,9 @@ struct Scratch {
     cur: Buffer,
     xh: Buffer,
     xq: Buffer,
+    /// The int8 activations of up to [`SMALL_ROWS`] rows and their per-unit scale and sum ([`VkBonsai::quant`]).
+    xq8: Buffer,
+    xmeta: Buffer,
     qkv_rows: Buffer,
     z_rows: Buffer,
     alpha: Buffer,
@@ -154,7 +161,6 @@ struct Scratch {
 
 /// The engine: the device, the model's weights and state on it, the CPU model for the embedding rows.
 pub struct VkBonsai<'a> {
-    vk: Vulkan,
     model: Qwen35Moe<'a>,
     pipes: Pipes,
     layers: Vec<Layer>,
@@ -173,6 +179,8 @@ pub struct VkBonsai<'a> {
     /// Where in the head's pending hidden rows the chunk being recorded goes.
     rec_at: std::cell::Cell<usize>,
     model_id: String,
+    /// Declared last: the buffers and pipelines above free themselves on drop and need the device alive.
+    vk: Vulkan,
 }
 
 fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
@@ -282,10 +290,10 @@ impl<'a> VkBonsai<'a> {
         };
         let pipes = Pipes {
             gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
-            matvec: mk("matvec_pq2x", 3, 8, Some(32))?,
-            matvec_rows: (2..=SMALL_ROWS)
-                .map(|r| mk(&format!("matvec_pq2x_r{r}"), 3, 8, Some(32)))
+            matvec_q8: (1..=SMALL_ROWS)
+                .map(|r| mk(&format!("matvec_pq2x_q8_r{r}"), 4, 8, Some(32)))
                 .collect::<Result<Vec<_>, _>>()?,
+            quant: mk("quant_q8", 3, 4, None)?,
             rmsnorm: mk("rmsnorm", 3, 12, None)?,
             hadamard: mk("hadamard", 3, 32, None)?,
             to_f16: mk("to_f16", 2, 4, None)?,
@@ -426,6 +434,8 @@ impl<'a> VkBonsai<'a> {
             cur: f(e)?,
             xh: f(wide)?,
             xq: vk.buffer(2 * t * wide as u64)?,
+            xq8: vk.buffer((QUANT_ROWS * wide) as u64)?,
+            xmeta: vk.buffer((QUANT_ROWS * wide / 32 * 8) as u64)?,
             qkv_rows: f(cd)?,
             z_rows: f(vd)?,
             alpha: f(nv)?,
@@ -865,6 +875,22 @@ impl<'a> VkBonsai<'a> {
         )
     }
 
+    /// Quantises `t` rows of `width` values of `x` to the int8 activations the small-row matvec reads.
+    fn quant(&self, rec: &mut Recorder, x: &Buffer, t: usize, width: usize) -> Result<(), VkError> {
+        let units = t * width / 32;
+        self.d(
+            rec,
+            &self.pipes.quant,
+            &[
+                Bind::all(x),
+                Bind::all(&self.sc.xq8),
+                Bind::all(&self.sc.xmeta),
+            ],
+            &pc(&[units as u32]),
+            [units.div_ceil(64) as u32, 1, 1],
+        )
+    }
+
     fn to_f16(&self, rec: &mut Recorder, x: Bind<'_>, y: &Buffer, n: usize) -> Result<(), VkError> {
         self.d(
             rec,
@@ -882,25 +908,21 @@ impl<'a> VkBonsai<'a> {
         rec: &mut Recorder,
         w: &Mat,
         x16: Bind<'_>,
-        x32: Bind<'_>,
+        _x32: Bind<'_>,
         y: Bind<'_>,
         t: usize,
     ) -> Result<(), VkError> {
-        if t == 1 {
-            return self.d(
-                rec,
-                &self.pipes.matvec,
-                &[Bind::all(&w.buf), x32, y],
-                &pc(&[w.n as u32, w.k as u32]),
-                [(w.n / 8) as u32, 1, 1],
-            );
-        }
         if t <= SMALL_ROWS {
-            // a window or a few tokens: the weights are read once for all the rows (f32 activations, as the single-token path)
+            // one token or a window: the weights are read once for all the rows; the activations were quantised by `quant`
             return self.d(
                 rec,
-                &self.pipes.matvec_rows[t - 2],
-                &[Bind::all(&w.buf), x32, y],
+                &self.pipes.matvec_q8[t - 1],
+                &[
+                    Bind::all(&w.buf),
+                    Bind::all(&self.sc.xq8),
+                    Bind::all(&self.sc.xmeta),
+                    y,
+                ],
                 &pc(&[w.n as u32, w.k as u32]),
                 [(w.n / 8) as u32, 1, 1],
             );
@@ -945,6 +967,8 @@ impl<'a> VkBonsai<'a> {
         self.hadamard(rec, s, x, &self.sc.xh, t)?;
         if t > SMALL_ROWS {
             self.to_f16(rec, Bind::all(&self.sc.xh), &self.sc.xq, t * s.width)?;
+        } else {
+            self.quant(rec, &self.sc.xh, t, s.width)?;
         }
         self.gemm(
             rec,
@@ -1144,7 +1168,9 @@ impl<'a> VkBonsai<'a> {
                         [(t * kvdim).div_ceil(256) as u32, 1, 1],
                     )?;
                     let scale = 1.0 / (hdim as f32).sqrt();
-                    if t > 1 && hdim == 256 && nh % nkv == 0 {
+                    // up to SMALL_ROWS rows (a verify window) run the same scalar kernel as one token, so a window row is bit-identical to the
+                    // single step the text would otherwise have taken (drafts must never change the output)
+                    if t > SMALL_ROWS && hdim == 256 && nh % nkv == 0 {
                         let g = nh / nkv;
                         let (r, rpad) = (t * g, (t * g).div_ceil(64) * 64);
                         let pk = pc(&[nh as u32, nkv as u32, hdim as u32, t as u32, rpad as u32]);
@@ -1257,6 +1283,8 @@ impl<'a> VkBonsai<'a> {
             self.hadamard(rec, hs, &sc.cur, &sc.xh, n)?;
             if n > SMALL_ROWS {
                 self.to_f16(rec, Bind::all(&sc.xh), &sc.xq, n * hs.width)?;
+            } else {
+                self.quant(rec, &sc.xh, n, hs.width)?;
             }
             self.gemm(
                 rec,

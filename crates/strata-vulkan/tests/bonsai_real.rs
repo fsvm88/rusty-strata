@@ -154,6 +154,11 @@ fn a_window_returns_the_logits_of_every_row() {
         let row = &rows[i * n..(i + 1) * n];
         eprintln!("row {i}: worst relative {:e}", rel(row, &one));
         assert_eq!(argmax(row), argmax(&one), "row {i}");
+        // drafts must never change the text: a window row is the single step's logits exactly
+        assert!(
+            row == one.as_slice(),
+            "row {i} differs from the single step"
+        );
     }
 }
 
@@ -220,4 +225,36 @@ fn the_mtp_head_drafts_what_the_model_then_says() {
         accepted * 2 >= proposed,
         "a working head is right at least half the time on repeated text ({accepted}/{proposed})"
     );
+}
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn the_window_rate() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 1024).expect("vulkan load");
+    let toks: Vec<u32> = (0..64u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    eng.prefill(&toks).expect("prefill");
+    let time = |f: &mut dyn FnMut()| {
+        f();
+        let t = Instant::now();
+        for _ in 0..8 {
+            f();
+        }
+        t.elapsed().as_secs_f64() * 1e3 / 8.0
+    };
+    let step = time(&mut || {
+        eng.mark().expect("mark");
+        eng.forward(1234).expect("forward");
+        eng.rollback().expect("rollback");
+    });
+    eprintln!("one token: {step:.1} ms");
+    for n in [2usize, 3, 4, 5, 6, 8] {
+        let w: Vec<u32> = (0..n as u32).map(|i| 2000 + i).collect();
+        let ms = time(&mut || {
+            eng.mark().expect("mark");
+            eng.window(&w).expect("window");
+            eng.rollback().expect("rollback");
+        });
+        eprintln!("window of {n}: {ms:.1} ms = {:.2} steps", ms / step);
+    }
 }

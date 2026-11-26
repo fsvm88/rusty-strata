@@ -1,0 +1,39 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_integer_dot_product : require
+// y[t][r] = sum_k W[r][k] * x[t][k] for t < rows (workgroup row y = the token), W Q4_0 repacked to 20-byte blocks of 32 values (word 0: the f16
+// scale in its low half; words 1..4: 16 packed bytes, byte j = low nibble element j, high nibble element j + 16, value (nibble - 8) * scale),
+// x the int8 activations of `quant_q8.comp` (unit = block): sum (nib - 8) q = sum nib * q - 8 sum q, four weights per dot4 instruction.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint k; uint rows; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { uvec4 xq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufM { vec2 meta[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+void main() {
+    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.n || tok >= pc.rows) { return; }
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nb = pc.k / 32u;
+    float acc = 0.0;
+    for (uint b = lane; b < nb; b += 32u) {
+        const uint base = (row * nb + b) * 5u;
+        const float d = unpackHalf2x16(w[base]).x;
+        const uvec4 wv = uvec4(w[base + 1u], w[base + 2u], w[base + 3u], w[base + 4u]);
+        const uint at = (tok * nb + b) * 2u;
+        const uvec4 xa = xq[at];
+        const uvec4 xb = xq[at + 1u];
+        int s = 0;
+        s += dotPacked4x8EXT(int(wv.x & 0x0F0F0F0Fu), int(xa.x)) + dotPacked4x8EXT(int((wv.x >> 4u) & 0x0F0F0F0Fu), int(xb.x));
+        s += dotPacked4x8EXT(int(wv.y & 0x0F0F0F0Fu), int(xa.y)) + dotPacked4x8EXT(int((wv.y >> 4u) & 0x0F0F0F0Fu), int(xb.y));
+        s += dotPacked4x8EXT(int(wv.z & 0x0F0F0F0Fu), int(xa.z)) + dotPacked4x8EXT(int((wv.z >> 4u) & 0x0F0F0F0Fu), int(xb.z));
+        s += dotPacked4x8EXT(int(wv.w & 0x0F0F0F0Fu), int(xa.w)) + dotPacked4x8EXT(int((wv.w >> 4u) & 0x0F0F0F0Fu), int(xb.w));
+        const vec2 m = meta[tok * nb + b];
+        acc += d * m.x * (float(s) - 8.0 * m.y);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { y[tok * pc.n + row] = acc; }
+}
