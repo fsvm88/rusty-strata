@@ -23,7 +23,7 @@ use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::{Graph, Step};
 use crate::kquant::WeightKind;
 use crate::layer::{check_len, check_matrix};
-use crate::ops::{AttnBuffers, AttnDims, Ops, pipeline};
+use crate::ops::{AttnBuffers, AttnDims, HadamardSite, Ops, pipeline};
 use crate::qsa::{QsaDev, QsaShape, QsaWeights};
 use crate::scratch::QuantPair;
 
@@ -184,6 +184,18 @@ pub struct GatedAttention {
     qsa: Option<Box<QsaDev>>,
     /// The indexer's cells per block, for [`crate::ops::Ops::attention_qsa`].
     index_ratio: usize,
+    /// The Hadamard transforms of a folded file (the normed input of q, k and v; the attention output before the output
+    /// projection), when present; see [`GatedAttention::with_hadamard`].
+    hd: Option<AttnHd>,
+}
+
+/// The Hadamard sites of a gated attention mixer and their scratch.
+struct AttnHd {
+    norm: HadamardSite,
+    att: HadamardSite,
+    /// The transformed input (`embd` values) and the transformed attention output (`n_head * head_dim` values).
+    xh: wgpu::Buffer,
+    ah: wgpu::Buffer,
 }
 
 impl GatedAttention {
@@ -314,7 +326,36 @@ impl GatedAttention {
             att: f32s(qdim)?,
             index_ratio: s.indexer.map_or(0, |ix| ix.ratio),
             qsa,
+            hd: None,
         })
+    }
+
+    /// This mixer for a Hadamard-folded file (S17-R009): `norm` transforms the normed input that q, k and v read, `att` the
+    /// gated attention output that the output projection reads.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a site of the wrong width; the errors of the allocations.
+    pub fn with_hadamard(
+        mut self,
+        ops: &Ops,
+        norm: &HadamardSite,
+        att: &HadamardSite,
+    ) -> Result<Self, GpuError> {
+        let (e, qdim) = (self.shape.embd, self.shape.n_head * self.shape.head_dim);
+        if norm.width() != e || att.width() != qdim {
+            return Err(GpuError::Shape(format!(
+                "attention Hadamard sites of widths {}/{}, want {e}/{qdim}",
+                norm.width(),
+                att.width()
+            )));
+        }
+        self.hd = Some(AttnHd {
+            norm: norm.clone(),
+            att: att.clone(),
+            xh: ops.buf_zero(e as u64 * 4)?,
+            ah: ops.buf_zero(qdim as u64 * 4)?,
+        });
+        Ok(self)
     }
 
     /// Appends one token's mixer to `g`: `input` (`embd` f32, the normed input of the layer) to `output` (`embd` f32, the
@@ -352,6 +393,14 @@ impl GatedAttention {
             &f32_bytes(&rope_pairs(s.n_rot, p, s.rope_base, self.sections.as_ref())),
         );
 
+        // a folded file: q, k and v read the transformed normed input
+        let input = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.norm, input, &h.xh, 1));
+                &h.xh
+            }
+            None => input,
+        };
         // q (with the gate rows), k, v: one quantisation of the input per activation type
         quantise(
             ops,
@@ -443,8 +492,15 @@ impl GatedAttention {
             ],
             [((qdim as u32).div_ceil(64)).max(1), 1, 1],
         ));
-        quantise(ops, g, &self.aq, &self.att, &[self.o.kind.act()], qdim);
-        let (qa, da) = act_in(&self.aq, &self.att, self.o.kind.act());
+        let ain = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.att, &self.att, &h.ah, 1));
+                &h.ah
+            }
+            None => &self.att,
+        };
+        quantise(ops, g, &self.aq, ain, &[self.o.kind.act()], qdim);
+        let (qa, da) = act_in(&self.aq, ain, self.o.kind.act());
         g.push(ops.matvec_kind(
             self.o.kind,
             &self.o.w,

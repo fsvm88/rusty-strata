@@ -31,7 +31,8 @@ use crate::engine4::{
 };
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
-use crate::layer35::{Layer35, load_layer35, moe_shape};
+use crate::hdplan::HdPlan;
+use crate::layer35::{Layer35, load_layer35_with, moe_shape};
 use crate::model::LoadError;
 use crate::moe_block::MoeBlockScratch;
 use crate::ops::Ops;
@@ -133,9 +134,11 @@ fn build_device<'a>(
     k: usize,
 ) -> Result<Device35<'a>, EngineError> {
     let ops = Ops::new(gpu);
+    // a Hadamard-folded dense file (Ternary Bonsai): the transform sites every layer shares (S17-R009)
+    let hd = HdPlan::load(&ops, set, model).map_err(map_layer)?;
     let mut layers = Vec::with_capacity(k);
     for il in 0..k {
-        layers.push(load_layer35(&ops, set, model, il, kv).map_err(map_layer)?);
+        layers.push(load_layer35_with(&ops, set, model, il, kv, hd.as_ref()).map_err(map_layer)?);
     }
     let scratch = Layer35::scratch(&ops, &model.hp).map_err(map_layer)?;
     let bytes = 4 * model.hp.n_embd as u64;

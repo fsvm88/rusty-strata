@@ -16,7 +16,7 @@ use crate::gpu::{Gpu, GpuError};
 use crate::graph::{Graph, Step};
 use crate::kquant::{ActKind, WeightKind};
 use crate::layer::{check_len, check_matrix};
-use crate::ops::{Ops, pipeline};
+use crate::ops::{HadamardSite, Ops, pipeline};
 use crate::scratch::QuantPair;
 
 /// The gate that multiplies the normalised head output (the CPU `blocks::gated_head_norm`): `Silu` for qwen35moe,
@@ -274,9 +274,56 @@ pub struct DeltaMixer {
     conv_out: wgpu::Buffer,
     o: wgpu::Buffer,
     normed: wgpu::Buffer,
+    /// The Hadamard transforms of a folded file (the normed input of the qkv and gate projections, the gated output before
+    /// `ssm_out`), when present; see [`DeltaMixer::with_hadamard`].
+    hd: Option<DeltaHd>,
+}
+
+/// The Hadamard sites of a delta-net mixer and their scratch.
+struct DeltaHd {
+    norm: HadamardSite,
+    ssm: HadamardSite,
+    /// The transformed input (`embd` values) and the transformed gated output (`value_dim` values).
+    xh: wgpu::Buffer,
+    nh: wgpu::Buffer,
 }
 
 impl DeltaMixer {
+    /// This mixer for a Hadamard-folded file (S17-R009): `norm` transforms the normed input that `attn_qkv` and `attn_gate` read
+    /// (`ssm_alpha` and `ssm_beta` keep the raw normed input, as the format has it), `ssm` the gated head output (with its value-head
+    /// reorder) that `ssm_out` reads.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when `alpha` and `beta` are quantised matrices (a folded file stores them as floats), or a site of the
+    /// wrong width; the errors of the allocations.
+    pub fn with_hadamard(
+        mut self,
+        ops: &Ops,
+        norm: &HadamardSite,
+        ssm: &HadamardSite,
+    ) -> Result<Self, GpuError> {
+        if self.ab_q.is_some() {
+            return Err(GpuError::Shape(
+                "a Hadamard-folded delta net has float ssm_alpha and ssm_beta".into(),
+            ));
+        }
+        let (e, vd) = (self.embd, self.shape.value_dim());
+        if norm.width() != e || ssm.width() != vd {
+            return Err(GpuError::Shape(format!(
+                "delta Hadamard sites of widths {}/{}, want {e}/{vd}",
+                norm.width(),
+                ssm.width()
+            )));
+        }
+        self.hd = Some(DeltaHd {
+            norm: norm.clone(),
+            ssm: ssm.clone(),
+            xh: ops.buf_zero(e as u64 * 4)?,
+            nh: ops.buf_zero(vd as u64 * 4)?,
+        });
+        Ok(self)
+    }
+
     /// Checks every shape and weight (before any upload), uploads the weights, and allocates the persistent state
     /// (zeroed) and the scratch of one token.
     ///
@@ -392,6 +439,7 @@ impl DeltaMixer {
             conv_out: ops.buf_zero(cd as u64 * 4)?,
             o: ops.buf_zero(vd as u64 * 4)?,
             normed: ops.buf_zero(vd as u64 * 4)?,
+            hd: None,
         })
     }
 
@@ -410,8 +458,16 @@ impl DeltaMixer {
         if let Some(ab) = &self.ab_q {
             acts.extend([ab[0].kind.act(), ab[1].kind.act()]);
         }
-        quantise(ops, g, &self.xq, input, &acts, self.embd);
-        let (qa, da) = act_in(&self.xq, input, self.qkv.kind.act());
+        // a folded file: the qkv and gate projections read the transformed normed input (alpha and beta below keep the raw one)
+        let xin = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.norm, input, &h.xh, 1));
+                &h.xh
+            }
+            None => input,
+        };
+        quantise(ops, g, &self.xq, xin, &acts, self.embd);
+        let (qa, da) = act_in(&self.xq, xin, self.qkv.kind.act());
         g.push(ops.matvec_kind(
             self.qkv.kind,
             &self.qkv.w,
@@ -421,7 +477,7 @@ impl DeltaMixer {
             cd as u32,
             e,
         ));
-        let (qa, da) = act_in(&self.xq, input, self.zproj.kind.act());
+        let (qa, da) = act_in(&self.xq, xin, self.zproj.kind.act());
         g.push(ops.matvec_kind(
             self.zproj.kind,
             &self.zproj.w,
@@ -499,8 +555,15 @@ impl DeltaMixer {
             self.eps,
             self.gate,
         ));
-        quantise(ops, g, &self.oq, &self.normed, &[self.out.kind.act()], vd);
-        let (qa, da) = act_in(&self.oq, &self.normed, self.out.kind.act());
+        let nin = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.ssm, &self.normed, &h.nh, 1));
+                &h.nh
+            }
+            None => &self.normed,
+        };
+        quantise(ops, g, &self.oq, nin, &[self.out.kind.act()], vd);
+        let (qa, da) = act_in(&self.oq, nin, self.out.kind.act());
         g.push(ops.matvec_kind(self.out.kind, &self.out.w, qa, da, output, e, vd as u32));
     }
 

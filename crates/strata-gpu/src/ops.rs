@@ -267,6 +267,7 @@ fn u32_words(bytes: &[u8]) -> Vec<u32> {
 }
 
 /// One Hadamard transform site on the device (see [`Ops::hadamard_site`]).
+#[derive(Clone)]
 pub struct HadamardSite {
     width: u32,
     block: u32,
@@ -275,6 +276,14 @@ pub struct HadamardSite {
     perm: [u32; 3],
     inverse: bool,
     scale_bits: u32,
+}
+
+impl HadamardSite {
+    /// The input width of the site.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.width as usize
+    }
 }
 
 /// Compiled pipelines of the G1 ops, and the device they run on.

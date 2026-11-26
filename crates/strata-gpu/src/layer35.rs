@@ -20,6 +20,7 @@ use crate::delta::OutGate;
 use crate::gattn::GattnShape;
 use crate::gpu::GpuError;
 use crate::graph::Graph;
+use crate::hdplan::HdPlan;
 use crate::layer4::{Layer4Error, Mixer4, f32_of, load_attn, load_delta, load_moe};
 use crate::moe_block::{MoeBlock, MoeBlockScratch, MoeBlockShape};
 use crate::ops::Ops;
@@ -196,6 +197,22 @@ pub fn load_layer35(
     il: usize,
     max_ctx: usize,
 ) -> Result<Layer35, Layer4Error> {
+    load_layer35_with(ops, set, model, il, max_ctx, None)
+}
+
+/// [`load_layer35`] for a Hadamard-folded dense file (S17-R009): `hd` is the transform sites of [`HdPlan::load`] (`None` for an
+/// unfolded file), applied to the mixer's and the FFN's activations.
+///
+/// # Errors
+/// As [`load_layer35`]; [`Layer4Error::Gpu`] for a site of the wrong width.
+pub fn load_layer35_with(
+    ops: &Ops,
+    set: &GgufSet,
+    model: &Qwen35Moe,
+    il: usize,
+    max_ctx: usize,
+    hd: Option<&HdPlan>,
+) -> Result<Layer35, Layer4Error> {
     let hp = &model.hp;
     if il >= hp.n_layer {
         return Err(Layer4Error::Unsupported(format!(
@@ -225,12 +242,24 @@ pub fn load_layer35(
             indexer: None,
         };
         let (a, b) = load_attn(ops, set, il, shape, model.rope_sections())?;
+        let a = match hd {
+            Some(h) => a.with_hadamard(ops, &h.norm, &h.att)?,
+            None => a,
+        };
         (Mixer4::Attn(a), b)
     } else {
         let (d, b) = load_delta(ops, set, il, hp.linear, e, hp.eps, OutGate::Silu)?;
+        let d = match hd {
+            Some(h) => d.with_hadamard(ops, &h.norm, &h.ssm)?,
+            None => d,
+        };
         (Mixer4::Delta(d), b)
     };
     let (moe, mm) = load_moe(ops, set, il, moe_shape(hp))?;
+    let moe = match hd {
+        Some(h) => moe.with_hadamard(ops, &h.norm, &h.ffn)?,
+        None => moe,
+    };
 
     let weight_bytes = mb + mm + 4 * (attn_norm.len() + post_norm.len()) as u64;
     let f = |n: usize| ops.buf_zero(4 * n as u64);

@@ -22,7 +22,7 @@ use crate::graph::Graph;
 use crate::kquant::{ActKind, WeightKind};
 use crate::layer::check_len;
 use crate::moe_layer::check_kind;
-use crate::ops::{ExpertDims, Ops};
+use crate::ops::{ExpertDims, HadamardSite, Ops};
 use crate::scratch::{Input, Scratch, ScratchDims};
 
 /// Shape of one MoE feed-forward block (spec S19-R092). `ffn` is the routed expert width, `shared_ffn` the shared
@@ -219,6 +219,17 @@ pub struct MoeBlock {
     shared: Option<SharedDev>,
     ids: wgpu::Buffer,
     wts: wgpu::Buffer,
+    /// The Hadamard transforms of a folded dense FFN (the normed input of gate and up; the SwiGLU activation before down).
+    hd: Option<FfnHd>,
+}
+
+/// The Hadamard sites of a dense FFN block and their scratch.
+struct FfnHd {
+    norm: HadamardSite,
+    ffn: HadamardSite,
+    /// The transformed input (`embd` values) and the transformed activation (`ffn` values).
+    xh: wgpu::Buffer,
+    ah: wgpu::Buffer,
 }
 
 struct SharedDev {
@@ -276,7 +287,44 @@ impl MoeBlock {
             }),
             ids: gpu.buffer(k * 4, usage)?,
             wts: gpu.buffer(k * 4, usage)?,
+            hd: None,
         })
+    }
+
+    /// This block for a Hadamard-folded dense FFN (S17-R009): `norm` transforms the normed input that gate and up read, `ffn` the
+    /// SwiGLU activation that down reads. The router (a stub of one expert) keeps the raw input.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a block that is not the dense form (one expert, no shared expert) or a site of the wrong width.
+    pub fn with_hadamard(
+        mut self,
+        ops: &Ops,
+        norm: &HadamardSite,
+        ffn: &HadamardSite,
+    ) -> Result<Self, GpuError> {
+        let s = &self.shape;
+        if s.n_expert != 1 || s.n_used != 1 || self.shared.is_some() {
+            return Err(GpuError::Shape(
+                "Hadamard-folded weights are supported on the dense FFN only".into(),
+            ));
+        }
+        if norm.width() != s.n_embd || ffn.width() != s.ffn {
+            return Err(GpuError::Shape(format!(
+                "FFN Hadamard sites of widths {}/{}, want {}/{}",
+                norm.width(),
+                ffn.width(),
+                s.n_embd,
+                s.ffn
+            )));
+        }
+        let (e, f) = (s.n_embd, s.ffn);
+        self.hd = Some(FfnHd {
+            norm: norm.clone(),
+            ffn: ffn.clone(),
+            xh: ops.buf_zero(e as u64 * 4)?,
+            ah: ops.buf_zero(f as u64 * 4)?,
+        });
+        Ok(self)
     }
 
     /// The shape this block was built for.
@@ -306,7 +354,15 @@ impl MoeBlock {
             h_types.push(kd.sh_gate.act());
             h_types.push(kd.sh_up.act());
         }
-        sc.quantise(ops, g, Input::H2, &h_types, input, e);
+        // a folded dense FFN: gate and up read the transformed normed input (the router stub keeps the raw one)
+        let xin = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.norm, input, &h.xh, 1));
+                &h.xh
+            }
+            None => input,
+        };
+        sc.quantise(ops, g, Input::H2, &h_types, xin, e);
         g.push(ops.matvec_f32(&self.router, input, &sc.logits, ne as u32, e as u32));
         g.push(ops.route(
             &sc.logits, &sc.probs, &self.ids, &self.wts, ne as u32, k as u32, s.norm,
@@ -334,6 +390,15 @@ impl MoeBlock {
         match kd.down.act() {
             ActKind::F32 => {
                 unreachable!("F32 down kinds are refused by MoeBlock::new")
+            }
+            _ if self.hd.is_some() => {
+                // a folded dense FFN: the activation is transformed before it is quantised, so the fused SwiGLU-and-quantise
+                // splits into the SwiGLU, the transform and the quantisation
+                if let Some(h) = &self.hd {
+                    g.push(ops.silu_mul(&sc.gate, &sc.up, &sc.act, (k * f) as u32));
+                    g.push(ops.hadamard(&h.ffn, &sc.act, &h.ah, k as u32));
+                    sc.quantise(ops, g, Input::Act, &[kd.down.act()], &h.ah, k * f);
+                }
             }
             ActKind::Q8_0 => {
                 g.push(ops.swiglu_quant(&sc.gate, &sc.up, &sc.act, qa_act, da_act, (k * f) as u32))

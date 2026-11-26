@@ -317,11 +317,12 @@ impl GpuBackedEngine {
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
         set.check_complete().map_err(|e| file_err(&e))?;
         let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
-        // Hadamard-folded weights (Ternary Bonsai) read a transformed activation that the wgpu graphs do not apply: a
-        // supported weight type would run without it and answer garbage, so refuse by name (the HIP and CPU engines run them)
-        if strata_engine::hadamard::is_folded(&set) {
+        // Hadamard-folded weights (Ternary Bonsai, S17-R009) read a transformed activation: the dense `qwen35` layers apply the transform
+        // on the device (`HdPlan`, S19-R073); any other family would run a supported weight type without it and answer garbage, so it
+        // is refused by name
+        if strata_engine::hadamard::is_folded(&set) && arch != Arch::Qwen35 {
             return Err(Refusal::Unsupported(
-                "Hadamard-folded weights (prism.hadamard.*) run on the HIP and CPU engines, not on wgpu".into(),
+                "Hadamard-folded weights (prism.hadamard.*) run on wgpu for the dense qwen35 family only (the HIP and CPU engines run them all)".into(),
             ));
         }
         let gpu = if matches!(arch, Arch::Qwen4Exp | Arch::Qwen35Moe | Arch::Qwen35) {
