@@ -356,3 +356,82 @@ fn the_delta_net_kernels_match_the_cpu_engine_over_a_chunk() {
         );
     }
 }
+
+#[test]
+fn prompt_attention_matches_a_cpu_softmax_over_the_cache() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(31);
+    // (n_head, n_kv, hd, pos0, T): a history, chunk boundaries across 256-cell groups
+    for (n_head, n_kv, hd, pos0, t) in [
+        (8usize, 2usize, 64usize, 0usize, 5usize),
+        (6, 2, 256, 300, 4),
+        (4, 1, 128, 250, 9),
+    ] {
+        let cells = pos0 + t;
+        let q = rng.vec(t * n_head * hd, 1.0);
+        let k = rng.vec(cells * n_kv * hd, 1.0);
+        let v = rng.vec(cells * n_kv * hd, 1.0);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let (bq, bk, bv, bo) = (
+            buf(&vk, &q),
+            buf(&vk, &k),
+            buf(&vk, &v),
+            buf(&vk, &vec![0.0; t * n_head * hd]),
+        );
+        let push: Vec<u8> = [
+            n_head as u32,
+            n_kv as u32,
+            hd as u32,
+            pos0 as u32,
+            scale.to_bits(),
+            t as u32,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let Some(out) = run(
+            &vk,
+            "attention_prompt",
+            &[&bq, &bk, &bv, &bo],
+            &push,
+            [n_head as u32, t as u32, 1],
+            &[3],
+        ) else {
+            return;
+        };
+        let mut want = vec![0f32; t * n_head * hd];
+        let g = n_head / n_kv;
+        for ti in 0..t {
+            for h in 0..n_head {
+                let kvh = h / g;
+                let n = pos0 + ti + 1;
+                let sc: Vec<f64> = (0..n)
+                    .map(|c| {
+                        (0..hd)
+                            .map(|d| {
+                                f64::from(q[(ti * n_head + h) * hd + d])
+                                    * f64::from(k[(c * n_kv + kvh) * hd + d])
+                            })
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let mx = sc.iter().fold(f64::MIN, |a, &b| a.max(b));
+                let ex: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let tot: f64 = ex.iter().sum();
+                for d in 0..hd {
+                    let o: f64 = (0..n)
+                        .map(|c| ex[c] * f64::from(v[(c * n_kv + kvh) * hd + d]))
+                        .sum();
+                    want[(ti * n_head + h) * hd + d] = (o / tot) as f32;
+                }
+            }
+        }
+        close(
+            &out[0],
+            &want,
+            1e-5,
+            &format!("attention heads {n_head}/{n_kv} hd {hd} pos0 {pos0} T {t}"),
+        );
+    }
+}
