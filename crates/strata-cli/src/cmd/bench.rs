@@ -40,7 +40,7 @@ pub(crate) struct BenchArgs {
     /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4.
     #[arg(long)]
     kv: Option<String>,
-    /// KV residency window in cells (S07-R005): device engines only, so it needs --device gpu, hip or auto. The CPU
+    /// KV residency window in cells (S07-R005): device engines only, so it needs --device gpu, hip, vulkan or auto. The CPU
     /// engine has no window and refuses it.
     #[arg(long, value_name = "N")]
     kv_resident: Option<usize>,
@@ -48,9 +48,9 @@ pub(crate) struct BenchArgs {
     /// engine plans up to the free VRAM minus a 700 MiB reserve, which leaves a desktop session little room.
     #[arg(long, value_name = "MIB")]
     vram_budget_mib: Option<u64>,
-    /// Engine to time: cpu (default), gpu, hip or auto (the device engine when it can run the model, else the CPU
+    /// Engine to time: cpu (default), gpu, hip, vulkan or auto (the device engine when it can run the model, else the CPU
     /// engine with the reason in the report), as `serve --device`. Needs a build with the matching feature.
-    #[arg(long, value_name = "cpu|gpu|hip|auto")]
+    #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
     device: Option<String>,
     /// Prompt-lookup draft length (0 = off; with --mtp the MTP draft length, default 3).
     #[arg(long)]
@@ -102,14 +102,14 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     }
     if a.vram_budget_mib.is_some() && device == DeviceKind::Cpu {
         return Err(CliError::Usage(
-            "--vram-budget-mib: a device budget; the CPU reference engine uses no VRAM. Pass --device gpu, hip or auto"
+            "--vram-budget-mib: a device budget; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or auto"
                 .into(),
         ));
     }
     if a.kv_resident.is_some() && device == DeviceKind::Cpu {
         return Err(CliError::Usage(
             "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, \
-             so bench cannot time it on the CPU. Pass --device gpu, hip or auto"
+             so bench cannot time it on the CPU. Pass --device gpu, hip, vulkan or auto"
                 .into(),
         ));
     }

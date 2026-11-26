@@ -276,20 +276,20 @@ fn the_real_command_refuses_a_missing_model_as_a_usage_error() {
 #[test]
 fn devices_and_windows_are_parsed_and_only_built_kinds_are_offered() {
     assert_eq!(
-        parse_devices("cpu,hip,CPU", false, true).unwrap(),
+        parse_devices("cpu,hip,CPU", false, true, false).unwrap(),
         vec!["cpu".to_owned(), "hip".to_owned()]
     );
     // a device this build lacks is refused with the feature to build with, not skipped silently
-    let e = parse_devices("cpu,gpu", false, true).unwrap_err();
+    let e = parse_devices("cpu,gpu", false, true, false).unwrap_err();
     assert!(e.contains("--features gpu"), "{e}");
     assert!(
-        device_built("auto", false, false)
+        device_built("auto", false, false, false)
             .unwrap_err()
             .contains("neither")
     );
-    assert!(device_built("auto", true, false).is_ok());
+    assert!(device_built("auto", true, false, false).is_ok());
     assert!(
-        parse_devices("tpu", true, true)
+        parse_devices("tpu", true, true, true)
             .unwrap_err()
             .contains("--device")
     );

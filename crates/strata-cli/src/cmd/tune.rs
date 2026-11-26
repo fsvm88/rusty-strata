@@ -24,7 +24,7 @@ pub(crate) struct TuneArgs {
     /// Repetitions per candidate (default 2).
     #[arg(long, default_value_t = strata_cli::tune::DEFAULT_REPS)]
     reps: usize,
-    /// Engines to try, comma-separated: cpu (default), gpu, hip, auto. A device the build lacks is a usage error.
+    /// Engines to try, comma-separated: cpu (default), gpu, hip, vulkan, auto. A device the build lacks is a usage error.
     #[arg(long)]
     device: Option<String>,
     /// KV residency windows to try, comma-separated: off (the full cache, default) or a number of cells. A window is
@@ -70,6 +70,7 @@ pub(crate) fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
         a.device.as_deref().unwrap_or("cpu"),
         cfg!(feature = "gpu"),
         cfg!(feature = "hip"),
+        cfg!(feature = "vulkan"),
     )
     .map_err(CliError::Usage)?;
     let kv = tune::parse_kv_resident_list(a.kv_resident.as_deref().unwrap_or("off"))
@@ -100,13 +101,13 @@ pub(crate) fn tune_cmd(a: &TuneArgs) -> Result<(), CliError> {
     let exe = std::env::current_exe()?;
     if a.vram_budget_mib.is_some() && devices.iter().all(|d| d == "cpu") {
         return Err(CliError::Usage(
-            "--vram-budget-mib needs a device other than cpu: pass --device gpu, hip or auto with it".into(),
+            "--vram-budget-mib needs a device other than cpu: pass --device gpu, hip, vulkan or auto with it".into(),
         ));
     }
     let cands = tune::candidates(&threads, &prefill, &devices, &kv);
     if cands.is_empty() {
         return Err(CliError::Usage(
-            "--kv-resident needs a device other than cpu: pass --device gpu, hip or auto with it"
+            "--kv-resident needs a device other than cpu: pass --device gpu, hip, vulkan or auto with it"
                 .into(),
         ));
     }

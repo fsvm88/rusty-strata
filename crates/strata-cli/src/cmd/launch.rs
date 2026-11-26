@@ -101,7 +101,7 @@ pub(crate) struct LaunchArgs {
     #[arg(long)]
     gumbel: bool,
     /// Where the model runs: cpu (default), gpu or auto (spec S19-R068; passed to `serve`).
-    #[arg(long, value_name = "cpu|gpu|hip|auto")]
+    #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
     device: Option<String>,
     /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]

@@ -253,13 +253,18 @@ pub fn render_human(r: &Report) -> String {
     // the stale line said "a GPU backend is not implemented yet", which stopped being true at ADR 0009; the CPU
     // engine is what `doctor` measures, and the device backends are a build feature (`--device`)
     o.push_str(&format!(
-        "Engine: the CPU engine (doctor measures the CPU only). Device backends: wgpu {}, HIP {}.\n",
+        "Engine: the CPU engine (doctor measures the CPU only). Device backends: wgpu {}, HIP {}, Vulkan {}.\n",
         if cfg!(feature = "gpu") {
             "built"
         } else {
             "not built"
         },
         if cfg!(feature = "hip") {
+            "built"
+        } else {
+            "not built"
+        },
+        if cfg!(feature = "vulkan") {
             "built"
         } else {
             "not built"
@@ -295,6 +300,7 @@ pub fn to_json(r: &Report) -> Value {
         "device_backends": {
             "gpu": cfg!(feature = "gpu"),
             "hip": cfg!(feature = "hip"),
+            "vulkan": cfg!(feature = "vulkan"),
         },
         "models": r.models.iter().map(|(p, s, f)| json!({"path": p, "size_bytes": s, "fit": format!("{f:?}"), "note": fit_text(*f)})).collect::<Vec<_>>(),
         "port_free": r.port_free,

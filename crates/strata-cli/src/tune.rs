@@ -26,7 +26,7 @@ pub struct Candidate {
     pub cpu_set: Option<String>,
     /// `--prefill` as the user wrote it (`auto` or a number).
     pub prefill: String,
-    /// `--device`: `cpu`, `gpu`, `hip` or `auto` (S14-R024).
+    /// `--device`: `cpu`, `gpu`, `hip`, `vulkan` or `auto` (S14-R024).
     pub device: String,
     /// `--kv-resident` in cells, or `None` for the full cache. Only ever set with a device other than `cpu`.
     pub kv_resident: Option<usize>,
@@ -98,36 +98,47 @@ pub fn parse_prefill_list(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// Parses `--device cpu,gpu`: each name is a `--device` kind, and each must be one this build can run (S14-R024).
-/// `gpu_built` and `hip_built` say whether the build has the `gpu` and `hip` features.
+/// `gpu_built`, `hip_built` and `vulkan_built` say whether the build has the `gpu`, `hip` and `vulkan` features.
 ///
 /// # Errors
 /// An unknown name, or a device kind this build does not have, as a sentence naming the feature to build with.
-pub fn parse_devices(text: &str, gpu_built: bool, hip_built: bool) -> Result<Vec<String>, String> {
+pub fn parse_devices(
+    text: &str,
+    gpu_built: bool,
+    hip_built: bool,
+    vulkan_built: bool,
+) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let name = part.to_ascii_lowercase();
         strata_server::device::DeviceKind::parse(&name).map_err(|e| format!("--device: {e}"))?;
-        device_built(&name, gpu_built, hip_built)?;
+        device_built(&name, gpu_built, hip_built, vulkan_built)?;
         if !out.contains(&name) {
             out.push(name);
         }
     }
     if out.is_empty() {
-        return Err("--device: give at least one of cpu, gpu, hip, auto".into());
+        return Err("--device: give at least one of cpu, gpu, hip, vulkan, auto".into());
     }
     Ok(out)
 }
 
 /// Whether this build can run the device kind (S14-R024): `cpu` always, `gpu` with the `gpu` feature, `hip` with the
-/// `hip` feature, `auto` with either.
+/// `hip` feature, `vulkan` with the `vulkan` feature, `auto` with any of them.
 ///
 /// # Errors
 /// A sentence naming the feature to build with.
-pub fn device_built(kind: &str, gpu_built: bool, hip_built: bool) -> Result<(), String> {
+pub fn device_built(
+    kind: &str,
+    gpu_built: bool,
+    hip_built: bool,
+    vulkan_built: bool,
+) -> Result<(), String> {
     let ok = match kind {
         "gpu" => gpu_built,
         "hip" => hip_built,
-        "auto" => gpu_built || hip_built,
+        "vulkan" => vulkan_built,
+        "auto" => gpu_built || hip_built || vulkan_built,
         _ => true,
     };
     if ok {
@@ -136,7 +147,8 @@ pub fn device_built(kind: &str, gpu_built: bool, hip_built: bool) -> Result<(), 
     Err(match kind {
         "gpu" => "--device gpu: this build has no gpu feature (build the CLI with --features gpu)".into(),
         "hip" => "--device hip: this build has no hip feature (build the CLI with --features hip)".into(),
-        _ => "--device auto: this build has neither the gpu nor the hip feature, so auto could only be the CPU engine"
+        "vulkan" => "--device vulkan: this build has no vulkan feature (build the CLI with --features vulkan)".into(),
+        _ => "--device auto: this build has none of the gpu, hip and vulkan features, so auto could only be the CPU engine"
             .into(),
     })
 }
