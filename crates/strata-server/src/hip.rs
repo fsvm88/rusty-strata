@@ -547,6 +547,10 @@ struct Seq {
     adapt_tokens: u64,
     /// The history length at the last device rollback point ([`DeviceSeq::device_mark`]).
     mark_len: std::cell::Cell<usize>,
+    /// Past this sequence length the MTP draft head is not asked for drafts (`STRATA_QWEN35_MTP_DEPTH`, 0 = no cutoff): deep in
+    /// the context a step is bound by reading the KV cache, and the draft passes plus the multi-row verify add reads without
+    /// shortening it (the PrismML fork's `n_depth_max`).
+    mtp_depth_max: usize,
 }
 
 impl DeviceSeq for Seq {
@@ -732,6 +736,10 @@ impl DeviceSeq for Seq {
         };
         if !m.mtp_ready() || self.failed {
             return None;
+        }
+        if self.mtp_depth_max > 0 && self.history.len() >= self.mtp_depth_max {
+            // plain decoding past the cutoff: an empty draft is one ordinary step
+            return Some(Vec::new());
         }
         match m.mtp_propose(next, max_draft) {
             Ok(d) => Some(d),
@@ -1090,6 +1098,10 @@ impl Loaded {
                 view: static_set,
                 adapt_tokens: 0,
                 mark_len: std::cell::Cell::new(0),
+                mtp_depth_max: std::env::var("STRATA_QWEN35_MTP_DEPTH")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
             }),
             probe,
             view: static_set,

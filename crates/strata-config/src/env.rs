@@ -104,6 +104,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Longest MTP draft chain (1 to 7; 0 = off) of the Ternary Bonsai draft head on the HIP engine: a one-block head that proposes the next tokens, verified by the main model in one batched window whose rejected tail rewinds with a few copies. Output equals plain decoding up to float rounding (the window uses the int8 matrix cores). Costs about 1.7 GB of video memory (the head, a state per window row, its cache). Unset it is best effort and does not start past a 32768-cell context; set explicitly it must load (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_QWEN35_MTP_DEPTH",
+        default: "unset (0): the draft head is used at every sequence length",
+        doc: "Sequence length (tokens) from which the Ternary Bonsai MTP draft head stops proposing on the HIP engine and the model decodes one plain token per step. Deep in the context a step is bound by reading the KV cache, and the draft passes plus the multi-row verify add reads without shortening it (the PrismML fork's `n_depth_max`: break-even near 24k tokens on a 4070). 0 = no cutoff (ADR 0045).",
+    },
+    EnvVar {
         name: "STRATA_QWEN35_WINDOW",
         default: "unset (0): no verify windows on the HIP qwen35 engine",
         doc: "Rows per speculative verify window (2 to 8) on a Ternary Bonsai file on the HIP engine: the delta-net layers keep the state before every window row (about 155 MB of video memory per row on the 27B model) so a rejected draft rewinds to the kept prefix with a few copies instead of running the prefix again. A longer window than this is refused. 0 turns windows off (ADR 0045).",
