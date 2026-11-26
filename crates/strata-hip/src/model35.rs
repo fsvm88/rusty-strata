@@ -1925,10 +1925,13 @@ impl Chunk35 {
             stride
         };
         let per_row = stride_prompt * s.n_head * 4;
+        // the partials of a prompt chunk: enough for the full chunk at the configured context, between 128 MiB and 512 MiB (a prompt of
+        // 33k tokens with a 128 MiB scratch read 160-row chunks: every weight was dequantised 1.6 times more often, 957 against
+        // 1,134 tok/s with full 256-row chunks; a 512-row chunk gains nothing). `STRATA_HIP_SCORES_MIB` overrides.
         let budget_mib = std::env::var("STRATA_HIP_SCORES_MIB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(128);
+            .unwrap_or_else(|| (((rows * per_row) >> 20) + 1).clamp(128, 512));
         let cap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
         // the scratch holds the larger of a prompt chunk's partials and the 15 rows a window or decode step may take
         let score_floats = (cap * stride_prompt).max(15.min(rows) * stride) * s.n_head;
