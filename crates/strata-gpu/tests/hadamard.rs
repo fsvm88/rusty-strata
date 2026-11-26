@@ -67,6 +67,16 @@ fn apply(
     v
 }
 
+/// (width, block, signs, reorder (hd, nk, rep), inverse, rows)
+type Case = (
+    usize,
+    usize,
+    bool,
+    Option<(usize, usize, usize)>,
+    bool,
+    usize,
+);
+
 // covers S19-R073 (the device applies the Hadamard transforms of a folded file exactly as the CPU engine does)
 #[test]
 fn the_device_hadamard_transform_matches_the_cpu_butterfly_bit_for_bit() {
@@ -77,15 +87,7 @@ fn the_device_hadamard_transform_matches_the_cpu_butterfly_bit_for_bit() {
     };
     let ops = Ops::new(&gpu);
     let mut rng = Rng::new(77);
-    // (width, block, signs, reorder (hd, nk, rep), inverse, rows)
-    let cases: [(
-        usize,
-        usize,
-        bool,
-        Option<(usize, usize, usize)>,
-        bool,
-        usize,
-    ); 8] = [
+    let cases: [Case; 8] = [
         (512, 128, true, None, false, 1),
         (512, 128, false, None, false, 3),
         (5120, 128, true, None, false, 2),
