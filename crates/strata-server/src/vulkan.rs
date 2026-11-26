@@ -413,6 +413,11 @@ impl DeviceSeq for VkSeq<'_> {
         if self.live.history.len() < mark + rows_kept {
             return Ok(false);
         }
+        // the window saved a rewind point after each of its first rows: no row runs again
+        if rows_kept > 0 && self.live.eng.rewind_rows(rows_kept)? {
+            self.live.history.truncate(mark + rows_kept);
+            return Ok(true);
+        }
         let kept: Vec<u32> = self.live.history[mark..mark + rows_kept].to_vec();
         self.live.eng.rollback()?;
         self.live.history.truncate(mark);
