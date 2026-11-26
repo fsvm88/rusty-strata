@@ -13,7 +13,10 @@ use strata_gpu::{EngineOptions, Hybrid35Engine, Split};
 fn argmax(v: &[f32]) -> usize {
     v.iter()
         .enumerate()
-        .fold((0, f32::MIN), |(bi, bv), (i, &x)| if x > bv { (i, x) } else { (bi, bv) })
+        .fold(
+            (0, f32::MIN),
+            |(bi, bv), (i, &x)| if x > bv { (i, x) } else { (bi, bv) },
+        )
         .0
 }
 
@@ -25,7 +28,8 @@ fn the_real_bonsai_file_runs_on_the_wgpu_engine_like_the_cpu_engine() {
         eprintln!("SKIP: STRATA_REAL_BONSAI is not set");
         return;
     };
-    let Some(gpu) = gpu_or_skip("the_real_bonsai_file_runs_on_the_wgpu_engine_like_the_cpu_engine") else {
+    let Some(gpu) = gpu_or_skip("the_real_bonsai_file_runs_on_the_wgpu_engine_like_the_cpu_engine")
+    else {
         return;
     };
     let set = GgufSet::open(std::path::Path::new(&path)).expect("open");
@@ -34,7 +38,8 @@ fn the_real_bonsai_file_runs_on_the_wgpu_engine_like_the_cpu_engine() {
         budget: u64::MAX,
         kv_capacity: 64,
     };
-    let mut eng = Hybrid35Engine::load(&gpu, &set, opts, Split::Layers(cpu.hp.n_layer)).expect("device load");
+    let mut eng =
+        Hybrid35Engine::load(&gpu, &set, opts, Split::Layers(cpu.hp.n_layer)).expect("device load");
     let mut st = cpu.new_state();
     let prompt = [760u32, 6511, 314, 9338, 369, 11, 220, 2192];
     let (mut worst, mut flips) = (0f64, 0usize);
@@ -54,7 +59,9 @@ fn the_real_bonsai_file_runs_on_the_wgpu_engine_like_the_cpu_engine() {
         }
         eprintln!("token {pos} (id {tok}): worst relative {row:e}, top-1 device {a} cpu {b}");
     }
-    eprintln!("wgpu Bonsai against the CPU engine: worst relative {worst:e}, top-1 mismatches {flips}");
+    eprintln!(
+        "wgpu Bonsai against the CPU engine: worst relative {worst:e}, top-1 mismatches {flips}"
+    );
     assert_eq!(flips, 0, "top-1 must agree");
     assert!(worst < 5e-2, "worst {worst:e} over 0.05");
 }
