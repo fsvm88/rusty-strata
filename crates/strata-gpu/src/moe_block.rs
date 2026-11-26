@@ -17,6 +17,7 @@
     reason = "pipelines, shapes and the staged/single split are fixed when the device stack is built, so these arms and lookups cannot fail afterwards; the device entry points return their errors from the build step (ADR 0040)"
 )]
 
+use crate::delta::{act_in, quantise};
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
 use crate::kquant::device_form;
@@ -24,7 +25,7 @@ use crate::kquant::{ActKind, WeightKind};
 use crate::layer::check_len;
 use crate::moe_layer::check_kind;
 use crate::ops::{ExpertDims, HadamardSite, Ops};
-use crate::scratch::{Input, Scratch, ScratchDims};
+use crate::scratch::{Input, QuantPair, Scratch, ScratchDims};
 
 /// Shape of one MoE feed-forward block (spec S19-R092). `ffn` is the routed expert width, `shared_ffn` the shared
 /// expert width (0 for none).
@@ -208,6 +209,55 @@ impl MoeBlockScratch {
     }
 }
 
+/// The scratch of a batched dense FFN chunk of up to `t` tokens (S19-R106, [`MoeBlock::push_chunk`]): one per model, shared by its layers.
+pub struct FfnChunkScratch {
+    t: usize,
+    e: usize,
+    f: usize,
+    /// The normed FFN input rows `[t][E]`.
+    pub(crate) cur: wgpu::Buffer,
+    /// The FFN output rows `[t][E]`.
+    pub(crate) out: wgpu::Buffer,
+    xh: wgpu::Buffer,
+    xq: QuantPair,
+    gate: wgpu::Buffer,
+    up: wgpu::Buffer,
+    act: wgpu::Buffer,
+    ah: wgpu::Buffer,
+    aq: QuantPair,
+}
+
+impl FfnChunkScratch {
+    /// Scratch for chunks of at most `t` tokens (`1..=KQ_MAX_T`) of a dense FFN of width `f` at model width `e`.
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a `t` outside the tiled kernels' limits; the errors of the allocations.
+    pub fn new(ops: &Ops, e: usize, f: usize, t: usize) -> Result<Self, GpuError> {
+        if t == 0 || t > crate::kquant::KQ_MAX_T as usize {
+            return Err(GpuError::Shape(format!(
+                "an FFN chunk of {t} tokens is outside 1..={}",
+                crate::kquant::KQ_MAX_T
+            )));
+        }
+        let gpu = ops.gpu();
+        let b = |n: usize| ops.buf_zero(4 * n as u64);
+        Ok(Self {
+            t,
+            e,
+            f,
+            cur: b(t * e)?,
+            out: b(t * e)?,
+            xh: b(t * e)?,
+            xq: QuantPair::new_mult(gpu, e, t)?.0,
+            gate: b(t * f)?,
+            up: b(t * f)?,
+            act: b(t * f)?,
+            ah: b(t * f)?,
+            aq: QuantPair::new_mult(gpu, f, t)?.0,
+        })
+    }
+}
+
 /// One MoE feed-forward block on the device (S19-R092): its weights, its selected experts and weights of the last token
 /// (the routing readback), and its dispatches. Stateless across tokens: one graph per token.
 pub struct MoeBlock {
@@ -349,6 +399,71 @@ impl MoeBlock {
             ah: ops.buf_zero(f as u64 * 4)?,
         });
         Ok(self)
+    }
+
+    /// Whether [`MoeBlock::push_chunk`] can run this block: the dense one-expert form with no shared expert.
+    #[must_use]
+    pub fn supports_chunk(&self) -> bool {
+        let s = &self.shape;
+        s.n_expert == 1 && s.n_used == 1 && self.shared.is_none()
+    }
+
+    /// Appends the dense FFN of `t` tokens to `g` through the tiled matvec kernels, which read each weight block once for the chunk
+    /// (S19-R106, S19-R107): `input` is `t` rows of `E` normed values, `output` receives `t` rows of `E`; bit-identical per token to
+    /// [`MoeBlock::push`] on that token. `sc` is the model's [`FfnChunkScratch`].
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] for a block that is not the dense form, a chunk above the scratch's size, or scratch of another shape.
+    pub fn push_chunk(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        sc: &FfnChunkScratch,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        let s = &self.shape;
+        if !self.supports_chunk() || t == 0 || t > sc.t || sc.e != s.n_embd || sc.f != s.ffn {
+            return Err(GpuError::Shape(format!(
+                "a dense FFN chunk of {t} tokens does not fit this block or its scratch"
+            )));
+        }
+        let (e, f) = (s.n_embd, s.ffn);
+        let kd = self.kinds;
+        let xin = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.norm, input, &sc.xh, t as u32));
+                &sc.xh
+            }
+            None => input,
+        };
+        quantise(ops, g, &sc.xq, xin, &[kd.gate.act(), kd.up.act()], t * e);
+        for (kind, w, y) in [(kd.gate, &self.wgate, &sc.gate), (kd.up, &self.wup, &sc.up)] {
+            let (qa, da) = act_in(&sc.xq, xin, kind.act());
+            g.push(ops.matvec_kind_t(kind, w, qa, da, y, f as u32, e as u32, t as u32)?);
+        }
+        g.push(ops.silu_mul(&sc.gate, &sc.up, &sc.act, (t * f) as u32));
+        let ain = match &self.hd {
+            Some(h) => {
+                g.push(ops.hadamard(&h.ffn, &sc.act, &sc.ah, t as u32));
+                &sc.ah
+            }
+            None => &sc.act,
+        };
+        quantise(ops, g, &sc.aq, ain, &[kd.down.act()], t * f);
+        let (qa, da) = act_in(&sc.aq, ain, kd.down.act());
+        g.push(ops.matvec_kind_t(
+            kd.down,
+            &self.wdown,
+            qa,
+            da,
+            output,
+            e as u32,
+            f as u32,
+            t as u32,
+        )?);
+        Ok(())
     }
 
     /// The shape this block was built for.

@@ -22,7 +22,7 @@ use crate::gpu::GpuError;
 use crate::graph::Graph;
 use crate::hdplan::HdPlan;
 use crate::layer4::{Layer4Error, Mixer4, f32_of, load_attn, load_delta, load_moe};
-use crate::moe_block::{MoeBlock, MoeBlockScratch, MoeBlockShape};
+use crate::moe_block::{FfnChunkScratch, MoeBlock, MoeBlockScratch, MoeBlockShape};
 use crate::ops::Ops;
 
 /// One qwen35moe layer on the device (spec S19-R098): its norms, mixer and MoE block, the per-layer intermediates, and
@@ -144,6 +144,66 @@ impl Layer35 {
         g.push(ops.rmsnorm(&self.h, &self.post_norm, &self.cur2, e, 1, self.eps));
         self.moe.push(ops, g, scratch, &self.cur2, &self.ffn);
         g.push(ops.add(&self.ffn, &self.h, res, e));
+        Ok(())
+    }
+
+    /// The mixer half of [`Layer35::push`] for one token: `res` (`E` f32) is normed, mixed and added back into [`Layer35::mixer_output`]
+    /// (`res` itself is left as it is). The chunked prefill (S19-R106) runs this per token and the feed-forward half once per chunk
+    /// ([`Layer35::push_ffn_chunk`]). Like `push`, the graph must run before the next push (the position is written now).
+    ///
+    /// # Errors
+    /// As [`Layer35::push`].
+    pub fn push_mixer(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        res: &wgpu::Buffer,
+        pos: usize,
+    ) -> Result<(), GpuError> {
+        if self.mixer.is_attention() && pos >= self.max_ctx {
+            return Err(GpuError::Shape(format!(
+                "layer {} position {pos} is outside the cache of {} cells",
+                self.il, self.max_ctx
+            )));
+        }
+        let e = self.n_embd as u32;
+        g.push(ops.rmsnorm(res, &self.attn_norm, &self.cur, e, 1, self.eps));
+        self.mixer.push(ops, g, &self.cur, &self.mixed, pos)?;
+        g.push(ops.add(&self.mixed, res, &self.h, e));
+        Ok(())
+    }
+
+    /// The stream after the mixer's residual `[E]` that [`Layer35::push_mixer`] wrote.
+    #[must_use]
+    pub fn mixer_output(&self) -> &wgpu::Buffer {
+        &self.h
+    }
+
+    /// Whether the feed-forward half can run as a chunk ([`Layer35::push_ffn_chunk`]): the dense one-expert form.
+    #[must_use]
+    pub fn supports_chunk(&self) -> bool {
+        self.moe.supports_chunk()
+    }
+
+    /// The feed-forward half of `t` tokens: `hb` holds the `t` rows of the stream after the mixers (`[t][E]`), `out` receives the rows
+    /// after the feed-forward block's residual (`out` may not alias `hb`). Bit-identical per token to the feed-forward half of
+    /// [`Layer35::push`].
+    ///
+    /// # Errors
+    /// [`GpuError::Shape`] when the layer is not the dense form or the chunk does not fit the scratch.
+    pub fn push_ffn_chunk(
+        &self,
+        ops: &Ops,
+        g: &mut Graph,
+        sc: &FfnChunkScratch,
+        hb: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        t: usize,
+    ) -> Result<(), GpuError> {
+        let e = self.n_embd as u32;
+        g.push(ops.rmsnorm(hb, &self.post_norm, &sc.cur, e, t as u32, self.eps));
+        self.moe.push_chunk(ops, g, sc, &sc.cur, &sc.out, t)?;
+        g.push(ops.add(&sc.out, hb, out, e * t as u32));
         Ok(())
     }
 

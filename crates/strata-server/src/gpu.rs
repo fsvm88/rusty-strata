@@ -985,10 +985,12 @@ impl DeviceSeq for GpuSeq<'_> {
     }
 
     /// The dense engines run a chunk per call (S19-R106: the chunk path saves submissions and host round trips, not
-    /// weight traffic); the recurrent engines have no chunked prefill and feed one token at a time.
+    /// weight traffic); the `qwen35` engine reads up to `KQ_MAX_T` tokens per call with its feed-forward block batched
+    /// (`Hybrid35Engine::prefill_tokens`); the `qwen4exp` engine has no chunked prefill and feeds one token at a time.
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
         match self.live {
             Live::Dense(d) => d.prefill_prefix(self.gpu, tokens),
+            Live::Qwen35(h) => h.prefill_tokens(tokens),
             _ => {
                 for &t in tokens {
                     self.live.step(self.gpu, t)?;
@@ -1001,7 +1003,8 @@ impl DeviceSeq for GpuSeq<'_> {
     fn prefill_piece(&self) -> usize {
         match self.live {
             Live::Dense(_) => usize::MAX,
-            Live::Qwen4(_) | Live::Qwen35(_) => 1,
+            Live::Qwen35(_) => strata_gpu::KQ_MAX_T as usize,
+            Live::Qwen4(_) => 1,
         }
     }
 

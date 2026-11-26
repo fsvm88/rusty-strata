@@ -30,12 +30,12 @@ use crate::engine4::{
     UNIFORM_ALLOWANCE, UPLOAD_PAD, greedy, layer_state_of, map_layer, mixer_state_of, pair_bytes,
 };
 use crate::gpu::{Gpu, GpuError, f32_bytes};
-use crate::graph::Graph;
+use crate::graph::{Copy, Graph};
 use crate::hdplan::HdPlan;
 use crate::head35::DeviceHead;
 use crate::layer35::{Layer35, load_layer35_with, moe_shape};
 use crate::model::LoadError;
-use crate::moe_block::MoeBlockScratch;
+use crate::moe_block::{FfnChunkScratch, MoeBlockScratch};
 use crate::ops::Ops;
 use crate::scratch::Scratch;
 
@@ -121,6 +121,8 @@ fn plan_of(set: &GgufSet, model: &Qwen35Moe<'_>, kv: usize, k: usize) -> Plan35 
             p.weights += data.len() as u64 + data.len() as u64 / 5 + UPLOAD_PAD;
         }
         p.per_layer += 2 * 4 * hp.n_vocab as u64 + pair_bytes(e) + 4 * 2 * e;
+        // the chunked prefill's rows and batched FFN scratch (dense, 16 tokens)
+        p.per_layer += 8 << 20;
     }
     p
 }
@@ -136,6 +138,16 @@ struct Device35<'a> {
     /// The head on the device when all `N` layers are (and the output matrix has a device kernel): the logits are read back
     /// instead of the residual stream.
     head: Option<DeviceHead>,
+    /// The chunked prefill's buffers (all `N` layers on the device, the dense FFN form; S19-R106).
+    chunk: Option<ChunkBufs>,
+}
+
+/// The buffers of a chunked prefill of up to [`crate::KQ_MAX_T`] tokens: the residual rows, the rows after the mixers, and the
+/// batched FFN's scratch.
+struct ChunkBufs {
+    rb: wgpu::Buffer,
+    hb: wgpu::Buffer,
+    sc: FfnChunkScratch,
 }
 
 /// Builds the device layers `0..k` at `kv` cells, then the residual buffers (S19-R099).
@@ -159,6 +171,19 @@ fn build_device<'a>(
     } else {
         None
     };
+    let chunk = if k == model.hp.n_layer
+        && model.hp.n_expert == 0
+        && layers.iter().all(Layer35::supports_chunk)
+    {
+        let (e, t) = (model.hp.n_embd, crate::KQ_MAX_T as usize);
+        Some(ChunkBufs {
+            rb: ops.buf_zero(4 * (t * e) as u64)?,
+            hb: ops.buf_zero(4 * (t * e) as u64)?,
+            sc: FfnChunkScratch::new(&ops, e, model.hp.n_ff, t)?,
+        })
+    } else {
+        None
+    };
     let bytes = 4 * model.hp.n_embd as u64;
     let stream = ops.buf_zero(bytes)?;
     let staging = gpu.staging(bytes);
@@ -173,6 +198,7 @@ fn build_device<'a>(
         stream,
         staging,
         head,
+        chunk,
     })
 }
 
@@ -588,6 +614,106 @@ impl<'a> Hybrid35Engine<'a> {
         }
         crate::gpu::finite_logits(&logits)?;
         Ok((greedy(&logits), logits))
+    }
+
+    /// Reads `tokens` without producing logits (the server's `prefill`, S19-R106). With all `N` layers on the device and the dense FFN
+    /// form the tokens go in chunks of up to [`crate::KQ_MAX_T`]: layer by layer, each token's mixer in its own submission (its
+    /// position is written at push time) and the feed-forward block once per chunk through the tiled kernels, which read each weight
+    /// block once for the chunk (bit-identical per token to [`Hybrid35Engine::step_logits`]); otherwise one token at a time.
+    ///
+    /// # Errors
+    /// As [`Hybrid35Engine::step_logits`] (the refusals come before any state changes).
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        if self.failed {
+            return Err(EngineError::SequenceFailed);
+        }
+        if let Some(&token) = tokens.iter().find(|&&t| t as usize >= self.vocab) {
+            return Err(EngineError::TokenOutOfRange {
+                token,
+                vocab: self.vocab,
+            });
+        }
+        if self.pos + tokens.len() > self.kv_capacity {
+            return Err(EngineError::ContextFull {
+                pos: self.pos,
+                max: self.kv_capacity,
+            });
+        }
+        let chunked = self.k == self.n && self.device.as_ref().is_some_and(|d| d.chunk.is_some());
+        let mut at = 0;
+        while at < tokens.len() {
+            if chunked && self.device.is_some() {
+                let t = (tokens.len() - at).min(crate::KQ_MAX_T as usize);
+                match self.prefill_chunk(&tokens[at..at + t]) {
+                    Ok(()) => {
+                        at += t;
+                        continue;
+                    }
+                    Err(EngineError::Gpu(GpuError::DeviceLost { reason }))
+                        if self.device.is_some() =>
+                    {
+                        // the chunk did not reach the history: replay what is stored on the CPU and run the rest there
+                        self.fall_back(reason)?;
+                    }
+                    Err(e) => {
+                        self.failed = true;
+                        return Err(e);
+                    }
+                }
+            }
+            self.step_logits(tokens[at])?;
+            at += 1;
+        }
+        Ok(())
+    }
+
+    /// One chunk of [`Hybrid35Engine::prefill_tokens`]: `tokens` is at most [`crate::KQ_MAX_T`] tokens.
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        let t = tokens.len();
+        let e = self.n_embd;
+        let Some(d) = &self.device else {
+            return Ok(());
+        };
+        let Some(c) = &d.chunk else {
+            return Ok(());
+        };
+        let gpu = d.ops.gpu();
+        gpu.check().map_err(EngineError::from)?;
+        let mut rows = Vec::with_capacity(t * e);
+        for &tok in tokens {
+            rows.extend(self.model.embed(tok, None).map_err(EngineError::Cpu)?);
+        }
+        gpu.write(&c.rb, &f32_bytes(&rows));
+        let row = 4 * e as u64;
+        for layer in &d.layers {
+            for i in 0..t {
+                let mut g = Graph::new();
+                g.push_copy(Copy::new(&c.rb, row * i as u64, &d.stream, 0, row));
+                layer
+                    .push_mixer(&d.ops, &mut g, &d.stream, self.pos + i)
+                    .map_err(EngineError::from)?;
+                g.push_copy(Copy::new(
+                    layer.mixer_output(),
+                    0,
+                    &c.hb,
+                    row * i as u64,
+                    row,
+                ));
+                g.execute(gpu, None).map_err(EngineError::from)?;
+            }
+            let mut g = Graph::new();
+            layer
+                .push_ffn_chunk(&d.ops, &mut g, &c.sc, &c.hb, &c.rb, t)
+                .map_err(EngineError::from)?;
+            g.execute(gpu, None).map_err(EngineError::from)?;
+        }
+        gpu.check().map_err(EngineError::from)?;
+        for &tok in tokens {
+            self.model.advance(&mut self.tail);
+            self.history.push(tok);
+        }
+        self.pos += t;
+        Ok(())
     }
 
     /// The seconds the per-token path spent in `[embed, layers_device, layers_cpu, head]` since the last call, then zero

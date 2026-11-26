@@ -319,6 +319,50 @@ fn the_head_on_the_device_matches_the_cpu_head_for_quantised_outputs_folded_or_n
     }
 }
 
+// covers S19-R106
+#[test]
+fn a_chunked_dense_qwen35_prefill_matches_the_token_by_token_stream_bit_for_bit() {
+    // the chunked prefill of the recurrent hybrid engine (layer by layer, each token's mixer in its own submission, the dense FFN once
+    // per chunk through the tiled kernels) against feeding the same tokens one at a time: the logits of the last prompt token and of
+    // three more decode steps must be the same bits, folded or not, with a chunk of 16 and a partial one of 4
+    let Some(gpu) =
+        gpu_or_skip("a_chunked_dense_qwen35_prefill_matches_the_token_by_token_stream_bit_for_bit")
+    else {
+        return;
+    };
+    for (tag, folded) in [("unfolded", false), ("folded", true)] {
+        let mut cfg = Cfg35 {
+            dense: true,
+            ff: 512,
+            output: GgmlType::Q2_0,
+            ..Cfg35::base(3, Kinds4::a(), GgmlType::F32)
+        };
+        if folded {
+            cfg.extra_meta = folded_meta(&cfg, 64);
+        }
+        let set = set_of(&cfg);
+        let toks: Vec<u32> = (0..40u32).map(|i| (i * 5 + 1) % 96).collect();
+        let load = || {
+            Hybrid35Engine::load(&gpu, &set, opts(48), Split::Layers(cfg.n_layer)).expect("load")
+        };
+        let (mut a, mut b) = (load(), load());
+        a.prefill_tokens(&toks[..36]).expect("chunked prefill");
+        for &t in &toks[..36] {
+            b.step_logits(t).expect("step");
+        }
+        assert_eq!(a.history(), b.history(), "{tag}: history");
+        for &t in &toks[36..] {
+            let (na, la) = a.step_logits(t).expect("a");
+            let (nb, lb) = b.step_logits(t).expect("b");
+            assert_eq!(na, nb, "{tag}: greedy token");
+            assert!(
+                la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{tag}: logits after the chunked prefill differ from the token-by-token stream"
+            );
+        }
+    }
+}
+
 // covers S19-R099
 #[test]
 fn q8_0_alpha_and_beta_run_through_the_quantised_matvec_and_match_the_cpu_engine() {
