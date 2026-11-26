@@ -64,6 +64,8 @@ pub struct Vulkan {
     props: vk::PhysicalDeviceProperties,
     /// The subgroup sizes the compute stage can be required to use (`min`, `max`).
     subgroup_range: (u32, u32),
+    /// The staging buffer of [`Vulkan::download_many`], kept between calls (a fresh allocation page-faults on first touch: 1.5 GB/s).
+    readback: std::cell::RefCell<Option<HostBuffer>>,
 }
 
 /// A device-local buffer.
@@ -369,6 +371,7 @@ impl Vulkan {
             mem,
             props,
             subgroup_range,
+            readback: std::cell::RefCell::new(None),
         })
     }
 
@@ -522,6 +525,54 @@ impl Vulkan {
         });
         self.free_buffer(stage);
         out
+    }
+
+    /// Reads the first `size` bytes of each `(buffer, size)` in one submission through one staging buffer (a zero size gives an empty
+    /// vector).
+    ///
+    /// # Errors
+    /// [`VkError`] when a size is larger than its buffer or an API call fails.
+    pub fn download_many(&self, parts: &[(&Buffer, u64)]) -> Result<Vec<Vec<u8>>, VkError> {
+        let mut offs = Vec::with_capacity(parts.len());
+        let mut total = 0u64;
+        for (b, n) in parts {
+            if *n > b.size {
+                return Err(VkError(format!("{n} bytes from a buffer of {}", b.size)));
+            }
+            offs.push(total);
+            total += n.next_multiple_of(16);
+        }
+        if total == 0 {
+            return Ok(parts.iter().map(|_| Vec::new()).collect());
+        }
+        let mut cache = self.readback.borrow_mut();
+        if cache.as_ref().is_none_or(|h| h.buf.size < total) {
+            *cache = None;
+            *cache = Some(self.host_readback_mapped(total.next_power_of_two())?);
+        }
+        let Some(stage) = cache.as_ref() else {
+            return Err(VkError("no staging buffer".into()));
+        };
+        let mut rec = self.record()?;
+        for ((b, n), off) in parts.iter().zip(&offs) {
+            if *n > 0 {
+                self.copy_range(
+                    &mut rec,
+                    Bind::all(b),
+                    Bind::range(&stage.buf, *off, *n),
+                    *n,
+                );
+            }
+        }
+        self.barrier(&mut rec);
+        let done = self.finish(&rec).and_then(|()| self.submit(&rec));
+        self.free_recorder(rec);
+        done?;
+        parts
+            .iter()
+            .zip(&offs)
+            .map(|((_, n), off)| stage.read(*off as usize, *n as usize))
+            .collect()
     }
 
     /// A host-visible, host-coherent buffer (the staging side of [`Vulkan::upload`] and [`Vulkan::download`]).
@@ -1157,6 +1208,7 @@ impl Drop for Vulkan {
         // SAFETY: every submission was waited for; the handles are destroyed in reverse creation order.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.readback.borrow_mut().take();
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

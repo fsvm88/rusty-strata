@@ -331,7 +331,7 @@ fn the_window_profile() {
     let mut eng = VkBonsai::load(&set, 1024).expect("vulkan load");
     let toks: Vec<u32> = (0..64u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     eng.prefill(&toks).expect("prefill");
-    for n in [1usize, 4] {
+    for n in [62usize] {
         let w: Vec<u32> = (0..n as u32).map(|i| 2000 + i).collect();
         for _ in 0..2 {
             eng.mark().expect("mark");
@@ -346,4 +346,43 @@ fn the_window_profile() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn the_reset_time() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 1024).expect("vulkan load");
+    eng.reset().expect("reset");
+    let t = Instant::now();
+    for _ in 0..5 {
+        eng.reset().expect("reset");
+    }
+    eprintln!("reset: {:.1} ms", t.elapsed().as_secs_f64() * 200.0);
+}
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn the_state_readback_time() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 1024).expect("vulkan load");
+    let toks: Vec<u32> = (0..62u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    eng.prefill(&toks).expect("prefill");
+    eng.state().expect("warm");
+    let t = Instant::now();
+    let st = eng.state().expect("state");
+    eprintln!(
+        "state: {:.1} ms (pos {})",
+        t.elapsed().as_secs_f64() * 1e3,
+        st.pos
+    );
+    let t = Instant::now();
+    let b = eng
+        .slot_bytes(&toks, &vec![0.0; eng.vocab()])
+        .expect("slot");
+    eprintln!(
+        "slot_bytes: {:.1} ms, {} MB",
+        t.elapsed().as_secs_f64() * 1e3,
+        b.len() >> 20
+    );
 }

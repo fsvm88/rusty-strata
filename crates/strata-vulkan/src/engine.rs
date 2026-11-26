@@ -600,50 +600,72 @@ impl<'a> VkBonsai<'a> {
     pub fn state(&self) -> Result<SeqState, VkError> {
         let hp = &self.model.hp;
         let width = hp.n_head_kv * hp.head_dim;
-        let f32s = |b: &Buffer, n: usize| -> Result<Vec<f32>, VkError> {
-            if n == 0 {
-                return Ok(Vec::new());
+        let cells = self.pos * width;
+        let kvb = if self.kv_f16 { 2 } else { 4 };
+        // every buffer of the session in one submission, in layer order
+        let mut parts: Vec<(&Buffer, u64)> = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                Mixer::Delta { hist, state, .. } => {
+                    parts.push((
+                        hist,
+                        4 * ((hp.linear.conv_kernel - 1) * hp.linear.conv_dim()) as u64,
+                    ));
+                    parts.push((
+                        state,
+                        4 * (hp.linear.n_v_heads * hp.linear.head_dim * hp.linear.head_dim) as u64,
+                    ));
+                }
+                Mixer::Attn { kc, vc, .. } => {
+                    parts.push((kc, kvb * cells as u64));
+                    parts.push((vc, kvb * cells as u64));
+                }
             }
-            let raw = self.vk.download(b, 4 * n as u64)?;
-            Ok(raw
-                .as_chunks::<4>()
+        }
+        let mut raw = self.vk.download_many(&parts)?.into_iter();
+        let f32s = |b: Vec<u8>| -> Vec<f32> {
+            b.as_chunks::<4>()
                 .0
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
-                .collect())
+                .collect()
         };
         // the cache cells as f32, whatever the device format
-        let kvs = |b: &Buffer, n: usize| -> Result<Vec<f32>, VkError> {
+        let kvs = |b: Vec<u8>| -> Vec<f32> {
             if !self.kv_f16 {
-                return f32s(b, n);
+                return f32s(b);
             }
-            if n == 0 {
-                return Ok(Vec::new());
-            }
-            let raw = self.vk.download(b, 2 * n as u64)?;
-            Ok(raw
-                .as_chunks::<2>()
+            b.as_chunks::<2>()
                 .0
                 .iter()
                 .map(|c| strata_gguf::f16_to_f32(u16::from_le_bytes(*c)))
-                .collect())
+                .collect()
         };
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             layers.push(match &l.mixer {
-                Mixer::Delta { hist, state, .. } => LayerState::Linear(LinearState {
-                    conv: f32s(hist, (hp.linear.conv_kernel - 1) * hp.linear.conv_dim())?,
-                    s: f32s(
-                        state,
-                        hp.linear.n_v_heads * hp.linear.head_dim * hp.linear.head_dim,
-                    )?,
-                }),
-                Mixer::Attn { kc, vc, .. } => LayerState::Attn(KvCache {
-                    format: KvFormat::F32,
-                    k: KvStore::from_f32(KvFormat::F32, &kvs(kc, self.pos * width)?, width),
-                    v: KvStore::values_from_f32(KvFormat::F32, &kvs(vc, self.pos * width)?, width),
-                    index: Default::default(),
-                }),
+                Mixer::Delta { .. } => {
+                    let (conv, s) = (
+                        raw.next().unwrap_or_default(),
+                        raw.next().unwrap_or_default(),
+                    );
+                    LayerState::Linear(LinearState {
+                        conv: f32s(conv),
+                        s: f32s(s),
+                    })
+                }
+                Mixer::Attn { .. } => {
+                    let (k, v) = (
+                        raw.next().unwrap_or_default(),
+                        raw.next().unwrap_or_default(),
+                    );
+                    LayerState::Attn(KvCache {
+                        format: KvFormat::F32,
+                        k: KvStore::from_f32(KvFormat::F32, &kvs(k), width),
+                        v: KvStore::values_from_f32(KvFormat::F32, &kvs(v), width),
+                        index: Default::default(),
+                    })
+                }
             });
         }
         Ok(SeqState {
