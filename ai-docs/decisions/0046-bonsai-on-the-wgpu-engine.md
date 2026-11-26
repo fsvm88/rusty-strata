@@ -1,6 +1,6 @@
 # 0046: Ternary Bonsai on the wgpu (Vulkan) engine
 
-Date:. Status: built for all three packings (`Q2_0`, `PQ2_0`, `PTQ1_0`); the head still runs on the CPU. Reverses the wgpu refusal of ADR 0045 for the dense `qwen35` family.
+Date:. Status: built for all three packings (`Q2_0`, `PQ2_0`, `PTQ1_0`), the head on the device when all layers are. Reverses the wgpu refusal of ADR 0045 for the dense `qwen35` family.
 
 ## Context
 
@@ -14,16 +14,18 @@ ADR 0045 made Ternary Bonsai 2.5 27B fast on the HIP engine and made the wgpu en
 4. **The refusal narrows** to what is not built: folded MoE files and any other family still refuse by name; the dense `qwen35` family runs, in all three packings.
 5. **Two new weight kinds** (`kq_pq2_0.wgsl`, `kq_ptq1_0.wgsl`, matvec and tiled chunk forms, in the shared `WeightKind` table). `PQ2_0` is modelled as one 68-byte block of 256 values (two 34-byte blocks) with the Q8_K activation the CPU reads for a row whose width is a multiple of 256; other widths are refused (every Bonsai width is a multiple of 256). `PTQ1_0` is a native kind (28-byte blocks of 128, Q8_0 activations, the trits decoded arithmetically from the file order), but the loaders repack a PTQ1_0 matrix to the `PQ2_0` layout at upload (`kquant::device_form`, one shared per-block conversion `strata_gguf::ptq1_0_block_as_pq2_0`, also used by the HIP engine; `STRATA_PTQ1_REPACK=0` keeps it native): the five-trits-per-byte decode costs several times a 2-bit kernel's arithmetic (RADV decode 2.9 tok/s native against 7.6 repacked, head on the CPU in both).
 
+6. **The head on the device** (`head35.rs`, `DeviceHead`): when all `N` layers are on the device and the output matrix (or the tied token embedding) has a device kernel, the final RMS norm, the folded head's input transform (`HdPlan::head`, `None` for an unfolded head), the activation quantisation and the output matvec are appended to the same graph and the 1 MB of logits is read back instead of the 20 KB residual stream; an output type without a device kernel (F32, F16, BF16) keeps the CPU head, and the plan counts the head's bytes only for `K = N`. The CPU head cost 39 of 132 ms per token for `PTQ1_0` (the 248,320 x 5,120 matrix). RADV decode with the head on the device: 17.3 (`PTQ1_0`) / 17.6 (`PQ2_0`) / 17.8 (`Q2_0`) tok/s, against 7.6 / 11.3 / 13.2 with the CPU head; the real-file agreement with the CPU engine is unchanged (0.9% of the largest logit, top-1 8/8); CI test `the_head_on_the_device_matches_the_cpu_head_for_quantised_outputs_folded_or_not` (Q6_K, Q2_0 and PQ2_0 outputs, folded or not: 1e-7).
+
 ## Evidence (RADV on the RX 9070 XT, the three Ternary Bonsai 2.5 27B files)
 
 - Real-file test `tests/bonsai_real_gpu.rs` (hand-run, teacher forced, 8 tokens, wgpu against `Qwen35Moe::forward`, all 64 layers on the device): worst relative logit difference 9.2e-3 (`Q2_0`), 9.4e-3 (`PQ2_0`), 9.0e-3 (`PTQ1_0`, repacked) of the largest logit, top-1 agreement 8/8 in each. The device uses integer dot kernels with quantised activations; the difference is the engines' rounding, the transform itself is exact (bit-identical kernel test).
 - Synthetic folded dense `qwen35` (CI, `tests/hybrid35.rs`, the fixture with `prism.hadamard.*` metadata and the `ssm_out` reorder, F32 alpha and beta): worst relative logit difference 1.7e-7 over 12 tokens with all four layers on the device and 2.6e-7 with a CPU tail; the same test fails when the device skips the transforms. The fixture's random weights sometimes flip an activation's int8 rounding between engines that differ by one ulp upstream (about one seed in three, folded or not, 1e-3 of the logit scale: the seed sweep is in the test comment), so the test pins a seed. `tests/layer35.rs` configuration C covers F32 `ssm_alpha`/`ssm_beta` against the engine.
 - The new kinds pass the shared per-kind tests (`tests/kquant.rs`: device kernels against the CPU scalar kernels, tiled forms bit-identical to the one-token forms).
-- Speed on RADV (this card only, 256-token prompt, 32 tokens, the head on the CPU, prefill at the decode rate because the engine has no batched prompt path for this model): `Q2_0` 13.2 tok/s decode, `PQ2_0` 11.3, `PTQ1_0` 7.6 (repacked; the CPU head costs 39 ms per token for PTQ1_0 against 10 for PQ2_0). The HIP engine on the same card does 50+.
+- Speed on RADV with the head on the CPU (this card only, 256-token prompt, 32 tokens, prefill at the decode rate because the engine has no batched prompt path for this model): `Q2_0` 13.2 tok/s decode, `PQ2_0` 11.3, `PTQ1_0` 7.6 (repacked; the CPU head costs 39 ms per token for PTQ1_0 against 10 for PQ2_0). The HIP engine on the same card does 50+.
 
 ## Not done
 
-- The head on the device (the CPU head is the largest single cost for `PTQ1_0`, 39 ms of 132 ms per token), prompt chunks and speed work on RADV (WGSL has no matrix cores: expect far below HIP), the MTP draft head (speculation is refused on the device, S19-R073), the embedding rows on the device (the hybrid engine reads them on the CPU).
+- Prompt chunks (the engine reads a prompt token by token: prefill equals the decode rate, 18 tok/s) and speed work on RADV (39 ms per token in the layers against 18 on HIP) (WGSL has no matrix cores: expect far below HIP), the MTP draft head (speculation is refused on the device, S19-R073), the embedding rows on the device (the hybrid engine reads them on the CPU).
 
 ## What would invalidate it
 

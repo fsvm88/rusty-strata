@@ -71,6 +71,8 @@ pub struct Cfg35 {
     /// Write the dense `qwen35` sibling (S17-R008): no router, experts or shared expert, a dense SwiGLU FFN of width
     /// `ff` in every layer (`ne`, `k` and `shff` are not written).
     pub dense: bool,
+    /// Type of `output.weight` (F32 by default: the CPU head; a quantised kind puts the head on the device).
+    pub output: GgmlType,
 }
 
 impl Cfg35 {
@@ -106,6 +108,7 @@ impl Cfg35 {
             nextn: false,
             extra_meta: Vec::new(),
             dense: false,
+            output: GgmlType::F32,
         }
     }
 }
@@ -192,7 +195,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
         &mut r,
         "output.weight".into(),
         &[e, c.vocab as u64],
-        f,
+        c.output,
         (0.0, 0.3),
         q,
     );

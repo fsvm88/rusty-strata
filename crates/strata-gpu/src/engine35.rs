@@ -32,6 +32,7 @@ use crate::engine4::{
 use crate::gpu::{Gpu, GpuError, f32_bytes};
 use crate::graph::Graph;
 use crate::hdplan::HdPlan;
+use crate::head35::DeviceHead;
 use crate::layer35::{Layer35, load_layer35_with, moe_shape};
 use crate::model::LoadError;
 use crate::moe_block::MoeBlockScratch;
@@ -112,6 +113,15 @@ fn plan_of(set: &GgufSet, model: &Qwen35Moe<'_>, kv: usize, k: usize) -> Plan35 
     }
     p.arena = Scratch::planned_bytes(moe_shape(hp).scratch_dims());
     p.per_layer += 2 * 4 * e; // the residual stream and its staging buffer
+    if k == hp.n_layer {
+        // the head on the device (an upper bound: a PTQ1_0 matrix grows by a sixth when it is repacked to 2 bits), its logits
+        // and their readback
+        let name = DeviceHead::tensor_name(set);
+        if let Ok(data) = set.tensor_data(name) {
+            p.weights += data.len() as u64 + data.len() as u64 / 5 + UPLOAD_PAD;
+        }
+        p.per_layer += 2 * 4 * hp.n_vocab as u64 + pair_bytes(e) + 4 * 2 * e;
+    }
     p
 }
 
@@ -123,6 +133,9 @@ struct Device35<'a> {
     scratch: MoeBlockScratch,
     stream: wgpu::Buffer,
     staging: wgpu::Buffer,
+    /// The head on the device when all `N` layers are (and the output matrix has a device kernel): the logits are read back
+    /// instead of the residual stream.
+    head: Option<DeviceHead>,
 }
 
 /// Builds the device layers `0..k` at `kv` cells, then the residual buffers (S19-R099).
@@ -141,6 +154,11 @@ fn build_device<'a>(
         layers.push(load_layer35_with(&ops, set, model, il, kv, hd.as_ref()).map_err(map_layer)?);
     }
     let scratch = Layer35::scratch(&ops, &model.hp).map_err(map_layer)?;
+    let head = if k == model.hp.n_layer {
+        DeviceHead::load(gpu, &ops, set, model, hd.as_ref())?
+    } else {
+        None
+    };
     let bytes = 4 * model.hp.n_embd as u64;
     let stream = ops.buf_zero(bytes)?;
     let staging = gpu.staging(bytes);
@@ -154,6 +172,7 @@ fn build_device<'a>(
         scratch,
         stream,
         staging,
+        head,
     })
 }
 
@@ -536,24 +555,37 @@ impl<'a> Hybrid35Engine<'a> {
         let mut x = self.model.embed(token, None).map_err(EngineError::Cpu)?;
         let on_device = self.device.is_some();
         let t_dev = std::time::Instant::now();
+        let mut logits = None;
         if let Some(d) = &self.device {
-            x = device_token(d, &x, self.pos, self.n_embd)?;
+            if d.head.is_some() {
+                // all layers and the head on the device: one submission, the logits read back
+                logits = Some(device_token_logits(d, &x, self.pos, self.n_embd)?);
+            } else {
+                x = device_token(d, &x, self.pos, self.n_embd)?;
+            }
         }
         let t_cpu = std::time::Instant::now();
-        self.model
-            .forward_layers(&mut self.tail, &mut x, self.k..self.n, None)
-            .map_err(EngineError::Cpu)?;
-        let t_head = std::time::Instant::now();
-        let logits = self.model.head(&x, None).map_err(EngineError::Cpu)?;
+        let logits = match logits {
+            Some(l) => l,
+            None => {
+                self.model
+                    .forward_layers(&mut self.tail, &mut x, self.k..self.n, None)
+                    .map_err(EngineError::Cpu)?;
+                let t_head = std::time::Instant::now();
+                let l = self.model.head(&x, None).map_err(EngineError::Cpu)?;
+                self.phase_ns[2] += (t_head - t_cpu).as_nanos() as u64;
+                self.phase_ns[3] += t_head.elapsed().as_nanos() as u64;
+                l
+            }
+        };
         self.model.advance(&mut self.tail);
         self.pos += 1;
-        // the phases (S23-R010), as on the qwen4exp engine: the device phase is the submission and its readback
+        // the phases (S23-R010), as on the qwen4exp engine: the device phase is the submission and its readback (with the head
+        // when it is on the device)
         self.phase_ns[0] += (t_dev - t0).as_nanos() as u64;
         if on_device {
             self.phase_ns[1] += (t_cpu - t_dev).as_nanos() as u64;
         }
-        self.phase_ns[2] += (t_head - t_cpu).as_nanos() as u64;
-        self.phase_ns[3] += t_head.elapsed().as_nanos() as u64;
         crate::gpu::finite_logits(&logits)?;
         Ok((greedy(&logits), logits))
     }
@@ -586,5 +618,34 @@ fn device_token(
     g.execute(gpu, Some((&d.stream, &d.staging, 4 * n_embd as u64)))
         .map_err(EngineError::from)?;
     gpu.map_read_f32(&d.staging, n_embd)
+        .map_err(EngineError::from)
+}
+
+/// As [`device_token`] with the head on the device: the layers, the final norm and the output projection in one graph, and the
+/// logits read back (S19-R099).
+fn device_token_logits(
+    d: &Device35<'_>,
+    x: &[f32],
+    pos: usize,
+    _n_embd: usize,
+) -> Result<Vec<f32>, EngineError> {
+    let gpu = d.ops.gpu();
+    let Some(head) = &d.head else {
+        return Err(EngineError::Gpu(GpuError::Shape(
+            "internal: no device head".into(),
+        )));
+    };
+    gpu.check().map_err(EngineError::from)?;
+    gpu.write(&d.stream, &f32_bytes(x));
+    let mut g = Graph::new();
+    for l in &d.layers {
+        l.push(&d.ops, &mut g, &d.scratch, &d.stream, pos)
+            .map_err(EngineError::from)?;
+    }
+    head.push(&d.ops, &mut g, &d.stream);
+    let (logits, staging, bytes) = head.readback();
+    g.execute(gpu, Some((logits, staging, bytes)))
+        .map_err(EngineError::from)?;
+    gpu.map_read_f32(staging, head.vocab())
         .map_err(EngineError::from)
 }

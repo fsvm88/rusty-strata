@@ -24,6 +24,8 @@ pub struct HdPlan {
     pub ssm: HadamardSite,
     /// The SwiGLU activation read by `ffn_down`.
     pub ffn: HadamardSite,
+    /// The final normed state read by the output projection (`None`: the head is not folded and reads it as it is).
+    pub head: Option<HadamardSite>,
 }
 
 fn unsupported(msg: impl Into<String>) -> Layer4Error {
@@ -103,12 +105,25 @@ impl HdPlan {
             let t = transform(name, width)?;
             Ok(ops.hadamard_site(t.width(), t.block(), t.signs(), t.perm(), false)?)
         };
+        let head_name = if set.tensor_info("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let head = match hd
+            .input_for(head_name, e, gdn)
+            .map_err(|e| unsupported(e.to_string()))?
+        {
+            Some(t) => Some(ops.hadamard_site(t.width(), t.block(), t.signs(), t.perm(), false)?),
+            None => None,
+        };
         let attn_layer = hp.full_attention_interval.saturating_sub(1);
         Ok(Some(Self {
             norm: site("blk.0.ffn_gate.weight", e)?,
             att: site(&format!("blk.{attn_layer}.attn_output.weight"), att_w)?,
             ssm: site("blk.0.ssm_out.weight", ssm_w)?,
             ffn: site("blk.0.ffn_down.weight", ffn_w)?,
+            head,
         }))
     }
 }

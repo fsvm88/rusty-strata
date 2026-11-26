@@ -37,6 +37,7 @@ mod gpu;
 mod graph;
 mod hc;
 mod hdplan;
+mod head35;
 mod kquant;
 mod layer;
 mod layer35;

@@ -201,6 +201,7 @@ fn folded_meta(c: &Cfg35, block: u32) -> Vec<(String, Value)> {
         names.extend(ms.iter().map(|n| t(n)));
         names.extend(["ffn_gate", "ffn_up", "ffn_down"].iter().map(|n| t(n)));
     }
+    names.push(Value::Str("output.weight".into()));
     let widths = [c.e, c.ff];
     let mut signs = Vec::new();
     for w in widths {
@@ -271,6 +272,49 @@ fn a_folded_dense_qwen35_applies_the_hadamard_transforms_on_the_device_like_the_
             s.max_rel < 1e-5,
             "folded dense K={k}: worst {:.3e}",
             s.max_rel
+        );
+    }
+}
+
+// covers S19-R099
+#[test]
+fn the_head_on_the_device_matches_the_cpu_head_for_quantised_outputs_folded_or_not() {
+    // all layers on the device with a quantised output matrix: the final norm, the (folded) input transform and the output
+    // projection run in the same graph and the logits are read back; the CPU engine runs the same file
+    let Some(gpu) = gpu_or_skip(
+        "the_head_on_the_device_matches_the_cpu_head_for_quantised_outputs_folded_or_not",
+    ) else {
+        return;
+    };
+    for (tag, folded, output) in [
+        ("q6_k", false, GgmlType::Q6K),
+        ("q2_0", false, GgmlType::Q2_0),
+        ("q2_0 folded", true, GgmlType::Q2_0),
+        ("pq2_0 folded", true, GgmlType::Pq2_0),
+    ] {
+        let mut cfg = Cfg35 {
+            dense: true,
+            ff: 512,
+            output,
+            ..Cfg35::base(3, Kinds4::a(), GgmlType::F32)
+        };
+        if folded {
+            cfg.extra_meta = folded_meta(&cfg, 64);
+        }
+        let set = set_of(&cfg);
+        let cpu = Qwen35Moe::load(&set).expect("cpu");
+        let mut eng = Hybrid35Engine::load(&gpu, &set, opts(TOKENS), Split::Layers(cfg.n_layer))
+            .unwrap_or_else(|e| panic!("{tag}: load: {e}"));
+        let s = teacher_forced(tag, &mut eng, &cpu, START, LOGIT_BOUND);
+        println!(
+            "hybrid35 device head {tag}: {TOKENS} tokens, {} agree, {} flips, worst logit rel err {:.3e}",
+            s.agree, s.flips, s.max_rel
+        );
+        let phases = eng.take_phase_secs();
+        assert!(
+            phases[3] == 0.0,
+            "{tag}: the head ran on the CPU ({:.3} s)",
+            phases[3]
         );
     }
 }
