@@ -3279,17 +3279,54 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
             }
             if (t < cnt) {
                 const size_t row = size_t(cbeg + t) * nkv + kvh;
-#pragma unroll 4
-                for (int i = 0; i < hd / 8; ++i) {
-                    float kv[8];
-                    att_ld8<MODE>(kc, kscale, row, i, hd, kv);
+                if constexpr (MODE == 12 || MODE == 13) {
+                    // a packed row is read with 16-byte loads (32 q4 values or 16 int8 values each) instead of 4- or 8-byte ones
+                    constexpr int VPL = MODE == 13 ? 32 : 16;  // values per 16-byte load
+                    const unsigned char* rb = reinterpret_cast<const unsigned char*>(kc) + row * size_t(MODE == 13 ? hd / 2 : hd);
+                    const float sck = kscale[row];
+                    for (int l = 0; l < hd / VPL; ++l) {
+                        const uint4 w = *reinterpret_cast<const uint4*>(rb + 16 * l);
+                        const unsigned wv[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
-                    for (int h = 0; h < ATT_DEC_G; ++h) {
-                        if (h < G) {
-                            const float4 q0 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i]);
-                            const float4 q1 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i + 4]);
-                            sacc[h] += q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] + q1.x * kv[4] + q1.y * kv[5] +
-                                       q1.z * kv[6] + q1.w * kv[7];
+                        for (int g = 0; g < 16 / 4; ++g) {
+                            // eight values per 32-bit word of q4, four per word of int8
+                            constexpr int VPW = MODE == 13 ? 8 : 4;
+                            float kv[VPW];
+#pragma unroll
+                            for (int z = 0; z < VPW; ++z) {
+                                if constexpr (MODE == 13) {
+                                    kv[z] = fmul(fadd(float((wv[g] >> (4 * z)) & 15u), -8.0f), sck);
+                                } else {
+                                    kv[z] = fmul(float(int8_t((wv[g] >> (8 * z)) & 0xffu)), sck);
+                                }
+                            }
+                            const int base = VPL * l + VPW * g;
+#pragma unroll
+                            for (int h = 0; h < ATT_DEC_G; ++h) {
+                                if (h < G) {
+                                    float a = 0.0f;
+#pragma unroll
+                                    for (int z = 0; z < VPW; ++z) {
+                                        a += qs[h * 256 + base + z] * kv[z];
+                                    }
+                                    sacc[h] += a;
+                                }
+                            }
+                        }
+                    }
+                } else {
+#pragma unroll 4
+                    for (int i = 0; i < hd / 8; ++i) {
+                        float kv[8];
+                        att_ld8<MODE>(kc, kscale, row, i, hd, kv);
+#pragma unroll
+                        for (int h = 0; h < ATT_DEC_G; ++h) {
+                            if (h < G) {
+                                const float4 q0 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i]);
+                                const float4 q1 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i + 4]);
+                                sacc[h] += q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] + q1.x * kv[4] + q1.y * kv[5] +
+                                           q1.z * kv[6] + q1.w * kv[7];
+                            }
                         }
                     }
                 }
