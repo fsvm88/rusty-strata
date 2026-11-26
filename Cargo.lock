@@ -2683,6 +2683,7 @@ dependencies = [
  "rayon",
  "strata-engine",
  "strata-gguf",
+ "strata-tok",
 ]
 
 [[package]]

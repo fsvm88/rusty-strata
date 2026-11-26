@@ -1,5 +1,7 @@
 //! A real Ternary Bonsai file on the native Vulkan engine (ADR 0047 stage 3) against the CPU engine and its speed. Hand-run:
-//! `STRATA_REAL_BONSAI=<gguf> cargo test -p strata-vulkan --release --test bonsai_real -- --ignored --nocapture`.
+//! `STRATA_REAL_BONSAI=<gguf> cargo test -p strata-vulkan --release --test bonsai_real -- --ignored --nocapture --test-threads=1`.
+//! Always with `--test-threads=1`: each test loads the whole model (about 8 GB of video memory), and parallel tests fill the card, spill
+//! into GTT and make every speed figure meaningless.
 #![allow(missing_docs)]
 
 use std::time::Instant;
@@ -170,4 +172,52 @@ fn a_rollback_returns_to_the_marked_state() {
     let got = eng.forward(369).expect("forward again");
     eprintln!("after rollback: worst relative {:e}", rel(&got, &want));
     assert!(rel(&got, &want) < 1e-6, "the state must come back exactly");
+}
+
+#[test]
+#[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
+fn the_mtp_head_drafts_what_the_model_then_says() {
+    let Some(set) = open() else { return };
+    let mut eng = VkBonsai::load(&set, 512).expect("vulkan load");
+    eng.arm_mtp(&set, 3).expect("arm");
+    // a repetitive prompt: the continuation is predictable, so a working head is right most of the time
+    let text = "the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown";
+    let tok = strata_tok::Tokenizer::from_gguf(&set).expect("tokenizer");
+    let prompt = tok.encode(text, false).expect("encode");
+    let mut logits = eng.prefill(&prompt).expect("prefill");
+    let (mut proposed, mut accepted) = (0usize, 0usize);
+    let mut out = Vec::new();
+    for _ in 0..24 {
+        let next = argmax(&logits) as u32;
+        out.push(next);
+        let drafts = eng.mtp_propose(next, 3).expect("propose");
+        // plain decoding of the same positions tells what the model would say after `next`
+        let mut want = Vec::new();
+        eng.mark().expect("mark");
+        let mut l = eng.forward(next).expect("forward");
+        for _ in 0..drafts.len() {
+            let t = argmax(&l) as u32;
+            want.push(t);
+            l = eng.forward(t).expect("forward");
+        }
+        proposed += drafts.len();
+        let ok = drafts.iter().zip(&want).take_while(|(a, b)| a == b).count();
+        accepted += ok;
+        // continue plainly from after `next` and the accepted tokens
+        eng.rollback().expect("rollback");
+        logits = eng.forward(next).expect("forward");
+        for &t in &want[..ok] {
+            out.push(t);
+            logits = eng.forward(t).expect("forward");
+        }
+        if ok < want.len() && ok < drafts.len() {
+            // the first wrong draft is not taken; the model's own token comes next round
+        }
+    }
+    eprintln!("MTP drafts: {accepted} of {proposed} accepted");
+    assert!(proposed > 0, "the head proposed nothing");
+    assert!(
+        accepted * 2 >= proposed,
+        "a working head is right at least half the time on repeated text ({accepted}/{proposed})"
+    );
 }

@@ -15,6 +15,7 @@ strata-engine = { path = "../strata-engine" }
 ash = "0.38"
 
 [dev-dependencies]
+strata-tok = { path = "../strata-tok" }
 
 [lints]
 workspace = true

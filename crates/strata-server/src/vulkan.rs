@@ -1,8 +1,7 @@
 //! The native Vulkan engine as a server engine (ADR 0047): the dense Hadamard-folded `qwen35` family (Ternary Bonsai) on
 //! `strata_vulkan::VkBonsai`, built only with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared
 //! request path (`device_seq.rs`); sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy
-//! that chooses it is `device.rs`. Not built: MTP, a device rollback point (a rejected window restores a slot snapshot), a window
-//! kernel (a verify window feeds one token at a time).
+//! that chooses it is `device.rs`. The MTP draft head of a file that carries one (ADR 0047). Not built: a per-row rewind.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -136,7 +135,22 @@ impl VulkanBackedEngine {
     }
 
     fn build(&self) -> Result<Live, Refusal> {
-        let eng = VkBonsai::load(self.set, self.context).map_err(refusal)?;
+        let mut eng = VkBonsai::load(self.set, self.context).map_err(refusal)?;
+        // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (1..=7), as the HIP engine. Off unless set
+        // (ADR 0047): the verify window costs more than a plain step here until the few-row matvec is faster, so the head loses speed.
+        let explicit = std::env::var("STRATA_QWEN35_MTP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let k = explicit.unwrap_or(0);
+        if k > 0 {
+            match eng.arm_mtp(self.set, k.min(7)) {
+                Ok(()) => {}
+                Err(e) if explicit.is_none() => {
+                    tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");
+                }
+                Err(e) => return Err(refusal(e)),
+            }
+        }
         Ok(Live {
             eng,
             history: Vec::new(),
@@ -393,6 +407,23 @@ impl DeviceSeq for VkSeq<'_> {
         self.live.eng.rollback()?;
         self.live.history.truncate(self.live.mark_len.get());
         Ok(())
+    }
+
+    fn self_draft_len(&self) -> usize {
+        self.live.eng.mtp_len()
+    }
+
+    fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
+        if !self.live.eng.mtp_ready() || self.live.failed {
+            return None;
+        }
+        match self.live.eng.mtp_propose(next, max_draft) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(target: "strata::request", "the MTP draft head failed: {e}");
+                Some(Vec::new())
+            }
+        }
     }
 
     fn reset(&mut self) {

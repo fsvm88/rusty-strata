@@ -1,0 +1,36 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// y[t][r] = sum_k W[r][k] * x[t][k] for t < rows (workgroup row y = the token), W Q4_0 repacked to 20-byte blocks of 32 values: word 0 holds
+// the f16 scale in its low half, words 1..4 the 16 packed bytes (byte j: low nibble = element j, high nibble = element j + 16, value
+// (nibble - 8) * scale). One subgroup per output row, 8 rows per workgroup; lanes take blocks in turn. x is f32.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint k; uint rows; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+void main() {
+    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.n || tok >= pc.rows) { return; }
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nb = pc.k / 32u;
+    float acc = 0.0;
+    for (uint b = lane; b < nb; b += 32u) {
+        const uint base = (row * nb + b) * 5u;
+        const float d = unpackHalf2x16(w[base]).x;
+        const uint xb = tok * pc.k + b * 32u;
+        float s = 0.0;
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint word = w[base + 1u + wi];
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint byt = (word >> (8u * j)) & 0xFFu;
+                const uint i = 4u * wi + j;
+                s += float(int(byt & 15u) - 8) * x[xb + i] + float(int(byt >> 4u) - 8) * x[xb + i + 16u];
+            }
+        }
+        acc += d * s;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) { y[tok * pc.n + row] = acc; }
+}

@@ -15,6 +15,8 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::pq2x::{PQ2X_BYTES, pack_block};
 use strata_gguf::{GgmlType, GgufSet};
 
+mod mtp;
+
 use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
 
 /// The most tokens one recorded chunk carries (the scratch is sized for it).
@@ -22,6 +24,9 @@ pub const CHUNK: usize = 256;
 
 /// The most rows [`VkBonsai::window`] returns logits for (the logits scratch holds this many vocabularies).
 pub const WINDOW_MAX: usize = 8;
+
+/// Chunks of up to this many rows take the multi-row matvec instead of the matrix-core GEMM (whose 64-row tile would be mostly padding).
+const SMALL_ROWS: usize = 8;
 
 fn err(s: impl Into<String>) -> VkError {
     VkError(s.into())
@@ -87,6 +92,8 @@ struct Layer {
 struct Pipes {
     gemm: Pipeline,
     matvec: Pipeline,
+    /// The multi-row matvec for 2..=8 rows, indexed by `rows - 2`.
+    matvec_rows: Vec<Pipeline>,
     rmsnorm: Pipeline,
     hadamard: Pipeline,
     to_f16: Pipeline,
@@ -161,6 +168,10 @@ pub struct VkBonsai<'a> {
     pos: usize,
     /// The position of the last [`VkBonsai::mark`], if one was taken.
     mark_pos: std::cell::Cell<Option<usize>>,
+    /// The MTP draft head, when armed ([`VkBonsai::arm_mtp`]).
+    mtp: Option<Box<mtp::Mtp>>,
+    /// Where in the head's pending hidden rows the chunk being recorded goes.
+    rec_at: std::cell::Cell<usize>,
     model_id: String,
 }
 
@@ -272,6 +283,9 @@ impl<'a> VkBonsai<'a> {
         let pipes = Pipes {
             gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
             matvec: mk("matvec_pq2x", 3, 8, Some(32))?,
+            matvec_rows: (2..=SMALL_ROWS)
+                .map(|r| mk(&format!("matvec_pq2x_r{r}"), 3, 8, Some(32)))
+                .collect::<Result<Vec<_>, _>>()?,
             rmsnorm: mk("rmsnorm", 3, 12, None)?,
             hadamard: mk("hadamard", 3, 32, None)?,
             to_f16: mk("to_f16", 2, 4, None)?,
@@ -458,6 +472,8 @@ impl<'a> VkBonsai<'a> {
             max_ctx,
             pos: 0,
             mark_pos: std::cell::Cell::new(None),
+            mtp: None,
+            rec_at: std::cell::Cell::new(0),
             model_id: set.model_id().to_string(),
         })
     }
@@ -486,6 +502,9 @@ impl<'a> VkBonsai<'a> {
             }
         }
         self.pos = 0;
+        if let Some(m) = self.mtp.as_mut() {
+            m.reset();
+        }
         Ok(())
     }
 
@@ -633,6 +652,10 @@ impl<'a> VkBonsai<'a> {
             }
         }
         self.pos = st.pos as usize;
+        if let Some(m) = self.mtp.as_mut() {
+            // the draft head has not seen these positions
+            m.reset();
+        }
         Ok(())
     }
 
@@ -759,6 +782,7 @@ impl<'a> VkBonsai<'a> {
             }
         }
         self.sc.cs.write(0, &cs)?;
+        self.mtp_prepare(t, pos0)?;
         let mut rec = self.vk.record()?;
         let r = self.record(&mut rec, t, pos0, head_rows);
         let done = r
@@ -766,6 +790,7 @@ impl<'a> VkBonsai<'a> {
             .and_then(|()| self.vk.submit(&rec));
         self.vk.free_recorder(rec);
         done?;
+        self.mtp_after(tokens);
         self.pos += t;
         if head_rows > 0 {
             let b = self.sc.hout.read(0, 4 * head_rows * hp.n_vocab)?;
@@ -870,6 +895,16 @@ impl<'a> VkBonsai<'a> {
                 [(w.n / 8) as u32, 1, 1],
             );
         }
+        if t <= SMALL_ROWS {
+            // a window or a few tokens: the weights are read once for all the rows (f32 activations, as the single-token path)
+            return self.d(
+                rec,
+                &self.pipes.matvec_rows[t - 2],
+                &[Bind::all(&w.buf), x32, y],
+                &pc(&[w.n as u32, w.k as u32]),
+                [(w.n / 8) as u32, 1, 1],
+            );
+        }
         let mpad = t.div_ceil(64) * 64;
         self.d(
             rec,
@@ -908,7 +943,7 @@ impl<'a> VkBonsai<'a> {
         t: usize,
     ) -> Result<(), VkError> {
         self.hadamard(rec, s, x, &self.sc.xh, t)?;
-        if t > 1 {
+        if t > SMALL_ROWS {
             self.to_f16(rec, Bind::all(&self.sc.xh), &self.sc.xq, t * s.width)?;
         }
         self.gemm(
@@ -1201,13 +1236,26 @@ impl<'a> VkBonsai<'a> {
             self.project(rec, s_ffn, &sc.act, &l.down, &sc.ffn, t)?;
             self.add(rec, &sc.ffn, &sc.h, &sc.res, t * e)?;
         }
+        if let Some(m) = &self.mtp {
+            // the draft head's pending rows: the final normed hidden state of every position of the chunk
+            let at = self.rec_at.get();
+            self.rmsnorm(rec, Bind::all(&sc.res), &self.out_norm, &sc.cur, e, t)?;
+            let rb = 4 * e as u64;
+            self.vk.copy_range(
+                rec,
+                Bind::range(&sc.cur, 0, t as u64 * rb),
+                Bind::range(&m.pend_h, at as u64 * rb, t as u64 * rb),
+                t as u64 * rb,
+            );
+            self.vk.barrier(rec);
+        }
         if head_rows > 0 {
             let n = head_rows;
             let tail = Bind::range(&sc.res, 4 * ((t - n) * e) as u64, 4 * (n * e) as u64);
             self.rmsnorm(rec, tail, &self.out_norm, &sc.cur, e, n)?;
             let hs = &self.head_site;
             self.hadamard(rec, hs, &sc.cur, &sc.xh, n)?;
-            if n > 1 {
+            if n > SMALL_ROWS {
                 self.to_f16(rec, Bind::all(&sc.xh), &sc.xq, n * hs.width)?;
             }
             self.gemm(
