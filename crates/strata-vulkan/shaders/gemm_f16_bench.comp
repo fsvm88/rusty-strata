@@ -1,0 +1,53 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Throughput probe of the matrix cores: C[M x N] (f32) = A[M x K] (f16, row major) x B[K x N] (f16, row major), straight from global memory,
+// one subgroup (32 lanes) per 32 x 32 output tile (2 x 2 accumulators of 16 x 16), four subgroups per workgroup in a 2 x 2 arrangement
+// (a 64 x 64 tile per workgroup). M, N and K are multiples of 64. Not a production kernel: it measures what the hardware can do.
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform Pc {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float16_t a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float16_t b[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float c[]; };
+
+void main() {
+    const uint sg = gl_SubgroupID;
+    const uint row0 = gl_WorkGroupID.y * 64u + (sg >> 1u) * 32u;
+    const uint col0 = gl_WorkGroupID.x * 64u + (sg & 1u) * 32u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+    for (uint k = 0u; k < pc.K; k += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[2];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[2];
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            coopMatLoad(ma[i], a, (row0 + i * 16u) * pc.K + k, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb[i], b, k * pc.N + col0 + i * 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], c, (row0 + i * 16u) * pc.N + col0 + j * 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

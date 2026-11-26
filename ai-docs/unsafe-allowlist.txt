@@ -19,3 +19,4 @@ crates/strata-hip/src/gemm.rs   the prefill GEMM calls the dequantise, conversio
 crates/strata-hip/src/lib.rs   the safe HIP layer calls the runtime directly (every unsafe block has a SAFETY comment)
 crates/strata-server/src/hip.rs   the HIP engine keeps the model beside the mmap it borrows (drop order documented)
 crates/strata-hip/src/host_cache.rs   file-backed cold-expert staging: the pinned host slots are written from the GGUF mmap and the expert table points at them; the GgufSet outlives the model (drop order documented)
+crates/strata-vulkan/src/lib.rs   the native Vulkan layer calls the API through ash (loader, instance, device, buffers, pipelines, command buffers; every unsafe block has a SAFETY comment)
