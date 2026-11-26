@@ -6,13 +6,13 @@
 mod dequant;
 mod error;
 mod file;
+pub mod pq2x;
 mod set;
 mod simd;
 #[cfg(test)]
 mod table_tests;
 mod tables;
 mod types;
-pub mod pq2x;
 pub mod vecdot;
 pub mod writer;
 
