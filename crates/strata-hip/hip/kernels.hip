@@ -2939,7 +2939,9 @@ typedef float float8_t __attribute__((ext_vector_type(8)));
 
 // Row tiles per workgroup of the matrix-core prompt attention (the key and value operands of a 16-cell tile are multiplied against every
 // row tile's queries). Two tiles measured no faster than one: the kernel was bound by its value loads, not by re-reading the cache.
-#define ATT_RB 1
+#define ATT_RB 2
+// The working chunk of the kernel is half a record (128 cells) so two row tiles fit in shared memory; the records stay 256-cell units.
+#define ATT_HC 128
 // A workgroup sweeps `sub` consecutive 256-cell chunks (a super-chunk of `256 * sub` cells) with a running maximum and sum (online
 // softmax), and writes ONE partial record for the whole super-chunk: the partials of a long prompt shrink by `sub` (they were one float
 // per cell per head per row, which capped the prompt chunk at a few rows beyond 64k cells). `sub == 1` is one record per 256 cells.
@@ -2971,8 +2973,8 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
     }
     const int QS = hd + 8;  // padded row of the f16 query tile
     __shared__ _Float16 qh[ATT_RB * 16 * 264];
-    __shared__ _Float16 ph[ATT_RB * 16 * 264];
-    __shared__ float sc[ATT_RB * 16 * ATT_CH];
+    __shared__ _Float16 ph[ATT_RB * 16 * 136];
+    __shared__ float sc[ATT_RB * 16 * ATT_HC];
     __shared__ _Float16 vs[16 * 264];  // one 16-cell slab of V
     __shared__ float mrun[ATT_RB * 16];
     __shared__ float srun[ATT_RB * 16];
@@ -3005,16 +3007,16 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
     __syncthreads();
     const int khalf = lane >> 4;
     const int l16 = lane & 15;
-    for (int si = 0; si < sub; ++si) {
-        const int cbeg = (chunk0 + si) * ATT_CH;
+    for (int si = 0; si < sub * 2; ++si) {
+        const int cbeg = (chunk0 * 2 + si) * ATT_HC;
         if (cbeg >= last_cells) {
             break;
         }
-        if (cbeg + ATT_CH <= lo_first) {
+        if (cbeg + ATT_HC <= lo_first) {
             continue;
         }
         // scores: wave w takes the 16-cell tiles w and w + 8; each key operand feeds every row tile
-        for (int nt = wid; nt < ATT_CH / 16; nt += 8) {
+        for (int nt = wid; nt < ATT_HC / 16; nt += 8) {
             float8_t acc[ATT_RB];
 #pragma unroll
             for (int b = 0; b < ATT_RB; ++b) {
@@ -3047,7 +3049,7 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
             for (int b = 0; b < ATT_RB; ++b) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    sc[(b * 16 + 8 * khalf + i) * ATT_CH + nt * 16 + l16] = acc[b][i];
+                    sc[(b * 16 + 8 * khalf + i) * ATT_HC + nt * 16 + l16] = acc[b][i];
                 }
             }
         }
@@ -3061,13 +3063,13 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
             const int j = qv / G;
             const int n_cells = n_pos0 + rbase + b * rt_rows + j;
             const int lo = (n_swa > 0 && n_cells > n_swa) ? n_cells - n_swa : 0;
-            float sv[16];
+            float sv[ATT_HC / 16];
             float m = -INFINITY;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < ATT_HC / 16; ++i) {
                 const int cell = cbeg + sub16 + 16 * i;
                 const bool ok = j < nrb[b] && cell >= lo && cell < n_cells;
-                sv[i] = ok ? sc[(b * 16 + qv) * ATT_CH + sub16 + 16 * i] : -INFINITY;
+                sv[i] = ok ? sc[(b * 16 + qv) * ATT_HC + sub16 + 16 * i] : -INFINITY;
                 m = fmaxf(m, sv[i]);
             }
             for (int o = 8; o > 0; o >>= 1) {
@@ -3078,10 +3080,10 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
             const float mq = mnew == -INFINITY ? 0.0f : mnew;
             float sum = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < ATT_HC / 16; ++i) {
                 const float e = sv[i] == -INFINITY ? 0.0f : expf(sv[i] - mq);
                 sum += e;
-                ph[(b * 16 + qv) * 264 + sub16 + 16 * i] = _Float16(e);
+                ph[(b * 16 + qv) * 136 + sub16 + 16 * i] = _Float16(e);
             }
             for (int o = 8; o > 0; o >>= 1) {
                 sum += __shfl_xor(sum, o, 16);
@@ -3107,8 +3109,8 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
         }
         // values: each 16-cell slab of V is loaded by the whole workgroup with coalesced vector loads and converted once to half in
         // shared memory; wave w then takes the 16-dim tiles w and w + 8 and reads its operand (8 cells of one dimension) from there
-        const int cend = min(cbeg + ATT_CH, last_cells);
-        for (int ks = 0; ks < ATT_CH / 16; ++ks) {
+        const int cend = min(cbeg + ATT_HC, last_cells);
+        for (int ks = 0; ks < ATT_HC / 16; ++ks) {
             if (cbeg + ks * 16 >= cend) {
                 break;
             }
@@ -3138,7 +3140,7 @@ __global__ void k_attn_wmma_part(const float* q_all, const float* kc, const floa
                     }
 #pragma unroll
                     for (int b = 0; b < ATT_RB; ++b) {
-                        const half8_t a = *reinterpret_cast<const half8_t*>(ph + (b * 16 + l16) * 264 + ks * 16 + khalf * 8);
+                        const half8_t a = *reinterpret_cast<const half8_t*>(ph + (b * 16 + l16) * 136 + ks * 16 + khalf * 8);
                         vacc[u][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, vb, vacc[u][b]);
                     }
                 }
