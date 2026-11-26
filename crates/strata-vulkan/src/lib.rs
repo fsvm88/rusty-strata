@@ -93,6 +93,114 @@ fn cstr_eq(a: &[std::ffi::c_char], b: &CStr) -> bool {
     s == b
 }
 
+/// A buffer range bound to a pipeline binding: the buffer, a byte offset and a byte size (`None`: to the end).
+#[derive(Clone, Copy)]
+pub struct Bind<'a> {
+    /// The buffer.
+    pub buffer: &'a Buffer,
+    /// Byte offset of the range.
+    pub offset: u64,
+    /// Byte size of the range (`None`: to the end of the buffer).
+    pub size: Option<u64>,
+}
+
+impl<'a> Bind<'a> {
+    /// The whole buffer.
+    #[must_use]
+    pub fn all(buffer: &'a Buffer) -> Self {
+        Self {
+            buffer,
+            offset: 0,
+            size: None,
+        }
+    }
+
+    /// `size` bytes of the buffer from `offset`.
+    #[must_use]
+    pub fn range(buffer: &'a Buffer, offset: u64, size: u64) -> Self {
+        Self {
+            buffer,
+            offset,
+            size: Some(size),
+        }
+    }
+}
+
+impl<'a> From<&'a Buffer> for Bind<'a> {
+    fn from(buffer: &'a Buffer) -> Self {
+        Self::all(buffer)
+    }
+}
+
+/// A persistent host-visible, host-coherent buffer, mapped for its whole life: the per-token input the host writes and the output it reads.
+pub struct HostBuffer {
+    buf: Buffer,
+    ptr: *mut u8,
+}
+
+// SAFETY: the mapping is only touched through `&self`/`&mut self` methods that bound-check; the raw pointer is a plain address of
+// host-coherent memory that Vulkan keeps mapped until `free_host_buffer`.
+unsafe impl Send for HostBuffer {}
+
+impl HostBuffer {
+    /// The buffer, for binding it to a pipeline.
+    #[must_use]
+    pub fn buffer(&self) -> &Buffer {
+        &self.buf
+    }
+
+    /// Writes `data` at `offset`.
+    ///
+    /// # Errors
+    /// [`VkError`] when the write would leave the buffer.
+    pub fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), VkError> {
+        if offset + data.len() > self.buf.size as usize {
+            return Err(VkError(format!(
+                "{} bytes at {offset} into a host buffer of {}",
+                data.len(),
+                self.buf.size
+            )));
+        }
+        // SAFETY: the mapping covers `size` bytes and the range was checked; the memory is coherent, so no flush is needed.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len()) };
+        Ok(())
+    }
+
+    /// Reads `len` bytes from `offset` (after the GPU work that wrote them has completed).
+    ///
+    /// # Errors
+    /// [`VkError`] when the read would leave the buffer.
+    pub fn read(&self, offset: usize, len: usize) -> Result<Vec<u8>, VkError> {
+        if offset + len > self.buf.size as usize {
+            return Err(VkError(format!(
+                "{len} bytes at {offset} from a host buffer of {}",
+                self.buf.size
+            )));
+        }
+        let mut v = vec![0u8; len];
+        // SAFETY: the mapping covers `size` bytes and the range was checked.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.add(offset).cast_const(), v.as_mut_ptr(), len)
+        };
+        Ok(v)
+    }
+}
+
+/// A command buffer being recorded: dispatches with barriers between them, copies, and timestamps. Submit it with [`Vulkan::submit`]
+/// (it can be submitted again and again: it is recorded without `ONE_TIME_SUBMIT`).
+pub struct Recorder {
+    cb: vk::CommandBuffer,
+    dispatches: u32,
+}
+
+impl Recorder {
+    /// Dispatches recorded so far.
+    #[must_use]
+    pub fn dispatches(&self) -> u32 {
+        self.dispatches
+    }
+}
+
 impl Vulkan {
     /// Opens the first physical device that has a compute queue and `VK_KHR_cooperative_matrix` (a discrete GPU first), creating the
     /// device with the features of the kernels: 16-bit and 8-bit storage, 16-bit float and 8-bit integer arithmetic, the Vulkan memory model
@@ -667,6 +775,199 @@ impl Vulkan {
         }
         got.map_err(|e| vk_err("query results", e))?;
         Ok(ts[1].wrapping_sub(ts[0]) as f64 * f64::from(self.props.limits.timestamp_period))
+    }
+
+    /// A persistent host-visible buffer of `size` bytes, mapped for good.
+    ///
+    /// # Errors
+    /// [`VkError`] when the buffer, its memory or the mapping fails.
+    pub fn host_buffer_mapped(&self, size: u64) -> Result<HostBuffer, VkError> {
+        let buf = self.host_buffer(size)?;
+        // SAFETY: the memory is host-visible and was just allocated; it stays mapped until `free_host_buffer`.
+        let ptr = unsafe {
+            self.device
+                .map_memory(buf.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        }
+        .map_err(|e| vk_err("map_memory", e))?;
+        Ok(HostBuffer {
+            buf,
+            ptr: ptr.cast::<u8>(),
+        })
+    }
+
+    /// Frees a persistent host buffer.
+    pub fn free_host_buffer(&self, b: HostBuffer) {
+        // SAFETY: the mapping is dropped with the memory; no GPU work still uses it (every submission here is waited for).
+        unsafe { self.device.unmap_memory(b.buf.mem) };
+        self.free_buffer(b.buf);
+    }
+
+    /// Starts recording a command buffer.
+    ///
+    /// # Errors
+    /// [`VkError`] when the command buffer cannot be allocated or begun.
+    pub fn record(&self) -> Result<Recorder, VkError> {
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: a live device and pool.
+        let cb = unsafe { self.device.allocate_command_buffers(&cbai) }
+            .map_err(|e| vk_err("allocate_command_buffers", e))?[0];
+        let bi = vk::CommandBufferBeginInfo::default();
+        // SAFETY: a fresh command buffer in the initial state.
+        unsafe { self.device.begin_command_buffer(cb, &bi) }
+            .map_err(|e| vk_err("begin_command_buffer", e))?;
+        Ok(Recorder { cb, dispatches: 0 })
+    }
+
+    /// Records one dispatch of `pipeline` over the bound ranges with push constants `push`.
+    ///
+    /// # Errors
+    /// [`VkError`] for a wrong number of buffers.
+    pub fn dispatch(
+        &self,
+        rec: &mut Recorder,
+        pipeline: &Pipeline,
+        binds: &[Bind<'_>],
+        push: &[u8],
+        groups: [u32; 3],
+    ) -> Result<(), VkError> {
+        if binds.len() as u32 != pipeline.n_buffers {
+            return Err(VkError(format!(
+                "{} buffers for a pipeline of {}",
+                binds.len(),
+                pipeline.n_buffers
+            )));
+        }
+        let infos: Vec<_> = binds
+            .iter()
+            .map(|b| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(b.buffer.raw)
+                    .offset(b.offset)
+                    .range(b.size.unwrap_or(vk::WHOLE_SIZE))]
+            })
+            .collect();
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info)
+            })
+            .collect();
+        // SAFETY: the command buffer is in the recording state; the handles live as long as the command buffer is used (the caller keeps the
+        // buffers and pipelines until it frees the recorder).
+        unsafe {
+            self.device
+                .cmd_bind_pipeline(rec.cb, vk::PipelineBindPoint::COMPUTE, pipeline.raw);
+            self.push_desc.cmd_push_descriptor_set(
+                rec.cb,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.layout,
+                0,
+                &writes,
+            );
+            if !push.is_empty() {
+                self.device.cmd_push_constants(
+                    rec.cb,
+                    pipeline.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push,
+                );
+            }
+            self.device
+                .cmd_dispatch(rec.cb, groups[0], groups[1], groups[2]);
+        }
+        rec.dispatches += 1;
+        Ok(())
+    }
+
+    /// Records a barrier: everything written so far by earlier dispatches, copies and fills is visible to the later ones.
+    pub fn barrier(&self, rec: &mut Recorder) {
+        let b = [vk::MemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::HOST_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::HOST_READ,
+            )];
+        let stages = vk::PipelineStageFlags::COMPUTE_SHADER
+            | vk::PipelineStageFlags::TRANSFER
+            | vk::PipelineStageFlags::HOST;
+        // SAFETY: the command buffer is in the recording state.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                rec.cb,
+                stages,
+                stages,
+                vk::DependencyFlags::empty(),
+                &b,
+                &[],
+                &[],
+            )
+        };
+    }
+
+    /// Records a copy of `bytes` bytes between two buffers.
+    pub fn copy_range(&self, rec: &mut Recorder, src: Bind<'_>, dst: Bind<'_>, bytes: u64) {
+        let region = [vk::BufferCopy::default()
+            .src_offset(src.offset)
+            .dst_offset(dst.offset)
+            .size(bytes)];
+        // SAFETY: the command buffer is in the recording state; the ranges are the caller's to keep inside the buffers.
+        unsafe {
+            self.device
+                .cmd_copy_buffer(rec.cb, src.buffer.raw, dst.buffer.raw, &region)
+        };
+    }
+
+    /// Ends the recording and submits the command buffer, waiting for it to finish. The recorder stays valid for another [`Vulkan::submit`].
+    ///
+    /// # Errors
+    /// [`VkError`] when ending, submitting or waiting fails.
+    pub fn submit(&self, rec: &Recorder) -> Result<(), VkError> {
+        let cbs = [rec.cb];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        // SAFETY: the command buffer is complete (ended by `finish`) and the queue belongs to this device; the wait below ends the use.
+        unsafe {
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| vk_err("create_fence", e))?;
+            let r = self
+                .device
+                .queue_submit(self.queue, &submit, fence)
+                .and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX));
+            self.device.destroy_fence(fence, None);
+            r.map_err(|e| vk_err("submit", e))
+        }
+    }
+
+    /// Ends the recording (call once, before the first [`Vulkan::submit`]).
+    ///
+    /// # Errors
+    /// [`VkError`] when ending fails.
+    pub fn finish(&self, rec: &Recorder) -> Result<(), VkError> {
+        // SAFETY: the command buffer is in the recording state.
+        unsafe { self.device.end_command_buffer(rec.cb) }
+            .map_err(|e| vk_err("end_command_buffer", e))
+    }
+
+    /// Frees a recorder's command buffer.
+    pub fn free_recorder(&self, rec: Recorder) {
+        // SAFETY: no submission of it is pending (every submit waits).
+        unsafe { self.device.free_command_buffers(self.pool, &[rec.cb]) };
     }
 
     /// Frees a buffer.
