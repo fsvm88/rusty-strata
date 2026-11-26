@@ -106,6 +106,8 @@ struct Pipes {
     add: Pipeline,
     silu_mul: Pipeline,
     rope: Pipeline,
+    /// The rope that writes the K cache (f32 or f16 cells).
+    rope_k: Pipeline,
     split: Pipeline,
     sgate: Pipeline,
     conv: Pipeline,
@@ -176,6 +178,8 @@ pub struct VkBonsai<'a> {
     pos: usize,
     /// The position of the last [`VkBonsai::mark`], if one was taken.
     mark_pos: std::cell::Cell<Option<usize>>,
+    /// The KV cells are f16 (else f32).
+    kv_f16: bool,
     /// The MTP draft head, when armed ([`VkBonsai::arm_mtp`]).
     mtp: Option<Box<mtp::Mtp>>,
     /// Where in the head's pending hidden rows the chunk being recorded goes.
@@ -271,6 +275,15 @@ impl<'a> VkBonsai<'a> {
     /// [`VkError`] for a file this engine does not run (unfolded, MoE, a tensor type other than the 2-bit packings), a missing device or
     /// `glslc` at build time, or an allocation failure.
     pub fn load(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::load_with(set, max_ctx, false)
+    }
+
+    /// As [`VkBonsai::load`], with the KV cache in f16 when `kv_f16` (half the memory; the cells are rounded to f16 as they are written, the
+    /// attention reads them back to f32).
+    ///
+    /// # Errors
+    /// As [`VkBonsai::load`].
+    pub fn load_with(set: &'a GgufSet, max_ctx: usize, kv_f16: bool) -> Result<Self, VkError> {
         let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
         let hp = model.hp.clone();
         if hp.n_expert != 0 {
@@ -302,18 +315,47 @@ impl<'a> VkBonsai<'a> {
             add: mk("add", 3, 4, None)?,
             silu_mul: mk("silu_mul", 3, 4, None)?,
             rope: mk("rope_neox", 3, 24, None)?,
+            rope_k: mk(
+                if kv_f16 { "rope_neox_f16" } else { "rope_neox" },
+                3,
+                24,
+                None,
+            )?,
             split: mk("attn_split", 3, 12, None)?,
             sgate: mk("sigmoid_gate", 2, 4, None)?,
             conv: mk("delta_conv", 4, 12, None)?,
             gates: mk("delta_gates", 5, 8, None)?,
             gdn: mk("gdn", 4, 16, None)?,
             head_gate: mk("delta_head_gate", 4, 8, None)?,
-            attn: mk("attention_prompt", 4, 24, None)?,
+            attn: mk(
+                if kv_f16 {
+                    "attention_prompt_f16"
+                } else {
+                    "attention_prompt"
+                },
+                4,
+                24,
+                None,
+            )?,
             q_pack: mk("q_pack", 2, 20, None)?,
-            attn_coop: mk("attention_coop", 4, 28, Some(32))?,
+            attn_coop: mk(
+                if kv_f16 {
+                    "attention_coop_f16"
+                } else {
+                    "attention_coop"
+                },
+                4,
+                28,
+                Some(32),
+            )?,
             attn_unpack: mk("attn_unpack", 3, 20, None)?,
             mv32: mk("matvec_f32_t", 3, 12, None)?,
-            copy_rows: mk("copy_rows", 2, 12, None)?,
+            copy_rows: mk(
+                if kv_f16 { "copy_rows_f16" } else { "copy_rows" },
+                2,
+                12,
+                None,
+            )?,
         };
         let e = hp.n_embd;
         let (att_w, ssm_w, ffn_w) = (hp.head_dim * hp.n_head, hp.linear.value_dim(), hp.n_ff);
@@ -340,6 +382,7 @@ impl<'a> VkBonsai<'a> {
                 perm: t.perm(),
             })
         };
+        let kv_bytes: u64 = if kv_f16 { 2 } else { 4 };
         let attn_layer = hp.full_attention_interval.saturating_sub(1);
         let sites = [
             site("blk.0.ffn_gate.weight", e)?,
@@ -385,8 +428,8 @@ impl<'a> VkBonsai<'a> {
                     o: up(&t("attn_output.weight"), e, qdim)?,
                     q_norm: f32b(&t("attn_q_norm.weight"), hp.head_dim)?,
                     k_norm: f32b(&t("attn_k_norm.weight"), hp.head_dim)?,
-                    kc: zero(4 * (max_ctx * kvdim) as u64)?,
-                    vc: zero(4 * (max_ctx * kvdim) as u64)?,
+                    kc: zero(kv_bytes * (max_ctx * kvdim) as u64)?,
+                    vc: zero(kv_bytes * (max_ctx * kvdim) as u64)?,
                 }
             } else {
                 let (cd, vd, nv) = (
@@ -484,6 +527,7 @@ impl<'a> VkBonsai<'a> {
             max_ctx,
             pos: 0,
             mark_pos: std::cell::Cell::new(None),
+            kv_f16,
             mtp: None,
             rec_at: std::cell::Cell::new(0),
             model_id: set.model_id().to_string(),
@@ -494,6 +538,12 @@ impl<'a> VkBonsai<'a> {
     #[must_use]
     pub fn vocab(&self) -> usize {
         self.model.hp.n_vocab
+    }
+
+    /// Whether the KV cells are f16.
+    #[must_use]
+    pub fn kv_f16(&self) -> bool {
+        self.kv_f16
     }
 
     /// Positions held.
@@ -541,6 +591,22 @@ impl<'a> VkBonsai<'a> {
                 .map(|c| f32::from_le_bytes(*c))
                 .collect())
         };
+        // the cache cells as f32, whatever the device format
+        let kvs = |b: &Buffer, n: usize| -> Result<Vec<f32>, VkError> {
+            if !self.kv_f16 {
+                return f32s(b, n);
+            }
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let raw = self.vk.download(b, 2 * n as u64)?;
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| strata_gguf::f16_to_f32(u16::from_le_bytes(*c)))
+                .collect())
+        };
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             layers.push(match &l.mixer {
@@ -553,8 +619,8 @@ impl<'a> VkBonsai<'a> {
                 }),
                 Mixer::Attn { kc, vc, .. } => LayerState::Attn(KvCache {
                     format: KvFormat::F32,
-                    k: KvStore::from_f32(KvFormat::F32, &f32s(kc, self.pos * width)?, width),
-                    v: KvStore::values_from_f32(KvFormat::F32, &f32s(vc, self.pos * width)?, width),
+                    k: KvStore::from_f32(KvFormat::F32, &kvs(kc, self.pos * width)?, width),
+                    v: KvStore::values_from_f32(KvFormat::F32, &kvs(vc, self.pos * width)?, width),
                     index: Default::default(),
                 }),
             });
@@ -610,7 +676,7 @@ impl<'a> VkBonsai<'a> {
             .iter()
             .filter(|l| matches!(l.mixer, Mixer::Attn { .. }))
             .count() as u64;
-        attn * 2 * 4 * (self.pos * hp.n_head_kv * hp.head_dim) as u64
+        attn * 2 * if self.kv_f16 { 2 } else { 4 } * (self.pos * hp.n_head_kv * hp.head_dim) as u64
     }
 
     /// Replaces the sequence with `st` (from [`VkBonsai::state`] or a slot of any engine): uploads the delta layers' state and the KV
@@ -641,6 +707,19 @@ impl<'a> VkBonsai<'a> {
             let raw: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.vk.upload(b, &raw)
         };
+        let upkv = |b: &Buffer, x: &[f32]| -> Result<(), VkError> {
+            if !self.kv_f16 {
+                return up(b, x);
+            }
+            if x.is_empty() {
+                return Ok(());
+            }
+            let raw: Vec<u8> = x
+                .iter()
+                .flat_map(|v| strata_gguf::f32_to_f16(*v).to_le_bytes())
+                .collect();
+            self.vk.upload(b, &raw)
+        };
         for (l, ls) in self.layers.iter().zip(&st.layers) {
             match (&l.mixer, ls) {
                 (Mixer::Delta { hist, state, .. }, LayerState::Linear(s)) => {
@@ -657,8 +736,8 @@ impl<'a> VkBonsai<'a> {
                     if k.len() != st.pos as usize * width || v.len() != k.len() {
                         return Err(err("an attention layer's KV is not the state's position"));
                     }
-                    up(kc, &k)?;
-                    up(vc, &v)?;
+                    upkv(kc, &k)?;
+                    upkv(vc, &v)?;
                 }
                 _ => return Err(err("the state's layer kinds are not this model's")),
             }
@@ -1157,7 +1236,7 @@ impl<'a> VkBonsai<'a> {
                     )?;
                     self.d(
                         rec,
-                        &self.pipes.rope,
+                        &self.pipes.rope_k,
                         &[Bind::all(&sc.kn), Bind::all(sc.cs.buffer()), Bind::all(kc)],
                         &rp(nkv, kvdim, pos0),
                         [(t * kvdim).div_ceil(64) as u32, 1, 1],

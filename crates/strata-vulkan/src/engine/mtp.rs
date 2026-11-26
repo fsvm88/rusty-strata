@@ -174,6 +174,7 @@ impl VkBonsai<'_> {
             Ok(b)
         };
         let f = |n: usize| vk.buffer(4 * n as u64);
+        let kvb: u64 = if self.kv_f16 { 2 } else { 4 };
         let g = nh / nkv;
         let rpad = (R * g).div_ceil(64) * 64;
         let m = Mtp {
@@ -209,8 +210,8 @@ impl VkBonsai<'_> {
             q_norm: vec("attn_q_norm.weight", hd)?,
             k_norm: vec("attn_k_norm.weight", hd)?,
             head_norm: vec("nextn.shared_head_norm.weight", e)?,
-            kc: f(self.max_ctx * kvdim)?,
-            vc: f(self.max_ctx * kvdim)?,
+            kc: vk.buffer(kvb * (self.max_ctx * kvdim) as u64)?,
+            vc: vk.buffer(kvb * (self.max_ctx * kvdim) as u64)?,
             e_in: vk.host_buffer_mapped(4 * (R * e) as u64)?,
             cs: vk.host_buffer_mapped(4 * (R * hp.n_rot) as u64)?,
             h_in: f(R * e)?,
@@ -429,7 +430,7 @@ impl VkBonsai<'_> {
         )?;
         self.d(
             &mut rec,
-            &self.pipes.rope,
+            &self.pipes.rope_k,
             &[Bind::all(&m.kn), Bind::all(m.cs.buffer()), Bind::all(&m.kc)],
             &rp(nkv, kvdim, cell0),
             [(n * kvdim).div_ceil(64) as u32, 1, 1],

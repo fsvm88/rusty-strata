@@ -182,8 +182,18 @@ fn a_rollback_returns_to_the_marked_state() {
 #[test]
 #[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
 fn the_mtp_head_drafts_what_the_model_then_says() {
+    mtp_drafts(false);
+}
+
+#[test]
+#[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
+fn the_mtp_head_works_on_an_f16_cache() {
+    mtp_drafts(true);
+}
+
+fn mtp_drafts(f16: bool) {
     let Some(set) = open() else { return };
-    let mut eng = VkBonsai::load(&set, 512).expect("vulkan load");
+    let mut eng = VkBonsai::load_with(&set, 512, f16).expect("vulkan load");
     eng.arm_mtp(&set, 3).expect("arm");
     // a repetitive prompt: the continuation is predictable, so a working head is right most of the time
     let text = "the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown";
@@ -257,4 +267,27 @@ fn the_window_rate() {
         });
         eprintln!("window of {n}: {ms:.1} ms = {:.2} steps", ms / step);
     }
+}
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn an_f16_cache_follows_the_f32_cache() {
+    let Some(set) = open() else { return };
+    let prompt: Vec<u32> = (0..40).map(|i| 700 + 37 * i).collect();
+    let mut a = VkBonsai::load_with(&set, 256, false).expect("f32 load");
+    let want = a.prefill(&prompt).expect("f32 prefill");
+    let f32_bytes = a.kv_bytes();
+    drop(a);
+    let mut b = VkBonsai::load_with(&set, 256, true).expect("f16 load");
+    assert!(b.kv_f16());
+    let got = b.prefill(&prompt).expect("f16 prefill");
+    eprintln!("f16 vs f32 cache: worst relative {:e}", rel(&got, &want));
+    assert_eq!(argmax(&got), argmax(&want));
+    assert!(rel(&got, &want) < 3e-2);
+    assert_eq!(b.kv_bytes() * 2, f32_bytes, "half the cache memory");
+    // single tokens read the cache the chunk wrote
+    let t1 = b.forward(argmax(&got) as u32).expect("f16 step");
+    let st = b.state().expect("state");
+    assert_eq!(st.pos as usize, prompt.len() + 1);
+    assert_eq!(t1.len(), want.len());
 }
