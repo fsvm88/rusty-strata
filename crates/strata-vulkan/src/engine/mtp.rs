@@ -19,6 +19,8 @@ use crate::Pipeline;
 /// Draft rows per forward call (scratch size). 64: the matvec reads each weight block once per call, so a larger block means fewer passes over the
 /// head's 230 MB of weights and fewer submissions (8k-token prompt catch-up: 1.59 s with 16 rows and a per-token matvec, 0.48 s now).
 const R: usize = 64;
+// the head quantises `R` rows into the shared int8 activation scratch (`Scratch::xq8`, `xmeta`): it must hold them
+const _: () = assert!(R <= super::QUANT_ROWS);
 /// Fed rows held until the next proposal.
 pub(super) const PEND: usize = 256;
 /// Bytes of one repacked Q4_0 block (one scale word and four words of nibbles).
@@ -120,6 +122,8 @@ pub(super) struct Mtp {
     /// Positions `1..=cells` have true cells.
     cells: usize,
     pend_pos0: usize,
+    /// Rows per catch-up call (at most [`R`]); `STRATA_MTP_BLOCK` overrides it for diagnostics (1 = the single-row path throughout).
+    block: usize,
     pend_tok: Vec<u32>,
     have_prev: bool,
     /// Draft rounds, for the log.
@@ -269,6 +273,10 @@ impl VkBonsai<'_> {
             k_max: k,
             cells: 0,
             pend_pos0: 0,
+            block: std::env::var("STRATA_MTP_BLOCK")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map_or(R, |b| b.clamp(1, R)),
             pend_tok: Vec::new(),
             have_prev: false,
             proposals: 0,
@@ -610,7 +618,7 @@ impl VkBonsai<'_> {
         let total = rows.len();
         let mut at = 0;
         while at < total {
-            let take = (total - at).min(R);
+            let take = (total - at).min(m.block);
             let chunk = &rows[at..at + take];
             let toks: Vec<u32> = chunk.iter().map(|r| r.1).collect();
             let srcs: Vec<HSrc> = chunk.iter().map(|r| r.2).collect();

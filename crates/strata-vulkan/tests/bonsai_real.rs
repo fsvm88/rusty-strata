@@ -278,6 +278,73 @@ fn the_mtp_catch_up_rate() {
     eprintln!("head cost: {:.2} s over {n} tokens", armed - plain + 0.0);
 }
 
+/// Draft acceptance on real text, for comparing head block sizes (`STRATA_MTP_BLOCK`, one value per process): `STRATA_MTP_DOCS` prompts of
+/// `STRATA_MTP_PROMPT` tokens cut from the repo's own markdown, `STRATA_MTP_ROUNDS` rounds each; one TSV line per round into
+/// `STRATA_MTP_OUT`: `prompt round drafts accepted-count want-tokens`.
+#[test]
+#[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
+fn the_mtp_acceptance_on_real_text() {
+    use std::io::Write;
+    let Some(set) = open() else { return };
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (docs, plen, rounds) = (
+        env("STRATA_MTP_DOCS", 12),
+        env("STRATA_MTP_PROMPT", 160),
+        env("STRATA_MTP_ROUNDS", 30),
+    );
+    let out_path = std::env::var("STRATA_MTP_OUT").unwrap_or_else(|_| "/dev/null".into());
+    let mut out = std::fs::File::create(out_path).expect("out");
+    let tok = strata_tok::Tokenizer::from_gguf(&set).expect("tokenizer");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ai-docs");
+    let mut files: Vec<_> = std::fs::read_dir(root)
+        .expect("ai-docs")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    files.sort();
+    let mut eng = VkBonsai::load_kv(&set, 1024, strata_vulkan::KvKind::F16).expect("load");
+    eng.arm_mtp(&set, 3).expect("arm");
+    let (mut proposed, mut accepted) = (0usize, 0usize);
+    for d in 0..docs {
+        let text = std::fs::read_to_string(&files[d % files.len()]).expect("read");
+        // a different slice of each document (by index), so the prompts are not all headers
+        let start = (d / files.len()) * 3000 + 1000;
+        let slice: String = text.chars().skip(start).take(3000).collect();
+        let mut ids = tok.encode(&slice, false).expect("encode");
+        ids.truncate(plen);
+        eng.reset().expect("reset");
+        let mut logits = eng.prefill(&ids).expect("prefill");
+        for round in 0..rounds {
+            let next = argmax(&logits) as u32;
+            let drafts = eng.mtp_propose(next, 3).expect("propose");
+            let mut want = Vec::new();
+            eng.mark().expect("mark");
+            let mut l = eng.forward(next).expect("forward");
+            for _ in 0..drafts.len() {
+                let t = argmax(&l) as u32;
+                want.push(t);
+                l = eng.forward(t).expect("forward");
+            }
+            let ok = drafts.iter().zip(&want).take_while(|(a, b)| a == b).count();
+            proposed += drafts.len();
+            accepted += ok;
+            eng.rollback().expect("rollback");
+            logits = eng.forward(next).expect("forward");
+            for &t in &want[..ok] {
+                logits = eng.forward(t).expect("forward");
+            }
+            writeln!(out, "{d}\t{round}\t{drafts:?}\t{ok}\t{want:?}").expect("write");
+        }
+    }
+    eprintln!("MTP real text: {accepted} of {proposed} accepted");
+}
+
 #[test]
 #[ignore = "real Bonsai file + a Vulkan device; hand-run"]
 fn the_window_rate() {

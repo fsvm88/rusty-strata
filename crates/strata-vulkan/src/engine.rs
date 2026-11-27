@@ -38,8 +38,8 @@ const ATTN_SPLIT: usize = 512;
 /// The most cell ranges a cooperative-matrix prompt attention is split into on a deep cache.
 const COOP_SPLITS_MAX: usize = 8;
 
-/// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's 16.
-const QUANT_ROWS: usize = 16;
+/// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's block (64; a 16-row scratch under a 64-row head block overflowed).
+const QUANT_ROWS: usize = 64;
 
 /// int8 cells and their per-row scales back to f32 values.
 /// `x` as little-endian f32 bytes: in parallel above a few MB (a restored session's KV is gigabytes at depth; an element-wise
