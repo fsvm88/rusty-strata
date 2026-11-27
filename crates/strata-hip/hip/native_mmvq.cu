@@ -1579,6 +1579,43 @@ static void launch_tuned1(const void* weights, const void* x_q8_1, float* y, int
     }
 }
 
+// Two matrices of one shape on one quantised row in one launch (a dense FFN's gate and up): the same configuration the
+// one-column launch picks (`launch_tuned1`), with the PAIR flag, so each output is that matrix's own one-column result bit
+// for bit. Blocks `n_out / ROWS ..` of the grid take the second matrix; `n_out` must divide by ROWS for the split to be exact.
+template<typename F, int NW, int ROWS>
+static bool launch_cfg1_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out,
+                             cudaStream_t s) {
+    if (n_out % ROWS != 0) return false;
+    const auto* a = static_cast<const typename F::Block*>(w1);
+    const auto* b = static_cast<const typename F::Block*>(w2);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const unsigned blocks = 2u * unsigned(n_out / ROWS);
+    launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, true>, dim3(blocks), dim3(WARP, NW), 0, s, a, x, y1, n_in, n_out, b,
+               y2);
+    return true;
+}
+
+template<typename F, int DEFAULT_CFG>
+static bool launch_tuned1_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out,
+                               cudaStream_t s) {
+    static const int cfg = [] {
+        const char* v = std::getenv("STRATA_MMVQ1");
+        int nw = 0, rows = 0;
+        if (v != nullptr && std::sscanf(v, "%d,%d", &nw, &rows) == 2) return nw * 100 + rows;
+        return DEFAULT_CFG;
+    }();
+    switch (cfg) {
+        case 102: return launch_cfg1_pair<F, 1, 2>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+        case 104: return launch_cfg1_pair<F, 1, 4>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+        case 108: return launch_cfg1_pair<F, 1, 8>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+        case 101: return launch_cfg1_pair<F, 1, 1>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+        case 202: return launch_cfg1_pair<F, 2, 2>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+        case 204: return launch_cfg1_pair<F, 2, 4>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+        case 402: return launch_cfg1_pair<F, 4, 2>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+        default: return launch_cfg1_pair<F, 1, 2>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s);
+    }
+}
+
 template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
@@ -2903,6 +2940,32 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+    if ((ggml_type == 42 || ggml_type == 142) && ncols == 1) {
+        // the Ternary Bonsai decode (Q2_0, PQ2_0): the one-column configuration with two matrices (a dense FFN's gate and up);
+        // where the pair cannot be launched (rows per workgroup not dividing n_out, STRATA_Q20_MULTI1=0) the two matrices run
+        // singly, so the call never declines and each output is the single launch's either way
+        static const bool q20_multi1 = [] {
+            const char* v = std::getenv("STRATA_Q20_MULTI1");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (n_out <= 0 || n_in <= 0 || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream) return false;
+        const auto s1 = static_cast<cudaStream_t>(stream);
+        bool ok = false;
+        if (ggml_type == 142) {
+            if (n_in % PQ20Traits::DIV != 0) return false;
+            ok = launch_tuned1_pair<PQ20Traits, PQ20Traits::TUNED1>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s1);
+        } else {
+            if (n_in % Q20Traits::DIV != 0) return false;
+            if (q20_multi1) ok = launch_tuned1_pair<Q20Traits, 202>(w1, w2, x_q8_1, y1, y2, n_in, n_out, s1);
+        }
+        if (ok) {
+            launch_check();
+        } else {
+            native_mmvq(ggml_type, w1, x_q8_1, y1, n_in, n_out, 1, stream);
+            native_mmvq(ggml_type, w2, x_q8_1, y2, n_in, n_out, 1, stream);
+        }
+        return true;
+    }
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 1 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||

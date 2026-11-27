@@ -1308,6 +1308,44 @@ impl Mat {
         hip.mmvq_pre_cols(self.kind, &self.buf, xq, y, self.cols, self.rows, ncols)
     }
 
+    /// [`Self::matvec_pre`] of `self` into `y` and of `other` into `y_other`, both on the same quantised input. One decode row
+    /// of two Ternary Bonsai matrices (Q2_0 or PQ2_0) of one shape runs as one launch (the PAIR mode of the one-column kernel:
+    /// each output is its own single launch's, bit for bit); anything else is two [`Self::matvec_pre`] calls.
+    ///
+    /// # Errors
+    /// As [`Self::matvec_pre`].
+    pub(crate) fn matvec_pre_pair(
+        &self,
+        other: &Mat,
+        hip: &Hip,
+        xq: &Buffer,
+        (y, y_other): (&Buffer, &Buffer),
+        ncols: usize,
+        q128: bool,
+    ) -> Result<(), HipError> {
+        let pairable = ncols == 1
+            && !q128
+            && matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Q2_0)
+            && self.kind == other.kind
+            && self.cols == other.cols
+            && self.rows == other.rows
+            && self.has_plain()
+            && other.has_plain()
+            && Hip::pair_launch_enabled();
+        if pairable {
+            return hip.mmvq_pair_pre(
+                self.kind,
+                (&self.buf, &other.buf),
+                xq,
+                (y, y_other),
+                self.cols,
+                self.rows,
+            );
+        }
+        self.matvec_pre(hip, xq, y, ncols, q128)?;
+        other.matvec_pre(hip, xq, y_other, ncols, q128)
+    }
+
     /// Whether the matrix is a plain device matrix the native Q8_1 kernels run ([`Self::matvec_pre`] takes it).
     pub(crate) fn has_plain(&self) -> bool {
         self.table.is_none()
@@ -1538,6 +1576,7 @@ impl Mat {
             ));
         }
         hip.mmvq_pair_pre(
+            GgmlType::Q8_0,
             (&self.buf, &other.buf),
             xq,
             (y, y_other),

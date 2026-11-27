@@ -2408,8 +2408,8 @@ impl HipQwen35<'_> {
                     n,
                     q128,
                 )?;
-                moe.gate.matvec_pre(hip, &ln.qe, &c.gate, n, q128)?;
-                moe.up.matvec_pre(hip, &ln.qe, &c.up, n, q128)?;
+                moe.gate
+                    .matvec_pre_pair(&moe.up, hip, &ln.qe, (&c.gate, &c.up), n, q128)?;
                 hip.silu_had_q8(
                     &c.gate,
                     &c.up,

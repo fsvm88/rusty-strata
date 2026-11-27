@@ -74,8 +74,9 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 
 1. **B1 window kernel** (started): found to be instruction-bound, decode shuffle made cheaper (-8%, bit-exact);
    next is the per-step instruction count (scaling epilogue, activation staging), see `bonsai-2-5-hip.md`.
-2. **B2 decode gaps and fusions**: port what worked on Vulkan (add+norm, Hadamard+quantise, joined projections), first
-   counting the launches and idle time per token with rocprof.
+2. **B2 decode gaps and fusions** (started): rocprof shows 933 launches and 3.9 ms (19%) idle per token; the
+   gate+up pair launch took +1.8%; next merges (qkv+z with different row counts, alpha/beta, quantise kernels), see
+   `bonsai-2-5-hip.md` last section.
 3. **B3 decode attention K/V phases**: measure separately at depth, then the Vulkan V-phase pattern if it applies.
 4. **B4 native PTQ1_0**: last; only a 7% byte saving at stake.
 

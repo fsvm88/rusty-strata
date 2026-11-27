@@ -3541,26 +3541,34 @@ impl Hip {
         })
     }
 
-    /// [`Self::mmvq_pre`] for two Q8_0 matrices of one shape on one quantised row, in one launch (each output equals its own
-    /// `mmvq_pre`, bit for bit). Only where the multi-column exact layout applies (`n_in` of at least 1024 values).
+    /// [`Self::mmvq_pre`] for two matrices of one kind and shape on one quantised row, in one launch (each output equals its
+    /// own `mmvq_pre`, bit for bit). Q8_0 only where the multi-column exact layout applies (`n_in` of at least 1024 values);
+    /// Q2_0 and PQ2_0 (the Ternary Bonsai decode) always (the kernel runs the two matrices singly where its rows per
+    /// workgroup do not divide `n_out`).
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a short buffer or a kind other than Q8_0; [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a short buffer or a kind other than Q8_0, Q2_0 and PQ2_0; [`HipError::Hip`] on a launch
+    /// failure.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mmvq_pair_pre(
         &self,
+        kind: GgmlType,
         (w1, w2): (&Buffer, &Buffer),
         xq: &Buffer,
         (y1, y2): (&Buffer, &Buffer),
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let kind = GgmlType::Q8_0;
+        if !matches!(kind, GgmlType::Q8_0 | GgmlType::Q2_0 | GgmlType::Pq2_0) {
+            return Err(HipError::Invalid(format!(
+                "mmvq_pair_pre: {kind:?} has no pair launch"
+            )));
+        }
         let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
         let w_need = row
             .checked_mul(n_out)
             .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-        if n_in < 1024
+        if (kind == GgmlType::Q8_0 && n_in < 1024)
             || w1.bytes < w_need
             || w2.bytes < w_need
             || xq.bytes < Self::q8_1_bytes(n_in, 1)
@@ -5840,7 +5848,7 @@ mod tests {
                 .unwrap();
             hip.mmvq_pre(GgmlType::Q8_0, &bb, 0, &q, &s2, n_in, n_out)
                 .unwrap();
-            hip.mmvq_pair_pre((&ba, &bb), &q, (&p1, &p2), n_in, n_out)
+            hip.mmvq_pair_pre(GgmlType::Q8_0, (&ba, &bb), &q, (&p1, &p2), n_in, n_out)
                 .unwrap();
             hip.sync().unwrap();
             for (a, b) in [(&s1, &p1), (&s2, &p2)] {
@@ -5849,6 +5857,60 @@ mod tests {
                     hip.download(b, n_out * 4).unwrap(),
                     "n_in {n_in} n_out {n_out}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_ternary_bonsai_pair_on_one_row_equals_two_single_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        let mut seed = 4242u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as u8
+        };
+        // PQ2_0: a half scale and 32 bytes of 2-bit codes per 128 values; Q2_0: a half scale and 16 bytes per 64 values.
+        // n_out 67 is odd (not divisible by the rows per workgroup: the call runs the two matrices singly).
+        for &(kind, group, bytes) in &[
+            (GgmlType::Pq2_0, 128usize, 34usize),
+            (GgmlType::Q2_0, 64, 18),
+        ] {
+            for &(n_in, n_out) in &[(1024usize, 64usize), (5120, 640), (2560, 96), (1280, 67)] {
+                let blocks = n_in / group * n_out;
+                let mk_w = |next: &mut dyn FnMut() -> u8| -> Vec<u8> {
+                    let mut w = Vec::with_capacity(blocks * bytes);
+                    for _ in 0..blocks {
+                        let d = (u16::from(next() & 0x3b) << 8) | u16::from(next());
+                        w.extend_from_slice(&d.to_le_bytes());
+                        for _ in 0..bytes - 2 {
+                            w.push(next());
+                        }
+                    }
+                    w
+                };
+                let (wa, wb) = (mk_w(&mut next), mk_w(&mut next));
+                let (ba, bb) = (hip.buffer(&wa).unwrap(), hip.buffer(&wb).unwrap());
+                let x: Vec<f32> = (0..n_in)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+                    .collect();
+                let xb = f32_buffer_of(&hip, &x).unwrap();
+                let q = hip.alloc(Hip::q8_1_bytes(n_in, 1)).unwrap();
+                hip.quantize_q8_1_native(&xb, &q, n_in).unwrap();
+                let mk = || f32_buffer(&hip, n_out).unwrap();
+                let (s1, s2, p1, p2) = (mk(), mk(), mk(), mk());
+                hip.mmvq_pre(kind, &ba, 0, &q, &s1, n_in, n_out).unwrap();
+                hip.mmvq_pre(kind, &bb, 0, &q, &s2, n_in, n_out).unwrap();
+                hip.mmvq_pair_pre(kind, (&ba, &bb), &q, (&p1, &p2), n_in, n_out)
+                    .unwrap();
+                hip.sync().unwrap();
+                for (a, b) in [(&s1, &p1), (&s2, &p2)] {
+                    let (single, pair) = (
+                        hip.download(a, n_out * 4).unwrap(),
+                        hip.download(b, n_out * 4).unwrap(),
+                    );
+                    assert!(single.iter().any(|&v| v != 0), "{kind:?} all zero");
+                    assert_eq!(single, pair, "{kind:?} n_in {n_in} n_out {n_out}");
+                }
             }
         }
     }
