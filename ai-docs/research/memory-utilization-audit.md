@@ -20,8 +20,9 @@ line**; treat every row as "what the docs say" until a measurement pass confirms
 
 ### HIP, dense Bonsai (queued, see below)
 - B1 Few-token int8 window kernel (MTP verify, 17408-row FFN): 67.7 us against 37 us ideal, ~55% of read bandwidth
-  (345 GB/s of 591 in the isolated test); cause open (`bonsai-2-5-hip.md:59`). Ruled out there: load count,
-  occupancy, pipelining.
+  (345 GB/s of 591 in the isolated test). **Re-measured: not a memory problem.** Removing every global load
+  leaves the time unchanged (87 -> 86 us); the kernel is instruction/latency-bound with a ~70 us floor, the same bytes
+  stream in 45 us (`bonsai-2-5-hip.md`, last section). A cheaper 2-bit decode took 8% off the kernel (bit-exact).
 - B2 Plain decode 500-560 GB/s (78-88%); the doc gives both figures for the same 13.3 ms/token and does not reconcile
   them (`:40`, `:80`). About 3.7 ms/token is dispatch gaps (~900 launches); Vulkan won +11% from barrier/fusion work.
 - B3 Decode attention: "3x off the cache-read floor" (`:43`), "5-16x off the roofline" (older note, `:47`), "92% of
@@ -69,8 +70,8 @@ line**; treat every row as "what the docs say" until a measurement pass confirms
 
 ## Queue: Bonsai on HIP (started, in this order)
 
-1. **B1 window kernel**: find where the lost ~40% goes. Method: micro-bench against a read-only streaming control on
-   the same bytes (existing bench: `crates/strata-hip/src/mmq_tests.rs`, "ntok" loop), then ablations.
+1. **B1 window kernel** (started): found to be instruction-bound, decode shuffle made cheaper (-8%, bit-exact);
+   next is the per-step instruction count (scaling epilogue, activation staging), see `bonsai-2-5-hip.md`.
 2. **B2 decode gaps and fusions**: port what worked on Vulkan (add+norm, Hadamard+quantise, joined projections), first
    counting the launches and idle time per token with rocprof.
 3. **B3 decode attention K/V phases**: measure separately at depth, then the Vulkan V-phase pattern if it applies.

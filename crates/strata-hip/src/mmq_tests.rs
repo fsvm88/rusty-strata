@@ -315,6 +315,18 @@ fn the_few_token_kernel_in_isolation_reads_weights_at() {
             bytes as f64 / us / 1e3
         );
     }
+    {
+        // the GPU clock ramps over about 60 ms of load: spin on the copy for 400 ms first so the rows below are steady-state
+        let words = bytes / 4;
+        let (a, b) = (hip.alloc(words * 4).unwrap(), hip.alloc(words * 4).unwrap());
+        let t = std::time::Instant::now();
+        while t.elapsed().as_millis() < 400 {
+            for _ in 0..50 {
+                hip.copy_span(&a, 0, &b, 0, words).unwrap();
+            }
+            hip.sync().unwrap();
+        }
+    }
     for ntok in [1usize, 2, 4, 8, 256] {
         let x: Vec<f32> = (0..n_in * ntok).map(|_| r.unit() * 3.0).collect();
         let xb = f32_buffer_of(&hip, &x).unwrap();

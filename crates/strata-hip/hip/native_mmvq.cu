@@ -74,6 +74,19 @@ struct Q128Block {
     int pad[3];
     int8_t qs[128];
 };
+
+// Eight 2-bit codes (the low 16 bits of `q`) as eight int8 (`code - 1`: 0 -> -1, 1 -> 0, 2 -> 1, 3 -> 2), the first four in `lo`.
+// HIP's `__byte_perm` is a software emulation (a byte array indexed by the runtime selector), which on gfx12 became four
+// `ds_load_u8` plus bit extraction per call (64 LDS byte loads per K step in the int8 matrix-core kernel); this spreads each
+// 2-bit code into a selector byte and uses the hardware `v_perm_b32`. Equal to the emulated form for all 65536 inputs
+// (checked on the device, ai-docs/research/bonsai-2-5-hip.md "The decode shuffle").
+__device__ __forceinline__ unsigned strata_spread4(unsigned z) { return (z | (z << 6)) & 0x03030303u; }
+__device__ __forceinline__ void decode_2bit_codes(unsigned q, int& lo, int& hi) {
+    const unsigned zl = (q & 0xFu) | ((q & 0xF0u) << 12);
+    const unsigned zh = ((q >> 8) & 0xFu) | ((q & 0xF000u) << 4);
+    lo = int(__builtin_amdgcn_perm(0x020100ffu, 0x020100ffu, strata_spread4(zl)));
+    hi = int(__builtin_amdgcn_perm(0x020100ffu, 0x020100ffu, strata_spread4(zh)));
+}
 static_assert(sizeof(Q128Block) == 144 && offsetof(Q128Block, qs) == 16);
 struct Q20Block {
     half d;
@@ -448,10 +461,8 @@ __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
         const int q = qs[j];
         const int u = q8[j * 2];
         const int v = q8[j * 2 + 1];
-        const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
-        const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
-        const int qx = __byte_perm(qe, qo, 0x5140);
-        const int qy = __byte_perm(qe, qo, 0x7362);
+        int qx, qy;
+        decode_2bit_codes(unsigned(q), qx, qy);
         sumi = STRATA_DP4A(u, qx, sumi);
         sumi = STRATA_DP4A(v, qy, sumi);
     }
@@ -1067,10 +1078,7 @@ struct Q20Traits {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int q = qs[j];
-            const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
-            const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
-            r.qx[j] = __byte_perm(qe, qo, 0x5140);
-            r.qy[j] = __byte_perm(qe, qo, 0x7362);
+            decode_2bit_codes(unsigned(q), r.qx[j], r.qy[j]);
         }
         return r;
     }
@@ -1100,10 +1108,7 @@ struct PQ20Traits {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int q = qs[j];
-            const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
-            const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
-            r.qx[j] = __byte_perm(qe, qo, 0x5140);
-            r.qy[j] = __byte_perm(qe, qo, 0x7362);
+            decode_2bit_codes(unsigned(q), r.qx[j], r.qy[j]);
         }
         return r;
     }
@@ -3142,9 +3147,9 @@ __global__ void native_mmq_wmma_kernel(const uint8_t* __restrict__ W, const Q81B
                 const int kk = ks * 16 + 8 * half;       // value offset in the 128-value step
                 const uint8_t* cp = rowp + (kk / GK) * BB + 2 + (kk % GK) / 4;
                 const int q = *reinterpret_cast<const uint16_t*>(cp);
-                const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
-                const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
-                a[ks] = v2i_t{int(__byte_perm(qe, qo, 0x5140)), int(__byte_perm(qe, qo, 0x7362))};
+                int dlo, dhi;
+                decode_2bit_codes(unsigned(q), dlo, dhi);
+                a[ks] = v2i_t{dlo, dhi};
             }
         }
 #pragma unroll
@@ -3281,9 +3286,9 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int q = cur.qraw[ks];
-            const int qe = __byte_perm(0x020100ff, 0x020100ff, q >> 0);
-            const int qo = __byte_perm(0x020100ff, 0x020100ff, q >> 2);
-            a[ks] = v2i_t{int(__byte_perm(qe, qo, 0x5140)), int(__byte_perm(qe, qo, 0x7362))};
+            int dlo, dhi;
+            decode_2bit_codes(unsigned(q), dlo, dhi);
+            a[ks] = v2i_t{dlo, dhi};
         }
         if constexpr (GPS == 2) {
             // two weight groups per step: the two integer products combine before the activation scale is applied (three operations
