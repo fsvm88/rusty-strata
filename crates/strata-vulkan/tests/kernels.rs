@@ -508,7 +508,7 @@ fn the_column_blocked_q4_matvec_is_bit_identical_to_the_one_token_kernel() {
         return;
     };
     let mut rng = Rng(77);
-    let mut word =
+    let word =
         |rng: &mut Rng| ((rng.unit() * 8.0e8) as i64 as u32) ^ ((rng.unit() * 4.0e9) as i64 as u32);
     let (n, k) = (1024usize, 5120usize);
     let nb = k / 32;
