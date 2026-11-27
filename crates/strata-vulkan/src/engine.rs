@@ -420,6 +420,10 @@ pub struct VkBonsai<'a> {
     mtp: Option<Box<mtp::Mtp>>,
     /// Where in the head's pending hidden rows the chunk being recorded goes.
     rec_at: std::cell::Cell<usize>,
+    /// While set, [`Self::d`] records no barrier: the dispatches of one [`Self::joined`] group are independent.
+    defer_barrier: std::cell::Cell<bool>,
+    /// `STRATA_VK_JOIN != "0"`: group independent dispatches under one barrier.
+    join: bool,
     model_id: String,
     /// Device bytes of the weights, of the scratch buffers and of the KV cache (driver sizes; [`VkBonsai::memory`]).
     mem: (u64, u64, u64),
@@ -921,6 +925,8 @@ impl<'a> VkBonsai<'a> {
             kv,
             mtp: None,
             rec_at: std::cell::Cell::new(0),
+            defer_barrier: std::cell::Cell::new(false),
+            join: std::env::var("STRATA_VK_JOIN").map_or(true, |v| v != "0"),
             model_id: set.model_id().to_string(),
             mem,
         })
@@ -1505,7 +1511,28 @@ impl<'a> VkBonsai<'a> {
         groups: [u32; 3],
     ) -> Result<(), VkError> {
         self.vk.dispatch(rec, p, binds, push, groups)?;
-        self.vk.barrier(rec);
+        if !self.defer_barrier.get() {
+            self.vk.barrier(rec);
+        }
+        Ok(())
+    }
+
+    /// Records the independent dispatches of `f` (they read what the previous barrier published and write buffers no other
+    /// member reads) with one barrier after the last, so the card overlaps the ramp-down of one with the ramp-up of the next
+    /// instead of draining between them. `STRATA_VK_JOIN=0` puts the barriers back.
+    fn joined(
+        &self,
+        rec: &mut Recorder,
+        f: impl FnOnce(&mut Recorder) -> Result<(), VkError>,
+    ) -> Result<(), VkError> {
+        let on = self.join;
+        self.defer_barrier.set(on);
+        let r = f(rec);
+        self.defer_barrier.set(false);
+        r?;
+        if on {
+            self.vk.barrier(rec);
+        }
         Ok(())
     }
 
@@ -1757,33 +1784,25 @@ impl<'a> VkBonsai<'a> {
         )
     }
 
-    /// The norm in front of a folded projection: `x` -> `xn`, then `project` on `xn`. Short row counts fuse the norm into the site.
+    /// The norm in front of a folded projection, up to the quantised activations (`sc.xq8`/`xmeta` for short rows, `sc.xq` for a
+    /// prompt chunk): `x` -> `xn`, then the Hadamard site. Short row counts fuse the norm into the site.
     #[allow(
         clippy::too_many_arguments,
         reason = "the buffers of one norm + projection"
     )]
-    fn norm_project(
+    fn norm_prep(
         &self,
         rec: &mut Recorder,
         s: &Site,
         (x, g, xn): (Bind<'_>, &Buffer, &Buffer),
-        w: &Mat,
-        y: &Buffer,
         t: usize,
     ) -> Result<(), VkError> {
         if t > SMALL_ROWS {
             self.rmsnorm(rec, x, g, xn, s.width, t)?;
-            return self.project(rec, s, xn, w, y, t);
+            self.hadamard(rec, s, xn, &self.sc.xh, t)?;
+            return self.to_f16(rec, Bind::all(&self.sc.xh), &self.sc.xq, t * s.width);
         }
-        self.rmsnorm_hadamard_quant(rec, s, (x, g, xn), &self.sc.xh, t)?;
-        self.gemm(
-            rec,
-            w,
-            Bind::all(&self.sc.xq),
-            Bind::all(&self.sc.xh),
-            Bind::all(y),
-            t,
-        )
+        self.rmsnorm_hadamard_quant(rec, s, (x, g, xn), &self.sc.xh, t)
     }
 
     fn hadamard_push(s: &Site, rows: usize) -> Vec<u8> {
@@ -1955,31 +1974,37 @@ impl<'a> VkBonsai<'a> {
                     let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
                     // a window (a few rows) saves a rewind point after each of its rows but the last
                     let snap = if t <= SNAP_ROWS + 1 { t - 1 } else { 0 } as u32;
-                    self.norm_project(rec, s_norm, attn_in, qkv, &sc.qkv_rows, t)?;
-                    // the z projection reads the same transformed activation (still in xh/xq)
-                    self.gemm(
-                        rec,
-                        z,
-                        Bind::all(&sc.xq),
-                        Bind::all(&sc.xh),
-                        Bind::all(&sc.z_rows),
-                        t,
-                    )?;
-                    for (w, y) in [(alpha, &sc.alpha), (beta, &sc.beta)] {
-                        // a prompt chunk reads each activation row once for four weight rows
-                        let four = t > SMALL_ROWS && nv % 4 == 0;
-                        self.d(
-                            rec,
-                            if four {
-                                &self.pipes.mv32_r4
-                            } else {
-                                &self.pipes.mv32
-                            },
-                            &[Bind::all(w), Bind::all(&sc.cur), Bind::all(y)],
-                            &pc(&[nv as u32, e as u32, t as u32]),
-                            [(if four { nv / 4 } else { nv }) as u32, t as u32, 1],
-                        )?;
-                    }
+                    self.norm_prep(rec, s_norm, attn_in, t)?;
+                    // the qkv and z projections read the same transformed activation (xh/xq) and the two gate matrices the normed one
+                    // (cur); the four write distinct buffers, so one barrier serves them all
+                    self.joined(rec, |rec| {
+                        for (w, y) in [(qkv, &sc.qkv_rows), (z, &sc.z_rows)] {
+                            self.gemm(
+                                rec,
+                                w,
+                                Bind::all(&sc.xq),
+                                Bind::all(&sc.xh),
+                                Bind::all(y),
+                                t,
+                            )?;
+                        }
+                        for (w, y) in [(alpha, &sc.alpha), (beta, &sc.beta)] {
+                            // a prompt chunk reads each activation row once for four weight rows
+                            let four = t > SMALL_ROWS && nv % 4 == 0;
+                            self.d(
+                                rec,
+                                if four {
+                                    &self.pipes.mv32_r4
+                                } else {
+                                    &self.pipes.mv32
+                                },
+                                &[Bind::all(w), Bind::all(&sc.cur), Bind::all(y)],
+                                &pc(&[nv as u32, e as u32, t as u32]),
+                                [(if four { nv / 4 } else { nv }) as u32, t as u32, 1],
+                            )?;
+                        }
+                        Ok(())
+                    })?;
                     let ck = hp.linear.conv_kernel;
                     if snap == 0 && t + 1 >= ck && ck >= 2 {
                         // a prompt chunk: tokens are independent given the history, then the history moves to the chunk's last rows
@@ -2103,23 +2128,20 @@ impl<'a> VkBonsai<'a> {
                 } => {
                     let (nh, nkv, hdim) = (hp.n_head, hp.n_head_kv, hp.head_dim);
                     let (qdim, kvdim) = (nh * hdim, nkv * hdim);
-                    self.norm_project(rec, s_norm, attn_in, q, &sc.qfull, t)?;
-                    self.gemm(
-                        rec,
-                        k,
-                        Bind::all(&sc.xq),
-                        Bind::all(&sc.xh),
-                        Bind::all(&sc.kraw),
-                        t,
-                    )?;
-                    self.gemm(
-                        rec,
-                        v,
-                        Bind::all(&sc.xq),
-                        Bind::all(&sc.xh),
-                        Bind::all(&sc.vraw),
-                        t,
-                    )?;
+                    self.norm_prep(rec, s_norm, attn_in, t)?;
+                    self.joined(rec, |rec| {
+                        for (w, y) in [(q, &sc.qfull), (k, &sc.kraw), (v, &sc.vraw)] {
+                            self.gemm(
+                                rec,
+                                w,
+                                Bind::all(&sc.xq),
+                                Bind::all(&sc.xh),
+                                Bind::all(y),
+                                t,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
                     self.d(
                         rec,
                         &self.pipes.split,
@@ -2252,15 +2274,20 @@ impl<'a> VkBonsai<'a> {
             }
             self.add(rec, &sc.mixed, &sc.res, &sc.h, t * e)?;
             let ffn_in = (Bind::all(&sc.h), &l.post_norm, &sc.cur2);
-            self.norm_project(rec, s_norm, ffn_in, &l.gate, &sc.g, t)?;
-            self.gemm(
-                rec,
-                &l.up,
-                Bind::all(&sc.xq),
-                Bind::all(&sc.xh),
-                Bind::all(&sc.u),
-                t,
-            )?;
+            self.norm_prep(rec, s_norm, ffn_in, t)?;
+            self.joined(rec, |rec| {
+                for (w, y) in [(&l.gate, &sc.g), (&l.up, &sc.u)] {
+                    self.gemm(
+                        rec,
+                        w,
+                        Bind::all(&sc.xq),
+                        Bind::all(&sc.xh),
+                        Bind::all(y),
+                        t,
+                    )?;
+                }
+                Ok(())
+            })?;
             let nff = hp.n_ff;
             self.d(
                 rec,
