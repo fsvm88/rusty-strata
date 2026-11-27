@@ -312,9 +312,25 @@ impl Engine for VulkanBackedEngine {
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
         if out.is_ok() {
             *lock(&self.session) = Some(seq.last);
+        } else if let Err(EngineError::Failed(msg)) = &out
+            && is_device_lost(msg)
+        {
+            // A lost device (a GPU reset, a driver crash) leaves every buffer and the saved sessions unusable: unload, so the next
+            // request builds a fresh device instead of failing on a dead one. The CPU engine's Bonsai speed (0.9-3 tok/s) makes a
+            // replay there pointless, so unlike the wgpu engine this does not fall back to it.
+            tracing::error!(target: "strata::engine", device = "vulkan",
+                "the Vulkan device was lost; the engine is unloaded and reloads on the next request");
+            *guard = None;
+            *lock(&self.session) = None;
+            lock(&self.snapshots).clear();
         }
         out
     }
+}
+
+/// Whether an error text names a lost device (`VK_ERROR_DEVICE_LOST`, which the runtime formats from the `ash` result code).
+fn is_device_lost(msg: &str) -> bool {
+    msg.contains("ERROR_DEVICE_LOST")
 }
 
 /// One live Vulkan sequence for the shared request path.
@@ -514,5 +530,16 @@ impl DeviceSeq for VkSeq<'_> {
             device: Some(self.live.eng.kv_bytes()),
             host: Some(0),
         }
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::is_device_lost;
+
+    #[test]
+    fn a_lost_device_is_recognised_in_the_runtime_error_text() {
+        assert!(is_device_lost("queue submit: ERROR_DEVICE_LOST"));
+        assert!(!is_device_lost("queue submit: ERROR_OUT_OF_DEVICE_MEMORY"));
     }
 }
