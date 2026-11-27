@@ -23,3 +23,12 @@ Solo personal/research repo. Global defaults in `~/.claude/CLAUDE.md` apply (ai-
   Upstream runs as `strata.service` on testbox; do not stop/restart it for experiments.
 - Honesty rule: mark every stub/untested/unmeasured claim as such in the docs.
 - Upstream is MIT: keep attribution and the LICENSE notice when porting code or kernels.
+
+## Working rules (set by the user)
+
+1. **Docs before everything else.** Read `ai-docs/README.md` and the relevant ADR/spec before touching code; for new work, write or update the spec/ADR first.
+2. **Tests before code.** Write the failing test (or oracle/parity check) first, then the implementation.
+3. **Review before commit.** Review every diff before committing, in this order: (a) correctness, (b) performance, (c) memory usage.
+4. **Docs after implementation.** Once the code is done, update the docs (ADR, spec, `architecture.md`, README index, session state) to match what was actually built and measured; mark anything unmeasured or untested.
+5. **Haiku sub-agents** where feasible and where they save tokens (search, read-through, mechanical edits, log digging). Review their output; don't accept their claims unverified. This covers Claude sub-agents only; opencode/local-model delegation still needs the user's explicit permission per the global rules.
+6. **Scoped tests while implementing.** Run only the tests that cover the code path you are changing (`cargo test -p <crate> <filter>`; GPU tests serial per the VRAM rules). Run full `scripts/ci.sh` before a commit or when a feature is done, as appropriate.
