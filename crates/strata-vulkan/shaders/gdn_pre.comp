@@ -1,9 +1,13 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 // `gdn.comp` for a prompt chunk with q and k already normalised by `gdn_norm.comp`: per token one barrier (the normalised rows are staged in
-// a double-buffered shared array, so the next token's staging cannot overwrite rows still being read). No rewind points. The state row of
-// thread j stays in registers across the tokens; every dot is in increasing key order, as in gdn.comp (bit-identical).
+// a double-buffered shared array, so the next token's staging cannot overwrite rows still being read). No rewind points.
+// Every state row is split over four lanes (lane 4 j + c owns columns 4 i + c, i = 0..31, of row j: 32 floats in registers across the tokens, and the four lanes of a row read consecutive shared words, so no bank conflicts), so the
+// dependent chain per token is 2 x 32 FMAs and two shuffle adds instead of 2 x 128 FMAs; the four partial dot products are added in a fixed
+// order (lanes 0+1, then 2+3), so the result is deterministic but not bit-identical to gdn.comp (equal to float rounding).
 // st [n_v][128][128]; nrm [T][n_k][2][128]; conv (only v is read) as in gdn.comp; gb [T][g (n_v) | beta (n_v)]; out [T][n_v][128].
-layout(local_size_x = 128) in;
+layout(local_size_x = 512) in;
 layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; uint snap; } pc;
 layout(set = 0, binding = 0, std430) buffer BufS { float st[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufN { float nrm[]; };
@@ -14,28 +18,34 @@ shared float qn[2][128];
 shared float kn[2][128];
 void main() {
     const uint h = gl_WorkGroupID.x;
-    const uint j = gl_LocalInvocationID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint j = tid >> 2u;
+    const uint c0 = tid & 3u;
     const uint kh = h % pc.n_k;
     const uint kd = pc.n_k * 128u;
     const uint cstride = 2u * kd + pc.n_v * 128u;
-    float s[128];
-    const uint sb = h * 128u * 128u + j * 128u;
-    for (uint i = 0u; i < 128u; ++i) { s[i] = st[sb + i]; }
+    float s[32];
+    const uint sb = h * 128u * 128u + j * 128u + c0;
+    for (uint i = 0u; i < 32u; ++i) { s[i] = st[sb + 4u * i]; }
     for (uint t = 0u; t < pc.T; ++t) {
         const uint p = t & 1u;
         const uint nb = ((t * pc.n_k + kh) * 2u) * 128u;
-        qn[p][j] = nrm[nb + j];
-        kn[p][j] = nrm[nb + 128u + j];
+        if (tid < 128u) { qn[p][tid] = nrm[nb + tid]; }
+        else if (tid < 256u) { kn[p][tid - 128u] = nrm[nb + tid]; }
         barrier();
         const float decay = exp(gb[t * 2u * pc.n_v + h]);
         const float beta = gb[t * 2u * pc.n_v + pc.n_v + h];
         const float vj = conv[t * cstride + 2u * kd + h * 128u + j];
         float skj = 0.0;
-        for (uint i = 0u; i < 128u; ++i) { s[i] *= decay; skj += s[i] * kn[p][i]; }
+        for (uint i = 0u; i < 32u; ++i) { s[i] *= decay; skj += s[i] * kn[p][4u * i + c0]; }
+        skj += subgroupShuffleXor(skj, 1u);
+        skj += subgroupShuffleXor(skj, 2u);
         const float d = (vj - skj) * beta;
         float o = 0.0;
-        for (uint i = 0u; i < 128u; ++i) { s[i] += kn[p][i] * d; o += s[i] * qn[p][i]; }
-        outv[(t * pc.n_v + h) * 128u + j] = o;
+        for (uint i = 0u; i < 32u; ++i) { s[i] += kn[p][4u * i + c0] * d; o += s[i] * qn[p][4u * i + c0]; }
+        o += subgroupShuffleXor(o, 1u);
+        o += subgroupShuffleXor(o, 2u);
+        if (c0 == 0u) { outv[(t * pc.n_v + h) * 128u + j] = o; }
     }
-    for (uint i = 0u; i < 128u; ++i) { st[sb + i] = s[i]; }
+    for (uint i = 0u; i < 32u; ++i) { st[sb + 4u * i] = s[i]; }
 }

@@ -961,9 +961,15 @@ fn the_prenormalised_recurrence_equals_the_sequential_one() {
         ) else {
             return;
         };
-        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        assert!(same(&seq[1], &pre[1]), "t {t}: outputs differ");
-        assert!(same(&seq[0], &pre[0]), "t {t}: final state differs");
-        eprintln!("recurrence t {t}: bit-identical");
+        // the chunk kernel splits every state row over four lanes (a shorter dependent chain per token), so its dot products sum in a
+        // different order than the sequential kernel's: equal up to float rounding, not bit for bit
+        let worst = |a: &[f32], b: &[f32]| {
+            let scale = b.iter().fold(1e-6f32, |m, x| m.max(x.abs()));
+            a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / scale
+        };
+        let (wo, ws) = (worst(&pre[1], &seq[1]), worst(&pre[0], &seq[0]));
+        assert!(wo < 2e-5, "t {t}: outputs differ by {wo:e}");
+        assert!(ws < 2e-5, "t {t}: final state differs by {ws:e}");
+        eprintln!("recurrence t {t}: outputs {wo:e}, state {ws:e} (relative to the largest value)");
     }
 }
