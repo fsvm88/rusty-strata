@@ -127,17 +127,24 @@ fn the_native_ptq1_matvec_matches_a_cpu_reference_for_every_row_count() {
 
 #[test]
 fn the_native_ptq1_gemm_matches_a_cpu_reference() {
+    for (name, bm) in [("gemm_ptq1_f16", 64usize), ("gemm_ptq1_f16_m128", 128)] {
+        check_gemm(name, bm);
+    }
+}
+
+fn check_gemm(name: &str, bm: usize) {
     let Ok(vk) = Vulkan::new() else {
         eprintln!("SKIP: no Vulkan device");
         return;
     };
-    let spv = shader("gemm_ptq1_f16").expect("the gemm_ptq1 shader");
+    let spv = shader(name).expect("the gemm_ptq1 shader");
     let pipe = vk.pipeline(spv, 3, 12, Some(32)).expect("pipeline");
     let mut rng = Rng(9);
     for (m, n, k) in [
-        (64usize, 64usize, 128usize),
+        (128usize, 64usize, 128usize),
         (128, 192, 640),
-        (192, 128, 1280),
+        (256, 128, 1280),
+        (384, 64, 512),
     ] {
         let (wdev, wf) = weights(&mut rng, n, k);
         let x16: Vec<u16> = (0..m * k).map(|_| f32_to_f16(rng.unit())).collect();
@@ -156,7 +163,7 @@ fn the_native_ptq1_gemm_matches_a_cpu_reference() {
             &pipe,
             &[&bw, &bx, &by],
             &push,
-            [(n / 64) as u32, (m / 64) as u32, 1],
+            [(n / 64) as u32, (m / bm) as u32, 1],
             1,
             None,
         )
@@ -173,7 +180,7 @@ fn the_native_ptq1_gemm_matches_a_cpu_reference() {
             }
         }
         eprintln!(
-            "ptq1 gemm {m}x{n}x{k}: worst abs {worst:.3e} of {top:.3e} (rel {:.2e})",
+            "{name} {m}x{n}x{k}: worst abs {worst:.3e} of {top:.3e} (rel {:.2e})",
             worst / top
         );
         assert!(
@@ -196,7 +203,12 @@ fn the_native_gemm_rate_against_the_repacked_one() {
         eprintln!("SKIP: no Vulkan device");
         return;
     };
-    for (name, blk) in [("gemm_pq2x_f16", 36u64), ("gemm_ptq1_f16", 28)] {
+    for (name, blk, bm) in [
+        ("gemm_pq2x_f16", 36u64, 64u32),
+        ("gemm_pq2x_f16_m128", 36, 128),
+        ("gemm_ptq1_f16", 28, 64),
+        ("gemm_ptq1_f16_m128", 28, 128),
+    ] {
         let pipe = vk
             .pipeline(shader(name).expect("shader"), 3, 12, Some(32))
             .expect("pipeline");
@@ -211,7 +223,7 @@ fn the_native_gemm_rate_against_the_repacked_one() {
             let bx = vk.buffer(u64::from(m) * u64::from(k) * 2).expect("X");
             let by = vk.buffer(u64::from(m) * u64::from(n) * 4).expect("Y");
             let push: Vec<u8> = [m, n, k].iter().flat_map(|v| v.to_le_bytes()).collect();
-            let g = [n / 64, m / 64, 1];
+            let g = [n / 64, m / bm, 1];
             vk.time_dispatches(&pipe, &[&bw, &bx, &by], &push, g, 2, Some(0x3C00_3C00))
                 .expect("warm");
             let ns = vk

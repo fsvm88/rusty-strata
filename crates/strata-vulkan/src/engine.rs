@@ -202,6 +202,9 @@ struct Pipes {
     gemm: Pipeline,
     /// The same two kernels for a matrix kept in the file's `PTQ1_0` form (`matvec_ptq1_q8_r<N>`, `gemm_ptq1_f16`).
     gemm_ptq1: Pipeline,
+    /// `gemm` with a 128-token tile (chunks of more than 64 rows).
+    gemm128: Pipeline,
+    gemm_ptq1_128: Pipeline,
     matvec_ptq1: Vec<Pipeline>,
     /// The int8-activation matvec for 1..=8 rows, indexed by `rows - 1`.
     matvec_q8: Vec<Pipeline>,
@@ -654,6 +657,8 @@ impl<'a> VkBonsai<'a> {
         let pipes = Pipes {
             gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
             gemm_ptq1: mk("gemm_ptq1_f16", 3, 12, Some(32))?,
+            gemm128: mk("gemm_pq2x_f16_m128", 3, 12, Some(32))?,
+            gemm_ptq1_128: mk("gemm_ptq1_f16_m128", 3, 12, Some(32))?,
             matvec_ptq1: (1..=SMALL_ROWS)
                 .map(|r| mk(&format!("matvec_ptq1_q8_r{r}"), 4, 8, Some(32)))
                 .collect::<Result<Vec<_>, _>>()?,
@@ -1921,17 +1926,21 @@ impl<'a> VkBonsai<'a> {
                 [groups as u32, 1, 1],
             );
         }
-        let mpad = t.div_ceil(64) * 64;
+        // 65 rows or more: the 128-token tile (a dequantised weight tile serves twice the tokens)
+        let wide = t > 64;
+        let bm = if wide { 128 } else { 64 };
+        let mpad = t.div_ceil(bm) * bm;
         self.d(
             rec,
-            if w.ptq1 {
-                &self.pipes.gemm_ptq1
-            } else {
-                &self.pipes.gemm
+            match (w.ptq1, wide) {
+                (true, true) => &self.pipes.gemm_ptq1_128,
+                (true, false) => &self.pipes.gemm_ptq1,
+                (false, true) => &self.pipes.gemm128,
+                (false, false) => &self.pipes.gemm,
             },
             &[Bind::all(&w.buf), x16, y],
             &pc(&[mpad as u32, w.n as u32, w.k as u32]),
-            [(w.n / 64) as u32, (mpad / 64) as u32, 1],
+            [(w.n / 64) as u32, (mpad / bm) as u32, 1],
         )
     }
 

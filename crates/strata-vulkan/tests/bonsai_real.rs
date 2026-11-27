@@ -512,17 +512,18 @@ fn the_window_profile() {
         Ok("k8v4") => strata_vulkan::KvKind::K8V4,
         _ => strata_vulkan::KvKind::F16,
     };
-    let mut eng = VkBonsai::load_kv(&set, depth + 512, kind).expect("vulkan load");
-    let toks: Vec<u32> = (0..depth as u32)
-        .map(|i| 1000 + (i * 7919) % 50000)
-        .collect();
-    eng.prefill(&toks).expect("prefill");
     // STRATA_PROFILE_ROWS: the chunk lengths profiled, comma separated (default 1,4)
     let rows: Vec<usize> = std::env::var("STRATA_PROFILE_ROWS")
         .unwrap_or_else(|_| "1,4".into())
         .split(',')
         .filter_map(|v| v.trim().parse().ok())
         .collect();
+    let widest = rows.iter().copied().max().unwrap_or(4);
+    let mut eng = VkBonsai::load_kv(&set, depth + widest + 512, kind).expect("vulkan load");
+    let toks: Vec<u32> = (0..depth as u32)
+        .map(|i| 1000 + (i * 7919) % 50000)
+        .collect();
+    eng.prefill(&toks).expect("prefill");
     for n in rows {
         let w: Vec<u32> = (0..n as u32).map(|i| 2000 + i).collect();
         for _ in 0..2 {

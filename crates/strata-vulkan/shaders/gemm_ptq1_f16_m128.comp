@@ -1,0 +1,140 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Prompt GEMM for the native PTQ1_0 Ternary Bonsai weights (28-byte blocks of 128 trits as in the file, 7 words: 24 bytes `qs` of five trits, then
+// the two `qh` bytes and the f16 scale) on the matrix cores (ADR 0047, native PTQ1_0). `gemm_pq2x_f16.comp` with the dequantiser replaced:
+//   Y[t][r] (f32) = sum_k X[t][k] (f16) * W[r][k]        t < M tokens, r < N weight rows, k < K
+// (value = trit * scale: +-scale or 0, exact in f16). A workgroup (4 subgroups of 32 lanes in a 2 x 2 arrangement) computes a 64 x 64 tile of Y; each k step of 64
+// dequantises the 64 x 64 weight tile into shared memory as f16, and every
+// subgroup multiplies its 32 x 32 part with 16 x 16 x 16 cooperative matrices (a 128-token tile: the subgroups of a workgroup form 2 x 2 parts of 64 x 32, the weight tile is double-buffered, one barrier per k step; activation tiles straight from global memory, weight tiles from
+// shared memory), accumulating in f32. M, N and K are multiples of 64 (K of 128 for the block layout).
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform Pc {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float16_t x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+
+const uint BM = 128u;
+const uint BN = 64u;
+const uint BK = 64u;
+const uint SB_STRIDE = BK + 8u;   // halves per weight row of the shared tile (padded against bank conflicts)
+
+// the weight tile as f16 vectors of four consecutive elements of a row (the four bytes of a word decode to four neighbours), so a thread stores
+// eight vectors per k step instead of thirty-two halves
+shared f16vec4 sb[2u * BN * SB_STRIDE / 4u];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint sgRow = sg >> 1u;     // token half
+    const uint sgCol = sg & 1u;      // weight-row half
+    const uint tok0 = gl_WorkGroupID.y * BM + sgRow * 64u;
+    const uint row0 = gl_WorkGroupID.x * BN + sgCol * 32u;
+    // the dequantising thread: weight row (t >> 1) of the tile, words 2 * (t & 1) and 2 * (t & 1) + 1 of the half-block
+    const uint dr = t >> 1u;
+    const uint dpart = t & 1u;
+    const uint rowWords = (pc.K / 128u) * 7u;
+    const uint wbase = (gl_WorkGroupID.x * BN + dr) * rowWords;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][2];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    for (uint ks = 0u; ks < pc.K / BK; ++ks) {
+        const uint boff = (ks & 1u) * (BN * SB_STRIDE);   // the double buffer: one barrier per k step
+        const uint kb = ks >> 1u;
+        const uint half_ = ks & 1u;
+        const uint blk = wbase + kb * 7u;
+        const float d = unpackHalf2x16(w[blk + 6u]).y;
+        // trit n of a byte v: (((v * 3^n) & 255) * 3) >> 8, minus 1 (strata_gguf `TRITS`)
+        // the first half of a block (elements 0..63) is trits 0..3 of the sixteen stage-1 bytes (element 16 n + m); thread dpart takes bytes
+        // 8 dpart .. 8 dpart + 7 (words 2 dpart and 2 dpart + 1)
+        if (half_ == 0u) {
+            [[unroll]] for (uint wi = 0u; wi < 2u; ++wi) {
+                const uint word = w[blk + 2u * dpart + wi];
+                // four bytes at once in 16-bit lanes: `t + 1` of the four bytes lands in one int per trit (see matvec_ptq1_q8.glsl)
+                uint we = word & 0x00FF00FFu;
+                uint wo = (word >> 8u) & 0x00FF00FFu;
+                [[unroll]] for (uint n = 0u; n < 4u; ++n) {
+                    const uint me = we * 3u;
+                    const uint mo = wo * 3u;
+                    we = me & 0x00FF00FFu;
+                    wo = mo & 0x00FF00FFu;
+                    const uint tp = ((me >> 8u) & 0x00030003u) | (mo & 0x03000300u);
+                    sb[(boff + dr * SB_STRIDE + 16u * n + 8u * dpart + 4u * wi) >> 2u] = f16vec4(
+                        vec4(ivec4(int(tp & 3u), int((tp >> 8u) & 3u), int((tp >> 16u) & 3u), int((tp >> 24u) & 3u)) - 1) * d);
+                }
+            }
+        } else {
+            // the second half (elements 64..127, local 0..63), the same work for both threads: trit 4 of eight stage-1 bytes (local m), one stage-2
+            // word (bytes 16 + 4 dpart .. +3: element 80 + 8 n + 4 dpart + b, local 16 + 8 n + 4 dpart + b) and one qh byte (h = dpart: local 56 + 2 n + h)
+            [[unroll]] for (uint wi = 0u; wi < 2u; ++wi) {
+                const uint word = w[blk + 2u * dpart + wi];
+                vec4 t4;
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    const uint v = (word >> (8u * b)) & 0xFFu;
+                    t4[b] = float(int(((v * 81u) & 0xFFu) * 3u >> 8u) - 1);
+                }
+                sb[(boff + dr * SB_STRIDE + 8u * dpart + 4u * wi) >> 2u] = f16vec4(t4 * d);
+            }
+            const uint word2 = w[blk + 4u + dpart];
+            uint we2 = word2 & 0x00FF00FFu;
+            uint wo2 = (word2 >> 8u) & 0x00FF00FFu;
+            [[unroll]] for (uint n = 0u; n < 5u; ++n) {
+                const uint me = we2 * 3u;
+                const uint mo = wo2 * 3u;
+                we2 = me & 0x00FF00FFu;
+                wo2 = mo & 0x00FF00FFu;
+                const uint tp = ((me >> 8u) & 0x00030003u) | (mo & 0x03000300u);
+                sb[(boff + dr * SB_STRIDE + 16u + 8u * n + 4u * dpart) >> 2u] = f16vec4(
+                    vec4(ivec4(int(tp & 3u), int((tp >> 8u) & 3u), int((tp >> 16u) & 3u), int((tp >> 24u) & 3u)) - 1) * d);
+            }
+            uint qh = (w[blk + 6u] >> (8u * dpart)) & 0xFFu;
+            [[unroll]] for (uint n = 0u; n < 4u; ++n) {
+                const uint r3 = qh * 3u;
+                {
+                    const uint at = boff + dr * SB_STRIDE + 56u + 2u * n + dpart;
+                    sb[at >> 2u][at & 3u] = float16_t(float(int(r3 >> 8u) - 1) * d);
+                }
+                qh = r3 & 0xFFu;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[4];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[2];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                coopMatLoad(ma[i], x, (tok0 + i * 16u) * pc.K + ks * BK + kk * 16u, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                // B[k][n] = W[row n][k]: the shared tile is [n][k], i.e. column major with stride SB_STRIDE
+                coopMatLoad(mb[j], sb, (boff + (sgCol * 32u + j * 16u) * SB_STRIDE + kk * 16u) >> 2u, SB_STRIDE >> 2u, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], y, (tok0 + i * 16u) * pc.N + row0 + j * 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

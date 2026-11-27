@@ -1,0 +1,98 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// `gemm_pq2x_f16.comp` with a 128-token tile (ADR 0047): a workgroup of 8 subgroups (4 token quarters x 2 weight halves, 32 x 32 each)
+// computes 128 x 64 of Y, so one dequantised weight tile serves twice the tokens (half the dequantisation per matrix-core operation, and half
+// the activation re-reads per weight row). The weight tile is double-buffered in shared memory (one barrier per k step) and the next step's
+// weight word is loaded into a register before the current one is multiplied. Same arithmetic per output as the 64-token kernel.
+// M must be a multiple of 128, N of 64, K of 128.
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform Pc {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float16_t x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+
+const uint BM = 128u;
+const uint BN = 64u;
+const uint BK = 64u;
+const uint SB_STRIDE = BK + 8u;
+
+shared float16_t sb[2u * BN * SB_STRIDE];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint sgRow = sg >> 1u;
+    const uint sgCol = sg & 1u;
+    const uint tok0 = gl_WorkGroupID.y * BM + sgRow * 64u;
+    const uint row0 = gl_WorkGroupID.x * BN + sgCol * 32u;
+    // the dequantising thread: weight row (t >> 1) of the tile, words 2 * (t & 1) and the next of the 64-value half-block
+    const uint dr = t >> 1u;
+    const uint dp = t & 1u;
+    const uint rowWords = (pc.K / 128u) * 9u;
+    const uint wbase = (gl_WorkGroupID.x * BN + dr) * rowWords;
+    const uint nks = pc.K / BK;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][2];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    uvec2 wordN = uvec2(w[wbase + 1u + 2u * dp], w[wbase + 2u + 2u * dp]);
+    float dN = unpackHalf2x16(w[wbase])[0];
+    for (uint ks = 0u; ks < nks; ++ks) {
+        const uvec2 word = wordN;
+        const float d = dN;
+        if (ks + 1u < nks) {
+            const uint blk = wbase + ((ks + 1u) >> 1u) * 9u;
+            const uint hn = (ks + 1u) & 1u;
+            wordN = uvec2(w[blk + 1u + 4u * hn + 2u * dp], w[blk + 2u + 4u * hn + 2u * dp]);
+            dN = unpackHalf2x16(w[blk])[hn];
+        }
+        const uint buf = (ks & 1u) * (BN * SB_STRIDE);
+        [[unroll]] for (uint wi = 0u; wi < 2u; ++wi) {
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint f = (word[wi] >> (2u * j)) & 0x03030303u;
+                const uint e0 = 16u * (2u * dp + wi) + 4u * j;
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    sb[buf + dr * SB_STRIDE + e0 + b] = float16_t((float(int((f >> (8u * b)) & 0xFFu)) - 1.0) * d);
+                }
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[4];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[2];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                coopMatLoad(ma[i], x, (tok0 + i * 16u) * pc.K + ks * BK + kk * 16u, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                coopMatLoad(mb[j], sb, buf + (sgCol * 32u + j * 16u) * SB_STRIDE + kk * 16u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(acc[i][j], y, (tok0 + i * 16u) * pc.N + row0 + j * 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

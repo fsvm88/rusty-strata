@@ -39,26 +39,39 @@ fn weights(rng: &mut Rng, rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
     (dev, f)
 }
 
-fn open() -> Option<(Vulkan, &'static [u8])> {
+/// (kernel name, tokens per workgroup tile, threads): the 64-token kernel and the 128-token one.
+const KERNELS: [(&str, usize); 2] = [("gemm_pq2x_f16", 64), ("gemm_pq2x_f16_m128", 128)];
+
+fn open(name: &str) -> Option<(Vulkan, &'static [u8])> {
     let vk = Vulkan::new().ok()?;
-    let spv = shader("gemm_pq2x_f16")?;
+    let spv = shader(name)?;
     Some((vk, spv))
 }
 
 // covers S19-R021 (the matrix-core GEMM of the 2-bit weights)
 #[test]
 fn the_pq2x_gemm_matches_a_cpu_reference() {
-    let Some((vk, spv)) = open() else {
+    for (name, bm) in KERNELS {
+        check_kernel(name, bm);
+    }
+}
+
+fn check_kernel(name: &str, bm: usize) {
+    let Some((vk, spv)) = open(name) else {
         eprintln!("SKIP: no Vulkan device with cooperative matrices (or no glslc at build time)");
         return;
     };
     let pipe = vk.pipeline(spv, 3, 12, Some(32)).expect("pipeline");
     let mut rng = Rng(11);
     for (m, n, k) in [
-        (64usize, 64usize, 128usize),
+        (128usize, 64usize, 128usize),
         (128, 192, 640),
-        (192, 128, 1280),
+        (256, 128, 1280),
+        (384, 64, 512),
     ] {
+        if m % bm != 0 {
+            continue;
+        }
         let (wdev, wf) = weights(&mut rng, n, k);
         let x16: Vec<u16> = (0..m * k).map(|_| f32_to_f16(rng.unit())).collect();
         let xf: Vec<f32> = x16.iter().map(|&h| f16_to_f32(h)).collect();
@@ -76,7 +89,7 @@ fn the_pq2x_gemm_matches_a_cpu_reference() {
             &pipe,
             &[&bw, &bx, &by],
             &pc,
-            [(n / 64) as u32, (m / 64) as u32, 1],
+            [(n / 64) as u32, (m / bm) as u32, 1],
             1,
             None,
         )
@@ -100,7 +113,7 @@ fn the_pq2x_gemm_matches_a_cpu_reference() {
             }
         }
         eprintln!(
-            "pq2x gemm {m}x{n}x{k}: worst abs error {worst:.3e} of scale {scale:.3e} (rel {:.2e})",
+            "{name} {m}x{n}x{k}: worst abs error {worst:.3e} of scale {scale:.3e} (rel {:.2e})",
             worst / scale
         );
         assert!(
@@ -118,7 +131,13 @@ fn the_pq2x_gemm_matches_a_cpu_reference() {
 #[test]
 #[ignore = "throughput probe; hand-run"]
 fn the_pq2x_gemm_rate() {
-    let Some((vk, spv)) = open() else {
+    for (name, bm) in KERNELS {
+        rate_kernel(name, bm);
+    }
+}
+
+fn rate_kernel(name: &str, bm: usize) {
+    let Some((vk, spv)) = open(name) else {
         eprintln!("SKIP: no Vulkan device with cooperative matrices (or no glslc at build time)");
         return;
     };
@@ -139,7 +158,7 @@ fn the_pq2x_gemm_rate() {
         for v in [m, n, k] {
             pc.extend(v.to_le_bytes());
         }
-        let g = [n / 64, m / 64, 1];
+        let g = [n / 64, m / bm as u32, 1];
         // 0x0101_0101: codes of 0 and 1 (the weight values), activations of a tiny f16
         let _ = vk
             .time_dispatches(&pipe, &[&bw, &bx, &by], &pc, g, 2, Some(0x5555_5555))
@@ -151,7 +170,7 @@ fn the_pq2x_gemm_rate() {
         let per = ns / f64::from(iters);
         let flops = 2.0 * f64::from(m) * f64::from(n) * f64::from(k);
         eprintln!(
-            "pq2x gemm {m}x{n}x{k}: {:.3} ms, {:.1} TFLOP/s",
+            "{name} {m}x{n}x{k}: {:.3} ms, {:.1} TFLOP/s",
             per / 1e6,
             flops / per / 1e3
         );
