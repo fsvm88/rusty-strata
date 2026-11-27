@@ -2,6 +2,10 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## memory-utilisation audit saved; Bonsai-on-HIP queue started
+- `ai-docs/research/memory-utilization-audit.md` holds the audit (desk, not re-measured) and both queues. Bonsai queue (HIP): B1 window kernel ~55% of read bandwidth, B2 decode gaps/fusions, B3 attention K/V phases, B4 native PTQ1_0 (only 7% fewer bytes on HIP, not 22%).
+- Progress notes go below as each item is measured.
+
 ## the "not done" list worked (CI exit 0 at HEAD, 250 s)
 - Done (ADR 0047 / 0045 late-night updates): Vulkan runs on the dedicated compute queue by default (`STRATA_VK_QUEUE=graphics` opts out; verified with `drm-engine-compute` in fdinfo; desktop lag under load NOT measured); q4/int8 decode attention analysed by removal (instruction-bound; scale staging -9%); HIP decode attention V phase restructured (30k decode 34.9 -> 37.8 tok/s, attention 320 -> 510 GB/s); native PTQ1_0 on Vulkan (weights 6,338 vs 7,864 MiB, decode +12% 55.9 -> 62.5, prefill -12%; default for PTQ1_0 files, `STRATA_VK_PTQ1=repack` opts out; GEMM could gain from a 128-token tile).
 - Open: q4 attention needs fewer instructions per cell (matrix cores or lane-per-cell, untried); native PTQ1_0 GEMM 128-row tile; HIP K phase and q4/int8 caches unmeasured; PTQ1_0 not measured through the server or at depth; `madvise(DONTNEED)` of the mapped model file after upload (RSS shows 7.6 GB, mostly reclaimable file cache).
