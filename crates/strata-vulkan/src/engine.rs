@@ -135,11 +135,13 @@ fn pc(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-/// One 2-bit matrix in the device layout: `n` rows of `k` weights.
+/// One 2-bit (or native ternary) matrix in the device layout: `n` rows of `k` weights.
 struct Mat {
     buf: Buffer,
     n: usize,
     k: usize,
+    /// The file's own `PTQ1_0` blocks (28 bytes per 128 weights) instead of the 36-byte `Pq2x` form: other kernels read it.
+    ptq1: bool,
 }
 
 /// One Hadamard transform site.
@@ -198,6 +200,9 @@ struct Layer {
 
 struct Pipes {
     gemm: Pipeline,
+    /// The same two kernels for a matrix kept in the file's `PTQ1_0` form (`matvec_ptq1_q8_r<N>`, `gemm_ptq1_f16`).
+    gemm_ptq1: Pipeline,
+    matvec_ptq1: Vec<Pipeline>,
     /// The int8-activation matvec for 1..=8 rows, indexed by `rows - 1`.
     matvec_q8: Vec<Pipeline>,
     /// f32 activation rows to int8 per 32-value unit.
@@ -437,6 +442,33 @@ fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections
     out
 }
 
+/// A `PTQ1_0` tensor as the file stores it (28-byte blocks of 128 trits per row, which the native ternary kernels read): checked, not converted.
+fn ptq1_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, VkError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| err(format!("{name}: missing")))?;
+    if info.dims != [k as u64, n as u64] {
+        return Err(err(format!(
+            "{name}: dims {:?}, want [{k}, {n}]",
+            info.dims
+        )));
+    }
+    if !k.is_multiple_of(128) {
+        return Err(err(format!("{name}: {k} columns is not a multiple of 128")));
+    }
+    let bytes = set
+        .tensor_data(name)
+        .map_err(|e| err(format!("{name}: {e}")))?;
+    if bytes.len() != n * k / 128 * 28 {
+        return Err(err(format!(
+            "{name}: {} bytes, want {}",
+            bytes.len(),
+            n * k / 128 * 28
+        )));
+    }
+    Ok(bytes.to_vec())
+}
+
 /// The device form of a 2-bit tensor: 36-byte blocks of 128 values.
 fn pq2x_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, VkError> {
     let info = set
@@ -606,6 +638,10 @@ impl<'a> VkBonsai<'a> {
         };
         let pipes = Pipes {
             gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
+            gemm_ptq1: mk("gemm_ptq1_f16", 3, 12, Some(32))?,
+            matvec_ptq1: (1..=SMALL_ROWS)
+                .map(|r| mk(&format!("matvec_ptq1_q8_r{r}"), 4, 8, Some(32)))
+                .collect::<Result<Vec<_>, _>>()?,
             matvec_q8: (1..=SMALL_ROWS)
                 .map(|r| mk(&format!("matvec_pq2x_q8_r{r}"), 4, 8, Some(32)))
                 .collect::<Result<Vec<_>, _>>()?,
@@ -700,11 +736,22 @@ impl<'a> VkBonsai<'a> {
             "token_embd.weight"
         };
         let head_site = site(head_name, e)?;
+        // a PTQ1_0 matrix keeps the file's 28-byte blocks (a fifth fewer bytes per decoded token than the 36-byte form);
+        // STRATA_VK_PTQ1=repack runs it through the 2-bit kernels as before
+        let native_ptq1 = std::env::var("STRATA_VK_PTQ1").map_or(true, |v| v != "repack");
         let up = |name: &str, n: usize, k: usize| -> Result<Mat, VkError> {
-            let bytes = pq2x_bytes(set, name, n, k)?;
+            let ptq1 = native_ptq1
+                && set
+                    .tensor_info(name)
+                    .is_some_and(|i| i.ty == GgmlType::Ptq1_0);
+            let bytes = if ptq1 {
+                ptq1_bytes(set, name, n, k)?
+            } else {
+                pq2x_bytes(set, name, n, k)?
+            };
             let buf = vk.buffer(bytes.len() as u64)?;
             vk.upload(&buf, &bytes)?;
-            Ok(Mat { buf, n, k })
+            Ok(Mat { buf, n, k, ptq1 })
         };
         let f32b = |name: &str, len: usize| -> Result<Buffer, VkError> {
             let v = f32_tensor(set, name, len)?;
@@ -1784,9 +1831,15 @@ impl<'a> VkBonsai<'a> {
     ) -> Result<(), VkError> {
         if t <= SMALL_ROWS {
             // one token or a window: the weights are read once for all the rows; the activations were quantised by `quant`
+            // (the native ternary kernel takes 32 rows per workgroup, four per subgroup)
+            let (pipe, groups) = if w.ptq1 {
+                (&self.pipes.matvec_ptq1[t - 1], w.n.div_ceil(32))
+            } else {
+                (&self.pipes.matvec_q8[t - 1], w.n / 8)
+            };
             return self.d(
                 rec,
-                &self.pipes.matvec_q8[t - 1],
+                pipe,
                 &[
                     Bind::all(&w.buf),
                     Bind::all(&self.sc.xq8),
@@ -1794,13 +1847,17 @@ impl<'a> VkBonsai<'a> {
                     y,
                 ],
                 &pc(&[w.n as u32, w.k as u32]),
-                [(w.n / 8) as u32, 1, 1],
+                [groups as u32, 1, 1],
             );
         }
         let mpad = t.div_ceil(64) * 64;
         self.d(
             rec,
-            &self.pipes.gemm,
+            if w.ptq1 {
+                &self.pipes.gemm_ptq1
+            } else {
+                &self.pipes.gemm
+            },
             &[Bind::all(&w.buf), x16, y],
             &pc(&[mpad as u32, w.n as u32, w.k as u32]),
             [(w.n / 64) as u32, (mpad / 64) as u32, 1],
