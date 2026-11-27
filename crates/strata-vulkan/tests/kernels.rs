@@ -211,6 +211,127 @@ fn hadamard_is_bit_identical_to_the_cpu_butterfly() {
     }
 }
 
+/// The fused decode kernel (`hadamard_q8`: butterfly, then the int8 per-32-unit quantisation in the same workgroup) writes exactly what
+/// the `hadamard` kernel followed by `quant_q8` write: the words of `xq` and the (scale, sum) pairs of `xmeta`, bit for bit.
+#[test]
+fn hadamard_q8_is_bit_identical_to_hadamard_then_quant() {
+    let Some(vk) = device() else { return };
+    let (Some(spv_h), Some(spv_q), Some(spv_f)) = (
+        shader("hadamard"),
+        shader("quant_q8"),
+        shader("hadamard_q8"),
+    ) else {
+        return;
+    };
+    let mut rng = Rng(31);
+    // (width, block, reorder (hd, nk, rep), rows)
+    let cases = [
+        (512usize, 128usize, None, 1usize),
+        (5120, 128, None, 1),
+        (5120, 128, None, 4),
+        (6144, 128, Some((128usize, 16usize, 3usize)), 3),
+        (4096, 4096, None, 1),
+        (1024, 256, None, 8),
+    ];
+    for (width, block, perm, rows) in cases {
+        let signs: Vec<f32> = (0..width)
+            .map(|_| if rng.unit() < 0.0 { -1.0 } else { 1.0 })
+            .collect();
+        let x: Vec<f32> = (0..width * rows).map(|_| rng.unit() * 3.0).collect();
+        let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        let scale = 1.0 / (block as f32).sqrt();
+        let push = pc(&[
+            width as u32,
+            block as u32,
+            rows as u32,
+            1,
+            hd as u32,
+            nk as u32,
+            rep as u32,
+            scale.to_bits(),
+        ]);
+        let units = rows * width / 32;
+        let up = |data: &[f32]| {
+            let b = vk.buffer((data.len() * 4) as u64).expect("buf");
+            vk.upload(&b, &bytes(data)).expect("up");
+            b
+        };
+        let bx = up(&x);
+        let bs = up(&signs);
+        let bh = vk.buffer((width * rows * 4) as u64).expect("h");
+        let bxq = vk.buffer((units * 32) as u64).expect("xq");
+        let bmeta = vk.buffer((units * 8) as u64).expect("meta");
+        let bxq2 = vk.buffer((units * 32) as u64).expect("xq2");
+        let bmeta2 = vk.buffer((units * 8) as u64).expect("meta2");
+        let by = vk.buffer((width * rows * 4) as u64).expect("y");
+        let ph = vk.pipeline(spv_h, 3, 32, None).expect("hadamard");
+        let pq = vk.pipeline(spv_q, 3, 4, None).expect("quant");
+        let pf = vk.pipeline(spv_f, 5, 32, None).expect("fused");
+        let mut rec = vk.record().expect("rec");
+        vk.dispatch(
+            &mut rec,
+            &ph,
+            &[Bind::all(&bx), Bind::all(&bs), Bind::all(&bh)],
+            &push,
+            [(width / block) as u32, rows as u32, 1],
+        )
+        .expect("d1");
+        vk.barrier(&mut rec);
+        vk.dispatch(
+            &mut rec,
+            &pq,
+            &[Bind::all(&bh), Bind::all(&bxq), Bind::all(&bmeta)],
+            &pc(&[units as u32]),
+            [units.div_ceil(64) as u32, 1, 1],
+        )
+        .expect("d2");
+        vk.dispatch(
+            &mut rec,
+            &pf,
+            &[
+                Bind::all(&bx),
+                Bind::all(&bs),
+                Bind::all(&bxq2),
+                Bind::all(&bmeta2),
+                Bind::all(&by),
+            ],
+            &push,
+            [(width / block) as u32, rows as u32, 1],
+        )
+        .expect("d3");
+        vk.finish(&rec).expect("finish");
+        vk.submit(&rec).expect("submit");
+        let want_q = vk.download(&bxq, (units * 32) as u64).expect("q");
+        let got_q = vk.download(&bxq2, (units * 32) as u64).expect("q2");
+        let want_h = vk.download(&bh, (width * rows * 4) as u64).expect("h");
+        let got_h = vk.download(&by, (width * rows * 4) as u64).expect("y");
+        assert!(
+            want_h == got_h,
+            "width {width} block {block} rows {rows}: f32 output differs"
+        );
+        let want_m = vk.download(&bmeta, (units * 8) as u64).expect("m");
+        let got_m = vk.download(&bmeta2, (units * 8) as u64).expect("m2");
+        let nd = want_q.iter().zip(&got_q).filter(|(a, b)| a != b).count();
+        assert!(
+            want_q == got_q,
+            "width {width} block {block} rows {rows}: {nd} of {} int8 bytes differ",
+            want_q.len()
+        );
+        assert!(
+            want_m == got_m,
+            "width {width} block {block} rows {rows}: scales or sums differ"
+        );
+        eprintln!("hadamard_q8 width {width} block {block} rows {rows}: bit-identical");
+        vk.free_recorder(rec);
+        for p in [ph, pq, pf] {
+            vk.free_pipeline(p);
+        }
+        for b in [bx, bs, bh, bxq, bmeta, bxq2, bmeta2, by] {
+            vk.free_buffer(b);
+        }
+    }
+}
+
 #[test]
 fn add_and_silu_mul_match_the_cpu() {
     let Some(vk) = device() else { return };

@@ -179,7 +179,7 @@ impl VkBonsai<'_> {
         // the head's own cache is f32, or f16 when the main cache is f16 or int8 (the head kernels follow, `Pipes::head`)
         let kvb: u64 = if self.kv == KvKind::F32 { 4 } else { 2 };
         let g = nh / nkv;
-        let rpad = (R * g).div_ceil(64) * 64;
+        let rpad = (R * g).div_ceil(128) * 128;
         let m = Mtp {
             mv: vk.pipeline(
                 crate::shader("matvec_q4_q8").ok_or_else(|| {
@@ -448,7 +448,7 @@ impl VkBonsai<'_> {
         let scale = 1.0 / (hd as f32).sqrt();
         if n > 1 && hd == 256 && nh % nkv == 0 {
             let g = nh / nkv;
-            let (r, rpad) = (n * g, (n * g).div_ceil(64) * 64);
+            let (r, rpad) = (n * g, (n * g).div_ceil(128) * 128);
             let pk = pc(&[nh as u32, nkv as u32, hd as u32, n as u32, rpad as u32]);
             self.d(
                 &mut rec,
@@ -510,8 +510,7 @@ impl VkBonsai<'_> {
         self.rmsnorm(&mut rec, last, &m.head_norm, &m.hout, e, 1)?;
         if pick {
             let sc = &self.sc;
-            self.hadamard(&mut rec, &self.head_site, &m.hout, &m.xh1, 1)?;
-            self.quant(&mut rec, &m.xh1, 1, e)?;
+            self.hadamard_quant(&mut rec, &self.head_site, &m.hout, &m.xh1, 1)?;
             self.gemm(
                 &mut rec,
                 &self.head,

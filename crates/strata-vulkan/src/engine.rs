@@ -152,6 +152,8 @@ struct Pipes {
     quant: Pipeline,
     rmsnorm: Pipeline,
     hadamard: Pipeline,
+    /// `hadamard` and `quant` in one dispatch (decode and short windows).
+    hadamard_q8: Pipeline,
     to_f16: Pipeline,
     add: Pipeline,
     silu_mul: Pipeline,
@@ -495,6 +497,7 @@ impl<'a> VkBonsai<'a> {
             quant: mk("quant_q8", 3, 4, None)?,
             rmsnorm: mk("rmsnorm", 3, 12, None)?,
             hadamard: mk("hadamard", 3, 32, None)?,
+            hadamard_q8: mk("hadamard_q8", 5, 32, None)?,
             to_f16: mk("to_f16", 2, 4, None)?,
             add: mk("add", 3, 4, None)?,
             silu_mul: mk("silu_mul", 3, 4, None)?,
@@ -1425,9 +1428,46 @@ impl<'a> VkBonsai<'a> {
         y: &Buffer,
         rows: usize,
     ) -> Result<(), VkError> {
+        let push = Self::hadamard_push(s, rows);
+        self.d(
+            rec,
+            &self.pipes.hadamard,
+            &[Bind::all(x), Bind::all(&s.signs), Bind::all(y)],
+            &push,
+            [(s.width / s.block) as u32, rows as u32, 1],
+        )
+    }
+
+    /// `hadamard` then `quant` for `rows <= SMALL_ROWS` in one dispatch: `y` gets the f32 transform (the f32 matvecs read it), the int8
+    /// activations land where `quant` puts them (`sc.xq8`, `sc.xmeta`). Bit-identical to the two dispatches (`tests/kernels.rs`).
+    fn hadamard_quant(
+        &self,
+        rec: &mut Recorder,
+        s: &Site,
+        x: &Buffer,
+        y: &Buffer,
+        rows: usize,
+    ) -> Result<(), VkError> {
+        let push = Self::hadamard_push(s, rows);
+        self.d(
+            rec,
+            &self.pipes.hadamard_q8,
+            &[
+                Bind::all(x),
+                Bind::all(&s.signs),
+                Bind::all(&self.sc.xq8),
+                Bind::all(&self.sc.xmeta),
+                Bind::all(y),
+            ],
+            &push,
+            [(s.width / s.block) as u32, rows as u32, 1],
+        )
+    }
+
+    fn hadamard_push(s: &Site, rows: usize) -> Vec<u8> {
         let (hd, nk, rep) = s.perm.unwrap_or((0, 0, 0));
         let scale = 1.0 / (s.block as f32).sqrt();
-        let push = pc(&[
+        pc(&[
             s.width as u32,
             s.block as u32,
             rows as u32,
@@ -1436,14 +1476,7 @@ impl<'a> VkBonsai<'a> {
             nk as u32,
             rep as u32,
             scale.to_bits(),
-        ]);
-        self.d(
-            rec,
-            &self.pipes.hadamard,
-            &[Bind::all(x), Bind::all(&s.signs), Bind::all(y)],
-            &push,
-            [(s.width / s.block) as u32, rows as u32, 1],
-        )
+        ])
     }
 
     /// Quantises `t` rows of `width` values of `x` to the int8 activations the small-row matvec reads.
@@ -1535,11 +1568,11 @@ impl<'a> VkBonsai<'a> {
         y: &Buffer,
         t: usize,
     ) -> Result<(), VkError> {
-        self.hadamard(rec, s, x, &self.sc.xh, t)?;
         if t > SMALL_ROWS {
+            self.hadamard(rec, s, x, &self.sc.xh, t)?;
             self.to_f16(rec, Bind::all(&self.sc.xh), &self.sc.xq, t * s.width)?;
         } else {
-            self.quant(rec, &self.sc.xh, t, s.width)?;
+            self.hadamard_quant(rec, s, x, &self.sc.xh, t)?;
         }
         self.gemm(
             rec,
@@ -1866,11 +1899,11 @@ impl<'a> VkBonsai<'a> {
             let tail = Bind::range(&sc.res, 4 * ((t - n) * e) as u64, 4 * (n * e) as u64);
             self.rmsnorm(rec, tail, &self.out_norm, &sc.cur, e, n)?;
             let hs = &self.head_site;
-            self.hadamard(rec, hs, &sc.cur, &sc.xh, n)?;
             if n > SMALL_ROWS {
+                self.hadamard(rec, hs, &sc.cur, &sc.xh, n)?;
                 self.to_f16(rec, Bind::all(&sc.xh), &sc.xq, n * hs.width)?;
             } else {
-                self.quant(rec, &sc.xh, n, hs.width)?;
+                self.hadamard_quant(rec, hs, &sc.cur, &sc.xh, n)?;
             }
             self.gemm(
                 rec,
