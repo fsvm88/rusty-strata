@@ -109,6 +109,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to launch the dense FFN's gate and up projections of a one-row Ternary Bonsai decode (Q2_0 or PQ2_0 weights, HIP engine) as two kernels instead of one; each output is the same either way, bit for bit (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_ATTN_DEC_KCOOP",
+        default: "unset (1): the decode attention kernel of a folded Ternary Bonsai file reads an f16 cache's keys with one lane group per cell",
+        doc: "0 keeps the one-thread-per-cell key phase of the single-token decode attention kernel for every cache format; 1 (the default) lets a group of lanes read one cell's row contiguously for an f16 cache (32k depth: 40.0 -> 41.8 tok/s); 2 does so for int8 and q4_0 caches too, which measured slower (q8_0 43.4 -> 41.3, q4_0 46.0 -> 34.4 tok/s).",
+    },
+    EnvVar {
         name: "STRATA_GDN_SPLIT",
         default: "unset: the delta rule of prompt chunks and verify windows on a folded Ternary Bonsai file splits each state row over four lanes",
         doc: "Set to 0 to run that delta rule with one thread per state row (the CPU engine's summation order); the default has four times the threads and a shorter chain per token and differs only in the order of the dot-product sums (ADR 0045).",

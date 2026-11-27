@@ -3445,10 +3445,18 @@ __device__ __forceinline__ float4 att_ld4(const float* base, const float* scale,
                            fmul(fadd(float((w >> 8) & 15u), -8.0f), sc), fmul(fadd(float((w >> 12) & 15u), -8.0f), sc));
     }
 }
+// STRATA_ATTN_DEC_KCOOP: 0 keeps the one-thread-per-cell K phase of the decode attention kernel, 1 (default) coalesces it for f16, 2 for every packed format.
+static inline int att_dec_kcoop() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_ATTN_DEC_KCOOP");
+        return v == nullptr ? 1 : std::max(0, std::min(2, std::atoi(v)));
+    }();
+    return mode;
+}
 template <int MODE>
 __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __restrict__ kc, const float* __restrict__ vc, int n_pos0,
                                 int n_head, int nkv, int hd, float* __restrict__ part, int stride, float attn_scale,
-                                const float* __restrict__ kscale, const float* __restrict__ vscale, int sub) {
+                                const float* __restrict__ kscale, const float* __restrict__ vscale, int sub, int kcoop) {
     const int kvh = blockIdx.x;
     const int c = blockIdx.y;
     const int G = n_head / nkv;
@@ -3487,13 +3495,85 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
         acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.0f;
     }
     __syncthreads();
+    // the K phase of the packed caches (f16, int8, q4): a group of LPC lanes reads one cell's row contiguously with one 16-byte load
+    // per lane and the group sums the partial dots with shuffles, instead of one thread per cell reading a whole row (lane addresses a
+    // row apart: every load touched 32 cache lines). Measured at a 32k depth (Bonsai PQ2_0): f16 40.0 -> 41.8 tok/s, but q8_0 43.4 ->
+    // 41.3 and q4_0 46.0 -> 34.4 (the shuffles and the query reads from LDS cost more than the coalescing saves), so it is on for f16
+    // only; `STRATA_ATTN_DEC_KCOOP` = 0 (off), 1 (f16, the default) or 2 (every packed format).
+    constexpr int VPL = MODE == 11 ? 8 : (MODE == 12 ? 16 : 32);   // values per 16-byte load
+    const int LPC = hd / VPL;                                        // lanes per cell
+    const bool coop = ((MODE == 11 && kcoop >= 1) || ((MODE == 12 || MODE == 13) && kcoop >= 2)) && hd % VPL == 0 && LPC >= 1 && LPC <= 32 &&
+                      (LPC & (LPC - 1)) == 0;
     for (int si = 0; si < sub; ++si) {
         const int cbeg = (chunk0 + si) * ATT_CH;
         if (cbeg >= n_cells) {
             break;
         }
         const int cnt = min(ATT_CH, n_cells - cbeg);
-        {
+        if (coop) {
+            const int cpw = 32 / LPC;                  // cells per wave step
+            const int p = lane % LPC;                  // this lane's 16-byte piece of the row
+            const int cg = lane / LPC;
+            for (int j0 = 0; j0 < ATT_CH; j0 += 8 * cpw) {
+                const int j = j0 + wave * cpw + cg;    // the cell (within the chunk) of this lane's group
+                float sacc[ATT_DEC_G];
+#pragma unroll
+                for (int h = 0; h < ATT_DEC_G; ++h) {
+                    sacc[h] = 0.0f;
+                }
+                if (j < cnt) {
+                    const size_t row = size_t(cbeg + j) * nkv + kvh;
+                    float kv[VPL];
+                    if constexpr (MODE == 11) {
+                        const uint4 w = *reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(kc) + (row * size_t(hd) + size_t(VPL * p)) * 2);
+                        const __half* hh = reinterpret_cast<const __half*>(&w);
+#pragma unroll
+                        for (int z = 0; z < VPL; ++z) {
+                            kv[z] = __half2float(hh[z]);
+                        }
+                    } else if constexpr (MODE == 12) {
+                        const uint4 w = *reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(kc) + row * size_t(hd) + size_t(VPL * p));
+                        const unsigned wv[4] = {w.x, w.y, w.z, w.w};
+                        const float sck = kscale[row];
+#pragma unroll
+                        for (int z = 0; z < VPL; ++z) {
+                            kv[z] = fmul(float(int8_t((wv[z / 4] >> (8 * (z % 4))) & 0xffu)), sck);
+                        }
+                    } else {
+                        const uint4 w = *reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(kc) + row * size_t(hd / 2) + size_t(16 * p));
+                        const unsigned wv[4] = {w.x, w.y, w.z, w.w};
+                        const float sck = kscale[row];
+#pragma unroll
+                        for (int z = 0; z < VPL; ++z) {
+                            kv[z] = fmul(fadd(float((wv[z / 8] >> (4 * (z % 8))) & 15u), -8.0f), sck);
+                        }
+                    }
+#pragma unroll
+                    for (int h = 0; h < ATT_DEC_G; ++h) {
+                        if (h < G) {
+                            float a = 0.0f;
+#pragma unroll
+                            for (int z = 0; z < VPL; ++z) {
+                                a += qs[h * 256 + VPL * p + z] * kv[z];
+                            }
+                            sacc[h] = a;
+                        }
+                    }
+                }
+                // the group's partial dots: xor-reduce over its LPC lanes (every lane of the group ends with the sum)
+#pragma unroll
+                for (int h = 0; h < ATT_DEC_G; ++h) {
+                    if (h < G) {
+                        for (int o = LPC / 2; o > 0; o >>= 1) {
+                            sacc[h] += __shfl_xor(sacc[h], o, 32);
+                        }
+                        if (p == 0) {
+                            sc[h * ATT_CH + j] = j < cnt ? sacc[h] : -INFINITY;
+                        }
+                    }
+                }
+            }
+        } else {
             float sacc[ATT_DEC_G];
 #pragma unroll
             for (int h = 0; h < ATT_DEC_G; ++h) {
@@ -7074,10 +7154,11 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
     }
     if (use_dec) {
         const dim3 g(nkv, n_chunk_abs);
-        if (dmode == 0) k_attn_dec_part<0><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
-        else if (dmode == 11) k_attn_dec_part<11><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
-        else if (dmode == 12) k_attn_dec_part<12><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
-        else k_attn_dec_part<13><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub);
+        const int kcoop = att_dec_kcoop();
+        if (dmode == 0) k_attn_dec_part<0><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub, kcoop);
+        else if (dmode == 11) k_attn_dec_part<11><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub, kcoop);
+        else if (dmode == 12) k_attn_dec_part<12><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub, kcoop);
+        else k_attn_dec_part<13><<<g, 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, hd, part, stride, attn_scale, kscale, vscale, sub, kcoop);
     } else if (use_wmma2) {
         // version 2: 128 query vectors per workgroup (see `k_attn_wmma2_part`)
         k_attn_wmma2_part<<<dim3((rows * G + 127) / 128, n_chunk_abs, nkv), 256, 0, s>>>(q, kc, vc, n_pos0, n_head, nkv, rows, part, stride, attn_scale,
