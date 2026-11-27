@@ -464,6 +464,12 @@ fn the_deep_prefill_rate() {
         "decode at depth {n}: {:.1} tok/s",
         32.0 / t.elapsed().as_secs_f64()
     );
+    // the session read-back is f32 on the host (about 32 GB for the K and V of a 250k context, and the slot encode holds a second copy): skipped
+    // above 150k tokens or with STRATA_PROFILE_NOSTATE (a 250k run once exhausted the host's memory here)
+    if n > 150_000 || std::env::var("STRATA_PROFILE_NOSTATE").is_ok() {
+        eprintln!("state() and slot_bytes skipped at depth {n} (host memory)");
+        return;
+    }
     let t = Instant::now();
     let st = eng.state().expect("state");
     eprintln!(
