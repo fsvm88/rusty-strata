@@ -47,6 +47,7 @@
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 #extension GL_EXT_control_flow_attributes : enable
 
 // Causal GQA prompt attention on the matrix cores, head dimension 256 (ADR 0047): flash attention with an online softmax.
@@ -205,16 +206,19 @@ void main() {
         [[unroll]] for (uint c = 0u; c < 8u; ++c) { shS[sg][srow * 16u + half_ * 8u + c] = alpha; }
         subgroupMemoryBarrierShared();
         subgroupBarrier();
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> at;
-        coopMatLoad(at, shS[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa0, pa1;
         coopMatLoad(pa0, shP[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(pa1, shP[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        // the rescale is the identity when no row of the subgroup raised its max (most blocks once the max has settled)
+        if (subgroupAny(alpha != 1.0)) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> at;
+            coopMatLoad(at, shS[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) { acc[i] = acc[i] * at; }
+        }
         [[unroll]] for (uint i = 0u; i < 16u; ++i) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v0, v1;
             coopMatLoad(v0, shV, i * 16u, KS, gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(v1, shV, 16u * KS + i * 16u, KS, gl_CooperativeMatrixLayoutRowMajor);
-            acc[i] = acc[i] * at;
             acc[i] = coopMatMulAdd(pa0, v0, acc[i]);
             acc[i] = coopMatMulAdd(pa1, v1, acc[i]);
         }
