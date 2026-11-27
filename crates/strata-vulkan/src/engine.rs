@@ -48,8 +48,8 @@ fn f32_le_bytes(x: &[f32]) -> Vec<u8> {
     const CHUNK: usize = 1 << 18;
     let mut out = vec![0u8; 4 * x.len()];
     let fill = |d: &mut [u8], s: &[f32]| {
-        for (b, v) in d.chunks_exact_mut(4).zip(s) {
-            b.copy_from_slice(&v.to_le_bytes());
+        for (b, v) in d.as_chunks_mut::<4>().0.iter_mut().zip(s) {
+            *b = v.to_le_bytes();
         }
     };
     if x.len() < 2 * CHUNK {
@@ -67,8 +67,8 @@ fn f16_le_bytes(x: &[f32]) -> Vec<u8> {
     const CHUNK: usize = 1 << 18;
     let mut out = vec![0u8; 2 * x.len()];
     let fill = |d: &mut [u8], s: &[f32]| {
-        for (b, v) in d.chunks_exact_mut(2).zip(s) {
-            b.copy_from_slice(&strata_gguf::f32_to_f16(*v).to_le_bytes());
+        for (b, v) in d.as_chunks_mut::<2>().0.iter_mut().zip(s) {
+            *b = strata_gguf::f32_to_f16(*v).to_le_bytes();
         }
     };
     if x.len() < 2 * CHUNK {

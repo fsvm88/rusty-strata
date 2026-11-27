@@ -99,8 +99,8 @@ impl W {
         self.0.resize(at + 4 * v.len(), 0);
         let dst = &mut self.0[at..];
         let fill = |d: &mut [u8], s: &[f32]| {
-            for (b, x) in d.chunks_exact_mut(4).zip(s) {
-                b.copy_from_slice(&x.to_le_bytes());
+            for (b, x) in d.as_chunks_mut::<4>().0.iter_mut().zip(s) {
+                *b = x.to_le_bytes();
             }
         };
         if v.len() < 2 * CHUNK {
