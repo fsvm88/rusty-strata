@@ -426,7 +426,13 @@ fn the_deep_prefill_rate() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(21000);
-    let mut eng = VkBonsai::load_with(&set, n + 64, true).expect("vulkan load");
+    // STRATA_PROFILE_KV: f32 | f16 (default) | int8
+    let kind = match std::env::var("STRATA_PROFILE_KV").as_deref() {
+        Ok("f32") => strata_vulkan::KvKind::F32,
+        Ok("int8") => strata_vulkan::KvKind::Int8,
+        _ => strata_vulkan::KvKind::F16,
+    };
+    let mut eng = VkBonsai::load_kv(&set, n + 64, kind).expect("vulkan load");
     if std::env::var("STRATA_PROFILE_MTP").is_ok() {
         eng.arm_mtp(&set, 3).expect("arm");
     }
