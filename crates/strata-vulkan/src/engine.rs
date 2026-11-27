@@ -154,6 +154,8 @@ struct Pipes {
     hadamard: Pipeline,
     /// `hadamard` and `quant` in one dispatch (decode and short windows).
     hadamard_q8: Pipeline,
+    /// `rmsnorm`, `hadamard` and `quant` in one dispatch (decode and short windows).
+    rmsnorm_hadamard_q8: Pipeline,
     to_f16: Pipeline,
     add: Pipeline,
     silu_mul: Pipeline,
@@ -498,6 +500,7 @@ impl<'a> VkBonsai<'a> {
             rmsnorm: mk("rmsnorm", 3, 12, None)?,
             hadamard: mk("hadamard", 3, 32, None)?,
             hadamard_q8: mk("hadamard_q8", 5, 32, None)?,
+            rmsnorm_hadamard_q8: mk("rmsnorm_hadamard_q8", 7, 36, None)?,
             to_f16: mk("to_f16", 2, 4, None)?,
             add: mk("add", 3, 4, None)?,
             silu_mul: mk("silu_mul", 3, 4, None)?,
@@ -1464,6 +1467,68 @@ impl<'a> VkBonsai<'a> {
         )
     }
 
+    /// `rmsnorm` (`x` -> `xn`, weights `g`), then the Hadamard site and the int8 quantisation, in one dispatch for `rows <= SMALL_ROWS`
+    /// (the norm's width is the site's). Bit-identical to the three dispatches (`tests/kernels.rs`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the buffers of one fused dispatch"
+    )]
+    fn rmsnorm_hadamard_quant(
+        &self,
+        rec: &mut Recorder,
+        s: &Site,
+        (x, g, xn): (Bind<'_>, &Buffer, &Buffer),
+        y: &Buffer,
+        rows: usize,
+    ) -> Result<(), VkError> {
+        let mut push = Self::hadamard_push(s, rows);
+        push.extend(self.model.hp.eps.to_bits().to_le_bytes());
+        self.d(
+            rec,
+            &self.pipes.rmsnorm_hadamard_q8,
+            &[
+                x,
+                Bind::all(&s.signs),
+                Bind::all(&self.sc.xq8),
+                Bind::all(&self.sc.xmeta),
+                Bind::all(y),
+                Bind::all(g),
+                Bind::all(xn),
+            ],
+            &push,
+            [(s.width / s.block) as u32, rows as u32, 1],
+        )
+    }
+
+    /// The norm in front of a folded projection: `x` -> `xn`, then `project` on `xn`. Short row counts fuse the norm into the site.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the buffers of one norm + projection"
+    )]
+    fn norm_project(
+        &self,
+        rec: &mut Recorder,
+        s: &Site,
+        (x, g, xn): (Bind<'_>, &Buffer, &Buffer),
+        w: &Mat,
+        y: &Buffer,
+        t: usize,
+    ) -> Result<(), VkError> {
+        if t > SMALL_ROWS {
+            self.rmsnorm(rec, x, g, xn, s.width, t)?;
+            return self.project(rec, s, xn, w, y, t);
+        }
+        self.rmsnorm_hadamard_quant(rec, s, (x, g, xn), &self.sc.xh, t)?;
+        self.gemm(
+            rec,
+            w,
+            Bind::all(&self.sc.xq),
+            Bind::all(&self.sc.xh),
+            Bind::all(y),
+            t,
+        )
+    }
+
     fn hadamard_push(s: &Site, rows: usize) -> Vec<u8> {
         let (hd, nk, rep) = s.perm.unwrap_or((0, 0, 0));
         let scale = 1.0 / (s.block as f32).sqrt();
@@ -1602,7 +1667,7 @@ impl<'a> VkBonsai<'a> {
         self.vk.barrier(rec);
         let [s_norm, s_att, s_ssm, s_ffn] = &self.sites;
         for l in &self.layers {
-            self.rmsnorm(rec, Bind::all(&sc.res), &l.attn_norm, &sc.cur, e, t)?;
+            let attn_in = (Bind::all(&sc.res), &l.attn_norm, &sc.cur);
             match &l.mixer {
                 Mixer::Delta {
                     qkv,
@@ -1623,7 +1688,7 @@ impl<'a> VkBonsai<'a> {
                     let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
                     // a window (a few rows) saves a rewind point after each of its rows but the last
                     let snap = if t <= SNAP_ROWS + 1 { t - 1 } else { 0 } as u32;
-                    self.project(rec, s_norm, &sc.cur, qkv, &sc.qkv_rows, t)?;
+                    self.norm_project(rec, s_norm, attn_in, qkv, &sc.qkv_rows, t)?;
                     // the z projection reads the same transformed activation (still in xh/xq)
                     self.gemm(
                         rec,
@@ -1715,7 +1780,7 @@ impl<'a> VkBonsai<'a> {
                 } => {
                     let (nh, nkv, hdim) = (hp.n_head, hp.n_head_kv, hp.head_dim);
                     let (qdim, kvdim) = (nh * hdim, nkv * hdim);
-                    self.project(rec, s_norm, &sc.cur, q, &sc.qfull, t)?;
+                    self.norm_project(rec, s_norm, attn_in, q, &sc.qfull, t)?;
                     self.gemm(
                         rec,
                         k,
@@ -1860,8 +1925,8 @@ impl<'a> VkBonsai<'a> {
                 }
             }
             self.add(rec, &sc.mixed, &sc.res, &sc.h, t * e)?;
-            self.rmsnorm(rec, Bind::all(&sc.h), &l.post_norm, &sc.cur2, e, t)?;
-            self.project(rec, s_norm, &sc.cur2, &l.gate, &sc.g, t)?;
+            let ffn_in = (Bind::all(&sc.h), &l.post_norm, &sc.cur2);
+            self.norm_project(rec, s_norm, ffn_in, &l.gate, &sc.g, t)?;
             self.gemm(
                 rec,
                 &l.up,
@@ -1897,13 +1962,14 @@ impl<'a> VkBonsai<'a> {
         if head_rows > 0 {
             let n = head_rows;
             let tail = Bind::range(&sc.res, 4 * ((t - n) * e) as u64, 4 * (n * e) as u64);
-            self.rmsnorm(rec, tail, &self.out_norm, &sc.cur, e, n)?;
             let hs = &self.head_site;
             if n > SMALL_ROWS {
+                self.rmsnorm(rec, tail, &self.out_norm, &sc.cur, e, n)?;
                 self.hadamard(rec, hs, &sc.cur, &sc.xh, n)?;
                 self.to_f16(rec, Bind::all(&sc.xh), &sc.xq, n * hs.width)?;
             } else {
-                self.hadamard_quant(rec, hs, &sc.cur, &sc.xh, n)?;
+                let head_in = (tail, &self.out_norm, &sc.cur);
+                self.rmsnorm_hadamard_quant(rec, hs, head_in, &sc.xh, n)?;
             }
             self.gemm(
                 rec,

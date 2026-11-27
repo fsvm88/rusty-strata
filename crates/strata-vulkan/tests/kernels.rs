@@ -332,6 +332,140 @@ fn hadamard_q8_is_bit_identical_to_hadamard_then_quant() {
     }
 }
 
+/// `rmsnorm_hadamard_q8` (the norm, the butterfly and the int8 quantisation in one dispatch; every workgroup recomputes the row's sum of
+/// squares in the norm kernel's own order, workgroup 0 also writes the normed row) against `rmsnorm`, `hadamard` and `quant_q8`.
+#[test]
+fn rmsnorm_hadamard_q8_is_bit_identical_to_the_three_kernels() {
+    let Some(vk) = device() else { return };
+    let (Some(spv_n), Some(spv_h), Some(spv_q), Some(spv_f)) = (
+        shader("rmsnorm"),
+        shader("hadamard"),
+        shader("quant_q8"),
+        shader("rmsnorm_hadamard_q8"),
+    ) else {
+        return;
+    };
+    let mut rng = Rng(77);
+    let eps = 1e-6f32;
+    let cases = [
+        (512usize, 128usize, None, 1usize),
+        (5120, 128, None, 1),
+        (5120, 128, None, 4),
+        (6144, 128, Some((128usize, 16usize, 3usize)), 3),
+        (4096, 4096, None, 2),
+    ];
+    for (width, block, perm, rows) in cases {
+        let signs: Vec<f32> = (0..width)
+            .map(|_| if rng.unit() < 0.0 { -1.0 } else { 1.0 })
+            .collect();
+        let g: Vec<f32> = (0..width).map(|_| 0.5 + rng.unit().abs()).collect();
+        let x: Vec<f32> = (0..width * rows).map(|_| rng.unit() * 3.0).collect();
+        let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        let scale = 1.0 / (block as f32).sqrt();
+        let push_h = pc(&[
+            width as u32,
+            block as u32,
+            rows as u32,
+            1,
+            hd as u32,
+            nk as u32,
+            rep as u32,
+            scale.to_bits(),
+        ]);
+        let mut push_f = push_h.clone();
+        push_f.extend(eps.to_bits().to_le_bytes());
+        let units = rows * width / 32;
+        let up = |data: &[f32]| {
+            let b = vk.buffer((data.len() * 4) as u64).expect("buf");
+            vk.upload(&b, &bytes(data)).expect("up");
+            b
+        };
+        let (bx, bs, bg) = (up(&x), up(&signs), up(&g));
+        let new = |n: usize| vk.buffer(n as u64).expect("buf");
+        let (bn, bh) = (new(width * rows * 4), new(width * rows * 4));
+        let (bxq, bm) = (new(units * 32), new(units * 8));
+        let (bxq2, bm2, by, bn2) = (
+            new(units * 32),
+            new(units * 8),
+            new(width * rows * 4),
+            new(width * rows * 4),
+        );
+        let pn = vk.pipeline(spv_n, 3, 12, None).expect("norm");
+        let ph = vk.pipeline(spv_h, 3, 32, None).expect("hadamard");
+        let pq = vk.pipeline(spv_q, 3, 4, None).expect("quant");
+        let pf = vk.pipeline(spv_f, 7, 36, None).expect("fused");
+        let mut rec = vk.record().expect("rec");
+        let mut go = |rec: &mut _, p: &_, b: &[Bind<'_>], push: &[u8], gr: [u32; 3]| {
+            vk.dispatch(rec, p, b, push, gr).expect("dispatch");
+            vk.barrier(rec);
+        };
+        go(
+            &mut rec,
+            &pn,
+            &[Bind::all(&bx), Bind::all(&bg), Bind::all(&bn)],
+            &pc(&[width as u32, rows as u32, eps.to_bits()]),
+            [rows as u32, 1, 1],
+        );
+        go(
+            &mut rec,
+            &ph,
+            &[Bind::all(&bn), Bind::all(&bs), Bind::all(&bh)],
+            &push_h,
+            [(width / block) as u32, rows as u32, 1],
+        );
+        go(
+            &mut rec,
+            &pq,
+            &[Bind::all(&bh), Bind::all(&bxq), Bind::all(&bm)],
+            &pc(&[units as u32]),
+            [units.div_ceil(64) as u32, 1, 1],
+        );
+        go(
+            &mut rec,
+            &pf,
+            &[
+                Bind::all(&bx),
+                Bind::all(&bs),
+                Bind::all(&bxq2),
+                Bind::all(&bm2),
+                Bind::all(&by),
+                Bind::all(&bg),
+                Bind::all(&bn2),
+            ],
+            &push_f,
+            [(width / block) as u32, rows as u32, 1],
+        );
+        vk.finish(&rec).expect("finish");
+        vk.submit(&rec).expect("submit");
+        let dl = |b: &_, n: usize| vk.download(b, n as u64).expect("download");
+        let what = format!("width {width} block {block} rows {rows}");
+        assert!(
+            dl(&bxq, units * 32) == dl(&bxq2, units * 32),
+            "{what}: int8 words differ"
+        );
+        assert!(
+            dl(&bm, units * 8) == dl(&bm2, units * 8),
+            "{what}: scales or sums differ"
+        );
+        assert!(
+            dl(&bh, width * rows * 4) == dl(&by, width * rows * 4),
+            "{what}: f32 transform differs"
+        );
+        assert!(
+            dl(&bn, width * rows * 4) == dl(&bn2, width * rows * 4),
+            "{what}: normed row differs"
+        );
+        eprintln!("rmsnorm_hadamard_q8 {what}: bit-identical");
+        vk.free_recorder(rec);
+        for p in [pn, ph, pq, pf] {
+            vk.free_pipeline(p);
+        }
+        for b in [bx, bs, bg, bn, bh, bxq, bm, bxq2, bm2, by, bn2] {
+            vk.free_buffer(b);
+        }
+    }
+}
+
 #[test]
 fn add_and_silu_mul_match_the_cpu() {
     let Some(vk) = device() else { return };

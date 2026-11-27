@@ -1,0 +1,94 @@
+// `hadamard.comp` followed by `quant_q8.comp` in one dispatch, for the decode path (one token or a short window): after the butterfly the
+// workgroup quantises its block's 32-value units straight from shared memory, so the separate quantisation dispatch (and its barrier) disappears. Same arithmetic as the two kernels, so xq and xmeta are bit-identical to
+// theirs (`tests/kernels.rs`). The f32 transform output is still written (binding 4): the f32 alpha/beta and gate matvecs read it. One workgroup per (block, row); block a multiple of 32.
+layout(local_size_x = 256) in;
+#ifdef NORM
+// NORM: `rmsnorm.comp` runs first, over the whole row, in this same dispatch: every workgroup of a row recomputes the sum of squares in
+// the norm kernel's own order (256 lanes, strided, a halving tree), so the scale is bit-identical; workgroup 0 of the row also writes the
+// normed row (`xn`, read by the f32 alpha/beta matvecs). The Hadamard input is then ((x * s) * g) * signs.
+layout(push_constant) uniform Pc { uint width; uint block; uint rows; uint mode; uint hd; uint nk; uint rep; float scale; float eps; } pc;
+#else
+layout(push_constant) uniform Pc { uint width; uint block; uint rows; uint mode; uint hd; uint nk; uint rep; float scale; } pc;
+#endif
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufS { float signs[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufQ { uint xq[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufM { vec2 meta[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufY { float y[]; };
+#ifdef NORM
+layout(set = 0, binding = 5, std430) readonly buffer BufG { float g[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer BufN { float xn[]; };
+shared float red[256];
+#endif
+shared float sh[4096];
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint blk = pc.block;
+    const uint row = gl_WorkGroupID.y;
+    const uint base = gl_WorkGroupID.x * blk;
+#ifdef NORM
+    float ss = 0.0;
+    for (uint i = t; i < pc.width; i += 256u) { const float xv = x[row * pc.width + i]; ss += xv * xv; }
+    red[t] = ss;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (t < k) { red[t] += red[t + k]; }
+        barrier();
+    }
+    const float nscale = 1.0 / sqrt(red[0] / float(pc.width) + pc.eps);
+    if (gl_WorkGroupID.x == 0u) {
+        for (uint i = t; i < pc.width; i += 256u) { xn[row * pc.width + i] = (x[row * pc.width + i] * nscale) * g[i]; }
+    }
+#endif
+    for (uint e = t; e < blk; e += 256u) {
+        const uint c = base + e;
+        uint src = c;
+        if (pc.hd != 0u) {
+            const uint g = c / pc.hd; const uint w = c % pc.hd;
+            const uint r = g % pc.rep; const uint k = g / pc.rep;
+            src = pc.hd * (k + pc.nk * r) + w;
+        }
+#ifdef NORM
+        float v = (x[row * pc.width + src] * nscale) * g[src];
+#else
+        float v = x[row * pc.width + src];
+#endif
+        if ((pc.mode & 1u) != 0u) { v = v * signs[c]; }
+        sh[e] = v;
+    }
+    barrier();
+    for (uint len = 1u; len < blk; len *= 2u) {
+        for (uint pair = t; pair < blk / 2u; pair += 256u) {
+            const uint i = (pair / len) * (2u * len) + (pair % len);
+            const float a = sh[i]; const float c = sh[i + len];
+            sh[i] = a + c; sh[i + len] = a - c;
+        }
+        barrier();
+    }
+    const uint unitBase = (row * pc.width + base) / 32u;
+    for (uint lu = t; lu < blk / 32u; lu += 256u) {
+        vec4 v[8];
+        float m = 0.0;
+        for (uint i = 0u; i < 8u; ++i) {
+            vec4 f;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint e = lu * 32u + i * 4u + j;
+                float a = sh[e] * pc.scale;
+                if ((pc.mode & 2u) != 0u) { a = a * signs[base + e]; }
+                f[j] = a;
+                y[row * pc.width + base + e] = a;
+            }
+            v[i] = f;
+            m = max(m, max(max(abs(f.x), abs(f.y)), max(abs(f.z), abs(f.w))));
+        }
+        const float d = m / 127.0;
+        const float inv = m > 0.0 ? 127.0 / m : 0.0;
+        int sum = 0;
+        for (uint i = 0u; i < 8u; ++i) {
+            const ivec4 q = clamp(ivec4(round(v[i] * inv)), ivec4(-127), ivec4(127));
+            sum += q.x + q.y + q.z + q.w;
+            xq[(unitBase + lu) * 8u + i] = (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8u) | ((uint(q.z) & 0xFFu) << 16u) | ((uint(q.w) & 0xFFu) << 24u);
+        }
+        meta[unitBase + lu] = vec2(d, float(sum));
+    }
+}
