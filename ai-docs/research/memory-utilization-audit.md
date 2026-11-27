@@ -16,6 +16,8 @@ line**; treat every row as "what the docs say" until a measurement pass confirms
   "DDR5", which is wrong. Estimated 45-50 GB/s, pinned reads measured 43-49 (`cpu-kernels.md:74-81`); no STREAM-style
   ceiling was ever measured with the engine's own thread layout *(unmeasured)*.
 
+Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 and PTQ1_0, each `-mtp`); the Swift, Qwen3, Qwen3.5 and unsloth files are under `/var/lib/strata/Strata-data/models/` (not Bonsai).
+
 ## Gaps by path
 
 ### HIP, dense Bonsai (queued, see below)
