@@ -221,7 +221,11 @@ fn an_unknown_kv_format_in_an_attention_layer_is_a_typed_error() {
         let file = Slot::encode_qwen3("m", &ids, &st, &logits);
         let l = layout(&file, &ids, &logits);
         let mut bad = file.clone();
-        assert_eq!(bad[l.layers + 4], 1, "the first layer is attention");
+        assert_eq!(
+            bad[l.layers + 4],
+            2,
+            "the first layer is attention (tag 2: the KV in its own format)"
+        );
         bad[l.layers + 5] = 9;
         assert!(matches!(
             Slot::decode(&reseal(bad), "m").unwrap().into_qwen3(&m),

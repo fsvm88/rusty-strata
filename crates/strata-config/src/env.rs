@@ -119,6 +119,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Sequence length (tokens) from which the Ternary Bonsai MTP draft head stops proposing on the HIP engine and the model decodes one plain token per step. Deep in the context a step is bound by reading the KV cache, and the draft passes plus the multi-row verify add reads without shortening it (the PrismML fork's `n_depth_max`: break-even near 24k tokens on a 4070). 0 = no cutoff (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_MTP_BLOCK",
+        default: "unset (64): the Vulkan MTP draft head digests the prompt 64 rows per call",
+        doc: "Rows per catch-up call of the Ternary Bonsai MTP draft head on the Vulkan engine (1 to 64; 1 runs the single-row path throughout). A diagnostic for comparing block sizes: drafts are identical for 16 and 64 and differ from 1 only by rounding (ADR 0047).",
+    },
+    EnvVar {
         name: "STRATA_QWEN35_WINDOW",
         default: "unset (0): no verify windows on the HIP qwen35 engine",
         doc: "Rows per speculative verify window (2 to 8) on a Ternary Bonsai file on the HIP engine: the delta-net layers keep the state before every window row (about 155 MB of video memory per row on the 27B model) so a rejected draft rewinds to the kept prefix with a few copies instead of running the prefix again. A longer window than this is refused. 0 turns windows off (ADR 0045).",
