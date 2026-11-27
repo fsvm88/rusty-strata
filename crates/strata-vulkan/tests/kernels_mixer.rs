@@ -60,7 +60,13 @@ fn run(
 ) -> Option<Vec<Vec<f32>>> {
     let spv = shader(name)?;
     let pipe = vk
-        .pipeline(spv, bufs.len() as u32, push.len() as u32, None)
+        .pipeline(
+            spv,
+            bufs.len() as u32,
+            push.len() as u32,
+            // the split attention sums its dot products over a 32-lane subgroup
+            name.starts_with("attention_split").then_some(32),
+        )
         .expect("pipeline");
     let binds: Vec<Bind> = bufs.iter().map(|b| Bind::all(b)).collect();
     let mut rec = vk.record().expect("record");
@@ -452,21 +458,39 @@ fn prompt_attention_matches_a_cpu_softmax_over_the_cache() {
 #[test]
 fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
     let Some(vk) = device() else { return };
-    let (Some(s_pack), Some(s_att), Some(s_unpack)) = (
+    let (Some(s_pack), Some(s_att), Some(s_unpack), Some(s_part), Some(s_merge)) = (
         shader("q_pack"),
         shader("attention_coop"),
         shader("attn_unpack"),
+        shader("attention_coop_part"),
+        shader("attention_coop_merge"),
     ) else {
         return;
     };
     let p_pack = vk.pipeline(s_pack, 2, 20, None).expect("q_pack");
-    let p_att = vk.pipeline(s_att, 4, 28, Some(32)).expect("attention_coop");
+    let p_att = vk.pipeline(s_att, 4, 32, Some(32)).expect("attention_coop");
+    let p_part = vk
+        .pipeline(s_part, 5, 32, Some(32))
+        .expect("attention_coop_part");
+    let p_merge = vk
+        .pipeline(s_merge, 3, 12, None)
+        .expect("attention_coop_merge");
     let p_unpack = vk.pipeline(s_unpack, 3, 20, None).expect("attn_unpack");
     let mut rng = Rng(77);
     let (n_head, n_kv, hd) = (24usize, 4usize, 256usize);
     let g = n_head / n_kv;
-    // (pos0, T): short, ragged row counts, a history across 32-cell blocks, a full chunk
-    for (pos0, t) in [(0usize, 5usize), (0, 11), (300, 70), (37, 64), (700, 256)] {
+    // (pos0, T, splits): short, ragged row counts, a history across 32-cell blocks, a full chunk; splits > 1 runs the cell-range kernel
+    // and the merge (ranges that end mid-block, rows whose causal limit falls inside a range, a range past a row's cells)
+    for (pos0, t, ns) in [
+        (0usize, 5usize, 1usize),
+        (0, 11, 1),
+        (300, 70, 1),
+        (37, 64, 1),
+        (700, 256, 1),
+        (700, 256, 3),
+        (2500, 64, 4),
+        (100, 9, 5),
+    ] {
         let cells = pos0 + t;
         let r = t * g;
         let rpad = r.div_ceil(64) * 64;
@@ -490,6 +514,7 @@ fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
         )
         .expect("pack");
         vk.barrier(&mut rec);
+        let split = (pos0 + t).div_ceil(ns).next_multiple_of(32);
         let pa = pc(&[
             n_head as u32,
             n_kv as u32,
@@ -498,20 +523,50 @@ fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
             r as u32,
             rpad as u32,
             scale.to_bits(),
+            if ns > 1 { split as u32 } else { 0 },
         ]);
-        vk.dispatch(
-            &mut rec,
-            &p_att,
-            &[
-                Bind::all(&bqg),
-                Bind::all(&bk),
-                Bind::all(&bv),
-                Bind::all(&bog),
-            ],
-            &pa,
-            [n_kv as u32, (rpad / 64) as u32, 1],
-        )
-        .expect("attention");
+        // the partial buffers live until the submission below
+        let bpart = vk.buffer((ns * n_kv * rpad * hd * 4) as u64).expect("part");
+        let bml = vk.buffer((ns * n_kv * rpad * 8) as u64).expect("ml");
+        if ns == 1 {
+            vk.dispatch(
+                &mut rec,
+                &p_att,
+                &[
+                    Bind::all(&bqg),
+                    Bind::all(&bk),
+                    Bind::all(&bv),
+                    Bind::all(&bog),
+                ],
+                &pa,
+                [n_kv as u32, (rpad / 64) as u32, 1],
+            )
+            .expect("attention");
+        } else {
+            vk.dispatch(
+                &mut rec,
+                &p_part,
+                &[
+                    Bind::all(&bqg),
+                    Bind::all(&bk),
+                    Bind::all(&bv),
+                    Bind::all(&bpart),
+                    Bind::all(&bml),
+                ],
+                &pa,
+                [n_kv as u32, (rpad / 64) as u32, ns as u32],
+            )
+            .expect("attention part");
+            vk.barrier(&mut rec);
+            vk.dispatch(
+                &mut rec,
+                &p_merge,
+                &[Bind::all(&bpart), Bind::all(&bml), Bind::all(&bog)],
+                &pc(&[n_kv as u32, rpad as u32, ns as u32]),
+                [n_kv as u32, rpad as u32, 1],
+            )
+            .expect("attention merge");
+        }
         vk.barrier(&mut rec);
         vk.dispatch(
             &mut rec,

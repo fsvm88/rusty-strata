@@ -23,12 +23,20 @@
 // elementwise multiplication with a tile that holds the row factor in every column.
 // qg f16 [n_kv][Rpad][256] (q_pack.comp); kc, vc f32 [cell][n_kv][256]; og f32 [n_kv][Rpad][256], normalised.
 
+// With PART (deep caches): the cells are split over gl_WorkGroupID.z ranges of pc.split cells, each workgroup writes its un-normalised
+// accumulator (pacc [z][n_kv][Rpad][256]) and its per-row (max, sum) (pml [z][n_kv][Rpad][2]); attention_coop_merge.comp combines them
+// into og. Without it one workgroup walks all the cells and writes og normalised.
 layout(local_size_x = 128) in;
-layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint pos0; uint T; uint R; uint Rpad; float scale; } pc;
+layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint pos0; uint T; uint R; uint Rpad; float scale; uint split; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { float16_t qg[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { KV4_T kc4[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufV { KV4_T vc4[]; };
+#ifdef PART
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float pacc[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufM { float pml[]; };
+#else
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { float og[]; };
+#endif
 
 const uint HD = 256u;
 const uint KS = HD + 8u;                       // halves per staged cell row (padded)
@@ -62,14 +70,21 @@ void main() {
     }
     const uint qOff = (kvh * pc.Rpad + rowBase) * HD;
 
-    for (uint cb = 0u; cb < ncellMax; cb += 32u) {
+#ifdef PART
+    const uint cLo = gl_WorkGroupID.z * pc.split;
+    const uint cHi = min(cLo + pc.split, ncellMax);
+#else
+    const uint cLo = 0u;
+    const uint cHi = ncellMax;
+#endif
+    for (uint cb = cLo; cb < cHi; cb += 32u) {
         // stage K and V (f32 -> f16): 32 cells x 64 vec4 each
         for (uint idx = tid; idx < 32u * 64u; idx += 128u) {
             const uint cell = idx >> 6u;
             const uint d4 = idx & 63u;
             vec4 kv = vec4(0.0);
             vec4 vv = vec4(0.0);
-            if (cb + cell < ncellMax) {
+            if (cb + cell < cHi) {
                 const uint src = ((cb + cell) * pc.n_kv + kvh) * (HD / 4u) + d4;
                 kv = vec4(kc4[src]);
                 vv = vec4(vc4[src]);
@@ -100,7 +115,7 @@ void main() {
         float sv[16];
         [[unroll]] for (uint c = 0u; c < 16u; ++c) {
             const uint col = half_ * 16u + c;
-            const bool ok = cb + col <= limit;
+            const bool ok = cb + col <= limit && cb + col < cHi;
             sv[c] = ok ? shS[sg][srow * 32u + col] * pc.scale : -3.0e38;
             mx = max(mx, sv[c]);
         }
@@ -109,7 +124,7 @@ void main() {
         float sum = 0.0;
         [[unroll]] for (uint c = 0u; c < 16u; ++c) {
             const uint col = half_ * 16u + c;
-            const float p = (cb + col <= limit) ? exp(sv[c] - mNew) : 0.0;
+            const float p = (cb + col <= limit && cb + col < cHi) ? exp(sv[c] - mNew) : 0.0;
             shP[sg][srow * 32u + col] = float16_t(p);
             sum += p;
         }
@@ -136,6 +151,18 @@ void main() {
         }
         barrier();
     }
+#ifdef PART
+    // the partial: un-normalised accumulator, and the row's (max, sum) from the lane pair that owns the row
+    const uint pz = gl_WorkGroupID.z * pc.n_kv * pc.Rpad;
+    if (half_ == 0u) {
+        const uint mlb = ((pz + kvh * pc.Rpad) + rowBase + srow) * 2u;
+        pml[mlb] = m;
+        pml[mlb + 1u] = l;
+    }
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+        coopMatStore(acc[i], pacc, pz * HD + qOff + i * 16u, HD, gl_CooperativeMatrixLayoutRowMajor);
+    }
+#else
     // normalise by 1 / l and store
     const float inv = 1.0 / l;
     [[unroll]] for (uint c = 0u; c < 8u; ++c) { shA[sg][srow * 16u + half_ * 8u + c] = inv; }
@@ -147,4 +174,5 @@ void main() {
         acc[i] = acc[i] * it;
         coopMatStore(acc[i], og, qOff + i * 16u, HD, gl_CooperativeMatrixLayoutRowMajor);
     }
+#endif
 }

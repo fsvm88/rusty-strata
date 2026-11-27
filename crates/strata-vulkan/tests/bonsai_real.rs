@@ -333,12 +333,18 @@ fn the_window_profile() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
-    let mut eng = VkBonsai::load_with(&set, depth + 64, true).expect("vulkan load");
+    let mut eng = VkBonsai::load_with(&set, depth + 512, true).expect("vulkan load");
     let toks: Vec<u32> = (0..depth as u32)
         .map(|i| 1000 + (i * 7919) % 50000)
         .collect();
     eng.prefill(&toks).expect("prefill");
-    for n in [1usize, 4] {
+    // STRATA_PROFILE_ROWS: the chunk lengths profiled, comma separated (default 1,4)
+    let rows: Vec<usize> = std::env::var("STRATA_PROFILE_ROWS")
+        .unwrap_or_else(|_| "1,4".into())
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    for n in rows {
         let w: Vec<u32> = (0..n as u32).map(|i| 2000 + i).collect();
         for _ in 0..2 {
             eng.mark().expect("mark");
@@ -410,4 +416,58 @@ fn a_long_session_reads_back_through_a_bounded_staging_buffer() {
     let got = eng.forward(777).expect("next after restore");
     assert_eq!(argmax(&got), argmax(&want));
     assert!(rel(&got, &want) < 1e-5, "{}", rel(&got, &want));
+}
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn the_deep_prefill_rate() {
+    let Some(set) = open() else { return };
+    let n: usize = std::env::var("STRATA_PROFILE_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(21000);
+    let mut eng = VkBonsai::load_with(&set, n + 64, true).expect("vulkan load");
+    let toks: Vec<u32> = (0..n as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    let mut done = 0;
+    let t0 = Instant::now();
+    for piece in toks.chunks(n.div_ceil(5)) {
+        let t = Instant::now();
+        eng.prefill(piece).expect("prefill");
+        done += piece.len();
+        eprintln!(
+            "to depth {done}: {:.0} tok/s for this piece",
+            piece.len() as f64 / t.elapsed().as_secs_f64()
+        );
+    }
+    eprintln!(
+        "{n} tokens: {:.1} s = {:.0} tok/s",
+        t0.elapsed().as_secs_f64(),
+        n as f64 / t0.elapsed().as_secs_f64()
+    );
+    let t = Instant::now();
+    let mut next = 1234u32;
+    for _ in 0..32 {
+        next = argmax(&eng.forward(next).expect("forward")) as u32;
+    }
+    eprintln!(
+        "decode at depth {n}: {:.1} tok/s",
+        32.0 / t.elapsed().as_secs_f64()
+    );
+    let t = Instant::now();
+    let st = eng.state().expect("state");
+    eprintln!(
+        "state() at depth {}: {:.2} s",
+        st.pos,
+        t.elapsed().as_secs_f64()
+    );
+    drop(st);
+    let t = Instant::now();
+    let b = eng
+        .slot_bytes(&toks, &vec![0.0; eng.vocab()])
+        .expect("slot");
+    eprintln!(
+        "slot_bytes at depth: {:.2} s, {} MB",
+        t.elapsed().as_secs_f64(),
+        b.len() >> 20
+    );
 }

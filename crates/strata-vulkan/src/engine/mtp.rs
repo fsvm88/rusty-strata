@@ -454,26 +454,12 @@ impl VkBonsai<'_> {
                 &pk,
                 [(nkv * rpad * hd).div_ceil(256) as u32, 1, 1],
             )?;
-            let pa = pc(&[
-                nh as u32,
-                nkv as u32,
-                cell0 as u32,
-                n as u32,
-                r as u32,
-                rpad as u32,
-                scale.to_bits(),
-            ]);
-            self.d(
+            self.attn_coop_rows(
                 &mut rec,
-                &self.pipes.attn_coop,
-                &[
-                    Bind::all(&m.qg),
-                    Bind::all(&m.kc),
-                    Bind::all(&m.vc),
-                    Bind::all(&m.og),
-                ],
-                &pa,
-                [nkv as u32, (rpad / 64) as u32, 1],
+                (&m.qg, &m.kc, &m.vc, &m.og),
+                (nh, nkv),
+                (cell0, n, r, rpad),
+                scale,
             )?;
             self.d(
                 &mut rec,

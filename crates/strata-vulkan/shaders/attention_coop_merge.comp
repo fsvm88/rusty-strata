@@ -1,0 +1,24 @@
+#version 450
+// Combines the splits of attention_coop_part: one workgroup per (KV head, row), thread d owns output dimension d.
+// og [n_kv][Rpad][256] = sum_s exp(m_s - M) acc_s / sum_s exp(m_s - M) l_s, M the largest split maximum; a row no split saw is 0.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_kv; uint Rpad; uint ns; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float pacc[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufM { float pml[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufO { float og[]; };
+void main() {
+    const uint row = gl_WorkGroupID.x * pc.Rpad + gl_WorkGroupID.y;   // (kvh, r) flattened
+    const uint d = gl_LocalInvocationID.x;
+    const uint zs = pc.n_kv * pc.Rpad;
+    float mx = -3.0e38;
+    for (uint s = 0u; s < pc.ns; ++s) { mx = max(mx, pml[(s * zs + row) * 2u]); }
+    float l = 0.0;
+    float a = 0.0;
+    for (uint s = 0u; s < pc.ns; ++s) {
+        const uint p = s * zs + row;
+        const float w = exp(pml[p * 2u] - mx);
+        l += pml[p * 2u + 1u] * w;
+        a += pacc[p * 256u + d] * w;
+    }
+    og[row * 256u + d] = l > 0.0 ? a / l : 0.0;
+}

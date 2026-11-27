@@ -35,6 +35,9 @@ const SMALL_ROWS: usize = 8;
 /// Cells per split of the few-row attention (`attention_split.comp`, `attention_merge.comp`).
 const ATTN_SPLIT: usize = 512;
 
+/// The most cell ranges a cooperative-matrix prompt attention is split into on a deep cache.
+const COOP_SPLITS_MAX: usize = 8;
+
 /// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's 16.
 const QUANT_ROWS: usize = 16;
 
@@ -130,6 +133,9 @@ struct Pipes {
     attn_merge: Pipeline,
     q_pack: Pipeline,
     attn_coop: Pipeline,
+    /// The same attention over a range of cells per workgroup (deep caches), and the merge of those partials.
+    attn_coop_part: Pipeline,
+    attn_coop_merge: Pipeline,
     attn_unpack: Pipeline,
     mv32: Pipeline,
     copy_rows: Pipeline,
@@ -172,6 +178,9 @@ struct Scratch {
     og: Buffer,
     /// The split-KV attention's partial results ([`ATTN_SPLIT`] cells per split, up to [`SMALL_ROWS`] rows).
     apart: Buffer,
+    /// The cooperative attention's partial accumulators and per-row (max, sum) over up to [`COOP_SPLITS_MAX`] cell ranges.
+    cpart: Buffer,
+    cml: Buffer,
     cs: HostBuffer,
     hin: HostBuffer,
     logits: Buffer,
@@ -367,7 +376,7 @@ impl<'a> VkBonsai<'a> {
                 },
                 4,
                 28,
-                None,
+                Some(32),
             )?,
             attn_merge: mk("attention_merge", 2, 16, None)?,
             q_pack: mk("q_pack", 2, 20, None)?,
@@ -378,9 +387,20 @@ impl<'a> VkBonsai<'a> {
                     "attention_coop"
                 },
                 4,
-                28,
+                32,
                 Some(32),
             )?,
+            attn_coop_part: mk(
+                if kv_f16 {
+                    "attention_coop_part_f16"
+                } else {
+                    "attention_coop_part"
+                },
+                5,
+                32,
+                Some(32),
+            )?,
+            attn_coop_merge: mk("attention_coop_merge", 3, 12, None)?,
             attn_unpack: mk("attn_unpack", 3, 20, None)?,
             mv32: mk("matvec_f32_t", 3, 12, None)?,
             copy_rows: mk(
@@ -544,6 +564,8 @@ impl<'a> VkBonsai<'a> {
             att: f(qdim)?,
             qg: vk.buffer(2 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
             og: vk.buffer(4 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
+            cpart: vk.buffer((4 * COOP_SPLITS_MAX * hp.n_head_kv * rpad * hp.head_dim) as u64)?,
+            cml: vk.buffer((8 * COOP_SPLITS_MAX * hp.n_head_kv * rpad) as u64)?,
             apart: vk.buffer(
                 4 * (SMALL_ROWS * hp.n_head * max_ctx.div_ceil(ATTN_SPLIT) * (hp.head_dim + 2))
                     as u64,
@@ -1058,6 +1080,72 @@ impl<'a> VkBonsai<'a> {
         Ok(())
     }
 
+    /// The cooperative-matrix prompt attention of `t` rows (`r` = rows x group, padded to `rpad`) over the cache at `pos0`. A deep cache
+    /// is split over up to [`COOP_SPLITS_MAX`] cell ranges (one workgroup per range, so the card stays busy) and the partials merged;
+    /// a shallow one runs as a single pass.
+    fn attn_coop_rows(
+        &self,
+        rec: &mut Recorder,
+        (qg, kc, vc, og): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (nh, nkv): (usize, usize),
+        (pos0, t, r, rpad): (usize, usize, usize, usize),
+        scale: f32,
+    ) -> Result<(), VkError> {
+        let total = pos0 + t;
+        let base = nkv * (rpad / 64);
+        // about 384 workgroups, each range at least 512 cells
+        let ns = 384usize
+            .div_ceil(base)
+            .min(total / 512)
+            .clamp(1, COOP_SPLITS_MAX);
+        let split = total.div_ceil(ns).next_multiple_of(32);
+        let words = |split: usize| {
+            pc(&[
+                nh as u32,
+                nkv as u32,
+                pos0 as u32,
+                t as u32,
+                r as u32,
+                rpad as u32,
+                scale.to_bits(),
+                split as u32,
+            ])
+        };
+        if total < 2048 || ns == 1 {
+            return self.d(
+                rec,
+                &self.pipes.attn_coop,
+                &[Bind::all(qg), Bind::all(kc), Bind::all(vc), Bind::all(og)],
+                &words(0),
+                [nkv as u32, (rpad / 64) as u32, 1],
+            );
+        }
+        self.d(
+            rec,
+            &self.pipes.attn_coop_part,
+            &[
+                Bind::all(qg),
+                Bind::all(kc),
+                Bind::all(vc),
+                Bind::all(&self.sc.cpart),
+                Bind::all(&self.sc.cml),
+            ],
+            &words(split),
+            [nkv as u32, (rpad / 64) as u32, ns as u32],
+        )?;
+        self.d(
+            rec,
+            &self.pipes.attn_coop_merge,
+            &[
+                Bind::all(&self.sc.cpart),
+                Bind::all(&self.sc.cml),
+                Bind::all(og),
+            ],
+            &pc(&[nkv as u32, rpad as u32, ns as u32]),
+            [nkv as u32, rpad as u32, 1],
+        )
+    }
+
     /// Attention of `t` query rows (rows past `SMALL_ROWS` use the scalar chunk kernel) over the cache at `pos0`: up to [`SMALL_ROWS`] rows
     /// run split over the cells and merged, so a deep cache keeps the GPU busy and a window row equals the single step.
     #[allow(clippy::too_many_arguments)] // the attention's shape and its four buffers
@@ -1479,26 +1567,12 @@ impl<'a> VkBonsai<'a> {
                             &pk,
                             [(nkv * rpad * hdim).div_ceil(256) as u32, 1, 1],
                         )?;
-                        let pa = pc(&[
-                            nh as u32,
-                            nkv as u32,
-                            pos0 as u32,
-                            t as u32,
-                            r as u32,
-                            rpad as u32,
-                            scale.to_bits(),
-                        ]);
-                        self.d(
+                        self.attn_coop_rows(
                             rec,
-                            &self.pipes.attn_coop,
-                            &[
-                                Bind::all(&sc.qg),
-                                Bind::all(kc),
-                                Bind::all(vc),
-                                Bind::all(&sc.og),
-                            ],
-                            &pa,
-                            [nkv as u32, (rpad / 64) as u32, 1],
+                            (&sc.qg, kc, vc, &sc.og),
+                            (nh, nkv),
+                            (pos0, t, r, rpad),
+                            scale,
                         )?;
                         self.d(
                             rec,

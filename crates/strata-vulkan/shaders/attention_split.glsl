@@ -18,6 +18,10 @@
 #define SPLIT 512u
 #define G 6u
 #define HD 256u
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// The scores: a subgroup of 32 lanes takes one cell at a time (eight cells in flight per workgroup), lane l reading dims 8l..8l+7 of the
+// K row, so a row is one contiguous read; the lanes' partial dot products are summed with subgroupAdd (the pipeline needs subgroup size 32).
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint hd; uint pos0; float scale; uint T; uint ns_max; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q[]; };
@@ -27,6 +31,7 @@ layout(set = 0, binding = 3, std430) writeonly buffer BufP { float part[]; };
 shared float qs[G * HD];
 shared float pr[G * 256];
 shared float red[G * 256];
+shared float ssc[G * 256];
 void main() {
     const uint kvh = gl_WorkGroupID.x;
     const uint tok = gl_WorkGroupID.y;
@@ -47,24 +52,38 @@ void main() {
     const uint kvs = pc.n_kv * HD;
     for (uint g = 0u; g < G; ++g) { qs[g * HD + i] = q[(tok * pc.n_head + kvh * G + g) * HD + i]; }
     barrier();
+    const uint sg = i >> 5u;
+    const uint lane = i & 31u;
+    // this lane's 8 dims of each of the six queries
+    float qr[G * 8u];
+    for (uint g = 0u; g < G; ++g) { for (uint e = 0u; e < 8u; ++e) { qr[g * 8u + e] = qs[g * HD + lane * 8u + e]; } }
     float m[G];
     float sum[G];
     float acc[G];
     for (uint g = 0u; g < G; ++g) { m[g] = -3.0e38; sum[g] = 0.0; acc[g] = 0.0; }
     for (uint c0 = lo; c0 < hi; c0 += 256u) {
-        float sc[G];
-        for (uint g = 0u; g < G; ++g) { sc[g] = 0.0; }
-        const bool live = c0 + i < hi;
-        if (live) {
-            const uint row4 = ((c0 + i) * kvs + kvh * HD) / 4u;
-            for (uint d4 = 0u; d4 < HD / 4u; ++d4) {
-                const vec4 k = vec4(kc4[row4 + d4]);
+        for (uint jj = 0u; jj < 32u; ++jj) {
+            const uint cl = sg + 8u * jj;
+            const uint cell = c0 + cl;
+            float p[G];
+            for (uint g = 0u; g < G; ++g) { p[g] = 0.0; }
+            if (cell < hi) {
+                const uint row4 = (cell * kvs + kvh * HD) / 4u + lane * 2u;
+                const vec4 k0 = vec4(kc4[row4]);
+                const vec4 k1 = vec4(kc4[row4 + 1u]);
                 for (uint g = 0u; g < G; ++g) {
-                    const uint qb = g * HD + d4 * 4u;
-                    sc[g] += qs[qb] * k.x + qs[qb + 1u] * k.y + qs[qb + 2u] * k.z + qs[qb + 3u] * k.w;
+                    const uint b = g * 8u;
+                    p[g] = qr[b] * k0.x + qr[b + 1u] * k0.y + qr[b + 2u] * k0.z + qr[b + 3u] * k0.w
+                         + qr[b + 4u] * k1.x + qr[b + 5u] * k1.y + qr[b + 6u] * k1.z + qr[b + 7u] * k1.w;
                 }
             }
+            for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
+            if (lane == 0u) { for (uint g = 0u; g < G; ++g) { ssc[g * 256u + cl] = p[g]; } }
         }
+        barrier();
+        float sc[G];
+        const bool live = c0 + i < hi;
+        for (uint g = 0u; g < G; ++g) { sc[g] = ssc[g * 256u + i]; }
         for (uint g = 0u; g < G; ++g) { red[g * 256u + i] = live ? sc[g] * pc.scale : -3.0e38; }
         barrier();
         for (uint k = 128u; k > 0u; k >>= 1u) {
