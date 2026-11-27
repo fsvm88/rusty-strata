@@ -26,6 +26,17 @@ fn rel(got: &[f32], want: &[f32]) -> f64 {
         .fold(0f64, |a, (&g, &w)| a.max(f64::from((g - w).abs() / scale)))
 }
 
+/// Resident set of this process (file-backed and anonymous), from `/proc/self/status`.
+fn rss() -> String {
+    let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let get = |k: &str| {
+        st.lines()
+            .find(|l| l.starts_with(k))
+            .map_or(String::new(), |l| l.split_whitespace().skip(1).take(2).collect::<Vec<_>>().join(" "))
+    };
+    format!("RSS {} (file {}, anon {})", get("VmRSS:"), get("RssFile:"), get("RssAnon:"))
+}
+
 fn open() -> Option<GgufSet> {
     let Some(path) = std::env::var_os("STRATA_REAL_BONSAI") else {
         eprintln!("SKIP: STRATA_REAL_BONSAI is not set");
@@ -76,7 +87,7 @@ fn the_vulkan_engine_speed() {
     let ctx = 4096;
     let t0 = Instant::now();
     let mut eng = VkBonsai::load(&set, ctx).expect("vulkan load");
-    eprintln!("load {:.1} s", t0.elapsed().as_secs_f64());
+    eprintln!("load {:.1} s, {}", t0.elapsed().as_secs_f64(), rss());
     let toks: Vec<u32> = (0..2048u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     for n in [256usize, 1024, 2048] {
         eng.reset().expect("reset");

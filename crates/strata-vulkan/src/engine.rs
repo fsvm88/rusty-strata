@@ -466,7 +466,15 @@ fn ptq1_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, 
             n * k / 128 * 28
         )));
     }
-    Ok(bytes.to_vec())
+    let out = bytes.to_vec();
+    release_mapped(set, name);
+    Ok(out)
+}
+
+/// Drops the mapped pages of a tensor whose bytes were just copied into a device form, so a loaded engine does not keep
+/// the whole file resident (advisory: a non-mapped set or a refusing OS is not an error; a later read re-faults).
+fn release_mapped(set: &GgufSet, name: &str) {
+    let _ = set.advise_tensor(name, strata_gguf::TensorAdvice::DontNeed);
 }
 
 /// The device form of a 2-bit tensor: 36-byte blocks of 128 values.
@@ -510,6 +518,7 @@ fn pq2x_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, 
             )));
         }
     }
+    release_mapped(set, name);
     Ok(out)
 }
 
