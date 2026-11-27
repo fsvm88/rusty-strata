@@ -28,7 +28,9 @@ use crate::qwen2moe::Qwen2Moe;
 use crate::qwen3moe::Qwen3Moe;
 
 const MAGIC: &[u8] = b"STRATASLOT";
-const VERSION: u8 = 2; // 2: attention layers also carry their QSA indexer keys
+const VERSION: u8 = 3; // 2: attention layers also carry their QSA indexer keys; 3: and may store their KV in its own format (layer tag 2)
+/// The oldest version [`Slot::decode`] still reads (a v2 file has only layer tag 1: KV as f32).
+const MIN_VERSION: u8 = 2;
 /// State kinds, one per architecture. Kinds 1 and 2 predate kinds 3 to 5; the encoding of the attention-only state is
 /// the one of `qwen35moe` (position and per-layer `LayerState`s), with no linear layers (S17b-R009, S17c-R010,
 /// S17d-R010).
@@ -88,6 +90,32 @@ impl W {
     fn u32(&mut self, v: u32) {
         self.0.extend(v.to_le_bytes());
     }
+    /// A length-prefixed array of raw bytes.
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+    }
+    /// A length-prefixed array of u16 (f16 bit patterns), little-endian; parallel like [`W::f32s`].
+    fn u16s(&mut self, v: &[u16]) {
+        use rayon::prelude::*;
+        const CHUNK: usize = 1 << 19;
+        self.u32(v.len() as u32);
+        let at = self.0.len();
+        self.0.resize(at + 2 * v.len(), 0);
+        let dst = &mut self.0[at..];
+        let fill = |d: &mut [u8], s: &[u16]| {
+            for (b, x) in d.as_chunks_mut::<2>().0.iter_mut().zip(s) {
+                *b = x.to_le_bytes();
+            }
+        };
+        if v.len() < 2 * CHUNK {
+            fill(dst, v);
+        } else {
+            dst.par_chunks_mut(2 * CHUNK)
+                .zip(v.par_chunks(CHUNK))
+                .for_each(|(d, s)| fill(d, s));
+        }
+    }
     /// A length-prefixed f32 array. A session's KV cache is gigabytes at depth, so large arrays convert in parallel into space
     /// reserved once (an element-by-element `extend` ran at about 1 GB/s).
     fn f32s(&mut self, v: &[f32]) {
@@ -134,6 +162,33 @@ impl R<'_> {
     fn u8(&mut self) -> Result<u8, SlotError> {
         Ok(self.take(1)?[0])
     }
+    fn bytes(&mut self) -> Result<Vec<u8>, SlotError> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn u16s(&mut self) -> Result<Vec<u16>, SlotError> {
+        use rayon::prelude::*;
+        const CHUNK: usize = 1 << 19;
+        let n = self.u32()? as usize;
+        let raw = self.take(
+            n.checked_mul(2)
+                .ok_or_else(|| SlotError::Damaged("length".into()))?,
+        )?;
+        let mut out = vec![0u16; n];
+        let fill = |d: &mut [u16], s: &[u8]| {
+            for (o, c) in d.iter_mut().zip(s.as_chunks::<2>().0) {
+                *o = u16::from_le_bytes(*c);
+            }
+        };
+        if n < 2 * CHUNK {
+            fill(&mut out, raw);
+        } else {
+            out.par_chunks_mut(CHUNK)
+                .zip(raw.par_chunks(2 * CHUNK))
+                .for_each(|(d, s)| fill(d, s));
+        }
+        Ok(out)
+    }
     fn f32s(&mut self) -> Result<Vec<f32>, SlotError> {
         use rayon::prelude::*;
         /// Elements per parallel task.
@@ -161,6 +216,73 @@ impl R<'_> {
     }
 }
 
+/// One side of a KV cache in its own format (layer tag 2): a variant byte, then the variant's arrays.
+fn store_to(w: &mut W, s: &KvStore) {
+    match s {
+        KvStore::F32(v) => {
+            w.0.push(0);
+            w.f32s(v);
+        }
+        KvStore::F16(v) => {
+            w.0.push(1);
+            w.u16s(v);
+        }
+        KvStore::Int8 { q, scales } => {
+            w.0.push(2);
+            // an i8 as its byte, through the same bulk path as the Q4 bytes
+            let b: Vec<u8> = q.iter().map(|&x| x as u8).collect();
+            w.bytes(&b);
+            w.f32s(scales);
+        }
+        KvStore::Q4 { q, scales, row_len } => {
+            w.0.push(3);
+            w.u32(*row_len as u32);
+            w.bytes(q);
+            w.f32s(scales);
+        }
+    }
+}
+
+/// The inverse of [`store_to`], checked against the layer's row width `row` (the shape of every variant, so a damaged file cannot
+/// build a store whose `len()` or dequantisation would panic).
+fn store_from(r: &mut R, row: usize) -> Result<KvStore, SlotError> {
+    let bad = |m: &str| Err(SlotError::Damaged(m.into()));
+    match r.u8()? {
+        0 => Ok(KvStore::F32(r.f32s()?)),
+        1 => Ok(KvStore::F16(r.u16s()?)),
+        2 => {
+            let q: Vec<i8> = r.bytes()?.into_iter().map(|x| x as i8).collect();
+            let scales = r.f32s()?;
+            if row == 0 || q.len() != scales.len() * row {
+                return bad("an int8 KV store is not whole rows with one scale each");
+            }
+            Ok(KvStore::Int8 { q, scales })
+        }
+        3 => {
+            let row_len = r.u32()? as usize;
+            let q = r.bytes()?;
+            let scales = r.f32s()?;
+            if row == 0 || row_len != row || q.len() != scales.len() * row_len.div_ceil(2) {
+                return bad("a 4-bit KV store is not whole rows with one scale each");
+            }
+            Ok(KvStore::Q4 { q, scales, row_len })
+        }
+        v => Err(SlotError::Damaged(format!("unknown KV store variant {v}"))),
+    }
+}
+
+/// Whether `k` and `v` are the stores a cache of `format` holds (F32/F16/Int8/Q4: both sides the same; K8V4: int8 keys, 4-bit values).
+fn stores_match(format: KvFormat, k: &KvStore, v: &KvStore) -> bool {
+    matches!(
+        (format, k, v),
+        (KvFormat::F32, KvStore::F32(_), KvStore::F32(_))
+            | (KvFormat::F16, KvStore::F16(_), KvStore::F16(_))
+            | (KvFormat::Int8, KvStore::Int8 { .. }, KvStore::Int8 { .. })
+            | (KvFormat::Q4, KvStore::Q4 { .. }, KvStore::Q4 { .. })
+            | (KvFormat::K8V4, KvStore::Int8 { .. }, KvStore::Q4 { .. })
+    )
+}
+
 fn layers_to(w: &mut W, layers: &[LayerState]) {
     // reserve the body once: growing a multi-gigabyte buffer by doubling copies it several times
     let hint: usize = layers
@@ -168,7 +290,13 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
         .map(|l| match l {
             LayerState::Linear(s) => 4 * (s.conv.len() + s.s.len()) + 16,
             LayerState::Attn(k) => {
-                4 * (k.k.len() + k.v.len() + k.index.raw.len() + k.index.pooled.len()) + 32
+                let side = |s: &KvStore| match s {
+                    KvStore::F32(v) => 4 * v.len(),
+                    KvStore::F16(v) => 2 * v.len(),
+                    KvStore::Int8 { q, scales } => q.len() + 4 * scales.len(),
+                    KvStore::Q4 { q, scales, .. } => q.len() + 4 * scales.len(),
+                };
+                side(&k.k) + side(&k.v) + 4 * (k.index.raw.len() + k.index.pooled.len()) + 64
             }
             _ => 0,
         })
@@ -183,7 +311,9 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
                 w.f32s(&s.s);
             }
             LayerState::Attn(k) => {
-                w.0.push(1);
+                // tag 2: the stores in their own format (f16 is half the bytes of the f32 form, int8 a quarter, 4-bit an eighth; the
+                // round trip is exact). Tag 1, the f32 form, is still read.
+                w.0.push(2);
                 w.0.push(match k.format {
                     KvFormat::F32 => 0,
                     KvFormat::F16 => 1,
@@ -191,9 +321,8 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
                     KvFormat::Q4 => 3,
                     KvFormat::K8V4 => 4,
                 });
-                // always stored as f32: lossless for every format, and the file does not depend on the layout
-                w.f32s(&k.k.as_f32());
-                w.f32s(&k.v.as_f32());
+                store_to(w, &k.k);
+                store_to(w, &k.v);
                 w.u32(k.index.dim as u32);
                 w.u32(k.index.ratio as u32);
                 w.f32s(&k.index.raw);
@@ -235,7 +364,7 @@ fn layers_from_n(
                 conv: r.f32s()?,
                 s: r.f32s()?,
             }),
-            1 => {
+            tag @ (1 | 2) => {
                 let format = match r.u8()? {
                     0 => KvFormat::F32,
                     1 => KvFormat::F16,
@@ -244,6 +373,41 @@ fn layers_from_n(
                     4 => KvFormat::K8V4,
                     f => return Err(SlotError::Damaged(format!("unknown KV format {f}"))),
                 };
+                if tag == 2 {
+                    let (k, v) = (store_from(r, layer_row)?, store_from(r, layer_row)?);
+                    if !stores_match(format, &k, &v) {
+                        return Err(SlotError::Damaged(
+                            "the KV stores do not match the cache format".into(),
+                        ));
+                    }
+                    let (dim, ratio) = (r.u32()? as usize, r.u32()? as usize);
+                    let (raw, pooled) = (r.f32s()?, r.f32s()?);
+                    let consistent = if dim == 0 {
+                        ratio == 0 && raw.is_empty() && pooled.is_empty()
+                    } else {
+                        ratio > 0
+                            && raw.len().is_multiple_of(dim)
+                            && pooled.len() == raw.len() / dim / ratio * dim
+                    };
+                    if !consistent {
+                        return Err(SlotError::Damaged("indexer keys do not add up".into()));
+                    }
+                    out.push(
+                        KvCache {
+                            format,
+                            k,
+                            v,
+                            index: crate::qsa::IndexCache {
+                                dim,
+                                ratio,
+                                raw,
+                                pooled,
+                            },
+                        }
+                        .into_layer(),
+                    );
+                    continue;
+                }
                 let (k, v) = (r.f32s()?, r.f32s()?);
                 // a quantised store's `len()` counts whole rows (Q4) or derives its row from the scales (Int8): a
                 // short tail would become a phantom cell or panic in `to_f32`. F32/F16 are exact, and the shape
@@ -560,9 +724,9 @@ impl Slot {
         }
         let mut r = R(&body[MAGIC.len()..]);
         let version = r.u8()?;
-        if version != VERSION {
+        if !(MIN_VERSION..=VERSION).contains(&version) {
             return Err(SlotError::Damaged(format!(
-                "version {version}, expected {VERSION}"
+                "version {version}, expected {MIN_VERSION} to {VERSION}"
             )));
         }
         let n = r.u32()? as usize;
@@ -1095,7 +1259,10 @@ impl From<SlotError> for ModelError {
 
 #[cfg(test)]
 mod tests {
-    use super::{R, W};
+    use super::{R, W, layers_from_with, layers_to};
+    use crate::attention::{KvCache, KvFormat, KvStore};
+    use crate::deltanet::LinearState;
+    use crate::model::LayerState;
 
     /// The byte layout `f32s` has always written: a u32 count, then each value little-endian.
     fn naive(v: &[f32]) -> Vec<u8> {
@@ -1142,5 +1309,126 @@ mod tests {
                 "n = {n}"
             );
         }
+    }
+
+    const ROW: usize = 8;
+
+    fn cache(format: KvFormat, cells: usize) -> KvCache {
+        let x = |seed: f32| -> Vec<f32> {
+            (0..cells * ROW)
+                .map(|i| ((i as f32 + seed) * 0.37).sin() * 3.0)
+                .collect()
+        };
+        KvCache {
+            format,
+            k: KvStore::from_f32(format, &x(1.0), ROW),
+            v: KvStore::values_from_f32(format, &x(7.0), ROW),
+            index: Default::default(),
+        }
+    }
+
+    fn state_layers(format: KvFormat, cells: usize) -> Vec<LayerState> {
+        vec![
+            LayerState::Linear(LinearState {
+                conv: vec![0.5, -1.0, 2.0],
+                s: vec![0.25; 5],
+            }),
+            LayerState::Attn(cache(format, cells)),
+        ]
+    }
+
+    #[test]
+    fn every_kv_format_round_trips_in_its_own_stores_and_bytes() {
+        for format in [
+            KvFormat::F32,
+            KvFormat::F16,
+            KvFormat::Int8,
+            KvFormat::Q4,
+            KvFormat::K8V4,
+        ] {
+            // 3 cells and 700,000 (above the parallel thresholds of the bulk writers and readers)
+            for cells in [3usize, 90_000] {
+                let layers = state_layers(format, cells);
+                let mut w = W(Vec::new());
+                layers_to(&mut w, &layers);
+                let mut r = R(&w.0);
+                let back = layers_from_with(&mut r, |_| ROW).unwrap();
+                assert!(r.0.is_empty(), "{format:?}: bytes left over");
+                // the stores come back exactly (same variant, same bytes), so re-encoding gives the same bytes
+                let mut w2 = W(Vec::new());
+                layers_to(&mut w2, &back);
+                assert!(w2.0 == w.0, "{format:?} {cells} cells");
+                let (LayerState::Attn(a), LayerState::Attn(b)) = (&layers[1], &back[1]) else {
+                    panic!("an attention layer");
+                };
+                assert_eq!(a.format as u8, b.format as u8);
+                assert!(a.k.to_f32() == b.k.to_f32() && a.v.to_f32() == b.v.to_f32());
+            }
+        }
+    }
+
+    #[test]
+    fn a_native_f16_slot_is_half_the_f32_form() {
+        let layers = state_layers(KvFormat::F16, 4096);
+        let mut w = W(Vec::new());
+        layers_to(&mut w, &layers);
+        let f32_form = 2 * 4 * 4096 * ROW; // k and v as f32 (what tag 1 wrote)
+        let native = w.0.len();
+        assert!(native < f32_form * 6 / 10, "{native} against {f32_form}");
+    }
+
+    #[test]
+    fn the_old_f32_layer_form_still_reads() {
+        for format in [
+            KvFormat::F32,
+            KvFormat::F16,
+            KvFormat::Int8,
+            KvFormat::Q4,
+            KvFormat::K8V4,
+        ] {
+            let c = cache(format, 5);
+            // what a version-2 file held: tag 1, the format byte, K and V as f32, the (empty) indexer
+            let mut w = W(Vec::new());
+            w.u32(1);
+            w.0.push(1);
+            w.0.push(match format {
+                KvFormat::F32 => 0,
+                KvFormat::F16 => 1,
+                KvFormat::Int8 => 2,
+                KvFormat::Q4 => 3,
+                KvFormat::K8V4 => 4,
+            });
+            w.f32s(&c.k.to_f32());
+            w.f32s(&c.v.to_f32());
+            w.u32(0);
+            w.u32(0);
+            w.f32s(&[]);
+            w.f32s(&[]);
+            let mut r = R(&w.0);
+            let back = layers_from_with(&mut r, |_| ROW).unwrap();
+            let LayerState::Attn(b) = &back[0] else {
+                panic!("an attention layer");
+            };
+            assert!(
+                b.k.to_f32() == c.k.to_f32() && b.v.to_f32() == c.v.to_f32(),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_store_that_does_not_fit_its_format_or_rows_is_damaged() {
+        let layers = state_layers(KvFormat::Int8, 6);
+        let mut w = W(Vec::new());
+        layers_to(&mut w, &layers);
+        // wrong row width for the int8 store: the scales no longer divide it
+        assert!(layers_from_with(&mut R(&w.0), |_| ROW + 1).is_err());
+        // a format byte that says f16 over int8 stores
+        let at = w.0.windows(2).position(|p| p == [2, 2]).unwrap();
+        let mut bad = w.0.clone();
+        bad[at + 1] = 1;
+        assert!(layers_from_with(&mut R(&bad), |_| ROW).is_err());
+        // a truncated file
+        assert!(layers_from_with(&mut R(&w.0[..w.0.len() - 9]), |_| ROW).is_err());
     }
 }

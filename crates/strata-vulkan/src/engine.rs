@@ -41,7 +41,6 @@ const COOP_SPLITS_MAX: usize = 8;
 /// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's block (64; a 16-row scratch under a 64-row head block overflowed).
 const QUANT_ROWS: usize = 64;
 
-/// int8 cells and their per-row scales back to f32 values.
 /// `x` as little-endian f32 bytes: in parallel above a few MB (a restored session's KV is gigabytes at depth; an element-wise
 /// `flat_map().collect()` ran at about 1 GB/s).
 fn f32_le_bytes(x: &[f32]) -> Vec<u8> {
@@ -81,35 +80,11 @@ fn f16_le_bytes(x: &[f32]) -> Vec<u8> {
     out
 }
 
-fn dequant_i8(q: &[u8], scales: &[f32], row: usize) -> Vec<f32> {
-    use rayon::prelude::*;
-    let mut out = vec![0f32; q.len()];
-    out.par_chunks_mut(row)
-        .zip(q.par_chunks(row))
-        .zip(scales.par_iter())
-        .for_each(|((o, qr), &sc)| {
-            for (d, &b) in o.iter_mut().zip(qr) {
-                *d = f32::from(b as i8) * sc;
-            }
-        });
-    out
-}
-
-/// 4-bit cells (offset binary, two per byte, a row is `row / 2` bytes) and their per-row scales back to f32 values.
-fn dequant_q4(q: &[u8], scales: &[f32], row: usize) -> Vec<f32> {
-    use rayon::prelude::*;
-    let mut out = vec![0f32; q.len() * 2];
-    out.par_chunks_mut(row)
-        .zip(q.par_chunks(row / 2))
-        .zip(scales.par_iter())
-        .for_each(|((o, qr), &sc)| {
-            for (d, v) in o.iter_mut().enumerate() {
-                let byte = qr[d / 2];
-                let nib = if d % 2 == 0 { byte & 15 } else { byte >> 4 };
-                *v = (f32::from(nib) - 8.0) * sc;
-            }
-        });
-    out
+/// Little-endian f16 bit patterns from bytes (parallel above a few MB).
+fn f16_bits(b: &[u8]) -> Vec<u16> {
+    b.par_chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect()
 }
 
 /// f32 rows to 4-bit cells and per-row scales: the reference engine's `KvStore::Q4` rule (scale = max|x| / 7, q + 8 stored two to a byte, element
@@ -266,6 +241,9 @@ struct Pipes {
     head: AttnPipes,
 }
 
+/// One side of a cache as device bytes and, for a quantised format, its row scales ([`VkBonsai::native_cells`]).
+type NativeCells<'s> = (std::borrow::Cow<'s, [u8]>, Option<&'s [f32]>);
+
 /// How the KV cells are stored on the device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvKind {
@@ -294,6 +272,17 @@ impl KvKind {
             Self::Q4 => values / 2,
             Self::K8V4 if v => values / 2,
             Self::K8V4 => values,
+        }
+    }
+
+    /// The reference engine's name for the same cache layout.
+    fn format(self) -> KvFormat {
+        match self {
+            Self::F32 => KvFormat::F32,
+            Self::F16 => KvFormat::F16,
+            Self::Int8 => KvFormat::Int8,
+            Self::Q4 => KvFormat::Q4,
+            Self::K8V4 => KvFormat::K8V4,
         }
     }
 
@@ -979,16 +968,6 @@ impl<'a> VkBonsai<'a> {
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
         };
-        // the cache cells as f32, whatever the device format
-        let kvs = |b: Vec<u8>| -> Vec<f32> {
-            if self.kv == KvKind::F32 {
-                return f32s(b);
-            }
-            use rayon::prelude::*;
-            b.par_chunks_exact(2)
-                .map(|c| strata_gguf::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect()
-        };
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             layers.push(match &l.mixer {
@@ -1003,30 +982,40 @@ impl<'a> VkBonsai<'a> {
                     })
                 }
                 Mixer::Attn { .. } => {
-                    let (k, v) = if i8kv {
-                        let (kq, ksc) = (
-                            raw.next().unwrap_or_default(),
-                            raw.next().unwrap_or_default(),
-                        );
-                        let (vq, vsc) = (
-                            raw.next().unwrap_or_default(),
-                            raw.next().unwrap_or_default(),
-                        );
-                        let deq = |nibbles: bool| if nibbles { dequant_q4 } else { dequant_i8 };
+                    // the cells in their own format (f16 bits, int8 or 4-bit cells with their row scales): the device layouts are the
+                    // reference engine's `KvStore` layouts, so nothing is converted and the session is a fraction of its f32 size
+                    let mut side = |nibbles: bool| -> KvStore {
+                        let cells = raw.next().unwrap_or_default();
+                        if i8kv {
+                            let scales = f32s(raw.next().unwrap_or_default());
+                            if nibbles {
+                                KvStore::Q4 {
+                                    q: cells,
+                                    scales,
+                                    row_len: hp.head_dim,
+                                }
+                            } else {
+                                KvStore::Int8 {
+                                    q: cells.into_iter().map(|b| b as i8).collect(),
+                                    scales,
+                                }
+                            }
+                        } else {
+                            KvStore::F16(f16_bits(&cells))
+                        }
+                    };
+                    let (k, v) = if self.kv == KvKind::F32 {
                         (
-                            deq(self.kv.nibbles(false))(&kq, &f32s(ksc), hp.head_dim),
-                            deq(self.kv.nibbles(true))(&vq, &f32s(vsc), hp.head_dim),
+                            KvStore::F32(f32s(raw.next().unwrap_or_default())),
+                            KvStore::F32(f32s(raw.next().unwrap_or_default())),
                         )
                     } else {
-                        (
-                            kvs(raw.next().unwrap_or_default()),
-                            kvs(raw.next().unwrap_or_default()),
-                        )
+                        (side(self.kv.nibbles(false)), side(self.kv.nibbles(true)))
                     };
                     LayerState::Attn(KvCache {
-                        format: KvFormat::F32,
-                        k: KvStore::F32(k),
-                        v: KvStore::F32(v),
+                        format: self.kv.format(),
+                        k,
+                        v,
                         index: Default::default(),
                     })
                 }
@@ -1090,6 +1079,40 @@ impl<'a> VkBonsai<'a> {
             + if self.kv.scaled() { 8 * rows } else { 0 })
     }
 
+    /// One side of a cache as device bytes (and row scales) when the store is already in this engine's format, `None` otherwise (the
+    /// caller converts through f32).
+    fn native_cells<'s>(
+        &self,
+        s: &'s KvStore,
+        v_side: bool,
+        row: usize,
+    ) -> Option<NativeCells<'s>> {
+        use std::borrow::Cow;
+        match (self.kv, s) {
+            (KvKind::F32, KvStore::F32(v)) => Some((Cow::Owned(f32_le_bytes(v)), None)),
+            (KvKind::F16, KvStore::F16(v)) => {
+                let mut out = vec![0u8; 2 * v.len()];
+                out.par_chunks_mut(2 << 18)
+                    .zip(v.par_chunks(1 << 18))
+                    .for_each(|(d, s)| {
+                        for (b, x) in d.as_chunks_mut::<2>().0.iter_mut().zip(s) {
+                            *b = x.to_le_bytes();
+                        }
+                    });
+                Some((Cow::Owned(out), None))
+            }
+            (k, KvStore::Int8 { q, scales }) if k.scaled() && !k.nibbles(v_side) => {
+                Some((q.iter().map(|&b| b as u8).collect(), Some(scales)))
+            }
+            (k, KvStore::Q4 { q, scales, row_len })
+                if k.scaled() && k.nibbles(v_side) && *row_len == row =>
+            {
+                Some((Cow::Borrowed(q), Some(scales)))
+            }
+            _ => None,
+        }
+    }
+
     /// Replaces the sequence with `st` (from [`VkBonsai::state`] or a slot of any engine): uploads the delta layers' state and the KV
     /// cells, and sets the position. Cells past the position stay dead.
     ///
@@ -1138,10 +1161,25 @@ impl<'a> VkBonsai<'a> {
                     up(state, &s.s)?;
                 }
                 (Mixer::Attn { kc, vc, ks, vs, .. }, LayerState::Attn(c)) => {
-                    let (k, v) = (c.k.as_f32(), c.v.as_f32());
-                    if k.len() != st.pos as usize * width || v.len() != k.len() {
+                    if c.k.len() != st.pos as usize * width || c.v.len() != c.k.len() {
                         return Err(err("an attention layer's KV is not the state's position"));
                     }
+                    // stores already in this device's own format (a session this engine saved): upload the bytes as they are
+                    if let (Some((kb, ksc)), Some((vb, vsc))) = (
+                        self.native_cells(&c.k, false, hp.head_dim),
+                        self.native_cells(&c.v, true, hp.head_dim),
+                    ) {
+                        for (cells, scales, bytes, sc) in [(kc, ks, kb, ksc), (vc, vs, vb, vsc)] {
+                            if !bytes.is_empty() {
+                                self.vk.upload(cells, &bytes)?;
+                            }
+                            if let Some(sc) = sc.filter(|x| !x.is_empty()) {
+                                self.vk.upload(scales, &f32_le_bytes(sc))?;
+                            }
+                        }
+                        continue;
+                    }
+                    let (k, v) = (c.k.as_f32(), c.v.as_f32());
                     if self.kv.scaled() {
                         for (cells, scales, x, v_side) in [(kc, ks, &k, false), (vc, vs, &v, true)]
                         {
