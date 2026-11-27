@@ -77,7 +77,7 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 2. **B2 decode gaps and fusions** (started): rocprof shows 933 launches and 3.9 ms (19%) idle per token; the
    gate+up pair launch took +1.8%; next merges (qkv+z with different row counts, alpha/beta, quantise kernels), see
    `bonsai-2-5-hip.md` last section.
-3. **B3 decode attention K/V phases** (started): measured 141-283 GB/s at 32k (q4_0 268 us per call); coalesced K phase helps f16 only (+4.7%, default for f16); q4_0/q8_0 need a different approach (see `bonsai-2-5-hip.md`).
+3. **B3 decode attention K/V phases** (started): measured 141-283 GB/s at 32k (q4_0 268 us per call); coalesced K phase helps f16 only (+4.7%, default for f16); the V phase with 8 dims per thread gave q4_0 +6%, q8_0 +9% (32k); the removal study puts K at 57 us and V at 76 us of 157 (q4_0, 16k). Open: register query, DPP reductions.
 4. **B4 native PTQ1_0**: last; only a 7% byte saving at stake.
 
 Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.

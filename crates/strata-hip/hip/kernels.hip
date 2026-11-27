@@ -3485,14 +3485,17 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
     }
     // the V phase: thread t owns dims 4 d4 .. 4 d4 + 3 of every head for the cells of its group cg (cells cg, cg + ngrp, ...); the groups' partial
     // accumulators are added at the end (they share every rescale factor)
-    const int nd4 = hd / 4;
+    // (VD dims per thread: 4 for an f32 cache, 8 otherwise, so a packed row is read with 4- to 16-byte loads rather than 2- to 8-byte ones)
+    constexpr int VD = MODE == 0 ? 4 : 8;
+    const int nd4 = hd / VD;
     const int ngrp = 256 / nd4;
     const int d4 = t % nd4;
     const int cg = t / nd4;
-    float acc[ATT_DEC_G][4];
+    float acc[ATT_DEC_G][VD];
 #pragma unroll
     for (int h = 0; h < ATT_DEC_G; ++h) {
-        acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < VD; ++k) acc[h][k] = 0.0f;
     }
     __syncthreads();
     // the K phase of the packed caches (f16, int8, q4): a group of LPC lanes reads one cell's row contiguously with one 16-byte load
@@ -3677,16 +3680,27 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
             for (int h = 0; h < ATT_DEC_G; ++h) {
                 if (h < G) {
                     const float a = alp[h];
-                    acc[h][0] *= a; acc[h][1] *= a; acc[h][2] *= a; acc[h][3] *= a;
+#pragma unroll
+                    for (int k = 0; k < VD; ++k) acc[h][k] *= a;
                 }
             }
             // eight cells' values (8 bytes of f16 per lane) are requested before any of them is used
             for (int j0 = cg; j0 < cnt; j0 += 8 * ngrp) {
-                float4 v[8];
+                float v[8][VD];
 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
                     const int j = j0 + ngrp * u;
-                    v[u] = j < cnt ? att_ld4<MODE>(vc, vscale, size_t(cbeg + j) * nkv + kvh, d4, hd) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (j < cnt) {
+                        if constexpr (MODE == 0) {
+                            const float4 w = att_ld4<MODE>(vc, vscale, size_t(cbeg + j) * nkv + kvh, d4, hd);
+                            v[u][0] = w.x; v[u][1] = w.y; v[u][2] = w.z; v[u][3] = w.w;
+                        } else {
+                            att_ld8<MODE>(vc, vscale, size_t(cbeg + j) * nkv + kvh, d4, hd, v[u]);
+                        }
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < VD; ++k) v[u][k] = 0.0f;
+                    }
                 }
 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
@@ -3696,7 +3710,8 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
                         for (int h = 0; h < ATT_DEC_G; ++h) {
                             if (h < G) {
                                 const float p = sc[h * ATT_CH + j];
-                                acc[h][0] += p * v[u].x; acc[h][1] += p * v[u].y; acc[h][2] += p * v[u].z; acc[h][3] += p * v[u].w;
+#pragma unroll
+                                for (int k = 0; k < VD; ++k) acc[h][k] += p * v[u][k];
                             }
                         }
                     }
@@ -3711,7 +3726,8 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
 #pragma unroll
             for (int h = 0; h < ATT_DEC_G; ++h) {
                 if (h < G) {
-                    qs[h * hd + 4 * d4] = acc[h][0]; qs[h * hd + 4 * d4 + 1] = acc[h][1]; qs[h * hd + 4 * d4 + 2] = acc[h][2]; qs[h * hd + 4 * d4 + 3] = acc[h][3];
+#pragma unroll
+                    for (int k = 0; k < VD; ++k) qs[h * hd + VD * d4 + k] = acc[h][k];
                 }
             }
         }
@@ -3720,7 +3736,8 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
 #pragma unroll
             for (int h = 0; h < ATT_DEC_G; ++h) {
                 if (h < G) {
-                    acc[h][0] += qs[h * hd + 4 * d4]; acc[h][1] += qs[h * hd + 4 * d4 + 1]; acc[h][2] += qs[h * hd + 4 * d4 + 2]; acc[h][3] += qs[h * hd + 4 * d4 + 3];
+#pragma unroll
+                    for (int k = 0; k < VD; ++k) acc[h][k] += qs[h * hd + VD * d4 + k];
                 }
             }
         }
@@ -3730,8 +3747,9 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
 #pragma unroll
         for (int h = 0; h < ATT_DEC_G; ++h) {
             if (h < G) {
-                float* po = part + size_t(kvh * G + h) * size_t(stride) + size_t(c) * size_t(hd + 2) + 4 * d4;
-                po[0] = acc[h][0]; po[1] = acc[h][1]; po[2] = acc[h][2]; po[3] = acc[h][3];
+                float* po = part + size_t(kvh * G + h) * size_t(stride) + size_t(c) * size_t(hd + 2) + VD * d4;
+#pragma unroll
+                for (int k = 0; k < VD; ++k) po[k] = acc[h][k];
             }
         }
     }
