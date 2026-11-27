@@ -637,7 +637,7 @@ impl<'a> VkBonsai<'a> {
             hp.linear.n_v_heads,
         );
         let (qdim, kvdim) = (hp.n_head * hp.head_dim, hp.n_head_kv * hp.head_dim);
-        let rpad = (CHUNK * (hp.n_head / hp.n_head_kv.max(1))).div_ceil(64) * 64;
+        let rpad = (CHUNK * (hp.n_head / hp.n_head_kv.max(1))).div_ceil(128) * 128;
         let wide = e.max(ffn_w).max(cd).max(qdim * 2);
         let sc = Scratch {
             res: f(e)?,
@@ -1253,7 +1253,7 @@ impl<'a> VkBonsai<'a> {
         scale: f32,
     ) -> Result<(), VkError> {
         let total = pos0 + t;
-        let base = nkv * (rpad / 64);
+        let base = nkv * (rpad / 128);
         // about 384 workgroups, each range at least 512 cells
         let ns = 384usize
             .div_ceil(base)
@@ -1290,7 +1290,7 @@ impl<'a> VkBonsai<'a> {
                 &pipes.coop,
                 &binds,
                 &words(0),
-                [nkv as u32, (rpad / 64) as u32, 1],
+                [nkv as u32, (rpad / 128) as u32, 1],
             );
         }
         let mut binds = vec![
@@ -1306,7 +1306,7 @@ impl<'a> VkBonsai<'a> {
             &pipes.coop_part,
             &binds,
             &words(split),
-            [nkv as u32, (rpad / 64) as u32, ns as u32],
+            [nkv as u32, (rpad / 128) as u32, ns as u32],
         )?;
         self.d(
             rec,
@@ -1778,7 +1778,7 @@ impl<'a> VkBonsai<'a> {
                     // single step the text would otherwise have taken (drafts must never change the output)
                     if t > SMALL_ROWS && hdim == 256 && nh % nkv == 0 {
                         let g = nh / nkv;
-                        let (r, rpad) = (t * g, (t * g).div_ceil(64) * 64);
+                        let (r, rpad) = (t * g, (t * g).div_ceil(128) * 128);
                         let pk = pc(&[nh as u32, nkv as u32, hdim as u32, t as u32, rpad as u32]);
                         self.d(
                             rec,

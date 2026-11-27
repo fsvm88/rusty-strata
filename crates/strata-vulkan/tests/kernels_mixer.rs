@@ -493,7 +493,7 @@ fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
     ] {
         let cells = pos0 + t;
         let r = t * g;
-        let rpad = r.div_ceil(64) * 64;
+        let rpad = r.div_ceil(128) * 128;
         let q = rng.vec(t * n_head * hd, 1.0);
         let k = rng.vec(cells * n_kv * hd, 1.0);
         let v = rng.vec(cells * n_kv * hd, 1.0);
@@ -539,7 +539,7 @@ fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
                     Bind::all(&bog),
                 ],
                 &pa,
-                [n_kv as u32, (rpad / 64) as u32, 1],
+                [n_kv as u32, (rpad / 128) as u32, 1],
             )
             .expect("attention");
         } else {
@@ -554,7 +554,7 @@ fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
                     Bind::all(&bml),
                 ],
                 &pa,
-                [n_kv as u32, (rpad / 64) as u32, ns as u32],
+                [n_kv as u32, (rpad / 128) as u32, ns as u32],
             )
             .expect("attention part");
             vk.barrier(&mut rec);

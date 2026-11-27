@@ -22,7 +22,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 
 // Causal GQA prompt attention on the matrix cores, head dimension 256 (ADR 0047): flash attention with an online softmax.
-// A workgroup (4 subgroups of 32 lanes) takes 64 query rows of one KV head (rows are (token, head-in-group) pairs, row r = t * G + g, so
+// A workgroup (8 subgroups of 32 lanes) takes 128 query rows of one KV head (rows are (token, head-in-group) pairs, row r = t * G + g, so
 // the K and V tiles it stages are shared by G heads and several tokens); each subgroup owns 16 of the rows and the whole output width.
 // Cells are visited in blocks of 32: K and V are staged as f16 in shared memory (the cache stays f32), S = Q K^T and O += P V run as 16x16x16
 // cooperative matrices with f32 accumulation, the softmax runs on the lanes, and the output accumulators are rescaled per row by
@@ -32,7 +32,7 @@
 // With PART (deep caches): the cells are split over gl_WorkGroupID.z ranges of pc.split cells, each workgroup writes its un-normalised
 // accumulator (pacc [z][n_kv][Rpad][256]) and its per-row (max, sum) (pml [z][n_kv][Rpad][2]); attention_coop_merge.comp combines them
 // into og. Without it one workgroup walks all the cells and writes og normalised.
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint pos0; uint T; uint R; uint Rpad; float scale; uint split; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { float16_t qg[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { KV4_T kc4[]; };
@@ -56,20 +56,19 @@ const uint HD = 256u;
 const uint KS = HD + 8u;                       // halves per staged cell row (padded)
 shared float16_t shK[32 * KS];
 shared float16_t shV[32 * KS];
-shared float shS[4][16 * 32];
-shared float16_t shP[4][16 * 32];
-shared float shA[4][16 * 16];
+shared float shS[8][16 * 32];
+shared float16_t shP[8][16 * 32];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
     const uint kvh = gl_WorkGroupID.x;
-    const uint r0 = gl_WorkGroupID.y * 64u;
+    const uint r0 = gl_WorkGroupID.y * 128u;
     const uint G = pc.n_head / pc.n_kv;
     const uint rowBase = r0 + sg * 16u;
     // the cells this workgroup must see: up to the last valid row's causal limit
-    const uint rLast = min(r0 + 63u, pc.R - 1u);
+    const uint rLast = min(r0 + 127u, pc.R - 1u);
     const uint ncellMax = pc.pos0 + rLast / G + 1u;
     // this lane's row of the softmax: lanes 2i and 2i+1 share row i
     const uint srow = lane >> 1u;
@@ -93,7 +92,7 @@ void main() {
 #endif
     for (uint cb = cLo; cb < cHi; cb += 32u) {
         // stage K and V (f32 -> f16): 32 cells x 64 vec4 each
-        for (uint idx = tid; idx < 32u * 64u; idx += 128u) {
+        for (uint idx = tid; idx < 32u * 64u; idx += 256u) {
             const uint cell = idx >> 6u;
             const uint d4 = idx & 63u;
             vec4 kv = vec4(0.0);
@@ -152,12 +151,15 @@ void main() {
         const float alpha = exp(m - mNew);
         l = l * alpha + sum;
         m = mNew;
+        // every lane has read its S values: the rescale tile reuses the S tile
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
         // the rescale tile: every column of row srow holds alpha
-        [[unroll]] for (uint c = 0u; c < 8u; ++c) { shA[sg][srow * 16u + half_ * 8u + c] = alpha; }
+        [[unroll]] for (uint c = 0u; c < 8u; ++c) { shS[sg][srow * 16u + half_ * 8u + c] = alpha; }
         subgroupMemoryBarrierShared();
         subgroupBarrier();
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> at;
-        coopMatLoad(at, shA[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(at, shS[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa0, pa1;
         coopMatLoad(pa0, shP[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(pa1, shP[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
@@ -185,11 +187,11 @@ void main() {
 #else
     // normalise by 1 / l and store
     const float inv = 1.0 / l;
-    [[unroll]] for (uint c = 0u; c < 8u; ++c) { shA[sg][srow * 16u + half_ * 8u + c] = inv; }
+    [[unroll]] for (uint c = 0u; c < 8u; ++c) { shS[sg][srow * 16u + half_ * 8u + c] = inv; }
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> it;
-    coopMatLoad(it, shA[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(it, shS[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
     [[unroll]] for (uint i = 0u; i < 16u; ++i) {
         acc[i] = acc[i] * it;
         coopMatStore(acc[i], og, qOff + i * 16u, HD, gl_CooperativeMatrixLayoutRowMajor);
