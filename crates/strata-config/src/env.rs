@@ -125,8 +125,8 @@ pub static REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         name: "STRATA_VK_QUEUE",
-        default: "unset: the first Vulkan queue family with compute (on AMD the graphics + compute ring)",
-        doc: "Set to `compute` to run the Vulkan engine on the device's dedicated compute-only queue family when it has one (AMD's async compute queues, which GPU monitors list under the compute command processor; HIP uses queues of that kind). Measured the same speed as the default on an RX 9070 XT (prefill 1,408 against 1,416 tok/s); it only changes which hardware queue carries the work and so what else shares it, such as the desktop compositor (ADR 0047).",
+        default: "unset: the device's dedicated compute-only queue family when it has one (AMD's async compute queues), else the first family with compute",
+        doc: "Set to `graphics` to run the Vulkan engine on the first queue family with compute (on AMD the graphics + compute ring) instead of the dedicated compute family. The default keeps our long dispatches off the graphics ring that the desktop compositor uses; GPU monitors list the compute family under the compute command processor, as for HIP. Measured the same speed on both on an RX 9070 XT (prefill 1,408 against 1,416 tok/s); desktop responsiveness under load was not measured (ADR 0047).",
     },
     EnvVar {
         name: "STRATA_QWEN35_WINDOW",

@@ -82,6 +82,11 @@ shared float qs[G * HD];
 // the chunk's probabilities by cell: queries 0..3 in prA, 4..5 in prB (two vec4 reads per cell in the V phase instead of six scalar ones)
 shared vec4 prA[256];
 shared vec4 prB[256];
+#ifdef KV_SC
+// the chunk's row scales, one global load per thread per chunk instead of one per lane per cell
+shared float kss[256];
+shared float vss[256];
+#endif
 shared float red[G * 256];
 shared float ssc[G * 256];
 void main() {
@@ -118,6 +123,14 @@ void main() {
     vec4 acc[G];
     for (uint g = 0u; g < G; ++g) { m[g] = -3.0e38; sum[g] = 0.0; acc[g] = vec4(0.0); }
     for (uint c0 = lo; c0 < hi; c0 += 256u) {
+#ifdef KV_SC
+        {
+            const bool in_range = c0 + i < hi;
+            kss[i] = in_range ? ks[(c0 + i) * pc.n_kv + kvh] : 0.0;
+            vss[i] = in_range ? vs[(c0 + i) * pc.n_kv + kvh] : 0.0;
+        }
+        barrier();
+#endif
         for (uint jj = 0u; jj < 32u; jj += UK) {
             // four cells per step: all four K rows are requested before the first is used
 #ifdef KV_KQ4
@@ -159,7 +172,7 @@ void main() {
                 for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
 #ifdef KV_SC
                 // the row's scale applies to the whole dot product
-                const float kscale = cell < hi ? ks[cell * pc.n_kv + kvh] : 0.0;
+                const float kscale = kss[cl];
                 for (uint g = 0u; g < G; ++g) { p[g] *= kscale; }
 #endif
                 if (lane == 0u) { for (uint g = 0u; g < G; ++g) { ssc[g * 256u + cl] = p[g]; } }
@@ -208,9 +221,9 @@ void main() {
 #ifdef KV_VQ4
                     const uint vw = vcw[(cell * pc.n_kv + kvh) * 32u + (d4 >> 1u)] >> ((d4 & 1u) * 16u);
                     v[u] = vec4(float(vw & 15u) - 8.0, float((vw >> 4u) & 15u) - 8.0, float((vw >> 8u) & 15u) - 8.0, float((vw >> 12u) & 15u) - 8.0)
-                         * vs[cell * pc.n_kv + kvh];
+                         * vss[j];
 #elif defined(KV_VI8)
-                    v[u] = vec4(vc4[(cell * kvs + kvh * HD) / 4u + d4]) * vs[cell * pc.n_kv + kvh];
+                    v[u] = vec4(vc4[(cell * kvs + kvh * HD) / 4u + d4]) * vss[j];
 #else
                     v[u] = vec4(vc4[(cell * kvs + kvh * HD) / 4u + d4]);
 #endif
