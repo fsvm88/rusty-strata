@@ -203,6 +203,9 @@ struct Pipes {
     conv: Pipeline,
     gates: Pipeline,
     gdn: Pipeline,
+    /// The q/k normalisation of a prompt chunk and the recurrence that reads it (`gdn` for windows and decode).
+    gdn_norm: Pipeline,
+    gdn_pre: Pipeline,
     head_gate: Pipeline,
     /// The merge of the split few-row attention's partials.
     attn_merge: Pipeline,
@@ -323,6 +326,8 @@ struct Scratch {
     beta: Buffer,
     conv_out: Buffer,
     gb: Buffer,
+    /// The normalised q and k rows of a prompt chunk (`gdn_norm`), `[T][n_k][2][128]`.
+    gdn_nrm: Buffer,
     o: Buffer,
     normed: Buffer,
     mixed: Buffer,
@@ -587,6 +592,8 @@ impl<'a> VkBonsai<'a> {
             conv: mk("delta_conv", 5, 16, None)?,
             gates: mk("delta_gates", 5, 8, None)?,
             gdn: mk("gdn", 5, 20, None)?,
+            gdn_norm: mk("gdn_norm", 2, 20, None)?,
+            gdn_pre: mk("gdn_pre", 5, 20, None)?,
             head_gate: mk("delta_head_gate", 4, 8, None)?,
             attn_merge: mk("attention_merge", 2, 16, None)?,
             q_pack: mk("q_pack", 2, 20, None)?,
@@ -759,6 +766,7 @@ impl<'a> VkBonsai<'a> {
             beta: f(nv)?,
             conv_out: f(cd)?,
             gb: f(2 * nv)?,
+            gdn_nrm: f(hp.linear.n_k_heads * 2 * 128)?,
             o: f(vd)?,
             normed: f(vd)?,
             mixed: f(e)?,
@@ -1860,25 +1868,50 @@ impl<'a> VkBonsai<'a> {
                         &pc(&[nv as u32, t as u32]),
                         [(nv * t).div_ceil(64) as u32, 1, 1],
                     )?;
-                    self.d(
-                        rec,
-                        &self.pipes.gdn,
-                        &[
-                            Bind::all(state),
-                            Bind::all(&sc.conv_out),
-                            Bind::all(&sc.gb),
-                            Bind::all(&sc.o),
-                            Bind::all(state_snap),
-                        ],
-                        &pc(&[
-                            hp.linear.n_k_heads as u32,
-                            nv as u32,
-                            t as u32,
-                            hp.eps.to_bits(),
-                            snap,
-                        ]),
-                        [nv as u32, 1, 1],
-                    )?;
+                    let gp = pc(&[
+                        hp.linear.n_k_heads as u32,
+                        nv as u32,
+                        t as u32,
+                        hp.eps.to_bits(),
+                        snap,
+                    ]);
+                    if snap == 0 && t > SMALL_ROWS && hp.linear.head_dim == 128 {
+                        // a prompt chunk: normalise q and k of every token in parallel, then the recurrence with one barrier per token
+                        self.d(
+                            rec,
+                            &self.pipes.gdn_norm,
+                            &[Bind::all(&sc.conv_out), Bind::all(&sc.gdn_nrm)],
+                            &gp,
+                            [hp.linear.n_k_heads as u32, t as u32, 1],
+                        )?;
+                        self.d(
+                            rec,
+                            &self.pipes.gdn_pre,
+                            &[
+                                Bind::all(state),
+                                Bind::all(&sc.gdn_nrm),
+                                Bind::all(&sc.conv_out),
+                                Bind::all(&sc.gb),
+                                Bind::all(&sc.o),
+                            ],
+                            &gp,
+                            [nv as u32, 1, 1],
+                        )?;
+                    } else {
+                        self.d(
+                            rec,
+                            &self.pipes.gdn,
+                            &[
+                                Bind::all(state),
+                                Bind::all(&sc.conv_out),
+                                Bind::all(&sc.gb),
+                                Bind::all(&sc.o),
+                                Bind::all(state_snap),
+                            ],
+                            &gp,
+                            [nv as u32, 1, 1],
+                        )?;
+                    }
                     self.d(
                         rec,
                         &self.pipes.head_gate,

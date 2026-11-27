@@ -1,0 +1,34 @@
+#version 450
+// The L2 normalisation of q and k for every token of a chunk, token-parallel (`gdn.comp` does it inside its token loop: nine barriers per
+// token on the serial chain). The arithmetic is gdn.comp's (a 128-lane halving tree, the same scalings), so the rows are bit-identical.
+// conv [T][q (n_k*128) | k (n_k*128) | v (n_v*128)]; nrm [T][n_k][2][128]: the scaled q row, then the scaled k row.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; uint snap; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufC { float conv[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufN { float nrm[]; };
+shared float red_q[128];
+shared float red_k[128];
+void main() {
+    const uint kh = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint j = gl_LocalInvocationID.x;
+    const uint kd = pc.n_k * 128u;
+    const uint cstride = 2u * kd + pc.n_v * 128u;
+    const uint cb = t * cstride;
+    const float n = 128.0;
+    const float tt = 1.0 / sqrt(n);
+    const float q_in = conv[cb + kh * 128u + j];
+    const float k_in = conv[cb + kd + kh * 128u + j];
+    red_q[j] = q_in * q_in;
+    red_k[j] = k_in * k_in;
+    barrier();
+    for (uint r = 64u; r > 0u; r >>= 1u) {
+        if (j < r) { red_q[j] = red_q[j] + red_q[j + r]; red_k[j] = red_k[j] + red_k[j + r]; }
+        barrier();
+    }
+    const float sq = 1.0 / sqrt(red_q[0] / n + pc.eps / n);
+    const float sk_ = 1.0 / sqrt(red_k[0] / n + pc.eps / n);
+    const uint ob = ((t * pc.n_k + kh) * 2u) * 128u;
+    nrm[ob + j] = ((q_in * sq) * tt) * (1.0 / sqrt(n));
+    nrm[ob + 128u + j] = (k_in * sk_) * tt;
+}

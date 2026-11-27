@@ -911,3 +911,59 @@ fn the_four_row_f32_matvec_equals_the_one_row_kernel() {
         );
     }
 }
+
+/// `gdn_norm` (the q/k L2 normalisation of every token of a chunk, in parallel) followed by `gdn_pre` (the recurrence reading the normalised
+/// rows, one barrier per token) is bit-identical to the sequential `gdn` kernel (outputs and final state), no rewind points.
+#[test]
+fn the_prenormalised_recurrence_equals_the_sequential_one() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(53);
+    let (nk, nv, eps) = (2usize, 4usize, 1e-6f32);
+    let cstride = 2 * nk * 128 + nv * 128;
+    for t in [1usize, 9, 70, 256] {
+        let conv = rng.vec(t * cstride, 1.0);
+        let gb: Vec<f32> = (0..t * 2 * nv)
+            .map(|i| {
+                if i % (2 * nv) < nv {
+                    -rng.unit().abs()
+                } else {
+                    0.5 + 0.5 * rng.unit()
+                }
+            })
+            .collect();
+        let s0 = rng.vec(nv * 128 * 128, 0.1);
+        let (s1, s2) = (buf(&vk, &s0), buf(&vk, &s0));
+        let (bc, bg) = (buf(&vk, &conv), buf(&vk, &gb));
+        let (o1, o2) = (
+            buf(&vk, &vec![0.0; t * nv * 128]),
+            buf(&vk, &vec![0.0; t * nv * 128]),
+        );
+        let snap = buf(&vk, &[0.0]);
+        let nrm = buf(&vk, &vec![0.0; t * nk * 2 * 128]);
+        let bufs = [&s1, &bc, &bg, &o1, &snap, &s2, &o2, &nrm];
+        let push = pc(&[nk as u32, nv as u32, t as u32, eps.to_bits(), 0]);
+        let Some(seq) = run_seq(
+            &vk,
+            &bufs,
+            &[("gdn", &[0, 1, 2, 3, 4], push.clone(), [nv as u32, 1, 1])],
+            &[0, 3],
+        ) else {
+            return;
+        };
+        let Some(pre) = run_seq(
+            &vk,
+            &bufs,
+            &[
+                ("gdn_norm", &[1, 7], push.clone(), [nk as u32, t as u32, 1]),
+                ("gdn_pre", &[5, 7, 1, 2, 6], push, [nv as u32, 1, 1]),
+            ],
+            &[5, 6],
+        ) else {
+            return;
+        };
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        assert!(same(&seq[1], &pre[1]), "t {t}: outputs differ");
+        assert!(same(&seq[0], &pre[0]), "t {t}: final state differs");
+        eprintln!("recurrence t {t}: bit-identical");
+    }
+}
