@@ -146,7 +146,11 @@ fn py_repr_at(value: &Value, depth: usize, budget: &mut usize) -> String {
     }
 }
 
-fn py_formatter(out: &mut minijinja::Output, state: &State, value: &Value) -> Result<(), Error> {
+fn py_formatter(
+    out: &mut minijinja::Output,
+    state: &mut State,
+    value: &Value,
+) -> Result<(), Error> {
     // `Iterable` too: a lazy concat (`l + [x]`) is not a `Seq`, and falling through to minijinja's `Display` recursed
     // through a self-referential value with no depth bound (a stack overflow, i.e. an abort, not a template error)
     if matches!(
@@ -365,7 +369,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// `from_json`: parses a JSON string (the template's `arguments` given as text).
 fn from_json(text: String) -> Result<Value, Error> {
     serde_json::from_str::<serde_json::Value>(&text)
-        .map(Value::from_serialize)
+        .map(|v| Value::from(minijinja::value::Serde(v)))
         .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("from_json: {e}")))
 }
 
@@ -534,9 +538,16 @@ impl ChatTemplate {
         env.add_test("iterable", |v: Value| -> bool {
             !v.is_none() && v.try_iter().is_ok()
         });
-        env.set_trim_blocks(true);
-        env.set_lstrip_blocks(true);
-        env.set_keep_trailing_newline(false);
+        let mut syntax = minijinja::syntax::SyntaxConfig::builder();
+        syntax
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .keep_trailing_newline(false);
+        env.set_syntax(
+            syntax
+                .build()
+                .map_err(|e| TemplateError::Compile(e.to_string()))?,
+        );
         env.set_undefined_behavior(UndefinedBehavior::Lenient);
         env.set_auto_escape_callback(|_| AutoEscape::None);
         env.set_fuel(Some(FUEL));
@@ -603,7 +614,8 @@ impl ChatTemplate {
         // A capped writer: minijinja's fuel bounds VM instructions, not bytes (a single `'x' * 100000000` would OOM
         // before `render` returned). The writer's error becomes a normal render error.
         let mut out = CappedOutput::default();
-        if let Err(e) = tmpl.render_captured_to(Value::from_serialize(ctx), &mut out) {
+        if let Err(e) = tmpl.render_captured_to(Value::from(minijinja::value::Serde(ctx)), &mut out)
+        {
             // minijinja wraps a writer error as a bare "failed to write output"; name the real reason
             if out.overflowed {
                 return Err(TemplateError::Render(format!(
