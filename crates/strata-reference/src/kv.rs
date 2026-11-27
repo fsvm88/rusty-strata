@@ -258,6 +258,15 @@ impl KvStore {
         out
     }
 
+    /// As [`Self::to_f32`], borrowing the values of an f32 store instead of copying them (a session's KV is gigabytes at depth).
+    #[must_use]
+    pub fn as_f32(&self) -> std::borrow::Cow<'_, [f32]> {
+        match self {
+            Self::F32(v) => std::borrow::Cow::Borrowed(v),
+            _ => std::borrow::Cow::Owned(self.to_f32()),
+        }
+    }
+
     /// Builds a store of `format` from f32 values.
     #[must_use]
     pub fn from_f32(format: KvFormat, x: &[f32], row_len: usize) -> Self {
@@ -272,5 +281,25 @@ impl KvStore {
         let mut s = Self::new_values(format);
         s.push(x, row_len);
         s
+    }
+}
+
+#[cfg(test)]
+mod as_f32_tests {
+    use super::{KvFormat, KvStore};
+    use std::borrow::Cow;
+
+    #[test]
+    fn as_f32_borrows_an_f32_store_and_converts_the_others() {
+        let x: Vec<f32> = (0..64).map(|i| i as f32 * 0.25 - 3.0).collect();
+        let f32s = KvStore::from_f32(KvFormat::F32, &x, 8);
+        assert!(matches!(f32s.as_f32(), Cow::Borrowed(_)));
+        assert_eq!(&*f32s.as_f32(), &x[..]);
+        for f in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4] {
+            let s = KvStore::from_f32(f, &x, 8);
+            let c = s.as_f32();
+            assert!(matches!(c, Cow::Owned(_)));
+            assert_eq!(&*c, &s.to_f32()[..]);
+        }
     }
 }

@@ -42,6 +42,45 @@ const COOP_SPLITS_MAX: usize = 8;
 const QUANT_ROWS: usize = 16;
 
 /// int8 cells and their per-row scales back to f32 values.
+/// `x` as little-endian f32 bytes: in parallel above a few MB (a restored session's KV is gigabytes at depth; an element-wise
+/// `flat_map().collect()` ran at about 1 GB/s).
+fn f32_le_bytes(x: &[f32]) -> Vec<u8> {
+    const CHUNK: usize = 1 << 18;
+    let mut out = vec![0u8; 4 * x.len()];
+    let fill = |d: &mut [u8], s: &[f32]| {
+        for (b, v) in d.chunks_exact_mut(4).zip(s) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    if x.len() < 2 * CHUNK {
+        fill(&mut out, x);
+    } else {
+        out.par_chunks_mut(4 * CHUNK)
+            .zip(x.par_chunks(CHUNK))
+            .for_each(|(d, s)| fill(d, s));
+    }
+    out
+}
+
+/// `x` as little-endian f16 bytes (round to nearest even, as the CPU engine's f16 cache), parallel like [`f32_le_bytes`].
+fn f16_le_bytes(x: &[f32]) -> Vec<u8> {
+    const CHUNK: usize = 1 << 18;
+    let mut out = vec![0u8; 2 * x.len()];
+    let fill = |d: &mut [u8], s: &[f32]| {
+        for (b, v) in d.chunks_exact_mut(2).zip(s) {
+            b.copy_from_slice(&strata_gguf::f32_to_f16(*v).to_le_bytes());
+        }
+    };
+    if x.len() < 2 * CHUNK {
+        fill(&mut out, x);
+    } else {
+        out.par_chunks_mut(2 * CHUNK)
+            .zip(x.par_chunks(CHUNK))
+            .for_each(|(d, s)| fill(d, s));
+    }
+    out
+}
+
 fn dequant_i8(q: &[u8], scales: &[f32], row: usize) -> Vec<f32> {
     use rayon::prelude::*;
     let mut out = vec![0f32; q.len()];
@@ -961,8 +1000,8 @@ impl<'a> VkBonsai<'a> {
                     };
                     LayerState::Attn(KvCache {
                         format: KvFormat::F32,
-                        k: KvStore::from_f32(KvFormat::F32, &k, width),
-                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                        k: KvStore::F32(k),
+                        v: KvStore::F32(v),
                         index: Default::default(),
                     })
                 }
@@ -1051,8 +1090,7 @@ impl<'a> VkBonsai<'a> {
             if x.is_empty() {
                 return Ok(());
             }
-            let raw: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
-            self.vk.upload(b, &raw)
+            self.vk.upload(b, &f32_le_bytes(x))
         };
         let upkv = |b: &Buffer, x: &[f32]| -> Result<(), VkError> {
             if self.kv == KvKind::F32 {
@@ -1061,11 +1099,7 @@ impl<'a> VkBonsai<'a> {
             if x.is_empty() {
                 return Ok(());
             }
-            let raw: Vec<u8> = x
-                .iter()
-                .flat_map(|v| strata_gguf::f32_to_f16(*v).to_le_bytes())
-                .collect();
-            self.vk.upload(b, &raw)
+            self.vk.upload(b, &f16_le_bytes(x))
         };
         for (l, ls) in self.layers.iter().zip(&st.layers) {
             match (&l.mixer, ls) {
@@ -1079,7 +1113,7 @@ impl<'a> VkBonsai<'a> {
                     up(state, &s.s)?;
                 }
                 (Mixer::Attn { kc, vc, ks, vs, .. }, LayerState::Attn(c)) => {
-                    let (k, v) = (c.k.to_f32(), c.v.to_f32());
+                    let (k, v) = (c.k.as_f32(), c.v.as_f32());
                     if k.len() != st.pos as usize * width || v.len() != k.len() {
                         return Err(err("an attention layer's KV is not the state's position"));
                     }

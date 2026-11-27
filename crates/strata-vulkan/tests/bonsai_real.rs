@@ -430,10 +430,10 @@ fn the_state_readback_time() {
         t.elapsed().as_secs_f64() * 1e3,
         st.pos
     );
+    // one id per cached position (the decode steps above added some)
+    let ids: Vec<u32> = (0..eng.positions() as u32).collect();
     let t = Instant::now();
-    let b = eng
-        .slot_bytes(&toks, &vec![0.0; eng.vocab()])
-        .expect("slot");
+    let b = eng.slot_bytes(&ids, &vec![0.0; eng.vocab()]).expect("slot");
     eprintln!(
         "slot_bytes: {:.1} ms, {} MB",
         t.elapsed().as_secs_f64() * 1e3,
@@ -519,15 +519,19 @@ fn the_deep_prefill_rate() {
         t.elapsed().as_secs_f64()
     );
     drop(st);
+    // one id per cached position (the decode steps above added some)
+    let ids: Vec<u32> = (0..eng.positions() as u32).collect();
     let t = Instant::now();
-    let b = eng
-        .slot_bytes(&toks, &vec![0.0; eng.vocab()])
-        .expect("slot");
+    let b = eng.slot_bytes(&ids, &vec![0.0; eng.vocab()]).expect("slot");
     eprintln!(
         "slot_bytes at depth: {:.2} s, {} MB",
         t.elapsed().as_secs_f64(),
         b.len() >> 20
     );
+    // the restore of a saved session (a follow-up request that reuses it)
+    let t = Instant::now();
+    eng.load_slot(&b).expect("load_slot");
+    eprintln!("load_slot at depth: {:.2} s", t.elapsed().as_secs_f64());
 }
 
 #[test]

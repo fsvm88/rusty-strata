@@ -88,10 +88,27 @@ impl W {
     fn u32(&mut self, v: u32) {
         self.0.extend(v.to_le_bytes());
     }
+    /// A length-prefixed f32 array. A session's KV cache is gigabytes at depth, so large arrays convert in parallel into space
+    /// reserved once (an element-by-element `extend` ran at about 1 GB/s).
     fn f32s(&mut self, v: &[f32]) {
+        use rayon::prelude::*;
+        /// Elements per parallel task.
+        const CHUNK: usize = 1 << 18;
         self.u32(v.len() as u32);
-        for x in v {
-            self.0.extend(x.to_le_bytes());
+        let at = self.0.len();
+        self.0.resize(at + 4 * v.len(), 0);
+        let dst = &mut self.0[at..];
+        let fill = |d: &mut [u8], s: &[f32]| {
+            for (b, x) in d.chunks_exact_mut(4).zip(s) {
+                b.copy_from_slice(&x.to_le_bytes());
+            }
+        };
+        if v.len() < 2 * CHUNK {
+            fill(dst, v);
+        } else {
+            dst.par_chunks_mut(4 * CHUNK)
+                .zip(v.par_chunks(CHUNK))
+                .for_each(|(d, s)| fill(d, s));
         }
     }
 }
@@ -118,21 +135,45 @@ impl R<'_> {
         Ok(self.take(1)?[0])
     }
     fn f32s(&mut self) -> Result<Vec<f32>, SlotError> {
+        use rayon::prelude::*;
+        /// Elements per parallel task.
+        const CHUNK: usize = 1 << 18;
         let n = self.u32()? as usize;
         let raw = self.take(
             n.checked_mul(4)
                 .ok_or_else(|| SlotError::Damaged("length".into()))?,
         )?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect())
+        // a restored session's KV is gigabytes at depth: convert in parallel, into zeroed pages that the worker threads touch
+        let mut out = vec![0f32; n];
+        let fill = |d: &mut [f32], s: &[u8]| {
+            for (o, c) in d.iter_mut().zip(s.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*c);
+            }
+        };
+        if n < 2 * CHUNK {
+            fill(&mut out, raw);
+        } else {
+            out.par_chunks_mut(CHUNK)
+                .zip(raw.par_chunks(4 * CHUNK))
+                .for_each(|(d, s)| fill(d, s));
+        }
+        Ok(out)
     }
 }
 
 fn layers_to(w: &mut W, layers: &[LayerState]) {
+    // reserve the body once: growing a multi-gigabyte buffer by doubling copies it several times
+    let hint: usize = layers
+        .iter()
+        .map(|l| match l {
+            LayerState::Linear(s) => 4 * (s.conv.len() + s.s.len()) + 16,
+            LayerState::Attn(k) => {
+                4 * (k.k.len() + k.v.len() + k.index.raw.len() + k.index.pooled.len()) + 32
+            }
+            _ => 0,
+        })
+        .sum();
+    w.0.reserve(hint + 64);
     w.u32(layers.len() as u32);
     for l in layers {
         match l {
@@ -151,8 +192,8 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
                     KvFormat::K8V4 => 4,
                 });
                 // always stored as f32: lossless for every format, and the file does not depend on the layout
-                w.f32s(&k.k.to_f32());
-                w.f32s(&k.v.to_f32());
+                w.f32s(&k.k.as_f32());
+                w.f32s(&k.v.as_f32());
                 w.u32(k.index.dim as u32);
                 w.u32(k.index.ratio as u32);
                 w.f32s(&k.index.raw);
@@ -1049,5 +1090,57 @@ impl Slot {
 impl From<SlotError> for ModelError {
     fn from(e: SlotError) -> Self {
         Self::Unsupported(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{R, W};
+
+    /// The byte layout `f32s` has always written: a u32 count, then each value little-endian.
+    fn naive(v: &[f32]) -> Vec<u8> {
+        let mut out = (v.len() as u32).to_le_bytes().to_vec();
+        for x in v {
+            out.extend(x.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn f32s_writes_the_same_bytes_serially_and_in_parallel() {
+        // empty, tiny, just under and over the parallel threshold (2 chunks of 2^18), and a length that is not a chunk multiple
+        for n in [
+            0usize,
+            1,
+            7,
+            (1 << 19) - 1,
+            1 << 19,
+            (1 << 19) + 12_345,
+            3 << 18,
+        ] {
+            let v: Vec<f32> = (0..n)
+                .map(|i| f32::from_bits((i as u32).wrapping_mul(2_654_435_761)))
+                .collect();
+            let mut w = W(vec![9, 8, 7]);
+            w.f32s(&v);
+            w.f32s(&v[..n / 2]);
+            let mut want = vec![9u8, 8, 7];
+            want.extend(naive(&v));
+            want.extend(naive(&v[..n / 2]));
+            assert!(w.0 == want, "n = {n}");
+            // and back: the reader returns the same values bit for bit (a NaN payload included)
+            let mut r = R(&w.0[3..]);
+            let a = r.f32s().unwrap();
+            let b = r.f32s().unwrap();
+            assert!(a.len() == n && b.len() == n / 2, "n = {n}");
+            assert!(
+                a.iter().zip(&v).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "n = {n}"
+            );
+            assert!(
+                b.iter().zip(&v).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "n = {n}"
+            );
+        }
     }
 }
