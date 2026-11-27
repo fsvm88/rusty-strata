@@ -2153,8 +2153,16 @@ impl HipQwen35<'_> {
             match &layer.mixer {
                 Mixer35::Attn(a) => {
                     mv(&a.q, qe, &c.qfull)?;
-                    mv(&a.k, qe, &c.kraw)?;
-                    mv(&a.v, qe, &c.vraw)?;
+                    match qe {
+                        // k and v on the lane: one launch for a decode row
+                        Some(q) => {
+                            a.k.matvec_pre_pair(&a.v, hip, q, (&c.kraw, &c.vraw), n, q128)?
+                        }
+                        None => {
+                            mv(&a.k, qe, &c.kraw)?;
+                            mv(&a.v, qe, &c.vraw)?;
+                        }
+                    }
                     hip.split_qgate_rows(&c.qfull, &c.q, &c.gate_a, hp.n_head, hd, n)?;
                     hip.qk_norm_rope_rows(
                         &c.q,
@@ -2229,8 +2237,17 @@ impl HipQwen35<'_> {
                     }
                 }
                 Mixer35::Linear(l) => {
-                    mv(&l.qkv, qe, &c.qkv)?;
-                    mv(&l.gate, qe, &c.z)?;
+                    match qe {
+                        // the two projections of the normed row, one launch for a decode row
+                        Some(q) => {
+                            l.qkv
+                                .matvec_pre_pair(&l.gate, hip, q, (&c.qkv, &c.z), n, q128)?
+                        }
+                        None => {
+                            mv(&l.qkv, qe, &c.qkv)?;
+                            mv(&l.gate, qe, &c.z)?;
+                        }
+                    }
                     // the two gate matrices are float kinds that always read the raw normed row
                     l.beta.matvec_rows(hip, None, &c.cur, q8a, &c.beta_raw, n)?;
                     l.alpha

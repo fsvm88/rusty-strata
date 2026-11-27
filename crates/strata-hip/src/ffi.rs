@@ -67,6 +67,7 @@ unsafe extern "C" {
         y2: *mut f32,
         n_in: c_int,
         n_out: c_int,
+        n_out2: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_silu_scale_q81(

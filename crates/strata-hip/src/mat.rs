@@ -1309,7 +1309,7 @@ impl Mat {
     }
 
     /// [`Self::matvec_pre`] of `self` into `y` and of `other` into `y_other`, both on the same quantised input. One decode row
-    /// of two Ternary Bonsai matrices (Q2_0 or PQ2_0) of one shape runs as one launch (the PAIR mode of the one-column kernel:
+    /// of two Ternary Bonsai matrices (Q2_0 or PQ2_0) of one kind and input width (their rows may differ) runs as one launch (the PAIR mode of the one-column kernel:
     /// each output is its own single launch's, bit for bit); anything else is two [`Self::matvec_pre`] calls.
     ///
     /// # Errors
@@ -1328,7 +1328,6 @@ impl Mat {
             && matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Q2_0)
             && self.kind == other.kind
             && self.cols == other.cols
-            && self.rows == other.rows
             && self.has_plain()
             && other.has_plain()
             && Hip::pair_launch_enabled();
@@ -1339,7 +1338,7 @@ impl Mat {
                 xq,
                 (y, y_other),
                 self.cols,
-                self.rows,
+                (self.rows, other.rows),
             );
         }
         self.matvec_pre(hip, xq, y, ncols, q128)?;
@@ -1581,7 +1580,7 @@ impl Mat {
             xq,
             (y, y_other),
             self.cols,
-            self.rows,
+            (self.rows, self.rows),
         )
     }
 

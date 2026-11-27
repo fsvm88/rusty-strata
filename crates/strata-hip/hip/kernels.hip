@@ -5793,11 +5793,11 @@ int strata_hip_mmvq_pre(int ty, const void* weights, const void* xq, float* y, i
 // Two Q8_0 matrices of one shape on one quantised row in one launch (the shared expert's gate and up): each output equals
 // `strata_hip_mmvq_pre` on its own matrix, bit for bit (the multi-column kernel's exact layout with one column).
 int strata_hip_mmvq_pair_pre(int ty, const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in, int n_out,
-                             void* stream) {
+                             int n_out2, void* stream) {
     STRATA_REQUIRE(w1 != nullptr && w2 != nullptr && xq != nullptr && y1 != nullptr && y2 != nullptr && stream != nullptr, val::kNull);
-    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out), val::kPositive);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && n_out2 >= 0, val::kPositive);
     try {
-        if (!strata::kernels::native_mmvq_pair(ty, w1, w2, xq, y1, y2, n_in, n_out, 1, reinterpret_cast<hipStream_t>(stream))) {
+        if (!strata::kernels::native_mmvq_pair(ty, w1, w2, xq, y1, y2, n_in, n_out, n_out2, 1, reinterpret_cast<hipStream_t>(stream))) {
             return val::kKind;
         }
     } catch (...) {

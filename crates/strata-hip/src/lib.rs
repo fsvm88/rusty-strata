@@ -3557,7 +3557,7 @@ impl Hip {
         xq: &Buffer,
         (y1, y2): (&Buffer, &Buffer),
         n_in: usize,
-        n_out: usize,
+        (n_out, n_out2): (usize, usize),
     ) -> Result<(), HipError> {
         if !matches!(kind, GgmlType::Q8_0 | GgmlType::Q2_0 | GgmlType::Pq2_0) {
             return Err(HipError::Invalid(format!(
@@ -3568,12 +3568,16 @@ impl Hip {
         let w_need = row
             .checked_mul(n_out)
             .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
+        let w2_need = row
+            .checked_mul(n_out2)
+            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
         if (kind == GgmlType::Q8_0 && n_in < 1024)
             || w1.bytes < w_need
-            || w2.bytes < w_need
+            || w2.bytes < w2_need
             || xq.bytes < Self::q8_1_bytes(n_in, 1)
             || !crate::f32_fits(0, n_out, y1.bytes)
-            || !crate::f32_fits(0, n_out, y2.bytes)
+            || !crate::f32_fits(0, n_out2, y2.bytes)
+            || (kind == GgmlType::Q8_0 && n_out2 != n_out)
         {
             return Err(HipError::Invalid(format!(
                 "mmvq_pair_pre: a buffer is too small or n_in {n_in} is under 1024 for {n_out} rows"
@@ -3592,6 +3596,7 @@ impl Hip {
                 y2.ptr.cast::<f32>(),
                 i32::try_from(n_in).map_err(|_| HipError::Invalid("n_in".into()))?,
                 i32::try_from(n_out).map_err(|_| HipError::Invalid("n_out".into()))?,
+                i32::try_from(n_out2).map_err(|_| HipError::Invalid("n_out2".into()))?,
                 self.stream,
             )
         })
@@ -5848,8 +5853,15 @@ mod tests {
                 .unwrap();
             hip.mmvq_pre(GgmlType::Q8_0, &bb, 0, &q, &s2, n_in, n_out)
                 .unwrap();
-            hip.mmvq_pair_pre(GgmlType::Q8_0, (&ba, &bb), &q, (&p1, &p2), n_in, n_out)
-                .unwrap();
+            hip.mmvq_pair_pre(
+                GgmlType::Q8_0,
+                (&ba, &bb),
+                &q,
+                (&p1, &p2),
+                n_in,
+                (n_out, n_out),
+            )
+            .unwrap();
             hip.sync().unwrap();
             for (a, b) in [(&s1, &p1), (&s2, &p2)] {
                 assert_eq!(
@@ -5870,14 +5882,21 @@ mod tests {
             (seed >> 16) as u8
         };
         // PQ2_0: a half scale and 32 bytes of 2-bit codes per 128 values; Q2_0: a half scale and 16 bytes per 64 values.
-        // n_out 67 is odd (not divisible by the rows per workgroup: the call runs the two matrices singly).
+        // n_out 67 and 66 + 11 are not divisible by the rows per workgroup: the call runs the two matrices singly; the other
+        // shapes pair two matrices with different row counts (qkv with z).
         for &(kind, group, bytes) in &[
             (GgmlType::Pq2_0, 128usize, 34usize),
             (GgmlType::Q2_0, 64, 18),
         ] {
-            for &(n_in, n_out) in &[(1024usize, 64usize), (5120, 640), (2560, 96), (1280, 67)] {
-                let blocks = n_in / group * n_out;
-                let mk_w = |next: &mut dyn FnMut() -> u8| -> Vec<u8> {
+            for &(n_in, n_out, n_out2) in &[
+                (1024usize, 64usize, 64usize),
+                (5120, 640, 384),
+                (2560, 96, 160),
+                (1280, 67, 67),
+                (1280, 66, 11),
+            ] {
+                let mk_w = |next: &mut dyn FnMut() -> u8, rows: usize| -> Vec<u8> {
+                    let blocks = n_in / group * rows;
                     let mut w = Vec::with_capacity(blocks * bytes);
                     for _ in 0..blocks {
                         let d = (u16::from(next() & 0x3b) << 8) | u16::from(next());
@@ -5888,7 +5907,7 @@ mod tests {
                     }
                     w
                 };
-                let (wa, wb) = (mk_w(&mut next), mk_w(&mut next));
+                let (wa, wb) = (mk_w(&mut next, n_out), mk_w(&mut next, n_out2));
                 let (ba, bb) = (hip.buffer(&wa).unwrap(), hip.buffer(&wb).unwrap());
                 let x: Vec<f32> = (0..n_in)
                     .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
@@ -5896,20 +5915,20 @@ mod tests {
                 let xb = f32_buffer_of(&hip, &x).unwrap();
                 let q = hip.alloc(Hip::q8_1_bytes(n_in, 1)).unwrap();
                 hip.quantize_q8_1_native(&xb, &q, n_in).unwrap();
-                let mk = || f32_buffer(&hip, n_out).unwrap();
-                let (s1, s2, p1, p2) = (mk(), mk(), mk(), mk());
+                let mk = |n: usize| f32_buffer(&hip, n).unwrap();
+                let (s1, s2, p1, p2) = (mk(n_out), mk(n_out2), mk(n_out), mk(n_out2));
                 hip.mmvq_pre(kind, &ba, 0, &q, &s1, n_in, n_out).unwrap();
-                hip.mmvq_pre(kind, &bb, 0, &q, &s2, n_in, n_out).unwrap();
-                hip.mmvq_pair_pre(kind, (&ba, &bb), &q, (&p1, &p2), n_in, n_out)
+                hip.mmvq_pre(kind, &bb, 0, &q, &s2, n_in, n_out2).unwrap();
+                hip.mmvq_pair_pre(kind, (&ba, &bb), &q, (&p1, &p2), n_in, (n_out, n_out2))
                     .unwrap();
                 hip.sync().unwrap();
-                for (a, b) in [(&s1, &p1), (&s2, &p2)] {
+                for (a, b, n) in [(&s1, &p1, n_out), (&s2, &p2, n_out2)] {
                     let (single, pair) = (
-                        hip.download(a, n_out * 4).unwrap(),
-                        hip.download(b, n_out * 4).unwrap(),
+                        hip.download(a, n * 4).unwrap(),
+                        hip.download(b, n * 4).unwrap(),
                     );
                     assert!(single.iter().any(|&v| v != 0), "{kind:?} all zero");
-                    assert_eq!(single, pair, "{kind:?} n_in {n_in} n_out {n_out}");
+                    assert_eq!(single, pair, "{kind:?} n_in {n_in} rows {n_out}+{n_out2}");
                 }
             }
         }
