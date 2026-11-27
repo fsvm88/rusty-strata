@@ -11,7 +11,9 @@
 use rayon::prelude::*;
 use strata_gguf::{GgmlType, GgufSet};
 
-use super::{Bind, Buffer, HostBuffer, VkBonsai, VkError, err, f32_tensor, pc, rope_pairs};
+use super::{
+    Bind, Buffer, HostBuffer, KvKind, KvView, VkBonsai, VkError, err, f32_tensor, pc, rope_pairs,
+};
 use crate::Pipeline;
 
 /// Draft rows per forward call (scratch size).
@@ -174,7 +176,8 @@ impl VkBonsai<'_> {
             Ok(b)
         };
         let f = |n: usize| vk.buffer(4 * n as u64);
-        let kvb: u64 = if self.kv_f16 { 2 } else { 4 };
+        // the head's own cache is f32, or f16 when the main cache is f16 or int8 (the head kernels follow, `Pipes::head`)
+        let kvb: u64 = if self.kv == KvKind::F32 { 4 } else { 2 };
         let g = nh / nkv;
         let rpad = (R * g).div_ceil(64) * 64;
         let m = Mtp {
@@ -430,14 +433,14 @@ impl VkBonsai<'_> {
         )?;
         self.d(
             &mut rec,
-            &self.pipes.rope_k,
+            &self.pipes.head.rope_k,
             &[Bind::all(&m.kn), Bind::all(m.cs.buffer()), Bind::all(&m.kc)],
             &rp(nkv, kvdim, cell0),
             [(n * kvdim).div_ceil(64) as u32, 1, 1],
         )?;
         self.d(
             &mut rec,
-            &self.pipes.copy_rows,
+            &self.pipes.head.copy_rows,
             &[Bind::all(&m.vraw), Bind::all(&m.vc)],
             &pc(&[(n * kvdim) as u32, kvdim as u32, cell0 as u32]),
             [(n * kvdim).div_ceil(256) as u32, 1, 1],
@@ -456,7 +459,7 @@ impl VkBonsai<'_> {
             )?;
             self.attn_coop_rows(
                 &mut rec,
-                (&m.qg, &m.kc, &m.vc, &m.og),
+                (&m.qg, KvView::plain(&m.kc, &m.vc, true), &m.og),
                 (nh, nkv),
                 (cell0, n, r, rpad),
                 scale,
@@ -471,7 +474,7 @@ impl VkBonsai<'_> {
         } else {
             self.attn_rows(
                 &mut rec,
-                (&m.qrot, &m.kc, &m.vc, &m.att),
+                (&m.qrot, KvView::plain(&m.kc, &m.vc, true), &m.att),
                 (nh, nkv, hd),
                 cell0,
                 scale,

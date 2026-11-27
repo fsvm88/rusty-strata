@@ -1,4 +1,10 @@
-#ifdef KV_F16
+#ifdef KV_I8
+// int8 cells with one f32 scale per (cell, KV head) row, bindings 4 (K scales) and 5 (V scales)
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#define KV_T int8_t
+#define KV4_T i8vec4
+#elif defined(KV_F16)
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_EXT_shader_16bit_storage : enable
 #define KV_T float16_t
@@ -28,6 +34,10 @@ layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { KV4_T kc4[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufV { KV_T vc[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufP { float part[]; };
+#ifdef KV_I8
+layout(set = 0, binding = 4, std430) readonly buffer BufKS { float ks[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufVS { float vs[]; };
+#endif
 shared float qs[G * HD];
 shared float pr[G * 256];
 shared float red[G * 256];
@@ -78,6 +88,11 @@ void main() {
                 }
             }
             for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
+#ifdef KV_I8
+            // the row's scale applies to the whole dot product
+            const float kscale = cell < hi ? ks[cell * pc.n_kv + kvh] : 0.0;
+            for (uint g = 0u; g < G; ++g) { p[g] *= kscale; }
+#endif
             if (lane == 0u) { for (uint g = 0u; g < G; ++g) { ssc[g * 256u + cl] = p[g]; } }
         }
         barrier();
@@ -110,7 +125,11 @@ void main() {
         }
         const uint n = min(256u, hi - c0);
         for (uint j = 0u; j < n; ++j) {
+#ifdef KV_I8
+            const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]) * vs[(c0 + j) * pc.n_kv + kvh];
+#else
             const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]);
+#endif
             for (uint g = 0u; g < G; ++g) { acc[g] += pr[g * 256u + j] * v; }
         }
         for (uint g = 0u; g < G; ++g) { m[g] = mn[g]; }

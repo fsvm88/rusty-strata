@@ -41,6 +41,33 @@ const COOP_SPLITS_MAX: usize = 8;
 /// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's 16.
 const QUANT_ROWS: usize = 16;
 
+/// int8 cells and their per-row scales back to f32 values.
+fn dequant_i8(q: &[u8], scales: &[f32], row: usize) -> Vec<f32> {
+    q.iter()
+        .enumerate()
+        .map(|(i, &b)| f32::from(b as i8) * scales[i / row])
+        .collect()
+}
+
+/// f32 rows to int8 cells and per-row scales: the reference engine's `KvStore::Int8` rule (scale = max|x| / 127, a non-finite row gets a
+/// NaN scale).
+fn quant_i8(x: &[f32], row: usize) -> (Vec<u8>, Vec<f32>) {
+    let mut q = Vec::with_capacity(x.len());
+    let mut scales = Vec::with_capacity(x.len() / row.max(1));
+    for r in x.chunks(row) {
+        let finite = r.iter().all(|f| f.is_finite());
+        let max = r.iter().fold(0f32, |m, &f| m.max(f.abs()));
+        let scale = if finite { max / 127.0 } else { f32::NAN };
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        scales.push(scale);
+        q.extend(
+            r.iter()
+                .map(|&f| (f * inv).round().clamp(-127.0, 127.0) as i8 as u8),
+        );
+    }
+    (q, scales)
+}
+
 fn err(s: impl Into<String>) -> VkError {
     VkError(s.into())
 }
@@ -95,6 +122,9 @@ enum Mixer {
         k_norm: Buffer,
         kc: Buffer,
         vc: Buffer,
+        /// The per-row scales of an int8 cache (a stub otherwise).
+        ks: Buffer,
+        vs: Buffer,
     },
 }
 
@@ -119,26 +149,77 @@ struct Pipes {
     add: Pipeline,
     silu_mul: Pipeline,
     rope: Pipeline,
-    /// The rope that writes the K cache (f32 or f16 cells).
-    rope_k: Pipeline,
     split: Pipeline,
     sgate: Pipeline,
     conv: Pipeline,
     gates: Pipeline,
     gdn: Pipeline,
     head_gate: Pipeline,
-    attn: Pipeline,
-    /// Split-KV attention for the few-row chunks (a decode token or a window) and the merge of its splits.
-    attn_split: Pipeline,
+    /// The merge of the split few-row attention's partials.
     attn_merge: Pipeline,
     q_pack: Pipeline,
-    attn_coop: Pipeline,
-    /// The same attention over a range of cells per workgroup (deep caches), and the merge of those partials.
-    attn_coop_part: Pipeline,
     attn_coop_merge: Pipeline,
     attn_unpack: Pipeline,
     mv32: Pipeline,
+    /// Quantises a chunk's K or V rows into an int8 cache.
+    kv_store: Pipeline,
+    /// The kernels that write and read the main model's KV cache, and the MTP head's (which is f16 when the main cache is int8).
+    kv: AttnPipes,
+    head: AttnPipes,
+}
+
+/// How the KV cells are stored on the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvKind {
+    /// f32 cells.
+    #[default]
+    F32,
+    /// f16 cells (half the memory; rounded as they are written).
+    F16,
+    /// int8 cells with one f32 scale per (cell, KV head) row (about a quarter of the memory; the reference engine's `Int8` format).
+    Int8,
+}
+
+/// The cache an attention call reads: the cells, the row scales of an int8 cache, and whether it is the MTP head's (its own kernel set).
+#[derive(Clone, Copy)]
+struct KvView<'a> {
+    kc: &'a Buffer,
+    vc: &'a Buffer,
+    scales: Option<(&'a Buffer, &'a Buffer)>,
+    head: bool,
+}
+
+impl<'a> KvView<'a> {
+    fn plain(kc: &'a Buffer, vc: &'a Buffer, head: bool) -> Self {
+        Self {
+            kc,
+            vc,
+            scales: None,
+            head,
+        }
+    }
+
+    /// The bindings after the cells: the K and V scales for an int8 cache.
+    fn extra(&self) -> Vec<Bind<'a>> {
+        self.scales
+            .map(|(k, v)| vec![Bind::all(k), Bind::all(v)])
+            .unwrap_or_default()
+    }
+}
+
+/// The kernels for one KV cache layout.
+struct AttnPipes {
+    /// The rope that writes the K cells (f32 or f16); for int8 it writes f32 rows that [`Pipes::kv_store`] then quantises.
+    rope_k: Pipeline,
+    /// V rows into f32 or f16 cells (unused for int8).
     copy_rows: Pipeline,
+    /// The scalar attention for shapes the split kernels do not take (not built for int8).
+    attn: Pipeline,
+    /// Split-KV attention for the few-row chunks (a decode token or a window).
+    split: Pipeline,
+    /// The cooperative-matrix prompt attention, whole or over a range of cells per workgroup (deep caches).
+    coop: Pipeline,
+    coop_part: Pipeline,
 }
 
 /// Scratch buffers, sized for [`CHUNK`] tokens.
@@ -176,6 +257,8 @@ struct Scratch {
     att: Buffer,
     qg: Buffer,
     og: Buffer,
+    /// The roped K rows of a chunk before they are quantised into an int8 cache.
+    krot: Buffer,
     /// The split-KV attention's partial results ([`ATTN_SPLIT`] cells per split, up to [`SMALL_ROWS`] rows).
     apart: Buffer,
     /// The cooperative attention's partial accumulators and per-row (max, sum) over up to [`COOP_SPLITS_MAX`] cell ranges.
@@ -207,8 +290,8 @@ pub struct VkBonsai<'a> {
     /// Per-dispatch timing of the next chunk ([`VkBonsai::profile_chunk`]).
     profiling: std::cell::Cell<bool>,
     prof_out: std::cell::RefCell<Vec<(String, f64)>>,
-    /// The KV cells are f16 (else f32).
-    kv_f16: bool,
+    /// How the KV cells are stored.
+    kv: KvKind,
     /// The MTP draft head, when armed ([`VkBonsai::arm_mtp`]).
     mtp: Option<Box<mtp::Mtp>>,
     /// Where in the head's pending hidden rows the chunk being recorded goes.
@@ -304,7 +387,7 @@ impl<'a> VkBonsai<'a> {
     /// [`VkError`] for a file this engine does not run (unfolded, MoE, a tensor type other than the 2-bit packings), a missing device or
     /// `glslc` at build time, or an allocation failure.
     pub fn load(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
-        Self::load_with(set, max_ctx, false)
+        Self::load_kv(set, max_ctx, KvKind::F32)
     }
 
     /// As [`VkBonsai::load`], with the KV cache in f16 when `kv_f16` (half the memory; the cells are rounded to f16 as they are written, the
@@ -313,10 +396,23 @@ impl<'a> VkBonsai<'a> {
     /// # Errors
     /// As [`VkBonsai::load`].
     pub fn load_with(set: &'a GgufSet, max_ctx: usize, kv_f16: bool) -> Result<Self, VkError> {
+        Self::load_kv(set, max_ctx, if kv_f16 { KvKind::F16 } else { KvKind::F32 })
+    }
+
+    /// As [`VkBonsai::load`], with the KV cache stored as `kv` (see [`KvKind`]; int8 needs head size 256 with 6 query heads per KV head).
+    ///
+    /// # Errors
+    /// As [`VkBonsai::load`]; also for an int8 cache on another attention shape.
+    pub fn load_kv(set: &'a GgufSet, max_ctx: usize, kv: KvKind) -> Result<Self, VkError> {
         let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
         let hp = model.hp.clone();
         if hp.n_expert != 0 {
             return Err(err("the Vulkan engine runs dense qwen35 only"));
+        }
+        if kv == KvKind::Int8 && (hp.head_dim != 256 || hp.n_head != 6 * hp.n_head_kv) {
+            return Err(err(
+                "an int8 KV cache needs head size 256 with 6 query heads per KV head",
+            ));
         }
         let hd = Hadamard::from_gguf(set)
             .map_err(|e| err(e.to_string()))?
@@ -334,6 +430,56 @@ impl<'a> VkBonsai<'a> {
             p.set_label(name);
             Ok(p)
         };
+        // the kernels of one cache layout: f32 and f16 cells share the plain rope and copy, int8 quantises after an f32 rope
+        let mk_attn = |kind: KvKind| -> Result<AttnPipes, VkError> {
+            let sfx = match kind {
+                KvKind::F32 => "",
+                KvKind::F16 => "_f16",
+                KvKind::Int8 => "_i8",
+            };
+            // the int8 layout has two more bindings (the scales)
+            let extra = u32::from(kind == KvKind::Int8) * 2;
+            Ok(AttnPipes {
+                rope_k: mk(
+                    if kind == KvKind::F16 {
+                        "rope_neox_f16"
+                    } else {
+                        "rope_neox"
+                    },
+                    3,
+                    24,
+                    None,
+                )?,
+                copy_rows: mk(
+                    if kind == KvKind::F16 {
+                        "copy_rows_f16"
+                    } else {
+                        "copy_rows"
+                    },
+                    2,
+                    12,
+                    None,
+                )?,
+                attn: mk(
+                    if kind == KvKind::F32 {
+                        "attention_prompt"
+                    } else {
+                        "attention_prompt_f16"
+                    },
+                    4,
+                    24,
+                    None,
+                )?,
+                split: mk(&format!("attention_split{sfx}"), 4 + extra, 28, Some(32))?,
+                coop: mk(&format!("attention_coop{sfx}"), 4 + extra, 32, Some(32))?,
+                coop_part: mk(
+                    &format!("attention_coop_part{sfx}"),
+                    5 + extra,
+                    32,
+                    Some(32),
+                )?,
+            })
+        };
         let pipes = Pipes {
             gemm: mk("gemm_pq2x_f16", 3, 12, Some(32))?,
             matvec_q8: (1..=SMALL_ROWS)
@@ -346,69 +492,20 @@ impl<'a> VkBonsai<'a> {
             add: mk("add", 3, 4, None)?,
             silu_mul: mk("silu_mul", 3, 4, None)?,
             rope: mk("rope_neox", 3, 24, None)?,
-            rope_k: mk(
-                if kv_f16 { "rope_neox_f16" } else { "rope_neox" },
-                3,
-                24,
-                None,
-            )?,
             split: mk("attn_split", 3, 12, None)?,
             sgate: mk("sigmoid_gate", 2, 4, None)?,
             conv: mk("delta_conv", 5, 16, None)?,
             gates: mk("delta_gates", 5, 8, None)?,
             gdn: mk("gdn", 5, 20, None)?,
             head_gate: mk("delta_head_gate", 4, 8, None)?,
-            attn: mk(
-                if kv_f16 {
-                    "attention_prompt_f16"
-                } else {
-                    "attention_prompt"
-                },
-                4,
-                24,
-                None,
-            )?,
-            attn_split: mk(
-                if kv_f16 {
-                    "attention_split_f16"
-                } else {
-                    "attention_split"
-                },
-                4,
-                28,
-                Some(32),
-            )?,
             attn_merge: mk("attention_merge", 2, 16, None)?,
             q_pack: mk("q_pack", 2, 20, None)?,
-            attn_coop: mk(
-                if kv_f16 {
-                    "attention_coop_f16"
-                } else {
-                    "attention_coop"
-                },
-                4,
-                32,
-                Some(32),
-            )?,
-            attn_coop_part: mk(
-                if kv_f16 {
-                    "attention_coop_part_f16"
-                } else {
-                    "attention_coop_part"
-                },
-                5,
-                32,
-                Some(32),
-            )?,
             attn_coop_merge: mk("attention_coop_merge", 3, 12, None)?,
             attn_unpack: mk("attn_unpack", 3, 20, None)?,
             mv32: mk("matvec_f32_t", 3, 12, None)?,
-            copy_rows: mk(
-                if kv_f16 { "copy_rows_f16" } else { "copy_rows" },
-                2,
-                12,
-                None,
-            )?,
+            kv_store: mk("kv_store_i8", 3, 8, None)?,
+            kv: mk_attn(kv)?,
+            head: mk_attn(if kv == KvKind::Int8 { KvKind::F16 } else { kv })?,
         };
         let e = hp.n_embd;
         let (att_w, ssm_w, ffn_w) = (hp.head_dim * hp.n_head, hp.linear.value_dim(), hp.n_ff);
@@ -435,7 +532,16 @@ impl<'a> VkBonsai<'a> {
                 perm: t.perm(),
             })
         };
-        let kv_bytes: u64 = if kv_f16 { 2 } else { 4 };
+        let kv_bytes: u64 = match kv {
+            KvKind::F32 => 4,
+            KvKind::F16 => 2,
+            KvKind::Int8 => 1,
+        };
+        let kv_scale_bytes: u64 = if kv == KvKind::Int8 {
+            4 * (max_ctx * hp.n_head_kv) as u64
+        } else {
+            4
+        };
         let attn_layer = hp.full_attention_interval.saturating_sub(1);
         let sites = [
             site("blk.0.ffn_gate.weight", e)?,
@@ -483,6 +589,8 @@ impl<'a> VkBonsai<'a> {
                     k_norm: f32b(&t("attn_k_norm.weight"), hp.head_dim)?,
                     kc: zero(kv_bytes * (max_ctx * kvdim) as u64)?,
                     vc: zero(kv_bytes * (max_ctx * kvdim) as u64)?,
+                    ks: zero(kv_scale_bytes)?,
+                    vs: zero(kv_scale_bytes)?,
                 }
             } else {
                 let (cd, vd, nv) = (
@@ -564,6 +672,7 @@ impl<'a> VkBonsai<'a> {
             att: f(qdim)?,
             qg: vk.buffer(2 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
             og: vk.buffer(4 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
+            krot: vk.buffer(4 * (CHUNK * kvdim) as u64)?,
             cpart: vk.buffer((4 * COOP_SPLITS_MAX * hp.n_head_kv * rpad * hp.head_dim) as u64)?,
             cml: vk.buffer((8 * COOP_SPLITS_MAX * hp.n_head_kv * rpad) as u64)?,
             apart: vk.buffer(
@@ -593,7 +702,7 @@ impl<'a> VkBonsai<'a> {
             snap_at: std::cell::Cell::new((0, 0)),
             profiling: std::cell::Cell::new(false),
             prof_out: std::cell::RefCell::new(Vec::new()),
-            kv_f16,
+            kv,
             mtp: None,
             rec_at: std::cell::Cell::new(0),
             model_id: set.model_id().to_string(),
@@ -609,7 +718,13 @@ impl<'a> VkBonsai<'a> {
     /// Whether the KV cells are f16.
     #[must_use]
     pub fn kv_f16(&self) -> bool {
-        self.kv_f16
+        self.kv == KvKind::F16
+    }
+
+    /// How the KV cells are stored.
+    #[must_use]
+    pub fn kv_kind(&self) -> KvKind {
+        self.kv
     }
 
     /// Positions held.
@@ -646,7 +761,13 @@ impl<'a> VkBonsai<'a> {
         let hp = &self.model.hp;
         let width = hp.n_head_kv * hp.head_dim;
         let cells = self.pos * width;
-        let kvb = if self.kv_f16 { 2 } else { 4 };
+        let i8kv = self.kv == KvKind::Int8;
+        let rows = self.pos * hp.n_head_kv;
+        let kvb = match self.kv {
+            KvKind::F32 => 4,
+            KvKind::F16 => 2,
+            KvKind::Int8 => 1,
+        };
         // every buffer of the session in one submission, in layer order
         let mut parts: Vec<(&Buffer, u64)> = Vec::new();
         for l in &self.layers {
@@ -661,9 +782,15 @@ impl<'a> VkBonsai<'a> {
                         4 * (hp.linear.n_v_heads * hp.linear.head_dim * hp.linear.head_dim) as u64,
                     ));
                 }
-                Mixer::Attn { kc, vc, .. } => {
+                Mixer::Attn { kc, vc, ks, vs, .. } => {
                     parts.push((kc, kvb * cells as u64));
+                    if i8kv {
+                        parts.push((ks, 4 * rows as u64));
+                    }
                     parts.push((vc, kvb * cells as u64));
+                    if i8kv {
+                        parts.push((vs, 4 * rows as u64));
+                    }
                 }
             }
         }
@@ -677,7 +804,7 @@ impl<'a> VkBonsai<'a> {
         };
         // the cache cells as f32, whatever the device format
         let kvs = |b: Vec<u8>| -> Vec<f32> {
-            if !self.kv_f16 {
+            if self.kv == KvKind::F32 {
                 return f32s(b);
             }
             b.as_chunks::<2>()
@@ -700,14 +827,29 @@ impl<'a> VkBonsai<'a> {
                     })
                 }
                 Mixer::Attn { .. } => {
-                    let (k, v) = (
-                        raw.next().unwrap_or_default(),
-                        raw.next().unwrap_or_default(),
-                    );
+                    let (k, v) = if i8kv {
+                        let (kq, ksc) = (
+                            raw.next().unwrap_or_default(),
+                            raw.next().unwrap_or_default(),
+                        );
+                        let (vq, vsc) = (
+                            raw.next().unwrap_or_default(),
+                            raw.next().unwrap_or_default(),
+                        );
+                        (
+                            dequant_i8(&kq, &f32s(ksc), hp.head_dim),
+                            dequant_i8(&vq, &f32s(vsc), hp.head_dim),
+                        )
+                    } else {
+                        (
+                            kvs(raw.next().unwrap_or_default()),
+                            kvs(raw.next().unwrap_or_default()),
+                        )
+                    };
                     LayerState::Attn(KvCache {
                         format: KvFormat::F32,
-                        k: KvStore::from_f32(KvFormat::F32, &kvs(k), width),
-                        v: KvStore::values_from_f32(KvFormat::F32, &kvs(v), width),
+                        k: KvStore::from_f32(KvFormat::F32, &k, width),
+                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
                         index: Default::default(),
                     })
                 }
@@ -764,7 +906,14 @@ impl<'a> VkBonsai<'a> {
             .iter()
             .filter(|l| matches!(l.mixer, Mixer::Attn { .. }))
             .count() as u64;
-        attn * 2 * if self.kv_f16 { 2 } else { 4 } * (self.pos * hp.n_head_kv * hp.head_dim) as u64
+        let cells = (self.pos * hp.n_head_kv * hp.head_dim) as u64;
+        let rows = (self.pos * hp.n_head_kv) as u64;
+        attn * 2
+            * match self.kv {
+                KvKind::F32 => 4 * cells,
+                KvKind::F16 => 2 * cells,
+                KvKind::Int8 => cells + 4 * rows,
+            }
     }
 
     /// Replaces the sequence with `st` (from [`VkBonsai::state`] or a slot of any engine): uploads the delta layers' state and the KV
@@ -796,7 +945,7 @@ impl<'a> VkBonsai<'a> {
             self.vk.upload(b, &raw)
         };
         let upkv = |b: &Buffer, x: &[f32]| -> Result<(), VkError> {
-            if !self.kv_f16 {
+            if self.kv == KvKind::F32 {
                 return up(b, x);
             }
             if x.is_empty() {
@@ -819,13 +968,25 @@ impl<'a> VkBonsai<'a> {
                     up(hist, &s.conv)?;
                     up(state, &s.s)?;
                 }
-                (Mixer::Attn { kc, vc, .. }, LayerState::Attn(c)) => {
+                (Mixer::Attn { kc, vc, ks, vs, .. }, LayerState::Attn(c)) => {
                     let (k, v) = (c.k.to_f32(), c.v.to_f32());
                     if k.len() != st.pos as usize * width || v.len() != k.len() {
                         return Err(err("an attention layer's KV is not the state's position"));
                     }
-                    upkv(kc, &k)?;
-                    upkv(vc, &v)?;
+                    if self.kv == KvKind::Int8 {
+                        for (cells, scales, x) in [(kc, ks, &k), (vc, vs, &v)] {
+                            if x.is_empty() {
+                                continue;
+                            }
+                            let (q, sc) = quant_i8(x, hp.head_dim);
+                            self.vk.upload(cells, &q)?;
+                            let raw: Vec<u8> = sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+                            self.vk.upload(scales, &raw)?;
+                        }
+                    } else {
+                        upkv(kc, &k)?;
+                        upkv(vc, &v)?;
+                    }
                 }
                 _ => return Err(err("the state's layer kinds are not this model's")),
             }
@@ -1086,7 +1247,7 @@ impl<'a> VkBonsai<'a> {
     fn attn_coop_rows(
         &self,
         rec: &mut Recorder,
-        (qg, kc, vc, og): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (qg, kv, og): (&Buffer, KvView<'_>, &Buffer),
         (nh, nkv): (usize, usize),
         (pos0, t, r, rpad): (usize, usize, usize, usize),
         scale: f32,
@@ -1111,25 +1272,39 @@ impl<'a> VkBonsai<'a> {
                 split as u32,
             ])
         };
+        let pipes = if kv.head {
+            &self.pipes.head
+        } else {
+            &self.pipes.kv
+        };
         if total < 2048 || ns == 1 {
+            let mut binds = vec![
+                Bind::all(qg),
+                Bind::all(kv.kc),
+                Bind::all(kv.vc),
+                Bind::all(og),
+            ];
+            binds.extend(kv.extra());
             return self.d(
                 rec,
-                &self.pipes.attn_coop,
-                &[Bind::all(qg), Bind::all(kc), Bind::all(vc), Bind::all(og)],
+                &pipes.coop,
+                &binds,
                 &words(0),
                 [nkv as u32, (rpad / 64) as u32, 1],
             );
         }
+        let mut binds = vec![
+            Bind::all(qg),
+            Bind::all(kv.kc),
+            Bind::all(kv.vc),
+            Bind::all(&self.sc.cpart),
+            Bind::all(&self.sc.cml),
+        ];
+        binds.extend(kv.extra());
         self.d(
             rec,
-            &self.pipes.attn_coop_part,
-            &[
-                Bind::all(qg),
-                Bind::all(kc),
-                Bind::all(vc),
-                Bind::all(&self.sc.cpart),
-                Bind::all(&self.sc.cml),
-            ],
+            &pipes.coop_part,
+            &binds,
             &words(split),
             [nkv as u32, (rpad / 64) as u32, ns as u32],
         )?;
@@ -1152,18 +1327,28 @@ impl<'a> VkBonsai<'a> {
     fn attn_rows(
         &self,
         rec: &mut Recorder,
-        (q, kc, vc, out): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (q, kv, out): (&Buffer, KvView<'_>, &Buffer),
         (nh, nkv, hd): (usize, usize, usize),
         pos0: usize,
         scale: f32,
         t: usize,
     ) -> Result<(), VkError> {
+        let pipes = if kv.head {
+            &self.pipes.head
+        } else {
+            &self.pipes.kv
+        };
         // the split kernel is written for the Bonsai shape: head size 256, six query heads per KV head
         if t > SMALL_ROWS || hd != 256 || nh != 6 * nkv {
             return self.d(
                 rec,
-                &self.pipes.attn,
-                &[Bind::all(q), Bind::all(kc), Bind::all(vc), Bind::all(out)],
+                &pipes.attn,
+                &[
+                    Bind::all(q),
+                    Bind::all(kv.kc),
+                    Bind::all(kv.vc),
+                    Bind::all(out),
+                ],
                 &pc(&[
                     nh as u32,
                     nkv as u32,
@@ -1177,15 +1362,17 @@ impl<'a> VkBonsai<'a> {
         }
         let ns_max = self.max_ctx.div_ceil(ATTN_SPLIT);
         let ns = (pos0 + t).div_ceil(ATTN_SPLIT);
+        let mut binds = vec![
+            Bind::all(q),
+            Bind::all(kv.kc),
+            Bind::all(kv.vc),
+            Bind::all(&self.sc.apart),
+        ];
+        binds.extend(kv.extra());
         self.d(
             rec,
-            &self.pipes.attn_split,
-            &[
-                Bind::all(q),
-                Bind::all(kc),
-                Bind::all(vc),
-                Bind::all(&self.sc.apart),
-            ],
+            &pipes.split,
+            &binds,
             &pc(&[
                 nh as u32,
                 nkv as u32,
@@ -1485,6 +1672,8 @@ impl<'a> VkBonsai<'a> {
                     k_norm,
                     kc,
                     vc,
+                    ks,
+                    vs,
                 } => {
                     let (nh, nkv, hdim) = (hp.n_head, hp.n_head_kv, hp.head_dim);
                     let (qdim, kvdim) = (nh * hdim, nkv * hdim);
@@ -1539,20 +1728,51 @@ impl<'a> VkBonsai<'a> {
                         &rp(nh, qdim, 0),
                         [(t * qdim).div_ceil(64) as u32, 1, 1],
                     )?;
-                    self.d(
-                        rec,
-                        &self.pipes.rope_k,
-                        &[Bind::all(&sc.kn), Bind::all(sc.cs.buffer()), Bind::all(kc)],
-                        &rp(nkv, kvdim, pos0),
-                        [(t * kvdim).div_ceil(64) as u32, 1, 1],
-                    )?;
-                    self.d(
-                        rec,
-                        &self.pipes.copy_rows,
-                        &[Bind::all(&sc.vraw), Bind::all(vc)],
-                        &pc(&[(t * kvdim) as u32, kvdim as u32, pos0 as u32]),
-                        [(t * kvdim).div_ceil(256) as u32, 1, 1],
-                    )?;
+                    if self.kv == KvKind::Int8 {
+                        // rope into f32 rows, then quantise K and V rows into the int8 cache with their scales
+                        self.d(
+                            rec,
+                            &self.pipes.kv.rope_k,
+                            &[
+                                Bind::all(&sc.kn),
+                                Bind::all(sc.cs.buffer()),
+                                Bind::all(&sc.krot),
+                            ],
+                            // the scratch is indexed from 0 (the rope's last argument is the output cell offset, as for Q)
+                            &rp(nkv, kvdim, 0),
+                            [(t * kvdim).div_ceil(64) as u32, 1, 1],
+                        )?;
+                        for (src, cells, scales) in [(&sc.krot, kc, ks), (&sc.vraw, vc, vs)] {
+                            self.d(
+                                rec,
+                                &self.pipes.kv_store,
+                                &[Bind::all(src), Bind::all(cells), Bind::all(scales)],
+                                &pc(&[nkv as u32, pos0 as u32]),
+                                [(t * nkv) as u32, 1, 1],
+                            )?;
+                        }
+                    } else {
+                        self.d(
+                            rec,
+                            &self.pipes.kv.rope_k,
+                            &[Bind::all(&sc.kn), Bind::all(sc.cs.buffer()), Bind::all(kc)],
+                            &rp(nkv, kvdim, pos0),
+                            [(t * kvdim).div_ceil(64) as u32, 1, 1],
+                        )?;
+                        self.d(
+                            rec,
+                            &self.pipes.kv.copy_rows,
+                            &[Bind::all(&sc.vraw), Bind::all(vc)],
+                            &pc(&[(t * kvdim) as u32, kvdim as u32, pos0 as u32]),
+                            [(t * kvdim).div_ceil(256) as u32, 1, 1],
+                        )?;
+                    }
+                    let kvv = KvView {
+                        kc,
+                        vc,
+                        scales: (self.kv == KvKind::Int8).then_some((ks, vs)),
+                        head: false,
+                    };
                     let scale = 1.0 / (hdim as f32).sqrt();
                     // up to SMALL_ROWS rows (a verify window) run the same scalar kernel as one token, so a window row is bit-identical to the
                     // single step the text would otherwise have taken (drafts must never change the output)
@@ -1569,7 +1789,7 @@ impl<'a> VkBonsai<'a> {
                         )?;
                         self.attn_coop_rows(
                             rec,
-                            (&sc.qg, kc, vc, &sc.og),
+                            (&sc.qg, kvv, &sc.og),
                             (nh, nkv),
                             (pos0, t, r, rpad),
                             scale,
@@ -1584,7 +1804,7 @@ impl<'a> VkBonsai<'a> {
                     } else {
                         self.attn_rows(
                             rec,
-                            (&sc.qrot, kc, vc, &sc.att),
+                            (&sc.qrot, kvv, &sc.att),
                             (nh, nkv, hdim),
                             pos0,
                             scale,

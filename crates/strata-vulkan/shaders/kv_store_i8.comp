@@ -1,0 +1,32 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+// Quantises rows of a KV chunk into an int8 cache (head size 256): one workgroup per (token, KV head) row, scale = max|x| / 127 (as the
+// reference engine's `KvStore::Int8`), q = round(x / scale) clamped to +-127. A row with a non-finite value gets a NaN scale so the
+// engine's finite-logit guard still stops the request (S11-R012).
+// src [T][n_kv][256] f32; q [cell][n_kv][256] int8; sc [cell][n_kv] f32; the chunk's first cell is pc.pos0.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_kv; uint pos0; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufS { float src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQ { int8_t q[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float sc[]; };
+shared float red[256];
+void main() {
+    const uint r = gl_WorkGroupID.x;          // t * n_kv + kvh
+    const uint i = gl_LocalInvocationID.x;
+    const float x = src[r * 256u + i];
+    const bool bad = isnan(x) || isinf(x);
+    red[i] = bad ? uintBitsToFloat(0x7f800000u) : abs(x);    // +inf marks the row non-finite
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (i < k) { red[i] = max(red[i], red[i + k]); }
+        barrier();
+    }
+    const float mx = red[0];
+    const bool finite = !isinf(mx);
+    const float scale = finite ? mx / 127.0 : uintBitsToFloat(0x7fc00000u);
+    const float inv = (finite && scale > 0.0) ? 1.0 / scale : 0.0;
+    const uint dst = pc.pos0 * pc.n_kv + r;   // (cell * n_kv + kvh)
+    q[dst * 256u + i] = int8_t(clamp(round(x * inv), -127.0, 127.0));
+    if (i == 0u) { sc[dst] = scale; }
+}

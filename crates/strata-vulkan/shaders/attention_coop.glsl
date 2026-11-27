@@ -1,4 +1,10 @@
-#ifdef KV_F16
+#ifdef KV_I8
+// int8 cells with one f32 scale per (cell, KV head) row; the scales are bindings 4 and 5 (5 and 6 with PART)
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#define KV_T int8_t
+#define KV4_T i8vec4
+#elif defined(KV_F16)
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_EXT_shader_16bit_storage : enable
 #define KV_T float16_t
@@ -34,8 +40,16 @@ layout(set = 0, binding = 2, std430) readonly buffer BufV { KV4_T vc4[]; };
 #ifdef PART
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { float pacc[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer BufM { float pml[]; };
+#ifdef KV_I8
+layout(set = 0, binding = 5, std430) readonly buffer BufKS { float ks[]; };
+layout(set = 0, binding = 6, std430) readonly buffer BufVS { float vs[]; };
+#endif
 #else
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { float og[]; };
+#ifdef KV_I8
+layout(set = 0, binding = 4, std430) readonly buffer BufKS { float ks[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufVS { float vs[]; };
+#endif
 #endif
 
 const uint HD = 256u;
@@ -86,8 +100,14 @@ void main() {
             vec4 vv = vec4(0.0);
             if (cb + cell < cHi) {
                 const uint src = ((cb + cell) * pc.n_kv + kvh) * (HD / 4u) + d4;
+#ifdef KV_I8
+                const uint row = (cb + cell) * pc.n_kv + kvh;
+                kv = vec4(kc4[src]) * ks[row];
+                vv = vec4(vc4[src]) * vs[row];
+#else
                 kv = vec4(kc4[src]);
                 vv = vec4(vc4[src]);
+#endif
             }
             const uint dst = cell * KS + d4 * 4u;
             shK[dst] = float16_t(kv.x); shK[dst + 1u] = float16_t(kv.y); shK[dst + 2u] = float16_t(kv.z); shK[dst + 3u] = float16_t(kv.w);
