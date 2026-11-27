@@ -328,10 +328,17 @@ fn a_rewind_to_a_window_row_equals_running_that_prefix() {
 #[ignore = "real Bonsai file + a Vulkan device; hand-run"]
 fn the_window_profile() {
     let Some(set) = open() else { return };
-    let mut eng = VkBonsai::load(&set, 1024).expect("vulkan load");
-    let toks: Vec<u32> = (0..64u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    // STRATA_PROFILE_DEPTH: the context the rows are profiled at (default 64)
+    let depth: usize = std::env::var("STRATA_PROFILE_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let mut eng = VkBonsai::load_with(&set, depth + 64, true).expect("vulkan load");
+    let toks: Vec<u32> = (0..depth as u32)
+        .map(|i| 1000 + (i * 7919) % 50000)
+        .collect();
     eng.prefill(&toks).expect("prefill");
-    for n in [62usize] {
+    for n in [1usize, 4] {
         let w: Vec<u32> = (0..n as u32).map(|i| 2000 + i).collect();
         for _ in 0..2 {
             eng.mark().expect("mark");

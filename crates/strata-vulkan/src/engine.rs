@@ -32,6 +32,9 @@ pub const SNAP_ROWS: usize = 4;
 /// Chunks of up to this many rows take the multi-row matvec instead of the matrix-core GEMM (whose 64-row tile would be mostly padding).
 const SMALL_ROWS: usize = 8;
 
+/// Cells per split of the few-row attention (`attention_split.comp`, `attention_merge.comp`).
+const ATTN_SPLIT: usize = 512;
+
 /// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's 16.
 const QUANT_ROWS: usize = 16;
 
@@ -122,6 +125,9 @@ struct Pipes {
     gdn: Pipeline,
     head_gate: Pipeline,
     attn: Pipeline,
+    /// Split-KV attention for the few-row chunks (a decode token or a window) and the merge of its splits.
+    attn_split: Pipeline,
+    attn_merge: Pipeline,
     q_pack: Pipeline,
     attn_coop: Pipeline,
     attn_unpack: Pipeline,
@@ -164,6 +170,8 @@ struct Scratch {
     att: Buffer,
     qg: Buffer,
     og: Buffer,
+    /// The split-KV attention's partial results ([`ATTN_SPLIT`] cells per split, up to [`SMALL_ROWS`] rows).
+    apart: Buffer,
     cs: HostBuffer,
     hin: HostBuffer,
     logits: Buffer,
@@ -351,6 +359,17 @@ impl<'a> VkBonsai<'a> {
                 24,
                 None,
             )?,
+            attn_split: mk(
+                if kv_f16 {
+                    "attention_split_f16"
+                } else {
+                    "attention_split"
+                },
+                4,
+                28,
+                None,
+            )?,
+            attn_merge: mk("attention_merge", 2, 16, None)?,
             q_pack: mk("q_pack", 2, 20, None)?,
             attn_coop: mk(
                 if kv_f16 {
@@ -525,6 +544,10 @@ impl<'a> VkBonsai<'a> {
             att: f(qdim)?,
             qg: vk.buffer(2 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
             og: vk.buffer(4 * (hp.n_head_kv * rpad * hp.head_dim) as u64)?,
+            apart: vk.buffer(
+                4 * (SMALL_ROWS * hp.n_head * max_ctx.div_ceil(ATTN_SPLIT) * (hp.head_dim + 2))
+                    as u64,
+            )?,
             cs: vk.host_buffer_mapped(4 * t * hp.n_rot as u64)?,
             hin: vk.host_buffer_mapped(4 * t * e as u64)?,
             logits: vk.buffer(4 * (WINDOW_MAX * hp.n_vocab) as u64)?,
@@ -1035,6 +1058,66 @@ impl<'a> VkBonsai<'a> {
         Ok(())
     }
 
+    /// Attention of `t` query rows (rows past `SMALL_ROWS` use the scalar chunk kernel) over the cache at `pos0`: up to [`SMALL_ROWS`] rows
+    /// run split over the cells and merged, so a deep cache keeps the GPU busy and a window row equals the single step.
+    #[allow(clippy::too_many_arguments)] // the attention's shape and its four buffers
+    fn attn_rows(
+        &self,
+        rec: &mut Recorder,
+        (q, kc, vc, out): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (nh, nkv, hd): (usize, usize, usize),
+        pos0: usize,
+        scale: f32,
+        t: usize,
+    ) -> Result<(), VkError> {
+        // the split kernel is written for the Bonsai shape: head size 256, six query heads per KV head
+        if t > SMALL_ROWS || hd != 256 || nh != 6 * nkv {
+            return self.d(
+                rec,
+                &self.pipes.attn,
+                &[Bind::all(q), Bind::all(kc), Bind::all(vc), Bind::all(out)],
+                &pc(&[
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    pos0 as u32,
+                    scale.to_bits(),
+                    t as u32,
+                ]),
+                [nh as u32, t as u32, 1],
+            );
+        }
+        let ns_max = self.max_ctx.div_ceil(ATTN_SPLIT);
+        let ns = (pos0 + t).div_ceil(ATTN_SPLIT);
+        self.d(
+            rec,
+            &self.pipes.attn_split,
+            &[
+                Bind::all(q),
+                Bind::all(kc),
+                Bind::all(vc),
+                Bind::all(&self.sc.apart),
+            ],
+            &pc(&[
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                pos0 as u32,
+                scale.to_bits(),
+                t as u32,
+                ns_max as u32,
+            ]),
+            [nkv as u32, t as u32, ns as u32],
+        )?;
+        self.d(
+            rec,
+            &self.pipes.attn_merge,
+            &[Bind::all(&self.sc.apart), Bind::all(out)],
+            &pc(&[nh as u32, hd as u32, pos0 as u32, ns_max as u32]),
+            [nh as u32, t as u32, 1],
+        )
+    }
+
     fn rmsnorm(
         &self,
         rec: &mut Recorder,
@@ -1425,24 +1508,13 @@ impl<'a> VkBonsai<'a> {
                             [(t * qdim).div_ceil(256) as u32, 1, 1],
                         )?;
                     } else {
-                        self.d(
+                        self.attn_rows(
                             rec,
-                            &self.pipes.attn,
-                            &[
-                                Bind::all(&sc.qrot),
-                                Bind::all(kc),
-                                Bind::all(vc),
-                                Bind::all(&sc.att),
-                            ],
-                            &pc(&[
-                                nh as u32,
-                                nkv as u32,
-                                hdim as u32,
-                                pos0 as u32,
-                                scale.to_bits(),
-                                t as u32,
-                            ]),
-                            [nh as u32, t as u32, 1],
+                            (&sc.qrot, kc, vc, &sc.att),
+                            (nh, nkv, hdim),
+                            pos0,
+                            scale,
+                            t,
                         )?;
                         self.d(
                             rec,

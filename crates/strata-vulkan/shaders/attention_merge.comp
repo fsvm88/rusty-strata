@@ -1,0 +1,27 @@
+#version 450
+// Combines the splits of attention_split.comp: one workgroup per (row, head); thread d owns output dimension d.
+// out [T][n_head][hd] = sum_s exp(m_s - M) acc_s / sum_s exp(m_s - M) l_s, M the largest split maximum.
+#define SPLIT 512u
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_head; uint hd; uint pos0; uint ns_max; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufP { float part[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufO { float outv[]; };
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    const uint d = gl_LocalInvocationID.x;
+    const uint ns = (pc.pos0 + tok + SPLIT) / SPLIT;
+    const uint base = (tok * pc.n_head + h) * pc.ns_max;
+    const uint stride = 2u + pc.hd;
+    float mx = -3.0e38;
+    for (uint s = 0u; s < ns; ++s) { mx = max(mx, part[(base + s) * stride]); }
+    float l = 0.0;
+    float a = 0.0;
+    for (uint s = 0u; s < ns; ++s) {
+        const uint p = (base + s) * stride;
+        const float w = exp(part[p] - mx);
+        l += part[p + 1u] * w;
+        if (d < pc.hd) { a += part[p + 2u + d] * w; }
+    }
+    if (d < pc.hd) { outv[(tok * pc.n_head + h) * pc.hd + d] = a / l; }
+}

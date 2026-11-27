@@ -483,24 +483,13 @@ impl VkBonsai<'_> {
                 [(n * qdim).div_ceil(256) as u32, 1, 1],
             )?;
         } else {
-            self.d(
+            self.attn_rows(
                 &mut rec,
-                &self.pipes.attn,
-                &[
-                    Bind::all(&m.qrot),
-                    Bind::all(&m.kc),
-                    Bind::all(&m.vc),
-                    Bind::all(&m.att),
-                ],
-                &pc(&[
-                    nh as u32,
-                    nkv as u32,
-                    hd as u32,
-                    cell0 as u32,
-                    scale.to_bits(),
-                    n as u32,
-                ]),
-                [nh as u32, n as u32, 1],
+                (&m.qrot, &m.kc, &m.vc, &m.att),
+                (nh, nkv, hd),
+                cell0,
+                scale,
+                n,
             )?;
             self.d(
                 &mut rec,

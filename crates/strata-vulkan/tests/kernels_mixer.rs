@@ -569,3 +569,109 @@ fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
     vk.free_pipeline(p_att);
     vk.free_pipeline(p_unpack);
 }
+
+#[test]
+fn split_attention_matches_a_cpu_softmax_and_a_row_ignores_the_others() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(77);
+    // (n_head, n_kv, hd, pos0, T), six heads per KV head, hd 256: one split, several, a row ending on a split edge, a window across one
+    for (n_head, n_kv, hd, pos0, t) in [
+        (6usize, 1usize, 256usize, 10usize, 1usize),
+        (12, 2, 256, 1300, 1),
+        (24, 4, 256, 1300, 4),
+        (12, 2, 256, 509, 5),
+        (6, 1, 256, 511, 8),
+    ] {
+        let cells = pos0 + t;
+        let ns_max = cells.div_ceil(512) + 1;
+        let q = rng.vec(t * n_head * hd, 1.0);
+        let k = rng.vec(cells * n_kv * hd, 1.0);
+        let v = rng.vec(cells * n_kv * hd, 1.0);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let attend = |q: &[f32], rows: usize, p0: usize| -> Vec<f32> {
+            let (bq, bk, bv, bp, bo) = (
+                buf(&vk, q),
+                buf(&vk, &k),
+                buf(&vk, &v),
+                buf(&vk, &vec![0.0; rows * n_head * ns_max * (hd + 2)]),
+                buf(&vk, &vec![0.0; rows * n_head * hd]),
+            );
+            let ns = (p0 + rows).div_ceil(512);
+            let push = words(&[
+                n_head as u32,
+                n_kv as u32,
+                hd as u32,
+                p0 as u32,
+                scale.to_bits(),
+                rows as u32,
+                ns_max as u32,
+            ]);
+            run(
+                &vk,
+                "attention_split",
+                &[&bq, &bk, &bv, &bp],
+                &push,
+                [n_kv as u32, rows as u32, ns as u32],
+                &[],
+            )
+            .expect("split shader");
+            let push = words(&[n_head as u32, hd as u32, p0 as u32, ns_max as u32]);
+            run(
+                &vk,
+                "attention_merge",
+                &[&bp, &bo],
+                &push,
+                [n_head as u32, rows as u32, 1],
+                &[1],
+            )
+            .expect("merge shader")
+            .remove(0)
+        };
+        let got = attend(&q, t, pos0);
+        let g = n_head / n_kv;
+        let mut want = vec![0f32; t * n_head * hd];
+        for ti in 0..t {
+            for h in 0..n_head {
+                let kvh = h / g;
+                let n = pos0 + ti + 1;
+                let sc: Vec<f64> = (0..n)
+                    .map(|c| {
+                        (0..hd)
+                            .map(|d| {
+                                f64::from(q[(ti * n_head + h) * hd + d])
+                                    * f64::from(k[(c * n_kv + kvh) * hd + d])
+                            })
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let mx = sc.iter().fold(f64::MIN, |a, &b| a.max(b));
+                let ex: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let tot: f64 = ex.iter().sum();
+                for d in 0..hd {
+                    let a: f64 = (0..n)
+                        .map(|c| ex[c] * f64::from(v[(c * n_kv + kvh) * hd + d]))
+                        .sum();
+                    want[(ti * n_head + h) * hd + d] = (a / tot) as f32;
+                }
+            }
+        }
+        close(
+            &got,
+            &want,
+            2e-4,
+            &format!("split attention {n_head}/{n_kv}/{hd} pos0 {pos0} T {t}"),
+        );
+        // the last row alone gives the same bits as inside the window
+        if t > 1 {
+            let last = (t - 1) * n_head * hd;
+            let alone = attend(&q[last..], 1, pos0 + t - 1);
+            assert_eq!(
+                &got[last..],
+                &alone[..],
+                "a window row equals the single step"
+            );
+        }
+    }
+}
