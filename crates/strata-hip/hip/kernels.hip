@@ -3422,6 +3422,29 @@ __device__ __forceinline__ float att_ld1(const float* base, const float* scale, 
         return fmul(fadd(float((d & 1) != 0 ? (byte >> 4) : (byte & 15)), -8.0f), scale[row]);
     }
 }
+// Four consecutive values (dims 4 d4 .. 4 d4 + 3) of one cache row as floats: one 16-, 8-, 4- or 2-byte load per lane (the V phase of
+// `k_attn_dec_part`; the old one-value-per-lane loop moved about a third of the card's bandwidth).
+template <int MODE>
+__device__ __forceinline__ float4 att_ld4(const float* base, const float* scale, size_t row, int d4, int hd) {
+    if constexpr (MODE == 0) {
+        return *reinterpret_cast<const float4*>(base + row * size_t(hd) + size_t(4 * d4));
+    } else if constexpr (MODE == 11) {
+        const uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(base) + row * size_t(hd) + size_t(4 * d4));
+        __half h[4];
+        *reinterpret_cast<uint2*>(h) = w;
+        return make_float4(__half2float(h[0]), __half2float(h[1]), __half2float(h[2]), __half2float(h[3]));
+    } else if constexpr (MODE == 12) {
+        const unsigned w = *reinterpret_cast<const unsigned*>(reinterpret_cast<const int8_t*>(base) + row * size_t(hd) + size_t(4 * d4));
+        const float sc = scale[row];
+        return make_float4(fmul(float(int8_t(w & 0xffu)), sc), fmul(float(int8_t((w >> 8) & 0xffu)), sc), fmul(float(int8_t((w >> 16) & 0xffu)), sc),
+                           fmul(float(int8_t((w >> 24) & 0xffu)), sc));
+    } else {
+        const unsigned w = *reinterpret_cast<const unsigned short*>(reinterpret_cast<const unsigned char*>(base) + row * size_t(hd / 2) + size_t(2 * d4));
+        const float sc = scale[row];
+        return make_float4(fmul(fadd(float(w & 15u), -8.0f), sc), fmul(fadd(float((w >> 4) & 15u), -8.0f), sc),
+                           fmul(fadd(float((w >> 8) & 15u), -8.0f), sc), fmul(fadd(float((w >> 12) & 15u), -8.0f), sc));
+    }
+}
 template <int MODE>
 __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __restrict__ kc, const float* __restrict__ vc, int n_pos0,
                                 int n_head, int nkv, int hd, float* __restrict__ part, int stride, float attn_scale,
@@ -3452,10 +3475,16 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
         mrun[t] = -INFINITY;
         srun[t] = 0.0f;
     }
-    float acc[ATT_DEC_G];
+    // the V phase: thread t owns dims 4 d4 .. 4 d4 + 3 of every head for the cells of its group cg (cells cg, cg + ngrp, ...); the groups' partial
+    // accumulators are added at the end (they share every rescale factor)
+    const int nd4 = hd / 4;
+    const int ngrp = 256 / nd4;
+    const int d4 = t % nd4;
+    const int cg = t / nd4;
+    float acc[ATT_DEC_G][4];
 #pragma unroll
     for (int h = 0; h < ATT_DEC_G; ++h) {
-        acc[h] = 0.0f;
+        acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.0f;
     }
     __syncthreads();
     for (int si = 0; si < sub; ++si) {
@@ -3563,48 +3592,66 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
             }
         }
         __syncthreads();
-        if (t < hd) {
+        {
 #pragma unroll
             for (int h = 0; h < ATT_DEC_G; ++h) {
                 if (h < G) {
-                    acc[h] *= alp[h];
+                    const float a = alp[h];
+                    acc[h][0] *= a; acc[h][1] *= a; acc[h][2] *= a; acc[h][3] *= a;
                 }
             }
-            int j = 0;
-            // 16 cells' values are requested before any of them is used: the loop is bound by memory latency, not by bytes
-            for (; j + 15 < cnt; j += 16) {
-                float v[16];
+            // eight cells' values (8 bytes of f16 per lane) are requested before any of them is used
+            for (int j0 = cg; j0 < cnt; j0 += 8 * ngrp) {
+                float4 v[8];
 #pragma unroll
-                for (int u = 0; u < 16; ++u) {
-                    v[u] = att_ld1<MODE>(vc, vscale, size_t(cbeg + j + u) * nkv + kvh, t, hd);
+                for (int u = 0; u < 8; ++u) {
+                    const int j = j0 + ngrp * u;
+                    v[u] = j < cnt ? att_ld4<MODE>(vc, vscale, size_t(cbeg + j) * nkv + kvh, d4, hd) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
 #pragma unroll
-                for (int h = 0; h < ATT_DEC_G; ++h) {
-                    if (h < G) {
+                for (int u = 0; u < 8; ++u) {
+                    const int j = j0 + ngrp * u;
+                    if (j < cnt) {
 #pragma unroll
-                        for (int u = 0; u < 16; ++u) {
-                            acc[h] += sc[h * ATT_CH + j + u] * v[u];
+                        for (int h = 0; h < ATT_DEC_G; ++h) {
+                            if (h < G) {
+                                const float p = sc[h * ATT_CH + j];
+                                acc[h][0] += p * v[u].x; acc[h][1] += p * v[u].y; acc[h][2] += p * v[u].z; acc[h][3] += p * v[u].w;
+                            }
                         }
-                    }
-                }
-            }
-            for (; j < cnt; ++j) {
-                const float v = att_ld1<MODE>(vc, vscale, size_t(cbeg + j) * nkv + kvh, t, hd);
-#pragma unroll
-                for (int h = 0; h < ATT_DEC_G; ++h) {
-                    if (h < G) {
-                        acc[h] += sc[h * ATT_CH + j] * v;
                     }
                 }
             }
         }
         __syncthreads();
     }
-    if (t < hd) {
+    // the groups 1.. hand their partials to group 0 through the (now free) query array, one group per round
+    for (int r = 1; r < ngrp; ++r) {
+        if (cg == r) {
+#pragma unroll
+            for (int h = 0; h < ATT_DEC_G; ++h) {
+                if (h < G) {
+                    qs[h * hd + 4 * d4] = acc[h][0]; qs[h * hd + 4 * d4 + 1] = acc[h][1]; qs[h * hd + 4 * d4 + 2] = acc[h][2]; qs[h * hd + 4 * d4 + 3] = acc[h][3];
+                }
+            }
+        }
+        __syncthreads();
+        if (cg == 0) {
+#pragma unroll
+            for (int h = 0; h < ATT_DEC_G; ++h) {
+                if (h < G) {
+                    acc[h][0] += qs[h * hd + 4 * d4]; acc[h][1] += qs[h * hd + 4 * d4 + 1]; acc[h][2] += qs[h * hd + 4 * d4 + 2]; acc[h][3] += qs[h * hd + 4 * d4 + 3];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (cg == 0) {
 #pragma unroll
         for (int h = 0; h < ATT_DEC_G; ++h) {
             if (h < G) {
-                part[size_t(kvh * G + h) * size_t(stride) + size_t(c) * size_t(hd + 2) + t] = acc[h];
+                float* po = part + size_t(kvh * G + h) * size_t(stride) + size_t(c) * size_t(hd + 2) + 4 * d4;
+                po[0] = acc[h][0]; po[1] = acc[h][1]; po[2] = acc[h][2]; po[3] = acc[h][3];
             }
         }
     }
@@ -7008,7 +7055,7 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
         return v == nullptr || std::atoi(v) != 0;
     }();
     const int dmode = kmode < 10 ? 0 : kmode;
-    const bool use_dec = dec_on && rows == 1 && wmma_min_rows <= 1 && n_swa == 0 && G <= ATT_DEC_G && hd % 8 == 0 && hd <= 256 &&
+    const bool use_dec = dec_on && rows == 1 && wmma_min_rows <= 1 && n_swa == 0 && G <= ATT_DEC_G && hd % 8 == 0 && hd <= 256 && 256 % (hd / 4) == 0 &&
                          kmode == vmode && (dmode == 0 || (dmode >= 11 && dmode <= 13));
     // version 2 of the matrix-core prompt kernel (head size 256, a prompt chunk, no sliding window): `STRATA_ATTN_V2=0` turns it off
     static const bool v2_on = [] {
