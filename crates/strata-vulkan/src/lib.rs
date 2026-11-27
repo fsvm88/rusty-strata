@@ -303,10 +303,21 @@ impl Vulkan {
             }
             // SAFETY: as above.
             let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-            let Some(fam) = qf
-                .iter()
-                .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
-            else {
+            // STRATA_VK_QUEUE=compute picks the dedicated compute family (the hardware's async compute queues, which monitors list under
+            // the compute command processor) when there is one; the default is the first family with compute (on AMD the graphics ring)
+            let dedicated = std::env::var("STRATA_VK_QUEUE")
+                .is_ok_and(|v| v == "compute")
+                .then(|| {
+                    qf.iter().position(|q| {
+                        q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                            && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    })
+                })
+                .flatten();
+            let Some(fam) = dedicated.or_else(|| {
+                qf.iter()
+                    .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            }) else {
                 continue;
             };
             // SAFETY: as above.

@@ -124,6 +124,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Rows per catch-up call of the Ternary Bonsai MTP draft head on the Vulkan engine (1 to 64; 1 runs the single-row path throughout). A diagnostic for comparing block sizes: drafts are identical for 16 and 64 and differ from 1 only by rounding (ADR 0047).",
     },
     EnvVar {
+        name: "STRATA_VK_QUEUE",
+        default: "unset: the first Vulkan queue family with compute (on AMD the graphics + compute ring)",
+        doc: "Set to `compute` to run the Vulkan engine on the device's dedicated compute-only queue family when it has one (AMD's async compute queues, which GPU monitors list under the compute command processor; HIP uses queues of that kind). Measured the same speed as the default on an RX 9070 XT (prefill 1,408 against 1,416 tok/s); it only changes which hardware queue carries the work and so what else shares it, such as the desktop compositor (ADR 0047).",
+    },
+    EnvVar {
         name: "STRATA_QWEN35_WINDOW",
         default: "unset (0): no verify windows on the HIP qwen35 engine",
         doc: "Rows per speculative verify window (2 to 8) on a Ternary Bonsai file on the HIP engine: the delta-net layers keep the state before every window row (about 155 MB of video memory per row on the 27B model) so a rejected draft rewinds to the kept prefix with a few copies instead of running the prefix again. A longer window than this is refused. 0 turns windows off (ADR 0045).",
