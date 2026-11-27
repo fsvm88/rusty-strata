@@ -1,0 +1,26 @@
+#version 450
+// The causal depthwise conv + SiLU of a prompt chunk, token-parallel (`delta_conv.comp` walks the tokens in order, one thread per channel).
+// Token t reads the history (the km1 rows before the chunk) or the chunk's own earlier rows, so tokens are independent; the arithmetic per
+// output is the sequential kernel's (same order), so the results are bit-identical. The new history is `delta_conv_hist.comp`, a separate
+// dispatch (a thread must not overwrite history another still reads). For chunks of at least kernel-1 rows and no rewind points.
+// hist [kernel-1][conv_dim] oldest first; qkv/out [T][conv_dim]; w [conv_dim][kernel]. One thread per (channel, token).
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint conv_dim; uint kernel; uint T; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufH { float hist[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { float qkv[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float outv[]; };
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (ch >= pc.conv_dim) { return; }
+    const uint cd = pc.conv_dim; const uint km1 = pc.kernel - 1u;
+    float acc = 0.0;
+    for (uint k = 0u; k < km1; ++k) {
+        const int src = int(t) - int(km1) + int(k);
+        const float v = src < 0 ? hist[uint(int(km1) + src) * cd + ch] : qkv[uint(src) * cd + ch];
+        acc += v * w[ch * pc.kernel + k];
+    }
+    acc += qkv[t * cd + ch] * w[ch * pc.kernel + km1];
+    outv[t * cd + ch] = acc / (1.0 + exp(-acc));
+}

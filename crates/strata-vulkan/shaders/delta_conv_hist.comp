@@ -1,0 +1,12 @@
+#version 450
+// The history after a chunk of T >= kernel-1 rows: its last kernel-1 rows (after `delta_conv_par.comp`). One thread per channel.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint conv_dim; uint kernel; uint T; } pc;
+layout(set = 0, binding = 0, std430) buffer BufH { float hist[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { float qkv[]; };
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    if (ch >= pc.conv_dim) { return; }
+    const uint km1 = pc.kernel - 1u;
+    for (uint k = 0u; k < km1; ++k) { hist[k * pc.conv_dim + ch] = qkv[(pc.T - km1 + k) * pc.conv_dim + ch]; }
+}

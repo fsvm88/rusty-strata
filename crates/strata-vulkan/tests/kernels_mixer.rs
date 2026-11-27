@@ -730,3 +730,184 @@ fn split_attention_matches_a_cpu_softmax_and_a_row_ignores_the_others() {
         }
     }
 }
+
+/// One dispatch of a sequence: the pipeline name, the indices of its buffers, the push constants and the group counts.
+type Step<'a> = (&'a str, &'a [usize], Vec<u8>, [u32; 3]);
+
+/// Runs `dispatches` (pipeline name, buffer indices into `bufs`, push, groups) in order with a barrier after each, then reads buffer `read`.
+fn run_seq(
+    vk: &Vulkan,
+    bufs: &[&Buffer],
+    dispatches: &[Step<'_>],
+    read: &[usize],
+) -> Option<Vec<Vec<f32>>> {
+    let mut pipes = Vec::new();
+    for (name, ids, push, _) in dispatches {
+        let spv = shader(name)?;
+        pipes.push(
+            vk.pipeline(spv, ids.len() as u32, push.len() as u32, None)
+                .expect("pipeline"),
+        );
+    }
+    let mut rec = vk.record().expect("rec");
+    for ((_, ids, push, groups), pipe) in dispatches.iter().zip(&pipes) {
+        let binds: Vec<Bind<'_>> = ids.iter().map(|&i| Bind::all(bufs[i])).collect();
+        vk.dispatch(&mut rec, pipe, &binds, push, *groups)
+            .expect("dispatch");
+        vk.barrier(&mut rec);
+    }
+    vk.finish(&rec).expect("finish");
+    vk.submit(&rec).expect("submit");
+    let out = read
+        .iter()
+        .map(|&i| floats(&vk.download(bufs[i], bufs[i].size()).expect("download")))
+        .collect();
+    vk.free_recorder(rec);
+    for p in pipes {
+        vk.free_pipeline(p);
+    }
+    Some(out)
+}
+
+/// The token-parallel conv of a prompt chunk (`delta_conv_par`: one thread per (channel, token) reading the history or the chunk's own
+/// rows, then `delta_conv_hist`: the new history) is bit-identical to the sequential `delta_conv` (no rewind points) and to the CPU engine.
+#[test]
+fn the_parallel_conv_equals_the_sequential_conv_on_a_chunk() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(23);
+    let shape = LinearShape {
+        conv_kernel: 4,
+        head_dim: 128,
+        n_k_heads: 2,
+        n_v_heads: 4,
+    };
+    let cd = shape.conv_dim();
+    for t in [3usize, 4, 70, 256] {
+        let w = rng.vec(cd * 4, 0.5);
+        let qkv = rng.vec(t * cd, 1.0);
+        let hist0 = rng.vec(3 * cd, 1.0);
+        let mut st = shape.new_state();
+        st.conv = hist0.clone();
+        let mut want = vec![0f32; t * cd];
+        for ti in 0..t {
+            conv_step(
+                &shape,
+                &mut st,
+                &qkv[ti * cd..(ti + 1) * cd],
+                &w,
+                &mut want[ti * cd..(ti + 1) * cd],
+            );
+        }
+        let snap = buf(&vk, &[0.0]);
+        let (h1, o1) = (buf(&vk, &hist0), buf(&vk, &vec![0.0; t * cd]));
+        let (h2, o2) = (buf(&vk, &hist0), buf(&vk, &vec![0.0; t * cd]));
+        let (bq, bw) = (buf(&vk, &qkv), buf(&vk, &w));
+        let bufs = [&h1, &bq, &bw, &o1, &snap, &h2, &o2];
+        let Some(seq) = run_seq(
+            &vk,
+            &bufs,
+            &[(
+                "delta_conv",
+                &[0, 1, 2, 3, 4],
+                pc(&[cd as u32, 4, t as u32, 0]),
+                [cd.div_ceil(64) as u32, 1, 1],
+            )],
+            &[0, 3],
+        ) else {
+            return;
+        };
+        let Some(par) = run_seq(
+            &vk,
+            &bufs,
+            &[
+                (
+                    "delta_conv_par",
+                    &[5, 1, 2, 6],
+                    pc(&[cd as u32, 4, t as u32]),
+                    [cd.div_ceil(64) as u32, t as u32, 1],
+                ),
+                (
+                    "delta_conv_hist",
+                    &[5, 1],
+                    pc(&[cd as u32, 4, t as u32]),
+                    [cd.div_ceil(64) as u32, 1, 1],
+                ),
+            ],
+            &[5, 6],
+        ) else {
+            return;
+        };
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        assert!(
+            same(&seq[1], &par[1]),
+            "t {t}: conv out differs from the sequential kernel"
+        );
+        assert!(
+            same(&seq[0], &par[0]),
+            "t {t}: history differs from the sequential kernel"
+        );
+        close(&par[1], &want, 1e-5, "parallel conv out vs CPU");
+        close(&par[0], &st.conv, 1e-6, "parallel conv history vs CPU");
+        eprintln!("parallel conv t {t}: bit-identical to the sequential kernel");
+    }
+}
+
+/// `matvec_f32_t_r4` (four weight rows per workgroup, one read of the activation row) is bit-identical to `matvec_f32_t` and close to f64.
+#[test]
+fn the_four_row_f32_matvec_equals_the_one_row_kernel() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(41);
+    for (n, k, t) in [
+        (48usize, 5120usize, 1usize),
+        (48, 5120, 7),
+        (48, 5120, 256),
+        (8, 512, 33),
+    ] {
+        let w = rng.vec(n * k, 0.1);
+        let x = rng.vec(t * k, 1.0);
+        let (bw, bx) = (buf(&vk, &w), buf(&vk, &x));
+        let (y1, y4) = (buf(&vk, &vec![0.0; t * n]), buf(&vk, &vec![0.0; t * n]));
+        let bufs = [&bw, &bx, &y1, &y4];
+        let push = pc(&[n as u32, k as u32, t as u32]);
+        let Some(out) = run_seq(
+            &vk,
+            &bufs,
+            &[
+                (
+                    "matvec_f32_t",
+                    &[0, 1, 2],
+                    push.clone(),
+                    [n as u32, t as u32, 1],
+                ),
+                (
+                    "matvec_f32_t_r4",
+                    &[0, 1, 3],
+                    push,
+                    [(n / 4) as u32, t as u32, 1],
+                ),
+            ],
+            &[2, 3],
+        ) else {
+            return;
+        };
+        assert!(
+            out[0]
+                .iter()
+                .zip(&out[1])
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "n {n} k {k} t {t}: the four-row kernel differs from the one-row kernel"
+        );
+        let want: Vec<f32> = (0..t * n)
+            .map(|i| {
+                let (ti, r) = (i / n, i % n);
+                (0..k)
+                    .map(|c| f64::from(w[r * k + c]) * f64::from(x[ti * k + c]))
+                    .sum::<f64>() as f32
+            })
+            .collect();
+        close(&out[1], &want, 1e-4, "four-row f32 matvec vs f64");
+        eprintln!(
+            "f32 matvec n {n} k {k} t {t}: four-row kernel bit-identical to the one-row kernel"
+        );
+    }
+}

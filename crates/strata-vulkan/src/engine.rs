@@ -172,6 +172,11 @@ struct Pipes {
     attn_coop_merge: Pipeline,
     attn_unpack: Pipeline,
     mv32: Pipeline,
+    /// `mv32` with four weight rows per workgroup (prompt chunks).
+    mv32_r4: Pipeline,
+    /// The token-parallel conv of a prompt chunk and the history update that follows it.
+    conv_par: Pipeline,
+    conv_hist: Pipeline,
     /// Quantises a chunk's K or V rows into an int8 cache.
     kv_store: Pipeline,
     /// The kernels that write and read the main model's KV cache, and the MTP head's (which is f16 when the main cache is int8).
@@ -516,6 +521,9 @@ impl<'a> VkBonsai<'a> {
             attn_coop_merge: mk("attention_coop_merge", 3, 12, None)?,
             attn_unpack: mk("attn_unpack", 3, 20, None)?,
             mv32: mk("matvec_f32_t", 3, 12, None)?,
+            mv32_r4: mk("matvec_f32_t_r4", 3, 12, None)?,
+            conv_par: mk("delta_conv_par", 4, 12, None)?,
+            conv_hist: mk("delta_conv_hist", 2, 12, None)?,
             kv_store: mk("kv_store_i8", 3, 8, None)?,
             kv: mk_attn(kv)?,
             head: mk_attn(if kv == KvKind::Int8 { KvKind::F16 } else { kv })?,
@@ -1699,27 +1707,58 @@ impl<'a> VkBonsai<'a> {
                         t,
                     )?;
                     for (w, y) in [(alpha, &sc.alpha), (beta, &sc.beta)] {
+                        // a prompt chunk reads each activation row once for four weight rows
+                        let four = t > SMALL_ROWS && nv % 4 == 0;
                         self.d(
                             rec,
-                            &self.pipes.mv32,
+                            if four {
+                                &self.pipes.mv32_r4
+                            } else {
+                                &self.pipes.mv32
+                            },
                             &[Bind::all(w), Bind::all(&sc.cur), Bind::all(y)],
                             &pc(&[nv as u32, e as u32, t as u32]),
-                            [nv as u32, t as u32, 1],
+                            [(if four { nv / 4 } else { nv }) as u32, t as u32, 1],
                         )?;
                     }
-                    self.d(
-                        rec,
-                        &self.pipes.conv,
-                        &[
-                            Bind::all(hist),
-                            Bind::all(&sc.qkv_rows),
-                            Bind::all(conv_w),
-                            Bind::all(&sc.conv_out),
-                            Bind::all(hist_snap),
-                        ],
-                        &pc(&[cd as u32, hp.linear.conv_kernel as u32, t as u32, snap]),
-                        [cd.div_ceil(64) as u32, 1, 1],
-                    )?;
+                    let ck = hp.linear.conv_kernel;
+                    if snap == 0 && t + 1 >= ck && ck >= 2 {
+                        // a prompt chunk: tokens are independent given the history, then the history moves to the chunk's last rows
+                        let pcv = pc(&[cd as u32, ck as u32, t as u32]);
+                        self.d(
+                            rec,
+                            &self.pipes.conv_par,
+                            &[
+                                Bind::all(hist),
+                                Bind::all(&sc.qkv_rows),
+                                Bind::all(conv_w),
+                                Bind::all(&sc.conv_out),
+                            ],
+                            &pcv,
+                            [cd.div_ceil(64) as u32, t as u32, 1],
+                        )?;
+                        self.d(
+                            rec,
+                            &self.pipes.conv_hist,
+                            &[Bind::all(hist), Bind::all(&sc.qkv_rows)],
+                            &pcv,
+                            [cd.div_ceil(64) as u32, 1, 1],
+                        )?;
+                    } else {
+                        self.d(
+                            rec,
+                            &self.pipes.conv,
+                            &[
+                                Bind::all(hist),
+                                Bind::all(&sc.qkv_rows),
+                                Bind::all(conv_w),
+                                Bind::all(&sc.conv_out),
+                                Bind::all(hist_snap),
+                            ],
+                            &pc(&[cd as u32, ck as u32, t as u32, snap]),
+                            [cd.div_ceil(64) as u32, 1, 1],
+                        )?;
+                    }
                     self.d(
                         rec,
                         &self.pipes.gates,

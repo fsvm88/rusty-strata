@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#define RPW 4
+#include "matvec_f32_t.glsl"
