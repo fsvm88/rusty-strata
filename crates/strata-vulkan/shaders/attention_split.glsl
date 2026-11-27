@@ -1,4 +1,12 @@
-#ifdef KV_I8
+#ifdef KV_Q4
+// 4-bit cells (offset binary: nibble n of a 32-bit word is element n of its 8, value = (nibble - 8) * scale; a row of 256 is 32 words), one
+// f32 scale per (cell, KV head) row, bindings 4 (K scales) and 5 (V scales)
+#define KV_SC
+#elif defined(KV_I8)
+#define KV_SC
+#endif
+#ifdef KV_Q4
+#elif defined(KV_I8)
 // int8 cells with one f32 scale per (cell, KV head) row, bindings 4 (K scales) and 5 (V scales)
 #extension GL_EXT_shader_8bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
@@ -31,10 +39,15 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint hd; uint pos0; float scale; uint T; uint ns_max; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q[]; };
+#ifdef KV_Q4
+layout(set = 0, binding = 1, std430) readonly buffer BufK { uint kcw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { uint vcw[]; };
+#else
 layout(set = 0, binding = 1, std430) readonly buffer BufK { KV4_T kc4[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufV { KV_T vc[]; };
+#endif
 layout(set = 0, binding = 3, std430) writeonly buffer BufP { float part[]; };
-#ifdef KV_I8
+#ifdef KV_SC
 layout(set = 0, binding = 4, std430) readonly buffer BufKS { float ks[]; };
 layout(set = 0, binding = 5, std430) readonly buffer BufVS { float vs[]; };
 #endif
@@ -78,9 +91,15 @@ void main() {
             float p[G];
             for (uint g = 0u; g < G; ++g) { p[g] = 0.0; }
             if (cell < hi) {
+#ifdef KV_Q4
+                const uint kw = kcw[(cell * pc.n_kv + kvh) * 32u + lane];
+                const vec4 k0 = vec4(float(kw & 15u) - 8.0, float((kw >> 4u) & 15u) - 8.0, float((kw >> 8u) & 15u) - 8.0, float((kw >> 12u) & 15u) - 8.0);
+                const vec4 k1 = vec4(float((kw >> 16u) & 15u) - 8.0, float((kw >> 20u) & 15u) - 8.0, float((kw >> 24u) & 15u) - 8.0, float(kw >> 28u) - 8.0);
+#else
                 const uint row4 = (cell * kvs + kvh * HD) / 4u + lane * 2u;
                 const vec4 k0 = vec4(kc4[row4]);
                 const vec4 k1 = vec4(kc4[row4 + 1u]);
+#endif
                 for (uint g = 0u; g < G; ++g) {
                     const uint b = g * 8u;
                     p[g] = qr[b] * k0.x + qr[b + 1u] * k0.y + qr[b + 2u] * k0.z + qr[b + 3u] * k0.w
@@ -88,7 +107,7 @@ void main() {
                 }
             }
             for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
-#ifdef KV_I8
+#ifdef KV_SC
             // the row's scale applies to the whole dot product
             const float kscale = cell < hi ? ks[cell * pc.n_kv + kvh] : 0.0;
             for (uint g = 0u; g < G; ++g) { p[g] *= kscale; }
@@ -125,7 +144,10 @@ void main() {
         }
         const uint n = min(256u, hi - c0);
         for (uint j = 0u; j < n; ++j) {
-#ifdef KV_I8
+#ifdef KV_Q4
+            const uint vw = vcw[((c0 + j) * pc.n_kv + kvh) * 32u + (i >> 3u)];
+            const float v = (float((vw >> (4u * (i & 7u))) & 15u) - 8.0) * vs[(c0 + j) * pc.n_kv + kvh];
+#elif defined(KV_I8)
             const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]) * vs[(c0 + j) * pc.n_kv + kvh];
 #else
             const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]);

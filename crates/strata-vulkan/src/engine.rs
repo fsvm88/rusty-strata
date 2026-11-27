@@ -56,6 +56,44 @@ fn dequant_i8(q: &[u8], scales: &[f32], row: usize) -> Vec<f32> {
     out
 }
 
+/// 4-bit cells (offset binary, two per byte, a row is `row / 2` bytes) and their per-row scales back to f32 values.
+fn dequant_q4(q: &[u8], scales: &[f32], row: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    let mut out = vec![0f32; q.len() * 2];
+    out.par_chunks_mut(row)
+        .zip(q.par_chunks(row / 2))
+        .zip(scales.par_iter())
+        .for_each(|((o, qr), &sc)| {
+            for (d, v) in o.iter_mut().enumerate() {
+                let byte = qr[d / 2];
+                let nib = if d % 2 == 0 { byte & 15 } else { byte >> 4 };
+                *v = (f32::from(nib) - 8.0) * sc;
+            }
+        });
+    out
+}
+
+/// f32 rows to 4-bit cells and per-row scales: the reference engine's `KvStore::Q4` rule (scale = max|x| / 7, q + 8 stored two to a byte, element
+/// 2j in the low nibble; a non-finite row gets a NaN scale).
+fn quant_q4(x: &[f32], row: usize) -> (Vec<u8>, Vec<f32>) {
+    let mut q = Vec::with_capacity(x.len() / 2);
+    let mut scales = Vec::with_capacity(x.len() / row.max(1));
+    for r in x.chunks(row) {
+        let finite = r.iter().all(|f| f.is_finite());
+        let max = r.iter().fold(0f32, |m, &f| m.max(f.abs()));
+        let scale = if finite { max / 7.0 } else { f32::NAN };
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        scales.push(scale);
+        let nib = |f: f32| ((f * inv).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+        for pair in r.chunks(2) {
+            let lo = nib(pair[0]);
+            let hi = pair.get(1).map_or(8, |&f| nib(f));
+            q.push(lo | (hi << 4));
+        }
+    }
+    (q, scales)
+}
+
 /// f32 rows to int8 cells and per-row scales: the reference engine's `KvStore::Int8` rule (scale = max|x| / 127, a non-finite row gets a
 /// NaN scale).
 fn quant_i8(x: &[f32], row: usize) -> (Vec<u8>, Vec<f32>) {
@@ -194,6 +232,26 @@ pub enum KvKind {
     F16,
     /// int8 cells with one f32 scale per (cell, KV head) row (about a quarter of the memory; the reference engine's `Int8` format).
     Int8,
+    /// 4-bit cells (offset binary, two per byte) with one f32 scale per (cell, KV head) row (about 1/8 of the memory; the reference engine's
+    /// `Q4` format).
+    Q4,
+}
+
+impl KvKind {
+    /// Bytes the cells of `values` cache values take (the scales are separate).
+    fn bytes(self, values: u64) -> u64 {
+        match self {
+            Self::F32 => 4 * values,
+            Self::F16 => 2 * values,
+            Self::Int8 => values,
+            Self::Q4 => values / 2,
+        }
+    }
+
+    /// A quantised format: cells plus a scale per row, written by the `kv_store_*` kernels.
+    fn scaled(self) -> bool {
+        matches!(self, Self::Int8 | Self::Q4)
+    }
 }
 
 /// The cache an attention call reads: the cells, the row scales of an int8 cache, and whether it is the MTP head's (its own kernel set).
@@ -425,9 +483,9 @@ impl<'a> VkBonsai<'a> {
         if hp.n_expert != 0 {
             return Err(err("the Vulkan engine runs dense qwen35 only"));
         }
-        if kv == KvKind::Int8 && (hp.head_dim != 256 || hp.n_head != 6 * hp.n_head_kv) {
+        if kv.scaled() && (hp.head_dim != 256 || hp.n_head != 6 * hp.n_head_kv) {
             return Err(err(
-                "an int8 KV cache needs head size 256 with 6 query heads per KV head",
+                "an int8 or 4-bit KV cache needs head size 256 with 6 query heads per KV head",
             ));
         }
         let hd = Hadamard::from_gguf(set)
@@ -452,9 +510,10 @@ impl<'a> VkBonsai<'a> {
                 KvKind::F32 => "",
                 KvKind::F16 => "_f16",
                 KvKind::Int8 => "_i8",
+                KvKind::Q4 => "_q4",
             };
-            // the int8 layout has two more bindings (the scales)
-            let extra = u32::from(kind == KvKind::Int8) * 2;
+            // the quantised layouts have two more bindings (the scales)
+            let extra = u32::from(kind.scaled()) * 2;
             Ok(AttnPipes {
                 rope_k: mk(
                     if kind == KvKind::F16 {
@@ -524,9 +583,18 @@ impl<'a> VkBonsai<'a> {
             mv32_r4: mk("matvec_f32_t_r4", 3, 12, None)?,
             conv_par: mk("delta_conv_par", 4, 12, None)?,
             conv_hist: mk("delta_conv_hist", 2, 12, None)?,
-            kv_store: mk("kv_store_i8", 3, 8, None)?,
+            kv_store: mk(
+                if kv == KvKind::Q4 {
+                    "kv_store_q4"
+                } else {
+                    "kv_store_i8"
+                },
+                3,
+                8,
+                None,
+            )?,
             kv: mk_attn(kv)?,
-            head: mk_attn(if kv == KvKind::Int8 { KvKind::F16 } else { kv })?,
+            head: mk_attn(if kv.scaled() { KvKind::F16 } else { kv })?,
         };
         let e = hp.n_embd;
         let (att_w, ssm_w, ffn_w) = (hp.head_dim * hp.n_head, hp.linear.value_dim(), hp.n_ff);
@@ -553,12 +621,7 @@ impl<'a> VkBonsai<'a> {
                 perm: t.perm(),
             })
         };
-        let kv_bytes: u64 = match kv {
-            KvKind::F32 => 4,
-            KvKind::F16 => 2,
-            KvKind::Int8 => 1,
-        };
-        let kv_scale_bytes: u64 = if kv == KvKind::Int8 {
+        let kv_scale_bytes: u64 = if kv.scaled() {
             4 * (max_ctx * hp.n_head_kv) as u64
         } else {
             4
@@ -608,8 +671,8 @@ impl<'a> VkBonsai<'a> {
                     o: up(&t("attn_output.weight"), e, qdim)?,
                     q_norm: f32b(&t("attn_q_norm.weight"), hp.head_dim)?,
                     k_norm: f32b(&t("attn_k_norm.weight"), hp.head_dim)?,
-                    kc: zero(kv_bytes * (max_ctx * kvdim) as u64)?,
-                    vc: zero(kv_bytes * (max_ctx * kvdim) as u64)?,
+                    kc: zero(kv.bytes((max_ctx * kvdim) as u64))?,
+                    vc: zero(kv.bytes((max_ctx * kvdim) as u64))?,
                     ks: zero(kv_scale_bytes)?,
                     vs: zero(kv_scale_bytes)?,
                 }
@@ -782,13 +845,9 @@ impl<'a> VkBonsai<'a> {
         let hp = &self.model.hp;
         let width = hp.n_head_kv * hp.head_dim;
         let cells = self.pos * width;
-        let i8kv = self.kv == KvKind::Int8;
+        let i8kv = self.kv.scaled();
         let rows = self.pos * hp.n_head_kv;
-        let kvb = match self.kv {
-            KvKind::F32 => 4,
-            KvKind::F16 => 2,
-            KvKind::Int8 => 1,
-        };
+        let cell_bytes = self.kv.bytes(cells as u64);
         // every buffer of the session in one submission, in layer order
         let mut parts: Vec<(&Buffer, u64)> = Vec::new();
         for l in &self.layers {
@@ -804,11 +863,11 @@ impl<'a> VkBonsai<'a> {
                     ));
                 }
                 Mixer::Attn { kc, vc, ks, vs, .. } => {
-                    parts.push((kc, kvb * cells as u64));
+                    parts.push((kc, cell_bytes));
                     if i8kv {
                         parts.push((ks, 4 * rows as u64));
                     }
-                    parts.push((vc, kvb * cells as u64));
+                    parts.push((vc, cell_bytes));
                     if i8kv {
                         parts.push((vs, 4 * rows as u64));
                     }
@@ -855,9 +914,14 @@ impl<'a> VkBonsai<'a> {
                             raw.next().unwrap_or_default(),
                             raw.next().unwrap_or_default(),
                         );
+                        let deq = if self.kv == KvKind::Q4 {
+                            dequant_q4
+                        } else {
+                            dequant_i8
+                        };
                         (
-                            dequant_i8(&kq, &f32s(ksc), hp.head_dim),
-                            dequant_i8(&vq, &f32s(vsc), hp.head_dim),
+                            deq(&kq, &f32s(ksc), hp.head_dim),
+                            deq(&vq, &f32s(vsc), hp.head_dim),
                         )
                     } else {
                         (
@@ -927,12 +991,7 @@ impl<'a> VkBonsai<'a> {
             .count() as u64;
         let cells = (self.pos * hp.n_head_kv * hp.head_dim) as u64;
         let rows = (self.pos * hp.n_head_kv) as u64;
-        attn * 2
-            * match self.kv {
-                KvKind::F32 => 4 * cells,
-                KvKind::F16 => 2 * cells,
-                KvKind::Int8 => cells + 4 * rows,
-            }
+        attn * 2 * (self.kv.bytes(cells) + if self.kv.scaled() { 4 * rows } else { 0 })
     }
 
     /// Replaces the sequence with `st` (from [`VkBonsai::state`] or a slot of any engine): uploads the delta layers' state and the KV
@@ -992,12 +1051,16 @@ impl<'a> VkBonsai<'a> {
                     if k.len() != st.pos as usize * width || v.len() != k.len() {
                         return Err(err("an attention layer's KV is not the state's position"));
                     }
-                    if self.kv == KvKind::Int8 {
+                    if self.kv.scaled() {
                         for (cells, scales, x) in [(kc, ks, &k), (vc, vs, &v)] {
                             if x.is_empty() {
                                 continue;
                             }
-                            let (q, sc) = quant_i8(x, hp.head_dim);
+                            let (q, sc) = if self.kv == KvKind::Q4 {
+                                quant_q4(x, hp.head_dim)
+                            } else {
+                                quant_i8(x, hp.head_dim)
+                            };
                             self.vk.upload(cells, &q)?;
                             let raw: Vec<u8> = sc.iter().flat_map(|v| v.to_le_bytes()).collect();
                             self.vk.upload(scales, &raw)?;
@@ -1870,7 +1933,7 @@ impl<'a> VkBonsai<'a> {
                         &rp(nh, qdim, 0),
                         [(t * qdim).div_ceil(64) as u32, 1, 1],
                     )?;
-                    if self.kv == KvKind::Int8 {
+                    if self.kv.scaled() {
                         // rope into f32 rows, then quantise K and V rows into the int8 cache with their scales
                         self.d(
                             rec,
@@ -1912,7 +1975,7 @@ impl<'a> VkBonsai<'a> {
                     let kvv = KvView {
                         kc,
                         vc,
-                        scales: (self.kv == KvKind::Int8).then_some((ks, vs)),
+                        scales: self.kv.scaled().then_some((ks, vs)),
                         head: false,
                     };
                     let scale = 1.0 / (hdim as f32).sqrt();

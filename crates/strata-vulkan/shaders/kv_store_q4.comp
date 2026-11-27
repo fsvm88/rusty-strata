@@ -1,0 +1,38 @@
+#version 450
+// Quantises rows of a KV chunk into a 4-bit cache (head size 256): one workgroup per (token, KV head) row, the reference engine's
+// `KvStore::Q4` rule: scale = max|x| / 7, q = round(x / scale) clamped to +-7, stored offset binary (q + 8, 1..15) two to a byte (element 2j in
+// the low nibble, 2j + 1 in the high one), so a row is 128 bytes = 32 words and nibble n of word w is element 8w + n. A row with a non-finite
+// value gets a NaN scale so the engine's finite-logit guard still stops the request (S11-R012).
+// src [T][n_kv][256] f32; q [cell][n_kv][32] uint; sc [cell][n_kv] f32; the chunk's first cell is pc.pos0.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_kv; uint pos0; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufS { float src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQ { uint q[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float sc[]; };
+shared float red[256];
+shared uint nib[256];
+void main() {
+    const uint r = gl_WorkGroupID.x;          // t * n_kv + kvh
+    const uint i = gl_LocalInvocationID.x;
+    const float x = src[r * 256u + i];
+    const bool bad = isnan(x) || isinf(x);
+    red[i] = bad ? uintBitsToFloat(0x7f800000u) : abs(x);    // +inf marks the row non-finite
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (i < k) { red[i] = max(red[i], red[i + k]); }
+        barrier();
+    }
+    const float mx = red[0];
+    const bool finite = !isinf(mx);
+    const float scale = finite ? mx / 7.0 : uintBitsToFloat(0x7fc00000u);
+    const float inv = (finite && scale > 0.0) ? 1.0 / scale : 0.0;
+    const uint dst = pc.pos0 * pc.n_kv + r;   // (cell * n_kv + kvh)
+    nib[i] = uint(int(clamp(round(x * inv), -7.0, 7.0)) + 8);
+    barrier();
+    if (i < 32u) {
+        uint w = 0u;
+        for (uint j = 0u; j < 8u; ++j) { w |= nib[i * 8u + j] << (4u * j); }
+        q[dst * 32u + i] = w;
+    }
+    if (i == 0u) { sc[dst] = scale; }
+}

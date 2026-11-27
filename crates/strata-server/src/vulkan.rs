@@ -33,7 +33,7 @@ pub struct VulkanOptions {
     pub spec_adaptive: bool,
     /// The upstream sampled/MTP tuning switches.
     pub mtp_tuning: MtpTuning,
-    /// How the KV cells are stored (`--kv f32|f16|int8`).
+    /// How the KV cells are stored (`--kv f32|f16|int8|q4_0`).
     pub kv: strata_vulkan::KvKind,
 }
 
