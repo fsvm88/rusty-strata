@@ -32,6 +32,11 @@ layout(set = 0, binding = 8, std430) writeonly buffer BufH { float hsum[]; };
 #define XV(idx) x[idx]
 #endif
 #endif
+#ifdef SILU
+// SILU: the row is `silu(x) * u` (`silu_mul.comp`'s expression, bit for bit) formed on the fly: the down projection's activation.
+layout(set = 0, binding = 5, std430) readonly buffer BufU { float u[]; };
+#define XV(idx) ((x[idx] / (1.0 + exp(-x[idx]))) * u[idx])
+#endif
 #ifndef XV
 #define XV(idx) x[idx]
 #endif

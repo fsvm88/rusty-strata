@@ -571,7 +571,10 @@ fn add_rmsnorm_hadamard_q8_is_bit_identical_to_add_then_the_norm_kernel() {
         vk.submit(&rec).expect("submit");
         let dl = |buf: &_, n: usize| vk.download(buf, n as u64).expect("download");
         let what = format!("width {width} block {block} rows {rows}");
-        assert!(dl(&bxq, units * 32) == dl(&bxq2, units * 32), "{what}: int8");
+        assert!(
+            dl(&bxq, units * 32) == dl(&bxq2, units * 32),
+            "{what}: int8"
+        );
         assert!(dl(&bm, units * 8) == dl(&bm2, units * 8), "{what}: scales");
         assert!(dl(&by, n4) == dl(&by2, n4), "{what}: transform");
         assert!(dl(&bn, n4) == dl(&bn2, n4), "{what}: normed row");
@@ -584,6 +587,111 @@ fn add_rmsnorm_hadamard_q8_is_bit_identical_to_add_then_the_norm_kernel() {
             ba, bb, bs, bg, bsum, bxq, bm, by, bn, bsum2, bxq2, bm2, by2, bn2,
         ] {
             vk.free_buffer(buf);
+        }
+    }
+}
+
+/// `silu_mul` folded into the Hadamard site is `silu_mul` then `hadamard_q8`, bit for bit.
+#[test]
+fn silu_hadamard_q8_is_bit_identical_to_silu_mul_then_hadamard_q8() {
+    let Some(vk) = device() else { return };
+    let (Some(spv_s), Some(spv_h), Some(spv_f)) = (
+        shader("silu_mul"),
+        shader("hadamard_q8"),
+        shader("silu_hadamard_q8"),
+    ) else {
+        return;
+    };
+    let mut rng = Rng(9);
+    for (width, block, rows) in [
+        (17408usize, 1024usize, 1usize),
+        (17408, 1024, 5),
+        (2048, 512, 3),
+        (4096, 4096, 2),
+    ] {
+        let signs: Vec<f32> = (0..width)
+            .map(|_| if rng.unit() < 0.0 { -1.0 } else { 1.0 })
+            .collect();
+        let g: Vec<f32> = (0..width * rows).map(|_| rng.unit() * 4.0).collect();
+        let u: Vec<f32> = (0..width * rows).map(|_| rng.unit() * 2.0).collect();
+        let scale = 1.0 / (block as f32).sqrt();
+        let push = pc(&[
+            width as u32,
+            block as u32,
+            rows as u32,
+            1,
+            0,
+            0,
+            0,
+            scale.to_bits(),
+        ]);
+        let n = width * rows;
+        let units = n / 32;
+        let up = |data: &[f32]| {
+            let b = vk.buffer((data.len() * 4) as u64).expect("buf");
+            vk.upload(&b, &bytes(data)).expect("up");
+            b
+        };
+        let (bg, bu, bs) = (up(&g), up(&u), up(&signs));
+        let new = |n: usize| vk.buffer(n as u64).expect("buf");
+        let (bact, bxq, bm, by) = (new(n * 4), new(units * 32), new(units * 8), new(n * 4));
+        let (bxq2, bm2, by2) = (new(units * 32), new(units * 8), new(n * 4));
+        let ps = vk.pipeline(spv_s, 3, 4, None).expect("silu");
+        let ph = vk.pipeline(spv_h, 5, 32, None).expect("hadamard");
+        let pf = vk.pipeline(spv_f, 6, 32, None).expect("fused");
+        let mut rec = vk.record().expect("rec");
+        let groups = [(width / block) as u32, rows as u32, 1];
+        vk.dispatch(
+            &mut rec,
+            &ps,
+            &[Bind::all(&bg), Bind::all(&bu), Bind::all(&bact)],
+            &pc(&[n as u32]),
+            [n.div_ceil(64) as u32, 1, 1],
+        )
+        .expect("silu");
+        vk.barrier(&mut rec);
+        vk.dispatch(
+            &mut rec,
+            &ph,
+            &[
+                Bind::all(&bact),
+                Bind::all(&bs),
+                Bind::all(&bxq),
+                Bind::all(&bm),
+                Bind::all(&by),
+            ],
+            &push,
+            groups,
+        )
+        .expect("had");
+        vk.dispatch(
+            &mut rec,
+            &pf,
+            &[
+                Bind::all(&bg),
+                Bind::all(&bs),
+                Bind::all(&bxq2),
+                Bind::all(&bm2),
+                Bind::all(&by2),
+                Bind::all(&bu),
+            ],
+            &push,
+            groups,
+        )
+        .expect("fused");
+        vk.finish(&rec).expect("finish");
+        vk.submit(&rec).expect("submit");
+        let dl = |b: &_, n: usize| vk.download(b, n as u64).expect("download");
+        let what = format!("width {width} block {block} rows {rows}");
+        assert!(
+            dl(&bxq, units * 32) == dl(&bxq2, units * 32),
+            "{what}: int8"
+        );
+        assert!(dl(&bm, units * 8) == dl(&bm2, units * 8), "{what}: scales");
+        assert!(dl(&by, n * 4) == dl(&by2, n * 4), "{what}: transform");
+        vk.free_recorder(rec);
+        for p in [ps, ph, pf] {
+            vk.free_pipeline(p);
         }
     }
 }

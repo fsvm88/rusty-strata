@@ -376,6 +376,98 @@ fn the_delta_net_kernels_match_the_cpu_engine_over_a_chunk() {
     }
 }
 
+/// The gated head norm folded into the recurrence's epilogue is `gdn` then `delta_head_gate`, bit for bit (rows, state and the normed rows).
+#[test]
+fn gdn_gate_is_bit_identical_to_gdn_then_the_head_gate() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(77);
+    let eps = 1e-6f32;
+    for (n_k, nv, t) in [(2usize, 4usize, 1usize), (2, 6, 3), (4, 8, 8)] {
+        let cstride = 2 * n_k * 128 + nv * 128;
+        let s0 = rng.vec(nv * 128 * 128, 0.3);
+        let conv = rng.vec(t * cstride, 1.0);
+        let gb: Vec<f32> = (0..t * 2 * nv)
+            .map(|i| {
+                if i % (2 * nv) < nv {
+                    -0.5 + 0.2 * rng.unit()
+                } else {
+                    0.5 + 0.4 * rng.unit()
+                }
+            })
+            .collect();
+        let (z, nm) = (rng.vec(t * nv * 128, 2.0), rng.vec(128, 1.0));
+        let snaps = vec![0.0; t.saturating_sub(1).max(1) * nv * 128 * 128];
+        let push = pc(&[
+            n_k as u32,
+            nv as u32,
+            t as u32,
+            eps.to_bits(),
+            t.saturating_sub(1) as u32,
+        ]);
+        let groups = [nv as u32, 1, 1];
+        // reference: the recurrence, then the head norm over its rows
+        let (bs, bc, bg, bo, bp) = (
+            buf(&vk, &s0),
+            buf(&vk, &conv),
+            buf(&vk, &gb),
+            buf(&vk, &vec![0.0; t * nv * 128]),
+            buf(&vk, &snaps),
+        );
+        let Some(a) = run(
+            &vk,
+            "gdn",
+            &[&bs, &bc, &bg, &bo, &bp],
+            &push,
+            groups,
+            &[0, 3],
+        ) else {
+            return;
+        };
+        let (bo2, bz, bn, br) = (
+            buf(&vk, &a[1]),
+            buf(&vk, &z),
+            buf(&vk, &nm),
+            buf(&vk, &vec![0.0; t * nv * 128]),
+        );
+        let Some(h) = run(
+            &vk,
+            "delta_head_gate",
+            &[&bo2, &bz, &bn, &br],
+            &pc(&[1, eps.to_bits()]),
+            [(t * nv) as u32, 1, 1],
+            &[3],
+        ) else {
+            return;
+        };
+        // fused
+        let (bs, bc, bg, bo, bp) = (
+            buf(&vk, &s0),
+            buf(&vk, &conv),
+            buf(&vk, &gb),
+            buf(&vk, &vec![0.0; t * nv * 128]),
+            buf(&vk, &snaps),
+        );
+        let (bz, bn, br) = (
+            buf(&vk, &z),
+            buf(&vk, &nm),
+            buf(&vk, &vec![0.0; t * nv * 128]),
+        );
+        let Some(f) = run(
+            &vk,
+            "gdn_gate",
+            &[&bs, &bc, &bg, &bo, &bp, &bz, &bn, &br],
+            &push,
+            groups,
+            &[0, 3, 7],
+        ) else {
+            return;
+        };
+        assert!(a[0] == f[0], "n_v {nv} t {t}: state differs");
+        assert!(a[1] == f[1], "n_v {nv} t {t}: raw rows differ");
+        assert!(h[0] == f[2], "n_v {nv} t {t}: normed rows differ");
+    }
+}
+
 #[test]
 fn prompt_attention_matches_a_cpu_softmax_over_the_cache() {
     let Some(vk) = device() else { return };

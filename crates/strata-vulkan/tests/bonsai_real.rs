@@ -32,9 +32,20 @@ fn rss() -> String {
     let get = |k: &str| {
         st.lines()
             .find(|l| l.starts_with(k))
-            .map_or(String::new(), |l| l.split_whitespace().skip(1).take(2).collect::<Vec<_>>().join(" "))
+            .map_or(String::new(), |l| {
+                l.split_whitespace()
+                    .skip(1)
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
     };
-    format!("RSS {} (file {}, anon {})", get("VmRSS:"), get("RssFile:"), get("RssAnon:"))
+    format!(
+        "RSS {} (file {}, anon {})",
+        get("VmRSS:"),
+        get("RssFile:"),
+        get("RssAnon:")
+    )
 }
 
 fn open() -> Option<GgufSet> {

@@ -222,11 +222,12 @@ struct Pipes {
     sgate: Pipeline,
     conv: Pipeline,
     gates: Pipeline,
-    gdn: Pipeline,
     /// The q/k normalisation of a prompt chunk and the recurrence that reads it (`gdn` for windows and decode).
     gdn_norm: Pipeline,
     gdn_pre: Pipeline,
     head_gate: Pipeline,
+    gdn_gate: Pipeline,
+    silu_hadamard_q8: Pipeline,
     /// The merge of the split few-row attention's partials.
     attn_merge: Pipeline,
     q_pack: Pipeline,
@@ -673,10 +674,11 @@ impl<'a> VkBonsai<'a> {
             sgate: mk("sigmoid_gate", 2, 4, None)?,
             conv: mk("delta_conv", 5, 16, None)?,
             gates: mk("delta_gates", 5, 8, None)?,
-            gdn: mk("gdn", 5, 20, None)?,
             gdn_norm: mk("gdn_norm", 2, 20, None)?,
             gdn_pre: mk("gdn_pre", 5, 20, None)?,
             head_gate: mk("delta_head_gate", 4, 8, None)?,
+            gdn_gate: mk("gdn_gate", 8, 20, None)?,
+            silu_hadamard_q8: mk("silu_hadamard_q8", 6, 32, None)?,
             attn_merge: mk("attention_merge", 2, 16, None)?,
             q_pack: mk("q_pack", 2, 20, None)?,
             attn_coop_merge: mk("attention_coop_merge", 3, 12, None)?,
@@ -2063,6 +2065,22 @@ impl<'a> VkBonsai<'a> {
                         Ok(())
                     })?;
                     let ck = hp.linear.conv_kernel;
+                    // the decay and beta of every value head (reads only the alpha/beta projections: independent of the conv)
+                    let gates = |rec: &mut Recorder| {
+                        self.d(
+                            rec,
+                            &self.pipes.gates,
+                            &[
+                                Bind::all(&sc.beta),
+                                Bind::all(&sc.alpha),
+                                Bind::all(dt_bias),
+                                Bind::all(a_gain),
+                                Bind::all(&sc.gb),
+                            ],
+                            &pc(&[nv as u32, t as u32]),
+                            [(nv * t).div_ceil(64) as u32, 1, 1],
+                        )
+                    };
                     if snap == 0 && t + 1 >= ck && ck >= 2 {
                         // a prompt chunk: tokens are independent given the history, then the history moves to the chunk's last rows
                         let pcv = pc(&[cd as u32, ck as u32, t as u32]);
@@ -2085,34 +2103,25 @@ impl<'a> VkBonsai<'a> {
                             &pcv,
                             [cd.div_ceil(64) as u32, 1, 1],
                         )?;
+                        gates(rec)?;
                     } else {
-                        self.d(
-                            rec,
-                            &self.pipes.conv,
-                            &[
-                                Bind::all(hist),
-                                Bind::all(&sc.qkv_rows),
-                                Bind::all(conv_w),
-                                Bind::all(&sc.conv_out),
-                                Bind::all(hist_snap),
-                            ],
-                            &pc(&[cd as u32, ck as u32, t as u32, snap]),
-                            [cd.div_ceil(64) as u32, 1, 1],
-                        )?;
+                        self.joined(rec, |rec| {
+                            self.d(
+                                rec,
+                                &self.pipes.conv,
+                                &[
+                                    Bind::all(hist),
+                                    Bind::all(&sc.qkv_rows),
+                                    Bind::all(conv_w),
+                                    Bind::all(&sc.conv_out),
+                                    Bind::all(hist_snap),
+                                ],
+                                &pc(&[cd as u32, ck as u32, t as u32, snap]),
+                                [cd.div_ceil(64) as u32, 1, 1],
+                            )?;
+                            gates(rec)
+                        })?;
                     }
-                    self.d(
-                        rec,
-                        &self.pipes.gates,
-                        &[
-                            Bind::all(&sc.beta),
-                            Bind::all(&sc.alpha),
-                            Bind::all(dt_bias),
-                            Bind::all(a_gain),
-                            Bind::all(&sc.gb),
-                        ],
-                        &pc(&[nv as u32, t as u32]),
-                        [(nv * t).div_ceil(64) as u32, 1, 1],
-                    )?;
                     let gp = pc(&[
                         hp.linear.n_k_heads as u32,
                         nv as u32,
@@ -2120,6 +2129,7 @@ impl<'a> VkBonsai<'a> {
                         hp.eps.to_bits(),
                         snap,
                     ]);
+                    let mut gated = false;
                     if snap == 0 && t > SMALL_ROWS && hp.linear.head_dim == 128 {
                         // a prompt chunk: normalise q and k of every token in parallel, then the recurrence with one barrier per token
                         self.d(
@@ -2143,32 +2153,39 @@ impl<'a> VkBonsai<'a> {
                             [nv as u32, 1, 1],
                         )?;
                     } else {
+                        // the recurrence and the gated head norm of its output rows in one dispatch
                         self.d(
                             rec,
-                            &self.pipes.gdn,
+                            &self.pipes.gdn_gate,
                             &[
                                 Bind::all(state),
                                 Bind::all(&sc.conv_out),
                                 Bind::all(&sc.gb),
                                 Bind::all(&sc.o),
                                 Bind::all(state_snap),
+                                Bind::all(&sc.z_rows),
+                                Bind::all(norm),
+                                Bind::all(&sc.normed),
                             ],
                             &gp,
                             [nv as u32, 1, 1],
                         )?;
+                        gated = true;
                     }
-                    self.d(
-                        rec,
-                        &self.pipes.head_gate,
-                        &[
-                            Bind::all(&sc.o),
-                            Bind::all(&sc.z_rows),
-                            Bind::all(norm),
-                            Bind::all(&sc.normed),
-                        ],
-                        &pc(&[1, hp.eps.to_bits()]),
-                        [(t * nv) as u32, 1, 1],
-                    )?;
+                    if !gated {
+                        self.d(
+                            rec,
+                            &self.pipes.head_gate,
+                            &[
+                                Bind::all(&sc.o),
+                                Bind::all(&sc.z_rows),
+                                Bind::all(norm),
+                                Bind::all(&sc.normed),
+                            ],
+                            &pc(&[1, hp.eps.to_bits()]),
+                            [(t * nv) as u32, 1, 1],
+                        )?;
+                    }
                     self.project(rec, s_ssm, &sc.normed, out, &sc.mixed, t)?;
                 }
                 Mixer::Attn {
@@ -2350,14 +2367,40 @@ impl<'a> VkBonsai<'a> {
                 Ok(())
             })?;
             let nff = hp.n_ff;
-            self.d(
-                rec,
-                &self.pipes.silu_mul,
-                &[Bind::all(&sc.g), Bind::all(&sc.u), Bind::all(&sc.act)],
-                &pc(&[(t * nff) as u32]),
-                [(t * nff).div_ceil(64) as u32, 1, 1],
-            )?;
-            self.project(rec, s_ffn, &sc.act, &l.down, &sc.ffn, t)?;
+            if t > SMALL_ROWS {
+                self.d(
+                    rec,
+                    &self.pipes.silu_mul,
+                    &[Bind::all(&sc.g), Bind::all(&sc.u), Bind::all(&sc.act)],
+                    &pc(&[(t * nff) as u32]),
+                    [(t * nff).div_ceil(64) as u32, 1, 1],
+                )?;
+                self.project(rec, s_ffn, &sc.act, &l.down, &sc.ffn, t)?;
+            } else {
+                // short rows: the activation is formed inside the Hadamard site, bit for bit what `silu_mul` writes
+                self.d(
+                    rec,
+                    &self.pipes.silu_hadamard_q8,
+                    &[
+                        Bind::all(&sc.g),
+                        Bind::all(&s_ffn.signs),
+                        Bind::all(&sc.xq8),
+                        Bind::all(&sc.xmeta),
+                        Bind::all(&sc.xh),
+                        Bind::all(&sc.u),
+                    ],
+                    &Self::hadamard_push(s_ffn, t),
+                    [(s_ffn.width / s_ffn.block) as u32, t as u32, 1],
+                )?;
+                self.gemm(
+                    rec,
+                    &l.down,
+                    Bind::all(&sc.xq),
+                    Bind::all(&sc.xh),
+                    Bind::all(&sc.ffn),
+                    t,
+                )?;
+            }
             if li + 1 < n_layers && t <= SMALL_ROWS && self.join {
                 pending = true;
             } else {

@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#define SILU 1
+#include "hadamard_q8.glsl"
+// `hadamard_q8.comp` over `silu(g) * u` (binding 0 is the gate, binding 5 the up projection): `silu_mul.comp` folded into the Hadamard site.
