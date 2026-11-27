@@ -1,25 +1,39 @@
-#ifdef KV_Q4
-// 4-bit cells (offset binary: nibble n of a 32-bit word is element n of its 8, value = (nibble - 8) * scale; a row of 256 is 32 words), one
-// f32 scale per (cell, KV head) row, bindings 4 (K scales) and 5 (V scales)
+// Per-side cell formats: KV_KQ4/KV_VQ4 4-bit (offset binary: nibble n of a 32-bit word is element n of its 8, value = (nibble - 8) * scale, a row
+// of 256 is 32 words), KV_KI8/KV_VI8 int8; both quantised kinds carry one f32 scale per (cell, KV head) row in the scale bindings (KV_SC).
+// KV_Q4: 4-bit K and V; KV_I8: int8 K and V; KV_K8V4: int8 K, 4-bit V (the reference engine's `K8V4`).
+#if defined(KV_K8V4)
+#define KV_KI8
+#define KV_VQ4
+#define KV_SC
+#elif defined(KV_Q4)
+#define KV_KQ4
+#define KV_VQ4
 #define KV_SC
 #elif defined(KV_I8)
+#define KV_KI8
+#define KV_VI8
 #define KV_SC
 #endif
-#ifdef KV_Q4
-#elif defined(KV_I8)
-// int8 cells with one f32 scale per (cell, KV head) row, bindings 4 (K scales) and 5 (V scales)
+#if defined(KV_KI8) || defined(KV_VI8)
 #extension GL_EXT_shader_8bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
-#define KV_T int8_t
-#define KV4_T i8vec4
-#elif defined(KV_F16)
+#endif
+#ifdef KV_F16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_EXT_shader_16bit_storage : enable
 #define KV_T float16_t
 #define KV4_T f16vec4
 #else
-#define KV_T float
+#ifdef KV_KI8
+#define KV4_T i8vec4
+#elif !defined(KV_KQ4)
 #define KV4_T vec4
+#endif
+#ifdef KV_VI8
+#define KV_T int8_t
+#elif !defined(KV_VQ4)
+#define KV_T float
+#endif
 #endif
 // Split-KV causal GQA attention for a few query rows (one decode token or a verify window), head size 256 and 6 query heads per KV head:
 // one workgroup per (KV head, row, split of SPLIT cells) handles the whole group of 6 query heads, so every K and V cell is read once for
@@ -39,11 +53,14 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint hd; uint pos0; float scale; uint T; uint ns_max; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q[]; };
-#ifdef KV_Q4
+#ifdef KV_KQ4
 layout(set = 0, binding = 1, std430) readonly buffer BufK { uint kcw[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufV { uint vcw[]; };
 #else
 layout(set = 0, binding = 1, std430) readonly buffer BufK { KV4_T kc4[]; };
+#endif
+#ifdef KV_VQ4
+layout(set = 0, binding = 2, std430) readonly buffer BufV { uint vcw[]; };
+#else
 layout(set = 0, binding = 2, std430) readonly buffer BufV { KV_T vc[]; };
 #endif
 layout(set = 0, binding = 3, std430) writeonly buffer BufP { float part[]; };
@@ -91,7 +108,7 @@ void main() {
             float p[G];
             for (uint g = 0u; g < G; ++g) { p[g] = 0.0; }
             if (cell < hi) {
-#ifdef KV_Q4
+#ifdef KV_KQ4
                 const uint kw = kcw[(cell * pc.n_kv + kvh) * 32u + lane];
                 const vec4 k0 = vec4(float(kw & 15u) - 8.0, float((kw >> 4u) & 15u) - 8.0, float((kw >> 8u) & 15u) - 8.0, float((kw >> 12u) & 15u) - 8.0);
                 const vec4 k1 = vec4(float((kw >> 16u) & 15u) - 8.0, float((kw >> 20u) & 15u) - 8.0, float((kw >> 24u) & 15u) - 8.0, float(kw >> 28u) - 8.0);
@@ -144,10 +161,10 @@ void main() {
         }
         const uint n = min(256u, hi - c0);
         for (uint j = 0u; j < n; ++j) {
-#ifdef KV_Q4
+#ifdef KV_VQ4
             const uint vw = vcw[((c0 + j) * pc.n_kv + kvh) * 32u + (i >> 3u)];
             const float v = (float((vw >> (4u * (i & 7u))) & 15u) - 8.0) * vs[(c0 + j) * pc.n_kv + kvh];
-#elif defined(KV_I8)
+#elif defined(KV_VI8)
             const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]) * vs[(c0 + j) * pc.n_kv + kvh];
 #else
             const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]);

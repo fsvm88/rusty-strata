@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#define KV_K8V4
+#define PART
+#include "attention_coop.glsl"

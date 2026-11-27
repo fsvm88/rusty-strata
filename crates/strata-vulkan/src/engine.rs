@@ -212,6 +212,8 @@ struct Pipes {
     mv32: Pipeline,
     /// `mv32` with four weight rows per workgroup (prompt chunks).
     mv32_r4: Pipeline,
+    /// The quantising store of the values side (the keys' is `kv_store`; they differ for `K8V4`).
+    kv_store_v: Pipeline,
     /// The token-parallel conv of a prompt chunk and the history update that follows it.
     conv_par: Pipeline,
     conv_hist: Pipeline,
@@ -235,22 +237,32 @@ pub enum KvKind {
     /// 4-bit cells (offset binary, two per byte) with one f32 scale per (cell, KV head) row (about 1/8 of the memory; the reference engine's
     /// `Q4` format).
     Q4,
+    /// int8 keys and 4-bit values, each with one f32 scale per row (keys steer which cells matter, so they keep more bits; the reference
+    /// engine's `K8V4`).
+    K8V4,
 }
 
 impl KvKind {
-    /// Bytes the cells of `values` cache values take (the scales are separate).
-    fn bytes(self, values: u64) -> u64 {
+    /// Bytes the cells of `values` cache values of the keys (`v` false) or the values side take (the scales are separate).
+    fn bytes(self, values: u64, v: bool) -> u64 {
         match self {
             Self::F32 => 4 * values,
             Self::F16 => 2 * values,
             Self::Int8 => values,
             Self::Q4 => values / 2,
+            Self::K8V4 if v => values / 2,
+            Self::K8V4 => values,
         }
     }
 
     /// A quantised format: cells plus a scale per row, written by the `kv_store_*` kernels.
     fn scaled(self) -> bool {
-        matches!(self, Self::Int8 | Self::Q4)
+        matches!(self, Self::Int8 | Self::Q4 | Self::K8V4)
+    }
+
+    /// Whether the keys (`v` false) or the values side is stored 4-bit.
+    fn nibbles(self, v: bool) -> bool {
+        self == Self::Q4 || (v && self == Self::K8V4)
     }
 }
 
@@ -511,6 +523,7 @@ impl<'a> VkBonsai<'a> {
                 KvKind::F16 => "_f16",
                 KvKind::Int8 => "_i8",
                 KvKind::Q4 => "_q4",
+                KvKind::K8V4 => "_k8v4",
             };
             // the quantised layouts have two more bindings (the scales)
             let extra = u32::from(kind.scaled()) * 2;
@@ -584,7 +597,17 @@ impl<'a> VkBonsai<'a> {
             conv_par: mk("delta_conv_par", 4, 12, None)?,
             conv_hist: mk("delta_conv_hist", 2, 12, None)?,
             kv_store: mk(
-                if kv == KvKind::Q4 {
+                if kv.nibbles(false) {
+                    "kv_store_q4"
+                } else {
+                    "kv_store_i8"
+                },
+                3,
+                8,
+                None,
+            )?,
+            kv_store_v: mk(
+                if kv.nibbles(true) {
                     "kv_store_q4"
                 } else {
                     "kv_store_i8"
@@ -671,8 +694,8 @@ impl<'a> VkBonsai<'a> {
                     o: up(&t("attn_output.weight"), e, qdim)?,
                     q_norm: f32b(&t("attn_q_norm.weight"), hp.head_dim)?,
                     k_norm: f32b(&t("attn_k_norm.weight"), hp.head_dim)?,
-                    kc: zero(kv.bytes((max_ctx * kvdim) as u64))?,
-                    vc: zero(kv.bytes((max_ctx * kvdim) as u64))?,
+                    kc: zero(kv.bytes((max_ctx * kvdim) as u64, false))?,
+                    vc: zero(kv.bytes((max_ctx * kvdim) as u64, true))?,
                     ks: zero(kv_scale_bytes)?,
                     vs: zero(kv_scale_bytes)?,
                 }
@@ -847,7 +870,10 @@ impl<'a> VkBonsai<'a> {
         let cells = self.pos * width;
         let i8kv = self.kv.scaled();
         let rows = self.pos * hp.n_head_kv;
-        let cell_bytes = self.kv.bytes(cells as u64);
+        let (k_bytes, v_bytes) = (
+            self.kv.bytes(cells as u64, false),
+            self.kv.bytes(cells as u64, true),
+        );
         // every buffer of the session in one submission, in layer order
         let mut parts: Vec<(&Buffer, u64)> = Vec::new();
         for l in &self.layers {
@@ -863,11 +889,11 @@ impl<'a> VkBonsai<'a> {
                     ));
                 }
                 Mixer::Attn { kc, vc, ks, vs, .. } => {
-                    parts.push((kc, cell_bytes));
+                    parts.push((kc, k_bytes));
                     if i8kv {
                         parts.push((ks, 4 * rows as u64));
                     }
-                    parts.push((vc, cell_bytes));
+                    parts.push((vc, v_bytes));
                     if i8kv {
                         parts.push((vs, 4 * rows as u64));
                     }
@@ -914,14 +940,10 @@ impl<'a> VkBonsai<'a> {
                             raw.next().unwrap_or_default(),
                             raw.next().unwrap_or_default(),
                         );
-                        let deq = if self.kv == KvKind::Q4 {
-                            dequant_q4
-                        } else {
-                            dequant_i8
-                        };
+                        let deq = |nibbles: bool| if nibbles { dequant_q4 } else { dequant_i8 };
                         (
-                            deq(&kq, &f32s(ksc), hp.head_dim),
-                            deq(&vq, &f32s(vsc), hp.head_dim),
+                            deq(self.kv.nibbles(false))(&kq, &f32s(ksc), hp.head_dim),
+                            deq(self.kv.nibbles(true))(&vq, &f32s(vsc), hp.head_dim),
                         )
                     } else {
                         (
@@ -991,7 +1013,9 @@ impl<'a> VkBonsai<'a> {
             .count() as u64;
         let cells = (self.pos * hp.n_head_kv * hp.head_dim) as u64;
         let rows = (self.pos * hp.n_head_kv) as u64;
-        attn * 2 * (self.kv.bytes(cells) + if self.kv.scaled() { 4 * rows } else { 0 })
+        attn * (self.kv.bytes(cells, false)
+            + self.kv.bytes(cells, true)
+            + if self.kv.scaled() { 8 * rows } else { 0 })
     }
 
     /// Replaces the sequence with `st` (from [`VkBonsai::state`] or a slot of any engine): uploads the delta layers' state and the KV
@@ -1052,11 +1076,12 @@ impl<'a> VkBonsai<'a> {
                         return Err(err("an attention layer's KV is not the state's position"));
                     }
                     if self.kv.scaled() {
-                        for (cells, scales, x) in [(kc, ks, &k), (vc, vs, &v)] {
+                        for (cells, scales, x, v_side) in [(kc, ks, &k, false), (vc, vs, &v, true)]
+                        {
                             if x.is_empty() {
                                 continue;
                             }
-                            let (q, sc) = if self.kv == KvKind::Q4 {
+                            let (q, sc) = if self.kv.nibbles(v_side) {
                                 quant_q4(x, hp.head_dim)
                             } else {
                                 quant_i8(x, hp.head_dim)
@@ -1947,10 +1972,13 @@ impl<'a> VkBonsai<'a> {
                             &rp(nkv, kvdim, 0),
                             [(t * kvdim).div_ceil(64) as u32, 1, 1],
                         )?;
-                        for (src, cells, scales) in [(&sc.krot, kc, ks), (&sc.vraw, vc, vs)] {
+                        for (src, cells, scales, store) in [
+                            (&sc.krot, kc, ks, &self.pipes.kv_store),
+                            (&sc.vraw, vc, vs, &self.pipes.kv_store_v),
+                        ] {
                             self.d(
                                 rec,
-                                &self.pipes.kv_store,
+                                store,
                                 &[Bind::all(src), Bind::all(cells), Bind::all(scales)],
                                 &pc(&[nkv as u32, pos0 as u32]),
                                 [(t * nkv) as u32, 1, 1],

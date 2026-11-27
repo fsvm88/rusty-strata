@@ -122,8 +122,42 @@ fn store(vk: &Vulkan, src: &[f32], rows: usize, n_kv: usize) -> Cache {
     }
 }
 
-#[test]
-fn the_q4_store_and_split_attention_match_the_reference() {
+/// As [`store`] for the int8 K side of `K8V4` (`kv_store_i8`: scale = max|x| / 127, one byte per value).
+fn store_i8(vk: &Vulkan, src: &[f32], rows: usize, n_kv: usize) -> Cache {
+    let hd = 256;
+    let sbuf = buf(vk, src);
+    let qbuf = vk.buffer((rows * hd) as u64).expect("q");
+    let cbuf = vk.buffer((rows * 4) as u64).expect("scales");
+    run(
+        vk,
+        "kv_store_i8",
+        None,
+        &[&sbuf, &qbuf, &cbuf],
+        &pc(&[n_kv as u32, 0]),
+        [rows as u32, 1, 1],
+    );
+    let q = vk.download(&qbuf, (rows * hd) as u64).expect("q down");
+    let sc = floats(&vk.download(&cbuf, (rows * 4) as u64).expect("sc down"));
+    let deq = (0..rows * hd)
+        .map(|j| f32::from(q[j] as i8) * sc[j / hd])
+        .collect();
+    Cache {
+        q: qbuf,
+        sc: cbuf,
+        deq,
+    }
+}
+
+/// The K side of a cache: 4-bit for `q4`, int8 for `K8V4`.
+fn store_k(vk: &Vulkan, k8v4: bool, src: &[f32], rows: usize, n_kv: usize) -> Cache {
+    if k8v4 {
+        store_i8(vk, src, rows, n_kv)
+    } else {
+        store(vk, src, rows, n_kv)
+    }
+}
+
+fn split_attention(k8v4: bool) {
     let Ok(vk) = Vulkan::new() else {
         eprintln!("SKIP: no Vulkan device");
         return;
@@ -144,7 +178,10 @@ fn the_q4_store_and_split_attention_match_the_reference() {
         }
     }
     k[5 * hd..6 * hd].fill(0.0);
-    let (ck, cv) = (store(&vk, &k, rows, n_kv), store(&vk, &v, rows, n_kv));
+    let (ck, cv) = (
+        store_k(&vk, k8v4, &k, rows, n_kv),
+        store(&vk, &v, rows, n_kv),
+    );
     // a NaN row: a NaN scale, so the finite guard still fires downstream
     let mut bad = rng.vec(hd, 1.0);
     bad[17] = f32::NAN;
@@ -175,7 +212,11 @@ fn the_q4_store_and_split_attention_match_the_reference() {
     let ns = (pos0 + t).div_ceil(512);
     run(
         &vk,
-        "attention_split_q4",
+        if k8v4 {
+            "attention_split_k8v4"
+        } else {
+            "attention_split_q4"
+        },
         Some(32),
         &[&bqq, &ck.q, &cv.q, &bpart, &ck.sc, &cv.sc],
         &pc(&[
@@ -231,10 +272,9 @@ fn the_q4_store_and_split_attention_match_the_reference() {
     assert!(worst < 2e-4, "worst {worst}");
 }
 
-/// The cooperative prompt attention reading 4-bit cells (one pass, and split over cell ranges with the merge) equals the f32 kernels run on
+/// The cooperative prompt attention reading 4-bit (or, with `k8v4`, int8 K and 4-bit V) cells (one pass, and split over cell ranges with the merge) equals the f32 kernels run on
 /// the CPU-dequantised cache bit for bit: the staged f16 tiles hold the same values.
-#[test]
-fn the_q4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
+fn coop_attention(k8v4: bool) {
     let Ok(vk) = Vulkan::new() else {
         eprintln!("SKIP: no Vulkan device");
         return;
@@ -248,7 +288,10 @@ fn the_q4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
         let (r, rpad) = (t * g, (t * g).div_ceil(128) * 128);
         let k = rng.vec(rows * hd, 1.0);
         let v = rng.vec(rows * hd, 1.0);
-        let (ck, cv) = (store(&vk, &k, rows, n_kv), store(&vk, &v, rows, n_kv));
+        let (ck, cv) = (
+            store_k(&vk, k8v4, &k, rows, n_kv),
+            store(&vk, &v, rows, n_kv),
+        );
         let (bkd, bvd) = (buf(&vk, &ck.deq), buf(&vk, &cv.deq));
         let q = rng.vec(t * n_head * hd, 1.0);
         let (bq, bqg) = (
@@ -280,10 +323,10 @@ fn the_q4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
             let bog = vk.buffer((n_kv * rpad * hd * 4) as u64).expect("og");
             let (kb, vb) = if q4 { (&ck.q, &cv.q) } else { (&bkd, &bvd) };
             if ns == 1 {
-                let name = if q4 {
-                    "attention_coop_q4"
-                } else {
-                    "attention_coop"
+                let name = match (q4, k8v4) {
+                    (true, true) => "attention_coop_k8v4",
+                    (true, false) => "attention_coop_q4",
+                    _ => "attention_coop",
                 };
                 let mut bufs = vec![&bqg, kb, vb, &bog];
                 if q4 {
@@ -300,10 +343,10 @@ fn the_q4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
             } else {
                 let bpart = vk.buffer((ns * n_kv * rpad * hd * 4) as u64).expect("part");
                 let bml = vk.buffer((ns * n_kv * rpad * 8) as u64).expect("ml");
-                let name = if q4 {
-                    "attention_coop_part_q4"
-                } else {
-                    "attention_coop_part"
+                let name = match (q4, k8v4) {
+                    (true, true) => "attention_coop_part_k8v4",
+                    (true, false) => "attention_coop_part_q4",
+                    _ => "attention_coop_part",
                 };
                 let mut bufs = vec![&bqg, kb, vb, &bpart, &bml];
                 if q4 {
@@ -351,4 +394,24 @@ fn the_q4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
             "q4 coop attention pos0 {pos0} t {t} splits {ns}: worst abs {worst:e} against the f32 kernel"
         );
     }
+}
+
+#[test]
+fn the_q4_store_and_split_attention_match_the_reference() {
+    split_attention(false);
+}
+
+#[test]
+fn the_k8v4_split_attention_matches_the_reference() {
+    split_attention(true);
+}
+
+#[test]
+fn the_q4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
+    coop_attention(false);
+}
+
+#[test]
+fn the_k8v4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
+    coop_attention(true);
 }

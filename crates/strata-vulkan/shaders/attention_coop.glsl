@@ -1,23 +1,45 @@
-#if defined(KV_Q4) || defined(KV_I8)
+// Per-side cell formats: KV_KQ4/KV_VQ4 4-bit (offset binary: nibble n of a 32-bit word is element n of its 8, value = (nibble - 8) * scale, a row
+// of 256 is 32 words), KV_KI8/KV_VI8 int8; both quantised kinds carry one f32 scale per (cell, KV head) row in the scale bindings (KV_SC).
+// KV_Q4: 4-bit K and V; KV_I8: int8 K and V; KV_K8V4: int8 K, 4-bit V (the reference engine's `K8V4`).
+#if defined(KV_K8V4)
+#define KV_KI8
+#define KV_VQ4
+#define KV_SC
+#elif defined(KV_Q4)
+#define KV_KQ4
+#define KV_VQ4
+#define KV_SC
+#elif defined(KV_I8)
+#define KV_KI8
+#define KV_VI8
 #define KV_SC
 #endif
-#ifdef KV_Q4
-// 4-bit cells (offset binary, nibble n of a 32-bit word is element n of its 8, value = (nibble - 8) * scale) with one f32 scale per (cell, KV
-// head) row; the scales are bindings 4 and 5 (5 and 6 with PART)
-#elif defined(KV_I8)
-// int8 cells with one f32 scale per (cell, KV head) row; the scales are bindings 4 and 5 (5 and 6 with PART)
+#if defined(KV_KI8) || defined(KV_VI8)
 #extension GL_EXT_shader_8bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
-#define KV_T int8_t
-#define KV4_T i8vec4
-#elif defined(KV_F16)
+#endif
+#ifdef KV_F16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_EXT_shader_16bit_storage : enable
 #define KV_T float16_t
 #define KV4_T f16vec4
+#define V4_T f16vec4
 #else
-#define KV_T float
+#ifdef KV_KI8
+#define KV4_T i8vec4
+#elif !defined(KV_KQ4)
 #define KV4_T vec4
+#endif
+#ifdef KV_VI8
+#define V4_T i8vec4
+#else
+#define V4_T vec4
+#endif
+#ifdef KV_VI8
+#define KV_T int8_t
+#elif !defined(KV_VQ4)
+#define KV_T float
+#endif
 #endif
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_KHR_memory_scope_semantics : enable
@@ -41,12 +63,15 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint pos0; uint T; uint R; uint Rpad; float scale; uint split; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { float16_t qg[]; };
-#ifdef KV_Q4
+#ifdef KV_KQ4
 layout(set = 0, binding = 1, std430) readonly buffer BufK { uint kcw[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufV { uint vcw[]; };
 #else
 layout(set = 0, binding = 1, std430) readonly buffer BufK { KV4_T kc4[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufV { KV4_T vc4[]; };
+#endif
+#ifdef KV_VQ4
+layout(set = 0, binding = 2, std430) readonly buffer BufV { uint vcw[]; };
+#else
+layout(set = 0, binding = 2, std430) readonly buffer BufV { V4_T vc4[]; };
 #endif
 #ifdef PART
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { float pacc[]; };
@@ -110,18 +135,23 @@ void main() {
             vec4 vv = vec4(0.0);
             if (cb + cell < cHi) {
                 const uint src = ((cb + cell) * pc.n_kv + kvh) * (HD / 4u) + d4;
-#ifdef KV_Q4
+#ifdef KV_SC
                 const uint row = (cb + cell) * pc.n_kv + kvh;
+#endif
+#ifdef KV_KQ4
                 const uint wk = kcw[row * 32u + (d4 >> 1u)] >> ((d4 & 1u) * 16u);
-                const uint wv = vcw[row * 32u + (d4 >> 1u)] >> ((d4 & 1u) * 16u);
                 kv = vec4(float(wk & 15u) - 8.0, float((wk >> 4u) & 15u) - 8.0, float((wk >> 8u) & 15u) - 8.0, float((wk >> 12u) & 15u) - 8.0) * ks[row];
-                vv = vec4(float(wv & 15u) - 8.0, float((wv >> 4u) & 15u) - 8.0, float((wv >> 8u) & 15u) - 8.0, float((wv >> 12u) & 15u) - 8.0) * vs[row];
-#elif defined(KV_I8)
-                const uint row = (cb + cell) * pc.n_kv + kvh;
+#elif defined(KV_KI8)
                 kv = vec4(kc4[src]) * ks[row];
-                vv = vec4(vc4[src]) * vs[row];
 #else
                 kv = vec4(kc4[src]);
+#endif
+#ifdef KV_VQ4
+                const uint wv = vcw[row * 32u + (d4 >> 1u)] >> ((d4 & 1u) * 16u);
+                vv = vec4(float(wv & 15u) - 8.0, float((wv >> 4u) & 15u) - 8.0, float((wv >> 8u) & 15u) - 8.0, float((wv >> 12u) & 15u) - 8.0) * vs[row];
+#elif defined(KV_VI8)
+                vv = vec4(vc4[src]) * vs[row];
+#else
                 vv = vec4(vc4[src]);
 #endif
             }
