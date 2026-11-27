@@ -14,3 +14,8 @@
 - **Arena (device)**: the per-token scratch buffers of a graph, shared by all its layers (S19-R039); per-layer state (KV, residual, expert ids) is kept apart.
 - **Teacher forcing**: the comparison feeds the device's chosen token to both sides, so one disagreement does not change the inputs of later tokens (ADR 0012).
 - **Device loss**: the GPU device is gone; every later call returns `GpuError::DeviceLost` (S19-R038). Forced in tests with `Gpu::destroy`.
+- **Cooperative matrix**: Vulkan `VK_KHR_cooperative_matrix`, the matrix-core (WMMA) operation; the Vulkan engine uses 16x16x16 f16 and int8 tiles for prompt GEMM and attention (ADR 0047).
+- **Rpad**: the query-row count of a prompt attention chunk (token x heads-per-KV-head) rounded up to the workgroup's row tile (128); the padded rows hold zeros.
+- **Split-KV attention**: attention over a long cache cut into cell ranges handled by separate workgroups and merged afterwards by their running (max, sum) pairs (ADR 0036; the Vulkan decode and prompt kernels, ADR 0047).
+- **int8 KV**: cache cells as int8 with one f32 scale per (cell, KV head) row, scale = max|x| / 127 (`--kv int8`).
+- **`rewind_rows`**: the Vulkan delta-net kernels keep one recurrent-state point per verify-window row, so rejecting drafts rewinds to a row without replaying the tokens (ADR 0047).

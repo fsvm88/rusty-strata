@@ -1,6 +1,6 @@
 # S13: Configuration, run-config, model lifecycle
 
-Status: **implemented and tested; reviewed**. **12/12** requirement ids have tests: typed TOML with the validation table and comment-preserving writes, the `--set KEY=VALUE` overrides, presets, the run-state files with start-time validation and locks, lazy load and idle unload, the VRAM reserve (used by the device placement), and the upstream `STRATA_*` switch inventory (R012: 522 names derived from the checkout, classified, the set-but-unread ones reported at startup). Not built: a HIP backend (the device path is wgpu/Vulkan, S19).
+Status: **implemented and tested; reviewed**. **12/12** requirement ids have tests: typed TOML with the validation table and comment-preserving writes, the `--set KEY=VALUE` overrides, presets, the run-state files with start-time validation and locks, lazy load and idle unload, the VRAM reserve (used by the device placement), and the upstream `STRATA_*` switch inventory (R012: 522 names derived from the checkout, classified, the set-but-unread ones reported at startup). Device paths are built elsewhere: wgpu (S19), HIP (ADR 0019) and the native Vulkan engine (ADR 0047).
 
 ## Purpose
 One typed configuration for server+engine (replacing upstream's JSON "run config" that carries raw engine CLI args), with validation, safe editing, and the lazy-load/idle-unload lifecycle.

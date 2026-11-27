@@ -1,7 +1,7 @@
 //! The native Vulkan engine as a server engine (ADR 0047): the dense Hadamard-folded `qwen35` family (Ternary Bonsai) on
 //! `strata_vulkan::VkBonsai`, built only with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared
 //! request path (`device_seq.rs`); sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy
-//! that chooses it is `device.rs`. The MTP draft head of a file that carries one (ADR 0047). Not built: a per-row rewind.
+//! that chooses it is `device.rs`. The MTP draft head of a file that carries one and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram` (the engine is dense), a CPU fallback on device loss (the engine unloads and reloads instead).
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
