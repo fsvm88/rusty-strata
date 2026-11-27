@@ -43,10 +43,17 @@ const QUANT_ROWS: usize = 16;
 
 /// int8 cells and their per-row scales back to f32 values.
 fn dequant_i8(q: &[u8], scales: &[f32], row: usize) -> Vec<f32> {
-    q.iter()
-        .enumerate()
-        .map(|(i, &b)| f32::from(b as i8) * scales[i / row])
-        .collect()
+    use rayon::prelude::*;
+    let mut out = vec![0f32; q.len()];
+    out.par_chunks_mut(row)
+        .zip(q.par_chunks(row))
+        .zip(scales.par_iter())
+        .for_each(|((o, qr), &sc)| {
+            for (d, &b) in o.iter_mut().zip(qr) {
+                *d = f32::from(b as i8) * sc;
+            }
+        });
+    out
 }
 
 /// f32 rows to int8 cells and per-row scales: the reference engine's `KvStore::Int8` rule (scale = max|x| / 127, a non-finite row gets a
@@ -796,10 +803,9 @@ impl<'a> VkBonsai<'a> {
         }
         let mut raw = self.vk.download_many(&parts)?.into_iter();
         let f32s = |b: Vec<u8>| -> Vec<f32> {
-            b.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
+            use rayon::prelude::*;
+            b.par_chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
         };
         // the cache cells as f32, whatever the device format
@@ -807,10 +813,9 @@ impl<'a> VkBonsai<'a> {
             if self.kv == KvKind::F32 {
                 return f32s(b);
             }
-            b.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| strata_gguf::f16_to_f32(u16::from_le_bytes(*c)))
+            use rayon::prelude::*;
+            b.par_chunks_exact(2)
+                .map(|c| strata_gguf::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect()
         };
         let mut layers = Vec::with_capacity(self.layers.len());
