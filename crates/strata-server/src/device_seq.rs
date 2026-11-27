@@ -535,7 +535,11 @@ pub fn run_request<S: DeviceSeq>(
         Some(d) => d,
         None => &mut lookup,
     };
-    let mut run = Run { seq, err: None };
+    let mut run = Run {
+        seq,
+        err: None,
+        self_proposed: 0,
+    };
     let mut steps = StepStats {
         reused_checkpoint: Some(if from_checkpoint { reused as u64 } else { 0 }),
         ..StepStats::default()
@@ -552,7 +556,11 @@ pub fn run_request<S: DeviceSeq>(
             req.progress.fetch_add(1, Ordering::Relaxed);
         },
     );
-    let Run { seq, mut err } = run;
+    let Run {
+        seq,
+        mut err,
+        self_proposed,
+    } = run;
     *device_steps = seq.history().len().saturating_sub(base) as u64;
     let (produced, ending) = match res {
         Ok(v) => v,
@@ -592,7 +600,8 @@ pub fn run_request<S: DeviceSeq>(
     let usage = seq.kv_usage();
     steps.kv_device_bytes = usage.device;
     steps.kv_host_bytes = usage.host;
-    steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() {
+    // a sequence with its own draft head (the Vulkan engine) proposes through `self_draft`, not through the lookup drafter
+    steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() || own_draft > 0 {
         "mtp"
     } else {
         "lookup"
@@ -600,7 +609,7 @@ pub fn run_request<S: DeviceSeq>(
     Ok(GenStats {
         completion_tokens: produced,
         cached_tokens: reused,
-        draft_proposed: mtp_stats.map_or(lookup.proposed, |s| s.proposed),
+        draft_proposed: mtp_stats.map_or(lookup.proposed + self_proposed, |s| s.proposed),
         draft_accepted: mtp_stats.map_or(lookup.accepted, |s| s.accepted),
         steps,
         finish: match ending {
@@ -624,6 +633,8 @@ fn save_fits<S: DeviceSeq>(seq: &S) -> bool {
 struct Run<'a, S: DeviceSeq> {
     seq: &'a mut S,
     err: Option<S::Error>,
+    /// Draft tokens the sequence's own head proposed (`self_draft`), which bypass the counting drafter.
+    self_proposed: usize,
 }
 
 /// A verify window's starting point (S19-R115/R116): the position on the attention-only models, where a rollback is a
@@ -736,7 +747,9 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
     }
 
     fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
-        self.seq.self_draft(next, max_draft)
+        let d = self.seq.self_draft(next, max_draft);
+        self.self_proposed += d.as_ref().map_or(0, Vec::len);
+        d
     }
 
     fn rewind_window(&mut self, ck: &RunCheckpoint, rows_kept: usize, row: &[f32]) -> bool {
@@ -835,6 +848,8 @@ mod tests {
         residual: bool,
         /// `lookup_drafts_ok` is false (a staged expert-cache engine).
         no_lookup: bool,
+        /// The sequence's own draft head proposes this many tokens (`self_draft_len`); its drafts are the mock's own next tokens.
+        own_draft: usize,
         lost: Option<bool>,
         stats: Option<strata_engine::expert_plan::ExpertStats>,
         derived: bool,
@@ -885,6 +900,16 @@ mod tests {
         }
         fn lookup_drafts_ok(&self) -> bool {
             !self.no_lookup
+        }
+        fn self_draft_len(&self) -> usize {
+            self.own_draft
+        }
+        fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
+            (self.own_draft > 0).then(|| {
+                (1..=max_draft.min(self.own_draft))
+                    .map(|i| (next + i as u32) % V as u32)
+                    .collect()
+            })
         }
         fn has_residual(&self) -> bool {
             self.residual
@@ -1275,6 +1300,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sequences_own_draft_head_is_counted_and_named() {
+        let fx = Fixture::new();
+        // no lookup drafts asked for: the head's own proposals are what the loop verifies (the Vulkan engine); they must show up
+        // in the counts and the drafter's name, not as `proposed 0, accepted N, lookup`
+        let mut seq = Mock {
+            piece: usize::MAX,
+            own_draft: 3,
+            ..Mock::default()
+        };
+        let (stats, out) = run(&fx, &mut seq, &request(&[2, 3, 4], 6, None)).unwrap();
+        assert_eq!(out, [5, 6, 7, 8, 9, 10]);
+        assert!(
+            stats.draft_proposed > 0,
+            "proposed {}",
+            stats.draft_proposed
+        );
+        // the last window may propose past `max_new`, so accepted can be below proposed
+        assert!(stats.draft_accepted > 0 && stats.draft_accepted <= stats.draft_proposed);
+        assert_eq!(stats.steps.drafter, Some("mtp"));
+    }
+
+    #[test]
     fn a_staged_engine_without_a_window_head_does_not_draft() {
         let mut fx = Fixture::new();
         fx.spec_draft = 1;
@@ -1463,6 +1510,7 @@ mod tests {
         let mut run = Run {
             seq: &mut m,
             err: None,
+            self_proposed: 0,
         };
         assert!(run.feed(&[]).is_err());
         assert_eq!(run.feed(&[1, 2]).unwrap(), row(2));
@@ -1481,6 +1529,7 @@ mod tests {
         let mut run = Run {
             seq: &mut m,
             err: None,
+            self_proposed: 0,
         };
         let (logits, res) = run.feed_traced(&[1], false).unwrap();
         assert_eq!(logits, row(1));
@@ -1534,6 +1583,7 @@ mod tests {
         let mut run = Run {
             seq: &mut m,
             err: None,
+            self_proposed: 0,
         };
         let ck = run.checkpoint();
         assert!(matches!(&ck, RunCheckpoint::Device(l) if *l == row(2)));
@@ -1555,6 +1605,7 @@ mod tests {
         let mut run = Run {
             seq: &mut m,
             err: None,
+            self_proposed: 0,
         };
         let ck = run.checkpoint();
         assert!(matches!(ck, RunCheckpoint::Position(3)));
@@ -1576,6 +1627,7 @@ mod tests {
         let mut run = Run {
             seq: &mut m,
             err: None,
+            self_proposed: 0,
         };
         let ck = run.checkpoint();
         assert!(matches!(&ck, RunCheckpoint::Snapshot(Some(_))));
