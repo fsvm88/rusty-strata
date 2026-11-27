@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#define NORM 1
+#define ADD 1
+#include "hadamard_q8.glsl"
+// `rmsnorm_hadamard_q8.comp` over the row `a + b` (the residual add in front of a norm), writing the sum to binding 8 as well.

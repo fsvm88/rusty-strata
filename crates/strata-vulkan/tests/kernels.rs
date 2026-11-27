@@ -466,6 +466,128 @@ fn rmsnorm_hadamard_q8_is_bit_identical_to_the_three_kernels() {
     }
 }
 
+/// The residual add folded into the norm kernel is what `add` then the norm kernel produce, bit for bit (int8 words, scales, the f32
+/// transform, the normed row and the sum itself).
+#[test]
+fn add_rmsnorm_hadamard_q8_is_bit_identical_to_add_then_the_norm_kernel() {
+    let Some(vk) = device() else { return };
+    let (Some(spv_a), Some(spv_n), Some(spv_f)) = (
+        shader("add"),
+        shader("rmsnorm_hadamard_q8"),
+        shader("add_rmsnorm_hadamard_q8"),
+    ) else {
+        return;
+    };
+    let mut rng = Rng(5);
+    let eps = 1e-6f32;
+    for (width, block, perm, rows) in [
+        (5120usize, 1024usize, None, 1usize),
+        (5120, 1024, None, 4),
+        (6144, 1024, Some((128usize, 16usize, 3usize)), 2),
+        (512, 128, None, 8),
+        (4096, 4096, None, 2),
+    ] {
+        let signs: Vec<f32> = (0..width)
+            .map(|_| if rng.unit() < 0.0 { -1.0 } else { 1.0 })
+            .collect();
+        let g: Vec<f32> = (0..width).map(|_| 0.5 + rng.unit().abs()).collect();
+        let a: Vec<f32> = (0..width * rows).map(|_| rng.unit() * 3.0).collect();
+        let b: Vec<f32> = (0..width * rows).map(|_| rng.unit() * 2.0).collect();
+        let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        let scale = 1.0 / (block as f32).sqrt();
+        let mut push = pc(&[
+            width as u32,
+            block as u32,
+            rows as u32,
+            1,
+            hd as u32,
+            nk as u32,
+            rep as u32,
+            scale.to_bits(),
+        ]);
+        push.extend(eps.to_bits().to_le_bytes());
+        let units = rows * width / 32;
+        let up = |data: &[f32]| {
+            let buf = vk.buffer((data.len() * 4) as u64).expect("buf");
+            vk.upload(&buf, &bytes(data)).expect("up");
+            buf
+        };
+        let (ba, bb, bs, bg) = (up(&a), up(&b), up(&signs), up(&g));
+        let new = |n: usize| vk.buffer(n as u64).expect("buf");
+        let n4 = width * rows * 4;
+        let (bsum, bxq, bm, by, bn) = (new(n4), new(units * 32), new(units * 8), new(n4), new(n4));
+        let (bsum2, bxq2, bm2, by2, bn2) =
+            (new(n4), new(units * 32), new(units * 8), new(n4), new(n4));
+        let pa = vk.pipeline(spv_a, 3, 4, None).expect("add");
+        let pn = vk.pipeline(spv_n, 7, 36, None).expect("norm");
+        let pf = vk.pipeline(spv_f, 9, 36, None).expect("fused");
+        let mut rec = vk.record().expect("rec");
+        let n = width * rows;
+        vk.dispatch(
+            &mut rec,
+            &pa,
+            &[Bind::all(&ba), Bind::all(&bb), Bind::all(&bsum)],
+            &pc(&[n as u32]),
+            [n.div_ceil(64) as u32, 1, 1],
+        )
+        .expect("add");
+        vk.barrier(&mut rec);
+        let groups = [(width / block) as u32, rows as u32, 1];
+        vk.dispatch(
+            &mut rec,
+            &pn,
+            &[
+                Bind::all(&bsum),
+                Bind::all(&bs),
+                Bind::all(&bxq),
+                Bind::all(&bm),
+                Bind::all(&by),
+                Bind::all(&bg),
+                Bind::all(&bn),
+            ],
+            &push,
+            groups,
+        )
+        .expect("norm");
+        vk.dispatch(
+            &mut rec,
+            &pf,
+            &[
+                Bind::all(&ba),
+                Bind::all(&bs),
+                Bind::all(&bxq2),
+                Bind::all(&bm2),
+                Bind::all(&by2),
+                Bind::all(&bg),
+                Bind::all(&bn2),
+                Bind::all(&bb),
+                Bind::all(&bsum2),
+            ],
+            &push,
+            groups,
+        )
+        .expect("fused");
+        vk.finish(&rec).expect("finish");
+        vk.submit(&rec).expect("submit");
+        let dl = |buf: &_, n: usize| vk.download(buf, n as u64).expect("download");
+        let what = format!("width {width} block {block} rows {rows}");
+        assert!(dl(&bxq, units * 32) == dl(&bxq2, units * 32), "{what}: int8");
+        assert!(dl(&bm, units * 8) == dl(&bm2, units * 8), "{what}: scales");
+        assert!(dl(&by, n4) == dl(&by2, n4), "{what}: transform");
+        assert!(dl(&bn, n4) == dl(&bn2, n4), "{what}: normed row");
+        assert!(dl(&bsum, n4) == dl(&bsum2, n4), "{what}: sum");
+        vk.free_recorder(rec);
+        for p in [pa, pn, pf] {
+            vk.free_pipeline(p);
+        }
+        for buf in [
+            ba, bb, bs, bg, bsum, bxq, bm, by, bn, bsum2, bxq2, bm2, by2, bn2,
+        ] {
+            vk.free_buffer(buf);
+        }
+    }
+}
+
 #[test]
 fn add_and_silu_mul_match_the_cpu() {
     let Some(vk) = device() else { return };

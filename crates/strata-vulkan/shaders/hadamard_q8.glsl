@@ -22,6 +22,18 @@ layout(set = 0, binding = 4, std430) writeonly buffer BufY { float y[]; };
 layout(set = 0, binding = 5, std430) readonly buffer BufG { float g[]; };
 layout(set = 0, binding = 6, std430) writeonly buffer BufN { float xn[]; };
 shared float red[256];
+#ifdef ADD
+// ADD: the row is the sum of two buffers (`add.comp`'s `a + b`, bit for bit), formed on the fly; workgroup 0 of the row also writes it
+// to `hsum` for the residual stream.
+layout(set = 0, binding = 7, std430) readonly buffer BufB { float xb[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer BufH { float hsum[]; };
+#define XV(idx) (x[idx] + xb[idx])
+#else
+#define XV(idx) x[idx]
+#endif
+#endif
+#ifndef XV
+#define XV(idx) x[idx]
 #endif
 shared float sh[4096];
 shared vec4 sv[3][256];
@@ -32,7 +44,7 @@ void main() {
     const uint base = gl_WorkGroupID.x * blk;
 #ifdef NORM
     float ss = 0.0;
-    for (uint i = t; i < pc.width; i += 256u) { const float xv = x[row * pc.width + i]; ss += xv * xv; }
+    for (uint i = t; i < pc.width; i += 256u) { const float xv = XV(row * pc.width + i); ss += xv * xv; }
     red[t] = ss;
     barrier();
     // the halving tree of `rmsnorm.comp` (red[t] += red[t + k]); its last five levels run inside the first subgroup, where a
@@ -49,7 +61,12 @@ void main() {
     barrier();
     const float nscale = 1.0 / sqrt(red[0] / float(pc.width) + pc.eps);
     if (gl_WorkGroupID.x == 0u) {
-        for (uint i = t; i < pc.width; i += 256u) { xn[row * pc.width + i] = (x[row * pc.width + i] * nscale) * g[i]; }
+        for (uint i = t; i < pc.width; i += 256u) {
+            xn[row * pc.width + i] = (XV(row * pc.width + i) * nscale) * g[i];
+#ifdef ADD
+            hsum[row * pc.width + i] = XV(row * pc.width + i);
+#endif
+        }
     }
 #endif
     if (blk >= 128u && blk <= 1024u) {
@@ -69,9 +86,9 @@ void main() {
                     src = pc.hd * (k + pc.nk * r) + w;
                 }
 #ifdef NORM
-                float f = (x[row * pc.width + src] * nscale) * g[src];
+                float f = (XV(row * pc.width + src) * nscale) * g[src];
 #else
-                float f = x[row * pc.width + src];
+                float f = XV(row * pc.width + src);
 #endif
                 if ((pc.mode & 1u) != 0u) { f = f * signs[c]; }
                 v[j] = f;
@@ -120,9 +137,9 @@ void main() {
             src = pc.hd * (k + pc.nk * r) + w;
         }
 #ifdef NORM
-        float v = (x[row * pc.width + src] * nscale) * g[src];
+        float v = (XV(row * pc.width + src) * nscale) * g[src];
 #else
-        float v = x[row * pc.width + src];
+        float v = XV(row * pc.width + src);
 #endif
         if ((pc.mode & 1u) != 0u) { v = v * signs[c]; }
         sh[e] = v;

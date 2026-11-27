@@ -213,6 +213,7 @@ struct Pipes {
     hadamard_q8: Pipeline,
     /// `rmsnorm`, `hadamard` and `quant` in one dispatch (decode and short windows).
     rmsnorm_hadamard_q8: Pipeline,
+    add_rmsnorm_hadamard_q8: Pipeline,
     to_f16: Pipeline,
     add: Pipeline,
     silu_mul: Pipeline,
@@ -663,6 +664,7 @@ impl<'a> VkBonsai<'a> {
             hadamard: mk("hadamard", 3, 32, None)?,
             hadamard_q8: mk("hadamard_q8", 5, 32, None)?,
             rmsnorm_hadamard_q8: mk("rmsnorm_hadamard_q8", 7, 36, None)?,
+            add_rmsnorm_hadamard_q8: mk("add_rmsnorm_hadamard_q8", 9, 36, None)?,
             to_f16: mk("to_f16", 2, 4, None)?,
             add: mk("add", 3, 4, None)?,
             silu_mul: mk("silu_mul", 3, 4, None)?,
@@ -1784,6 +1786,45 @@ impl<'a> VkBonsai<'a> {
         )
     }
 
+    /// [`Self::norm_prep`] of the residual sum `a + b`, which also lands in `sum` (the next residual add reads it): one dispatch
+    /// for short rows (the norm kernel forms the sum itself, bit for bit what `add` writes), `add` then the norm otherwise.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the buffers of one add + norm + projection prelude"
+    )]
+    fn add_norm_prep(
+        &self,
+        rec: &mut Recorder,
+        s: &Site,
+        (a, b, sum): (&Buffer, &Buffer, &Buffer),
+        (g, xn): (&Buffer, &Buffer),
+        t: usize,
+    ) -> Result<(), VkError> {
+        if t > SMALL_ROWS || !self.join {
+            self.add(rec, a, b, sum, t * s.width)?;
+            return self.norm_prep(rec, s, (Bind::all(sum), g, xn), t);
+        }
+        let mut push = Self::hadamard_push(s, t);
+        push.extend(self.model.hp.eps.to_bits().to_le_bytes());
+        self.d(
+            rec,
+            &self.pipes.add_rmsnorm_hadamard_q8,
+            &[
+                Bind::all(a),
+                Bind::all(&s.signs),
+                Bind::all(&self.sc.xq8),
+                Bind::all(&self.sc.xmeta),
+                Bind::all(&self.sc.xh),
+                Bind::all(g),
+                Bind::all(xn),
+                Bind::all(b),
+                Bind::all(sum),
+            ],
+            &push,
+            [(s.width / s.block) as u32, t as u32, 1],
+        )
+    }
+
     /// The norm in front of a folded projection, up to the quantised activations (`sc.xq8`/`xmeta` for short rows, `sc.xq` for a
     /// prompt chunk): `x` -> `xn`, then the Hadamard site. Short row counts fuse the norm into the site.
     #[allow(
@@ -1952,8 +1993,24 @@ impl<'a> VkBonsai<'a> {
         );
         self.vk.barrier(rec);
         let [s_norm, s_att, s_ssm, s_ffn] = &self.sites;
-        for l in &self.layers {
+        // the previous layer's closing residual add, folded into this layer's first norm (short rows only)
+        let mut pending = false;
+        let n_layers = self.layers.len();
+        for (li, l) in self.layers.iter().enumerate() {
             let attn_in = (Bind::all(&sc.res), &l.attn_norm, &sc.cur);
+            let first_norm = |rec: &mut Recorder| {
+                if pending {
+                    self.add_norm_prep(
+                        rec,
+                        s_norm,
+                        (&sc.ffn, &sc.h, &sc.res),
+                        (&l.attn_norm, &sc.cur),
+                        t,
+                    )
+                } else {
+                    self.norm_prep(rec, s_norm, attn_in.clone(), t)
+                }
+            };
             match &l.mixer {
                 Mixer::Delta {
                     qkv,
@@ -1974,7 +2031,7 @@ impl<'a> VkBonsai<'a> {
                     let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
                     // a window (a few rows) saves a rewind point after each of its rows but the last
                     let snap = if t <= SNAP_ROWS + 1 { t - 1 } else { 0 } as u32;
-                    self.norm_prep(rec, s_norm, attn_in, t)?;
+                    first_norm(rec)?;
                     // the qkv and z projections read the same transformed activation (xh/xq) and the two gate matrices the normed one
                     // (cur); the four write distinct buffers, so one barrier serves them all
                     self.joined(rec, |rec| {
@@ -2128,7 +2185,7 @@ impl<'a> VkBonsai<'a> {
                 } => {
                     let (nh, nkv, hdim) = (hp.n_head, hp.n_head_kv, hp.head_dim);
                     let (qdim, kvdim) = (nh * hdim, nkv * hdim);
-                    self.norm_prep(rec, s_norm, attn_in, t)?;
+                    first_norm(rec)?;
                     self.joined(rec, |rec| {
                         for (w, y) in [(q, &sc.qfull), (k, &sc.kraw), (v, &sc.vraw)] {
                             self.gemm(
@@ -2272,9 +2329,13 @@ impl<'a> VkBonsai<'a> {
                     self.project(rec, s_att, &sc.att, o, &sc.mixed, t)?;
                 }
             }
-            self.add(rec, &sc.mixed, &sc.res, &sc.h, t * e)?;
-            let ffn_in = (Bind::all(&sc.h), &l.post_norm, &sc.cur2);
-            self.norm_prep(rec, s_norm, ffn_in, t)?;
+            self.add_norm_prep(
+                rec,
+                s_norm,
+                (&sc.mixed, &sc.res, &sc.h),
+                (&l.post_norm, &sc.cur2),
+                t,
+            )?;
             self.joined(rec, |rec| {
                 for (w, y) in [(&l.gate, &sc.g), (&l.up, &sc.u)] {
                     self.gemm(
@@ -2297,7 +2358,12 @@ impl<'a> VkBonsai<'a> {
                 [(t * nff).div_ceil(64) as u32, 1, 1],
             )?;
             self.project(rec, s_ffn, &sc.act, &l.down, &sc.ffn, t)?;
-            self.add(rec, &sc.ffn, &sc.h, &sc.res, t * e)?;
+            if li + 1 < n_layers && t <= SMALL_ROWS && self.join {
+                pending = true;
+            } else {
+                pending = false;
+                self.add(rec, &sc.ffn, &sc.h, &sc.res, t * e)?;
+            }
         }
         if let Some(m) = &self.mtp {
             // the draft head's pending rows: the final normed hidden state of every position of the chunk
