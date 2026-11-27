@@ -16,8 +16,9 @@ use super::{
 };
 use crate::Pipeline;
 
-/// Draft rows per forward call (scratch size).
-const R: usize = 16;
+/// Draft rows per forward call (scratch size). 64: the matvec reads each weight block once per call, so a larger block means fewer passes over the
+/// head's 230 MB of weights and fewer submissions (8k-token prompt catch-up: 1.59 s with 16 rows and a per-token matvec, 0.48 s now).
+const R: usize = 64;
 /// Fed rows held until the next proposal.
 pub(super) const PEND: usize = 256;
 /// Bytes of one repacked Q4_0 block (one scale word and four words of nibbles).
@@ -56,6 +57,10 @@ fn q4_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, Vk
 /// The draft head's weights, scratch and the bookkeeping of the rows it has seen.
 pub(super) struct Mtp {
     mv: Pipeline,
+    /// `matvec_q4_q8_cols.comp`: the same matvec for several tokens at once (each weight block read once).
+    mv_cols: Pipeline,
+    /// The same for 17..=64 tokens (`matvec_q4_q8_cols64.comp`).
+    mv_cols64: Pipeline,
     argmax: Pipeline,
     /// The greedy token of the last pick, written by `argmax_f32.comp` and read by the host.
     idx: HostBuffer,
@@ -184,6 +189,22 @@ impl VkBonsai<'_> {
             mv: vk.pipeline(
                 crate::shader("matvec_q4_q8").ok_or_else(|| {
                     err("shader matvec_q4_q8: glslc was not available at build time")
+                })?,
+                4,
+                12,
+                Some(32),
+            )?,
+            mv_cols: vk.pipeline(
+                crate::shader("matvec_q4_q8_cols").ok_or_else(|| {
+                    err("shader matvec_q4_q8_cols: glslc was not available at build time")
+                })?,
+                4,
+                12,
+                Some(32),
+            )?,
+            mv_cols64: vk.pipeline(
+                crate::shader("matvec_q4_q8_cols64").ok_or_else(|| {
+                    err("shader matvec_q4_q8_cols64: glslc was not available at build time")
                 })?,
                 4,
                 12,
@@ -320,9 +341,14 @@ impl VkBonsai<'_> {
         let (qdim, kvdim, ff) = (nh * hd, nkv * hd, hp.n_ff);
         let n = tokens.len();
         debug_assert!((1..=R).contains(&n) && srcs.len() == n);
+        // the embedding rows are dequantised on the host: in parallel for a block (a prompt catch-up is thousands of rows)
+        let model = &self.model;
+        let rows: Vec<Vec<f32>> = tokens
+            .par_iter()
+            .map(|&t| model.embed(t, None).map_err(|x| err(x.to_string())))
+            .collect::<Result<_, _>>()?;
         let mut emb = Vec::with_capacity(n * e * 4);
-        for &t in tokens {
-            let row = self.model.embed(t, None).map_err(|x| err(x.to_string()))?;
+        for row in &rows {
             emb.extend(row.iter().flat_map(|v| v.to_le_bytes()));
         }
         m.e_in.write(0, &emb)?;
@@ -359,18 +385,21 @@ impl VkBonsai<'_> {
         // the activations are quantised to int8 once per use (`qz`), then every matrix reads them (`mv`)
         let qz = |rec: &mut crate::Recorder, x: &Buffer, width: usize| self.quant(rec, x, n, width);
         let mv = |rec: &mut crate::Recorder, w: &Q4Mat, y: &Buffer| {
-            self.d(
-                rec,
-                &m.mv,
-                &[
-                    Bind::all(&w.buf),
-                    Bind::all(&self.sc.xq8),
-                    Bind::all(&self.sc.xmeta),
-                    Bind::all(y),
-                ],
-                &pc(&[w.n as u32, w.k as u32, n as u32]),
-                [(w.n / 8) as u32, n as u32, 1],
-            )
+            let binds = [
+                Bind::all(&w.buf),
+                Bind::all(&self.sc.xq8),
+                Bind::all(&self.sc.xmeta),
+                Bind::all(y),
+            ];
+            let consts = pc(&[w.n as u32, w.k as u32, n as u32]);
+            if n > 16 {
+                self.d(rec, &m.mv_cols64, &binds, &consts, [(w.n / 8) as u32, 1, 1])
+            } else if n > 1 {
+                // several tokens: one pass over the weights
+                self.d(rec, &m.mv_cols, &binds, &consts, [(w.n / 8) as u32, 1, 1])
+            } else {
+                self.d(rec, &m.mv, &binds, &consts, [(w.n / 8) as u32, 1, 1])
+            }
         };
         self.rmsnorm(&mut rec, Bind::all(m.e_in.buffer()), &m.enorm, &m.e_n, e, n)?;
         self.rmsnorm(&mut rec, Bind::all(&m.h_in), &m.hnorm, &m.h_n, e, n)?;

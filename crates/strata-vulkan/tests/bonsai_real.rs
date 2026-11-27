@@ -202,7 +202,11 @@ fn mtp_drafts(f16: bool) {
     let mut logits = eng.prefill(&prompt).expect("prefill");
     let (mut proposed, mut accepted) = (0usize, 0usize);
     let mut out = Vec::new();
-    for _ in 0..24 {
+    let rounds: usize = std::env::var("STRATA_MTP_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    for _ in 0..rounds {
         let next = argmax(&logits) as u32;
         out.push(next);
         let drafts = eng.mtp_propose(next, 3).expect("propose");
@@ -235,6 +239,43 @@ fn mtp_drafts(f16: bool) {
         accepted * 2 >= proposed,
         "a working head is right at least half the time on repeated text ({accepted}/{proposed})"
     );
+}
+
+/// The MTP head's prompt catch-up: the same prefill with and without the head armed, then the first proposal (the rest of the catch-up).
+/// `STRATA_PROFILE_DEPTH` (default 8192) tokens.
+#[test]
+#[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
+fn the_mtp_catch_up_rate() {
+    let Some(set) = open() else { return };
+    let n: usize = std::env::var("STRATA_PROFILE_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8192);
+    let toks: Vec<u32> = (0..n as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+    let mut eng = VkBonsai::load_kv(&set, n + 64, strata_vulkan::KvKind::F16).expect("load");
+    let t = Instant::now();
+    let logits = eng.prefill(&toks).expect("prefill");
+    let plain = t.elapsed().as_secs_f64();
+    eprintln!(
+        "prefill {n}, head not armed: {plain:.2} s = {:.0} tok/s",
+        n as f64 / plain
+    );
+    let _ = eng.reset();
+    eng.arm_mtp(&set, 3).expect("arm");
+    let t = Instant::now();
+    let logits2 = eng.prefill(&toks).expect("prefill");
+    let armed = t.elapsed().as_secs_f64();
+    eprintln!(
+        "prefill {n}, head armed: {armed:.2} s = {:.0} tok/s",
+        n as f64 / armed
+    );
+    assert_eq!(argmax(&logits), argmax(&logits2));
+    let t = Instant::now();
+    let d = eng
+        .mtp_propose(argmax(&logits2) as u32, 3)
+        .expect("propose");
+    eprintln!("first proposal {:?}: {:.2} s", d, t.elapsed().as_secs_f64());
+    eprintln!("head cost: {:.2} s over {n} tokens", armed - plain + 0.0);
 }
 
 #[test]

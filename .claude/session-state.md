@@ -2,6 +2,10 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## post-dependency-refresh sanity check PASSED; working the Vulkan open queue (user goal: "sanity check after upgrades, then work through the open queue", autonomous)
+- Sanity (Q2_0 file, release, real `hipcc`, nothing in the service touched): Vulkan hand suite parity top-1 8/8 (worst rel 8.5e-3), window/rollback 0e0, MTP 45 of 72, prefill 927/1376/1370 tok/s, decode 54.3; HIP `qwen35_real_hip` 64/64 layers bit-identical to CPU (0e0), `bonsai_window_parity_hip` worst 6.6e-3, 0 top-1 flips. Run with `STRATA_REAL_BONSAI`/`STRATA_REAL_QWEN35`=the Q2_0 file, `STRATA_HIP_BUDGET_MIB=12288`, `--test-threads=1`.
+- Queue order: (1) TTFT at depth (MTP head digest ~8 s + end-of-prompt snapshot ~5 s at 21k), (2) `strata bench|tune` on Vulkan, (3) coop-attention causal block skip / double-buffered staging, (4) chunked delta rule (WY).
+
 ## (later): dependency refresh DONE (ADR 0048, commits `2207b274`, `78d0f36f`, CI exit 0)
 - All crates at latest (`cargo upgrade --dry-run` empty): sha2 0.11 (+`hex` 0.4.3), jsonschema 0.63, base64 0.23, pollster 1, minijinja/-contrib 3.1 (template corpus unchanged). Not run: real `hipcc` build, real-model device runs.
 

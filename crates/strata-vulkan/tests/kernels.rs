@@ -494,3 +494,111 @@ fn add_and_silu_mul_match_the_cpu() {
     eprintln!("silu_mul worst relative {worst:.2e}");
     assert!(worst < 1e-5);
 }
+
+/// `matvec_q4_q8_cols` / `_cols64` (the MTP head's Q4_0 matvec for a block of tokens, weights read once) against `matvec_q4_q8` (one workgroup
+/// per token): the per-(row, token) sum runs in the same order, so every output word must be equal.
+#[test]
+fn the_column_blocked_q4_matvec_is_bit_identical_to_the_one_token_kernel() {
+    let Some(vk) = device() else { return };
+    let (Some(spv_1), Some(spv_16), Some(spv_64)) = (
+        shader("matvec_q4_q8"),
+        shader("matvec_q4_q8_cols"),
+        shader("matvec_q4_q8_cols64"),
+    ) else {
+        return;
+    };
+    let mut rng = Rng(77);
+    let mut word =
+        |rng: &mut Rng| ((rng.unit() * 8.0e8) as i64 as u32) ^ ((rng.unit() * 4.0e9) as i64 as u32);
+    let (n, k) = (1024usize, 5120usize);
+    let nb = k / 32;
+    // weights: per block one scale word (a small positive f16 in the low half) and four words of nibbles
+    let mut w = Vec::with_capacity(n * nb * 5 * 4);
+    for _ in 0..n * nb {
+        let exp = 0x2C00 + ((word(&mut rng) & 0x3) << 10);
+        let half = exp | (word(&mut rng) & 0x03FF);
+        w.extend(half.to_le_bytes());
+        for _ in 0..4 {
+            w.extend(word(&mut rng).to_le_bytes());
+        }
+    }
+    let bw = vk.buffer(w.len() as u64).expect("w");
+    vk.upload(&bw, &w).expect("up w");
+    let p1 = vk.pipeline(spv_1, 4, 12, Some(32)).expect("p1");
+    let p16 = vk.pipeline(spv_16, 4, 12, Some(32)).expect("p16");
+    let p64 = vk.pipeline(spv_64, 4, 12, Some(32)).expect("p64");
+    for rows in [1usize, 2, 7, 16, 17, 40, 64] {
+        // activations: int8 rows with the (scale, sum) pair per 32-value unit
+        let units = rows * nb;
+        let xq: Vec<u8> = (0..units * 32)
+            .map(|_| (rng.unit() * 127.0) as i8 as u8)
+            .collect();
+        let mut meta = Vec::with_capacity(units * 8);
+        for u in 0..units {
+            let sum: i32 = xq[u * 32..(u + 1) * 32]
+                .iter()
+                .map(|&b| i32::from(b as i8))
+                .sum();
+            meta.extend((0.01 + rng.unit().abs() * 0.05).to_le_bytes());
+            meta.extend((sum as f32).to_le_bytes());
+        }
+        let bxq = vk.buffer(xq.len() as u64).expect("xq");
+        vk.upload(&bxq, &xq).expect("up xq");
+        let bm = vk.buffer(meta.len() as u64).expect("m");
+        vk.upload(&bm, &meta).expect("up m");
+        let out = |name: &str| {
+            vk.buffer((rows * n * 4) as u64)
+                .unwrap_or_else(|_| panic!("{name}"))
+        };
+        let (y1, yc) = (out("y1"), out("yc"));
+        let push = pc(&[n as u32, k as u32, rows as u32]);
+        let mut rec = vk.record().expect("rec");
+        let binds = |y| {
+            [
+                Bind::all(&bw),
+                Bind::all(&bxq),
+                Bind::all(&bm),
+                Bind::all(y),
+            ]
+        };
+        vk.dispatch(
+            &mut rec,
+            &p1,
+            &binds(&y1),
+            &push,
+            [(n / 8) as u32, rows as u32, 1],
+        )
+        .expect("d1");
+        let (pc_pipe, name) = if rows > 16 {
+            (&p64, "cols64")
+        } else {
+            (&p16, "cols")
+        };
+        vk.dispatch(
+            &mut rec,
+            pc_pipe,
+            &binds(&yc),
+            &push,
+            [(n / 8) as u32, 1, 1],
+        )
+        .expect("d2");
+        vk.finish(&rec).expect("finish");
+        vk.submit(&rec).expect("submit");
+        let want = vk.download(&y1, (rows * n * 4) as u64).expect("y1");
+        let got = vk.download(&yc, (rows * n * 4) as u64).expect("yc");
+        assert!(want == got, "{name}, {rows} rows: output differs");
+        assert!(
+            floats(&want).iter().any(|v| *v != 0.0),
+            "all-zero output proves nothing"
+        );
+        eprintln!("matvec_q4_q8 {name} with {rows} rows: bit-identical");
+        vk.free_recorder(rec);
+        for b in [bxq, bm, y1, yc] {
+            vk.free_buffer(b);
+        }
+    }
+    for p in [p1, p16, p64] {
+        vk.free_pipeline(p);
+    }
+    vk.free_buffer(bw);
+}
