@@ -395,7 +395,7 @@ fn rmsnorm_hadamard_q8_is_bit_identical_to_the_three_kernels() {
         let pq = vk.pipeline(spv_q, 3, 4, None).expect("quant");
         let pf = vk.pipeline(spv_f, 7, 36, None).expect("fused");
         let mut rec = vk.record().expect("rec");
-        let mut go = |rec: &mut _, p: &_, b: &[Bind<'_>], push: &[u8], gr: [u32; 3]| {
+        let go = |rec: &mut _, p: &_, b: &[Bind<'_>], push: &[u8], gr: [u32; 3]| {
             vk.dispatch(rec, p, b, push, gr).expect("dispatch");
             vk.barrier(rec);
         };
