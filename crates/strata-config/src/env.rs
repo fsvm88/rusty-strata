@@ -129,9 +129,14 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to `graphics` to run the Vulkan engine on the first queue family with compute (on AMD the graphics + compute ring) instead of the dedicated compute family. The default keeps our long dispatches off the graphics ring that the desktop compositor uses; GPU monitors list the compute family under the compute command processor, as for HIP. Measured the same speed on both on an RX 9070 XT (prefill 1,408 against 1,416 tok/s); desktop responsiveness under load was not measured (ADR 0047).",
     },
     EnvVar {
+        name: "STRATA_VK_JOIN",
+        default: "unset: independent projections of the Vulkan engine (q/k/v, qkv/z/alpha/beta, gate/up, conv with the gates) share one barrier",
+        doc: "Set to `0` to put a barrier after every dispatch again. The grouped form lets the card overlap the ramp-down of one matvec with the ramp-up of the next; it is about 3% faster decode on an RX 9070 XT and the results are identical (ADR 0047, memory-bound audit).",
+    },
+    EnvVar {
         name: "STRATA_VK_PTQ1",
         default: "unset: a Ternary Bonsai `PTQ1_0` file keeps its own 28-byte blocks on the Vulkan device (native ternary kernels)",
-        doc: "Set to `repack` to convert a `PTQ1_0` matrix to the 36-byte 2-bit device form at load, as the other two Bonsai packings are, and run it through the 2-bit kernels. The native form is a fifth smaller (6.3 against 7.9 GiB of weights on the 27B model) and decodes about 12% faster, but its prompt GEMM is about 12% slower (ADR 0047, native PTQ1_0).",
+        doc: "Set to `repack` to convert a `PTQ1_0` matrix to the 36-byte 2-bit device form at load, as the other two Bonsai packings are, and run it through the 2-bit kernels. The native form is a fifth smaller (6.3 against 7.9 GiB of weights on the 27B model) and decodes about 12% faster, but its prompt GEMM is about 12% slower (ADR 0047, native PTQ1_0; with the 128-token GEMM tile the prompt penalty is about 5%).",
     },
     EnvVar {
         name: "STRATA_QWEN35_WINDOW",

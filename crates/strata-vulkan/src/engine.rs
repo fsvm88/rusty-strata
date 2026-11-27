@@ -2019,7 +2019,7 @@ impl<'a> VkBonsai<'a> {
                         t,
                     )
                 } else {
-                    self.norm_prep(rec, s_norm, attn_in.clone(), t)
+                    self.norm_prep(rec, s_norm, attn_in, t)
                 }
             };
             match &l.mixer {
