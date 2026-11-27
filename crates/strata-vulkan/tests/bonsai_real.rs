@@ -345,6 +345,47 @@ fn the_mtp_acceptance_on_real_text() {
     eprintln!("MTP real text: {accepted} of {proposed} accepted");
 }
 
+/// Device memory by stage (live and peak bytes of every device-local allocation, driver sizes): the model, the cache per format and
+/// context, the MTP head, a prompt chunk's peak. `STRATA_PROFILE_DEPTH` is the context (default 32768).
+#[test]
+#[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
+fn the_vram_breakdown() {
+    let Some(set) = open() else { return };
+    let n: usize = std::env::var("STRATA_PROFILE_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32768);
+    let mib = |b: u64| b as f64 / 1048576.0;
+    let base = strata_vulkan::device_bytes().0;
+    for kind in [
+        strata_vulkan::KvKind::F32,
+        strata_vulkan::KvKind::F16,
+        strata_vulkan::KvKind::Int8,
+        strata_vulkan::KvKind::Q4,
+        strata_vulkan::KvKind::K8V4,
+    ] {
+        let mut eng = VkBonsai::load_kv(&set, n, kind).expect("load");
+        let loaded = strata_vulkan::device_bytes().0 - base;
+        eng.arm_mtp(&set, 3).expect("arm");
+        let armed = strata_vulkan::device_bytes().0 - base;
+        let (w, sc, kv) = eng.memory();
+        let toks: Vec<u32> = (0..600u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+        eng.prefill(&toks).expect("prefill");
+        let (live, peak) = strata_vulkan::device_bytes();
+        eprintln!(
+            "{kind:?} ctx {n}: weights {:.0} + scratch {:.0} + kv {:.0} = loaded {:.0} MiB, +head {:.0} MiB, live after a 600-token prompt {:.0} MiB, process peak {:.0} MiB",
+            mib(w),
+            mib(sc),
+            mib(kv),
+            mib(loaded),
+            mib(armed - loaded),
+            mib(live - base),
+            mib(peak - base)
+        );
+        drop(eng);
+    }
+}
+
 #[test]
 #[ignore = "real Bonsai file + a Vulkan device; hand-run"]
 fn the_window_rate() {
@@ -441,7 +482,15 @@ fn the_window_profile() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
-    let mut eng = VkBonsai::load_with(&set, depth + 512, true).expect("vulkan load");
+    // STRATA_PROFILE_KV: f32 | f16 (default) | int8 | q4 | k8v4
+    let kind = match std::env::var("STRATA_PROFILE_KV").as_deref() {
+        Ok("f32") => strata_vulkan::KvKind::F32,
+        Ok("int8") => strata_vulkan::KvKind::Int8,
+        Ok("q4") => strata_vulkan::KvKind::Q4,
+        Ok("k8v4") => strata_vulkan::KvKind::K8V4,
+        _ => strata_vulkan::KvKind::F16,
+    };
+    let mut eng = VkBonsai::load_kv(&set, depth + 512, kind).expect("vulkan load");
     let toks: Vec<u32> = (0..depth as u32)
         .map(|i| 1000 + (i * 7919) % 50000)
         .collect();

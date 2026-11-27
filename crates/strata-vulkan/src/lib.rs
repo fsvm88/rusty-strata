@@ -78,11 +78,26 @@ pub struct Buffer {
     raw: vk::Buffer,
     mem: vk::DeviceMemory,
     size: u64,
+    /// The driver's allocation size (what [`device_bytes`] counts).
+    alloc: u64,
     dev: ash::Device,
+}
+
+/// Device-local bytes held by live [`Buffer`]s (the driver's allocation sizes) and the most there has been at once; see [`device_bytes`].
+static LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PEAK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(live, peak)` device-local bytes allocated through [`Vulkan::buffer`] in this process (driver allocation sizes, so alignment padding
+/// is included; host-visible staging buffers are not counted).
+#[must_use]
+pub fn device_bytes() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (LIVE_BYTES.load(Relaxed), PEAK_BYTES.load(Relaxed))
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        LIVE_BYTES.fetch_sub(self.alloc, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: every submission is waited for, so no GPU work uses the buffer; the device outlives it (see the type's documentation).
         unsafe {
             self.dev.destroy_buffer(self.raw, None);
@@ -465,10 +480,16 @@ impl Vulkan {
         // SAFETY: the memory was sized and typed from the buffer's requirements.
         unsafe { self.device.bind_buffer_memory(raw, mem, 0) }
             .map_err(|e| vk_err("bind_buffer_memory", e))?;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let live = LIVE_BYTES.fetch_add(req.size, Relaxed) + req.size;
+            PEAK_BYTES.fetch_max(live, Relaxed);
+        }
         Ok(Buffer {
             raw,
             mem,
             size: size.max(4),
+            alloc: req.size,
             dev: self.device.clone(),
         })
     }
@@ -646,6 +667,7 @@ impl Vulkan {
             raw,
             mem,
             size: size.max(4),
+            alloc: 0, // host-visible staging: not counted by `device_bytes`
             dev: self.device.clone(),
         })
     }

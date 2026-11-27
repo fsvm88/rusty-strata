@@ -23,6 +23,7 @@
 #extension GL_EXT_shader_16bit_storage : enable
 #define KV_T float16_t
 #define KV4_T f16vec4
+#define V4_T f16vec4
 #else
 #ifdef KV_KI8
 #define KV4_T i8vec4
@@ -31,8 +32,10 @@
 #endif
 #ifdef KV_VI8
 #define KV_T int8_t
+#define V4_T i8vec4
 #elif !defined(KV_VQ4)
 #define KV_T float
+#define V4_T vec4
 #endif
 #endif
 // Split-KV causal GQA attention for a few query rows (one decode token or a verify window), head size 256 and 6 query heads per KV head:
@@ -48,6 +51,7 @@
 #define HD 256u
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_control_flow_attributes : enable
 // The scores: a subgroup of 32 lanes takes one cell at a time (eight cells in flight per workgroup), lane l reading dims 8l..8l+7 of the
 // K row, so a row is one contiguous read; the lanes' partial dot products are summed with subgroupAdd (the pipeline needs subgroup size 32).
 layout(local_size_x = 256) in;
@@ -61,7 +65,7 @@ layout(set = 0, binding = 1, std430) readonly buffer BufK { KV4_T kc4[]; };
 #ifdef KV_VQ4
 layout(set = 0, binding = 2, std430) readonly buffer BufV { uint vcw[]; };
 #else
-layout(set = 0, binding = 2, std430) readonly buffer BufV { KV_T vc[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { V4_T vc4[]; };
 #endif
 layout(set = 0, binding = 3, std430) writeonly buffer BufP { float part[]; };
 #ifdef KV_SC
@@ -99,37 +103,59 @@ void main() {
     for (uint g = 0u; g < G; ++g) { for (uint e = 0u; e < 8u; ++e) { qr[g * 8u + e] = qs[g * HD + lane * 8u + e]; } }
     float m[G];
     float sum[G];
-    float acc[G];
-    for (uint g = 0u; g < G; ++g) { m[g] = -3.0e38; sum[g] = 0.0; acc[g] = 0.0; }
+    // the V phase: thread i owns dims 4 * d4 .. 4 * d4 + 3 of every query for the cells of its group cg (cells cg, cg + 4, ...); the four groups'
+    // partials are summed at the end (they share every rescale factor)
+    const uint d4 = i & 63u;
+    const uint cg = i >> 6u;
+    vec4 acc[G];
+    for (uint g = 0u; g < G; ++g) { m[g] = -3.0e38; sum[g] = 0.0; acc[g] = vec4(0.0); }
     for (uint c0 = lo; c0 < hi; c0 += 256u) {
-        for (uint jj = 0u; jj < 32u; ++jj) {
-            const uint cl = sg + 8u * jj;
-            const uint cell = c0 + cl;
-            float p[G];
-            for (uint g = 0u; g < G; ++g) { p[g] = 0.0; }
-            if (cell < hi) {
+        for (uint jj = 0u; jj < 32u; jj += 4u) {
+            // four cells per step: all four K rows are requested before the first is used
 #ifdef KV_KQ4
-                const uint kw = kcw[(cell * pc.n_kv + kvh) * 32u + lane];
-                const vec4 k0 = vec4(float(kw & 15u) - 8.0, float((kw >> 4u) & 15u) - 8.0, float((kw >> 8u) & 15u) - 8.0, float((kw >> 12u) & 15u) - 8.0);
-                const vec4 k1 = vec4(float((kw >> 16u) & 15u) - 8.0, float((kw >> 20u) & 15u) - 8.0, float((kw >> 24u) & 15u) - 8.0, float(kw >> 28u) - 8.0);
+            uint kw[4];
 #else
-                const uint row4 = (cell * kvs + kvh * HD) / 4u + lane * 2u;
-                const vec4 k0 = vec4(kc4[row4]);
-                const vec4 k1 = vec4(kc4[row4 + 1u]);
+            vec4 ka[4];
+            vec4 kb[4];
 #endif
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const uint cell = c0 + sg + 8u * (jj + u);
+#ifdef KV_KQ4
+                kw[u] = cell < hi ? kcw[(cell * pc.n_kv + kvh) * 32u + lane] : 0x88888888u;
+#else
+                ka[u] = vec4(0.0);
+                kb[u] = vec4(0.0);
+                if (cell < hi) {
+                    const uint row4 = (cell * kvs + kvh * HD) / 4u + lane * 2u;
+                    ka[u] = vec4(kc4[row4]);
+                    kb[u] = vec4(kc4[row4 + 1u]);
+                }
+#endif
+            }
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const uint cl = sg + 8u * (jj + u);
+                const uint cell = c0 + cl;
+#ifdef KV_KQ4
+                const vec4 k0 = vec4(float(kw[u] & 15u) - 8.0, float((kw[u] >> 4u) & 15u) - 8.0, float((kw[u] >> 8u) & 15u) - 8.0, float((kw[u] >> 12u) & 15u) - 8.0);
+                const vec4 k1 = vec4(float((kw[u] >> 16u) & 15u) - 8.0, float((kw[u] >> 20u) & 15u) - 8.0, float((kw[u] >> 24u) & 15u) - 8.0, float(kw[u] >> 28u) - 8.0);
+#else
+                const vec4 k0 = ka[u];
+                const vec4 k1 = kb[u];
+#endif
+                float p[G];
                 for (uint g = 0u; g < G; ++g) {
                     const uint b = g * 8u;
                     p[g] = qr[b] * k0.x + qr[b + 1u] * k0.y + qr[b + 2u] * k0.z + qr[b + 3u] * k0.w
                          + qr[b + 4u] * k1.x + qr[b + 5u] * k1.y + qr[b + 6u] * k1.z + qr[b + 7u] * k1.w;
                 }
-            }
-            for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
+                for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
 #ifdef KV_SC
-            // the row's scale applies to the whole dot product
-            const float kscale = cell < hi ? ks[cell * pc.n_kv + kvh] : 0.0;
-            for (uint g = 0u; g < G; ++g) { p[g] *= kscale; }
+                // the row's scale applies to the whole dot product
+                const float kscale = cell < hi ? ks[cell * pc.n_kv + kvh] : 0.0;
+                for (uint g = 0u; g < G; ++g) { p[g] *= kscale; }
 #endif
-            if (lane == 0u) { for (uint g = 0u; g < G; ++g) { ssc[g * 256u + cl] = p[g]; } }
+                if (lane == 0u) { for (uint g = 0u; g < G; ++g) { ssc[g * 256u + cl] = p[g]; } }
+            }
         }
         barrier();
         float sc[G];
@@ -160,23 +186,50 @@ void main() {
             acc[g] *= resc;
         }
         const uint n = min(256u, hi - c0);
-        for (uint j = 0u; j < n; ++j) {
+        // four cells per thread per step, the loads issued before any is used (a lane reads 8 bytes of f16; the old one-value loop moved
+        // about 250 GB/s of the card's 640)
+        for (uint j0 = cg; j0 < n; j0 += 16u) {
+            vec4 v[4];
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const uint j = j0 + 4u * u;
+                v[u] = vec4(0.0);
+                if (j < n) {
+                    const uint cell = c0 + j;
 #ifdef KV_VQ4
-            const uint vw = vcw[((c0 + j) * pc.n_kv + kvh) * 32u + (i >> 3u)];
-            const float v = (float((vw >> (4u * (i & 7u))) & 15u) - 8.0) * vs[(c0 + j) * pc.n_kv + kvh];
+                    const uint vw = vcw[(cell * pc.n_kv + kvh) * 32u + (d4 >> 1u)] >> ((d4 & 1u) * 16u);
+                    v[u] = vec4(float(vw & 15u) - 8.0, float((vw >> 4u) & 15u) - 8.0, float((vw >> 8u) & 15u) - 8.0, float((vw >> 12u) & 15u) - 8.0)
+                         * vs[cell * pc.n_kv + kvh];
 #elif defined(KV_VI8)
-            const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]) * vs[(c0 + j) * pc.n_kv + kvh];
+                    v[u] = vec4(vc4[(cell * kvs + kvh * HD) / 4u + d4]) * vs[cell * pc.n_kv + kvh];
 #else
-            const float v = float(vc[(c0 + j) * kvs + kvh * HD + i]);
+                    v[u] = vec4(vc4[(cell * kvs + kvh * HD) / 4u + d4]);
 #endif
-            for (uint g = 0u; g < G; ++g) { acc[g] += pr[g * 256u + j] * v; }
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const uint j = j0 + 4u * u;
+                if (j < n) {
+                    for (uint g = 0u; g < G; ++g) { acc[g] += pr[g * 256u + j] * v[u]; }
+                }
+            }
         }
         for (uint g = 0u; g < G; ++g) { m[g] = mn[g]; }
         barrier();
     }
-    for (uint g = 0u; g < G; ++g) {
-        const uint pb = ((tok * pc.n_head + kvh * G + g) * pc.ns_max + s) * (2u + HD);
-        if (i == 0u) { part[pb] = m[g]; part[pb + 1u] = sum[g]; }
-        part[pb + 2u + i] = acc[g];
+    // the groups 1..3 hand their partials to group 0 through the (now free) shared arrays, then group 0 writes the sum
+    barrier();
+    if (cg == 1u) { for (uint g = 0u; g < G; ++g) { pr[g * 256u + d4 * 4u] = acc[g].x; pr[g * 256u + d4 * 4u + 1u] = acc[g].y; pr[g * 256u + d4 * 4u + 2u] = acc[g].z; pr[g * 256u + d4 * 4u + 3u] = acc[g].w; } }
+    if (cg == 2u) { for (uint g = 0u; g < G; ++g) { red[g * 256u + d4 * 4u] = acc[g].x; red[g * 256u + d4 * 4u + 1u] = acc[g].y; red[g * 256u + d4 * 4u + 2u] = acc[g].z; red[g * 256u + d4 * 4u + 3u] = acc[g].w; } }
+    if (cg == 3u) { for (uint g = 0u; g < G; ++g) { ssc[g * 256u + d4 * 4u] = acc[g].x; ssc[g * 256u + d4 * 4u + 1u] = acc[g].y; ssc[g * 256u + d4 * 4u + 2u] = acc[g].z; ssc[g * 256u + d4 * 4u + 3u] = acc[g].w; } }
+    barrier();
+    if (cg == 0u) {
+        for (uint g = 0u; g < G; ++g) {
+            const uint pb = ((tok * pc.n_head + kvh * G + g) * pc.ns_max + s) * (2u + HD);
+            if (d4 == 0u) { part[pb] = m[g]; part[pb + 1u] = sum[g]; }
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint d = d4 * 4u + e;
+                part[pb + 2u + d] = acc[g][e] + pr[g * 256u + d] + red[g * 256u + d] + ssc[g * 256u + d];
+            }
+        }
     }
 }

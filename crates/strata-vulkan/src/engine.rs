@@ -427,6 +427,8 @@ pub struct VkBonsai<'a> {
     /// Where in the head's pending hidden rows the chunk being recorded goes.
     rec_at: std::cell::Cell<usize>,
     model_id: String,
+    /// Device bytes of the weights, of the scratch buffers and of the KV cache (driver sizes; [`VkBonsai::memory`]).
+    mem: (u64, u64, u64),
     /// Declared last: the buffers and pipelines above free themselves on drop and need the device alive.
     vk: Vulkan,
 }
@@ -534,6 +536,7 @@ impl<'a> VkBonsai<'a> {
     /// # Errors
     /// As [`VkBonsai::load`]; also for an int8 cache on another attention shape.
     pub fn load_kv(set: &'a GgufSet, max_ctx: usize, kv: KvKind) -> Result<Self, VkError> {
+        let b0 = crate::device_bytes().0;
         let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
         let hp = model.hp.clone();
         if hp.n_expert != 0 {
@@ -792,6 +795,7 @@ impl<'a> VkBonsai<'a> {
         let (qdim, kvdim) = (hp.n_head * hp.head_dim, hp.n_head_kv * hp.head_dim);
         let rpad = (CHUNK * (hp.n_head / hp.n_head_kv.max(1))).div_ceil(128) * 128;
         let wide = e.max(ffn_w).max(cd).max(qdim * 2);
+        let b_scratch = crate::device_bytes().0;
         let sc = Scratch {
             res: f(e)?,
             cur: f(e)?,
@@ -839,6 +843,19 @@ impl<'a> VkBonsai<'a> {
             hout: vk.host_readback_mapped(4 * (WINDOW_MAX * hp.n_vocab) as u64)?,
         };
         let rope_sections = model.rope_sections();
+        let b_end = crate::device_bytes().0;
+        let kv_dev: u64 = layers
+            .iter()
+            .map(|l| match &l.mixer {
+                Mixer::Attn { kc, vc, ks, vs, .. } => kc.size() + vc.size() + ks.size() + vs.size(),
+                _ => 0,
+            })
+            .sum();
+        let mem = (
+            (b_scratch - b0).saturating_sub(kv_dev),
+            b_end - b_scratch,
+            kv_dev,
+        );
         Ok(Self {
             vk,
             model,
@@ -860,7 +877,15 @@ impl<'a> VkBonsai<'a> {
             mtp: None,
             rec_at: std::cell::Cell::new(0),
             model_id: set.model_id().to_string(),
+            mem,
         })
+    }
+
+    /// Device bytes `(weights, scratch, KV cache)` this engine allocated at load (driver sizes, alignment included; the MTP head, armed
+    /// later, is separate).
+    #[must_use]
+    pub fn memory(&self) -> (u64, u64, u64) {
+        self.mem
     }
 
     /// The vocabulary size.
