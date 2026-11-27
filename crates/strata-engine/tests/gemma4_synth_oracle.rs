@@ -57,7 +57,7 @@ fn gemma4_matches_the_llama_cpp_oracle() {
     let fx = Fixture::parse(&std::fs::read_to_string(FIXTURE).expect("oracle fixture"));
     let bytes = oracle_gguf_bytes();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        hex::encode(Sha256::digest(&bytes)),
         fx.get("gguf_sha256"),
         "the synthetic gemma4 GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
     );

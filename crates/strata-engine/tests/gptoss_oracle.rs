@@ -114,7 +114,7 @@ fn check(c: Case, tol: f32) {
     let fx = Fixture::parse(&std::fs::read_to_string(fixture_path(c)).expect("oracle fixture"));
     let bytes = oracle_gguf_bytes(c);
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        hex::encode(Sha256::digest(&bytes)),
         fx.get("gguf_sha256"),
         "the synthetic gpt-oss GGUF ({}) changed: regenerate testdata/oracle (tools/oracle/README.md)",
         c.name

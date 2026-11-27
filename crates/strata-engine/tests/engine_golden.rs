@@ -24,7 +24,7 @@ fn sha(v: &[f32]) -> String {
     for x in v {
         h.update(x.to_bits().to_le_bytes());
     }
-    format!("{:x}", h.finalize())
+    hex::encode(h.finalize())
 }
 
 fn argmax(v: &[f32]) -> u32 {

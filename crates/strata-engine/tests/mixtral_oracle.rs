@@ -49,7 +49,7 @@ impl moe_trio::Arch for MixtralArch {
 /// `gguf_sha256`. `what` names the file in the message.
 fn assert_gguf_sha256(fx: &Fixture, bytes: &[u8], what: &str) {
     assert_eq!(
-        format!("{:x}", Sha256::digest(bytes)),
+        hex::encode(Sha256::digest(bytes)),
         fx.get("gguf_sha256"),
         "{what} changed: regenerate testdata/oracle (tools/oracle/README.md)"
     );

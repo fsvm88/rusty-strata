@@ -218,7 +218,7 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Whether a `SHA256SUMS` path is a plain relative path inside the release (no `..`, no absolute root).

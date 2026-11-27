@@ -21,7 +21,7 @@ const FILES: [(&str, &[u8]); 9] = [
 ];
 
 fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Stages a release directory `strata-<name>/` under `root` and packs it as `root/strata-<name>.tar.gz`. `skip_sum`

@@ -70,7 +70,7 @@ pub fn settings_hash(parts: &[String]) -> String {
         h.update(p.as_bytes());
         h.update([0]);
     }
-    format!("{:x}", h.finalize())
+    hex::encode(h.finalize())
 }
 
 /// SHA-256 of a file's bytes, hex; `None` when it cannot be read. A config file is small, so hashing it is cheap and
@@ -81,7 +81,7 @@ pub fn file_hash(path: &std::path::Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let mut h = Sha256::new();
     h.update(&bytes);
-    Some(format!("{:x}", h.finalize()))
+    Some(hex::encode(h.finalize()))
 }
 
 /// What `launch` should do.

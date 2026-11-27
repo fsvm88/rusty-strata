@@ -180,7 +180,7 @@ impl Format {
         if let Some(err) = self.validator.iter_errors(&value).next() {
             return Err(ApiError::structured(format!(
                 "model output failed the JSON Schema at {}: {err}",
-                err.instance_path
+                err.instance_path()
             )));
         }
         serde_json::to_string(&value)

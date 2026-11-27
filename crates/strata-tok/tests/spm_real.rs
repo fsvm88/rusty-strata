@@ -34,7 +34,7 @@ fn ids_match_llama_cpp_on_its_own_spm_vocabulary() {
         "the file is not the one the golden was made from"
     );
     use sha2::{Digest, Sha256};
-    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let sha = hex::encode(Sha256::digest(&bytes));
     assert_eq!(
         sha,
         golden["provenance"]["gguf_sha256"].as_str().unwrap(),

@@ -53,7 +53,7 @@ fn oracle_gguf_bytes(seed: u64, quantised: bool) -> Vec<u8> {
 fn compare_with_llama_cpp(fixture: &str, bytes: Vec<u8>) {
     let fx = Fixture::parse(&std::fs::read_to_string(fixture).expect("oracle fixture"));
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        hex::encode(Sha256::digest(&bytes)),
         fx.get("gguf_sha256"),
         "the synthetic dense qwen35 GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
     );
