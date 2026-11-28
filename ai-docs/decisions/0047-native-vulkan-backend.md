@@ -204,3 +204,16 @@ Measured (Q2_0 file, `the_window_profile` at 32k, `the_deep_prefill_rate`): the 
 ## Update: the packed V phase reads 8 dims per thread
 
 The HIP decode attention gained 6-9% on q4_0/q8_0 caches at 32k from the same change (`research/bonsai-2-5-hip.md`, B3), so the Vulkan split attention's V phase got it too, for the 4-bit and int8 V formats (`attention_split.glsl`, `VW8`): a thread owns 8 dims of every query (one 32-bit word of nibbles, or two `i8vec4`) instead of 4, with eight groups of 32 threads walking the cells and a seven-round hand-over of the partials at the end. Before, two neighbouring threads read the same 32-bit word of a q4 row and each used 16 bits of it. The f16 and f32 paths are unchanged. Measured (`the_deep_prefill_rate`, Q2_0 file, decode at depth, two runs each, same machine state): **q4 21k 54.4 -> 55.5 tok/s (+2.0%), 60k 46.7 -> 48.2 (+3.2%); int8 21k 53.1 -> 54.3 (+2.3%); k8v4 54.4 (not measured before); f16 51.4 (unchanged path)**. Summation order of the V accumulation changes (eight groups instead of four), so the output is not bit-identical to before; `kernels`, `kernels_mixer` (split attention against a CPU softmax), `kv_int8` and `kv_q4` pass. Not measured: the real-file CPU parity and MTP with this shader, the K phase (unchanged), depths beyond 60k. The q4 K phase is still the item that needs fewer instructions per cell (queue item 1).
+
+## Update (late): desktop lag under load, measured as queue latency
+The "desktop lag under load not measured" item had no number because it needs a person at the screen; the part that is a property of the machine, how long a tiny graphics-queue submission waits behind our work, is measured now with a hand-run probe (`tests/queue_latency.rs`: one recorded 1-workgroup dispatch every 10 ms for 20 s on the family a compositor shares, `STRATA_VK_QUEUE=graphics`, submit to completion; the engine is `strata serve --device vulkan` on the PTQ1_0 file in another process, 32k context, f16 cache). Latency in microseconds:
+
+| engine runs on | load | p50 | p90 | p99 | max |
+|---|---|---|---|---|---|
+| dedicated compute queue (default) | long decode | 57 | 84 | 330 | 912 |
+| dedicated compute queue (default) | 15.8k-token prefills back to back | 95 | 326 | 680 | 1,567 |
+| graphics queue (`STRATA_VK_QUEUE=graphics`) | long decode | 13,745 | 14,313 | 22,735 | 99,293 |
+| graphics queue (`STRATA_VK_QUEUE=graphics`) | 15.8k-token prefills back to back | 1,541 | 186,513 | 195,566 | 270,749 |
+
+(an idle card read p50 284 us in a 5 s run: the GPU's low-power state, not queueing). So the dedicated compute family keeps a graphics-queue submission under 2 ms even through a heavy prompt, and the same engine on the graphics family would hold a compositor frame for 14 ms per decoded token and 190-270 ms per prefill chunk, which is the stutter the opt-out reproduces. Not measured: a person's impression of the desktop (this is the queue part only; memory bandwidth and power contention are not in it), and other cards or drivers (RX 9070 XT, RADV).
+
