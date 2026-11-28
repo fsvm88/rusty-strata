@@ -17,7 +17,7 @@ use strata_vulkan::{VkBonsai, VkError};
 
 use crate::device::Refusal;
 use crate::device_seq::{
-    DeviceSeq, RequestCtx, SNAPSHOT_BYTES, SNAPSHOT_ENTRIES, check_request, run_request,
+    DeviceSeq, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
 use crate::spec_support::SnapshotCache;
@@ -57,6 +57,8 @@ pub struct VulkanBackedEngine {
     options: VulkanOptions,
     tok: Tokenizer,
     template: ChatTemplate,
+    /// The template's turn marker (S10-R008, S19-R118).
+    turn: Option<u32>,
     stop: Vec<u32>,
     /// The logits after the last fed token, for a slot save.
     session: Mutex<Option<Vec<f32>>>,
@@ -112,11 +114,12 @@ impl VulkanBackedEngine {
             path: path.display().to_string(),
             context,
             options,
+            turn: crate::cpu::template_turn_tokens(&tok, &template).0,
             tok,
             template,
             stop: special.eog,
             session: Mutex::new(None),
-            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
+            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, snapshot_budget())),
             load_info: Mutex::new(None),
             mtp_subset: Mutex::new(None),
             before_load: before_load.to_vec(),
@@ -303,6 +306,7 @@ impl Engine for VulkanBackedEngine {
             mtp: None,
             mtp_subset: &self.mtp_subset,
             snapshots: &self.snapshots,
+            turn: self.turn,
         };
         let mut seq = VkSeq {
             live,

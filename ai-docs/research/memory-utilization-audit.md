@@ -159,6 +159,8 @@ Pair launches, interleaved (`strata bench --device hip`, MTP off, 512 + 128 toke
 
 Not measured (needs a person): desktop lag with Vulkan on the compute queue.
 
+**Scope corrections after reading ADR 0047:** two items of the defect list were already done and were stale in the journal: the Vulkan native PTQ1_0 prefill penalty (128-row GEMM tile: PTQ1_0 1,264 -> 1,478 tok/s, penalty against the repacked form about 5%, not 12%) and `madvise(DONTNEED)` of the mapped file after upload (idle RSS 5.69 GB -> 236 MB). Neither is reopened. "Draft cache lost on restore" is demoted: acceptance after a restore equals the cold run's at 4.3k tokens (S19-R118 status). Defect 1 of the pass is the device-chat prefix reuse (S19-R118/R119, built, CI exit 0 at 322 s).
+
 ## Queue: everything else (later)
 
 - Done: the CPU DRAM ceiling and thread sweep (50 GB/s, two threads reach it); the doc fixes for the DDR5 / PCIe 5.0

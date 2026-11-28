@@ -3,6 +3,8 @@
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
 ## (late): Bonsai "fix everything" pass (user goal; resume here)
+- DONE so far (commits `815a72da`..`3380310d` plus the working tree): step 0 baseline (all green; new `STRATA_REAL_FAST=1` parity run for PQ2_0/PTQ1_0; Vulkan MTP test input fixed), step 1 measurements (server MTP chat on both engines, depth, pair launches +4.2-4.6%), and defect 1: **no prefix reuse in device chat** fixed by the S19-R118 turn-boundary session + S19-R119 session budget (spec status in `S19-gpu-backend.md`; turn-2 TTFT 14.0 -> 1.8 s Vulkan, 16.4 -> 3.6 s HIP at 15.8k). The MTP head reset on restore measured harmless at 4.3k (acceptance equal), so that item is demoted.
+- Next: CI, commit; then Vulkan PTQ1_0 prefill -12% (128-row GEMM tile), `madvise` after upload, `Slot::decode` copy, q+k+v launch, quantise launches.
 - Scope and order are in `memory-utilization-audit.md` ("Bonsai fix everything pass"): 0 verify at HEAD, 1 measure, 2 defects (test first), 3 cheap perf, 4 ask before the big items. Progress notes below as steps finish.
 
 ## memory-utilisation audit and its results (CI exit 0 at a9bb6dd9, 397 s; docs updated at the end)

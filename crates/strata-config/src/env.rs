@@ -239,6 +239,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Hard ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100), used only after the soft ceiling is reached and the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`; always bounded by `MemAvailable` minus the reserve and by the cold expert set.",
     },
     EnvVar {
+        name: "STRATA_SNAPSHOT_MIB",
+        default: "a quarter of `MemAvailable` at load, clamped to 1-8 GiB",
+        doc: "Byte budget in MiB of the saved sessions a device engine (HIP, Vulkan, wgpu) keeps for prefix reuse (S19-R105/R118/R119): the turn-boundary, pin, prompt-end and reply-end sessions of recurrent models. A session over the budget is not read back or kept; 0 turns reuse off. Read by `strata-server` at model load.",
+    },
+    EnvVar {
         name: "STRATA_HOST_EXPERT_CACHE_RESERVE_MIB",
         default: "2048",
         doc: "Host memory kept free from the host LRU expert cache, in MiB: the cache never grows past `MemAvailable` minus this reserve, so the desktop and page cache keep headroom.",

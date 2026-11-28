@@ -35,7 +35,7 @@ use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::device_seq::{
-    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_BYTES, SNAPSHOT_ENTRIES, check_request, run_request,
+    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
 use crate::spec_support::SnapshotCache;
@@ -1121,6 +1121,8 @@ impl Loaded {
 pub struct HipEngine {
     tok: Tokenizer,
     template: ChatTemplate,
+    /// The template's turn marker (S10-R008, S19-R118).
+    turn: Option<u32>,
     model: Mutex<Option<Arc<Loaded>>>,
     name: String,
     file: PathBuf,
@@ -1517,6 +1519,7 @@ impl HipEngine {
             )?))
         };
         Ok(Self {
+            turn: crate::cpu::template_turn_tokens(&tok, &template).0,
             tok,
             template,
             model: Mutex::new(loaded),
@@ -1534,7 +1537,7 @@ impl HipEngine {
             options: HipOptions::default(),
             mtp_set: Mutex::new(None),
             mtp_ids: Mutex::new(None),
-            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
+            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, snapshot_budget())),
             mtp_subset: Mutex::new(None),
             load_info: Mutex::new(None),
             routes: Mutex::new(routes),
@@ -2342,6 +2345,7 @@ impl Engine for HipEngine {
             mtp,
             mtp_subset: &self.mtp_subset,
             snapshots: &self.snapshots,
+            turn: self.turn,
         };
         // the HIP sequence counts its own device steps (`Seq::adapt_tokens`)
         run_request(&ctx, seq, req, cancel, on_token, &mut 0)

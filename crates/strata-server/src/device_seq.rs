@@ -22,12 +22,44 @@ use strata_gguf::GgufSet;
 use crate::engine::{EngineError, Finish, GenRequest, GenStats, StepStats, Timed};
 use crate::spec_support::{CountedDrafter, SnapshotCache};
 
+/// The shortest turn-boundary prefix worth a session (S19-R118): a shorter one is read again faster than a device read-back.
+pub const DEVICE_TURN_MIN: usize = 256;
 /// How many saved sessions a device engine keeps (S19-R105), as the CPU engine's snapshot count (`DEFAULT_PROMPT_CACHE`,
 /// S10-R005): a prompt end and an end of reply per conversation.
 pub const SNAPSHOT_ENTRIES: usize = 6;
 /// The byte budget of those sessions (S19-R105), as the CPU engine's snapshot budget (S10-R005): a `qwen4exp` session is
 /// around 120 MB on the real pack, so two fit and several small-model sessions do.
 pub const SNAPSHOT_BYTES: usize = 1 << 30;
+/// The most memory the saved sessions may take by default (S19-R119).
+const SNAPSHOT_BYTES_MAX: usize = 8 << 30;
+
+/// The byte budget of a device engine's saved sessions (S19-R119): `env_mib` (`STRATA_SNAPSHOT_MIB`) when it is a number, else
+/// a quarter of the host's available memory, clamped to [`SNAPSHOT_BYTES`]..8 GiB (1 GiB when `/proc/meminfo` is unreadable).
+#[must_use]
+pub fn snapshot_budget_from(env_mib: Option<&str>, meminfo: Option<&str>) -> usize {
+    if let Some(mib) = env_mib.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return mib.saturating_mul(1 << 20);
+    }
+    let avail = meminfo
+        .and_then(crate::hardware::parse_meminfo)
+        .and_then(|(_, avail)| usize::try_from(avail).ok());
+    avail.map_or(SNAPSHOT_BYTES, |a| {
+        (a / 4).clamp(SNAPSHOT_BYTES, SNAPSHOT_BYTES_MAX)
+    })
+}
+
+/// [`snapshot_budget_from`] for this process: `STRATA_SNAPSHOT_MIB` and `/proc/meminfo`.
+#[must_use]
+#[cfg_attr(
+    not(any(feature = "gpu", feature = "hip", feature = "vulkan")),
+    allow(dead_code)
+)]
+pub fn snapshot_budget() -> usize {
+    snapshot_budget_from(
+        std::env::var("STRATA_SNAPSHOT_MIB").ok().as_deref(),
+        std::fs::read_to_string("/proc/meminfo").ok().as_deref(),
+    )
+}
 
 /// One live sequence on a device model, as the request path uses it. The backends implement it for their own sequence
 /// type (`GpuSeq` in `gpu.rs`, `Seq` in `hip.rs`).
@@ -235,6 +267,9 @@ pub struct RequestCtx<'a> {
     pub mtp_subset: &'a Mutex<Option<Arc<MtpSubsetHead>>>,
     /// Saved sessions (a `strata_prefix` pin, a prompt end, an end of reply; S10-R011, S19-R105).
     pub snapshots: &'a Mutex<SnapshotCache>,
+    /// The chat template's turn marker (S10-R008), `None` when it has none: the last one in a prompt starts the generation
+    /// prompt, and the session saved before it is what the next turn of the conversation repeats (S19-R118).
+    pub turn: Option<u32>,
 }
 
 /// The start-of-request checks both engines make: a prompt with tokens, and room in the context for a reply.
@@ -286,7 +321,9 @@ pub fn run_request<S: DeviceSeq>(
     on_token: &mut dyn FnMut(u32),
     device_steps: &mut u64,
 ) -> Result<GenStats, EngineError> {
+    let decided = std::time::Instant::now();
     let mtp_active = ctx.mtp.is_some();
+    let budget = lock(ctx.snapshots).budget();
     if seq.is_failed() {
         seq.reset(); // an earlier failure left the state unknown: start over
     }
@@ -346,6 +383,8 @@ pub fn run_request<S: DeviceSeq>(
         match saved {
             Some((len, checkpoint, bytes)) => match seq.load_slot(&bytes) {
                 Ok((_, stored)) => {
+                    tracing::debug!(target: "strata::cache", tokens = len, bytes = bytes.len(),
+                        ms = decided.elapsed().as_millis(), "session restored");
                     from_checkpoint = checkpoint;
                     if len == req.ids.len() {
                         finite(&stored, "session logits")
@@ -415,6 +454,11 @@ pub fn run_request<S: DeviceSeq>(
     let pin = req
         .pin
         .filter(|&p| req.checkpoint && p < n && p > reused && !mtp_active);
+    // S19-R118: without a pin, the last turn marker of the prompt is the boundary the next turn of the conversation
+    // repeats (the generation prompt after it is not). The session saved there replaces the prompt-end one.
+    let boundary = turn_boundary(ctx.turn, &req.ids, reused)
+        .filter(|_| pin.is_none() && req.checkpoint && !mtp_active && seq.is_recurrent());
+    let pin = pin.or(boundary);
     if let Some(d) = mtp_drafter.as_mut() {
         // the draft head sees every prompt token's residual stream: the prompt but its last token in pieces (chunked,
         // no logits), then the last token with its logits
@@ -474,9 +518,11 @@ pub fn run_request<S: DeviceSeq>(
         // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares the
         // prefix can restore it instead of reading it again (S10-R011)
         if pin == Some(at)
-            && save_fits(seq)
+            && save_fits(seq, budget)
             && let Ok(bytes) = seq.slot_bytes(&logits)
         {
+            tracing::debug!(target: "strata::cache", tokens = at, bytes = bytes.len(),
+                ms = decided.elapsed().as_millis(), "session saved at the pin or turn boundary");
             lock(ctx.snapshots).push(req.ids[..at].to_vec(), bytes, true);
         }
         req.progress.fetch_add(1, Ordering::Relaxed);
@@ -488,8 +534,9 @@ pub fn run_request<S: DeviceSeq>(
     // `strata_checkpoint: false` (S10-R011) turns every save of this request off, as it does on the CPU engine.
     if seq.is_recurrent()
         && req.checkpoint
+        && boundary.is_none()
         && !logits.is_empty()
-        && save_fits(seq)
+        && save_fits(seq, budget)
         && let Ok(bytes) = seq.slot_bytes(&logits)
     {
         lock(ctx.snapshots).push(req.ids.clone(), bytes, false);
@@ -582,7 +629,7 @@ pub fn run_request<S: DeviceSeq>(
     if seq.is_recurrent()
         && req.checkpoint
         && !seq.is_failed()
-        && save_fits(seq)
+        && save_fits(seq, budget)
         && let Ok(bytes) = seq.slot_bytes(seq.last())
     {
         lock(ctx.snapshots).push(seq.history().to_vec(), bytes, false);
@@ -624,8 +671,16 @@ pub fn run_request<S: DeviceSeq>(
 /// [`SNAPSHOT_BYTES`]): a session over the budget is dropped by the cache, so reading it back first only costs time and memory
 /// (a 33k-token Bonsai session read back as f32 is about 4 GB and took about 4 s, at the prompt end and again at the end of
 /// the reply).
-fn save_fits<S: DeviceSeq>(seq: &S) -> bool {
-    seq.slot_bytes_estimate() <= SNAPSHOT_BYTES
+/// The position of the prompt's last turn marker when a session there is worth taking (S19-R118): past what was reused,
+/// at least [`DEVICE_TURN_MIN`] tokens in, and not the last token.
+fn turn_boundary(turn: Option<u32>, ids: &[u32], reused: usize) -> Option<usize> {
+    let turn = turn?;
+    let at = ids.iter().rposition(|&t| t == turn)?;
+    (at >= DEVICE_TURN_MIN && at > reused && at + 1 < ids.len()).then_some(at)
+}
+
+fn save_fits<S: DeviceSeq>(seq: &S, budget: usize) -> bool {
+    seq.slot_bytes_estimate() <= budget
 }
 
 /// The decode loop's view of the sequence: one token per step, a window as the backend's `window`. A device error is
@@ -1017,6 +1072,7 @@ mod tests {
         snapshots: Mutex<SnapshotCache>,
         subset: Mutex<Option<Arc<MtpSubsetHead>>>,
         spec_draft: usize,
+        turn: Option<u32>,
         /// An MTP source whose head the mock does not provide (`mtp_model` is the default `None`): the request path's
         /// MTP gating runs, but no drafter is loaded.
         mtp: Option<&'static GgufSet>,
@@ -1028,6 +1084,7 @@ mod tests {
                 snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
                 subset: Mutex::new(None),
                 spec_draft: 0,
+                turn: None,
                 mtp: None,
             }
         }
@@ -1044,6 +1101,7 @@ mod tests {
                 }),
                 mtp_subset: &self.subset,
                 snapshots: &self.snapshots,
+                turn: self.turn,
             }
         }
     }
@@ -1552,22 +1610,133 @@ mod tests {
     fn a_session_over_the_cache_budget_is_not_read_back() {
         let small = Mock::default();
         assert!(
-            save_fits(&small),
+            save_fits(&small, 1000),
             "an unknown or small estimate never skips a save"
         );
         let at_budget = Mock {
-            slot_estimate: SNAPSHOT_BYTES,
+            slot_estimate: 1000,
             ..Mock::default()
         };
-        assert!(save_fits(&at_budget));
+        assert!(save_fits(&at_budget, 1000));
         let over = Mock {
-            slot_estimate: SNAPSHOT_BYTES + 1,
+            slot_estimate: 1001,
             ..Mock::default()
         };
         assert!(
-            !save_fits(&over),
+            !save_fits(&over, 1000),
             "a session the cache would drop is not built"
         );
+    }
+
+    // covers S19-R119
+    #[test]
+    fn the_session_budget_follows_the_environment_then_the_host_memory() {
+        let gib = |n: u64| {
+            format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                (n * 2) << 20,
+                n << 20
+            )
+        };
+        // an explicit number of MiB wins
+        assert_eq!(snapshot_budget_from(Some("512"), Some(&gib(40))), 512 << 20);
+        // a quarter of what is available, between 1 and 8 GiB
+        assert_eq!(snapshot_budget_from(None, Some(&gib(24))), 6 << 30);
+        assert_eq!(snapshot_budget_from(None, Some(&gib(53))), 8 << 30);
+        assert_eq!(snapshot_budget_from(None, Some(&gib(2))), 1 << 30);
+        // unreadable or unparsable: the 1 GiB floor
+        assert_eq!(snapshot_budget_from(None, None), 1 << 30);
+        assert_eq!(snapshot_budget_from(Some("lots"), Some("junk")), 1 << 30);
+    }
+
+    const TURN: u32 = 9;
+
+    /// A chat prompt: `head` ordinary tokens, the turn marker, then a three-token generation prompt.
+    fn chat_prompt(head: &[u32]) -> Vec<u32> {
+        let mut v = head.to_vec();
+        v.extend_from_slice(&[TURN, 50, 51, 52]);
+        v
+    }
+
+    fn recurrent() -> Mock {
+        Mock {
+            recurrent: true,
+            piece: usize::MAX,
+            ..Mock::default()
+        }
+    }
+
+    // covers S19-R118
+    #[test]
+    fn the_next_turn_of_a_chat_restores_the_turn_boundary_session() {
+        let mut fx = Fixture::new();
+        fx.turn = Some(TURN);
+        let head: Vec<u32> = (100..400).collect();
+        let turn1 = chat_prompt(&head);
+        let mut seq = recurrent();
+        run(&fx, &mut seq, &request(&turn1, 3, None)).unwrap();
+        // the session saved is the one before the generation prompt, and the prompt-end one is not kept
+        let (len, _, _) = fx.snapshots.lock().unwrap().best(&turn1).unwrap();
+        assert_eq!(len, head.len(), "the boundary session, not the prompt end");
+        // turn 2 re-renders the reply, so it shares only the first turn's head
+        let mut turn2 = head.clone();
+        turn2.extend_from_slice(&[TURN, 600, 601, TURN, 602]);
+        let turn2 = chat_prompt(&turn2);
+        let (stats, _) = run(&fx, &mut seq, &request(&turn2, 2, None)).unwrap();
+        assert_eq!(stats.cached_tokens, head.len());
+        // turn 2 saved its own boundary session, so a repeat of it on a fresh sequence restores that one (a turn-3 prompt
+        // would share it)
+        let mut fresh = recurrent();
+        let (stats, _) = run(&fx, &mut fresh, &request(&turn2, 2, None)).unwrap();
+        assert_eq!(stats.cached_tokens, turn2.len() - 4);
+    }
+
+    // covers S19-R118
+    #[test]
+    fn without_a_marker_or_below_the_minimum_the_prompt_end_session_stays() {
+        let head: Vec<u32> = (100..400).collect();
+        // no template marker
+        let fx = Fixture::new();
+        run(
+            &fx,
+            &mut recurrent(),
+            &request(&chat_prompt(&head), 2, None),
+        )
+        .unwrap();
+        let (len, _, _) = fx
+            .snapshots
+            .lock()
+            .unwrap()
+            .best(&chat_prompt(&head))
+            .unwrap();
+        assert_eq!(len, head.len() + 4, "no marker: the prompt end");
+        // a boundary under DEVICE_TURN_MIN tokens
+        let mut fx = Fixture::new();
+        fx.turn = Some(TURN);
+        let short = chat_prompt(&head[..100]);
+        run(&fx, &mut recurrent(), &request(&short, 2, None)).unwrap();
+        let (len, _, _) = fx.snapshots.lock().unwrap().best(&short).unwrap();
+        assert_eq!(len, short.len(), "a short prompt: the prompt end");
+    }
+
+    // covers S19-R118
+    #[test]
+    fn a_pin_wins_over_the_turn_boundary_and_checkpoint_false_saves_nothing() {
+        let mut fx = Fixture::new();
+        fx.turn = Some(TURN);
+        let head: Vec<u32> = (100..400).collect();
+        let prompt = chat_prompt(&head);
+        run(&fx, &mut recurrent(), &request(&prompt, 2, Some(150))).unwrap();
+        // below the prompt end (still saved, S19-R105) the only session is the pin: no boundary session at 300
+        let below_end = &prompt[..prompt.len() - 1];
+        let (len, _, _) = fx.snapshots.lock().unwrap().best(below_end).unwrap();
+        assert_eq!(len, 150, "the pin, not the boundary");
+        let mut fx = Fixture::new();
+        fx.turn = Some(TURN);
+        let mut req = request(&prompt, 2, None);
+        req.checkpoint = false;
+        run(&fx, &mut recurrent(), &req).unwrap();
+        assert!(fx.snapshots.lock().unwrap().best(&prompt).is_none());
     }
 
     #[test]

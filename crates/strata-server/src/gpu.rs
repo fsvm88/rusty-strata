@@ -21,7 +21,7 @@ use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::device::Refusal;
 use crate::device_seq::{
-    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_BYTES, SNAPSHOT_ENTRIES, check_request, run_request,
+    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
 use crate::spec_support::SnapshotCache;
@@ -96,6 +96,8 @@ pub struct GpuBackedEngine {
     options: GpuOptions,
     tok: Tokenizer,
     template: ChatTemplate,
+    /// The template's turn marker (S10-R008, S19-R118).
+    turn: Option<u32>,
     stop: Vec<u32>,
     /// The device engine while loaded; `None` after `unload` (and `load` builds it again).
     live: Mutex<Option<Live>>,
@@ -377,12 +379,13 @@ impl GpuBackedEngine {
             path: path.display().to_string(),
             context,
             options,
+            turn: crate::cpu::template_turn_tokens(&tok, &template).0,
             tok,
             template,
             stop: special.eog,
             live: Mutex::new(None),
             session: Mutex::new(None),
-            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, SNAPSHOT_BYTES)),
+            snapshots: Mutex::new(SnapshotCache::new(SNAPSHOT_ENTRIES, snapshot_budget())),
             load_info: Mutex::new(None),
             oom_total: std::sync::atomic::AtomicU64::new(0),
             adapt_tokens: AtomicU64::new(0),
@@ -943,6 +946,7 @@ impl Engine for GpuBackedEngine {
             mtp,
             mtp_subset: &self.mtp_subset,
             snapshots: &self.snapshots,
+            turn: self.turn,
         };
         // the logits after the last fed token, for a later slot save (S19-R103): the token ids come from the engine's
         // own history, the logits from the request path

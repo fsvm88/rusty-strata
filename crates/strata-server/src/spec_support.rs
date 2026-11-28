@@ -67,6 +67,12 @@ impl SnapshotCache {
         }
     }
 
+    /// The byte budget the cache was built with.
+    #[must_use]
+    pub const fn budget(&self) -> usize {
+        self.budget
+    }
+
     /// Keeps `bytes` as the saved session of `ids`. A session bigger than the whole budget is not kept.
     pub fn push(&mut self, ids: Vec<u32>, bytes: Vec<u8>, checkpoint: bool) {
         if ids.is_empty() || bytes.len() > self.budget {
