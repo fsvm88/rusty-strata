@@ -131,6 +131,12 @@ Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 
 - **Vulkan q4/int8 V phase** (ADR 0047 update): 8 dims per thread, q4 +2.0% (21k) / +3.2% (60k), int8 +2.3%.
 
+### Bonsai "fix everything" pass (started, user request; scope set before any code)
+Scope: (0) re-verify correctness at HEAD (the 11-28 kernel changes were not re-run against the real file: `qwen35_real_hip`, `bonsai_window_parity_hip`, Vulkan hand suite, greedy-text parity of the pair launches on Q2_0/PQ2_0/PTQ1_0); (1) measure the unmeasured (MTP chat through the server on HIP and Vulkan, PTQ1_0 through the server and at depth, pair-launch speed on Q2_0/PTQ1_0); (2) real defects, test first: Vulkan native PTQ1_0 prefill -12% (128-row GEMM tile), HIP MTP draft cache lost on session restore, `madvise(DONTNEED)` after upload, `Slot::decode` body copy; (3) cheap perf on an existing pattern: q+k+v three-way launch, then the 257 quantise launches per token.
+Needs the user first (multi-day or speculative, not started): flash-decoding at depth (128k decode 5-16x off roofline), q4 attention on matrix cores / lane-per-cell, chunked WY delta rule, DPP reductions. Needs a person at the screen: desktop lag on the Vulkan compute queue.
+Closed, not reopened (see the doc): 16-row tile weight layout, split-K/pipelining of the window kernel, window epilogue and two-step staging, native PTQ1_0 on HIP, staging overlap in the coop attention.
+Results are appended below as they land.
+
 ## Queue: everything else (later)
 
 - Done: the CPU DRAM ceiling and thread sweep (50 GB/s, two threads reach it); the doc fixes for the DDR5 / PCIe 5.0

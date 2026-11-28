@@ -2,6 +2,9 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
+## (late): Bonsai "fix everything" pass (user goal; resume here)
+- Scope and order are in `memory-utilization-audit.md` ("Bonsai fix everything pass"): 0 verify at HEAD, 1 measure, 2 defects (test first), 3 cheap perf, 4 ask before the big items. Progress notes below as steps finish.
+
 ## memory-utilisation audit and its results (CI exit 0 at a9bb6dd9, 397 s; docs updated at the end)
 - Canonical: `ai-docs/research/memory-utilization-audit.md` (audit, measured corrections, both queues) and `ai-docs/research/bonsai-2-5-hip.md` (last sections); one-paragraph summary in the README "Current state"; ADR 0019, 0045, 0047 carry dated updates.
 - Done (all committed): measured DRAM ceiling 50 GB/s, two threads reach it (`scripts/membw.c`); Bonsai HIP: cheaper 2-bit decode, pair launches (plain decode 55.1 -> 57.3 tok/s, `STRATA_BONSAI_PAIR=0` opts out), decode attention (f16 K phase `STRATA_ATTN_DEC_KCOOP`, V phase 8 dims per thread, query from global memory); Vulkan packed V phase 8 dims per thread; qwen3moe narrow-row Q4_K/Q6_K expert matvec (`STRATA_IDS_NARROW=0` opts out; expert kernels -38%, real-file logits still equal the CPU's). Negative/closed: window-kernel epilogue and two-step staging (reverted), native PTQ1_0 on HIP, the table-aware expert kernel (already reverted in speed pass 2).
