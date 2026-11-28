@@ -99,7 +99,9 @@ on `unsloth/Qwen3.8-Flash-Next-GGUF` (smallest UD-IQ1_M, ~68 GB) is the next che
   prefill at ~64 tokens and 137.9 at ~512. The per-tensor path's table-less fast ids path still cannot handle a
   pointer table, so the one-token `matvec_slots` path (and therefore decode) runs the exact expert kernels. A
   table-aware variant of `mmvq_ids` (or staging the selected experts into a contiguous buffer) would let the 73%
-  hit rate and the coalesced host reads coexist in decode. This is the largest remaining lever.
+  hit rate and the coalesced host reads coexist in decode. This was called the largest remaining lever; **it was built and
+  measured in `qwen4exp-speed-pass-2.md` (item 4, "Tried"): visible in the profile but no gain (17.77 vs 17.78 tok/s) and
+  the text changed, so it was reverted. Not a lever.**
 - **Q5 changes the memory/speed trade.** The host LRU cold-expert tier is now the default for `qwen4exp` per-expert
   placements: cold experts stay in the GGUF on SSD, a routed miss stages the expert into a pinned host slot, and the
   adaptive device tier is disabled. On the real Swift IQ2_XS at 64k Q8 it runs 11-14 tok/s cold / 17.4-19.6 warm at

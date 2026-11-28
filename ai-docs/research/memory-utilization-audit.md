@@ -44,8 +44,9 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
   bandwidth).
 
 ### HIP, qwen4exp (Swift)
-- Device-resident experts read at 148 GB/s of 640; the table-aware single-token expert path is missing and the doc
-  calls it the largest remaining lever (`qwen4exp-fast-hip.md:41,97-102`). `k_matvec_bf16_exact` is 73.8% of device
+- Device-resident experts read at 148 GB/s of 640 (`qwen4exp-fast-hip.md:41`). The table-aware single-token expert path
+  that doc calls the largest lever (`:97-102`) **was already built and reverted** in `qwen4exp-speed-pass-2.md` (item 4:
+  no gain, 17.77 vs 17.78 tok/s, text changed): not a lever; corrected. `k_matvec_bf16_exact` is 73.8% of device
   time from scattered 16-bit loads (`:23-26`).
 - Host-resident experts sit at the PCIe ceiling (22.5-27.3 of 28.7 GB/s): only fewer bytes help
   (`ram-bandwidth.md`: expert skipping, activation sparsity; channel dropping 20% costs 0.018 KLD).
@@ -105,5 +106,5 @@ Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 
 ## Queue: everything else (later)
 
-qwen4exp table-aware single-token expert kernels; MoE per-kernel GB/s table on HIP; CPU ceiling + thread/CCD sweep
+MoE per-kernel GB/s table on HIP (blocked on model files); CPU ceiling + thread/CCD sweep
 and CCD-pinned pools; Vulkan ADR 0047 queue; wgpu only if revisited; doc fixes for the inconsistencies named above.
