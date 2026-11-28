@@ -183,12 +183,13 @@ Desktop lag with Vulkan on the compute queue: **closed as measured** (ADR 0047, 
 
 **Scope of "Bonsai" in this pass (stated explicitly):** the user's request was "Fix everything Bonsai first then", so the work on other architectures comes after it by their own ordering. Left for that later work, not Bonsai: the spinning worker pool for the CPU half of the Qwen3-30B-A3B token (a new subsystem; the project rule in `CLAUDE.md` and the proposal above require the user's sign-off before any code) and the MoE per-kernel GB/s tables for mixtral, deepseek, gpt-oss and qwen2moe (model files absent). Nothing in them touches a Bonsai file or code path.
 
+**CPU pinning and thread sweep on CPU-only Qwen3-30B-A3B decode (`strata bench --device cpu`, Q4_K_M, 64-token prompt, 48 generated, two reps, warm page cache; Ryzen 9 5950X: two 8-core CCDs, 32 threads):** `ccd` (8 threads, one per core of one CCD, the default) **14.6 tok/s**; `ccd` at 6 / 4 / 2 threads 13.9 / 12.9 / 8.4; `ccd-smt` (16 threads) 12.7; `none` at 16 threads 12.0 and at 32 threads 10.2 (the first `ccd` run of a session reads about 10 while the page cache fills; the repeat is 14.6). So **the default is the best setting and no pinning mode is a free win**: more threads, SMT and a second CCD all make decode slower, and 4 threads already reach 89% of the 8-thread rate. That shape (flat past 4 threads, worse with more workers) is what a fork-join cost per region predicts (every extra worker is one more to wake, 5-6 regions a layer) and not what a bandwidth or placement limit predicts; at 14.6 tok/s the token reads about 27 GB/s effective, the 55% of the DRAM ceiling noted above. This closes the "CCD-pinned CPU thread pools" item and leaves the spinning-pool proposal as the only lever for the CPU half; it is not built and needs the user's sign-off.
+
 ## Queue: everything else (later)
 
 - Done: the CPU DRAM ceiling and thread sweep (50 GB/s, two threads reach it); the doc fixes for the DDR5 / PCIe 5.0
   statements and the stale qwen4exp lever; the qwen3moe expert-kernel table and the narrow-row fix; the Vulkan packed V phase.
 - Still open: MoE per-kernel GB/s tables for mixtral, deepseek, gpt-oss and qwen2moe (files absent; the user stopped a
-  gpt-oss-20b download, so fetch only on request); CCD-pinned CPU thread pools (the sweep says threads beyond two add no
-  bandwidth, so the open question is kernel compute per thread, not placement); the Vulkan q4 K phase (instruction-bound,
+  gpt-oss-20b download, so fetch only on request); (CCD-pinned CPU thread pools: swept, the default is best, see above); the Vulkan q4 K phase (instruction-bound,
   needs matrix cores or a lane-per-cell rewrite); wgpu only if revisited; the Bonsai ideas listed in the status above; the
   CPU half of the Qwen3-30B-A3B token (about 55% of the DRAM ceiling).
