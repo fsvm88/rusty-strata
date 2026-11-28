@@ -744,7 +744,7 @@ fn the_fast_router_and_norm_agree_with_the_exact_kernels() {
     }
 }
 
-// covers S11-R015
+// covers S11-R015, S11-R016
 #[test]
 fn the_fp16_gemm_matches_the_dequantised_dot() {
     // ADR 0030: dequantise to fp16 on the device, fp16 x fp16 with f32 accumulation through rocBLAS. The reference is the

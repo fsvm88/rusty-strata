@@ -114,7 +114,7 @@ fn the_device_engine_is_the_cpu_engine_bit_for_bit_on_every_variant_and_split() 
     }
 }
 
-// covers S24-R014
+// covers S24-R014, S24-R022
 #[test]
 fn the_fast_mode_routes_and_runs_the_experts_on_the_device_within_tolerance_of_the_cpu_engine() {
     // ADR 0033: in fast mode the router (softmax or sigmoid gating, selection bias, expert groups) and every selected expert run on the
@@ -293,6 +293,64 @@ fn a_refused_prefill_writes_nothing() {
         assert!(dev.prefill(&bad).is_err());
         assert_eq!(dev.position(), 0);
     });
+}
+
+// covers S24-R016
+#[test]
+fn a_fast_mode_prompt_chunk_runs_the_batched_mla_and_grouped_experts_within_tolerance_of_the_cpu_engine()
+ {
+    // ADR 0034: with the device MLA attention and routing on, a prefill takes batched chunks (up to 256 rows); a 37-token prompt (past
+    // the 16-row limit) and the tokens after it stay within tolerance of the CPU engine. Measured with a probe: only the `wide`
+    // variant loads the 256-row grouped path (the others' dimensions fail `grouped_ok`); they check the 16-row fast prefill.
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let d = Deepseek2Opts::default;
+    let variants = [
+        ("v2", d()),
+        ("lite", Deepseek2Opts { lite: true, ..d() }),
+        ("v3", Deepseek2Opts { v3: true, ..d() }),
+        (
+            "wide",
+            Deepseek2Opts {
+                wide_mla: true,
+                ..d()
+            },
+        ),
+    ];
+    let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    for (name, opts) in &variants {
+        let bytes = common::tiny_deepseek2_opts(21, opts);
+        with_set("deepseek2", &bytes, |set| {
+            let cpu = Deepseek2::load(set).unwrap();
+            let mut st = cpu.new_state();
+            let want: Vec<Vec<f32>> = toks
+                .iter()
+                .map(|&t| cpu.forward(&mut st, t).unwrap())
+                .collect();
+            for split in [1, cpu.hp.n_layer] {
+                let hip = Hip::open().unwrap();
+                hip.set_fast_matvec(true);
+                let mut dev = HipDeepseek2::load_split(hip, set, 64, split).unwrap();
+                dev.prefill(&toks[..37]).unwrap();
+                assert_eq!(dev.position(), 37);
+                let mut worst = 0f32;
+                for i in 37..40 {
+                    let got = dev.forward(toks[i]).unwrap();
+                    let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                    for (&g, &w) in got.iter().zip(&want[i]) {
+                        worst = worst.max((g - w).abs() / scale);
+                    }
+                }
+                eprintln!("fast deepseek2 prefill {name}, split {split}: worst relative {worst:e}");
+                assert!(
+                    worst <= 5e-2,
+                    "{name}, split {split}: worst relative {worst:e}"
+                );
+            }
+        });
+    }
 }
 
 // covers S24-R012

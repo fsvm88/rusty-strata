@@ -105,7 +105,7 @@ fn the_fast_mode_routes_and_activates_on_the_device_within_tolerance_of_the_cpu_
     }
 }
 
-// covers S24-R012
+// covers S24-R012, S24-R013
 #[test]
 fn the_device_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engine() {
     // ADR 0032: with the device attention the KV cache of the device layers lives on the device; a chunked prefill, a slot round trip
@@ -241,6 +241,50 @@ fn a_chunked_prefill_leaves_the_state_the_cpu_engine_would() {
             }
         });
     }
+}
+
+// covers S24-R015
+#[test]
+fn a_fast_mode_prompt_chunk_runs_the_grouped_experts_within_tolerance_of_the_cpu_engine() {
+    // ADR 0034: with the device routing and attention on and MXFP4 experts, a prefill takes grouped chunks (up to 256 rows); a 37-token
+    // prompt and the tokens after it stay within tolerance of the CPU engine.
+    if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let toks: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % N_VOCAB as u32).collect();
+    let bytes = common::tiny_gptoss_opts(
+        9,
+        &GptOssOpts {
+            mxfp4: true,
+            ..GptOssOpts::default()
+        },
+    );
+    with_set("gptoss", &bytes, |set| {
+        let cpu = GptOss::load(set).unwrap();
+        let mut st = cpu.new_state();
+        let want: Vec<Vec<f32>> = toks
+            .iter()
+            .map(|&t| cpu.forward(&mut st, t).unwrap())
+            .collect();
+        for split in [1, cpu.hp.n_layer] {
+            let hip = Hip::open().unwrap();
+            hip.set_fast_matvec(true);
+            let mut dev = HipGptOss::load_split(hip, set, 64, split).unwrap();
+            dev.prefill(&toks[..37]).unwrap();
+            assert_eq!(dev.position(), 37);
+            let mut worst = 0f32;
+            for i in 37..40 {
+                let got = dev.forward(toks[i]).unwrap();
+                let scale = want[i].iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
+                for (&g, &w) in got.iter().zip(&want[i]) {
+                    worst = worst.max((g - w).abs() / scale);
+                }
+            }
+            eprintln!("fast gpt-oss prefill, split {split}: worst relative {worst:e}");
+            assert!(worst <= 5e-2, "split {split}: worst relative {worst:e}");
+        }
+    });
 }
 
 // covers S24-R005

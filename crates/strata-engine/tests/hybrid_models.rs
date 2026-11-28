@@ -424,7 +424,7 @@ fn gemma4_loads_batches_and_resumes_from_a_slot() {
     );
 }
 
-// covers S17-R011
+// covers S17-R011, S24-R029
 #[test]
 fn nemotron_h_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
     // the batched forward (the MoE blocks as grouped `matmul`s, chunks of 64 prompt tokens) must give the one-token path's logits and state
@@ -449,7 +449,7 @@ fn nemotron_h_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
     });
 }
 
-// covers S17-R013
+// covers S17-R013, S24-R029
 #[test]
 fn gemma4_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
     // the batched forward (the routed experts as grouped `matmul`s, chunks of 64 prompt tokens) must give the one-token path's logits and state,
@@ -476,7 +476,7 @@ fn gemma4_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
     });
 }
 
-// covers S17-R011
+// covers S17-R011, S24-R030
 #[test]
 fn granitehybrid_and_lfm2moe_chunked_batches_equal_one_token_at_a_time_bit_for_bit() {
     // the batched forward (grouped routed experts and batched Mamba / short-convolution projections, chunks of 64 prompt tokens) must give the
