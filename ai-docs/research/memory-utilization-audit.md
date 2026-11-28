@@ -84,7 +84,7 @@ Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 
 ### Status of the Bonsai queue (end of the first pass)
 - **B1** window kernel: instruction/latency-bound, not memory-bound (all global loads removed: no change); cheaper decode -8% kernel (+3.0% pp512, +3.7% MTP bench). Epilogue, two-step staging: no gain (reverted). Floor of ~66 us unexplained.
-- **B2** decode launches: gate+up, qkv+z, k+v pair launches, plain decode 55.3 -> 57.1 tok/s (+3.1%). Open: q with k+v (three-way), alpha/beta f32 matvecs, the 257 quantise launches per token.
+- **B2** decode launches: gate+up, qkv+z, k+v and alpha+beta pair launches, plain decode 55.1 -> 57.3 tok/s (+4.0%). Open: q with k+v (three-way), the 257 quantise launches per token.
 - **B3** decode attention at 32k: f16 coalesced K phase (+4.7% f16), V phase 8 dims per thread (q4_0 +6%, q8_0 +9%); K and V still at 124-165 GB/s for q4_0. Open: register query, DPP reductions.
 - **B4** native PTQ1_0: closed, not worth two new kernels (ceiling ~+4-5%).
 

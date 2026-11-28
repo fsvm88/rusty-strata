@@ -2249,9 +2249,14 @@ impl HipQwen35<'_> {
                         }
                     }
                     // the two gate matrices are float kinds that always read the raw normed row
-                    l.beta.matvec_rows(hip, None, &c.cur, q8a, &c.beta_raw, n)?;
-                    l.alpha
-                        .matvec_rows(hip, None, &c.cur, q8a, &c.alpha_raw, n)?;
+                    l.beta.matvec_rows_pair_f32(
+                        &l.alpha,
+                        hip,
+                        &c.cur,
+                        q8a,
+                        (&c.beta_raw, &c.alpha_raw),
+                        n,
+                    )?;
                     let nv = hp.n_v_heads;
                     let state = self.gdn[il].as_ref().expect("GDN layer state");
                     let key = hp.n_k_heads * hp.ssm_head_dim;

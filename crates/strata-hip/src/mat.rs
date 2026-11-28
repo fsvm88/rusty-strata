@@ -1468,6 +1468,46 @@ impl Mat {
         hip.matvec_bf16_silu_fast_rows(&self.buf, x, y, self.cols, self.rows, ntok, scale)
     }
 
+    /// [`Self::matvec_rows`] of `self` and `other` on the same rows `x`, with one launch where both are plain F32 matrices of one
+    /// shape on the fast float path (each output equals its own launch's, bit for bit), else two launches.
+    ///
+    /// # Errors
+    /// As [`Self::matvec_rows`].
+    pub(crate) fn matvec_rows_pair_f32(
+        &self,
+        other: &Mat,
+        hip: &Hip,
+        x: &Buffer,
+        q8: Option<(&Buffer, &Buffer)>,
+        (y, y_other): (&Buffer, &Buffer),
+        ntok: usize,
+    ) -> Result<(), HipError> {
+        let f32_fast = |m: &Mat| {
+            m.table.is_none()
+                && m.buf.bytes / m.per_expert.max(1) == 1
+                && m.fast.as_ref().and_then(|f| f.float_fast) == Some(GgmlType::F32)
+        };
+        if ntok > 0
+            && f32_fast(self)
+            && f32_fast(other)
+            && self.cols == other.cols
+            && self.rows == other.rows
+            && self.cols.is_multiple_of(4)
+            && Hip::pair_launch_enabled()
+        {
+            return hip.matvec_f32_fast_pair_rows(
+                (&self.buf, &other.buf),
+                x,
+                (y, y_other),
+                self.cols,
+                self.rows,
+                ntok,
+            );
+        }
+        self.matvec_rows(hip, None, x, q8, y, ntok)?;
+        other.matvec_rows(hip, None, x, q8, y_other, ntok)
+    }
+
     /// Whether [`Self::matvec_rows_pair_bf16`] takes `self` and `other`: plain BF16 matrices of one shape on the float fast path.
     pub(crate) fn pair_bf16_ok(&self, other: &Mat) -> bool {
         self.silu_epilogue_ok()

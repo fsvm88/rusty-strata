@@ -1810,6 +1810,57 @@ impl Hip {
         })
     }
 
+    /// [`Self::matvec_f32_fast_rows`] of two matrices of one shape on the same rows in one launch (each output equals the single
+    /// launch's, bit for bit).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a shape the kernel does not take or a buffer too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_f32_fast_pair_rows(
+        &self,
+        (w1, w2): (&Buffer, &Buffer),
+        x: &Buffer,
+        (y1, y2): (&Buffer, &Buffer),
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if n_in == 0 || n_out == 0 || rows == 0 || !n_in.is_multiple_of(4) {
+            return Err(HipError::Invalid(format!(
+                "f32 pair matvec: {n_out} x {n_in} x {rows} is not a shape this kernel takes"
+            )));
+        }
+        let w_need = n_in.saturating_mul(n_out).saturating_mul(4);
+        let x_need = rows.saturating_mul(n_in).saturating_mul(4);
+        let y_need = rows.saturating_mul(n_out).saturating_mul(4);
+        if w1.bytes < w_need
+            || w2.bytes < w_need
+            || x.bytes < x_need
+            || y1.bytes < y_need
+            || y2.bytes < y_need
+        {
+            return Err(HipError::Invalid(
+                "f32 pair matvec: a buffer is smaller than its shape".into(),
+            ));
+        }
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the checks above prove the buffers hold the shapes.
+        check("matvec_f32_pair", unsafe {
+            ffi::strata_hip_matvec_f32_fast_pair_rows(
+                w1.ptr.cast(),
+                w2.ptr.cast(),
+                x.ptr.cast(),
+                y1.ptr.cast(),
+                y2.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// [`Self::matvec_half_fast_rows`] for a BF16 matrix with rows of more than 1024 inputs (a multiple of 8), then
     /// `silu(y * scale)` on every result as it is written: the stored values equal the matvec followed by `silu_scale`.
     ///
@@ -5930,6 +5981,41 @@ mod tests {
                     assert!(single.iter().any(|&v| v != 0), "{kind:?} all zero");
                     assert_eq!(single, pair, "{kind:?} n_in {n_in} rows {n_out}+{n_out2}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_f32_pair_equals_two_single_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        for &(n_in, n_out, rows) in &[(5120usize, 48usize, 1usize), (64, 7, 3), (2560, 16, 4)] {
+            let val = |i: usize, salt: usize| {
+                (((i * 2_654_435_761 + salt * 40_503) >> 7) % 2001) as f32 / 700.0 - 1.4
+            };
+            let wa: Vec<f32> = (0..n_in * n_out).map(|i| val(i, 1)).collect();
+            let wb: Vec<f32> = (0..n_in * n_out).map(|i| val(i, 2)).collect();
+            let x: Vec<f32> = (0..n_in * rows).map(|i| val(i, 3)).collect();
+            let (ba, bb, xb) = (
+                f32_buffer_of(&hip, &wa).unwrap(),
+                f32_buffer_of(&hip, &wb).unwrap(),
+                f32_buffer_of(&hip, &x).unwrap(),
+            );
+            let mk = || f32_buffer(&hip, n_out * rows).unwrap();
+            let (s1, s2, p1, p2) = (mk(), mk(), mk(), mk());
+            hip.matvec_f32_fast_rows(&ba, &xb, &s1, n_in, n_out, rows)
+                .unwrap();
+            hip.matvec_f32_fast_rows(&bb, &xb, &s2, n_in, n_out, rows)
+                .unwrap();
+            hip.matvec_f32_fast_pair_rows((&ba, &bb), &xb, (&p1, &p2), n_in, n_out, rows)
+                .unwrap();
+            hip.sync().unwrap();
+            for (a, b) in [(&s1, &p1), (&s2, &p2)] {
+                let (single, pair) = (
+                    hip.download(a, n_out * rows * 4).unwrap(),
+                    hip.download(b, n_out * rows * 4).unwrap(),
+                );
+                assert!(single.iter().any(|&v| v != 0), "all zero");
+                assert_eq!(single, pair, "n_in {n_in} n_out {n_out} rows {rows}");
             }
         }
     }

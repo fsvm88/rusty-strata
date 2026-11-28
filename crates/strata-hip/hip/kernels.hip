@@ -6265,6 +6265,39 @@ __global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_a
     }
 }
 
+// Two F32 matrices of one shape on the same activation rows in one launch: blocks 0 .. n_out - 1 are `k_matvec_f32_fast` on `w`, blocks
+// n_out .. 2 n_out - 1 the same code on `w2` into `y2` (each output is the single launch's, bit for bit).
+__global__ void k_matvec_f32_fast_pair(const float* w, const float* w2, const float* x_all, float* y_all, float* y2_all, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int t = threadIdx.x;
+    int r = blockIdx.x;
+    if (r >= n_out) {
+        r -= n_out;
+        w = w2;
+        y_all = y2_all;
+    }
+    const float4* x4 = reinterpret_cast<const float4*>(x_all + size_t(blockIdx.y) * size_t(n_in));
+    const float4* w4 = reinterpret_cast<const float4*>(w + size_t(r) * size_t(n_in));
+    float s = 0.0f;
+    _Pragma("unroll 4")
+    for (int i = t; i < n_in / 4; i += 128) {
+        const float4 a = w4[i];
+        const float4 b = x4[i];
+        s = fmaf(a.x, b.x, s);
+        s = fmaf(a.y, b.y, s);
+        s = fmaf(a.z, b.z, s);
+        s = fmaf(a.w, b.w, s);
+    }
+    s = wave32_sum(s);
+    if ((t & 31) == 0) {
+        wave_part[t >> 5] = s;
+    }
+    __syncthreads();
+    if (t == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    }
+}
+
 // Fast-mode 16-bit weight matvecs (the dense BF16/F16 matrices of `qwen4exp`): one 128-thread block per output row,
 // coalesced 16-bit loads, the same wave reduction as the F32 kernel. The activation is rounded to the weight's format,
 // as the exact kernels do. The reduction order differs from the exact kernels (which keep one thread per row); the
@@ -6842,6 +6875,15 @@ int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, in
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
     STRATA_REQUIRE(n_in % 4 == 0, val::kAlignment);
     k_matvec_f32_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
+    return int(hipGetLastError());
+}
+
+int strata_hip_matvec_f32_fast_pair_rows(const float* w, const float* w2, const float* x, float* y, float* y2, int n_in, int n_out,
+                                         int rows, void* stream) {
+    STRATA_REQUIRE(w != nullptr && w2 != nullptr && x != nullptr && y != nullptr && y2 != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
+    STRATA_REQUIRE(n_in % 4 == 0, val::kAlignment);
+    k_matvec_f32_fast_pair<<<dim3(2 * n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, w2, x, y, y2, n_in, n_out);
     return int(hipGetLastError());
 }
 

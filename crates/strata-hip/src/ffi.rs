@@ -175,6 +175,17 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_matvec_f32_fast_pair_rows(
+        w: *const f32,
+        w2: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        y2: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_matvec_f32_fast_rows(
         w: *const f32,
         x: *const f32,
