@@ -24,7 +24,7 @@ the Bonsai HIP kernels, the qwen3moe expert kernels) and corrected the desk figu
   pins are reached by two threads, and the CPU engine's thread-count curve (decode peaks at 8 threads and falls to 32,
   `decisions/0022`) is DRAM-bound behaviour, not a per-CCD limit.
 
-Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 and PTQ1_0, each `-mtp`); the Swift, Qwen3, Qwen3.5 and unsloth files are under `/var/lib/strata/Strata-data/models/` (not Bonsai).
+Model files for Bonsai runs: `/var/lib/strata/Strata-data/models/bonsai25/` (PQ2_0, Q2_0 and PTQ1_0, each `-mtp`); the Swift, Qwen3, Qwen3.5 and unsloth files are under `/var/lib/strata/Strata-data/models/` (not Bonsai).
 
 ## Gaps by path
 
