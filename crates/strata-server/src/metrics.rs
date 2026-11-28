@@ -448,6 +448,9 @@ struct Inner {
     prompt_tokens: usize,
     started: Option<Instant>,
     first_token: Option<Instant>,
+    /// When the newest token of the running request arrived: decode time ends here, not when the request closes (a device
+    /// engine saves its reply-end session after the last token).
+    last_token: Option<Instant>,
     last_prompt_tokens: usize,
     last_activity: Option<Instant>,
     next_id: u64,
@@ -1037,6 +1040,7 @@ impl Metrics {
         i.last_prompt_tokens = prompt_tokens;
         i.started = Some(Instant::now());
         i.first_token = None;
+        i.last_token = None;
         i.prefill = None;
         i.strata.reused_now = 0;
         i.req = ReqAcc {
@@ -1084,8 +1088,10 @@ impl Metrics {
     pub fn token(&self, monitor: u64) {
         let mut i = self.lock();
         i.generated += 1;
+        let now = Instant::now();
+        i.last_token = Some(now);
         if i.first_token.is_none() {
-            i.first_token = Some(Instant::now());
+            i.first_token = Some(now);
             i.state = "generating";
         }
         if let Some(r) = i.monitor.iter_mut().find(|r| r.id == monitor)
@@ -1411,9 +1417,13 @@ impl Metrics {
         let ttft = i
             .first_token
             .map(|first| first.duration_since(start).as_secs_f64());
-        let decode = i
-            .first_token
-            .map_or(0.0, |first| now.duration_since(first).as_secs_f64());
+        // first token to the last one: the time after it (a reply-end session save) is not decoding
+        let decode = i.first_token.map_or(0.0, |first| {
+            i.last_token
+                .unwrap_or(now)
+                .duration_since(first)
+                .as_secs_f64()
+        });
         i.running = i.running.saturating_sub(1);
         i.last_activity = Some(now);
         i.state = "idle";
@@ -2001,6 +2011,33 @@ mod tests {
             "a failed request's wall time is not time to first token"
         );
         assert_eq!(j["totals"]["decode_ms"], 0.0);
+    }
+
+    // covers S15-R002
+    #[test]
+    fn the_decode_time_stops_at_the_last_token_not_at_the_end_of_the_request() {
+        use super::{Metrics, Outcome};
+        use std::time::Duration;
+        // a device engine saves the reply-end session after the last token (a state read-back of seconds at depth); that time
+        // is not decoding: counting it made the server's decode rate read 4-10% below the engine's
+        let m = Metrics::new("mock", 1024);
+        let id = m.begin("/v1/chat/completions", 3);
+        m.token(0);
+        std::thread::sleep(Duration::from_millis(40));
+        m.token(0);
+        std::thread::sleep(Duration::from_millis(400));
+        m.end(id, "stop", 2, Outcome::Completed);
+        let j = m.json(false);
+        let decode_ms = j["totals"]["decode_ms"].as_f64().unwrap_or(f64::NAN);
+        assert!(
+            (40.0..200.0).contains(&decode_ms),
+            "decode_ms {decode_ms} should be about 40 (first to last token), not 440"
+        );
+        let rate = j["requests"][0]["decode_tok_s"].as_f64().unwrap_or(0.0);
+        assert!(
+            rate > 5.0,
+            "decode_tok_s {rate}: one token over about 40 ms, not 440 ms (about 2.3)"
+        );
     }
 
     // covers S23-R018
