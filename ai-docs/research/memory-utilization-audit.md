@@ -55,7 +55,11 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 - qwen3moe, qwen2moe, mixtral, deepseek2, gpt-oss: **no GB/s measured anywhere**; qwen3moe expert matvecs are called
   launch-bound (8 us average, `0019:813`); real-model numbers for the 8-layer synthetic are open (`0021:278`).
   deepseek4/41 offload: ~114 host round trips per token, slower than the CPU (`S24:68`).
-- Measure first: a per-kernel GB/s table like the Bonsai path has *(unmeasured)*.
+- Measure first: a per-kernel GB/s table like the Bonsai path has *(unmeasured; **blocked**: the qwen3moe,
+  qwen2moe, mixtral, deepseek and gpt-oss files are no longer on this machine, which holds only the Bonsai files in
+  `/data/rusty-strata-models/bonsai25/`, the Swift/Qwen3.8/unsloth packs and two small dense Qwen files under
+  `/var/lib/strata/Strata-data/models/`; re-download one MoE file (Qwen3-30B-A3B Q4_K_M is the cheapest) and run
+  `rocprofv3 --kernel-trace` as in the Bonsai decode profile)*.
 
 ### CPU engine
 - Decode scales backwards with threads: Qwen3-30B Q4_K_M 13.5 tok/s on 8 threads, 10.3 on 32, 15.0 with CCD pinning
