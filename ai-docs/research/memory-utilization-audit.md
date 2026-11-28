@@ -79,6 +79,22 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
   limit. By my rough arithmetic a token moves about 1.9 GB (3.3B active parameters at about 4.5 bits), so the ceiling is
   about 26 tok/s against the measured 13.5-15: roughly 55% of the pins, the rest being kernel compute (4-11 GB/s per
   thread) and the attention/KV work, not measured per part.
+- **Measured, CPU-only Qwen3-30B-A3B Q4_K_M** (`strata bench --model ... --threads N`, prompt 16, 24-48 tokens, 2-3
+  reps): decode 12.0 / 13.9 / 12.1 / 12.0 tok/s at 4 / 8 / 12 / 16 threads (about 71 ms a token at 8). A token reads about
+  1.86 GB (attention 0.51, routed experts 1.09, output head 0.255; derived from the tensor shapes), so 71 ms is **about 26
+  GB/s effective, half the 50 GB/s ceiling**, and 4 threads already reach about 23 GB/s. Per-thread kernel rates from
+  `vecdot_bench` on this file: Q4_K 11.5-12 GB/s, Q6_K 8.5 GB/s, so 8 threads could stream the weights in about 21 ms.
+  `/usr/bin/time` at 8 threads: 695% CPU, user 71.5 s, **sys 17.1 s**, 473k voluntary and 255k involuntary context
+  switches over about 190 token-forwards (roughly 2,400 sleeps per token, about 300 per thread = 5-6 rayon regions per layer
+  over 48 layers); user time per token works out to about 5 GB/s per thread, half the kernel's own rate. `perf record`:
+  56% of samples in the K-quant dot kernels (`simd::x86::k_block`/`dispatch`), the rest in rayon steal/yield/futex paths and
+  kernel scheduling. Reading: the dot kernels are not the limit; each fork-join region wakes sleeping rayon workers and the
+  work per region (0.1-0.25 ms) is too short to hide it. **Proposal (not built, needs the user's sign-off as a new
+  component under the global rules):** a small persistent worker pool for the decode path that spins briefly before
+  sleeping (or a layer-level task graph with fewer regions per layer: the q/k/v group, o projection, router, experts and
+  shared parts are separate regions today), keeping the per-element summation order so outputs stay bit-identical
+  (S11-R010). Ceiling if the regions cost nothing: about 26 tok/s instead of 14 for the CPU-only decode, less in the
+  layer-split device runs (their CPU share is a third of the layers). Not measured: the share of each region type.
 - Per-thread kernels are compute-bound: IQ2_S 5.2, IQ3_XXS 4.45, IQ4_XS 10-10.6 GB/s (ggml 5.9 / 5.1 / 16.9); the
   IQ4_XS gap is a floor of the bit-identity contract (`cpu-kernels.md`).
 - Whole experts on 16 threads reach 19-36 GB/s against an estimated 45-50.
