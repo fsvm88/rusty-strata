@@ -16,7 +16,7 @@ Decode on the IQ3_S pack reads 48 layers x 10 routed experts = **480 expert matr
 PCIe 4.0 x16**, and ~7% of that (the host-LRU miss rate, documented 93% hit) comes off the SSD (~25 MB per token).
 At 27.8 tok/s that is **~9-10 GB/s over PCIe** (of ~26 GB/s practical; speed pass 2 measured the host path as the CPU
 root port, PCIe 4.0 x16, with no more to give from allocation flags or concurrent copies) and ~0.7 GB/s from the SSD.
-Host DRAM itself is not the limit (a 62 GB DDR5 machine has several times that). So "RAM bandwidth" here means **bytes
+Host DRAM itself is not the limit (this machine's 62 GB is dual-channel DDR4-3600: about 50 GB/s measured, `scripts/membw.c`, several times the 9-10 GB/s of expert bytes). So "RAM bandwidth" here means **bytes
 per token that cross the PCIe link for host-resident experts**; a PCIe time of ~14 ms of a ~36 ms token suggests that cutting
 those bytes by x% buys at most ~0.4 x% decode (an upper-bound estimate: the transfers partly overlap compute).
 

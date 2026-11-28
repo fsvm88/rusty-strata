@@ -11,9 +11,11 @@ line**; treat every row as "what the docs say" until a measurement pass confirms
 - RX 9070 XT VRAM: 640 GB/s spec (256 bit at 20 Gb/s); a cold Vulkan matvec reaches 628 (98%); HIP docs also use 591
   (device copy) and ~600.
 - PCIe to the card: 28.7-28.8 GB/s measured pinned read (`qwen4exp-speed-pass-2.md:114`); other docs say 26 or 28.4;
-  `qwen4exp-fast-hip.md:9` says PCIe 5.0, `upstream-speed-gap.md:219` reasons from 4.0 x16. Reconcile.
+  `qwen4exp-fast-hip.md:9` said PCIe 5.0 (the card's port reports 32 GT/s x16 in sysfs) while the root port is 4.0, which is
+  what limits it; **fixed**, the effective figure is 4.0 x16 at 28.7 GB/s measured (the 26 and 28.4 figures
+  are older or derived).
 - Host DRAM: `dmidecode` shows 4 DIMMs DDR4 at 3600 MT/s (Ryzen 9 5950X, two CCDs; dual channel, 57.6 GB/s
-  theoretical); `ram-bandwidth.md:19` says "DDR5", which is wrong. **Measured** with `scripts/membw.c` (read-only
+  theoretical); `ram-bandwidth.md:19` said "DDR5" (fixed). **Measured** with `scripts/membw.c` (read-only
   AVX2 sum over 256 MiB per thread, pages written first, threads pinned; `gcc -O3 -mavx2 -pthread scripts/membw.c`, then
   `./a.out <cpu list>`): **one thread 42 GB/s, two threads 51 GB/s (one CCD) or 51 (one per CCD), the ceiling about 50
   GB/s (87% of theoretical)**; 4 to 32 threads stay at 39-47 GB/s (SMT siblings and the second CCD add nothing). So the

@@ -6,7 +6,7 @@ still on the table. It is not a claim that the engine matches the upstream C++ e
 
 ## Machine and pack
 
-- AMD Ryzen 9 5950X, 62.7 GiB RAM, Radeon RX 9070 XT (17.1 GB VRAM, PCIe 5.0 x16).
+- AMD Ryzen 9 5950X, 62.7 GiB RAM, Radeon RX 9070 XT (17.1 GB VRAM; the card's own port reports PCIe 5.0 x16, but the 5950X's root port is 4.0 x16, so the host path runs at 4.0: about 28.7 GB/s measured, `qwen4exp-speed-pass-2.md`).
 - `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS` (63.47 GiB, two shards; a Swift 1.5 derivative of
   `Qwen/Qwen3.8-Flash-Next`). Routed experts 35.5 GB; the PLE table 28.8 GB (host lookup, one row per token).
 - All runs use the whole model on the card (48 of 48 layers, experts in pinned host memory) under
