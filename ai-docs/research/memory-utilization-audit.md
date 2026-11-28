@@ -168,6 +168,8 @@ Not measured (needs a person): desktop lag with Vulkan on the compute queue.
 - **`Slot::decode` body copy: left.** A restore of a 443 MB Vulkan session takes 0.3 s (727 MB on HIP 0.55 s), measured in the S19-R118 status; the copy is not the bottleneck there.
 - **Vulkan PTQ1_0 prefill -12%** and **`madvise` after upload**: already done (see the scope corrections above).
 
+**Ceilings of the open items (arithmetic from the measurements above, not new runs):** HIP f16 at 32k reads 2 GB of cache per token; at the 510 GB/s the decode attention already reaches that is 4 ms of the 5.3 ms the depth costs (23.6 ms per token against 18.3 at depth 0), so the remaining headroom there is about 1 ms, **at most +5%**. q4_0 at 32k costs 1.6 ms for 0.56 GB (ideal about 1 ms): **under +3%**. The WY delta rule can save at most the 18 of 245 ms per Vulkan prefill chunk (**<= 7%**, and only if the chunked form costs nothing). Flash-decoding matters from about 64k up (128k decode 5-16x off the roofline) and is a new kernel, multi-day. So none of them is a defect; each is an optimisation with a small bounded return, which is why they were not started under "fix everything".
+
 **Still open, needs the user (not started):** flash-decoding at depth (decode at 128k is 5-16x off the roofline), q4 attention on matrix cores or lane-per-cell (Vulkan), the chunked WY delta rule (about 18 of 245 ms per prefill chunk), DPP reductions and K loads in the HIP decode attention; and, needing a person at the screen, desktop lag with Vulkan on the compute queue. The turn-2 cost at depth is now restore + save of a 1-3 GB session (S19-R118 "Not done": an incremental session would cut it).
 
 ## Queue: everything else (later)
