@@ -239,6 +239,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Hard ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100), used only after the soft ceiling is reached and the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`; always bounded by `MemAvailable` minus the reserve and by the cold expert set.",
     },
     EnvVar {
+        name: "STRATA_GDN_ROW_SPLIT",
+        default: "4",
+        doc: "Blocks per value head of the HIP prompt-path delta rule (`k_gdn_delta_rows_x4`, dense Ternary Bonsai prefill): 1, 2 or 4, each block owning 128 / N of the head's state rows. Every row's arithmetic is its own, so the output is the same bits for any value; 4 measured +3.5% prompt tokens per second against 1 (pp2048, RX 9070 XT). Read by `strata-hip` at the first launch; process-wide.",
+    },
+    EnvVar {
         name: "STRATA_SNAPSHOT_MIB",
         default: "a quarter of `MemAvailable` at load, clamped to 1-8 GiB",
         doc: "Byte budget in MiB of the saved sessions a device engine (HIP, Vulkan, wgpu) keeps for prefix reuse (S19-R105/R118/R119): the turn-boundary, pin, prompt-end and reply-end sessions of recurrent models. A session over the budget is not read back or kept; 0 turns reuse off. Read by `strata-server` at model load.",

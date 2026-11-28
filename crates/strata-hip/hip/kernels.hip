@@ -7802,12 +7802,16 @@ int strata_hip_gdn_delta_rows(float* state, const float* conv, int q_off, int k_
 // The delta rule of `k_gdn_delta_rows_regs` with every state row split over four lanes (32 columns each): 512 threads per head
 // instead of 128, partial dot products combined by two shuffles. The summation order differs from the CPU engine's (so this
 // is the fast path only), the other arithmetic is the same; `snap`, when not null, receives the state before every row.
-__launch_bounds__(512, 1)
+// `RS` blocks share a head, each owning 128 / RS of its state rows (every row's arithmetic is its own: same bits, fewer waves on a CU and
+// more blocks than the 48 heads: RS 1, 2 or 4, 512 / RS threads).
+extern "C++" {
+template<int RS>
+__launch_bounds__(512 / RS, 1)
 __global__ void k_gdn_delta_rows_x4(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
                                     const float* beta, float* out, int n_v, int n_k, int rows, float* snap) {
     const int h = blockIdx.x;
     const int t = threadIdx.x;
-    const int j = t >> 2, p = t & 3;                      // state row, quarter of its columns
+    const int j = blockIdx.y * (128 / RS) + (t >> 2), p = t & 3;   // state row, quarter of its columns
     float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128 + size_t(p) * 32;
     const int kh = h % n_k;
     // k and q of the row, each lane group p reading its own 32-value slice: the slices sit 36 floats apart (not 32, which put the four groups
@@ -7819,10 +7823,16 @@ __global__ void k_gdn_delta_rows_x4(float* state, const float* conv, int q_off, 
     // The loads of a token row (its k or q element, value, decay input and beta) do not depend on the state, so row r + 1's are issued
     // before row r's arithmetic and are in flight while it runs (they used to be requested after the previous row's last store and
     // waited for at the barrier, a global-memory latency at the head of every step of a chain of `rows` steps). Same arithmetic.
-    float kq_next = 0.0f, v_next = 0.0f, g_next = 0.0f, beta_next = 0.0f;
+    // staging of k and q (128 values each) into LDS: with 256 or 512 threads thread t < 128 takes k[t] and 128 <= t < 256 takes q[t - 128];
+    // with 128 threads (RS 4) every thread takes one of each
+    const bool ld_k = RS == 4 || t < 128;
+    const bool ld_q = RS == 4 || (t >= 128 && t < 256);
+    const int ti = RS == 4 ? t : (t & 127);
+    float k_next = 0.0f, q_next = 0.0f, v_next = 0.0f, g_next = 0.0f, beta_next = 0.0f;
     const auto issue = [&](int rr) {
         const float* c = conv + size_t(rr) * size_t(stride);
-        kq_next = t < 128 ? c[k_off + size_t(kh) * 128 + t] : (t < 256 ? c[q_off + size_t(kh) * 128 + (t - 128)] : 0.0f);
+        k_next = ld_k ? c[k_off + size_t(kh) * 128 + ti] : 0.0f;
+        q_next = ld_q ? c[q_off + size_t(kh) * 128 + ti] : 0.0f;
         v_next = c[v_off + size_t(h) * 128 + size_t(j)];
         g_next = g[size_t(rr) * size_t(n_v) + h];
         beta_next = beta[size_t(rr) * size_t(n_v) + h];
@@ -7835,11 +7845,8 @@ __global__ void k_gdn_delta_rows_x4(float* state, const float* conv, int q_off, 
             for (int i = 0; i < 32; ++i) sp[i] = row[i];
         }
         const float v_cur = v_next, g_cur = g_next, beta_cur = beta_next;
-        if (t < 128) {
-            ks[r & 1][(t >> 5) * 36 + (t & 31)] = kq_next;
-        } else if (t < 256) {
-            qs[r & 1][((t - 128) >> 5) * 36 + ((t - 128) & 31)] = kq_next;
-        }
+        if (ld_k) ks[r & 1][(ti >> 5) * 36 + (ti & 31)] = k_next;
+        if (ld_q) qs[r & 1][(ti >> 5) * 36 + (ti & 31)] = q_next;
         if (r + 1 < rows) issue(r + 1);
         __syncthreads();
         const float4* kk4 = reinterpret_cast<const float4*>(ks[r & 1] + p * 36);
@@ -7884,14 +7891,26 @@ __global__ void k_gdn_delta_rows_x4(float* state, const float* conv, int q_off, 
 #pragma unroll
     for (int i = 0; i < 32; ++i) srow[i] = row[i];
 }
+}  // extern "C++"
 
 int strata_hip_gdn_delta_rows_x4(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
                                  const float* beta, float* out, int n_v, int n_k, int rows, float* snap, void* stream) {
     STRATA_REQUIRE(state != nullptr && conv != nullptr && g != nullptr && beta != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::non_negative(q_off) && val::non_negative(k_off) && val::non_negative(v_off), val::kNonNegative);
     STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k) && val::positive(rows), val::kPositive);
-    k_gdn_delta_rows_x4<<<n_v, 512, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g, beta,
-                                                                              out, n_v, n_k, rows, snap);
+    static const int rs = [] {
+        const char* v = std::getenv("STRATA_GDN_ROW_SPLIT");
+        const int x = v != nullptr ? std::atoi(v) : 4;
+        return x == 1 || x == 2 ? x : 4;   // 4 blocks a head by default: +3.5% prompt reading at 2k tokens against 1 (the measured best)
+    }();
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    if (rs == 2) {
+        k_gdn_delta_rows_x4<2><<<dim3(n_v, 2), 256, 0, st>>>(state, conv, q_off, k_off, v_off, stride, g, beta, out, n_v, n_k, rows, snap);
+    } else if (rs == 4) {
+        k_gdn_delta_rows_x4<4><<<dim3(n_v, 4), 128, 0, st>>>(state, conv, q_off, k_off, v_off, stride, g, beta, out, n_v, n_k, rows, snap);
+    } else {
+        k_gdn_delta_rows_x4<1><<<dim3(n_v, 1), 512, 0, st>>>(state, conv, q_off, k_off, v_off, stride, g, beta, out, n_v, n_k, rows, snap);
+    }
     return int(hipGetLastError());
 }
 
