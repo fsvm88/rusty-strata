@@ -114,6 +114,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 keeps the one-thread-per-cell key phase of the single-token decode attention kernel for every cache format; 1 (the default) lets a group of lanes read one cell's row contiguously for an f16 cache (32k depth: 40.0 -> 41.8 tok/s); 2 does so for int8 and q4_0 caches too, which measured slower (q8_0 43.4 -> 41.3, q4_0 46.0 -> 34.4 tok/s).",
     },
     EnvVar {
+        name: "STRATA_IDS_NARROW",
+        default: "unset: Q4_K and Q6_K expert matvecs with at most one iteration of blocks per row use one warp per row",
+        doc: "Set to 0 to run the expert-indexed Q4_K and Q6_K matvecs of the HIP engine with the one-row-per-workgroup kernel for every row width; the default narrow form (one warp per row, four rows per workgroup, for rows of at most one iteration of blocks, e.g. the down projection of a 768-wide expert) has bit-identical outputs and cut the Qwen3-30B-A3B expert kernels by 38% (gate/up 26.0 -> 19.9 us, down 69.2 -> 26.2 us).",
+    },
+    EnvVar {
         name: "STRATA_GDN_SPLIT",
         default: "unset: the delta rule of prompt chunks and verify windows on a folded Ternary Bonsai file splits each state row over four lanes",
         doc: "Set to 0 to run that delta rule with one thread per state row (the CPU engine's summation order); the default has four times the threads and a shorter chain per token and differs only in the order of the dot-product sums (ADR 0045).",

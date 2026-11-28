@@ -56,12 +56,20 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 - qwen3moe, qwen2moe, mixtral, deepseek2, gpt-oss: **no GB/s measured anywhere**; qwen3moe expert matvecs are called
   launch-bound (8 us average, `0019:813`); real-model numbers for the 8-layer synthetic are open (`0021:278`).
   deepseek4/41 offload: ~114 host round trips per token, slower than the CPU (`S24:68`).
-- Measure first: a per-kernel GB/s table like the Bonsai path has *(unmeasured; **blocked**: the qwen3moe,
-  qwen2moe, mixtral, deepseek and gpt-oss files are no longer on this machine, which holds only the Bonsai files in
-  `/data/rusty-strata-models/bonsai25/`, the Swift/Qwen3.8/unsloth packs and two small dense Qwen files under
-  `/var/lib/strata/Strata-data/models/`; re-download one MoE file (Qwen3-30B-A3B Q4_K_M is the cheapest) and run
-  `rocprofv3 --kernel-trace` as in the Bonsai decode profile)*.
-
+- **Measured for qwen3moe** (Qwen3-30B-A3B Q4_K_M re-downloaded to `/data/rusty-strata-models/qwen3moe-30b/`,
+  `strata bench --device hip --vram-budget-mib 12000`: 32 of 48 layers on the card, decode 27-31 tok/s, the CPU's 16
+  layers are the larger share of a token; `rocprofv3 --kernel-trace`, 32 decode tokens; GB/s from the tensor shapes: 8
+  experts of 768 x 2048 Q4_K = 7.08 MB per gate/up/down call, Q6_K down 10.3 MB, so **derived, not measured bytes**).
+  Before: expert gate/up Q4_K (K 2048) 26.0 us = 272 GB/s; **expert down Q4_K (K 768) 69.2 us = 102 GB/s**; expert down
+  Q6_K 43.2 us = 239 GB/s; dense Q4_K attention matvecs 13.5-17 us for 0.6-4.7 MB (launch-bound, 40-280 GB/s). The down
+  projection's rows are 3 blocks long, so the one-row-per-workgroup kernel left most of its 128 threads idle and paid a
+  shared-memory exchange and two barriers per 430 bytes. Fix: `native_mmvq_ids_narrow_kernel` (one warp per row, four rows per
+  workgroup, bit-identical arithmetic, K-quants Q4_K/Q6_K with rows of at most BPI blocks, `STRATA_IDS_NARROW=0` opts out):
+  gate/up 19.9 us (356 GB/s), down Q4_K 26.2 us (270), down Q6_K 30.1 us (342); expert kernel time over the 32 tokens 112.5 ->
+  69.3 ms (-38%); real-file logits still equal the CPU engine's (worst relative 0e0). End to end about +2% (30.1 -> 30.8
+  tok/s, four alternating runs, inside the bench's noise, because a third of the layers run on the CPU). Other quant kinds
+  and other expert widths are not measured (the narrow path is restricted to Q4_K/Q6_K); qwen2moe, mixtral, deepseek and
+  gpt-oss files are still absent.
 ### CPU engine
 - Decode scales backwards with threads: Qwen3-30B Q4_K_M 13.5 tok/s on 8 threads, 10.3 on 32, 15.0 with CCD pinning
   (`decisions/0022:40-42`). With the measured ceiling (50 GB/s reached by 2 threads) this is DRAM contention, not a CCD
@@ -106,5 +114,5 @@ Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 
 ## Queue: everything else (later)
 
-MoE per-kernel GB/s table on HIP (blocked on model files); CPU ceiling + thread/CCD sweep
+MoE per-kernel GB/s tables for the other families (mixtral, deepseek, gpt-oss: files absent); CPU ceiling + thread/CCD sweep
 and CCD-pinned pools; Vulkan ADR 0047 queue; wgpu only if revisited; doc fixes for the inconsistencies named above.

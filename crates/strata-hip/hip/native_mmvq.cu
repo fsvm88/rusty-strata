@@ -3088,12 +3088,61 @@ __global__ void native_mmvq_ids_kernel(const typename F::Block* __restrict__ w, 
     if (threadIdx.x == 0) y[row] = tmp;
 }
 
+// The narrow-row form of `native_mmvq_ids_kernel` (rows of at most BPI blocks, e.g. the down projection of a 768-wide expert):
+// one warp per output row and four rows per workgroup, instead of four warps per row of which most have no block to read. Each
+// row evaluates the four warps of the one-row-per-workgroup kernel one after the other (the same thread-to-block assignment and
+// block order), then adds the three upper warps' partials to the first one's in ascending order and runs the same XOR tree, so
+// every output is bit-identical to `native_mmvq_ids_kernel`'s.
+template<typename F>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_mmvq_ids_narrow_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out, const int* __restrict__ ids,
+                                              int id_stride, int id_slot, std::size_t exp_blocks, std::size_t x_row_blocks) {
+    const int t = int(blockIdx.y);
+    const int row = int(blockIdx.x) * WARPS + int(threadIdx.y);
+    if (row >= n_out) return;
+    const std::size_t eid = std::size_t(ids[std::size_t(t) * std::size_t(id_stride) + std::size_t(id_slot)]);
+    w += eid * exp_blocks;
+    x += std::size_t(t) * x_row_blocks;
+    y += std::size_t(t) * std::size_t(n_out);
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp = 0.0f;
+#pragma unroll
+    for (int v = 0; v < WARPS; ++v) {
+        const int tid = WARP * v + int(threadIdx.x);
+        float part = 0.0f;
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const int kqs = F::kqs(tid);
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+            part += F::apply(wv, x + kbx * F::KBY, kqs);
+        }
+        if (v == 0) tmp = part; else tmp += part;
+    }
+    tmp = warp_sum(tmp);
+    if (threadIdx.x == 0) y[row] = tmp;
+}
+
 template<typename F>
 static void ids_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, const int* ids,
                        int id_stride, int id_slot, std::size_t per_expert_bytes, int ntok, bool broadcast, void* stream) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const dim3 threads(WARP, WARPS);
+    static const bool narrow_on = [] {
+        const char* v = std::getenv("STRATA_IDS_NARROW");
+        return v == nullptr || v[0] != '0';
+    }();
+    // measured on Q4_K and Q6_K only (Qwen3-30B-A3B: gate/up 26.0 -> 19.9 us, down 69.2 -> 26.2 and 43.2 -> 30.1 us per call); the other
+    // kinds keep the one-row-per-workgroup kernel until they are measured
+    constexpr bool narrow_kind = std::is_same_v<F, Q4KTraits> || std::is_same_v<F, Q6KTraits>;
+    if (narrow_kind && narrow_on && n_in / F::DIV <= F::BPI) {
+        const dim3 ngrid((static_cast<unsigned>(n_out) + WARPS - 1) / WARPS, static_cast<unsigned>(ntok));
+        native_mmvq_ids_narrow_kernel<F><<<ngrid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+            w, x, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes / sizeof(typename F::Block),
+            broadcast ? std::size_t(0) : std::size_t(n_in / Q8K));
+        launch_check();
+        return;
+    }
     const unsigned gx = static_cast<unsigned>(n_out), gy = static_cast<unsigned>(ntok);
     const dim3 grid(gx, gy);
     native_mmvq_ids_kernel<F><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
