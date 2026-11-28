@@ -455,7 +455,7 @@ Unit tests: `the_relief_is_the_shortfall_below_the_reserve`, `the_drop_plan_free
 **The shrink was not observed on the real pack, and it cannot be reached by the cache alone.** `grant` bounds growth by
 `MemAvailable - reserve`, so the cache stops growing exactly where `MemAvailable` reaches the reserve; only *another*
 process taking memory can push it under. With the 2048 MiB default on this 62 GB machine that would need ~45 GB of
-external pressure, so the path is unit-tested only. The honest statement is: the cache gives memory back when the
+external pressure, so the path was unit-tested only (superseded: observed on the real pack, found ineffective for a preloaded cache and fixed, see the last section). The honest statement was: the cache gives memory back when the
 desktop takes it, not before, and it stops at one chunk rather than failing the request.
 
 **Follow-ups (not done):** a dedicated IQ3_S memory A/B (its 39.8 GiB cold set would make misses common enough to test
@@ -737,3 +737,10 @@ Swift GSQ-RCO IQ3_S (83.74 GB), `strata serve --device hip` 48/48 layers, contex
 - **These decode figures (28-31 tok/s) are higher than Q7's IQ3_S 19.4-19.9.** The cause was not found: the cache size (6144 vs 8192), the bench prompts being short and repetitive, and the profile are all different from Q7's run; do not read this as a speed-up of the engine.
 - The LRU arm's last request logged 145,545-1,248,621 host-cache events per request (miss counts in the server log; the exact field is truncated in the capture); the cache had not reached its 65% soft ceiling (37 GB used system-wide, 30 GB shared).
 - Not measured: Q8 quality on this run, long context, a second run per arm.
+
+## The shrink path on the real pack: found ineffective, fixed
+Before this the shrink was "unit-tested only". Observed on Swift IQ3_S (config of the section above, `STRATA_HOST_EXPERT_CACHE_RESERVE_MIB` set 18 GB under the current `MemAvailable` so the cache grows to about 17 GB, then a separate process holding and touching 8 GB):
+- **Before the fix:** `MemAvailable` fell to 34.7 GB against a 42.5 GB reserve and the resident cache stayed at 16,548 MiB (a debug build showed the check firing 1,300+ times with 7.6 GB of need and freeing 0 MiB on 90% of the calls, 477 MiB in total). Cause: the load-time preload (`HostExpertCache::preload`) staged the hottest experts as **one chunk per matrix** (134-177 slots); the running layer's experts are the hot ones, so each big chunk held one of them and `drop_plan` skipped it. Only the later 8-slot chunks could be shed.
+- **Fix:** `preload` grows in `CHUNK_SLOTS` (8) chunks. Regression test `a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits` (`host_preload_hip.rs`, qwen4exp fixture with 64 experts; the stock 8-expert fixture sits under the 8-slot live floor and can never shrink): 0 bytes given back before, all but the floor after, logits bit-equal to the run without pressure.
+- **After the fix, real pack:** resident 13,207 -> 5,345 -> 3,658 -> 3,884 MiB over three benches under the 8 GB of pressure, `MemAvailable` back to 41.1-41.8 GB (reserve 41.8 GB); decode fell to 5.4-6.7 tok/s (the experts are re-read from the file, misses 227k -> 381k), which is the intended trade: it protects the desktop's memory, not the speed. The preload itself took 8.3 s for 8,422 experts / 16,383 MiB, pinned chunk allocation 0.13 s. **Single run; not repeated; the pre-fix load time of the same preload was not measured**, so a change in load time from the smaller chunks is unquantified.
+- **Not addressed, seen:** every cache sheds the whole current shortfall on its own check, so a burst of checks can overshoot before `MemAvailable` updates (resident ended near 3.7 GB where about 5 GB would have covered the 8 GB, partly because the external process also displaced page cache). It converges, and the cache regrows once memory is free, but it is more aggressive than needed.

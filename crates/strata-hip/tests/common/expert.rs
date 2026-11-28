@@ -57,3 +57,16 @@ pub fn fixture_set(arch: Arch, quant: Quant) -> (GgufSet, usize) {
         }
     }
 }
+
+/// The `qwen4exp` fixture with `ne` experts per layer (the default 8 sits under the host cache's 8-slot live floor, so
+/// a shrink test needs more).
+pub fn fixture_set_qwen4_experts(ne: usize) -> (GgufSet, usize) {
+    let cfg = Cfg4 {
+        ne,
+        ..Cfg4::base(11, Kinds4::b(), GgmlType::Bf16)
+    };
+    (
+        GgufSet::from_bytes(qwen4::write(&cfg)).expect("fixture gguf"),
+        cfg.n_layer,
+    )
+}

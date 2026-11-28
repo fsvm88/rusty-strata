@@ -13,7 +13,7 @@ mod common;
 use common::{Arch, CTX, PREFILL, Quant, Rng, hip_enabled_for, n_experts, slot_bytes};
 #[path = "common/expert.rs"]
 mod expert;
-use expert::fixture_set;
+use expert::{fixture_set, fixture_set_qwen4_experts};
 
 use strata_engine::expert_plan::Profile;
 use strata_gguf::GgufSet;
@@ -131,4 +131,75 @@ fn the_preload_stages_the_hottest_cold_experts_and_changes_no_logit() {
     );
     assert_eq!(some.preload.bytes, used, "their bytes");
     assert!(some.misses <= base.misses, "a preload never adds misses");
+}
+
+/// The shrink under memory pressure must be able to give back a preloaded cache (on the real IQ3_S pack the
+/// preload had staged the hottest experts as one chunk per matrix; the running layer's experts are the hot ones, so the
+/// chunk was never droppable and 7.5 GB of pressure freed 0.5 GB). Preload everything, fake a `MemAvailable` below the
+/// reserve, step: the policy's granted bytes must drop by most of the shortfall, the logits stay bit-equal.
+#[test]
+fn a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits() {
+    let name = "a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits";
+    if !hip_enabled_for(name) {
+        return;
+    }
+    if std::env::var_os("STRATA_HOST_EXPERT_CACHE").is_some_and(|v| v == "0") {
+        eprintln!("SKIP: STRATA_HOST_EXPERT_CACHE=0");
+        return;
+    }
+    let (set, n_layer) = fixture_set_qwen4_experts(64);
+    let n_expert = n_experts(&set);
+    let prof = profile(n_layer, n_expert);
+    let budget = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64 / 4;
+    let base = run(&set, n_layer, &prof, budget, 0);
+
+    let hip = Hip::open().expect("HIP opens");
+    hip.set_expert_vram_budget(budget);
+    hip.set_expert_profile(Some(prof.clone()));
+    hip.set_host_mem_available_bytes(Some(u64::MAX / 4));
+    hip.set_host_expert_cache_from_env();
+    let mask = vec![true; n_layer];
+    let mut m = HipQwen4::load_split(hip, &set, CTX, &mask).expect("load");
+    m.preload_host_experts(u64::MAX / 4).expect("preload");
+    let (_, _, granted0, _) = m.hip().host_expert_cache_stats();
+    assert!(granted0 > 0, "the preload granted bytes");
+    // the reserve the cache keeps free, as the policy reads it
+    let reserve = std::env::var("STRATA_HOST_EXPERT_CACHE_RESERVE_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(2048)
+        << 20;
+    let need = granted0 / 4;
+    m.hip()
+        .set_host_mem_available_bytes(Some(reserve.saturating_sub(need)));
+    let mut first = Vec::new();
+    // 64 lookups pass between two memory checks of one cache: sixteen short passes reach it
+    for pass in 0..16 {
+        m.reset().expect("reset");
+        m.prefill(&TOKENS[..PREFILL]).expect("prefill");
+        for &t in &TOKENS[PREFILL..] {
+            let l = m.forward(t).expect("forward");
+            if pass == 0 {
+                first.push(l);
+            }
+        }
+    }
+    let (_, _, granted1, _) = m.hip().host_expert_cache_stats();
+    eprintln!("preload {granted0} B, pressure {need} B, after {granted1} B");
+    assert!(
+        granted0 - granted1 >= need / 2,
+        "under {need} B of pressure the cache gave back {} B of {granted0} B",
+        granted0 - granted1
+    );
+    for (i, (x, y)) in first.iter().zip(&base.steps).enumerate() {
+        let bad = x
+            .iter()
+            .zip(y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        assert_eq!(
+            bad, 0,
+            "step {i} has {bad} logits that differ under pressure"
+        );
+    }
 }

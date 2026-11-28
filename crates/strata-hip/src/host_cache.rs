@@ -353,8 +353,8 @@ impl HostExpertCache {
         self.stride
     }
 
-    /// Stages `ids` (hottest first) at load, upstream's resident budget (`--resident-budget-gib`): one pinned chunk
-    /// for all of them as far as the policy grants, then the copies, and one table upload. The coldest is staged
+    /// Stages `ids` (hottest first) at load, upstream's resident budget (`--resident-budget-gib`): pinned chunks of
+    /// `CHUNK_SLOTS` slots for all of them as far as the policy grants, then the copies, and one table upload. The coldest is staged
     /// first, so the hottest is the most recently used and the last the LRU evicts. Device-resident and already
     /// cached experts are skipped. Returns the experts staged.
     pub(crate) fn preload(
@@ -381,8 +381,15 @@ impl HostExpertCache {
             .iter()
             .filter(|&&s| self.slot_addr[s] != 0)
             .count();
-        if todo.len() > free_now {
-            self.grow_by(hip, todo.len() - free_now)?;
+        // in `CHUNK_SLOTS` chunks, not one: a shrink under memory pressure drops whole chunks and skips any that holds an
+        // expert of the running layer, and the preloaded experts are the hot ones, so one big chunk is never droppable
+        let mut missing = todo.len().saturating_sub(free_now);
+        while missing > 0 {
+            let before = self.slot_addr.len();
+            if !self.grow_by(hip, missing.min(CHUNK_SLOTS))? {
+                break;
+            }
+            missing = missing.saturating_sub(self.slot_addr.len() - before);
         }
         let mut staged = 0;
         let mut failed = None;
