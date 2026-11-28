@@ -1355,6 +1355,16 @@ fn gdn_split() -> bool {
     *ON.get_or_init(|| std::env::var_os("STRATA_GDN_SPLIT").is_none_or(|v| v != "0"))
 }
 
+/// Whether the prompt path's delta rule runs in chunks of 16 tokens (`STRATA_GDN_CHUNK=1`; default NO: measured 24% slower than the
+/// sequential four-lane kernel at pp2048, ai-docs/research/bonsai-2-5-hip.md "The chunked delta rule"). Same maths, another float order.
+fn gdn_chunk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_GDN_CHUNK").is_some_and(|v| v == "1"))
+}
+
+/// The fewest rows for which the chunked delta rule is used (a shorter piece is mostly one padded chunk).
+const GDN_CHUNK_MIN: usize = 16;
+
 /// The rewind points of a speculative verify window on a recurrent model (armed by [`HipQwen35::arm_window`]): per delta-net
 /// layer the state before every window row (written by the delta-rule launch), the conv state before the window and the
 /// window's conv inputs, so the model can return to the state after any prefix of the window without running it again.
@@ -2329,7 +2339,22 @@ impl HipQwen35<'_> {
                             (nv, hp.n_k_heads),
                         )?;
                     } else {
-                        if self.hd.is_some() && hp.ssm_head_dim == 128 && gdn_split() {
+                        if self.hd.is_some()
+                            && hp.ssm_head_dim == 128
+                            && snap.is_none()
+                            && n >= GDN_CHUNK_MIN
+                            && gdn_chunk()
+                        {
+                            // a folded file is never bit-exact with the CPU engine: the chunked form of the delta rule
+                            hip.gdn_delta_rows_chunk(
+                                (&state.s, &c.conv_out),
+                                (0, key, 2 * key),
+                                s.conv_dim,
+                                (&c.g, &c.beta, &c.delta),
+                                (nv, hp.n_k_heads),
+                                n,
+                            )?;
+                        } else if self.hd.is_some() && hp.ssm_head_dim == 128 && gdn_split() {
                             // a folded file is never bit-exact with the CPU engine: the faster four-lane split of the state rows
                             hip.gdn_delta_rows_x4(
                                 (&state.s, &c.conv_out),

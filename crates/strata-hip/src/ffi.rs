@@ -909,6 +909,21 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_gdn_delta_rows_chunk(
+        state: *mut f32,
+        conv: *const f32,
+        q_off: c_int,
+        k_off: c_int,
+        v_off: c_int,
+        stride: c_int,
+        g: *const f32,
+        beta: *const f32,
+        out: *mut f32,
+        n_v: c_int,
+        n_k: c_int,
+        rows: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_gdn_delta_rows_x4(
         state: *mut f32,
         conv: *const f32,

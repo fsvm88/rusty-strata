@@ -7910,6 +7910,174 @@ __global__ void k_gdn_delta_rows_x4(float* state, const float* conv, int q_off, 
 }
 }  // extern "C++"
 
+// The delta rule of `k_gdn_delta_rows_x4` over chunks of 32 tokens instead of one token at a time (the chunked "WY" form), for 128-wide heads
+// and the prompt path only (no rewind snapshots). With A_s the inclusive cumulative decay inside a chunk, `u_s = S0 k_s`, `G = K K^T` and
+// `P = Q K^T`, the per-token recurrence  d_s = beta_s (v_s - S'_s k_s),  S_s = S'_s + d_s k_s^T,  out_s = S_s q_s  becomes
+//   d_s   = beta_s (v_s - A_s u_s) - sum_{r<s} beta_s (A_s / A_r) G_sr d_r      (a 32-step forward substitution, in registers, on a 32 x 32
+//                                                                               matrix every thread reads from LDS)
+//   out_t = A_t S0 q_t + sum_{s<=t} (A_t / A_s) P_ts d_s
+//   S_C   = A_C S0 + sum_s (A_C / A_s) d_s k_s^T
+// so the 128 x 128 state is read twice and written once per chunk instead of updated every token, and the chain that bounded the old kernel
+// (a dependent step of about 2 us per token) is a 32-step solve of short dot products. Same maths, other float order: the fast path only.
+// One block per head, 512 threads: thread (row j = t / 4, quarter p = t % 4) owns 32 columns of one state row, as in the four-lane kernel.
+#define GC_C 16
+#define GC_TS 148   // floats per staged token: 4 slices of 36 (32 values + 4 padding, so the four lane groups and the 16-byte reads hit other banks)
+__device__ __forceinline__ float4 gc_ld4(const float* a, int s, int m) {
+    return *reinterpret_cast<const float4*>(a + s * GC_TS + (m >> 3) * 36 + (m & 7) * 4);
+}
+extern "C++" {
+__launch_bounds__(512, 1)
+__global__ void k_gdn_delta_chunk(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
+                                  const float* beta, float* out, int n_v, int n_k, int rows) {
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    const int j = t >> 2, p = t & 3;
+    const int kh = h % n_k;
+    __shared__ __attribute__((aligned(16))) float ks[GC_C * GC_TS], qs[GC_C * GC_TS];
+    __shared__ __attribute__((aligned(16))) float Lm[GC_C * 36], Pm[GC_C * 36];
+    __shared__ float cgs[GC_C], eA[GC_C], Fv[GC_C], bt[GC_C];
+    float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128 + size_t(p) * 32;
+    float row[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) row[i] = srow[i];
+    for (int c0 = 0; c0 < rows; c0 += GC_C) {
+        const int nr = min(GC_C, rows - c0);
+        // stage the chunk's k and q (zero past the last token), and its decays and betas with their cumulative sums
+        for (int idx = t; idx < GC_C * 128; idx += 512) {
+            const int s = idx >> 7, c = idx & 127;
+            const bool ok = s < nr;
+            const float* cr = conv + size_t(c0 + s) * size_t(stride);
+            ks[s * GC_TS + (c >> 5) * 36 + (c & 31)] = ok ? cr[k_off + size_t(kh) * 128 + c] : 0.0f;
+            qs[s * GC_TS + (c >> 5) * 36 + (c & 31)] = ok ? cr[q_off + size_t(kh) * 128 + c] : 0.0f;
+        }
+        if (t < 32) {
+            const bool ok = t < nr;
+            float gv = ok ? g[size_t(c0 + t) * size_t(n_v) + h] : 0.0f;
+            const float bv = ok ? beta[size_t(c0 + t) * size_t(n_v) + h] : 0.0f;
+            for (int o = 1; o < 32; o <<= 1) {
+                const float x = __shfl_up(gv, o, 32);
+                if (t >= o) gv += x;
+            }
+            const float tot = __shfl(gv, GC_C - 1, 32);
+            if (t < GC_C) {
+                cgs[t] = gv;
+                eA[t] = expf(gv);
+                bt[t] = bv;
+                Fv[t] = expf(tot - gv);
+            }
+        }
+        __syncthreads();
+        // G (strictly lower, scaled into the substitution matrix) and P (lower with the diagonal, with its decay ratio): one entry a thread
+        if (t < GC_C * GC_C) {
+            const int s = t / GC_C, r = t % GC_C;
+            float gd = 0.0f, pd = 0.0f;
+#pragma unroll 4
+            for (int m = 0; m < 32; ++m) {
+                const float4 kr = gc_ld4(ks, r, m), ksv = gc_ld4(ks, s, m), qsv = gc_ld4(qs, s, m);
+                gd = fmaf(ksv.x, kr.x, fmaf(ksv.y, kr.y, fmaf(ksv.z, kr.z, fmaf(ksv.w, kr.w, gd))));
+                pd = fmaf(qsv.x, kr.x, fmaf(qsv.y, kr.y, fmaf(qsv.z, kr.z, fmaf(qsv.w, kr.w, pd))));
+            }
+            const float ratio = r <= s ? expf(cgs[s] - cgs[r]) : 0.0f;
+            Lm[s * 36 + r] = r < s ? bt[s] * ratio * gd : 0.0f;
+            Pm[s * 36 + r] = r <= s ? ratio * pd : 0.0f;
+        }
+        __syncthreads();
+        float d[GC_C];
+#pragma unroll
+        for (int s = 0; s < GC_C; ++s) d[s] = s < nr ? conv[size_t(c0 + s) * size_t(stride) + v_off + size_t(h) * 128 + j] : 0.0f;
+        {
+            // u_s = S0 k_s: partial dots over this thread's 32 columns, summed over the four threads of the row
+            float u[GC_C];
+#pragma unroll
+            for (int s = 0; s < GC_C; ++s) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const float4 kv = gc_ld4(ks, s, p * 8 + m);
+                    a0 = fmaf(row[4 * m], kv.x, a0);
+                    a1 = fmaf(row[4 * m + 1], kv.y, a1);
+                    a2 = fmaf(row[4 * m + 2], kv.z, a2);
+                    a3 = fmaf(row[4 * m + 3], kv.w, a3);
+                }
+                float a = (a0 + a1) + (a2 + a3);
+                a = dpp_xor_add<1>(a);
+                a = dpp_xor_add<2>(a);
+                u[s] = a;
+            }
+            // the forward substitution (the matrix is zero on and above the diagonal, so whole 4-wide reads are exact)
+#pragma unroll
+            for (int s = 0; s < GC_C; ++s) {
+                float x0 = 0.0f, x1 = 0.0f;
+#pragma unroll
+                for (int m = 0; 4 * m < s; ++m) {
+                    const float4 l = *reinterpret_cast<const float4*>(&Lm[s * 36 + 4 * m]);
+                    x0 = fmaf(l.x, d[4 * m], fmaf(l.y, d[4 * m + 1], x0));
+                    x1 = fmaf(l.z, d[4 * m + 2], fmaf(l.w, d[4 * m + 3], x1));
+                }
+                d[s] = bt[s] * (d[s] - eA[s] * u[s]) - (x0 + x1);
+            }
+        }
+        {
+            // out_t = A_t S0 q_t + sum_{s<=t} P'_ts d_s
+#pragma unroll
+            for (int tt = 0; tt < GC_C; ++tt) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const float4 qv = gc_ld4(qs, tt, p * 8 + m);
+                    a0 = fmaf(row[4 * m], qv.x, a0);
+                    a1 = fmaf(row[4 * m + 1], qv.y, a1);
+                    a2 = fmaf(row[4 * m + 2], qv.z, a2);
+                    a3 = fmaf(row[4 * m + 3], qv.w, a3);
+                }
+                float a = (a0 + a1) + (a2 + a3);
+                a = dpp_xor_add<1>(a);
+                a = dpp_xor_add<2>(a);
+                float x0 = 0.0f, x1 = 0.0f;
+#pragma unroll
+                for (int m = 0; 4 * m <= tt; ++m) {
+                    const float4 l = *reinterpret_cast<const float4*>(&Pm[tt * 36 + 4 * m]);
+                    x0 = fmaf(l.x, d[4 * m], fmaf(l.y, d[4 * m + 1], x0));
+                    x1 = fmaf(l.z, d[4 * m + 2], fmaf(l.w, d[4 * m + 3], x1));
+                }
+                if (p == 0 && tt < nr) out[(size_t(c0 + tt) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = fmaf(eA[tt], a, x0 + x1);
+            }
+        }
+        // S_C = A_C S0 + sum_s F_s d_s k_s^T
+        {
+            const float ac = eA[GC_C - 1];
+#pragma unroll
+            for (int i = 0; i < 32; ++i) row[i] *= ac;
+#pragma unroll
+            for (int s = 0; s < GC_C; ++s) {
+                const float f = Fv[s] * d[s];
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const float4 kv = gc_ld4(ks, s, p * 8 + m);
+                    row[4 * m] = fmaf(f, kv.x, row[4 * m]);
+                    row[4 * m + 1] = fmaf(f, kv.y, row[4 * m + 1]);
+                    row[4 * m + 2] = fmaf(f, kv.z, row[4 * m + 2]);
+                    row[4 * m + 3] = fmaf(f, kv.w, row[4 * m + 3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) srow[i] = row[i];
+}
+}  // extern "C++"
+
+int strata_hip_gdn_delta_rows_chunk(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
+                                    const float* beta, float* out, int n_v, int n_k, int rows, void* stream) {
+    STRATA_REQUIRE(state != nullptr && conv != nullptr && g != nullptr && beta != nullptr && out != nullptr, val::kNull);
+    STRATA_REQUIRE(val::non_negative(q_off) && val::non_negative(k_off) && val::non_negative(v_off), val::kNonNegative);
+    STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k) && val::positive(rows), val::kPositive);
+    k_gdn_delta_chunk<<<n_v, 512, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g, beta, out, n_v,
+                                                                              n_k, rows);
+    return int(hipGetLastError());
+}
+
 int strata_hip_gdn_delta_rows_x4(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
                                  const float* beta, float* out, int n_v, int n_k, int rows, float* snap, void* stream) {
     STRATA_REQUIRE(state != nullptr && conv != nullptr && g != nullptr && beta != nullptr && out != nullptr, val::kNull);

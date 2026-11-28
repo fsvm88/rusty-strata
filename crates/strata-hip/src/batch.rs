@@ -1759,6 +1759,45 @@ impl Hip {
         })
     }
 
+    /// The delta rule over `rows` tokens in chunks of 32 (the chunked "WY" form, `k_gdn_delta_chunk`) for 128-wide heads: the same maths as
+    /// [`Self::gdn_delta_rows_x4`] in another float order, for the prompt path (no rewind snapshots). `k` and `q` must be the
+    /// l2-normalised rows the model feeds (the recurrence is not stable on unnormalised ones).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a state buffer that is too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_delta_rows_chunk(
+        &self,
+        (state, conv): (&Buffer, &Buffer),
+        offs: (usize, usize, usize),
+        stride: usize,
+        (g, beta, out): (&Buffer, &Buffer, &Buffer),
+        (n_v, n_k): (usize, usize),
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if state.bytes < n_v * 128 * 128 * 4 {
+            return Err(HipError::Invalid("gdn delta buffer too small".into()));
+        }
+        // SAFETY: the caller sized the buffers for `rows` token rows as for the plain launch; the state was checked above.
+        check("gdn_delta_rows_chunk", unsafe {
+            ffi::strata_hip_gdn_delta_rows_chunk(
+                state.ptr.cast(),
+                conv.ptr.cast(),
+                offs.0 as i32,
+                offs.1 as i32,
+                offs.2 as i32,
+                stride as i32,
+                g.ptr.cast(),
+                beta.ptr.cast(),
+                out.ptr.cast(),
+                n_v as i32,
+                n_k as i32,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The delta rule of [`Self::gdn_delta_rows`] for 128-wide heads with every state row split over four lanes (four times the
     /// threads, a shorter chain per token): the same arithmetic except the order of the dot-product sums, so the fast path only.
     /// `snap`, when given, receives the state before every row (`rows` blocks of `n_v * 128 * 128` floats).

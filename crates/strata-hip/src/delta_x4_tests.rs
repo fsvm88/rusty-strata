@@ -176,3 +176,103 @@ fn the_gated_head_norm_rows_keep_their_recorded_bits() {
         );
     }
 }
+
+/// Unit-norm k and q rows per head (what the model feeds), so the recurrence is stable and a float-order difference stays a float-order
+/// difference.
+fn unit_rows(r: &mut Lcg, rows: usize, heads: usize, hd: usize) -> Vec<Vec<f32>> {
+    (0..rows * heads)
+        .map(|_| {
+            let v: Vec<f32> = (0..hd).map(|_| r.unit()).collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter().map(|x| x / n).collect()
+        })
+        .collect()
+}
+
+// covers S11-R013
+#[test]
+fn the_chunked_delta_rule_matches_the_sequential_one_over_partial_and_whole_chunks() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let (n_v, n_k, hd) = (6usize, 3usize, 128usize);
+    let stride = (2 * n_k + n_v) * hd;
+    let (q_off, k_off, v_off) = (0, n_k * hd, 2 * n_k * hd);
+    // 5 and 15 (one partial chunk), 16 (one whole), 17, 31, 32, 33, 41, 100 (several, the last partial), 256 (a prompt piece)
+    for rows in [5usize, 15, 16, 17, 31, 32, 33, 41, 100, 256] {
+        let mut r = Lcg(0xc4a7 + rows as u32);
+        let qs = unit_rows(&mut r, rows, n_k, hd);
+        let ks = unit_rows(&mut r, rows, n_k, hd);
+        let mut conv = vec![0f32; rows * stride];
+        for t in 0..rows {
+            for h in 0..n_k {
+                conv[t * stride + q_off + h * hd..][..hd].copy_from_slice(&qs[t * n_k + h]);
+                conv[t * stride + k_off + h * hd..][..hd].copy_from_slice(&ks[t * n_k + h]);
+            }
+            for i in 0..n_v * hd {
+                conv[t * stride + v_off + i] = r.unit();
+            }
+        }
+        let g: Vec<f32> = (0..rows * n_v).map(|_| -0.15 * (1.0 + r.unit())).collect();
+        let beta: Vec<f32> = (0..rows * n_v).map(|_| 0.5 + 0.4 * r.unit()).collect();
+        let state0: Vec<f32> = (0..n_v * hd * hd).map(|_| 0.05 * r.unit()).collect();
+        let cb = f32_buffer_of(&hip, &conv).expect("conv");
+        let gb = f32_buffer_of(&hip, &g).expect("g");
+        let bb = f32_buffer_of(&hip, &beta).expect("beta");
+        let n_out = rows * n_v * hd;
+        let (s1, o1) = (
+            f32_buffer_of(&hip, &state0).expect("s1"),
+            f32_buffer(&hip, n_out).expect("o1"),
+        );
+        let (s2, o2) = (
+            f32_buffer_of(&hip, &state0).expect("s2"),
+            f32_buffer(&hip, n_out).expect("o2"),
+        );
+        hip.gdn_delta_rows(
+            &s1,
+            &cb,
+            (q_off, k_off, v_off),
+            stride,
+            &gb,
+            &bb,
+            &o1,
+            n_v,
+            n_k,
+            hd,
+            rows,
+        )
+        .expect("sequential");
+        hip.gdn_delta_rows_chunk(
+            (&s2, &cb),
+            (q_off, k_off, v_off),
+            stride,
+            (&gb, &bb, &o2),
+            (n_v, n_k),
+            rows,
+        )
+        .expect("chunked");
+        hip.sync().expect("sync");
+        let rel = |a: &[f32], b: &[f32]| {
+            let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+            a.iter()
+                .zip(b)
+                .fold(0f32, |m, (x, y)| m.max((x - y).abs() / scale))
+        };
+        let (oa, ob) = (
+            hip.download_f32(&o1, n_out).unwrap(),
+            hip.download_f32(&o2, n_out).unwrap(),
+        );
+        let (sa, sb) = (
+            hip.download_f32(&s1, state0.len()).unwrap(),
+            hip.download_f32(&s2, state0.len()).unwrap(),
+        );
+        assert!(
+            ob.iter().all(|v| v.is_finite()),
+            "rows {rows}: non-finite output"
+        );
+        let (wo, ws) = (rel(&oa, &ob), rel(&sa, &sb));
+        assert!(wo < 2e-3, "rows {rows}: output differs by {wo:e}");
+        assert!(ws < 2e-3, "rows {rows}: state differs by {ws:e}");
+    }
+}
