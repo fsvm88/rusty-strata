@@ -68,6 +68,7 @@ fn the_real_qwen35_file_prompt_rate_by_chunk() {
     };
     let set = strata_gguf::GgufSet::open(std::path::Path::new(&path)).expect("open");
     let hip = strata_hip::Hip::open().expect("HIP");
+    hip.set_fast_matvec(std::env::var_os("STRATA_REAL_FAST").is_some_and(|v| v == "1"));
     let split =
         strata_hip::model35::plan_split(&set, 256, 13000 << 20, KvFormat::F32).expect("split");
     let mut m = strata_hip::model35::HipQwen35::load_split(hip, &set, 256, split).expect("model");

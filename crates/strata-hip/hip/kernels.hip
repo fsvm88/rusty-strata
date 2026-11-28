@@ -1427,6 +1427,46 @@ __global__ void k_gdn_norm_gate(const float* o, const float* z_in, const float* 
     }
 }
 
+// `k_gdn_norm_gate` for 128-wide heads with one wave per (head, token row) and no shared memory: lane l holds elements l, l + 32, l + 64
+// and l + 96; the double sum of squares is added in the shared-memory kernel's order (`e[t] + e[t + 64]`, then `+ e[t + 32]`, then the
+// halving ladder 16, 8, 4, 2, 1 over the first 32 lanes), so every bit is the same; the normalised value is gated in the same pass
+// (the old kernel stored it and read it back). Four waves per block, one head each.
+__global__ void k_gdn_norm_gate_w128(const float* o, const float* z_in, const float* norm, float eps, int n_v, int sigmoid_gate,
+                                     float* out) {
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (h >= n_v) {
+        return;
+    }
+    const size_t row = size_t(blockIdx.y) * size_t(n_v) * 128;
+    const float* z = z_in + row;
+    const float* src = o + row + size_t(h) * 128;
+    float* dst = out + row + size_t(h) * 128;
+    float v[4];
+    double e[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[k] = src[lane + 32 * k];
+        e[k] = double(fmul(v[k], v[k]));
+    }
+    // the tree of the shared-memory version: step 64 pairs t with t + 64, step 32 pairs t with t + 32
+    double sum = (e[0] + e[2]) + (e[1] + e[3]);
+#pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        sum += __shfl_down(sum, sh, 32);
+    }
+    sum = __shfl(sum, 0, 32);
+    const float mean = float(sum / 128.0);
+    const float s = 1.0f / sqrtf(fadd(mean, eps));
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = lane + 32 * k;
+        const float zz = z[h * 128 + i];
+        const float gate = sigmoid_gate != 0 ? sigmoid_libm(zz) : silu_libm(zz);
+        dst[i] = fmul(fmul(fmul(v[k], s), norm[i]), gate);
+    }
+}
+
 // Per-layer embedding (PLE) block: the per-stream gate from key/query, the gated value, the dilated conv over the
 // carried history and the add into the stream.
 __global__ void k_ple_gates(const float* key_all, const float* query_all, int e, int h, float scale, float* gates_all) {
@@ -7770,57 +7810,75 @@ __global__ void k_gdn_delta_rows_x4(float* state, const float* conv, int q_off, 
     const int j = t >> 2, p = t & 3;                      // state row, quarter of its columns
     float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128 + size_t(p) * 32;
     const int kh = h % n_k;
-    __shared__ float ks[2][128], qs[2][128];
+    // k and q of the row, each lane group p reading its own 32-value slice: the slices sit 36 floats apart (not 32, which put the four groups
+    // on the same banks: a 4-way conflict on every read) and are read as 16-byte vectors
+    __shared__ __attribute__((aligned(16))) float ks[2][4 * 36], qs[2][4 * 36];
     float row[32];
 #pragma unroll
     for (int i = 0; i < 32; ++i) row[i] = srow[i];
+    // The loads of a token row (its k or q element, value, decay input and beta) do not depend on the state, so row r + 1's are issued
+    // before row r's arithmetic and are in flight while it runs (they used to be requested after the previous row's last store and
+    // waited for at the barrier, a global-memory latency at the head of every step of a chain of `rows` steps). Same arithmetic.
+    float kq_next = 0.0f, v_next = 0.0f, g_next = 0.0f, beta_next = 0.0f;
+    const auto issue = [&](int rr) {
+        const float* c = conv + size_t(rr) * size_t(stride);
+        kq_next = t < 128 ? c[k_off + size_t(kh) * 128 + t] : (t < 256 ? c[q_off + size_t(kh) * 128 + (t - 128)] : 0.0f);
+        v_next = c[v_off + size_t(h) * 128 + size_t(j)];
+        g_next = g[size_t(rr) * size_t(n_v) + h];
+        beta_next = beta[size_t(rr) * size_t(n_v) + h];
+    };
+    if (rows > 0) issue(0);
     for (int r = 0; r < rows; ++r) {
         if (snap != nullptr) {
             float* sp = snap + size_t(r) * size_t(n_v) * 128 * 128 + size_t(h) * 128 * 128 + size_t(j) * 128 + size_t(p) * 32;
 #pragma unroll
             for (int i = 0; i < 32; ++i) sp[i] = row[i];
         }
-        const float* cr = conv + size_t(r) * size_t(stride);
+        const float v_cur = v_next, g_cur = g_next, beta_cur = beta_next;
         if (t < 128) {
-            ks[r & 1][t] = cr[k_off + size_t(kh) * 128 + t];
+            ks[r & 1][(t >> 5) * 36 + (t & 31)] = kq_next;
         } else if (t < 256) {
-            qs[r & 1][t - 128] = cr[q_off + size_t(kh) * 128 + (t - 128)];
+            qs[r & 1][((t - 128) >> 5) * 36 + ((t - 128) & 31)] = kq_next;
         }
+        if (r + 1 < rows) issue(r + 1);
         __syncthreads();
-        const float* kk = ks[r & 1] + p * 32;
-        const float* qq = qs[r & 1] + p * 32;
-        const float decay = expf_libm(g[size_t(r) * size_t(n_v) + h]);
+        const float4* kk4 = reinterpret_cast<const float4*>(ks[r & 1] + p * 36);
+        const float4* qq4 = reinterpret_cast<const float4*>(qs[r & 1] + p * 36);
+        const float decay = expf_libm(g_cur);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 #pragma unroll
         for (int i = 0; i < 32; i += 4) {
+            const float4 kv = kk4[i >> 2];
             row[i] = fmul(row[i], decay);
             row[i + 1] = fmul(row[i + 1], decay);
             row[i + 2] = fmul(row[i + 2], decay);
             row[i + 3] = fmul(row[i + 3], decay);
-            a0 = fmaf(row[i], kk[i], a0);
-            a1 = fmaf(row[i + 1], kk[i + 1], a1);
-            a2 = fmaf(row[i + 2], kk[i + 2], a2);
-            a3 = fmaf(row[i + 3], kk[i + 3], a3);
+            a0 = fmaf(row[i], kv.x, a0);
+            a1 = fmaf(row[i + 1], kv.y, a1);
+            a2 = fmaf(row[i + 2], kv.z, a2);
+            a3 = fmaf(row[i + 3], kv.w, a3);
         }
         float sk = (a0 + a1) + (a2 + a3);
-        sk += __shfl_xor(sk, 1, 32);
-        sk += __shfl_xor(sk, 2, 32);
-        const float d = fmul(fadd(cr[v_off + size_t(h) * 128 + size_t(j)], -sk), beta[size_t(r) * size_t(n_v) + h]);
+        sk = dpp_xor_add<1>(sk);   // the four lanes of a state row: DPP row_xmask adds, the pairing of the shuffles they replace
+        sk = dpp_xor_add<2>(sk);
+        const float d = fmul(fadd(v_cur, -sk), beta_cur);
         float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
 #pragma unroll
         for (int i = 0; i < 32; i += 4) {
-            row[i] = fadd(row[i], fmul(kk[i], d));
-            row[i + 1] = fadd(row[i + 1], fmul(kk[i + 1], d));
-            row[i + 2] = fadd(row[i + 2], fmul(kk[i + 2], d));
-            row[i + 3] = fadd(row[i + 3], fmul(kk[i + 3], d));
-            b0 = fmaf(row[i], qq[i], b0);
-            b1 = fmaf(row[i + 1], qq[i + 1], b1);
-            b2 = fmaf(row[i + 2], qq[i + 2], b2);
-            b3 = fmaf(row[i + 3], qq[i + 3], b3);
+            const float4 kv = kk4[i >> 2];
+            const float4 qv = qq4[i >> 2];
+            row[i] = fadd(row[i], fmul(kv.x, d));
+            row[i + 1] = fadd(row[i + 1], fmul(kv.y, d));
+            row[i + 2] = fadd(row[i + 2], fmul(kv.z, d));
+            row[i + 3] = fadd(row[i + 3], fmul(kv.w, d));
+            b0 = fmaf(row[i], qv.x, b0);
+            b1 = fmaf(row[i + 1], qv.y, b1);
+            b2 = fmaf(row[i + 2], qv.z, b2);
+            b3 = fmaf(row[i + 3], qv.w, b3);
         }
         float ov = (b0 + b1) + (b2 + b3);
-        ov += __shfl_xor(ov, 1, 32);
-        ov += __shfl_xor(ov, 2, 32);
+        ov = dpp_xor_add<1>(ov);
+        ov = dpp_xor_add<2>(ov);
         if (p == 0) out[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = ov;
     }
 #pragma unroll
@@ -7869,6 +7927,11 @@ int strata_hip_gdn_norm_gate_rows(const float* o, const float* z, const float* n
                                   int sigmoid_gate, float* out, int rows, void* stream) {
     STRATA_REQUIRE(o != nullptr && z != nullptr && norm != nullptr && out != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_v) && val::positive(hd) && val::positive(rows), val::kPositive);
+    if (hd == 128) {
+        k_gdn_norm_gate_w128<<<dim3((n_v + 3) / 4, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(o, z, norm, eps, n_v,
+                                                                                                          sigmoid_gate, out);
+        return int(hipGetLastError());
+    }
     k_gdn_norm_gate<<<dim3(n_v, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(o, z, norm, eps, n_v, hd,
                                                                                         sigmoid_gate, out);
     return int(hipGetLastError());

@@ -5851,6 +5851,9 @@ mod hadamard_tests;
 mod mmq_tests;
 
 #[cfg(test)]
+mod delta_x4_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
