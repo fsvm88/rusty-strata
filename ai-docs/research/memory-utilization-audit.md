@@ -142,6 +142,23 @@ Results are appended below as they land.
 - Fast mode (new `STRATA_REAL_FAST=1` in `qwen35_real_hip`; PQ2_0/PTQ1_0 have no exact kernel and only run this way), 5 tokens, HIP against the CPU engine, with all four pair launches on: Q2_0 worst 7.7e-3, PQ2_0 9.1e-3, PTQ1_0 7.0e-3 of the largest logit, top-1 0 mismatches each. This is the first parity run of the pair launches on all three packings (before it the evidence was greedy text on three prompts, by hand). Five tokens only.
 - Vulkan hand suite (`bonsai_real`, 27 tests): 26 passed, 1 failed for a test-input reason, not an engine one: `the_mtp_acceptance_on_real_text` cut 12 prompts from only 8 `ai-docs/*.md` files and `glossary.md` (2,586 chars) is shorter than its slice start (4,000), so the prompt was empty (`VkError("no tokens")`). The test now skips empty slices; MTP acceptance **552 of 900 (61.3%)** over the 10 prompts left, in line with the earlier 62%.
 
+**Step 1, measurements through `strata serve` (f16 KV, greedy, 300 tokens, MTP on, warmed; one server at a time; client in the session scratchpad, `chat.py`):**
+
+| engine / file | code answer | prose answer | TTFT (66-token prompt) |
+|---|---|---|---|
+| HIP Q2_0 | 71.0 tok/s | 64.2 | 0.19-0.24 s |
+| HIP PTQ1_0 | 68.3-69.7 | 60.4-60.7 | 0.19-0.23 s |
+| Vulkan Q2_0 | 84.3-85.7 | 72.1-73.9 | 0.18-0.23 s |
+| Vulkan PTQ1_0 | 91.2-92.1 | 81.2-83.5 | 0.19-0.25 s |
+
+At a 15.8k-token prompt (PTQ1_0, context 32768): HIP TTFT 14.3-15.0 s (about 1,100 tok/s), decode 66.2 code / 59.3 prose; Vulkan TTFT 14.1 s, decode 63.8-67.6 / 64.2. At 4.3k tokens: HIP 76-77 / 61.5, Vulkan 105 / 82, TTFT 4.3 and 3.9 s. The draft counters are non-zero on both engines (`draft_proposed=408 draft_accepted=163` on HIP, 426/156 on Vulkan), so the HIP `proposed 0 / lookup` fix holds. Vulkan is faster than HIP in an MTP chat at every depth up to 4k and level at 16k.
+
+Pair launches, interleaved (`strata bench --device hip`, MTP off, 512 + 128 tokens, 2 pairs each): Q2_0 54.2 / 54.7 tok/s with them against 52.3 / 52.2 without (+4.6%), PTQ1_0 56.9 / 57.0 against 54.7 / 54.6 (+4.2%).
+
+**Finding while measuring (not a measurement artefact): in a multi-turn chat the device engines reuse no prefix.** A 3-turn chat (4.3k-token first turn) logs `reused_tokens=0` on turns 2 and 3 on both engines, and TTFT stays 5.4-6.5 s: every turn re-reads the whole history. Cause: the device path saves a session only at the prompt end (which includes the generation prompt, so it is not a prefix of the next turn's prompt) and at the end of the reply (the template re-renders the reply, so it is not a prefix either); the CPU engine has the turn-marker schedule (S10-R008/R011) that the device path lacks. Separately, after any restore both device engines `reset()` the MTP head (`install_state`), so the head loses its cells for the restored positions. Both go on the defect list below.
+
+Not measured (needs a person): desktop lag with Vulkan on the compute queue.
+
 ## Queue: everything else (later)
 
 - Done: the CPU DRAM ceiling and thread sweep (50 GB/s, two threads reach it); the doc fixes for the DDR5 / PCIe 5.0
