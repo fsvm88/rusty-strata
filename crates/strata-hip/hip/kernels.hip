@@ -3445,6 +3445,26 @@ __device__ __forceinline__ float4 att_ld4(const float* base, const float* scale,
                            fmul(fadd(float((w >> 8) & 15u), -8.0f), sc), fmul(fadd(float((w >> 12) & 15u), -8.0f), sc));
     }
 }
+// `x + x[lane ^ M]` for M in 1, 2, 4, 8 (a lane's partner inside its 16-lane row) as one DPP `row_xmask` add: the group reduction of the
+// decode attention's K phase without a `ds_bpermute` round trip per step. The pairing is the xor butterfly of `__shfl_xor`, so the sum is
+// the same bits.
+template<int M>
+__device__ __forceinline__ float dpp_xor_add(float x) {
+    static_assert(M == 1 || M == 2 || M == 4 || M == 8, "row_xmask partner inside a 16-lane row");
+    const int o = __builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x160 | M, 0xF, 0xF, false);
+    return x + __int_as_float(o);
+}
+
+// The sum over a group of `lpc` (a power of two up to 32) consecutive lanes, in every lane of the group.
+__device__ __forceinline__ float group_sum(float v, int lpc) {
+    if (lpc >= 32) v += __shfl_xor(v, 16, 32);
+    if (lpc >= 16) v = dpp_xor_add<8>(v);
+    if (lpc >= 8) v = dpp_xor_add<4>(v);
+    if (lpc >= 4) v = dpp_xor_add<2>(v);
+    if (lpc >= 2) v = dpp_xor_add<1>(v);
+    return v;
+}
+
 // STRATA_ATTN_DEC_KCOOP: 0 keeps the one-thread-per-cell K phase of the decode attention kernel, 1 (default) coalesces it for f16, 2 for every packed format.
 static inline int att_dec_kcoop() {
     static const int mode = [] {
@@ -3570,9 +3590,7 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
 #pragma unroll
                 for (int h = 0; h < ATT_DEC_G; ++h) {
                     if (h < G) {
-                        for (int o = LPC / 2; o > 0; o >>= 1) {
-                            sacc[h] += __shfl_xor(sacc[h], o, 32);
-                        }
+                        sacc[h] = group_sum(sacc[h], LPC);
                         if (p == 0) {
                             sc[h * ATT_CH + j] = j < cnt ? sacc[h] : -INFINITY;
                         }
