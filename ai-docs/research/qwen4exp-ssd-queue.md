@@ -724,3 +724,16 @@ Experiments that did **not** pay (all reverted, nothing of them is in the tree):
 Harness note: opencode (`Strata/swift-1.5-iq3_s`) sends ~13.4k tokens of system prompt and tools; its first turn took 818 s to first token cold (16 tok/s)
 and later turns 38-187 s. A delegated 150-line Rust module (T1, calibration histogram) was not produced within the 25-minute cap
 and was written directly. For this machine, delegation needs short, self-contained prompts.
+
+## IQ3_S under the default-on host LRU cache (measured; closes "not yet measured on IQ3_S")
+Swift GSQ-RCO IQ3_S (83.74 GB), `strata serve --device hip` 48/48 layers, context 65,536, int8 KV, 32 threads, `--cpu-set none`, `device.vram_budget_mib=4096`, **`expert_cache_mib=6144` (not the 8192 of Q7: kept lower so the desktop keeps VRAM headroom)**, `expert_adapt_every=128`, the pack's `iq3s-profile.bin`, `STRATA_PLE_STREAM=1`, `STRATA_PLE_CACHE_MIB=0`. Binary of `2e5c56a5`. Protocol: two warm-up benches, then `bench --url` 128/128 (4 reps) and 512/64 (3 reps); one server start per arm, so one run per arm (no repeats).
+
+| arm | load | decode 128/128 | decode 512/64 | prefill 128 / 512 | MemAvailable after | system used |
+|---|---|---|---|---|---|---|
+| host LRU (default) | 39 s | 30.4 (29.6-31.0) | 28.7 (28.0-31.6) | 59.9 / 74.2 | 27.5 GB | 36.7 GB |
+| pinned (`STRATA_HOST_EXPERT_CACHE=0`) | 207 s | 31.0 (28.3-32.5) | 30.7 (27.6-32.0) | 75.2 / 78.9 | 10.9 GB | 53.3 GB |
+
+- The LRU arm costs about 2-7% decode and 5-20% prefill against the pinned arm, for **16.6 GB more free memory and a 5x faster load**. The ranges overlap, so the decode gap is within the noise of a single run per arm.
+- **These decode figures (28-31 tok/s) are higher than Q7's IQ3_S 19.4-19.9.** The cause was not found: the cache size (6144 vs 8192), the bench prompts being short and repetitive, and the profile are all different from Q7's run; do not read this as a speed-up of the engine.
+- The LRU arm's last request logged 145,545-1,248,621 host-cache events per request (miss counts in the server log; the exact field is truncated in the capture); the cache had not reached its 65% soft ceiling (37 GB used system-wide, 30 GB shared).
+- Not measured: Q8 quality on this run, long context, a second run per arm.
