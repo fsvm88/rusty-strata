@@ -275,7 +275,15 @@ process; the card idle, `rocm-smi` 0%): the baseline binary (before this stage) 
 10 process pairs each. Baseline medians of the process medians: 3.466 ms/token (range 3.464 to 3.535); with the table
 code: 3.470 ms/token (range 3.468 to 3.476). Difference about +0.1%, under the 1% threshold (Q7). The earlier pairs,
 run while another session had the card busy (76% GPU use), spread from 3.5 to 20 ms/token and showed nothing, and were
-discarded. The timing is of a launch-bound 8-layer synthetic model; a real Qwen3-30B file is not measured.
+discarded. The timing is of a launch-bound 8-layer synthetic model.
+**Real file, measured:** Qwen3-30B-A3B Q4_K_M, `strata bench --device hip`, 12,000 MiB cap (32 of 48 layers on
+the device, the CPU runs the other 16), 64-token prompt, 64 generated, 3 reps per run, 5 alternating process pairs, release
+builds of `d68384de^` (before stage 1) and `d68384de` (stage 1), both with a one-line patch that reads the cap from an env
+var (their `bench` has no cap flag; the patch is not in the repo). Decode medians of the runs, baseline 12.995, 13.004,
+12.972, 12.924, 12.931 (mean 12.965 tok/s); stage 1 12.946, 12.941, 12.957, 12.967, 12.996 (mean 12.961): **-0.03%**,
+inside the spread. Prefill is 22.4-22.9 tok/s on both. This is the exact-kernel build of then, on a run where a third
+of the layers are on the CPU (device layers 5.8 s of 14 s per rep), so it bounds the table's cost on the device share
+only; the fast-mode kernels and later were not part of the comparison.
 Because the cost is under the threshold, the uniform branch in `sel_weights` and the bucketed kernels is kept, and no
 separate kernel specialisation is compiled.
 

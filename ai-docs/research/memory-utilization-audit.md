@@ -36,12 +36,15 @@ Model files for Bonsai runs: `/var/lib/strata/Strata-data/models/bonsai25/` (PQ2
 - B2 Plain decode 500-560 GB/s (78-88%); the doc gives both figures for the same 13.3 ms/token and does not reconcile
   them (`:40`, `:80`). About 3.7 ms/token is dispatch gaps (~900 launches); Vulkan won +11% from barrier/fusion work.
 - B3 Decode attention: "3x off the cache-read floor" (`:43`), "5-16x off the roofline" (older note, `:47`), "92% of
-  the floor at 32k" (later note); the notes conflict. The K and V phases were never measured separately *(unmeasured)*;
+  the floor at 32k" (later note); the notes conflict. Separated by a removal study after this audit was written (`bonsai-2-5-hip.md`, B3 sections; q4_0 at 16k depth only): K about 57 us, V about 76 us of 157 us, neither near the bandwidth limit; other formats and depths *(unmeasured)*;
   Vulkan's V phase went 250 -> 590 GB/s from wider loads.
 - B4 Native PTQ1_0 decodes 48.4-48.9 against 55.9 repacked although it reads 7% fewer bytes (`:94`): the trit decoder's
   arithmetic and uneven split over four threads. The repack is the default, so this only matters if the native layout
   is wanted (the fork's 58.8 on this file is reached by neither). Upper bound of the byte saving here is 7%, not the
   22% Vulkan sees (that is against a 2-bit repack).
+  Re-measured after the other changes (`bonsai-2-5-hip.md`, 'B1 follow-up 2 and B4'): repacked 57.0-57.2, native 47.9
+  tok/s, pp512 1,358-1,382 against 716-719 (native has no int8 prompt path). Closed, not built: a native decode kernel as fast as the
+  repack's would gain 4-5% of decode and needs a new prompt kernel too.
 - B5 Prefill int8 kernel ~88 of ~390 TOPS, delta rule 70 ms, host time 65 ms of a prefill (compute side, not
   bandwidth).
 
@@ -56,7 +59,7 @@ Model files for Bonsai runs: `/var/lib/strata/Strata-data/models/bonsai25/` (PQ2
 
 ### HIP, other MoE and new architectures
 - qwen2moe, mixtral, deepseek2, gpt-oss: **no GB/s measured anywhere** (files absent); qwen3moe is measured below (its
-  expert matvecs had been called launch-bound, 8 us average, `0019:813`); real-model numbers for the 8-layer synthetic are open (`0021:278`).
+  expert matvecs had been called launch-bound, 8 us average, `0019:813`); the stage-1 table's cost on the real Qwen3-30B file was measured (-0.03% decode, inside the noise; ADR 0021, 'Real file').
   deepseek4/41 offload: ~114 host round trips per token, slower than the CPU (`S24:68`).
 - **Measured for qwen3moe** (Qwen3-30B-A3B Q4_K_M re-downloaded to `/data/rusty-strata-models/qwen3moe-30b/`,
   `strata bench --device hip --vram-budget-mib 12000`: 32 of 48 layers on the card, decode 27-31 tok/s, the CPU's 16
