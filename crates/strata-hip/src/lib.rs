@@ -3653,6 +3653,67 @@ impl Hip {
         })
     }
 
+    /// [`Self::mmvq_pre`] for three Ternary Bonsai matrices (Q2_0 or PQ2_0) of one kind and input width on one quantised row, in one
+    /// launch: each output equals its own `mmvq_pre`, bit for bit (the q, k and v projections of an attention layer).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a short buffer or a kind other than Q2_0 and PQ2_0; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmvq_triple_pre(
+        &self,
+        kind: GgmlType,
+        ws: [&Buffer; 3],
+        xq: &Buffer,
+        ys: [&Buffer; 3],
+        n_in: usize,
+        rows: [usize; 3],
+    ) -> Result<(), HipError> {
+        if !matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0) {
+            return Err(HipError::Invalid(format!(
+                "mmvq_triple_pre: {kind:?} has no triple launch"
+            )));
+        }
+        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
+        for i in 0..3 {
+            let need = row
+                .checked_mul(rows[i])
+                .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
+            if ws[i].bytes < need || !crate::f32_fits(0, rows[i], ys[i].bytes) {
+                return Err(HipError::Invalid(format!(
+                    "mmvq_triple_pre: a buffer is too small for {} rows",
+                    rows[i]
+                )));
+            }
+        }
+        if xq.bytes < Self::q8_1_bytes(n_in, 1) {
+            return Err(HipError::Invalid(
+                "mmvq_triple_pre: the quantised row is too short".into(),
+            ));
+        }
+        let cint =
+            |v: usize, what: &str| i32::try_from(v).map_err(|_| HipError::Invalid(what.to_owned()));
+        self.fast_launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the checks above prove the weights, the quantised row and the outputs hold the shapes.
+        check("native mmvq triple pre", unsafe {
+            ffi::strata_hip_mmvq_triple_pre(
+                i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?,
+                ws[0].ptr,
+                ws[1].ptr,
+                ws[2].ptr,
+                xq.ptr,
+                ys[0].ptr.cast::<f32>(),
+                ys[1].ptr.cast::<f32>(),
+                ys[2].ptr.cast::<f32>(),
+                cint(n_in, "n_in")?,
+                cint(rows[0], "rows 1")?,
+                cint(rows[1], "rows 2")?,
+                cint(rows[2], "rows 3")?,
+                self.stream,
+            )
+        })
+    }
+
     /// One-column native matvec on an activation already quantised by [`Self::quantize_q8_1_native`]: the result equals
     /// `mmvq_at` with `ncols = 1` on the same row.
     ///
@@ -5983,6 +6044,80 @@ mod tests {
                     );
                     assert!(single.iter().any(|&v| v != 0), "{kind:?} all zero");
                     assert_eq!(single, pair, "{kind:?} n_in {n_in} rows {n_out}+{n_out2}");
+                }
+            }
+        }
+    }
+
+    // covers S17-R009
+    #[test]
+    fn a_ternary_bonsai_triple_on_one_row_equals_three_single_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        let mut seed = 777u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as u8
+        };
+        // q (with its gate), k and v of an attention layer, and shapes whose rows do not divide the rows per workgroup (the call then runs
+        // the three matrices singly)
+        for &(kind, group, bytes) in &[
+            (GgmlType::Pq2_0, 128usize, 34usize),
+            (GgmlType::Q2_0, 64, 18),
+        ] {
+            for &(n_in, rows) in &[
+                (5120usize, [12288usize, 1024, 1024]),
+                (2560, [640, 96, 160]),
+                (1024, [64, 64, 64]),
+                (1280, [67, 67, 67]),
+                (1280, [66, 11, 8]),
+            ] {
+                let mk_w = |next: &mut dyn FnMut() -> u8, rows: usize| -> Vec<u8> {
+                    let blocks = n_in / group * rows;
+                    let mut w = Vec::with_capacity(blocks * bytes);
+                    for _ in 0..blocks {
+                        let d = (u16::from(next() & 0x3b) << 8) | u16::from(next());
+                        w.extend_from_slice(&d.to_le_bytes());
+                        for _ in 0..bytes - 2 {
+                            w.push(next());
+                        }
+                    }
+                    w
+                };
+                let ws: Vec<Vec<u8>> = rows.iter().map(|&r| mk_w(&mut next, r)).collect();
+                let bufs: Vec<Buffer> = ws.iter().map(|w| hip.buffer(w).unwrap()).collect();
+                let x: Vec<f32> = (0..n_in)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+                    .collect();
+                let xb = f32_buffer_of(&hip, &x).unwrap();
+                let q = hip.alloc(Hip::q8_1_bytes(n_in, 1)).unwrap();
+                hip.quantize_q8_1_native(&xb, &q, n_in).unwrap();
+                let mk = |n: usize| f32_buffer(&hip, n).unwrap();
+                let singles: Vec<Buffer> = rows.iter().map(|&r| mk(r)).collect();
+                let triples: Vec<Buffer> = rows.iter().map(|&r| mk(r)).collect();
+                for i in 0..3 {
+                    hip.mmvq_pre(kind, &bufs[i], 0, &q, &singles[i], n_in, rows[i])
+                        .unwrap();
+                }
+                hip.mmvq_triple_pre(
+                    kind,
+                    [&bufs[0], &bufs[1], &bufs[2]],
+                    &q,
+                    [&triples[0], &triples[1], &triples[2]],
+                    n_in,
+                    rows,
+                )
+                .unwrap();
+                hip.sync().unwrap();
+                for i in 0..3 {
+                    let (single, triple) = (
+                        hip.download(&singles[i], rows[i] * 4).unwrap(),
+                        hip.download(&triples[i], rows[i] * 4).unwrap(),
+                    );
+                    assert!(single.iter().any(|&v| v != 0), "{kind:?} all zero");
+                    assert_eq!(
+                        single, triple,
+                        "{kind:?} n_in {n_in} rows {rows:?} matrix {i}"
+                    );
                 }
             }
         }

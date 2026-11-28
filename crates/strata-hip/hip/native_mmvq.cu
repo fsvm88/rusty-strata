@@ -1417,21 +1417,14 @@ static bool s26_tsum_on() {
 
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
 // input in one launch; each output's code is the single matrix's)
-template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
-__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
-__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
-                                         const Q81Block* STRATA_PDL_RESTRICT x,
-                                         float* STRATA_PDL_RESTRICT y, int n_in, int n_out,
-                                         const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr, int n_out2 = 0) {
+// The work of one workgroup of the multi-column kernel on matrix block `bxi` of `w`: shared by the single, pair and triple kernels below, so a
+// matrix gives the same bits whichever kernel launched it.
+template<typename F, int NCOLS, int NW, int ROWS, bool TS>
+__device__ __forceinline__ void native_mmvq_multi_body(const typename F::Block* __restrict__ w,
+                                                       const Q81Block* STRATA_PDL_RESTRICT x,
+                                                       float* STRATA_PDL_RESTRICT y, int n_in, int n_out, int bxi) {
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    int bxi = int(blockIdx.x);
-    if constexpr (PAIR) {
-        if (bxi >= n_out / ROWS) {
-            bxi -= n_out / ROWS; w = w2; y = y2;
-            if (n_out2 > 0) n_out = n_out2;   // the second matrix may have its own row count (a multiple of ROWS)
-        }
-    }
     const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
@@ -1513,6 +1506,41 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
             tmp[j][i] = warp_sum(tmp[j][i]);
             if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
         }
+    }
+}
+
+template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
+                                         const Q81Block* STRATA_PDL_RESTRICT x,
+                                         float* STRATA_PDL_RESTRICT y, int n_in, int n_out,
+                                         const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr, int n_out2 = 0) {
+    int bxi = int(blockIdx.x);
+    if constexpr (PAIR) {
+        if (bxi >= n_out / ROWS) {
+            bxi -= n_out / ROWS; w = w2; y = y2;
+            if (n_out2 > 0) n_out = n_out2;   // the second matrix may have its own row count (a multiple of ROWS)
+        }
+    }
+    native_mmvq_multi_body<F, NCOLS, NW, ROWS, TS>(w, x, y, n_in, n_out, bxi);
+}
+
+// Three matrices of one input width on one quantised row in one launch (the q, k and v projections of an attention layer): the grid is
+// the three matrices' row blocks one after the other; each output is its single launch's, bit for bit (the same body).
+template<typename F, int NW, int ROWS>
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_triple_kernel(const typename F::Block* __restrict__ w1, const Q81Block* STRATA_PDL_RESTRICT x,
+                                          float* STRATA_PDL_RESTRICT y1, int n_in, int n1,
+                                          const typename F::Block* __restrict__ w2, float* __restrict__ y2, int n2,
+                                          const typename F::Block* __restrict__ w3, float* __restrict__ y3, int n3) {
+    int bxi = int(blockIdx.x);
+    const int b1 = n1 / ROWS, b2 = n2 / ROWS;
+    if (bxi < b1) {
+        native_mmvq_multi_body<F, 1, NW, ROWS, false>(w1, x, y1, n_in, n1, bxi);
+    } else if (bxi < b1 + b2) {
+        native_mmvq_multi_body<F, 1, NW, ROWS, false>(w2, x, y2, n_in, n2, bxi - b1);
+    } else {
+        native_mmvq_multi_body<F, 1, NW, ROWS, false>(w3, x, y3, n_in, n3, bxi - b1 - b2);
     }
 }
 
@@ -1617,6 +1645,41 @@ static bool launch_tuned1_pair(const void* w1, const void* w2, const void* x_q8_
         case 204: return launch_cfg1_pair<F, 2, 4>(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out2, s);
         case 402: return launch_cfg1_pair<F, 4, 2>(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out2, s);
         default: return launch_cfg1_pair<F, 1, 2>(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out2, s);
+    }
+}
+
+// Three matrices of one input width in one launch, in the configuration the one-column launch picks (see `launch_cfg1_pair`).
+template<typename F, int NW, int ROWS>
+static bool launch_cfg1_triple(const void* w1, const void* w2, const void* w3, const void* x_q8_1, float* y1, float* y2, float* y3,
+                               int n_in, int n1, int n2, int n3, cudaStream_t s) {
+    if (n1 <= 0 || n2 <= 0 || n3 <= 0 || n1 % ROWS != 0 || n2 % ROWS != 0 || n3 % ROWS != 0) return false;
+    const auto* a = static_cast<const typename F::Block*>(w1);
+    const auto* b = static_cast<const typename F::Block*>(w2);
+    const auto* c = static_cast<const typename F::Block*>(w3);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const unsigned blocks = unsigned(n1 / ROWS) + unsigned(n2 / ROWS) + unsigned(n3 / ROWS);
+    launch_pdl(native_mmvq_triple_kernel<F, NW, ROWS>, dim3(blocks), dim3(WARP, NW), 0, s, a, x, y1, n_in, n1, b, y2, n2, c, y3, n3);
+    return true;
+}
+
+template<typename F, int DEFAULT_CFG>
+static bool launch_tuned1_triple(const void* w1, const void* w2, const void* w3, const void* x_q8_1, float* y1, float* y2, float* y3,
+                                 int n_in, int n1, int n2, int n3, cudaStream_t s) {
+    static const int cfg = [] {
+        const char* v = std::getenv("STRATA_MMVQ1");
+        int nw = 0, rows = 0;
+        if (v != nullptr && std::sscanf(v, "%d,%d", &nw, &rows) == 2) return nw * 100 + rows;
+        return DEFAULT_CFG;
+    }();
+    switch (cfg) {
+        case 102: return launch_cfg1_triple<F, 1, 2>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
+        case 104: return launch_cfg1_triple<F, 1, 4>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
+        case 108: return launch_cfg1_triple<F, 1, 8>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
+        case 101: return launch_cfg1_triple<F, 1, 1>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
+        case 202: return launch_cfg1_triple<F, 2, 2>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
+        case 204: return launch_cfg1_triple<F, 2, 4>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
+        case 402: return launch_cfg1_triple<F, 4, 2>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
+        default: return launch_cfg1_triple<F, 1, 2>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s);
     }
 }
 
@@ -2993,6 +3056,33 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         default: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s); break;
     }
     launch_check();
+    return true;
+}
+
+bool native_mmvq_triple(int ggml_type, const void* w1, const void* w2, const void* w3, const void* x_q8_1, float* y1, float* y2,
+                        float* y3, int n_in, int n1, int n2, int n3, void* stream) {
+    if (ggml_type != 42 && ggml_type != 142) return false;   // the Ternary Bonsai decode (Q2_0, PQ2_0) only
+    if (n1 <= 0 || n2 <= 0 || n3 <= 0 || n_in <= 0 || !w1 || !w2 || !w3 || !x_q8_1 || !y1 || !y2 || !y3 || !stream) return false;
+    static const bool q20_multi1 = [] {
+        const char* v = std::getenv("STRATA_Q20_MULTI1");
+        return v == nullptr || v[0] != '0';
+    }();
+    const auto s1 = static_cast<cudaStream_t>(stream);
+    bool ok = false;
+    if (ggml_type == 142) {
+        if (n_in % PQ20Traits::DIV != 0) return false;
+        ok = launch_tuned1_triple<PQ20Traits, PQ20Traits::TUNED1>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s1);
+    } else {
+        if (n_in % Q20Traits::DIV != 0) return false;
+        if (q20_multi1) ok = launch_tuned1_triple<Q20Traits, 202>(w1, w2, w3, x_q8_1, y1, y2, y3, n_in, n1, n2, n3, s1);
+    }
+    if (ok) {
+        launch_check();
+    } else {
+        native_mmvq(ggml_type, w1, x_q8_1, y1, n_in, n1, 1, stream);
+        native_mmvq(ggml_type, w2, x_q8_1, y2, n_in, n2, 1, stream);
+        native_mmvq(ggml_type, w3, x_q8_1, y3, n_in, n3, 1, stream);
+    }
     return true;
 }
 

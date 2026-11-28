@@ -188,6 +188,14 @@ impl Hip {
         *ON.get_or_init(|| std::env::var_os("STRATA_BONSAI_PAIR").is_none_or(|v| v != "0"))
     }
 
+    /// Whether a one-row Ternary Bonsai decode launches the q, k and v projections of an attention layer as one triple kernel
+    /// (default yes, and only with the pair launches on; `STRATA_BONSAI_TRIPLE=0` launches q and then the k+v pair).
+    #[must_use]
+    pub(crate) fn triple_launch_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("STRATA_BONSAI_TRIPLE").is_none_or(|v| v != "0"))
+    }
+
     /// Whether verify windows of 2 to 8 rows use one activation scale per 128 values too (default no; `STRATA_MMQ128_WINDOWS=1`
     /// turns it on: about 3-4% more MTP chat throughput, but the window then rounds its activations differently from the one-row
     /// decode, so the text can leave plain decoding's a few hundred tokens earlier than with Q8_1 windows).

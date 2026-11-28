@@ -2152,13 +2152,18 @@ impl HipQwen35<'_> {
             let qe = lane.map(|l| &l.qe);
             match &layer.mixer {
                 Mixer35::Attn(a) => {
-                    mv(&a.q, qe, &c.qfull)?;
                     match qe {
-                        // k and v on the lane: one launch for a decode row
-                        Some(q) => {
-                            a.k.matvec_pre_pair(&a.v, hip, q, (&c.kraw, &c.vraw), n, q128)?
-                        }
+                        // q, k and v on the lane: one launch for a decode row
+                        Some(q) => a.q.matvec_pre_triple(
+                            (&a.k, &a.v),
+                            hip,
+                            q,
+                            (&c.qfull, &c.kraw, &c.vraw),
+                            n,
+                            q128,
+                        )?,
                         None => {
+                            mv(&a.q, qe, &c.qfull)?;
                             mv(&a.k, qe, &c.kraw)?;
                             mv(&a.v, qe, &c.vraw)?;
                         }

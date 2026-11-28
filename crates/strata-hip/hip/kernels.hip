@@ -5965,6 +5965,23 @@ int strata_hip_mmvq_pair_pre(int ty, const void* w1, const void* w2, const void*
     return int(hipGetLastError());
 }
 
+// Three Ternary Bonsai matrices (Q2_0, PQ2_0) of one input width on one quantised row in one launch (q, k and v): each output equals
+// `strata_hip_mmvq_pre` on its own matrix, bit for bit.
+int strata_hip_mmvq_triple_pre(int ty, const void* w1, const void* w2, const void* w3, const void* xq, float* y1, float* y2, float* y3,
+                               int n_in, int n1, int n2, int n3, void* stream) {
+    STRATA_REQUIRE(w1 != nullptr && w2 != nullptr && w3 != nullptr && xq != nullptr && y1 != nullptr && y2 != nullptr && y3 != nullptr &&
+                       stream != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n1) && val::positive(n2) && val::positive(n3), val::kPositive);
+    try {
+        if (!strata::kernels::native_mmvq_triple(ty, w1, w2, w3, xq, y1, y2, y3, n_in, n1, n2, n3, reinterpret_cast<hipStream_t>(stream))) {
+            return val::kKind;
+        }
+    } catch (...) {
+        return int(hipErrorInvalidValue);
+    }
+    return int(hipGetLastError());
+}
+
 int strata_hip_mmvq_f32(int ty, const void* weights, const float* x, void* scratch, float* y, int n_in, int n_out,
                         int ncols, void* stream) {
     STRATA_REQUIRE(weights != nullptr && x != nullptr && scratch != nullptr && y != nullptr, val::kNull);

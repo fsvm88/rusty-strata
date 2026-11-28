@@ -166,6 +166,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 /// decline (they run the two matrices singly where the pair cannot be launched).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int n_out2, int ncols, void* stream);
+// Three matrices on one quantised row in one launch (the Ternary Bonsai decode, Q2_0 or PQ2_0: q, k and v of an attention layer): each
+// output is that matrix's own one-column result, bit for bit. False for another type (nothing launched).
+bool native_mmvq_triple(int ggml_type, const void* w1, const void* w2, const void* w3, const void* x_q8_1, float* y1, float* y2,
+                        float* y3, int n_in, int n1, int n2, int n3, void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]

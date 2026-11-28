@@ -1345,6 +1345,48 @@ impl Mat {
         other.matvec_pre(hip, xq, y_other, ncols, q128)
     }
 
+    /// [`Self::matvec_pre`] of `self`, `b` and `c` into `y`, `yb` and `yc`, all on the same quantised input. One decode row of three Ternary
+    /// Bonsai matrices (Q2_0 or PQ2_0) of one kind and input width runs as one launch (each output is its single launch's, bit for bit);
+    /// anything else is the pair launch of `b` and `c` after `self`, or single calls. Used for q, k and v.
+    ///
+    /// # Errors
+    /// As [`Self::matvec_pre`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_pre_triple(
+        &self,
+        (b, c): (&Mat, &Mat),
+        hip: &Hip,
+        xq: &Buffer,
+        (y, yb, yc): (&Buffer, &Buffer, &Buffer),
+        ncols: usize,
+        q128: bool,
+    ) -> Result<(), HipError> {
+        let tripleable = ncols == 1
+            && !q128
+            && matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Q2_0)
+            && self.kind == b.kind
+            && self.kind == c.kind
+            && self.cols == b.cols
+            && self.cols == c.cols
+            && self.has_plain()
+            && b.has_plain()
+            && c.has_plain()
+            && Hip::pair_launch_enabled()
+            && Hip::triple_launch_enabled();
+        if tripleable {
+            return hip.mmvq_triple_pre(
+                self.kind,
+                [&self.buf, &b.buf, &c.buf],
+                xq,
+                [y, yb, yc],
+                self.cols,
+                [self.rows, b.rows, c.rows],
+            );
+        }
+        self.matvec_pre(hip, xq, y, ncols, q128)?;
+        b.matvec_pre_pair(c, hip, xq, (yb, yc), ncols, q128)
+    }
+
     /// Whether the matrix is a plain device matrix the native Q8_1 kernels run ([`Self::matvec_pre`] takes it).
     pub(crate) fn has_plain(&self) -> bool {
         self.table.is_none()

@@ -70,6 +70,21 @@ unsafe extern "C" {
         n_out2: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_mmvq_triple_pre(
+        ty: c_int,
+        w1: *const c_void,
+        w2: *const c_void,
+        w3: *const c_void,
+        xq: *const c_void,
+        y1: *mut f32,
+        y2: *mut f32,
+        y3: *mut f32,
+        n_in: c_int,
+        n1: c_int,
+        n2: c_int,
+        n3: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_silu_scale_q81(
         x: *mut f32,
         n: c_int,

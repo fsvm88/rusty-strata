@@ -109,6 +109,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to launch the dense FFN's gate and up projections of a one-row Ternary Bonsai decode (Q2_0 or PQ2_0 weights, HIP engine) as two kernels instead of one; each output is the same either way, bit for bit (ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_BONSAI_TRIPLE",
+        default: "unset: q, k and v of an attention layer run as one launch in a Ternary Bonsai decode row",
+        doc: "Set to 0 to launch the q projection of an attention layer in a one-row Ternary Bonsai decode (Q2_0 or PQ2_0 weights, HIP engine) as its own kernel and k+v as a pair, instead of all three as one; each output is the same either way, bit for bit. Needs the pair launches (`STRATA_BONSAI_PAIR`) on.",
+    },
+    EnvVar {
         name: "STRATA_ATTN_DEC_KCOOP",
         default: "unset (1): the decode attention kernel of a folded Ternary Bonsai file reads an f16 cache's keys with one lane group per cell",
         doc: "0 keeps the one-thread-per-cell key phase of the single-token decode attention kernel for every cache format; 1 (the default) lets a group of lanes read one cell's row contiguously for an f16 cache (32k depth: 40.0 -> 41.8 tok/s); 2 does so for int8 and q4_0 caches too, which measured slower (q8_0 43.4 -> 41.3, q4_0 46.0 -> 34.4 tok/s).",
