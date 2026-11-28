@@ -7,7 +7,7 @@
 //! the equality of two runs.
 //!
 //! ```text
-//! STRATA_REAL_QWEN2MOE=/data/rusty-strata-models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \
+//! STRATA_REAL_QWEN2MOE=/var/lib/strata/Strata-data/models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \
 //!   cargo test --release -p strata-engine --test long_context_real -- --ignored --nocapture
 //! ```
 //! `STRATA_REAL_QWEN3MOE`, `STRATA_REAL_MIXTRAL`, `STRATA_REAL_QWEN35` (Qwen3.6) and `STRATA_REAL_QWEN4EXP` (the first shard of the

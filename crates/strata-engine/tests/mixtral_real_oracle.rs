@@ -5,9 +5,9 @@
 //! `Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf`, which is also the first real file that exercises the **Q2_K** weight type:
 //!
 //! ```text
-//! "$SCRATCH/oracle/oracle_qwen3moe" /data/rusty-strata-models/Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf \
+//! "$SCRATCH/oracle/oracle_qwen3moe" /var/lib/strata/Strata-data/models/Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf \
 //!     760 6511 314 9338 369 > "$SCRATCH/mixtral_real.logits"
-//! STRATA_REAL_MIXTRAL=/data/rusty-strata-models/Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf \
+//! STRATA_REAL_MIXTRAL=/var/lib/strata/Strata-data/models/Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf \
 //!     STRATA_LLAMA_LOGITS="$SCRATCH/mixtral_real.logits" \
 //!     cargo test --release -p strata-engine --test mixtral_real_oracle -- --ignored --nocapture
 //! ```

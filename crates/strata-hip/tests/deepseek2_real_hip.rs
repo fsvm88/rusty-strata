@@ -4,7 +4,7 @@
 //! 12288), the rest and the head run on the CPU engine. Every logit is compared bit for bit with the CPU engine's.
 //!
 //! ```text
-//! STRATA_REAL_DEEPSEEK2=/data/rusty-strata-models/dsv2-lite/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf \
+//! STRATA_REAL_DEEPSEEK2=/var/lib/strata/Strata-data/models/dsv2-lite/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf \
 //!     cargo test --release -p strata-hip --test deepseek2_real_hip -- --ignored --nocapture --exact \
 //!     the_real_deepseek2_file_runs_on_the_hip_device_bit_for_bit
 //! ```

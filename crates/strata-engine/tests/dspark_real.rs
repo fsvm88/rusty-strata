@@ -2,8 +2,8 @@
 //! block from synthetic taps: it checks the loader on the real tensors and that the block forward is finite and fast enough to use.
 //!
 //! ```text
-//! STRATA_REAL_DSV4=/data/rusty-strata-models/dsv4-flash/UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf \
-//! STRATA_REAL_DSPARK=/data/rusty-strata-models/dspark/DeepSeek-V4-Flash-0731-DSpark-Q2K-Q4K.gguf \
+//! STRATA_REAL_DSV4=/var/lib/strata/Strata-data/models/dsv4-flash/UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf \
+//! STRATA_REAL_DSPARK=/var/lib/strata/Strata-data/models/dspark/DeepSeek-V4-Flash-0731-DSpark-Q2K-Q4K.gguf \
 //!     cargo test --release -p strata-engine --test dspark_real -- --ignored --nocapture
 //! ```
 #![allow(missing_docs)]

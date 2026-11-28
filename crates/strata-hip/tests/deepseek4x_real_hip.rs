@@ -5,7 +5,7 @@
 //! every logit must be bit-identical and the device must have computed products. Run one file at a time:
 //!
 //! ```text
-//! STRATA_REAL_DEEPSEEK4X=/data/rusty-strata-models/dsv4-flash/UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf \
+//! STRATA_REAL_DEEPSEEK4X=/var/lib/strata/Strata-data/models/dsv4-flash/UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf \
 //!     STRATA_HIP_BUDGET_MIB=11000 cargo test --release -p strata-hip --test deepseek4x_real_hip -- --ignored --nocapture --exact \
 //!     a_real_deepseek4_or_41_file_runs_its_first_layers_on_the_device_bit_for_bit
 //! ```

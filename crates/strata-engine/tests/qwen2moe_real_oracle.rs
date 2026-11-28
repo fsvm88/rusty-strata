@@ -6,9 +6,9 @@
 //! Q2_K/Q3_K/IQ4_NL/Q6_K/F32 mix, so it only loaded once type 11 was supported):
 //!
 //! ```text
-//! "$SCRATCH/oracle/oracle_qwen3moe" /data/rusty-strata-models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \
+//! "$SCRATCH/oracle/oracle_qwen3moe" /var/lib/strata/Strata-data/models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \
 //!     760 6511 314 9338 369 > "$SCRATCH/qwen2moe_real.logits"
-//! STRATA_REAL_QWEN2MOE=/data/rusty-strata-models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \
+//! STRATA_REAL_QWEN2MOE=/var/lib/strata/Strata-data/models/Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf \
 //!     STRATA_LLAMA_LOGITS="$SCRATCH/qwen2moe_real.logits" \
 //!     cargo test --release -p strata-engine --test qwen2moe_real_oracle -- --ignored --nocapture
 //! ```

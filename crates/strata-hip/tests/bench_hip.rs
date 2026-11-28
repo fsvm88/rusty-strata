@@ -1,7 +1,7 @@
 //! Wall-clock timing of the HIP backend on the real Qwen3-30B-A3B Q4_K_M file against the CPU engine (hand-run; ignored).
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_HIP_BUDGET_MIB=5500 \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_HIP_BUDGET_MIB=5500 \
 //!     cargo test --release -p strata-hip --test bench_hip -- --ignored --nocapture
 //! ```
 //! A measurement, not an assertion: it prints ms/token for the CPU engine and for the HIP split at the budget, over a

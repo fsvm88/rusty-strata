@@ -18,7 +18,7 @@
 //! against the cap at every checkpoint (`STRATA_REAL_VRAM_CAP_BYTES`, default 12.3 GB; the other processes count too).
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_REAL_EXPERT_MIB=7168 \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_REAL_EXPERT_MIB=7168 \
 //!     cargo test --release -p strata-hip --test expert_place_real -- --ignored --nocapture
 //! ```
 //! `STRATA_REAL_PROFILE` sets where the learned profile is written (default: the test target's temp dir).

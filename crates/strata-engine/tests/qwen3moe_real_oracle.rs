@@ -6,9 +6,9 @@
 //! of the repo (tools/oracle/README.md, section 9):
 //!
 //! ```text
-//! "$SCRATCH/oracle/oracle_qwen3moe" /data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf \
+//! "$SCRATCH/oracle/oracle_qwen3moe" /var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf \
 //!     760 6511 314 9338 369 > "$SCRATCH/qwen3moe_real.logits" 2> "$SCRATCH/qwen3moe_real.log"
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf \
 //!     STRATA_LLAMA_LOGITS="$SCRATCH/qwen3moe_real.logits" \
 //!     cargo test --release -p strata-engine --test qwen3moe_real_oracle -- --ignored --nocapture
 //! ```

@@ -4,7 +4,7 @@
 //! rest runs on the CPU engine. Every logit is compared bit for bit with the CPU engine's.
 //!
 //! ```text
-//! STRATA_REAL_GPTOSS=/data/rusty-strata-models/gpt-oss-20b/gpt-oss-20b-MXFP4.gguf STRATA_HIP_BUDGET_MIB=11000 \
+//! STRATA_REAL_GPTOSS=/var/lib/strata/Strata-data/models/gpt-oss-20b/gpt-oss-20b-MXFP4.gguf STRATA_HIP_BUDGET_MIB=11000 \
 //!     cargo test --release -p strata-hip --test gptoss_real_hip -- --ignored --nocapture --exact \
 //!     the_real_gptoss_file_runs_on_the_hip_device_bit_for_bit
 //! ```

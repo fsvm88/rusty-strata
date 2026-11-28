@@ -3,7 +3,7 @@
 //! Run by hand, release, one at a time (the files are large) and diff the output across the change:
 //!
 //! ```text
-//! STRATA_GOLDEN_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf \
+//! STRATA_GOLDEN_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf \
 //!     cargo test --release -p strata-engine --test engine_golden qwen3moe -- --ignored --nocapture --exact
 //! ```
 //!

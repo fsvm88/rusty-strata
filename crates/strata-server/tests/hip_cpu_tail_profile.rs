@@ -7,7 +7,7 @@
 //! The per-token milliseconds of each phase are printed, with the wall-clock total.
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_REAL_CAP_MIB=6144 \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_REAL_CAP_MIB=6144 \
 //!     cargo test --release -p strata-server --features hip --test hip_cpu_tail_profile -- --ignored --nocapture
 //! ```
 //! `STRATA_REAL_LENGTHS` (comma-separated, default `64,256,512,1024,2048`) sets the context lengths;

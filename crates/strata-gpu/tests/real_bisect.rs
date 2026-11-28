@@ -18,7 +18,7 @@
 //!   device floats, with the location of every flip.
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf \
 //!   cargo test --release -p strata-gpu --test real_bisect -- --ignored --nocapture --test-threads=1 --exact <test name>
 //! ```
 mod common;

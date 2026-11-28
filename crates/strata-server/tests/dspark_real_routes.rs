@@ -5,7 +5,7 @@
 //! distinct experts per layer against the 6 a single token reads: the "bytes read per pass" amplification that the real-file timing of S25-R009 suggests.
 //!
 //! ```text
-//! STRATA_REAL_DSV4=/data/rusty-strata-models/dsv4-flash/UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf \
+//! STRATA_REAL_DSV4=/var/lib/strata/Strata-data/models/dsv4-flash/UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf \
 //!     cargo test --release -p strata-server --test dspark_real_routes -- --ignored --nocapture
 //! ```
 #![allow(missing_docs)]

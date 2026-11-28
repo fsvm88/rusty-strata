@@ -5,7 +5,7 @@
 //! top-1 must agree and the relative error must stay inside the file's own float-order sensitivity. Run with:
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf \
 //!     cargo test --release -p strata-hip --test qwen3moe_real_hip -- --ignored --nocapture
 //! ```
 #![allow(missing_docs)]

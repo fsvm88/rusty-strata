@@ -2,7 +2,7 @@
 //! release, one file at a time:
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf \
 //!     cargo test --release -p strata-engine --test slotfile_real -- --ignored --nocapture
 //! STRATA_REAL_QWEN4EXP=/var/lib/strata/Strata-data/models/swift-IQ2_XS/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf \
 //!     cargo test --release -p strata-engine --test slotfile_real -- --ignored --nocapture

@@ -8,7 +8,7 @@
 //! within a configuration, and every configuration must hash equal to the full cache (bit-identical is the claim).
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_HIP_BUDGET_MIB=5500 \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_HIP_BUDGET_MIB=5500 \
 //!     cargo test --release -p strata-hip --test kv_window_timing_hip -- --ignored --nocapture
 //! ```
 #![allow(missing_docs)]

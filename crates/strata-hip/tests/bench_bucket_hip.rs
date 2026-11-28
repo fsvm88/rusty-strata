@@ -5,7 +5,7 @@
 //! and decode repetitions and a hash of the last logits: the same hash from two runs means the same bits.
 //!
 //! ```text
-//! STRATA_REAL_QWEN3MOE=/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_HIP_EXPERT_MIB=2048 \
+//! STRATA_REAL_QWEN3MOE=/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf STRATA_HIP_EXPERT_MIB=2048 \
 //!     cargo test --release -p strata-hip --test bench_bucket_hip -- --ignored --nocapture
 //! ```
 #![allow(missing_docs)]

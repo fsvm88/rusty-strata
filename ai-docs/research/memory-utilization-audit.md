@@ -62,7 +62,7 @@ Model files for Bonsai runs: `/var/lib/strata/Strata-data/models/bonsai25/` (PQ2
 - qwen2moe, mixtral, deepseek2, gpt-oss: **no GB/s measured anywhere** (files absent); qwen3moe is measured below (its
   expert matvecs had been called launch-bound, 8 us average, `0019:813`); the stage-1 table's cost on the real Qwen3-30B file was measured (-0.03% decode, inside the noise; ADR 0021, 'Real file').
   deepseek4/41 offload: ~114 host round trips per token, slower than the CPU (`S24:68`).
-- **Measured for qwen3moe** (Qwen3-30B-A3B Q4_K_M re-downloaded to `/data/rusty-strata-models/qwen3moe-30b/`,
+- **Measured for qwen3moe** (Qwen3-30B-A3B Q4_K_M re-downloaded to `/data/rusty-strata-models/qwen3moe-30b/`, moved to `/var/lib/strata/Strata-data/models/qwen3moe-30b/` the same night,
   `strata bench --device hip --vram-budget-mib 12000`: 32 of 48 layers on the card, decode 27-31 tok/s, the CPU's 16
   layers are the larger share of a token; `rocprofv3 --kernel-trace`, 32 decode tokens; GB/s from the tensor shapes: 8
   experts of 768 x 2048 Q4_K = 7.08 MB per gate/up/down call, Q6_K down 10.3 MB, so **derived, not measured bytes**).

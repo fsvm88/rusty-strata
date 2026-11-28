@@ -164,7 +164,7 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 ## Unverified items (honest list)
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index. Ties need exactly equal f32 probabilities,
   which is rare with real router logits, but it is not checked against ggml.
-- **U2** Real `qwen3moe` GGUF files: one is on this machine (`/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf`,
+- **U2** Real `qwen3moe` GGUF files: one is on this machine (`/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf`,
   Q4_K_M). It loads and generates, its slot round trip is tested (`tests/slotfile_real.rs`), and **llama.cpp logits were
   taken on it** (`tests/qwen3moe_real_oracle.rs`, hand-run, recipe in `tools/oracle/README.md` section 9):
   five prompt tokens, every one of 151,936 logits compared, top-1 equal on all five, worst relative error 5.093e-2
@@ -202,7 +202,7 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
   1e-4 absolute of the committed llama.cpp output at all 9 positions; top-1 equal at every position. Met in the
   F32-KV, no-flash-attention configuration (U5). Coverage in the xtask report: 10 of 10 for S17b.
 - Real file: `tests/slotfile_real.rs::real_qwen3moe_session_survives_a_save_reload_restore` (ignored, release)
-  loads `/data/rusty-strata-models/Qwen3-30B-A3B-Q4_K_M.gguf`, reads 8 tokens, saves a 2,182,011-byte slot, drops and
+  loads `/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf`, reads 8 tokens, saves a 2,182,011-byte slot, drops and
   reloads the model, restores and gets the same continuation `[1196, 760, 3253, 1196]`; 5.9 s. Not run: llama.cpp logits
   or a quant check on this file (U2). No speed numbers (U6).
 
