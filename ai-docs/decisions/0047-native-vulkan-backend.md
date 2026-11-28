@@ -217,3 +217,19 @@ The "desktop lag under load not measured" item had no number because it needs a 
 
 (an idle card read p50 284 us in a 5 s run: the GPU's low-power state, not queueing). So the dedicated compute family keeps a graphics-queue submission under 2 ms even through a heavy prompt, and the same engine on the graphics family would hold a compositor frame for 14 ms per decoded token and 190-270 ms per prefill chunk, which is the stutter the opt-out reproduces. Not measured: a person's impression of the desktop (this is the queue part only; memory bandwidth and power contention are not in it), and other cards or drivers (RX 9070 XT, RADV).
 
+## Update (late): the desktop's frame rate under load, and a correction
+The queue-latency table above says a graphics-queue submission is not held up by an engine on the compute family. It does not say the desktop is unaffected, and measuring the desktop itself shows it is not. `glxgears` (Xwayland on the live COSMIC compositor, a display at about 287 Hz; frames per second in four consecutive 5 s windows, line-buffered), next to `strata serve --device vulkan` on the PTQ1_0 file (32k context, f16 cache) in another process:
+
+| engine | load | frames per second per window |
+|---|---|---|
+| none | idle (two runs) | 288, 286, 287, 288 / 288, 288, 288, 286 |
+| compute family (default) | 15.8k-token prefills back to back | 288, 286, 288, 288 |
+| compute family (default) | long decode, first run | 285, 191, 154, 154 |
+| compute family (default) | long decode, six more runs (windows 2-4) | 80-135, 63-99, 30-37 (default); 60-94, 22-123, 45-95 (`STRATA_VK_PRIORITY=low`, below) |
+| graphics family (`STRATA_VK_QUEUE=graphics`) | long decode | 124, 20, 24, 24 |
+| graphics family (`STRATA_VK_QUEUE=graphics`) | prefills | 36, 71, 39, 38 |
+
+So **prefill on the compute family costs the desktop nothing, decode costs it most of its frame rate (30-190 FPS against 287, a large run-to-run spread), and the graphics family is far worse** (20-70 FPS). The compositor is not queued behind our dispatches (p99 < 1 ms above); it loses frames because decode is memory-bandwidth-bound (about 650 GB/s of the card's 640 GB/s read ceiling): there is no free bandwidth or clock headroom for the desktop while it runs. At a 60 Hz display the worst windows (22-45 FPS) would still be visible stutter; at 144 Hz and up the typical window (60-150 FPS) is a visible drop.
+**Tried and negative:** a low global queue priority (`VK_KHR_global_priority`, `STRATA_VK_PRIORITY=low`, chained on the queue create info; RADV exposes it): three alternating pairs against the default, windows 2-4 averaged 75 FPS with the default and 76 FPS with `low`, so the loss is not a scheduling one; the code was reverted. Nothing cheap is left that does not slow decode itself (pacing the engine, a bandwidth cap); it is the user's choice whether decode throughput is worth a stuttering desktop while an answer streams (`--device cpu|hip` or a second GPU are the other ways out).
+**Vulkan re-measured after the day's changes** (`the_vulkan_engine_speed`, `the_deep_prefill_rate`, Q2_0 file, f16 cache): prefill 1,003 / 1,529 / 1,529 tok/s at 256 / 1,024 / 2,048 tokens, decode 61.6 tok/s, idle RSS 256 MB; at 21,000 tokens prefill 1,333 tok/s (15.8 s), decode 52.1 tok/s (f16) and 56.4 (q4): no regression against the figures above (the engine itself was not changed today; the server-side session changes S19-R118/R119 are outside these tests).
+
