@@ -1,10 +1,12 @@
-# Memory-utilisation audit of every path
+# Memory-utilisation audit of every path (updated)
 
 Goal (user): for all paths, find what does not use the memory system fully and research what to do about
-it. This is a **desk audit**: two Haiku read-through agents collected the figures below from the existing docs, and the
-Vulkan rows come from ADR 0047. **Nothing here was re-measured, and the Haiku citations were not re-checked line by
-line**; treat every row as "what the docs say" until a measurement pass confirms it. Items to measure are marked
-*(unmeasured)*.
+it. It started as a **desk audit**: two Haiku read-through agents collected the figures from the existing
+docs, the Vulkan rows come from ADR 0047, and the Haiku citations were not re-checked line by line; treat a row as "what the
+docs say" unless it carries a **Measured** note, which marks what was then measured here (host DRAM and PCIe,
+the Bonsai HIP kernels, the qwen3moe expert kernels) and corrected the desk figures. Items still to measure are marked
+*(unmeasured)*. Status of the work: see "Status of the Bonsai queue" and "Queue: everything else" at the end; the README
+"Current state" has the one-paragraph summary.
 
 ## Ceilings (as the docs state them; they disagree)
 
@@ -26,7 +28,7 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 
 ## Gaps by path
 
-### HIP, dense Bonsai (queued, see below)
+### HIP, dense Bonsai (worked, status at the end)
 - B1 Few-token int8 window kernel (MTP verify, 17408-row FFN): 67.7 us against 37 us ideal, ~55% of read bandwidth
   (345 GB/s of 591 in the isolated test). **Re-measured: not a memory problem.** Removing every global load
   leaves the time unchanged (87 -> 86 us); the kernel is instruction/latency-bound with a ~70 us floor, the same bytes
@@ -53,8 +55,8 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 - About 2 ms of device idle between kernels (`upstream-speed-gap.md:541`).
 
 ### HIP, other MoE and new architectures
-- qwen3moe, qwen2moe, mixtral, deepseek2, gpt-oss: **no GB/s measured anywhere**; qwen3moe expert matvecs are called
-  launch-bound (8 us average, `0019:813`); real-model numbers for the 8-layer synthetic are open (`0021:278`).
+- qwen2moe, mixtral, deepseek2, gpt-oss: **no GB/s measured anywhere** (files absent); qwen3moe is measured below (its
+  expert matvecs had been called launch-bound, 8 us average, `0019:813`); real-model numbers for the 8-layer synthetic are open (`0021:278`).
   deepseek4/41 offload: ~114 host round trips per token, slower than the CPU (`S24:68`).
 - **Measured for qwen3moe** (Qwen3-30B-A3B Q4_K_M re-downloaded to `/data/rusty-strata-models/qwen3moe-30b/`,
   `strata bench --device hip --vram-budget-mib 12000`: 32 of 48 layers on the card, decode 27-31 tok/s, the CPU's 16
@@ -70,6 +72,7 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
   tok/s, four alternating runs, inside the bench's noise, because a third of the layers run on the CPU). Other quant kinds
   and other expert widths are not measured (the narrow path is restricted to Q4_K/Q6_K); qwen2moe, mixtral, deepseek and
   gpt-oss files are still absent.
+
 ### CPU engine
 - Decode scales backwards with threads: Qwen3-30B Q4_K_M 13.5 tok/s on 8 threads, 10.3 on 32, 15.0 with CCD pinning
   (`decisions/0022:40-42`). With the measured ceiling (50 GB/s reached by 2 threads) this is DRAM contention, not a CCD
@@ -92,15 +95,15 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
   (220 vs 590 GB/s per phase); prefill GEMM ~80 of ~195 TFLOP/s; PTQ1_0 through the server and the HIP-style K phase
   not measured.
 
-## Queue: Bonsai on HIP (started, in this order)
+## Queue: Bonsai on HIP (started, in this order; the statuses below are the results)
 
 1. **B1 window kernel** (started): found to be instruction-bound, decode shuffle made cheaper (-8%, bit-exact);
    next is the per-step instruction count (scaling epilogue, activation staging), see `bonsai-2-5-hip.md`.
-2. **B2 decode gaps and fusions** (started): rocprof shows 933 launches and 3.9 ms (19%) idle per token; the
-   gate+up pair launch took +1.8%; next merges (qkv+z with different row counts, alpha/beta, quantise kernels), see
-   `bonsai-2-5-hip.md` last section.
+2. **B2 decode gaps and fusions** (done): rocprof showed 933 launches and 3.9 ms (19%) idle per token; the pair
+   launches (gate+up, qkv+z, k+v, alpha+beta) took plain decode 55.1 -> 57.3 tok/s; open: the q+k+v three-way launch and
+   the quantise launches, see `bonsai-2-5-hip.md`.
 3. **B3 decode attention K/V phases** (started): measured 141-283 GB/s at 32k (q4_0 268 us per call); coalesced K phase helps f16 only (+4.7%, default for f16); the V phase with 8 dims per thread gave q4_0 +6%, q8_0 +9% (32k); the removal study puts K at 57 us and V at 76 us of 157 (q4_0, 16k). Query from global memory in the per-cell K phase: +0.7% q4_0, +1.2% q8_0 (LDS not the limiter). Open: DPP reductions, the K loads/dequant.
-4. **B4 native PTQ1_0**: last; only a 7% byte saving at stake.
+4. **B4 native PTQ1_0**: closed (only a 7% byte saving at stake; ceiling about +4-5%).
 
 Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 
@@ -114,5 +117,10 @@ Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 
 ## Queue: everything else (later)
 
-MoE per-kernel GB/s tables for the other families (mixtral, deepseek, gpt-oss: files absent); CPU ceiling + thread/CCD sweep
-and CCD-pinned pools; Vulkan ADR 0047 queue; wgpu only if revisited; doc fixes for the inconsistencies named above.
+- Done: the CPU DRAM ceiling and thread sweep (50 GB/s, two threads reach it); the doc fixes for the DDR5 / PCIe 5.0
+  statements and the stale qwen4exp lever; the qwen3moe expert-kernel table and the narrow-row fix; the Vulkan packed V phase.
+- Still open: MoE per-kernel GB/s tables for mixtral, deepseek, gpt-oss and qwen2moe (files absent; the user stopped a
+  gpt-oss-20b download, so fetch only on request); CCD-pinned CPU thread pools (the sweep says threads beyond two add no
+  bandwidth, so the open question is kernel compute per thread, not placement); the Vulkan q4 K phase (instruction-bound,
+  needs matrix cores or a lane-per-cell rewrite); wgpu only if revisited; the Bonsai ideas listed in the status above; the
+  CPU half of the Qwen3-30B-A3B token (about 55% of the DRAM ceiling).
