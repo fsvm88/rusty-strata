@@ -42,6 +42,7 @@ Model files for Bonsai runs: `/var/lib/strata/Strata-data/models/bonsai25/` (PQ2
   arithmetic and uneven split over four threads. The repack is the default, so this only matters if the native layout
   is wanted (the fork's 58.8 on this file is reached by neither). Upper bound of the byte saving here is 7%, not the
   22% Vulkan sees (that is against a 2-bit repack).
+  Measured at depth and through the server (`bonsai-2-5-hip.md`, last section).
   Re-measured after the other changes (`bonsai-2-5-hip.md`, 'B1 follow-up 2 and B4'): repacked 57.0-57.2, native 47.9
   tok/s, pp512 1,358-1,382 against 716-719 (native has no int8 prompt path). Closed, not built: a native decode kernel as fast as the
   repack's would gain 4-5% of decode and needs a new prompt kernel too.
