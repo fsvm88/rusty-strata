@@ -91,7 +91,7 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 2. **B2 decode gaps and fusions** (started): rocprof shows 933 launches and 3.9 ms (19%) idle per token; the
    gate+up pair launch took +1.8%; next merges (qkv+z with different row counts, alpha/beta, quantise kernels), see
    `bonsai-2-5-hip.md` last section.
-3. **B3 decode attention K/V phases** (started): measured 141-283 GB/s at 32k (q4_0 268 us per call); coalesced K phase helps f16 only (+4.7%, default for f16); the V phase with 8 dims per thread gave q4_0 +6%, q8_0 +9% (32k); the removal study puts K at 57 us and V at 76 us of 157 (q4_0, 16k). Open: register query, DPP reductions.
+3. **B3 decode attention K/V phases** (started): measured 141-283 GB/s at 32k (q4_0 268 us per call); coalesced K phase helps f16 only (+4.7%, default for f16); the V phase with 8 dims per thread gave q4_0 +6%, q8_0 +9% (32k); the removal study puts K at 57 us and V at 76 us of 157 (q4_0, 16k). Query from global memory in the per-cell K phase: +0.7% q4_0, +1.2% q8_0 (LDS not the limiter). Open: DPP reductions, the K loads/dequant.
 4. **B4 native PTQ1_0**: last; only a 7% byte saving at stake.
 
 Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
@@ -99,7 +99,7 @@ Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 ### Status of the Bonsai queue (end of the first pass)
 - **B1** window kernel: instruction/latency-bound, not memory-bound (all global loads removed: no change); cheaper decode -8% kernel (+3.0% pp512, +3.7% MTP bench). Epilogue, two-step staging: no gain (reverted). Floor of ~66 us unexplained.
 - **B2** decode launches: gate+up, qkv+z, k+v and alpha+beta pair launches, plain decode 55.1 -> 57.3 tok/s (+4.0%). Open: q with k+v (three-way), the 257 quantise launches per token.
-- **B3** decode attention at 32k: f16 coalesced K phase (+4.7% f16), V phase 8 dims per thread (q4_0 +6%, q8_0 +9%); K and V still at 124-165 GB/s for q4_0. Open: register query, DPP reductions.
+- **B3** decode attention at 32k: f16 coalesced K phase (+4.7% f16), V phase 8 dims per thread (q4_0 +6%, q8_0 +9%); K and V still at 124-165 GB/s for q4_0. Query from global memory in the per-cell K phase: +0.7% q4_0, +1.2% q8_0 (LDS not the limiter). Open: DPP reductions, the K loads/dequant.
 - **B4** native PTQ1_0: closed, not worth two new kernels (ceiling ~+4-5%).
 
 - **Vulkan q4/int8 V phase** (ADR 0047 update): 8 dims per thread, q4 +2.0% (21k) / +3.2% (60k), int8 +2.3%.

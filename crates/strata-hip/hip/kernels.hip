@@ -3474,6 +3474,9 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
     __shared__ float srun[ATT_DEC_G];
     __shared__ float alp[ATT_DEC_G];
     const float scale = attn_scale != 0.0f ? attn_scale : 1.0f / sqrtf(float(hd));
+    // the per-cell K phase reads the (unscaled) query straight from global memory: every thread reads the same address at the same time, so
+    // the loads are wave-uniform scalar loads and do not use the LDS; the score is multiplied by `scale` afterwards
+    const float* __restrict__ qg = q_all + size_t(kvh * G) * size_t(hd);
     for (int i = t; i < G * hd; i += 256) {
         const int h = i / hd;
         const int d = i % hd;
@@ -3612,7 +3615,7 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
                                     float a = 0.0f;
 #pragma unroll
                                     for (int z = 0; z < VPW; ++z) {
-                                        a += qs[h * 256 + base + z] * kv[z];
+                                        a += qg[h * hd + base + z] * kv[z];
                                     }
                                     sacc[h] += a;
                                 }
@@ -3627,8 +3630,8 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
 #pragma unroll
                         for (int h = 0; h < ATT_DEC_G; ++h) {
                             if (h < G) {
-                                const float4 q0 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i]);
-                                const float4 q1 = *reinterpret_cast<const float4*>(&qs[h * 256 + 8 * i + 4]);
+                                const float4 q0 = *reinterpret_cast<const float4*>(&qg[h * hd + 8 * i]);
+                                const float4 q1 = *reinterpret_cast<const float4*>(&qg[h * hd + 8 * i + 4]);
                                 sacc[h] += q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] + q1.x * kv[4] + q1.y * kv[5] +
                                            q1.z * kv[6] + q1.w * kv[7];
                             }
@@ -3639,7 +3642,7 @@ __global__ void k_attn_dec_part(const float* __restrict__ q_all, const float* __
 #pragma unroll
             for (int h = 0; h < ATT_DEC_G; ++h) {
                 if (h < G) {
-                    sc[h * ATT_CH + t] = t < cnt ? sacc[h] : -INFINITY;
+                    sc[h * ATT_CH + t] = t < cnt ? sacc[h] * scale : -INFINITY;
                 }
             }
         }
