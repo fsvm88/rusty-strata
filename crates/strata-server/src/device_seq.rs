@@ -456,8 +456,12 @@ pub fn run_request<S: DeviceSeq>(
         .filter(|&p| req.checkpoint && p < n && p > reused && !mtp_active);
     // S19-R118: without a pin, the last turn marker of the prompt is the boundary the next turn of the conversation
     // repeats (the generation prompt after it is not). The session saved there replaces the prompt-end one.
-    let boundary = turn_boundary(ctx.turn, &req.ids, reused)
+    let turn_at = turn_boundary(ctx.turn, &req.ids, 0)
         .filter(|_| pin.is_none() && req.checkpoint && !mtp_active && seq.is_recurrent());
+    let boundary = turn_at.filter(|&at| at > reused);
+    // the prompt's boundary session exists once this request takes it or restores it: no prompt-end or reply-end session
+    // is kept beside it
+    let covered = turn_at.is_some();
     let pin = pin.or(boundary);
     if let Some(d) = mtp_drafter.as_mut() {
         // the draft head sees every prompt token's residual stream: the prompt but its last token in pieces (chunked,
@@ -534,7 +538,7 @@ pub fn run_request<S: DeviceSeq>(
     // `strata_checkpoint: false` (S10-R011) turns every save of this request off, as it does on the CPU engine.
     if seq.is_recurrent()
         && req.checkpoint
-        && boundary.is_none()
+        && !covered
         && !logits.is_empty()
         && save_fits(seq, budget)
         && let Ok(bytes) = seq.slot_bytes(&logits)
@@ -625,9 +629,12 @@ pub fn run_request<S: DeviceSeq>(
         seq.mark_failed();
         return Err(seq.engine_error(e));
     }
-    // keep a recurrent model's new state as a saved session: the next request of the same chat restores it
+    // keep a recurrent model's new state as a saved session: the next request of the same chat restores it. A request that
+    // took a turn-boundary session (S19-R118) keeps no reply-end one: the next turn restores the boundary and reads the reply
+    // again (a few hundred tokens), where this read-back costs seconds at depth after the last token.
     if seq.is_recurrent()
         && req.checkpoint
+        && !covered
         && !seq.is_failed()
         && save_fits(seq, budget)
         && let Ok(bytes) = seq.slot_bytes(seq.last())
@@ -1678,6 +1685,20 @@ mod tests {
         // the session saved is the one before the generation prompt, and the prompt-end one is not kept
         let (len, _, _) = fx.snapshots.lock().unwrap().best(&turn1).unwrap();
         assert_eq!(len, head.len(), "the boundary session, not the prompt end");
+        // no reply-end session is kept beside the boundary one: it would cost a second device read-back after the last token
+        // (seconds at 16k) to save re-reading the reply, which the boundary restore does in a few milliseconds
+        let mut extended = seq.history().to_vec();
+        extended.push(777);
+        let (len, _, _) = fx.snapshots.lock().unwrap().best(&extended).unwrap();
+        assert_eq!(len, head.len(), "the boundary session, not the reply end");
+        // an identical repeat restores the boundary session and takes no new one; it must not keep a reply-end session either
+        let mut again = recurrent();
+        let (stats, _) = run(&fx, &mut again, &request(&turn1, 3, None)).unwrap();
+        assert_eq!(stats.cached_tokens, head.len());
+        let mut extended = again.history.clone();
+        extended.push(777);
+        let (len, _, _) = fx.snapshots.lock().unwrap().best(&extended).unwrap();
+        assert_eq!(len, head.len(), "a repeat keeps no reply-end session");
         // turn 2 re-renders the reply, so it shares only the first turn's head
         let mut turn2 = head.clone();
         turn2.extend_from_slice(&[TURN, 600, 601, TURN, 602]);

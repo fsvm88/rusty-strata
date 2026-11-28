@@ -7184,14 +7184,15 @@ int strata_hip_attention_split(const float* q, const float* kc, const float* vc,
     // any group size up to 16 (a tile of `16 / G` rows fills `G * (16 / G)` of the 16 matrix rows; the rest are masked as the tail rows are)
     const bool use_wmma = wmma_ok && rows >= std::max(1, wmma_min_rows) && G >= 1 && G <= 16 && hd % 16 == 0 && hd <= 256;
     // the matrix-core kernel on a prompt chunk sweeps `wmma_sub` 256-cell chunks per workgroup and writes one record per sweep
-    // decode and windows: one workgroup per 256 cells is plenty of parallelism up to about 32k cells, beyond that each workgroup sweeps more
-    // chunks (about 512 workgroups stay in flight) so its fixed costs (the query tile, the barriers) are amortised: 128k cells decode
-    // 25.2 -> 28.9 tok/s with a sweep of 4. `STRATA_ATTN_DECODE_SUB` forces a value.
+    // decode and windows: about 128 workgroups (sweeps of up to 16 chunks of 256 cells) so each workgroup's fixed costs (the query
+    // tile, the barriers) are amortised; measured on Bonsai (q4_0, f16) at 16k / 32k / 64k cells the best sweep was 2 / 4 / 8, i.e.
+    // 128 workgroups, against 256 / 512 / 512 before (+1.5% q4_0 and +2.5% f16 plain decode at 32k, +4..7% in an MTP chat at 16k).
+    // 128k cells decode 25.2 -> 28.9 tok/s with a sweep of 4 earlier. `STRATA_ATTN_DECODE_SUB` forces a value.
     static const int decode_sub_env = [] {
         const char* v = std::getenv("STRATA_ATTN_DECODE_SUB");
         return v != nullptr ? std::max(1, std::atoi(v)) : 0;
     }();
-    const int decode_sub = decode_sub_env > 0 ? decode_sub_env : std::min(8, std::max(1, ((n_max + 255) / 256) * nkv / 512));
+    const int decode_sub = decode_sub_env > 0 ? decode_sub_env : std::min(16, std::max(1, ((n_max + 255) / 256) * nkv / 128));
     // a single query token (decode) in Bonsai mode takes the flash-decoding kernel: one read of each cache row per KV head
     static const bool dec_on = [] {
         const char* v = std::getenv("STRATA_ATTN_DEC_KERNEL");
