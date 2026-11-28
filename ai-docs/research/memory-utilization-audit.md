@@ -12,9 +12,13 @@ line**; treat every row as "what the docs say" until a measurement pass confirms
   (device copy) and ~600.
 - PCIe to the card: 28.7-28.8 GB/s measured pinned read (`qwen4exp-speed-pass-2.md:114`); other docs say 26 or 28.4;
   `qwen4exp-fast-hip.md:9` says PCIe 5.0, `upstream-speed-gap.md:219` reasons from 4.0 x16. Reconcile.
-- Host DRAM: `dmidecode` shows 4 DIMMs DDR4 at 3600 MT/s (Ryzen 9 5950X, two CCDs); `ram-bandwidth.md:19` says
-  "DDR5", which is wrong. Estimated 45-50 GB/s, pinned reads measured 43-49 (`cpu-kernels.md:74-81`); no STREAM-style
-  ceiling was ever measured with the engine's own thread layout *(unmeasured)*.
+- Host DRAM: `dmidecode` shows 4 DIMMs DDR4 at 3600 MT/s (Ryzen 9 5950X, two CCDs; dual channel, 57.6 GB/s
+  theoretical); `ram-bandwidth.md:19` says "DDR5", which is wrong. **Measured** with `scripts/membw.c` (read-only
+  AVX2 sum over 256 MiB per thread, pages written first, threads pinned; `gcc -O3 -mavx2 -pthread scripts/membw.c`, then
+  `./a.out <cpu list>`): **one thread 42 GB/s, two threads 51 GB/s (one CCD) or 51 (one per CCD), the ceiling about 50
+  GB/s (87% of theoretical)**; 4 to 32 threads stay at 39-47 GB/s (SMT siblings and the second CCD add nothing). So the
+  pins are reached by two threads, and the CPU engine's thread-count curve (decode peaks at 8 threads and falls to 32,
+  `decisions/0022`) is DRAM-bound behaviour, not a per-CCD limit.
 
 Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 and PTQ1_0, each `-mtp`); the Swift, Qwen3, Qwen3.5 and unsloth files are under `/var/lib/strata/Strata-data/models/` (not Bonsai).
 
@@ -53,7 +57,10 @@ Model files for Bonsai runs: `/data/rusty-strata-models/bonsai25/` (PQ2_0, Q2_0 
 
 ### CPU engine
 - Decode scales backwards with threads: Qwen3-30B Q4_K_M 13.5 tok/s on 8 threads, 10.3 on 32, 15.0 with CCD pinning
-  (`decisions/0022:40-42`); hypothesis is a per-CCD limit, not measured against a ceiling.
+  (`decisions/0022:40-42`). With the measured ceiling (50 GB/s reached by 2 threads) this is DRAM contention, not a CCD
+  limit. By my rough arithmetic a token moves about 1.9 GB (3.3B active parameters at about 4.5 bits), so the ceiling is
+  about 26 tok/s against the measured 13.5-15: roughly 55% of the pins, the rest being kernel compute (4-11 GB/s per
+  thread) and the attention/KV work, not measured per part.
 - Per-thread kernels are compute-bound: IQ2_S 5.2, IQ3_XXS 4.45, IQ4_XS 10-10.6 GB/s (ggml 5.9 / 5.1 / 16.9); the
   IQ4_XS gap is a floor of the bit-identity contract (`cpu-kernels.md`).
 - Whole experts on 16 threads reach 19-36 GB/s against an estimated 45-50.
