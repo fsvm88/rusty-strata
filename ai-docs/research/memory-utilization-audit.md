@@ -101,6 +101,8 @@ Results go to `bonsai-2-5-hip.md` and a new ADR update when a change is built.
 - **B3** decode attention at 32k: f16 coalesced K phase (+4.7% f16), V phase 8 dims per thread (q4_0 +6%, q8_0 +9%); K and V still at 124-165 GB/s for q4_0. Open: register query, DPP reductions.
 - **B4** native PTQ1_0: closed, not worth two new kernels (ceiling ~+4-5%).
 
+- **Vulkan q4/int8 V phase** (ADR 0047 update): 8 dims per thread, q4 +2.0% (21k) / +3.2% (60k), int8 +2.3%.
+
 ## Queue: everything else (later)
 
 qwen4exp table-aware single-token expert kernels; MoE per-kernel GB/s table on HIP; CPU ceiling + thread/CCD sweep

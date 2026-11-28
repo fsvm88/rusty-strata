@@ -46,6 +46,11 @@
 // Thread i scores cell c0 + i against the six queries (K read as 4-wide vectors), the chunk's per-query maximum and sum are workgroup
 // reductions, thread d accumulates output dimension d of all six queries (V reads are coalesced across d).
 // part [(row * n_head + h) * ns_max + s][2 + hd] = (max, sum of exp, acc[hd]); q [T][n_head][hd]; kc/vc [cell][n_kv][hd].
+// the packed V formats (4-bit, int8): a thread owns 8 dims of every query (one 32-bit word of nibbles or two int8 vec4) with eight groups walking
+// the cells, so a q4 row is read as whole words and each thread issues half the loads and multiply-adds per cell
+#if defined(KV_VQ4) || defined(KV_VI8)
+#define VW8
+#endif
 #ifndef UK
 #define UK 4u
 #endif
@@ -118,10 +123,18 @@ void main() {
     float sum[G];
     // the V phase: thread i owns dims 4 * d4 .. 4 * d4 + 3 of every query for the cells of its group cg (cells cg, cg + 4, ...); the four groups'
     // partials are summed at the end (they share every rescale factor)
+#ifdef VW8
+    const uint d8 = i & 31u;
+    const uint cg = i >> 5u;
+    vec4 acc[G];
+    vec4 acc2[G];
+    for (uint g = 0u; g < G; ++g) { m[g] = -3.0e38; sum[g] = 0.0; acc[g] = vec4(0.0); acc2[g] = vec4(0.0); }
+#else
     const uint d4 = i & 63u;
     const uint cg = i >> 6u;
     vec4 acc[G];
     for (uint g = 0u; g < G; ++g) { m[g] = -3.0e38; sum[g] = 0.0; acc[g] = vec4(0.0); }
+#endif
     for (uint c0 = lo; c0 < hi; c0 += 256u) {
 #ifdef KV_SC
         {
@@ -207,10 +220,47 @@ void main() {
             const float resc = exp(m[g] - mn[g]);
             sum[g] = sum[g] * resc + red[g * 256u];
             acc[g] *= resc;
+#ifdef VW8
+            acc2[g] *= resc;
+#endif
         }
         const uint n = min(256u, hi - c0);
         // four cells per thread per step, the loads issued before any is used (a lane reads 8 bytes of f16; the old one-value loop moved
         // about 250 GB/s of the card's 640)
+#ifdef VW8
+        for (uint j0 = cg; j0 < n; j0 += 8u * UV) {
+            vec4 v[UV];
+            vec4 w[UV];
+            [[unroll]] for (uint u = 0u; u < UV; ++u) {
+                const uint j = j0 + 8u * u;
+                v[u] = vec4(0.0);
+                w[u] = vec4(0.0);
+                if (j < n) {
+                    const uint cell = c0 + j;
+#ifdef KV_VQ4
+                    const uint vw = vcw[(cell * pc.n_kv + kvh) * 32u + d8];
+                    v[u] = vec4(float(vw & 15u) - 8.0, float((vw >> 4u) & 15u) - 8.0, float((vw >> 8u) & 15u) - 8.0, float((vw >> 12u) & 15u) - 8.0) * vss[j];
+                    w[u] = vec4(float((vw >> 16u) & 15u) - 8.0, float((vw >> 20u) & 15u) - 8.0, float((vw >> 24u) & 15u) - 8.0, float(vw >> 28u) - 8.0) * vss[j];
+#else
+                    const uint r4 = (cell * kvs + kvh * HD) / 4u + 2u * d8;
+                    v[u] = vec4(vc4[r4]) * vss[j];
+                    w[u] = vec4(vc4[r4 + 1u]) * vss[j];
+#endif
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < UV; ++u) {
+                const uint j = j0 + 8u * u;
+                if (j < n) {
+                    const vec4 pa = prA[j];
+                    const vec4 pb = prB[j];
+                    acc[0] += pa.x * v[u]; acc[1] += pa.y * v[u]; acc[2] += pa.z * v[u]; acc[3] += pa.w * v[u];
+                    acc[4] += pb.x * v[u]; acc[5] += pb.y * v[u];
+                    acc2[0] += pa.x * w[u]; acc2[1] += pa.y * w[u]; acc2[2] += pa.z * w[u]; acc2[3] += pa.w * w[u];
+                    acc2[4] += pb.x * w[u]; acc2[5] += pb.y * w[u];
+                }
+            }
+        }
+#else
         for (uint j0 = cg; j0 < n; j0 += 4u * UV) {
             vec4 v[UV];
             [[unroll]] for (uint u = 0u; u < UV; ++u) {
@@ -239,9 +289,38 @@ void main() {
                 }
             }
         }
+#endif
         for (uint g = 0u; g < G; ++g) { m[g] = mn[g]; }
         barrier();
     }
+#ifdef VW8
+    // the groups 1..7 hand their partials to group 0 through the (now free) query array, one group per round
+    barrier();
+    for (uint r = 1u; r < 8u; ++r) {
+        if (cg == r) {
+            for (uint g = 0u; g < G; ++g) {
+                for (uint e = 0u; e < 4u; ++e) { qs[g * 256u + d8 * 8u + e] = acc[g][e]; qs[g * 256u + d8 * 8u + 4u + e] = acc2[g][e]; }
+            }
+        }
+        barrier();
+        if (cg == 0u) {
+            for (uint g = 0u; g < G; ++g) {
+                for (uint e = 0u; e < 4u; ++e) { acc[g][e] += qs[g * 256u + d8 * 8u + e]; acc2[g][e] += qs[g * 256u + d8 * 8u + 4u + e]; }
+            }
+        }
+        barrier();
+    }
+    if (cg == 0u) {
+        for (uint g = 0u; g < G; ++g) {
+            const uint pb = ((tok * pc.n_head + kvh * G + g) * pc.ns_max + s) * (2u + HD);
+            if (d8 == 0u) { part[pb] = m[g]; part[pb + 1u] = sum[g]; }
+            for (uint e = 0u; e < 4u; ++e) {
+                part[pb + 2u + d8 * 8u + e] = acc[g][e];
+                part[pb + 2u + d8 * 8u + 4u + e] = acc2[g][e];
+            }
+        }
+    }
+#else
     // the groups 1..3 hand their partials to group 0 through the (now free) shared arrays, then group 0 writes the sum
     barrier();
     if (cg == 1u) { for (uint g = 0u; g < G; ++g) { qs[g * 256u + d4 * 4u] = acc[g].x; qs[g * 256u + d4 * 4u + 1u] = acc[g].y; qs[g * 256u + d4 * 4u + 2u] = acc[g].z; qs[g * 256u + d4 * 4u + 3u] = acc[g].w; } }
@@ -258,4 +337,5 @@ void main() {
             }
         }
     }
+#endif
 }
