@@ -62,6 +62,7 @@
 #define HD 256u
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_control_flow_attributes : enable
 // The scores: a subgroup of 32 lanes takes one cell at a time (eight cells in flight per workgroup), lane l reading dims 8l..8l+7 of the
 // K row, so a row is one contiguous read; the lanes' partial dot products are summed with subgroupAdd (the pipeline needs subgroup size 32).
@@ -182,13 +183,31 @@ void main() {
                     p[g] = qr[b] * k0.x + qr[b + 1u] * k0.y + qr[b + 2u] * k0.z + qr[b + 3u] * k0.w
                          + qr[b + 4u] * k1.x + qr[b + 5u] * k1.y + qr[b + 6u] * k1.z + qr[b + 7u] * k1.w;
                 }
-                for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
 #ifdef KV_SC
+                // The scaled caches (int8, q4, k8v4; f16 and f32 keep `subgroupAdd`, which their lighter dequantisation leaves cheaper: -0.4% with the
+                // butterfly) sum the six partial dot products over the 32 lanes by a butterfly reduce-scatter instead of six full reductions: each of the
+                // five steps pairs lanes across one lane bit, swaps the half of the values the partner will own and adds, so the values a lane carries
+                // go 8 -> 4 -> 2 -> 1 and the shuffles are 4 + 2 + 1 + 1 + 1 (a full `subgroupAdd` each is about 5 per query). Slots 6 and 7 are zero.
+                // Lane l ends with the sum of slot (bit4 * 4 + bit3 * 2 + bit2) over all lanes; the lanes with bits 1..0 clear write it.
+                float v0 = p[0], v1 = p[1], v2 = p[2], v3 = p[3], v4 = p[4], v5 = p[5], v6 = 0.0, v7 = 0.0;
+                const bool b4 = (lane & 16u) != 0u, b3 = (lane & 8u) != 0u, b2 = (lane & 4u) != 0u;
+                float w0 = (b4 ? v4 : v0) + subgroupShuffleXor(b4 ? v0 : v4, 16u);
+                float w1 = (b4 ? v5 : v1) + subgroupShuffleXor(b4 ? v1 : v5, 16u);
+                float w2 = (b4 ? v6 : v2) + subgroupShuffleXor(b4 ? v2 : v6, 16u);
+                float w3 = (b4 ? v7 : v3) + subgroupShuffleXor(b4 ? v3 : v7, 16u);
+                float x0 = (b3 ? w2 : w0) + subgroupShuffleXor(b3 ? w0 : w2, 8u);
+                float x1 = (b3 ? w3 : w1) + subgroupShuffleXor(b3 ? w1 : w3, 8u);
+                float y = (b2 ? x1 : x0) + subgroupShuffleXor(b2 ? x0 : x1, 4u);
+                y += subgroupShuffleXor(y, 2u);
+                y += subgroupShuffleXor(y, 1u);
                 // the row's scale applies to the whole dot product
-                const float kscale = kss[cl];
-                for (uint g = 0u; g < G; ++g) { p[g] *= kscale; }
-#endif
+                y *= kss[cl];
+                const uint slot = (b4 ? 4u : 0u) + (b3 ? 2u : 0u) + (b2 ? 1u : 0u);
+                if ((lane & 3u) == 0u && slot < G) { ssc[slot * 256u + cl] = y; }
+#else
+                for (uint g = 0u; g < G; ++g) { p[g] = subgroupAdd(p[g]); }
                 if (lane == 0u) { for (uint g = 0u; g < G; ++g) { ssc[g * 256u + cl] = p[g]; } }
+#endif
             }
         }
         barrier();
