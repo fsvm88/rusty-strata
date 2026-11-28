@@ -196,10 +196,10 @@ Measured (Q2_0 file, `the_window_profile` at 32k, `the_deep_prefill_rate`): the 
 
 ### Queue: still open (in priority order)
 
-1. **q4 decode attention, fewer instructions per cell** (matrix cores for the query rows of a KV head, or one lane per cell): the only path left that is neither bandwidth- nor matrix-bound (220 GB/s per phase against 590 for f16).
+1. **[Closed, see the three updates at the end: the coop kernel is 2.9x slower, layout/split/loads-in-flight probes move at most 4%, a cheaper-decode format cannot win; ceiling about 8% at 60k]q4 decode attention, fewer instructions per cell** (matrix cores for the query rows of a KV head, or one lane per cell): the only path left that is neither bandwidth- nor matrix-bound (220 GB/s per phase against 590 for f16).
 2. **Prefill GEMM toward the matrix-core peak** (about 80 of a roughly 195 TFLOP/s, peak unmeasured): a pre-dequantised f16 weight scratch with a plain f16 GEMM, or a deeper software pipeline; bigger chunks (512) amortise the dequantisation a little more at the cost of scratch.
 3. **Fewer barriers in attention layers** (join q/k norms, rope and the KV store; about 48 barriers per token, estimated 0.1 ms) and the prompt-path elementwise kernels (`hadamard` + `to_f16`, `silu_mul`, `add` fusions: about 25% of a prefill chunk outside the GEMM).
-4. **Measurements not done:** PTQ1_0 through the HTTP server, the HIP K phase and q4/int8 caches, `VK_KHR_global_priority` if the desktop still stutters under load.
+4. **Measurements not done** (PTQ1_0 through the HTTP server was measured, `research/bonsai-2-5-hip.md`; the HIP K phase and q4/int8 caches stay open): `VK_KHR_global_priority` if the desktop still stutters under load.
 
 ## Update: the packed V phase reads 8 dims per thread
 
