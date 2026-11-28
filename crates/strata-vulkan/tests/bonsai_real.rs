@@ -340,6 +340,11 @@ fn the_mtp_acceptance_on_real_text() {
         let slice: String = text.chars().skip(start).take(3000).collect();
         let mut ids = tok.encode(&slice, false).expect("encode");
         ids.truncate(plen);
+        // a document shorter than its slice start yields nothing (ai-docs changes over time): skip it
+        if ids.is_empty() {
+            eprintln!("doc {d}: slice at {start} is empty, skipped");
+            continue;
+        }
         eng.reset().expect("reset");
         let mut logits = eng.prefill(&ids).expect("prefill");
         for round in 0..rounds {

@@ -137,6 +137,11 @@ Needs the user first (multi-day or speculative, not started): flash-decoding at 
 Closed, not reopened (see the doc): 16-row tile weight layout, split-K/pipelining of the window kernel, window epilogue and two-step staging, native PTQ1_0 on HIP, staging overlap in the coop attention.
 Results are appended below as they land.
 
+**Step 0, baseline at HEAD `815a72da` (Q2_0 file unless stated, 12288 MiB cap, one GPU job at a time):**
+- `qwen35_real_hip` (exact mode): 64 of 64 layers, worst relative **0e0**, top-1 mismatches 0. `bonsai_window_parity_hip`: worst 6.6e-3 over 21 histories (40..3001), 0 top-1 flips.
+- Fast mode (new `STRATA_REAL_FAST=1` in `qwen35_real_hip`; PQ2_0/PTQ1_0 have no exact kernel and only run this way), 5 tokens, HIP against the CPU engine, with all four pair launches on: Q2_0 worst 7.7e-3, PQ2_0 9.1e-3, PTQ1_0 7.0e-3 of the largest logit, top-1 0 mismatches each. This is the first parity run of the pair launches on all three packings (before it the evidence was greedy text on three prompts, by hand). Five tokens only.
+- Vulkan hand suite (`bonsai_real`, 27 tests): 26 passed, 1 failed for a test-input reason, not an engine one: `the_mtp_acceptance_on_real_text` cut 12 prompts from only 8 `ai-docs/*.md` files and `glossary.md` (2,586 chars) is shorter than its slice start (4,000), so the prompt was empty (`VkError("no tokens")`). The test now skips empty slices; MTP acceptance **552 of 900 (61.3%)** over the 10 prompts left, in line with the earlier 62%.
+
 ## Queue: everything else (later)
 
 - Done: the CPU DRAM ceiling and thread sweep (50 GB/s, two threads reach it); the doc fixes for the DDR5 / PCIe 5.0

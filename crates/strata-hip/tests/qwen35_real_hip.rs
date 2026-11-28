@@ -25,8 +25,11 @@ fn the_real_qwen35_file_runs_whole_on_hip() {
     let cpu = Qwen35Moe::load(&set).expect("cpu");
     let split = plan_split(&set, 64, budget_mib << 20, KvFormat::F32).expect("a layer fits");
     let mut st = cpu.new_state();
-    let mut model =
-        HipQwen35::load_split(Hip::open().expect("hip"), &set, 64, split).expect("hip model");
+    // `STRATA_REAL_FAST=1`: the native Q8_1 kernels the server uses. The Ternary Bonsai PQ2_0/PTQ1_0 packings have no
+    // exact kernel, so they only run this way (within the tolerance below, not bit for bit).
+    let hip = Hip::open().expect("hip");
+    hip.set_fast_matvec(std::env::var_os("STRATA_REAL_FAST").is_some_and(|v| v == "1"));
+    let mut model = HipQwen35::load_split(hip, &set, 64, split).expect("hip model");
     eprintln!(
         "HIP qwen35 plan: {} of {} layers under {budget_mib} MiB",
         model.device_layers(),
