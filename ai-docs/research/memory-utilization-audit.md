@@ -161,6 +161,15 @@ Not measured (needs a person): desktop lag with Vulkan on the compute queue.
 
 **Scope corrections after reading ADR 0047:** two items of the defect list were already done and were stale in the journal: the Vulkan native PTQ1_0 prefill penalty (128-row GEMM tile: PTQ1_0 1,264 -> 1,478 tok/s, penalty against the repacked form about 5%, not 12%) and `madvise(DONTNEED)` of the mapped file after upload (idle RSS 5.69 GB -> 236 MB). Neither is reopened. "Draft cache lost on restore" is demoted: acceptance after a restore equals the cold run's at 4.3k tokens (S19-R118 status). Defect 1 of the pass is the device-chat prefix reuse (S19-R118/R119, built, CI exit 0 at 322 s).
 
+**Closed in the Bonsai pass:**
+- **HIP decode at a 32k context, newly measured** (`strata bench --device hip --context 33000 --prompt-tokens 32640 --gen 64`, PQ2_0, MTP off, one run each): f16 **42.3**, int8 **48.3**, q4_0 **50.4** tok/s against 54.7 at depth 0 (plain decode; the K phase and the q4/int8 caches were the unmeasured items). The f16 cache loses 23% at 32k and q4_0 8%, so the remaining depth cost is the attention's read of the cache (the open DPP/K-load work, not started).
+- **q+k+v three-way launch: not built.** The gap model (gate+up merge: 0.3 ms per token for 64 merges, about 4.7 us each) puts 16 attention layers at about 75 us of a 17.4 ms token, **at most 0.4%**; the pair kernel splits its grid by block index between two fixed pointers, so a third matrix adds pointer arguments to the hottest decode kernel and to every launch site. Not worth the risk for a gain at the edge of what an interleaved A/B resolves.
+- **The 257 quantise launches per token: nothing cheap left.** They are the fused norm/residual + Hadamard + Q8_1 kernels (`add_rmsnorm_hadamard_q8` 127, `silu_hadamard_q8` 64, `hadamard_q8` 64), each already one launch doing real work; removing the gap would mean fusing the transform into the matrix-vector kernel's prologue or epilogue (a cross-row Hadamard in a kernel that reads weights), a new kernel design, not a merge.
+- **`Slot::decode` body copy: left.** A restore of a 443 MB Vulkan session takes 0.3 s (727 MB on HIP 0.55 s), measured in the S19-R118 status; the copy is not the bottleneck there.
+- **Vulkan PTQ1_0 prefill -12%** and **`madvise` after upload**: already done (see the scope corrections above).
+
+**Still open, needs the user (not started):** flash-decoding at depth (decode at 128k is 5-16x off the roofline), q4 attention on matrix cores or lane-per-cell (Vulkan), the chunked WY delta rule (about 18 of 245 ms per prefill chunk), DPP reductions and K loads in the HIP decode attention; and, needing a person at the screen, desktop lag with Vulkan on the compute queue. The turn-2 cost at depth is now restore + save of a 1-3 GB session (S19-R118 "Not done": an incremental session would cut it).
+
 ## Queue: everything else (later)
 
 - Done: the CPU DRAM ceiling and thread sweep (50 GB/s, two threads reach it); the doc fixes for the DDR5 / PCIe 5.0

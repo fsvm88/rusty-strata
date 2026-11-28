@@ -4,7 +4,7 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 
 ## (late): Bonsai "fix everything" pass (user goal; resume here)
 - DONE so far (commits `815a72da`..`3380310d` plus the working tree): step 0 baseline (all green; new `STRATA_REAL_FAST=1` parity run for PQ2_0/PTQ1_0; Vulkan MTP test input fixed), step 1 measurements (server MTP chat on both engines, depth, pair launches +4.2-4.6%), and defect 1: **no prefix reuse in device chat** fixed by the S19-R118 turn-boundary session + S19-R119 session budget (spec status in `S19-gpu-backend.md`; turn-2 TTFT 14.0 -> 1.8 s Vulkan, 16.4 -> 3.6 s HIP at 15.8k). The MTP head reset on restore measured harmless at 4.3k (acceptance equal), so that item is demoted.
-- Next: CI, commit; then Vulkan PTQ1_0 prefill -12% (128-row GEMM tile), `madvise` after upload, `Slot::decode` copy, q+k+v launch, quantise launches.
+- Committed `3168324a` (CI exit 0, 322 s). Pass finished: the other listed items were already done (Vulkan PTQ1_0 prefill, madvise) or closed with an estimate (q+k+v launch <= 0.4%, quantise launches, `Slot::decode`); HIP 32k decode f16/int8/q4_0 42.3/48.3/50.4 measured. What is left is in the audit doc under 'Still open, needs the user' (flash-decoding at depth, Vulkan q4 attention, WY delta rule, DPP) plus desktop lag (needs a person).
 - Scope and order are in `memory-utilization-audit.md` ("Bonsai fix everything pass"): 0 verify at HEAD, 1 measure, 2 defects (test first), 3 cheap perf, 4 ask before the big items. Progress notes below as steps finish.
 
 ## memory-utilisation audit and its results (CI exit 0 at a9bb6dd9, 397 s; docs updated at the end)
