@@ -2,9 +2,10 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
-## clean freshbench retest r5 (STOPPED by the user: the desktop was dying)
-- `local-setup/freshbench/rusty-strata-eval/run_r5.sh` (labels `-r5`, results in its `results/`, progress table `status_r5.py`). DONE with all phases (valid, 12 GB-cap runs): Qwen3-4B, Qwen3.5-9B, Qwen3-30B-A3B, Bonsai PTQ1_0 / PQ2_0 / Q2_0. NOT DONE: the five Qwen3.8 packs (Swift IQ2_XS only started, no result; IQ3_S, IQ3_XXS, UD-IQ1_M, UD-Q4_K_XL not started).
-- Why stopped: `amdgpu: Not enough memory for command submission` then `cosmic-comp` SIGABRT and a session restart, with the daily placement (4096 + 8192 MiB, about 14.8 GB). See memory `vram-cap`. Resume only with a lower expert cache or with the user away; the reports (research doc, local-setup docs, artifact) are NOT yet written.
+## clean freshbench retest r5, DONE (all 11 models)
+- Goal (user): finish the benchmarks, update all docs, save the final summary table for the user to view later, then shut the machine down. Results: `local-setup/freshbench/rusty-strata-eval/RESULTS.md` (also `results/*-r5.json`, `results/r5_summary.json`), report in `ai-docs/research/local-setup-benchmarks.md` (last section) and `local-setup/ai-docs/benchmark-results.md`; the artifact "Local LLM Benchmarks" (https://claude.ai/artifact/77pHgucqQNsmic8ZEnqdBA) got a rusty-strata section. local-setup commit `3d598a4`.
+- Method notes: the Qwen3.8 packs ran in the daily placement with the expert cache stepped down by `vram_watchdog.sh` (final caches IQ2_XS 4096, IQ3_S 6144, IQ3_XXS 6144, UD-IQ1_M 5120, UD-Q4_K_XL 5120 MiB; 20 kills, lowest free VRAM 281 MiB) after an 8192 MiB cache killed `cosmic-comp` once; the 256k point was dropped for four of the five packs. See memory `vram-cap`.
+- Not done: a second run per row; the 256k point for the Qwen3.8 packs; Bonsai beyond 64k.
 
 ## user queue (resume here)
 User queue, in order: 1 8-layer synthetic real-model numbers, 2 Bonsai decode-attention K/V measures, 3 Qwen IQ3_S host cache, 4 host-cache shrink path, 5 HIP and expert-placement evidence, 6 PTQ1_0 server/depth measure, 7 Vulkan q4 attention, 8 native PTQ1_0 on HIP, 9 spec coverage. "Leave the rest." Bonsai GGUFs moved to `/var/lib/strata/Strata-data/models/bonsai25/` (commit `66e160cd`).

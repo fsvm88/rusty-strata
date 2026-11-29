@@ -192,3 +192,56 @@ contexts 32k and 64k, f16 KV, the same daily placement and 2 warm passes; single
 5. Comparisons to the Lemonade table are indicative only: other engine, other quants (Q4_K_M here against UD-Q3_K_XL / Q6_K / Q8_0 / IQ3_S there), other KV format, other VRAM cap, generative MC.
 6. **IQ3_S cannot start a 64k f16 server at the 8192 MiB expert cache** (see the third run): post-`load_placed` allocations are outside the replan. Works at 7680 MiB.
 7. Not started (no baseline, unchanged): GLM-4.7-Flash UD-IQ2_M, Qwen3-Coder-30B UD-IQ2_XXS, Gemma 4 UD-Q4_K_M, Nemotron-3 Q4_K_M, Ornith-1.5, Qwen3.5-35B (`run_all.sh` lists the first four).
+
+## Clean retest r5 (rusty-strata HEAD; user: "run ../local-setup freshbench on the models for which we have the downloads, a clean retest")
+Raw results, scripts and per-attempt logs: `~/src/local-setup/freshbench/rusty-strata-eval/` (`results/*-r5.json`, `RESULTS.md`, `run_r5.sh`, `run_r5b.sh`, `run_r5c.sh`, `run_r5d.sh`, `vram_watchdog.sh`, `status_r5.py`, `final_report.py`). The artifact page "Local LLM Benchmarks" (the Lemonade/llama.cpp one) got a separate rusty-strata section; its numbers are not comparable with that page's table.
+
+Harness: `local-setup/freshbench/rusty-strata-eval/rs_bench.py` (phases vram, speed, qc, mc, fresh), rusty-strata HEAD (HIP engine, fast mode), RX 9070 XT. Server path over HTTP, thinking off for the speed sweep, KV f16, one run per row. HellaSwag/WinoGrande are **generative multiple choice on data rebuilt (1,000 HellaSwag validation items, 1,267 WinoGrande dev items)**; they are **not comparable with the Lemonade/llama.cpp rounds' scores** (log-likelihood scorer), and neither is the RWS built from them.
+
+| model | what | expert cache MiB | layers on device | weights VRAM GB | tok/s @ 8k / 32k / 64k / 128k / 256k | quality check | HellaSwag / WinoGrande | freshbench | RWS v2 (not comparable) |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 | Q4_K_M, dense, 12 GB cap | - | 36 of 36 | 3.82 | 83.6 / 89.6 / 77.8 / 18.2 / 14.4 | 3.6s ok | 72.2 / 62.0 | 7/7 | 83.6 |
+| Qwen3.5-9B | Q4_K_M, dense hybrid, 12 GB cap | - | 32 of 32 | 7.11 | 60.5 / 61.2 / 61.8 / 62.1 / 15.7 | 3.5s ok | 77.0 / 71.3 | 5/7 (missed zigzag_merge, siblings_ages) | 78.5 |
+| Qwen3-30B-A3B | Q4_K_M, MoE, layer split under the 12 GB cap | - | 31 of 48 | 13.46 | 22.6 / 22.4 / 19.7 / 18.6 / 16.9 | 107.0s ok | 75.5 / 62.0 | 7/7 | 73.5 |
+| Bonsai 2.5 27B PTQ1_0 | ternary 1.75 bit, dense, MTP head | - | 64 of 64 | 9.75 | 72.9 / 72.6 / 41.5 / - / - | 4.5s ok | 81.5 / 73.7 | 6/7 (missed max_gapped_sum) | 84.5 |
+| Bonsai 2.5 27B PQ2_0 | ternary 2 bit, dense, MTP head | - | 64 of 64 | 9.82 | 72.5 / 72.9 / 41.4 / - / - | 4.5s ok | 81.5 / 73.7 | 6/7 (missed max_gapped_sum) | 84.5 |
+| Bonsai 2.5 27B Q2_0 | 2 bit, dense, MTP head | - | 64 of 64 | 10.24 | 66.2 / 72.0 / 39.5 / - / - | 4.5s ok | 81.8 / 73.7 | 7/7 | 88.9 |
+| Qwen3.8 Swift IQ2_XS | GSQ-RCO IQ2_XS, qwen4exp MoE, daily placement | 4096 | 48 of 48 | 9.84 | 28.8 / 28.5 / 28.5 / 28.7 / x | 21.2s ok | 88.0 / 85.7 | 7/7 | 93.3 |
+| Qwen3.8 Swift IQ3_S | GSQ-RCO IQ3_S, qwen4exp MoE, daily placement | 6144 | 48 of 48 | 12.86 | 25.0 / 24.9 / 25.4 / 24.9 / - | 45.3s ok | 90.8 / 88.0 | 7/7 | 91.5 |
+| Qwen3.8 Swift IQ3_XXS | GSQ-RCO IQ3_XXS, qwen4exp MoE, daily placement | 6144 | 48 of 48 | 12.48 | 27.7 / 27.6 / 27.8 / 27.5 / - | 29.2s ok | 88.0 / 86.3 | 7/7 | 92.4 |
+| Qwen3.8 Unsloth UD-IQ1_M | UD-IQ1_M, qwen4exp MoE, daily placement | 5120 | 48 of 48 | 12.04 | 29.5 / 30.1 / 30.6 / 30.5 / - | 20.2s ok | 89.2 / 86.3 | 7/7 | 93.9 |
+| Qwen3.8 Unsloth UD-Q4_K_XL | UD-Q4_K_XL, qwen4exp MoE, daily placement | 5120 | 48 of 48 | 12.73 | 12.7 / 12.7 / 12.8 / 12.8 / - | 70.9s ok | 91.8 / 88.3 | 7/7 | 88.7 |
+
+`x` = the server did not start at that context (or the point failed); `-` = not run. 12 GB cap = the harness default `device.vram_budget_mib=12288` with layers that do not fit on the CPU engine.
+
+### Against the previous round of the same file
+
+| model | previous label | tok/s now / before @ 8k | @ 32k | @ 64k | freshbench now / before | quality check now / before |
+|---|---|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 | Qwen3-4B-Instruct-2507_Q4_K_M-r2 | 83.6 / 62.1 | 89.6 / 62.2 | 77.8 / 19.0 | 7/7 / 7/7 | 3.6s / 3.6s |
+| Qwen3.5-9B | Qwen3.5-9B_Q4_K_M-r2 | 60.5 / 41.9 | 61.2 / 41.9 | 61.8 / 42.4 | 5/7 / 4/7 | 3.5s / 3.8s |
+| Bonsai 2.5 27B PTQ1_0 | bonsai25-final-PTQ1_0 | 72.9 / 64.8 | 72.6 / 64.7 | 41.5 / - | 6/7 / 7/7 | 4.5s / 4.8s |
+| Bonsai 2.5 27B PQ2_0 | bonsai25-final-PQ2_0 | 72.5 / - | 72.9 / - | 41.4 / - | 6/7 / 7/7 | 4.5s / 4.4s |
+| Bonsai 2.5 27B Q2_0 | bonsai25-final-Q2_0 | 66.2 / - | 72.0 / - | 39.5 / - | 7/7 / 7/7 | 4.5s / 4.4s |
+| Qwen3.8 Swift IQ2_XS | Qwen3.8-Flash-Next_Swift-IQ2_XS-r4 | 28.8 / - | 28.5 / 27.7 | 28.5 / 26.8 | 7/7 / - | 21.2s / 31.2s |
+| Qwen3.8 Swift IQ3_S | Qwen3.8-Flash-Next_Swift-IQ3_S-r4 | 25.0 / - | 24.9 / 22.2 | 25.4 / 22.4 | 7/7 / - | 45.3s / 57.8s |
+| Qwen3.8 Unsloth UD-IQ1_M | Qwen3.8-Flash-Next_Unsloth-UD-IQ1_M-r4 | 29.5 / - | 30.1 / 27.1 | 30.6 / 27.0 | 7/7 / - | 20.2s / 32.0s |
+
+Earlier rounds differ in method (r2: HEAD `32d412c`; r4: short sweep 32k/64k, daily placement with an 8192 MiB cache; bonsai25-final), so read the deltas as directional.
+
+### Run notes
+
+- Order and method: `run_r5.sh` (the first six models and the aborted first try of IQ2_XS), `run_r5b.sh` (killed by the watchdog), `run_r5c.sh`, `run_r5d.sh` (the Qwen3.8 packs with a cache ladder). One server at a time on port 8201, `strata.service` untouched.
+- **The Qwen3.8 packs ran in the daily placement (`vram_budget_mib=4096`, `expert_cache_mib` per the column, `expert_adapt_every=128`, per-pack profile, two warm passes)** but the cache size is not the 8192 MiB of the earlier rounds for most of them: the first attempt at 8192 MiB (in `run_r5.sh`) killed the desktop compositor (amdgpu `Not enough memory for command submission`, `cosmic-comp` SIGABRT), so `vram_watchdog.sh` was added (kills the run at under 1,100 MiB free VRAM or on an amdgpu memory error) and `run_r5c.sh`/`run_r5d.sh` step the cache down 8192, 7168, 6144, 5120, 4096 until a pack passes. The cache that finished each pack is in the table; the earlier trips are in `results/watchdog_r5.log`.
+- **The 256k speed point was dropped for the packs run in `run_r5d.sh`** (IQ3_S, IQ3_XXS, UD-IQ1_M, UD-Q4_K_XL). In part 3 the last aborted attempt of IQ3_S (cache 4096 MiB) and of IQ2_XS (5120 MiB) were both killed by the watchdog while the server was loading the 262,144-token context (the logs of the earlier attempts were overwritten, so those were not checked); IQ2_XS's own 256k attempt at cache 4096 ended with `server did not start`. The cache ladder could not fix it, so part 4 swept 8k/32k/64k/128k only. 256k was **not the only trigger**: IQ3_S, IQ3_XXS, UD-IQ1_M and UD-Q4_K_XL still tripped the watchdog at 8192-6144 MiB in part 4 (probably at the 128k load; the failing context was not logged), which is why their final caches are 5120-6144 MiB. The three Bonsai files were swept at 8k/32k/64k only, as in earlier rounds.
+- **Bonsai PTQ1_0 and PQ2_0 score identically (81.5 / 73.7, same missed problem)**: the server repacks PTQ1_0 to the PQ2_0 layout at upload (`STRATA_PTQ1_REPACK`, default), so the arithmetic is the same and the outputs match; Q2_0 is a different quantisation (81.8 / 73.7). Their speed columns are with the MTP draft head on (the server default up to a 32,768-token context), so decode is draft-assisted: the plain-decode figures are 45-57 tok/s (`research/bonsai-2-5-hip.md` in rusty-strata).
+- **Qwen3-4B and Qwen3.5-9B are 35-45% faster at 8k and 32k than round** with the same method. The likely cause is the `--kv f16` decode path, which was slow then and was fixed (split-KV decode kernel reading packed f16 caches, parallel f16 append; rusty-strata `S24-R031`); not re-bisected here. Qwen3-4B at 64k went from 19.0 to 77.8 tok/s, which I did not investigate (more layers fitting under the cap is a candidate). Qwen3.5-9B went from 4/7 to 5/7 on freshbench (single runs of 7 problems: one problem is noise).
+- The Qwen3.8 rows were measured with the desktop closed (idle VRAM about 60 MB against about 1.2 GB with the desktop open), so weights VRAM (total used minus idle) is comparable, but free headroom was larger than a normal session has.
+
+### What the run shows (one run per row; read differences under about 5% as noise)
+- **Every file with a download on disk ran every phase** except the 256k speed point of the Qwen3.8 packs (see the notes above). Freshbench: Qwen3-4B 7/7, Qwen3.5-9B 5/7, Qwen3-30B-A3B 7/7, Bonsai PTQ1_0 and PQ2_0 6/7 (both miss `max_gapped_sum`, and they score identically because the server repacks PTQ1_0 to the PQ2_0 layout), Bonsai Q2_0 7/7, and **all five Qwen3.8 packs 7/7**.
+- **Generative multiple choice puts the Qwen3.8 packs highest** (HellaSwag 88.0-91.8 and WinoGrande 85.7-88.3, against 62-82 for the other rows), but this scorer differs from the Lemonade log-likelihood one, and the Qwen3.8 packs were prompted the same way as the rest. Do not rank them against the old page.
+- **Speed.** The Qwen3.8 packs run at 25-30 tok/s flat from 8k to 128k in the daily placement (UD-Q4_K_XL, the largest, 12.7). Against the short sweep (r4) at 32k/64k: IQ2_XS 27.7 / 26.8 to 28.5 / 28.5, IQ3_S 22.2 / 22.4 to 24.9 / 25.4 (+12%), UD-IQ1_M 27.1 / 27.0 to 30.1 / 30.6 (+11%), even though r4 used an 8192 MiB expert cache and these used 4096-6144; the engine work of 11-18 to 11-28 (see the IQ3_S bisect in `qwen4exp-ssd-queue.md`) is the likely cause, not bisected here. The dense models at 8k/32k are 35-45% faster than the round.
+- **The 256k point did not fit** the daily placement with the desktop's memory headroom kept: IQ2_XS's server did not start at 262,144 tokens at cache 4096, and the last aborted attempts of IQ3_S (4096) and IQ2_XS (5120) were killed by the watchdog (free VRAM under 1,100 MiB) while loading it. That is a limit of this 16 GB card with f16 KV and the planner's placement, not a result for or against those packs. Memory headroom, not 256k alone, set the final caches: the packs also tripped at larger caches without 256k.
+- **The desktop crashed once** (-00:45: amdgpu `Not enough memory for command submission`, then `cosmic-comp` SIGABRT and a session restart) when the Qwen3.8 daily placement ran with an 8192 MiB expert cache and the desktop open (see memory `vram-cap`). After `vram_watchdog.sh` was added there were 20 watchdog kills across the Qwen3.8 packs (lowest free VRAM 281 MiB), no further compositor abort, and the final cache per pack is 4096 (IQ2_XS), 6144 (IQ3_S, IQ3_XXS), 5120 (UD-IQ1_M, UD-Q4_K_XL). The Qwen3.8 rows were therefore not run at the earlier rounds' 8192 MiB cache.
+- **Not done:** a second run per row, the 256k point for 4 of the 5 Qwen3.8 packs, the Bonsai files beyond 64k, and a comparison of the multiple-choice scorer against log-likelihood on the same files.
