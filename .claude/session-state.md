@@ -2,17 +2,16 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
-## Qwen4-35B-A3B (user goal: run it at Q5; resume here)
-- Research and plan: `ai-docs/research/qwen4-35b-a3b.md`; decision `ai-docs/decisions/0049-qwen4-35b-a3b-loader.md`; spec S04-R071..R074.
-- DONE (committed): `qwen4` pre-tokenizer (S02-R053, 742 comparisons match llama.cpp 8b8de44), chat template vs Python reference (S03-R015, 51 cases),
-  CPU loader for the packed tensors and the in-file MTP block (S04-R071..R073, synthetic packed fixture, bit-identical logits, `d112738d`).
-- Oracle: upstream llama.cpp master built at `/data/scratch-strata-oracle/upstream/build/bin` (llama-tokenize/-cli/-completion/-perplexity/-server, CPU).
-- IN PROGRESS: `hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q5_K_XL/*"` into `/var/lib/strata/Strata-data/models/qwen4-35b-a3b/` with
-  `HF_HUB_DISABLE_XET=1` (the xet path stalled); ~5 MB/s, 40.2 GiB total; the 288 MB `.incomplete` of the xet attempt is an orphan. Do not `pkill -f` the
-  downloader from the tool shell (it kills the shell); a vocab-only GGUF is at `.../qwen4-35b-a3b/qwen4_vocab.gguf`.
-- NEXT when the file is complete: (1) CPU load + short generation on the real file; (2) llama.cpp differential (logits/perplexity, same prompt) to confirm
-  the `[qkv|gate]`, `[beta|alpha]`, `[down|inject]` row orders (assumed from llama.cpp's graph code, unverified); (3) only then the HIP loader
-  (`strata-hip/src/model4.rs` `Mat::load` pairs, `plan_layers` byte counts) and wgpu `layer4.rs`; (4) MTP from the in-file nextn block (S06); (5) measure.
+## Qwen4-35B-A3B (user goal: make it work at Q5, VRAM cap 13.5 GB for model + KV; resume here)
+- DONE and committed: tokenizer `qwen4` (S02-R053), template (S03-R015), CPU loader for the packed tensors (S04-R071..R073), HIP loader (`Mat::load_pair`), real-file evidence
+  (CPU vs llama.cpp inside its noise floor; HIP bit-identical to CPU on 12 layers; server 3072 + 8192 MiB: decode 29 tok/s, prefill 326, process 13.44 GB; 4.5k-token needle OK).
+  Details and every number: `ai-docs/research/qwen4-35b-a3b.md` ("Results"). Model: `/var/lib/strata/Strata-data/models/qwen4-35b-a3b/UD-Q5_K_XL/` (+ `qwen4_vocab.gguf`).
+- Oracle: upstream llama.cpp `8b8de44` at `/data/scratch-strata-oracle/upstream/build/bin` (CPU); harnesses `tools/oracle/oracle_qwen3moe.c`, `oracle_trace_qwen4.c`; gated tests
+  `strata-engine/tests/qwen4_real_oracle.rs` (`STRATA_QWEN4_ORACLE`/`_TOKENS`), `qwen4_table_real.rs`, `strata-hip/tests/qwen4_real_hip.rs`.
+- Test server recipe: `strata serve --config <toml>` with `[device] kind="hip" vram_budget_mib=3072 expert_cache_mib=8192`, `context=8192`, `kv="int8"`; keep a free-VRAM watchdog
+  (kill under 700 MiB; the desktop compositor died to a full card before). Do not `pkill -f` from the tool shell; kill by PID.
+- OPEN: speculative decoding from the in-file MTP block (S06 reads HF-named `mtp.*`; the new layout is `blk.40.nextn.*` with `eh_proj`), a learned expert profile, Q4 quants, wgpu/Vulkan
+  paths, perplexity/task evidence, a daily-driver `/etc/strata/strata.toml` (not touched: the service currently serves Bonsai).
 
 ## clean freshbench retest r5, DONE (all 11 models)
 - Goal (user): finish the benchmarks, update all docs, save the final summary table for the user to view later, then shut the machine down. Results: `local-setup/freshbench/rusty-strata-eval/RESULTS.md` (also `results/*-r5.json`, `results/r5_summary.json`), report in `ai-docs/research/local-setup-benchmarks.md` (last section) and `local-setup/ai-docs/benchmark-results.md`; the artifact "Local LLM Benchmarks" (https://claude.ai/artifact/77pHgucqQNsmic8ZEnqdBA) got a rusty-strata section. local-setup commit `3d598a4`.

@@ -1,6 +1,6 @@
 # ADR 0049: Qwen4-35B-A3B on the qwen4exp loader: accept fused tensors, drop the in-file MTP block from the main layers
 
-Status: accepted (user goal: run Qwen4-35B-A3B at Q5 or better). Nothing here is measured yet; see `research/qwen4-35b-a3b.md`.
+Status: accepted and implemented (user goal: run Qwen4-35B-A3B at Q5 or better); CPU and HIP loaders done, results in `research/qwen4-35b-a3b.md`. The wgpu loader (`strata-gpu/src/layer4.rs`) is not changed.
 
 ## Context
 The unsloth GGUFs of Qwen4-35B-A3B (UD-Q4_K_M ... Q8_0) have `general.architecture = qwen4exp` and the hyperparameter keys `model4.rs` reads, but

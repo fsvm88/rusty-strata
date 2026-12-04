@@ -119,3 +119,30 @@ stay on SSD. 3B active parameters suggests faster decode than the 48-layer packs
 4. Failing synthetic fixture at this geometry (fused qkv_gate, beta_alpha and hc down_inject tensors, in-file nextn layer with an `n_layer = block_count - nextn` assertion, 128-wide PLE, split table) in `strata-testkit`.
 5. Loader changes, CPU first; then a real-file differential check against llama.cpp (oracle build exists under `/data/scratch-strata-oracle`).
 6. Device paths (HIP) only after the CPU path matches.
+
+## Results (unsloth UD-Q5_K_XL, 40.2 GiB: core 25.9 GiB + Q5_1 table 14.3 GiB)
+
+Everything below ran on testbox (RX 9070 XT, 62 GB RAM). VRAM cap for model + KV: **13.5 GB** (user). One run per row unless stated.
+
+- **Loader gaps 1-3, 5 closed** (S04-R071..R073, ADR 0049): fused `attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`; the in-file MTP block is not a main layer
+  (`n_layer = block_count - nextn_predict_layers`); `qwen4` pre-tokenizer (S02-R053, 742 comparisons match llama.cpp 8b8de44); the 51-case template corpus matches the
+  Python reference (S03-R015). The Q5_1 table decodes as an independent Python decode. Row orders confirmed on the real file by the per-layer trace
+  (`tools/oracle/oracle_trace_qwen4.c`): layer 0 `ffn_out` and `linear_attn_out` of layers 0-1 are bit-identical to llama.cpp.
+- **CPU engine vs llama.cpp** (8 tokens, one thread, F32 KV): top-1 agrees at every position, KL 0.0011 .. 0.073; llama.cpp against itself (F16 KV + flash attention) gives
+  0.0007 .. 0.111, so the engine sits inside the reference's noise floor (MoE routing flips from tiny numeric noise). CPU greedy "The capital of France is" -> " Paris.".
+  CPU decode of the first 80 tokens: ~26 s wall including the 25 GiB load.
+- **HIP, layer split** (`strata bench --device hip --kv int8`, 128 prompt / 32 gen): 12 of 40 layers under 8192 MiB: decode 11.7 tok/s; 19 of 40 under 12800 MiB: 12.3 tok/s
+  (free VRAM never under 1.4 GiB). Bit-identical to the CPU engine on the 12 device layers (`tests/qwen4_real_hip.rs`, worst relative 0, top-1 agrees on 5/5).
+- **HIP, per-expert placement + host LRU** (`strata serve`, `[device] vram_budget_mib = 3072`, `expert_cache_mib = 8192`, KV int8, context 8192, no profile): all 40
+  layers on the device, 14,980 MiB of experts in pinned host memory; `strata bench --url` 512 prompt / 128 gen x3: **prefill 326 tok/s (206-327), decode 29.0 tok/s
+  (28.5-29.6), ttft 1.4 s**; whole-card use 15.69 GB with 2.24 GB used before the process, so **the process uses 13.44 GB = the cap** (free VRAM min 1,234 MiB). Coherent chat
+  answers (Rust Fibonacci). Greedy text agrees with the CPU engine for ~15 tokens, then diverges on a near-tie, as CPU vs llama.cpp does.
+  A smaller dense budget with a larger expert cache (2048 + 9216) took free VRAM to 366 MiB (my watchdog stopped it): the two knobs are additive, so 3072 + 8192 is the largest
+  safe split under this cap.
+- **Long context**: a 4,552-token prompt (past the 2,051-cell indexer window) with a needle at section 1 answered correctly (`PINEAPPLE-4417`), 20.4 s end to end (~223 tok/s prefill
+  on this prompt), same footprint.
+- **Why decode is 29 tok/s (estimate, not profiled):** about two thirds of each token's routed experts (8 of 256 x 40 layers, ~2.3 MiB each at Q5_K/Q6_K) sit in host memory and are read
+  over PCIe; that is ~0.5 GB per token, ~20 ms at ~25 GB/s of the 34 ms. More VRAM for experts is not available under the cap. Levers not tried: speculative decoding from the in-file MTP
+  block (needs the `nextn` layout, whose `eh_proj` takes `concat(enorm(e), hnorm(h))`; the existing S06 head reads HF-named `mtp.*` tensors), a learned expert profile
+  (`device.expert_profile_save` was set; the saved profile was not evaluated), Q4 quants (smaller experts, more of them on the device), the CPU expert pool.
+- **Not done / not verified:** perplexity or any task benchmark; wgpu (`--device gpu`) and Vulkan paths; contexts beyond ~4.5k tokens; the Q8_0 `MTP/` file; other quants; vision.
