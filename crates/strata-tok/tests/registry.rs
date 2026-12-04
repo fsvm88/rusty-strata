@@ -156,3 +156,31 @@ fn the_bos_id_is_kept_and_the_add_bos_default_follows_the_pre_tokenizer() {
     let _ = std::fs::remove_file(&p);
     let _ = std::fs::remove_file(&p2);
 }
+
+// covers S02-R016
+// covers S02-R053
+#[test]
+fn qwen4_is_qwen35_splitting_with_ignore_merges_and_no_space_cleanup() {
+    let spec = registry()
+        .iter()
+        .find(|s| s.name == "qwen4")
+        .expect("qwen4 is registered (llama.cpp #33626)");
+    assert!(spec.ignore_merges);
+    assert!(!spec.clean_spaces);
+    assert!(!spec.add_bos);
+    for text in [
+        "Hello, world!  It's 2026.\n\n",
+        "naïve café\u{301}x",
+        "  a\tb\r\nc",
+        "日本語123",
+    ] {
+        assert_eq!(
+            pretokenize_as("qwen4", text).unwrap(),
+            pretokenize_as("qwen35", text).unwrap(),
+            "{text:?}"
+        );
+    }
+    let p = gguf_with("qwen4", "gpt2", Some("qwen4"));
+    load(&p).expect("gpt2 + qwen4 builds");
+    let _ = std::fs::remove_file(&p);
+}

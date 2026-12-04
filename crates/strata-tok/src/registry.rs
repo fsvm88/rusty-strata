@@ -51,6 +51,16 @@ const REGISTRY: &[PreSpec] = &[
         source: "llama-vocab.cpp:392-397 (regex, LLAMA_VOCAB_PRE_TYPE_QWEN35), 2266-2268 (name L2266-2267, clean_spaces L2268); unicode.cpp:610 (custom splitter)",
     },
     PreSpec {
+        name: "qwen4",
+        aliases: &[],
+        variant: QWEN35,
+        ignore_merges: true,
+        clean_spaces: false,
+        add_bos: false,
+        regex: r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama.cpp #33626 `llama-vocab.cpp` (`tokenizer_pre == \"qwen4\"`: LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges = true, clean_spaces = false); the regex and splitter are qwen35's",
+    },
+    PreSpec {
         name: "qwen2",
         aliases: &["deepseek-r1-qwen", "kormo", "f2llmv2"],
         variant: QWEN2,
@@ -152,6 +162,7 @@ const REGISTRY: &[PreSpec] = &[
 /// The canonical names, in registry order. Shown in the error for an unknown `pre`.
 pub const SUPPORTED_PRE: &[&str] = &[
     "qwen35",
+    "qwen4",
     "qwen2",
     "llama-bpe",
     "gpt-4o",
