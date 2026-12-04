@@ -623,16 +623,73 @@ fn hc_weights<'a>(
     hc: usize,
     with_inject: bool,
 ) -> Result<Hc<'a>, ModelError> {
+    let (down, inject) = if with_inject {
+        // `{prefix}_down_inject` stores the two as one tensor, down rows first (S04-R073)
+        let (down, inject) = matrix_pair(
+            set,
+            &format!("{prefix}_down_inject.weight"),
+            &format!("{prefix}_down.weight"),
+            &format!("{prefix}_inject.weight"),
+            dh,
+            rank,
+            hc,
+        )?;
+        (down, Some(inject))
+    } else {
+        (
+            matrix(set, &format!("{prefix}_down.weight"), dh, rank)?,
+            None,
+        )
+    };
     Ok(Hc {
         norm: f32_tensor(set, &format!("{prefix}_norm.weight"), dh)?,
-        down: matrix(set, &format!("{prefix}_down.weight"), dh, rank)?,
+        down,
         up: matrix(set, &format!("{prefix}_up.weight"), rank, dh)?,
-        inject: if with_inject {
-            Some(matrix(set, &format!("{prefix}_inject.weight"), dh, hc)?)
-        } else {
-            None
-        },
+        inject,
     })
+}
+
+/// Binds two weights that read the same input and are stored either as two tensors (`a`, `b`) or as one `merged` tensor whose output rows
+/// are `a`'s then `b`'s (S04-R072/R073). The merged form is split into two zero-copy row slices; a merged tensor of any other shape is
+/// refused by name.
+fn matrix_pair<'a>(
+    set: &'a GgufSet,
+    merged: &str,
+    a: &str,
+    b: &str,
+    cols: usize,
+    rows_a: usize,
+    rows_b: usize,
+) -> Result<(Matrix<'a>, Matrix<'a>), ModelError> {
+    let Some(info) = set.tensor_info(merged) else {
+        return Ok((matrix(set, a, cols, rows_a)?, matrix(set, b, cols, rows_b)?));
+    };
+    let rows = rows_a
+        .checked_add(rows_b)
+        .ok_or_else(|| ModelError::Hparam(format!("{merged}: row count overflows")))?;
+    let shape_err = || ModelError::Shape {
+        name: merged.to_owned(),
+        expected: vec![cols as u64, rows as u64],
+        found: info.dims.clone(),
+    };
+    if info.dims != [cols as u64, rows as u64] {
+        return Err(shape_err());
+    }
+    let data = set.tensor_data(merged)?;
+    let (be, bb) = (info.ty.block_elems(), info.ty.block_bytes());
+    if be == 0 || !cols.is_multiple_of(be) {
+        return Err(shape_err());
+    }
+    let row_bytes = cols / be * bb;
+    let split = rows_a
+        .checked_mul(row_bytes)
+        .filter(|s| data.len() == rows.saturating_mul(row_bytes) && *s <= data.len())
+        .ok_or_else(shape_err)?;
+    let (da, db) = data.split_at(split);
+    Ok((
+        Matrix::new(da, info.ty, rows_a, cols)?,
+        Matrix::new(db, info.ty, rows_b, cols)?,
+    ))
 }
 
 impl<'a> Qwen4Exp<'a> {
@@ -656,7 +713,15 @@ impl<'a> Qwen4Exp<'a> {
         }
         let p = |s: &str| format!("qwen4exp.{s}");
         let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_layer = key_u(set, &p("block_count"))?;
+        let n_blocks = key_u(set, &p("block_count"))?;
+        // the Qwen4-35B-A3B packs append the MTP block to the main file: it is not a main layer (S04-R071)
+        let nextn = set.get_u64(&p("nextn_predict_layers")).unwrap_or(0) as usize;
+        if nextn >= n_blocks {
+            return Err(ModelError::Hparam(format!(
+                "nextn_predict_layers {nextn} leaves no main layer of the {n_blocks} blocks"
+            )));
+        }
+        let n_layer = n_blocks - nextn;
         check_layer_count(n_layer)?;
         let hc = key_u(set, &p("hyper_connection.count"))?;
         let hc_rank = key_u(set, &p("hyper_connection.low_rank"))?;
@@ -691,10 +756,14 @@ impl<'a> Qwen4Exp<'a> {
             _ => (0..n_layer).map(|i| (i + 1) % interval != 0).collect(),
         };
         let top_k = key_u(set, &p("attention.indexer.top_k"))?;
-        let ratios: Vec<usize> = match set.get(&p("attention.compress_ratios")) {
+        let mut ratios: Vec<usize> = match set.get(&p("attention.compress_ratios")) {
             Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect(),
             _ => Vec::new(),
         };
+        // one entry per block, the MTP block's included: keep the main layers' (any other length stays for `validate`)
+        if nextn > 0 && ratios.len() == n_blocks {
+            ratios.truncate(n_layer);
+        }
         let index_hp = (
             key_u(set, &p("attention.indexer.head_count")).unwrap_or(0),
             key_u(set, &p("attention.indexer.key_length")).unwrap_or(0),
@@ -806,9 +875,28 @@ impl<'a> Qwen4Exp<'a> {
         for il in 0..n_layer {
             let t = |s: &str| format!("blk.{il}.{s}");
             let mixer = if hp.recurrent[il] {
+                // `attn_qkv_gate` and `ssm_beta_alpha` store two projections of the same input as one tensor (S04-R072)
+                let (qkv, gate) = matrix_pair(
+                    set,
+                    &t("attn_qkv_gate.weight"),
+                    &t("attn_qkv.weight"),
+                    &t("attn_gate.weight"),
+                    n_embd,
+                    linear.conv_dim(),
+                    linear.value_dim(),
+                )?;
+                let (beta, alpha) = matrix_pair(
+                    set,
+                    &t("ssm_beta_alpha.weight"),
+                    &t("ssm_beta.weight"),
+                    &t("ssm_alpha.weight"),
+                    n_embd,
+                    linear.n_v_heads,
+                    linear.n_v_heads,
+                )?;
                 Mixer::Linear {
-                    qkv: matrix(set, &t("attn_qkv.weight"), n_embd, linear.conv_dim())?,
-                    gate: matrix(set, &t("attn_gate.weight"), n_embd, linear.value_dim())?,
+                    qkv,
+                    gate,
                     conv_w: f32_tensor(
                         set,
                         &t("ssm_conv1d.weight"),
@@ -816,8 +904,8 @@ impl<'a> Qwen4Exp<'a> {
                     )?,
                     dt_bias: f32_tensor(set, &t("ssm_dt.bias"), linear.n_v_heads)?,
                     a: f32_tensor(set, &t("ssm_a"), linear.n_v_heads)?,
-                    beta: matrix(set, &t("ssm_beta.weight"), n_embd, linear.n_v_heads)?,
-                    alpha: matrix(set, &t("ssm_alpha.weight"), n_embd, linear.n_v_heads)?,
+                    beta,
+                    alpha,
                     norm: f32_tensor(set, &t("ssm_norm.weight"), linear.head_dim)?,
                     out: matrix(set, &t("ssm_out.weight"), linear.value_dim(), n_embd)?,
                 }

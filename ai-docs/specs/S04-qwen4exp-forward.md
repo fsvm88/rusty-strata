@@ -244,9 +244,12 @@ and the graph's view code),. Status of each requirement below: **spec only until
   both parts by `1/hc` before the split; the existing forward already applies each part's own scale, so nothing else changes.)
 - **S04-R074 Geometry independence.** Nothing may assume the Swift geometry (48 layers, 2560 wide, 512 experts, 10 used, PLE row width 160).
   The Qwen4-35B-A3B values are 40 + 1 layers, 2048, 256 experts, 8 used, expert/shared FFN 512, 16 heads, 32 V heads, PLE row width 128.
-- **Status:** S04-R071..R073 specified; tests not yet written. The MTP block of the main file is not used (speculative decoding
-  from it is a later step, S06); the HIP and wgpu loaders (`strata-hip/src/model4.rs`, `strata-gpu/src/layer4.rs`) are not changed yet and
-  will refuse or misread these files until they are. Nothing in this section has run on a real file.
+- **Status:** S04-R071..R073 **implemented in the CPU engine** (`Qwen4Exp::load`, `matrix_pair`) and tested on a synthetic packed model
+  (`strata_testkit::tiny_qwen4_packed_*`, `crates/strata-engine/tests/packed4.rs`): the packed file gives bit-identical logits to the unpacked
+  one for the same weights, and a merged tensor of the wrong height is refused by name. The `compress_ratios` array is cut to the main layers when
+  it has `block_count` entries. **Not done:** a real file (the Q5_K_XL download was still running); the HIP and wgpu loaders
+  (`strata-hip/src/model4.rs`, `strata-gpu/src/layer4.rs`) still read the unfused names and `block_count`, so `--device hip|gpu` will refuse or
+  misread these files; the MTP block of the main file is not used (speculative decoding from it is a later step, S06).
 
 ## Tolerances / parity metric
 Defined in S11. Proposed: greedy top-1 token agreement with the upstream oracle over the corpus; relative L2 on final logits < 1e-2 for the CPU f32 reference vs the oracle (to be set from oracle self-variance, since Strata rounds HC activations to BF16 by default).

@@ -511,6 +511,134 @@ pub fn tiny_qwen4_parts(
     (meta, ts)
 }
 
+/// The tiny qwen4exp model packed the way the llama.cpp converter writes the Qwen4-35B-A3B GGUFs (S04-R071..R073): the same weights as
+/// [`tiny_qwen4_with`] for the same seed, but with `attn_qkv`+`attn_gate`, `ssm_beta`+`ssm_alpha` and `hc_*_down`+`hc_*_inject` stored
+/// as one tensor each (rows concatenated in that order), and a fifth block that is the MTP layer (`nextn_predict_layers = 1`,
+/// `block_count = 5`, `attention.recurrent_layers` with five entries, an attention + MoE block `blk.4.*` and the `nextn.*` tensors).
+/// A loader that runs `blk.4` as a main layer gives different logits from the unpacked model; one that does not know the fused names
+/// refuses the file.
+pub fn tiny_qwen4_packed_parts(
+    seed: u64,
+    extra: &[(&str, Value)],
+) -> (Vec<(String, Value)>, Vec<TensorSpec>) {
+    let (mut meta, ts) = tiny_qwen4_parts(seed, extra, None);
+    let p = |s: &str| format!("qwen4exp.{s}");
+    let by_name: std::collections::HashMap<String, TensorSpec> =
+        ts.iter().cloned().map(|t| (t.name.clone(), t)).collect();
+    // (merged name suffix, first part, second part)
+    let pairs: Vec<(String, String, String)> = {
+        let mut v = Vec::new();
+        for il in 0..4 {
+            let t = |s: &str| format!("blk.{il}.{s}");
+            v.push((
+                t("attn_qkv_gate.weight"),
+                t("attn_qkv.weight"),
+                t("attn_gate.weight"),
+            ));
+            v.push((
+                t("ssm_beta_alpha.weight"),
+                t("ssm_beta.weight"),
+                t("ssm_alpha.weight"),
+            ));
+            for hcn in ["hc_attn", "hc_ffn"] {
+                v.push((
+                    t(&format!("{hcn}_down_inject.weight")),
+                    t(&format!("{hcn}_down.weight")),
+                    t(&format!("{hcn}_inject.weight")),
+                ));
+            }
+        }
+        v
+    };
+    let mut out: Vec<TensorSpec> = Vec::new();
+    let mut dropped = std::collections::HashSet::new();
+    let mut merged_at = std::collections::HashMap::new();
+    for (m, a, b) in &pairs {
+        if let (Some(ta), Some(tb)) = (by_name.get(a), by_name.get(b)) {
+            assert_eq!(ta.dims[0], tb.dims[0], "{a}/{b} must share the input width");
+            let mut data = ta.data.clone();
+            data.extend_from_slice(&tb.data);
+            merged_at.insert(
+                a.clone(),
+                TensorSpec {
+                    name: m.clone(),
+                    dims: vec![ta.dims[0], ta.dims[1] + tb.dims[1]],
+                    ty: ta.ty,
+                    data,
+                },
+            );
+            dropped.insert(b.clone());
+        }
+    }
+    for t in &ts {
+        if dropped.contains(&t.name) {
+            continue;
+        }
+        out.push(merged_at.remove(&t.name).unwrap_or_else(|| t.clone()));
+    }
+    // the MTP layer: an attention + MoE block (a copy of the last main layer's, so it is a valid layer) and the nextn tensors
+    let n_main = 4;
+    let last = format!("blk.{}.", n_main - 1);
+    let mtp = format!("blk.{n_main}.");
+    let copies: Vec<TensorSpec> = out
+        .iter()
+        .filter(|t| t.name.starts_with(&last))
+        .map(|t| TensorSpec {
+            name: format!("{mtp}{}", &t.name[last.len()..]),
+            ..t.clone()
+        })
+        .collect();
+    out.extend(copies);
+    let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+    let (e, hc, rank) = (E as u64, 2u64, 8u64);
+    let dh = hc * e;
+    for (name, dims, scale, offset) in [
+        ("nextn.eh_proj.weight", vec![2 * e, e], 0.2f32, 0.0f32),
+        ("nextn.enorm.weight", vec![e], 0.1, 1.0),
+        ("nextn.hnorm.weight", vec![dh], 0.1, 1.0),
+        ("nextn.hc_head_norm.weight", vec![dh], 0.1, 1.0),
+        ("nextn.hc_head_down.weight", vec![dh, rank], 0.2, 0.0),
+        ("nextn.hc_head_up.weight", vec![rank, dh], 0.2, 0.0),
+    ] {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        out.push(TensorSpec {
+            name: format!("{mtp}{name}"),
+            dims,
+            ty: GgmlType::F32,
+            data: f32_bytes(&mut r, n, scale, offset),
+        });
+    }
+    meta.retain(|(k, _)| {
+        k != &p("block_count")
+            && k != &p("nextn_predict_layers")
+            && k != &p("attention.recurrent_layers")
+    });
+    meta.push((p("block_count"), Value::U32(5)));
+    meta.push((p("nextn_predict_layers"), Value::U32(1)));
+    let recurrent = [true, true, true, false, false].map(Value::Bool).to_vec();
+    meta.push((p("attention.recurrent_layers"), Value::Array(recurrent)));
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    (meta, out)
+}
+
+/// The bytes of [`tiny_qwen4_packed_parts`] (no extra metadata).
+pub fn tiny_qwen4_packed_bytes(seed: u64) -> Vec<u8> {
+    let (meta, ts) = tiny_qwen4_packed_parts(seed, &[]);
+    write_gguf(&meta, &ts, 32)
+}
+
+/// Writes the packed model to a temp file (callers delete it).
+pub fn tiny_qwen4_packed_file(tag: &str, seed: u64) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "strata-tiny4pack-{tag}-{}-{seed}-{n}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&path, tiny_qwen4_packed_bytes(seed)).unwrap();
+    path
+}
+
 /// Writes the tiny qwen4exp model to a temp file (callers delete it).
 pub fn tiny_qwen4_file(tag: &str, seed: u64) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
