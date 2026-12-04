@@ -244,12 +244,18 @@ and the graph's view code),. Status of each requirement below: **spec only until
   both parts by `1/hc` before the split; the existing forward already applies each part's own scale, so nothing else changes.)
 - **S04-R074 Geometry independence.** Nothing may assume the Swift geometry (48 layers, 2560 wide, 512 experts, 10 used, PLE row width 160).
   The Qwen4-35B-A3B values are 40 + 1 layers, 2048, 256 experts, 8 used, expert/shared FFN 512, 16 heads, 32 V heads, PLE row width 128.
-- **Status:** S04-R071..R073 **implemented in the CPU engine** (`Qwen4Exp::load`, `matrix_pair`) and tested on a synthetic packed model
-  (`strata_testkit::tiny_qwen4_packed_*`, `crates/strata-engine/tests/packed4.rs`): the packed file gives bit-identical logits to the unpacked
-  one for the same weights, and a merged tensor of the wrong height is refused by name. The `compress_ratios` array is cut to the main layers when
-  it has `block_count` entries. **Not done:** a real file (the Q5_K_XL download was still running); the HIP and wgpu loaders
-  (`strata-hip/src/model4.rs`, `strata-gpu/src/layer4.rs`) still read the unfused names and `block_count`, so `--device hip|gpu` will refuse or
-  misread these files; the MTP block of the main file is not used (speculative decoding from it is a later step, S06).
+- **Status (real file):** S04-R071..R073 implemented in the CPU engine (`Qwen4Exp::load`, `matrix_pair`), tested on a synthetic packed model
+  (`strata_testkit::tiny_qwen4_packed_*`, `tests/packed4.rs`: bit-identical logits to the unpacked file; a wrong-height fused tensor is refused) **and run on
+  the real unsloth Qwen4-35B-A3B UD-Q5_K_XL** (40 main layers; greedy "The capital of France is" -> " Paris."). Against llama.cpp 8b8de44 (CPU, one thread, F32 KV,
+  `tools/oracle/oracle_qwen3moe.c`, 8 tokens, `tests/qwen4_real_oracle.rs`): top-1 agrees at every position, top-5 overlap >= 4/5, KL(llama||strata)
+  0.0011 / 0.0048 / 0.0085 / 0.0054 / 0.0036 / 0.073 / 0.034 / 0.073. The same file against *itself* in llama.cpp (F16 KV + flash attention) gives 0.0007 / 0.0025 /
+  0.0084 / 0.0023 / 0.0038 / 0.062 / 0.041 / 0.111, so the engine is inside the reference's own noise floor: tiny numeric differences flip the 8-of-256 expert
+  choice (a per-layer trace, `tools/oracle/oracle_trace_qwen4.c` + the ignored `dump_trace`, shows layer 0 `ffn_out` bit-identical, `linear_attn_out` of layers 0-1
+  bit-identical, then ~1e-3 relative differences that grow). This confirms the `[qkv|gate]` and `[beta|alpha]` row orders and the `[down|inject]` split on the
+  real file (the two largest fused tensors would give garbage otherwise); the Q5_1 PLE table decodes as an independent Python decode of the same bytes
+  (`tests/qwen4_table_real.rs`). Chat-template path and `compress_ratios` truncation ran on the real file. **Not done:** longer contexts (8 tokens only; sparse
+  attention beyond 2051 cells, the indexer, is untested on this model), a perplexity comparison, the HIP and wgpu loaders (they still read the unfused names), and
+  the MTP block of the main file (S06).
 
 ## Tolerances / parity metric
 Defined in S11. Proposed: greedy top-1 token agreement with the upstream oracle over the corpus; relative L2 on final logits < 1e-2 for the CPU f32 reference vs the oracle (to be set from oracle self-variance, since Strata rounds HC activations to BF16 by default).
