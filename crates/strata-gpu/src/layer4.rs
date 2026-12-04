@@ -523,6 +523,19 @@ pub(crate) fn f32_of(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, La
     Ok(out)
 }
 
+/// The Qwen4-35B-A3B packing stores two projections of one input as a single tensor (S04-R072/R073: `attn_qkv_gate`,
+/// `ssm_beta_alpha`, `hc_*_down_inject`), and its hyper-connection weights are Q8_0. The wgpu path reads the unfused names
+/// and takes only BF16/F16 hyper-connection tensors, so it refuses the file by name (`--device auto` then moves on to HIP
+/// or the CPU engine); only the HIP and CPU engines run it.
+fn reject_packed(set: &GgufSet, merged: &str) -> Result<(), Layer4Error> {
+    if set.tensor_info(merged).is_some() {
+        return Err(Layer4Error::Unsupported(format!(
+            "tensor {merged} is a fused tensor of the Qwen4-35B-A3B packing, which the wgpu device path does not read (use --device hip or the CPU engine)"
+        )));
+    }
+    Ok(())
+}
+
 /// A hyper-connection block as f32 values (exact from BF16 or F16) with its 16-bit type.
 struct HcLoaded {
     norm: Vec<f32>,
@@ -546,6 +559,7 @@ fn load_hc(
     hc: usize,
 ) -> Result<HcLoaded, Layer4Error> {
     let n = |s: &str| format!("{prefix}_{s}.weight");
+    reject_packed(set, &n("down_inject"))?;
     let (norm_n, down_n, up_n, inj_n) = (n("norm"), n("down"), n("up"), n("inject"));
     check_dims(set, &norm_n, &[dh as u64])?;
     check_dims(set, &down_n, &[dh as u64, rank as u64])?;
@@ -625,6 +639,8 @@ pub(crate) fn load_delta(
 ) -> Result<(DeltaMixer, u64), Layer4Error> {
     let (cd, vd, nv) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
     let t = |s: &str| format!("blk.{il}.{s}");
+    reject_packed(set, &t("attn_qkv_gate.weight"))?;
+    reject_packed(set, &t("ssm_beta_alpha.weight"))?;
     let qkv = matrix(set, &t("attn_qkv.weight"), e, cd)?;
     let gate_m = matrix(set, &t("attn_gate.weight"), e, vd)?;
     let out = matrix(set, &t("ssm_out.weight"), vd, e)?;

@@ -291,3 +291,30 @@ fn layer4_weight_bytes_counts_every_device_tensor() {
         }
     }
 }
+
+// covers S04-R072, S19-R093
+#[test]
+fn layer4_refuses_the_packed_qwen4_35b_tensors_by_name() {
+    let Some(gpu) = gpu_or_skip("layer4_refuses_the_packed_qwen4_35b_tensors_by_name") else {
+        return;
+    };
+    let ops = Ops::new(&gpu);
+    let bytes = strata_testkit::tiny_qwen4_packed_bytes(21);
+    let p = std::env::temp_dir().join(format!("strata-gpu-packed-{}.gguf", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let model = Qwen4Exp::load(&set).expect("the engine loads the packed file");
+    for il in 0..model.hp.n_layer {
+        match load_layer4(&ops, &set, &model, il, MAX_CTX) {
+            Err(Layer4Error::Unsupported(m)) => {
+                assert!(m.contains("fused tensor"), "layer {il}: {m}");
+            }
+            other => panic!(
+                "layer {il}: want a named Unsupported refusal, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+    }
+    drop(set);
+    let _ = std::fs::remove_file(&p);
+}
