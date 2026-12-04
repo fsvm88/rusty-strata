@@ -275,6 +275,79 @@ impl Mat {
         Self::load_in(hip, set, name, cols, rows, experts, false, None)
     }
 
+    /// Two weights that read the same input, stored either as the tensors `a` and `b` or as one `merged` tensor whose output
+    /// rows are `a`'s then `b`'s (S04-R072/R073: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`). The merged form is
+    /// split by rows into two device matrices of the file's own blocks; the `STRATA_HC_Q8_0` requantisation does not apply to it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_pair(
+        hip: &Hip,
+        set: &GgufSet,
+        merged: &str,
+        a: &str,
+        b: &str,
+        cols: usize,
+        rows_a: usize,
+        rows_b: usize,
+    ) -> Result<(Self, Self), HipError> {
+        let Some(info) = set.tensor_info(merged) else {
+            return Ok((
+                Self::load(hip, set, a, cols, rows_a, 1)?,
+                Self::load(hip, set, b, cols, rows_b, 1)?,
+            ));
+        };
+        let rows = rows_a
+            .checked_add(rows_b)
+            .ok_or_else(|| HipError::Invalid(format!("{merged}: row count overflows")))?;
+        if info.dims != [cols as u64, rows as u64] {
+            return Err(HipError::Invalid(format!(
+                "{merged}: dims {:?}, expected [{cols}, {rows}]",
+                info.dims
+            )));
+        }
+        let kind = info.ty;
+        if !loadable_kind(kind) {
+            return Err(HipError::Unsupported(format!(
+                "{merged}: weight kind {} has no HIP kernel",
+                kind.name()
+            )));
+        }
+        let (bytes_a, bytes_b) = (
+            Self::tensor_bytes(kind, cols, rows_a, 1)
+                .map_err(|e| HipError::Invalid(format!("{merged}: {e}")))?,
+            Self::tensor_bytes(kind, cols, rows_b, 1)
+                .map_err(|e| HipError::Invalid(format!("{merged}: {e}")))?,
+        );
+        let data = set
+            .tensor_data(merged)
+            .map_err(|e| HipError::Invalid(format!("{merged}: {e}")))?;
+        check_finite_values(merged, kind, data)?;
+        if data.len() != bytes_a + bytes_b {
+            return Err(HipError::Invalid(format!(
+                "{merged}: {} bytes, expected {bytes_a} + {bytes_b}",
+                data.len()
+            )));
+        }
+        let (da, db) = data.split_at(bytes_a);
+        Ok((
+            Self::assemble(
+                hip,
+                kind,
+                (cols, rows_a, 1),
+                (hip.buffer(da)?, None),
+                bytes_a,
+                false,
+            )?,
+            Self::assemble(
+                hip,
+                kind,
+                (cols, rows_b, 1),
+                (hip.buffer(db)?, None),
+                bytes_b,
+                false,
+            )?,
+        ))
+    }
+
     /// An all-zero F32 matrix that no file holds: the router of a dense model run as a one-expert layer (every logit is
     /// zero, the softmax of a single logit is one, so the one expert always runs with weight one).
     pub(crate) fn zeros_f32(hip: &Hip, cols: usize, rows: usize) -> Result<Self, HipError> {

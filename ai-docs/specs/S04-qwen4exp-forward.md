@@ -254,8 +254,13 @@ and the graph's view code),. Status of each requirement below: **spec only until
   bit-identical, then ~1e-3 relative differences that grow). This confirms the `[qkv|gate]` and `[beta|alpha]` row orders and the `[down|inject]` split on the
   real file (the two largest fused tensors would give garbage otherwise); the Q5_1 PLE table decodes as an independent Python decode of the same bytes
   (`tests/qwen4_table_real.rs`). Chat-template path and `compress_ratios` truncation ran on the real file. **Not done:** longer contexts (8 tokens only; sparse
-  attention beyond 2051 cells, the indexer, is untested on this model), a perplexity comparison, the HIP and wgpu loaders (they still read the unfused names), and
-  the MTP block of the main file (S06).
+  attention beyond 2051 cells, the indexer, is untested on this model), a perplexity comparison, the wgpu loader (`strata-gpu/src/layer4.rs` still reads the
+  unfused names: `--device gpu` refuses these files), and the MTP block of the main file (S06).
+- **HIP:** `Mat::load_pair` (`strata-hip/src/mat.rs`) splits a merged tensor by rows into two device matrices of the file's own blocks;
+  `HipQwen4::load_split` uses it for `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` (the unsplit names still load; `STRATA_HC_Q8_0` does not apply to
+  the merged tensor). Tested: synthetic packed model on the device == CPU packed == CPU unpacked (`tests/qwen4_packed.rs`, relative 1e-3, top-1), and the real
+  UD-Q5_K_XL with 12 of 40 layers on the device under an 8 GiB budget: **worst relative 0, top-1 agrees on all five tokens** (`tests/qwen4_real_hip.rs`,
+  `STRATA_REAL_QWEN4=<first shard> STRATA_HIP_BUDGET_MIB=8192`).
 
 ## Tolerances / parity metric
 Defined in S11. Proposed: greedy top-1 token agreement with the upstream oracle over the corpus; relative L2 on final logits < 1e-2 for the CPU f32 reference vs the oracle (to be set from oracle self-variance, since Strata rounds HC activations to BF16 by default).

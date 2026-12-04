@@ -533,18 +533,44 @@ impl<'a> HipQwen4<'a> {
                     }
                     let t = |name: &str| format!("blk.{il}.{name}");
                     let hc = |prefix: &str| -> Result<Hc4, HipError> {
+                        // `{prefix}_down_inject` stores the two as one tensor, down rows first (S04-R073)
+                        let merged = format!("{prefix}_down_inject.weight");
+                        let (down, inject) = if set.tensor_info(&merged).is_some() {
+                            Mat::load_pair(
+                                &hip,
+                                set,
+                                &merged,
+                                &format!("{prefix}_down.weight"),
+                                &format!("{prefix}_inject.weight"),
+                                h.hc * h.n_embd,
+                                h.rank,
+                                h.hc,
+                            )?
+                        } else {
+                            (
+                                hc_load(
+                                    &hip,
+                                    set,
+                                    &format!("{prefix}_down.weight"),
+                                    h.hc * h.n_embd,
+                                    h.rank,
+                                )?,
+                                Mat::load(
+                                    &hip,
+                                    set,
+                                    &format!("{prefix}_inject.weight"),
+                                    h.hc * h.n_embd,
+                                    h.hc,
+                                    1,
+                                )?,
+                            )
+                        };
                         Ok(Hc4 {
                             norm: f32_buffer_of(
                                 &hip,
                                 &f32_vec(set, &format!("{prefix}_norm.weight"), h.hc * h.n_embd)?,
                             )?,
-                            down: hc_load(
-                                &hip,
-                                set,
-                                &format!("{prefix}_down.weight"),
-                                h.hc * h.n_embd,
-                                h.rank,
-                            )?,
+                            down,
                             up: hc_load(
                                 &hip,
                                 set,
@@ -552,14 +578,7 @@ impl<'a> HipQwen4<'a> {
                                 h.rank,
                                 h.hc * h.n_embd,
                             )?,
-                            inject: Some(Mat::load(
-                                &hip,
-                                set,
-                                &format!("{prefix}_inject.weight"),
-                                h.hc * h.n_embd,
-                                h.hc,
-                                1,
-                            )?),
+                            inject: Some(inject),
                         })
                     };
                     let mixer = if hp.recurrent[il] {
@@ -567,23 +586,30 @@ impl<'a> HipQwen4<'a> {
                             conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
                             s: f32_buffer(&hip, h.n_v * h.ssm_head * h.ssm_head)?,
                         }));
+                        // `attn_qkv_gate` and `ssm_beta_alpha` store two projections of the same input as one tensor (S04-R072)
+                        let (qkv, gate) = Mat::load_pair(
+                            &hip,
+                            set,
+                            &t("attn_qkv_gate.weight"),
+                            &t("attn_qkv.weight"),
+                            &t("attn_gate.weight"),
+                            h.n_embd,
+                            shape.conv_dim,
+                            shape.vdim,
+                        )?;
+                        let (beta, alpha) = Mat::load_pair(
+                            &hip,
+                            set,
+                            &t("ssm_beta_alpha.weight"),
+                            &t("ssm_beta.weight"),
+                            &t("ssm_alpha.weight"),
+                            h.n_embd,
+                            h.n_v,
+                            h.n_v,
+                        )?;
                         Mixer4::Linear(Linear4 {
-                            qkv: Mat::load(
-                                &hip,
-                                set,
-                                &t("attn_qkv.weight"),
-                                h.n_embd,
-                                shape.conv_dim,
-                                1,
-                            )?,
-                            gate: Mat::load(
-                                &hip,
-                                set,
-                                &t("attn_gate.weight"),
-                                h.n_embd,
-                                shape.vdim,
-                                1,
-                            )?,
+                            qkv,
+                            gate,
                             conv_w: f32_buffer_of(
                                 &hip,
                                 &f32_vec(
@@ -596,15 +622,8 @@ impl<'a> HipQwen4<'a> {
                             a: f32_vec(set, &t("ssm_a"), h.n_v)?,
                             dt_dev: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_dt.bias"), h.n_v)?)?,
                             a_dev: f32_buffer_of(&hip, &f32_vec(set, &t("ssm_a"), h.n_v)?)?,
-                            beta: Mat::load(&hip, set, &t("ssm_beta.weight"), h.n_embd, h.n_v, 1)?,
-                            alpha: Mat::load(
-                                &hip,
-                                set,
-                                &t("ssm_alpha.weight"),
-                                h.n_embd,
-                                h.n_v,
-                                1,
-                            )?,
+                            beta,
+                            alpha,
                             norm: f32_buffer_of(
                                 &hip,
                                 &f32_vec(set, &t("ssm_norm.weight"), h.ssm_head)?,
