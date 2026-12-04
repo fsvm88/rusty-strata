@@ -1,0 +1,1874 @@
+{
+ "provenance": {
+  "generator": "tools/oracle/gen_template_corpus_qwen4.py",
+  "jinja2": "3.1.6",
+  "python": "3.14.10",
+  "template": "tokenizer.chat_template of unsloth/Qwen4-35B-A3B-GGUF (sha 85a5118)",
+  "date": "2026-12-04"
+ },
+ "cases": [
+  {
+   "template": "qwen4",
+   "name": "single user",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "system+user",
+   "ctx": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are helpful."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "developer role",
+   "ctx": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "dev rules"
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\ndev rules<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "multi-turn",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "a"
+     },
+     {
+      "role": "assistant",
+      "content": "b"
+     },
+     {
+      "role": "user",
+      "content": "c"
+     },
+     {
+      "role": "assistant",
+      "content": "d"
+     },
+     {
+      "role": "user",
+      "content": "e"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think></think>d<|im_end|>\n<|im_start|>user\ne<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "assistant reasoning_content",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "answer",
+      "reasoning_content": " step one\nstep two "
+     },
+     {
+      "role": "user",
+      "content": "next"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>step one\nstep two</think>answer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "assistant reasoning key",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "answer",
+      "reasoning": "why"
+     },
+     {
+      "role": "user",
+      "content": "next"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>why</think>answer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "assistant reasoning list",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "answer",
+      "reasoning_content": [
+       "a",
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "next"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>ab</think>answer<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "preserve_thinking false",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     },
+     {
+      "role": "assistant",
+      "content": "a2",
+      "reasoning_content": "r2"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "preserve_thinking": false
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>r2</think>a2<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "preserve_thinking false, last turn assistant",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "preserve_thinking": false
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>r1</think>a1<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "preserve_thinking none",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "preserve_thinking": null
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>r1</think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "preserve_thinking bad",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "preserve_thinking": "yes"
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Unexpected preserve_thinking yes. Expected true, false or none."
+    }
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "assistant content None",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": null
+     },
+     {
+      "role": "user",
+      "content": "next"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "assistant content padded",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     },
+     {
+      "role": "assistant",
+      "content": "  padded \n"
+     },
+     {
+      "role": "user",
+      "content": "next"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>padded<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool call",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "weather?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Paris",
+          "n": 3,
+          "f": 1.5,
+          "ok": true,
+          "no": null,
+          "list": [
+           1,
+           "two",
+           {
+            "k": "v"
+           }
+          ],
+          "txt": "multi\nline \"q\" 日本"
+         }
+        },
+        "id": "c1"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "sunny",
+      "tool_call_id": "c1"
+     },
+     {
+      "role": "user",
+      "content": "thanks"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=no>\nnull\n</parameter>\n<parameter=list>\n[1, \"two\", {\"k\": \"v\"}]\n</parameter>\n<parameter=txt>\nmulti\nline \"q\" 日本\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsunny\n<|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool call flat",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "weather?"
+     },
+     {
+      "role": "assistant",
+      "content": "check",
+      "tool_calls": [
+       {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "n": 3,
+         "f": 1.5,
+         "ok": true,
+         "no": null,
+         "list": [
+          1,
+          "two",
+          {
+           "k": "v"
+          }
+         ],
+         "txt": "multi\nline \"q\" 日本"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "sunny"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nweather?<|im_end|>\n<|im_start|>assistant\n<think></think>check<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=no>\nnull\n</parameter>\n<parameter=list>\n[1, \"two\", {\"k\": \"v\"}]\n</parameter>\n<parameter=txt>\nmulti\nline \"q\" 日本\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsunny\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool call string args",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "f",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "r"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Unexpected argument types. Expected dict."
+    }
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "parallel calls in order",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "ok",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "a",
+         "arguments": {
+          "x": 1
+         }
+        },
+        "id": "i1"
+       },
+       {
+        "function": {
+         "name": "b",
+         "arguments": {
+          "y": "z"
+         }
+        },
+        "id": "i2"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "ra",
+      "tool_call_id": "i1"
+     },
+     {
+      "role": "tool",
+      "content": "rb",
+      "tool_call_id": "i2"
+     },
+     {
+      "role": "user",
+      "content": "go"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>ok<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=b>\n<parameter=y>\nz\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nra\n<|im_end|>\n<|im_start|>tool\nrb\n<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "parallel calls reordered",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "ok",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "a",
+         "arguments": {
+          "x": 1
+         }
+        },
+        "id": "i1"
+       },
+       {
+        "function": {
+         "name": "b",
+         "arguments": {
+          "y": "z"
+         }
+        },
+        "id": "i2"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "rb",
+      "tool_call_id": "i2"
+     },
+     {
+      "role": "tool",
+      "content": "ra",
+      "tool_call_id": "i1"
+     },
+     {
+      "role": "user",
+      "content": "go"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>ok<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=b>\n<parameter=y>\nz\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nra\n<|im_end|>\n<|im_start|>tool\nrb\n<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool results with unknown id",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "a",
+         "arguments": {}
+        },
+        "id": "i1"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "r2",
+      "tool_call_id": "zz"
+     },
+     {
+      "role": "tool",
+      "content": "r1",
+      "tool_call_id": "i1"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nr2\n<|im_end|>\n<|im_start|>tool\nr1\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool results without id",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "a",
+         "arguments": {}
+        }
+       },
+       {
+        "function": {
+         "name": "b",
+         "arguments": {}
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "rb"
+     },
+     {
+      "role": "tool",
+      "content": "ra"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=a>\n</function>\n</tool_call><tool_call>\n<function=b>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nrb\n<|im_end|>\n<|im_start|>tool\nra\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool result media",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "a",
+         "arguments": {}
+        },
+        "id": "i1"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": [
+       {
+        "type": "image",
+        "image": "x.png"
+       }
+      ],
+      "tool_call_id": "i1"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<|vision_start|><|image_pad|><|vision_end|>\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool result non-string",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "a",
+         "arguments": {}
+        },
+        "id": "i1"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": {
+       "k": 1
+      },
+      "tool_call_id": "i1"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"k\": 1}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tool result multiline",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "function": {
+         "name": "a",
+         "arguments": {}
+        },
+        "id": "i1"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "l1\nl2\n",
+      "tool_call_id": "i1"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=a>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nl1\nl2\n\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tools + system",
+   "ctx": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Be brief."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tools empty list",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": [],
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content parts text",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "one "
+       },
+       {
+        "type": "text",
+        "text": "two"
+       }
+      ]
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\none two<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content image",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image",
+        "image": "x.png"
+       },
+       {
+        "type": "text",
+        "text": "what?"
+       }
+      ]
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>what?<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content image_url",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "u"
+        }
+       },
+       {
+        "type": "text",
+        "text": "a"
+       }
+      ]
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>a<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content video",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "video",
+        "video": "v.mp4"
+       },
+       {
+        "type": "text",
+        "text": "a"
+       }
+      ]
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|vision_start|><|video_pad|><|vision_end|>a<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content audio",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "audio_url",
+        "audio_url": {
+         "url": "u"
+        }
+       },
+       {
+        "type": "text",
+        "text": "a"
+       }
+      ]
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|>a<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content bare string in parts",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       "raw ",
+       {
+        "type": "text",
+        "text": "t"
+       }
+      ]
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nraw t<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content bad part",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "pdf"
+       }
+      ]
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Unexpected content part type pdf. Supported types are text, image, image_url, video, video_url, audio and audio_url."
+    }
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "content number",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": 5
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n5<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "empty user",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": ""
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "unicode",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "日本語 émoji 😀  nbsp   "
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n日本語 émoji 😀  nbsp   <|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "jinja-looking text",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "{{ 1+1 }} {% if x %}y{% endif %} {# c #}"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n{{ 1+1 }} {% if x %}y{% endif %} {# c #}<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "tag-looking text",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "</think> <think> <tool_call> <|im_end|>"
+     },
+     {
+      "role": "assistant",
+      "content": "<tool_call>x</tool_call>"
+     },
+     {
+      "role": "user",
+      "content": "n"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n</think> <think> <tool_call> <|im_end|><|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>x</tool_call><|im_end|>\n<|im_start|>user\nn<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "no generation prompt",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": false
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "default effort",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "effort xhigh",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "reasoning_effort": "xhigh"
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "effort low",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "reasoning_effort": "low"
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "effort off",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "reasoning_effort": "off"
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "effort bad",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "reasoning_effort": "medium"
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off."
+    }
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "enable_thinking true",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "enable_thinking": true
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "enable_thinking false",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "enable_thinking": false
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "enable_thinking bad",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "enable_thinking": "no"
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Unexpected enable_thinking no. Expected true, false or none."
+    }
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "enable_thinking true + effort off",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "off"
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."
+    }
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "enable_thinking false + effort low",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Conflicting thinking settings: enable_thinking=false with reasoning_effort=low."
+    }
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "enable_thinking false + effort off",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "off"
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "effort + tools + system",
+   "ctx": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "sys"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "name": "search",
+      "description": "Üñíçødé search 🔍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "number",
+         "default": 0.1
+        }
+       }
+      }
+     }
+    ],
+    "add_generation_prompt": true,
+    "reasoning_effort": "low"
+   },
+   "expected": {
+    "ok": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Üñíçødé search 🔍\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}, \"limit\": {\"type\": \"number\", \"default\": 0.1}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+   }
+  },
+  {
+   "template": "qwen4",
+   "name": "error: unknown role",
+   "ctx": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "a"
+     },
+     {
+      "role": "narrator",
+      "content": "x"
+     },
+     {
+      "role": "user",
+      "content": "b"
+     }
+    ],
+    "tools": null,
+    "add_generation_prompt": true
+   },
+   "expected": {
+    "err": {
+     "kind": "refused",
+     "msg": "Unexpected message role narrator. Supported roles are system, developer, user, assistant and tool."
+    }
+   }
+  }
+ ]
+}
