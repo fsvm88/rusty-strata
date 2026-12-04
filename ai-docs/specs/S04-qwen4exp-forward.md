@@ -224,6 +224,30 @@ Edge: context shorter than `top_k` cells ⇒ all causal cells selected ⇒ QSA =
 
 > **Status: covered** (`crates/strata-engine/tests/qwen4exp_output.rs`, tiny f32 fixture, not a real model). Logits equal the stored output matrix applied to the traced final norm, in f64, within 1e-5 of the term magnitude (floored at 1 for near-zero magnitudes). `forward_batch` returns one row; `forward_batch_all` returns one row per position, and its last row equals `forward_batch` bit for bit. The projection count itself is not observable through the API, so only the output shape is tested.
 
+## Qwen4-35B-A3B packs (added; ADR 0049, `research/qwen4-35b-a3b.md`)
+
+The unsloth `Qwen4-35B-A3B` GGUFs keep `general.architecture = qwen4exp` and the same hyperparameter keys; they differ in tensor packing and
+in carrying the MTP block inside the main file. Layouts are read from upstream llama.cpp master (`src/models/qwen4exp.cpp`, `create_merged`
+and the graph's view code),. Status of each requirement below: **spec only until the Status line says otherwise.**
+
+- **S04-R071 Main layer count.** The main model has `n_layer = block_count - nextn_predict_layers` layers (`nextn_predict_layers` defaults to
+  0). `recurrent_layers` and `compress_ratios` may carry `block_count` entries; only the first `n_layer` are used. The remaining
+  `blk.{n_layer}.*` tensors (an attention + MoE block plus `nextn.{eh_proj,enorm,hnorm,hc_head_down,hc_head_norm,hc_head_up}`) are not
+  bound by the main model and their absence or presence is not an error. Running them as a main layer would give wrong output without an error.
+- **S04-R072 Fused linear-layer tensors.** A recurrent layer may store `attn_qkv_gate.weight [n_embd, qkv_dim + value_dim]` instead of
+  `attn_qkv.weight [n_embd, qkv_dim]` + `attn_gate.weight [n_embd, value_dim]`: output rows `[qkv | gate]`. It may store
+  `ssm_beta_alpha.weight [n_embd, 2 * n_v_heads]` instead of `ssm_beta.weight` + `ssm_alpha.weight`: output rows `[beta | alpha]`
+  (plain concatenation, not qwen3next's grouped `ssm_ba`). The loader accepts either form per tensor; when the merged name exists it is used
+  and split by rows (zero-copy: a `Matrix` is row-major, so the two parts are byte slices). The unsplit names remain valid.
+- **S04-R073 Fused hyper-connection tensors.** `hc_attn_down_inject.weight` / `hc_ffn_down_inject.weight [dh, hc_rank + hc]` may replace
+  `hc_*_down.weight [dh, hc_rank]` + `hc_*_inject.weight [dh, hc]`: output rows `[down | inject]`. Same rule as S04-R072. (llama.cpp scales
+  both parts by `1/hc` before the split; the existing forward already applies each part's own scale, so nothing else changes.)
+- **S04-R074 Geometry independence.** Nothing may assume the Swift geometry (48 layers, 2560 wide, 512 experts, 10 used, PLE row width 160).
+  The Qwen4-35B-A3B values are 40 + 1 layers, 2048, 256 experts, 8 used, expert/shared FFN 512, 16 heads, 32 V heads, PLE row width 128.
+- **Status:** S04-R071..R073 specified; tests not yet written. The MTP block of the main file is not used (speculative decoding
+  from it is a later step, S06); the HIP and wgpu loaders (`strata-hip/src/model4.rs`, `strata-gpu/src/layer4.rs`) are not changed yet and
+  will refuse or misread these files until they are. Nothing in this section has run on a real file.
+
 ## Tolerances / parity metric
 Defined in S11. Proposed: greedy top-1 token agreement with the upstream oracle over the corpus; relative L2 on final logits < 1e-2 for the CPU f32 reference vs the oracle (to be set from oracle self-variance, since Strata rounds HC activations to BF16 by default).
 
