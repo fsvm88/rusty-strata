@@ -146,3 +146,20 @@ Everything below ran on testbox (RX 9070 XT, 62 GB RAM). VRAM cap for model + KV
   block (needs the `nextn` layout, whose `eh_proj` takes `concat(enorm(e), hnorm(h))`; the existing S06 head reads HF-named `mtp.*` tensors), a learned expert profile
   (`device.expert_profile_save` was set; the saved profile was not evaluated), Q4 quants (smaller experts, more of them on the device), the CPU expert pool.
 - **Not done / not verified:** perplexity or any task benchmark; wgpu (`--device gpu`) and Vulkan paths; contexts beyond ~4.5k tokens; the Q8_0 `MTP/` file; other quants; vision.
+
+## Freshbench snapshots (UD-Q5_K_XL; one run each; int8 KV; harness `local-setup/freshbench/rusty-strata-eval/run_qwen4.sh`, results in `results/snapshots/`)
+
+Cap: 13.5 GB for model + KV, enforced by a free-VRAM watchdog (kill under 1,100 MiB free). Decode tok/s at 8k / 32k / 64k context (the harness's two stand-in prompts, thinking off, one warm pass), peak VRAM GB.
+
+| snapshot | change | decode 8k / 32k / 64k | peak VRAM | note |
+|---|---|---|---|---|
+| s0 baseline | 3072 MiB dense + 8192 MiB expert cache, no adaptation | 25.2 / 25.1 / 24.9 | 13.05-13.48 | qc pass, HellaSwag 79.3, WinoGrande 79.3 (generative MC), freshbench coding 5/5, reasoning 1/2 (`tank_fill`), rws 85.4 |
+| s1 | `expert_adapt_every=128`, cache 7936 | **36.0 / 36.0 / 36.6** | 13.03-13.45 | **+43%**. At cache 8192 the run tripped the watchdog twice (1,040 and 1,098 MiB free), so adaptation costs about 100 MiB more than the baseline: the cache was lowered 256 MiB |
+| s2 | s1 + start from the saved profile (`expert_profile`) | 32.5 / 33.3 / 33.8 | 11.06-11.48 | worse than s1; this mode runs the host-LRU path (cold experts on SSD) and leaves ~2 GB of the cap unused |
+| s3 | s2 with cache 9984 | 33.3 / 33.2 / 33.8 | 11.06-11.48 | the cache size did nothing in profile mode |
+| s4 | s2 with dense budget 5120 | 33.0 / 32.0 / 32.6 | 11.48-11.57 | nothing: all 40 layers are already on the device |
+| s5 | s1 + prompt-lookup drafting (3 tokens) | 33.4 / 32.9 / 33.1 | within cap | worse than s1: the stand-in prompts are not repetitive; not kept |
+| s6 | s1, full sweep | 35.0 / 34.9 / 35.0 | within cap | qc pass, HellaSwag 79.75, WinoGrande 79.0, coding 5/5, reasoning 2/2, rws 88.9: same quality as s0 (placement does not change outputs; the `tank_fill` flip is sampling noise) |
+
+**Best configuration so far (s1): `[device] vram_budget_mib = 3072`, `expert_cache_mib = 7936`, `expert_adapt_every = 128`, no profile, KV int8.** Adaptation, not a larger cache or a preloaded profile, is the lever.
+Open (not built): the in-file MTP head as a draft source (measured slower on the same-shaped Swift pack: S06; not worth building speculatively), a Q4 quant (22 GB download, not fetched), wgpu/Vulkan loaders (out of scope: Vulkan is Bonsai-only), why profile mode leaves 2 GB unused.

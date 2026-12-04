@@ -10,6 +10,7 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
   `strata-engine/tests/qwen4_real_oracle.rs` (`STRATA_QWEN4_ORACLE`/`_TOKENS`), `qwen4_table_real.rs`, `strata-hip/tests/qwen4_real_hip.rs`.
 - Test server recipe: `strata serve --config <toml>` with `[device] kind="hip" vram_budget_mib=3072 expert_cache_mib=8192`, `context=8192`, `kv="int8"`; keep a free-VRAM watchdog
   (kill under 700 MiB; the desktop compositor died to a full card before). Do not `pkill -f` from the tool shell; kill by PID.
+- Freshbench snapshots s0..s6 (table in the research note): best = adapt every 128 + cache 7936 -> ~35-36 tok/s (baseline 25). Re-run: `local-setup/freshbench/rusty-strata-eval/run_qwen4.sh <label> [phases]` with `CACHE`, `BUDGET`, `EXTRA` env.
 - OPEN: speculative decoding from the in-file MTP block (S06 reads HF-named `mtp.*`; the new layout is `blk.40.nextn.*` with `eh_proj`), a learned expert profile, Q4 quants, wgpu/Vulkan
   paths, perplexity/task evidence, a daily-driver `/etc/strata/strata.toml` (not touched: the service currently serves Bonsai).
 
