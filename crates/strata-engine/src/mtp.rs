@@ -14,7 +14,7 @@ use crate::attention::{AttnShape, KvCache, KvFormat, attend};
 use crate::blocks::QkNormRope;
 use crate::linear::Matrix;
 use crate::model::{ModelError, ensure_finite, experts, matrix};
-use crate::model4::{Hc, Hp4, Qwen4Exp};
+use crate::model4::{Hc, Hp4, Qwen4Exp, hc_weights};
 use crate::moe::{MoeWeights, moe_forward};
 use crate::ops::rms_norm_weighted;
 use crate::sampler::{philox_uniform, pick_from_distribution, sample_distribution, sample_token};
@@ -103,13 +103,24 @@ fn gain(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
     Ok(g)
 }
 
+/// The cell input projection: the draft file's two `[E, E]` matrices (`fc_embedding`, `fc_hidden`), or the main file's single
+/// `nextn.eh_proj` `[2E, E]` that reads `concat(enorm(e), hnorm(h_c))` (llama.cpp's `qwen4exp` MTP block, S06-R030).
+enum Fc<'a> {
+    Split {
+        embedding: Matrix<'a>,
+        hidden: Matrix<'a>,
+    },
+    Joint(Matrix<'a>),
+}
+
 /// The draft layer's tensors, bound against the main model's hyper-parameters (S06-R010, R011).
 ///
 /// The three indexer tensors of the file are never read (the upstream dense attention ignores them). Tensor names
 /// and dims are the HF names of the draft file with the `mtp.` prefix.
 pub struct MtpWeights<'a> {
-    fc_embedding: Matrix<'a>,
-    fc_hidden: Matrix<'a>,
+    fc: Fc<'a>,
+    /// The hidden stream is normalised per stream (`hnorm` is `[E, HC]` in the main file's own head, S06-R012 variant).
+    per_stream_hnorm: bool,
     gain_embedding: Vec<f32>,
     gain_hidden: Vec<f32>,
     final_hc: Hc<'a>,
@@ -132,6 +143,9 @@ impl<'a> MtpWeights<'a> {
     /// [`ModelError::Shape`] (naming the tensor) for a tensor whose dims differ from the main model's.
     pub fn bind(set: &'a GgufSet, hp: &Hp4) -> Result<Self, ModelError> {
         let arch = set.get_str("general.architecture").unwrap_or_default();
+        if arch == "qwen4exp" && nextn_tensor(set, hp).is_some() {
+            return Self::bind_nextn(set, hp);
+        }
         // S17-R006: a `qwen4exp-mtp` draft file, or a `qwen4exp` model carrying its own `mtp.*` tensors (embedded)
         if arch != "qwen4exp-mtp" && !draft_head_report(set, None).embedded {
             return Err(ModelError::Mtp(format!(
@@ -172,8 +186,11 @@ impl<'a> MtpWeights<'a> {
         let l = "mtp.layers.0";
         let gate_up = experts(set, &format!("{l}.mlp.experts.gate_up_proj"), e, 2 * ff, ne)?;
         Ok(Self {
-            fc_embedding: matrix(set, "mtp.fc_embedding.weight", e, e)?,
-            fc_hidden: matrix(set, "mtp.fc_hidden.weight", e, e)?,
+            fc: Fc::Split {
+                embedding: matrix(set, "mtp.fc_embedding.weight", e, e)?,
+                hidden: matrix(set, "mtp.fc_hidden.weight", e, e)?,
+            },
+            per_stream_hnorm: false,
             gain_embedding: gain(set, "mtp.pre_fc_norm_embedding.weight", e)?,
             gain_hidden: gain(set, "mtp.pre_fc_norm_hidden.weight", dh)?,
             final_hc: hyper("mtp.hyper_connection_mixer", false)?,
@@ -218,6 +235,52 @@ impl<'a> MtpWeights<'a> {
     }
 }
 
+impl<'a> MtpWeights<'a> {
+    /// Binds the MTP block of the main file itself (`blk.{n_layer}.*`, llama.cpp's `qwen4exp` layout, S06-R030): one full
+    /// attention layer plus MoE with hyper-connections, the `nextn.eh_proj` input projection over `concat(enorm(e), hnorm(h_c))`
+    /// and the `nextn.hc_head_*` final mixer. Every norm gain is stored folded (no `+1`, unlike the HF draft file).
+    fn bind_nextn(set: &'a GgufSet, hp: &Hp4) -> Result<Self, ModelError> {
+        let (e, hc, rank) = (hp.n_embd, hp.hc, hp.hc_rank);
+        let dh = hc * e;
+        let (nh, hd, nkv) = (hp.n_head, hp.head_dim, hp.n_head_kv);
+        let (ne, ff, ffs) = (hp.n_expert, hp.n_ff_exp, hp.n_ff_shexp);
+        let il = hp.n_layer;
+        let t = |s: &str| format!("blk.{il}.{s}");
+        let plain = |name: &str, len: usize| tensor_f32(set, name, &[len as u64]);
+        Ok(Self {
+            fc: Fc::Joint(matrix(set, &t("nextn.eh_proj.weight"), 2 * e, e)?),
+            per_stream_hnorm: true,
+            gain_embedding: plain(&t("nextn.enorm.weight"), e)?,
+            gain_hidden: plain(&t("nextn.hnorm.weight"), dh)?,
+            final_hc: hc_weights(set, &t("nextn.hc_head"), dh, rank, hc, false)?,
+            attn_hc: hc_weights(set, &t("hc_attn"), dh, rank, hc, true)?,
+            mlp_hc: hc_weights(set, &t("hc_ffn"), dh, rank, hc, true)?,
+            q: matrix(set, &t("attn_q.weight"), e, 2 * hd * nh)?,
+            k: matrix(set, &t("attn_k.weight"), e, hd * nkv)?,
+            v: matrix(set, &t("attn_v.weight"), e, hd * nkv)?,
+            o: matrix(set, &t("attn_output.weight"), hd * nh, e)?,
+            q_norm: plain(&t("attn_q_norm.weight"), hd)?,
+            k_norm: plain(&t("attn_k_norm.weight"), hd)?,
+            moe: MoeWeights {
+                router: matrix(set, &t("ffn_gate_inp.weight"), e, ne)?,
+                gate: experts(set, &t("ffn_gate_exps.weight"), e, ff, ne)?,
+                up: experts(set, &t("ffn_up_exps.weight"), e, ff, ne)?,
+                down: experts(set, &t("ffn_down_exps.weight"), ff, e, ne)?,
+                sh_gate: matrix(set, &t("ffn_gate_shexp.weight"), e, ffs)?,
+                sh_up: matrix(set, &t("ffn_up_shexp.weight"), e, ffs)?,
+                sh_down: matrix(set, &t("ffn_down_shexp.weight"), ffs, e)?,
+                sh_gate_inp: plain(&t("ffn_gate_inp_shexp.weight"), e)?,
+            },
+        })
+    }
+}
+
+/// The name of the main file's own MTP input projection, when it carries the block (`blk.{n_layer}.nextn.eh_proj.weight`).
+fn nextn_tensor(set: &GgufSet, hp: &Hp4) -> Option<String> {
+    let name = format!("blk.{}.nextn.eh_proj.weight", hp.n_layer);
+    set.tensor_info(&name).map(|_| name)
+}
+
 /// The output of one cell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MtpCell {
@@ -250,7 +313,10 @@ impl DraftHeadReport {
 #[must_use]
 pub fn draft_head_report(main: &GgufSet, sibling: Option<&GgufSet>) -> DraftHeadReport {
     let qwen4 = main.get_str("general.architecture") == Some("qwen4exp");
-    let embedded = qwen4 && main.tensor_names().any(|n| n.starts_with("mtp."));
+    let embedded = qwen4
+        && main
+            .tensor_names()
+            .any(|n| n.starts_with("mtp.") || n.ends_with(".nextn.eh_proj.weight"));
     let sibling =
         qwen4 && sibling.is_some_and(|s| s.get_str("general.architecture") == Some("qwen4exp-mtp"));
     DraftHeadReport { embedded, sibling }
@@ -924,10 +990,8 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
         self.main.tok_embd.row_into(next_token as usize, &mut emb);
         let mut en = vec![0f32; e];
         rms_norm_weighted(&emb, &self.w.gain_embedding, hp.eps, &mut en);
-        let mut e_vec = vec![0f32; e];
-        self.w.fc_embedding.matvec(&en, &mut e_vec);
         let mut hn = vec![0f32; dh];
-        if self.opts.hnorm_per_stream {
+        if self.opts.hnorm_per_stream || self.w.per_stream_hnorm {
             for c in 0..hc {
                 rms_norm_weighted(
                     &residual[c * e..(c + 1) * e],
@@ -940,14 +1004,27 @@ impl<'m, 'a> MtpDrafter<'m, 'a> {
             rms_norm_weighted(residual, &self.w.gain_hidden, hp.eps, &mut hn);
         }
         let mut out = vec![0f32; dh];
-        for c in 0..hc {
-            self.w
-                .fc_hidden
-                .matvec(&hn[c * e..(c + 1) * e], &mut out[c * e..(c + 1) * e]);
-        }
-        for stream in out.chunks_exact_mut(e) {
-            for (o, &ev) in stream.iter_mut().zip(&e_vec) {
-                *o += ev;
+        match &self.w.fc {
+            Fc::Split { embedding, hidden } => {
+                let mut e_vec = vec![0f32; e];
+                embedding.matvec(&en, &mut e_vec);
+                for c in 0..hc {
+                    hidden.matvec(&hn[c * e..(c + 1) * e], &mut out[c * e..(c + 1) * e]);
+                }
+                for stream in out.chunks_exact_mut(e) {
+                    for (o, &ev) in stream.iter_mut().zip(&e_vec) {
+                        *o += ev;
+                    }
+                }
+            }
+            Fc::Joint(eh) => {
+                // llama.cpp: eh_proj over concat(enorm(e), hnorm(h_c)) for every stream c
+                let mut cat = vec![0f32; 2 * e];
+                cat[..e].copy_from_slice(&en);
+                for c in 0..hc {
+                    cat[e..].copy_from_slice(&hn[c * e..(c + 1) * e]);
+                    eh.matvec(&cat, &mut out[c * e..(c + 1) * e]);
+                }
             }
         }
         Ok(out)

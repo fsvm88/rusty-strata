@@ -615,7 +615,7 @@ fn u64_array(set: &GgufSet, k: &str) -> Result<Vec<u64>, ModelError> {
     }
 }
 
-fn hc_weights<'a>(
+pub(crate) fn hc_weights<'a>(
     set: &'a GgufSet,
     prefix: &str,
     dh: usize,
