@@ -38,6 +38,11 @@ pub(crate) struct KldArgs {
     /// Write the token ids and the logits of every position to FILE.
     #[arg(long, value_name = "FILE")]
     save: Option<PathBuf>,
+    /// Report the perplexity of the documents (teacher-forced, no logits file; exclusive with `--save`,
+    /// `--reference` and `--dump-only`). Positions are the same as for a comparison: the logits after each token
+    /// except a document's last, scored against the next token.
+    #[arg(long)]
+    perplexity: bool,
     /// Compare this run with the logits saved in FILE (same tokens).
     #[arg(long, value_name = "FILE")]
     reference: Option<PathBuf>,
@@ -84,6 +89,18 @@ fn log_softmax(row: &[f32], out: &mut [f64]) {
     }
 }
 
+/// Negative log-likelihood (nats) of `target` under the softmax of `row`; `None` when `target` is out of range or its
+/// logit is not finite.
+fn nll(row: &[f32], target: usize) -> Option<f64> {
+    let x = *row.get(target)?;
+    if !x.is_finite() {
+        return None;
+    }
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = row.iter().map(|&v| (f64::from(v) - max).exp()).sum();
+    Some(max + sum.ln() - f64::from(x))
+}
+
 fn argmax(row: &[f32]) -> usize {
     let mut best = 0;
     for (i, &x) in row.iter().enumerate() {
@@ -100,6 +117,8 @@ struct Stats {
     kld: Vec<f64>,
     top1_same: u64,
     max_abs_diff: f32,
+    nll_sum: f64,
+    nll_n: u64,
 }
 
 pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
@@ -114,7 +133,13 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
             )));
         }
     };
-    if a.dump_only {
+    if a.perplexity {
+        if a.save.is_some() || a.reference.is_some() || a.dump_only {
+            return Err(CliError::Usage(
+                "--perplexity keeps no logits: drop --save, --reference and --dump-only".into(),
+            ));
+        }
+    } else if a.dump_only {
         if a.save.is_some() || a.reference.is_some() {
             return Err(CliError::Usage(
                 "--dump-only keeps no logits: drop --save and --reference".into(),
@@ -212,7 +237,7 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         }
         if files.is_empty() {
             return Err(CliError::Usage(
-                "--save and --dump-only need at least one --text FILE or --text-dir DIR".into(),
+                "--save, --perplexity and --dump-only need at least one --text FILE or --text-dir DIR".into(),
             ));
         }
         let tok = engine.tokenizer();
@@ -273,6 +298,22 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
                 }
                 if let Err(e) = w.write_all(&bytes) {
                     failure = Some(e.into());
+                }
+                return;
+            }
+            if a.perplexity {
+                if i < last && i >= a.skip {
+                    match nll(row, doc[i + 1] as usize) {
+                        Some(v) => {
+                            stats.nll_sum += v;
+                            stats.nll_n += 1;
+                        }
+                        None => {
+                            failure = Some(CliError::Engine(format!(
+                                "document {di}, position {i}: the target token's logit is not finite or out of range"
+                            )));
+                        }
+                    }
                 }
                 return;
             }
@@ -357,6 +398,25 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         }
         return Ok(());
     }
+    if a.perplexity {
+        if stats.nll_n == 0 {
+            return Err(CliError::Engine("no positions were scored".into()));
+        }
+        let mean = stats.nll_sum / stats.nll_n as f64;
+        let ppl = mean.exp();
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"positions": stats.nll_n, "mean_nll": mean, "perplexity": ppl, "seconds": seconds})
+            );
+        } else {
+            println!(
+                "positions {}  mean NLL {mean:.6}  perplexity {ppl:.4}  ({seconds:.1} s)",
+                stats.nll_n
+            );
+        }
+        return Ok(());
+    }
     let mut k = std::mem::take(&mut stats.kld);
     if k.is_empty() {
         return Err(CliError::Engine("no positions were compared".into()));
@@ -386,4 +446,26 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nll;
+
+    #[test]
+    fn nll_of_a_uniform_row_is_ln_vocab() {
+        let row = [0.5f32; 8];
+        let v = nll(&row, 3).unwrap();
+        assert!((v - 8f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nll_of_a_dominant_token_is_near_zero_and_rejects_bad_targets() {
+        let row = [30.0f32, 0.0, 0.0];
+        assert!(nll(&row, 0).unwrap() < 1e-10);
+        assert!((nll(&row, 1).unwrap() - 30.0).abs() < 1e-6);
+        assert!(nll(&row, 3).is_none());
+        assert!(nll(&[f32::NEG_INFINITY, 1.0], 0).is_none());
+        assert!(nll(&[f32::NAN, 1.0], 0).is_none());
+    }
 }

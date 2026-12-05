@@ -7,7 +7,8 @@ Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/R
 - Kept lever: `STRATA_CPU_EXPERTS=3` (opt-in async CPU expert pool): s10 37.8 / 38.0 / 40.1 tok/s vs s1 36.0 / 36.0 / 36.6.
 - Q6: `UD-Q6_K` downloaded to `models/qwen4-35b-a3b/UD-Q6_K/`; needs cache 7168 (7936 tripped the 1100 MiB watchdog). s12 35.3 / 39.2 / 40.5; full freshbench s13: 39.3 / 40.6 / 39.6 tok/s, HellaSwag 80.5, WinoGrande 80.33, coding 5/5, reasoning 1/2, rws 85.8 (Q5 s6: 79.75 / 79.0 / 5/5 / 2/2 / 88.9). Same as Q5 within noise.
 - Re-run: `MODEL=<q6 shard 1> STRATA_CPU_EXPERTS=3 CACHE=7168 EXTRA="--set device.expert_adapt_every=128" local-setup/freshbench/rusty-strata-eval/run_qwen4.sh <label> [phases]`. Signed commits need `SSH_AUTH_SOCK`/`SSH_AGENT_PID` from `~/.ssh-agent-environment` exported for bash.
-- Not done: Q6_K_XL, Q8_0 (estimate in the research note), CPU-pool default-on (the user's call), perplexity. Vulkan decided not worth building.
+- Not done: Q6_K_XL, Q8_0 (estimate in the research note), CPU-pool default-on (the user's call). Vulkan decided not worth building.
+- Later same day ("investigate remaining levers"): MTP already measured a loss (s7) and the 2 GB unused budget already explained, so neither was reopened. Added `strata kld --perplexity` (HIP refuses this model's teacher-forced chunk) and the CPU test `qwen4_real_ppl.rs`: ppl Q5_K_XL 9.156 vs Q6_K 9.228 on 2,047 repo-doc tokens (narrow, one run). Candidate config `local-setup/testbox/systemd/strata-qwen4.toml` written, NOT installed (local-setup repo, uncommitted). Waiting on the user: CPU-pool default-on, installing the Qwen4 config.
 
 ## Qwen4-35B-A3B (user goal: make it work at Q5, VRAM cap 13.5 GB for model + KV; resume here)
 - DONE and committed: tokenizer `qwen4` (S02-R053), template (S03-R015), CPU loader for the packed tensors (S04-R071..R073), HIP loader (`Mat::load_pair`), real-file evidence

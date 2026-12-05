@@ -183,3 +183,18 @@ Vulkan: **not built, by decision (user agreed it is not worth it).** ADR 0047's 
 ## What fits bigger than Q6 (estimate, not measured)
 
 Sizes from the unsloth repo tree: `UD-Q6_K_XL` core 28.36 GiB (Q6_K 27.18), `Q8_0` core 35.61 GiB, each plus a 20.27 GiB Q8_0 PLE table that streams from SSD; BF16 is 105 GiB. Host RAM is 62 GB with the host-expert cache soft limit at 65% of `MemTotal` (about 40.7 GiB). Q6_K_XL should fit like Q6_K with a slightly smaller expert cache. Q8_0 should fit in host memory but puts about 30% more expert bytes per token over the PCIe 4.0 link, so decode would probably fall (a guess; not run, a 56 GiB download). BF16 cannot be held in RAM and would read cold experts from SSD every token. Q6_K scored the same as Q5_K_XL within noise (s13), so a larger quant is not expected to show on these benchmarks.
+
+## Perplexity, Q5_K_XL vs Q6_K (narrow measurement)
+
+CPU engine, teacher-forced, `crates/strata-engine/tests/qwen4_real_ppl.rs` (ignored developer test; `STRATA_QWEN4_MODEL`, `STRATA_QWEN4_VOCAB`, `STRATA_PPL_TEXT`, `STRATA_PPL_TOKENS`). Text: this repo's `ai-docs/vision.md`, `architecture.md`, `glossary.md` and `process.md` concatenated (22 KB of technical English), first 2,048 tokens, 2,047 scored positions, one run per file (300 s each).
+
+| file | mean NLL | perplexity |
+|---|---|---|
+| UD-Q5_K_XL | 2.214437 | 9.1563 |
+| UD-Q6_K | 2.222184 | 9.2275 |
+
+Q6_K is 0.8% *higher*, i.e. no sign that it is better; with one short text this is inside noise either way. It agrees with s13 (Q6 same as Q5 on the benchmarks). **Not** a quality ranking: the text is domain-specific and small, the engine is the CPU one (so it checks the weights, not the HIP device path), and there is no llama.cpp number on the same tokens for an absolute check. `strata kld --perplexity` (same mean-NLL maths, unit-tested helper `nll`) exists too but the HIP engine refuses this model's plan on a teacher-forced chunk (`this chunk needs the one-token path`, `strata-hip/src/model4.rs` `chunk_ok`); not investigated.
+
+## Remaining levers, decision record
+
+The MTP head loses (s7, above) and the unused-budget question is explained (above). What is left: enabling `STRATA_CPU_EXPERTS=3` for this model (user's call; +5-10%, not bit-identical), installing a Qwen4 daily-driver config (candidate written as `local-setup/testbox/systemd/strata-qwen4.toml`, not installed; `/etc/strata/strata.toml` still serves Bonsai), Q6_K_XL/Q8_0 (estimate only).
