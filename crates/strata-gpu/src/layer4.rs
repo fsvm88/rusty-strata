@@ -424,6 +424,44 @@ pub(crate) fn kind_of(name: &str, ty: GgmlType) -> Result<WeightKind, Layer4Erro
         })
 }
 
+/// Two weights that read the same input, stored either as the tensors `a` and `b` or as one `merged` tensor whose output rows are `a`'s
+/// then `b`'s (S04-R072). The merged form is split into two zero-copy row slices of the file's own blocks.
+pub(crate) fn matrix_pair<'a>(
+    set: &'a GgufSet,
+    merged: &str,
+    a: &str,
+    b: &str,
+    cols: usize,
+    (rows_a, rows_b): (usize, usize),
+) -> Result<(MixerMatrix<'a>, MixerMatrix<'a>), Layer4Error> {
+    if set.tensor_info(merged).is_none() {
+        return Ok((matrix(set, a, cols, rows_a)?, matrix(set, b, cols, rows_b)?));
+    }
+    check_dims(set, merged, &[cols as u64, (rows_a + rows_b) as u64])?;
+    let (ty, bytes) = raw(set, merged)?;
+    let (be, bb) = (ty.block_elems(), ty.block_bytes());
+    if be == 0 || !cols.is_multiple_of(be) {
+        return Err(Layer4Error::Format(format!(
+            "{merged}: {cols} columns are not whole {} blocks",
+            ty.name()
+        )));
+    }
+    let row_bytes = cols / be * bb;
+    if bytes.len() != (rows_a + rows_b) * row_bytes {
+        return Err(Layer4Error::Format(format!(
+            "{merged}: {} bytes, expected {}",
+            bytes.len(),
+            (rows_a + rows_b) * row_bytes
+        )));
+    }
+    let (da, db) = bytes.split_at(rows_a * row_bytes);
+    let kind = kind_of(merged, ty)?;
+    Ok((
+        MixerMatrix { bytes: da, kind },
+        MixerMatrix { bytes: db, kind },
+    ))
+}
+
 /// A projection `[rows][cols]` in GGUF dims `[cols, rows]`, as its raw bytes and kind.
 pub(crate) fn matrix<'a>(
     set: &'a GgufSet,
@@ -523,19 +561,6 @@ pub(crate) fn f32_of(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, La
     Ok(out)
 }
 
-/// The Qwen4-35B-A3B packing stores two projections of one input as a single tensor (S04-R072/R073: `attn_qkv_gate`,
-/// `ssm_beta_alpha`, `hc_*_down_inject`), and its hyper-connection weights are Q8_0. The wgpu path reads the unfused names
-/// and takes only BF16/F16 hyper-connection tensors, so it refuses the file by name (`--device auto` then moves on to HIP
-/// or the CPU engine); only the HIP and CPU engines run it.
-fn reject_packed(set: &GgufSet, merged: &str) -> Result<(), Layer4Error> {
-    if set.tensor_info(merged).is_some() {
-        return Err(Layer4Error::Unsupported(format!(
-            "tensor {merged} is a fused tensor of the Qwen4-35B-A3B packing, which the wgpu device path does not read (use --device hip or the CPU engine)"
-        )));
-    }
-    Ok(())
-}
-
 /// A hyper-connection block as f32 values (exact from BF16 or F16) with its 16-bit type.
 struct HcLoaded {
     norm: Vec<f32>,
@@ -559,18 +584,39 @@ fn load_hc(
     hc: usize,
 ) -> Result<HcLoaded, Layer4Error> {
     let n = |s: &str| format!("{prefix}_{s}.weight");
-    reject_packed(set, &n("down_inject"))?;
     let (norm_n, down_n, up_n, inj_n) = (n("norm"), n("down"), n("up"), n("inject"));
     check_dims(set, &norm_n, &[dh as u64])?;
-    check_dims(set, &down_n, &[dh as u64, rank as u64])?;
     check_dims(set, &up_n, &[rank as u64, dh as u64])?;
-    check_dims(set, &inj_n, &[dh as u64, hc as u64])?;
-    let bf16 = half_kind(set, &[&down_n, &up_n, &inj_n])?;
+    // `{prefix}_down_inject` stores the two as one tensor, down rows first (S04-R073); its Q8_0 (or other quantised) values are
+    // dequantised and rounded to the 16-bit form below, so the device sees f16-rounded weights (not bit-identical to the CPU engine)
+    let merged_n = n("down_inject");
+    let (down, inject, down_ty, inj_ty) = if set.tensor_info(&merged_n).is_some() {
+        check_dims(set, &merged_n, &[dh as u64, (rank + hc) as u64])?;
+        let all = f32_of(set, &merged_n, (rank + hc) * dh)?;
+        let (d, i) = all.split_at(rank * dh);
+        let ty = set.tensor_info(&merged_n).map(|t| t.ty);
+        (d.to_vec(), i.to_vec(), ty, ty)
+    } else {
+        check_dims(set, &down_n, &[dh as u64, rank as u64])?;
+        check_dims(set, &inj_n, &[dh as u64, hc as u64])?;
+        let ty = |n: &String| set.tensor_info(n).map(|t| t.ty);
+        (
+            f32_of(set, &down_n, dh * rank)?,
+            f32_of(set, &inj_n, hc * dh)?,
+            ty(&down_n),
+            ty(&inj_n),
+        )
+    };
+    let up_ty = set.tensor_info(&up_n).map(|t| t.ty);
+    // BF16 only when every tensor is BF16; F16 otherwise (exact for F16 files, the finer rounding for a quantised file)
+    let bf16 = [down_ty, up_ty, inj_ty]
+        .iter()
+        .all(|t| *t == Some(GgmlType::Bf16));
     Ok(HcLoaded {
         norm: f32_of(set, &norm_n, dh)?,
-        down: f32_of(set, &down_n, dh * rank)?,
+        down,
         up: f32_of(set, &up_n, rank * dh)?,
-        inject: f32_of(set, &inj_n, hc * dh)?,
+        inject,
         bf16,
     })
 }
@@ -639,39 +685,77 @@ pub(crate) fn load_delta(
 ) -> Result<(DeltaMixer, u64), Layer4Error> {
     let (cd, vd, nv) = (sh.conv_dim(), sh.value_dim(), sh.n_v_heads);
     let t = |s: &str| format!("blk.{il}.{s}");
-    reject_packed(set, &t("attn_qkv_gate.weight"))?;
-    reject_packed(set, &t("ssm_beta_alpha.weight"))?;
-    let qkv = matrix(set, &t("attn_qkv.weight"), e, cd)?;
-    let gate_m = matrix(set, &t("attn_gate.weight"), e, vd)?;
+    // `attn_qkv_gate` and `ssm_beta_alpha` store two projections of the same input as one tensor (S04-R072)
+    let (qkv, gate_m) = matrix_pair(
+        set,
+        &t("attn_qkv_gate.weight"),
+        &t("attn_qkv.weight"),
+        &t("attn_gate.weight"),
+        e,
+        (cd, vd),
+    )?;
     let out = matrix(set, &t("ssm_out.weight"), vd, e)?;
     let (alpha_n, beta_n) = (t("ssm_alpha.weight"), t("ssm_beta.weight"));
-    check_dims(set, &alpha_n, &[e as u64, nv as u64])?;
-    check_dims(set, &beta_n, &[e as u64, nv as u64])?;
-    // BF16 or F16 alpha and beta are dequantised once and multiplied densely; any other kind with a device matvec (Q8_0 in Qwen3.5-9B) stays
-    // quantised and runs through the same matvec as the other projections
-    // F32 alpha and beta (Ternary Bonsai): the exact values, multiplied densely without rounding the input
-    let alpha_f32 = [&alpha_n, &beta_n]
-        .iter()
-        .all(|n| set.tensor_info(n).is_some_and(|i| i.ty == GgmlType::F32));
-    let (half_bf16, alpha, beta, alpha_beta_q) = match half_kind(set, &[&alpha_n, &beta_n]) {
-        _ if alpha_f32 => (
-            false,
-            f32_of(set, &alpha_n, nv * e)?,
-            f32_of(set, &beta_n, nv * e)?,
-            None,
-        ),
-        Ok(h) => (
-            h,
-            f32_of(set, &alpha_n, nv * e)?,
-            f32_of(set, &beta_n, nv * e)?,
-            None,
-        ),
-        Err(_) => (
-            false,
-            Vec::new(),
-            Vec::new(),
-            Some([matrix(set, &alpha_n, e, nv)?, matrix(set, &beta_n, e, nv)?]),
-        ),
+    let merged_n = t("ssm_beta_alpha.weight");
+    // the merged tensor holds beta rows then alpha rows (S04-R072); a float kind is dequantised and split, a quantised kind keeps its
+    // file bytes as two row slices (the Q8_0 of the real pack)
+    let merged_ty = set.tensor_info(&merged_n).map(|i| i.ty);
+    let (half_bf16, alpha, beta, alpha_beta_q, alpha_f32) = match merged_ty {
+        Some(ty @ (GgmlType::F32 | GgmlType::Bf16 | GgmlType::F16)) => {
+            check_dims(set, &merged_n, &[e as u64, 2 * nv as u64])?;
+            let all = f32_of(set, &merged_n, 2 * nv * e)?;
+            let (b, a) = all.split_at(nv * e);
+            (
+                ty == GgmlType::Bf16,
+                a.to_vec(),
+                b.to_vec(),
+                None,
+                ty == GgmlType::F32,
+            )
+        }
+        Some(_) => {
+            let (beta_m, alpha_m) = matrix_pair(set, &merged_n, &beta_n, &alpha_n, e, (nv, nv))?;
+            (
+                false,
+                Vec::new(),
+                Vec::new(),
+                Some([alpha_m, beta_m]),
+                false,
+            )
+        }
+        None => {
+            check_dims(set, &alpha_n, &[e as u64, nv as u64])?;
+            check_dims(set, &beta_n, &[e as u64, nv as u64])?;
+            // BF16 or F16 alpha and beta are dequantised once and multiplied densely; any other kind with a device matvec (Q8_0 in Qwen3.5-9B) stays
+            // quantised and runs through the same matvec as the other projections
+            // F32 alpha and beta (Ternary Bonsai): the exact values, multiplied densely without rounding the input
+            let alpha_f32 = [&alpha_n, &beta_n]
+                .iter()
+                .all(|n| set.tensor_info(n).is_some_and(|i| i.ty == GgmlType::F32));
+            match half_kind(set, &[&alpha_n, &beta_n]) {
+                _ if alpha_f32 => (
+                    false,
+                    f32_of(set, &alpha_n, nv * e)?,
+                    f32_of(set, &beta_n, nv * e)?,
+                    None,
+                    true,
+                ),
+                Ok(h) => (
+                    h,
+                    f32_of(set, &alpha_n, nv * e)?,
+                    f32_of(set, &beta_n, nv * e)?,
+                    None,
+                    false,
+                ),
+                Err(_) => (
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Some([matrix(set, &alpha_n, e, nv)?, matrix(set, &beta_n, e, nv)?]),
+                    false,
+                ),
+            }
+        }
     };
     let conv_w = f32_of(set, &t("ssm_conv1d.weight"), sh.conv_kernel * cd)?;
     let dt_bias = f32_of(set, &t("ssm_dt.bias"), nv)?;

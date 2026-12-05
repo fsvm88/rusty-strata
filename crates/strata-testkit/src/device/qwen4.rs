@@ -118,6 +118,9 @@ pub struct Cfg4 {
     pub extra_meta: Vec<(String, Value)>,
     /// Write the `mtp.*` tensors of a draft head (S17-R006, S19-R116): the MTP bind reads them from this same file.
     pub mtp: bool,
+    /// Store `attn_qkv`+`attn_gate`, `ssm_beta`+`ssm_alpha` and `hc_*_down`+`hc_*_inject` as one fused tensor each, the way the
+    /// Qwen4-35B-A3B GGUFs do (S04-R072/R073; a pair whose two tensors differ in type stays unfused).
+    pub pack: bool,
 }
 
 impl Cfg4 {
@@ -159,6 +162,7 @@ impl Cfg4 {
             seed,
             extra_meta: Vec::new(),
             mtp: false,
+            pack: false,
         }
     }
 }
@@ -845,8 +849,55 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
     if c.mtp {
         add_mtp(c, &mut ts, &mut r);
     }
+    if c.pack {
+        ts = fuse_pairs(ts, c.n_layer);
+    }
     meta.extend(c.extra_meta.iter().cloned());
     write_gguf(&meta, &ts, 32)
+}
+
+/// Fuses the tensor pairs the Qwen4-35B-A3B packing stores as one (rows of the first, then the second) where both have the same type.
+fn fuse_pairs(ts: Vec<TensorSpec>, n_layer: usize) -> Vec<TensorSpec> {
+    let mut pairs = Vec::new();
+    for il in 0..n_layer {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        pairs.push((
+            t("attn_qkv_gate.weight"),
+            t("attn_qkv.weight"),
+            t("attn_gate.weight"),
+        ));
+        pairs.push((
+            t("ssm_beta_alpha.weight"),
+            t("ssm_beta.weight"),
+            t("ssm_alpha.weight"),
+        ));
+        for h in ["hc_attn", "hc_ffn"] {
+            pairs.push((
+                t(&format!("{h}_down_inject.weight")),
+                t(&format!("{h}_down.weight")),
+                t(&format!("{h}_inject.weight")),
+            ));
+        }
+    }
+    let mut ts = ts;
+    for (m, a, b) in pairs {
+        let (ia, ib) = (
+            ts.iter().position(|x| x.name == a),
+            ts.iter().position(|x| x.name == b),
+        );
+        let (Some(ia), Some(ib)) = (ia, ib) else {
+            continue;
+        };
+        if ts[ia].ty != ts[ib].ty || ts[ia].dims[0] != ts[ib].dims[0] {
+            continue;
+        }
+        let tb = ts[ib].clone();
+        ts[ia].data.extend_from_slice(&tb.data);
+        ts[ia].dims[1] += tb.dims[1];
+        ts[ia].name = m;
+        ts.remove(ib);
+    }
+    ts
 }
 
 /// The GGUF bytes of the test shape `c`, as a `GgufSet` (the engine's loader and the device loader read it).

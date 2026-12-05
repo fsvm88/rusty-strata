@@ -292,29 +292,36 @@ fn layer4_weight_bytes_counts_every_device_tensor() {
     }
 }
 
-// covers S04-R072, S19-R093
+// covers S04-R072, S04-R073, S19-R093
 #[test]
-fn layer4_refuses_the_packed_qwen4_35b_tensors_by_name() {
-    let Some(gpu) = gpu_or_skip("layer4_refuses_the_packed_qwen4_35b_tensors_by_name") else {
+fn layer4_runs_the_packed_qwen4_35b_tensors_like_the_engine() {
+    let Some(gpu) = gpu_or_skip("layer4_runs_the_packed_qwen4_35b_tensors_like_the_engine") else {
         return;
     };
     let ops = Ops::new(&gpu);
-    let bytes = strata_testkit::tiny_qwen4_packed_bytes(21);
-    let p = std::env::temp_dir().join(format!("strata-gpu-packed-{}.gguf", std::process::id()));
-    std::fs::write(&p, bytes).unwrap();
-    let set = GgufSet::open(&p).unwrap();
-    let model = Qwen4Exp::load(&set).expect("the engine loads the packed file");
-    for il in 0..model.hp.n_layer {
-        match load_layer4(&ops, &set, &model, il, MAX_CTX) {
-            Err(Layer4Error::Unsupported(m)) => {
-                assert!(m.contains("fused tensor"), "layer {il}: {m}");
-            }
-            other => panic!(
-                "layer {il}: want a named Unsupported refusal, got {:?}",
-                other.map(|_| ())
-            ),
+    for half in [GgmlType::Bf16, GgmlType::F16] {
+        let mut c = Cfg4::base(23, Kinds4::a(), half);
+        c.pack = true;
+        let set = set_of(&c);
+        assert!(
+            set.tensor_info("blk.0.attn_qkv_gate.weight").is_some()
+                && set
+                    .tensor_info("blk.0.hc_attn_down_inject.weight")
+                    .is_some(),
+            "the fixture is packed"
+        );
+        let model = Qwen4Exp::load(&set).expect("the engine loads the packed file");
+        for il in 0..model.hp.n_layer {
+            let e = per_token(&gpu, &ops, &set, &model, il, &EIGHT_TOKENS);
+            eprintln!(
+                "packed layer {il}: stream {:.3e} delta {:.3e}",
+                e.stream, e.delta
+            );
+            assert!(
+                e.stream < BOUND,
+                "layer {il}: stream error {:.3e}",
+                e.stream
+            );
         }
     }
-    drop(set);
-    let _ = std::fs::remove_file(&p);
 }
