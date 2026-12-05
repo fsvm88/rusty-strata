@@ -856,6 +856,15 @@ struct Loaded {
 }
 
 impl Loaded {
+    /// The default for the CPU expert pool of a `qwen4exp` model (`HipQwen4::set_cpu_experts_auto`): on when `STRATA_CPU_EXPERTS`
+    /// is unset, the host has enough threads and no draft source is on. Other architectures have no pool.
+    fn apply_cpu_pool_default(&self, drafting: bool) {
+        let mut seq = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        if let LoadedModel::Qwen4(m) = &mut seq.model {
+            m.set_cpu_experts_auto(drafting);
+        }
+    }
+
     /// The checks that need only the file's header: a known architecture the HIP engine runs.
     fn check_supported(set: &GgufSet) -> Result<Arch, HipLoadError> {
         let arch = Arch::from_gguf(set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
@@ -1280,6 +1289,10 @@ impl HipEngine {
     #[must_use]
     pub fn with_options(mut self, options: HipOptions) -> Self {
         self.options = options;
+        // an eagerly loaded model was opened before its options were known
+        if let Some(l) = &*crate::engine::lock_recover(&self.model) {
+            l.apply_cpu_pool_default(self.options.spec_draft > 0);
+        }
         self
     }
 
@@ -2175,6 +2188,7 @@ impl Engine for HipEngine {
             // the HIP layer split has no allocation retry
             oom_retries: None,
         });
+        loaded.apply_cpu_pool_default(self.options.spec_draft > 0);
         *crate::engine::lock_recover(&self.model) = Some(Arc::new(loaded));
         Ok(())
     }

@@ -280,8 +280,8 @@ pub static REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         name: "STRATA_CPU_EXPERTS",
-        default: "0 (off)",
-        doc: "Experimental CPU expert pool (S08-R014, upstream's CPU pool): on a one-token `qwen4exp` HIP step with the host expert cache on, the CPU computes up to this many of each layer's host-resident routed experts (the highest slots) while the device computes the rest. The CPU sums in another order, so text can differ from the pool-off path. Measured slower so far (IQ2_XS 8k warm decode 36 -> 30 tok/s at 2): the CPU work sits on the host's critical path.",
+        default: "auto: 3 for a served `qwen4exp` model on a host with 8 or more hardware threads and no draft source, else 0 (off)",
+        doc: "CPU expert pool (S08-R014, upstream's CPU pool): on a one-token `qwen4exp` HIP step with the host expert cache on, the CPU computes up to this many of each layer's host-resident routed experts (the highest slots) while the device computes the rest. A set value (0 included) overrides the server's automatic choice. The CPU sums in another order, so text can differ from the pool-off path. Measured +5-10% decode at 3 on Qwen4 Q5_K_XL and Q6_K (s10/s12 in `research/qwen4-35b-a3b.md`) and +4% on IQ2_XS; 2 was slower on IQ2_XS.",
     },
     EnvVar {
         name: "STRATA_FUSE_QUANT",

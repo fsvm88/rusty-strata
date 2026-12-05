@@ -2116,6 +2116,15 @@ impl HipQwen4<'_> {
         self.cpu_experts = k.min(64);
     }
 
+    /// The server's default for the CPU expert pool: when `STRATA_CPU_EXPERTS` is unset, `cpu_pool::auto_experts` for this
+    /// host's thread count (`drafting`: a draft source is on). A set variable, including 0, wins (it was read at load).
+    pub fn set_cpu_experts_auto(&mut self, drafting: bool) {
+        if std::env::var_os("STRATA_CPU_EXPERTS").is_none() {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            self.set_cpu_experts(crate::cpu_pool::auto_experts(cores, drafting));
+        }
+    }
+
     /// Sets the longest verify window run token by token (what `STRATA_WINDOW_SEQ` sets at load; 0 is the grouped kernels).
     pub fn set_window_overlap(&mut self, on: bool) {
         self.window_overlap = on;

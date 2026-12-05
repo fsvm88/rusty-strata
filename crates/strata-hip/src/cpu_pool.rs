@@ -2,7 +2,8 @@
 //! layer's routed experts that live in the host LRU cache while the device computes the rest, so their bytes are read
 //! from RAM by the CPU instead of over PCIe by the GPU (`ai-docs/research/cpu-kernels.md`).
 //!
-//! Opt-in (`STRATA_CPU_EXPERTS=k`, the experts per layer the CPU may take; unset or 0 is off). The CPU kernels sum in
+//! `STRATA_CPU_EXPERTS=k` sets the experts per layer the CPU may take (0 is off). Unset, the server picks `auto_experts` for a
+//! `qwen4exp` model (3 on a host with 8 or more hardware threads and no draft source); the library default stays off. The CPU kernels sum in
 //! another order than the device's, so the text can differ from the pool-off path; the split is a fixed rule on the
 //! routed ids (the highest host-resident slots), never timing, so a run is deterministic.
 
@@ -24,6 +25,15 @@ pub(crate) fn from_env() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0)
         .min(64)
+}
+
+/// The experts per layer the server gives the CPU when `STRATA_CPU_EXPERTS` is unset (S08-R014). Three, measured +5-10% decode
+/// (Qwen4 Q5_K_XL and Q6_K, `ai-docs/research/qwen4-35b-a3b.md` s10/s12), unless the host has fewer than 8 hardware threads (the
+/// pool would compete with the rest of the host work) or a draft source is on (verify windows run the overlapped window path,
+/// which the pool turns off). It only acts when the host expert cache is on and a routed expert is host-resident, so a model
+/// that sits wholly on the device never uses it.
+pub(crate) fn auto_experts(cores: usize, drafting: bool) -> usize {
+    if drafting || cores < 8 { 0 } else { 3 }
 }
 
 /// The slots (indexes into `ids`) the CPU takes: up to `max` host-resident ones, from the highest slot down, returned in
@@ -227,7 +237,15 @@ pub(crate) unsafe fn error_word(cell: *const f32, e: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::pick;
+    use super::{auto_experts, pick};
+
+    #[test]
+    fn the_auto_rule_is_three_unless_drafting_or_few_cores() {
+        assert_eq!(auto_experts(16, false), 3);
+        assert_eq!(auto_experts(8, false), 3);
+        assert_eq!(auto_experts(7, false), 0);
+        assert_eq!(auto_experts(32, true), 0);
+    }
 
     #[test]
     fn the_pick_takes_the_highest_host_slots_in_slot_order() {
