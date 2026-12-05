@@ -599,6 +599,8 @@ fn load_hc(
     } else {
         check_dims(set, &down_n, &[dh as u64, rank as u64])?;
         check_dims(set, &inj_n, &[dh as u64, hc as u64])?;
+        // unfused files keep the exact path: BF16 or F16 only (anything else is refused, naming the tensor)
+        half_kind(set, &[&down_n, &up_n, &inj_n])?;
         let ty = |n: &String| set.tensor_info(n).map(|t| t.ty);
         (
             f32_of(set, &down_n, dh * rank)?,
