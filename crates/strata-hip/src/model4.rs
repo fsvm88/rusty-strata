@@ -2500,7 +2500,14 @@ impl Chunk4 {
             CHUNK_ROWS
         };
         let per_row = (s.context + rows) * s.n_head * 4;
-        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, rows);
+        // The scores scratch is `cap` rows of one float per cell per head, so the chunk size falls as the configured context grows: with a
+        // fixed 128 MiB a 65,536-cell context ran 31-row chunks instead of 256 (every expert re-read ~8x as often: 4k-token prefill 96 against
+        // 223 tok/s at 16k). Like `model35`: enough for a full chunk, between 128 and 512 MiB; `STRATA_HIP_SCORES_MIB` overrides.
+        let budget_mib = std::env::var("STRATA_HIP_SCORES_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| (((rows * per_row) >> 20) + 1).clamp(128, 512));
+        let cap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
         let f = |n: usize| f32_buffer(hip, n * cap);
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
         Ok(Self {
