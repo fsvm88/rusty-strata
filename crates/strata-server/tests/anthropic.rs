@@ -523,7 +523,7 @@ async fn validation_errors() {
         json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": "bad"}]}),
         json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "temperature": -1}),
         json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "stop_sequences": "STOP"}),
-        json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "ludicrous"}}),
+        json!({"max_tokens": 5, "messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "ludicrous speed!"}}),
     ];
     for b in bad {
         let (st, body) = post(&a, "/v1/messages", &b, &[]).await;

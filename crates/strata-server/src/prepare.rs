@@ -139,6 +139,8 @@ pub(crate) fn prepare_request(
     for (k, v) in &req.kwargs {
         ctx[k] = v.clone();
     }
+    // what the client's effort means for this model is the template's call (S12a-R010)
+    engine.chat_template().resolve_effort(&mut ctx);
     if req.force.is_some() {
         // the server writes the call's opening itself: no thinking first (spec S12d-R008)
         ctx["enable_thinking"] = json!(false);

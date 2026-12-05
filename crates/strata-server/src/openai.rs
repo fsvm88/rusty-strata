@@ -45,37 +45,36 @@ pub(crate) fn cache_hints(req: &Value) -> (bool, Option<Value>) {
     )
 }
 
-/// Maps a client's reasoning effort spelling onto the template's kwargs (spec S12 pipeline step 2).
+/// Takes a client's reasoning effort into the template kwargs as it was passed (spec S12a-R010): the API does not decide what
+/// `high` or `medium` mean. What a value means for the loaded model is resolved on the model's side
+/// (`ChatTemplate::resolve_effort`, in `prepare_request`), from the efforts its template declares.
+///
+/// A string is trimmed and lower-cased and must be a short word (`[a-z0-9_-]`, 1 to 32 characters: some templates print it into
+/// the system prompt); `false` becomes `enable_thinking=false`; null and the empty string are no request; anything else is a 400.
 pub(crate) fn effort_kwargs(v: &Value, kwargs: &mut Map<String, Value>) -> Result<(), ApiError> {
-    let Some(s) = (match v {
-        Value::Null => None,
-        Value::String(s) if s.is_empty() => None,
-        Value::String(s) => Some(s.to_lowercase()),
-        Value::Bool(false) => Some("false".to_owned()),
-        _ => return Err(ApiError::invalid("reasoning_effort: expected a string")),
-    }) else {
-        return Ok(());
-    };
-    match s.as_str() {
-        "none" | "off" | "minimal" | "disabled" | "false" => {
+    match v {
+        Value::Null => Ok(()),
+        Value::Bool(false) => {
             kwargs.insert("enable_thinking".into(), json!(false));
+            Ok(())
         }
-        "low" => {
-            kwargs.insert("reasoning_effort".into(), json!("low"));
+        Value::String(s) if s.trim().is_empty() => Ok(()),
+        Value::String(s) => {
+            let word = s.trim().to_lowercase();
+            if word.len() > 32
+                || !word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            {
+                return Err(ApiError::invalid(format!(
+                    "reasoning_effort: expected a short word such as low, medium, high or xhigh, not {s:?}"
+                )));
+            }
+            kwargs.insert("reasoning_effort".into(), json!(word));
+            Ok(())
         }
-        "medium" => {
-            kwargs.insert("reasoning_effort".into(), json!("medium"));
-        }
-        "high" | "xhigh" | "max" | "maximum" => {
-            kwargs.insert("reasoning_effort".into(), json!("xhigh"));
-        }
-        other => {
-            return Err(ApiError::invalid(format!(
-                "reasoning_effort: unknown value {other:?}"
-            )));
-        }
+        _ => Err(ApiError::invalid("reasoning_effort: expected a string")),
     }
-    Ok(())
 }
 
 /// One tool call's `arguments`, normalised the way upstream's `tool_arguments` does (S12d, #510): an object is used as

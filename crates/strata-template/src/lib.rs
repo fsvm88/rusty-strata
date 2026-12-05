@@ -490,6 +490,33 @@ fn tag_end(source: &str, from: usize, close: &str) -> Option<usize> {
 pub struct ChatTemplate {
     env: Environment<'static>,
     source: String,
+    /// The reasoning efforts the template validates against (see [`Self::accepted_efforts`]).
+    efforts: Vec<String>,
+}
+
+/// The efforts a template accepts, read from its own check: a line that names `reasoning_effort` and holds
+/// `not in ('a', 'b', ...)` (Qwen4: `xhigh, high, low, off`; Swift: `xhigh, medium, low`). Empty when the template has no such check
+/// (gpt-oss prints the value, the DeepSeek V4 templates compare it against `max`/`high`).
+fn declared_efforts(source: &str) -> Vec<String> {
+    for line in source.lines() {
+        if !line.contains("reasoning_effort") {
+            continue;
+        }
+        let Some(at) = line.find("not in (") else {
+            continue;
+        };
+        let rest = &line[at + "not in (".len()..];
+        let Some(end) = rest.find(')') else { continue };
+        let items: Vec<String> = rest[..end]
+            .split(',')
+            .map(|t| t.trim().trim_matches(|c| c == '\'' || c == '"').to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    Vec::new()
 }
 
 impl ChatTemplate {
@@ -567,6 +594,7 @@ impl ChatTemplate {
         Ok(Self {
             env,
             source: source.to_owned(),
+            efforts: declared_efforts(source),
         })
     }
 
@@ -579,6 +607,56 @@ impl ChatTemplate {
             set.get_str("tokenizer.chat_template")
                 .ok_or(TemplateError::NoTemplate)?,
         )
+    }
+
+    /// The `reasoning_effort` values the template accepts, in the order it lists them; empty when it declares none.
+    #[must_use]
+    pub fn accepted_efforts(&self) -> &[String] {
+        &self.efforts
+    }
+
+    /// Turns the request's `reasoning_effort` (a string in `ctx`) into what this model's template takes (spec S12a-R010).
+    /// The API passes the client's value as given; what it means for a model is decided here, from the efforts the template
+    /// declares ([`Self::accepted_efforts`]):
+    /// - a value the template accepts is kept;
+    /// - `none|off|minimal|disabled|false` become `off` when the template has it, else the effort is dropped and
+    ///   `enable_thinking` is set to `false` (unless the request set it);
+    /// - `high|xhigh|max|maximum` become the template's `xhigh`, else its `high`; `medium` becomes `medium`, else `high`;
+    /// - anything else is left as it is (the template refuses it, or prints it when it does not validate).
+    ///
+    /// A context without a string `reasoning_effort` is left alone.
+    pub fn resolve_effort(&self, ctx: &mut serde_json::Value) {
+        use serde_json::Value as J;
+        let Some(obj) = ctx.as_object_mut() else {
+            return;
+        };
+        let Some(J::String(raw)) = obj.get("reasoning_effort") else {
+            return;
+        };
+        let r = raw.trim().to_ascii_lowercase();
+        let has = |v: &str| self.efforts.iter().any(|a| a == v);
+        let pick = |c: &[&str]| c.iter().find(|v| has(v)).map(|v| (*v).to_owned());
+        let out = if has(&r) {
+            Some(r)
+        } else {
+            match r.as_str() {
+                "none" | "off" | "minimal" | "disabled" | "false" => {
+                    has("off").then(|| "off".to_owned())
+                }
+                "high" | "xhigh" | "max" | "maximum" => Some(pick(&["xhigh", "high"]).unwrap_or(r)),
+                "medium" => Some(pick(&["medium", "high"]).unwrap_or(r)),
+                _ => Some(r),
+            }
+        };
+        match out {
+            Some(v) => {
+                obj.insert("reasoning_effort".into(), J::String(v));
+            }
+            None => {
+                obj.remove("reasoning_effort");
+                obj.entry("enable_thinking").or_insert(J::Bool(false));
+            }
+        }
     }
 
     /// The template source.

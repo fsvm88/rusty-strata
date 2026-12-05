@@ -288,12 +288,69 @@ async fn thinking_disabled_gives_plain_content() {
             .0,
         StatusCode::OK
     );
+    // the API only refuses what is not a short word; whether a word means anything is the template's call (below)
     let mut b = chat("hi");
-    b["reasoning_effort"] = json!("turbo");
+    b["reasoning_effort"] = json!("turbo boost!");
     assert_eq!(
         post(&app(e, None), "/v1/chat/completions", &b, &[]).await.0,
         StatusCode::BAD_REQUEST
     );
+}
+
+/// A template in the Qwen4 mould: it validates `reasoning_effort` against `xhigh, high, low, off` and prints the one it uses.
+const EFFORT_TEMPLATE: &str = "{%- set e = reasoning_effort | default('high') -%}{%- if e not in ('xhigh', 'high', 'low', 'off') -%}{{- raise_exception('Unexpected reasoning effort ' ~ e) -}}{%- endif -%}{% for m in messages %}{{ m.content }}{% endfor %}E={{ e }}";
+
+// covers S12a-R010
+// covers S12a-R011
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_template_decides_what_an_effort_means() {
+    let ask = |template: &'static str, effort: Option<&'static str>| async move {
+        let e = Arc::new(MockEngine::new(&["ok"]).with_template(template));
+        let mut b = chat("hi");
+        if let Some(v) = effort {
+            b["reasoning_effort"] = json!(v);
+        }
+        let (st, body) = post(&app(e.clone(), None), "/v1/chat/completions", &b, &[]).await;
+        let prompt = e
+            .seen
+            .lock()
+            .unwrap()
+            .first()
+            .map(|g| e.tokenizer().decode(&g.ids).unwrap());
+        (st, body, prompt)
+    };
+    // a value the template accepts reaches it as passed: `high` is `high`, not `xhigh`
+    for (given, used) in [
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("low", "low"),
+        ("off", "off"),
+    ] {
+        let (st, body, prompt) = ask(EFFORT_TEMPLATE, Some(given)).await;
+        assert_eq!(st, StatusCode::OK, "{given}: {body}");
+        assert!(prompt.unwrap().ends_with(&format!("E={used}")), "{given}");
+    }
+    // one it does not list is mapped to its nearest, by the model's side
+    let (st, _, prompt) = ask(EFFORT_TEMPLATE, Some("medium")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prompt.unwrap().ends_with("E=high"));
+    let (_, _, prompt) = ask(EFFORT_TEMPLATE, Some("max")).await;
+    assert!(prompt.unwrap().ends_with("E=xhigh"));
+    // no effort asked: the template's own default
+    let (_, _, prompt) = ask(EFFORT_TEMPLATE, None).await;
+    assert!(prompt.unwrap().ends_with("E=high"));
+    // a word nobody maps is the template's to refuse (S12a-R011)
+    let (st, body, _) = ask(EFFORT_TEMPLATE, Some("turbo")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Unexpected reasoning effort turbo"), "{body}");
+    // a template that validates nothing gets the value as passed
+    let (st, _, prompt) = ask(
+        "{% for m in messages %}{{ m.content }}{% endfor %}E={{ reasoning_effort }}",
+        Some("medium"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prompt.unwrap().ends_with("E=medium"));
 }
 
 // covers S12a-R004
