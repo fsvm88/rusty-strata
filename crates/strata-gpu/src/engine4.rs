@@ -123,8 +123,23 @@ fn plan_of(set: &GgufSet, hp: &Hp4, kv: usize, k: usize) -> Plan4 {
             .filter(|n| n.starts_with(&prefix) && (ple || !n.starts_with(&format!("{prefix}ple_"))))
         {
             if let (Some(info), Ok(data)) = (set.tensor_info(name), set.tensor_data(name)) {
+                // the hyper-connection matrices are held as f32 whatever the file stores (a Q8_0 or Q6_K `hc_*_down_inject` / `hc_*_up`
+                // of the Qwen4-35B-A3B packing is dequantised at load, S04-R073): counting its file bytes undercounted the plan by
+                // ~29 MiB per layer on that pack (measured: plan 11,705 MiB, card +12,370 MiB)
+                let held_f32 = name.rsplit_once('.').is_some_and(|_| {
+                    name.contains(".hc_")
+                        && [
+                            "_down.weight",
+                            "_up.weight",
+                            "_inject.weight",
+                            "_down_inject.weight",
+                        ]
+                        .iter()
+                        .any(|suf| name.ends_with(suf))
+                });
                 let bytes = match info.ty {
                     GgmlType::Bf16 | GgmlType::F16 => 4 * info.n_elements(),
+                    _ if held_f32 => 4 * info.n_elements(),
                     _ => data.len() as u64,
                 };
                 p.weights += bytes + UPLOAD_PAD;
