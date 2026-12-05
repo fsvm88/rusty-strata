@@ -1,6 +1,6 @@
 # ADR 0049: Qwen4-35B-A3B on the qwen4exp loader: accept fused tensors, drop the in-file MTP block from the main layers
 
-Status: accepted and implemented (user goal: run Qwen4-35B-A3B at Q5 or better); CPU and HIP loaders done, results in `research/qwen4-35b-a3b.md`. The wgpu loader (`strata-gpu/src/layer4.rs`) is not changed.
+Status: accepted and implemented (user goal: run Qwen4-35B-A3B at Q5 or better); CPU and HIP loaders done, results in `research/qwen4-35b-a3b.md`. The wgpu loader (`strata-gpu/src/layer4.rs`) was later built (real file inside the noise floor). `UD-Q6_K` also runs (35-40 tok/s, 12.4-12.85 GB peak, cache 7168 MiB; s12/s13) and `STRATA_CPU_EXPERTS=3` adds 5-10% (s10). Vulkan is not built, by decision.
 
 ## Context
 The unsloth GGUFs of Qwen4-35B-A3B (UD-Q4_K_M ... Q8_0) have `general.architecture = qwen4exp` and the hyperparameter keys `model4.rs` reads, but
