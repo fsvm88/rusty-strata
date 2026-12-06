@@ -26,14 +26,14 @@ fn counts(count_prompt: bool) -> (u64, u64) {
     let after_prompt: u64 = m
         .take_route_counts()
         .expect("read")
-        .map_or(0, |c| c.iter().map(|&v| u64::from(v)).sum());
+        .map_or(0, |c| c.iter().sum());
     for &t in &TOKENS[PREFILL..] {
         m.forward(t).expect("forward");
     }
     let after_decode: u64 = m
         .take_route_counts()
         .expect("read")
-        .map_or(0, |c| c.iter().map(|&v| u64::from(v)).sum());
+        .map_or(0, |c| c.iter().sum());
     (after_prompt, after_decode)
 }
 
