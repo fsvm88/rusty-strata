@@ -47,3 +47,4 @@ Reach the same measured numbers (targets below) on this machine by implementing 
 - Quality gates after the WMMA change: `qc` passes (492 tokens, finish stop, cache 5632 MiB); freshbench v1/fresh2 **not re-run**. `scripts/ci.sh`: exit 0.
 
 - Late update: decode ~55 tok/s on `strata bench --url` (same-day reference measured 71-79 on this machine; see the research note section "the reference profiled with rocprofv3"). Launch count per token is now at par (1,385 vs 1,300); the remaining gap is kernel time (3.5 ms per token) and a 1.3 us larger gap per launch. **ADR 0051's decode target (60) is still not met; parity with the reference's measured 71-79 is further away.**
+- Quality gates on the final build (`rs_bench.py`, int8 KV, cache 5632): `qc` pass, freshbench v1 **7/7**, fresh2 **23/25** (earlier seeded range 23.3-24.0 at T=1.0/0.6, so inside the noise; one run, not a variance study). `scripts/ci.sh` exit 0. Open: decode 55 vs the 60 target.
