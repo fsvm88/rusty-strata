@@ -7936,6 +7936,60 @@ int strata_hip_hc_norm_rows(const float* res, const float* norm, int e, int h, f
     return int(hipGetLastError());
 }
 
+// `k_hc_combine_norm` with the Q8_1 row of the normalised streams as a second output (the arithmetic of
+// `native_quantize_q8_1_kernel`: warp max, xor-butterfly sum), so the matvec that reads `xn` takes the row as it is and one
+// launch is gone. `e` is a multiple of 256, so every warp of the 256-thread block is whole in every pass.
+__global__ void k_hc_combine_norm_q81(float* res_all, const float* block_all, const float* inject_all, const float* norm, int e,
+                                      int h, float eps, float* xn, Q81Out* q81) {
+    __shared__ double red[256];
+    const int c = blockIdx.x;
+    const int t = threadIdx.x;
+    const size_t row = size_t(blockIdx.y) * size_t(h) * size_t(e);
+    float* src = res_all + row + size_t(c) * size_t(e);
+    float* dst = xn + row + size_t(c) * size_t(e);
+    const float* block_out = block_all + size_t(blockIdx.y) * size_t(e);
+    const float* inject = inject_all + size_t(blockIdx.y) * size_t(h);
+    const float w = fmul(sigmoid_libm(fmul(inject[c], 1.0f / float(h))), 2.0f);
+    double sum = 0.0;
+    for (int i = t; i < e; i += blockDim.x) {
+        const float r = fadd(src[i], fmul(block_out[i], w));
+        src[i] = r;
+        sum += double(fmul(r, r));
+    }
+    red[t] = sum;
+    __syncthreads();
+    for (int sh = 128; sh > 0; sh >>= 1) {
+        if (t < sh) {
+            red[t] += red[t + sh];
+        }
+        __syncthreads();
+    }
+    const float mean = float(red[0] / double(e));
+    const float s = 1.0f / sqrtf(fadd(mean, eps));
+    const int lane = t & 31;
+    for (int i = t; i < e; i += blockDim.x) {
+        const float v = fmul(fmul(src[i], s), norm[size_t(c) * size_t(e) + size_t(i)]);
+        dst[i] = v;
+        const size_t g = (row + size_t(c) * size_t(e)) + size_t(i);
+        const float amax = q3_wmax(fabsf(v));
+        const float vsum = q3_wsum(v);
+        const float d = strata::kernels::q8_1_finite(amax / 127.0f);
+        q81[g / 32].qs[g % 32] = strata::kernels::q8_1_quant(v, d, amax);
+        if (lane == 0) q81[g / 32].ds = strata::kernels::q8_1_ds(d, vsum);
+    }
+}
+
+int strata_hip_hc_combine_norm_q81_rows(float* res, const float* block_out, const float* inject, const float* norm, int e, int h,
+                                        float eps, float* xn, void* q81, int rows, void* stream) {
+    STRATA_REQUIRE(res != nullptr && block_out != nullptr && inject != nullptr && norm != nullptr && xn != nullptr &&
+                       q81 != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(e) && val::positive(h) && val::positive(rows), val::kPositive);
+    STRATA_REQUIRE(val::product_fits(e, h) && e % 256 == 0, val::kAlignment);
+    k_hc_combine_norm_q81<<<dim3(h, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(res, block_out, inject, norm, e, h,
+                                                                                           eps, xn, static_cast<Q81Out*>(q81));
+    return int(hipGetLastError());
+}
+
 int strata_hip_hc_combine_norm_rows(float* res, const float* block_out, const float* inject, const float* norm, int e, int h,
                                     float eps, float* xn, int rows, void* stream) {
     STRATA_REQUIRE(res != nullptr && block_out != nullptr && inject != nullptr && norm != nullptr && xn != nullptr, val::kNull);

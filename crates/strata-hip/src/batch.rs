@@ -2318,6 +2318,51 @@ impl Hip {
         })
     }
 
+    /// [`Self::hc_combine_norm_rows`] that also writes the Q8_1 row of `xn` into `q81` (the bytes of
+    /// [`Self::quantize_q8_1_native`] on `xn`), for a width that is a multiple of 256.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small for `rows` token rows or a width that is not a multiple of 256;
+    /// [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm_q81_rows(
+        &self,
+        (res, block_out, inject, norm): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (e, h, eps): (usize, usize, f32),
+        (xn, q81): (&Buffer, &Buffer),
+        rows: usize,
+    ) -> Result<(), HipError> {
+        let stream_vals = h.saturating_mul(e).saturating_mul(rows);
+        if !e.is_multiple_of(256)
+            || !crate::f32_fits(0, stream_vals, res.bytes)
+            || !crate::f32_fits(0, stream_vals, xn.bytes)
+            || q81.bytes < stream_vals / 32 * 36
+            || !crate::f32_fits(0, e.saturating_mul(rows), block_out.bytes)
+            || !crate::f32_fits(0, h.saturating_mul(rows), inject.bytes)
+            || !crate::f32_fits(0, h.saturating_mul(e), norm.bytes)
+        {
+            return Err(HipError::Invalid(
+                "hc combine+norm+q81: a buffer is smaller than its rows or the width is not a multiple of 256".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its rows and the Q8_1 blocks.
+        check("hc_combine_norm_q81_rows", unsafe {
+            ffi::strata_hip_hc_combine_norm_q81_rows(
+                res.ptr.cast(),
+                block_out.ptr.cast(),
+                inject.ptr.cast(),
+                norm.ptr.cast(),
+                e as i32,
+                h as i32,
+                eps,
+                xn.ptr.cast(),
+                q81.ptr,
+                rows as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// The write-back of a block's output into the streams of `rows` token rows.
     ///
     /// # Errors

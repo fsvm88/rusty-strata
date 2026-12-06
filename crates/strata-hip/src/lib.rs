@@ -6901,6 +6901,45 @@ mod tests {
     }
 
     #[test]
+    fn the_combine_norm_q81_launch_writes_the_quantised_row_of_xn() {
+        let Some(hip) = hip() else { return };
+        let (e, h, rows) = (512usize, 4usize, 1usize);
+        let b = |seed: u32, n: usize, scale: f32| {
+            f32_buffer_of(&hip, &rand_floats(seed, n, scale)).expect("upload")
+        };
+        let (res_a, res_b) = (b(31, h * e, 3.0), b(31, h * e, 3.0));
+        let (blk, inj, norm) = (b(32, e, 2.0), b(33, h, 4.0), b(34, h * e, 1.5));
+        let (xn_a, xn_b) = (
+            f32_buffer(&hip, h * e).expect("xn a"),
+            f32_buffer(&hip, h * e).expect("xn b"),
+        );
+        let (qa, qb) = (
+            hip.alloc(Hip::q8_1_rows_bytes(h * e, 1)).expect("qa"),
+            hip.alloc(Hip::q8_1_rows_bytes(h * e, 1)).expect("qb"),
+        );
+        hip.hc_combine_norm_rows(&res_a, &blk, &inj, &norm, e, h, 1e-6, &xn_a, rows)
+            .expect("two launches");
+        hip.quantize_q8_1_native(&xn_a, &qa, h * e)
+            .expect("quantise");
+        hip.hc_combine_norm_q81_rows(
+            (&res_b, &blk, &inj, &norm),
+            (e, h, 1e-6),
+            (&xn_b, &qb),
+            rows,
+        )
+        .expect("fused");
+        assert_eq!(
+            hip.download(&xn_a, h * e * 4).expect("xn a"),
+            hip.download(&xn_b, h * e * 4).expect("xn b")
+        );
+        let n = Hip::q8_1_rows_bytes(h * e, 1);
+        assert_eq!(
+            hip.download(&qa, n).expect("qa"),
+            hip.download(&qb, n).expect("qb")
+        );
+    }
+
+    #[test]
     fn the_routed_pair_launch_equals_two_launches_bit_for_bit() {
         let Some(hip) = hip() else { return };
         for kind in [

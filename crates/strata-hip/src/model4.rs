@@ -2555,6 +2555,8 @@ struct Chunk4 {
     gtiles: Buffer,
     n_gtiles: Buffer,
     q81x: Buffer,
+    /// The Q8_1 row of the normalised streams (one decode token), written by the combine+norm launch.
+    q81xn: Buffer,
     q81a: Buffer,
 }
 
@@ -2706,6 +2708,7 @@ impl Chunk4 {
             )))?,
             n_gtiles: hip.alloc(4)?,
             q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
+            q81xn: hip.alloc(Hip::q8_1_rows_bytes((s.hc * s.e).next_multiple_of(32), 1))?,
             q81a: hip.alloc(Hip::q8_1_rows_bytes(
                 n_ff_exp.next_multiple_of(32),
                 (s.used * cap).max(1),
@@ -2962,8 +2965,26 @@ fn hc_mix_rows(
 ) -> Result<(), HipError> {
     let b = Some((&c.q8b_d, &c.q8b_s));
     let r = Some((&c.q8c_d, &c.q8c_s));
+    // one decode token on the Q8_1 down matvec: the combine+norm launch writes the Q8_1 row the matvec reads (a launch less)
+    let down_q81 = combine.is_some()
+        && fuse
+        && n == 1
+        && s.e.is_multiple_of(256)
+        && s.rank.is_multiple_of(32)
+        && !(hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input())
+        && hc.down.fast_q81_ok()
+        && !hc.down.needs_q8_0_input()
+        && hc.up.fast_q81_ok()
+        && !hc.up.needs_q8_0_input()
+        && !hc.inject.as_ref().is_some_and(Mat::needs_q8_0_input);
     match combine {
         // the previous block's write-back into the streams, fused with the norm that follows it
+        Some((block, inject)) if down_q81 => hip.hc_combine_norm_q81_rows(
+            (&c.res, block, inject, &hc.norm),
+            (s.e, s.hc, eps),
+            (&c.xn, &c.q81xn),
+            n,
+        )?,
         Some((block, inject)) => {
             hip.hc_combine_norm_rows(&c.res, block, inject, &hc.norm, s.e, s.hc, eps, &c.xn, n)?
         }
@@ -2985,7 +3006,11 @@ fn hc_mix_rows(
         && !hc.up.needs_q8_0_input()
     {
         // the scaled silu and the Q8_1 row the up matvec reads, one launch; the up matvec takes that row as it is
-        hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
+        if down_q81 {
+            hc.down.matvec_pre_q81(hip, &c.q81xn, &c.hc_lo)?;
+        } else {
+            hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
+        }
         hip.silu_scale_q81(&c.hc_lo, s.rank, 1.0 / s.hc as f32, &c.q81x)?;
         match &hc.inject {
             // the up matvec, the stream sum and the inject projection in one launch
