@@ -3790,11 +3790,10 @@ impl HipQwen4<'_> {
                 dump_dense(d, hip, Kind::FfnIn, il, pos0, n, s.e, &c.hc_cur)?;
                 dump_ids = Some(dump_route(d, hip, il, pos0, n, s.used, &c.ids, &c.wts)?);
             }
-            // one decode token on the host cache without the pool: the ids' publish kernel does the counting (one launch less)
+            // one decode token on the host cache: the ids' publish kernel does the counting (one launch less)
             let count_fused = n == 1
                 && s.used <= CHUNK_ROWS
                 && hip.host_expert_cache_enabled()
-                && !(self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none())
                 && self.fuse_quant;
             if !count_fused
                 && !(self.in_prefill && !self.count_prompt_routes)
