@@ -3263,22 +3263,39 @@ impl HipQwen4<'_> {
             ple_hist: Vec::new(),
             prev: self.cpu_state.prev.clone(),
         };
-        let mut ple_rows = Vec::new();
+        // the PLE rows are gathered on the host (table reads: ~1 ms per token with the streamed table), so they are
+        // looked up at the PLE layer, after the layers before it are enqueued, not before the first launch: the device
+        // runs those layers meanwhile instead of idling (decode trace: the gap between the embedding repeat and the
+        // first norm was the whole lookup)
+        let ple_start_prev = view.prev.clone();
         for (i, &token) in tokens.iter().enumerate() {
             view.pos = (pos0 + i) as u32;
-            if self.ple.is_some()
-                && let Some(emb) = self.cpu.ple_embedding_for(&view, token)
-            {
-                ple_rows.extend_from_slice(&emb);
-            }
             self.cpu.advance(&mut view, token);
         }
         let mut carry = false;
         for il in 0..hp.n_layer {
             if let (Some(ple), Some(hist), Some(ph)) = (&self.ple, &self.ple_hist, &self.ple_hp)
                 && ph.layer == il
-                && ple_rows.len() == n * s.e
             {
+                let mut ple_rows = Vec::new();
+                let mut pv = strata_engine::model4::SeqState4 {
+                    pos: self.cpu_state.pos,
+                    layers: Vec::new(),
+                    ple_hist: Vec::new(),
+                    prev: ple_start_prev.clone(),
+                };
+                for (i, &token) in tokens.iter().enumerate() {
+                    pv.pos = (pos0 + i) as u32;
+                    if let Some(emb) = self.cpu.ple_embedding_for(&pv, token) {
+                        ple_rows.extend_from_slice(&emb);
+                    }
+                    self.cpu.advance(&mut pv, token);
+                }
+                if ple_rows.len() != n * s.e {
+                    return Err(HipError::Invalid(
+                        "the PLE rows are not one per token".into(),
+                    ));
+                }
                 hip.upload_f32(&c.ple_x, &ple_rows)?;
                 hip.quantize_q8_0(&c.ple_x, &c.q8a_d, &c.q8a_s, n * s.e)?;
                 let a = Some((&c.q8a_d, &c.q8a_s));
