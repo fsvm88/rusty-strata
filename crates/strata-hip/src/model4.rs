@@ -2689,8 +2689,8 @@ impl Chunk4 {
             fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
             fetch_w: crate::PinnedFetch::new(hip, 4 * s.used)?,
             fetch_x: crate::PinnedFetch::new(hip, 4 * s.e)?,
-            ids_g: hip.alloc(4 * s.used)?,
-            wts_g: hip.alloc(4 * s.used)?,
+            ids_g: hip.buffer_host_uninit(4 * s.used)?,
+            wts_g: hip.buffer_host_uninit(4 * s.used)?,
             cpu_cell: {
                 let b = hip.buffer_host_uninit((s.e + 2) * 4)?;
                 // SAFETY: a fresh pinned allocation of `e + 2` words nothing else reads yet.
@@ -3912,8 +3912,9 @@ impl HipQwen4<'_> {
                     let kid: Vec<u8> = keep.iter().flat_map(|&k| ids[k].to_le_bytes()).collect();
                     let kw: Vec<u8> = keep.iter().flat_map(|&k| w[k].to_le_bytes()).collect();
                     if !keep.is_empty() {
-                        hip.upload(&c.ids_g, &kid)?;
-                        hip.upload(&c.wts_g, &kw)?;
+                        // pinned host lists the expert kernels read over the bus: no copy launches (see `write_host`)
+                        c.ids_g.write_host(&kid)?;
+                        c.wts_g.write_host(&kw)?;
                     }
                     let cids: Vec<usize> = slots.iter().map(|&k| idsu[k]).collect();
                     let cw: Vec<f32> = slots.iter().map(|&k| w[k]).collect();

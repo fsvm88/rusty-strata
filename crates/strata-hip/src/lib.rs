@@ -5445,6 +5445,29 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// Writes `data` into a pinned host buffer from the host (no device copy launch): for the small per-layer lists the host
+    /// builds and kernels read over the bus. The caller makes sure no queued kernel still reads the bytes (for the CPU
+    /// pool's slot lists: the host writes them only after the device has published the layer's ids, which are produced
+    /// after the previous layer's kernels, in stream order).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a device buffer or a write past the end.
+    pub(crate) fn write_host(&self, data: &[u8]) -> Result<(), HipError> {
+        if !self.host || data.len() > self.bytes {
+            return Err(HipError::Invalid(format!(
+                "host write of {} bytes into a {}-byte {} buffer",
+                data.len(),
+                self.bytes,
+                if self.host { "host" } else { "device" }
+            )));
+        }
+        // SAFETY: the allocation holds `bytes >= data.len()` bytes of pinned host memory; the caller orders the write
+        // against the device reads (see above).
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.cast::<u8>(), data.len()) };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Bytes of the per-row scales of a packed KV cache buffer (0 otherwise).
     #[must_use]
     pub fn aux_bytes(&self) -> usize {
