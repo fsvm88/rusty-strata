@@ -3701,8 +3701,18 @@ impl HipQwen4<'_> {
                         )?;
                     } else if shared81 && share_q81(&[&l.beta, &l.alpha], s.e) {
                         // the same `hc_cur` row, already quantised for the qkv/gate pair
-                        l.beta.matvec_pre_q81(hip, &c.q81x, &c.beta_raw)?;
-                        l.alpha.matvec_pre_q81(hip, &c.q81x, &c.alpha_raw)?;
+                        if self.fuse_quant && l.beta.pairs_pre_q81(&l.alpha) {
+                            l.beta.matvec_pre_q81_pair(
+                                &l.alpha,
+                                hip,
+                                &c.q81x,
+                                &c.beta_raw,
+                                &c.alpha_raw,
+                            )?;
+                        } else {
+                            l.beta.matvec_pre_q81(hip, &c.q81x, &c.beta_raw)?;
+                            l.alpha.matvec_pre_q81(hip, &c.q81x, &c.alpha_raw)?;
+                        }
                     } else {
                         l.beta
                             .matvec_rows(hip, None, &c.hc_cur, a8, &c.beta_raw, n)?;
