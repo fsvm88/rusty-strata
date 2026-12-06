@@ -553,6 +553,19 @@ struct Seq {
     mtp_depth_max: usize,
 }
 
+impl Seq {
+    /// What a prompt of `n` tokens adds to the adaptive-pass tick. A `qwen4exp` model keeps the prompt's routing out of the
+    /// route counts (ADR 0051 step 2), so a prompt carries no new evidence and does not bring a pass (which would decay the
+    /// totals for nothing) any nearer.
+    fn prompt_adapt_ticks(&self, n: usize) -> u64 {
+        if matches!(self.model, LoadedModel::Qwen4(_)) {
+            0
+        } else {
+            n as u64
+        }
+    }
+}
+
 impl DeviceSeq for Seq {
     type Error = strata_hip::HipError;
 
@@ -592,7 +605,7 @@ impl DeviceSeq for Seq {
         match self.model.prefill(tokens) {
             Ok(()) => {
                 self.history.extend_from_slice(tokens);
-                self.adapt_tokens += tokens.len() as u64;
+                self.adapt_tokens += self.prompt_adapt_ticks(tokens.len());
                 Ok(())
             }
             Err(e) => {
@@ -645,7 +658,7 @@ impl DeviceSeq for Seq {
         match self.model.prefill_residual(tokens) {
             Ok(r) => {
                 self.history.extend_from_slice(tokens);
-                self.adapt_tokens += tokens.len() as u64;
+                self.adapt_tokens += self.prompt_adapt_ticks(tokens.len());
                 Ok(r)
             }
             Err(e) => {

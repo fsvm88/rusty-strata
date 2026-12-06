@@ -284,6 +284,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "CPU expert pool (S08-R014, upstream's CPU pool): on a one-token `qwen4exp` HIP step with the host expert cache on, the CPU computes up to this many of each layer's host-resident routed experts (the highest slots) while the device computes the rest. A set value (0 included) overrides the server's automatic choice. The CPU sums in another order, so text can differ from the pool-off path. Measured +5-10% decode at 3 on Qwen4 Q5_K_XL and Q6_K (s10/s12 in `research/qwen4-35b-a3b.md`) and +4% on IQ2_XS; 2 was slower on IQ2_XS.",
     },
     EnvVar {
+        name: "STRATA_ROUTE_COUNT_PROMPT",
+        default: "off",
+        doc: "1 counts the prompt's routed experts in the `qwen4exp` HIP route counts again (the placement, the adaptive tier and the saved profile all rank those counts). Off by default: a replay of a real Qwen4 trace (10 chat requests, 2-4k-token prompts, 400 generated tokens) measured the decode hit rate 0.674 with prompt counts and 0.774 without, and the live server 0.539 -> 0.654 at a 5632 MiB cache (ADR 0051 step 2). A prompt then no longer brings an adaptive pass nearer either.",
+    },
+    EnvVar {
         name: "STRATA_CPU_SPIN",
         default: "on",
         doc: "0 runs the CPU expert pool's jobs on rayon instead of the persistent spinning pool (a coordinator thread plus `STRATA_CPU_SPIN_THREADS` helpers, default 5, that spin for 4 ms after the last job and then park). Same output bits either way (tests in `strata-hip/tests/cpu_pool_hip.rs`); measured +3.5-4.4% decode on Qwen4 Q5_K_XL (ADR 0051 step 3).",

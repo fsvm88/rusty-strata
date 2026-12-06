@@ -997,6 +997,9 @@ impl<'a> HipQwen4<'a> {
             cpu_experts: crate::cpu_pool::from_env(),
             pool_stats: Arc::default(),
             cpu_spin: crate::cpu_pool::spin_from_env(),
+            in_prefill: false,
+            count_prompt_routes: std::env::var("STRATA_ROUTE_COUNT_PROMPT")
+                .is_ok_and(|v| v.trim() == "1"),
             dump: None,
             trace: None,
             emu_tau: None,
@@ -1320,6 +1323,19 @@ impl<'a> HipQwen4<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a token outside the vocabulary or a chunk that does not fit the context; a device fault.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
+        self.in_prefill = true;
+        let r = self.prefill_chunks(tokens);
+        self.in_prefill = false;
+        r
+    }
+
+    /// Whether the prompt's routing counts toward the placement (default off: the counts rank decode routing, which is
+    /// what the experts' cache serves; `STRATA_ROUTE_COUNT_PROMPT=1` restores the old behaviour).
+    pub fn set_count_prompt_routes(&mut self, on: bool) {
+        self.count_prompt_routes = on;
+    }
+
+    fn prefill_chunks(&mut self, tokens: &[u32]) -> Result<(), HipError> {
         if self.pos + tokens.len() > self.context {
             return Err(HipError::Invalid(format!(
                 "context {} is full",
@@ -1990,6 +2006,9 @@ pub struct HipQwen4<'a> {
     cpu_experts: usize,
     pool_stats: Arc<crate::cpu_pool::PoolStats>,
     cpu_spin: bool,
+    /// Set while [`Self::prefill`] runs: the prompt's routing is kept out of the route counts unless `count_prompt_routes`.
+    in_prefill: bool,
+    count_prompt_routes: bool,
     /// The activation dump of the `strata actstat` analysis (`STRATA_DUMP_ACT=DIR`, a developer tool; `None` otherwise).
     /// With it on, only the batched path may run, so no token is missing from the dump.
     dump: Option<strata_engine::actdump::ActWriter>,
@@ -3611,7 +3630,10 @@ impl HipQwen4<'_> {
                 && hip.host_expert_cache_enabled()
                 && !(self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none())
                 && self.fuse_quant;
-            if !count_fused && let Some(r) = &self.routes {
+            if !count_fused
+                && !(self.in_prefill && !self.count_prompt_routes)
+                && let Some(r) = &self.routes
+            {
                 r.note(hip, il, &c.ids, n, s.used)?;
             }
             if let Some(t) = self.trace.as_ref().filter(|t| t.w.alive()) {
