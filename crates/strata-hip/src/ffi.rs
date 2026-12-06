@@ -54,6 +54,20 @@ unsafe extern "C" {
         kq: *mut i8,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_combine_join_gate(
+        out: *mut f32,
+        tmp: *const f32,
+        wts: *const f32,
+        used: c_int,
+        e: c_int,
+        stmp: *const f32,
+        z: *const f32,
+        y: *const f32,
+        flag: *const u32,
+        want: u32,
+        err: *mut u32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_combine_pairs_gate(
         out: *mut f32,
         tmp: *const f32,

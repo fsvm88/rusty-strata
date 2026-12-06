@@ -7815,6 +7815,55 @@ __global__ void k_combine_pairs_gate(float* out, const float* tmp, const float* 
     out[i] = fadd(acc, fmul(stmp[i], g));
 }
 
+// `k_combine_pairs`, then `k_cpu_join` (the CPU pool's experts, waited for on the device), then `k_axpy_silu_gate`, in one launch
+// for one token: the same adds in the same order as the three-launch sequence (the intermediate sums are stored and read
+// back unchanged there). A missed join deadline adds nothing and sets `*err`, as `k_cpu_join` does.
+__global__ void k_combine_join_gate(float* out, const float* tmp, const float* wts, int used, int e, const float* stmp,
+                                    const float* z, const float* y, const unsigned* flag, unsigned want, unsigned* err) {
+    __shared__ int ok;
+    if (threadIdx.x == 0) {
+        int got = 0;
+        for (unsigned long long spins = 0; spins < (1ull << 26); ++spins) {
+            if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == want) {
+                got = 1;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(2);
+        }
+        if (!got && blockIdx.x == 0) __hip_atomic_store(err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        ok = got;
+    }
+    __syncthreads();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int slot = 0; slot < used; ++slot) {
+        acc = fadd(acc, fmul(tmp[size_t(slot) * size_t(e) + size_t(i)], wts[slot]));
+    }
+    if (ok) {
+        const unsigned bits = __hip_atomic_load(reinterpret_cast<const unsigned*>(y) + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        acc = fadd(acc, __uint_as_float(bits));
+    }
+    const float zr = z[0];
+    const float g = zr == 0.0f ? 0.5f : __fdiv_rn(silu_libm(zr), zr);
+    out[i] = fadd(acc, fmul(stmp[i], g));
+}
+
+int strata_hip_combine_join_gate(float* out, const float* tmp, const float* wts, int used, int e, const float* stmp,
+                                 const float* z, const float* y, const unsigned* flag, unsigned want, unsigned* err,
+                                 void* stream) {
+    STRATA_REQUIRE(out != nullptr && tmp != nullptr && wts != nullptr && stmp != nullptr && z != nullptr, val::kNull);
+    STRATA_REQUIRE(y != nullptr && flag != nullptr && err != nullptr, val::kNull);
+    if (used < 1 || e < 1) {
+        return val::kPositive;
+    }
+    k_combine_join_gate<<<dim3((e + 255) / 256), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(out, tmp, wts, used, e, stmp, z,
+                                                                                                   y, flag, want, err);
+    return int(hipGetLastError());
+}
+
 int strata_hip_combine_pairs_gate(float* out, const float* tmp, const float* wts, int used, int e, int n, const float* stmp,
                                   const float* z, void* stream) {
     STRATA_REQUIRE(out != nullptr && tmp != nullptr && wts != nullptr && stmp != nullptr && z != nullptr, val::kNull);

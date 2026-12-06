@@ -3847,6 +3847,7 @@ impl HipQwen4<'_> {
                 hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
             }
             let mut axpy_done = false;
+            let mut defer_combine = false;
             let host_ids = if overlap {
                 let counted = count_fused
                     .then(|| self.routes.as_ref().map(|r| (r, il)))
@@ -4032,7 +4033,11 @@ impl HipQwen4<'_> {
                     &c.pout,
                     r_used,
                 )?;
-                if overlap && n == 1 && !pool && self.fuse_quant {
+                if overlap && n == 1 && pool && self.fuse_quant && cpu.is_some() {
+                    // the combine, the CPU pool's join and the shared expert's gated add run as ONE launch after the pool job
+                    // is spawned below (the same adds in the same order)
+                    defer_combine = true;
+                } else if overlap && n == 1 && !pool && self.fuse_quant {
                     // the shared expert's gated add rides on the combine (one launch, the same bytes)
                     hip.combine_pairs_gate(
                         &c.ffn, &c.pout, r_wts, r_used, s.e, n, &c.stmp, &c.sscalar,
@@ -4080,7 +4085,17 @@ impl HipQwen4<'_> {
                         self.cpu_spin,
                     )
                 };
-                hip.cpu_join(&c.ffn, &c.cpu_cell, self.cpu_gen, s.e)?;
+                if defer_combine {
+                    hip.combine_join_gate(
+                        (&c.ffn, &c.pout, r_wts),
+                        (r_used, s.e),
+                        (&c.stmp, &c.sscalar),
+                        (&c.cpu_cell, self.cpu_gen),
+                    )?;
+                    axpy_done = true;
+                } else {
+                    hip.cpu_join(&c.ffn, &c.cpu_cell, self.cpu_gen, s.e)?;
+                }
                 self.cpu_inflight = Some(handle);
             }
             // the shared expert's gate `silu(z)/z` stays on the device (the glibc `expf` port)

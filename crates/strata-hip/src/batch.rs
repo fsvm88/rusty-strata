@@ -1418,6 +1418,55 @@ impl Hip {
         })
     }
 
+    /// One token: the routed experts' weighted sum (`tmp` rows, `wts`), then the CPU pool's result from `cell` once the host
+    /// publishes generation `want` (see [`Self::cpu_join`]), then the shared expert's gated term, in one launch; equal to
+    /// [`Self::combine_pairs`], [`Self::cpu_join`] and [`Self::axpy_silu_gate`] one after the other, bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for an empty combine or a buffer smaller than its rows; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn combine_join_gate(
+        &self,
+        (out, tmp, wts): (&Buffer, &Buffer, &Buffer),
+        (used, e): (usize, usize),
+        (stmp, z): (&Buffer, &Buffer),
+        (cell, want): (&Buffer, u32),
+    ) -> Result<(), HipError> {
+        if used == 0 || e == 0 {
+            return Err(HipError::Invalid("empty combine".into()));
+        }
+        if !cell.host
+            || cell.bytes < (e + 2) * 4
+            || !crate::f32_fits(0, e, out.bytes)
+            || !crate::f32_fits(0, e.saturating_mul(used), tmp.bytes)
+            || !crate::f32_fits(0, used, wts.bytes)
+            || !crate::f32_fits(0, e, stmp.bytes)
+            || !crate::f32_fits(0, 1, z.bytes)
+        {
+            return Err(HipError::Invalid(
+                "combine+join+gate: a buffer is smaller than its rows".into(),
+            ));
+        }
+        let y = cell.ptr.cast::<f32>();
+        // SAFETY: the checks above prove every buffer holds its rows; the cell holds `e` values, the flag and the error word.
+        check("combine_join_gate", unsafe {
+            ffi::strata_hip_combine_join_gate(
+                out.ptr.cast(),
+                tmp.ptr.cast(),
+                wts.ptr.cast(),
+                used as i32,
+                e as i32,
+                stmp.ptr.cast(),
+                z.ptr.cast(),
+                y,
+                y.add(e).cast::<u32>(),
+                want,
+                y.add(e + 1).cast::<u32>(),
+                self.stream,
+            )
+        })
+    }
+
     /// [`Self::combine_pairs`] and the shared expert's gated add ([`Self::axpy_silu_gate`] with `stmp` and the gate scalars `z`, one
     /// per row) in one launch; `out` equals the two launches' result bit for bit.
     ///
