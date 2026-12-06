@@ -7958,12 +7958,24 @@ __global__ void k_hc_combine_norm_q81(float* res_all, const float* block_all, co
     }
     red[t] = sum;
     __syncthreads();
-    for (int sh = 128; sh > 0; sh >>= 1) {
+    // the same pairing as the 128..1 tree (`red[t] += red[t + sh]`): the three cross-warp levels through shared memory, the
+    // last five inside warp 0 by shuffles (lane t reads lane t + sh), so the sum is bit-identical with five barriers less
+    for (int sh = 128; sh >= 32; sh >>= 1) {
         if (t < sh) {
             red[t] += red[t + sh];
         }
         __syncthreads();
     }
+    if (t < 32) {
+        double v = red[t];
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            v += __shfl_down(v, sh, 32);
+        }
+        if (t == 0) {
+            red[0] = v;
+        }
+    }
+    __syncthreads();
     const float mean = float(red[0] / double(e));
     const float s = 1.0f / sqrtf(fadd(mean, eps));
     const int lane = t & 31;
