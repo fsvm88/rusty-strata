@@ -2906,7 +2906,7 @@ void iq_mmvq_ids(int t, const void* w, size_t per_expert_bytes, const void* x_q8
 // expert's run into tiles of at most GROUP_NC pairs; `mmvq_grouped_kernel` then decodes each weight part once per tile and applies it to
 // every pair column of the tile (`row_dot_multi` where the type has a Split, the per-column dot otherwise). The result of a pair is its
 // expert's row dot with its activation row, so it does not depend on the tiling; the float order differs from the per-pair launch.
-constexpr int GROUP_NC = 8;
+constexpr int GROUP_NC = 16;
 struct GroupTile {
     int32_t expert, start, count;
 };
@@ -3005,6 +3005,69 @@ __global__ void __launch_bounds__(128) mmvq_grouped_kernel(const uint8_t* __rest
         if (c < tl.count && lane == c) y[(size_t) pair[c] * n_out + row] = s[c];
 }
 
+// Four rows per warp (ADR 0051 step 3): the activation rows of a tile are read once for four weight rows instead of once for each,
+// which is most of the grouped kernel's L2 traffic (a tile's 16 activation rows against one 2048-row matrix are re-read per row
+// block). Per (row, pair) the sum is the same as `mmvq_grouped_kernel`'s: the same k loop, lane stride and warp_sum.
+template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
+__global__ void __launch_bounds__(128) mmvq_grouped_r4_kernel(const uint8_t* __restrict__ w,
+                                                              const void* const* __restrict__ table, size_t row_bytes,
+                                                              size_t per_expert, const block_q8_1* __restrict__ x,
+                                                              int x_div, float* __restrict__ y, int n_in, int n_out,
+                                                              const int32_t* __restrict__ perm,
+                                                              const GroupTile* __restrict__ tiles,
+                                                              const int32_t* __restrict__ n_tiles) {
+    if ((int) blockIdx.y >= *n_tiles) return;
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);
+    const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
+    const int row0 = (blockIdx.x * 4 + threadIdx.y) * 4;
+    if (row0 >= n_out) return;
+    const GroupTile tl = tiles[blockIdx.y];
+    const int lane = threadIdx.x;
+    if constexpr (kSplit<TY>) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    const int nb = n_in / F::qk, xb = n_in / 32;
+    int pair[GROUP_NC], off[GROUP_NC];
+#pragma unroll
+    for (int c = 0; c < GROUP_NC; ++c) {
+        pair[c] = perm[tl.start + min(c, tl.count - 1)];
+        off[c] = (pair[c] / x_div) * xb;
+    }
+    const uint8_t* base = table != nullptr ? static_cast<const uint8_t*>(table[tl.expert])
+                                           : w + (size_t) tl.expert * per_expert;
+    const int nr = min(4, n_out - row0);
+    float s[4][GROUP_NC];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < GROUP_NC; ++c) s[r][c] = 0.0f;
+    for (int k = lane; k < nb * F::ipb; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        typename S::W wv[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            if (r < nr) wv[r] = S::template load<STAGE_GRID>(base + (size_t) (row0 + r) * row_bytes, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < GROUP_NC; ++c) {
+            if (c < tl.count) {
+                const block_q8_1* xp = x + off[c] + kbx * (F::qk / 32);
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    if (r < nr) s[r][c] += S::apply(wv[r], xp, iqs);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < GROUP_NC; ++c)
+            if (c < tl.count && r < nr) {
+                const float v = warp_sum(s[r][c]);
+                if (lane == c) y[(size_t) pair[c] * n_out + row0 + r] = v;
+            }
+    }
+}
+
 #define STRATA_GROUPED_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(29) X(20) X(23) X(42) X(10) X(12) X(13) X(14) X(39) X(8) X(6) X(2) X(3) X(7)
 
 bool iq_grouped_supported(int t) noexcept {
@@ -3031,8 +3094,10 @@ void iq_mmvq_grouped(int t, const void* w, const void* const* table, size_t per_
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
     const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) max_tiles), block(32, 4);
+    const dim3 grid4((unsigned) ((n_out + 15) / 16), (unsigned) max_tiles);
+    const bool r4 = !(std::getenv("STRATA_GROUPED_R4") != nullptr && std::getenv("STRATA_GROUPED_R4")[0] == '0');
     switch (t) {
-#define STRATA_GLAUNCH(T) case T: mmvq_grouped_kernel<T><<<grid, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); break;
+#define STRATA_GLAUNCH(T) case T: if (kSplit<T> && r4) mmvq_grouped_r4_kernel<T><<<grid4, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); else mmvq_grouped_kernel<T><<<grid, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); break;
         STRATA_GROUPED_FMTS(STRATA_GLAUNCH)
 #undef STRATA_GLAUNCH
         default: std::fprintf(stderr, "iq_mmvq_grouped: type %d is not supported\n", t); std::exit(1);

@@ -13,6 +13,10 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 /// How long an idle worker spins before it parks.
+/// Bit position of the task count in the claim word; the low bits are the next index.
+const CLAIM_SHIFT: u32 = 40;
+const CLAIM_MASK: u64 = (1 << CLAIM_SHIFT) - 1;
+
 const SPIN_BEFORE_PARK: Duration = Duration::from_millis(4);
 
 /// The closure of the running region, lifetime erased (the region ends before `par_for` returns).
@@ -21,9 +25,9 @@ type Task = dyn Fn(usize) + Sync;
 struct Shared {
     /// Bumped once per region; workers spin on it.
     epoch: AtomicU64,
-    /// Tasks in the region and the next index to claim.
-    n: AtomicUsize,
-    next: AtomicUsize,
+    /// The region's task count (high 24 bits) and the next index to claim (low 40 bits) in ONE word, so a claim can never pair
+    /// an index of one region with the size of another (a closed region is `0`: every claim fails).
+    claim: AtomicU64,
     /// Tasks finished in the region.
     done: AtomicUsize,
     func: UnsafeCell<Option<*const Task>>,
@@ -52,8 +56,7 @@ impl SpinPool {
     pub(crate) fn new(workers: usize) -> Self {
         let shared = Arc::new(Shared {
             epoch: AtomicU64::new(0),
-            n: AtomicUsize::new(0),
-            next: AtomicUsize::new(usize::MAX / 2),
+            claim: AtomicU64::new(0),
             done: AtomicUsize::new(0),
             func: UnsafeCell::new(None),
             stop: AtomicBool::new(false),
@@ -86,6 +89,7 @@ impl SpinPool {
     /// Runs `f(0..n)` across the workers and the calling thread and returns when every index has finished. Each index runs
     /// exactly once. `f` must not call `par_for` again on the same pool.
     pub(crate) fn par_for(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        assert!(n < (1 << 24), "a region of {n} tasks");
         if n == 0 {
             return;
         }
@@ -101,9 +105,8 @@ impl SpinPool {
             unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync), *const Task>(f) };
         // SAFETY: no worker reads `func` until it wins a claim below, and none can while `next` holds the closed value.
         unsafe { *sh.func.get() = Some(erased) };
-        sh.n.store(n, Ordering::Relaxed);
         sh.done.store(0, Ordering::Relaxed);
-        sh.next.store(0, Ordering::Release);
+        sh.claim.store((n as u64) << CLAIM_SHIFT, Ordering::Release);
         sh.epoch.fetch_add(1, Ordering::Release);
         if sh.sleepers.load(Ordering::Acquire) > 0 {
             for t in sh
@@ -120,7 +123,7 @@ impl SpinPool {
             std::hint::spin_loop();
         }
         // close the region: later claims fail, and the pointer is dropped
-        sh.next.store(usize::MAX / 2, Ordering::Release);
+        sh.claim.store(0, Ordering::Release);
         // SAFETY: every task has finished and no new claim can succeed.
         unsafe { *sh.func.get() = None };
     }
@@ -152,8 +155,8 @@ impl Drop for SpinPool {
 /// Claims and runs indices until the region has none left.
 fn drain(sh: &Shared) {
     loop {
-        let i = sh.next.fetch_add(1, Ordering::AcqRel);
-        let n = sh.n.load(Ordering::Relaxed);
+        let c = sh.claim.fetch_add(1, Ordering::AcqRel);
+        let (n, i) = ((c >> CLAIM_SHIFT) as usize, (c & CLAIM_MASK) as usize);
         if i >= n {
             return;
         }

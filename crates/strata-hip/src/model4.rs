@@ -953,7 +953,14 @@ impl<'a> HipQwen4<'a> {
                     let (rmin, rmax) = idxd.fold((usize::MAX, 1), |(a, b), r| (a.min(r), b.max(r)));
                     (heads, dim, top_k + rmax - 1, rmin.min(rmax).max(1))
                 });
-                Some(Chunk4::new(&hip, &shape, grouped, h.n_ff, qsa)?)
+                Some(Chunk4::new(
+                    &hip,
+                    &shape,
+                    grouped,
+                    h.n_ff,
+                    qsa,
+                    ple.is_some(),
+                )?)
             }
         } else {
             None
@@ -2558,16 +2565,17 @@ impl Chunk4 {
         grouped: bool,
         n_ff_exp: usize,
         qsa: Option<(usize, usize, usize, usize)>,
+        has_ple: bool,
     ) -> Result<Self, HipError> {
         // a model whose every matrix has a row-batched fast kernel takes prompt chunks of up to 256 rows through the grouped expert launch
         // (ADR 0034); otherwise the routed paths stay at 16
         let rows = if grouped {
             // a chunk reads every routed expert once however many rows it carries, so the taller the better until the
-            // chunk buffers cost cache (ADR 0051 step 3: 1024 rows measured about 2.4x the prefill of 256)
+            // chunk buffers cost cache (ADR 0051 step 3: 1024 rows measured 2.4x the prefill of 256, 2048 another 6%)
             if std::env::var_os("STRATA_HIP_CHUNK_ROWS").is_some() {
                 hip.chunk_rows()
             } else {
-                hip.chunk_rows().max(1024)
+                hip.chunk_rows().max(2048)
             }
         } else {
             CHUNK_ROWS
@@ -2579,7 +2587,7 @@ impl Chunk4 {
         let budget_mib = std::env::var("STRATA_HIP_SCORES_MIB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| (((rows * per_row) >> 20) + 1).clamp(128, 512));
+            .unwrap_or(128);
         // The scores scratch only bounds the attention's query sub-block (`acap`); every other buffer, and so the chunk the
         // grouped experts see (each expert is read once per chunk, not once per sub-block), is `rows` tall (ADR 0051 step 3).
         let acap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
@@ -2597,6 +2605,8 @@ impl Chunk4 {
             _ => (0, 0, 0),
         };
         let f = |n: usize| f32_buffer(hip, n * cap);
+        // the per-token-embedding buffers are only read by a model that has PLE; the others keep one value each
+        let fp = |n: usize| if has_ple { f(n) } else { f32_buffer(hip, 1) };
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
         let r = Self {
             cap,
@@ -2653,14 +2663,14 @@ impl Chunk4 {
             pgate: f32_buffer(hip, s.ff * s.used * cap)?,
             pup: f32_buffer(hip, s.ff * s.used * cap)?,
             pout: f32_buffer(hip, s.e * s.used * cap)?,
-            ple_x: f(s.e)?,
-            ple_key: f(s.hc * s.e)?,
-            ple_query: f(s.hc * s.e)?,
-            ple_value: f(s.e)?,
-            ple_gated: f(s.hc * s.e)?,
-            ple_norm: f(s.hc * s.e)?,
-            ple_conv: f(s.hc * s.e)?,
-            ple_gates: f(s.hc)?,
+            ple_x: fp(s.e)?,
+            ple_key: fp(s.hc * s.e)?,
+            ple_query: fp(s.hc * s.e)?,
+            ple_value: fp(s.e)?,
+            ple_gated: fp(s.hc * s.e)?,
+            ple_norm: fp(s.hc * s.e)?,
+            ple_conv: fp(s.hc * s.e)?,
+            ple_gates: fp(s.hc)?,
             idx_k: f(s.index_dim.max(1))?,
             idx_mean: f32_buffer(hip, s.index_dim.max(1))?,
             idx_pooled: f32_buffer(hip, s.index_dim.max(1))?,
