@@ -2363,6 +2363,42 @@ impl Hip {
         })
     }
 
+    /// [`Self::hc_sum_rows`] for one token row that also writes the Q8_1 row of `out` into `q81` (the bytes of
+    /// [`Self::quantize_q8_1_native`] on `out`).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small or a width that is not whole 32-blocks; [`HipError::Hip`] on a launch failure.
+    pub fn hc_sum_q81(
+        &self,
+        (xn, gate): (&Buffer, &Buffer),
+        (e, h): (usize, usize),
+        (out, q81): (&Buffer, &Buffer),
+    ) -> Result<(), HipError> {
+        let he = h.saturating_mul(e);
+        if !e.is_multiple_of(32)
+            || !crate::f32_fits(0, he, xn.bytes)
+            || !crate::f32_fits(0, he, gate.bytes)
+            || !crate::f32_fits(0, e, out.bytes)
+            || q81.bytes < e / 32 * 36
+        {
+            return Err(HipError::Invalid(
+                "hc sum+q81: a buffer is smaller than its shape or the width is not whole 32-blocks".into(),
+            ));
+        }
+        // SAFETY: the checks above prove every buffer holds its shape.
+        check("hc_sum_q81", unsafe {
+            ffi::strata_hip_hc_sum_q81(
+                xn.ptr.cast(),
+                gate.ptr.cast(),
+                e as i32,
+                h as i32,
+                out.ptr.cast(),
+                q81.ptr,
+                self.stream,
+            )
+        })
+    }
+
     /// The write-back of a block's output into the streams of `rows` token rows.
     ///
     /// # Errors

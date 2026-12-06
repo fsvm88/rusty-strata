@@ -1074,6 +1074,15 @@ unsafe extern "C" {
         rows: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_hc_sum_q81(
+        xn: *const f32,
+        gate: *const f32,
+        e: c_int,
+        h: c_int,
+        out: *mut f32,
+        q81: *mut c_void,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_hc_combine_norm_q81_rows(
         res: *mut f32,
         block_out: *const f32,

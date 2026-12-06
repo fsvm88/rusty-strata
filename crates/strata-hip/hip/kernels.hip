@@ -7979,6 +7979,37 @@ __global__ void k_hc_combine_norm_q81(float* res_all, const float* block_all, co
     }
 }
 
+// `k_hc_sum` with the Q8_1 row of its output as a second result (the arithmetic of `native_quantize_q8_1_kernel`), one token.
+// `e` is a multiple of 32, so every warp is wholly inside or outside `e`.
+__global__ void k_hc_sum_q81(const float* xn, const float* gate, int e, int h, float* out, Q81Out* q81) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e) {
+        return;
+    }
+    float mixed = 0.0f;
+    for (int c = 0; c < h; ++c) {
+        const float g = fmul(xn[size_t(c) * size_t(e) + size_t(i)], sigmoid_libm(gate[size_t(c) * size_t(e) + size_t(i)]));
+        mixed = c == 0 ? g : fadd(mixed, g);
+    }
+    const float v = fmul(mixed, 1.0f / float(h));
+    out[i] = v;
+    const int lane = threadIdx.x & 31;
+    const float amax = q3_wmax(fabsf(v));
+    const float vsum = q3_wsum(v);
+    const float d = strata::kernels::q8_1_finite(amax / 127.0f);
+    q81[i / 32].qs[i % 32] = strata::kernels::q8_1_quant(v, d, amax);
+    if (lane == 0) q81[i / 32].ds = strata::kernels::q8_1_ds(d, vsum);
+}
+
+int strata_hip_hc_sum_q81(const float* xn, const float* gate, int e, int h, float* out, void* q81, void* stream) {
+    STRATA_REQUIRE(xn != nullptr && gate != nullptr && out != nullptr && q81 != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(e) && val::positive(h), val::kPositive);
+    STRATA_REQUIRE(e % 32 == 0 && val::product_fits(e, h), val::kAlignment);
+    k_hc_sum_q81<<<dim3((e + 255) / 256), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(xn, gate, e, h, out,
+                                                                                         static_cast<Q81Out*>(q81));
+    return int(hipGetLastError());
+}
+
 int strata_hip_hc_combine_norm_q81_rows(float* res, const float* block_out, const float* inject, const float* norm, int e, int h,
                                         float eps, float* xn, void* q81, int rows, void* stream) {
     STRATA_REQUIRE(res != nullptr && block_out != nullptr && inject != nullptr && norm != nullptr && xn != nullptr &&

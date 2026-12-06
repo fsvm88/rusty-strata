@@ -2961,8 +2961,8 @@ fn hc_mix_rows(
     eps: f32,
     n: usize,
     combine: Option<(&Buffer, &Buffer)>,
-    fuse: bool,
-) -> Result<(), HipError> {
+    (fuse, q81_out): (bool, Option<&Buffer>),
+) -> Result<bool, HipError> {
     let b = Some((&c.q8b_d, &c.q8b_s));
     let r = Some((&c.q8c_d, &c.q8c_s));
     // one decode token on the Q8_1 down matvec: the combine+norm launch writes the Q8_1 row the matvec reads (a launch less)
@@ -2995,6 +2995,7 @@ fn hc_mix_rows(
     }
     let mut up_done = false;
     let mut sum_done = false;
+    let mut wrote81 = false;
     if hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input() {
         // the scaled silu of the rank vector rides on the down matvec's write
         hc.down
@@ -3046,7 +3047,7 @@ fn hc_mix_rows(
         hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
     }
     if sum_done {
-        return Ok(());
+        return Ok(false);
     }
     match &hc.inject {
         // one launch for the stream sum and the inject projection (independent, both read `xn`)
@@ -3063,7 +3064,10 @@ fn hc_mix_rows(
             )?;
         }
         Some(inj) => {
-            hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
+            wrote81 = sum_q81(hip, c, s, n, q81_out)?;
+            if !wrote81 {
+                hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
+            }
             if down_q81 && inj.fast_q81_ok() && inj.cols() == s.hc * s.e {
                 // the Q8_1 row of `xn` the combine+norm launch wrote
                 inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject)?;
@@ -3077,7 +3081,24 @@ fn hc_mix_rows(
             hip.fill_zero(&c.hc_inject, n * s.hc)?;
         }
     }
-    Ok(())
+    Ok(wrote81)
+}
+
+/// The stream sum and the Q8_1 row of its output in one launch, when one token's row is wanted (see `hc_mix_rows`).
+fn sum_q81(
+    hip: &Hip,
+    c: &Chunk4,
+    s: &Shape4,
+    n: usize,
+    q81_out: Option<&Buffer>,
+) -> Result<bool, HipError> {
+    match q81_out {
+        Some(q) if n == 1 && s.e.is_multiple_of(32) => {
+            hip.hc_sum_q81((&c.xn, &c.hc_gate), (s.e, s.hc), (&c.hc_cur, q))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// The scaled silu of the rank vector (and its Q8_0 copy when the up matrix reads one).
@@ -3310,7 +3331,21 @@ impl HipQwen4<'_> {
             // the previous layer's write-back was left for this norm when no PLE step sits between them
             let carried = std::mem::take(&mut carry);
             let prev = carried.then_some((&c.ffn, &c.hc_inject));
-            hc_mix_rows(hip, &layer.hc_attn, c, s, hp.eps, n, prev, self.fuse_quant)?;
+            // the Q8_1 row of the mixer input rides on the stream sum when the mixer reads it as it is (one launch less)
+            let want81 = match &layer.mixer {
+                Mixer4::Linear(l) => n == 1 && share_q81(&[&l.qkv, &l.gate], s.e),
+                Mixer4::Attn(a) => n == 1 && share_q81(&[&a.q, &a.k, &a.v], s.e),
+            };
+            let q81_ready = hc_mix_rows(
+                hip,
+                &layer.hc_attn,
+                c,
+                s,
+                hp.eps,
+                n,
+                prev,
+                (self.fuse_quant, want81.then_some(&c.q81x)),
+            )?;
             if let Some(d) = self.dump.as_mut() {
                 dump_dense(d, hip, Kind::MixIn, il, pos0, n, s.e, &c.hc_cur)?;
             }
@@ -3363,7 +3398,9 @@ impl HipQwen4<'_> {
                         }
                     }
                     if n == 1 && share_q81(&[&a.q, &a.k, &a.v], s.e) {
-                        hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
+                        if !q81_ready {
+                            hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
+                        }
                         a.q.matvec_pre_q81(hip, &c.q81x, &c.qfull)?;
                         a.k.matvec_pre_q81(hip, &c.q81x, &c.kraw)?;
                         a.v.matvec_pre_q81(hip, &c.q81x, &c.vraw)?;
@@ -3644,8 +3681,10 @@ impl HipQwen4<'_> {
                 Mixer4::Linear(l) => {
                     let shared81 = n == 1 && share_q81(&[&l.qkv, &l.gate], s.e);
                     if shared81 {
-                        // both read `hc_cur`: one Q8_1 quantisation for the pair
-                        hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
+                        // both read `hc_cur`: one Q8_1 quantisation for the pair (the stream sum made it when it could)
+                        if !q81_ready {
+                            hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
+                        }
                         l.qkv.matvec_pre_q81(hip, &c.q81x, &c.qkv)?;
                         l.gate.matvec_pre_q81(hip, &c.q81x, &c.z)?;
                     } else {
@@ -3778,7 +3817,7 @@ impl HipQwen4<'_> {
                 hp.eps,
                 n,
                 Some((&c.block, &c.hc_inject)),
-                self.fuse_quant,
+                (self.fuse_quant, None),
             )?;
             let any_q80 = [
                 &layer.moe.router,
@@ -4198,7 +4237,16 @@ impl HipQwen4<'_> {
                 )));
             }
             let c = self.chunk.as_ref().expect("checked");
-            hc_mix_rows(hip, &self.head_hc, c, s, hp.eps, n, None, self.fuse_quant)?;
+            hc_mix_rows(
+                hip,
+                &self.head_hc,
+                c,
+                s,
+                hp.eps,
+                n,
+                None,
+                (self.fuse_quant, None),
+            )?;
             hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             let a8 = Some((&c.q8a_d, &c.q8a_s));
             self.output

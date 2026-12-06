@@ -6940,6 +6940,37 @@ mod tests {
     }
 
     #[test]
+    fn the_hc_sum_q81_launch_writes_the_quantised_row_of_its_output() {
+        let Some(hip) = hip() else { return };
+        let (e, h) = (512usize, 4usize);
+        let b = |seed: u32, n: usize, scale: f32| {
+            f32_buffer_of(&hip, &rand_floats(seed, n, scale)).expect("upload")
+        };
+        let (xn, gate) = (b(41, h * e, 3.0), b(42, h * e, 2.0));
+        let (out_a, out_b) = (
+            f32_buffer(&hip, e).expect("a"),
+            f32_buffer(&hip, e).expect("b"),
+        );
+        let (qa, qb) = (
+            hip.alloc(Hip::q8_1_rows_bytes(e, 1)).expect("qa"),
+            hip.alloc(Hip::q8_1_rows_bytes(e, 1)).expect("qb"),
+        );
+        hip.hc_sum_rows(&xn, &gate, e, h, &out_a, 1).expect("sum");
+        hip.quantize_q8_1_native(&out_a, &qa, e).expect("quantise");
+        hip.hc_sum_q81((&xn, &gate), (e, h), (&out_b, &qb))
+            .expect("fused");
+        assert_eq!(
+            hip.download(&out_a, e * 4).expect("a"),
+            hip.download(&out_b, e * 4).expect("b")
+        );
+        let n = Hip::q8_1_rows_bytes(e, 1);
+        assert_eq!(
+            hip.download(&qa, n).expect("qa"),
+            hip.download(&qb, n).expect("qb")
+        );
+    }
+
+    #[test]
     fn the_routed_pair_launch_equals_two_launches_bit_for_bit() {
         let Some(hip) = hip() else { return };
         for kind in [
