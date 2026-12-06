@@ -3064,8 +3064,13 @@ fn hc_mix_rows(
         }
         Some(inj) => {
             hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
-            // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
-            inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
+            if down_q81 && inj.fast_q81_ok() && inj.cols() == s.hc * s.e {
+                // the Q8_1 row of `xn` the combine+norm launch wrote
+                inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject)?;
+            } else {
+                // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
+                inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
+            }
         }
         None => {
             hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
@@ -3637,7 +3642,8 @@ impl HipQwen4<'_> {
                     a.o.matvec_rows(hip, None, &c.att, b8, &c.block, n)?;
                 }
                 Mixer4::Linear(l) => {
-                    if n == 1 && share_q81(&[&l.qkv, &l.gate], s.e) {
+                    let shared81 = n == 1 && share_q81(&[&l.qkv, &l.gate], s.e);
+                    if shared81 {
                         // both read `hc_cur`: one Q8_1 quantisation for the pair
                         hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
                         l.qkv.matvec_pre_q81(hip, &c.q81x, &c.qkv)?;
@@ -3654,6 +3660,10 @@ impl HipQwen4<'_> {
                             (&c.beta_raw, &c.alpha_raw),
                             n,
                         )?;
+                    } else if shared81 && share_q81(&[&l.beta, &l.alpha], s.e) {
+                        // the same `hc_cur` row, already quantised for the qkv/gate pair
+                        l.beta.matvec_pre_q81(hip, &c.q81x, &c.beta_raw)?;
+                        l.alpha.matvec_pre_q81(hip, &c.q81x, &c.alpha_raw)?;
                     } else {
                         l.beta
                             .matvec_rows(hip, None, &c.hc_cur, a8, &c.beta_raw, n)?;
@@ -3780,13 +3790,12 @@ impl HipQwen4<'_> {
             ]
             .iter()
             .any(|m| m.needs_q8_0_input());
-            // one decode token on the host cache without the CPU pool: the Q8_0, Q8_1 and Q8_K rows of the FFN input come from
+            // one decode token on the host cache: the Q8_0, Q8_1 and Q8_K rows of the FFN input come from
             // one launch instead of three
             let fuse3 = n == 1
                 && self.fuse_quant
                 && s.used <= CHUNK_ROWS
                 && hip.host_expert_cache_enabled()
-                && !(self.cpu_experts > 0 && self.dump.is_none() && self.emu_tau.is_none())
                 && share_q81(&[&layer.moe.sh_gate, &layer.moe.sh_up], s.e)
                 && layer.moe.gate.wants_q8_k()
                 && layer.moe.up.wants_q8_k()
@@ -4005,7 +4014,7 @@ impl HipQwen4<'_> {
                 // both read the same input: one Q8_K quantisation for the pair when they take that form
                 let q8k = if moe.gate.wants_q8_k() && moe.up.wants_q8_k() && s.e.is_multiple_of(256)
                 {
-                    if !q8k_queued {
+                    if !q8k_queued && !fuse3 {
                         hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
                     }
                     Some((&c.q8k_d, &c.q8k_s))
@@ -4062,7 +4071,7 @@ impl HipQwen4<'_> {
                     // the combine, the CPU pool's join and the shared expert's gated add run as ONE launch after the pool job
                     // is spawned below (the same adds in the same order)
                     defer_combine = true;
-                } else if overlap && n == 1 && !pool && self.fuse_quant {
+                } else if overlap && n == 1 && (!pool || cpu.is_none()) && self.fuse_quant {
                     // the shared expert's gated add rides on the combine (one launch, the same bytes)
                     hip.combine_pairs_gate(
                         &c.ffn, &c.pout, r_wts, r_used, s.e, n, &c.stmp, &c.sscalar,
