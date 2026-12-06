@@ -27,7 +27,7 @@ Reach the same measured numbers (targets below) on this machine by implementing 
 
 ## Plan (each item a small commit, spec first)
 0. Baseline and profile: `rocprofv3` of decode and 8k prefill on our path, with the reference's profile as the comparison (kernel names and call counts). Counters built (`cpu_pool_counts`, S08-R014 note). Done: CPU pool k sweep and `expert_adapt_every` sweep (cheap levers).
-1. Decode: replace the rayon per-layer job with a persistent spin-wait worker and a mailbox in pinned memory; let the CPU take every host-resident expert of a layer in parallel with the device's own experts; drop the per-layer sync.
+1. Decode (built as `spin_pool.rs`: +3.5-4.4%, bit-equal; the profile then showed the CPU job already at the DRAM ceiling, so the miss count is the lever, see the research note): replace the rayon per-layer job with a persistent spin-wait worker and a mailbox in pinned memory; let the CPU take every host-resident expert of a layer in parallel with the device's own experts; drop the per-layer sync.
 2. Expert cache policy: adaptation interval, separate long-term profile that excludes prompt routing.
 3. Prefill: bigger chunks (needs a prompt attention that does not allocate context-sized scratch), grouped expert GEMMs by expert, staging pipeline with copy/compute overlap, adaptive CPU share.
 4. Re-measure, re-run quality gates, full `scripts/ci.sh`.

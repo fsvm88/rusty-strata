@@ -996,6 +996,7 @@ impl<'a> HipQwen4<'a> {
             fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
             cpu_experts: crate::cpu_pool::from_env(),
             pool_stats: Arc::default(),
+            cpu_spin: crate::cpu_pool::spin_from_env(),
             dump: None,
             trace: None,
             emu_tau: None,
@@ -1988,6 +1989,7 @@ pub struct HipQwen4<'a> {
     /// a one-token step; 0 is off.
     cpu_experts: usize,
     pool_stats: Arc<crate::cpu_pool::PoolStats>,
+    cpu_spin: bool,
     /// The activation dump of the `strata actstat` analysis (`STRATA_DUMP_ACT=DIR`, a developer tool; `None` otherwise).
     /// With it on, only the batched path may run, so no token is missing from the dump.
     dump: Option<strata_engine::actdump::ActWriter>,
@@ -2143,6 +2145,11 @@ impl HipQwen4<'_> {
     #[must_use]
     pub fn cpu_pool_counts(&self) -> crate::PoolCounts {
         self.pool_stats.snapshot()
+    }
+
+    /// Runs the CPU pool's experts on the spinning pool instead of rayon (the default; `STRATA_CPU_SPIN=0` opts out; ADR 0051 step 3).
+    pub fn set_cpu_spin(&mut self, on: bool) {
+        self.cpu_spin = on;
     }
 
     /// The CPU pool jobs started so far (wrapping; 0 when the pool never ran).
@@ -3879,6 +3886,7 @@ impl HipQwen4<'_> {
                         s.e,
                         self.cpu_gen,
                         Arc::clone(&self.pool_stats),
+                        self.cpu_spin,
                     )
                 };
                 hip.cpu_join(&c.ffn, &c.cpu_cell, self.cpu_gen, s.e)?;

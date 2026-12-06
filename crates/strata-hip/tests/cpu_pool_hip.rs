@@ -32,6 +32,7 @@ fn run(
     n_layer: usize,
     budget: u64,
     pool: usize,
+    spin: bool,
 ) -> (Vec<Vec<f32>>, u32, strata_hip::PoolCounts) {
     let hip = Hip::open().expect("HIP opens");
     hip.set_expert_vram_budget(budget);
@@ -42,6 +43,7 @@ fn run(
     let mask = vec![true; n_layer];
     let mut m = HipQwen4::load_split(hip, set, CTX, &mask).expect("load");
     m.set_cpu_experts(pool);
+    m.set_cpu_spin(spin);
     m.prefill(&TOKENS[..PREFILL]).expect("prefill");
     let steps = TOKENS[PREFILL..]
         .iter()
@@ -62,9 +64,15 @@ fn the_pool_stays_within_tolerance_and_is_deterministic() {
     let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
     let n_expert = n_experts(&set);
     let budget = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64 / 4;
-    let (off, off_jobs, off_c) = run(&set, n_layer, budget, 0);
-    let (a, jobs, c) = run(&set, n_layer, budget, 3);
-    let (b, _, _) = run(&set, n_layer, budget, 3);
+    let (off, off_jobs, off_c) = run(&set, n_layer, budget, 0, false);
+    let (a, jobs, c) = run(&set, n_layer, budget, 3, false);
+    let (b, _, _) = run(&set, n_layer, budget, 3, false);
+    let (sp, _, spc) = run(&set, n_layer, budget, 3, true);
+    assert_eq!(
+        a, sp,
+        "the spinning pool sums in the same order: bit-equal to the rayon pool"
+    );
+    assert_eq!(spc.taken, c.taken);
     assert_eq!(off_jobs, 0, "pool off starts no job");
     assert!(jobs > 0, "the pool took experts from the device");
     assert_eq!(off_c.taken, 0, "pool off takes nothing");

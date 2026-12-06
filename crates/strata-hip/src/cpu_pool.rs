@@ -152,6 +152,145 @@ pub(crate) fn experts(
     Ok(y)
 }
 
+/// A raw pointer to disjoint output ranges the pool's tasks write.
+struct Out(*mut f32);
+impl Out {
+    fn ptr(&self) -> *mut f32 {
+        self.0
+    }
+}
+// SAFETY: every task writes its own range; the owner reads only after `par_for` returns.
+unsafe impl Send for Out {}
+// SAFETY: as above.
+unsafe impl Sync for Out {}
+
+/// The spinning pool the CPU experts run on: `STRATA_CPU_SPIN_THREADS` helpers (default 5; the audit measured two threads
+/// at the 50 GB/s DRAM ceiling), created on first use.
+fn spin() -> &'static crate::spin_pool::SpinPool {
+    static POOL: std::sync::OnceLock<crate::spin_pool::SpinPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::env::var("STRATA_CPU_SPIN_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(5)
+            .min(31);
+        crate::spin_pool::SpinPool::new(n)
+    })
+}
+
+fn coordinator() -> &'static crate::spin_pool::Coordinator {
+    static C: std::sync::OnceLock<crate::spin_pool::Coordinator> = std::sync::OnceLock::new();
+    C.get_or_init(crate::spin_pool::Coordinator::new)
+}
+
+/// Whether the CPU experts run on the spinning pool: on unless `STRATA_CPU_SPIN=0` (measured +3.5-4.4% decode against the
+/// rayon path with identical output bits, `ai-docs/research/qwen4-35b-a3b.md`, ADR 0051 step 3).
+pub(crate) fn spin_from_env() -> bool {
+    !std::env::var("STRATA_CPU_SPIN").is_ok_and(|v| v.trim() == "0")
+}
+
+/// [`experts`] on the spinning pool: the same row kernels over the same row chunks and the same summation order (so the
+/// result is bit-equal to it), with the work split by [`crate::spin_pool::SpinPool::par_for`] and no per-chunk allocation.
+///
+/// # Errors
+/// As [`experts`].
+pub(crate) fn experts_spin(
+    gate: &Mat,
+    up: &Mat,
+    down: &Mat,
+    ids: &[usize],
+    w: &[f32],
+    x: &[f32],
+) -> Result<Vec<f32>, HipError> {
+    let (Some(gc), Some(uc), Some(dc)) = (gate.host_cache(), up.host_cache(), down.host_cache())
+    else {
+        return Err(HipError::Invalid(
+            "CPU expert pool: the routed matrices have no host cache".into(),
+        ));
+    };
+    let mut mats = Vec::with_capacity(ids.len());
+    for &id in ids {
+        mats.push([
+            matrix(gate, staged(&gc, id)?)?,
+            matrix(up, staged(&uc, id)?)?,
+            matrix(down, staged(&dc, id)?)?,
+        ]);
+    }
+    let (ff, e, nk) = (gate.rows(), down.rows(), ids.len());
+    let ax = [act(gate.kind(), x)?, act(up.kind(), x)?];
+    let pool = spin();
+    let fc = ff.div_ceil(CHUNK);
+    let ec = e.div_ceil(CHUNK);
+    // gate and up: g[k] and h[k] (the up product, scaled in place below)
+    let mut g = vec![0f32; nk * ff];
+    let mut h = vec![0f32; nk * ff];
+    let (gp, hp) = (Out(g.as_mut_ptr()), Out(h.as_mut_ptr()));
+    pool.par_for(nk * 2 * fc, &|t| {
+        let (k, rest) = (t / (2 * fc), t % (2 * fc));
+        let (m, c) = (rest / fc, rest % fc);
+        let r0 = c * CHUNK;
+        let len = CHUNK.min(ff - r0);
+        let base = if m == 0 { gp.ptr() } else { hp.ptr() };
+        // SAFETY: (k, m, c) names a range no other task writes, inside the `nk * ff` buffer.
+        let out = unsafe { std::slice::from_raw_parts_mut(base.add(k * ff + r0), len) };
+        mats[k][m].rows_with(&ax[m], r0, out);
+    });
+    // h[k] = up * silu(gate), then each expert's activation, quantised for the down kernel
+    let mut ah: Vec<Option<QAct>> = (0..nk).map(|_| None).collect();
+    let ahp = AhOut(ah.as_mut_ptr());
+    let hp2 = Out(h.as_mut_ptr());
+    pool.par_for(nk, &|k| {
+        // SAFETY: expert k's rows of `h` and slot k of `ah` belong to this task alone.
+        let hk = unsafe { std::slice::from_raw_parts_mut(hp2.ptr().add(k * ff), ff) };
+        for (v, &a) in hk.iter_mut().zip(&g[k * ff..(k + 1) * ff]) {
+            *v *= a / (1.0 + (-a).exp());
+        }
+        let q = QAct::for_type(down.kind(), hk);
+        // SAFETY: slot k is written by this task only.
+        unsafe { *ahp.ptr().add(k) = q };
+    });
+    let ah: Vec<QAct> = ah
+        .into_iter()
+        .map(|q| {
+            q.ok_or_else(|| {
+                HipError::Unsupported(format!(
+                    "CPU expert pool: no CPU kernel for {}",
+                    down.kind().name()
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let mut d = vec![0f32; nk * e];
+    let dp = Out(d.as_mut_ptr());
+    pool.par_for(nk * ec, &|t| {
+        let (k, c) = (t / ec, t % ec);
+        let r0 = c * CHUNK;
+        let len = CHUNK.min(e - r0);
+        // SAFETY: (k, c) names a range no other task writes, inside the `nk * e` buffer.
+        let out = unsafe { std::slice::from_raw_parts_mut(dp.ptr().add(k * e + r0), len) };
+        mats[k][2].rows_with(&ah[k], r0, out);
+    });
+    let mut y = vec![0f32; e];
+    for (k, &wk) in w.iter().enumerate().take(nk) {
+        for (yv, &v) in y.iter_mut().zip(&d[k * e..(k + 1) * e]) {
+            *yv += wk * v;
+        }
+    }
+    Ok(y)
+}
+
+/// A raw pointer to the per-expert activation slots.
+struct AhOut(*mut Option<QAct>);
+impl AhOut {
+    fn ptr(&self) -> *mut Option<QAct> {
+        self.0
+    }
+}
+// SAFETY: every task writes its own slot; the owner reads after `par_for` returns.
+unsafe impl Send for AhOut {}
+// SAFETY: as above.
+unsafe impl Sync for AhOut {}
+
 /// Counters of the pool's work (ADR 0051 step 1): how many of the routed experts that were host-resident the CPU took, how many
 /// were left to the device (reading them over PCIe), and the CPU jobs' own run time. Shared with the worker threads.
 #[derive(Debug, Default)]
@@ -243,6 +382,7 @@ pub(crate) unsafe fn spawn(
     e: usize,
     want: u32,
     stats: Arc<PoolStats>,
+    use_spin: bool,
 ) -> Inflight {
     let done = Arc::new(AtomicBool::new(false));
     let (g, u, d) = (
@@ -252,13 +392,17 @@ pub(crate) unsafe fn spawn(
     );
     let cell = Carry(cell.cast_const());
     let flag_done = Arc::clone(&done);
-    rayon::spawn(move || {
+    let body = move || {
         let (g, u, d, cell) = (g, u, d, cell);
         let (ids, w, x) = job;
         let t0 = std::time::Instant::now();
         // SAFETY: see `spawn`'s contract.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            experts(&*g.0, &*u.0, &*d.0, &ids, &w, &x)
+            if use_spin {
+                experts_spin(&*g.0, &*u.0, &*d.0, &ids, &w, &x)
+            } else {
+                experts(&*g.0, &*u.0, &*d.0, &ids, &w, &x)
+            }
         }));
         let cell = cell.0 as *mut f32;
         // SAFETY: `cell` holds `e + 2` words (see `spawn`); the device reads them only after the flag below.
@@ -284,7 +428,12 @@ pub(crate) unsafe fn spawn(
         );
         stats.jobs.fetch_add(1, Ordering::Relaxed);
         flag_done.store(true, Ordering::Release);
-    });
+    };
+    if use_spin {
+        coordinator().submit(Box::new(body));
+    } else {
+        rayon::spawn(body);
+    }
     Inflight { done }
 }
 

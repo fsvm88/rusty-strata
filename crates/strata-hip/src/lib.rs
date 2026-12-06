@@ -39,6 +39,7 @@ pub mod moe;
 pub mod nemotron;
 pub mod offload;
 mod shared_impl;
+mod spin_pool;
 
 use std::ffi::CStr;
 use std::fmt;
