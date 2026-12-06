@@ -401,3 +401,72 @@ fn the_quantisers_refuse_a_destination_that_cannot_hold_the_output() {
         Err(HipError::Invalid(_))
     ));
 }
+
+// covers S11-R013: the routed gate/up pair launch (ADR 0051 step 3) equals the CPU engine's matvec of each token's expert.
+#[test]
+fn the_routed_pair_launch_is_the_cpu_engines_bit_for_bit() {
+    use strata_hip::RowSel;
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(0xBEEF);
+    let (ne, ntok) = (5usize, 4usize);
+    let ids_host = [3i32, 0, 4, 3];
+    let ids = hip
+        .buffer(
+            &ids_host
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q2K] {
+        for (cols, rows) in [
+            (256usize, 5usize),
+            (512, 33),
+            (1024, 70),
+            (2048, 131),
+            (4096, 40),
+        ] {
+            let w1 = kquant_rows(&mut rng, ty, rows * ne, cols, 0.05);
+            let w2 = kquant_rows(&mut rng, ty, rows * ne, cols, 0.05);
+            let per = w1.len() / ne;
+            let (b1, b2) = (hip.buffer(&w1).unwrap(), hip.buffer(&w2).unwrap());
+            let x: Vec<f32> = (0..cols).map(|_| rng.unit() * 3.0).collect();
+            let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
+            let nb = cols / 256;
+            let (d, q) = (hip.alloc(nb * 4).unwrap(), hip.alloc(cols).unwrap());
+            hip.quantize_q8_k(&xbuf, &d, &q, cols).unwrap();
+            let (y1, y2) = (
+                hip.alloc(ntok * rows * 4).unwrap(),
+                hip.alloc(ntok * rows * 4).unwrap(),
+            );
+            let sel = RowSel::rows(ntok, 0, 0, rows).with_experts(&ids, 0, 1, per);
+            hip.matvec_q8k_pair_rows(
+                ty,
+                (&b1, &b2),
+                (&d, &q),
+                (&y1, &y2),
+                cols,
+                rows,
+                (&sel, &sel),
+            )
+            .unwrap();
+            let (g1, g2) = (
+                hip.download_f32(&y1, ntok * rows).unwrap(),
+                hip.download_f32(&y2, ntok * rows).unwrap(),
+            );
+            for (t, &e) in ids_host.iter().enumerate() {
+                let e = e as usize;
+                for (w, got) in [(&w1, &g1), (&w2, &g2)] {
+                    let mut want = vec![0f32; rows];
+                    Matrix::new(&w[e * per..(e + 1) * per], ty, rows, cols)
+                        .unwrap()
+                        .matvec(&x, &mut want);
+                    let bad = (0..rows)
+                        .filter(|&i| got[t * rows + i].to_bits() != want[i].to_bits())
+                        .count();
+                    assert_eq!(bad, 0, "{ty:?} {rows}x{cols} token {t}: {bad} rows differ");
+                }
+            }
+        }
+    }
+}

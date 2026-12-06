@@ -294,6 +294,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 runs the CPU expert pool's jobs on rayon instead of the persistent spinning pool (a coordinator thread plus `STRATA_CPU_SPIN_THREADS` helpers, default 5, that spin for 4 ms after the last job and then park). Same output bits either way (tests in `strata-hip/tests/cpu_pool_hip.rs`); measured +3.5-4.4% decode on Qwen4 Q5_K_XL (ADR 0051 step 3).",
     },
     EnvVar {
+        name: "STRATA_KFAST",
+        default: "on",
+        doc: "0 keeps the one-thread-per-block routed gate/up pair kernel for Q4_K/Q5_K rows of at most eight blocks instead of the wave-per-row one (four lanes per block, bit-identical to the CPU engine; test `the_routed_pair_launch_is_the_cpu_engines_bit_for_bit`; decode +8% on Qwen4 Q5_K_XL). ADR 0051 step 3.",
+    },
+    EnvVar {
         name: "STRATA_QSA_ROWS",
         default: "on",
         doc: "0 keeps the per-token sparse-attention loop for a `qwen4exp` prompt chunk past the indexer's window instead of the row-batched indexer, selection and cell-attention kernels (bit-equal; tests `qsa_rows_device.rs`). ADR 0051 step 3.",

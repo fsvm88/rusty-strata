@@ -5020,6 +5020,90 @@ __global__ void k_matvec_q8k_exact_pair(int ty, const uint8_t* w1, const uint8_t
 
 
 
+// The routed gate/up pair for Q4_K and Q5_K rows of at most eight blocks, bit-identical to `k_matvec_q8k_exact_pair`: one
+// wave per row and four lanes per block, each lane taking one 64-value quarter of the block (the packed integer sums are
+// exact, so splitting a block's sum across lanes cannot change it), then the block's float terms and the row's ordered
+// float chain exactly as `q8k_exact_body` (the chain runs on every lane from shuffled terms, lane 0 stores). The
+// one-thread-per-block kernel read each 176-byte block serially from one lane and left most of the wave idle.
+__global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* xd_all,
+                                                              const int8_t* xq_all, float* y1, float* y2, int n_in, int n_out,
+                                                              RowSel sel1, RowSel sel2) {
+    const bool second = blockIdx.z != 0;
+    const RowSel& sel = second ? sel2 : sel1;
+    const uint8_t* w = sel_weights(second ? w2 : w1, sel);
+    const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
+    const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = (second ? y2 : y1) + size_t(blockIdx.y) * size_t(sel.y_stride);
+    const int nb = n_in / 256;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + wave;
+    if (r >= n_out) {
+        return;
+    }
+    const int b = lane >> 2;
+    const int j = lane & 3;
+    const bool has_qh = ty == 13;
+    int tot = 0;
+    int smin = 0;
+    const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(has_qh ? 176 : 144);
+    if (b < nb) {
+        uint8_t scales[8];
+        uint8_t mins[8];
+        unpack_scales_mins(blk + 4, scales, mins);
+        const uint8_t* hm = blk + 16;
+        const uint8_t* q = (has_qh ? blk + 48 : blk + 16) + j * 32;
+        const int8_t* ylo = xq + b * 256 + j * 64;
+        const int8_t* yhi = ylo + 32;
+        int lo = 0;
+        int hi = 0;
+        int slo = 0;
+        int shi = 0;
+        #pragma unroll
+        for (int w4 = 0; w4 < 8; ++w4) {
+            const uint32_t qw = uint32_t(ld32(q + 4 * w4));
+            uint32_t lw = qw & 0x0F0F0F0Fu;
+            uint32_t hw = (qw >> 4) & 0x0F0F0F0Fu;
+            if (has_qh) {
+                const uint32_t hmw = uint32_t(ld32(hm + 4 * w4));
+                lw |= ((hmw >> (2 * j)) & 0x01010101u) << 4;
+                hw |= ((hmw >> (2 * j + 1)) & 0x01010101u) << 4;
+            }
+            const int yl = ld32(ylo + 4 * w4);
+            const int yh = ld32(yhi + 4 * w4);
+            lo = dot4s(int(lw), yl, lo);
+            hi = dot4s(int(hw), yh, hi);
+            slo = dot4s(0x01010101, yl, slo);
+            shi = dot4s(0x01010101, yh, shi);
+        }
+        tot = int(scales[2 * j]) * lo + int(scales[2 * j + 1]) * hi;
+        smin = int(mins[2 * j]) * slo + int(mins[2 * j + 1]) * shi;
+    }
+    tot += __shfl_xor(tot, 1, 32);
+    tot += __shfl_xor(tot, 2, 32);
+    smin += __shfl_xor(smin, 1, 32);
+    smin += __shfl_xor(smin, 2, 32);
+    float c0 = 0.0f;
+    float c1 = 0.0f;
+    if (b < nb) {
+        const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+        const float dmin = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+        const float xd_b = xd[b];
+        c0 = fmul(fmul(dd, xd_b), float(tot));
+        c1 = fmul(fmul(dmin, xd_b), float(smin));
+    }
+    float sumf = 0.0f;
+    float neg = 0.0f;
+    for (int bb = 0; bb < nb; ++bb) {
+        sumf = fadd(sumf, __shfl(c0, 4 * bb, 32));
+        neg = fadd(neg, __shfl(c1, 4 * bb, 32));
+    }
+    if (lane == 0) {
+        y[r] = __fsub_rn(sumf, neg);
+    }
+}
+
+
 // Q6_K integer lane k (the CPU's `lanes[k]` in `q6_block`): elements k and k+8 of each 16-element group, each with the
 // group's scale. Integer sums, so one thread per lane gives the same value as `q6_block`'s whole-block loop.
 __device__ __forceinline__ int q6_lane(const uint8_t* b, const int8_t* y8, int k) {
@@ -9221,6 +9305,15 @@ int launch_q8k_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* x
     const int nb = n_in / 256;
     if (nb < 1 || nb > 256 || ty == 14) {
         return val::kRange;
+    }
+    static const bool kfast_on = [] {
+        const char* v = std::getenv("STRATA_KFAST");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (kfast_on && (ty == 12 || ty == 13) && nb <= 8) {
+        k_matvec_q8k_kfast_pair<<<dim3((n_out + 3) / 4, sel1.rows, 2), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+            ty, w1, w2, xd, xq, y1, y2, n_in, n_out, sel1, sel2);
+        return int(hipGetLastError());
     }
     const int threads = 256;
     const int rows = threads / nb;
