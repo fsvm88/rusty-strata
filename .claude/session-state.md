@@ -2,7 +2,7 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
-## (late): decode launch work, ~53 tok/s (resume here; details in ADR 0051 status and the research note "decode launch work")
+## (late): decode launch work, ~55 tok/s; the reference was profiled (research note): launch count at par, kernel time 3.5 ms/token behind (resume here; details in ADR 0051 status and the research note "decode launch work")
 - Built and committed: wave-per-row Q4_K/Q5_K pair and Q6_K expert kernels (`STRATA_KFAST=0` opts out), `k_pub_words3`, pinned slot lists, `k_combine_join_gate`. `scripts/ci.sh` exit 0 (346 s). Decode 41 -> ~53, target 60 NOT met; next: fewer launches per layer (hc_sum/hc_combine_norm + Q8_1 quantise fusions), attention kernel, any-order launches for independent matvecs.
 
 ## (later): ADR 0051 implementation, steps 1-3
