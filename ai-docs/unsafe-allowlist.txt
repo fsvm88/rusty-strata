@@ -13,6 +13,7 @@ crates/strata-hip/tests/common/mod.rs   reads live device/host expert ranges nam
 crates/strata-hip/tests/expert_swap_hip.rs  reads and poisons live expert slots named by the placement report
 crates/strata-hip/src/batch.rs   token-batched kernel launches and pinned-host-memory access (every unsafe block has a SAFETY comment)
 crates/strata-hip/src/cpu_pool.rs   the CPU expert pool's worker reads staged expert bytes and writes a pinned join cell (every unsafe item has a SAFETY comment)
+crates/strata-hip/src/spin_pool.rs   the spinning pool erases the lifetime of the running region's closure and shares it through a claim word (every unsafe item has a SAFETY comment)
 crates/strata-hip/src/ffi.rs   HIP runtime FFI and the C ABI of our kernels
 crates/strata-hip/src/model4.rs   starts the CPU pool job on the layer's matrices and reads the pool's pinned error word (SAFETY comments at each block)
 crates/strata-hip/src/gemm.rs   the prefill GEMM calls the dequantise, conversion and BLAS entry points on device buffers (every unsafe block has a SAFETY comment)
