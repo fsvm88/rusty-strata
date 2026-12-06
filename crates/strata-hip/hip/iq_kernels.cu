@@ -3158,6 +3158,160 @@ __global__ void __launch_bounds__(128) mmvq_grouped_r4_kernel(const uint8_t* __r
     }
 }
 
+// Q5_K / Q6_K grouped experts on the gfx12 int8 matrix cores (ADR 0051 step 3). One workgroup (four waves) owns 64 weight rows and
+// one tile of up to 16 (token, expert) pairs of one expert: per 256 values of K it stages the 16 activation rows (Q8_1 quants, block
+// scales and block sums) in LDS, builds each lane's A fragment straight from the packed weight bits, runs `wmma_i32_16x16x16_iu8` per
+// 16 values (the integer dots are exact) and folds them in float with the block's scales as the dp4a kernels do. Lane layout (gfx12
+// wave32; checked in `native_mmq_wmma_kernel`): A row `lane % 16`, K `8 (lane / 16) + i`; B column `lane % 16`, the same K; C column
+// `lane % 16`, rows `8 (lane / 16) + i`. The float order differs from `mmvq_grouped_kernel`'s (lane-strided partial sums), so a pair's
+// result is not bit-equal to it (relative difference ~1e-6); `STRATA_GROUPED_WMMA=0` keeps the dp4a kernels. n_in % 256 == 0.
+typedef int v2i_t __attribute__((ext_vector_type(2)));
+typedef int v8i_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int ld16x2(const uint8_t* p) {   // two bytes-pairs: p is 2-byte aligned
+    return (int) *(const uint16_t*) p | ((int) *(const uint16_t*) (p + 2) << 16);
+}
+
+template<int TY>
+__global__ void __launch_bounds__(128) mmq_grouped_wmma_kernel(const uint8_t* __restrict__ w, const void* const* __restrict__ table,
+                                                               size_t row_bytes, size_t per_expert,
+                                                               const block_q8_1* __restrict__ x, int x_div, float* __restrict__ y,
+                                                               int n_in, int n_out, const int32_t* __restrict__ perm,
+                                                               const GroupTile* __restrict__ tiles,
+                                                               const int32_t* __restrict__ n_tiles) {
+    static_assert(GROUP_NC == 16, "the matrix tile is 16 columns");
+    static_assert(TY == 13 || TY == 14, "Q5_K and Q6_K");
+    if ((int) blockIdx.y >= *n_tiles) return;
+    __shared__ __align__(16) int8_t Bs[16][256];
+    __shared__ float Ds[16][8];
+    __shared__ int Xs[16][8];
+    __shared__ float Wd[4][16][2];
+    __shared__ int Wsc[4][16][16];   // Q5_K: sc[0..8), m[8..16); Q6_K: the 16 int8 scales
+    __shared__ int pairs[16];
+    const int tid = (int) (threadIdx.y * 32 + threadIdx.x);
+    const int wave = (int) threadIdx.y, lane = (int) threadIdx.x, half = lane >> 4, l16 = lane & 15;
+    const GroupTile tl = tiles[blockIdx.y];
+    if (tid < 16) pairs[tid] = perm[tl.start + min(tid, tl.count - 1)];
+    const uint8_t* base = table != nullptr ? static_cast<const uint8_t*>(table[tl.expert]) : w + (size_t) tl.expert * per_expert;
+    const int r0 = (int) blockIdx.x * 64 + wave * 16;
+    const int arow = min(r0 + l16, n_out - 1);
+    const uint8_t* rowp = base + (size_t) arow * row_bytes;
+    const int nbk = n_in / 256, xb = n_in / 32;
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    __syncthreads();
+    for (int kb = 0; kb < nbk; ++kb) {
+        {   // the 16 activation rows: thread (col, j) takes the q8_1 block j of 8
+            const int col = tid >> 3, j = tid & 7;
+            const block_q8_1* b = x + (size_t) (pairs[col] / x_div) * xb + kb * 8 + j;
+            const int* qi = (const int*) b->qs;
+            const int4 lo = make_int4(qi[0], qi[1], qi[2], qi[3]), hi = make_int4(qi[4], qi[5], qi[6], qi[7]);
+            int4* dst = (int4*) &Bs[col][32 * j];
+            dst[0] = lo;
+            dst[1] = hi;
+            int sum = 0;
+            sum = ggml_cuda_dp4a(0x01010101, lo.x, sum); sum = ggml_cuda_dp4a(0x01010101, lo.y, sum);
+            sum = ggml_cuda_dp4a(0x01010101, lo.z, sum); sum = ggml_cuda_dp4a(0x01010101, lo.w, sum);
+            sum = ggml_cuda_dp4a(0x01010101, hi.x, sum); sum = ggml_cuda_dp4a(0x01010101, hi.y, sum);
+            sum = ggml_cuda_dp4a(0x01010101, hi.z, sum); sum = ggml_cuda_dp4a(0x01010101, hi.w, sum);
+            Ds[col][j] = __low2float(b->ds);
+            Xs[col][j] = sum;
+        }
+        if (lane < 16) {   // this wave's 16 rows' block headers
+            const int hr = min(r0 + lane, n_out - 1);
+            const uint8_t* hb = base + (size_t) hr * row_bytes + (size_t) kb * (TY == 13 ? 176 : 210);
+            if constexpr (TY == 13) {
+                const block_q5_K* q = (const block_q5_K*) hb;
+                const float2 dm = __half22float2(q->dm);
+                Wd[wave][lane][0] = dm.x;
+                Wd[wave][lane][1] = dm.y;
+                const uint8_t* sc = q->scales;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int s, m;
+                    if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+                    else { s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+                    Wsc[wave][lane][j] = s;
+                    Wsc[wave][lane][8 + j] = m;
+                }
+            } else {
+                const block_q6_K* q = (const block_q6_K*) hb;
+                Wd[wave][lane][0] = __half2float(q->d);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) Wsc[wave][lane][j] = (int) q->scales[j];
+            }
+        }
+        __syncthreads();
+        const uint8_t* blk = rowp + (size_t) kb * (TY == 13 ? 176 : 210);
+        if constexpr (TY == 13) {
+            const block_q5_K* q = (const block_q5_K*) blk;
+            float sumd[8], summ[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { sumd[i] = 0.0f; summ[i] = 0.0f; }
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                v8i_t c = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int2 qsw = *(const int2*) (q->qs + 32 * (s >> 1) + 16 * ks + 8 * half);
+                    const int2 qhw = *(const int2*) (q->qh + 16 * ks + 8 * half);
+                    const v2i_t a = {((qsw.x >> (4 * (s & 1))) & 0x0F0F0F0F) | (((qhw.x >> s) & 0x01010101) << 4),
+                                     ((qsw.y >> (4 * (s & 1))) & 0x0F0F0F0F) | (((qhw.y >> s) & 0x01010101) << 4)};
+                    const v2i_t b = *(const v2i_t*) &Bs[l16][32 * s + 16 * ks + 8 * half];
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+                }
+                const float d8 = Ds[l16][s];
+                const int xs = Xs[l16][s];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int rr = 8 * half + i;
+                    sumd[i] += d8 * (float) (c[i] * Wsc[wave][rr][s]);
+                    summ[i] += d8 * (float) (xs * Wsc[wave][rr][8 + s]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] += Wd[wave][8 * half + i][0] * sumd[i] - Wd[wave][8 * half + i][1] * summ[i];
+        } else {
+            float sumf[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sumf[i] = 0.0f;
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                // 16 values 16t .. 16t+16 of the block: half h of 128, quarter qu of 32, offset l in the quarter
+                const int n0 = 16 * t + 8 * half;
+                const int h = n0 >> 7, qu = (n0 >> 5) & 3, l = n0 & 31;
+                const uint8_t* qlp = blk + 64 * h + l + 32 * (qu & 1);
+                const uint8_t* qhp = blk + 128 + 32 * h + l;
+                const int l0 = ld16x2(qlp), l1 = ld16x2(qlp + 4), h0 = ld16x2(qhp), h1 = ld16x2(qhp + 4);
+                const int shl = 4 * (qu >> 1), shh = 2 * qu;
+                const int v0 = __vsubss4(((l0 >> shl) & 0x0F0F0F0F) | (((h0 >> shh) & 0x03030303) << 4), 0x20202020);
+                const int v1 = __vsubss4(((l1 >> shl) & 0x0F0F0F0F) | (((h1 >> shh) & 0x03030303) << 4), 0x20202020);
+                const v2i_t a = {v0, v1};
+                const v2i_t b = *(const v2i_t*) &Bs[l16][16 * t + 8 * half];
+                v8i_t c = {0, 0, 0, 0, 0, 0, 0, 0};
+                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+                const float d8 = Ds[l16][t >> 1];
+                // the scale of these 16 values: 8 per half, two per quarter, (l >> 4) within it
+                const int sidx = 8 * h + 2 * qu + (l >> 4);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sumf[i] += d8 * (float) (c[i] * Wsc[wave][8 * half + i][sidx]);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] += Wd[wave][8 * half + i][0] * sumf[i];
+        }
+        __syncthreads();
+    }
+    if (l16 < tl.count) {
+        const int p = pairs[l16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = r0 + 8 * half + i;
+            if (r < n_out) y[(size_t) p * n_out + r] = acc[i];
+        }
+    }
+}
+
 #define STRATA_GROUPED_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(29) X(20) X(23) X(42) X(10) X(12) X(13) X(14) X(39) X(8) X(6) X(2) X(3) X(7)
 
 bool iq_grouped_supported(int t) noexcept {
@@ -3186,6 +3340,15 @@ void iq_mmvq_grouped(int t, const void* w, const void* const* table, size_t per_
     const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) max_tiles), block(32, 4);
     const dim3 grid4((unsigned) ((n_out + 15) / 16), (unsigned) max_tiles);
     const bool r4 = !(std::getenv("STRATA_GROUPED_R4") != nullptr && std::getenv("STRATA_GROUPED_R4")[0] == '0');
+    const bool wmma = (t == 13 || t == 14) && n_in % 256 == 0 &&
+                      !(std::getenv("STRATA_GROUPED_WMMA") != nullptr && std::getenv("STRATA_GROUPED_WMMA")[0] == '0');
+    if (wmma) {
+        const dim3 gridw((unsigned) ((n_out + 63) / 64), (unsigned) max_tiles);
+        if (t == 13) mmq_grouped_wmma_kernel<13><<<gridw, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles);
+        else mmq_grouped_wmma_kernel<14><<<gridw, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles);
+        check("iq_mmvq_grouped");
+        return;
+    }
     switch (t) {
 #define STRATA_GLAUNCH(T) case T: if (kSplit<T> && r4) mmvq_grouped_r4_kernel<T><<<grid4, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); else mmvq_grouped_kernel<T><<<grid, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); break;
         STRATA_GROUPED_FMTS(STRATA_GLAUNCH)
