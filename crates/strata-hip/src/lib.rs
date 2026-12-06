@@ -362,6 +362,8 @@ pub struct Hip {
     alloc_failure: std::sync::Mutex<Option<u64>>,
     /// Whether the BF16 hyper-connection down/up matrices are requantised to Q8_0 at load ([`Self::set_hc_q8_0`]).
     hc_q8_0: std::sync::atomic::AtomicBool,
+    /// A cap on the query rows one prompt-attention launch carries (0: the scores scratch decides); tests use it to force sub-blocks.
+    attn_rows_cap: std::sync::atomic::AtomicUsize,
     /// Requests open on this handle ([`Self::begin_request`]); a swap pass is refused while any is (ADR 0021 D7).
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test switch (ADR 0021 stage 4): the swap copy that fails once, counted from the arming (0 is off).
@@ -537,6 +539,7 @@ impl Hip {
             segment_failure: std::sync::Mutex::new(None),
             alloc_failure: std::sync::Mutex::new(None),
             // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
+            attn_rows_cap: std::sync::atomic::AtomicUsize::new(0),
             hc_q8_0: std::sync::atomic::AtomicBool::new(
                 std::env::var_os("STRATA_HC_Q8_0").is_none_or(|v| v != "0"),
             ),
@@ -794,6 +797,17 @@ impl Hip {
         } else {
             16
         }
+    }
+
+    /// Caps the query rows of one prompt-attention launch for the models loaded from now on (0 removes the cap).
+    pub fn set_attn_rows_cap(&self, n: usize) {
+        self.attn_rows_cap
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn attn_rows_cap(&self) -> usize {
+        self.attn_rows_cap
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Requantises the BF16 hyper-connection down/up matrices of the models loaded from now on to Q8_0 (the default,

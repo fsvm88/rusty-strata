@@ -1694,17 +1694,20 @@ __device__ __forceinline__ float softmax_group8(const float* v) {
     return fadd(fadd(fadd(v[0], v[4]), fadd(v[2], v[6])), fadd(fadd(v[1], v[5]), fadd(v[3], v[7])));
 }
 
-__global__ void k_attention(const float* q_all, const float* kc, const float* vc, const float* gate, const int* cells,
+__global__ void k_attention(const float* q_all, const float* kc, const float* vc, const float* gate, const int* cells_base,
                             int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all, int score_stride,
                             const float* kh, const float* vh, int ring, int win_start, int kmode, int vmode,
-                            const float* kscale, const float* vscale) {
+                            const float* kscale, const float* vscale, int cells_stride, int pos_step) {
+    // `cells_stride` > 0: row `blockIdx.y` has its own cell list (QSA rows); `pos_step` 0 keeps every row at `n_pos0` cells
+    // (a selected set has the same width in each row), 1 is the dense chunk (row r attends to one more cell than row r-1)
+    const int* cells = cells_base == nullptr ? nullptr : cells_base + size_t(blockIdx.y) * size_t(cells_stride);
     const int h = blockIdx.x;
     const int t = threadIdx.x;
     const int nt = blockDim.x;
     const int group = n_head / nkv;
     const int kvh = h / group;
     // token row `blockIdx.y` of a chunk attends to one more cell than the row before it
-    const int n_pos = n_pos0 + int(blockIdx.y);
+    const int n_pos = n_pos0 + pos_step * int(blockIdx.y);
     const float* q = q_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     float* out = out_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     float* sc = scores + (size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(score_stride);
@@ -7081,7 +7084,7 @@ int strata_hip_attention(const float* q, const float* kc, const float* vc, const
     STRATA_REQUIRE(val::kv_format(kmode) && val::kv_format(vmode), val::kKind);
     k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, cells, n_pos, n_head, nkv,
                                                                           hd, scores, out, n_pos, nullptr, nullptr, 0, 0,
-                                                                          kmode, vmode, kscale, vscale);
+                                                                          kmode, vmode, kscale, vscale, 0, 1);
     return int(hipGetLastError());
 }
 
@@ -7105,7 +7108,26 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
     }
     k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride, kh, vh, ring, win_start, kmode, vmode,
-        kscale, vscale);
+        kscale, vscale, 0, 1);
+    return int(hipGetLastError());
+}
+
+// QSA rows: row r has its own `width`-cell list at `cells + r * width` and attends to exactly `width` cells.
+int strata_hip_attention_cell_rows(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
+                                   int width, int n_head, int nkv, int hd, float* scores, float* out, int rows, int kmode,
+                                   int vmode, const float* kscale, const float* vscale, void* stream) {
+    STRATA_REQUIRE(q != nullptr && kc != nullptr && vc != nullptr && scores != nullptr && out != nullptr && cells != nullptr,
+                   val::kNull);
+    STRATA_REQUIRE(val::positive(n_head) && val::positive(nkv) && val::positive(hd) && val::positive(width), val::kPositive);
+    STRATA_REQUIRE(n_head % nkv == 0, val::kShape);
+    STRATA_REQUIRE(hd <= 256, val::kRange);
+    STRATA_REQUIRE(val::kv_format(kmode) && val::kv_format(vmode), val::kKind);
+    if (rows < 1) {
+        return val::kPositive;
+    }
+    k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        q, kc, vc, gate, cells, width, n_head, nkv, hd, scores, out, width, nullptr, nullptr, 0, 0, kmode, vmode, kscale,
+        vscale, width, 0);
     return int(hipGetLastError());
 }
 
@@ -8298,6 +8320,146 @@ __global__ void k_qsa_cells(const int* rank, int n_blocks, int ratio, int whole,
         const int i = g - n_blocks;
         cells[budget + i] = n_blocks * ratio + i;
     }
+}
+
+// Row forms of the three QSA kernels: row r (blockIdx.y) is the query at cell count `cells0 + r`, so it sees
+// (cells0 + r) / ratio complete blocks; `stride` is the per-row stride of scores and ranks (>= the widest row's blocks) and
+// `width` the selection width (the cell list stride).
+__global__ void k_indexer_scores_rows(const float* qn, const float* pooled, int cells0, int ratio, int n_head, int dim,
+                                      float* scores, int stride) {
+    const int r = blockIdx.y;
+    const int n_blocks = (cells0 + r) / ratio;
+    const int b = blockIdx.x;
+    if (threadIdx.x != 0 || b >= n_blocks) {
+        return;
+    }
+    const float* q = qn + size_t(r) * size_t(n_head) * size_t(dim);
+    const float* key = pooled + size_t(b) * size_t(dim);
+    float sum = 0.0f;
+    for (int h = 0; h < n_head; ++h) {
+        const float s = fmaxf(dot_f32_order(q + size_t(h) * size_t(dim), key, dim), 0.0f);
+        sum = h == 0 ? s : fadd(sum, s);
+    }
+    scores[size_t(r) * size_t(stride) + size_t(b)] = sum;
+}
+
+__global__ void k_qsa_rank_rows(const float* scores_all, int cells0, int ratio, int* rank_all, int stride) {
+    __shared__ float tile[256];
+    const int r = blockIdx.y;
+    const int n_blocks = (cells0 + r) / ratio;
+    const float* scores = scores_all + size_t(r) * size_t(stride);
+    int* rank = rank_all + size_t(r) * size_t(stride);
+    const int b = blockIdx.x * 256 + threadIdx.x;
+    const bool live = b < n_blocks;
+    const float sb = live ? scores[b] : 0.0f;
+    int rk = 0;
+    for (int base = 0; base < n_blocks; base += 256) {
+        const int c = base + int(threadIdx.x);
+        tile[threadIdx.x] = c < n_blocks ? scores[c] : 0.0f;
+        __syncthreads();
+        if (live) {
+            const int m = min(256, n_blocks - base);
+            for (int j = 0; j < m; ++j) {
+                const float sc = tile[j];
+                rk += (sc > sb || (sc == sb && base + j < b)) ? 1 : 0;
+            }
+        }
+        __syncthreads();
+    }
+    if (live) {
+        rank[b] = rk;
+    }
+}
+
+__global__ void k_qsa_cells_rows(const int* rank_all, int cells0, int ratio, int width, int* cells_all, int stride) {
+    __shared__ int tile[256];
+    const int row = blockIdx.y;
+    const int n_cells = cells0 + row;
+    const int rem = n_cells % ratio;
+    const int n_blocks = n_cells / ratio;
+    const int budget = width - rem;
+    const int whole = budget / ratio;
+    const int rest = budget % ratio;
+    const int* rank = rank_all + size_t(row) * size_t(stride);
+    int* cells = cells_all + size_t(row) * size_t(width);
+    const int g = blockIdx.x * 256 + int(threadIdx.x);
+    const bool block_item = g < n_blocks;
+    int pre = 0;
+    for (int base = 0; base < n_blocks; base += 256) {
+        const int b = base + int(threadIdx.x);
+        int v = 0;
+        if (b < n_blocks) {
+            const int rk = rank[b];
+            v = rk < whole ? ratio : (rk == whole ? rest : 0);
+        }
+        tile[threadIdx.x] = v;
+        __syncthreads();
+        if (block_item) {
+            const int m = min(256, max(0, g - base));
+            for (int j = 0; j < m; ++j) {
+                pre += tile[j];
+            }
+        }
+        __syncthreads();
+    }
+    if (block_item) {
+        const int rk = rank[g];
+        const int cnt = rk < whole ? ratio : (rk == whole ? rest : 0);
+        for (int j = 0; j < cnt; ++j) {
+            cells[pre + j] = g * ratio + j;
+        }
+    } else if (g < n_blocks + rem) {
+        const int i = g - n_blocks;
+        cells[budget + i] = n_blocks * ratio + i;
+    }
+}
+
+int strata_hip_indexer_scores_rows(const float* qn, const float* pooled, int cells0, int ratio, int rows, int n_head,
+                                   int dim, float* scores, int stride, void* stream) {
+    STRATA_REQUIRE(qn != nullptr && pooled != nullptr && scores != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(ratio) && val::positive(rows) && val::positive(n_head) && val::positive(dim), val::kPositive);
+    STRATA_REQUIRE(val::non_negative(cells0) && val::sum_fits(cells0, rows), val::kOverflow);
+    const int max_blocks = (cells0 + rows - 1) / ratio;
+    if (max_blocks > stride) {
+        return val::kStride;
+    }
+    if (max_blocks < 1) {
+        return 0;
+    }
+    k_indexer_scores_rows<<<dim3(max_blocks, rows), 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(qn, pooled, cells0, ratio,
+                                                                                                n_head, dim, scores, stride);
+    return int(hipGetLastError());
+}
+
+int strata_hip_qsa_select_rows(const float* scores, int* rank, int* cells, int cells0, int ratio, int width, int rows,
+                               int stride, void* stream) {
+    STRATA_REQUIRE(scores != nullptr && rank != nullptr && cells != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(ratio) && val::positive(rows) && val::positive(width), val::kPositive);
+    STRATA_REQUIRE(val::non_negative(cells0) && val::sum_fits(cells0, rows), val::kOverflow);
+    // every row must have more cells than the width, and its budget must end inside the blocks (as `qsa_select` requires)
+    if (cells0 <= width) {
+        return val::kRange;
+    }
+    const int max_blocks = (cells0 + rows - 1) / ratio;
+    if (max_blocks > stride) {
+        return val::kStride;
+    }
+    for (int r : {0, rows - 1}) {
+        const int n_cells = cells0 + r;
+        const int tail = n_cells % ratio;
+        if (width < tail || (width - tail) / ratio >= n_cells / ratio) {
+            return val::kRange;
+        }
+    }
+    k_qsa_rank_rows<<<dim3((max_blocks + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        scores, cells0, ratio, rank, stride);
+    int err = int(hipGetLastError());
+    if (err != 0) {
+        return err;
+    }
+    k_qsa_cells_rows<<<dim3((max_blocks + ratio + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        rank, cells0, ratio, width, cells, stride);
+    return int(hipGetLastError());
 }
 
 int strata_hip_qsa_rank(const float* scores, int n_blocks, int* rank, void* stream) {

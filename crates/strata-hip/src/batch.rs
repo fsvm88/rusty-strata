@@ -775,6 +775,156 @@ impl Hip {
         )
     }
 
+    /// The indexer's block scores for `rows` consecutive queries (ADR 0051 step 3): row `r` is the query seeing `cells0 + r`
+    /// cells, so it scores `(cells0 + r) / ratio` complete pooled blocks into `scores[r * stride ..]` (the arithmetic of
+    /// [`Self::indexer_scores`] per row). `qn` holds `rows * n_head * dim` normed, roped query values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small or a stride under the widest row's blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_scores_rows(
+        &self,
+        qn: &Buffer,
+        pooled: &Buffer,
+        (cells0, ratio, rows): (usize, usize, usize),
+        (n_head, dim): (usize, usize),
+        scores: &Buffer,
+        stride: usize,
+    ) -> Result<(), HipError> {
+        let max_blocks = (cells0 + rows).saturating_sub(1) / ratio.max(1);
+        if ratio == 0 || rows == 0 || max_blocks > stride {
+            return Err(HipError::Invalid(format!(
+                "indexer rows: ratio {ratio}, rows {rows}, {max_blocks} blocks over stride {stride}"
+            )));
+        }
+        if qn.bytes < rows * n_head * dim * 4
+            || pooled.bytes < max_blocks * dim * 4
+            || scores.bytes < rows * stride * 4
+        {
+            return Err(HipError::Invalid("indexer rows: buffers too small".into()));
+        }
+        // SAFETY: the buffers hold the checked sizes; the kernel reads `max_blocks` pooled keys and writes `stride` per row.
+        check("indexer_scores_rows", unsafe {
+            ffi::strata_hip_indexer_scores_rows(
+                qn.ptr.cast(),
+                pooled.ptr.cast(),
+                cells0 as i32,
+                ratio as i32,
+                rows as i32,
+                n_head as i32,
+                dim as i32,
+                scores.ptr.cast(),
+                stride as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// The QSA cell lists of `rows` consecutive queries on the device: row `r` (seeing `cells0 + r` cells, all more than
+    /// `width`) gets its `width` ascending cells at `cells[r * width ..]`, in the order of [`Self::qsa_select`]. `scores` and
+    /// `rank` have `stride` values per row.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a row has no more cells than the width, or a buffer is too small.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_select_rows(
+        &self,
+        scores: &Buffer,
+        rank: &Buffer,
+        cells: &Buffer,
+        (cells0, ratio, width, rows): (usize, usize, usize, usize),
+        stride: usize,
+    ) -> Result<(), HipError> {
+        let max_blocks = (cells0 + rows).saturating_sub(1) / ratio.max(1);
+        if ratio == 0 || rows == 0 || cells0 <= width || max_blocks > stride {
+            return Err(HipError::Invalid(format!(
+                "QSA rows: ratio {ratio}, rows {rows}, cells {cells0}, width {width}, stride {stride}"
+            )));
+        }
+        if scores.bytes < rows * stride * 4
+            || rank.bytes < rows * stride * 4
+            || cells.bytes < rows * width * 4
+        {
+            return Err(HipError::Invalid("QSA rows: buffers too small".into()));
+        }
+        // SAFETY: the buffers hold the checked sizes; the kernels index `stride` per row and `width` cells per row.
+        check("qsa_select_rows", unsafe {
+            ffi::strata_hip_qsa_select_rows(
+                scores.ptr.cast(),
+                rank.ptr.cast(),
+                cells.ptr.cast(),
+                cells0 as i32,
+                ratio as i32,
+                width as i32,
+                rows as i32,
+                stride as i32,
+                self.stream,
+            )
+        })
+    }
+
+    /// Attention of `rows` queries over their own `width`-cell lists (`cells[r * width ..]`, from [`Self::qsa_select_rows`]):
+    /// the arithmetic of [`Self::attention`] with `cells` per row. `scores` holds `rows * n_head * width` values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a bad head shape or a buffer too small.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_cell_rows(
+        &self,
+        (q, kc, vc): (&Buffer, &Buffer, &Buffer),
+        gate: Option<&Buffer>,
+        cells: &Buffer,
+        width: usize,
+        (n_head, nkv, hd): (usize, usize, usize),
+        scores: &Buffer,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), HipError> {
+        if nkv == 0
+            || n_head == 0
+            || hd == 0
+            || width == 0
+            || rows == 0
+            || !n_head.is_multiple_of(nkv)
+        {
+            return Err(HipError::Invalid("attention cell rows: bad shape".into()));
+        }
+        if hd > 256 {
+            return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
+        }
+        if scores.bytes < rows * n_head * width * 4
+            || out.bytes < rows * n_head * hd * 4
+            || q.bytes < rows * n_head * hd * 4
+            || cells.bytes < rows * width * 4
+        {
+            return Err(HipError::Invalid(
+                "attention cell rows: buffers too small".into(),
+            ));
+        }
+        // SAFETY: the buffers hold the checked sizes and the caller's caches hold the cells the lists name.
+        check("attention_cell_rows", unsafe {
+            ffi::strata_hip_attention_cell_rows(
+                q.ptr.cast(),
+                kc.ptr.cast(),
+                vc.ptr.cast(),
+                gate.map_or(std::ptr::null(), |g| g.ptr.cast()),
+                cells.ptr.cast(),
+                width as i32,
+                n_head as i32,
+                nkv as i32,
+                hd as i32,
+                scores.ptr.cast(),
+                out.ptr.cast(),
+                rows as i32,
+                kc.read_mode(),
+                vc.read_mode(),
+                kc.scale_ptr(),
+                vc.scale_ptr(),
+                self.stream,
+            )
+        })
+    }
+
     /// As [`Self::attention_rows`] with the sigmoid output gate of a gated-attention layer (`gate` holds `rows * n_head *
     /// hd` values).
     ///

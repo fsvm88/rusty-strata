@@ -434,6 +434,48 @@ unsafe extern "C" {
         scores: *mut f32,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_indexer_scores_rows(
+        qn: *const f32,
+        pooled: *const f32,
+        cells0: c_int,
+        ratio: c_int,
+        rows: c_int,
+        n_head: c_int,
+        dim: c_int,
+        scores: *mut f32,
+        stride: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_qsa_select_rows(
+        scores: *const f32,
+        rank: *mut c_int,
+        cells: *mut c_int,
+        cells0: c_int,
+        ratio: c_int,
+        width: c_int,
+        rows: c_int,
+        stride: c_int,
+        stream: HipStream,
+    ) -> c_int;
+    pub(crate) fn strata_hip_attention_cell_rows(
+        q: *const f32,
+        kc: *const f32,
+        vc: *const f32,
+        gate: *const f32,
+        cells: *const c_int,
+        width: c_int,
+        n_head: c_int,
+        nkv: c_int,
+        hd: c_int,
+        scores: *mut f32,
+        out: *mut f32,
+        rows: c_int,
+        kmode: c_int,
+        vmode: c_int,
+        kscale: *const f32,
+        vscale: *const f32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_qsa_rank(
         scores: *const f32,
         n_blocks: c_int,

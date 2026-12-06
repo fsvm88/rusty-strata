@@ -631,7 +631,12 @@ impl DeviceSeq for Seq {
     }
 
     fn prefill_piece(&self) -> usize {
-        PREFILL_PIECE
+        // a `qwen4exp` chunk reads every routed expert once however many rows it carries, so the piece is the whole chunk
+        // (`STRATA_HIP_CHUNK_ROWS`): a cancel is still seen between pieces, about a second apart at the tall sizes
+        match &self.model {
+            LoadedModel::Qwen4(m) => PREFILL_PIECE.max(m.chunk_capacity()),
+            _ => PREFILL_PIECE,
+        }
     }
 
     fn has_residual(&self) -> bool {

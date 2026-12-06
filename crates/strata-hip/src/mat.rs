@@ -1881,7 +1881,8 @@ impl Mat {
         ntok: usize,
         broadcast: bool,
     ) -> Result<(), HipError> {
-        let limit = CHUNK_ROWS.max(hip.chunk_rows());
+        // 2048 is the largest chunk any model asks for (`STRATA_HIP_CHUNK_ROWS` clamps there; `qwen4exp` takes 1024 by default)
+        let limit = CHUNK_ROWS.max(hip.chunk_rows()).max(2048);
         if ntok == 0 || ntok > limit {
             return Err(HipError::Invalid(format!(
                 "{ntok} token rows outside 1..={limit}"

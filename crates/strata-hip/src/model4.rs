@@ -946,7 +946,15 @@ impl<'a> HipQwen4<'a> {
                     .all(rows_ok)
             });
         let chunk = if exact {
-            Some(Chunk4::new(&hip, &shape, grouped, h.n_ff)?)
+            {
+                // the batched QSA rows (ADR 0051 step 3): the widest selection and the most blocks one row can see
+                let qsa = index_hp.map(|(heads, dim, top_k)| {
+                    let idxd = ratios.iter().copied().filter(|&r| r > 0);
+                    let (rmin, rmax) = idxd.fold((usize::MAX, 1), |(a, b), r| (a.min(r), b.max(r)));
+                    (heads, dim, top_k + rmax - 1, rmin.min(rmax).max(1))
+                });
+                Some(Chunk4::new(&hip, &shape, grouped, h.n_ff, qsa)?)
+            }
         } else {
             None
         };
@@ -2457,6 +2465,23 @@ struct Chunk4 {
     k: Buffer,
     att: Buffer,
     scores: Buffer,
+    /// Query rows one attention launch may carry (the scores scratch holds this many rows), and its staging buffers.
+    acap: usize,
+    sub_q: Buffer,
+    sub_g: Buffer,
+    sub_o: Buffer,
+    /// The batched QSA rows: query rows of the indexer (whole chunk and one sub-block), block scores and ranks, the cell lists and
+    /// the attention scratch of one sub-block of `acap` rows. `q_width` is the widest selection, `q_stride` the blocks per row.
+    idx_q: Buffer,
+    idx_qn: Buffer,
+    sub_iq: Buffer,
+    q_sc: Buffer,
+    q_rank: Buffer,
+    q_cells: Buffer,
+    q_att: Buffer,
+    q_width: usize,
+    q_stride: usize,
+    q_hd: usize,
     qkv: Buffer,
     z: Buffer,
     beta_raw: Buffer,
@@ -2527,11 +2552,23 @@ struct Chunk4 {
 }
 
 impl Chunk4 {
-    fn new(hip: &Hip, s: &Shape4, grouped: bool, n_ff_exp: usize) -> Result<Self, HipError> {
+    fn new(
+        hip: &Hip,
+        s: &Shape4,
+        grouped: bool,
+        n_ff_exp: usize,
+        qsa: Option<(usize, usize, usize, usize)>,
+    ) -> Result<Self, HipError> {
         // a model whose every matrix has a row-batched fast kernel takes prompt chunks of up to 256 rows through the grouped expert launch
         // (ADR 0034); otherwise the routed paths stay at 16
         let rows = if grouped {
-            hip.chunk_rows()
+            // a chunk reads every routed expert once however many rows it carries, so the taller the better until the
+            // chunk buffers cost cache (ADR 0051 step 3: 1024 rows measured about 2.4x the prefill of 256)
+            if std::env::var_os("STRATA_HIP_CHUNK_ROWS").is_some() {
+                hip.chunk_rows()
+            } else {
+                hip.chunk_rows().max(1024)
+            }
         } else {
             CHUNK_ROWS
         };
@@ -2543,10 +2580,25 @@ impl Chunk4 {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or_else(|| (((rows * per_row) >> 20) + 1).clamp(128, 512));
-        let cap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
+        // The scores scratch only bounds the attention's query sub-block (`acap`); every other buffer, and so the chunk the
+        // grouped experts see (each expert is read once per chunk, not once per sub-block), is `rows` tall (ADR 0051 step 3).
+        let acap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
+        let acap = match hip.attn_rows_cap() {
+            0 => acap,
+            n => acap.min(n),
+        };
+        let cap = rows;
+        let (q_hd, q_width, q_stride) = match qsa {
+            Some((heads, dim, width, rmin))
+                if !std::env::var("STRATA_QSA_ROWS").is_ok_and(|v| v.trim() == "0") =>
+            {
+                (heads * dim, width, s.context / rmin + 1)
+            }
+            _ => (0, 0, 0),
+        };
         let f = |n: usize| f32_buffer(hip, n * cap);
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
-        Ok(Self {
+        let r = Self {
             cap,
             grouped,
             x: f(s.e)?,
@@ -2568,7 +2620,21 @@ impl Chunk4 {
             vraw: f(s.kvdim)?,
             k: f(s.kvdim)?,
             att: f(s.qdim / 2)?,
-            scores: f32_buffer(hip, cap * s.n_head * (s.context + cap))?,
+            scores: f32_buffer(hip, acap * s.n_head * (s.context + acap))?,
+            acap,
+            sub_q: f32_buffer(hip, acap * s.qdim / 2)?,
+            sub_g: f32_buffer(hip, acap * s.qdim / 2)?,
+            sub_o: f32_buffer(hip, acap * s.qdim / 2)?,
+            idx_q: f32_buffer(hip, q_hd.max(1) * cap)?,
+            idx_qn: f32_buffer(hip, q_hd.max(1) * cap)?,
+            sub_iq: f32_buffer(hip, q_hd.max(1) * acap)?,
+            q_sc: f32_buffer(hip, q_stride.max(1) * acap)?,
+            q_rank: f32_buffer(hip, q_stride.max(1) * acap)?,
+            q_cells: f32_buffer(hip, q_width.max(1) * acap)?,
+            q_att: f32_buffer(hip, q_width.max(1) * s.n_head * acap)?,
+            q_width,
+            q_stride,
+            q_hd,
             qkv: f(s.conv_dim)?,
             z: f(s.vdim)?,
             beta_raw: f(s.n_v)?,
@@ -2604,10 +2670,10 @@ impl Chunk4 {
             q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
             q8k_d: hip.alloc((s.e.div_ceil(256) * 4).max(4))?,
             q8k_s: hip.alloc(s.e.next_multiple_of(256))?,
-            sgate: f(s.ff * cap)?,
-            sup: f(s.ff * cap)?,
-            stmp: f(s.e * cap)?,
-            sscalar: f(cap)?,
+            sgate: f(s.ff)?,
+            sup: f(s.ff)?,
+            stmp: f(s.e)?,
+            sscalar: f(1)?,
             q8s_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
             q8s_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
             fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
@@ -2634,7 +2700,8 @@ impl Chunk4 {
                 n_ff_exp.next_multiple_of(32),
                 (s.used * cap).max(1),
             ))?,
-        })
+        };
+        Ok(r)
     }
 }
 
@@ -3361,6 +3428,68 @@ impl HipQwen4<'_> {
                                 &c.att,
                             )?;
                         }
+                        Some(idx)
+                            if n_cells > width
+                                && c.q_hd == heads * dim
+                                && c.q_hd > 0
+                                && width <= c.q_width
+                                && (n_cells + n) / ratio <= c.q_stride =>
+                        {
+                            // a chunk past the window, batched (ADR 0051 step 3): the indexer queries of every row, then per
+                            // sub-block of rows the block scores, the cell lists and the attention over them, each in one
+                            // launch for the rows, the same arithmetic as the per-token loop below
+                            let qd = s.qdim / 2;
+                            idx.q_proj
+                                .matvec_rows(hip, None, &c.hc_cur, a8, &c.idx_q, n)?;
+                            hip.qk_norm_rope_rows(
+                                &c.idx_q,
+                                &idx.q_norm,
+                                heads,
+                                dim,
+                                hp.n_rot,
+                                hp.eps,
+                                pos0,
+                                self.theta_scale,
+                                self.sections.as_ref(),
+                                &c.idx_qn,
+                                n,
+                            )?;
+                            let mut r0 = 0;
+                            while r0 < n {
+                                let rn = (n - r0).min(c.acap);
+                                hip.copy_range(&c.idx_qn, r0 * c.q_hd, &c.sub_iq, rn * c.q_hd)?;
+                                hip.indexer_scores_rows(
+                                    &c.sub_iq,
+                                    &idx.pooled,
+                                    (n_cells + r0, ratio, rn),
+                                    (heads, dim),
+                                    &c.q_sc,
+                                    c.q_stride,
+                                )?;
+                                hip.qsa_select_rows(
+                                    &c.q_sc,
+                                    &c.q_rank,
+                                    &c.q_cells,
+                                    (n_cells + r0, ratio, width, rn),
+                                    c.q_stride,
+                                )?;
+                                hip.copy_range(&c.q, r0 * qd, &c.sub_q, rn * qd)?;
+                                hip.copy_range(&c.gate_a, r0 * qd, &c.sub_g, rn * qd)?;
+                                hip.attention_cell_rows(
+                                    (&c.sub_q, &cache.k, &cache.v),
+                                    Some(&c.sub_g),
+                                    &c.q_cells,
+                                    width,
+                                    (hp.n_head, hp.n_head_kv, hp.head_dim),
+                                    &c.q_att,
+                                    &c.sub_o,
+                                    rn,
+                                )?;
+                                hip.copy_at(&c.sub_o, &c.att, r0 * qd, rn * qd)?;
+                                self.qsa_calls += rn;
+                                r0 += rn;
+                            }
+                        }
                         Some(idx) if n_cells > width => {
                             // a chunk past the window: each token selects and attends over its own cells with the
                             // one-token buffers; the projections, the KV append and everything after stay batched
@@ -3420,7 +3549,7 @@ impl HipQwen4<'_> {
                                 hip.copy_at(&w.att, &c.att, t * qd, qd)?;
                             }
                         }
-                        _ => hip.attention_rows_gated(
+                        _ if n <= c.acap => hip.attention_rows_gated(
                             &c.q,
                             &cache.k,
                             &cache.v,
@@ -3436,6 +3565,33 @@ impl HipQwen4<'_> {
                             &c.att,
                             n,
                         )?,
+                        _ => {
+                            // a chunk taller than the scores scratch: the queries go through it in sub-blocks (each row
+                            // attends to the same cells as in one launch, so the result is the same bits)
+                            let qd = s.qdim / 2;
+                            let mut r0 = 0;
+                            while r0 < n {
+                                let rn = (n - r0).min(c.acap);
+                                hip.copy_range(&c.q, r0 * qd, &c.sub_q, rn * qd)?;
+                                hip.copy_range(&c.gate_a, r0 * qd, &c.sub_g, rn * qd)?;
+                                hip.attention_rows_gated(
+                                    &c.sub_q,
+                                    &cache.k,
+                                    &cache.v,
+                                    &c.sub_g,
+                                    pos0 + r0 + 1,
+                                    hp.n_head,
+                                    hp.n_head_kv,
+                                    hp.head_dim,
+                                    &c.scores,
+                                    pos0 + n,
+                                    &c.sub_o,
+                                    rn,
+                                )?;
+                                hip.copy_at(&c.sub_o, &c.att, r0 * qd, rn * qd)?;
+                                r0 += rn;
+                            }
+                        }
                     }
                     if let Some(d) = self.dump.as_mut() {
                         dump_dense(d, hip, Kind::MixOutIn, il, pos0, n, s.qdim / 2, &c.att)?;
