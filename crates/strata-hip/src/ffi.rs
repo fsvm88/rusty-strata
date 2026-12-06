@@ -25,6 +25,13 @@ unsafe extern "C" {
     pub(crate) fn strata_hip_error_string(code: c_int) -> *const c_char;
     pub(crate) fn strata_hip_stream_create(out: *mut *mut c_void) -> c_int;
     pub(crate) fn strata_hip_stream_destroy(stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_pub_words3(
+        regions: *const PubRegion,
+        counts: *mut c_void,
+        layer_off: c_int,
+        n_expert: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_pub_words(
         src: *const i32,
         dst: *mut i32,
@@ -1848,6 +1855,29 @@ mod tests {
                 ),
                 code::RANGE
             );
+        }
+    }
+}
+
+/// One region of a multi-publish launch (`strata_hip_pub_words3`): the layout is mirrored in `kernels.hip`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PubRegion {
+    pub src: *const c_void,
+    pub dst: *mut c_void,
+    pub flag: *mut c_void,
+    pub n: c_int,
+    pub gen_: u32,
+}
+
+impl Default for PubRegion {
+    fn default() -> Self {
+        Self {
+            src: std::ptr::null(),
+            dst: std::ptr::null_mut(),
+            flag: std::ptr::null_mut(),
+            n: 0,
+            gen_: 0,
         }
     }
 }

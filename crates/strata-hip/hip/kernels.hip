@@ -6003,6 +6003,46 @@ __global__ void k_pub_words(const int* src, int* dst, int n, unsigned* flag, uns
     }
 }
 
+// Three `k_pub_words` in one launch (block 0 .. 2 of one grid would not order the flag after its words across blocks
+// cheaply; one block publishes the three regions one after the other, each with its own generation flag). Mirrors the
+// Rust `PubRegion`.
+struct PubRegion {
+    const int* src;
+    int* dst;
+    unsigned* flag;
+    int n;
+    unsigned gen;
+};
+
+__global__ void k_pub_words3(PubRegion a, PubRegion b, PubRegion c, unsigned* counts, int layer_off, int n_expert) {
+    for (int i = threadIdx.x; i < a.n; i += blockDim.x) {
+        const int v = a.src[i];
+        a.dst[i] = v;
+        if (counts != nullptr && v >= 0 && v < n_expert) atomicAdd(counts + layer_off + v, 1u);
+    }
+    for (int i = threadIdx.x; i < b.n; i += blockDim.x) b.dst[i] = b.src[i];
+    for (int i = threadIdx.x; i < c.n; i += blockDim.x) c.dst[i] = c.src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(a.flag, a.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(b.flag, b.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(c.flag, c.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+int strata_hip_pub_words3(const PubRegion* regions, unsigned* counts, int layer_off, int n_expert, void* stream) {
+    STRATA_REQUIRE(regions != nullptr && stream != nullptr, val::kNull);
+    for (int i = 0; i < 3; ++i) {
+        STRATA_REQUIRE(regions[i].src != nullptr && regions[i].dst != nullptr && regions[i].flag != nullptr, val::kNull);
+        STRATA_REQUIRE(val::positive(regions[i].n) && regions[i].n <= (1 << 20), val::kRange);
+    }
+    STRATA_REQUIRE(counts == nullptr || (val::positive(n_expert) && val::non_negative(layer_off)), val::kRange);
+    k_pub_words3<<<1, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(regions[0], regions[1], regions[2], counts, layer_off,
+                                                                         n_expert);
+    return int(hipGetLastError());
+}
+
 int strata_hip_pub_words(const int* src, int* dst, int n, unsigned* flag, unsigned gen, unsigned* counts, int layer_off,
                          int n_expert, void* stream) {
     STRATA_REQUIRE(src != nullptr && dst != nullptr && flag != nullptr && stream != nullptr, val::kNull);

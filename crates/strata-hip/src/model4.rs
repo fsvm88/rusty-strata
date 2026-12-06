@@ -3849,17 +3849,20 @@ impl HipQwen4<'_> {
             }
             let mut axpy_done = false;
             let host_ids = if overlap {
-                c.fetch.begin(
-                    hip,
-                    &c.ids,
-                    n * s.used * 4,
-                    count_fused
-                        .then(|| self.routes.as_ref().map(|r| (r, il)))
-                        .flatten(),
-                )?;
+                let counted = count_fused
+                    .then(|| self.routes.as_ref().map(|r| (r, il)))
+                    .flatten();
                 if pool {
-                    c.fetch_w.begin(hip, &c.wts, s.used * 4, None)?;
-                    c.fetch_x.begin(hip, &c.hc_cur, s.e * 4, None)?;
+                    c.fetch.begin_with(
+                        hip,
+                        (&c.ids, n * s.used * 4, counted),
+                        [
+                            (&c.fetch_w, &c.wts, s.used * 4),
+                            (&c.fetch_x, &c.hc_cur, s.e * 4),
+                        ],
+                    )?;
+                } else {
+                    c.fetch.begin(hip, &c.ids, n * s.used * 4, counted)?;
                 }
                 shared_expert(
                     hip,

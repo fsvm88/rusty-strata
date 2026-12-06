@@ -5778,6 +5778,65 @@ impl PinnedFetch {
         })
     }
 
+    /// [`Self::begin`] for this fetch and two more in ONE launch (the ids, the weights and the activation the CPU pool takes
+    /// every decode layer): each landing buffer gets its words and then its own generation, so each `finish_*` waits for
+    /// exactly what it did before, and two launches (about 6 us each on the critical path) are gone.
+    ///
+    /// # Errors
+    /// As [`Self::begin`].
+    pub(crate) fn begin_with(
+        &self,
+        hip: &Hip,
+        (src, bytes, counts): (&Buffer, usize, Option<(&RouteCounts, usize)>),
+        others: [(&PinnedFetch, &Buffer, usize); 2],
+    ) -> Result<(), HipError> {
+        let mut parts: Vec<(&PinnedFetch, &Buffer, usize)> = vec![(self, src, bytes)];
+        parts.extend(others);
+        for (f, s, b) in &parts {
+            if *b > s.bytes || *b > f.data_bytes || !b.is_multiple_of(4) || *b == 0 {
+                return Err(HipError::Invalid(format!(
+                    "fetch of {b} bytes from a {}-byte buffer into a {}-byte landing buffer",
+                    s.bytes, f.data_bytes
+                )));
+            }
+        }
+        if counts.is_some_and(|(r, layer)| layer >= r.layers || bytes / 4 > 64) {
+            return Err(HipError::Invalid(
+                "route counts: a layer outside the counters, or more than 64 ids".into(),
+            ));
+        }
+        let mut regions = [ffi::PubRegion::default(); 3];
+        for (i, (f, s, b)) in parts.iter().enumerate() {
+            let mut g = f
+                .gen_
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            if g == 0 {
+                g = 1;
+            }
+            f.gen_.store(g, std::sync::atomic::Ordering::Relaxed);
+            regions[i] = ffi::PubRegion {
+                src: s.ptr.cast(),
+                dst: f.host.ptr.cast(),
+                // SAFETY: the flag word sits `data_bytes` into the allocation (`new` added 8 bytes).
+                flag: unsafe { f.host.ptr.cast::<u8>().add(f.data_bytes) }.cast(),
+                n: (*b / 4) as i32,
+                gen_: g,
+            };
+        }
+        // SAFETY: every range is inside its allocation (checked above); the landing buffers outlive the kernel because
+        // `finish_*` waits for the generation before the next `begin` and `Drop` waits too.
+        check("fetch publish", unsafe {
+            ffi::strata_hip_pub_words3(
+                regions.as_ptr(),
+                counts.map_or(std::ptr::null_mut(), |(r, _)| r.buf.ptr.cast()),
+                counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
+                counts.map_or(0, |(r, _)| r.n_expert as i32),
+                hip.stream,
+            )
+        })
+    }
+
     /// Waits for the generation of the last [`Self::begin`] and returns its first `n` values as i32.
     ///
     /// # Errors
