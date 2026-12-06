@@ -2031,6 +2031,13 @@ impl HipEngine {
                     .map_err(|e| e.to_string())
             });
         let took = began.elapsed();
+        if let LoadedModel::Qwen4(m) = &seq.model {
+            let c = m.cpu_pool_counts();
+            if c.jobs > 0 {
+                tracing::debug!(target: "strata::engine", layers = c.layers, host_routed = c.host_routed, taken = c.taken,
+                    left = c.left_to_device(), jobs = c.jobs, job_ms = c.job_ns / 1_000_000, "CPU expert pool counters");
+            }
+        }
         drop(guard);
         match outcome {
             Ok(swaps) => {

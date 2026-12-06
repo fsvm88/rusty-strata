@@ -26,7 +26,7 @@ Reach the same measured numbers (targets below) on this machine by implementing 
 - Within the 13.5 GB VRAM cap and the existing parity/quality gates (qc, freshbench v1, fresh2 not worse than the current engine).
 
 ## Plan (each item a small commit, spec first)
-0. Baseline and profile: `rocprofv3` of decode and 8k prefill on our path, with the reference's profile as the comparison (kernel names and call counts). In progress: CPU pool k sweep and `expert_adapt_every` sweep (cheap levers).
+0. Baseline and profile: `rocprofv3` of decode and 8k prefill on our path, with the reference's profile as the comparison (kernel names and call counts). Counters built (`cpu_pool_counts`, S08-R014 note). Done: CPU pool k sweep and `expert_adapt_every` sweep (cheap levers).
 1. Decode: replace the rayon per-layer job with a persistent spin-wait worker and a mailbox in pinned memory; let the CPU take every host-resident expert of a layer in parallel with the device's own experts; drop the per-layer sync.
 2. Expert cache policy: adaptation interval, separate long-term profile that excludes prompt routing.
 3. Prefill: bigger chunks (needs a prompt attention that does not allocate context-sized scratch), grouped expert GEMMs by expert, staging pipeline with copy/compute overlap, adaptive CPU share.

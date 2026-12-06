@@ -9,7 +9,7 @@
 
 use rayon::prelude::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use strata_engine::linear::{Matrix, QAct};
 
 use crate::HipError;
@@ -152,6 +152,62 @@ pub(crate) fn experts(
     Ok(y)
 }
 
+/// Counters of the pool's work (ADR 0051 step 1): how many of the routed experts that were host-resident the CPU took, how many
+/// were left to the device (reading them over PCIe), and the CPU jobs' own run time. Shared with the worker threads.
+#[derive(Debug, Default)]
+pub struct PoolStats {
+    layers: AtomicU64,
+    host_routed: AtomicU64,
+    taken: AtomicU64,
+    job_ns: AtomicU64,
+    jobs: AtomicU64,
+}
+
+/// A snapshot of [`PoolStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PoolCounts {
+    /// Pool-eligible layer steps seen (one decode token through one MoE layer).
+    pub layers: u64,
+    /// Routed experts that were host-resident in those steps.
+    pub host_routed: u64,
+    /// Of those, the experts the CPU computed.
+    pub taken: u64,
+    /// CPU jobs that finished.
+    pub jobs: u64,
+    /// Their summed run time, nanoseconds (the wall time inside the worker, not CPU time).
+    pub job_ns: u64,
+}
+
+impl PoolCounts {
+    /// Host-resident routed experts the device had to read itself.
+    #[must_use]
+    pub fn left_to_device(&self) -> u64 {
+        self.host_routed.saturating_sub(self.taken)
+    }
+}
+
+impl PoolStats {
+    /// Records one layer step: `host_routed` host-resident routed experts, `taken` of them given to the CPU.
+    pub(crate) fn note_layer(&self, host_routed: usize, taken: usize) {
+        self.layers.fetch_add(1, Ordering::Relaxed);
+        self.host_routed
+            .fetch_add(host_routed as u64, Ordering::Relaxed);
+        self.taken.fetch_add(taken as u64, Ordering::Relaxed);
+    }
+
+    /// The counters now.
+    #[must_use]
+    pub fn snapshot(&self) -> PoolCounts {
+        PoolCounts {
+            layers: self.layers.load(Ordering::Relaxed),
+            host_routed: self.host_routed.load(Ordering::Relaxed),
+            taken: self.taken.load(Ordering::Relaxed),
+            jobs: self.jobs.load(Ordering::Relaxed),
+            job_ns: self.job_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// A CPU job in flight: the worker reads the model's staged expert bytes, so the model must not go away before it ends.
 /// Dropping the handle waits for it (the model declares the handle before the data the worker borrows).
 pub(crate) struct Inflight {
@@ -186,6 +242,7 @@ pub(crate) unsafe fn spawn(
     cell: *mut f32,
     e: usize,
     want: u32,
+    stats: Arc<PoolStats>,
 ) -> Inflight {
     let done = Arc::new(AtomicBool::new(false));
     let (g, u, d) = (
@@ -198,6 +255,7 @@ pub(crate) unsafe fn spawn(
     rayon::spawn(move || {
         let (g, u, d, cell) = (g, u, d, cell);
         let (ids, w, x) = job;
+        let t0 = std::time::Instant::now();
         // SAFETY: see `spawn`'s contract.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             experts(&*g.0, &*u.0, &*d.0, &ids, &w, &x)
@@ -220,6 +278,11 @@ pub(crate) unsafe fn spawn(
             }
             (*(cell.add(e).cast::<AtomicU32>())).store(want, Ordering::Release);
         }
+        stats.job_ns.fetch_add(
+            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        stats.jobs.fetch_add(1, Ordering::Relaxed);
         flag_done.store(true, Ordering::Release);
     });
     Inflight { done }
@@ -237,7 +300,18 @@ pub(crate) unsafe fn error_word(cell: *const f32, e: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_experts, pick};
+    use super::{PoolStats, auto_experts, pick};
+
+    #[test]
+    fn the_counters_split_host_routed_into_taken_and_left() {
+        let s = PoolStats::default();
+        s.note_layer(5, 3);
+        s.note_layer(2, 2);
+        s.note_layer(0, 0);
+        let c = s.snapshot();
+        assert_eq!((c.layers, c.host_routed, c.taken), (3, 7, 5));
+        assert_eq!(c.left_to_device(), 2);
+    }
 
     #[test]
     fn the_auto_rule_is_three_unless_drafting_or_few_cores() {

@@ -16,6 +16,7 @@ pub mod bailing;
 mod batch;
 mod chunk;
 mod cpu_pool;
+pub use cpu_pool::{PoolCounts, PoolStats};
 pub mod deepseek2;
 pub mod expert_place;
 mod gemm;

@@ -16,6 +16,7 @@
     reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
 )]
 
+use std::sync::Arc;
 use strata_engine::model4::{PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
@@ -994,6 +995,7 @@ impl<'a> HipQwen4<'a> {
                 .unwrap_or(8),
             fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
             cpu_experts: crate::cpu_pool::from_env(),
+            pool_stats: Arc::default(),
             dump: None,
             trace: None,
             emu_tau: None,
@@ -1985,6 +1987,7 @@ pub struct HipQwen4<'a> {
     /// The CPU expert pool (S08-R014, `STRATA_CPU_EXPERTS`): host-resident routed experts per layer the CPU computes on
     /// a one-token step; 0 is off.
     cpu_experts: usize,
+    pool_stats: Arc<crate::cpu_pool::PoolStats>,
     /// The activation dump of the `strata actstat` analysis (`STRATA_DUMP_ACT=DIR`, a developer tool; `None` otherwise).
     /// With it on, only the batched path may run, so no token is missing from the dump.
     dump: Option<strata_engine::actdump::ActWriter>,
@@ -2133,6 +2136,13 @@ impl HipQwen4<'_> {
     /// Sets the longest verify window run token by token (see `STRATA_WINDOW_SEQ`).
     pub fn set_window_seq(&mut self, n: usize) {
         self.window_seq = n;
+    }
+
+    /// The CPU pool's counters (ADR 0051 step 1): host-resident routed experts seen, taken by the CPU, left to the device, and
+    /// the CPU jobs' run time.
+    #[must_use]
+    pub fn cpu_pool_counts(&self) -> crate::PoolCounts {
+        self.pool_stats.snapshot()
     }
 
     /// The CPU pool jobs started so far (wrapping; 0 when the pool never ran).
@@ -3695,6 +3705,11 @@ impl HipQwen4<'_> {
                 let slots = crate::cpu_pool::pick(&idsu, self.cpu_experts, |id| {
                     moe.gate.expert_on_host(id)
                 });
+                let host_routed = idsu
+                    .iter()
+                    .filter(|&&id| moe.gate.expert_on_host(id))
+                    .count();
+                self.pool_stats.note_layer(host_routed, slots.len());
                 if !slots.is_empty() {
                     let keep: Vec<usize> = (0..s.used).filter(|k| !slots.contains(k)).collect();
                     let kid: Vec<u8> = keep.iter().flat_map(|&k| ids[k].to_le_bytes()).collect();
@@ -3863,6 +3878,7 @@ impl HipQwen4<'_> {
                         c.cpu_cell.ptr.cast::<f32>(),
                         s.e,
                         self.cpu_gen,
+                        Arc::clone(&self.pool_stats),
                     )
                 };
                 hip.cpu_join(&c.ffn, &c.cpu_cell, self.cpu_gen, s.e)?;

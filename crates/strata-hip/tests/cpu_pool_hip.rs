@@ -27,7 +27,12 @@ fn profile(n_layer: usize, n_expert: usize) -> Profile {
     Profile::from_counts(n_layer as u32, n_expert as u32, 0, &counts)
 }
 
-fn run(set: &GgufSet, n_layer: usize, budget: u64, pool: usize) -> (Vec<Vec<f32>>, u32) {
+fn run(
+    set: &GgufSet,
+    n_layer: usize,
+    budget: u64,
+    pool: usize,
+) -> (Vec<Vec<f32>>, u32, strata_hip::PoolCounts) {
     let hip = Hip::open().expect("HIP opens");
     hip.set_expert_vram_budget(budget);
     hip.set_expert_profile(Some(profile(n_layer, n_experts(set))));
@@ -42,7 +47,7 @@ fn run(set: &GgufSet, n_layer: usize, budget: u64, pool: usize) -> (Vec<Vec<f32>
         .iter()
         .map(|&t| m.forward(t).expect("forward"))
         .collect();
-    (steps, m.cpu_pool_jobs())
+    (steps, m.cpu_pool_jobs(), m.cpu_pool_counts())
 }
 
 #[test]
@@ -57,11 +62,22 @@ fn the_pool_stays_within_tolerance_and_is_deterministic() {
     let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
     let n_expert = n_experts(&set);
     let budget = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64 / 4;
-    let (off, off_jobs) = run(&set, n_layer, budget, 0);
-    let (a, jobs) = run(&set, n_layer, budget, 3);
-    let (b, _) = run(&set, n_layer, budget, 3);
+    let (off, off_jobs, off_c) = run(&set, n_layer, budget, 0);
+    let (a, jobs, c) = run(&set, n_layer, budget, 3);
+    let (b, _, _) = run(&set, n_layer, budget, 3);
     assert_eq!(off_jobs, 0, "pool off starts no job");
     assert!(jobs > 0, "the pool took experts from the device");
+    assert_eq!(off_c.taken, 0, "pool off takes nothing");
+    assert_eq!(off_c.jobs, 0);
+    assert!(c.taken > 0 && c.taken <= c.host_routed, "{c:?}");
+    assert_eq!(
+        c.jobs,
+        u64::from(jobs),
+        "every job finished and was counted"
+    );
+    assert!(c.job_ns > 0, "{c:?}");
+    assert_eq!(c.taken + c.left_to_device(), c.host_routed);
+    eprintln!("pool counters: {c:?}");
     assert_eq!(
         a, b,
         "the split is a fixed rule: two pool runs agree bit for bit"
