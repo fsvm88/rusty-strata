@@ -1041,6 +1041,96 @@ template<> struct Split<42> {   // Q2_0
     }
 };
 
+// Q5_K and Q6_K (ADR 0051 step 3): the prompt chunk's grouped expert launches decode a weight part once per tile instead of once per
+// column. The same integer and float operations in the same order as vec_dot_q5_K_q8_1 / vec_dot_q6_K_q8_1 (the multi test
+// `the_grouped_expert_launch...` and a bit comparison against the per-column dot guard it).
+template<> inline constexpr bool kSplit<13> = true;
+template<> struct Split<13> {   // Q5_K
+    struct W { int v[2][2]; int sc[2]; int m[2]; float2 dm; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q5_K* bq5_K = (const block_q5_K*) vbq + kbx;
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int* ql = (const int*) (bq5_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+        const int* qh = (const int*) (bq5_K->qh + 4 * ((iqs / 2) % 4));
+        int vl[2], vh[2];
+        vl[0] = ql[0];
+        vl[1] = ql[4];
+        vh[0] = qh[0] >> bq8_offset;
+        vh[1] = qh[4] >> bq8_offset;
+        uint16_t aux[2];
+        k_scale_min(bq5_K->scales, bq8_offset, aux);
+        const uint8_t* sc = (const uint8_t*) aux;
+        const uint8_t* m = sc + 2;
+        W r;
+#pragma unroll
+        for (int i = 0; i < QR5_K; ++i) {
+            const int vl0i = (vl[0] >> (4 * i)) & 0x0F0F0F0F;
+            const int vl1i = (vl[1] >> (4 * i)) & 0x0F0F0F0F;
+            const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+            const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+            r.v[i][0] = vl0i | vh0i;
+            r.v[i][1] = vl1i | vh1i;
+            r.sc[i] = sc[i];
+            r.m[i] = m[i];
+        }
+        r.dm = __half22float2(bq5_K->dm);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR5_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            const float d8 = __low2float(bq8i->ds);
+            const int* q8 = (const int*) bq8i->qs + ((iqs / 2) % 4);
+            const int u0 = q8[0];
+            const int u1 = q8[4];
+            const int dot1 = ggml_cuda_dp4a(r.v[i][0], u0, ggml_cuda_dp4a(r.v[i][1], u1, 0));
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u0, ggml_cuda_dp4a(0x01010101, u1, 0));
+            sumf_d += d8 * (dot1 * r.sc[i]);
+            sumf_m += d8 * (dot2 * r.m[i]);
+        }
+        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+    }
+};
+template<> inline constexpr bool kSplit<14> = true;
+template<> struct Split<14> {   // Q6_K
+    struct W { int vi[2]; int sc[2]; float d; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+        const int vl = get_int_b2(bq6_K->ql, iqs);
+        const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        const int8_t* scales = bq6_K->scales + scale_offset;
+        W r;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            r.sc[i] = scales[4 * i];
+            const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+            const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+        }
+        r.d = __half2float(bq6_K->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+            sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * r.sc[i]);
+        }
+        return r.d * sumf;
+    }
+};
+
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
 // summed in the same order, then the same warp_sum.  Only the weight side moves out of the per-activation loop.
