@@ -296,7 +296,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_KFAST",
         default: "on",
-        doc: "0 keeps the one-thread-per-block routed gate/up pair kernel for Q4_K/Q5_K rows of at most eight blocks instead of the wave-per-row one (four lanes per block, bit-identical to the CPU engine; test `the_routed_pair_launch_is_the_cpu_engines_bit_for_bit`; decode +8% on Qwen4 Q5_K_XL). ADR 0051 step 3.",
+        doc: "0 keeps the one-thread-per-block routed gate/up pair kernel (Q4_K/Q5_K, at most eight blocks per row) and the Q6_K lanes kernel instead of the wave-per-row ones (four lanes per block, bit-identical to the CPU engine; test `the_routed_pair_launch_is_the_cpu_engines_bit_for_bit`; decode +8% on Qwen4 Q5_K_XL). ADR 0051 step 3.",
     },
     EnvVar {
         name: "STRATA_QSA_ROWS",

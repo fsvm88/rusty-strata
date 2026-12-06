@@ -5178,6 +5178,66 @@ __global__ void k_matvec_q6k_lanes(const uint8_t* w_all, const float* xd_all, co
     y[r] = sumf;
 }
 
+
+// `k_matvec_q6k_lanes` with one wave per row: the 32 lanes are 8 value lanes x 4 quarters of a block's 16 groups, the
+// quarters' integer sums are added with shuffles (exact), and the wave walks the row's blocks in order, so the per-lane
+// float chain over blocks and the final chain over the 8 lanes are the ones of the lanes kernel, bit for bit.
+__global__ void __launch_bounds__(128) k_matvec_q6k_wave(const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
+                                                        float* y_all, int n_in, int n_out, RowSel sel) {
+    const uint8_t* w = sel_weights(w_all, sel);
+    const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
+    const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
+    const int nb = n_in / 256;
+    const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= n_out) {
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const int k = lane & 7;
+    const int jq = lane >> 3;
+    float sum_k = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(210);
+        const int8_t* y8 = xq + b * 256;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const uint8_t* sc = blk + 192;
+        int part = 0;
+        #pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const int j = jq * 4 + jj;
+            int scale = int(sc[j]);
+            if ((scale & 0x80) != 0) {
+                scale -= 256;
+            }
+            const int n = j >> 3;
+            const int quad = (j >> 1) & 3;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int l = h * 8 + k;
+                const int l32 = (j & 1) * 16 + l;
+                const uint8_t q = ql[n * 64 + ((quad & 1) != 0 ? 32 : 0) + l32];
+                const int low = quad < 2 ? (q & 0xF) : (q >> 4);
+                const int hi2 = (qh[n * 32 + l32] >> (2 * quad)) & 3;
+                const int a = (low | (hi2 << 4)) - 32;
+                part += scale * int(y8[j * 16 + l]) * a;
+            }
+        }
+        part += __shfl_xor(part, 8, 32);
+        part += __shfl_xor(part, 16, 32);
+        const float dd = f16_to_f32(uint16_t(blk[208]) | (uint16_t(blk[209]) << 8));
+        sum_k = fadd(sum_k, fmul(fmul(dd, xd[b]), float(part)));
+    }
+    float sumf = 0.0f;
+    for (int l = 0; l < 8; ++l) {
+        sumf = fadd(sumf, __shfl(sum_k, l, 32));
+    }
+    if (lane == 0) {
+        y[r] = sumf;
+    }
+}
+
 // Q4_K / Q5_K matvec tiled over four token rows: one thread per (row, block) decodes the block's weight words once and
 // dots them with the four tokens' activations, so a chunk reads and unpacks each weight once per four tokens. The
 // per-token integer sums and the block-ordered float chain are `k_block_fast`'s and `k_matvec_q8k_exact`'s, so each
@@ -9263,6 +9323,15 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
         return val::kRange;
     }
     const int threads = 256;
+    static const bool q6wave_on = [] {
+        const char* v = std::getenv("STRATA_KFAST");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (ty == 14 && q6wave_on) {
+        k_matvec_q6k_wave<<<dim3((n_out + 3) / 4, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y, n_in,
+                                                                                                          n_out, sel);
+        return int(hipGetLastError());
+    }
     if (ty == 14 && nb * 8 <= threads) {
         const int lrows = threads / (nb * 8);
         const int lgroups = (n_out + lrows - 1) / lrows;
