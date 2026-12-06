@@ -294,6 +294,21 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 runs the CPU expert pool's jobs on rayon instead of the persistent spinning pool (a coordinator thread plus `STRATA_CPU_SPIN_THREADS` helpers, default 5, that spin for 4 ms after the last job and then park). Same output bits either way (tests in `strata-hip/tests/cpu_pool_hip.rs`); measured +3.5-4.4% decode on Qwen4 Q5_K_XL (ADR 0051 step 3).",
     },
     EnvVar {
+        name: "STRATA_QSA_ROWS",
+        default: "on",
+        doc: "0 keeps the per-token sparse-attention loop for a `qwen4exp` prompt chunk past the indexer's window instead of the row-batched indexer, selection and cell-attention kernels (bit-equal; tests `qsa_rows_device.rs`). ADR 0051 step 3.",
+    },
+    EnvVar {
+        name: "STRATA_GROUPED_R4",
+        default: "on",
+        doc: "0 keeps the one-row-per-warp grouped expert kernel for formats with a decode-once trait instead of the four-rows-per-warp one (same results, fewer activation reads). Prompt chunks on the HIP engine.",
+    },
+    EnvVar {
+        name: "STRATA_GROUPED_WMMA",
+        default: "on",
+        doc: "0 keeps the dp4a grouped expert kernels for Q5_K and Q6_K instead of the gfx12 int8 matrix-core kernel (relative difference 1e-7; 8k prefill on Qwen4 Q5_K_XL 791 -> 888 tok/s). ADR 0051 step 3.",
+    },
+    EnvVar {
         name: "STRATA_CPU_SPIN_THREADS",
         default: "5",
         doc: "Helper threads of the spinning CPU expert pool (the calling thread works too; 0-31). The DRAM ceiling on this host is reached by two threads (`research/memory-utilization-audit.md`), so a handful is enough.",
