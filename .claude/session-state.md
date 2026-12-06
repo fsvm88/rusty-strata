@@ -2,7 +2,10 @@
 
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
-## (later): ADR 0051 implementation, steps 1-3 (resume here)
+## (late): decode launch work, ~53 tok/s (resume here; details in ADR 0051 status and the research note "decode launch work")
+- Built and committed: wave-per-row Q4_K/Q5_K pair and Q6_K expert kernels (`STRATA_KFAST=0` opts out), `k_pub_words3`, pinned slot lists, `k_combine_join_gate`. `scripts/ci.sh` exit 0 (346 s). Decode 41 -> ~53, target 60 NOT met; next: fewer launches per layer (hc_sum/hc_combine_norm + Q8_1 quantise fusions), attention kernel, any-order launches for independent matvecs.
+
+## (later): ADR 0051 implementation, steps 1-3
 - Committed: counters (`PoolCounts`), spinning CPU pool + coordinator (`spin_pool.rs`, default on, `STRATA_CPU_SPIN=0` opts out), prompt routes excluded from counts (hit 0.54 -> 0.65 live), 2048-row prefill chunks (cap^2 shared-expert buffer bug fixed), attention sub-blocks, batched QSA row kernels, tile of 16 pairs + four-row grouped kernel (`STRATA_GROUPED_R4=0` opts out), PLE buffers only with PLE.
 - Measured (`strata bench --url`, 8k, cache 7168 MiB, ctx 16k int8): prefill 245 -> ~675 tok/s, decode ~40 -> ~47 tok/s. Targets 800 / 60 NOT met yet. Text hash of a greedy 2757-token reply is stable across chunk sizes.
 - Open levers (profile `rocprofv3 --kernel-trace`): grouped expert kernels ~55% of prefill kernel time; host round trips after `k_router_fast` (~1.9 s / 274); `k_attention`, `k_gdn_delta_rows_regs`; mid-decode adaptive passes; persisted profile.
