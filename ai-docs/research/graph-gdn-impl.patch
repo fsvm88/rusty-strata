@@ -1,0 +1,293 @@
+diff --git a/crates/strata-config/src/env.rs b/crates/strata-config/src/env.rs
+index 48ae3727..0e0f7da9 100644
+--- a/crates/strata-config/src/env.rs
++++ b/crates/strata-config/src/env.rs
+@@ -323,6 +323,11 @@ pub static REGISTRY: &[EnvVar] = &[
+         default: "on",
+         doc: "0 launches every kernel of the `qwen4exp` one-token decode path in stream order. On (default) the second and later members of each group of independent native matvecs (attention q/k/v, the delta-net projections, the shared expert's gate/up beside the router) are `hipExtAnyOrderLaunch` launches that skip the stream barrier (~3.5 us each). Same output bits either way. ADR 0051.",
+     },
++    EnvVar {
++        name: "STRATA_DECODE_GRAPH",
++        default: "off",
++        doc: "1 records the first half of every `qwen4exp` one-token decode layer (hyper-connection read, mixer, FFN mix, router chain) into a HIP graph and replays it, updating the cached executable graph with each token's arguments. Same kernels in the same order, so the output bits are unchanged. Opt-in while it is measured. ADR 0052.",
++    },
+     EnvVar {
+         name: "STRATA_QSA_ROWS",
+         default: "on",
+diff --git a/crates/strata-hip/hip/kernels.hip b/crates/strata-hip/hip/kernels.hip
+index fc9cc260..ce01e8b2 100644
+--- a/crates/strata-hip/hip/kernels.hip
++++ b/crates/strata-hip/hip/kernels.hip
+@@ -6156,6 +6156,53 @@ int strata_hip_stream_sync(void* stream) {
+     return int(hipStreamSynchronize(reinterpret_cast<hipStream_t>(stream)));
+ }
+ 
++// Stream capture for the one-token decode graphs (ADR 0052): a run of launches is recorded into a graph, instantiated once per
++// topology and updated in place (`hipGraphExecUpdate`) with each token's arguments, then launched.
++int strata_hip_graph_begin(void* stream) {
++    STRATA_REQUIRE(stream != nullptr, val::kNull);
++    return int(hipStreamBeginCapture(reinterpret_cast<hipStream_t>(stream), hipStreamCaptureModeRelaxed));
++}
++
++int strata_hip_graph_end(void* stream, void** graph, int* nodes) {
++    STRATA_REQUIRE(stream != nullptr && graph != nullptr && nodes != nullptr, val::kNull);
++    hipGraph_t g = nullptr;
++    const int e = int(hipStreamEndCapture(reinterpret_cast<hipStream_t>(stream), &g));
++    if (e != 0) return e;
++    size_t n = 0;
++    const int e2 = int(hipGraphGetNodes(g, nullptr, &n));
++    *nodes = int(n);
++    *graph = g;
++    return e2;
++}
++
++int strata_hip_graph_instantiate(void* graph, void** exec) {
++    STRATA_REQUIRE(graph != nullptr && exec != nullptr, val::kNull);
++    hipGraphExec_t ge = nullptr;
++    const int e = int(hipGraphInstantiate(&ge, reinterpret_cast<hipGraph_t>(graph), nullptr, nullptr, 0));
++    *exec = ge;
++    return e;
++}
++
++// 0 when `exec` now carries `graph`'s arguments (same topology), non-zero otherwise (the caller instantiates instead).
++int strata_hip_graph_update(void* exec, void* graph) {
++    STRATA_REQUIRE(exec != nullptr && graph != nullptr, val::kNull);
++    hipGraphNode_t bad = nullptr;
++    hipGraphExecUpdateResult res = hipGraphExecUpdateSuccess;
++    const int e = int(hipGraphExecUpdate(reinterpret_cast<hipGraphExec_t>(exec), reinterpret_cast<hipGraph_t>(graph), &bad, &res));
++    if (e != 0) return e;
++    return res == hipGraphExecUpdateSuccess ? 0 : 1000 + int(res);
++}
++
++int strata_hip_graph_destroy(void* graph) {
++    STRATA_REQUIRE(graph != nullptr, val::kNull);
++    return int(hipGraphDestroy(reinterpret_cast<hipGraph_t>(graph)));
++}
++
++int strata_hip_graph_launch(void* exec, void* stream) {
++    STRATA_REQUIRE(exec != nullptr && stream != nullptr, val::kNull);
++    return int(hipGraphLaunch(reinterpret_cast<hipGraphExec_t>(exec), reinterpret_cast<hipStream_t>(stream)));
++}
++
+ int strata_hip_malloc(void** p, size_t bytes) {
+     STRATA_REQUIRE(p != nullptr, val::kNull);
+     hipError_t e = hipMalloc(p, bytes == 0 ? 1 : bytes);
+diff --git a/crates/strata-hip/src/ffi.rs b/crates/strata-hip/src/ffi.rs
+index 1fcfb64c..42125c76 100644
+--- a/crates/strata-hip/src/ffi.rs
++++ b/crates/strata-hip/src/ffi.rs
+@@ -127,6 +127,16 @@ unsafe extern "C" {
+         stream: HipStream,
+     ) -> c_int;
+     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
++    pub(crate) fn strata_hip_graph_begin(stream: HipStream) -> c_int;
++    pub(crate) fn strata_hip_graph_end(
++        stream: HipStream,
++        graph: *mut *mut c_void,
++        nodes: *mut c_int,
++    ) -> c_int;
++    pub(crate) fn strata_hip_graph_instantiate(graph: *mut c_void, exec: *mut *mut c_void) -> c_int;
++    pub(crate) fn strata_hip_graph_update(exec: *mut c_void, graph: *mut c_void) -> c_int;
++    pub(crate) fn strata_hip_graph_destroy(graph: *mut c_void) -> c_int;
++    pub(crate) fn strata_hip_graph_launch(exec: *mut c_void, stream: HipStream) -> c_int;
+     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+     pub(crate) fn strata_hip_host_alloc(
+         p: *mut *mut c_void,
+diff --git a/crates/strata-hip/src/lib.rs b/crates/strata-hip/src/lib.rs
+index 5cd4900e..4aecc833 100644
+--- a/crates/strata-hip/src/lib.rs
++++ b/crates/strata-hip/src/lib.rs
+@@ -572,6 +572,78 @@ impl Hip {
+         })
+     }
+ 
++    /// Starts recording the stream's launches into a graph (ADR 0052). Nothing recorded runs until the graph is launched.
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when capture cannot start.
++    pub fn graph_begin(&self) -> Result<(), HipError> {
++        // SAFETY: the stream is owned by `self` and valid until drop.
++        check("graph begin", unsafe { ffi::strata_hip_graph_begin(self.stream) })
++    }
++
++    /// Ends the recording; returns the graph handle and its node count. The handle must go to [`Self::graph_destroy`].
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when the recording is invalid.
++    pub fn graph_end(&self) -> Result<(usize, usize), HipError> {
++        let mut graph = std::ptr::null_mut();
++        let mut nodes: std::os::raw::c_int = 0;
++        // SAFETY: the stream is valid; both out pointers are live locals.
++        check("graph end", unsafe {
++            ffi::strata_hip_graph_end(self.stream, &mut graph, &mut nodes)
++        })?;
++        Ok((graph as usize, usize::try_from(nodes).unwrap_or(0)))
++    }
++
++    /// Makes an executable graph from a recording.
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when instantiation fails.
++    pub fn graph_instantiate(&self, graph: usize) -> Result<usize, HipError> {
++        let mut exec = std::ptr::null_mut();
++        // SAFETY: `graph` came from `graph_end` and is not destroyed yet; the out pointer is a live local.
++        check("graph instantiate", unsafe {
++            ffi::strata_hip_graph_instantiate(graph as *mut std::os::raw::c_void, &mut exec)
++        })?;
++        Ok(exec as usize)
++    }
++
++    /// Loads a recording's arguments into an executable graph of the same topology.
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when the topology differs or the update fails (the caller instantiates instead).
++    pub fn graph_update(&self, exec: usize, graph: usize) -> Result<(), HipError> {
++        // SAFETY: both handles came from this module and are live.
++        check("graph update", unsafe {
++            ffi::strata_hip_graph_update(
++                exec as *mut std::os::raw::c_void,
++                graph as *mut std::os::raw::c_void,
++            )
++        })
++    }
++
++    /// Frees a recording (not an executable graph).
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when the free fails.
++    pub fn graph_destroy(&self, graph: usize) -> Result<(), HipError> {
++        // SAFETY: `graph` came from `graph_end` and is destroyed once.
++        check("graph destroy", unsafe {
++            ffi::strata_hip_graph_destroy(graph as *mut std::os::raw::c_void)
++        })
++    }
++
++    /// Queues an executable graph on the stream.
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when the launch fails.
++    pub fn graph_launch(&self, exec: usize) -> Result<(), HipError> {
++        // SAFETY: `exec` came from `graph_instantiate` and is never freed while the model lives; the stream is valid.
++        check("graph launch", unsafe {
++            ffi::strata_hip_graph_launch(exec as *mut std::os::raw::c_void, self.stream)
++        })
++    }
++
+     /// Allocates device memory.
+     ///
+     /// # Errors
+diff --git a/crates/strata-hip/src/model4.rs b/crates/strata-hip/src/model4.rs
+index ac3e9b23..971cb0ee 100644
+--- a/crates/strata-hip/src/model4.rs
++++ b/crates/strata-hip/src/model4.rs
+@@ -1013,6 +1013,8 @@ impl<'a> HipQwen4<'a> {
+                 .unwrap_or(8),
+             fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
+             split_shadow: std::env::var("STRATA_SPLIT_SHADOW").is_ok_and(|v| v.trim() == "1"),
++            decode_graph: std::env::var("STRATA_DECODE_GRAPH").is_ok_and(|v| v.trim() == "1"),
++            graphs: Vec::new(),
+             cpu_experts: crate::cpu_pool::from_env(),
+             pool_stats: Arc::default(),
+             cpu_spin: crate::cpu_pool::spin_from_env(),
+@@ -2063,6 +2065,11 @@ pub struct HipQwen4<'a> {
+     /// ADR 0053 step 1c: after the host picks the CPU's experts on a one-token layer, run `Hip::expert_split` on the device
+     /// and fail the request when it disagrees (a diagnostic: it syncs every layer; `STRATA_SPLIT_SHADOW=1`).
+     split_shadow: bool,
++    /// ADR 0052: the first half of each one-token decode layer is recorded into a graph and replayed
++    /// (`STRATA_DECODE_GRAPH=1`, opt-in while it is measured).
++    decode_graph: bool,
++    /// Per layer, the executable graphs of the first half by node count (the topology varies with the token).
++    graphs: Vec<Vec<(usize, usize)>>,
+     cpu: Qwen4Exp<'a>,
+     cpu_state: strata_engine::model4::SeqState4,
+     /// The device-side rollback point of [`Self::mark`] (shadow copies of the recurrent state), `None` until taken.
+@@ -3050,6 +3057,63 @@ fn window_experts_seq(
+     Ok(())
+ }
+ 
++/// ADR 0052: a recording of one layer's first half. While active, launches on the stream are recorded, not run; `replay`
++/// ends the recording and runs it as a graph. Dropping an active recording ends it without running it (an error path), so the
++/// stream never stays in capture mode.
++struct SegCapture<'h> {
++    hip: &'h Hip,
++    on: bool,
++}
++
++impl<'h> SegCapture<'h> {
++    fn off(hip: &'h Hip) -> Self {
++        Self { hip, on: false }
++    }
++
++    /// Starts recording; when capture cannot start the layer simply runs directly.
++    fn start(hip: &'h Hip) -> Self {
++        Self {
++            hip,
++            on: hip.graph_begin().is_ok(),
++        }
++    }
++
++    fn active(&self) -> bool {
++        self.on
++    }
++
++    /// Ends the recording and launches it: the cached executable graph of the same topology is updated with this token's
++    /// arguments, a new one is made on a miss or a failed update.
++    fn replay(&mut self, cache: &mut Vec<(usize, usize)>) -> Result<(), HipError> {
++        self.on = false;
++        let (graph, nodes) = self.hip.graph_end()?;
++        let found = cache.iter().position(|&(n, _)| n == nodes);
++        let exec = match found {
++            Some(k) if std::env::var("STRATA_GRAPH_NOUPDATE").is_err() && self.hip.graph_update(cache[k].1, graph).is_ok() => cache[k].1,
++            _ => {
++                let exec = self.hip.graph_instantiate(graph)?;
++                match found {
++                    Some(k) => cache[k].1 = exec,
++                    None => cache.push((nodes, exec)),
++                }
++                exec
++            }
++        };
++        self.hip.graph_destroy(graph)?;
++        self.hip.graph_launch(exec)
++    }
++}
++
++impl Drop for SegCapture<'_> {
++    fn drop(&mut self) {
++        if self.on
++            && let Ok((graph, _)) = self.hip.graph_end()
++        {
++            let _ = self.hip.graph_destroy(graph);
++        }
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn hc_mix_rows(
+     hip: &Hip,
+@@ -3443,6 +3507,15 @@ impl HipQwen4<'_> {
+                 hip.ple_add(&c.res, &c.ple_gated, &c.ple_conv, n * s.hc * s.e)?;
+             }
+             let layer = self.layers[il].as_ref().expect("device layer weights");
++            // ADR 0052: record this layer's first half (up to the routed-ids fetch) instead of running it, replay it below
++            let mut seg = if self.decode_graph && n == 1 && self.dump.is_none() && matches!(layer.mixer, Mixer4::Linear(_)) && std::env::var("STRATA_GRAPH_ONLY").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().unwrap_or(0)))).is_none_or(|(a, b)| (a..=b).contains(&il)) {
++                if self.graphs.len() <= il {
++                    self.graphs.resize(hp.n_layer, Vec::new());
++                }
++                SegCapture::start(hip)
++            } else {
++                SegCapture::off(hip)
++            };
+             // the previous layer's write-back was left for this norm when no PLE step sits between them
+             let carried = std::mem::take(&mut carry);
+             let prev = carried.then_some((&c.ffn, &c.hc_inject));
+@@ -4049,6 +4122,9 @@ impl HipQwen4<'_> {
+             if q8k_queued && !fuse3 {
+                 hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
+             }
++            if seg.active() {
++                seg.replay(&mut self.graphs[il])?;
++            }
+             let mut axpy_done = false;
+             let mut defer_combine = false;
+             let host_ids = if overlap {

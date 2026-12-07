@@ -39,3 +39,6 @@ Goal authorisation: the user's standing goal (ADR 0051 parity, "keep trying to r
 2. The second half (shared expert, routed experts, combine, join): the same capture/replay timing around the host handshake pieces; kill criterion: saving below ~1 us per node.
 3. Bit-identity: a replayed token must give both greedy hashes exactly (`f788b1ddbf90`, `2975479086ce`); any-order groups in capture must keep their ordering.
 Build order if all three pass: GDN-layer first half only (30 of 40 layers), then attention layers, then the second halves; `STRATA_DECODE_GRAPH=0` opt-out; re-capture on cache resize.
+
+## Update: built and measured, NOT kept; the probe estimate is withdrawn
+The first-half graph was built (opt-in, no kernel changed) and measured in the real decode: GDN layers only, hashes identical, **+1.0 tok/s at 8k and -2.0 on the long prompt**; attention layers followed by a graph layer give NaN logits (cause unknown, not `ExecUpdate`, not any-order). The "~80-85 tok/s" ceiling from the sync-bracketed probe was wrong: a sync-bracketed direct run pays cold-queue enqueue latency the pipelined decode hides, and the graph loses the any-order overlap inside the segment. Status: **rejected for now**; the code is the patch `research/graph-gdn-impl.patch`. Details: `research/qwen4-35b-a3b.md`, "the first-half graph built and measured".
