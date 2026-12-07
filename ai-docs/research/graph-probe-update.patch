@@ -1,0 +1,183 @@
+diff --git a/crates/strata-hip/hip/kernels.hip b/crates/strata-hip/hip/kernels.hip
+index fc9cc260..039a930c 100644
+--- a/crates/strata-hip/hip/kernels.hip
++++ b/crates/strata-hip/hip/kernels.hip
+@@ -6156,6 +6156,39 @@ int strata_hip_stream_sync(void* stream) {
+     return int(hipStreamSynchronize(reinterpret_cast<hipStream_t>(stream)));
+ }
+ 
++// PROBE (ADR 0052 measurement, not a feature): capture a run of launches into a graph, replay it, time it.
++int strata_hip_probe_capture_begin(void* stream) {
++    STRATA_REQUIRE(stream != nullptr, val::kNull);
++    return int(hipStreamBeginCapture(reinterpret_cast<hipStream_t>(stream), hipStreamCaptureModeRelaxed));
++}
++
++int strata_hip_probe_capture_end(void* stream, void** exec, int* nodes) {
++    STRATA_REQUIRE(stream != nullptr && exec != nullptr && nodes != nullptr, val::kNull);
++    hipGraph_t g = nullptr;
++    const int e = int(hipStreamEndCapture(reinterpret_cast<hipStream_t>(stream), &g));
++    if (e != 0) return e;
++    size_t n = 0;
++    (void) hipGraphGetNodes(g, nullptr, &n);
++    *nodes = int(n);
++    if (*exec != nullptr) {
++        // update the existing executable graph from the new capture (same topology, new arguments)
++        hipGraphNode_t bad = nullptr;
++        hipGraphExecUpdateResult res = hipGraphExecUpdateSuccess;
++        const int eu = int(hipGraphExecUpdate(reinterpret_cast<hipGraphExec_t>(*exec), g, &bad, &res));
++        (void) hipGraphDestroy(g);
++        return eu != 0 ? eu : (res == hipGraphExecUpdateSuccess ? 0 : 1000 + int(res));
++    }
++    hipGraphExec_t ge = nullptr;
++    const int e2 = int(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0));
++    *exec = ge;
++    return e2;
++}
++
++int strata_hip_probe_graph_launch(void* exec, void* stream) {
++    STRATA_REQUIRE(exec != nullptr && stream != nullptr, val::kNull);
++    return int(hipGraphLaunch(reinterpret_cast<hipGraphExec_t>(exec), reinterpret_cast<hipStream_t>(stream)));
++}
++
+ int strata_hip_malloc(void** p, size_t bytes) {
+     STRATA_REQUIRE(p != nullptr, val::kNull);
+     hipError_t e = hipMalloc(p, bytes == 0 ? 1 : bytes);
+diff --git a/crates/strata-hip/src/ffi.rs b/crates/strata-hip/src/ffi.rs
+index 1fcfb64c..6f317329 100644
+--- a/crates/strata-hip/src/ffi.rs
++++ b/crates/strata-hip/src/ffi.rs
+@@ -127,6 +127,13 @@ unsafe extern "C" {
+         stream: HipStream,
+     ) -> c_int;
+     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
++    pub(crate) fn strata_hip_probe_capture_begin(stream: HipStream) -> c_int;
++    pub(crate) fn strata_hip_probe_capture_end(
++        stream: HipStream,
++        exec: *mut *mut c_void,
++        nodes: *mut c_int,
++    ) -> c_int;
++    pub(crate) fn strata_hip_probe_graph_launch(exec: *mut c_void, stream: HipStream) -> c_int;
+     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+     pub(crate) fn strata_hip_host_alloc(
+         p: *mut *mut c_void,
+diff --git a/crates/strata-hip/src/lib.rs b/crates/strata-hip/src/lib.rs
+index 5cd4900e..4577eec3 100644
+--- a/crates/strata-hip/src/lib.rs
++++ b/crates/strata-hip/src/lib.rs
+@@ -572,6 +572,42 @@ impl Hip {
+         })
+     }
+ 
++    /// PROBE for ADR 0052 (timing only): starts capturing the stream's launches into a graph.
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when capture cannot start.
++    pub fn probe_capture_begin(&self) -> Result<(), HipError> {
++        // SAFETY: the stream is owned by `self` and valid until drop.
++        check("capture begin", unsafe {
++            ffi::strata_hip_probe_capture_begin(self.stream)
++        })
++    }
++
++    /// PROBE for ADR 0052: ends the capture and instantiates it; returns the executable graph (leaked) and its node count.
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when the capture is invalid or cannot be instantiated.
++    pub fn probe_capture_end(&self, existing: usize) -> Result<(usize, usize), HipError> {
++        let mut exec = existing as *mut std::os::raw::c_void;
++        let mut nodes: std::os::raw::c_int = 0;
++        // SAFETY: the stream is valid; both out pointers are live locals.
++        check("capture end", unsafe {
++            ffi::strata_hip_probe_capture_end(self.stream, &mut exec, &mut nodes)
++        })?;
++        Ok((exec as usize, nodes as usize))
++    }
++
++    /// PROBE for ADR 0052: launches an executable graph from [`Self::probe_capture_end`].
++    ///
++    /// # Errors
++    /// [`HipError::Hip`] when the launch fails.
++    pub fn probe_graph_launch(&self, exec: usize) -> Result<(), HipError> {
++        // SAFETY: `exec` came from `probe_capture_end` and is never freed; the stream is valid.
++        check("graph launch", unsafe {
++            ffi::strata_hip_probe_graph_launch(exec as *mut std::os::raw::c_void, self.stream)
++        })
++    }
++
+     /// Allocates device memory.
+     ///
+     /// # Errors
+diff --git a/crates/strata-hip/src/model4.rs b/crates/strata-hip/src/model4.rs
+index ac3e9b23..a5bb6d21 100644
+--- a/crates/strata-hip/src/model4.rs
++++ b/crates/strata-hip/src/model4.rs
+@@ -3050,6 +3050,52 @@ fn window_experts_seq(
+     Ok(())
+ }
+ 
++/// PROBE state (ADR 0052 measurement): the probed layer from `STRATA_GRAPH_PROBE`, the count of probed tokens, direct samples.
++static PROBE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static PROBE_EXEC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static PROBE_T0: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++
++/// 0 = not probing, 2 = capturing (first capture instantiates, later ones update).
++fn probe_begin(hip: &Hip, il: usize, n: usize) -> Result<u8, HipError> {
++    use std::sync::atomic::Ordering::Relaxed;
++    let Some(l) = std::env::var("STRATA_GRAPH_PROBE")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++    else {
++        return Ok(0);
++    };
++    if l != il || n != 1 {
++        return Ok(0);
++    }
++    let k = PROBE_COUNT.fetch_add(1, Relaxed);
++    if !(10..20).contains(&k) {
++        return Ok(0);
++    }
++    hip.sync()?;
++    *PROBE_T0.lock().expect("probe") = Some(std::time::Instant::now());
++    hip.probe_capture_begin()?;
++    Ok(2)
++}
++
++fn probe_end(hip: &Hip, phase: u8) -> Result<(), HipError> {
++    use std::sync::atomic::Ordering::Relaxed;
++    if phase != 2 {
++        return Ok(());
++    }
++    let t0 = PROBE_T0.lock().expect("probe").take().expect("t0");
++    let first = PROBE_EXEC.load(Relaxed) == 0;
++    let t1 = std::time::Instant::now();
++    let (exec, nodes) = hip.probe_capture_end(PROBE_EXEC.load(Relaxed))?;
++    let t2 = std::time::Instant::now();
++    PROBE_EXEC.store(exec, Relaxed);
++    let capture_us = (t1 - t0).as_secs_f64() * 1e6;
++    let end_us = (t2 - t1).as_secs_f64() * 1e6;
++    hip.probe_graph_launch(exec)?;
++    hip.sync()?;
++    tracing::warn!(target: "strata::probe", nodes, first, capture_us, end_us, "graph probe: host cost of recording the segment and of instantiate (first) / ExecUpdate (later)");
++    Ok(())
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn hc_mix_rows(
+     hip: &Hip,
+@@ -3443,6 +3489,8 @@ impl HipQwen4<'_> {
+                 hip.ple_add(&c.res, &c.ple_gated, &c.ple_conv, n * s.hc * s.e)?;
+             }
+             let layer = self.layers[il].as_ref().expect("device layer weights");
++            // PROBE (ADR 0052 measurement, uncommitted): time this layer's pure-launch segment direct and as a graph
++            let probe_phase = probe_begin(hip, il, n)?;
+             // the previous layer's write-back was left for this norm when no PLE step sits between them
+             let carried = std::mem::take(&mut carry);
+             let prev = carried.then_some((&c.ffn, &c.hc_inject));
+@@ -4049,6 +4097,7 @@ impl HipQwen4<'_> {
+             if q8k_queued && !fuse3 {
+                 hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
+             }
++            probe_end(hip, probe_phase)?;
+             let mut axpy_done = false;
+             let mut defer_combine = false;
+             let host_ids = if overlap {
