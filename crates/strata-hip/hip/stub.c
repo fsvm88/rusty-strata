@@ -31,6 +31,11 @@ const char* strata_hip_error_string(int code) {
 int strata_hip_stream_create(void** out) { (void)out; return STUB; }
 int strata_hip_stream_destroy(void* stream) { (void)stream; return STUB; }
 int strata_hip_stream_sync(void* stream) { (void)stream; return STUB; }
+int strata_hip_event_create(void** out) { (void)out; return STUB; }
+int strata_hip_event_destroy(void* ev) { (void)ev; return STUB; }
+int strata_hip_event_record(void* ev, void* stream) { (void)ev; (void)stream; return STUB; }
+int strata_hip_stream_wait_event(void* stream, void* ev) { (void)stream; (void)ev; return STUB; }
+int strata_hip_event_sync(void* ev) { (void)ev; return STUB; }
 int strata_hip_malloc(void** p, size_t bytes) { (void)p; (void)bytes; return STUB; }
 int strata_hip_free(void* p) { (void)p; return STUB; }
 int strata_hip_memset(void* p, int value, size_t bytes, void* stream) { (void)p; (void)value; (void)bytes; (void)stream; return STUB; }

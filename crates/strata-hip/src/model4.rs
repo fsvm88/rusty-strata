@@ -32,6 +32,14 @@ use strata_engine::actdump::Kind;
 
 /// Most tokens one verify window may carry (the head's `head_logits` buffer is this many vocab rows).
 const MAX_VERIFY_ROWS: usize = 8;
+/// The staging scratch of both slots by default, MiB (S19-R121): off. The staging costs its scratch in VRAM (768 MiB holds a
+/// layer's host-cached experts at the benchmark placement, ~160 experts of ~2.3 MB on the Qwen4-35B-A3B Q5 file with an
+/// 8,192 MiB device cache) for ~+6% prefill there, and a card already near full (the desktop's framebuffers) is the
+/// worse failure; `STRATA_PREFILL_STAGE_MIB=768` turns it on.
+const STAGE_MIB: usize = 0;
+/// The smallest prompt chunk that stages its experts: below it the chunk's routing touches too few experts to pay for
+/// copying every host-cached one.
+const STAGE_MIN_ROWS: usize = 256;
 
 /// One hyper-connection down/up matrix: as the file stores it, or requantised to Q8_0 ([`Hip::set_hc_q8_0`]; on by
 /// default in the fast matvec mode only, 768 MiB on the IQ3_S pack; the official unsloth packs already store Q8_0, so it changes nothing there).
@@ -1005,6 +1013,11 @@ impl<'a> HipQwen4<'a> {
             host_select: false,
             prefetch: vec![Vec::new(); h.n_layer],
             cpu_inflight: None,
+            stager: None,
+            stage_mib: std::env::var("STRATA_PREFILL_STAGE_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(STAGE_MIB),
             cpu_gen: 0,
             window_overlap: !std::env::var("STRATA_WINDOW_OVERLAP").is_ok_and(|v| v.trim() == "0"),
             window_seq: std::env::var("STRATA_WINDOW_SEQ")
@@ -2053,6 +2066,11 @@ struct Mark4 {
 pub struct HipQwen4<'a> {
     /// The CPU pool's job in flight; first, so it drops (and waits for the worker) before the data it reads.
     cpu_inflight: Option<crate::cpu_pool::Inflight>,
+    /// The prompt-chunk expert staging (S19-R121), made at the first chunk that uses it; early, so it drops (and waits
+    /// for its copies, which read the host caches' pinned slots) before the layers.
+    stager: Option<crate::expert_stage::ExpertStager>,
+    /// The staging scratch of both slots in MiB (`STRATA_PREFILL_STAGE_MIB`, default 0 = off).
+    stage_mib: usize,
     cpu_gen: u32,
     /// Verify windows of up to this many tokens run their routed experts token by token through the one-token path
     /// (`STRATA_WINDOW_SEQ`, 0 = the grouped kernels).
@@ -2278,6 +2296,24 @@ impl HipQwen4<'_> {
     #[must_use]
     pub fn cpu_pool_counts(&self) -> crate::PoolCounts {
         self.pool_stats.snapshot()
+    }
+
+    /// Sets the prompt-chunk expert staging scratch (both slots, MiB; 0 turns the staging off; S19-R121). A scratch made
+    /// at another size is dropped (after its copies finish) and made again at the next chunk that stages.
+    pub fn set_prefill_stage_mib(&mut self, mib: usize) {
+        if mib != self.stage_mib {
+            self.stager = None;
+        }
+        self.stage_mib = mib;
+    }
+
+    /// The prompt-chunk expert staging counters (S19-R121); all zero when it never ran.
+    #[must_use]
+    pub fn prefill_stage_counts(&self) -> crate::StageCounts {
+        self.stager
+            .as_ref()
+            .map(crate::expert_stage::ExpertStager::counts)
+            .unwrap_or_default()
     }
 
     /// Runs the CPU pool's experts on the spinning pool instead of rayon (the default; `STRATA_CPU_SPIN=0` opts out; ADR 0051 step 3).
@@ -3340,6 +3376,49 @@ impl HipQwen4<'_> {
         let t0 = std::time::Instant::now();
         let hip = &self.hip;
         let hp = &self.hp;
+        // S19-R121: a prompt chunk on the grouped expert launches copies each layer's host-cached experts to the device
+        // on a second stream while the layer before it runs. Off with the Q5 prefetch (it rewrites the next layer's host
+        // cache while the copies may still read it), a dump or the up-mask emulation.
+        let stage_on = n >= STAGE_MIN_ROWS
+            && c.grouped
+            && self.stage_mib > 0
+            && hip.host_expert_cache_enabled()
+            && !hip.host_expert_prefetch_enabled()
+            && self.dump.is_none()
+            && self.emu_tau.is_none();
+        if let Some(st) = self.stager.as_mut()
+            && st.pending()
+        {
+            // an earlier chunk stopped with a layer staged: its copies end before this call touches a host cache
+            st.quiesce()?;
+        }
+        if stage_on && self.stager.is_none() {
+            let table_len = self
+                .layers
+                .iter()
+                .flatten()
+                .flat_map(|l| [&l.moe.gate, &l.moe.up, &l.moe.down])
+                .map(Mat::table_len)
+                .max()
+                .unwrap_or(0);
+            if table_len > 0 {
+                match crate::expert_stage::ExpertStager::new(
+                    hip,
+                    (self.stage_mib << 20) / 2,
+                    table_len,
+                ) {
+                    Ok(st) => self.stager = Some(st),
+                    // no room on the card: the grouped launches read the host experts in place, as without the staging
+                    Err(_) => self.stage_mib = 0,
+                }
+            }
+        }
+        if stage_on
+            && let Some(st) = self.stager.as_mut()
+            && let Some(l0) = self.layers.first().and_then(Option::as_ref)
+        {
+            st.stage(hip, 0, [&l0.moe.gate, &l0.moe.up, &l0.moe.down])?;
+        }
         // the embeddings, one host-dequantised row per token, repeated into the hyper-connection streams
         let rb = Mat::row_bytes(self.tok_kind, s.e);
         let mut rows = vec![0f32; n * s.e];
@@ -4119,6 +4198,11 @@ impl HipQwen4<'_> {
             } else {
                 None
             };
+            // the layer's staged slot (S19-R121): its copies end before the host cache below can evict what they read
+            let staged_slot = match self.stager.as_mut() {
+                Some(st) if stage_on => st.take(hip, il)?,
+                _ => None,
+            };
             let mut unique: Vec<usize> = Vec::new();
             if let Some(ids) = &host_ids {
                 unique = ids.iter().map(|&x| x as usize).collect();
@@ -4209,10 +4293,27 @@ impl HipQwen4<'_> {
                 let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
                 hip.group_build(&c.ids, np, s.experts, &c.perm, &c.gtiles, &c.n_gtiles)?;
                 hip.quantize_q8_1(&c.hc_cur, &c.q81x, s.e, n)?;
-                moe.gate
-                    .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?;
-                moe.up
-                    .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?;
+                // the staged experts read their device copies through the slot's tables (the same bytes: bit-identical)
+                let tabs = match (staged_slot, self.stager.as_mut()) {
+                    (Some(k), Some(st)) => st.tables(hip, k, [&moe.gate, &moe.up, &moe.down])?,
+                    _ => [None; 3],
+                };
+                match tabs[0] {
+                    Some(t) => moe
+                        .gate
+                        .matvec_grouped_with(hip, &c.q81x, s.used, &c.pgate, tl, mt, t)?,
+                    None => moe
+                        .gate
+                        .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?,
+                }
+                match tabs[1] {
+                    Some(t) => moe
+                        .up
+                        .matvec_grouped_with(hip, &c.q81x, s.used, &c.pup, tl, mt, t)?,
+                    None => moe
+                        .up
+                        .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?,
+                }
                 if let (Some(d), Some(ids)) = (self.dump.as_mut(), dump_ids.as_deref()) {
                     dump_pairs(
                         d,
@@ -4229,7 +4330,22 @@ impl HipQwen4<'_> {
                 }
                 silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, np)?;
                 hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff, np)?;
-                moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
+                match tabs[2] {
+                    Some(t) => moe
+                        .down
+                        .matvec_grouped_with(hip, &c.q81a, 1, &c.pout, tl, mt, t)?,
+                    None => moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?,
+                }
+                if let (Some(k), Some(st)) = (staged_slot, self.stager.as_mut()) {
+                    st.release(hip, k)?;
+                }
+                // the next layer's experts travel while this layer's kernels run
+                if stage_on
+                    && let Some(st) = self.stager.as_mut()
+                    && let Some(next) = self.layers.get(il + 1).and_then(Option::as_ref)
+                {
+                    st.stage(hip, il + 1, [&next.moe.gate, &next.moe.up, &next.moe.down])?;
+                }
                 hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
             } else if n == 1 && s.used <= CHUNK_ROWS && r_used == 0 {
                 // every routed expert went to the CPU pool

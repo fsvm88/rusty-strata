@@ -6440,6 +6440,13 @@ int strata_hip_stream_sync(void* stream) {
     return int(hipStreamSynchronize(reinterpret_cast<hipStream_t>(stream)));
 }
 
+// Makes `stream` wait on the device for `ev` (the events are below): orders the prompt-chunk expert staging's side stream
+// against the main one (S19-R121).
+int strata_hip_stream_wait_event(void* stream, void* ev) {
+    STRATA_REQUIRE(ev != nullptr, val::kNull);
+    return int(hipStreamWaitEvent(reinterpret_cast<hipStream_t>(stream), reinterpret_cast<hipEvent_t>(ev), 0));
+}
+
 int strata_hip_malloc(void** p, size_t bytes) {
     STRATA_REQUIRE(p != nullptr, val::kNull);
     hipError_t e = hipMalloc(p, bytes == 0 ? 1 : bytes);

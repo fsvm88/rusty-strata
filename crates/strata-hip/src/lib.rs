@@ -19,6 +19,8 @@ mod cpu_pool;
 pub use cpu_pool::{PoolCounts, PoolStats};
 pub mod deepseek2;
 pub mod expert_place;
+mod expert_stage;
+pub use expert_stage::StageCounts;
 mod gemm;
 pub mod gptoss;
 pub mod granite;
@@ -786,13 +788,14 @@ impl Hip {
     #[must_use]
     pub(crate) fn chunk_rows(&self) -> usize {
         if self.fast_matvec() && self.gemm_available() {
-            // `STRATA_HIP_CHUNK_ROWS` (32 to 2048) overrides: a bigger chunk dequantises each weight once per more tokens
+            // `STRATA_HIP_CHUNK_ROWS` (32 to 4096) overrides: a bigger chunk dequantises each weight once per more tokens
+            // (4096 measured on Qwen4-35B-A3B: +7-10% prefill against 2048 at the same expert cache, ~1.3 GB more chunk buffers)
             static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             *ROWS.get_or_init(|| {
                 std::env::var("STRATA_HIP_CHUNK_ROWS")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .map_or(256, |n| n.clamp(32, 2048))
+                    .map_or(256, |n| n.clamp(32, 4096))
             })
         } else {
             16
@@ -5561,6 +5564,152 @@ impl Drop for Hip {
     fn drop(&mut self) {
         // SAFETY: the stream was created by `open` and is not used after this drop.
         let _ = unsafe { ffi::strata_hip_stream_destroy(self.stream) };
+    }
+}
+
+/// A HIP event without timing, for ordering a [`SideStream`] against the main stream (S19-R121).
+pub(crate) struct HipEvent {
+    ev: *mut std::os::raw::c_void,
+}
+
+// SAFETY: an event is an opaque runtime handle; the runtime is thread-safe for record/wait/sync on it, and its owner
+// (one model) uses it from one call at a time.
+unsafe impl Send for HipEvent {}
+// SAFETY: as above.
+unsafe impl Sync for HipEvent {}
+
+impl Drop for HipEvent {
+    fn drop(&mut self) {
+        // SAFETY: created by `Hip::event`, not used after this drop.
+        let _ = unsafe { ffi::strata_hip_event_destroy(self.ev) };
+    }
+}
+
+/// A second stream of the device, for copies that run beside the main stream's kernels (S19-R121). Dropping it waits
+/// for its queued work first, so no copy outlives the buffers its owner frees next.
+pub(crate) struct SideStream {
+    stream: ffi::HipStream,
+}
+
+// SAFETY: as for `Hip`: an opaque runtime handle used by one owner at a time.
+unsafe impl Send for SideStream {}
+// SAFETY: as above.
+unsafe impl Sync for SideStream {}
+
+impl Drop for SideStream {
+    fn drop(&mut self) {
+        // SAFETY: created by `Hip::side_stream`; its queued copies finish before it is destroyed.
+        unsafe {
+            let _ = ffi::strata_hip_stream_sync(self.stream);
+            let _ = ffi::strata_hip_stream_destroy(self.stream);
+        }
+    }
+}
+
+impl SideStream {
+    /// Waits on the host until every copy queued on the stream has finished.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the runtime reports a failure.
+    pub(crate) fn sync(&self) -> Result<(), HipError> {
+        // SAFETY: a live stream.
+        check("side stream sync", unsafe {
+            ffi::strata_hip_stream_sync(self.stream)
+        })
+    }
+}
+
+impl Hip {
+    /// A new event (no timing).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the runtime cannot create one.
+    pub(crate) fn event(&self) -> Result<HipEvent, HipError> {
+        let mut ev = std::ptr::null_mut();
+        // SAFETY: `ev` is a valid out-pointer.
+        check("event create", unsafe {
+            ffi::strata_hip_event_create(&mut ev)
+        })?;
+        Ok(HipEvent { ev })
+    }
+
+    /// A new stream beside the main one.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the runtime cannot create one.
+    pub(crate) fn side_stream(&self) -> Result<SideStream, HipError> {
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: `stream` is a valid out-pointer.
+        check("side stream create", unsafe {
+            ffi::strata_hip_stream_create(&mut stream)
+        })?;
+        Ok(SideStream { stream })
+    }
+
+    /// Records `ev` on the main stream (`side` `None`) or on `side`: it completes when the work queued before it has.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the runtime reports a failure.
+    pub(crate) fn record(&self, ev: &HipEvent, side: Option<&SideStream>) -> Result<(), HipError> {
+        let s = side.map_or(self.stream, |x| x.stream);
+        // SAFETY: a live event and stream.
+        check("event record", unsafe {
+            ffi::strata_hip_event_record(ev.ev, s)
+        })
+    }
+
+    /// Makes `side`'s later work wait on the device until `ev` completes (no host wait).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the runtime reports a failure.
+    pub(crate) fn side_wait(&self, side: &SideStream, ev: &HipEvent) -> Result<(), HipError> {
+        // SAFETY: a live event and stream; an event never recorded counts as complete.
+        check("stream wait event", unsafe {
+            ffi::strata_hip_stream_wait_event(side.stream, ev.ev)
+        })
+    }
+
+    /// Waits on the host until `ev` completes.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the runtime reports a failure.
+    pub(crate) fn event_sync(&self, ev: &HipEvent) -> Result<(), HipError> {
+        // SAFETY: a live event.
+        check("event sync", unsafe { ffi::strata_hip_event_sync(ev.ev) })
+    }
+
+    /// Copies `len` bytes from the pinned host address `src_addr` into `dst` at `offset`, on `side` (it runs beside the
+    /// main stream's kernels).
+    ///
+    /// # Safety
+    /// `src_addr` must hold `len` readable bytes of pinned host memory that stay allocated and unchanged until the copy has
+    /// finished (an event recorded on `side` after it, waited on before anything may free or rewrite them).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when the range does not fit `dst`; [`HipError::Hip`] when the copy cannot be queued.
+    pub(crate) unsafe fn side_copy_from_host(
+        &self,
+        side: &SideStream,
+        dst: &Buffer,
+        offset: usize,
+        src_addr: usize,
+        len: usize,
+    ) -> Result<(), HipError> {
+        if dst.host || !fits(offset, len, dst.bytes) {
+            return Err(HipError::Invalid(format!(
+                "side copy of {len} bytes at {offset} into a {}-byte buffer",
+                dst.bytes
+            )));
+        }
+        // SAFETY: the checked range is inside the device allocation; the source is the caller's contract.
+        check("side memcpy h2d", unsafe {
+            ffi::strata_hip_memcpy_h2d(
+                dst.ptr.cast::<u8>().add(offset).cast(),
+                src_addr as *const std::os::raw::c_void,
+                len,
+                side.stream,
+            )
+        })
     }
 }
 

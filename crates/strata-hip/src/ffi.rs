@@ -127,6 +127,11 @@ unsafe extern "C" {
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_stream_sync(stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_event_create(out: *mut *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_event_destroy(ev: *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_event_record(ev: *mut c_void, stream: HipStream) -> c_int;
+    pub(crate) fn strata_hip_stream_wait_event(stream: HipStream, ev: *mut c_void) -> c_int;
+    pub(crate) fn strata_hip_event_sync(ev: *mut c_void) -> c_int;
     pub(crate) fn strata_hip_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     pub(crate) fn strata_hip_host_alloc(
         p: *mut *mut c_void,

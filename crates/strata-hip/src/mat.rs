@@ -1341,6 +1341,93 @@ impl Mat {
             .preload(hip, &mut host, &t.dev, ids)
     }
 
+    /// The host-cached experts of this matrix as (expert, pinned address, pinned chunk), in address order, and the slot
+    /// stride (S19-R121); empty for a matrix without a host cache.
+    pub(crate) fn host_resident(&self) -> (Vec<(usize, usize, usize)>, usize) {
+        let (Some(cache), Some(t)) = (&self.host_cache, &self.table) else {
+            return (Vec::new(), 0);
+        };
+        // the lock order of `ensure_host`: the table map, then the cache
+        let host = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let c = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (c.resident(&host), c.slot_bytes())
+    }
+
+    /// The bytes one expert of this matrix takes (its slot holds this many, then padding).
+    pub(crate) fn expert_bytes(&self) -> usize {
+        self.per_expert
+    }
+
+    /// The bytes of a pointer table with the current map, except that each expert in `staged` (expert, device address)
+    /// that the map still has in host memory points at its staged copy instead (S19-R121; device-resident experts keep
+    /// their slot). `None` for a matrix without a table.
+    pub(crate) fn staged_table_bytes(&self, staged: &[(usize, usize)]) -> Option<Vec<u8>> {
+        let t = self.table.as_ref()?;
+        let mut entries = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for &(e, addr) in staged {
+            if let Some(x) = entries.get_mut(e)
+                && x.1
+            {
+                *x = (addr, false);
+            }
+        }
+        Some(table_bytes(&entries))
+    }
+
+    /// [`Self::matvec_grouped`] with another pointer table (`table`, from [`Self::staged_table_bytes`]; device or pinned host
+    /// memory).
+    ///
+    /// # Errors
+    /// As [`Self::matvec_grouped`]; [`HipError::Invalid`] when the matrix has no table or `table` is shorter than its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_grouped_with(
+        &self,
+        hip: &Hip,
+        x_q81: &Buffer,
+        x_div: usize,
+        y: &Buffer,
+        tiles: (&Buffer, &Buffer, &Buffer),
+        max_tiles: usize,
+        table: &Buffer,
+    ) -> Result<(), HipError> {
+        let own = self
+            .table
+            .as_ref()
+            .ok_or_else(|| HipError::Invalid("a staged table for a matrix without one".into()))?;
+        if table.bytes < own.dev.bytes {
+            return Err(HipError::Invalid(format!(
+                "staged table of {} bytes for a {}-byte table",
+                table.bytes, own.dev.bytes
+            )));
+        }
+        hip.mmvq_grouped(
+            self.kind,
+            &self.buf,
+            self.per_expert,
+            x_q81,
+            x_div,
+            y,
+            (self.cols, self.rows),
+            tiles,
+            max_tiles,
+            Some(table),
+        )
+    }
+
+    /// The bytes of this matrix's device pointer table (0 without one).
+    pub(crate) fn table_len(&self) -> usize {
+        self.table.as_ref().map_or(0, |t| t.dev.bytes)
+    }
+
     /// Queues the file reads of the experts in `ids` that [`Self::ensure_host`] would stage (see `HostExpertCache::hint`).
     pub(crate) fn hint_host(&self, ids: &[usize]) {
         let (Some(cache), Some(t)) = (&self.host_cache, &self.table) else {
@@ -1926,7 +2013,7 @@ impl Mat {
         ntok: usize,
         broadcast: bool,
     ) -> Result<(), HipError> {
-        // 2048 is the largest chunk any model asks for (`STRATA_HIP_CHUNK_ROWS` clamps there; `qwen4exp` takes 2048 by default)
+        // at least 2048 (`qwen4exp`'s default chunk); `STRATA_HIP_CHUNK_ROWS` may ask for up to 4096
         let limit = CHUNK_ROWS.max(hip.chunk_rows()).max(2048);
         if ntok == 0 || ntok > limit {
             return Err(HipError::Invalid(format!(

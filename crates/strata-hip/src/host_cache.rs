@@ -289,6 +289,27 @@ impl HostExpertCache {
         Ok(())
     }
 
+    /// The experts whose bytes are in a pinned slot now and whose table entry points there, as (expert, slot address,
+    /// pinned chunk), in address order (S19-R121 stages them as runs: neighbouring slots of one chunk are one copy).
+    /// `host` is the matrix's table map, locked by the caller.
+    pub(crate) fn resident(&self, host: &[(usize, bool)]) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for (ci, ch) in self.chunks.iter().enumerate() {
+            for slot in ch.first..ch.first + ch.slots {
+                let (Some(&addr), Some(&Some(e))) =
+                    (self.slot_addr.get(slot), self.slot_expert.get(slot))
+                else {
+                    continue;
+                };
+                if addr != 0 && host.get(e) == Some(&(addr, true)) {
+                    out.push((e, addr, ci));
+                }
+            }
+        }
+        out.sort_unstable_by_key(|&(_, addr, _)| addr);
+        out
+    }
+
     fn touch(&mut self, slot: usize) {
         self.clock = self.clock.saturating_add(1);
         self.last[slot] = self.clock;

@@ -46,7 +46,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_HIP_CHUNK_ROWS",
         default: "unset: 256 token rows per batched prompt chunk (16 without the fast matvec or rocBLAS)",
-        doc: "Token rows per batched launch of the HIP prompt path (32 to 2048). A bigger chunk dequantises each weight once per more tokens but needs bigger chunk buffers; 256, 512 and 1024 prefilled equally fast on Ternary Bonsai 2.5 27B (ADR 0045).",
+        doc: "Token rows per batched launch of the HIP prompt path (32 to 4096). A bigger chunk dequantises each weight once per more tokens but needs bigger chunk buffers; 256, 512 and 1024 prefilled equally fast on Ternary Bonsai 2.5 27B (ADR 0045). On Qwen4-35B-A3B (default 2048) 4096 halves the host-expert reads of an 8k prompt: 8k prefill +7-10% at the same expert cache, ~1.3 GB more VRAM (ADR 0051).",
     },
     EnvVar {
         name: "STRATA_GPU_FLASH_ATTN",
@@ -322,6 +322,11 @@ pub static REGISTRY: &[EnvVar] = &[
         name: "STRATA_ATTN_GRP",
         default: "8",
         doc: "The most heads of one KV group a prompt-row attention block serves over an int8 KV cache (S19-R120): 8, 4 or 2 (the largest that divides the group), 1 for the one-head kernel. Same output bits either way; 8k prefill on Qwen4-35B-A3B 943 -> 1,104 tok/s (ADR 0051). `STRATA_ATTN_WIDE=0` also keeps one head.",
+    },
+    EnvVar {
+        name: "STRATA_PREFILL_STAGE_MIB",
+        default: "0 (off)",
+        doc: "Device scratch in MiB of the HIP `qwen4exp` prompt-chunk expert staging (S19-R121): while one layer of a chunk of at least 256 rows runs, the next layer's host-cached experts are copied into the scratch on a second stream, so the grouped expert launches read device memory instead of pulling them across PCIe. Same output bits either way. 768 holds a layer's host experts at the 8,192 MiB expert cache: 8k prefill pass 6.15 -> 5.79 s at 2,048-row chunks, a wash at 4,096-row chunks; off by default for its VRAM (ADR 0051).",
     },
     EnvVar {
         name: "STRATA_ANY_ORDER",
