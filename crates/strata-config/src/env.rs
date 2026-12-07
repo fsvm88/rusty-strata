@@ -96,7 +96,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_HIP_SCORES_MIB",
         default: "unset: 128",
-        doc: "Memory budget in MiB for the attention partials scratch of a Ternary Bonsai prompt chunk on HIP: it bounds how many rows a prompt chunk may have (at most 256). The partials of a prompt chunk are one record per 2048 cells, so the default keeps 256-row chunks up to 256k cells (ADR 0045).",
+        doc: "Memory budget in MiB for the attention partials scratch of a Ternary Bonsai prompt chunk on HIP: it bounds how many rows a prompt chunk may have (at most 256). The partials of a prompt chunk are one record per 2048 cells, so the default keeps 256-row chunks up to 256k cells (ADR 0045). On a qwen4exp prompt chunk it bounds the rows of one attention launch instead: the scores scratch of a dense attention sub-block, and separately the selection scratch (block scores, cell lists, attention partials) of a QSA sub-block (ADR 0051).",
     },
     EnvVar {
         name: "STRATA_MMQ128_WINDOWS",

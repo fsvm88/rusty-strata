@@ -2602,16 +2602,15 @@ struct Chunk4 {
     /// of chunk buffers). Declared after `qfull`; a view never frees.
     att: std::mem::ManuallyDrop<Buffer>,
     scores: Buffer,
-    /// Query rows one attention launch may carry (the scores scratch holds this many rows), and its staging buffers.
+    /// Query rows one attention launch may carry (the scores scratch holds this many rows); a sub-block reads its query,
+    /// gate and indexer rows and writes its output rows in place, as views of the chunk's row buffers.
     acap: usize,
-    sub_q: Buffer,
-    sub_g: Buffer,
-    sub_o: Buffer,
-    /// The batched QSA rows: query rows of the indexer (whole chunk and one sub-block), block scores and ranks, the cell lists and
-    /// the attention scratch of one sub-block of `acap` rows. `q_width` is the widest selection, `q_stride` the blocks per row.
+    /// The batched QSA rows: query rows of the indexer, block scores and ranks, the cell lists and the attention scratch of
+    /// one sub-block of `qcap` rows. `q_width` is the widest selection, `q_stride` the blocks per row. A QSA row's scratch is
+    /// its selection wide (`q_width` cells a head), not the context, so `qcap` is its own bound, not `acap`.
+    qcap: usize,
     idx_q: Buffer,
     idx_qn: Buffer,
-    sub_iq: Buffer,
     q_sc: Buffer,
     q_rank: Buffer,
     q_cells: Buffer,
@@ -2736,6 +2735,15 @@ impl Chunk4 {
             }
             _ => (0, 0, 0),
         };
+        // the QSA sub-block: as many rows as the same budget holds of the per-row selection scratch (scores and ranks of
+        // `q_stride` blocks, `q_width` cells, `q_width` scores a head); 108 rows a launch at a 16k context became ~700,
+        // ~+2% 8k prefill on Qwen4-35B-A3B (fewer launches, fuller grids)
+        let q_row = (2 * q_stride + q_width * (1 + s.n_head)) * 4;
+        let qcap = ((budget_mib << 20) / q_row.max(1)).clamp(1, rows);
+        let qcap = match hip.attn_rows_cap() {
+            0 => qcap,
+            n => qcap.min(n),
+        };
         let f = |n: usize| f32_buffer(hip, n * cap);
         // the per-token-embedding buffers are only read by a model that has PLE; the others keep one value each
         let fp = |n: usize| if has_ple { f(n) } else { f32_buffer(hip, 1) };
@@ -2766,16 +2774,13 @@ impl Chunk4 {
             att,
             scores: f32_buffer(hip, acap * s.n_head * (s.context + acap))?,
             acap,
-            sub_q: f32_buffer(hip, acap * s.qdim / 2)?,
-            sub_g: f32_buffer(hip, acap * s.qdim / 2)?,
-            sub_o: f32_buffer(hip, acap * s.qdim / 2)?,
             idx_q: f32_buffer(hip, q_hd.max(1) * cap)?,
             idx_qn: f32_buffer(hip, q_hd.max(1) * cap)?,
-            sub_iq: f32_buffer(hip, q_hd.max(1) * acap)?,
-            q_sc: f32_buffer(hip, q_stride.max(1) * acap)?,
-            q_rank: f32_buffer(hip, q_stride.max(1) * acap)?,
-            q_cells: f32_buffer(hip, q_width.max(1) * acap)?,
-            q_att: f32_buffer(hip, q_width.max(1) * s.n_head * acap)?,
+            qcap,
+            q_sc: f32_buffer(hip, q_stride.max(1) * qcap)?,
+            q_rank: f32_buffer(hip, q_stride.max(1) * qcap)?,
+            q_cells: f32_buffer(hip, q_width.max(1) * qcap)?,
+            q_att: f32_buffer(hip, q_width.max(1) * s.n_head * qcap)?,
             q_width,
             q_stride,
             q_hd,
@@ -3742,10 +3747,15 @@ impl HipQwen4<'_> {
                             )?;
                             let mut r0 = 0;
                             while r0 < n {
-                                let rn = (n - r0).min(c.acap);
-                                hip.copy_range(&c.idx_qn, r0 * c.q_hd, &c.sub_iq, rn * c.q_hd)?;
+                                let rn = (n - r0).min(c.qcap);
+                                // the sub-block's rows of the chunk buffers, read and written in place
+                                let sub_iq =
+                                    crate::chunk::view(&c.idx_qn, r0 * c.q_hd, rn * c.q_hd);
+                                let sub_q = crate::chunk::view(&c.q, r0 * qd, rn * qd);
+                                let sub_g = crate::chunk::view(&c.gate_a, r0 * qd, rn * qd);
+                                let sub_o = crate::chunk::view(&c.att, r0 * qd, rn * qd);
                                 hip.indexer_scores_rows(
-                                    &c.sub_iq,
+                                    &sub_iq,
                                     &idx.pooled,
                                     (n_cells + r0, ratio, rn),
                                     (heads, dim),
@@ -3759,19 +3769,16 @@ impl HipQwen4<'_> {
                                     (n_cells + r0, ratio, width, rn),
                                     c.q_stride,
                                 )?;
-                                hip.copy_range(&c.q, r0 * qd, &c.sub_q, rn * qd)?;
-                                hip.copy_range(&c.gate_a, r0 * qd, &c.sub_g, rn * qd)?;
                                 hip.attention_cell_rows(
-                                    (&c.sub_q, &cache.k, &cache.v),
-                                    Some(&c.sub_g),
+                                    (&sub_q, &cache.k, &cache.v),
+                                    Some(&sub_g),
                                     &c.q_cells,
                                     width,
                                     (hp.n_head, hp.n_head_kv, hp.head_dim),
                                     &c.q_att,
-                                    &c.sub_o,
+                                    &sub_o,
                                     rn,
                                 )?;
-                                hip.copy_at(&c.sub_o, &c.att, r0 * qd, rn * qd)?;
                                 self.qsa_calls += rn;
                                 r0 += rn;
                             }
@@ -3858,23 +3865,24 @@ impl HipQwen4<'_> {
                             let mut r0 = 0;
                             while r0 < n {
                                 let rn = (n - r0).min(c.acap);
-                                hip.copy_range(&c.q, r0 * qd, &c.sub_q, rn * qd)?;
-                                hip.copy_range(&c.gate_a, r0 * qd, &c.sub_g, rn * qd)?;
+                                // the sub-block's rows of the chunk buffers, read and written in place
+                                let sub_q = crate::chunk::view(&c.q, r0 * qd, rn * qd);
+                                let sub_g = crate::chunk::view(&c.gate_a, r0 * qd, rn * qd);
+                                let sub_o = crate::chunk::view(&c.att, r0 * qd, rn * qd);
                                 hip.attention_rows_gated(
-                                    &c.sub_q,
+                                    &sub_q,
                                     &cache.k,
                                     &cache.v,
-                                    &c.sub_g,
+                                    &sub_g,
                                     pos0 + r0 + 1,
                                     hp.n_head,
                                     hp.n_head_kv,
                                     hp.head_dim,
                                     &c.scores,
                                     pos0 + n,
-                                    &c.sub_o,
+                                    &sub_o,
                                     rn,
                                 )?;
-                                hip.copy_at(&c.sub_o, &c.att, r0 * qd, rn * qd)?;
                                 r0 += rn;
                             }
                         }

@@ -359,3 +359,46 @@ fn the_device_selection_gives_the_host_selection_logits_past_the_2051_cell_budge
     drop(set);
     let _ = std::fs::remove_file(&p);
 }
+
+/// A prompt prefilled in chunks past the budget, with the attention rows of each chunk capped at `cap` (0: no cap), then
+/// four tokens one at a time: their logits, and the QSA selections the prefill made.
+fn chunked(set: &GgufSet, cap: usize, tokens: &[u32], prompt: usize) -> (Vec<Vec<f32>>, usize) {
+    let hip = Hip::open().expect("hip");
+    hip.set_attn_rows_cap(cap);
+    let mask = plan_layers(set, 2064, u64::MAX / 2).expect("plan");
+    let mut model = HipQwen4::load_split(hip, set, 2064, &mask).expect("hip qwen4");
+    model.prefill(&tokens[..prompt]).expect("prefill");
+    let calls = model.debug_qsa_calls();
+    let logits = tokens[prompt..]
+        .iter()
+        .map(|&t| model.forward(t).expect("forward"))
+        .collect();
+    (logits, calls)
+}
+
+// covers S11-R013
+#[test]
+fn a_qsa_chunk_in_attention_sub_blocks_equals_the_uncapped_chunk_bit_for_bit() {
+    if !hip_or_skip() {
+        return;
+    }
+    // width 2051: a 2,060-token prompt's last chunks select; a cap of 7 rows runs each chunk's selected rows in
+    // sub-blocks that read their query, gate and indexer rows and write their output rows in place
+    let c = cfg(2048);
+    let p = write_model(&c, "subblock");
+    let set = GgufSet::open(&p).unwrap();
+    let tokens: Vec<u32> = (0..2064u32).map(|i| (i * 37 + 11) % 90).collect();
+    let (whole, calls) = chunked(&set, 0, &tokens, 2060);
+    let (capped, calls_capped) = chunked(&set, 7, &tokens, 2060);
+    assert!(calls > 0, "the prefill selected past the budget");
+    assert_eq!(calls, calls_capped);
+    let diff = whole
+        .iter()
+        .zip(&capped)
+        .flat_map(|(a, b)| a.iter().zip(b))
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(diff, 0, "sub-blocked QSA attention gives the same logits");
+    drop(set);
+    let _ = std::fs::remove_file(&p);
+}
