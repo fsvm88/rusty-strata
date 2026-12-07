@@ -1306,6 +1306,9 @@ __device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], co
                 acc[j][l] = fmaf(a[at], b[at], acc[j][l]);
             }
         }
+        // keep the scheduler from hoisting the next chunk's shared-memory loads above this one: all 128 operands live in
+        // registers at once otherwise and the kernel spills
+        __builtin_amdgcn_sched_barrier(0);
     }
     float r[8];
     #pragma unroll
