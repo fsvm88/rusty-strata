@@ -96,7 +96,9 @@ fn the_pair_table_and_tiles_equal_the_host_reference() {
 
 /// Timing probe, not a check (`--ignored --nocapture`): the grouped Q5_K gate and Q6_K down launches of one 2,048-row chunk
 /// at the Qwen4-35B-A3B expert shapes (2,048 x 512 and 512 x 2,048, 256 experts all resident, 8 used), 10 launches each,
-/// with a fold of the outputs (the same fold whatever the tile size, as every pair's value is).
+/// with a fold of the outputs (the same fold whatever the tile size, as every pair's value is). `PROBE_TOKENS` sets the
+/// chunk height; `PROBE_SKEW=1` routes half the pairs to 44 hot experts (the measured skew: the top 17% of the experts take
+/// about half the selections), more partial tiles than an even routing.
 #[test]
 #[ignore = "timing probe"]
 fn probe_grouped_matrix_core_time() {
@@ -104,10 +106,23 @@ fn probe_grouped_matrix_core_time() {
     use strata_gguf::GgmlType;
     use strata_hip::{f32_buffer, f32_buffer_of};
     let Some(hip) = hip_or_skip() else { return };
-    let (e, ff, ne, tokens, used) = (2048usize, 512usize, 256usize, 2048usize, 8usize);
+    let tokens = std::env::var("PROBE_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048usize);
+    let skew = std::env::var("PROBE_SKEW").is_ok_and(|v| v == "1");
+    let (e, ff, ne, used) = (2048usize, 512usize, 256usize, 8usize);
     let n_pairs = tokens * used;
     let mut rng = Rng(0x7e57_9a1d);
-    let ids: Vec<i32> = (0..n_pairs).map(|_| rng.below(ne) as i32).collect();
+    let ids: Vec<i32> = (0..n_pairs)
+        .map(|_| {
+            if skew && rng.below(2) == 0 {
+                rng.below(44) as i32
+            } else {
+                rng.below(ne) as i32
+            }
+        })
+        .collect();
     let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
     let dev_ids = hip.buffer(&bytes).expect("ids");
     let max_tiles = Hip::group_max_tiles(n_pairs, ne);
@@ -142,8 +157,12 @@ fn probe_grouped_matrix_core_time() {
             )
             .expect("grouped");
         };
-        launch();
-        hip.sync().expect("sync");
+        // a second of launches first: a short run otherwise times the card before its clocks ramp up (1.7x slower)
+        let warm = std::time::Instant::now();
+        while warm.elapsed().as_secs_f64() < 1.0 {
+            launch();
+            hip.sync().expect("sync");
+        }
         let t0 = std::time::Instant::now();
         for _ in 0..10 {
             launch();
@@ -155,8 +174,9 @@ fn probe_grouped_matrix_core_time() {
             .iter()
             .fold(0u64, |a, v| a.rotate_left(5) ^ u64::from(v.to_bits()));
         eprintln!(
-            "{} {cols}x{rows}: {ms:.3} ms a launch; output fold {h:016x}",
-            kind.name()
+            "{} {cols}x{rows}, {tokens} tokens{}: {ms:.3} ms a launch; output fold {h:016x}",
+            kind.name(),
+            if skew { ", skewed" } else { "" }
         );
     }
 }
