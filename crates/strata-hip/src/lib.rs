@@ -6448,6 +6448,9 @@ mod hc_up_tests;
 mod gemm_share_tests;
 
 #[cfg(test)]
+mod expf_tests;
+
+#[cfg(test)]
 mod mmq_tests;
 
 #[cfg(test)]

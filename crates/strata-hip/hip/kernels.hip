@@ -573,7 +573,9 @@ __device__ float dot_f32_order_cells(const float* a, int stride, const float* b,
 // NaN) falls back to the device's `expf`. The scalings by 32 are exact powers of two.
 __device__ const unsigned long long exp2f_table[32] = {0x3ff0000000000000ull, 0x3fefd9b0d3158574ull, 0x3fefb5586cf9890full, 0x3fef9301d0125b51ull, 0x3fef72b83c7d517bull, 0x3fef54873168b9aaull, 0x3fef387a6e756238ull, 0x3fef1e9df51fdee1ull, 0x3fef06fe0a31b715ull, 0x3feef1a7373aa9cbull, 0x3feedea64c123422ull, 0x3feece086061892dull, 0x3feebfdad5362a27ull, 0x3feeb42b569d4f82ull, 0x3feeab07dd485429ull, 0x3feea47eb03a5585ull, 0x3feea09e667f3bcdull, 0x3fee9f75e8ec5f74ull, 0x3feea11473eb0187ull, 0x3feea589994cce13ull, 0x3feeace5422aa0dbull, 0x3feeb737b0cdc5e5ull, 0x3feec49182a3f090ull, 0x3feed503b23e255dull, 0x3feee89f995ad3adull, 0x3feeff76f2fb5e47ull, 0x3fef199bdd85529cull, 0x3fef3720dcef9069ull, 0x3fef5818dcfba487ull, 0x3fef7c97337b9b5full, 0x3fefa4afa2a490daull, 0x3fefd0765b6e4540ull};
 
-__device__ float expf_libm(float x) {
+// The double-precision evaluation: `expf_libm`'s fallback, and the reference S19-R128's check compares it with. Inlined into
+// its callers, as the function was before S19-R128.
+__device__ float expf_libm_dp(float x) {
     if (!(fabsf(x) < 88.0f)) {
         return expf(x);
     }
@@ -596,6 +598,137 @@ __device__ float expf_libm(float x) {
     y = zz * r2 + y;
     y *= s;
     return float(y);
+}
+
+// 2^(j/32) for j = 0..31, each the double `expf_libm_dp` scales by split into two floats (hi, lo): hi + lo is the double to
+// within 2^-49 of it.
+__constant__ unsigned int exp2ff_table[64] = {
+0x3f800000u, 0x00000000u,
+0x3f82cd87u, 0xb34ea7a9u,
+0x3f85aac3u, 0x334f9891u,
+0x3f88980fu, 0xb37eda4bu,
+0x3f8b95c2u, 0xb260aba1u,
+0x3f8ea43au, 0xb3697465u,
+0x3f91c3d3u, 0x33675624u,
+0x3f94f4f0u, 0xb32e0212u,
+0x3f9837f0u, 0x33231b71u,
+0x3f9b8d3au, 0xb30c5563u,
+0x3f9ef532u, 0x33412342u,
+0x3fa27043u, 0x30c3125au,
+0x3fa5fed7u, 0xb32c9d5eu,
+0x3fa9a15bu, 0xb3162b08u,
+0x3fad583fu, 0xb22deaf6u,
+0x3fb123f6u, 0xb37c5aa8u,
+0x3fb504f3u, 0x32cfe77au,
+0x3fb8fbafu, 0x330ec5f7u,
+0x3fbd08a4u, 0xb3414fe8u,
+0x3fc12c4du, 0xb2d6663eu,
+0x3fc5672au, 0x320aa837u,
+0x3fc9b9beu, 0xb37323a2u,
+0x3fce248cu, 0x3228fc24u,
+0x3fd2a81eu, 0xb35c1daau,
+0x3fd744fdu, 0xb2d4a58au,
+0x3fdbfbb8u, 0xb3504a1cu,
+0x3fe0ccdfu, 0xb21eab59u,
+0x3fe5b907u, 0xb2441be6u,
+0x3feac0c7u, 0xb24116deu,
+0x3fefe4bau, 0xb348464au,
+0x3ff5257du, 0x32292436u,
+0x3ffa83b3u, 0xb2923758u};
+
+// s + e == a + b exactly (Knuth's two-sum).
+__device__ __forceinline__ void two_sum_f(float a, float b, float& s, float& e) {
+    s = fadd(a, b);
+    const float bb = fadd(s, -a);
+    e = fadd(fadd(a, -fadd(s, -bb)), fadd(b, -bb));
+}
+
+// p + e == a * b exactly.
+__device__ __forceinline__ void two_prod_f(float a, float b, float& p, float& e) {
+    p = fmul(a, b);
+    e = fmaf(a, b, -p);
+}
+
+// S19-R128: `expf_libm_dp`'s formula in float-float arithmetic. The double path costs ~14 FP64 operations, and consumer
+// RDNA runs FP64 at 1/32 of the FP32 rate (the prompt path's stream sum spent 0.8 of a 1.3 ms launch on it). This takes
+// the same reduction (k = round(x * 32/ln2), the same constant split exactly into three floats), the same table entry and
+// the same polynomial, and carries the value to within ~2^-43 of the formula. The double path's own value is within
+// ~2^-46 of it (its product z rounds to 2^-41 absolute, then ~2^-53 a step), so when the float-float value lies more than
+// 2^-40 (relative) from every float rounding boundary both round to the same float. It writes that float to `y` and
+// returns true; otherwise (|r| within 2^-20 of 1/2, where the two reductions may pick different k; a value that near a
+// boundary; together about one input in 2^15 where activations live; x outside (-86.5, 88), whose results may be subnormal
+// or overflow) it returns false and the caller takes the double path.
+__device__ __forceinline__ bool expf_libm_fast(float x, float& y) {
+    if (!(x > -86.5f && x < 88.0f)) {
+        return false;
+    }
+    // z = x * 32/ln2 = p1 + e1 + p2 + e2 + p3, the first four exact
+    float p1, e1, p2, e2;
+    two_prod_f(x, __uint_as_float(0x4238aa3bu), p1, e1);
+    two_prod_f(x, __uint_as_float(0x35257060u), p2, e2);
+    const float p3 = fmul(x, __uint_as_float(0xa8800000u));
+    const float k1 = rintf(p1);
+    const float d = fadd(p1, -k1);  // exact: k1 is within 1/2 of p1
+    float qh, ql, rh, t;
+    two_sum_f(p2, e1, qh, ql);
+    two_sum_f(d, qh, rh, t);
+    const float rl = fadd(fadd(t, ql), fadd(e2, p3));
+    int k = int(k1);
+    // the small terms may carry r past 1/2: move to the nearer integer (rh -+ 1 is exact there)
+    if (rh > 0.5f) {
+        rh = fadd(rh, -1.0f);
+        k += 1;
+    } else if (rh < -0.5f) {
+        rh = fadd(rh, 1.0f);
+        k -= 1;
+    }
+    if (fabsf(rh) > 0.5f - 0x1p-20f) {
+        return false;
+    }
+    // 1 + c2 r + c1 r^2 + c0 r^3 with r = rh + rl
+    float a, ae;
+    two_prod_f(__uint_as_float(0x3cb17218u), rh, a, ae);
+    const float alo = fadd(ae, fadd(fmul(__uint_as_float(0x3cb17218u), rl), fmul(__uint_as_float(0xae73ad2au), rh)));
+    float q, qe;
+    two_prod_f(rh, rh, q, qe);
+    const float qlo = fadd(qe, fmul(fadd(rh, rh), rl));
+    float b, be;
+    two_prod_f(__uint_as_float(0x3975fe73u), q, b, be);
+    const float blo = fadd(be, fadd(fmul(__uint_as_float(0x3975fe73u), qlo), fmul(__uint_as_float(0xacf053b1u), q)));
+    const float g = fmul(fmul(__uint_as_float(0x35e357c2u), q), rh);
+    float u, ue;
+    two_sum_f(a, b, u, ue);
+    const float lo = fadd(fadd(alo, blo), fadd(g, ue));
+    const float sh = fadd(1.0f, u);
+    const float sl = fadd(fadd(u, -fadd(sh, -1.0f)), lo);  // |u| < 1: the fast two-sum's remainder, plus the rest
+    // times 2^(j/32), then f + rem == the product's leading terms exactly
+    const int j = k & 31;
+    const float th = __uint_as_float(exp2ff_table[2 * j]);
+    const float tl = __uint_as_float(exp2ff_table[2 * j + 1]);
+    float yh, ye;
+    two_prod_f(sh, th, yh, ye);
+    const float ylo = fadd(ye, fadd(fmul(sh, tl), fmul(sl, th)));
+    const float f = fadd(yh, ylo);
+    const float rem = fadd(ylo, -fadd(f, -yh));
+    // f is in (0.98, 2.03): the rounding boundary above it is half its ulp, 2^(exponent - 24), away, and so is the one
+    // below unless f is a power of two (e^0 = 1 among them), whose ulp below is half as wide
+    const unsigned fb = __float_as_uint(f);
+    const float half = __uint_as_float((fb & 0x7f800000u) - (24u << 23));
+    const float limit = ((fb & 0x007fffffu) == 0u && rem < 0.0f) ? fmul(half, 0.5f) : half;
+    if (!(fadd(fabsf(rem), fmul(f, 0x1p-40f)) < limit)) {
+        return false;
+    }
+    // times 2^(k >> 5): k >> 5 is in [-125, 126] here and f > 0.98, so the scale and the result are normal floats and the
+    // product is exact
+    y = fmul(f, __uint_as_float(unsigned((k >> 5) + 127) << 23));
+    return true;
+}
+
+// The host C library's `expf` as `expf_libm_dp` computes it, bit for bit (S19-R128's exhaustive check), at FP32 speed on
+// all but a few inputs.
+__device__ __forceinline__ float expf_libm(float x) {
+    float y;
+    return expf_libm_fast(x, y) ? y : expf_libm_dp(x);
 }
 
 // The host C library's `logf` (glibc 2.28+ `e_logf.c`: a 16-entry table of 1/c and log(c), a degree-3 polynomial in double, one
@@ -8816,6 +8949,35 @@ int strata_hip_hc_sum_inject(const float* xn, const float* gate, int e, int h, f
     const int sum_blocks = (e + 255) / 256;
     k_hc_sum_inject<<<sum_blocks + n_out, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         xn, gate, e, h, out, reinterpret_cast<const uint4*>(w), y_inj, e * h, n_out);
+    return int(hipGetLastError());
+}
+
+// S19-R128's check: `expf_libm` against `expf_libm_dp` on the `count` float bit patterns lo, lo + stride, lo + 2 stride, ...
+// (wrapping at 2^32). out[0] counts the inputs whose results differ (as bits; two NaNs are equal), out[1] keeps the
+// smallest such pattern, out[2] counts the inputs the fast path hands to the double path. `sigmoid_libm` and `silu_libm`
+// wrap `expf_libm` in correctly rounded single operations, so they follow.
+__global__ void k_expf_check(unsigned lo, unsigned stride, unsigned long long count, unsigned long long* out) {
+    const unsigned long long step = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    for (unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += step) {
+        const unsigned b = lo + unsigned(i) * stride;
+        const float x = __uint_as_float(b);
+        const float a = expf_libm(x);
+        const float r = expf_libm_dp(x);
+        float y;
+        const bool fast = expf_libm_fast(x, y);
+        if (__float_as_uint(a) != __float_as_uint(r) && !(a != a && r != r)) {
+            atomicAdd(&out[0], 1ull);
+            atomicMin(&out[1], (unsigned long long) b);
+        }
+        if (!fast) {
+            atomicAdd(&out[2], 1ull);
+        }
+    }
+}
+
+int strata_hip_expf_check(unsigned lo, unsigned stride, unsigned long long count, unsigned long long* out, void* stream) {
+    STRATA_REQUIRE(out != nullptr, val::kNull);
+    k_expf_check<<<4096, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(lo, stride, count, out);
     return int(hipGetLastError());
 }
 

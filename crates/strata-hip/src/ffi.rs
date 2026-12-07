@@ -1126,6 +1126,15 @@ unsafe extern "C" {
         n_out: c_int,
         stream: HipStream,
     ) -> c_int;
+    /// S19-R128's exhaustive check (`expf_tests`); test-only.
+    #[cfg(test)]
+    pub(crate) fn strata_hip_expf_check(
+        lo: u32,
+        stride: u32,
+        count: u64,
+        out: *mut u64,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_hc_sum_rows(
         xn: *const f32,
         gate: *const f32,
