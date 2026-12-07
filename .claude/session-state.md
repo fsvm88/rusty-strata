@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## (later, 3): decode target 60 met (~62 tok/s at 8k, paired), CI exit 0 at 9044557e (423 s); parity NOT met
+- Added since the entry below: any-order launches (`hipExtAnyOrderLaunch` via `launch_pdl`/`launch_ordered`, `Hip::any_order`, `STRATA_ANY_ORDER=0` opts out) for attention k/v, delta-net gate + beta/alpha, shared expert pair + gate scalar, routed gate/up pair: +1.6 to +2.6 paired, hashes unchanged. Reference measured **90.6 tok/s on Vulkan** the same hour (research note), so parity is far; decode gaps left: ~1,396 launches x 3.7 us, ~1.2 ms/token of host-wait gaps, hyper-connection mix (5 tiny launches x2/layer), `k_pub_words3`/router fusion, silu_scale epilogue.
+- Hazard rule for any-order: only second and later members of an independent group, inputs produced before the first member's barrier; never a matvec that quantises inside itself.
+- Quality gates (qc/fresh) were NOT re-run: every change this session is bit-identical (greedy hashes on a short and a 3,340-token prompt), but the gate is the user's usual evidence.
+
 ## (later, 2): decode 50.7 -> ~56 tok/s, three bit-identical commits, CI exit 0 (428 s)
 - Committed: fused routed SwiGLU+Q8_K quantise (`69e2619f`, +0.6), 1,024-thread int8 decode attention with staged V rows (`a2c073a4`, +2.5; `STRATA_ATTN_WIDE=0` opts out), QSA rank kernel 59 -> 8 us (`0b2973a0`, +2). Details and rejected variants (unroll, tiled K): research note, last sections. Target 60 NOT met; reference 78.6.
 - Next: router+pub fusion, hc/quantise fusions, attention K/softmax, more per-layer launch removal. Measure with fresh-server paired arms (scratchpad `arm.sh`, gone after reboot); trace variance is 60-93 us for the same kernel, so never trust one trace.
