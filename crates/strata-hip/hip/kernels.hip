@@ -2168,9 +2168,10 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
     }
     __syncthreads();
 
-    // 1. scores: one (cell, head) pair per thread, neighbouring threads on the same key row
+    // 1. scores: one (cell, head pair) per thread on the staged path, one (cell, head) otherwise; neighbouring threads on
+    // the same key row
     if constexpr (QLDS) {
-        // the heads' queries staged in the (still unused) V tile, rows padded so the 8 heads of a wave sit in distinct
+        // the heads' queries staged in the (still unused) V tile, rows padded so the heads a wave reads sit in distinct
         // banks; each key row read in 16-byte loads. Per (cell, head) the terms, the per-accumulator fma order, the tree and
         // the tail are `dot_f32_order_batched`'s, so every score is the same bits
         constexpr int QS = 260;
@@ -2182,64 +2183,75 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
         }
         __syncthreads();
         const int npd = hd & ~31;
-        for (int w = t; w < n_pos * HPB; w += 1024) {
-            const int p = w / HPB;
-            const int hh = w - p * HPB;
+        // two heads a thread (S19-R129): a key row's dequantised values are the same for every head, so each 32-value step
+        // dequantises once and feeds both heads' accumulators; each head keeps its own accumulators in the same order
+        constexpr int PAIRS = HPB / 2;
+        for (int w = t; w < n_pos * PAIRS; w += 1024) {
+            const int p = w / PAIRS;
+            const int hh = 2 * (w - p * PAIRS);
             const size_t krow_i = size_t(tcell[p]) * size_t(nkv) + size_t(kvh);
             const float ksc = kscale[krow_i];
             const signed char* kr = reinterpret_cast<const signed char*>(kc) + krow_i * size_t(hd);
-            const float* qh = qs + hh * QS;
-            float acc[4][8];
+            float acc[2][4][8];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int g = 0; g < 2; ++g) {
                 #pragma unroll
-                for (int l = 0; l < 8; ++l) {
-                    acc[j][l] = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        acc[g][j][l] = 0.0f;
+                    }
                 }
             }
             for (int i = 0; i < npd; i += 32) {
                 const int4 k0 = *reinterpret_cast<const int4*>(kr + i);
                 const int4 k1 = *reinterpret_cast<const int4*>(kr + i + 16);
                 const int kw[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
-                float a[32], wq[32];
+                float a[32];
                 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         a[4 * m + b] = fmul(float(static_cast<signed char>((kw[m] >> (8 * b)) & 0xff)), ksc);
                     }
-                    const float4 qv = *reinterpret_cast<const float4*>(qh + i + 4 * m);
-                    wq[4 * m] = qv.x;
-                    wq[4 * m + 1] = qv.y;
-                    wq[4 * m + 2] = qv.z;
-                    wq[4 * m + 3] = qv.w;
                 }
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int g = 0; g < 2; ++g) {
+                    const float* qh = qs + (hh + g) * QS;
                     #pragma unroll
-                    for (int l = 0; l < 8; ++l) {
-                        acc[j][l] = fmaf(a[j * 8 + l], wq[j * 8 + l], acc[j][l]);
+                    for (int m = 0; m < 8; ++m) {
+                        const float4 qv = *reinterpret_cast<const float4*>(qh + i + 4 * m);
+                        const float wq[4] = {qv.x, qv.y, qv.z, qv.w};
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const int e = 4 * m + b;
+                            acc[g][e / 8][e % 8] = fmaf(a[e], wq[b], acc[g][e / 8][e % 8]);
+                        }
                     }
                 }
             }
-            float r[8];
             #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                r[l] = fadd(fadd(acc[0][l], acc[2][l]), fadd(acc[1][l], acc[3][l]));
-            }
-            float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
-            int i = npd;
-            while (i + 8 <= hd) {
-                for (int j = 0; j < 8; ++j) {
-                    sumf = fadd(sumf, fmul(fmul(float(kr[i + j]), ksc), qh[i + j]));
+            for (int g = 0; g < 2; ++g) {
+                const float* qh = qs + (hh + g) * QS;
+                float r[8];
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    r[l] = fadd(fadd(acc[g][0][l], acc[g][2][l]), fadd(acc[g][1][l], acc[g][3][l]));
                 }
-                i += 8;
+                float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+                int i = npd;
+                while (i + 8 <= hd) {
+                    for (int j = 0; j < 8; ++j) {
+                        sumf = fadd(sumf, fmul(fmul(float(kr[i + j]), ksc), qh[i + j]));
+                    }
+                    i += 8;
+                }
+                while (i < hd) {
+                    sumf = fmaf(fmul(float(kr[i]), ksc), qh[i], sumf);
+                    ++i;
+                }
+                sc0[size_t(hh + g) * size_t(score_stride) + size_t(p)] = fmul(sumf, scale);
             }
-            while (i < hd) {
-                sumf = fmaf(fmul(float(kr[i]), ksc), qh[i], sumf);
-                ++i;
-            }
-            sc0[size_t(hh) * size_t(score_stride) + size_t(p)] = fmul(sumf, scale);
         }
     } else {
         for (int w = t; w < n_pos * HPB; w += 1024) {

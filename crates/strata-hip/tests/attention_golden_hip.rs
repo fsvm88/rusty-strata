@@ -187,6 +187,7 @@ fn windowed(hip: &Hip, rng: &mut Rng, shape: (usize, usize, usize), n: usize, r:
     hip.download(&out, r * nh * hd * 4).expect("download")
 }
 
+// covers S19-R129 (the two-heads-a-thread score phase keeps every hash)
 #[test]
 fn the_decode_and_chunk_attention_kernels_match_the_golden_hashes() {
     let Some(hip) = hip_or_skip() else { return };
