@@ -8795,26 +8795,28 @@ int strata_hip_indexer_scores(const float* qn, const float* pooled, int n_blocks
 // scores by lower block index). The scores are never NaN (every term is max(dot, 0)), so this is a total order and the
 // ranks are a permutation of 0 .. n_blocks-1. One thread per block; the scores go through a 256-entry LDS tile.
 __global__ void k_qsa_rank(const float* scores, int n_blocks, int* rank) {
-    __shared__ float tile[256];
-    const int b = blockIdx.x * 256 + threadIdx.x;
+    // 64 blocks per workgroup, four threads each: thread (b, q) counts the comparison range `q` (a quarter of the blocks,
+    // read with wave-uniform loads) and the four partial counts are added through shared memory. The counts are integers,
+    // so the split and the order do not change a rank.
+    __shared__ int part[4][64];
+    const int lane = threadIdx.x & 63;
+    const int q = threadIdx.x >> 6;
+    const int b = blockIdx.x * 64 + lane;
     const bool live = b < n_blocks;
     const float sb = live ? scores[b] : 0.0f;
+    const int chunk = (n_blocks + 3) / 4;
+    const int c0 = q * chunk;
+    const int c1 = min(n_blocks, c0 + chunk);
     int r = 0;
-    for (int base = 0; base < n_blocks; base += 256) {
-        const int c = base + int(threadIdx.x);
-        tile[threadIdx.x] = c < n_blocks ? scores[c] : 0.0f;
-        __syncthreads();
-        if (live) {
-            const int m = min(256, n_blocks - base);
-            for (int j = 0; j < m; ++j) {
-                const float sc = tile[j];
-                r += (sc > sb || (sc == sb && base + j < b)) ? 1 : 0;
-            }
-        }
-        __syncthreads();
+    #pragma unroll 8
+    for (int c = c0; c < c1; ++c) {
+        const float sc = scores[c];
+        r += (sc > sb || (sc == sb && c < b)) ? 1 : 0;
     }
-    if (live) {
-        rank[b] = r;
+    part[q][lane] = r;
+    __syncthreads();
+    if (q == 0 && live) {
+        rank[b] = part[0][lane] + part[1][lane] + part[2][lane] + part[3][lane];
     }
 }
 
@@ -9000,7 +9002,7 @@ int strata_hip_qsa_select_rows(const float* scores, int* rank, int* cells, int c
 int strata_hip_qsa_rank(const float* scores, int n_blocks, int* rank, void* stream) {
     STRATA_REQUIRE(scores != nullptr && rank != nullptr, val::kNull);
     STRATA_REQUIRE(val::non_negative(n_blocks), val::kNonNegative);
-    k_qsa_rank<<<(n_blocks + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(scores, n_blocks, rank);
+    k_qsa_rank<<<(n_blocks + 63) / 64, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(scores, n_blocks, rank);
     return int(hipGetLastError());
 }
 
