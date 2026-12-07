@@ -20,3 +20,6 @@ A micro-benchmark of the current Q6_K wave kernel against an aligned-load kernel
 
 ## Alternatives
 Persistent per-layer kernels (much larger, unestimated); stop at ~65.
+
+## Correction after reading the launch shapes (same day)
+Decode-trace grids (`prof7`): the Q6_K wave kernel runs as 8 experts x 2,048 rows (K=512, nb=2; 65,536 threads = 512 workgroups x 4 rows, y=8) at 20.3 us and 8 experts x 512 rows (K=2,048) at 19.7 us; each launch reads ~6.9 MB (0.86 MB per expert), which is ~10.8 us at 640 GB/s. Adding the ~5 us fixed ramp/tail every small kernel carries (see the class table in the research note) the floor is ~16 us, so the headroom is **~4 us per launch x 56 = ~0.2 ms/token (~+1.5%)**, and about the same for the Q5_K pair kernel: **the estimate above (~+7%) was too high; realistic value ~+2-3% for a two-layout change across the expert upload path. Not worth building on its own; status: proposed, deprioritised.**
