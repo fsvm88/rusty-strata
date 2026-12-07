@@ -944,6 +944,7 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // the spare block of `small_grid` (whole block, before any barrier)
     const int blocks_per_row = n_in / 32;
     float tmp[ROWS] = {};
     for (int kbx = tid / (Qi / 2); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -1988,6 +1989,15 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 #define STRATA_WAVE_MMVQ(...)
 #endif
 
+// Grids of exactly 512 or 1024 blocks run ~12 us slower than the grid one block larger on this GPU (measured on gfx1201:
+// 512 rows x 2048 inputs 16.5 us against 4.1 us at 528 rows; same for 1024), whatever the bytes. A spare block that exits at
+// once removes the penalty and changes no result. STRATA_SMALL_GRID_PAD=0 restores the exact grid.
+static const bool g_small_pad = [] {
+    const char* v = std::getenv("STRATA_SMALL_GRID_PAD");
+    return v == nullptr || v[0] != '0';
+}();
+static unsigned small_grid(unsigned blocks) { return g_small_pad && (blocks == 512 || blocks == 1024) ? blocks + 1 : blocks; }
+
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
                 int n_in, int n_out, int ncols, void* stream) {
@@ -2009,9 +2019,9 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        launch_ordered(native_small_mmvq_kernel<Weight, Qi, true>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out);
+        launch_ordered(native_small_mmvq_kernel<Weight, Qi, true>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in, n_out);
     } else {
-        launch_ordered(native_small_mmvq_kernel<Weight, Qi, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out);
+        launch_ordered(native_small_mmvq_kernel<Weight, Qi, false>, dim3(small_grid(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out);
     }
     launch_check();
 }

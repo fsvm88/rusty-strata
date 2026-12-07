@@ -309,6 +309,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "1 runs the device expert split (ADR 0053 step 1c) beside the host's CPU/device pick on every one-token Qwen4 layer and fails the request if they differ. A diagnostic: it synchronises every layer, so decode is slower. Read at model load.",
     },
     EnvVar {
+        name: "STRATA_SMALL_GRID_PAD",
+        default: "on: 512- and 1024-block native small mmvq grids get one spare block",
+        doc: "0 launches the native one-token small-matrix mmvq with its exact grid. On gfx1201 a grid of exactly 512 or 1024 blocks runs ~12 us slower than one block more (measured 16.5 vs 3.7 us for a 512 x 2048 Q8_0 matrix); the spare block returns at once and no result changes. Read once per process by the HIP library.",
+    },
+    EnvVar {
         name: "STRATA_ATTN_WIDE",
         default: "on",
         doc: "0 runs the one-token decode attention over an int8 KV cache (at most 2,304 cells, e.g. a QSA selection) with the 256-thread block and the global-memory V loop instead of the 1,024-thread block with the V rows staged in shared memory (four threads per output dimension, one per accumulator group). Same output bits either way; `k_attention` 157.6 -> 60.7 us per layer at a 5k prompt (ADR 0051).",
