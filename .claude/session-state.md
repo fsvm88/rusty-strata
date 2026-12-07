@@ -1,6 +1,6 @@
 # Session state (resume log)
 
-## levers exhausted at ~65 tok/s, CI exit 0 at 4425a81c (405 s), parity NOT met
+## levers exhausted at ~65 tok/s, CI exit 0 at 94061d67 (422 s; includes the early CPU-pool spawn), parity NOT met
 - Done this stretch (all in `ai-docs/research/qwen4-35b-a3b.md` and ADRs 0054/0055): generalised 512-block grid pad (`9cb1c433`, +~3 tok/s, hashes unchanged); reference measured same minute on HIP **81.9** and Vulkan **105.1** tok/s (ours ~65; the 90.6 target was a Vulkan figure, HIP parity is ~82); union kernel-busy 13.6 ms vs the reference's 10.1 ms (HIP) / ~11 ms token: parity needs kernel time removed (~3.5 ms), not launch gaps.
 - Tried and reverted (noise or worse): pad on pair/bf16/q6k launches, relaxed `k_pub_words3` stores, combine+norm register residual, Q6_K block-loop unroll, expert cache 7,168 MiB, `STRATA_CPU_EXPERTS` 1/2/4/5 (3 stays best).
 - Ceilings measured, nothing built: software PDL (ADR 0054, ~+2-3%: helps only small grids), K-quant repack (ADR 0055, ~+2-3%), segmented graph (ADR 0052, ~+8%, blocked by the per-layer host handshake), persistent kernel with grid barrier (1.1 vs 3.3 us/phase, ~+15% at best, a decode-path rewrite; 512x256 co-residency hang found). These overlap (all remove launch gaps): best combined case ~75 tok/s, below HIP parity 82.
