@@ -40,6 +40,35 @@ struct Inner {
     q: Option<Buffer>,
     /// The partial-sum planes of the split-K form for few tokens ([`Hip::mmq_rows`]).
     part: Option<Buffer>,
+    /// The activation matrix a [`Hip::gemm_share_input`] scope converts once.
+    share: Option<Share>,
+    /// fp16 conversions of a GEMM input so far (S19-R127's test counts them).
+    converts: u64,
+}
+
+/// The input a [`Hip::gemm_share_input`] scope names: its address and f32 count, and whether the input scratch `x` holds
+/// its fp16 copy now.
+struct Share {
+    addr: usize,
+    vals: usize,
+    ready: bool,
+}
+
+/// The scope of [`Hip::gemm_share_input`]: the sharing ends when it drops.
+#[must_use = "the sharing ends when the guard drops"]
+pub(crate) struct GemmShare<'a> {
+    hip: &'a Hip,
+}
+
+impl Drop for GemmShare<'_> {
+    fn drop(&mut self) {
+        self.hip
+            .gemm
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .share = None;
+    }
 }
 
 impl Inner {
@@ -301,8 +330,38 @@ impl Hip {
         g.handle != usize::MAX
     }
 
+    /// Until the returned guard drops, the fp16 GEMMs ([`Self::gemm_f16`]) whose input is `x` with `vals` f32 values convert
+    /// it to fp16 once (S19-R127): the first such call makes the copy in the GEMM's input scratch and the next ones read
+    /// it. A GEMM on any other input takes that scratch, so the next call on `x` converts it again. The results are the
+    /// unshared calls' bit for bit (the same fp16 bits go into the same GEMM). The caller must not write `x` while the
+    /// guard lives; the stream orders everything else. One scope at a time: a new one replaces the last, and either
+    /// guard's drop ends the sharing.
+    pub(crate) fn gemm_share_input(&self, x: &Buffer, vals: usize) -> GemmShare<'_> {
+        self.gemm
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .share = Some(Share {
+            addr: x.ptr as usize,
+            vals,
+            ready: false,
+        });
+        GemmShare { hip: self }
+    }
+
+    /// fp16 conversions of GEMM inputs made so far.
+    #[cfg(test)]
+    pub(crate) fn gemm_input_converts(&self) -> u64 {
+        self.gemm
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .converts
+    }
+
     /// `y[t * n_out + r] = sum_k W[r][k] * x[t * n_in + k]` for `ntok` rows, through the fp16 GEMM: `weights` holds
-    /// `n_out` rows of `n_in` values of `kind` (from byte `w_off`), `x` and `y` are f32.
+    /// `n_out` rows of `n_in` values of `kind` (from byte `w_off`), `x` and `y` are f32. Inside a
+    /// [`Self::gemm_share_input`] scope on `x` the fp16 copy of `x` is made once.
     ///
     /// # Errors
     /// [`HipError::Unsupported`] for a kind or size the path does not take or without rocBLAS; [`HipError::Hip`] on a
@@ -367,7 +426,18 @@ impl Hip {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Inner::ensure(&mut g.w, self, total * 2)?;
-            Inner::ensure(&mut g.x, self, ntok * n_in * 2)?;
+            // S19-R127: inside a sharing scope on this input the scratch may already hold its fp16 copy; a GEMM on any
+            // other input is about to overwrite (or regrow) the scratch, so the copy is gone
+            let shared = g
+                .share
+                .as_ref()
+                .is_some_and(|s| s.addr == x.ptr as usize && s.vals == x_vals);
+            let fits = g.x.as_ref().is_some_and(|b| b.bytes >= x_vals * 2);
+            let reuse = shared && fits && g.share.as_ref().is_some_and(|s| s.ready);
+            if let Some(s) = g.share.as_mut() {
+                s.ready &= shared;
+            }
+            Inner::ensure(&mut g.x, self, x_vals * 2)?;
             let (wb, xb) = (g.w.as_ref().expect("made"), g.x.as_ref().expect("made"));
             let check = |what: &str, code: i32| {
                 if code == 0 {
@@ -388,10 +458,12 @@ impl Hip {
                         self.stream,
                     ),
                 )?;
-                check(
-                    "f32 to f16",
-                    ffi::strata_hip_f32_to_f16(x.ptr.cast(), xb.ptr, ntok * n_in, self.stream),
-                )?;
+                if !reuse {
+                    check(
+                        "f32 to f16",
+                        ffi::strata_hip_f32_to_f16(x.ptr.cast(), xb.ptr, x_vals, self.stream),
+                    )?;
+                }
                 // row-major Y (ntok x n_out) = X (ntok x n_in) * W^T: column-major, C (n_out x ntok) = op(A) * B with
                 // A = W as a column-major n_in x n_out matrix, transposed
                 check(
@@ -406,6 +478,13 @@ impl Hip {
                         y.ptr,
                     ),
                 )?;
+            }
+            if !reuse {
+                g.converts += 1;
+                if let Some(s) = g.share.as_mut().filter(|_| shared) {
+                    // the scratch holds this input's fp16 copy until a GEMM on another input
+                    s.ready = true;
+                }
             }
             Ok(())
         }

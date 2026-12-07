@@ -1905,6 +1905,8 @@ fn shared_expert(
             moe.sh_up.matvec_pre_q81(hip, q81, up)?;
         }
     } else {
+        // gate and up read one fp16 copy of the rows (S19-R127)
+        let _share = hip.gemm_share_input(hc_cur, n * e);
         moe.sh_gate.matvec_rows(hip, None, hc_cur, a8, gate, n)?;
         moe.sh_up.matvec_rows(hip, None, hc_cur, a8, up, n)?;
     }
@@ -3253,6 +3255,10 @@ fn hc_mix_rows(
     let mut up_done = false;
     let mut sum_done = false;
     let mut wrote81 = false;
+    // a prompt chunk: the inject projection reads the same `xn` as the down matvec, so it runs right after it and the two
+    // GEMMs take one fp16 copy of `xn` (S19-R127). Nothing between them writes `xn`, `b` or `hc_inject`.
+    let early_inject = if n > 1 { hc.inject.as_ref() } else { None };
+    let share = early_inject.map(|_| hip.gemm_share_input(&c.xn, n * s.hc * s.e));
     if hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input() {
         // the scaled silu of the rank vector rides on the down matvec's write
         hc.down
@@ -3300,6 +3306,10 @@ fn hc_mix_rows(
         hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
         hc_lo_silu(hip, hc, c, s, n)?;
     }
+    if let Some(inj) = early_inject {
+        inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
+    }
+    drop(share);
     if !up_done {
         hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
     }
@@ -3325,12 +3335,15 @@ fn hc_mix_rows(
             if !wrote81 {
                 hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
             }
-            if down_q81 && inj.fast_q81_ok() && inj.cols() == s.hc * s.e {
-                // the Q8_1 row of `xn` the combine+norm launch wrote
-                inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject)?;
-            } else {
-                // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
-                inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
+            // a prompt chunk made it right after the down matvec
+            if early_inject.is_none() {
+                if down_q81 && inj.fast_q81_ok() && inj.cols() == s.hc * s.e {
+                    // the Q8_1 row of `xn` the combine+norm launch wrote
+                    inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject)?;
+                } else {
+                    // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
+                    inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
+                }
             }
         }
         None => {
@@ -3726,6 +3739,8 @@ impl HipQwen4<'_> {
                             a.v.matvec_pre_q81(hip, &c.q81x, &c.vraw)
                         })?;
                     } else {
+                        // q, k and v read one fp16 copy of the rows (S19-R127)
+                        let _share = hip.gemm_share_input(&c.hc_cur, n * s.e);
                         a.q.matvec_rows(hip, None, &c.hc_cur, a8, &c.qfull, n)?;
                         a.k.matvec_rows(hip, None, &c.hc_cur, a8, &c.kraw, n)?;
                         a.v.matvec_rows(hip, None, &c.hc_cur, a8, &c.vraw, n)?;
@@ -4015,6 +4030,9 @@ impl HipQwen4<'_> {
                 }
                 Mixer4::Linear(l) => {
                     let shared81 = n == 1 && share_q81(&[&l.qkv, &l.gate], s.e);
+                    // a prompt chunk: qkv, gate, beta and alpha read one fp16 copy of the rows (S19-R127), until the
+                    // guard drops after them
+                    let share = (n > 1).then(|| hip.gemm_share_input(&c.hc_cur, n * s.e));
                     if shared81 {
                         // both read `hc_cur`: one Q8_1 quantisation for the pair (the stream sum made it when it could)
                         if !q81_ready {
@@ -4056,6 +4074,7 @@ impl HipQwen4<'_> {
                         l.alpha
                             .matvec_rows(hip, None, &c.hc_cur, a8, &c.alpha_raw, n)?;
                     }
+                    drop(share);
                     let nv = hp.n_v;
                     let State4::Linear(st) = self.states[il].as_ref().expect("linear state") else {
                         return Err(HipError::Invalid("linear state kind".into()));
