@@ -80,19 +80,6 @@ fn the_fused_up_sum_inject_equals_the_separate_launches() {
                 to_f(&hip.download(&o_ref, e * 4).unwrap()),
                 to_f(&hip.download(&o_f, e * 4).unwrap()),
             );
-            let nbad = a
-                .iter()
-                .zip(&b)
-                .filter(|(p, q)| p.to_bits() != q.to_bits())
-                .count();
-            let maxrel = a
-                .iter()
-                .zip(&b)
-                .map(|(p, q)| ((p - q) / p.abs().max(1e-6)).abs())
-                .fold(0f32, f32::max);
-            eprintln!(
-                "e {e} rank {rank} round {round}: stream sum {nbad} of {e} differ, max rel {maxrel:e}"
-            );
             assert_eq!(a, b, "e {e} rank {rank} round {round}: the stream sum");
             assert_eq!(
                 hip.download(&y_ref, 16).unwrap(),
