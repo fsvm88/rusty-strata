@@ -9687,6 +9687,40 @@ int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* 
     return int(hipGetLastError());
 }
 
+// ADR 0053 step 1: the host's CPU/device expert split rule (`cpu_pool::pick`) on the device. One thread (a layer routes at
+// most 16 experts). `out` words: [0] keep count, [1] cpu count, then five lists of `used` words each: keep ids, cpu ids,
+// keep weights (f32 bits), cpu weights (f32 bits), cpu slots. The CPU takes up to `k` host-resident slots, highest slot
+// first, listed in slot order; the device keeps the other slots in slot order.
+__global__ void k_expert_split(const int* ids, const float* wts, const unsigned char* host_bits, int k, int used, int* out) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int take[16];
+    for (int s = 0; s < used; ++s) take[s] = 0;
+    int left = k;
+    for (int s = used - 1; s >= 0 && left > 0; --s) {
+        if (host_bits[ids[s]] != 0) { take[s] = 1; --left; }
+    }
+    int kn = 0, cn = 0;
+    int* keep_id = out + 2;
+    int* cpu_id = out + 2 + used;
+    int* keep_w = out + 2 + 2 * used;
+    int* cpu_w = out + 2 + 3 * used;
+    int* cpu_slot = out + 2 + 4 * used;
+    for (int s = 0; s < used; ++s) {
+        const int wb = __float_as_int(wts[s]);
+        if (take[s]) { cpu_id[cn] = ids[s]; cpu_w[cn] = wb; cpu_slot[cn] = s; ++cn; }
+        else { keep_id[kn] = ids[s]; keep_w[kn] = wb; ++kn; }
+    }
+    out[0] = kn;
+    out[1] = cn;
+}
+
+int strata_hip_expert_split(const int* ids, const float* wts, const unsigned char* host_bits, int k, int used, int* out, void* stream) {
+    STRATA_REQUIRE(ids != nullptr && wts != nullptr && host_bits != nullptr && out != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(used) && used <= 16 && k >= 0, val::kPositive);
+    k_expert_split<<<1, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(ids, wts, host_bits, k, used, out);
+    return int(hipGetLastError());
+}
+
 int strata_hip_silu_mul_quantize_q8_k(float* gate, const float* up, float* d, int8_t* qs, int n, void* stream) {
     STRATA_REQUIRE(gate != nullptr && up != nullptr && d != nullptr && qs != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n) && n % 256 == 0, val::kAlignment);

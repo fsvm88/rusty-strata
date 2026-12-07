@@ -5242,7 +5242,48 @@ impl Hip {
         })
     }
 
-    /// Exact K-quant/IQ matvec over an already Q8_K-quantised activation (Q2_K..Q6_K, IQ2_XXS, IQ3_XXS).
+    /// The CPU/device expert split of one routed layer on the device (ADR 0053 step 1; the host rule is
+    /// `cpu_pool::pick`): the CPU takes up to `k` of the `used` slots whose expert has a nonzero byte in `host_bits`, from
+    /// the highest slot down. `out` receives `2 + 5 * used` i32 words: keep count, cpu count, then keep ids, cpu ids, keep
+    /// weights (f32 bits), cpu weights (f32 bits) and cpu slots, `used` words each. Not used by the decode path yet.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for `used` outside 1..=16 or buffers too small.
+    pub fn expert_split(
+        &self,
+        ids: &Buffer,
+        wts: &Buffer,
+        host_bits: &Buffer,
+        k: usize,
+        used: usize,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        if used == 0
+            || used > 16
+            || ids.bytes() < used * 4
+            || wts.bytes() < used * 4
+            || out.bytes() < (2 + 5 * used) * 4
+            || host_bits.bytes() == 0
+        {
+            return Err(HipError::Invalid(format!(
+                "expert_split(used {used}): needs 1..=16 slots and buffers that hold them"
+            )));
+        }
+        // SAFETY: the checks above prove the id/weight/out buffers hold what the kernel reads and writes; the kernel only
+        // indexes `host_bits` with the ids, which the caller guarantees are below the table length.
+        check("expert_split", unsafe {
+            ffi::strata_hip_expert_split(
+                ids.ptr.cast(),
+                wts.ptr.cast(),
+                host_bits.ptr.cast(),
+                k as i32,
+                used as i32,
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
     ///
     /// # Errors
     /// [`HipError::Invalid`] for another kind.
@@ -6078,6 +6119,20 @@ impl Hip {
 /// As [`Hip::alloc`].
 pub fn f32_buffer(hip: &Hip, n: usize) -> Result<Buffer, HipError> {
     hip.alloc(n * 4)
+}
+
+/// Uploads i32 values into a fresh buffer.
+///
+/// # Errors
+/// As [`Hip::alloc`] or [`Hip::upload`].
+pub fn i32_buffer_of(hip: &Hip, data: &[i32]) -> Result<Buffer, HipError> {
+    let b = hip.alloc(data.len() * 4)?;
+    let mut bytes = Vec::with_capacity(data.len() * 4);
+    for v in data {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    hip.upload(&b, &bytes)?;
+    Ok(b)
 }
 
 /// Uploads f32 values into a fresh buffer.
