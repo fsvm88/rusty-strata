@@ -368,6 +368,8 @@ pub struct Hip {
     hc_q8_0: std::sync::atomic::AtomicBool,
     /// A cap on the query rows one prompt-attention launch carries (0: the scores scratch decides); tests use it to force sub-blocks.
     attn_rows_cap: std::sync::atomic::AtomicUsize,
+    /// Whether a prompt chunk's one-phase buffers share one allocation ([`Self::set_chunk_arena`], S19-R124).
+    chunk_arena: std::sync::atomic::AtomicBool,
     /// Requests open on this handle ([`Self::begin_request`]); a swap pass is refused while any is (ADR 0021 D7).
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test switch (ADR 0021 stage 4): the swap copy that fails once, counted from the arming (0 is off).
@@ -544,6 +546,9 @@ impl Hip {
             alloc_failure: std::sync::Mutex::new(None),
             // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
             attn_rows_cap: std::sync::atomic::AtomicUsize::new(0),
+            chunk_arena: std::sync::atomic::AtomicBool::new(
+                !std::env::var("STRATA_CHUNK_ARENA").is_ok_and(|v| v.trim() == "0"),
+            ),
             hc_q8_0: std::sync::atomic::AtomicBool::new(
                 std::env::var_os("STRATA_HC_Q8_0").is_none_or(|v| v != "0"),
             ),
@@ -813,6 +818,18 @@ impl Hip {
     pub(crate) fn attn_rows_cap(&self) -> usize {
         self.attn_rows_cap
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the models loaded from now on carve the prompt-chunk buffers that only one phase of a layer uses from one
+    /// shared allocation (S19-R124; on unless `STRATA_CHUNK_ARENA=0`). Off allocates each buffer on its own: same output
+    /// bits, more device memory.
+    pub fn set_chunk_arena(&self, on: bool) {
+        self.chunk_arena
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn chunk_arena(&self) -> bool {
+        self.chunk_arena.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Requantises the BF16 hyper-connection down/up matrices of the models loaded from now on to Q8_0 (the default,

@@ -2569,29 +2569,29 @@ struct Chunk4 {
     cap: usize,
     /// Whether the grouped expert launch serves chunks above one token (the table-less or pointer-table experts).
     grouped: bool,
-    x: Buffer,
+    x: View,
     res: Buffer,
-    xn: Buffer,
-    hc_gate: Buffer,
-    hc_lo: Buffer,
+    xn: View,
+    hc_gate: View,
+    hc_lo: View,
     hc_cur: Buffer,
     hc_inject: Buffer,
     block: Buffer,
     ffn: Buffer,
-    tmp: Buffer,
-    gate: Buffer,
-    up: Buffer,
+    tmp: View,
+    gate: View,
+    up: View,
     /// The q projection rows (query and gate interleaved per head), read once by `split_qgate_rows`; its first half then
     /// holds `att`.
-    qfull: Buffer,
-    q: Buffer,
-    gate_a: Buffer,
-    kraw: Buffer,
-    vraw: Buffer,
-    k: Buffer,
+    qfull: View,
+    q: View,
+    gate_a: View,
+    kraw: View,
+    vraw: View,
+    k: View,
     /// The attention output rows: a view of `qfull`'s memory, dead once the split has run (`qdim / 2` floats a row less
-    /// of chunk buffers). Declared after `qfull`; a view never frees.
-    att: std::mem::ManuallyDrop<Buffer>,
+    /// of chunk buffers). A view never frees.
+    att: View,
     scores: Buffer,
     /// Query rows one attention launch may carry (the scores scratch holds this many rows); a sub-block reads its query,
     /// gate and indexer rows and writes its output rows in place, as views of the chunk's row buffers.
@@ -2600,8 +2600,8 @@ struct Chunk4 {
     /// one sub-block of `qcap` rows. `q_width` is the widest selection, `q_stride` the blocks per row. A QSA row's scratch is
     /// its selection wide (`q_width` cells a head), not the context, so `qcap` is its own bound, not `acap`.
     qcap: usize,
-    idx_q: Buffer,
-    idx_qn: Buffer,
+    idx_q: View,
+    idx_qn: View,
     q_sc: Buffer,
     q_rank: Buffer,
     q_cells: Buffer,
@@ -2609,36 +2609,36 @@ struct Chunk4 {
     q_width: usize,
     q_stride: usize,
     q_hd: usize,
-    qkv: Buffer,
-    z: Buffer,
-    beta_raw: Buffer,
-    alpha_raw: Buffer,
-    beta: Buffer,
-    g: Buffer,
-    conv_out: Buffer,
-    delta: Buffer,
-    normed: Buffer,
-    logits: Buffer,
+    qkv: View,
+    z: View,
+    beta_raw: View,
+    alpha_raw: View,
+    beta: View,
+    g: View,
+    conv_out: View,
+    delta: View,
+    normed: View,
+    logits: View,
     /// The head's vocab-row output for a verify window (up to [`MAX_VERIFY_ROWS`] rows); the router's `logits` is
     /// `s.experts` wide and cannot hold it.
     head_logits: Buffer,
-    probs: Buffer,
+    probs: View,
     ids: Buffer,
     wts: Buffer,
     scalar: Buffer,
     /// One token's routed experts as rows (`used` rows of the expert width, and of the model width for the outputs).
-    pgate: Buffer,
-    pup: Buffer,
-    pout: Buffer,
-    ple_x: Buffer,
+    pgate: View,
+    pup: View,
+    pout: View,
+    ple_x: View,
     /// The PLE key rows, then the query norm, then the conv output: each is dead before the next is written (one
     /// `hc * e` buffer a row instead of three).
-    ple_kqc: Buffer,
-    ple_value: Buffer,
-    ple_gated: Buffer,
-    ple_norm: Buffer,
-    ple_gates: Buffer,
-    idx_k: Buffer,
+    ple_kqc: View,
+    ple_value: View,
+    ple_gated: View,
+    ple_norm: View,
+    ple_gates: View,
+    idx_k: View,
     /// Q8_0 scratch: `a` for the `e`-wide layer input (kept across the expert loop), `b` for every other width, and
     /// `c` for the hyper-connection rank so the mix can keep `xn`'s quantisation for its inject after `hc_lo`'s.
     q8a_d: Buffer,
@@ -2678,6 +2678,51 @@ struct Chunk4 {
     /// The Q8_1 row of the normalised streams (one decode token), written by the combine+norm launch.
     q81xn: Buffer,
     q81a: Buffer,
+    /// S19-R124: the allocation the one-phase buffers above (the `View` fields) are carved from, or, with
+    /// [`Hip::set_chunk_arena`] off, none and `_owned` holds one allocation per buffer. Never read: the views are raw
+    /// addresses into these, which only have to live as long as the chunk.
+    _arena: Option<Buffer>,
+    _owned: Vec<Buffer>,
+}
+
+/// A chunk buffer carved from `Chunk4::_arena` or from one of `Chunk4::_owned`: it never frees.
+type View = std::mem::ManuallyDrop<Buffer>;
+
+/// Carves one phase's buffers (S19-R124): every phase starts at the arena's beginning, its buffers one after the other
+/// (`per_row * cap` floats each); without an arena each buffer is its own allocation, pushed to `owned`.
+struct Carve<'a> {
+    hip: &'a Hip,
+    cap: usize,
+    base: Option<&'a Buffer>,
+    owned: &'a mut Vec<Buffer>,
+}
+
+impl Carve<'_> {
+    /// The phase's buffers, `widths[i]` floats a row each; a width of 0 (a buffer the model never reads) is one float.
+    fn phase<const N: usize>(&mut self, widths: [usize; N]) -> Result<[View; N], HipError> {
+        let mut at = 0usize;
+        let mut out = Vec::with_capacity(N);
+        for w in widths {
+            let n = (w * self.cap).max(1);
+            out.push(match self.base {
+                // a width-0 buffer is never read: its one float sits at the arena's start, inside it whatever the phase
+                Some(a) if w == 0 => crate::chunk::view(a, 0, n),
+                Some(a) => {
+                    let v = crate::chunk::view(a, at, n);
+                    at += w * self.cap;
+                    v
+                }
+                None => {
+                    let b = f32_buffer(self.hip, n)?;
+                    let v = crate::chunk::view(&b, 0, n);
+                    self.owned.push(b);
+                    v
+                }
+            });
+        }
+        out.try_into()
+            .map_err(|_| HipError::Invalid("chunk phase carve: wrong buffer count".into()))
+    }
 }
 
 impl Chunk4 {
@@ -2736,37 +2781,109 @@ impl Chunk4 {
             n => qcap.min(n),
         };
         let f = |n: usize| f32_buffer(hip, n * cap);
-        // the per-token-embedding buffers are only read by a model that has PLE; the others keep one value each
-        let fp = |n: usize| if has_ple { f(n) } else { f32_buffer(hip, 1) };
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
-        let qfull = f(s.qdim)?;
+        // S19-R124: the buffers only one phase of a layer reads and writes, per phase in carve order (floats a row); the
+        // per-token-embedding buffers are only read by a model that has PLE (one float each otherwise)
+        let ple_w = |n: usize| if has_ple { n } else { 0 };
+        let w_mix = [s.e, s.hc * s.e, s.hc * s.e, s.rank];
+        let w_ple = [
+            ple_w(s.e),
+            ple_w(s.hc * s.e),
+            ple_w(s.e),
+            ple_w(s.hc * s.e),
+            ple_w(s.hc * s.e),
+            ple_w(s.hc),
+        ];
+        let w_attn = [
+            s.qdim,
+            s.qdim / 2,
+            s.qdim / 2,
+            s.kvdim,
+            s.kvdim,
+            s.kvdim,
+            q_hd.max(1),
+            q_hd.max(1),
+            s.index_dim.max(1),
+        ];
+        let w_gdn = [
+            s.conv_dim, s.vdim, s.n_v, s.n_v, s.n_v, s.n_v, s.conv_dim, s.vdim, s.vdim,
+        ];
+        let w_moe = [
+            s.experts,
+            s.experts,
+            s.ff * s.used,
+            s.ff * s.used,
+            s.e * s.used,
+            s.ff,
+            s.ff,
+            s.e,
+        ];
+        let width = [
+            w_mix.iter().sum::<usize>(),
+            w_ple.iter().sum(),
+            w_attn.iter().sum(),
+            w_gdn.iter().sum(),
+            w_moe.iter().sum(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(1)
+        .max(1);
+        let arena = if hip.chunk_arena() {
+            Some(f(width)?)
+        } else {
+            None
+        };
+        let mut owned = Vec::new();
+        let mut cv = Carve {
+            hip,
+            cap,
+            base: arena.as_ref(),
+            owned: &mut owned,
+        };
+        // the embedding rows are dead once the streams are filled, before the first mix writes `xn`
+        let [x, xn, hc_gate, hc_lo] = cv.phase(w_mix)?;
+        let [ple_x, ple_kqc, ple_value, ple_gated, ple_norm, ple_gates] = cv.phase(w_ple)?;
+        let [qfull, q, gate_a, kraw, vraw, k, idx_q, idx_qn, idx_k] = cv.phase(w_attn)?;
+        let [
+            qkv,
+            z,
+            beta_raw,
+            alpha_raw,
+            beta,
+            g,
+            conv_out,
+            delta,
+            normed,
+        ] = cv.phase(w_gdn)?;
+        let [logits, probs, pgate, pup, pout, gate, up, tmp] = cv.phase(w_moe)?;
         let att = crate::chunk::view(&qfull, 0, s.qdim / 2 * cap);
         let r = Self {
             cap,
             grouped,
-            x: f(s.e)?,
+            x,
             res: f(s.hc * s.e)?,
-            xn: f(s.hc * s.e)?,
-            hc_gate: f(s.hc * s.e)?,
-            hc_lo: f(s.rank)?,
+            xn,
+            hc_gate,
+            hc_lo,
             hc_cur: f(s.e)?,
             hc_inject: f(s.hc)?,
             block: f(s.e)?,
             ffn: f(s.e)?,
-            tmp: f(s.e)?,
-            gate: f(s.ff)?,
-            up: f(s.ff)?,
+            tmp,
+            gate,
+            up,
             qfull,
-            q: f(s.qdim / 2)?,
-            gate_a: f(s.qdim / 2)?,
-            kraw: f(s.kvdim)?,
-            vraw: f(s.kvdim)?,
-            k: f(s.kvdim)?,
+            q,
+            gate_a,
+            kraw,
+            vraw,
+            k,
             att,
             scores: f32_buffer(hip, acap * s.n_head * (s.context + acap))?,
             acap,
-            idx_q: f32_buffer(hip, q_hd.max(1) * cap)?,
-            idx_qn: f32_buffer(hip, q_hd.max(1) * cap)?,
+            idx_q,
+            idx_qn,
             qcap,
             q_sc: f32_buffer(hip, q_stride.max(1) * qcap)?,
             q_rank: f32_buffer(hip, q_stride.max(1) * qcap)?,
@@ -2775,31 +2892,31 @@ impl Chunk4 {
             q_width,
             q_stride,
             q_hd,
-            qkv: f(s.conv_dim)?,
-            z: f(s.vdim)?,
-            beta_raw: f(s.n_v)?,
-            alpha_raw: f(s.n_v)?,
-            beta: f(s.n_v)?,
-            g: f(s.n_v)?,
-            conv_out: f(s.conv_dim)?,
-            delta: f(s.vdim)?,
-            normed: f(s.vdim)?,
-            logits: f(s.experts)?,
+            qkv,
+            z,
+            beta_raw,
+            alpha_raw,
+            beta,
+            g,
+            conv_out,
+            delta,
+            normed,
+            logits,
             head_logits: f32_buffer(hip, s.vocab * MAX_VERIFY_ROWS)?,
-            probs: f(s.experts)?,
+            probs,
             ids: hip.alloc(s.used * 4 * cap)?,
             wts: hip.alloc(s.used * 4 * cap)?,
             scalar: f(1)?,
-            pgate: f32_buffer(hip, s.ff * s.used * cap)?,
-            pup: f32_buffer(hip, s.ff * s.used * cap)?,
-            pout: f32_buffer(hip, s.e * s.used * cap)?,
-            ple_x: fp(s.e)?,
-            ple_kqc: fp(s.hc * s.e)?,
-            ple_value: fp(s.e)?,
-            ple_gated: fp(s.hc * s.e)?,
-            ple_norm: fp(s.hc * s.e)?,
-            ple_gates: fp(s.hc)?,
-            idx_k: f(s.index_dim.max(1))?,
+            pgate,
+            pup,
+            pout,
+            ple_x,
+            ple_kqc,
+            ple_value,
+            ple_gated,
+            ple_norm,
+            ple_gates,
+            idx_k,
             q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
@@ -2838,6 +2955,8 @@ impl Chunk4 {
                 n_ff_exp.next_multiple_of(32),
                 (s.used * cap).max(1),
             ))?,
+            _arena: arena,
+            _owned: owned,
         };
         Ok(r)
     }

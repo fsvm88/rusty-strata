@@ -324,6 +324,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "The most heads of one KV group a prompt-row attention block serves over an int8 KV cache (S19-R120): 8, 4 or 2 (the largest that divides the group), 1 for the one-head kernel. Same output bits either way; 8k prefill on Qwen4-35B-A3B 943 -> 1,104 tok/s (ADR 0051). `STRATA_ATTN_WIDE=0` also keeps one head.",
     },
     EnvVar {
+        name: "STRATA_CHUNK_ARENA",
+        default: "on",
+        doc: "0 gives every per-row buffer of a HIP `qwen4exp` prompt chunk its own device allocation. On (default) the buffers only one phase of a layer uses (hyper-connection mix, PLE step, attention, delta-net, routed experts) share one allocation as wide as the widest phase (S19-R124): ~212 KB a chunk row instead of ~590 KB on Qwen4-35B-A3B. Same output bits either way; the switch is the diagnostic for a suspected aliasing fault. Read when a model loads.",
+    },
+    EnvVar {
         name: "STRATA_ATTN_QK_LDS",
         default: "on",
         doc: "0 keeps the score phase of the grouped prompt-row attention (`STRATA_ATTN_GRP`) reading each query value from global memory and each key byte with its own load. On (default) the block's queries are staged in shared memory and each key row is read 32 bytes at a time; every score keeps its terms, fma order and reduction tree (same output bits). Qwen4-35B-A3B 8k prefill: 3.54 -> 2.99 ms a launch, ~-0.14 s a pass (ADR 0051). Read once per process by the HIP library.",

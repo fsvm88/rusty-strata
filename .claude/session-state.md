@@ -3,7 +3,8 @@
 ## straddling prompt chunks (S19-R123) committed; long-prompt hash re-baselined; parity NOT met
 - Hash gates now: `cfg8192.toml` 2,048 rows poem `7d89d98a1233`, long **`d2a854f0d6b6`** (was `02678e5a7ba4`: the 3,340-token prompt runs as 2,048 + 1,291 instead of 2,048 + 3 + 1,288 and its text changes at a near-tie, coherent). `cfg6144.toml` (scratchpad): poem `ca197f23a007`, long `f1354f3ace58`. Hashes depend on the expert cache size too.
 - Equal footprint (cache 5,120 at 4,096 rows vs 6,144 at 2,048): 4,096 rows ~9% faster warm; default stays 2,048 until the chunk buffers shrink (~590 KB a row now, the reference ~288): plan = one per-phase arena (PLE / attention / GDN / expert buffers are live in disjoint phases).
-- Uncommitted next: bit-identical kernels (QLDS attention score phase, parallel `group_build` perm, grouped WMMA unroll 2 = no spills): warm 8k TTFT ~5,585 -> ~5,232 ms at cache 6,144 (same hashes).
+- Committed `6ef62477`: bit-identical kernels (QLDS attention score phase, parallel `group_build` perm, grouped WMMA unroll 2 = no spills): warm 8k TTFT ~5,585 -> ~5,232 ms at cache 6,144 (same hashes).
+- In progress: chunk arena (S19-R124, `Chunk4` one-phase buffers carved from one allocation; `STRATA_CHUNK_ARENA=0` / `Hip::set_chunk_arena`; test `chunk_arena_hip.rs`, mutation-checked). Real file cache 6,144: 2,048 rows hashes unchanged, min free 3,894 -> 4,632 MiB; 4,096 rows with arena: long hash `ed595683bfd0`, min free 4,198 MiB (more than the old 2,048 default), warm TTFT ~4,480 ms (-14%). Next: make 4,096 the default (`model4.rs` `.max(2048)` and `mat.rs` limit), re-baseline cfg8192 hashes.
 - Scratchpad: `gate6144.sh LABEL BIN [ENV..]` (poem + long + 8k bench + warm TTFT at cache 6,144), `gloop.sh`, `eqfoot.sh`.
 
 ## prefill ~1,251 tok/s at 8k (decode ~69.6), cache 8,192 MiB; hashes `7d89d98a1233` / `02678e5a7ba4` unchanged; parity NOT met (reference prefill ~2,400 on its bench, decode ~80)
