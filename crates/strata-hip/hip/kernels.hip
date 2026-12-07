@@ -1305,6 +1305,7 @@ __device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], co
                 const int at = i + j * 8 + l;
                 acc[j][l] = fmaf(a[at], b[at], acc[j][l]);
             }
+            __builtin_amdgcn_sched_barrier(0);
         }
         // keep the scheduler from hoisting the next chunk's shared-memory loads above this one: all 128 operands live in
         // registers at once otherwise and the kernel spills
@@ -1366,6 +1367,9 @@ __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off
         #pragma unroll
         for (int i = 0; i < 128; ++i) {
             row[i] = fadd(row[i], fmul(kk[i], d));
+            if ((i & 31) == 31) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
         }
         const float ov = dot_f32_order_regs128(row, qh);
         if constexpr (!EPI) {
