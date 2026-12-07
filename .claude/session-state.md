@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## grid-pad cliff fix, CI exit 0 at 3bb77030 (345 s), parity NOT met
+- New: `small_grid()` in `native_mmvq.cu` pads 512/1024-block grids by one spare block (the launch cost cliff, ~12 us per such launch; `STRATA_SMALL_GRID_PAD=0` opts out): +2.2 tok/s paired at 8k, hashes unchanged. Same trick on `bf16_fast_u4`/`q6k_wave` within noise (not kept). ADR 0053 steps 1a-1c built (device split kernel, host-resident table bytes, `STRATA_SPLIT_SHADOW` check), none changes speed; step 2 re-estimated as not worth it alone. Decode ~63-64 tok/s at 8k in the current machine state; reference 90.6.
+- `scripts/ci.sh` exit 0 at `3bb77030` (2,048 + 790 tests). qc/fresh gates still NOT re-run (the runner's `vram_watchdog.sh` kills every `strata` process, incl. `strata.service`).
+- Next ideas: find the cause of the 512-block cliff (it may affect other launches in `native_mmvq.cu`: the pair/multi kernels), segmented graphs (~+8%), persistent per-layer kernels (unestimated).
+
 ## (late): ceilings measured, parity NOT met, decision pending (ADR 0052/0053 proposed)
 - Decode ~62 tok/s at 8k (target 60 met); reference 90.6 (Vulkan, same hour). Committed through `5739fc9a`; `scripts/ci.sh` exit 0 at `9044557e`, later commits docs-only. qc/fresh gates NOT re-run (bit-identical changes; the runner's `vram_watchdog.sh` kills every `strata` process incl. `strata.service`, so it needs an own-PID watchdog first).
 - Measured, nothing left cheap: wave32-per-row small mmvq -4 tok/s (reverted); PLE streaming no effect; the 1 ms gaps are host-cache growth at warm-up; CPU expert count/spin threads defaults are optimal; CPU pool off 52.6 vs 62.0; join wait ~0.93 ms/token; whole-token graph blocked by the per-layer host handshake, segmented graphs ~+8%; small-matvec ramp up to ~+10%. Together ~75 tok/s, not 90.
