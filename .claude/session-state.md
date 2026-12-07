@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## (later): pinned embedding/PLE uploads tried, no gain, reverted
+- Goal now (user): keep working toward ADR 0051 parity, report every ~10 min. Tree clean except docs. Result and fresh profile: research note, last section. Decode still ~50.7 tok/s (8k, cache 5632, adapt 32); reference 78.6.
+- NEVER `pkill -x strata` / old `vram_watchdog.sh`: they stop `strata.service` (did once; restarted with `sudo -n systemctl start strata.service`). Test harness lives in the scratchpad (`arm.sh` kills only its own PID).
+- Next candidates (none started): fuse more producer->quantise pairs (launch count), Q8_1-activation expert kernel (needs the user's numerics decision), graph capture (multi-day).
+
 ## STOPPED BY USER (shutdown): ADR 0051 decode target NOT met
 - State: all work committed (last: pinned logits readback, `download_f32_pinned`). Decode ~50-51 tok/s at 8k (cache 5632, adapt 32, desktop ~2.5 GB VRAM) vs reference 78.6 same state; prefill 864-913 (target met). `scripts/ci.sh` and gates (qc, fresh 7/7, fresh2 24/25) ran on the build before the last commit.
 - Next steps, in order (details: `ai-docs/research/qwen4-35b-a3b.md`, last two sections): (1) replace the remaining per-token `hipMemcpy` calls on the decode path (embedding upload, PLE upload) with pinned host writes read by kernels, only when the previous step ended in a sync; find the ~0.8 ms gap after the last layer's `k_hc_combine`; (2) re-run `scripts/ci.sh` and the gates on the final commit; (3) kernel time (~3.5 ms/token: expert gate/up/down 35/22 us vs 24/17, attention 42 vs 20, GDN delta 12 vs 7, CPU join wait 0.74 ms); a non-bit-exact Q8_1-activation expert kernel needs the user's decision before it is default; (4) re-run the reference in the same VRAM state before comparing.
