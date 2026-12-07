@@ -3379,19 +3379,42 @@ impl HipQwen4<'_> {
             if let (Some(ple), Some(hist), Some(ph)) = (&self.ple, &self.ple_hist, &self.ple_hp)
                 && ph.layer == il
             {
-                let mut ple_rows = Vec::new();
+                // The token history each row sees (it advances in token order, a short window), then the table reads of the
+                // rows in parallel: ~40-90 ms a 2,048-row chunk on one thread, with the device idle (the gap between the
+                // layer before the PLE step and the first PLE launch in the prefill trace). Each row depends only on its
+                // own window, so the rows are the same bytes in the same order.
                 let mut pv = strata_engine::model4::SeqState4 {
                     pos: self.cpu_state.pos,
                     layers: Vec::new(),
                     ple_hist: Vec::new(),
                     prev: ple_start_prev.clone(),
                 };
-                for (i, &token) in tokens.iter().enumerate() {
-                    pv.pos = (pos0 + i) as u32;
-                    if let Some(emb) = self.cpu.ple_embedding_for(&pv, token) {
-                        ple_rows.extend_from_slice(&emb);
-                    }
+                let mut windows: Vec<Vec<i64>> = Vec::with_capacity(n);
+                for &token in tokens {
+                    windows.push(pv.prev.clone());
                     self.cpu.advance(&mut pv, token);
+                }
+                let cpu = &self.cpu;
+                let rows: Vec<Option<Vec<f32>>> = {
+                    use rayon::prelude::*;
+                    windows
+                        .into_par_iter()
+                        .zip(tokens.par_iter())
+                        .enumerate()
+                        .map(|(i, (prev, &token))| {
+                            let view = strata_engine::model4::SeqState4 {
+                                pos: (pos0 + i) as u32,
+                                layers: Vec::new(),
+                                ple_hist: Vec::new(),
+                                prev,
+                            };
+                            cpu.ple_embedding_for(&view, token)
+                        })
+                        .collect()
+                };
+                let mut ple_rows = Vec::with_capacity(n * s.e);
+                for emb in rows.into_iter().flatten() {
+                    ple_rows.extend_from_slice(&emb);
                 }
                 if ple_rows.len() != n * s.e {
                     return Err(HipError::Invalid(
