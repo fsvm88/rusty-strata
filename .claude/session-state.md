@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## (late): ceilings measured, parity NOT met, decision pending (ADR 0052/0053 proposed)
+- Decode ~62 tok/s at 8k (target 60 met); reference 90.6 (Vulkan, same hour). Committed through `5739fc9a`; `scripts/ci.sh` exit 0 at `9044557e`, later commits docs-only. qc/fresh gates NOT re-run (bit-identical changes; the runner's `vram_watchdog.sh` kills every `strata` process incl. `strata.service`, so it needs an own-PID watchdog first).
+- Measured, nothing left cheap: wave32-per-row small mmvq -4 tok/s (reverted); PLE streaming no effect; the 1 ms gaps are host-cache growth at warm-up; CPU expert count/spin threads defaults are optimal; CPU pool off 52.6 vs 62.0; join wait ~0.93 ms/token; whole-token graph blocked by the per-layer host handshake, segmented graphs ~+8%; small-matvec ramp up to ~+10%. Together ~75 tok/s, not 90.
+- Pending user decision: ADR 0053 (on-device CPU/device expert split -> whole-token graph -> per-layer kernel fusion), a new subsystem and multi-day. Resume point: its first build step is the device-side split rule identical to `cpu_pool::pick`.
+
 ## (later, 3): decode target 60 met (~62 tok/s at 8k, paired), CI exit 0 at 9044557e (423 s); parity NOT met
 - Added since the entry below: any-order launches (`hipExtAnyOrderLaunch` via `launch_pdl`/`launch_ordered`, `Hip::any_order`, `STRATA_ANY_ORDER=0` opts out) for attention k/v, delta-net gate + beta/alpha, shared expert pair + gate scalar, routed gate/up pair: +1.6 to +2.6 paired, hashes unchanged. Reference measured **90.6 tok/s on Vulkan** the same hour (research note), so parity is far; decode gaps left: ~1,396 launches x 3.7 us, ~1.2 ms/token of host-wait gaps, hyper-connection mix (5 tiny launches x2/layer), `k_pub_words3`/router fusion, silu_scale epilogue.
 - Hazard rule for any-order: only second and later members of an independent group, inputs produced before the first member's barrier; never a matvec that quantises inside itself.
