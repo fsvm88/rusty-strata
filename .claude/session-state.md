@@ -1,5 +1,11 @@
 # Session state (resume log)
 
+## straddling prompt chunks (S19-R123) committed; long-prompt hash re-baselined; parity NOT met
+- Hash gates now: `cfg8192.toml` 2,048 rows poem `7d89d98a1233`, long **`d2a854f0d6b6`** (was `02678e5a7ba4`: the 3,340-token prompt runs as 2,048 + 1,291 instead of 2,048 + 3 + 1,288 and its text changes at a near-tie, coherent). `cfg6144.toml` (scratchpad): poem `ca197f23a007`, long `f1354f3ace58`. Hashes depend on the expert cache size too.
+- Equal footprint (cache 5,120 at 4,096 rows vs 6,144 at 2,048): 4,096 rows ~9% faster warm; default stays 2,048 until the chunk buffers shrink (~590 KB a row now, the reference ~288): plan = one per-phase arena (PLE / attention / GDN / expert buffers are live in disjoint phases).
+- Uncommitted next: bit-identical kernels (QLDS attention score phase, parallel `group_build` perm, grouped WMMA unroll 2 = no spills): warm 8k TTFT ~5,585 -> ~5,232 ms at cache 6,144 (same hashes).
+- Scratchpad: `gate6144.sh LABEL BIN [ENV..]` (poem + long + 8k bench + warm TTFT at cache 6,144), `gloop.sh`, `eqfoot.sh`.
+
 ## prefill ~1,251 tok/s at 8k (decode ~69.6), cache 8,192 MiB; hashes `7d89d98a1233` / `02678e5a7ba4` unchanged; parity NOT met (reference prefill ~2,400 on its bench, decode ~80)
 - Commits this stretch (all bit-identical, all in `ai-docs/research/qwen4-35b-a3b.md`): `155bc041` opt-in overlapped expert staging (S19-R121, `STRATA_PREFILL_STAGE_MIB`, off: a wash at 4,096 rows) and `STRATA_HIP_CHUNK_ROWS` clamp 2,048 -> 4,096; `47ee4024` QSA indexer blocks of a chunk in two launches (S19-R122, 95k -> 24k launches a pass, +3.9%); `98f6090d` chunk buffer aliasing (PLE key/query/conv, att in qfull; ~80 KB a row, 4,096 rows now fit at cache 8,192 with 1.4 GB free); `a2c009a0` tiled fast BF16/f32 matvecs (8x8, +6.3%).
 - Warm 8k pass (2,048-row chunks, before the tiles): 5.72 s, idle 0.16 s; grouped expert kernels 2.33 s (PCIe-bound zero-copy of host experts), `k_attention_grp` 0.80 s, GDN delta 0.33 s, indexer scores 0.19 s, `k_hc_sum` 0.18 s.

@@ -402,3 +402,65 @@ fn a_qsa_chunk_in_attention_sub_blocks_equals_the_uncapped_chunk_bit_for_bit() {
     drop(set);
     let _ = std::fs::remove_file(&p);
 }
+
+/// A prompt prefilled in pieces (one `prefill` call ending at each of `ends`), then the rest of `tokens` one at a time:
+/// their logits, the QSA selections the prefill made, its token-batched steps and the model's chunk capacity.
+fn in_pieces(
+    set: &GgufSet,
+    tokens: &[u32],
+    ends: &[usize],
+) -> (Vec<Vec<f32>>, usize, usize, usize) {
+    let hip = Hip::open().expect("hip");
+    let mask = plan_layers(set, 2064, u64::MAX / 2).expect("plan");
+    let mut model = HipQwen4::load_split(hip, set, 2064, &mask).expect("hip qwen4");
+    let mut at = 0;
+    for &end in ends {
+        model.prefill(&tokens[at..end]).expect("prefill");
+        at = end;
+    }
+    let (calls, steps) = (model.debug_qsa_calls(), model.debug_row_steps());
+    let logits = tokens[at..]
+        .iter()
+        .map(|&t| model.forward(t).expect("forward"))
+        .collect();
+    (logits, calls, steps, model.chunk_capacity())
+}
+
+// covers S19-R123
+#[test]
+fn a_chunk_across_the_indexer_windows_equals_chunks_cut_at_each_window_bit_for_bit() {
+    if !hip_or_skip() {
+        return;
+    }
+    // top_k 2048 with ratios 4 and 8 on the two attention layers: dense windows of 2,051 and 2,055 cells. Prefilled in
+    // one call, the 2,060-token prompt's last chunk starts at or below 2,048 and crosses both windows, at row 3 in one
+    // layer and row 7 in the other; pieces ending at 2,051 and 2,055 put every chunk on one side of each window
+    let c = Cfg4 {
+        index_ratio_alt: 8,
+        ..cfg(2048)
+    };
+    let p = write_model(&c, "straddle");
+    let set = GgufSet::open(&p).unwrap();
+    let tokens: Vec<u32> = (0..2064u32).map(|i| (i * 37 + 11) % 90).collect();
+    let (across, calls, steps, cap) = in_pieces(&set, &tokens, &[2060]);
+    let (cut, calls_cut, _, _) = in_pieces(&set, &tokens, &[2051, 2055, 2060]);
+    assert!(calls > 0, "the prefill selected past the windows");
+    assert_eq!(calls, calls_cut, "the same rows selected");
+    assert_eq!(
+        steps,
+        2060usize.div_ceil(cap),
+        "the prompt ran in whole chunks of {cap} rows, none ended at a window"
+    );
+    let diff = across
+        .iter()
+        .zip(&cut)
+        .flat_map(|(a, b)| a.iter().zip(b))
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(
+        diff, 0,
+        "a chunk across the windows gives the cut chunks' logits"
+    );
+    drop(set);
+    let _ = std::fs::remove_file(&p);
+}

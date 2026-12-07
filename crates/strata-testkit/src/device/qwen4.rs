@@ -95,6 +95,9 @@ pub struct Cfg4 {
     pub half: GgmlType,
     /// QSA compress ratio of the attention layers (S19-R110; 0 = the file has no indexer).
     pub index_ratio: usize,
+    /// A second compress ratio for every other attention layer (the 2nd, 4th, ...; 0 = every one takes `index_ratio`), so
+    /// the layers' dense windows (`top_k + ratio - 1`) differ.
+    pub index_ratio_alt: usize,
     /// QSA indexer query heads (0 unless `index_ratio > 0`).
     pub index_heads: usize,
     /// QSA indexer key length (0 unless `index_ratio > 0`).
@@ -149,6 +152,7 @@ impl Cfg4 {
             interval: 2,
             vocab: 96,
             index_ratio: 0,
+            index_ratio_alt: 0,
             index_heads: 0,
             index_dim: 0,
             index_top_k: 64,
@@ -397,7 +401,14 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
                 (0..c.n_layer)
                     .map(|il| {
                         if (il + 1).is_multiple_of(c.interval) {
-                            Value::U32(c.index_ratio as u32)
+                            // the attention layers' ordinal picks the ratio
+                            let odd = ((il + 1) / c.interval - 1) % 2 == 1;
+                            let r = if odd && c.index_ratio_alt > 0 {
+                                c.index_ratio_alt
+                            } else {
+                                c.index_ratio
+                            };
+                            Value::U32(r as u32)
                         } else {
                             Value::U32(0)
                         }

@@ -995,6 +995,7 @@ impl<'a> HipQwen4<'a> {
             layers,
             states,
             qsa_calls: 0,
+            row_steps: 0,
             work,
             chunk,
             shape,
@@ -1227,6 +1228,13 @@ impl<'a> HipQwen4<'a> {
         self.qsa_calls
     }
 
+    /// The token-batched steps (prompt chunks, verify windows, batched single tokens) this model has taken (diagnostic).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_row_steps(&self) -> usize {
+        self.row_steps
+    }
+
     /// Resets the sequence.
     ///
     /// # Errors
@@ -1396,26 +1404,8 @@ impl<'a> HipQwen4<'a> {
         let mut rest = tokens;
         while !rest.is_empty() {
             let cap = self.chunk.as_ref().map_or(1, |c| c.cap);
-            let mut take = rest.len().min(cap);
-            // end a chunk exactly at the narrowest indexer window, so the next one starts past it and runs the
-            // per-token selection as a whole chunk instead of one token at a time
-            if let Some((_, _, top_k)) = self.index_hp {
-                let narrowest = self
-                    .layers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, l)| {
-                        matches!(l.as_ref().map(|x| &x.mixer), Some(Mixer4::Attn(a)) if a.index.is_some())
-                    })
-                    .map(|(il, _)| top_k + self.ratios.get(il).copied().unwrap_or(0).max(1) - 1)
-                    .min();
-                if let Some(w) = narrowest
-                    && self.pos < w
-                    && self.pos + take > w
-                {
-                    take = w - self.pos;
-                }
-            }
+            // a chunk may cross the indexer windows (S19-R123): each indexed layer splits its attention rows there
+            let take = rest.len().min(cap);
             if take > 1 && self.chunk_ok(take) {
                 self.step_rows(&rest[..take], false)?;
                 rest = &rest[take..];
@@ -2099,6 +2089,7 @@ pub struct HipQwen4<'a> {
     layers: Vec<Option<Layer4>>,
     states: Vec<Option<State4>>,
     qsa_calls: usize,
+    row_steps: usize,
     work: Work4,
     /// Buffers of the token-batched path (the whole model on the device, dense attention); `None` otherwise.
     chunk: Option<Chunk4>,
@@ -3253,28 +3244,11 @@ impl HipQwen4<'_> {
         if n == 0 || n > c.cap {
             return false;
         }
-        // one token past the dense window: the device selection (`qsa_select`) runs inside the chunk step; the host
-        // reference selection and the selection recorder keep the one-token path
+        // the device selection (`qsa_select` and its row forms) runs inside the chunk step, and each indexed layer splits
+        // a chunk's attention rows at its own window (S19-R123); the host reference selection and the selection recorder
+        // keep the one-token path past the narrowest window
         if !self.host_select && !self.record_selections {
-            if n == 1 {
-                return true;
-            }
-            // a chunk whose every token is past every indexer's window: the selection runs per token inside the step
-            let widest = self
-                .layers
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| {
-                    matches!(l.as_ref().map(|x| &x.mixer), Some(Mixer4::Attn(a)) if a.index.is_some())
-                })
-                .map(|(il, _)| {
-                    let top_k = self.index_hp.map_or(0, |(_, _, k)| k);
-                    top_k + self.ratios.get(il).copied().unwrap_or(0).max(1) - 1
-                })
-                .max();
-            if widest.is_some_and(|w| self.pos + 1 > w) {
-                return true;
-            }
+            return true;
         }
         match self.index_hp {
             Some((_, _, top_k)) => {
@@ -3301,6 +3275,7 @@ impl HipQwen4<'_> {
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
         let pos0 = self.pos;
         let out = self.step_rows_inner(tokens, want_logits)?;
+        self.row_steps += 1;
         if self.cpu_gen != 0 {
             // SAFETY: the cell of the live chunk; the logits read above ended every queued launch.
             let word = unsafe {
@@ -3670,8 +3645,62 @@ impl HipQwen4<'_> {
                     let ratio = self.ratios.get(il).copied().unwrap_or(0).max(1);
                     let width = top_k + ratio.saturating_sub(1);
                     let n_cells = pos0 + 1;
-                    match &a.index {
-                        Some(idx) if n == 1 && n_cells > width => {
+                    // the rows inside this layer's dense window attend to every cell and the rest select, so a chunk may
+                    // cross the window (S19-R123): each row gets the arithmetic of a chunk cut there (the dense rows' bound
+                    // is the cells they attend, `pos0 + dense`, as that chunk's would be)
+                    let dense = if a.index.is_some() {
+                        width.saturating_sub(pos0).min(n)
+                    } else {
+                        n
+                    };
+                    if dense <= c.acap && dense > 0 {
+                        hip.attention_rows_gated(
+                            &c.q,
+                            &cache.k,
+                            &cache.v,
+                            &c.gate_a,
+                            pos0 + 1,
+                            hp.n_head,
+                            hp.n_head_kv,
+                            hp.head_dim,
+                            &c.scores,
+                            // exactly the cells attended: the split-KV kernel (it needs a wider stride for its partials) sums
+                            // the softmax in another order, which changed the greedy text on the IQ2_XS pack for +0.7% speed
+                            pos0 + dense,
+                            &c.att,
+                            dense,
+                        )?;
+                    } else if dense > 0 {
+                        // more dense rows than the scores scratch holds: the queries go through it in sub-blocks (each row
+                        // attends to the same cells as in one launch, so the result is the same bits)
+                        let qd = s.qdim / 2;
+                        let mut r0 = 0;
+                        while r0 < dense {
+                            let rn = (dense - r0).min(c.acap);
+                            // the sub-block's rows of the chunk buffers, read and written in place
+                            let sub_q = crate::chunk::view(&c.q, r0 * qd, rn * qd);
+                            let sub_g = crate::chunk::view(&c.gate_a, r0 * qd, rn * qd);
+                            let sub_o = crate::chunk::view(&c.att, r0 * qd, rn * qd);
+                            hip.attention_rows_gated(
+                                &sub_q,
+                                &cache.k,
+                                &cache.v,
+                                &sub_g,
+                                pos0 + r0 + 1,
+                                hp.n_head,
+                                hp.n_head_kv,
+                                hp.head_dim,
+                                &c.scores,
+                                pos0 + dense,
+                                &sub_o,
+                                rn,
+                            )?;
+                            r0 += rn;
+                        }
+                    }
+                    // the rows past the window (row `dense` on; cell counts `n_cells + row`)
+                    match a.index.as_ref().filter(|_| dense < n) {
+                        Some(idx) if n == 1 => {
                             let w = &self.work;
                             idx.q_proj
                                 .matvec_rows(hip, None, &c.hc_cur, a8, &w.idx_q, 1)?;
@@ -3720,8 +3749,7 @@ impl HipQwen4<'_> {
                             )?;
                         }
                         Some(idx)
-                            if n_cells > width
-                                && c.q_hd == heads * dim
+                            if c.q_hd == heads * dim
                                 && c.q_hd > 0
                                 && width <= c.q_width
                                 && (n_cells + n) / ratio <= c.q_stride =>
@@ -3745,7 +3773,7 @@ impl HipQwen4<'_> {
                                 &c.idx_qn,
                                 n,
                             )?;
-                            let mut r0 = 0;
+                            let mut r0 = dense;
                             while r0 < n {
                                 let rn = (n - r0).min(c.qcap);
                                 // the sub-block's rows of the chunk buffers, read and written in place
@@ -3783,12 +3811,13 @@ impl HipQwen4<'_> {
                                 r0 += rn;
                             }
                         }
-                        Some(idx) if n_cells > width => {
-                            // a chunk past the window: each token selects and attends over its own cells with the
-                            // one-token buffers; the projections, the KV append and everything after stay batched
+                        Some(idx) => {
+                            // without the batched scratch: each token past the window selects and attends over its own
+                            // cells with the one-token buffers; the projections, the KV append and everything after stay
+                            // batched
                             let w = &self.work;
                             let qd = s.qdim / 2;
-                            for t in 0..n {
+                            for t in dense..n {
                                 let cells_t = n_cells + t;
                                 hip.copy_range(&c.hc_cur, t * s.e, &w.hc_cur, s.e)?;
                                 hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
@@ -3842,50 +3871,7 @@ impl HipQwen4<'_> {
                                 hip.copy_at(&w.att, &c.att, t * qd, qd)?;
                             }
                         }
-                        _ if n <= c.acap => hip.attention_rows_gated(
-                            &c.q,
-                            &cache.k,
-                            &cache.v,
-                            &c.gate_a,
-                            pos0 + 1,
-                            hp.n_head,
-                            hp.n_head_kv,
-                            hp.head_dim,
-                            &c.scores,
-                            // exactly the cells attended: the split-KV kernel (it needs a wider stride for its partials) sums
-                            // the softmax in another order, which changed the greedy text on the IQ2_XS pack for +0.7% speed
-                            pos0 + n,
-                            &c.att,
-                            n,
-                        )?,
-                        _ => {
-                            // a chunk taller than the scores scratch: the queries go through it in sub-blocks (each row
-                            // attends to the same cells as in one launch, so the result is the same bits)
-                            let qd = s.qdim / 2;
-                            let mut r0 = 0;
-                            while r0 < n {
-                                let rn = (n - r0).min(c.acap);
-                                // the sub-block's rows of the chunk buffers, read and written in place
-                                let sub_q = crate::chunk::view(&c.q, r0 * qd, rn * qd);
-                                let sub_g = crate::chunk::view(&c.gate_a, r0 * qd, rn * qd);
-                                let sub_o = crate::chunk::view(&c.att, r0 * qd, rn * qd);
-                                hip.attention_rows_gated(
-                                    &sub_q,
-                                    &cache.k,
-                                    &cache.v,
-                                    &sub_g,
-                                    pos0 + r0 + 1,
-                                    hp.n_head,
-                                    hp.n_head_kv,
-                                    hp.head_dim,
-                                    &c.scores,
-                                    pos0 + n,
-                                    &sub_o,
-                                    rn,
-                                )?;
-                                r0 += rn;
-                            }
-                        }
+                        None => {}
                     }
                     if let Some(d) = self.dump.as_mut() {
                         dump_dense(d, hip, Kind::MixOutIn, il, pos0, n, s.qdim / 2, &c.att)?;
