@@ -30,3 +30,12 @@ Capture per-layer segments of the one-token forward (a whole-token graph is bloc
 
 ## Would invalidate
 A trace showing the graph replay's per-node gap on gfx1201 is not below ~3 us for our mixed kernel sizes (the micro-benchmark uses identical one-kernel nodes), or a per-token parameter patch cost above ~1 ms.
+
+## Update (late): the graph probe changes the estimate; status: proposed, now the leading path to ADR 0051 parity
+The ceiling above (+8-12%) came from identical-kernel micro-benchmarks. A probe on the real decode kernels (`research/qwen4-35b-a3b.md`, "graph probe"; `research/graph-probe.patch`) captured the first half of a layer (22-28 nodes, no host call inside, any-order launches included) and measured **62-76 us saved per segment, ~2.8 us per node** with both arms sync-bracketed. If the whole token's ~1,400 launches saved that much, the ceiling is ~3-4 ms of the 15.4 ms token: **65 -> ~80-85 tok/s**, the reference's HIP figure being 81.9. Not proven: the second half of the layer and the per-token argument cost are unmeasured.
+Goal authorisation: the user's standing goal (ADR 0051 parity, "keep trying to reach parity") covers this; the new top-level mechanism is announced here rather than introduced silently.
+**Next measurements, in order, each before any build** (each can kill the plan):
+1. Per-token argument cost. List the kernel arguments in the captured first half that change per token (position, KV length, ring and append offsets, QSA widths, `n_cells`); then time `hipGraphExecUpdate(exec, recaptured_graph)` against re-instantiation and against `hipGraphExecKernelNodeSetParams` on only the changed nodes, on one segment. Kill criterion: update cost above ~40% of the saved 62-76 us per segment.
+2. The second half (shared expert, routed experts, combine, join): the same capture/replay timing around the host handshake pieces; kill criterion: saving below ~1 us per node.
+3. Bit-identity: a replayed token must give both greedy hashes exactly (`f788b1ddbf90`, `2975479086ce`); any-order groups in capture must keep their ordering.
+Build order if all three pass: GDN-layer first half only (30 of 40 layers), then attention layers, then the second halves; `STRATA_DECODE_GRAPH=0` opt-out; re-capture on cache resize.
