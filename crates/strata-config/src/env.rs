@@ -46,7 +46,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_HIP_CHUNK_ROWS",
         default: "unset: 256 token rows per batched prompt chunk (16 without the fast matvec or rocBLAS)",
-        doc: "Token rows per batched launch of the HIP prompt path (32 to 4096). A bigger chunk dequantises each weight once per more tokens but needs bigger chunk buffers; 256, 512 and 1024 prefilled equally fast on Ternary Bonsai 2.5 27B (ADR 0045). On Qwen4-35B-A3B (default 2048) 4096 halves the host-expert reads of an 8k prompt: 8k prefill +7-10% at the same expert cache, ~1.3 GB more VRAM (ADR 0051).",
+        doc: "Token rows per batched launch of the HIP prompt path (32 to 8192). A bigger chunk dequantises each weight once per more tokens but needs bigger chunk buffers; 256, 512 and 1024 prefilled equally fast on Ternary Bonsai 2.5 27B (ADR 0045). On Qwen4-35B-A3B (default 4096, 2048 before) 4096 halves the host-expert reads of an 8k prompt against 2048: warm 8k TTFT -14% at the same expert cache, and with the chunk arena (S19-R124) ~212 KB a row, less VRAM than 2048 rows took before it (ADR 0051).",
     },
     EnvVar {
         name: "STRATA_GPU_FLASH_ATTN",

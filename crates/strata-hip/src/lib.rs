@@ -433,6 +433,12 @@ pub fn live_device_buffers() -> i64 {
 
 /// Live device bytes across the process (pinned host memory excluded). Test support: the plan functions claim to cover
 /// every allocation, so a load can be checked against its plan.
+/// Token rows of a `qwen4exp` prompt chunk on the grouped expert launches unless `STRATA_HIP_CHUNK_ROWS` says otherwise
+/// (ADR 0051): every routed expert is read once a chunk, so an 8k prompt in two chunks reads each host-resident expert
+/// twice instead of four times at 2,048 rows. With the one-phase buffers in one arena (S19-R124) a 4,096-row chunk takes
+/// less device memory than a 2,048-row one did before (Qwen4-35B-A3B: ~212 KB a row).
+pub(crate) const QWEN4_CHUNK_ROWS: usize = 4096;
+
 static LIVE_DEVICE_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 /// The device bytes currently allocated (not pinned host memory).
@@ -795,14 +801,14 @@ impl Hip {
     #[must_use]
     pub(crate) fn chunk_rows(&self) -> usize {
         if self.fast_matvec() && self.gemm_available() {
-            // `STRATA_HIP_CHUNK_ROWS` (32 to 4096) overrides: a bigger chunk dequantises each weight once per more tokens
-            // (4096 measured on Qwen4-35B-A3B: +7-10% prefill against 2048 at the same expert cache, ~1.3 GB more chunk buffers)
+            // `STRATA_HIP_CHUNK_ROWS` (32 to 8192) overrides: a bigger chunk dequantises each weight once per more tokens
+            // (`qwen4exp` takes at least `QWEN4_CHUNK_ROWS` unless the variable is set)
             static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             *ROWS.get_or_init(|| {
                 std::env::var("STRATA_HIP_CHUNK_ROWS")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .map_or(256, |n| n.clamp(32, 4096))
+                    .map_or(256, |n| n.clamp(32, 8192))
             })
         } else {
             16

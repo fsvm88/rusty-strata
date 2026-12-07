@@ -32,6 +32,8 @@ use strata_engine::actdump::Kind;
 
 /// Most tokens one verify window may carry (the head's `head_logits` buffer is this many vocab rows).
 const MAX_VERIFY_ROWS: usize = 8;
+
+use crate::QWEN4_CHUNK_ROWS;
 /// The staging scratch of both slots by default, MiB (S19-R121): off. The staging costs its scratch in VRAM (768 MiB holds a
 /// layer's host-cached experts at the benchmark placement, ~160 experts of ~2.3 MB on the Qwen4-35B-A3B Q5 file with an
 /// 8,192 MiB device cache) for ~+6% prefill there, and a card already near full (the desktop's framebuffers) is the
@@ -2738,11 +2740,12 @@ impl Chunk4 {
         // (ADR 0034); otherwise the routed paths stay at 16
         let rows = if grouped {
             // a chunk reads every routed expert once however many rows it carries, so the taller the better until the
-            // chunk buffers cost cache (ADR 0051 step 3: 1024 rows measured 2.4x the prefill of 256, 2048 another 6%)
+            // chunk buffers cost cache (ADR 0051 step 3: 1024 rows measured 2.4x the prefill of 256, 2048 another 6%;
+            // 4096 another 14% once the one-phase buffers shared an arena, S19-R124, at less VRAM than 2048 rows took before)
             if std::env::var_os("STRATA_HIP_CHUNK_ROWS").is_some() {
                 hip.chunk_rows()
             } else {
-                hip.chunk_rows().max(2048)
+                hip.chunk_rows().max(QWEN4_CHUNK_ROWS)
             }
         } else {
             CHUNK_ROWS

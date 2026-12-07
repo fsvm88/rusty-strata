@@ -2013,8 +2013,10 @@ impl Mat {
         ntok: usize,
         broadcast: bool,
     ) -> Result<(), HipError> {
-        // at least 2048 (`qwen4exp`'s default chunk); `STRATA_HIP_CHUNK_ROWS` may ask for up to 4096
-        let limit = CHUNK_ROWS.max(hip.chunk_rows()).max(2048);
+        // at least `qwen4exp`'s default chunk; `STRATA_HIP_CHUNK_ROWS` may ask for up to 8192
+        let limit = CHUNK_ROWS
+            .max(hip.chunk_rows())
+            .max(crate::QWEN4_CHUNK_ROWS);
         if ntok == 0 || ntok > limit {
             return Err(HipError::Invalid(format!(
                 "{ntok} token rows outside 1..={limit}"
