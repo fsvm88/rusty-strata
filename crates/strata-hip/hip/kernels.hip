@@ -740,15 +740,16 @@ __global__ void k_rms_norm(const float* x_all, const float* w, int n, float eps,
     }
 }
 
-// QK norm per head + NEOX rope (the CPU's `norm_rope_heads`): one block per head.
+// QK norm per head + NEOX rope (the CPU's `norm_rope_heads`): one block per head. Row `y` is at position
+// `pos0 + y * pos_step` (1 for consecutive tokens; a QSA ratio for the pooled indexer blocks of a chunk, S19-R122).
 __global__ void k_qk_norm_rope(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos0,
-                               float theta_scale, const int* sections, float* out, RopeCfg rc) {
+                               int pos_step, float theta_scale, const int* sections, float* out, RopeCfg rc) {
     __shared__ double red[256];
     __shared__ float tmp[256];
     const int h = blockIdx.x;
     const int t = threadIdx.x;
-    // token row `blockIdx.y` of a chunk: its activations are `n_head * hd` further on and its position one more
-    const int pos = pos0 + int(blockIdx.y);
+    // token row `blockIdx.y` of a chunk: its activations are `n_head * hd` further on and its position `pos_step` more
+    const int pos = pos0 + int(blockIdx.y) * pos_step;
     const size_t row = size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     const float* src = x + row + size_t(h) * size_t(hd);
     float* dst = out + row + size_t(h) * size_t(hd);
@@ -7722,7 +7723,7 @@ int strata_hip_qk_norm_rope(const float* x, const float* gain, int n_head, int h
     STRATA_REQUIRE(val::positive(n_head) && val::positive(hd), val::kPositive);
     STRATA_REQUIRE(val::non_negative(n_rot) && n_rot <= hd && n_rot % 2 == 0, val::kShape);
     STRATA_REQUIRE(pos >= 0, val::kNonNegative);
-    k_qk_norm_rope<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, gain, n_head, hd, n_rot, eps, pos,
+    k_qk_norm_rope<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, gain, n_head, hd, n_rot, eps, pos, 1,
                                                                             theta_scale, sections, out, *rc);
     return int(hipGetLastError());
 }
@@ -8192,14 +8193,17 @@ int strata_hip_rms_norm_rows(const float* x, const float* w, int n, float eps, f
 }
 
 int strata_hip_qk_norm_rope_rows(const float* x, const float* gain, int n_head, int hd, int n_rot, float eps, int pos0,
-                                 float theta_scale, const int* sections, float* out, int rows, const RopeCfg* rc,
-                                 void* stream) {
+                                 int pos_step, float theta_scale, const int* sections, float* out, int rows,
+                                 const RopeCfg* rc, void* stream) {
     STRATA_REQUIRE(x != nullptr && out != nullptr && rc != nullptr, val::kNull);
-    STRATA_REQUIRE(val::positive(n_head) && val::positive(hd) && val::positive(rows), val::kPositive);
+    STRATA_REQUIRE(val::positive(n_head) && val::positive(hd) && val::positive(rows) && val::positive(pos_step),
+                   val::kPositive);
     STRATA_REQUIRE(val::non_negative(n_rot) && n_rot <= hd && n_rot % 2 == 0, val::kShape);
     STRATA_REQUIRE(pos0 >= 0, val::kNonNegative);
+    // the last row's position fits an int
+    STRATA_REQUIRE(val::fits_int(size_t(pos0) + size_t(rows - 1) * size_t(pos_step)), val::kOverflow);
     k_qk_norm_rope<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        x, gain, n_head, hd, n_rot, eps, pos0, theta_scale, sections, out, *rc);
+        x, gain, n_head, hd, n_rot, eps, pos0, pos_step, theta_scale, sections, out, *rc);
     return int(hipGetLastError());
 }
 
@@ -9046,16 +9050,19 @@ __global__ void k_indexer_append(float* raw, const float* k, int pos, int dim) {
     }
 }
 
+// Block `blockIdx.y` pools the `ratio` cells from `first + blockIdx.y * ratio` into row `blockIdx.y` of `out` (S19-R122:
+// every block a prompt chunk completes in one launch).
 __global__ void k_indexer_pool(const float* raw, int first, int ratio, int dim, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) {
         return;
     }
-    float sum = raw[size_t(first) * size_t(dim) + size_t(i)];
+    const size_t f = size_t(first) + size_t(blockIdx.y) * size_t(ratio);
+    float sum = raw[f * size_t(dim) + size_t(i)];
     for (int r = 1; r < ratio; ++r) {
-        sum = fadd(sum, raw[size_t(first + r) * size_t(dim) + size_t(i)]);
+        sum = fadd(sum, raw[(f + size_t(r)) * size_t(dim) + size_t(i)]);
     }
-    out[i] = fmul(sum, 1.0f / float(ratio));
+    out[size_t(blockIdx.y) * size_t(dim) + size_t(i)] = fmul(sum, 1.0f / float(ratio));
 }
 
 __global__ void k_indexer_scores(const float* qn, const float* pooled, int n_blocks, int n_head, int dim, float* scores) {
@@ -9087,11 +9094,13 @@ int strata_hip_indexer_append(float* raw, const float* k, int pos, int dim, void
     return int(hipGetLastError());
 }
 
-int strata_hip_indexer_pool(const float* raw, int first, int ratio, int dim, float* out, void* stream) {
+int strata_hip_indexer_pool(const float* raw, int first, int ratio, int dim, int blocks, float* out, void* stream) {
     STRATA_REQUIRE(raw != nullptr && out != nullptr, val::kNull);
-    STRATA_REQUIRE(val::non_negative(first) && val::positive(ratio) && val::positive(dim), val::kPositive);
-    STRATA_REQUIRE(val::sum_fits(first, ratio), val::kOverflow);
-    k_indexer_pool<<<(dim + 127) / 128, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(raw, first, ratio, dim, out);
+    STRATA_REQUIRE(val::non_negative(first) && val::positive(ratio) && val::positive(dim) && val::positive(blocks),
+                   val::kPositive);
+    STRATA_REQUIRE(val::fits_int(size_t(first) + size_t(ratio) * size_t(blocks)), val::kOverflow);
+    k_indexer_pool<<<dim3((dim + 127) / 128, blocks), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(raw, first, ratio,
+                                                                                                        dim, out);
     return int(hipGetLastError());
 }
 

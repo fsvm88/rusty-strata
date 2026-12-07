@@ -684,6 +684,7 @@ impl Hip {
                 n_rot as i32,
                 eps,
                 pos0 as i32,
+                1,
                 theta_scale,
                 sections.map_or(std::ptr::null(), |b| b.ptr.cast()),
                 out.ptr.cast(),

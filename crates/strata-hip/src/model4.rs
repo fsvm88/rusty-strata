@@ -212,8 +212,6 @@ struct Work4 {
     idx_q: Buffer,
     idx_qn: Buffer,
     idx_k: Buffer,
-    idx_mean: Buffer,
-    idx_pooled: Buffer,
     q8d: Buffer,
     q8s: Buffer,
 }
@@ -289,8 +287,6 @@ impl Work4 {
             idx_q: f(s.index_max.max(1))?,
             idx_qn: f(s.index_max.max(1))?,
             idx_k: f(s.index_dim.max(1))?,
-            idx_mean: f(s.index_dim.max(1))?,
-            idx_pooled: f(s.index_dim.max(1))?,
             q8d: hip.alloc(s.q8_n.div_ceil(32) * 2)?,
             q8s: hip.alloc(s.q8_n.div_ceil(32) * 32)?,
         })
@@ -1600,24 +1596,19 @@ fn device_layer(
                 idx.k_proj.matvec(hip, None, &w.hc_cur, q8, &w.idx_k)?;
                 hip.indexer_append(&idx.raw, &w.idx_k, pos, dim)?;
                 let ratio = ratio.max(1);
-                if n_cells.is_multiple_of(ratio) {
-                    let block = n_cells / ratio - 1;
-                    let first = block * ratio;
-                    hip.indexer_pool(&idx.raw, first, ratio, dim, &w.idx_mean)?;
-                    hip.qk_norm_rope(
-                        &w.idx_mean,
-                        &idx.k_norm,
-                        1,
-                        dim,
-                        hp.n_rot,
-                        hp.eps,
-                        first as u32,
-                        theta_scale,
-                        None,
-                        &w.idx_pooled,
-                    )?;
-                    hip.copy_at(&w.idx_pooled, &idx.pooled, block * dim, dim)?;
-                }
+                // the block this token completes, if any (S19-R122)
+                hip.indexer_pool_chunk(
+                    &idx.raw,
+                    &idx.pooled,
+                    pos,
+                    1,
+                    ratio,
+                    dim,
+                    &idx.k_norm,
+                    hp.n_rot,
+                    hp.eps,
+                    theta_scale,
+                )?;
                 let width = top_k + ratio.saturating_sub(1);
                 if n_cells > width {
                     idx.q_proj.matvec(hip, None, &w.hc_cur, q8, &w.idx_q)?;
@@ -2654,8 +2645,6 @@ struct Chunk4 {
     ple_conv: Buffer,
     ple_gates: Buffer,
     idx_k: Buffer,
-    idx_mean: Buffer,
-    idx_pooled: Buffer,
     /// Q8_0 scratch: `a` for the `e`-wide layer input (kept across the expert loop), `b` for every other width, and
     /// `c` for the hyper-connection rank so the mix can keep `xn`'s quantisation for its inject after `hc_lo`'s.
     q8a_d: Buffer,
@@ -2811,8 +2800,6 @@ impl Chunk4 {
             ple_conv: fp(s.hc * s.e)?,
             ple_gates: fp(s.hc)?,
             idx_k: f(s.index_dim.max(1))?,
-            idx_mean: f32_buffer(hip, s.index_dim.max(1))?,
-            idx_pooled: f32_buffer(hip, s.index_dim.max(1))?,
             q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
             q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
             q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
@@ -3604,27 +3591,19 @@ impl HipQwen4<'_> {
                         idx.k_proj
                             .matvec_rows(hip, None, &c.hc_cur, a8, &c.idx_k, n)?;
                         hip.indexer_append_rows(&idx.raw, &c.idx_k, pos0, dim, n)?;
-                        for t in 0..n {
-                            let cells = pos0 + t + 1;
-                            if cells.is_multiple_of(ratio) {
-                                let block = cells / ratio - 1;
-                                let first = block * ratio;
-                                hip.indexer_pool(&idx.raw, first, ratio, dim, &c.idx_mean)?;
-                                hip.qk_norm_rope(
-                                    &c.idx_mean,
-                                    &idx.k_norm,
-                                    1,
-                                    dim,
-                                    hp.n_rot,
-                                    hp.eps,
-                                    first as u32,
-                                    self.theta_scale,
-                                    None,
-                                    &c.idx_pooled,
-                                )?;
-                                hip.copy_at(&c.idx_pooled, &idx.pooled, block * dim, dim)?;
-                            }
-                        }
+                        // every block the chunk completes, in two launches (S19-R122)
+                        hip.indexer_pool_chunk(
+                            &idx.raw,
+                            &idx.pooled,
+                            pos0,
+                            n,
+                            ratio,
+                            dim,
+                            &idx.k_norm,
+                            hp.n_rot,
+                            hp.eps,
+                            self.theta_scale,
+                        )?;
                     }
                     if n == 1 && share_q81(&[&a.q, &a.k, &a.v], s.e) {
                         if !q81_ready {

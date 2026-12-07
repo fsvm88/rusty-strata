@@ -252,10 +252,12 @@ pub struct RopeCfg {
 
 const _: () = assert!(std::mem::size_of::<RopeCfg>() == 32);
 
-/// A device table of the (cos, sin) pairs of `rows` consecutive positions starting at `pos0`, for `n_rot` rotated dimensions.
+/// A device table of the (cos, sin) pairs of `rows` positions `pos0 + r * step`, for `n_rot` rotated dimensions (`step` 1:
+/// consecutive tokens; a QSA ratio: the first cells of a chunk's pooled indexer blocks, S19-R122).
 struct RopeTable {
     n_rot: usize,
     rows: usize,
+    step: usize,
     pos0: usize,
     buf: Buffer,
 }
@@ -899,6 +901,23 @@ impl Hip {
         rows: usize,
         theta_scale: f32,
     ) -> Result<RopeCfg, HipError> {
+        self.rope_cfg_step(n_rot, pos0, rows, 1, theta_scale)
+    }
+
+    /// [`Self::rope_cfg`] for rows at positions `pos0 + r * step` (S19-R122).
+    ///
+    /// # Errors
+    /// As [`Self::rope_cfg`].
+    pub(crate) fn rope_cfg_step(
+        &self,
+        n_rot: usize,
+        pos0: usize,
+        rows: usize,
+        step: usize,
+        theta_scale: f32,
+    ) -> Result<RopeCfg, HipError> {
+        // one row has one position whatever the step: one table serves both
+        let step = if rows <= 1 { 1 } else { step };
         let scaling = *self
             .rope
             .lock()
@@ -918,7 +937,7 @@ impl Hip {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = tables
             .iter()
-            .position(|t| t.n_rot == n_rot && t.rows == rows);
+            .position(|t| t.n_rot == n_rot && t.rows == rows && t.step == step);
         if let Some(i) = at
             && tables[i].pos0 == pos0
         {
@@ -927,9 +946,12 @@ impl Hip {
         }
         let mut bytes = Vec::with_capacity(rows * half * 8);
         for r in 0..rows {
-            for (c, s) in
-                strata_engine::rope::rope_pair_cos_sin(n_rot, (pos0 + r) as u32, &scaling, None)
-            {
+            for (c, s) in strata_engine::rope::rope_pair_cos_sin(
+                n_rot,
+                (pos0 + r * step) as u32,
+                &scaling,
+                None,
+            ) {
                 bytes.extend_from_slice(&c.to_le_bytes());
                 bytes.extend_from_slice(&s.to_le_bytes());
             }
@@ -944,6 +966,7 @@ impl Hip {
                 tables.push(RopeTable {
                     n_rot,
                     rows,
+                    step,
                     pos0,
                     buf: self.alloc(bytes.len().max(8))?,
                 });
@@ -2409,10 +2432,96 @@ impl Hip {
                 first as i32,
                 ratio as i32,
                 dim as i32,
+                1,
                 out.ptr.cast(),
                 self.stream,
             )
         })
+    }
+
+    /// Pools, norms and ropes every QSA indexer block that the cells `pos0 + 1 ..= pos0 + n` complete (a prompt chunk of
+    /// `n` tokens after `pos0` cached cells, or one decode token with `n` 1) into `pooled` at the block's row, in two
+    /// launches (S19-R122): the means of all those blocks straight into `pooled`, then the RMS norm with `k_norm` and the
+    /// partial rope at each block's first cell, in place. Bit-identical to [`Self::indexer_pool`], [`Self::qk_norm_rope`]
+    /// at the block's first cell and [`Self::copy_at`] per block. Returns the number of blocks completed.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when a block's cells are outside `raw`, its row outside `pooled`, `k_norm` is shorter than
+    /// `dim` or `dim` is over 256; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_pool_chunk(
+        &self,
+        raw: &Buffer,
+        pooled: &Buffer,
+        pos0: usize,
+        n: usize,
+        ratio: usize,
+        dim: usize,
+        k_norm: &Buffer,
+        n_rot: usize,
+        eps: f32,
+        theta_scale: f32,
+    ) -> Result<usize, HipError> {
+        if ratio == 0 || n == 0 {
+            return Ok(0);
+        }
+        // the cell counts that complete a block: multiples of `ratio` in `pos0 + 1 ..= pos0 + n`
+        let first_end = (pos0 + 1).next_multiple_of(ratio);
+        let last_end = (pos0 + n) / ratio * ratio;
+        if first_end > last_end {
+            return Ok(0);
+        }
+        let b0 = first_end / ratio - 1;
+        let nb = (last_end - first_end) / ratio + 1;
+        let first = b0 * ratio;
+        let row_bytes = dim.saturating_mul(4);
+        if dim == 0
+            || dim > 256
+            || n_rot > dim
+            || last_end.saturating_mul(row_bytes) > raw.bytes
+            || (b0 + nb).saturating_mul(row_bytes) > pooled.bytes
+            || row_bytes > k_norm.bytes
+            || last_end > i32::MAX as usize
+        {
+            return Err(HipError::Invalid(
+                "indexer chunk pool outside the buffers".into(),
+            ));
+        }
+        let rows = chunk::view(pooled, b0 * dim, nb * dim);
+        // SAFETY: the checked ranges: blocks `b0..b0 + nb` read cells `first..last_end` of `raw` and write rows
+        // `b0..b0 + nb` of `pooled`.
+        check("indexer_pool", unsafe {
+            ffi::strata_hip_indexer_pool(
+                raw.ptr.cast(),
+                first as i32,
+                ratio as i32,
+                dim as i32,
+                nb as i32,
+                rows.ptr.cast(),
+                self.stream,
+            )
+        })?;
+        let rc = self.rope_cfg_step(n_rot, first, nb, ratio, theta_scale)?;
+        // SAFETY: `nb` rows of `dim` values, normed in place (each block reads its row before it writes it).
+        check("qk_norm_rope_rows", unsafe {
+            ffi::strata_hip_qk_norm_rope_rows(
+                rows.ptr.cast(),
+                k_norm.ptr.cast(),
+                1,
+                dim as i32,
+                n_rot as i32,
+                eps,
+                first as i32,
+                ratio as i32,
+                theta_scale,
+                std::ptr::null(),
+                rows.ptr.cast(),
+                nb as i32,
+                &rc,
+                self.stream,
+            )
+        })?;
+        Ok(nb)
     }
 
     /// Scores the complete indexer blocks: `sum over heads of relu(q_head . pooled_block)`.

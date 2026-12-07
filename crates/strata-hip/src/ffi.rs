@@ -448,6 +448,7 @@ unsafe extern "C" {
         first: c_int,
         ratio: c_int,
         dim: c_int,
+        blocks: c_int,
         out: *mut f32,
         stream: HipStream,
     ) -> c_int;
@@ -834,6 +835,7 @@ unsafe extern "C" {
         n_rot: c_int,
         eps: f32,
         pos0: c_int,
+        pos_step: c_int,
         theta_scale: f32,
         sections: *const c_int,
         out: *mut f32,
