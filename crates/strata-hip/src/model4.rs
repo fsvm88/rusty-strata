@@ -3343,16 +3343,24 @@ impl HipQwen4<'_> {
         // the embeddings, one host-dequantised row per token, repeated into the hyper-connection streams
         let rb = Mat::row_bytes(self.tok_kind, s.e);
         let mut rows = vec![0f32; n * s.e];
-        for (i, &token) in tokens.iter().enumerate() {
-            let at = token as usize * rb;
-            dequantize_row(
-                self.tok_kind,
-                self.tok.get(at..at + rb).ok_or_else(|| {
-                    HipError::Invalid(format!("embedding row {token} outside the table"))
-                })?,
-                &mut rows[i * s.e..(i + 1) * s.e],
-            )
-            .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+        {
+            // one row per token, independent: dequantised in parallel (a 2,048-row chunk took ~15 ms on one thread with the
+            // device idle)
+            use rayon::prelude::*;
+            let (tok_kind, tok) = (self.tok_kind, &self.tok);
+            rows.par_chunks_mut(s.e)
+                .zip(tokens.par_iter())
+                .try_for_each(|(dst, &token)| {
+                    let at = token as usize * rb;
+                    dequantize_row(
+                        tok_kind,
+                        tok.get(at..at + rb).ok_or_else(|| {
+                            HipError::Invalid(format!("embedding row {token} outside the table"))
+                        })?,
+                        dst,
+                    )
+                    .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))
+                })?;
         }
         hip.upload_f32(&c.x, &rows)?;
         hip.repeat_rows(&c.x, s.e, s.hc, &c.res, n)?;
