@@ -7458,6 +7458,17 @@ int strata_hip_kv_append(const float* k, const float* v, float* kc, float* vc, f
     return int(hipGetLastError());
 }
 
+// The block width of a prompt-row attention launch: an int8 cache whose rows all attend to at most TCELL_MAX cells runs the
+// 1,024-thread block (the staged V phase, bit-identical to the 256-thread one; the static shared memory of the kernel allows
+// about one block a CU, so 256 threads left most of the CU idle). `STRATA_ATTN_WIDE=0` keeps 256.
+static int attention_rows_threads(int vmode, int hd, int max_cells, int ring) {
+    static const bool wide_ok = []() {
+        const char* v = std::getenv("STRATA_ATTN_WIDE");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return (wide_ok && vmode == 12 && hd % 16 == 0 && ring == 0 && max_cells <= TCELL_MAX) ? 1024 : 256;
+}
+
 int strata_hip_attention(const float* q, const float* kc, const float* vc, const float* gate, const int* cells,
                          int n_pos, int n_head, int nkv, int hd, float* scores, float* out, int kmode, int vmode,
                          const float* kscale, const float* vscale, void* stream) {
@@ -7497,7 +7508,8 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
     if (score_stride < n_pos0 + rows - 1) {
         return val::kStride;
     }
-    k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+    k_attention<<<dim3(n_head, rows), attention_rows_threads(vmode, hd, n_pos0 + rows - 1, ring), 0,
+                  reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride, kh, vh, ring, win_start, kmode, vmode,
         kscale, vscale, 0, 1);
     return int(hipGetLastError());
@@ -7516,7 +7528,7 @@ int strata_hip_attention_cell_rows(const float* q, const float* kc, const float*
     if (rows < 1) {
         return val::kPositive;
     }
-    k_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+    k_attention<<<dim3(n_head, rows), attention_rows_threads(vmode, hd, width, 0), 0, reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, width, n_head, nkv, hd, scores, out, width, nullptr, nullptr, 0, 0, kmode, vmode, kscale,
         vscale, width, 0);
     return int(hipGetLastError());
