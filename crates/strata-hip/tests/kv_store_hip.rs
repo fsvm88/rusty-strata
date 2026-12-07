@@ -53,7 +53,9 @@ fn a_store_in_the_buffers_own_packing_round_trips_as_it_is() {
     let mut rng = Rng(0x5eed_0126);
     // int8 values within +-100 and 4-bit nibbles within 4..=12: re-packing would rescale both
     let int8 = KvStore::Int8 {
-        q: (0..rows * hd).map(|_| rng.below(201) as i8 - 100).collect(),
+        q: (0..rows * hd)
+            .map(|_| (rng.below(201) as i16 - 100) as i8)
+            .collect(),
         scales: (0..rows).map(|_| rng.scale()).collect(),
     };
     let q4 = KvStore::Q4 {
