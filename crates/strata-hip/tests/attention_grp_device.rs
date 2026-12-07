@@ -49,17 +49,19 @@ fn grouped_head_row_attention_equals_the_one_query_launches() {
     let mut rng = Rng(0x0ddb_a11c_e5ee_d123);
     // (n_head, nkv, hd, cached cells, cells a row attends to, rows, gated)
     for (case, (n_head, nkv, hd, total, width, rows, gated)) in [
-        // the Qwen4 shape at the widest staged selection: whole 32-cell steps only
+        // the Qwen4 shape at the widest staged selection: whole 32-cell steps only (8 heads a block: 16 rows give 32 blocks)
         (
-            16usize, 2usize, 256usize, 3000usize, 2304usize, 5usize, true,
+            16usize, 2usize, 256usize, 3000usize, 2304usize, 16usize, true,
         ),
         // 8-cell and 32-cell tails
-        (16, 2, 256, 2600, 2077, 4, true),
-        (16, 2, 256, 2400, 300, 7, false),
+        (16, 2, 256, 2600, 2077, 17, true),
+        (16, 2, 256, 2400, 300, 18, false),
         // a group of 4, one 32-cell step and a tail
-        (8, 2, 128, 400, 37, 6, true),
+        (8, 2, 128, 400, 37, 16, true),
         // a group of 2, a tail only
-        (4, 2, 64, 300, 20, 3, true),
+        (4, 2, 64, 300, 20, 16, true),
+        // too few rows to fill the card: one head a block
+        (16, 2, 256, 1000, 500, 3, true),
     ]
     .into_iter()
     .enumerate()
@@ -137,7 +139,6 @@ fn grouped_head_row_attention_equals_the_one_query_launches() {
                 "cell rows case {case} row {r}: {bad} of {w} values differ"
             );
         }
-        eprintln!("case {case}: cell rows ok, first value {}", got[0]);
 
         // dense rows (a prompt chunk): row r attends to the first n_pos0 + r cells, the last one to `width`
         if !gated {

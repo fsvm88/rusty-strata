@@ -2221,9 +2221,11 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
 
 // The heads a block of a prompt-row attention launch serves (S19-R120): `HPB` > 1 when the cache is int8 on both sides, every
 // row attends to at most `TCELL_MAX` cells, `hd` is a multiple of 16 up to 256 and there is no ring; the largest of 8, 4, 2
-// that divides the KV group and is at most `STRATA_ATTN_GRP` (default 8; 1 keeps the one-head kernel). `STRATA_ATTN_WIDE=0`
-// (the 256-thread one-head kernel) also keeps one head.
-static int attention_grp_heads(int kmode, int vmode, int hd, int max_cells, int ring, int n_head, int nkv) {
+// that divides the KV group, is at most `STRATA_ATTN_GRP` (default 8; 1 keeps the one-head kernel) and still leaves
+// `ATTN_GRP_MIN_BLOCKS` blocks in the grid (a few-row launch, a short decode or a verify window, keeps one block a head
+// rather than leave most of the card idle). `STRATA_ATTN_WIDE=0` (the 256-thread one-head kernel) also keeps one head.
+#define ATTN_GRP_MIN_BLOCKS 32
+static int attention_grp_heads(int kmode, int vmode, int hd, int max_cells, int ring, int n_head, int nkv, int rows) {
     static const int cap = []() {
         const char* v = std::getenv("STRATA_ATTN_GRP");
         const char* w = std::getenv("STRATA_ATTN_WIDE");
@@ -2238,7 +2240,7 @@ static int attention_grp_heads(int kmode, int vmode, int hd, int max_cells, int 
     }
     const int group = n_head / nkv;
     for (int h : {8, 4, 2}) {
-        if (h <= cap && group % h == 0) {
+        if (h <= cap && group % h == 0 && (n_head / h) * rows >= ATTN_GRP_MIN_BLOCKS) {
             return h;
         }
     }
@@ -7790,7 +7792,7 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
     if (score_stride < n_pos0 + rows - 1) {
         return val::kStride;
     }
-    const int hpb = attention_grp_heads(kmode, vmode, hd, n_pos0 + rows - 1, ring, n_head, nkv);
+    const int hpb = attention_grp_heads(kmode, vmode, hd, n_pos0 + rows - 1, ring, n_head, nkv, rows);
     if (hpb > 1 && launch_attention_grp(hpb, rows, q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
                                         kscale, vscale, 0, 1, reinterpret_cast<hipStream_t>(stream))) {
         return int(hipGetLastError());
@@ -7815,7 +7817,7 @@ int strata_hip_attention_cell_rows(const float* q, const float* kc, const float*
     if (rows < 1) {
         return val::kPositive;
     }
-    const int hpb = attention_grp_heads(kmode, vmode, hd, width, 0, n_head, nkv);
+    const int hpb = attention_grp_heads(kmode, vmode, hd, width, 0, n_head, nkv, rows);
     if (hpb > 1 && launch_attention_grp(hpb, rows, q, kc, vc, gate, cells, width, n_head, nkv, hd, scores, out, width, kscale,
                                         vscale, width, 0, reinterpret_cast<hipStream_t>(stream))) {
         return int(hipGetLastError());
