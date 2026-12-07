@@ -35,7 +35,8 @@ use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 
 use crate::device_seq::{
-    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
+    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, SlotEncoder, check_request, run_request,
+    snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
 use crate::spec_support::SnapshotCache;
@@ -300,38 +301,50 @@ impl LoadedModel {
             )),
         }
     }
-    /// The sequence as slot bytes: the device state read back, the CPU tail taken as it is.
+    /// The sequence as slot bytes: the device state read back now, the CPU tail taken as it is; the returned closure
+    /// encodes them (the copies and the checksum) and may run on another thread (S19-R125).
+    fn slot_encoder(
+        &self,
+        id: &str,
+        ids: &[u32],
+        logits: &[f32],
+    ) -> Result<SlotEncoder, strata_hip::HipError> {
+        let at = (id, ids, logits);
+        Ok(match self {
+            Self::Moe(m) => defer(
+                at,
+                m.slot_state()?,
+                match m.family() {
+                    MoeFamily::Qwen3 => Slot::encode_qwen3,
+                    MoeFamily::Qwen2 => Slot::encode_qwen2,
+                    MoeFamily::Mixtral => Slot::encode_mixtral,
+                },
+            ),
+            Self::Qwen35(m) => defer(at, m.slot_state()?, Slot::encode_qwen35),
+            Self::Qwen4(m) => defer(at, m.slot_state()?, Slot::encode_qwen4),
+            Self::Deepseek2(m) => defer(at, m.slot_state()?, Slot::encode_deepseek2),
+            Self::GptOss(m) => defer(at, m.slot_state()?, Slot::encode_gptoss),
+            // the encoding depends on the model (V4 or V4.1), so it runs here
+            Self::Dsv4x(m) => {
+                let bytes = m.encode_slot(id, ids, &m.slot_state()?, logits);
+                Box::new(move || bytes)
+            }
+            Self::Lfm2(m) => defer(at, m.slot_state()?, Slot::encode_lfm2),
+            Self::Nemotron(m) => defer(at, m.slot_state()?, Slot::encode_nemotron_h),
+            Self::Gemma4(m) => defer(at, m.slot_state()?, Slot::encode_gemma4),
+            Self::Bailing(m) => defer(at, m.slot_state()?, Slot::encode_bailingmoe3),
+            Self::Granite(m) => defer(at, m.slot_state()?, Slot::encode_granitehybrid),
+        })
+    }
+
+    /// [`Self::slot_encoder`] run at once.
     fn slot_bytes(
         &self,
         id: &str,
         ids: &[u32],
         logits: &[f32],
     ) -> Result<Vec<u8>, strata_hip::HipError> {
-        match self {
-            Self::Moe(m) => {
-                let st = m.slot_state()?;
-                Ok(match m.family() {
-                    MoeFamily::Qwen3 => Slot::encode_qwen3(id, ids, &st, logits),
-                    MoeFamily::Qwen2 => Slot::encode_qwen2(id, ids, &st, logits),
-                    MoeFamily::Mixtral => Slot::encode_mixtral(id, ids, &st, logits),
-                })
-            }
-            Self::Qwen35(m) => Ok(Slot::encode_qwen35(id, ids, &m.slot_state()?, logits)),
-            Self::Qwen4(m) => Ok(Slot::encode_qwen4(id, ids, &m.slot_state()?, logits)),
-            Self::Deepseek2(m) => Ok(Slot::encode_deepseek2(id, ids, &m.slot_state()?, logits)),
-            Self::GptOss(m) => Ok(Slot::encode_gptoss(id, ids, &m.slot_state()?, logits)),
-            Self::Dsv4x(m) => Ok(m.encode_slot(id, ids, &m.slot_state()?, logits)),
-            Self::Lfm2(m) => Ok(Slot::encode_lfm2(id, ids, &m.slot_state()?, logits)),
-            Self::Nemotron(m) => Ok(Slot::encode_nemotron_h(id, ids, &m.slot_state()?, logits)),
-            Self::Gemma4(m) => Ok(Slot::encode_gemma4(id, ids, &m.slot_state()?, logits)),
-            Self::Bailing(m) => Ok(Slot::encode_bailingmoe3(id, ids, &m.slot_state()?, logits)),
-            Self::Granite(m) => Ok(Slot::encode_granitehybrid(
-                id,
-                ids,
-                &m.slot_state()?,
-                logits,
-            )),
-        }
+        Ok(self.slot_encoder(id, ids, logits)?())
     }
     /// Installs slot bytes; returns the session's ids and stored logits.
     fn load_slot(
@@ -564,6 +577,16 @@ impl Seq {
             n as u64
         }
     }
+}
+
+/// A state read back and the encoder that turns it into slot bytes, as one closure that owns its inputs (S19-R125).
+fn defer<S: Send + 'static>(
+    (id, ids, logits): (&str, &[u32], &[f32]),
+    st: S,
+    enc: fn(&str, &[u32], &S, &[f32]) -> Vec<u8>,
+) -> SlotEncoder {
+    let (id, ids, logits) = (id.to_owned(), ids.to_vec(), logits.to_vec());
+    Box::new(move || enc(&id, &ids, &st, &logits))
 }
 
 impl DeviceSeq for Seq {
@@ -800,6 +823,11 @@ impl DeviceSeq for Seq {
 
     fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, strata_hip::HipError> {
         self.model.slot_bytes(&self.model_id, &self.history, logits)
+    }
+
+    fn slot_encoder(&self, logits: &[f32]) -> Result<SlotEncoder, strata_hip::HipError> {
+        self.model
+            .slot_encoder(&self.model_id, &self.history, logits)
     }
 
     fn slot_bytes_estimate(&self) -> usize {

@@ -63,6 +63,62 @@ pub fn snapshot_budget() -> usize {
 
 /// One live sequence on a device model, as the request path uses it. The backends implement it for their own sequence
 /// type (`GpuSeq` in `gpu.rs`, `Seq` in `hip.rs`).
+/// A session read from the sequence and still to be encoded into slot bytes ([`DeviceSeq::slot_encoder`], S19-R125).
+pub type SlotEncoder = Box<dyn FnOnce() -> Vec<u8> + Send>;
+
+/// The sessions a request read on its prompt path, encoding on worker threads (S19-R125). [`Self::flush`], or the drop at
+/// any other exit of the request, waits for them and puts them in the session cache in the order they were read, as the
+/// synchronous saves did.
+struct Deferred<'a> {
+    snapshots: &'a Mutex<SnapshotCache>,
+    pending: Vec<(Vec<u32>, bool, std::thread::JoinHandle<Vec<u8>>)>,
+}
+
+impl<'a> Deferred<'a> {
+    fn new(snapshots: &'a Mutex<SnapshotCache>) -> Self {
+        Self {
+            snapshots,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Encodes `enc` on a worker thread; the session of `ids` is kept at the next [`Self::flush`].
+    fn spawn(&mut self, ids: Vec<u32>, pinned: bool, enc: SlotEncoder) {
+        let tokens = ids.len();
+        let work = move || {
+            let began = std::time::Instant::now();
+            let bytes = enc();
+            tracing::debug!(target: "strata::cache", tokens, bytes = bytes.len(),
+                ms = began.elapsed().as_millis(), "session encoded");
+            bytes
+        };
+        match std::thread::Builder::new()
+            .name("strata-session".into())
+            .spawn(work)
+        {
+            Ok(h) => self.pending.push((ids, pinned, h)),
+            Err(e) => tracing::warn!(target: "strata::cache", error = %e,
+                "no thread for a session encoding; the session is not kept"),
+        }
+    }
+
+    fn flush(&mut self) {
+        for (ids, pinned, h) in self.pending.drain(..) {
+            match h.join() {
+                Ok(bytes) => lock(self.snapshots).push(ids, bytes, pinned),
+                Err(_) => tracing::warn!(target: "strata::cache",
+                    "a session encoding failed; the session is not kept"),
+            }
+        }
+    }
+}
+
+impl Drop for Deferred<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 pub trait DeviceSeq {
     /// The backend's error.
     type Error: std::fmt::Display;
@@ -203,6 +259,15 @@ pub trait DeviceSeq {
     /// # Errors
     /// The state could not be read back.
     fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, Self::Error>;
+    /// [`Self::slot_bytes`] in two steps (S19-R125): the state is read now, the returned closure encodes it and may run on
+    /// another thread while the sequence goes on. The default encodes at once.
+    ///
+    /// # Errors
+    /// As [`Self::slot_bytes`].
+    fn slot_encoder(&self, logits: &[f32]) -> Result<SlotEncoder, Self::Error> {
+        let bytes = self.slot_bytes(logits)?;
+        Ok(Box::new(move || bytes))
+    }
     /// A lower bound of the bytes [`Self::slot_bytes`] would produce for the sequence as it is now (0 = not known, which
     /// never skips a save). Lets the decode loop skip a save that the session cache would drop for being over its budget:
     /// reading a long recurrent session back (the whole KV cache expanded to f32) costs seconds and gigabytes of host memory.
@@ -322,6 +387,7 @@ pub fn run_request<S: DeviceSeq>(
     device_steps: &mut u64,
 ) -> Result<GenStats, EngineError> {
     let decided = std::time::Instant::now();
+    let mut deferred = Deferred::new(ctx.snapshots);
     let mtp_active = ctx.mtp.is_some();
     let budget = lock(ctx.snapshots).budget();
     if seq.is_failed() {
@@ -520,14 +586,15 @@ pub fn run_request<S: DeviceSeq>(
         finite(&logits, "logits").map_err(|e| EngineError::Failed(e.to_string()))?;
         at += 1;
         // a `strata_prefix` pin inside the prompt: save the sequence at that length so a later request that shares the
-        // prefix can restore it instead of reading it again (S10-R011)
-        if pin == Some(at)
-            && save_fits(seq, budget)
-            && let Ok(bytes) = seq.slot_bytes(&logits)
-        {
-            tracing::debug!(target: "strata::cache", tokens = at, bytes = bytes.len(),
-                ms = decided.elapsed().as_millis(), "session saved at the pin or turn boundary");
-            lock(ctx.snapshots).push(req.ids[..at].to_vec(), bytes, true);
+        // prefix can restore it instead of reading it again (S10-R011); the state is read here, the encoding runs beside
+        // the rest of the request (S19-R125)
+        if pin == Some(at) && save_fits(seq, budget) {
+            let began = std::time::Instant::now();
+            if let Ok(enc) = seq.slot_encoder(&logits) {
+                tracing::debug!(target: "strata::cache", tokens = at, ms = began.elapsed().as_millis(),
+                    since_request_ms = decided.elapsed().as_millis(), "session read at the pin or turn boundary");
+                deferred.spawn(req.ids[..at].to_vec(), true, enc);
+            }
         }
         req.progress.fetch_add(1, Ordering::Relaxed);
         req.prefill.advance(at);
@@ -541,9 +608,9 @@ pub fn run_request<S: DeviceSeq>(
         && !covered
         && !logits.is_empty()
         && save_fits(seq, budget)
-        && let Ok(bytes) = seq.slot_bytes(&logits)
+        && let Ok(enc) = seq.slot_encoder(&logits)
     {
-        lock(ctx.snapshots).push(req.ids.clone(), bytes, false);
+        deferred.spawn(req.ids.clone(), false, enc);
     }
     // The server's own decode loop: lookup drafts (S19-R115) when the engine can verify a window, one token per step
     // otherwise. The text never changes (S06-R001): a draft is kept only when plain decoding would have produced it.
@@ -629,6 +696,8 @@ pub fn run_request<S: DeviceSeq>(
         seq.mark_failed();
         return Err(seq.engine_error(e));
     }
+    // the sessions read on the prompt path, encoded meanwhile (S19-R125), go into the cache before the reply-end one
+    deferred.flush();
     // keep a recurrent model's new state as a saved session: the next request of the same chat restores it. A request that
     // took a turn-boundary session (S19-R118) keeps no reply-end one: the next turn restores the boundary and reads the reply
     // again (a few hundred tokens), where this read-back costs seconds at depth after the last token.
@@ -921,6 +990,8 @@ mod tests {
         truncated_to: Vec<usize>,
         prefill_calls: Vec<usize>,
         fed: Vec<u32>,
+        /// The threads the session encodings ran on (S19-R125).
+        encode_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
     }
 
     fn row(token: u32) -> Vec<f32> {
@@ -1048,6 +1119,15 @@ mod tests {
                 return Err(MockErr("the state could not be read back".into()));
             }
             Ok(self.history.iter().flat_map(|t| t.to_le_bytes()).collect())
+        }
+        fn slot_encoder(&self, logits: &[f32]) -> Result<SlotEncoder, MockErr> {
+            // the read happens now; the encoding records the thread it runs on
+            let bytes = self.slot_bytes(logits)?;
+            let threads = Arc::clone(&self.encode_threads);
+            Ok(Box::new(move || {
+                threads.lock().unwrap().push(std::thread::current().id());
+                bytes
+            }))
         }
         fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), MockErr> {
             if self.load_fails {
@@ -1710,6 +1790,52 @@ mod tests {
         let mut fresh = recurrent();
         let (stats, _) = run(&fx, &mut fresh, &request(&turn2, 2, None)).unwrap();
         assert_eq!(stats.cached_tokens, turn2.len() - 4);
+    }
+
+    // covers S19-R125
+    #[test]
+    fn prompt_path_sessions_encode_off_the_request_thread_and_stay_when_the_request_fails() {
+        let head: Vec<u32> = (100..400).collect();
+        let prompt = chat_prompt(&head);
+        let n = prompt.len();
+        let me = std::thread::current().id();
+        // a pin and the prompt end: two sessions read on the prompt path, both encoded on worker threads
+        let fx = Fixture::new();
+        let mut seq = recurrent();
+        run(&fx, &mut seq, &request(&prompt, 2, Some(150))).unwrap();
+        let threads = seq.encode_threads.lock().unwrap().clone();
+        assert_eq!(threads.len(), 2, "the pin and the prompt end");
+        assert!(
+            threads.iter().all(|&t| t != me),
+            "encoded off the request thread"
+        );
+        let best = |fx: &Fixture, ids: &[u32]| fx.snapshots.lock().unwrap().best(ids).unwrap().0;
+        assert_eq!(best(&fx, &prompt[..n - 1]), 150, "the pin session is kept");
+        assert_eq!(best(&fx, &prompt), n, "the prompt-end session is kept");
+        let mut extended = seq.history().to_vec();
+        extended.push(777);
+        assert_eq!(
+            best(&fx, &extended),
+            seq.history().len(),
+            "the reply-end session after them"
+        );
+        // the first decode feed fails: the sessions read before it are kept, as the synchronous saves kept them
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            fail_step_at: Some(n),
+            ..recurrent()
+        };
+        assert!(run(&fx, &mut seq, &request(&prompt, 2, Some(150))).is_err());
+        assert_eq!(
+            best(&fx, &prompt[..n - 1]),
+            150,
+            "the pin session survives the failure"
+        );
+        assert_eq!(
+            best(&fx, &prompt),
+            n,
+            "the prompt-end session survives the failure"
+        );
     }
 
     // covers S19-R118
