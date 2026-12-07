@@ -324,6 +324,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 launches every kernel of the `qwen4exp` one-token decode path in stream order. On (default) the second and later members of each group of independent native matvecs (attention q/k/v, the delta-net projections, the shared expert's gate/up beside the router) are `hipExtAnyOrderLaunch` launches that skip the stream barrier (~3.5 us each). Same output bits either way. ADR 0051.",
     },
     EnvVar {
+        name: "STRATA_CPU_EARLY",
+        default: "on",
+        doc: "0 starts the CPU expert pool's job after the host has queued the device experts' launches (the previous order). On (default) it starts right after the host picks the CPU's experts, so the pool has the host's enqueue time as a head start on the join. Same job, same inputs, same output bits. ADR 0051.",
+    },
+    EnvVar {
         name: "STRATA_QSA_ROWS",
         default: "on",
         doc: "0 keeps the per-token sparse-attention loop for a `qwen4exp` prompt chunk past the indexer's window instead of the row-batched indexer, selection and cell-attention kernels (bit-equal; tests `qsa_rows_device.rs`). ADR 0051 step 3.",

@@ -1013,6 +1013,7 @@ impl<'a> HipQwen4<'a> {
                 .unwrap_or(8),
             fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
             split_shadow: std::env::var("STRATA_SPLIT_SHADOW").is_ok_and(|v| v.trim() == "1"),
+            cpu_early: !std::env::var("STRATA_CPU_EARLY").is_ok_and(|v| v.trim() == "0"),
             cpu_experts: crate::cpu_pool::from_env(),
             pool_stats: Arc::default(),
             cpu_spin: crate::cpu_pool::spin_from_env(),
@@ -2063,6 +2064,9 @@ pub struct HipQwen4<'a> {
     /// ADR 0053 step 1c: after the host picks the CPU's experts on a one-token layer, run `Hip::expert_split` on the device
     /// and fail the request when it disagrees (a diagnostic: it syncs every layer; `STRATA_SPLIT_SHADOW=1`).
     split_shadow: bool,
+    /// Start the CPU pool's job right after the pick, before the device experts' launches are queued (`STRATA_CPU_EARLY`,
+    /// on unless `0`).
+    cpu_early: bool,
     cpu: Qwen4Exp<'a>,
     cpu_state: strata_engine::model4::SeqState4,
     /// The device-side rollback point of [`Self::mark`] (shadow copies of the recurrent state), `None` until taken.
@@ -4100,6 +4104,7 @@ impl HipQwen4<'_> {
             }
             // the CPU's slots (a fixed rule on the ids) and the device's list of the others
             let mut cpu: Option<(Vec<usize>, Vec<f32>, Vec<f32>)> = None;
+            let mut early: Option<crate::cpu_pool::Inflight> = None;
             if pool && let Some(ids) = &host_ids {
                 let (w, x) = (c.fetch_w.finish_f32(s.used)?, c.fetch_x.finish_f32(s.e)?);
                 let idsu: Vec<usize> = ids.iter().map(|&v| v as usize).collect();
@@ -4125,6 +4130,24 @@ impl HipQwen4<'_> {
                     }
                     let cids: Vec<usize> = slots.iter().map(|&k| idsu[k]).collect();
                     let cw: Vec<f32> = slots.iter().map(|&k| w[k]).collect();
+                    // the CPU job starts now, before the host queues the device experts' launches, so the pool has that much
+                    // head start on the join (same job, same inputs; `STRATA_CPU_EARLY=0` spawns after the launches as before)
+                    if self.cpu_early {
+                        self.cpu_gen = self.cpu_gen.wrapping_add(1).max(1);
+                        // SAFETY: the cell is `e + 2` words of pinned memory in the chunk, the matrices are in `self.layers`;
+                        // the handle is stored in the model's first field, so it drops (and waits) before either.
+                        early = Some(unsafe {
+                            crate::cpu_pool::spawn(
+                                [&moe.gate, &moe.up, &moe.down],
+                                (cids.clone(), cw.clone(), x.clone()),
+                                c.cpu_cell.ptr.cast::<f32>(),
+                                s.e,
+                                self.cpu_gen,
+                                Arc::clone(&self.pool_stats),
+                                self.cpu_spin,
+                            )
+                        });
+                    }
                     cpu = Some((cids, cw, x));
                 }
             }
@@ -4295,19 +4318,23 @@ impl HipQwen4<'_> {
             // the CPU pool's experts: a pool thread computes them while the device runs the queued launches, and a device
             // kernel waits for the result, so the host goes on queueing the next layer
             if let Some(job) = cpu {
-                self.cpu_gen = self.cpu_gen.wrapping_add(1).max(1);
-                // SAFETY: the cell is `e + 2` words of pinned memory in the chunk, the matrices are in `self.layers`;
-                // the handle is stored in the model's first field, so it drops (and waits) before either.
-                let handle = unsafe {
-                    crate::cpu_pool::spawn(
-                        [&moe.gate, &moe.up, &moe.down],
-                        job,
-                        c.cpu_cell.ptr.cast::<f32>(),
-                        s.e,
-                        self.cpu_gen,
-                        Arc::clone(&self.pool_stats),
-                        self.cpu_spin,
-                    )
+                let handle = if let Some(h) = early.take() {
+                    h
+                } else {
+                    self.cpu_gen = self.cpu_gen.wrapping_add(1).max(1);
+                    // SAFETY: the cell is `e + 2` words of pinned memory in the chunk, the matrices are in `self.layers`;
+                    // the handle is stored in the model's first field, so it drops (and waits) before either.
+                    unsafe {
+                        crate::cpu_pool::spawn(
+                            [&moe.gate, &moe.up, &moe.down],
+                            job,
+                            c.cpu_cell.ptr.cast::<f32>(),
+                            s.e,
+                            self.cpu_gen,
+                            Arc::clone(&self.pool_stats),
+                            self.cpu_spin,
+                        )
+                    }
                 };
                 if defer_combine {
                     hip.combine_join_gate(
