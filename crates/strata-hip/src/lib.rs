@@ -1583,6 +1583,43 @@ impl Hip {
             .collect())
     }
 
+    /// [`Self::download_f32`] through a persistent pinned host buffer: the copy needs no staging of a fresh pageable
+    /// allocation per call (a decode trace showed ~0.5 ms between the head matvec and the logits copy), and the result is
+    /// the same values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a source or staging buffer smaller than `n` values or a staging buffer that is not pinned
+    /// host memory; [`HipError::Hip`] on a copy failure.
+    pub fn download_f32_pinned(
+        &self,
+        src: &Buffer,
+        n: usize,
+        staging: &Buffer,
+    ) -> Result<Vec<f32>, HipError> {
+        let len = n
+            .checked_mul(4)
+            .ok_or_else(|| HipError::Invalid("download size overflows".into()))?;
+        if !staging.host || len > staging.bytes || len > src.bytes {
+            return Err(HipError::Invalid(format!(
+                "pinned download of {len} bytes from a {}-byte buffer into a {}-byte {} buffer",
+                src.bytes,
+                staging.bytes,
+                if staging.host { "host" } else { "device" }
+            )));
+        }
+        // SAFETY: the source range is inside the allocation and the staging buffer holds `len` bytes of pinned memory.
+        // a copy *kernel* writes the pinned buffer over the bus: the runtime's D2H blit/DMA path added ~0.5 ms of latency
+        // between the head matvec and the copy in the decode trace
+        check("copy_at (pinned)", unsafe {
+            ffi::strata_hip_copy_at(src.ptr.cast(), staging.ptr.cast(), 0, n as i32, self.stream)
+        })?;
+        self.sync()?;
+        // SAFETY: the copy above completed (the stream was synchronised); the staging allocation is 4-byte aligned pinned
+        // host memory holding `n` f32 values.
+        let values = unsafe { std::slice::from_raw_parts(staging.ptr.cast::<f32>(), n) };
+        Ok(values.to_vec())
+    }
+
     /// Diagnostic for the split engines (ADR 0042): with `STRATA_HIP_CHECK` set, reads `buf` back and reports the first
     /// non-finite value in `what`, with the largest magnitude seen. It changes nothing when the variable is absent.
     ///

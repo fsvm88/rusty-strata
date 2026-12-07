@@ -187,6 +187,8 @@ struct Work4 {
     delta: Buffer,
     normed: Buffer,
     logits: Buffer,
+    /// Pinned host staging for the logits readback (one token).
+    logits_host: Buffer,
     probs: Buffer,
     ids: Buffer,
     wts: Buffer,
@@ -263,6 +265,7 @@ impl Work4 {
             delta: f(s.vdim)?,
             normed: f(s.vdim)?,
             logits: f(s.vocab)?,
+            logits_host: hip.buffer_host_uninit(s.vocab * 4)?,
             probs: f(s.experts)?,
             ids: hip.alloc(s.used * 4)?,
             wts: hip.alloc(s.used * 4)?,
@@ -4289,7 +4292,7 @@ impl HipQwen4<'_> {
         hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
         let q8 = Some((&w.q8d, &w.q8s));
         self.output.matvec(hip, None, &w.hc_cur, q8, &w.logits)?;
-        let logits = hip.download_f32(&w.logits, s.vocab)?;
+        let logits = hip.download_f32_pinned(&w.logits, s.vocab, &w.logits_host)?;
         // the whole model is on the device: the embedding, the layers and the head end at this readback (S23-R010)
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         Ok(logits)

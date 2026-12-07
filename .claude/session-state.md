@@ -1,5 +1,12 @@
 # Session state (resume log)
 
+## STOPPED BY USER (shutdown): ADR 0051 decode target NOT met
+- State: all work committed (last: pinned logits readback, `download_f32_pinned`). Decode ~50-51 tok/s at 8k (cache 5632, adapt 32, desktop ~2.5 GB VRAM) vs reference 78.6 same state; prefill 864-913 (target met). `scripts/ci.sh` and gates (qc, fresh 7/7, fresh2 24/25) ran on the build before the last commit.
+- Next steps, in order (details: `ai-docs/research/qwen4-35b-a3b.md`, last two sections): (1) replace the remaining per-token `hipMemcpy` calls on the decode path (embedding upload, PLE upload) with pinned host writes read by kernels, only when the previous step ended in a sync; find the ~0.8 ms gap after the last layer's `k_hc_combine`; (2) re-run `scripts/ci.sh` and the gates on the final commit; (3) kernel time (~3.5 ms/token: expert gate/up/down 35/22 us vs 24/17, attention 42 vs 20, GDN delta 12 vs 7, CPU join wait 0.74 ms); a non-bit-exact Q8_1-activation expert kernel needs the user's decision before it is default; (4) re-run the reference in the same VRAM state before comparing.
+- Config: `device.expert_adapt_every = 32` is better than 128 (+1.5 to +3 tok/s); the 128 in `run_qwen4.sh`'s EXTRA and older configs predates that.
+- Harness: scratchpad scripts are gone with the scratchpad; `arm.sh`/`gaps.py` recipes are in the research note; the desktop's VRAM use (Firefox) moves results; the VRAM watchdog kills runs under 1,100 MiB free.
+- strata.service inactive (cause unknown, not restarted by me). Nothing pushed.
+
 Short crash-resume journal. Durable content lives in `ai-docs/` (read `ai-docs/README.md` first; "Current state" there is canonical). Earlier, longer versions of this file are in git history (`git show 54406a6:.claude/session-state.md` for; the version cleanup holds the per-day notes for .. With every number and ADR pointer).
 
 ## (late): decode launch work, ~55 tok/s; the reference was profiled (research note): launch count at par, kernel time 3.5 ms/token behind (resume here; details in ADR 0051 status and the research note "decode launch work")
