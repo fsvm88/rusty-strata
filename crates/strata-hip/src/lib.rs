@@ -5796,6 +5796,7 @@ impl Hip {
     ///
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit `dst`; [`HipError::Hip`] when the copy cannot be queued.
+    // SAFETY: an `unsafe fn` for its caller's contract (`# Safety` above); the body checks the device range itself.
     pub(crate) unsafe fn side_copy_from_host(
         &self,
         side: &SideStream,
