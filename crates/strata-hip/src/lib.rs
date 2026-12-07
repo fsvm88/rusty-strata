@@ -5188,6 +5188,21 @@ impl Hip {
         })
     }
 
+    /// Makes this thread's next matvec launches (the native small and pair Q8_0 kernels) any-order launches until called
+    /// again with `false`: they get no barrier before them, so they may start while the stream's previous kernels still run.
+    /// Only the second and later members of a group of independent launches may be marked, and only when every input of the
+    /// group was produced before the group's first (in-order) launch. `STRATA_ANY_ORDER=0` turns every call into a no-op.
+    pub(crate) fn any_order(&self, on: bool) {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("STRATA_ANY_ORDER").is_ok_and(|v| v.trim() == "0")) {
+            return;
+        }
+        // SAFETY: a plain thread-local flag setter with no pointer arguments.
+        unsafe {
+            ffi::strata_hip_set_any_order(i32::from(on));
+        }
+    }
+
     /// `silu(gate) * up` into `gate` and its Q8_K quantisation (`d` scales, `qs` quants) in one launch: the same bytes as
     /// [`Self::silu_mul`] then [`Self::quantize_q8_k`] (one launch fewer per routed layer of a decode step).
     ///

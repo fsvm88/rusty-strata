@@ -1845,6 +1845,16 @@ fn share_q81(mats: &[&Mat], e: usize) -> bool {
     e.is_multiple_of(32) && mats.iter().all(|m| m.fast_q81_ok() && m.cols() == e)
 }
 
+/// Runs `f` with the launches it makes marked as any-order (no stream barrier before them; see [`Hip::any_order`]), and
+/// clears the mark afterwards, also on an error. Use it only for the second and later members of a group of independent
+/// launches whose inputs were all produced before the group's first launch.
+fn any_order_group<T>(hip: &Hip, f: impl FnOnce() -> Result<T, HipError>) -> Result<T, HipError> {
+    hip.any_order(true);
+    let r = f();
+    hip.any_order(false);
+    r
+}
+
 /// The shared expert of `n` token rows into the given scratch: `out.0` is its FFN output, `out.1` the gate scalar the
 /// caller applies with `axpy_silu_gate`. `bufs` is (gate, up, Q8_0 scratch of the inner activation).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1866,8 +1876,16 @@ fn shared_expert(
             hip.quantize_q8_1_native(hc_cur, q81, e)?;
         }
         if fuse_pair && moe.sh_gate.pairs_pre_q81(&moe.sh_up) {
-            moe.sh_gate
-                .matvec_pre_q81_pair(&moe.sh_up, hip, q81, gate, up)?;
+            if q81_ready {
+                // the Q8_1 row was made before the launches queued ahead of this pair (the router chain): no barrier needed
+                any_order_group(hip, || {
+                    moe.sh_gate
+                        .matvec_pre_q81_pair(&moe.sh_up, hip, q81, gate, up)
+                })?;
+            } else {
+                moe.sh_gate
+                    .matvec_pre_q81_pair(&moe.sh_up, hip, q81, gate, up)?;
+            }
         } else {
             moe.sh_gate.matvec_pre_q81(hip, q81, gate)?;
             moe.sh_up.matvec_pre_q81(hip, q81, up)?;
@@ -3422,8 +3440,11 @@ impl HipQwen4<'_> {
                             hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
                         }
                         a.q.matvec_pre_q81(hip, &c.q81x, &c.qfull)?;
-                        a.k.matvec_pre_q81(hip, &c.q81x, &c.kraw)?;
-                        a.v.matvec_pre_q81(hip, &c.q81x, &c.vraw)?;
+                        // k and v read the same Q8_1 row as q and write their own buffers: no barrier needed between them
+                        any_order_group(hip, || {
+                            a.k.matvec_pre_q81(hip, &c.q81x, &c.kraw)?;
+                            a.v.matvec_pre_q81(hip, &c.q81x, &c.vraw)
+                        })?;
                     } else {
                         a.q.matvec_rows(hip, None, &c.hc_cur, a8, &c.qfull, n)?;
                         a.k.matvec_rows(hip, None, &c.hc_cur, a8, &c.kraw, n)?;
@@ -3706,7 +3727,7 @@ impl HipQwen4<'_> {
                             hip.quantize_q8_1_native(&c.hc_cur, &c.q81x, s.e)?;
                         }
                         l.qkv.matvec_pre_q81(hip, &c.q81x, &c.qkv)?;
-                        l.gate.matvec_pre_q81(hip, &c.q81x, &c.z)?;
+                        any_order_group(hip, || l.gate.matvec_pre_q81(hip, &c.q81x, &c.z))?;
                     } else {
                         l.qkv.matvec_rows(hip, None, &c.hc_cur, a8, &c.qkv, n)?;
                         l.gate.matvec_rows(hip, None, &c.hc_cur, a8, &c.z, n)?;
@@ -3721,18 +3742,20 @@ impl HipQwen4<'_> {
                         )?;
                     } else if shared81 && share_q81(&[&l.beta, &l.alpha], s.e) {
                         // the same `hc_cur` row, already quantised for the qkv/gate pair
-                        if self.fuse_quant && l.beta.pairs_pre_q81(&l.alpha) {
-                            l.beta.matvec_pre_q81_pair(
-                                &l.alpha,
-                                hip,
-                                &c.q81x,
-                                &c.beta_raw,
-                                &c.alpha_raw,
-                            )?;
-                        } else {
-                            l.beta.matvec_pre_q81(hip, &c.q81x, &c.beta_raw)?;
-                            l.alpha.matvec_pre_q81(hip, &c.q81x, &c.alpha_raw)?;
-                        }
+                        any_order_group(hip, || {
+                            if self.fuse_quant && l.beta.pairs_pre_q81(&l.alpha) {
+                                l.beta.matvec_pre_q81_pair(
+                                    &l.alpha,
+                                    hip,
+                                    &c.q81x,
+                                    &c.beta_raw,
+                                    &c.alpha_raw,
+                                )
+                            } else {
+                                l.beta.matvec_pre_q81(hip, &c.q81x, &c.beta_raw)?;
+                                l.alpha.matvec_pre_q81(hip, &c.q81x, &c.alpha_raw)
+                            }
+                        })?;
                     } else {
                         l.beta
                             .matvec_rows(hip, None, &c.hc_cur, a8, &c.beta_raw, n)?;

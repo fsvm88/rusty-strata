@@ -61,6 +61,17 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
+#if defined(__HIPCC__)
+#include <hip/hip_ext.h>
+/// HIP only: while set on this thread, `launch_pdl` / `launch_ordered` launch with `hipExtAnyOrderLaunch` (no barrier before
+/// the packet, so it may start while the previous kernels of the stream still run). The caller sets it only for the second
+/// and later members of a group of independent launches whose inputs were produced before the group's first launch.
+inline bool& any_order_flag() {
+    static thread_local bool on = false;
+    return on;
+}
+#endif
+
 /// `kernel<<<grid, block, smem, stream>>>(args...)`, with the PDL attribute when `pdl_launch_ok` says so.  A launch
 /// error stays the thread's last error for the caller's own check (cudaGetLastError) to report.
 template <typename... KArgs, typename... Args>
@@ -79,6 +90,27 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
         cfg.attrs = attr;
         cfg.numAttrs = 1;
         (void) cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+        return;
+    }
+#endif
+#if defined(__HIPCC__)
+    if (any_order_flag()) {
+        hipExtLaunchKernelGGL(kernel, grid, block, smem, stream, nullptr, nullptr, hipExtAnyOrderLaunch,
+                              std::forward<Args>(args)...);
+        return;
+    }
+#endif
+    kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+}
+
+/// A plain launch that honours the HIP any-order flag (no PDL attribute on any platform).
+template <typename... KArgs, typename... Args>
+inline void launch_ordered(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+                           Args&&... args) {
+#if defined(__HIPCC__)
+    if (any_order_flag()) {
+        hipExtLaunchKernelGGL(kernel, grid, block, smem, stream, nullptr, nullptr, hipExtAnyOrderLaunch,
+                              std::forward<Args>(args)...);
         return;
     }
 #endif

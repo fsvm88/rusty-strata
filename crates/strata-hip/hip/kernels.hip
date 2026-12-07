@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #define GGML_COMMON_IMPL_CUDA
@@ -9668,6 +9669,13 @@ int strata_hip_quantize_triple(const float* x, int n, int flags, uint16_t* d8, i
                        ((flags & 4) == 0 || (kd != nullptr && kq != nullptr)), val::kNull);
     k_quant3<<<n / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, flags, d8, q8, static_cast<Q81Out*>(q81), kd, kq);
     return int(hipGetLastError());
+}
+
+// Sets the calling thread's any-order launch flag (see `any_order_flag` in pdl.hpp); returns the previous value.
+int strata_hip_set_any_order(int on) {
+    const int prev = strata::kernels::any_order_flag() ? 1 : 0;
+    strata::kernels::any_order_flag() = on != 0;
+    return prev;
 }
 
 int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* stream) {

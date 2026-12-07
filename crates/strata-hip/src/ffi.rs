@@ -1671,6 +1671,7 @@ unsafe extern "C" {
         n: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_set_any_order(on: c_int) -> c_int;
     pub(crate) fn strata_hip_quantize_q8_k(
         x: *const f32,
         d: *mut f32,
