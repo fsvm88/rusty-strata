@@ -5,7 +5,8 @@
 - Tried and reverted (noise or worse): pad on pair/bf16/q6k launches, relaxed `k_pub_words3` stores, combine+norm register residual, Q6_K block-loop unroll, expert cache 7,168 MiB, `STRATA_CPU_EXPERTS` 1/2/4/5 (3 stays best).
 - Ceilings measured, nothing built: software PDL (ADR 0054, ~+2-3%: helps only small grids), K-quant repack (ADR 0055, ~+2-3%), segmented graph (ADR 0052, ~+8%, blocked by the per-layer host handshake), persistent kernel with grid barrier (1.1 vs 3.3 us/phase, ~+15% at best, a decode-path rewrite; 512x256 co-residency hang found). These overlap (all remove launch gaps): best combined case ~75 tok/s, below HIP parity 82.
 - Finding: the greedy hash changes with the CPU/device expert split (cache size, `STRATA_CPU_EXPERTS`): the two paths round differently; every hash gate holds only at `cfg.toml` (cache 5,632, 3 CPU experts).
-- Still not re-run: qc/fresh quality gates (local-setup `vram_watchdog.sh` kills every `strata` process incl. `strata.service`; needs an own-PID watchdog first).
+- Quality gates re-run on this head: qc pass, fresh coding 5/5 x5, reasoning 2/2 (research note, "quality gates re-run"); the mc phase and long-context gates are still not re-run. The local-setup `vram_watchdog.sh` kills every `strata` process incl. `strata.service`: use the copy that spares the service PID (recipe in the same note).
+- Graph (ADR 0052) built and measured in the real decode: +1.0 (8k) / -2.0 (long prompt) tok/s on GDN layers, NaN on attention layers; rejected, patch `research/graph-gdn-impl.patch`. The earlier probe estimate (~80-85 tok/s) is withdrawn.
 - Resume: the remaining real candidates are the ADR 0052 segmented graph (needs the CPU join on the device: ADR 0053 steps 1a-1c exist) or the persistent-kernel rewrite; neither is started. Scratchpad arms: `arm.sh`, `arm_long.sh`.
 
 ## grid-pad cliff fix, CI exit 0 at 3bb77030 (345 s), parity NOT met
