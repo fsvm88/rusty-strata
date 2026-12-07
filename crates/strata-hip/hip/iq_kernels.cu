@@ -3002,8 +3002,7 @@ struct GroupTile {
 };
 
 __global__ void __launch_bounds__(256) group_build_kernel(const int32_t* __restrict__ ids, int n_pairs, int experts,
-                                                          int32_t* __restrict__ perm, GroupTile* __restrict__ tiles,
-                                                          int32_t* __restrict__ n_tiles) {
+                                                          GroupTile* __restrict__ tiles, int32_t* __restrict__ n_tiles) {
     __shared__ int cnt[512];
     __shared__ int off[513];
     const int t = threadIdx.x;
@@ -3032,13 +3031,45 @@ __global__ void __launch_bounds__(256) group_build_kernel(const int32_t* __restr
         }
         *n_tiles = n;
     }
+}
+
+// The pair ids of expert `blockIdx.x` in increasing order, at the expert's offset in `perm` (the pairs of the lower experts):
+// the order `group_build_kernel`'s one-thread-an-expert loop wrote, from one block an expert. Two passes over the ids: the
+// pairs of lower experts, then each id's rank among the expert's earlier pairs (a ballot per wave, the waves in order).
+__global__ void __launch_bounds__(256) group_perm_kernel(const int32_t* __restrict__ ids, int n_pairs,
+                                                         int32_t* __restrict__ perm) {
+    __shared__ int wsum[256 / 32];
+    __shared__ int red[256];
+    const int e = (int) blockIdx.x;
+    const int t = (int) threadIdx.x;
+    const int lane = t % warpSize, wv = t / warpSize, nw = (int) blockDim.x / warpSize;
+    int lt = 0;
+    for (int p = t; p < n_pairs; p += (int) blockDim.x) {
+        const int x = ids[p];
+        lt += (x >= 0 && x < e) ? 1 : 0;
+    }
+    red[t] = lt;
     __syncthreads();
-    // the pair ids of expert e in increasing order, one thread per expert
-    for (int e = t; e < experts; e += blockDim.x) {
-        int k = off[e];
-        for (int p = 0; p < n_pairs; ++p) {
-            if (ids[p] == e) perm[k++] = p;
+    for (int st = (int) blockDim.x / 2; st > 0; st /= 2) {
+        if (t < st) red[t] += red[t + st];
+        __syncthreads();
+    }
+    int run = red[0];
+    const unsigned long long below = (1ull << lane) - 1ull;
+    for (int p0 = 0; p0 < n_pairs; p0 += (int) blockDim.x) {
+        const int p = p0 + t;
+        const bool mine = p < n_pairs && ids[p] == e;
+        const unsigned long long b = __ballot(mine);
+        if (lane == 0) wsum[wv] = __popcll(b);
+        __syncthreads();
+        int before = 0, total = 0;
+        for (int i = 0; i < nw; ++i) {
+            before += i < wv ? wsum[i] : 0;
+            total += wsum[i];
         }
+        if (mine) perm[run + before + __popcll(b & below)] = p;
+        run += total;
+        __syncthreads();
     }
 }
 
@@ -3249,7 +3280,7 @@ __global__ void __launch_bounds__(128) mmq_grouped_wmma_kernel(const uint8_t* __
             float sumd[8], summ[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) { sumd[i] = 0.0f; summ[i] = 0.0f; }
-#pragma unroll
+#pragma unroll 2   // a full unroll takes 157 registers (occupancy 9 against 12) and runs ~4% slower
             for (int s = 0; s < 8; ++s) {
                 v8i_t c = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -3276,7 +3307,7 @@ __global__ void __launch_bounds__(128) mmq_grouped_wmma_kernel(const uint8_t* __
             float sumf[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) sumf[i] = 0.0f;
-#pragma unroll
+#pragma unroll 2   // a full unroll spills 7 registers (256 VGPRs, occupancy 5) and runs 1.45x slower
             for (int t = 0; t < 16; ++t) {
                 // 16 values 16t .. 16t+16 of the block: half h of 128, quarter qu of 32, offset l in the quarter
                 const int n0 = 16 * t + 8 * half;
@@ -3326,7 +3357,10 @@ bool iq_grouped_supported(int t) noexcept {
 int iq_group_max_tiles(int n_pairs, int experts) { return experts + (n_pairs + GROUP_NC - 1) / GROUP_NC; }
 
 void iq_group_build(const int32_t* ids, int n_pairs, int experts, int32_t* perm, void* tiles, int32_t* n_tiles, void* stream) {
-    group_build_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, n_pairs, experts, perm, (GroupTile*) tiles, n_tiles);
+    group_build_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, n_pairs, experts, (GroupTile*) tiles, n_tiles);
+    if (experts > 0) {   // one block an expert: no experts, no pairs to place (and a zero-block grid is not a launch)
+        group_perm_kernel<<<(unsigned) experts, 256, 0, (cudaStream_t) stream>>>(ids, n_pairs, perm);
+    }
     check("iq_group_build");
 }
 

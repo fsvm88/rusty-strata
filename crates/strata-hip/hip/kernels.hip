@@ -2004,7 +2004,7 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
 // exponentials, f64 group-then-tail sum and reciprocal per head, and the staged V phase with the same per-accumulator order,
 // merge tree and tail per head. Shared across the heads are only values that are the same for all of them: the cell list,
 // the staged V rows and row scales, and the dequantised value `fmul(float(q), row_scale)` of each staged V element.
-template <int HPB>
+template <int HPB, bool QLDS>
 __launch_bounds__(1024)
 __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, const unsigned char* vc, const float* gate,
                                 const int* cells_base, int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all,
@@ -2036,14 +2036,88 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
     __syncthreads();
 
     // 1. scores: one (cell, head) pair per thread, neighbouring threads on the same key row
-    for (int w = t; w < n_pos * HPB; w += 1024) {
-        const int p = w / HPB;
-        const int hh = w - p * HPB;
-        const size_t krow_i = size_t(tcell[p]) * size_t(nkv) + size_t(kvh);
-        const float ksc = kscale[krow_i];
-        const float* qh = q + size_t(h0 + hh) * size_t(hd);
-        const float s = dot_f32_order_batched([&](int i) { return kv_get_c<2>(kc, ksc, krow_i, i, hd); }, qh, hd);
-        sc0[size_t(hh) * size_t(score_stride) + size_t(p)] = fmul(s, scale);
+    if constexpr (QLDS) {
+        // the heads' queries staged in the (still unused) V tile, rows padded so the 8 heads of a wave sit in distinct
+        // banks; each key row read in 16-byte loads. Per (cell, head) the terms, the per-accumulator fma order, the tree and
+        // the tail are `dot_f32_order_batched`'s, so every score is the same bits
+        constexpr int QS = 260;
+        float* qs = reinterpret_cast<float*>(vtile);
+        for (int i = t; i < HPB * hd; i += 1024) {
+            const int hh = i / hd;
+            const int e = i - hh * hd;
+            qs[hh * QS + e] = q[size_t(h0 + hh) * size_t(hd) + size_t(e)];
+        }
+        __syncthreads();
+        const int npd = hd & ~31;
+        for (int w = t; w < n_pos * HPB; w += 1024) {
+            const int p = w / HPB;
+            const int hh = w - p * HPB;
+            const size_t krow_i = size_t(tcell[p]) * size_t(nkv) + size_t(kvh);
+            const float ksc = kscale[krow_i];
+            const signed char* kr = reinterpret_cast<const signed char*>(kc) + krow_i * size_t(hd);
+            const float* qh = qs + hh * QS;
+            float acc[4][8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    acc[j][l] = 0.0f;
+                }
+            }
+            for (int i = 0; i < npd; i += 32) {
+                const int4 k0 = *reinterpret_cast<const int4*>(kr + i);
+                const int4 k1 = *reinterpret_cast<const int4*>(kr + i + 16);
+                const int kw[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+                float a[32], wq[32];
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        a[4 * m + b] = fmul(float(static_cast<signed char>((kw[m] >> (8 * b)) & 0xff)), ksc);
+                    }
+                    const float4 qv = *reinterpret_cast<const float4*>(qh + i + 4 * m);
+                    wq[4 * m] = qv.x;
+                    wq[4 * m + 1] = qv.y;
+                    wq[4 * m + 2] = qv.z;
+                    wq[4 * m + 3] = qv.w;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        acc[j][l] = fmaf(a[j * 8 + l], wq[j * 8 + l], acc[j][l]);
+                    }
+                }
+            }
+            float r[8];
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                r[l] = fadd(fadd(acc[0][l], acc[2][l]), fadd(acc[1][l], acc[3][l]));
+            }
+            float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+            int i = npd;
+            while (i + 8 <= hd) {
+                for (int j = 0; j < 8; ++j) {
+                    sumf = fadd(sumf, fmul(fmul(float(kr[i + j]), ksc), qh[i + j]));
+                }
+                i += 8;
+            }
+            while (i < hd) {
+                sumf = fmaf(fmul(float(kr[i]), ksc), qh[i], sumf);
+                ++i;
+            }
+            sc0[size_t(hh) * size_t(score_stride) + size_t(p)] = fmul(sumf, scale);
+        }
+    } else {
+        for (int w = t; w < n_pos * HPB; w += 1024) {
+            const int p = w / HPB;
+            const int hh = w - p * HPB;
+            const size_t krow_i = size_t(tcell[p]) * size_t(nkv) + size_t(kvh);
+            const float ksc = kscale[krow_i];
+            const float* qh = q + size_t(h0 + hh) * size_t(hd);
+            const float s = dot_f32_order_batched([&](int i) { return kv_get_c<2>(kc, ksc, krow_i, i, hd); }, qh, hd);
+            sc0[size_t(hh) * size_t(score_stride) + size_t(p)] = fmul(s, scale);
+        }
     }
     __syncthreads();
 
@@ -2256,22 +2330,33 @@ static bool launch_attention_grp(int hpb, int rows, const float* q, const float*
     const dim3 grid(unsigned(n_head / hpb), unsigned(rows));
     const auto* kb = reinterpret_cast<const unsigned char*>(kc);
     const auto* vb = reinterpret_cast<const unsigned char*>(vc);
+    // `STRATA_ATTN_QK_LDS=0` keeps the score phase reading the query and key bytes from global memory (same bits)
+    static const bool qlds = []() {
+        const char* v = std::getenv("STRATA_ATTN_QK_LDS");
+        return !(v != nullptr && v[0] == '0');
+    }();
+#define STRATA_GRP_LAUNCH(H)                                                                                                     \
+    if (qlds) {                                                                                                                  \
+        k_attention_grp<H, true><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out,           \
+                                                       score_stride, kscale, vscale, cells_stride, pos_step);                  \
+    } else {                                                                                                                     \
+        k_attention_grp<H, false><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out,          \
+                                                        score_stride, kscale, vscale, cells_stride, pos_step);                 \
+    }
     switch (hpb) {
         case 8:
-            k_attention_grp<8><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
-                                                     kscale, vscale, cells_stride, pos_step);
+            STRATA_GRP_LAUNCH(8)
             return true;
         case 4:
-            k_attention_grp<4><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
-                                                     kscale, vscale, cells_stride, pos_step);
+            STRATA_GRP_LAUNCH(4)
             return true;
         case 2:
-            k_attention_grp<2><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
-                                                     kscale, vscale, cells_stride, pos_step);
+            STRATA_GRP_LAUNCH(2)
             return true;
         default:
             return false;
     }
+#undef STRATA_GRP_LAUNCH
 }
 
 // deepseek2 MLA, fast mode (ADR 0033). Splits the raw query `[head][nope | rope]` of one token row into the nope part (rows of `nope`

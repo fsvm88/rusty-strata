@@ -4434,8 +4434,8 @@ impl Hip {
         max_tiles * 12
     }
 
-    /// Sorts the `n_pairs` pair ids by expert (`ids[pair]` is the pair's expert) into `perm` (i32, `n_pairs`) and cuts the runs into tiles of
-    /// at most 8 pairs in `tiles` (3 i32 each, [`Self::group_tile_bytes`] of [`Self::group_max_tiles`]); `n_tiles` (one i32) gets the count.
+    /// Sorts the `n_pairs` pair ids by expert (`ids[pair]` is the pair's expert; an id outside `0..experts` is skipped) into `perm` (i32,
+    /// `n_pairs`), stably, and cuts the runs into tiles of at most 16 pairs in `tiles` (3 i32 each, [`Self::group_tile_bytes`] of [`Self::group_max_tiles`]); `n_tiles` (one i32) gets the count.
     ///
     /// # Errors
     /// [`HipError::Invalid`] for more than 512 experts or no pairs.

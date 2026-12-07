@@ -60,6 +60,8 @@ fn grouped_head_row_attention_equals_the_one_query_launches() {
         (8, 2, 128, 400, 37, 16, true),
         // a group of 2, a tail only
         (4, 2, 64, 300, 20, 16, true),
+        // a head width that is not whole 32-element steps: the score phase's 8-element tail (64 + 16)
+        (8, 2, 80, 500, 120, 16, true),
         // too few rows to fill the card: one head a block
         (16, 2, 256, 1000, 500, 3, true),
     ]
@@ -164,4 +166,64 @@ fn grouped_head_row_attention_equals_the_one_query_launches() {
             );
         }
     }
+}
+
+/// Timing probe, not a check (`--ignored --nocapture`): one QSA cell-row launch at the Qwen4-35B-A3B shape (16 heads over 2
+/// KV heads of 256, an int8 cache of 7,148 cells, 2,051-cell selections, 512 rows a launch), averaged over 20 launches.
+#[test]
+#[ignore = "timing probe"]
+fn probe_cell_row_attention_time() {
+    let Some(hip) = hip_or_skip() else { return };
+    hip.set_kv_format(2, 2);
+    let mut rng = Rng(0x005e_ed0f_7148);
+    let (n_head, nkv, hd, total, width, rows) =
+        (16usize, 2usize, 256usize, 7148usize, 2051usize, 512usize);
+    let kc = hip
+        .kv_cache_buffer(total, nkv, hd, KvSide::Keys)
+        .expect("k cache");
+    let vc = hip
+        .kv_cache_buffer(total, nkv, hd, KvSide::Values)
+        .expect("v cache");
+    let k = f32_buffer_of(&hip, &rng.vec(total * nkv * hd)).expect("k");
+    let v = f32_buffer_of(&hip, &rng.vec(total * nkv * hd)).expect("v");
+    hip.kv_append_rows(&k, &v, &kc, &vc, nkv, hd, 0, total)
+        .expect("append");
+    let w = n_head * hd;
+    let q = f32_buffer_of(&hip, &rng.vec(rows * w)).expect("q");
+    let gate = f32_buffer_of(&hip, &rng.vec(rows * w)).expect("gate");
+    let flat: Vec<i32> = (0..rows)
+        .flat_map(|r| rng.cells(total - rows + r, width))
+        .collect();
+    let cells = f32_buffer(&hip, rows * width).expect("cells");
+    hip.upload(&cells, &bytes_of(&flat)).expect("cells");
+    let sc = f32_buffer(&hip, rows * n_head * width).expect("sc");
+    let out = f32_buffer(&hip, rows * w).expect("out");
+    let launch = || {
+        hip.attention_cell_rows(
+            (&q, &kc, &vc),
+            Some(&gate),
+            &cells,
+            width,
+            (n_head, nkv, hd),
+            &sc,
+            &out,
+            rows,
+        )
+        .expect("cell rows");
+    };
+    launch();
+    hip.sync().expect("sync");
+    let t0 = std::time::Instant::now();
+    for _ in 0..20 {
+        launch();
+    }
+    hip.sync().expect("sync");
+    let ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+    let o = hip.download_f32(&out, rows * w).expect("out");
+    let h = o
+        .iter()
+        .fold(0u64, |a, x| a.rotate_left(5) ^ u64::from(x.to_bits()));
+    eprintln!(
+        "cell-row attention, {rows} rows x {width} cells: {ms:.3} ms a launch; output fold {h:016x}"
+    );
 }
