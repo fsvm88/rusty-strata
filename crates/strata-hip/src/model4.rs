@@ -1012,6 +1012,7 @@ impl<'a> HipQwen4<'a> {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(8),
             fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
+            split_shadow: std::env::var("STRATA_SPLIT_SHADOW").is_ok_and(|v| v.trim() == "1"),
             cpu_experts: crate::cpu_pool::from_env(),
             pool_stats: Arc::default(),
             cpu_spin: crate::cpu_pool::spin_from_env(),
@@ -1937,6 +1938,53 @@ fn shared_expert(
     }
 }
 
+/// ADR 0053 step 1c: the device's CPU/device split of this layer must equal the host's `slots` (and carry the same ids and
+/// weights); a disagreement is an error. Runs on the stream after the table publish, so the host-resident bytes are current.
+#[allow(clippy::too_many_arguments)]
+fn shadow_split(
+    hip: &Hip,
+    moe: &Moe35,
+    c: &Chunk4,
+    ids: &[usize],
+    w: &[f32],
+    slots: &[usize],
+    k: usize,
+    used: usize,
+) -> Result<(), HipError> {
+    let Some(table) = moe.gate.split_table() else {
+        return Ok(());
+    };
+    if used > 16 {
+        return Ok(());
+    }
+    hip.expert_split(&c.ids, &c.wts, table, k, used, &c.split_out)?;
+    let words = hip.download_i32(&c.split_out, 2 + 5 * used)?;
+    let keep: Vec<usize> = (0..used).filter(|s| !slots.contains(s)).collect();
+    let bad = |what: &str| {
+        HipError::Invalid(format!(
+            "device expert split disagrees with the host: {what}"
+        ))
+    };
+    if words[0] as usize != keep.len() || words[1] as usize != slots.len() {
+        return Err(bad("counts"));
+    }
+    let at = |list: usize, i: usize| words[2 + list * used + i];
+    for (i, &sl) in keep.iter().enumerate() {
+        if at(0, i) as usize != ids[sl] || at(2, i) as u32 != w[sl].to_bits() {
+            return Err(bad("keep list"));
+        }
+    }
+    for (i, &sl) in slots.iter().enumerate() {
+        if at(1, i) as usize != ids[sl]
+            || at(3, i) as u32 != w[sl].to_bits()
+            || at(4, i) as usize != sl
+        {
+            return Err(bad("cpu list"));
+        }
+    }
+    Ok(())
+}
+
 /// The MoE half, duplicated from `model35`'s shape (the work buffers are structurally identical).
 #[allow(clippy::too_many_arguments)]
 fn moe4(
@@ -2012,6 +2060,9 @@ pub struct HipQwen4<'a> {
     window_overlap: bool,
     /// One launch for the decode FFN input quantisations (`STRATA_FUSE_QUANT`, on unless `0`).
     fuse_quant: bool,
+    /// ADR 0053 step 1c: after the host picks the CPU's experts on a one-token layer, run `Hip::expert_split` on the device
+    /// and fail the request when it disagrees (a diagnostic: it syncs every layer; `STRATA_SPLIT_SHADOW=1`).
+    split_shadow: bool,
     cpu: Qwen4Exp<'a>,
     cpu_state: strata_engine::model4::SeqState4,
     /// The device-side rollback point of [`Self::mark`] (shadow copies of the recurrent state), `None` until taken.
@@ -2590,6 +2641,8 @@ struct Chunk4 {
     fetch_w: crate::PinnedFetch,
     fetch_x: crate::PinnedFetch,
     ids_g: Buffer,
+    /// The device split's result words (`Hip::expert_split`), for the shadow check.
+    split_out: Buffer,
     wts_g: Buffer,
     /// The pool's join cell: pinned host memory holding `e` result values, then the flag and error words.
     cpu_cell: Buffer,
@@ -2735,6 +2788,7 @@ impl Chunk4 {
             fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
             fetch_w: crate::PinnedFetch::new(hip, 4 * s.used)?,
             fetch_x: crate::PinnedFetch::new(hip, 4 * s.e)?,
+            split_out: hip.alloc(4 * (2 + 5 * 16))?,
             ids_g: hip.buffer_host_uninit(4 * s.used)?,
             wts_g: hip.buffer_host_uninit(4 * s.used)?,
             cpu_cell: {
@@ -4057,6 +4111,9 @@ impl HipQwen4<'_> {
                     .filter(|&&id| moe.gate.expert_on_host(id))
                     .count();
                 self.pool_stats.note_layer(host_routed, slots.len());
+                if self.split_shadow && n == 1 {
+                    shadow_split(hip, moe, c, &idsu, &w, &slots, self.cpu_experts, s.used)?;
+                }
                 if !slots.is_empty() {
                     let keep: Vec<usize> = (0..s.used).filter(|k| !slots.contains(k)).collect();
                     let kid: Vec<u8> = keep.iter().flat_map(|&k| ids[k].to_le_bytes()).collect();
