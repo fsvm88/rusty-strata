@@ -2590,13 +2590,17 @@ struct Chunk4 {
     tmp: Buffer,
     gate: Buffer,
     up: Buffer,
+    /// The q projection rows (query and gate interleaved per head), read once by `split_qgate_rows`; its first half then
+    /// holds `att`.
     qfull: Buffer,
     q: Buffer,
     gate_a: Buffer,
     kraw: Buffer,
     vraw: Buffer,
     k: Buffer,
-    att: Buffer,
+    /// The attention output rows: a view of `qfull`'s memory, dead once the split has run (`qdim / 2` floats a row less
+    /// of chunk buffers). Declared after `qfull`; a view never frees.
+    att: std::mem::ManuallyDrop<Buffer>,
     scores: Buffer,
     /// Query rows one attention launch may carry (the scores scratch holds this many rows), and its staging buffers.
     acap: usize,
@@ -2637,12 +2641,12 @@ struct Chunk4 {
     pup: Buffer,
     pout: Buffer,
     ple_x: Buffer,
-    ple_key: Buffer,
-    ple_query: Buffer,
+    /// The PLE key rows, then the query norm, then the conv output: each is dead before the next is written (one
+    /// `hc * e` buffer a row instead of three).
+    ple_kqc: Buffer,
     ple_value: Buffer,
     ple_gated: Buffer,
     ple_norm: Buffer,
-    ple_conv: Buffer,
     ple_gates: Buffer,
     idx_k: Buffer,
     /// Q8_0 scratch: `a` for the `e`-wide layer input (kept across the expert loop), `b` for every other width, and
@@ -2736,6 +2740,8 @@ impl Chunk4 {
         // the per-token-embedding buffers are only read by a model that has PLE; the others keep one value each
         let fp = |n: usize| if has_ple { f(n) } else { f32_buffer(hip, 1) };
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
+        let qfull = f(s.qdim)?;
+        let att = crate::chunk::view(&qfull, 0, s.qdim / 2 * cap);
         let r = Self {
             cap,
             grouped,
@@ -2751,13 +2757,13 @@ impl Chunk4 {
             tmp: f(s.e)?,
             gate: f(s.ff)?,
             up: f(s.ff)?,
-            qfull: f(s.qdim)?,
+            qfull,
             q: f(s.qdim / 2)?,
             gate_a: f(s.qdim / 2)?,
             kraw: f(s.kvdim)?,
             vraw: f(s.kvdim)?,
             k: f(s.kvdim)?,
-            att: f(s.qdim / 2)?,
+            att,
             scores: f32_buffer(hip, acap * s.n_head * (s.context + acap))?,
             acap,
             sub_q: f32_buffer(hip, acap * s.qdim / 2)?,
@@ -2792,12 +2798,10 @@ impl Chunk4 {
             pup: f32_buffer(hip, s.ff * s.used * cap)?,
             pout: f32_buffer(hip, s.e * s.used * cap)?,
             ple_x: fp(s.e)?,
-            ple_key: fp(s.hc * s.e)?,
-            ple_query: fp(s.hc * s.e)?,
+            ple_kqc: fp(s.hc * s.e)?,
             ple_value: fp(s.e)?,
             ple_gated: fp(s.hc * s.e)?,
             ple_norm: fp(s.hc * s.e)?,
-            ple_conv: fp(s.hc * s.e)?,
             ple_gates: fp(s.hc)?,
             idx_k: f(s.index_dim.max(1))?,
             q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
@@ -3498,11 +3502,11 @@ impl HipQwen4<'_> {
                 hip.upload_f32(&c.ple_x, &ple_rows)?;
                 hip.quantize_q8_0(&c.ple_x, &c.q8a_d, &c.q8a_s, n * s.e)?;
                 let a = Some((&c.q8a_d, &c.q8a_s));
-                ple.key.matvec_rows(hip, None, &c.ple_x, a, &c.ple_key, n)?;
+                ple.key.matvec_rows(hip, None, &c.ple_x, a, &c.ple_kqc, n)?;
                 ple.value
                     .matvec_rows(hip, None, &c.ple_x, a, &c.ple_value, n)?;
                 hip.hc_norm_rows(
-                    &c.ple_key,
+                    &c.ple_kqc,
                     &ple.norm_key,
                     s.e,
                     s.hc,
@@ -3510,17 +3514,10 @@ impl HipQwen4<'_> {
                     &c.ple_gated,
                     n,
                 )?;
-                hip.hc_norm_rows(&c.res, &ple.norm_query, s.e, s.hc, hp.eps, &c.ple_query, n)?;
+                // the key rows are normed into `ple_gated` above: their buffer takes the query norm
+                hip.hc_norm_rows(&c.res, &ple.norm_query, s.e, s.hc, hp.eps, &c.ple_kqc, n)?;
                 let scale = 1.0 / (s.e as f32).sqrt();
-                hip.ple_gates_rows(
-                    &c.ple_gated,
-                    &c.ple_query,
-                    s.e,
-                    s.hc,
-                    scale,
-                    &c.ple_gates,
-                    n,
-                )?;
+                hip.ple_gates_rows(&c.ple_gated, &c.ple_kqc, s.e, s.hc, scale, &c.ple_gates, n)?;
                 hip.ple_gated_rows(&c.ple_value, &c.ple_gates, s.e, s.hc, &c.ple_gated, n)?;
                 hip.hc_norm_rows(
                     &c.ple_gated,
@@ -3535,13 +3532,14 @@ impl HipQwen4<'_> {
                     hist,
                     &c.ple_norm,
                     &ple.conv_w,
-                    &c.ple_conv,
+                    // the query norm is dead once the gates are made: its buffer takes the conv output
+                    &c.ple_kqc,
                     s.hc * s.e,
                     ph.conv_kernel,
                     ph.ngram,
                     n,
                 )?;
-                hip.ple_add(&c.res, &c.ple_gated, &c.ple_conv, n * s.hc * s.e)?;
+                hip.ple_add(&c.res, &c.ple_gated, &c.ple_kqc, n * s.hc * s.e)?;
             }
             let layer = self.layers[il].as_ref().expect("device layer weights");
             // the previous layer's write-back was left for this norm when no PLE step sits between them
