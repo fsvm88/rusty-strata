@@ -1,6 +1,7 @@
 # Session state (resume log)
 
-## decode ~69.4 tok/s at 8k with expert cache 8,192 MiB (the earlier ~65 was cache 5,632), CI exit 0 at 94061d67 (422 s), parity NOT met (reference HIP 81.9)
+## decode ~69.4 tok/s at 8k, prefill ~870, with expert cache 8,192 MiB; CI exit 0 at 1e851cf6 (405 s); parity NOT met (reference HIP decode 79.5-81.9, prefill 1,880)
+- Latest: prompt-row attention now uses the 1,024-thread block (`1e851cf6`, bit-identical, ~+6% prefill); the prefill profile (attention 29%, grouped expert WMMA 30%, GDN delta 13.5% of kernel time; cold request 15-30% busy from expert copies) is in the research note. Prefill is the bigger remaining ratio (2.2x).
 - NEW BASELINE: cache 8,192 MiB (`cfg8192.toml`) = 69.4 tok/s 8k / 62.5 long prompt; hashes at that config `7d89d98a1233` / `02678e5a7ba4`. Validity rule for pairs: only the idle service in `pgrep -af "strata serve"`, VRAM used ~1 GB at the start, arms strictly sequential (a backgrounded loop plus the service's lazy load contaminated several earlier readings).
 - Done this stretch (all in `ai-docs/research/qwen4-35b-a3b.md` and ADRs 0054/0055): generalised 512-block grid pad (`9cb1c433`, +~3 tok/s, hashes unchanged); reference measured same minute on HIP **81.9** and Vulkan **105.1** tok/s (ours ~65; the 90.6 target was a Vulkan figure, HIP parity is ~82); union kernel-busy 13.6 ms vs the reference's 10.1 ms (HIP) / ~11 ms token: parity needs kernel time removed (~3.5 ms), not launch gaps.
 - Tried and reverted (noise or worse): pad on pair/bf16/q6k launches, relaxed `k_pub_words3` stores, combine+norm register residual, Q6_K block-loop unroll, expert cache 7,168 MiB, `STRATA_CPU_EXPERTS` 1/2/4/5 (3 stays best).
