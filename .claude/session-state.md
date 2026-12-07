@@ -1,5 +1,9 @@
 # Session state (resume log)
 
+## (later, 2): decode 50.7 -> ~56 tok/s, three bit-identical commits, CI exit 0 (428 s)
+- Committed: fused routed SwiGLU+Q8_K quantise (`69e2619f`, +0.6), 1,024-thread int8 decode attention with staged V rows (`a2c073a4`, +2.5; `STRATA_ATTN_WIDE=0` opts out), QSA rank kernel 59 -> 8 us (`0b2973a0`, +2). Details and rejected variants (unroll, tiled K): research note, last sections. Target 60 NOT met; reference 78.6.
+- Next: router+pub fusion, hc/quantise fusions, attention K/softmax, more per-layer launch removal. Measure with fresh-server paired arms (scratchpad `arm.sh`, gone after reboot); trace variance is 60-93 us for the same kernel, so never trust one trace.
+
 ## (later): pinned embedding/PLE uploads tried, no gain, reverted
 - Goal now (user): keep working toward ADR 0051 parity, report every ~10 min. Tree clean except docs. Result and fresh profile: research note, last section. Decode still ~50.7 tok/s (8k, cache 5632, adapt 32); reference 78.6.
 - NEVER `pkill -x strata` / old `vram_watchdog.sh`: they stop `strata.service` (did once; restarted with `sudo -n systemctl start strata.service`). Test harness lives in the scratchpad (`arm.sh` kills only its own PID).
