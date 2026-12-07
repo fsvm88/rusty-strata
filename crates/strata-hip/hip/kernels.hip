@@ -7339,7 +7339,8 @@ int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, in
     STRATA_REQUIRE(w != nullptr && x != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
     STRATA_REQUIRE(n_in % 4 == 0, val::kAlignment);
-    k_matvec_f32_fast<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, y, n_in, n_out);
+    strata::kernels::launch_ordered(k_matvec_f32_fast, dim3(n_out, rows), dim3(128), 0, reinterpret_cast<hipStream_t>(stream), w, x,
+                                    y, n_in, n_out);
     return int(hipGetLastError());
 }
 
@@ -9788,8 +9789,9 @@ int launch_q8k_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* x
         return v == nullptr || v[0] != '0';
     }();
     if (kfast_on && (ty == 12 || ty == 13) && nb <= 8) {
-        k_matvec_q8k_kfast_pair<<<dim3((n_out + 3) / 4, sel1.rows, 2), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-            ty, w1, w2, xd, xq, y1, y2, n_in, n_out, sel1, sel2);
+        strata::kernels::launch_ordered(k_matvec_q8k_kfast_pair, dim3((n_out + 3) / 4, sel1.rows, 2), dim3(128), 0,
+                                        reinterpret_cast<hipStream_t>(stream), ty, w1, w2, xd, xq, y1, y2, n_in, n_out, sel1,
+                                        sel2);
         return int(hipGetLastError());
     }
     const int threads = 256;

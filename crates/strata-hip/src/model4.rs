@@ -1911,7 +1911,14 @@ fn shared_expert(
         moe.sh_down
             .matvec_rows(hip, None, gate, Some((q8d, q8s)), out.0, n)?;
     }
-    moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
+    if n == 1 && q81_ready && !moe.sh_gate_inp.needs_q8_0_input() && !moe.sh_gate_inp.wants_q8_k() {
+        // a float matvec on the layer input made before the chain above: independent of it
+        any_order_group(hip, || {
+            moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
+        })
+    } else {
+        moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
+    }
 }
 
 /// The MoE half, duplicated from `model35`'s shape (the work buffers are structurally identical).
@@ -4114,9 +4121,19 @@ impl HipQwen4<'_> {
                     None
                 };
                 match q8k {
-                    Some(q) if moe.gate.pairs_with(&moe.up) => moe
-                        .gate
-                        .matvec_slots_pair(&moe.up, hip, r_ids, q, &c.pgate, &c.pup, r_used)?,
+                    Some(q) if moe.gate.pairs_with(&moe.up) => {
+                        // with the host-cache overlap the shared expert's chain was queued ahead and this pair reads only
+                        // the Q8_K row made before it: no barrier needed, so the two run side by side
+                        let go = || {
+                            moe.gate
+                                .matvec_slots_pair(&moe.up, hip, r_ids, q, &c.pgate, &c.pup, r_used)
+                        };
+                        if overlap {
+                            any_order_group(hip, go)?
+                        } else {
+                            go()?
+                        }
+                    }
                     _ => {
                         moe.gate
                             .matvec_slots(hip, r_ids, &c.hc_cur, a8, q8k, &c.pgate, r_used)?;
