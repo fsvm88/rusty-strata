@@ -18,5 +18,5 @@ Waits for routed ids, tops up the host expert cache (`ensure_host`), picks the C
 - A cache miss with no mid-token staging may lower the hit rate the CPU pool relies on.
 - If the device-side split adds more latency than the host round trip removes, or the CPU pool's per-expert time (not the handshake) dominates the join wait, the gain is small: measure first by timing the join wait with the CPU pool given zero work (`STRATA_CPU_EXPERTS` set so no expert is host-routed).
 
-## First step if accepted
-A measurement, not code: the join wait with the host handshake isolated from CPU compute time.
+## First step: measured
+CPU pool off (`STRATA_CPU_EXPERTS=0`, paired fresh-server arm, 8k): **52.63 tok/s against 62.03** with the default (hashes `0ed277af6e9f` vs `f788b1ddbf90`, as the numerics differ). Trace with the pool off: 1,396 launches, busy 16.37 ms/token (vs 14.5), span 21.5 ms; the routed expert kernels grow from `k_matvec_q6k_wave` 1.32 -> 2.75 ms and `k_matvec_q8k_kfast_pair` 1.20 -> 2.69 ms per token (the host-resident experts read zero-copy over the bus), i.e. the pool removes ~2.9 ms of device time and its join wait costs back ~0.93 ms: **the net CPU-pool handshake + wait is at most ~0.93 ms/token (~6%)**. So step 1 alone (device-side split) is worth at most ~6%; its real value is enabling the whole-token graph (+10-12%) and per-layer kernel fusion (unmeasured). Combined ceiling with everything measured here: ~62 -> ~75 tok/s.
