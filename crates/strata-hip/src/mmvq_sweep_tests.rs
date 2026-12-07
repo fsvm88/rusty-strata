@@ -12,12 +12,12 @@ fn mmvq_pre_cost_by_shape() {
         return;
     }
     let hip = Hip::open().expect("open");
-    for &cols in &[512usize, 2048, 4096] {
+    for &cols in &[2048usize, 4096] {
         let x: Vec<f32> = (0..cols).map(|i| (i % 13) as f32 - 6.0).collect();
         let xb = f32_buffer_of(&hip, &x).unwrap();
         let q = hip.alloc(Hip::q8_1_bytes(cols, 1)).unwrap();
         hip.quantize_q8_1_native(&xb, &q, cols).unwrap();
-        for &rows in &[256usize, 496, 512, 528, 1024, 1536, 2048] {
+        for &rows in &[1536usize, 2044, 2048, 2052, 3072, 4096] {
             let mut w = vec![0x11u8; rows * cols / 32 * 34];
             for b in w.chunks_mut(34) {
                 b[0] = 0;

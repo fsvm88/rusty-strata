@@ -1989,14 +1989,18 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 #define STRATA_WAVE_MMVQ(...)
 #endif
 
-// Grids of exactly 512 or 1024 blocks run ~12 us slower than the grid one block larger on this GPU (measured on gfx1201:
-// 512 rows x 2048 inputs 16.5 us against 4.1 us at 528 rows; same for 1024), whatever the bytes. A spare block that exits at
-// once removes the penalty and changes no result. STRATA_SMALL_GRID_PAD=0 restores the exact grid.
+// A grid whose block count is within three of a multiple of 512 (509..512, 1021..1024, 1533..1536, ...) launches ~12 us slower
+// on this GPU than the grid one block past that multiple, whatever the bytes (measured on gfx1201 with this kernel and with a
+// plain row-read kernel: 512 rows x 2048 inputs 16.5 us against 4.1 us at 528 rows; every window to 4096 blocks). A spare block
+// that exits at once puts the grid past the window and changes no result. STRATA_SMALL_GRID_PAD=0 restores the exact grid.
 static const bool g_small_pad = [] {
     const char* v = std::getenv("STRATA_SMALL_GRID_PAD");
     return v == nullptr || v[0] != '0';
 }();
-static unsigned small_grid(unsigned blocks) { return g_small_pad && (blocks == 512 || blocks == 1024) ? blocks + 1 : blocks; }
+static unsigned small_grid(unsigned blocks) {
+    const unsigned m = blocks % 512;
+    return g_small_pad && (m == 0 || m >= 509) ? (blocks + 511) / 512 * 512 + 1 : blocks;
+}
 
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
