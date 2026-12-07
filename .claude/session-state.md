@@ -1,5 +1,13 @@
 # Session state (resume log)
 
+## levers exhausted at ~65 tok/s, CI exit 0 at 4425a81c (405 s), parity NOT met
+- Done this stretch (all in `ai-docs/research/qwen4-35b-a3b.md` and ADRs 0054/0055): generalised 512-block grid pad (`9cb1c433`, +~3 tok/s, hashes unchanged); reference measured same minute on HIP **81.9** and Vulkan **105.1** tok/s (ours ~65; the 90.6 target was a Vulkan figure, HIP parity is ~82); union kernel-busy 13.6 ms vs the reference's 10.1 ms (HIP) / ~11 ms token: parity needs kernel time removed (~3.5 ms), not launch gaps.
+- Tried and reverted (noise or worse): pad on pair/bf16/q6k launches, relaxed `k_pub_words3` stores, combine+norm register residual, Q6_K block-loop unroll, expert cache 7,168 MiB, `STRATA_CPU_EXPERTS` 1/2/4/5 (3 stays best).
+- Ceilings measured, nothing built: software PDL (ADR 0054, ~+2-3%: helps only small grids), K-quant repack (ADR 0055, ~+2-3%), segmented graph (ADR 0052, ~+8%, blocked by the per-layer host handshake), persistent kernel with grid barrier (1.1 vs 3.3 us/phase, ~+15% at best, a decode-path rewrite; 512x256 co-residency hang found). These overlap (all remove launch gaps): best combined case ~75 tok/s, below HIP parity 82.
+- Finding: the greedy hash changes with the CPU/device expert split (cache size, `STRATA_CPU_EXPERTS`): the two paths round differently; every hash gate holds only at `cfg.toml` (cache 5,632, 3 CPU experts).
+- Still not re-run: qc/fresh quality gates (local-setup `vram_watchdog.sh` kills every `strata` process incl. `strata.service`; needs an own-PID watchdog first).
+- Resume: the remaining real candidates are the ADR 0052 segmented graph (needs the CPU join on the device: ADR 0053 steps 1a-1c exist) or the persistent-kernel rewrite; neither is started. Scratchpad arms: `arm.sh`, `arm_long.sh`.
+
 ## grid-pad cliff fix, CI exit 0 at 3bb77030 (345 s), parity NOT met
 - New: `small_grid()` in `native_mmvq.cu` pads 512/1024-block grids by one spare block (the launch cost cliff, ~12 us per such launch; `STRATA_SMALL_GRID_PAD=0` opts out): +2.2 tok/s paired at 8k, hashes unchanged. Same trick on `bf16_fast_u4`/`q6k_wave` within noise (not kept). ADR 0053 steps 1a-1c built (device split kernel, host-resident table bytes, `STRATA_SPLIT_SHADOW` check), none changes speed; step 2 re-estimated as not worth it alone. Decode ~63-64 tok/s at 8k in the current machine state; reference 90.6.
 - `scripts/ci.sh` exit 0 at `3bb77030` (2,048 + 790 tests). qc/fresh gates still NOT re-run (the runner's `vram_watchdog.sh` kills every `strata` process, incl. `strata.service`).
