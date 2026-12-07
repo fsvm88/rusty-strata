@@ -1694,6 +1694,122 @@ __device__ __forceinline__ float softmax_group8(const float* v) {
     return fadd(fadd(fadd(v[0], v[4]), fadd(v[2], v[6])), fadd(fadd(v[1], v[5]), fadd(v[3], v[7])));
 }
 
+// The int8 packed V phase of `k_attention` for a 1,024-thread block, the cache rows staged in shared memory (`V_TILE` cells at
+// a time). Output dimension `d = t & 255` is shared by four threads, one per accumulator group `j = t >> 8` of
+// `dot_f32_order_batched` (cells `8j..8j+7` of every 32-cell step): the same terms, the same per-accumulator order, the same
+// final tree and tail, so the result is bit-identical to the one-thread-per-dimension loop. Every thread runs it (the tile
+// loads and barriers are collective); the returned value is meaningful for `t < hd` only. `hd` is a multiple of 16, at most
+// 256.
+#define V_TILE 128
+#define TCELL_MAX 2304
+// Loads `cnt` (<= V_TILE) cache rows of one KV head, the cells `tcell[base ..]`, into `tile` (`stride` bytes per row) and their
+// row scales into `tscale`: every load of the step is issued before the first store, so one memory round trip serves the tile.
+__device__ __forceinline__ void stage_tile(const unsigned char* data, const float* scale_arr, const int* tcell, int base,
+                                           int cnt, int kvh, int nkv, int hd, int stride, unsigned char* tile, float* tscale,
+                                           const float* extra, float* textra) {
+    const int t = threadIdx.x;
+    const int nt = blockDim.x;
+    const int per = hd / 16;
+    uint4 v[8];
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int idx = t + u * nt;
+        if (idx < cnt * per) {
+            const int c = idx / per;
+            const int qd = idx - c * per;
+            const size_t row = size_t(tcell[base + c]) * size_t(nkv) + size_t(kvh);
+            v[u] = *reinterpret_cast<const uint4*>(data + row * size_t(hd) + size_t(qd) * 16);
+        }
+    }
+    float sv = 0.0f;
+    float ev = 0.0f;
+    if (t < cnt) {
+        sv = scale_arr[size_t(tcell[base + t]) * size_t(nkv) + size_t(kvh)];
+        ev = extra[base + t];
+    }
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int idx = t + u * nt;
+        if (idx < cnt * per) {
+            const int c = idx / per;
+            const int qd = idx - c * per;
+            *reinterpret_cast<uint4*>(tile + size_t(c) * size_t(stride) + size_t(qd) * 16) = v[u];
+        }
+    }
+    if (t < cnt) {
+        tscale[t] = sv;
+        textra[t] = ev;
+    }
+}
+__device__ float v_phase_int8_tiled(const unsigned char* vb, const float* vscale, const int* cells, const int* tcell, const float* sc, int n_pos,
+                                    int kvh, int nkv, int hd, unsigned char* tile, float* tscale, float* tsc) {
+    const int t = threadIdx.x;
+    const int d = t & 255;
+    const int j = t >> 8;
+    const int np = n_pos & ~31;
+    float acc[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        acc[l] = 0.0f;
+    }
+    for (int base = 0; base < np; base += V_TILE) {
+        const int cnt = min(V_TILE, np - base);
+        __syncthreads();
+        stage_tile(vb, vscale, tcell, base, cnt, kvh, nkv, hd, hd, tile, tscale, sc, tsc);
+        __syncthreads();
+        if (d < hd) {
+            for (int i = 0; i < cnt; i += 32) {
+                float a[8], w[8];
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int k = i + j * 8 + l;
+                    a[l] = fmul(float(reinterpret_cast<const int8_t*>(tile)[size_t(k) * size_t(hd) + size_t(d)]), tscale[k]);
+                    w[l] = tsc[k];
+                }
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    acc[l] = fmaf(a[l], w[l], acc[l]);
+                }
+            }
+        }
+    }
+    // the four groups meet in shared memory (the staged tile is free again after the barrier)
+    __syncthreads();
+    float* jbuf = reinterpret_cast<float*>(tile);
+    if (j > 0) {
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            jbuf[((j - 1) * 8 + l) * 256 + d] = acc[l];
+        }
+    }
+    __syncthreads();
+    if (j != 0 || d >= hd) {
+        return 0.0f;
+    }
+    float r[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r[l] = fadd(fadd(acc[l], jbuf[(1 * 8 + l) * 256 + d]), fadd(jbuf[(0 * 8 + l) * 256 + d], jbuf[(2 * 8 + l) * 256 + d]));
+    }
+    float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+    auto term = [&](int at) {
+        const size_t row = size_t(cells == nullptr ? at : cells[at]) * size_t(nkv) + size_t(kvh);
+        return fmul(float(reinterpret_cast<const int8_t*>(vb)[row * size_t(hd) + size_t(d)]), vscale[row]);
+    };
+    int i = np;
+    while (i + 8 <= n_pos) {
+        for (int jj = 0; jj < 8; ++jj) {
+            sumf = fadd(sumf, fmul(term(i + jj), sc[i + jj]));
+        }
+        i += 8;
+    }
+    while (i < n_pos) {
+        sumf = fmaf(term(i), sc[i], sumf);
+        ++i;
+    }
+    return sumf;
+}
+
 __global__ void k_attention(const float* q_all, const float* kc, const float* vc, const float* gate, const int* cells_base,
                             int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all, int score_stride,
                             const float* kh, const float* vh, int ring, int win_start, int kmode, int vmode,
@@ -1711,12 +1827,33 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     const float* q = q_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     float* out = out_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     float* sc = scores + (size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(score_stride);
-    __shared__ float red[256];
+    __shared__ float red[1024];
     __shared__ float gsum[K_ATTN_GROUPS];
     __shared__ float inv_sum;
     const float scale = 1.0f / sqrtf(float(hd));
 
     // 1. scores, one cell per thread
+    __shared__ __attribute__((aligned(16))) unsigned char vtile[V_TILE * 256];
+    __shared__ float vts[V_TILE];
+    __shared__ float vsc[V_TILE];
+    __shared__ int tcell[TCELL_MAX];
+    const bool staged = nt == 1024 && hd <= 256 && ring == 0 && n_pos <= TCELL_MAX;
+    if (staged && vmode == 12) {
+        int ci[(TCELL_MAX + 1023) / 1024];
+        #pragma unroll
+        for (int u = 0; u < (TCELL_MAX + 1023) / 1024; ++u) {
+            const int p = t + u * 1024;
+            ci[u] = p < n_pos ? (cells == nullptr ? p : cells[p]) : 0;
+        }
+        #pragma unroll
+        for (int u = 0; u < (TCELL_MAX + 1023) / 1024; ++u) {
+            const int p = t + u * 1024;
+            if (p < n_pos) {
+                tcell[p] = ci[u];
+            }
+        }
+        __syncthreads();
+    }
     for (int p = t; p < n_pos; p += nt) {
         const int cell = cells == nullptr ? p : cells[p];
         const float* qh = q + size_t(h) * size_t(hd);
@@ -1800,6 +1937,17 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     __syncthreads();
 
     // 5. V: one output dimension per thread, the serial cell sum in cell order
+    if (staged && vmode == 12 && (hd & 15) == 0) {
+        float value = v_phase_int8_tiled(reinterpret_cast<const unsigned char*>(vc), vscale, cells, tcell, sc, n_pos, kvh, nkv, hd,
+                                         vtile, vts, vsc);
+        if (t < hd) {
+            if (gate != nullptr) {
+                value = fmul(value, sigmoid_libm(gate[(size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(hd) + size_t(t)]));
+            }
+            out[size_t(h) * size_t(hd) + size_t(t)] = value;
+        }
+        return;
+    }
     for (int d = t; d < hd; d += nt) {
         const float* col = vc + size_t(kvh) * size_t(hd) + size_t(d);
         float value;
@@ -7317,7 +7465,13 @@ int strata_hip_attention(const float* q, const float* kc, const float* vc, const
     STRATA_REQUIRE(n_pos >= 0, val::kNonNegative);
     STRATA_REQUIRE(hd <= 256, val::kRange);
     STRATA_REQUIRE(val::kv_format(kmode) && val::kv_format(vmode), val::kKind);
-    k_attention<<<n_head, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, cells, n_pos, n_head, nkv,
+    // an int8 cache with at most TCELL_MAX cells runs the 1,024-thread block with the staged V phase (bit-identical)
+    static const bool wide_ok = []() {
+        const char* v = std::getenv("STRATA_ATTN_WIDE");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    const int threads = (wide_ok && vmode == 12 && hd % 16 == 0 && n_pos <= TCELL_MAX) ? 1024 : 256;
+    k_attention<<<n_head, threads, 0, reinterpret_cast<hipStream_t>(stream)>>>(q, kc, vc, gate, cells, n_pos, n_head, nkv,
                                                                           hd, scores, out, n_pos, nullptr, nullptr, 0, 0,
                                                                           kmode, vmode, kscale, vscale, 0, 1);
     return int(hipGetLastError());

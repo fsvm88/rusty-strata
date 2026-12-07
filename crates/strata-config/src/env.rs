@@ -304,6 +304,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 runs a `qwen4exp` decode step's routed SwiGLU and the down matrix's Q8_K quantisation (Q5_K/Q6_K down) as two launches instead of one fused launch. Same output bytes either way (test `silu_mul_with_the_q8_k_quantiser_equals_the_two_launches`). ADR 0051.",
     },
     EnvVar {
+        name: "STRATA_ATTN_WIDE",
+        default: "on",
+        doc: "0 runs the one-token decode attention over an int8 KV cache (at most 2,304 cells, e.g. a QSA selection) with the 256-thread block and the global-memory V loop instead of the 1,024-thread block with the V rows staged in shared memory (four threads per output dimension, one per accumulator group). Same output bits either way; `k_attention` 157.6 -> 60.7 us per layer at a 5k prompt (ADR 0051).",
+    },
+    EnvVar {
         name: "STRATA_QSA_ROWS",
         default: "on",
         doc: "0 keeps the per-token sparse-attention loop for a `qwen4exp` prompt chunk past the indexer's window instead of the row-batched indexer, selection and cell-attention kernels (bit-equal; tests `qsa_rows_device.rs`). ADR 0051 step 3.",
