@@ -23,3 +23,6 @@ Segmented graphs (ADR 0052, ~+8%, host handshake limits it); persistent per-laye
 
 ## Would invalidate
 The first converted slice (hc mix) showing less than ~0.5 us saved per link in the decode, or any hang/race the stress test finds that the flag protocol cannot cure.
+
+## Correction (same day): the estimate was too high
+Re-run with all three modes at real grid sizes (`research/software-pdl-microbench.hip`, grid via -DNB): 4 blocks: ordered 3.43, ordered+flags 4.03, **software PDL 2.37 us/link**; 2,048 blocks: 19.06 / 11.54 / 11.37; 16,384 blocks: 19.42 / 29.24 / 28.38. Oversubscribed grids (2,048-65,536 blocks) never hung. The gain exists only for small grids (~1 us at <= a few hundred blocks); at large grids the flag protocol costs as much as it saves. The 64-block figure of the first run does not generalise: **expected gain is well below +7-9%** (only the small-grid links, perhaps a third of the ~1,000), i.e. ~+2-3%. Also, the union of kernel intervals in the decode trace is **13.6 ms/token (sum 13.9)**, above the reference's entire ~11 ms token: no launch-side lever (PDL, graphs, any-order) can reach parity; parity needs kernel-busy time removed. Status: stays proposed, deprioritised; the next work is a per-class roofline of the decode kernels.
