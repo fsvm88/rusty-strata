@@ -1997,6 +1997,280 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     }
 }
 
+// `k_attention` for `HPB` heads of one KV group per 1,024-thread block (S19-R120): an int8 K and V cache, every row at most
+// `TCELL_MAX` cells, `hd` a multiple of 16 up to 256, no ring. Block (head group `blockIdx.x`, row `blockIdx.y`). Each head's
+// output is bit-identical to `k_attention`'s: the same score dot per (head, cell), the order-free maximum, the same
+// exponentials, f64 group-then-tail sum and reciprocal per head, and the staged V phase with the same per-accumulator order,
+// merge tree and tail per head. Shared across the heads are only values that are the same for all of them: the cell list,
+// the staged V rows and row scales, and the dequantised value `fmul(float(q), row_scale)` of each staged V element.
+template <int HPB>
+__launch_bounds__(1024)
+__global__ void k_attention_grp(const float* q_all, const unsigned char* kc, const unsigned char* vc, const float* gate,
+                                const int* cells_base, int n_pos0, int n_head, int nkv, int hd, float* scores, float* out_all,
+                                int score_stride, const float* kscale, const float* vscale, int cells_stride, int pos_step) {
+    static_assert(HPB == 2 || HPB == 4 || HPB == 8, "2, 4 or 8 heads a block");
+    constexpr int SEG = 1024 / HPB;  // threads per head in the maximum's tree
+    const int* cells = cells_base == nullptr ? nullptr : cells_base + size_t(blockIdx.y) * size_t(cells_stride);
+    const int h0 = int(blockIdx.x) * HPB;
+    const int t = threadIdx.x;
+    const int kvh = h0 / (n_head / nkv);
+    const int n_pos = n_pos0 + pos_step * int(blockIdx.y);
+    const float* q = q_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
+    float* out = out_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
+    // head h0 + hh keeps its scores at sc0 + hh * score_stride (the layout `k_attention` uses)
+    float* sc0 = scores + (size_t(blockIdx.y) * size_t(n_head) + size_t(h0)) * size_t(score_stride);
+    __shared__ float red[1024];
+    __shared__ float gsum[HPB][TCELL_MAX / 8];
+    __shared__ float inv_sum[HPB];
+    __shared__ __attribute__((aligned(16))) unsigned char vtile[V_TILE * 256];
+    __shared__ float vts[V_TILE];
+    __shared__ float vsc[HPB][V_TILE];
+    __shared__ int tcell[TCELL_MAX];
+    const float scale = 1.0f / sqrtf(float(hd));
+
+    // 0. the row's cell list, once for the heads
+    for (int p = t; p < n_pos; p += 1024) {
+        tcell[p] = cells == nullptr ? p : cells[p];
+    }
+    __syncthreads();
+
+    // 1. scores: one (cell, head) pair per thread, neighbouring threads on the same key row
+    for (int w = t; w < n_pos * HPB; w += 1024) {
+        const int p = w / HPB;
+        const int hh = w - p * HPB;
+        const size_t krow_i = size_t(tcell[p]) * size_t(nkv) + size_t(kvh);
+        const float ksc = kscale[krow_i];
+        const float* qh = q + size_t(h0 + hh) * size_t(hd);
+        const float s = dot_f32_order_batched([&](int i) { return kv_get_c<2>(kc, ksc, krow_i, i, hd); }, qh, hd);
+        sc0[size_t(hh) * size_t(score_stride) + size_t(p)] = fmul(s, scale);
+    }
+    __syncthreads();
+
+    // 2. each head's maximum: a tree of fmaxf over its own `SEG` threads (order-free)
+    {
+        const int hh = t / SEG;
+        const int i0 = t - hh * SEG;
+        const float* sc = sc0 + size_t(hh) * size_t(score_stride);
+        float m = -INFINITY;
+        for (int p = i0; p < n_pos; p += SEG) {
+            m = fmaxf(m, sc[p]);
+        }
+        red[t] = m;
+        __syncthreads();
+        for (int s = SEG / 2; s > 0; s /= 2) {
+            if (i0 < s) {
+                red[t] = fmaxf(red[t], red[t + s]);
+            }
+            __syncthreads();
+        }
+    }
+
+    // 3. exponentials: each full 8-cell group of a head on one thread (expf_ggml), then the tail cells (libm expf)
+    const int ng = n_pos / 8;
+    for (int w = t; w < ng * HPB; w += 1024) {
+        const int k = w / HPB;
+        const int hh = w - k * HPB;
+        const float mx = red[hh * SEG];
+        float* x = sc0 + size_t(hh) * size_t(score_stride) + size_t(8 * k);
+        for (int j = 0; j < 8; ++j) {
+            x[j] = expf_ggml(fadd(x[j], -mx));
+        }
+        gsum[hh][k] = softmax_group8(x);
+    }
+    const int nt8 = n_pos - 8 * ng;
+    for (int w = t; w < nt8 * HPB; w += 1024) {
+        const int i = 8 * ng + w / HPB;
+        const int hh = w % HPB;
+        float* sc = sc0 + size_t(hh) * size_t(score_stride);
+        sc[i] = expf_libm(fadd(sc[i], -red[hh * SEG]));
+    }
+    __syncthreads();
+
+    // 4. each head's sum, the CPU's order (group sums in cell order, then the tail in cell order, in f64), one lane a head
+    if (t < HPB) {
+        const float* sc = sc0 + size_t(t) * size_t(score_stride);
+        double sum = 0.0;
+        for (int k = 0; k < ng; ++k) {
+            sum += double(gsum[t][k]);
+        }
+        for (int i = 8 * ng; i < n_pos; ++i) {
+            sum += double(sc[i]);
+        }
+        inv_sum[t] = sum > 0.0 ? float(1.0 / sum) : 0.0f;
+    }
+    __syncthreads();
+    for (int w = t; w < n_pos * HPB; w += 1024) {
+        const int p = w / HPB;
+        const int hh = w - p * HPB;
+        float* sc = sc0 + size_t(hh) * size_t(score_stride);
+        sc[p] = fmul(sc[p], inv_sum[hh]);
+    }
+
+    // 5. V: thread (d, j) keeps accumulator group j of output dimension d for every head; each staged value is dequantised
+    // once and multiplied into each head's accumulators with that head's weight (`v_phase_int8_tiled`'s order per head)
+    const int d = t & 255;
+    const int j = t >> 8;
+    const int np = n_pos & ~31;
+    const int per = hd / 16;
+    float acc[HPB][8];
+    #pragma unroll
+    for (int hh = 0; hh < HPB; ++hh) {
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            acc[hh][l] = 0.0f;
+        }
+    }
+    for (int base = 0; base < np; base += V_TILE) {
+        const int cnt = min(V_TILE, np - base);
+        __syncthreads();
+        {
+            // the tile's rows (two 16-byte loads a thread at most), their scales and the heads' weights: loads first
+            uint4 v[2];
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int idx = t + u * 1024;
+                if (idx < cnt * per) {
+                    const int c = idx / per;
+                    const int qd = idx - c * per;
+                    const size_t row = size_t(tcell[base + c]) * size_t(nkv) + size_t(kvh);
+                    v[u] = *reinterpret_cast<const uint4*>(vc + row * size_t(hd) + size_t(qd) * 16);
+                }
+            }
+            const float sv = t < cnt ? vscale[size_t(tcell[base + t]) * size_t(nkv) + size_t(kvh)] : 0.0f;
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int idx = t + u * 1024;
+                if (idx < cnt * per) {
+                    const int c = idx / per;
+                    const int qd = idx - c * per;
+                    *reinterpret_cast<uint4*>(vtile + size_t(c) * size_t(hd) + size_t(qd) * 16) = v[u];
+                }
+            }
+            if (t < cnt) {
+                vts[t] = sv;
+            }
+            for (int w = t; w < cnt * HPB; w += 1024) {
+                const int hh = w / cnt;
+                const int c = w - hh * cnt;
+                vsc[hh][c] = sc0[size_t(hh) * size_t(score_stride) + size_t(base + c)];
+            }
+        }
+        __syncthreads();
+        if (d < hd) {
+            for (int i = 0; i < cnt; i += 32) {
+                float a[8];
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int k = i + j * 8 + l;
+                    a[l] = fmul(float(reinterpret_cast<const int8_t*>(vtile)[size_t(k) * size_t(hd) + size_t(d)]), vts[k]);
+                }
+                #pragma unroll
+                for (int hh = 0; hh < HPB; ++hh) {
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        acc[hh][l] = fmaf(a[l], vsc[hh][i + j * 8 + l], acc[hh][l]);
+                    }
+                }
+            }
+        }
+    }
+    // the four groups meet in shared memory, one head at a time (the staged tile is free again after the barrier)
+    float* jbuf = reinterpret_cast<float*>(vtile);
+    #pragma unroll
+    for (int hh = 0; hh < HPB; ++hh) {
+        __syncthreads();
+        if (j > 0 && d < hd) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                jbuf[((j - 1) * 8 + l) * 256 + d] = acc[hh][l];
+            }
+        }
+        __syncthreads();
+        if (j == 0 && d < hd) {
+            float r[8];
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                r[l] = fadd(fadd(acc[hh][l], jbuf[(1 * 8 + l) * 256 + d]),
+                            fadd(jbuf[(0 * 8 + l) * 256 + d], jbuf[(2 * 8 + l) * 256 + d]));
+            }
+            float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
+            const float* sc = sc0 + size_t(hh) * size_t(score_stride);
+            auto term = [&](int at) {
+                const size_t row = size_t(tcell[at]) * size_t(nkv) + size_t(kvh);
+                return fmul(float(reinterpret_cast<const int8_t*>(vc)[row * size_t(hd) + size_t(d)]), vscale[row]);
+            };
+            int i = np;
+            while (i + 8 <= n_pos) {
+                for (int jj = 0; jj < 8; ++jj) {
+                    sumf = fadd(sumf, fmul(term(i + jj), sc[i + jj]));
+                }
+                i += 8;
+            }
+            while (i < n_pos) {
+                sumf = fmaf(term(i), sc[i], sumf);
+                ++i;
+            }
+            const int h = h0 + hh;
+            if (gate != nullptr) {
+                sumf = fmul(sumf, sigmoid_libm(gate[(size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(hd) + size_t(d)]));
+            }
+            out[size_t(h) * size_t(hd) + size_t(d)] = sumf;
+        }
+    }
+}
+
+// The heads a block of a prompt-row attention launch serves (S19-R120): `HPB` > 1 when the cache is int8 on both sides, every
+// row attends to at most `TCELL_MAX` cells, `hd` is a multiple of 16 up to 256 and there is no ring; the largest of 8, 4, 2
+// that divides the KV group and is at most `STRATA_ATTN_GRP` (default 8; 1 keeps the one-head kernel). `STRATA_ATTN_WIDE=0`
+// (the 256-thread one-head kernel) also keeps one head.
+static int attention_grp_heads(int kmode, int vmode, int hd, int max_cells, int ring, int n_head, int nkv) {
+    static const int cap = []() {
+        const char* v = std::getenv("STRATA_ATTN_GRP");
+        const char* w = std::getenv("STRATA_ATTN_WIDE");
+        if (w != nullptr && w[0] == '0') {
+            return 1;
+        }
+        return v != nullptr ? std::max(1, std::atoi(v)) : 8;
+    }();
+    if (kmode != 12 || vmode != 12 || hd % 16 != 0 || hd > 256 || ring != 0 || max_cells > TCELL_MAX || nkv < 1 ||
+        n_head % nkv != 0) {
+        return 1;
+    }
+    const int group = n_head / nkv;
+    for (int h : {8, 4, 2}) {
+        if (h <= cap && group % h == 0) {
+            return h;
+        }
+    }
+    return 1;
+}
+
+// Launches `k_attention_grp` with `hpb` heads a block; false when `hpb` is not 2, 4 or 8.
+static bool launch_attention_grp(int hpb, int rows, const float* q, const float* kc, const float* vc, const float* gate,
+                                 const int* cells, int n_pos0, int n_head, int nkv, int hd, float* scores, float* out,
+                                 int score_stride, const float* kscale, const float* vscale, int cells_stride, int pos_step,
+                                 hipStream_t s) {
+    const dim3 grid(unsigned(n_head / hpb), unsigned(rows));
+    const auto* kb = reinterpret_cast<const unsigned char*>(kc);
+    const auto* vb = reinterpret_cast<const unsigned char*>(vc);
+    switch (hpb) {
+        case 8:
+            k_attention_grp<8><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
+                                                     kscale, vscale, cells_stride, pos_step);
+            return true;
+        case 4:
+            k_attention_grp<4><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
+                                                     kscale, vscale, cells_stride, pos_step);
+            return true;
+        case 2:
+            k_attention_grp<2><<<grid, 1024, 0, s>>>(q, kb, vb, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
+                                                     kscale, vscale, cells_stride, pos_step);
+            return true;
+        default:
+            return false;
+    }
+}
+
 // deepseek2 MLA, fast mode (ADR 0033). Splits the raw query `[head][nope | rope]` of one token row into the nope part (rows of `nope`
 // for the per-head absorption matvec) and the rope part rotated with the CPU's interleaved pairing from the host-made table (`rc.tab`).
 __global__ void k_mla_q(const float* q_all, float* qn_all, float* qpe_all, int n_head, int nope, int rp, RopeCfg rc) {
@@ -7516,6 +7790,11 @@ int strata_hip_attention_rows(const float* q, const float* kc, const float* vc, 
     if (score_stride < n_pos0 + rows - 1) {
         return val::kStride;
     }
+    const int hpb = attention_grp_heads(kmode, vmode, hd, n_pos0 + rows - 1, ring, n_head, nkv);
+    if (hpb > 1 && launch_attention_grp(hpb, rows, q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride,
+                                        kscale, vscale, 0, 1, reinterpret_cast<hipStream_t>(stream))) {
+        return int(hipGetLastError());
+    }
     k_attention<<<dim3(n_head, rows), attention_rows_threads(vmode, hd, n_pos0 + rows - 1, ring), 0,
                   reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, n_pos0, n_head, nkv, hd, scores, out, score_stride, kh, vh, ring, win_start, kmode, vmode,
@@ -7535,6 +7814,11 @@ int strata_hip_attention_cell_rows(const float* q, const float* kc, const float*
     STRATA_REQUIRE(val::kv_format(kmode) && val::kv_format(vmode), val::kKind);
     if (rows < 1) {
         return val::kPositive;
+    }
+    const int hpb = attention_grp_heads(kmode, vmode, hd, width, 0, n_head, nkv);
+    if (hpb > 1 && launch_attention_grp(hpb, rows, q, kc, vc, gate, cells, width, n_head, nkv, hd, scores, out, width, kscale,
+                                        vscale, width, 0, reinterpret_cast<hipStream_t>(stream))) {
+        return int(hipGetLastError());
     }
     k_attention<<<dim3(n_head, rows), attention_rows_threads(vmode, hd, width, 0), 0, reinterpret_cast<hipStream_t>(stream)>>>(
         q, kc, vc, gate, cells, width, n_head, nkv, hd, scores, out, width, nullptr, nullptr, 0, 0, kmode, vmode, kscale,

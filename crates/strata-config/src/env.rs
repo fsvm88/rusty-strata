@@ -319,6 +319,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 runs the one-token decode attention over an int8 KV cache (at most 2,304 cells, e.g. a QSA selection) with the 256-thread block and the global-memory V loop instead of the 1,024-thread block with the V rows staged in shared memory (four threads per output dimension, one per accumulator group). Same output bits either way; `k_attention` 157.6 -> 60.7 us per layer at a 5k prompt (ADR 0051).",
     },
     EnvVar {
+        name: "STRATA_ATTN_GRP",
+        default: "8",
+        doc: "The most heads of one KV group a prompt-row attention block serves over an int8 KV cache (S19-R120): 8, 4 or 2 (the largest that divides the group), 1 for the one-head kernel. Same output bits either way; 8k prefill on Qwen4-35B-A3B 943 -> 1,104 tok/s (ADR 0051). `STRATA_ATTN_WIDE=0` also keeps one head.",
+    },
+    EnvVar {
         name: "STRATA_ANY_ORDER",
         default: "on",
         doc: "0 launches every kernel of the `qwen4exp` one-token decode path in stream order. On (default) the second and later members of each group of independent native matvecs (attention q/k/v, the delta-net projections, the shared expert's gate/up beside the router) are `hipExtAnyOrderLaunch` launches that skip the stream barrier (~3.5 us each). Same output bits either way. ADR 0051.",
