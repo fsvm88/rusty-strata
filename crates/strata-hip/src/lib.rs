@@ -6412,6 +6412,9 @@ pub fn f32_buffer_of(hip: &Hip, data: &[f32]) -> Result<Buffer, HipError> {
 mod hadamard_tests;
 
 #[cfg(test)]
+mod fast_rows_tests;
+
+#[cfg(test)]
 mod mmvq_sweep_tests;
 
 #[cfg(test)]

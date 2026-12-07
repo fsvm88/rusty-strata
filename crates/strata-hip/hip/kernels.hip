@@ -7136,6 +7136,152 @@ __global__ void k_matvec_bf16_fast_u4(const uint4* __restrict__ w, const float* 
     }
 }
 
+extern "C++" {
+// Output-and-row tiles of the fast BF16 and f32 matvecs for tall launches (prompt chunks; ADR 0051): one 128-thread block
+// computes `O` outputs for `R` token rows, so each weight group is loaded once for `R` rows and each activation group once
+// for `O` outputs (the one-value-per-block kernels re-read every activation row once per output: ~200 GB of cache traffic
+// for one 2,048-row chunk of the 2,048 -> 8,192 PLE key projection). Every (output, row) value keeps the one-value kernel's
+// arithmetic: thread `t` runs the same zero-start fma chain over groups `t`, `t + 128`, ... in order, the same wave sums and
+// the same (w0 + w1) + (w2 + w3) tree, so the results are bit-identical. Rows and outputs past the end are computed from
+// clamped addresses and not stored.
+template <int O, int R>
+__launch_bounds__(128) __global__ void k_matvec_bf16_fast_tile(const uint4* __restrict__ w, const float* __restrict__ x_all,
+                                                               float* __restrict__ y_all, int n_in, int n_out, int rows) {
+    __shared__ float wave_part[4][O * R];
+    const int t = threadIdx.x;
+    const int r0 = int(blockIdx.x) * O;
+    const int y0 = int(blockIdx.y) * R;
+    const int n8 = n_in >> 3;
+    float s[O][R];
+#pragma unroll
+    for (int o = 0; o < O; ++o) {
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+            s[o][q] = 0.0f;
+        }
+    }
+    for (int i = t; i < n8; i += 128) {
+        const int base = i << 3;
+        float xv[R][8];
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+            const float* xr = x_all + size_t(min(y0 + q, rows - 1)) * size_t(n_in) + size_t(base);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                xv[q][j] = bf16_to_f32(f32_to_bf16(xr[j]));
+            }
+        }
+#pragma unroll
+        for (int o = 0; o < O; ++o) {
+            const uint4 a = w[size_t(min(r0 + o, n_out - 1)) * size_t(n8) + size_t(i)];
+            const float wv[8] = {bf16_to_f32(uint16_t(a.x & 0xffffu)), bf16_to_f32(uint16_t(a.x >> 16)),
+                                 bf16_to_f32(uint16_t(a.y & 0xffffu)), bf16_to_f32(uint16_t(a.y >> 16)),
+                                 bf16_to_f32(uint16_t(a.z & 0xffffu)), bf16_to_f32(uint16_t(a.z >> 16)),
+                                 bf16_to_f32(uint16_t(a.w & 0xffffu)), bf16_to_f32(uint16_t(a.w >> 16))};
+#pragma unroll
+            for (int q = 0; q < R; ++q) {
+                float acc = s[o][q];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc = fmaf(wv[j], xv[q][j], acc);
+                }
+                s[o][q] = acc;
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 0; o < O; ++o) {
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+            const float v = wave32_sum(s[o][q]);
+            if ((t & 31) == 0) {
+                wave_part[t >> 5][o * R + q] = v;
+            }
+        }
+    }
+    __syncthreads();
+    for (int k = t; k < O * R; k += 128) {
+        const int r = r0 + k / R;
+        const int y = y0 + k % R;
+        if (r < n_out && y < rows) {
+            y_all[size_t(y) * size_t(n_out) + size_t(r)] =
+                (wave_part[0][k] + wave_part[1][k]) + (wave_part[2][k] + wave_part[3][k]);
+        }
+    }
+}
+
+template <int O, int R>
+__launch_bounds__(128) __global__ void k_matvec_f32_fast_tile(const float* __restrict__ w, const float* __restrict__ x_all,
+                                                              float* __restrict__ y_all, int n_in, int n_out, int rows) {
+    __shared__ float wave_part[4][O * R];
+    const int t = threadIdx.x;
+    const int r0 = int(blockIdx.x) * O;
+    const int y0 = int(blockIdx.y) * R;
+    const int n4 = n_in >> 2;
+    float s[O][R];
+#pragma unroll
+    for (int o = 0; o < O; ++o) {
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+            s[o][q] = 0.0f;
+        }
+    }
+    for (int i = t; i < n4; i += 128) {
+        float4 xv[R];
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+            xv[q] = reinterpret_cast<const float4*>(x_all + size_t(min(y0 + q, rows - 1)) * size_t(n_in))[i];
+        }
+#pragma unroll
+        for (int o = 0; o < O; ++o) {
+            const float4 a = reinterpret_cast<const float4*>(w + size_t(min(r0 + o, n_out - 1)) * size_t(n_in))[i];
+#pragma unroll
+            for (int q = 0; q < R; ++q) {
+                float acc = s[o][q];
+                acc = fmaf(a.x, xv[q].x, acc);
+                acc = fmaf(a.y, xv[q].y, acc);
+                acc = fmaf(a.z, xv[q].z, acc);
+                acc = fmaf(a.w, xv[q].w, acc);
+                s[o][q] = acc;
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 0; o < O; ++o) {
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+            const float v = wave32_sum(s[o][q]);
+            if ((t & 31) == 0) {
+                wave_part[t >> 5][o * R + q] = v;
+            }
+        }
+    }
+    __syncthreads();
+    for (int k = t; k < O * R; k += 128) {
+        const int r = r0 + k / R;
+        const int y = y0 + k % R;
+        if (r < n_out && y < rows) {
+            y_all[size_t(y) * size_t(n_out) + size_t(r)] =
+                (wave_part[0][k] + wave_part[1][k]) + (wave_part[2][k] + wave_part[3][k]);
+        }
+    }
+}
+
+}  // extern "C++"
+
+// The tiles: 8 outputs by 8 rows; a launch of at least `FAST_TILE_MIN_ROWS` rows takes them (fewer rows keep a block per
+// value: a verify window's few rows would leave most of the card idle). `STRATA_FAST_TILE=0` keeps the one-value kernels.
+#define FAST_TILE_O 8
+#define FAST_TILE_R 8
+#define FAST_TILE_MIN_ROWS 16
+static bool fast_tile_on(int rows) {
+    static const bool on = [] {
+        const char* v = getenv("STRATA_FAST_TILE");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on && rows >= FAST_TILE_MIN_ROWS;
+}
+
 // One wave per row, four rows per block, for BF16 rows of at most 128 16-byte groups (`n_in` <= 1024, a multiple of 8).
 // The 128-thread kernel above gives a short row to the first threads only (one group each, the other threads idle), so a
 // 640-byte row (the `hc` up projection) paid a whole block. Here lane `l` of the row's wave computes the groups `l`, `l + 32`,
@@ -7631,6 +7777,12 @@ int strata_hip_matvec_f32_fast_rows(const float* w, const float* x, float* y, in
     STRATA_REQUIRE(w != nullptr && x != nullptr && y != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(rows), val::kPositive);
     STRATA_REQUIRE(n_in % 4 == 0, val::kAlignment);
+    if (fast_tile_on(rows)) {
+        strata::kernels::launch_ordered(k_matvec_f32_fast_tile<FAST_TILE_O, FAST_TILE_R>,
+                                        dim3((n_out + FAST_TILE_O - 1) / FAST_TILE_O, (rows + FAST_TILE_R - 1) / FAST_TILE_R),
+                                        dim3(128), 0, reinterpret_cast<hipStream_t>(stream), w, x, y, n_in, n_out, rows);
+        return int(hipGetLastError());
+    }
     strata::kernels::launch_ordered(k_matvec_f32_fast, dim3(n_out, rows), dim3(128), 0, reinterpret_cast<hipStream_t>(stream), w, x,
                                     y, n_in, n_out);
     return int(hipGetLastError());
@@ -7652,6 +7804,10 @@ int strata_hip_matvec_bf16_fast_rows(const uint16_t* w, const float* x, float* y
     if (n_in % 8 == 0 && n_in <= 1024) {
         k_matvec_bf16_fast_short<<<dim3((n_out + 4 * BF16_SHORT_RPW - 1) / (4 * BF16_SHORT_RPW), rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
             reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
+    } else if (n_in % 8 == 0 && fast_tile_on(rows)) {
+        k_matvec_bf16_fast_tile<FAST_TILE_O, FAST_TILE_R>
+            <<<dim3((n_out + FAST_TILE_O - 1) / FAST_TILE_O, (rows + FAST_TILE_R - 1) / FAST_TILE_R), 128, 0,
+               reinterpret_cast<hipStream_t>(stream)>>>(reinterpret_cast<const uint4*>(w), x, y, n_in, n_out, rows);
     } else if (n_in % 8 == 0) {
         k_matvec_bf16_fast_u4<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
             reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);

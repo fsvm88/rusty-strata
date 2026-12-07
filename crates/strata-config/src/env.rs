@@ -324,6 +324,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "The most heads of one KV group a prompt-row attention block serves over an int8 KV cache (S19-R120): 8, 4 or 2 (the largest that divides the group), 1 for the one-head kernel. Same output bits either way; 8k prefill on Qwen4-35B-A3B 943 -> 1,104 tok/s (ADR 0051). `STRATA_ATTN_WIDE=0` also keeps one head.",
     },
     EnvVar {
+        name: "STRATA_FAST_TILE",
+        default: "on",
+        doc: "0 keeps the one-value-per-block kernels for the HIP fast-mode BF16 and f32 matvecs of 16 or more token rows. On (default) such a launch runs 8-output by 8-row tiles: each weight group is loaded once for 8 rows and each activation group once for 8 outputs, with every value's fma chain and reduction tree unchanged (same output bits). 8k prefill on Qwen4-35B-A3B 1,178 -> 1,251 tok/s, mostly the 2,048 -> 8,192 PLE key projection (ADR 0051).",
+    },
+    EnvVar {
         name: "STRATA_PREFILL_STAGE_MIB",
         default: "0 (off)",
         doc: "Device scratch in MiB of the HIP `qwen4exp` prompt-chunk expert staging (S19-R121): while one layer of a chunk of at least 256 rows runs, the next layer's host-cached experts are copied into the scratch on a second stream, so the grouped expert launches read device memory instead of pulling them across PCIe. Same output bits either way. 768 holds a layer's host experts at the 8,192 MiB expert cache: 8k prefill pass 6.15 -> 5.79 s at 2,048-row chunks, a wash at 4,096-row chunks; off by default for its VRAM (ADR 0051).",
