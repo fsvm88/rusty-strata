@@ -1,0 +1,250 @@
+diff --git a/crates/strata-hip/src/lib.rs b/crates/strata-hip/src/lib.rs
+index 5cd4900e..0ce93d4b 100644
+--- a/crates/strata-hip/src/lib.rs
++++ b/crates/strata-hip/src/lib.rs
+@@ -1549,6 +1549,39 @@ impl Hip {
+         })
+     }
+ 
++    /// Copies `len` bytes from the pinned host address `src_addr` into `dst` at `offset`, on the stream (ordered with the launches).
++    ///
++    /// # Safety
++    /// `src_addr` must be the address of `len` readable bytes of pinned host memory that stay allocated until the stream passes
++    /// this copy (the host expert cache's slots are never freed while a launch that reads them is queued).
++    ///
++    /// # Errors
++    /// [`HipError::Invalid`] when the range does not fit.
++    pub unsafe fn upload_from_host_addr(
++        &self,
++        dst: &Buffer,
++        offset: usize,
++        src_addr: usize,
++        len: usize,
++    ) -> Result<(), HipError> {
++        note_event("upload");
++        if !fits(offset, len, dst.bytes) {
++            return Err(HipError::Invalid(format!(
++                "upload {len} bytes at {offset} into a {}-byte buffer",
++                dst.bytes
++            )));
++        }
++        // SAFETY: the checked range is inside the allocation; the source is the caller's contract.
++        check("memcpy h2d", unsafe {
++            ffi::strata_hip_memcpy_h2d(
++                dst.ptr.cast::<u8>().add(offset).cast(),
++                src_addr as *const std::os::raw::c_void,
++                len,
++                self.stream,
++            )
++        })
++    }
++
+     /// Downloads `len` bytes from the start of `src` (and waits).
+     ///
+     /// # Errors
+@@ -5578,6 +5611,11 @@ pub struct Buffer {
+ }
+ 
+ impl Buffer {
++    /// The device address of the buffer's first byte (for pointer tables).
++    pub(crate) fn device_addr(&self) -> usize {
++        self.ptr as usize
++    }
++
+     /// Writes `data` into a pinned host buffer from the host (no device copy launch): for the small per-layer lists the host
+     /// builds and kernels read over the bus. The caller makes sure no queued kernel still reads the bytes (for the CPU
+     /// pool's slot lists: the host writes them only after the device has published the layer's ids, which are produced
+diff --git a/crates/strata-hip/src/mat.rs b/crates/strata-hip/src/mat.rs
+index a9bd273d..1d54a519 100644
+--- a/crates/strata-hip/src/mat.rs
++++ b/crates/strata-hip/src/mat.rs
+@@ -1256,6 +1256,83 @@ impl Mat {
+             .ensure(hip, &mut host, &t.dev, ids, keep)
+     }
+ 
++    /// The padded bytes of one staged expert in a prompt-chunk scratch (`per_expert` rounded to 256).
++    pub(crate) fn stage_stride(&self) -> usize {
++        self.per_expert.next_multiple_of(256)
++    }
++
++    /// The bytes of a device pointer table (the size of [`Self::stage_table`]'s `ptab`), 0 without a table.
++    pub(crate) fn table_len(&self) -> usize {
++        self.table.as_ref().map_or(0, |t| t.dev.bytes)
++    }
++
++    /// Stages the host-resident experts among `ids` into `scratch` (one stride each, in `ids` order) by DMA on the stream and
++    /// publishes a pointer table `ptab` that sends those experts to their scratch copies (device-resident experts keep their
++    /// slot address), so a prompt chunk's grouped launch reads device memory instead of the bus. The bytes are the same, so
++    /// the results are bit-identical. Returns how many experts were staged.
++    ///
++    /// # Errors
++    /// [`HipError::Invalid`] when `scratch` is too small; [`HipError::Hip`] on a copy or upload failure.
++    pub(crate) fn stage_table(
++        &self,
++        hip: &Hip,
++        ids: &[usize],
++        scratch: &Buffer,
++        ptab: &Buffer,
++    ) -> Result<usize, HipError> {
++        let Some(t) = &self.table else {
++            return Ok(0);
++        };
++        let stride = self.stage_stride();
++        let mut entries = t
++            .host
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .clone();
++        let mut staged = 0usize;
++        for &e in ids {
++            let Some(&(addr, on_host)) = entries.get(e) else {
++                continue;
++            };
++            if !on_host {
++                continue;
++            }
++            // SAFETY: `addr` is the pinned slot of expert `e` (`per_expert` bytes), held by the cache for this layer's keep set.
++            unsafe { hip.upload_from_host_addr(scratch, staged * stride, addr, self.per_expert)? };
++            entries[e] = (scratch.device_addr() + staged * stride, false);
++            staged += 1;
++        }
++        let mut bytes = table_bytes(&entries);
++        bytes.resize(ptab.bytes, 0);
++        hip.upload(ptab, &bytes)?;
++        Ok(staged)
++    }
++
++    /// [`Self::matvec_grouped`] with a replacement pointer table (see [`Self::stage_table`]).
++    pub(crate) fn matvec_grouped_with(
++        &self,
++        hip: &Hip,
++        x_q81: &Buffer,
++        x_div: usize,
++        y: &Buffer,
++        tiles: (&Buffer, &Buffer, &Buffer),
++        max_tiles: usize,
++        table: &Buffer,
++    ) -> Result<(), HipError> {
++        hip.mmvq_grouped(
++            self.kind,
++            &self.buf,
++            self.per_expert,
++            x_q81,
++            x_div,
++            y,
++            (self.cols, self.rows),
++            tiles,
++            max_tiles,
++            Some(table),
++        )
++    }
++
+     /// The weight type.
+     pub(crate) fn kind(&self) -> GgmlType {
+         self.kind
+diff --git a/crates/strata-hip/src/model4.rs b/crates/strata-hip/src/model4.rs
+index 6a8f407c..a2b60606 100644
+--- a/crates/strata-hip/src/model4.rs
++++ b/crates/strata-hip/src/model4.rs
+@@ -2655,6 +2655,8 @@ struct Chunk4 {
+     perm: Buffer,
+     gtiles: Buffer,
+     n_gtiles: Buffer,
++    /// Prompt-chunk staging of host-resident experts (scratch and pointer table per matrix), made at the first chunk.
++    stage: std::sync::OnceLock<Option<[(Buffer, Buffer); 3]>>,
+     q81x: Buffer,
+     /// The Q8_1 row of the normalised streams (one decode token), written by the combine+norm launch.
+     q81xn: Buffer,
+@@ -2809,6 +2811,7 @@ impl Chunk4 {
+                 s.experts.max(1),
+             )))?,
+             n_gtiles: hip.alloc(4)?,
++            stage: std::sync::OnceLock::new(),
+             q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
+             q81xn: hip.alloc(Hip::q8_1_rows_bytes((s.hc * s.e).next_multiple_of(32), 1))?,
+             q81a: hip.alloc(Hip::q8_1_rows_bytes(
+@@ -4101,6 +4104,11 @@ impl HipQwen4<'_> {
+                 moe.gate.ensure_host(hip, &unique, &unique)?;
+                 moe.up.ensure_host(hip, &unique, &unique)?;
+                 moe.down.ensure_host(hip, &unique, &unique)?;
++                if n > 64 && std::env::var_os("STRATA_PROBE_RES").is_some() {
++                    let g = unique.iter().filter(|&&e| moe.gate.expert_on_host(e)).count();
++                    let d = unique.iter().filter(|&&e| moe.down.expert_on_host(e)).count();
++                    eprintln!("PROBE_RES il={il} n={n} unique={} gate_host={g} down_host={d}", unique.len());
++                }
+             }
+             // the CPU's slots (a fixed rule on the ids) and the device's list of the others
+             let mut cpu: Option<(Vec<usize>, Vec<f32>, Vec<f32>)> = None;
+@@ -4178,10 +4186,54 @@ impl HipQwen4<'_> {
+                 let tl = (&c.perm, &c.gtiles, &c.n_gtiles);
+                 hip.group_build(&c.ids, np, s.experts, &c.perm, &c.gtiles, &c.n_gtiles)?;
+                 hip.quantize_q8_1(&c.hc_cur, &c.q81x, s.e, n)?;
+-                moe.gate
+-                    .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?;
+-                moe.up
+-                    .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?;
++                // host-resident experts of the layer's set are DMA'd to a device scratch first: the grouped kernel then reads
++                // device memory instead of pinned host memory over the bus (the same bytes, so bit-identical)
++                let staged = if n >= 256
++                    && !unique.is_empty()
++                    && !std::env::var("STRATA_PREFILL_STAGE").is_ok_and(|v| v == "0")
++                {
++                    c.stage
++                        .get_or_init(|| {
++                            let mk = |m: &Mat| {
++                                let len = m.table_len();
++                                if len == 0 {
++                                    return None;
++                                }
++                                Some((
++                                    hip.alloc(s.experts * m.stage_stride()).ok()?,
++                                    hip.alloc(len).ok()?,
++                                ))
++                            };
++                            Some([mk(&moe.gate)?, mk(&moe.up)?, mk(&moe.down)?])
++                        })
++                        .as_ref()
++                } else {
++                    None
++                };
++                let mut tabs: [Option<&Buffer>; 3] = [None; 3];
++                if let Some(st) = staged {
++                    for (i, m) in [&moe.gate, &moe.up, &moe.down].into_iter().enumerate() {
++                        m.stage_table(hip, &unique, &st[i].0, &st[i].1)?;
++                        tabs[i] = Some(&st[i].1);
++                    }
++                }
++                match tabs[0] {
++                    Some(t) => moe
++                        .gate
++                        .matvec_grouped_with(hip, &c.q81x, s.used, &c.pgate, tl, mt, t)?,
++                    None => moe
++                        .gate
++                        .matvec_grouped(hip, &c.q81x, s.used, &c.pgate, tl, mt)?,
++                }
++                match tabs[1] {
++                    Some(t) => {
++                        moe.up
++                            .matvec_grouped_with(hip, &c.q81x, s.used, &c.pup, tl, mt, t)?
++                    }
++                    None => moe
++                        .up
++                        .matvec_grouped(hip, &c.q81x, s.used, &c.pup, tl, mt)?,
++                }
+                 if let (Some(d), Some(ids)) = (self.dump.as_mut(), dump_ids.as_deref()) {
+                     dump_pairs(
+                         d,
+@@ -4198,7 +4250,12 @@ impl HipQwen4<'_> {
+                 }
+                 silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, np)?;
+                 hip.quantize_q8_1(&c.pgate, &c.q81a, hp.n_ff, np)?;
+-                moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?;
++                match tabs[2] {
++                    Some(t) => moe
++                        .down
++                        .matvec_grouped_with(hip, &c.q81a, 1, &c.pout, tl, mt, t)?,
++                    None => moe.down.matvec_grouped(hip, &c.q81a, 1, &c.pout, tl, mt)?,
++                }
+                 hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
+             } else if n == 1 && s.used <= CHUNK_ROWS && r_used == 0 {
+                 // every routed expert went to the CPU pool
