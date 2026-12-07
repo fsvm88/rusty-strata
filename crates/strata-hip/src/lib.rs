@@ -5188,6 +5188,45 @@ impl Hip {
         })
     }
 
+    /// `silu(gate) * up` into `gate` and its Q8_K quantisation (`d` scales, `qs` quants) in one launch: the same bytes as
+    /// [`Self::silu_mul`] then [`Self::quantize_q8_k`] (one launch fewer per routed layer of a decode step).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for an `n` that is not whole 256-blocks or a buffer that is too small; [`HipError::Hip`] on a
+    /// launch failure.
+    pub fn silu_mul_quant_q8_k(
+        &self,
+        gate: &Buffer,
+        up: &Buffer,
+        n: usize,
+        d: &Buffer,
+        qs: &Buffer,
+    ) -> Result<(), HipError> {
+        let blocks = n / 256;
+        if n == 0
+            || !n.is_multiple_of(256)
+            || gate.bytes() < n.saturating_mul(4)
+            || up.bytes() < n.saturating_mul(4)
+            || d.bytes() < blocks * 4
+            || qs.bytes() < n
+        {
+            return Err(HipError::Invalid(format!(
+                "silu_mul_quant_q8_k({n}): needs whole 256-blocks and buffers that hold them"
+            )));
+        }
+        // SAFETY: the checks above prove every buffer holds `n` values and the `n / 256` quantised blocks.
+        check("silu_mul_quant_q8_k", unsafe {
+            ffi::strata_hip_silu_mul_quantize_q8_k(
+                gate.ptr.cast(),
+                up.ptr.cast(),
+                d.ptr.cast(),
+                qs.ptr.cast(),
+                n as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// Exact K-quant/IQ matvec over an already Q8_K-quantised activation (Q2_K..Q6_K, IQ2_XXS, IQ3_XXS).
     ///
     /// # Errors

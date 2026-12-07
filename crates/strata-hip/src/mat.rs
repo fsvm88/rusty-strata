@@ -1739,6 +1739,15 @@ impl Mat {
         )
     }
 
+    /// The Q8_K scratch a fused producer can quantise into for `rows` rows of this matrix's inputs, when the batched matvec
+    /// would quantise to Q8_K itself ([`Self::wants_q8_k`]) and the scratch holds that many rows.
+    pub(crate) fn q8k_scratch_for(&self, rows: usize) -> Option<(&Buffer, &Buffer)> {
+        if !self.wants_q8_k() || rows == 0 || rows > CHUNK_ROWS || !self.cols.is_multiple_of(256) {
+            return None;
+        }
+        self.q8k.as_ref().map(|(d, qs)| (d, qs))
+    }
+
     /// Whether the batched matvec quantises its input to Q8_K (the K-quant and IQ kinds with scratch).
     pub(crate) fn wants_q8_k(&self) -> bool {
         !matches!(

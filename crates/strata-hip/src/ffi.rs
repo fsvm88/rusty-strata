@@ -1663,6 +1663,14 @@ unsafe extern "C" {
         n: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_silu_mul_quantize_q8_k(
+        gate: *mut f32,
+        up: *const f32,
+        d: *mut f32,
+        qs: *mut i8,
+        n: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_quantize_q8_k(
         x: *const f32,
         d: *mut f32,

@@ -140,3 +140,38 @@ fn silu_scale_with_its_q8_1_row_equals_the_two_launches() {
         }
     }
 }
+
+#[test]
+fn silu_mul_with_the_q8_k_quantiser_equals_the_two_launches() {
+    if !hip_enabled_for("silu_mul_with_the_q8_k_quantiser_equals_the_two_launches") {
+        return;
+    }
+    let hip = Hip::open().expect("HIP opens");
+    let mut rng = Rng::new(41);
+    for &n in &[256usize, 4096, 8 * 512] {
+        for kind in 0..4 {
+            let g = row(&mut rng, n, kind);
+            let u = row(&mut rng, n, (kind + 1) % 4);
+            let mk = |v: &[f32]| strata_hip::f32_buffer_of(&hip, v).unwrap();
+            let (g1, u1, g2) = (mk(&g), mk(&u), mk(&g));
+            let (kd1, kq1) = (hip.alloc(n / 256 * 4).unwrap(), hip.alloc(n).unwrap());
+            let (kd2, kq2) = (hip.alloc(n / 256 * 4).unwrap(), hip.alloc(n).unwrap());
+            hip.silu_mul(&g1, &u1, n).unwrap();
+            hip.quantize_q8_k(&g1, &kd1, &kq1, n).unwrap();
+            hip.silu_mul_quant_q8_k(&g2, &u1, n, &kd2, &kq2).unwrap();
+            hip.sync().unwrap();
+            for (a, b, what) in [
+                (&kd1, &kd2, "q8_k scales"),
+                (&kq1, &kq2, "q8_k quants"),
+                (&g1, &g2, "activations"),
+            ] {
+                let len = a.bytes().min(b.bytes());
+                assert_eq!(
+                    hip.download(a, len).unwrap(),
+                    hip.download(b, len).unwrap(),
+                    "{what}, n {n}, kind {kind}"
+                );
+            }
+        }
+    }
+}

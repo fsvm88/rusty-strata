@@ -4454,6 +4454,57 @@ __global__ void k_quantize_q8_k(const float* x, float* d, int8_t* qs, int n) {
     }
 }
 
+// `k_silu_mul` followed by `k_quantize_q8_k` in one launch (n a multiple of 256, so every element is in a full 8-group and
+// takes the vector-expf form): the product is computed once per element, written back to `gate` as the unfused path leaves
+// it, and the block's scale, first-largest element and quants follow `k_quantize_q8_k` exactly.
+__global__ void k_silu_mul_quantize_q8_k(float* gate, const float* up, float* d, int8_t* qs, int n) {
+    const int b = blockIdx.x;
+    const int t = threadIdx.x;  // 256 threads
+    if (b * 256 >= n) {
+        return;
+    }
+    __shared__ float sv[256];
+    __shared__ float sa[256];
+    __shared__ int si[256];
+    const float v = fmul(silu_ggml(gate[b * 256 + t]), up[b * 256 + t]);
+    gate[b * 256 + t] = v;
+    sv[t] = v;
+    sa[t] = fabsf(v);
+    si[t] = t;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            const float a0 = sa[t];
+            const float a1 = sa[t + s];
+            const int i1 = si[t + s];
+            if (a1 > a0 || (a1 == a0 && i1 < si[t])) {
+                sa[t] = a1;
+                si[t] = i1;
+            }
+        }
+        __syncthreads();
+    }
+    const float amax = sa[0];
+    const int at = si[0];
+    if (amax == 0.0f) {
+        qs[b * 256 + t] = 0;
+        if (t == 0) {
+            d[b] = 0.0f;
+        }
+        return;
+    }
+    const float max = sv[at];
+    const float iscale = __fdiv_rn(-127.0f, max);
+    int q = nearest_int(fmul(iscale, v));
+    if (q > 127) {
+        q = 127;
+    }
+    qs[b * 256 + t] = int8_t(q);
+    if (t == 0) {
+        d[b] = __fdiv_rn(1.0f, iscale);
+    }
+}
+
 __device__ __forceinline__ uint32_t rd_u32(const uint8_t* p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
@@ -9468,6 +9519,13 @@ int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* 
     STRATA_REQUIRE(val::positive(n) && n % 256 == 0, val::kAlignment);
     const int blocks = n / 256;
     k_quantize_q8_k<<<blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, d, qs, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_silu_mul_quantize_q8_k(float* gate, const float* up, float* d, int8_t* qs, int n, void* stream) {
+    STRATA_REQUIRE(gate != nullptr && up != nullptr && d != nullptr && qs != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n) && n % 256 == 0, val::kAlignment);
+    k_silu_mul_quantize_q8_k<<<n / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(gate, up, d, qs, n);
     return int(hipGetLastError());
 }
 

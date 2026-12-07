@@ -4115,11 +4115,19 @@ impl HipQwen4<'_> {
                 if let Some(t) = self.emu_tau.as_ref() {
                     hip.up_mask(&c.pgate, &c.pup, r_used * hp.n_ff, t[il])?;
                 }
+                let mut down_q8k = None;
                 if moe.down.wants_q8_0()
                     && hp.n_ff.is_multiple_of(8)
                     && (r_used * hp.n_ff).is_multiple_of(32)
                 {
                     hip.silu_mul_quant(&c.pgate, &c.pup, r_used * hp.n_ff, &c.q8b_d, &c.q8b_s)?;
+                } else if !std::env::var("STRATA_FUSE_SILU_Q8K").is_ok_and(|v| v.trim() == "0")
+                    && (r_used * hp.n_ff).is_multiple_of(256)
+                    && let Some((kd, kq)) = moe.down.q8k_scratch_for(r_used)
+                {
+                    // the Q6_K/Q5_K down: SwiGLU and the Q8_K quantisation in one launch (the same bytes as the two)
+                    hip.silu_mul_quant_q8_k(&c.pgate, &c.pup, r_used * hp.n_ff, kd, kq)?;
+                    down_q8k = Some((kd, kq));
                 } else {
                     silu_mul_rows(hip, &c.pgate, &c.pup, hp.n_ff, r_used)?;
                     if moe.down.wants_q8_0() {
@@ -4132,7 +4140,7 @@ impl HipQwen4<'_> {
                     Some((r_ids, 0, 1)),
                     &c.pgate,
                     b8,
-                    None,
+                    down_q8k,
                     &c.pout,
                     r_used,
                 )?;

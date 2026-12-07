@@ -299,6 +299,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 keeps the one-thread-per-block routed gate/up pair kernel (Q4_K/Q5_K, at most eight blocks per row) and the Q6_K lanes kernel instead of the wave-per-row ones (four lanes per block, bit-identical to the CPU engine; test `the_routed_pair_launch_is_the_cpu_engines_bit_for_bit`; decode +8% on Qwen4 Q5_K_XL). ADR 0051 step 3.",
     },
     EnvVar {
+        name: "STRATA_FUSE_SILU_Q8K",
+        default: "on",
+        doc: "0 runs a `qwen4exp` decode step's routed SwiGLU and the down matrix's Q8_K quantisation (Q5_K/Q6_K down) as two launches instead of one fused launch. Same output bytes either way (test `silu_mul_with_the_q8_k_quantiser_equals_the_two_launches`). ADR 0051.",
+    },
+    EnvVar {
         name: "STRATA_QSA_ROWS",
         default: "on",
         doc: "0 keeps the per-token sparse-attention loop for a `qwen4exp` prompt chunk past the indexer's window instead of the row-batched indexer, selection and cell-attention kernels (bit-equal; tests `qsa_rows_device.rs`). ADR 0051 step 3.",
