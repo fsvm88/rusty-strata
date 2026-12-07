@@ -1137,6 +1137,22 @@ impl<'a> HipQwen4<'a> {
         expert_place::preload_host(&self.hip, placed, &mats, budget)
     }
 
+    /// The bytes of the routed matrices' device expert tables (addresses and host-resident bytes) that differ from the host
+    /// maps, summed over every layer (0 when they agree). A diagnostic for the ADR 0053 tests: the split kernel reads the
+    /// host-resident bytes, so they must follow every publish.
+    ///
+    /// # Errors
+    /// [`HipError`] when a download fails.
+    pub fn expert_table_mismatches(&self) -> Result<usize, HipError> {
+        let mut bad = 0;
+        for x in self.layers.iter().flatten() {
+            for m in [&x.moe.gate, &x.moe.up, &x.moe.down] {
+                bad += m.table_mismatches(&self.hip)?;
+            }
+        }
+        Ok(bad)
+    }
+
     expert_slots_fn! {
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
     /// layer. Zero unless counting is on.

@@ -282,10 +282,7 @@ impl HostExpertCache {
             self.dirty = true;
         }
         if self.dirty {
-            let bytes: Vec<u8> = host
-                .iter()
-                .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
-                .collect();
+            let bytes = crate::mat::table_bytes(host);
             hip.upload(dev, &bytes)?;
             self.dirty = false;
         }
@@ -414,10 +411,7 @@ impl HostExpertCache {
         // published even when a copy failed: the experts staged so far are in `slot_of`, so `ensure` counts them as
         // hits and never re-publishes; a table left pointing at the dummy would give wrong logits
         if staged > 0 {
-            let bytes: Vec<u8> = host
-                .iter()
-                .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
-                .collect();
+            let bytes = crate::mat::table_bytes(host);
             if let Err(e) = hip.upload(dev, &bytes) {
                 self.dirty = true;
                 return Err(e);

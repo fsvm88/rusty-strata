@@ -56,6 +56,11 @@ fn run(set: &GgufSet, n_layer: usize, prof: &Profile, budget: u64, preload: u64)
         .map(|&t| m.forward(t).expect("forward"))
         .collect();
     let (_, after, _, _) = m.hip().host_expert_cache_stats();
+    assert_eq!(
+        m.expert_table_mismatches().expect("download"),
+        0,
+        "the device tables follow the host maps"
+    );
     Run {
         steps,
         preload: report,

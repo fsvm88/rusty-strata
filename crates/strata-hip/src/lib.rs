@@ -5243,7 +5243,8 @@ impl Hip {
     }
 
     /// The CPU/device expert split of one routed layer on the device (ADR 0053 step 1; the host rule is
-    /// `cpu_pool::pick`): the CPU takes up to `k` of the `used` slots whose expert has a nonzero byte in `host_bits`, from
+    /// `cpu_pool::pick`): the CPU takes up to `k` of the `used` slots whose expert has a nonzero byte at `bits_offset + id`
+    /// of `host_bits` (a matrix's table buffer, see `Mat::split_table`), from
     /// the highest slot down. `out` receives `2 + 5 * used` i32 words: keep count, cpu count, then keep ids, cpu ids, keep
     /// weights (f32 bits), cpu weights (f32 bits) and cpu slots, `used` words each. Not used by the decode path yet.
     ///
@@ -5253,7 +5254,7 @@ impl Hip {
         &self,
         ids: &Buffer,
         wts: &Buffer,
-        host_bits: &Buffer,
+        (host_bits, bits_offset): (&Buffer, usize),
         k: usize,
         used: usize,
         out: &Buffer,
@@ -5263,7 +5264,7 @@ impl Hip {
             || ids.bytes() < used * 4
             || wts.bytes() < used * 4
             || out.bytes() < (2 + 5 * used) * 4
-            || host_bits.bytes() == 0
+            || host_bits.bytes() <= bits_offset
         {
             return Err(HipError::Invalid(format!(
                 "expert_split(used {used}): needs 1..=16 slots and buffers that hold them"
@@ -5275,7 +5276,7 @@ impl Hip {
             ffi::strata_hip_expert_split(
                 ids.ptr.cast(),
                 wts.ptr.cast(),
-                host_bits.ptr.cast(),
+                host_bits.ptr.cast::<u8>().wrapping_add(bits_offset).cast(),
                 k as i32,
                 used as i32,
                 out.ptr.cast(),

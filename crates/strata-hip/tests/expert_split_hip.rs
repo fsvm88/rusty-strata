@@ -42,9 +42,13 @@ fn the_device_split_equals_the_host_pick_rule() {
             .collect();
         let idsb = strata_hip::i32_buffer_of(&hip, &ids).unwrap();
         let wtsb = strata_hip::f32_buffer_of(&hip, &wts).unwrap();
-        let hostb = hip.buffer(&host_bits).unwrap();
+        // the bits sit after the address table in a matrix's table buffer: model that with a junk prefix
+        let offset = experts * 8;
+        let mut table = vec![0xA5u8; offset];
+        table.extend_from_slice(&host_bits);
+        let hostb = hip.buffer(&table).unwrap();
         let out = hip.alloc((2 + 5 * used) * 4).unwrap();
-        hip.expert_split(&idsb, &wtsb, &hostb, k, used, &out)
+        hip.expert_split(&idsb, &wtsb, (&hostb, offset), k, used, &out)
             .unwrap();
         hip.sync().unwrap();
         let words = hip.download_i32(&out, 2 + 5 * used).unwrap();

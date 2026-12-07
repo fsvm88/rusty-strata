@@ -111,6 +111,19 @@ pub(crate) struct Mat {
     host_cache: Option<Box<std::sync::Mutex<HostExpertCache>>>,
 }
 
+/// The bytes of a device expert table: `n` 8-byte addresses, then (ADR 0053 step 1b) one byte per expert, nonzero when the
+/// expert lives in host memory. The kernels read only the addresses (they index by expert id); `expert_split` reads the
+/// trailing bytes through [`Mat::split_table`]. Every publish of the table goes through this one function so the two
+/// halves cannot drift.
+pub(crate) fn table_bytes(entries: &[(usize, bool)]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = entries
+        .iter()
+        .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
+        .collect();
+    bytes.extend(entries.iter().map(|&(_, on_host)| u8::from(on_host)));
+    bytes
+}
+
 /// The device pointer table of one routed matrix (ADR 0021 D1): entry `e` is the address of expert `e`'s bytes, 8 bytes
 /// per expert. The kernels read it in place of the stride arithmetic, and the host path reads the same addresses.
 pub(crate) struct ExpertTable {
@@ -560,11 +573,9 @@ impl Mat {
                 }
             }
         }
-        let bytes: Vec<u8> = addrs
-            .iter()
-            .flat_map(|&a| (a as u64).to_le_bytes())
-            .collect();
-        let dev = hip.buffer(&bytes)?;
+        let entries: Vec<(usize, bool)> =
+            addrs.iter().copied().zip(on_host.iter().copied()).collect();
+        let dev = hip.buffer(&table_bytes(&entries))?;
         hip.note_expert_table();
         hip.note_mat_placement(expert_place::MatPlacement {
             layer,
@@ -911,11 +922,7 @@ impl Mat {
                 _ => host_map.push((buf.ptr as usize + perm[e] * per_expert, buf.host)),
             }
         }
-        let dev_bytes: Vec<u8> = host_map
-            .iter()
-            .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
-            .collect();
-        let dev = hip.buffer(&dev_bytes)?;
+        let dev = hip.buffer(&table_bytes(&host_map))?;
         hip.note_expert_table();
         let copies = vram.into_iter().collect();
         Ok((
@@ -1216,10 +1223,7 @@ impl Mat {
             .host
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bytes: Vec<u8> = entries
-            .iter()
-            .flat_map(|&(addr, _)| (addr as u64).to_le_bytes())
-            .collect();
+        let bytes = table_bytes(&entries);
         drop(entries);
         hip.upload(&t.dev, &bytes)
     }
@@ -1267,6 +1271,38 @@ impl Mat {
                 .get(id)
                 .is_some_and(|&(_, on_host)| on_host)
         })
+    }
+
+    /// Compares the device copy of the expert table (addresses and host-resident bytes) with the host map; the number of
+    /// differing bytes (0 for a matrix without a table). A diagnostic for the ADR 0053 tests.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the download fails.
+    pub(crate) fn table_mismatches(&self, hip: &Hip) -> Result<usize, HipError> {
+        let Some(t) = &self.table else {
+            return Ok(0);
+        };
+        let want = table_bytes(
+            &t.host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        hip.sync()?;
+        let got = hip.download(&t.dev, want.len())?;
+        Ok(want.iter().zip(&got).filter(|(a, b)| a != b).count())
+    }
+
+    /// The device table buffer and the byte offset of its per-expert host-resident bytes (`n_expert * 8`), for
+    /// `Hip::expert_split`; `None` without a table.
+    #[allow(dead_code)] // consumed by the ADR 0053 step 1c wiring
+    pub(crate) fn split_table(&self) -> Option<(&Buffer, usize)> {
+        let t = self.table.as_ref()?;
+        let n = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        Some((&t.dev, n * 8))
     }
 
     /// The host LRU cache of this matrix, locked: the CPU expert pool reads staged experts through it
@@ -2596,5 +2632,20 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod table_bytes_tests {
+    use super::table_bytes;
+
+    #[test]
+    fn the_table_is_the_addresses_then_one_host_byte_per_expert() {
+        let b = table_bytes(&[(0x10, false), (0x2000, true), (0x30, true)]);
+        assert_eq!(b.len(), 3 * 8 + 3);
+        assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 0x10);
+        assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 0x2000);
+        assert_eq!(u64::from_le_bytes(b[16..24].try_into().unwrap()), 0x30);
+        assert_eq!(&b[24..], &[0, 1, 1]);
     }
 }
