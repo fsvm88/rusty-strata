@@ -140,6 +140,126 @@ fn qwen4exp_state_round_trips_through_a_slot() {
     let _ = std::fs::remove_file(&p);
 }
 
+/// A store's tag and bit patterns, as [`store_bits`] gives them.
+type Bits = (u8, Vec<u32>);
+
+/// One side of a cache as its storage tag and bit patterns (values, then scales; a 4-bit store's row length first).
+fn store_bits(s: &strata_engine::attention::KvStore) -> Bits {
+    use strata_engine::attention::KvStore;
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    match s {
+        KvStore::F32(v) => (0, bits(v)),
+        KvStore::F16(v) => (1, v.iter().map(|&x| u32::from(x)).collect()),
+        KvStore::Int8 { q, scales } => (
+            2,
+            q.iter()
+                .map(|&x| u32::from(x as u8))
+                .chain(bits(scales))
+                .collect(),
+        ),
+        KvStore::Q4 { q, scales, row_len } => (
+            3,
+            std::iter::once(*row_len as u32)
+                .chain(q.iter().map(|&x| u32::from(x)))
+                .chain(bits(scales))
+                .collect(),
+        ),
+    }
+}
+
+// covers S19-R126
+#[test]
+fn a_packed_qwen4exp_cache_round_trips_through_a_slot_as_stored() {
+    use strata_engine::attention::KvFormat;
+    use strata_engine::model::LayerState;
+    if hip_or_skip().is_none() {
+        return;
+    }
+    let cfg = Cfg4 {
+        ple_layer: Some(2),
+        ple_type: GgmlType::F32,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 4,
+        index_tensors: true,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let p = std::env::temp_dir().join(format!("strata-hip-seq4p-{}.gguf", std::process::id()));
+    std::fs::write(&p, qwen4::write(&cfg)).unwrap();
+    let set = GgufSet::open(&p).unwrap();
+    let id = set.model_id().to_string();
+    let full = plan_layers(&set, 16, u64::MAX / 2).unwrap();
+    let mut partial = full.clone();
+    for m in partial.iter_mut().skip(2) {
+        *m = false;
+    }
+    let stores = |st: &strata_engine::model4::SeqState4| -> Vec<(KvFormat, Bits, Bits)> {
+        st.layers
+            .iter()
+            .filter_map(|l| match l {
+                LayerState::Attn(c) => Some((c.format, store_bits(&c.k), store_bits(&c.v))),
+                _ => None,
+            })
+            .collect()
+    };
+    for (fmt, codes) in [
+        (KvFormat::F16, (1, 1)),
+        (KvFormat::Int8, (2, 2)),
+        (KvFormat::Q4, (3, 3)),
+        (KvFormat::K8V4, (2, 3)),
+    ] {
+        for (name, mask) in [("all", &full), ("first two", &partial)] {
+            let mk = || {
+                let hip = Hip::open().unwrap();
+                hip.set_kv_format(codes.0, codes.1);
+                HipQwen4::load_split(hip, &set, 16, mask).unwrap()
+            };
+            let mut a = mk();
+            let rows: Vec<Vec<f32>> = SEQ.iter().map(|&t| a.forward(t).unwrap()).collect();
+            let mut b = mk();
+            for &t in &SEQ[..5] {
+                b.forward(t).unwrap();
+            }
+            let st = b.slot_state().unwrap();
+            let saved = stores(&st);
+            assert!(!saved.is_empty(), "the fixture has attention layers");
+            // every attention layer, device or CPU tail, carries the cache in its own packing
+            for (l, (f, _, _)) in saved.iter().enumerate() {
+                assert_eq!(
+                    *f, fmt,
+                    "{fmt:?} {name}: attention layer {l} is kept as stored"
+                );
+            }
+            let bytes = Slot::encode_qwen4(&id, &SEQ[..5], &st, &rows[4]);
+            let restored = Slot::decode(&bytes, &id)
+                .unwrap()
+                .into_qwen4(b.cpu())
+                .expect("shape");
+            let mut c = mk();
+            for &t in &SEQ[..3] {
+                c.forward(t + 1).unwrap();
+            }
+            c.install_slot_state(restored).unwrap();
+            assert_eq!(c.position(), 5);
+            // the restored caches hold the bytes that were saved, and the continuation is the uninterrupted one
+            assert!(
+                stores(&c.slot_state().unwrap()) == saved,
+                "{fmt:?} {name}: the caches round-trip bit for bit"
+            );
+            for (i, &t) in SEQ[5..].iter().enumerate() {
+                assert_eq!(
+                    c.forward(t).unwrap(),
+                    rows[5 + i],
+                    "{fmt:?} {name}: row {}",
+                    5 + i
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
 // covers S23-R010
 /// The per-token phases of the split `qwen35moe` step (S23-R010): one device layer and the CPU tail give a timed device
 /// phase, a timed CPU-layer phase and a timed head; the take clears them. Timing has no numeric effect.

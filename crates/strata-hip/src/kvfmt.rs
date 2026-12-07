@@ -167,13 +167,37 @@ impl Hip {
         if !buf.packed {
             return self.download_f32(buf, cells * nkv * hd);
         }
+        let store = self.kv_read_store(buf, cells, nkv, hd)?;
+        let mut out = vec![0f32; cells * nkv * hd];
+        if !out.is_empty() {
+            store.read(0, &mut out, hd);
+        }
+        Ok(out)
+    }
+
+    /// The first `cells` cells of a cache buffer as the store it holds (S19-R126): a packed buffer's rows and scales as
+    /// they are (f16, int8 or 4-bit, one scale per head row of `hd`), a plain buffer's f32 values. [`Self::kv_read`] is
+    /// this store's `read`; [`Self::kv_write_store`] puts it back bit for bit.
+    ///
+    /// # Errors
+    /// A device readback error.
+    pub fn kv_read_store(
+        &self,
+        buf: &Buffer,
+        cells: usize,
+        nkv: usize,
+        hd: usize,
+    ) -> Result<KvStore, HipError> {
+        if !buf.packed {
+            return Ok(KvStore::F32(self.download_f32(buf, cells * nkv * hd)?));
+        }
         let rows = cells * nkv;
         let bytes = self.download(buf, rows * row_bytes(buf.pack_code, hd))?;
         let scales = match &buf.aux {
             Some(a) if rows > 0 => self.download_f32(a, rows)?,
             _ => Vec::new(),
         };
-        let store = match buf.pack_code {
+        Ok(match buf.pack_code {
             1 => KvStore::F16(
                 bytes
                     .as_chunks::<2>()
@@ -191,12 +215,7 @@ impl Hip {
                 scales,
                 row_len: hd,
             },
-        };
-        let mut out = vec![0f32; rows * hd];
-        if rows > 0 {
-            store.read(0, &mut out, hd);
-        }
-        Ok(out)
+        })
     }
 
     /// Writes `values` (cells x heads x head_dim f32) into the start of a cache buffer in its own format: packed buffers
@@ -232,6 +251,68 @@ impl Hip {
             self.upload_at(a, 0, &bytes)?;
         }
         Ok(())
+    }
+
+    /// Writes a store into the start of a cache buffer (S19-R126): a store in the buffer's own packing (as
+    /// [`Self::kv_read_store`] gives it) is uploaded as it is, rows and scales bit for bit; any other through
+    /// [`Self::kv_write`]'s re-packing of its f32 values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a packed store whose rows and scales do not match, or that does not fit; a device
+    /// error.
+    pub fn kv_write_store(
+        &self,
+        buf: &Buffer,
+        side: KvSide,
+        store: &KvStore,
+        hd: usize,
+    ) -> Result<(), HipError> {
+        let (q, scales): (Vec<u8>, &[f32]) = match (buf.packed, buf.pack_code, store) {
+            (true, 1, KvStore::F16(v)) => (v.iter().flat_map(|h| h.to_le_bytes()).collect(), &[]),
+            (true, 2, KvStore::Int8 { q, scales }) => {
+                (q.iter().map(|&b| b as u8).collect(), scales)
+            }
+            (true, 3, KvStore::Q4 { q, scales, row_len }) if *row_len == hd => (q.clone(), scales),
+            _ => return self.kv_write(buf, side, &store.to_f32(), hd),
+        };
+        let rows = if hd == 0 {
+            0
+        } else {
+            q.len() / row_bytes(buf.pack_code, hd)
+        };
+        if hd == 0
+            || q.len() != rows * row_bytes(buf.pack_code, hd)
+            || (buf.pack_code >= 2 && scales.len() != rows)
+        {
+            return Err(HipError::Invalid(format!(
+                "a packed KV store of {} bytes and {} scales is not whole rows of {hd} values",
+                q.len(),
+                scales.len()
+            )));
+        }
+        if q.is_empty() {
+            return Ok(());
+        }
+        self.upload_at(buf, 0, &q)?;
+        if let Some(a) = &buf.aux {
+            let bytes: Vec<u8> = scales.iter().flat_map(|x| x.to_le_bytes()).collect();
+            self.upload_at(a, 0, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// The cache format a pair of stores is (S19-R126): both sides in one packing, or int8 keys over 4-bit values; `None`
+/// for any other pair.
+#[must_use]
+pub(crate) fn cache_format(k: &KvStore, v: &KvStore) -> Option<KvFormat> {
+    match (k, v) {
+        (KvStore::F32(_), KvStore::F32(_)) => Some(KvFormat::F32),
+        (KvStore::F16(_), KvStore::F16(_)) => Some(KvFormat::F16),
+        (KvStore::Int8 { .. }, KvStore::Int8 { .. }) => Some(KvFormat::Int8),
+        (KvStore::Q4 { .. }, KvStore::Q4 { .. }) => Some(KvFormat::Q4),
+        (KvStore::Int8 { .. }, KvStore::Q4 { .. }) => Some(KvFormat::K8V4),
+        _ => None,
     }
 }
 

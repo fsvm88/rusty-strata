@@ -2190,7 +2190,6 @@ impl HipQwen4<'_> {
         use strata_engine::attention::{KvCache, KvFormat, KvStore};
         use strata_engine::deltanet::LinearState;
         use strata_engine::model::LayerState;
-        let width = self.shape.kvdim;
         let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
         let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
         let mut layers = Vec::with_capacity(self.cpu_state.layers.len());
@@ -2201,12 +2200,19 @@ impl HipQwen4<'_> {
             }
             match &self.states[l] {
                 Some(State4::Attn(kv)) => {
-                    let k =
-                        self.hip
-                            .kv_read(&kv.k, self.pos, self.hp.n_head_kv, self.hp.head_dim)?;
-                    let v =
-                        self.hip
-                            .kv_read(&kv.v, self.pos, self.hp.n_head_kv, self.hp.head_dim)?;
+                    // the caches as they are stored (S19-R126): a packed cache is downloaded, not dequantised
+                    let (nkv, hd) = (self.hp.n_head_kv, self.hp.head_dim);
+                    let k = self.hip.kv_read_store(&kv.k, self.pos, nkv, hd)?;
+                    let v = self.hip.kv_read_store(&kv.v, self.pos, nkv, hd)?;
+                    // a pair of packings no cache format names (storage codes set by hand) is kept as f32 values
+                    let (k, v, format) = match crate::kvfmt::cache_format(&k, &v) {
+                        Some(f) => (k, v, f),
+                        None => (
+                            KvStore::F32(k.to_f32()),
+                            KvStore::F32(v.to_f32()),
+                            KvFormat::F32,
+                        ),
+                    };
                     let mut index = strata_engine::qsa::IndexCache::default();
                     if let (Some(Mixer4::Attn(a)), Some((_, dim, _))) =
                         (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
@@ -2221,9 +2227,9 @@ impl HipQwen4<'_> {
                             self.hip.download_f32(&idx.pooled, self.pos / ratio * dim)?;
                     }
                     layers.push(LayerState::Attn(KvCache {
-                        format: KvFormat::F32,
-                        k: KvStore::from_f32(KvFormat::F32, &k, width),
-                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                        format,
+                        k,
+                        v,
                         index,
                     }));
                 }
@@ -2520,11 +2526,15 @@ impl HipQwen4<'_> {
             }
             match (layer, &self.states[l]) {
                 (LayerState::Attn(c), Some(State4::Attn(kv))) => {
-                    let (k, v) = (c.k.to_f32(), c.v.to_f32());
+                    // a store in the cache's own packing goes back as it is (S19-R126), any other is re-packed
                     self.hip
-                        .kv_write(&kv.k, crate::KvSide::Keys, &k, self.hp.head_dim)?;
-                    self.hip
-                        .kv_write(&kv.v, crate::KvSide::Values, &v, self.hp.head_dim)?;
+                        .kv_write_store(&kv.k, crate::KvSide::Keys, &c.k, self.hp.head_dim)?;
+                    self.hip.kv_write_store(
+                        &kv.v,
+                        crate::KvSide::Values,
+                        &c.v,
+                        self.hp.head_dim,
+                    )?;
                     if let Some(Mixer4::Attn(a)) = self.layers[l].as_ref().map(|x| &x.mixer)
                         && let Some(idx) = &a.index
                     {
