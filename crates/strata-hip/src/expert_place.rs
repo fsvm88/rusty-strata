@@ -999,10 +999,16 @@ pub struct GrowLayer {
     pub non_resident: Vec<usize>,
 }
 
-/// The next segment a grow adds within `max_bytes` (ADR 0021 D10): the layer and the experts, or `None` when no layer can
-/// take one more slot. Each layer offers its hottest non-resident experts (count descending, the lower id first), at most
-/// one segment's worth and at most what `max_bytes` pays for; the layer whose offer has the highest total count wins (a tie
-/// goes to the lower layer). With no counts at all the offer is the lowest expert ids.
+/// The next segment a grow adds within `max_bytes` (ADR 0021 D10, S19-R151): the layer and the experts, or `None` when no
+/// layer can take one more slot.
+///
+/// The grow follows the planner's global order: the non-resident experts of every layer, hottest first (count descending,
+/// then the lower layer, then the lower id), are taken while their slots fit `max_bytes` (one that does not fit is skipped).
+/// The layer of the hottest expert in that prefix adds the segment, with its experts of the prefix, hottest first, at most
+/// one segment's worth. A layer's colder experts outside the prefix are never added ahead of hotter ones elsewhere (the
+/// earlier rule, the layer whose full offer had the highest total, took whole cold tails: on the real Qwen4 pack a
+/// shrink-then-grow placement served ~21% more expert uses from host memory than the planner's of the same size). With no
+/// counts at all the order is the lowest layer and id.
 #[must_use]
 pub fn plan_grow(
     counts: &[u64],
@@ -1010,26 +1016,36 @@ pub fn plan_grow(
     layers: &[GrowLayer],
     max_bytes: u64,
 ) -> Option<(usize, Vec<usize>)> {
-    let mut best: Option<(u128, usize, Vec<usize>)> = None;
-    for l in layers {
-        if l.slot_bytes == 0 {
+    let count = |layer: usize, e: usize| counts.get(layer * n_expert + e).copied().unwrap_or(0);
+    // (count, layer index in `layers`, expert), the hottest first
+    let mut order: Vec<(u64, usize, usize)> = layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.slot_bytes > 0 && l.per_segment > 0)
+        .flat_map(|(i, l)| l.non_resident.iter().map(move |&e| (i, e)))
+        .map(|(i, e)| (count(layers[i].layer, e), i, e))
+        .collect();
+    order.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(layers[a.1].layer.cmp(&layers[b.1].layer))
+            .then(a.2.cmp(&b.2))
+    });
+    let mut left = max_bytes;
+    let mut chosen: Option<(usize, Vec<usize>)> = None;
+    for (_, i, e) in order {
+        let l = &layers[i];
+        if l.slot_bytes > left {
             continue;
         }
-        let afford = usize::try_from(max_bytes / l.slot_bytes).unwrap_or(usize::MAX);
-        let take = l.per_segment.min(l.non_resident.len()).min(afford);
-        if take == 0 {
-            continue;
-        }
-        let count = |e: usize| counts.get(l.layer * n_expert + e).copied().unwrap_or(0);
-        let mut cand = l.non_resident.clone();
-        cand.sort_by(|&a, &b| count(b).cmp(&count(a)).then(a.cmp(&b)));
-        cand.truncate(take);
-        let gain: u128 = cand.iter().map(|&e| u128::from(count(e))).sum();
-        if best.as_ref().is_none_or(|(g, ..)| gain > *g) {
-            best = Some((gain, l.layer, cand));
+        // a member of the prefix: it takes its bytes whether this segment adds it or a later one does
+        left -= l.slot_bytes;
+        match &mut chosen {
+            None => chosen = Some((i, vec![e])),
+            Some((ci, experts)) if *ci == i && experts.len() < l.per_segment => experts.push(e),
+            Some(_) => {}
         }
     }
-    best.map(|(_, layer, experts)| (layer, experts))
+    chosen.map(|(i, experts)| (layers[i].layer, experts))
 }
 
 /// The result of a shrink or a grow (ADR 0021 stage 5).
@@ -1702,6 +1718,21 @@ mod tests {
         // a one-slot segment offers only the hottest
         let layers = [room(0, 10, 1, &[2, 3]), room(1, 10, 1, &[0, 1])];
         assert_eq!(plan_grow(&counts, 4, &layers, 1000), Some((1, vec![0])));
+    }
+
+    // covers S19-R151
+    #[test]
+    fn a_grow_adds_the_global_prefix_not_a_layers_cold_tail() {
+        // layer 0 is out 0..4 with 10, 1, 1, 1 uses; layer 1 is out 0, 1 with 5 and 5; room for four slots. The global
+        // prefix is 10, 5, 5, 1: layer 0 offers only its 10 (the old rule took all four of layer 0 for a total of 13)
+        let counts = [10, 1, 1, 1, 5, 5, 0, 0];
+        let layers = [room(0, 10, 4, &[0, 1, 2, 3]), room(1, 10, 4, &[0, 1])];
+        assert_eq!(plan_grow(&counts, 4, &layers, 40), Some((0, vec![0, 1])));
+        // with room for three slots the prefix is 10, 5, 5
+        assert_eq!(plan_grow(&counts, 4, &layers, 30), Some((0, vec![0])));
+        // after that segment, layer 1's two
+        let layers = [room(0, 10, 4, &[1, 2, 3]), room(1, 10, 4, &[0, 1])];
+        assert_eq!(plan_grow(&counts, 4, &layers, 20), Some((1, vec![0, 1])));
     }
 
     #[test]

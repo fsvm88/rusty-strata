@@ -1249,3 +1249,10 @@ dropping one segment (44-65 MB) each, then a load error.
 
 ## Real-file re-run at `c623451a` (Qwen3-30B-A3B Q4_K_M, the only real MoE file on disk)
 `qwen3moe_real_hip` (layer split 32 of 48 under 12,000 MiB): 5 prompt tokens, worst relative **0e0**, top-1 equal. `expert_place_real` (7,168 MiB of experts, cap 12.3 GB card-wide, peak 11.66 GB, exact kernels as the test uses them): the three placements are bit-equal to each other and to the CPU engine over 17 free-running and 16 teacher-forced rows (worst relative 0e0), greedy tokens equal the CPU engine's. Timing, 5 reps each, 48-token prompt + 16 decode: per-tensor 11.4 / 42.2 ms per prompt / decode token (41.7% hit), per-expert layer-major 11.7 / 43.2 (42.9%), per-expert **learned 9.0 / 36.1 (54.9%)**: about 15% faster decode and 21% faster prompt than per-tensor from a profile learned on four prompts of 309 tokens (top 25% of the (layer, expert) pairs cover 55.5% of the uses). One run each, a held-out prompt of 86 tokens. **Still not evidenced on a real file:** `qwen2moe`, `mixtral`, `deepseek2`, `gpt-oss` (files absent), the in-place `/v1/vram` resize (stage 5) and the host LRU tier (stage 6) on Qwen3 (stage 6 was run on the Swift pack, see `research/qwen4exp-ssd-queue.md`).
+
+## Amendment (ADR 0056): the grow follows the global order
+D10's grow rule ("the layer whose hottest non-resident experts have the highest total count offers up to one segment") is
+replaced by the planner's global order (S19-R151): the hottest non-resident experts over every layer, as far as the bytes
+allow, and the segment goes to the layer of the hottest of them, with only its members of that prefix. The total-count
+rule added layers' cold tails ahead of hotter experts elsewhere: measured on the real Qwen4 pack after a shrink and a grow,
+~21% more expert uses served from host memory and 62-67 against ~77 tok/s decode (ADR 0056 "G1 built").

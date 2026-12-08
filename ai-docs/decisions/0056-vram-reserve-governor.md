@@ -81,12 +81,30 @@ to **1,024**), and the engine sizes and resizes the device expert cache around i
   - The three 8k requests gave the baseline's exact text hashes, decode 77.5 / 78.9 / 76.4 tok/s.
   - Free VRAM was 1,835 MiB after load and 1,642 MiB at its lowest during the requests: the reserve held, but the first
     request's lazy allocation still takes ~200 MiB (G2).
-- **Open, found while measuring (blocks G3):** a placement reached by an in-place shrink and then a grow decodes slower
+- **Found while measuring, then fixed (S19-R151, S19-R152), the same night:** a placement reached by an in-place shrink and then a grow decodes slower
   than a load's placement of the same size. Shrink to 4,953 MiB, then grow to 7,065: 64.0 / 62.5 / 66.8 tok/s against
   ~77 (one run each, ranking fix in). Grow to 8,042 with ~1 GB free: 61.8-68.9. Not yet explained. The suspects are
   partly filled segments after the shrink (more segments per layer, so more launches), and the grow's per-segment greedy
   choosing differently from the planner's global prefix. G3's between-requests grows would pay this, so it has to be
   understood (or the governor made to re-place with the planner) first.
+  - Cause 1, the grow rule: the layer whose full one-segment offer had the highest total count won, so whole cold tails
+    went in ahead of hotter experts elsewhere. Host hits on the first request rose from 68,127 to 82,590 (+21%). Now the
+    grow follows the planner's global order (S19-R151, amends ADR 0021 D10).
+  - Cause 2, the host copy (advisor's catch; ADR Decision 6 was not true as built): experts a shrink demoted had no
+    pinned host copy, since they were resident at the preload. Their first use missed and staged from the file: ~1,500
+    misses and ~1.1 s of pinned allocation on the next request. A shrink now reruns the profile preload, which skips what
+    is cached (S19-R152).
+  - **After both (one run per arm, desktop holding ~5 GB more that night, cache ~5 GB):**
+    - Arm A, a governed load: host hits 93,705 on request 1, 279,498 cumulative; decode 64.3 / 55.1 / 71.0 tok/s.
+    - Arm B, the same load shrunk by 2,034 MiB and grown back: 94,110 and 286,803 hits, 2,925 misses against 3,636;
+      decode 66.7 / 69.1 / 66.8.
+    - The placement loss is gone within the noise. The settle grew 156-320 MiB on these loads, so the allowance
+      over-reserves by about that much, as designed.
+- Still open:
+  - G2: the reserve is broken by the first request's lazy allocation (~200-290 MiB), so a load settled to exactly
+    the reserve sits under it during requests.
+  - `POST /v1/vram` on an unloaded governed engine answers "applied when the model loads", but a governed load sizes
+    from the reserve and ignores that budget. The natural fix is for `POST /v1/vram` to set the governor's reserve.
 - Also open: `POST /v1/vram` does not respect the governor's ceiling (it grew to 8,042 past 7,168). It is a manual
   override for now.
 - Evidence level: unit tests for the sizing, settle and ranking; the config and refusal tests; the real-pack runs above,

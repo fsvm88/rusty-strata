@@ -168,9 +168,10 @@ fn simulate_grow(
     n_expert: usize,
     mut layers: Vec<GrowLayer>,
     max: u64,
-) -> Vec<(usize, usize)> {
+) -> (Vec<(usize, usize)>, usize) {
     let mut left = max;
     let mut out = Vec::new();
+    let mut segments = 0;
     while let Some((layer, experts)) = plan_grow(counts, n_expert, &layers, left) {
         let g = layers
             .iter_mut()
@@ -179,8 +180,9 @@ fn simulate_grow(
         left -= experts.len() as u64 * g.slot_bytes;
         g.non_resident.retain(|e| !experts.contains(e));
         out.extend(experts.iter().map(|&e| (layer, e)));
+        segments += 1;
     }
-    out
+    (out, segments)
 }
 
 /// Which resize an event runs.
@@ -696,16 +698,17 @@ fn grow_adds_two_segments(arch: Arch, quant: Quant) {
     );
     let counts = reference.routes[0].clone();
     let max = 2 * seg_bytes;
-    let expected = simulate_grow(
+    let (expected, segments) = simulate_grow(
         &counts,
         n_expert,
         grow_layers(&set, &mask0, n_layer, n_expert, seg_bytes),
         max,
     );
+    // the global-prefix rule (S19-R151) may split the four hottest over more than two segments
     assert_eq!(
         expected.len(),
         4,
-        "{what}: premise: two segments of two experts each"
+        "{what}: premise: two segments' worth of experts"
     );
 
     let a = drive(
@@ -728,15 +731,13 @@ fn grow_adds_two_segments(arch: Arch, quant: Quant) {
     );
     let r = &a.resizes[0];
     let rep = r.result.as_ref().expect("the grow");
-    assert_eq!(rep.segments_added, 2, "{what}: two segments added");
+    assert_eq!(
+        rep.segments_added, segments,
+        "{what}: the segments the pure rule adds"
+    );
     assert_eq!(
         rep.promoted, expected,
         "{what}: the promoted experts are the pure rule's, in its order"
-    );
-    assert_eq!(
-        rep.added_bytes,
-        2 * seg_bytes,
-        "{what}: the added bytes are two segments'"
     );
     assert!(
         rep.added_bytes <= max,
@@ -871,7 +872,8 @@ fn shrink_then_grow_restores_the_bytes(arch: Arch, quant: Quant) {
     let s = shrink.result.as_ref().expect("the shrink");
     let g = grow.result.as_ref().expect("the grow");
     assert_eq!(s.segments_freed, 1, "{what}: the shrink frees one segment");
-    assert_eq!(g.segments_added, 1, "{what}: the grow adds one segment");
+    // the global-prefix rule (S19-R151) may put one segment's worth of experts in two layers
+    assert!(g.segments_added >= 1, "{what}: the grow adds a segment");
     assert_eq!(
         g.added_bytes, s.freed_bytes,
         "{what}: the grow re-allocates exactly what the shrink freed"
@@ -893,8 +895,8 @@ fn shrink_then_grow_restores_the_bytes(arch: Arch, quant: Quant) {
     );
     assert_eq!(
         grow.live.1 - grow.live.0,
-        3,
-        "{what}: the grow allocates three buffers"
+        3 * g.segments_added as i64,
+        "{what}: the grow allocates three buffers per segment"
     );
 
     let mask2 = mask_of(&resident_set(&grow.after), n_layer, n_expert);

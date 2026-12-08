@@ -2106,6 +2106,16 @@ impl HipEngine {
                     .expert_resize(&counts, bytes, grow)
                     .map_err(|e| e.to_string())
             });
+        // ADR 0056 S19-R152: the experts a shrink demoted were resident when the host cache was preloaded, so none has a
+        // pinned copy; the profile preload, run again, stages them (it skips what is cached) before their first use, which
+        // otherwise misses and stages from the file while the device waits
+        if let (Ok(r), LoadedModel::Qwen4(m)) = (&outcome, &seq.model)
+            && r.freed_bytes > 0
+            && m.hip().host_expert_cache_enabled()
+            && let Err(e) = preload_host_experts(m)
+        {
+            tracing::warn!(target: "strata::device", error = %e, "host expert cache preload after a shrink failed");
+        }
         drop(guard);
         let report = match outcome {
             Ok(r) => r,
