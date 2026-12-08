@@ -65,3 +65,149 @@ fn probe_hc_combine_norm_q81_time() {
         ^ fold(&hip.download(&r0, h * e * 4).expect("res")).rotate_left(2);
     eprintln!("hc combine+norm+q81, {h} x {e}: {us:.2} us a launch; fold {f:016x}");
 }
+
+/// Random bytes for `n` weight bytes (the kernels' arithmetic is the same whatever the values, and every launch is compared by
+/// its output bits).
+fn rand_bytes(seed: u32, n: usize) -> Vec<u8> {
+    let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(7);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 24) as u8
+        })
+        .collect()
+}
+
+/// The routed expert matvecs of one decode token at Qwen4-35B-A3B's shape: eight experts read through the expert table
+/// (ADR 0021 stage 1, the production layout), the Q5_K gate/up pair (2,048 -> 512) and the Q6_K down (512 -> 2,048).
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn probe_routed_expert_matvecs_time() {
+    use crate::RowSel;
+    use strata_gguf::GgmlType;
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let (e, f, used) = (2048usize, 512usize, 8usize);
+    let table_of = |w: &crate::Buffer, per: usize| {
+        // the slots out of order, as the cache places them
+        let order = [5usize, 2, 7, 0, 3, 6, 1, 4];
+        let addrs: Vec<u8> = order
+            .iter()
+            .flat_map(|&k| (w.ptr as u64 + (k * per) as u64).to_le_bytes())
+            .collect();
+        hip.buffer(&addrs).expect("table")
+    };
+    let ids_host: Vec<u8> = (0..used as i32).flat_map(|v| v.to_le_bytes()).collect();
+    let ids = hip.buffer(&ids_host).expect("ids");
+
+    // gate/up: one broadcast Q8_K row
+    let per_gu = f * (e / 256) * GgmlType::Q5K.block_bytes();
+    let (wg, wu) = (
+        hip.buffer(&rand_bytes(51, per_gu * used)).expect("gate"),
+        hip.buffer(&rand_bytes(52, per_gu * used)).expect("up"),
+    );
+    let (tg, tu) = (table_of(&wg, per_gu), table_of(&wu, per_gu));
+    let x = f32_buffer_of(&hip, &rand_floats(53, e, 2.0)).expect("x");
+    let (xd, xq) = (
+        hip.alloc(e / 256 * 4).expect("xd"),
+        hip.alloc(e).expect("xq"),
+    );
+    hip.quantize_q8_k(&x, &xd, &xq, e).expect("q8k");
+    let (yg, yu) = (
+        f32_buffer(&hip, used * f).expect("yg"),
+        f32_buffer(&hip, used * f).expect("yu"),
+    );
+    let sg = RowSel::rows(used, 0, 0, f)
+        .with_experts(&ids, 0, 1, per_gu)
+        .with_table(&tg);
+    let su = RowSel::rows(used, 0, 0, f)
+        .with_experts(&ids, 0, 1, per_gu)
+        .with_table(&tu);
+    let gu = || {
+        hip.matvec_q8k_pair_rows(
+            GgmlType::Q5K,
+            (&wg, &wu),
+            (&xd, &xq),
+            (&yg, &yu),
+            e,
+            f,
+            (&sg, &su),
+        )
+        .expect("pair");
+    };
+    let us_gu = time_us(&hip, 2000, &gu);
+    let f_gu = fold(&hip.download(&yg, used * f * 4).expect("yg"))
+        ^ fold(&hip.download(&yu, used * f * 4).expect("yu")).rotate_left(1);
+
+    // down: one Q8_K row per expert
+    let per_d = e * (f / 256) * GgmlType::Q6K.block_bytes();
+    let wd = hip.buffer(&rand_bytes(54, per_d * used)).expect("down");
+    let td = table_of(&wd, per_d);
+    let xa = f32_buffer_of(&hip, &rand_floats(55, used * f, 2.0)).expect("act");
+    let (ad, aq) = (
+        hip.alloc(used * f / 256 * 4).expect("ad"),
+        hip.alloc(used * f).expect("aq"),
+    );
+    hip.quantize_q8_k(&xa, &ad, &aq, used * f)
+        .expect("q8k rows");
+    let yd = f32_buffer(&hip, used * e).expect("yd");
+    let sd = RowSel::rows(used, f, f / 256, e)
+        .with_experts(&ids, 0, 1, per_d)
+        .with_table(&td);
+    let down = || {
+        hip.matvec_rows(
+            GgmlType::Q6K,
+            &wd,
+            0,
+            crate::RowsAct::Q8K(&ad, &aq),
+            &yd,
+            f,
+            e,
+            &sd,
+        )
+        .expect("down");
+    };
+    let us_d = time_us(&hip, 2000, &down);
+    let f_d = fold(&hip.download(&yd, used * e * 4).expect("yd"));
+    let gb = |bytes: usize, us: f64| bytes as f64 / us / 1e3;
+    eprintln!(
+        "routed gate/up Q5_K {used} x 2 x {f}x{e}: {us_gu:.2} us ({:.0} GB/s), fold {f_gu:016x}; down Q6_K {used} x {e}x{f}: \
+         {us_d:.2} us ({:.0} GB/s), fold {f_d:016x}",
+        gb(2 * per_gu * used, us_gu),
+        gb(per_d * used, us_d)
+    );
+}
+
+/// The QSA indexer's BF16 query projection of one decode token (2,048 -> 512, the fast BF16 path).
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn probe_bf16_indexer_projection_time() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    // the indexer's query and key projections, then the PLE value and key projections (also 2,048 inputs)
+    for n_out in [512usize, 128, 2048, 8192] {
+        bf16_projection(&hip, 2048, n_out);
+    }
+}
+
+fn bf16_projection(hip: &Hip, n_in: usize, n_out: usize) {
+    use strata_gguf::GgmlType;
+    let w: Vec<u8> = rand_floats(61, n_in * n_out, 0.2)
+        .iter()
+        .flat_map(|v| strata_gguf::f32_to_bf16(*v).to_le_bytes())
+        .collect();
+    let wb = hip.buffer(&w).expect("w");
+    let x = f32_buffer_of(hip, &rand_floats(62, n_in, 3.0)).expect("x");
+    let y = f32_buffer(hip, n_out).expect("y");
+    let run = || {
+        hip.matvec_half_fast_rows(GgmlType::Bf16, &wb, &x, &y, n_in, n_out, 1)
+            .expect("launch");
+    };
+    let us = time_us(hip, 2000, &run);
+    let f = fold(&hip.download(&y, n_out * 4).expect("y"));
+    eprintln!("bf16 {n_in} -> {n_out}: {us:.2} us a launch; fold {f:016x}");
+}

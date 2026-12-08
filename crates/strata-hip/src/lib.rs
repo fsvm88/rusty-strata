@@ -7085,6 +7085,7 @@ mod tests {
         (w[0] + w[1]) + (w[2] + w[3])
     }
 
+    // covers S19-R135
     #[test]
     fn the_fast_bf16_matvec_keeps_its_reduction_order_for_short_and_long_rows() {
         let Some(hip) = hip() else { return };
@@ -7095,13 +7096,20 @@ mod tests {
             s ^= s << 5;
             (s as f32 / u32::MAX as f32) * 2.0 - 1.0
         };
-        // short rows (one wave per row: groups of 8 up to 128 per row, n_out not a multiple of the 4 rows per block) and
-        // rows past the limit (the 128-thread kernel), two activation rows each
+        // short rows (one wave per row: groups of 8 up to 128 per row, n_out not a multiple of the 4 rows per block),
+        // mid rows (one wave per two rows, 129..256 groups and 256..4,096 outputs: S19-R135; 1,032 has one second group,
+        // 2,048 the QSA indexer's query projection, odd n_out leaves a wave's second row empty) and rows past the limits (the
+        // 128-thread kernel)
         for (n_in, n_out, rows) in [
             (96usize, 5usize, 2usize),
             (320, 41, 2),
             (1024, 9, 2),
             (1032, 3, 2),
+            (1032, 257, 1),
+            (1544, 301, 2),
+            (2048, 513, 2),
+            (2048, 128, 1),
+            (2056, 300, 1),
             (2560, 7, 1),
         ] {
             let w: Vec<u16> = (0..n_in * n_out)

@@ -6022,13 +6022,17 @@ __global__ void k_matvec_q6k_lanes(const uint8_t* w_all, const float* xd_all, co
 // `k_matvec_q6k_lanes` with one wave per row: the 32 lanes are 8 value lanes x 4 quarters of a block's 16 groups, the
 // quarters' integer sums are added with shuffles (exact), and the wave walks the row's blocks in order, so the per-lane
 // float chain over blocks and the final chain over the 8 lanes are the ones of the lanes kernel, bit for bit.
+// `NB` > 0 fixes the row's block count at compile time (S19-R134; a routed expert's down projection is two blocks): the block
+// loop is unrolled, so every block's loads can be in flight together instead of one block's after the previous block's
+// arithmetic. The same operations in the same order.
+template <int NB>
 __global__ void __launch_bounds__(128) k_matvec_q6k_wave(const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
                                                         float* y_all, int n_in, int n_out, RowSel sel) {
     const uint8_t* w = sel_weights(w_all, sel);
     const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
     const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
     float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
-    const int nb = n_in / 256;
+    const int nb = NB > 0 ? NB : n_in / 256;
     const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= n_out) {
         return;
@@ -6037,7 +6041,8 @@ __global__ void __launch_bounds__(128) k_matvec_q6k_wave(const uint8_t* w_all, c
     const int k = lane & 7;
     const int jq = lane >> 3;
     float sum_k = 0.0f;
-    for (int b = 0; b < nb; ++b) {
+#pragma unroll
+    for (int b = 0; b < (NB > 0 ? NB : nb); ++b) {
         const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(210);
         const int8_t* y8 = xq + b * 256;
         const uint8_t* ql = blk;
@@ -7710,6 +7715,73 @@ __global__ void k_matvec_bf16_fast_short(const uint4* __restrict__ w, const floa
     }
 }
 
+// `k_matvec_bf16_fast_u4` for rows of 129 to 256 16-byte groups (1,024 < `n_in` <= 2,048, a multiple of 8; S19-R135): one wave
+// per two rows, four waves a block. The 128-thread kernel gives each 4 KB row a whole block (the QSA indexer's 2,048 -> 512
+// query projection ran at ~125 GB/s). Lane `l` runs thread `t = l + 32 w`'s chain for each `w` (groups `t` then `t + 128`, the
+// same zero-start fmas in the same order, a missing group skipped as the loop there skips it), the four chains are reduced by
+// `wave32_sum` as the four waves were, and added (s0 + s1) + (s2 + s3): bit-identical. Both rows' loads are issued first.
+#define BF16_MID_RPW 2
+__global__ void __launch_bounds__(128) k_matvec_bf16_fast_mid(const uint4* __restrict__ w, const float* __restrict__ x_all,
+                                                             float* __restrict__ y_all, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int r0 = (int(blockIdx.x) * 4 + (threadIdx.x >> 5)) * BF16_MID_RPW;
+    if (r0 >= n_out) {
+        return;
+    }
+    const int n8 = n_in >> 3;
+    const float* xr = x_all + size_t(blockIdx.y) * size_t(n_in);
+    uint4 a[BF16_MID_RPW][4][2];
+#pragma unroll
+    for (int j = 0; j < BF16_MID_RPW; ++j) {
+        const int r = r0 + j < n_out ? r0 + j : r0;
+        const uint4* wr = w + size_t(r) * size_t(n8);
+#pragma unroll
+        for (int wv = 0; wv < 4; ++wv) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int i = lane + 32 * wv + 128 * k;
+                a[j][wv][k] = i < n8 ? wr[i] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    }
+    float xb[4][2][8];
+#pragma unroll
+    for (int wv = 0; wv < 4; ++wv) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = lane + 32 * wv + 128 * k;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                xb[wv][k][e] = i < n8 ? bf16_to_f32(f32_to_bf16(xr[(i << 3) + e])) : 0.0f;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < BF16_MID_RPW; ++j) {
+        float p[4];
+#pragma unroll
+        for (int wv = 0; wv < 4; ++wv) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                if (lane + 32 * wv + 128 * k < n8) {
+                    const uint32_t v[4] = {a[j][wv][k].x, a[j][wv][k].y, a[j][wv][k].z, a[j][wv][k].w};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        acc = fmaf(bf16_to_f32(uint16_t(v[q] & 0xffffu)), xb[wv][k][2 * q], acc);
+                        acc = fmaf(bf16_to_f32(uint16_t(v[q] >> 16)), xb[wv][k][2 * q + 1], acc);
+                    }
+                }
+            }
+            p[wv] = acc;
+        }
+        const float s0 = wave32_sum(p[0]), s1 = wave32_sum(p[1]), s2 = wave32_sum(p[2]), s3 = wave32_sum(p[3]);
+        if (lane == 0 && r0 + j < n_out) {
+            y_all[size_t(blockIdx.y) * size_t(n_out) + r0 + j] = (s0 + s1) + (s2 + s3);
+        }
+    }
+}
+
 // `k_matvec_bf16_fast_u4` with `k_silu_scale` applied to each result as it is written: the stored values equal the two
 // launches' (the sum is rounded to f32 before the scaled silu in both).
 __global__ void k_matvec_bf16_fast_u4_silu(const uint4* __restrict__ w, const float* __restrict__ x_all,
@@ -8163,6 +8235,12 @@ int strata_hip_matvec_bf16_fast_rows(const uint16_t* w, const float* x, float* y
         k_matvec_bf16_fast_tile<FAST_TILE_O, FAST_TILE_R>
             <<<dim3((n_out + FAST_TILE_O - 1) / FAST_TILE_O, (rows + FAST_TILE_R - 1) / FAST_TILE_R), 128, 0,
                reinterpret_cast<hipStream_t>(stream)>>>(reinterpret_cast<const uint4*>(w), x, y, n_in, n_out, rows);
+    } else if (n_in % 8 == 0 && n_in <= 2048 && n_out >= 256 && n_out <= 4096) {
+        // the block-per-row kernel wins outside these heights (S19-R135 probe at 2,048 inputs: 128 rows 3.9 vs 7.7 us, too few
+        // waves; 8,192 rows 30.5 vs 38.1 us, the activation re-read per two rows), the wave kernel inside (512: 16.5 vs 8.2;
+        // 2,048: 15.0 vs 13.0)
+        k_matvec_bf16_fast_mid<<<dim3((n_out + 4 * BF16_MID_RPW - 1) / (4 * BF16_MID_RPW), rows), 128, 0,
+                                 reinterpret_cast<hipStream_t>(stream)>>>(reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
     } else if (n_in % 8 == 0) {
         k_matvec_bf16_fast_u4<<<dim3(n_out, rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
             reinterpret_cast<const uint4*>(w), x, y, n_in, n_out);
@@ -10667,8 +10745,13 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
         const char* v = std::getenv("STRATA_KFAST");
         return v == nullptr || v[0] != '0';
     }();
+    if (ty == 14 && q6wave_on && nb == 2) {
+        k_matvec_q6k_wave<2><<<dim3((n_out + 3) / 4, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y,
+                                                                                                             n_in, n_out, sel);
+        return int(hipGetLastError());
+    }
     if (ty == 14 && q6wave_on) {
-        k_matvec_q6k_wave<<<dim3((n_out + 3) / 4, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y, n_in,
+        k_matvec_q6k_wave<0><<<dim3((n_out + 3) / 4, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y, n_in,
                                                                                                           n_out, sel);
         return int(hipGetLastError());
     }
