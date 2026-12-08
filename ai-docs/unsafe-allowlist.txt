@@ -18,6 +18,7 @@ crates/strata-hip/src/ffi.rs   HIP runtime FFI and the C ABI of our kernels
 crates/strata-hip/src/model4.rs   starts the CPU pool job on the layer's matrices and reads the pool's pinned error word (SAFETY comments at each block)
 crates/strata-hip/src/gemm.rs   the prefill GEMM calls the dequantise, conversion and BLAS entry points on device buffers (every unsafe block has a SAFETY comment)
 crates/strata-hip/src/lib.rs   the safe HIP layer calls the runtime directly (every unsafe block has a SAFETY comment)
+crates/strata-hip/src/expf_tests.rs   S19-R128 test: launches the `strata_hip_expf_check` kernel through the C ABI on the counter buffer it allocates (SAFETY comment at the call)
 crates/strata-server/src/hip.rs   the HIP engine keeps the model beside the mmap it borrows (drop order documented)
 crates/strata-hip/src/expert_stage.rs   S19-R121 prompt-chunk staging: queues side-stream copies from the host cache's pinned slots (`Hip::side_copy_from_host`); the host waits for the copy's event before the slots can be evicted (SAFETY comment at the call)
 crates/strata-hip/src/host_cache.rs   file-backed cold-expert staging: the pinned host slots are written from the GGUF mmap and the expert table points at them; the GgufSet outlives the model (drop order documented)

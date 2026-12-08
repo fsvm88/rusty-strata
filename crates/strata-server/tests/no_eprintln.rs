@@ -23,7 +23,25 @@ fn library_code_has_no_eprintln() {
     for c in ["strata-server", "strata-gpu", "strata-hip"] {
         let mut files = Vec::new();
         rs_files(&crates.join(c).join("src"), &mut files);
+        // a file whose module is declared as `#[cfg(test)] mod name;` (a unit-test module in its own file) is test code whole
+        let mut test_mods = std::collections::HashSet::new();
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap();
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for w in lines.windows(2) {
+                if w[0] == "#[cfg(test)]"
+                    && let Some(name) = w[1].strip_prefix("mod ").and_then(|r| r.strip_suffix(';'))
+                {
+                    test_mods.insert(name.to_string());
+                }
+            }
+        }
         for f in files {
+            if f.file_stem()
+                .is_some_and(|s| test_mods.contains(s.to_string_lossy().as_ref()))
+            {
+                continue;
+            }
             let text = std::fs::read_to_string(&f).unwrap();
             // unit tests (and their SKIP messages) sit after the first `#[cfg(test)]`
             let lib = text.split("#[cfg(test)]").next().unwrap();

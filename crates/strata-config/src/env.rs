@@ -124,6 +124,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to run the expert-indexed Q4_K and Q6_K matvecs of the HIP engine with the one-row-per-workgroup kernel for every row width; the default narrow form (one warp per row, four rows per workgroup, for rows of at most one iteration of blocks, e.g. the down projection of a 768-wide expert) has bit-identical outputs and cut the Qwen3-30B-A3B expert kernels by 38% (gate/up 26.0 -> 19.9 us, down 69.2 -> 26.2 us).",
     },
     EnvVar {
+        name: "STRATA_ROUTE_PUB",
+        default: "unset: a one-token decode with the CPU expert pool routes and publishes in one launch",
+        doc: "Set to 0 to run the CPU expert pool's router chain of a one-token `qwen4exp` decode on the HIP engine as separate launches (the router matvec, the top-k selection, the publish of the ids, weights and activation to the pool, the shared expert's gate scalar) instead of one `k_route_pub` launch (S19-R137/R138); the outputs are the same bits either way.",
+    },
+    EnvVar {
         name: "STRATA_GDN_SPLIT",
         default: "unset: the delta rule of prompt chunks and verify windows on a folded Ternary Bonsai file splits each state row over four lanes",
         doc: "Set to 0 to run that delta rule with one thread per state row (the CPU engine's summation order); the default has four times the threads and a shorter chain per token and differs only in the order of the dot-product sums (ADR 0045).",

@@ -80,4 +80,4 @@ Reach the same measured numbers (targets below) on this machine by implementing 
   - the selection rounds without scratch or `ds_bpermute`, and one write-back per publish (R139);
   - wave reductions as DPP moves (R140).
 
-  Gates on this build: see the next entry.
+  Gates on this build (`d4f0faf2` code; `rs_bench.py`, int8 KV, dense 3,072 MiB, cache 6,144 MiB; label `gates`; lowest free VRAM 2,492 MiB): `qc` passes (492 tokens, finish stop); freshbench v1 coding 5/5 on all five tasks, reasoning 2/2 (7/7). fresh2 **23/25**; `unique_suffixes` and `ring_sums` fail, both finishing with stop. The earlier runs were 23/25 and 24/25, and the seeded range is 23.3-24.0: within noise, one run, not a variance study. `scripts/ci.sh` exits 0 at the close-out commit: 373 s, 2,065 + 792 tests. Three policy tests failed first, all fixed in that commit. `STRATA_ROUTE_PUB` (R137) was not in the env registry. `expf_tests.rs` (R128) was not on the unsafe allowlist. The eprintln scan read `#[cfg(test)] mod x;` files as library code.
