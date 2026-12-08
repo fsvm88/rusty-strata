@@ -32,6 +32,24 @@ unsafe extern "C" {
         n_expert: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_route_pub(
+        w: *const f32,
+        x: *const f32,
+        logits: *mut f32,
+        n_in: c_int,
+        n: c_int,
+        k: c_int,
+        norm: c_int,
+        probs: *mut f32,
+        ids: *mut i32,
+        wts: *mut f32,
+        regions: *const PubRegion,
+        counts: *mut c_void,
+        layer_off: c_int,
+        n_expert: c_int,
+        done: *mut u32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_pub_words(
         src: *const i32,
         dst: *mut i32,

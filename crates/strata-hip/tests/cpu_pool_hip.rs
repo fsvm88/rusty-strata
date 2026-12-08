@@ -34,7 +34,24 @@ fn run(
     pool: usize,
     spin: bool,
 ) -> (Vec<Vec<f32>>, u32, strata_hip::PoolCounts) {
+    let (steps, jobs, counts, _) = run_with(set, n_layer, budget, pool, spin, None);
+    (steps, jobs, counts)
+}
+
+/// [`run`], or with `fused = Some(on)` in fast mode (the server's) with the fused route publish (S19-R137) on or off; also
+/// returns the fused launches made.
+fn run_with(
+    set: &GgufSet,
+    n_layer: usize,
+    budget: u64,
+    pool: usize,
+    spin: bool,
+    fused: Option<bool>,
+) -> (Vec<Vec<f32>>, u32, strata_hip::PoolCounts, u64) {
     let hip = Hip::open().expect("HIP opens");
+    if fused.is_some() {
+        hip.set_fast_matvec(true);
+    }
     hip.set_expert_vram_budget(budget);
     hip.set_expert_profile(Some(profile(n_layer, n_experts(set))));
     hip.set_host_mem_available_bytes(Some(u64::MAX / 4));
@@ -44,12 +61,43 @@ fn run(
     let mut m = HipQwen4::load_split(hip, set, CTX, &mask).expect("load");
     m.set_cpu_experts(pool);
     m.set_cpu_spin(spin);
+    m.set_route_pub(fused.unwrap_or(true));
     m.prefill(&TOKENS[..PREFILL]).expect("prefill");
     let steps = TOKENS[PREFILL..]
         .iter()
         .map(|&t| m.forward(t).expect("forward"))
         .collect();
-    (steps, m.cpu_pool_jobs(), m.cpu_pool_counts())
+    (
+        steps,
+        m.cpu_pool_jobs(),
+        m.cpu_pool_counts(),
+        m.route_pub_launches(),
+    )
+}
+
+// covers S19-R137
+#[test]
+fn the_fused_route_publish_decodes_the_same_bits() {
+    if !hip_enabled_for("the_fused_route_publish_decodes_the_same_bits") {
+        return;
+    }
+    if std::env::var_os("STRATA_HOST_EXPERT_CACHE").is_some_and(|v| v == "0") {
+        eprintln!("SKIP: STRATA_HOST_EXPERT_CACHE=0");
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
+    let budget =
+        (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_experts(&set) as u64 / 4;
+    let (a, _, ca, fa) = run_with(&set, n_layer, budget, 3, true, Some(false));
+    let (b, _, cb, fb) = run_with(&set, n_layer, budget, 3, true, Some(true));
+    assert_eq!(fa, 0, "off: no fused launch");
+    assert!(fb > 0, "on: the decode steps took the fused launch");
+    let split = |c: strata_hip::PoolCounts| (c.layers, c.host_routed, c.taken, c.jobs);
+    assert_eq!(split(ca), split(cb), "the same experts went to the CPU");
+    assert_eq!(
+        a, b,
+        "the fused route publish leaves every logit bit-identical"
+    );
 }
 
 #[test]

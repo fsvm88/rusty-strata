@@ -1026,6 +1026,8 @@ impl<'a> HipQwen4<'a> {
             fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
             split_shadow: std::env::var("STRATA_SPLIT_SHADOW").is_ok_and(|v| v.trim() == "1"),
             cpu_early: !std::env::var("STRATA_CPU_EARLY").is_ok_and(|v| v.trim() == "0"),
+            route_pub: !std::env::var("STRATA_ROUTE_PUB").is_ok_and(|v| v.trim() == "0"),
+            route_pub_launches: 0,
             cpu_experts: crate::cpu_pool::from_env(),
             pool_stats: Arc::default(),
             cpu_spin: crate::cpu_pool::spin_from_env(),
@@ -2070,6 +2072,11 @@ pub struct HipQwen4<'a> {
     /// Start the CPU pool's job right after the pick, before the device experts' launches are queued (`STRATA_CPU_EARLY`,
     /// on unless `0`).
     cpu_early: bool,
+    /// One decode token on the CPU pool: the router matvec, its selection and the publish as one launch (S19-R137,
+    /// `STRATA_ROUTE_PUB`, on unless `0`; the outputs are the same bits either way).
+    route_pub: bool,
+    /// Fused route publishes launched (S19-R137; wrapping).
+    route_pub_launches: u64,
     cpu: Qwen4Exp<'a>,
     cpu_state: strata_engine::model4::SeqState4,
     /// The device-side rollback point of [`Self::mark`] (shadow copies of the recurrent state), `None` until taken.
@@ -2311,6 +2318,18 @@ impl HipQwen4<'_> {
     /// Runs the CPU pool's experts on the spinning pool instead of rayon (the default; `STRATA_CPU_SPIN=0` opts out; ADR 0051 step 3).
     pub fn set_cpu_spin(&mut self, on: bool) {
         self.cpu_spin = on;
+    }
+
+    /// Whether one decode token on the CPU pool path runs its router, selection and publish as one launch (S19-R137; on
+    /// unless `STRATA_ROUTE_PUB=0` at load). The outputs are the same bits either way.
+    pub fn set_route_pub(&mut self, on: bool) {
+        self.route_pub = on;
+    }
+
+    /// The fused route publishes launched so far (wrapping; S19-R137).
+    #[must_use]
+    pub fn route_pub_launches(&self) -> u64 {
+        self.route_pub_launches
     }
 
     /// The CPU pool jobs started so far (wrapping; 0 when the pool never ran).
@@ -2677,6 +2696,8 @@ struct Chunk4 {
     /// lists of the slots the device keeps, and the CPU's weighted sum.
     fetch_w: crate::PinnedFetch,
     fetch_x: crate::PinnedFetch,
+    /// The fused route publish's block counter (S19-R137): one device word, zero between launches.
+    route_done: Buffer,
     ids_g: Buffer,
     /// The device split's result words (`Hip::expert_split`), for the shadow check.
     split_out: Buffer,
@@ -2947,6 +2968,11 @@ impl Chunk4 {
             fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
             fetch_w: crate::PinnedFetch::new(hip, 4 * s.used)?,
             fetch_x: crate::PinnedFetch::new(hip, 4 * s.e)?,
+            route_done: {
+                let b = hip.alloc(4)?;
+                hip.upload(&b, &[0u8; 4])?;
+                b
+            },
             split_out: hip.alloc(4 * (2 + 5 * 16))?,
             ids_g: hip.buffer_host_uninit(4 * s.used)?,
             wts_g: hip.buffer_host_uninit(4 * s.used)?,
@@ -4219,11 +4245,28 @@ impl HipQwen4<'_> {
             let a8 = Some((&c.q8a_d, &c.q8a_s));
             let b8 = Some((&c.q8b_d, &c.q8b_s));
             let moe = &layer.moe;
-            moe.router
-                .matvec_rows(hip, None, &c.hc_cur, a8, &c.logits, n)?;
-            hip.router_rows(
-                &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
-            )?;
+            // one token on the CPU pool path (the `pool` rule below, with the counts fused into the publish and nothing reading
+            // the ids before it): the router, its selection and the publish run as one launch at the publish (S19-R137)
+            let route_fused = self.route_pub
+                && n == 1
+                && s.used <= CHUNK_ROWS
+                && hip.host_expert_cache_enabled()
+                && self.cpu_experts > 0
+                && self.dump.is_none()
+                && self.emu_tau.is_none()
+                && self.trace.is_none()
+                && self.fuse_quant
+                && hip.fast_matvec()
+                && s.experts <= 512
+                && s.used <= 64
+                && moe.router.f32_fast_weights().is_some();
+            if !route_fused {
+                moe.router
+                    .matvec_rows(hip, None, &c.hc_cur, a8, &c.logits, n)?;
+                hip.router_rows(
+                    &c.logits, s.experts, s.used, true, &c.probs, &c.ids, &c.wts, n,
+                )?;
+            }
             let mut dump_ids: Option<Vec<i32>> = None;
             if let Some(d) = self.dump.as_mut() {
                 dump_dense(d, hip, Kind::FfnIn, il, pos0, n, s.e, &c.hc_cur)?;
@@ -4291,7 +4334,17 @@ impl HipQwen4<'_> {
                 let counted = count_fused
                     .then(|| self.routes.as_ref().map(|r| (r, il)))
                     .flatten();
-                if pool {
+                if let (true, Some(rw)) = (route_fused, moe.router.f32_fast_weights()) {
+                    c.fetch.begin_routed(
+                        hip,
+                        (rw, &c.hc_cur, s.e, s.experts, s.used, true),
+                        (&c.logits, &c.probs, &c.ids, &c.wts),
+                        counted,
+                        [(&c.fetch_w, s.used * 4), (&c.fetch_x, s.e * 4)],
+                        &c.route_done,
+                    )?;
+                    self.route_pub_launches = self.route_pub_launches.wrapping_add(1);
+                } else if pool {
                     c.fetch.begin_with(
                         hip,
                         (&c.ids, n * s.used * 4, counted),

@@ -6228,8 +6228,29 @@ impl PinnedFetch {
         (src, bytes, counts): (&Buffer, usize, Option<(&RouteCounts, usize)>),
         others: [(&PinnedFetch, &Buffer, usize); 2],
     ) -> Result<(), HipError> {
-        let mut parts: Vec<(&PinnedFetch, &Buffer, usize)> = vec![(self, src, bytes)];
-        parts.extend(others);
+        let regions = Self::regions(
+            [(self, src, bytes), others[0], others[1]],
+            counts.map(|(r, layer)| (r, layer, bytes)),
+        )?;
+        // SAFETY: every range is inside its allocation (checked in `regions`); the landing buffers outlive the kernel because
+        // `finish_*` waits for the generation before the next `begin` and `Drop` waits too.
+        check("fetch publish", unsafe {
+            ffi::strata_hip_pub_words3(
+                regions.as_ptr(),
+                counts.map_or(std::ptr::null_mut(), |(r, _)| r.buf.ptr.cast()),
+                counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
+                counts.map_or(0, |(r, _)| r.n_expert as i32),
+                hip.stream,
+            )
+        })
+    }
+
+    /// The three regions of one multi-publish launch, each checked against its source and landing buffer and given its next
+    /// generation; `counts` is the counters, the layer and the byte count of the first region (the ids).
+    fn regions(
+        parts: [(&PinnedFetch, &Buffer, usize); 3],
+        counts: Option<(&RouteCounts, usize, usize)>,
+    ) -> Result<[ffi::PubRegion; 3], HipError> {
         for (f, s, b) in &parts {
             if *b > s.bytes || *b > f.data_bytes || !b.is_multiple_of(4) || *b == 0 {
                 return Err(HipError::Invalid(format!(
@@ -6238,7 +6259,7 @@ impl PinnedFetch {
                 )));
             }
         }
-        if counts.is_some_and(|(r, layer)| layer >= r.layers || bytes / 4 > 64) {
+        if counts.is_some_and(|(r, layer, bytes)| layer >= r.layers || bytes / 4 > 64) {
             return Err(HipError::Invalid(
                 "route counts: a layer outside the counters, or more than 64 ids".into(),
             ));
@@ -6262,14 +6283,70 @@ impl PinnedFetch {
                 gen_: g,
             };
         }
-        // SAFETY: every range is inside its allocation (checked above); the landing buffers outlive the kernel because
-        // `finish_*` waits for the generation before the next `begin` and `Drop` waits too.
-        check("fetch publish", unsafe {
-            ffi::strata_hip_pub_words3(
+        Ok(regions)
+    }
+
+    /// [`Self::begin_with`] fused with the router that makes the words (S19-R137): ONE launch computes the F32 router row
+    /// `logits = w x` (`n` experts of `n_in` inputs), selects the top `k` into `ids`/`wts` (probabilities into `probs`,
+    /// renormalised when `norm`), and publishes the ids here (with the route counts), the weights into `others[0]` and
+    /// the activation `x` into `others[1]`, each `others` entry with its byte count. Every output is the three separate
+    /// launches' (`matvec_f32_fast_rows`, `router_fast`, `begin_with`) bit for bit. `done` is a zeroed device word only this
+    /// call uses; the kernel leaves it zero.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a shape the fused kernel does not take (`n_in` not a multiple of 4, more than 512 experts,
+    /// `k` outside `1..=min(n, 64)`) or a buffer too small; as [`Self::begin`] otherwise.
+    pub(crate) fn begin_routed(
+        &self,
+        hip: &Hip,
+        (w, x, n_in, n, k, norm): (&Buffer, &Buffer, usize, usize, usize, bool),
+        (logits, probs, ids, wts): (&Buffer, &Buffer, &Buffer, &Buffer),
+        counts: Option<(&RouteCounts, usize)>,
+        [(fw, w_bytes), (fx, x_bytes)]: [(&PinnedFetch, usize); 2],
+        done: &Buffer,
+    ) -> Result<(), HipError> {
+        if n_in == 0 || !n_in.is_multiple_of(4) || n == 0 || n > 512 || k == 0 || k > n.min(64) {
+            return Err(HipError::Invalid(format!(
+                "fused route publish: {n} experts of {n_in} inputs, top {k}"
+            )));
+        }
+        let fits =
+            |b: &Buffer, words: usize| words.checked_mul(4).is_some_and(|need| b.bytes >= need);
+        if !(n.checked_mul(n_in).is_some_and(|c| fits(w, c))
+            && fits(x, n_in)
+            && fits(logits, n)
+            && fits(probs, n)
+            && fits(ids, k)
+            && fits(wts, k)
+            && fits(done, 1))
+        {
+            return Err(HipError::Invalid(
+                "fused route publish: a buffer is smaller than its shape".into(),
+            ));
+        }
+        let regions = Self::regions(
+            [(self, ids, 4 * k), (fw, wts, w_bytes), (fx, x, x_bytes)],
+            counts.map(|(r, layer)| (r, layer, 4 * k)),
+        )?;
+        // SAFETY: the shapes fit their buffers (checked above), every publish range is inside its allocation (checked in
+        // `regions`), and the landing buffers outlive the kernel (`finish_*` waits for the generation, as `Drop` does).
+        check("fused route publish", unsafe {
+            ffi::strata_hip_route_pub(
+                w.ptr.cast(),
+                x.ptr.cast(),
+                logits.ptr.cast(),
+                n_in as i32,
+                n as i32,
+                k as i32,
+                i32::from(norm),
+                probs.ptr.cast(),
+                ids.ptr.cast(),
+                wts.ptr.cast(),
                 regions.as_ptr(),
                 counts.map_or(std::ptr::null_mut(), |(r, _)| r.buf.ptr.cast()),
                 counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
                 counts.map_or(0, |(r, _)| r.n_expert as i32),
+                done.ptr.cast(),
                 hip.stream,
             )
         })
@@ -6472,6 +6549,109 @@ mod tests {
             return None;
         }
         Some(Hip::open().expect("open"))
+    }
+
+    /// Everything one routed publish leaves behind: the device logits, probabilities, ids and weights, the three landing
+    /// buffers' words, and the route counts.
+    type RoutedOut = (
+        Vec<u32>,
+        Vec<u32>,
+        Vec<i32>,
+        Vec<u32>,
+        Vec<i32>,
+        Vec<u32>,
+        Vec<u32>,
+        Vec<u64>,
+    );
+
+    // covers S19-R137
+    #[test]
+    fn the_fused_route_publish_is_the_three_launches_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        hip.set_route_counting(true);
+        let mut seed = 7u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        // (experts, slots, renormalise, inputs): the Qwen4 shape, fewer experts, the most one wave holds, an odd count
+        for &(n, k, norm, e) in &[
+            (256usize, 8usize, true, 2048usize),
+            (128, 4, false, 1024),
+            (512, 10, true, 2048),
+            (200, 8, true, 516),
+        ] {
+            let w: Vec<f32> = (0..n * e).map(|_| next()).collect();
+            // three tokens, the third a repeat of the first (the fused kernel's counter must start from zero every launch)
+            let mut xs: Vec<Vec<f32>> = (0..2).map(|_| (0..e).map(|_| next()).collect()).collect();
+            xs.push(xs[0].clone());
+            let bw = f32_buffer_of(&hip, &w).unwrap();
+            let run = |fused: bool| -> RoutedOut {
+                let bx = f32_buffer(&hip, e).unwrap();
+                let (logits, probs) = (f32_buffer(&hip, n).unwrap(), f32_buffer(&hip, n).unwrap());
+                let (ids, wts) = (f32_buffer(&hip, k).unwrap(), f32_buffer(&hip, k).unwrap());
+                let fetch = PinnedFetch::new(&hip, 4 * k).unwrap();
+                let fw = PinnedFetch::new(&hip, 4 * k).unwrap();
+                let fx = PinnedFetch::new(&hip, 4 * e).unwrap();
+                let rc = RouteCounts::new(&hip, 2, n)
+                    .unwrap()
+                    .expect("counting is on");
+                let done = hip.alloc(4).unwrap();
+                hip.upload(&done, &[0u8; 4]).unwrap();
+                let mut host = (Vec::new(), Vec::new(), Vec::new());
+                for x in &xs {
+                    hip.upload_f32(&bx, x).unwrap();
+                    if fused {
+                        fetch
+                            .begin_routed(
+                                &hip,
+                                (&bw, &bx, e, n, k, norm),
+                                (&logits, &probs, &ids, &wts),
+                                Some((&rc, 1)),
+                                [(&fw, 4 * k), (&fx, 4 * e)],
+                                &done,
+                            )
+                            .unwrap();
+                    } else {
+                        hip.matvec_f32_fast_rows(&bw, &bx, &logits, e, n, 1)
+                            .unwrap();
+                        hip.router_fast(&logits, n, k, norm, &probs, &ids, &wts, 1)
+                            .unwrap();
+                        fetch
+                            .begin_with(
+                                &hip,
+                                (&ids, 4 * k, Some((&rc, 1))),
+                                [(&fw, &wts, 4 * k), (&fx, &bx, 4 * e)],
+                            )
+                            .unwrap();
+                    }
+                    host.0.extend(fetch.finish_i32(k).unwrap());
+                    host.1
+                        .extend(fw.finish_f32(k).unwrap().iter().map(|v| v.to_bits()));
+                    host.2
+                        .extend(fx.finish_f32(e).unwrap().iter().map(|v| v.to_bits()));
+                }
+                let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                (
+                    bits(hip.download_f32(&logits, n).unwrap()),
+                    bits(hip.download_f32(&probs, n).unwrap()),
+                    hip.download_i32(&ids, k).unwrap(),
+                    bits(hip.download_f32(&wts, k).unwrap()),
+                    host.0,
+                    host.1,
+                    host.2,
+                    rc.take(&hip).unwrap(),
+                )
+            };
+            let (a, b) = (run(false), run(true));
+            assert_eq!(a.4.len(), 3 * k);
+            assert_eq!(
+                a.7.iter().sum::<u64>(),
+                3 * k as u64,
+                "every routed slot counted once"
+            );
+            assert_eq!(a, b, "{n} experts, top {k}, norm {norm}, {e} inputs");
+        }
     }
 
     #[test]

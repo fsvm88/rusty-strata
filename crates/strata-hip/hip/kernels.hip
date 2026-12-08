@@ -6881,7 +6881,10 @@ struct PubRegion {
     unsigned gen;
 };
 
-__global__ void k_pub_words3(PubRegion a, PubRegion b, PubRegion c, unsigned* counts, int layer_off, int n_expert) {
+// The three publishes of one block (`k_pub_words3`, `k_route_pub`): every word copied once, the counts of region a's ids, then
+// one system-scope fence and the three flags.
+__device__ __forceinline__ void pub_words3_body(const PubRegion& a, const PubRegion& b, const PubRegion& c, unsigned* counts,
+                                                int layer_off, int n_expert) {
     for (int i = threadIdx.x; i < a.n; i += blockDim.x) {
         const int v = a.src[i];
         a.dst[i] = v;
@@ -6896,6 +6899,10 @@ __global__ void k_pub_words3(PubRegion a, PubRegion b, PubRegion c, unsigned* co
         __hip_atomic_store(b.flag, b.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(c.flag, c.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
+}
+
+__global__ void k_pub_words3(PubRegion a, PubRegion b, PubRegion c, unsigned* counts, int layer_off, int n_expert) {
+    pub_words3_body(a, b, c, counts, layer_off, n_expert);
 }
 
 int strata_hip_pub_words3(const PubRegion* regions, unsigned* counts, int layer_off, int n_expert, void* stream) {
@@ -7284,13 +7291,9 @@ __global__ void k_rms_norm_fast(const float* x_all, const float* w, int n, float
 
 // Softmax + top-k + renormalisation of one router row per wave (`blockIdx.y`), up to 512 experts: the row sits in
 // registers (16 per lane), the k selections are wave arg-max rounds (larger probability first, the lower index on a tie).
-__global__ void k_router_fast(const float* logits_all, int n, int k, int norm, float* probs_all, int32_t* ids_all,
-                              float* wts_all) {
-    const int lane = threadIdx.x;
-    const float* logits = logits_all + size_t(blockIdx.y) * size_t(n);
-    float* probs = probs_all + size_t(blockIdx.y) * size_t(n);
-    int32_t* ids = ids_all + size_t(blockIdx.y) * size_t(k);
-    float* wts = wts_all + size_t(blockIdx.y) * size_t(k);
+__device__ __forceinline__ void router_fast_row(const float* logits, int n, int k, int norm, float* probs, int32_t* ids,
+                                                float* wts) {
+    const int lane = threadIdx.x & 31;
     float v[16];
     float m = -INFINITY;
     #pragma unroll
@@ -7369,14 +7372,20 @@ __global__ void k_router_fast(const float* logits_all, int n, int k, int norm, f
     }
 }
 
+__global__ void k_router_fast(const float* logits_all, int n, int k, int norm, float* probs_all, int32_t* ids_all,
+                              float* wts_all) {
+    router_fast_row(logits_all + size_t(blockIdx.y) * size_t(n), n, k, norm, probs_all + size_t(blockIdx.y) * size_t(n),
+                    ids_all + size_t(blockIdx.y) * size_t(k), wts_all + size_t(blockIdx.y) * size_t(k));
+}
+
 // F32 weights, one 128-thread block per output row, float4 loads, `rows` activation rows at `blockIdx.y`; `n_in` a multiple
 // of 4 (the launcher falls back to the exact kernel otherwise).
-__global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_all, int n_in, int n_out) {
-    __shared__ float wave_part[4];
+// One 128-thread block's dot of the F32 row `w_row` with `x` (`n_in` a multiple of 4), as `k_matvec_f32_fast` sums it; every
+// thread returns the block's value.
+__device__ __forceinline__ float f32_fast_block_dot(const float* w_row, const float* x, int n_in, float* wave_part) {
     const int t = threadIdx.x;
-    const int r = blockIdx.x;
-    const float4* x4 = reinterpret_cast<const float4*>(x_all + size_t(blockIdx.y) * size_t(n_in));
-    const float4* w4 = reinterpret_cast<const float4*>(w + size_t(r) * size_t(n_in));
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* w4 = reinterpret_cast<const float4*>(w_row);
     float s = 0.0f;
     _Pragma("unroll 4")
     for (int i = t; i < n_in / 4; i += 128) {
@@ -7392,9 +7401,71 @@ __global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_a
         wave_part[t >> 5] = s;
     }
     __syncthreads();
-    if (t == 0) {
-        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+    return (wave_part[0] + wave_part[1]) + (wave_part[2] + wave_part[3]);
+}
+
+__global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_all, int n_in, int n_out) {
+    __shared__ float wave_part[4];
+    const int r = blockIdx.x;
+    const float v = f32_fast_block_dot(w + size_t(r) * size_t(n_in), x_all + size_t(blockIdx.y) * size_t(n_in), n_in, wave_part);
+    if (threadIdx.x == 0) {
+        y_all[size_t(blockIdx.y) * size_t(n_out) + r] = v;
     }
+}
+
+// One decode row of the CPU expert pool's router chain in one launch (S19-R137): block r computes router row r exactly as
+// `k_matvec_f32_fast` does and counts itself on `done` (device scope, acquire-release); the block that brings the count to
+// `n` sees every logit, runs `k_router_fast`'s selection on its first wave, resets `done` for the next launch and
+// publishes the ids (region a, with the route counts), the weights (b) and the activation (c) as `k_pub_words3` does.
+// Every output is the three launches' bit for bit. Launched with exactly `n` blocks of 128 threads.
+__global__ void k_route_pub(const float* w, const float* x, float* logits, int n_in, int n, int k, int norm, float* probs,
+                            int32_t* ids, float* wts, PubRegion a, PubRegion b, PubRegion c, unsigned* counts, int layer_off,
+                            int n_expert, unsigned* done) {
+    __shared__ float wave_part[4];
+    __shared__ int last;
+    const int t = threadIdx.x;
+    const int r = blockIdx.x;
+    const float v = f32_fast_block_dot(w + size_t(r) * size_t(n_in), x, n_in, wave_part);
+    if (t == 0) {
+        logits[r] = v;
+        // release orders this block's logit before its count; the last block's acquire sees every block's logit
+        const unsigned prev = __hip_atomic_fetch_add(done, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        last = prev == unsigned(n - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (last == 0) {
+        return;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (t < 32) {
+        router_fast_row(logits, n, k, norm, probs, ids, wts);
+    }
+    if (t == 0) {
+        // every block has counted; the next launch on the stream starts from zero
+        __hip_atomic_store(done, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    pub_words3_body(a, b, c, counts, layer_off, n_expert);
+}
+
+int strata_hip_route_pub(const float* w, const float* x, float* logits, int n_in, int n, int k, int norm, float* probs,
+                         int32_t* ids, float* wts, const PubRegion* regions, unsigned* counts, int layer_off, int n_expert,
+                         unsigned* done, void* stream) {
+    STRATA_REQUIRE(w != nullptr && x != nullptr && logits != nullptr && probs != nullptr && ids != nullptr && wts != nullptr &&
+                       regions != nullptr && done != nullptr && stream != nullptr,
+                   val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n), val::kPositive);
+    STRATA_REQUIRE(n_in % 4 == 0, val::kAlignment);
+    // the selection's 16-register row holds 512 experts, its slot arrays 64
+    STRATA_REQUIRE(n <= 512 && val::within(k, 1, n) && k <= 64, val::kRange);
+    for (int i = 0; i < 3; ++i) {
+        STRATA_REQUIRE(regions[i].src != nullptr && regions[i].dst != nullptr && regions[i].flag != nullptr, val::kNull);
+        STRATA_REQUIRE(val::positive(regions[i].n) && regions[i].n <= (1 << 20), val::kRange);
+    }
+    STRATA_REQUIRE(counts == nullptr || (val::positive(n_expert) && val::non_negative(layer_off)), val::kRange);
+    k_route_pub<<<n, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, logits, n_in, n, k, norm, probs, ids, wts, regions[0],
+                                                                       regions[1], regions[2], counts, layer_off, n_expert, done);
+    return int(hipGetLastError());
 }
 
 // Two F32 matrices of one shape on the same activation rows in one launch: blocks 0 .. n_out - 1 are `k_matvec_f32_fast` on `w`, blocks

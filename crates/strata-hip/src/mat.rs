@@ -1706,6 +1706,19 @@ impl Mat {
         hip.matvec_bf16_silu_fast_rows(&self.buf, x, y, self.cols, self.rows, ntok, scale)
     }
 
+    /// The weights, when [`Self::matvec_rows`] of one row runs `k_matvec_f32_fast` on them: a plain one-expert F32 matrix on
+    /// the fast float path with a width divisible by 4. For launches that fuse that matvec (S19-R137).
+    pub(crate) fn f32_fast_weights(&self) -> Option<&Buffer> {
+        (self.table.is_none()
+            && self.buf.bytes / self.per_expert.max(1) == 1
+            && self
+                .fast
+                .as_ref()
+                .is_some_and(|f| f.plain.is_none() && f.float_fast == Some(GgmlType::F32))
+            && self.cols.is_multiple_of(4))
+        .then_some(&self.buf)
+    }
+
     /// [`Self::matvec_rows`] of `self` and `other` on the same rows `x`, with one launch where both are plain F32 matrices of one
     /// shape on the fast float path (each output equals its own launch's, bit for bit), else two launches.
     ///
@@ -1720,17 +1733,11 @@ impl Mat {
         (y, y_other): (&Buffer, &Buffer),
         ntok: usize,
     ) -> Result<(), HipError> {
-        let f32_fast = |m: &Mat| {
-            m.table.is_none()
-                && m.buf.bytes / m.per_expert.max(1) == 1
-                && m.fast.as_ref().and_then(|f| f.float_fast) == Some(GgmlType::F32)
-        };
         if ntok > 0
-            && f32_fast(self)
-            && f32_fast(other)
+            && self.f32_fast_weights().is_some()
+            && other.f32_fast_weights().is_some()
             && self.cols == other.cols
             && self.rows == other.rows
-            && self.cols.is_multiple_of(4)
             && Hip::pair_launch_enabled()
         {
             return hip.matvec_f32_fast_pair_rows(
