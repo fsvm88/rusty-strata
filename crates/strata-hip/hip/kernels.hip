@@ -5881,9 +5881,15 @@ __global__ void k_matvec_q8k_exact_pair(int ty, const uint8_t* w1, const uint8_t
 // Every load is issued first, as whole runs (S19-R136): the block's `d`/`dmin` word, its 12 scale bytes, the lane's 32 quant
 // bytes, the block's 32 high-bit bytes and the lane's 64 activation bytes (16-byte loads where the run allows). The form with
 // 4-byte loads in the loop and `d`/`dmin` read after the shuffles ran at ~380 GB/s on cold experts, this one at ~510.
-// `x[lane ^ M]` by DPP / permlane moves (defined with the other wave32 helpers below, S19-R140)
+// `x[lane ^ M]` by DPP / permlane moves (defined with the other wave32 helpers below, S19-R140). Every overload is declared
+// here: with only the `int` one visible, a call on a float in a function above the definitions converts the value to an
+// integer and back (found by a Q6_K experiment: -15.257 read as -15.0).
 template <int M>
 __device__ int wave32_xor_lane(int x);
+template <int M>
+__device__ float wave32_xor_lane(float x);
+template <int M>
+__device__ double wave32_xor_lane(double x);
 
 // Lane `l`'s float, read into a scalar register (`v_readlane_b32`): every lane gets the same value, with no `ds_bpermute`
 // (S19-R145). `l` must be wave-uniform.
