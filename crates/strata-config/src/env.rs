@@ -325,8 +325,8 @@ pub static REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         name: "STRATA_SMALL_GRID_PAD",
-        default: "on: 512- and 1024-block native small mmvq grids get one spare block",
-        doc: "0 launches the native one-token small-matrix mmvq with its exact grid. On gfx1201 a grid of exactly 512 or 1024 blocks runs ~12 us slower than one block more (measured 16.5 vs 3.7 us for a 512 x 2048 Q8_0 matrix); the spare block returns at once and no result changes. Read once per process by the HIP library.",
+        default: "on: native mmvq grids within three blocks of a multiple of 512 get one spare block",
+        doc: "0 launches the native one-token mmvq kernels (small-K, multi-column, Q8_0/Bonsai pair and triple; S19-R148) with their exact grids. On gfx1201 a grid of exactly 512 or 1024 blocks runs ~12 us slower than one block more (measured 16.5 vs 3.7 us for a 512 x 2048 Q8_0 matrix); the spare block returns at once and no result changes. Read once per process by the HIP library.",
     },
     EnvVar {
         name: "STRATA_ATTN_WIDE",

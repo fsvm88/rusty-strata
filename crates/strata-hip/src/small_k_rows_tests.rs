@@ -259,3 +259,51 @@ fn probe_fused_hc_up_time() {
         );
     }
 }
+
+/// The native Q8_0 pair at 512 x 2,048 (1,024 blocks; the shared expert's gate and up), back-to-back; prints a fold of the
+/// outputs. Run with and without `STRATA_MULTI_PAD=1`.
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn probe_multi_pair_grid_time() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let mut r = Lcg(0x5eed_014a);
+    let (rows, cols) = (512usize, 2048usize);
+    let x: Vec<f32> = (0..cols).map(|i| (i % 13) as f32 - 6.0).collect();
+    let xb = f32_buffer_of(&hip, &x).unwrap();
+    let q = hip.alloc(Hip::q8_1_bytes(cols, 1)).unwrap();
+    hip.quantize_q8_1_native(&xb, &q, cols).unwrap();
+    let ws: Vec<_> = (0..16)
+        .map(|_| {
+            hip.buffer(&weights(GgmlType::Q8_0, rows, cols, &mut r))
+                .unwrap()
+        })
+        .collect();
+    let (y1, y2) = (hip.alloc(rows * 4).unwrap(), hip.alloc(rows * 4).unwrap());
+    for _ in 0..3 {
+        let n = 4000;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            hip.mmvq_pair_pre(
+                GgmlType::Q8_0,
+                (&ws[i % 16], &ws[(i + 1) % 16]),
+                &q,
+                (&y1, &y2),
+                cols,
+                (rows, rows),
+            )
+            .unwrap();
+        }
+        hip.sync().unwrap();
+        let us = t.elapsed().as_secs_f64() / n as f64 * 1e6;
+        let a = hip.download_f32(&y1, rows).unwrap();
+        let b = hip.download_f32(&y2, rows).unwrap();
+        let fold = a
+            .iter()
+            .chain(&b)
+            .fold(0u64, |h, v| h.rotate_left(5) ^ u64::from(v.to_bits()));
+        println!("pair 512x2048: {us:.2} us, fold {fold:016x}");
+    }
+}

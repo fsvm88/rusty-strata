@@ -1567,6 +1567,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
             if (n_out2 > 0) n_out = n_out2;   // the second matrix may have its own row count (a multiple of ROWS)
         }
     }
+    if (ROWS * bxi >= n_out) return;   // the spare block of `small_grid` (whole block, before any barrier)
     native_mmvq_multi_body<F, NCOLS, NW, ROWS, TS>(w, x, y, n_in, n_out, bxi);
 }
 
@@ -1585,9 +1586,12 @@ __global__ void native_mmvq_triple_kernel(const typename F::Block* __restrict__ 
     } else if (bxi < b1 + b2) {
         native_mmvq_multi_body<F, 1, NW, ROWS, false>(w2, x, y2, n_in, n2, bxi - b1);
     } else {
+        if (ROWS * (bxi - b1 - b2) >= n3) return;   // the spare block of `small_grid`
         native_mmvq_multi_body<F, 1, NW, ROWS, false>(w3, x, y3, n_in, n3, bxi - b1 - b2);
     }
 }
+
+static unsigned small_grid(unsigned blocks);
 
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1596,7 +1600,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, false>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, false>, dim3(small_grid(blocks)), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
                    (const typename F::Block*) nullptr, (float*) nullptr, 0);
         return;
     }
@@ -1611,14 +1615,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if (rows1 && n_in / F::DIV >= F::BPI) {
-        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
-        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
+        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(small_grid(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
+        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(small_grid(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
         return;
     }
     constexpr int ROWS = 2;
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
-    if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
-    else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
+    if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
+    else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
 }
 
 // One-column launch with a chosen layout for the Ternary Bonsai decode: NW warps per workgroup (one warp tiles every Bonsai
@@ -1631,7 +1635,7 @@ static void launch_cfg1(const void* weights, const void* x_q8_1, float* y, int n
     const typename F::Block* const no_w2 = nullptr;
     float* const no_y2 = nullptr;
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
-    launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, false>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
+    launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, false>, dim3(small_grid(blocks)), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
                no_w2, no_y2, 0);
 }
 
@@ -1667,7 +1671,7 @@ static bool launch_cfg1_pair(const void* w1, const void* w2, const void* x_q8_1,
     const auto* b = static_cast<const typename F::Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const unsigned blocks = unsigned(n_out / ROWS) + unsigned(n_out2 / ROWS);
-    launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, true>, dim3(blocks), dim3(WARP, NW), 0, s, a, x, y1, n_in, n_out, b,
+    launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, true>, dim3(small_grid(blocks)), dim3(WARP, NW), 0, s, a, x, y1, n_in, n_out, b,
                y2, n_out2);
     return true;
 }
@@ -1703,7 +1707,7 @@ static bool launch_cfg1_triple(const void* w1, const void* w2, const void* w3, c
     const auto* c = static_cast<const typename F::Block*>(w3);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const unsigned blocks = unsigned(n1 / ROWS) + unsigned(n2 / ROWS) + unsigned(n3 / ROWS);
-    launch_pdl(native_mmvq_triple_kernel<F, NW, ROWS>, dim3(blocks), dim3(WARP, NW), 0, s, a, x, y1, n_in, n1, b, y2, n2, c, y3, n3);
+    launch_pdl(native_mmvq_triple_kernel<F, NW, ROWS>, dim3(small_grid(blocks)), dim3(WARP, NW), 0, s, a, x, y1, n_in, n1, b, y2, n2, c, y3, n3);
     return true;
 }
 
@@ -2037,6 +2041,8 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 // on this GPU than the grid one block past that multiple, whatever the bytes (measured on gfx1201 with this kernel and with a
 // plain row-read kernel: 512 rows x 2048 inputs 16.5 us against 4.1 us at 528 rows; every window to 4096 blocks). A spare block
 // that exits at once puts the grid past the window and changes no result. STRATA_SMALL_GRID_PAD=0 restores the exact grid.
+// S19-R148: the multi-column, pair and triple launches (`native_mmvq_multi_kernel`, `native_mmvq_triple_kernel`) take it too
+// (the shared expert's 512 x 2,048 Q8_0 pair, 1,024 blocks: 18.5 -> 4.8 us back-to-back).
 static const bool g_small_pad = [] {
     const char* v = std::getenv("STRATA_SMALL_GRID_PAD");
     return v == nullptr || v[0] != '0';
@@ -3082,9 +3088,9 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
     if (s26_tsum_on())
-        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true>, dim3(unsigned(2 * n_out)), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
+        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true>, dim3(small_grid(unsigned(2 * n_out))), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
     else
-        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true>, dim3(unsigned(2 * n_out)), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
+        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true>, dim3(small_grid(unsigned(2 * n_out))), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,

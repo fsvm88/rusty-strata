@@ -6750,6 +6750,7 @@ mod tests {
         }
     }
 
+    // covers S19-R148
     #[test]
     fn a_q8_0_pair_on_one_row_equals_two_single_launches_bit_for_bit() {
         let Some(hip) = hip() else { return };
@@ -6758,7 +6759,17 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 16) as u8
         };
-        for &(n_in, n_out) in &[(1024usize, 64usize), (2560, 640), (4096, 96)] {
+        // 512 x 2,048 and the others pad the pair's grid (1,024, 1,022, 1,536 and 2,048 blocks: S19-R148), 1,024 rows the
+        // single launch's (512 blocks)
+        for &(n_in, n_out) in &[
+            (1024usize, 64usize),
+            (2560, 640),
+            (4096, 96),
+            (2048, 512),
+            (2048, 511),
+            (1024, 768),
+            (2048, 1024),
+        ] {
             let blocks = n_in / 32 * n_out;
             let mk_w = |next: &mut dyn FnMut() -> u8| -> Vec<u8> {
                 let mut w = Vec::with_capacity(blocks * 34);
