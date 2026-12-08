@@ -45,7 +45,7 @@ pub(crate) struct BenchArgs {
     #[arg(long, value_name = "N")]
     kv_resident: Option<usize>,
     /// Device VRAM budget in MiB (as config `device.vram_budget_mib`): device engines only. Without it the device
-    /// engine plans up to the free VRAM minus a 700 MiB reserve, which leaves a desktop session little room.
+    /// engine plans up to the free VRAM minus a 1,024 MiB reserve, which leaves a desktop session little room.
     #[arg(long, value_name = "MIB")]
     vram_budget_mib: Option<u64>,
     /// Engine to time: cpu (default), gpu, hip, vulkan or auto (the device engine when it can run the model, else the CPU
@@ -178,6 +178,7 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             expert_profile_save_every: None,
             expert_profile: None,
             expert_segment_mib: None,
+            vram_governor: false,
             mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
             spec_adaptive: false,
             mtp_tuning: Default::default(),

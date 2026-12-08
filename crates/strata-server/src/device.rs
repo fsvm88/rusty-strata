@@ -162,7 +162,7 @@ pub struct DeviceRequest<'a> {
     pub name: &'a str,
     /// The context length in tokens; the device KV holds this many positions.
     pub context: usize,
-    /// `device.vram_reserve_mib` in MiB (default 700).
+    /// `device.vram_reserve_mib` in MiB (default 1,024, ADR 0056).
     pub vram_reserve_mib: u64,
     /// `device.vram_budget_mib`: a hard cap on the device bytes, in MiB (`None`: no cap beyond the free memory).
     pub vram_budget_mib: Option<u64>,
@@ -201,6 +201,9 @@ pub struct DeviceRequest<'a> {
     /// `device.expert_segment_mib` (S08-R016, ADR 0021 D5): the device segment size of the per-expert placement, in MiB,
     /// else `None` (512). Needs `expert_profile`; at least [`MIN_EXPERT_SEGMENT_MIB`].
     pub expert_segment_mib: Option<u64>,
+    /// `device.vram_governor` (ADR 0056, S19-R149): size the HIP expert cache from the reserve and settle it after each
+    /// load, `expert_cache_mib` as the ceiling. HIP only.
+    pub vram_governor: bool,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
     /// The adaptive MTP draft length (`speculation.adaptive`, S06 Part B): draft-only.
@@ -360,6 +363,14 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
     if req.rope_scaling {
         return Err(Refusal::RopeScaling);
     }
+    if req.vram_governor {
+        // ADR 0056: the governor resizes the HIP per-expert placement in place; refused here rather than ignored
+        return Err(Refusal::Option(
+            "device.vram_governor applies to the HIP engine only (device.kind = \"hip\"): the wgpu engine has no \
+             in-place expert resize (ADR 0056, S19-R149)"
+                .into(),
+        ));
+    }
     if req.expert_profile.is_some() {
         // ADR 0021: the per-expert placement is the HIP engine's; refused here rather than ignored
         return Err(Refusal::Option(
@@ -487,6 +498,7 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
     for (set, key) in [
         (req.expert_profile.is_some(), "device.expert_profile"),
         (req.expert_cache_mib.is_some(), "device.expert_cache_mib"),
+        (req.vram_governor, "device.vram_governor"),
         (req.kv_resident.is_some(), "device.kv_resident"),
         (req.mtp_path.is_some(), "--mtp"),
     ] {
@@ -552,20 +564,30 @@ fn hip_attempt(
 ) -> Result<(Arc<dyn Engine>, String), Refusal> {
     // S08-R013 / ADR 0021 stage 4: the adaptive pass swaps the experts of the expert budget, so it needs the budget. Its
     // own refusal, named by key, before any device buffer exists (the engine checks it again at open).
-    if req.expert_adapt_every.is_some() && req.expert_cache_mib.is_none() {
+    // ADR 0056: the governor sizes the expert budget from the reserve, so it stands in for `device.expert_cache_mib`
+    let budgeted = req.expert_cache_mib.is_some() || req.vram_governor;
+    if req.vram_governor && req.expert_profile.is_none() && req.expert_adapt_every.is_none() {
         return Err(Refusal::Option(
-            "device.expert_adapt_every needs device.expert_cache_mib: the adaptive pass swaps the experts of an expert \
+            "device.vram_governor needs device.expert_profile or device.expert_adapt_every: the governor resizes the \
+             per-expert placement in place, and without either the experts stay one tensor each (ADR 0056, S19-R149)"
+                .into(),
+        ));
+    }
+    if req.expert_adapt_every.is_some() && !budgeted {
+        return Err(Refusal::Option(
+            "device.expert_adapt_every needs device.expert_cache_mib (or device.vram_governor): the adaptive pass swaps the experts of an expert \
              budget, and without one every expert of the device layers is already on the card (S08-R013)"
                 .into(),
         ));
     }
     let wants_profile =
         req.expert_profile_save.is_some() || req.expert_profile_save_every.is_some();
-    if wants_profile && req.expert_cache_mib.is_none() {
+    if wants_profile && !budgeted {
         // without a budget every expert of the device layers is on the card: the profile would rank a placement that
         // does not exist, and the counters would cost a launch per routed layer for nothing (S08-R013)
         return Err(Refusal::Option(
-            "device.expert_profile_save and device.expert_profile_save_every need device.expert_cache_mib: the profile \
+            "device.expert_profile_save and device.expert_profile_save_every need device.expert_cache_mib (or \
+             device.vram_governor): the profile \
              ranks the experts of an expert cache, and without a budget every expert of the device layers is already on \
              the card (S08-R013)"
                 .into(),
@@ -609,9 +631,9 @@ fn hip_attempt(
     }
     // ADR 0021 stage 2: the per-expert placement needs the expert budget, and the profile is read here, so a missing or
     // malformed file is refused before any device buffer exists (the dimensions are checked at load, against the model)
-    if req.expert_profile.is_some() && req.expert_cache_mib.is_none() {
+    if req.expert_profile.is_some() && !budgeted {
         return Err(Refusal::Option(
-            "device.expert_profile needs device.expert_cache_mib: the per-expert placement fills the expert budget, and \
+            "device.expert_profile needs device.expert_cache_mib (or device.vram_governor): the per-expert placement fills the expert budget, and \
              without one every expert of the device layers is already on the card (ADR 0021)"
                 .into(),
         ));
@@ -640,6 +662,7 @@ fn hip_attempt(
         fast: std::env::var_os("STRATA_HIP_EXACT").is_none(),
         // `open` marks the cold-start ranking it makes for the adaptive tier
         cold_start: false,
+        vram_governor: req.vram_governor,
     };
     // `Absent` stands for a machine with no device, as it does for the wgpu engine (S19-R117)
     if probe == Probe::Absent {

@@ -563,8 +563,9 @@ impl DevicePlacement for Gpu {
     }
 }
 
-/// The reserve kept free by `Split::Auto` by default: 700 MiB, as the S13 `engine.vram_reserve_mib` default (D11).
-pub const DEFAULT_VRAM_RESERVE: u64 = 700 << 20;
+/// The reserve kept free by `Split::Auto` by default: 1,024 MiB, as the `device.vram_reserve_mib` default (D11; 700 MiB
+///, raised by ADR 0056).
+pub const DEFAULT_VRAM_RESERVE: u64 = 1024 << 20;
 
 /// What a load chose and why (S19-R063): read with [`HybridEngine::placement`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

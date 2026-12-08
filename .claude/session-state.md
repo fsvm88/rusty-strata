@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## ADR 0056 VRAM governor, G1 built (load sizing + settle, `device.vram_governor`)
+- User request: flip the knob, keep a reserve (1 GB default, configurable) free for other processes; look-ahead governor, per-request planning with deferred emergency eviction, EWMA plus hysteresis. Design agreed; ADR 0056 `f09780ca`. Desktop VRAM from GreptimeDB in the ADR context.
+- G1 built (S19-R149/R150): governed budget = free - reserve - (device non-expert + 2,560 MiB), ceiling = `expert_cache_mib`; settle after each load; reserve default 700 -> 1,024. Resize ranking fixed (empty recent counts after a load took the lowest ids). Real pack, `cfgGov.toml` (scratchpad): same hashes as the baseline, decode 76-79, min free 1,642 MiB.
+- Open, blocks G3: a placement reached by an in-place shrink then grow decodes 62-67 against ~77 for a load's placement of the same size (unexplained; suspects: partly filled segments, grow greedy vs planner). `POST /v1/vram` ignores the ceiling. Next: G2 (the first request's lazy ~200-290 MiB into load), then explain the resize decode loss before G3.
+
 ## ADR 0051 open points, second pass (close-out in progress)
 - Goal (user, 18:3x): work autonomously through the ADR 0051 open points; parity or better. **No shutdown at the end.**
 - Commits: `650b91df` R141..R147 (decode 70.1 -> ~75.5 frozen-profile), `9b434d68` R148 (grid pad on multi/pair/triple; no server change), `bc4daf99` overload declarations (Q6_K contiguous down retried, not kept). Docs: ADR 0051 last entry, research note last section, README current state, harness `cfgP7.toml` + `ab.sh`.

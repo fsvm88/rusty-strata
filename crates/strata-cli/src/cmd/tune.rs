@@ -32,7 +32,7 @@ pub(crate) struct TuneArgs {
     #[arg(long, value_name = "off|N,...")]
     kv_resident: Option<String>,
     /// Device VRAM budget in MiB passed to every device candidate's bench (as `strata bench --vram-budget-mib`). Without
-    /// it a device candidate plans up to the free VRAM minus a 700 MiB reserve.
+    /// it a device candidate plans up to the free VRAM minus a 1,024 MiB reserve.
     #[arg(long, value_name = "MIB")]
     vram_budget_mib: Option<u64>,
     /// Write the recommendation into --config (threads, prefill, device.kind, device.kv_resident). A timestamped backup

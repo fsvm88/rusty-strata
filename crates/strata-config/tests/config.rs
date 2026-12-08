@@ -840,7 +840,7 @@ fn the_mtp_draft_vocab_setting_is_a_text_key() {
 fn device_kind_defaults_to_unset_and_takes_cpu_gpu_auto_or_hip() {
     let d = Config::from_toml("").unwrap();
     assert_eq!(d.device.kind, None, "unset: the CLI treats it as cpu");
-    assert_eq!(d.device.vram_reserve_mib, None, "unset: 700 MiB at use");
+    assert_eq!(d.device.vram_reserve_mib, None, "unset: 1,024 MiB at use");
     for v in ["cpu", "gpu", "auto", "hip"] {
         let c = Config::from_toml(&format!("[device]\nkind = \"{v}\"\n")).unwrap();
         assert_eq!(c.device.kind.as_deref(), Some(v));
@@ -1293,4 +1293,16 @@ fn every_kv_spelling_the_cli_takes_is_accepted_in_the_config() {
         assert_eq!(c.model.kv.as_deref(), Some(kv));
     }
     assert!(Config::from_toml("[model]\nkv = \"bogus\"\n").is_err());
+}
+
+// covers S19-R149
+#[test]
+fn device_vram_governor_is_an_optional_bool() {
+    assert_eq!(Config::from_toml("").unwrap().device.vram_governor, None);
+    let c = Config::from_toml("[device]\nvram_governor = true\nexpert_cache_mib = 9000\n").unwrap();
+    assert_eq!(c.device.vram_governor, Some(true));
+    let e = Config::from_toml("[device]\nvram_governor = 1\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("vram_governor"), "{e}");
 }

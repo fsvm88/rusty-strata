@@ -54,6 +54,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         expert_profile_save_every: None,
         expert_profile: None,
         expert_segment_mib: None,
+        vram_governor: false,
         mtp_tuning: Default::default(),
         before_load: hook,
         lazy: false,
@@ -640,4 +641,47 @@ fn auto_runs_the_before_load_program_once_when_the_hip_step_fails_after_it() {
         .lines()
         .count();
     assert_eq!(runs, 1, "the hook ran {runs} times");
+}
+
+// covers S19-R149
+#[cfg(feature = "hip")]
+#[test]
+fn the_vram_governor_needs_a_per_expert_placement_and_stands_in_for_the_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    // alone: refused by name, it has nothing to resize
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.vram_governor = true;
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string().contains(
+            "device.vram_governor needs device.expert_profile or device.expert_adapt_every"
+        ),
+        "{r}"
+    );
+    // with the adaptive pass and no `device.expert_cache_mib`: the budget refusal no longer applies
+    spec.expert_adapt_every = Some(8);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        !r.to_string().contains("needs device.expert_cache_mib"),
+        "{r}"
+    );
+    assert!(!r.to_string().contains("device.vram_governor needs"), "{r}");
+}
+
+// covers S19-R149
+#[test]
+fn the_wgpu_engine_refuses_the_vram_governor_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let mut spec = request(DeviceKind::Gpu, &p, &hook);
+    spec.vram_governor = true;
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        r.to_string()
+            .contains("device.vram_governor applies to the HIP engine only"),
+        "{r}"
+    );
 }

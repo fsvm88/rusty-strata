@@ -188,6 +188,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("device.kind", Kind::Enum(&["cpu", "gpu", "auto", "hip"])),
     f("device.vram_reserve_mib", Kind::Int(0, Some(1 << 20))),
     f("device.vram_budget_mib", Kind::Int(1, Some(1 << 20))),
+    f("device.vram_governor", Kind::Bool),
     f("device.expert_cache_mib", Kind::Int(1, Some(1 << 20))),
     f("device.kv_resident", Kind::Int(1, Some(1 << 20))),
     f("device.expert_adapt_every", Kind::Int(1, Some(1 << 40))),

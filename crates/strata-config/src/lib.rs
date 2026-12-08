@@ -333,11 +333,15 @@ pub struct DeviceCfg {
     /// `cpu` (default, never probes the GPU), `gpu` (the device engine or a refusal to start) or `auto` (the device
     /// engine when it can run the model, else the CPU engine with a reason; spec S19-R069).
     pub kind: Option<String>,
-    /// Free device memory kept free by the device engine, in MiB (default 700; spec S19-R071).
+    /// Free device memory kept free by the device engine, in MiB (default 1,024 since ADR 0056, 700 before; spec S19-R071).
     pub vram_reserve_mib: Option<u64>,
     /// Hard cap on the bytes the device engine may place on the device, in MiB (unset: only the free memory minus the
     /// reserve limits it; spec S19-R071).
     pub vram_budget_mib: Option<u64>,
+    /// The VRAM governor (ADR 0056, S19-R149/R150; HIP only): the device expert cache is sized from `vram_reserve_mib`
+    /// (the card's free memory minus the reserve and the non-expert bytes) and settled to the reserve after each load,
+    /// with `expert_cache_mib` as a ceiling when set. Needs `expert_profile` or `expert_adapt_every`. Unset is off.
+    pub vram_governor: Option<bool>,
     /// Bytes of hot experts the **last device layer** keeps on the card, in MiB (ADR 0018 slice 4, S08-R011). Unset
     /// holds every expert of every device layer (the default); set, that layer keeps the planner's prefix and the rest are
     /// completed on the CPU, which costs readbacks per token.

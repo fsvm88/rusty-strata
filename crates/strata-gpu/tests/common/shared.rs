@@ -80,10 +80,10 @@ pub const SUFFIX: [u32; 3] = [80, 81, 82];
 pub const START: u32 = 3;
 
 /// From `hybrid35.rs`, `hybrid4.rs`:
-/// The reserve of the placement tests: 1000 bytes, so the arithmetic is visible (the product default is 700 MiB).
+/// The reserve of the placement tests: 1000 bytes, so the arithmetic is visible (the product default is 1,024 MiB).
 ///
 /// From `hybrid_vram.rs`:
-/// The reserve of the tests: 1000 bytes, so the arithmetic is visible (the product default is 700 MiB, D11).
+/// The reserve of the tests: 1000 bytes, so the arithmetic is visible (the product default is 1,024 MiB, D11).
 pub const RESERVE: u64 = 1000;
 
 /// From `hybrid35.rs`:

@@ -1193,6 +1193,10 @@ pub struct HipEngine {
     reserve_bytes: u64,
     cap_bytes: Option<u64>,
     expert_vram: Mutex<Option<u64>>,
+    /// The configured expert budget, kept as the governor's ceiling (ADR 0056; `expert_vram` follows the resizes).
+    expert_ceiling: Option<u64>,
+    /// The device bytes the resident experts hold after the last in-place resize; `None` until one ran since the load.
+    expert_resident: Mutex<Option<u64>>,
     kv_resident: Option<usize>,
     kv_format: KvFormat,
     rope: Option<strata_engine::rope::RopeScalingArgs>,
@@ -1337,6 +1341,9 @@ pub struct HipTier {
     /// carries no routing, so a load with learned counts places by the counts alone instead of blending over it (S08-R013,
     ///). Set by `open`; `false` in a configuration.
     pub cold_start: bool,
+    /// The VRAM governor (ADR 0056, S19-R149/R150): the expert budget is sized from the reserve at each load and the cache
+    /// is settled to the reserve after it; the configured expert budget is then a ceiling. Off in a plain configuration.
+    pub vram_governor: bool,
 }
 
 impl HipTier {
@@ -1557,14 +1564,14 @@ impl HipEngine {
                     .into(),
             ));
         }
-        if tier.adapt_every.is_some() && expert_vram.is_none() {
+        if tier.adapt_every.is_some() && expert_vram.is_none() && !tier.vram_governor {
             return Err(HipLoadError::Unsupported(
                 "device.expert_adapt_every needs device.expert_cache_mib: the adaptive pass swaps the experts of an expert \
                  budget, and without one every expert of the device layers is already on the card (S08-R013)"
                     .into(),
             ));
         }
-        if tier.profile_save.is_some() && expert_vram.is_none() {
+        if tier.profile_save.is_some() && expert_vram.is_none() && !tier.vram_governor {
             return Err(HipLoadError::Unsupported(
                 "device.expert_profile_save needs device.expert_cache_mib: the profile ranks the experts of an expert \
                  cache, and without a budget every expert of the device layers is already on the card (S08-R013)"
@@ -1581,6 +1588,25 @@ impl HipEngine {
             tier.profile = Some(Arc::new(cold_start_profile(&set)?));
             tier.cold_start = true;
         }
+        // ADR 0056: with the governor the configured budget is a ceiling, and the budget is sized from the reserve at each
+        // load (a lazy open sizes it at its first load, which reads no stored budget under the governor)
+        let ceiling = expert_vram;
+        let expert_vram = if tier.vram_governor {
+            if tier.profile.is_none() {
+                return Err(HipLoadError::Unsupported(
+                    "device.vram_governor needs device.expert_profile or device.expert_adapt_every: the governor \
+                     resizes the per-expert placement in place (ADR 0056, S19-R149)"
+                        .into(),
+                ));
+            }
+            Some(if lazy {
+                ceiling.unwrap_or(0)
+            } else {
+                governed_expert_budget(&set, reserve_bytes, ceiling)?
+            })
+        } else {
+            expert_vram
+        };
         let routes = seeded_routes(&tier, &set);
         let placement = placement_profile(&tier, &routes);
         let tok = Tokenizer::from_gguf(&set).map_err(|e| HipLoadError::Failed(e.to_string()))?;
@@ -1614,7 +1640,7 @@ impl HipEngine {
                 tier.fast,
             )?))
         };
-        Ok(Self {
+        let engine = Self {
             turn: crate::cpu::template_turn_tokens(&tok, &template).0,
             tok,
             template,
@@ -1626,6 +1652,8 @@ impl HipEngine {
             reserve_bytes,
             cap_bytes,
             expert_vram: Mutex::new(expert_vram),
+            expert_ceiling: ceiling,
+            expert_resident: Mutex::new(None),
             kv_resident,
             kv_format,
             rope,
@@ -1644,7 +1672,12 @@ impl HipEngine {
             adapt_disabled: AtomicBool::new(false),
             before_load: Vec::new(),
             tier,
-        })
+        };
+        // ADR 0056 S19-R150: an eager governed load ends with the settle, as every later load does
+        if engine.is_loaded() {
+            engine.settle_expert_cache().map_err(HipLoadError::Failed)?;
+        }
+        Ok(engine)
     }
 
     /// Sets the `lifecycle.before_load` program (S13-R006): [`Engine::load`] runs it before each device load. The first
@@ -1955,6 +1988,46 @@ impl HipEngine {
         }
     }
 
+    /// The settle after a load (ADR 0056, S19-R150): with the governor on, resizes the expert cache in place to the reserve
+    /// (a shrink by the shortfall, or a grow within the ceiling when the room is worth a pass) before the first request. A
+    /// no-op without the governor or without a loaded model. A failed settle unloads the model, as a failed resize does.
+    ///
+    /// # Errors
+    /// The message of a failed resize.
+    fn settle_expert_cache(&self) -> Result<(), String> {
+        if !self.tier.vram_governor {
+            return Ok(());
+        }
+        let reserve = self.reserve_bytes;
+        let ceiling = self.expert_ceiling;
+        let total = self.routed_expert_bytes();
+        let out = self.resize_in_place_by(reserve >> 20, |free, resident| {
+            match crate::vram_governor::settle(free, reserve, resident, ceiling, total) {
+                crate::vram_governor::Settle::Shrink(b) => Some((false, b)),
+                crate::vram_governor::Settle::Grow(b) => Some((true, b)),
+                crate::vram_governor::Settle::Hold => None,
+            }
+        });
+        match out {
+            Ok(Some(v)) => {
+                tracing::info!(target: "strata::device", report = %v, "expert cache settled");
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            // a grow whose first segment did not allocate leaves the placement as it was: serve with it
+            Err(e) if self.is_loaded() => {
+                tracing::warn!(target: "strata::device", error = %e, "expert cache settle skipped; serving the load's placement");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The stored bytes of every routed expert of the model file (the `_exps.` tensors), read from the mapped file.
+    fn routed_expert_bytes(&self) -> u64 {
+        GgufSet::open(&self.file).map_or(u64::MAX, |set| expert_split_bytes(&set).1)
+    }
+
     /// The in-place half of `POST /v1/vram` (ADR 0021 stage 5, D10): for a loaded model placed per expert, frees the
     /// coldest device segments when the card has less than `reserve_mib` free (a shrink needs no new video memory) and adds
     /// segments of the hottest non-resident experts when it has more, without unloading: the sequence, the prefix cache and
@@ -1970,6 +2043,23 @@ impl HipEngine {
     /// # Errors
     /// The message of a failed resize.
     fn resize_in_place(&self, reserve_mib: u64) -> Result<Option<serde_json::Value>, String> {
+        let reserve = reserve_mib.saturating_mul(1 << 20);
+        self.resize_in_place_by(reserve_mib, |free, _| {
+            Some(if free >= reserve {
+                (true, free - reserve)
+            } else {
+                (false, reserve - free)
+            })
+        })
+    }
+
+    /// [`Self::resize_in_place`] with the decision made by `decide(free, resident)` from the card's free memory and the
+    /// device bytes the resident experts hold: `Some((grow, bytes))` resizes, `None` holds (answered as `"held"`).
+    fn resize_in_place_by(
+        &self,
+        reserve_mib: u64,
+        decide: impl FnOnce(u64, u64) -> Option<(bool, u64)>,
+    ) -> Result<Option<serde_json::Value>, String> {
         let Some(loaded) = self
             .model
             .lock()
@@ -1978,12 +2068,10 @@ impl HipEngine {
         else {
             return Ok(None);
         };
-        let counts = self
-            .routes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .counts
-            .clone();
+        let counts = resize_counts(
+            &self.tier,
+            &self.routes.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = &mut *guard;
         if !seq.model.hip().expert_placed() {
@@ -1992,11 +2080,20 @@ impl HipEngine {
         let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
         let free = hip.info().free_bytes as u64;
         drop(hip);
-        let reserve = reserve_mib.saturating_mul(1 << 20);
-        let (grow, bytes) = if free >= reserve {
-            (true, free - reserve)
-        } else {
-            (false, reserve - free)
+        // the resident bytes: the last resize's, else the load's placement
+        let resident = self
+            .expert_resident
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(|| seq.model.hip().expert_placement_report().resident_bytes);
+        let Some((grow, bytes)) = decide(free, resident) else {
+            return Ok(Some(serde_json::json!({
+                "status": "held",
+                "in_place": true,
+                "reserve_mib": reserve_mib,
+                "expert_cache_mib": resident >> 20,
+                "vram_free_mib": free >> 20,
+            })));
         };
         let began = std::time::Instant::now();
         let outcome = seq
@@ -2023,6 +2120,10 @@ impl HipEngine {
         };
         *self
             .expert_vram
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(report.resident_bytes);
+        *self
+            .expert_resident
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(report.resident_bytes);
         let hip = Hip::open().map_err(|e| format!("VRAM: {e}"))?;
@@ -2187,15 +2288,7 @@ impl Engine for HipEngine {
         let free = hip.info().free_bytes as u64;
         drop(hip);
         let set = GgufSet::open(&self.file).map_err(|e| format!("VRAM: {e}"))?;
-        let (mut non_expert, mut expert) = (0u64, 0u64);
-        for name in set.tensor_names() {
-            let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
-            if name.contains("_exps.") {
-                expert += bytes;
-            } else {
-                non_expert += bytes;
-            }
-        }
+        let (non_expert, expert) = expert_split_bytes(&set);
         let budget = free
             .saturating_sub(reserve_mib.saturating_mul(1 << 20))
             .saturating_sub(non_expert)
@@ -2245,15 +2338,25 @@ impl Engine for HipEngine {
             &self.tier,
             &self.routes.lock().unwrap_or_else(PoisonError::into_inner),
         );
+        let expert_vram = if self.tier.vram_governor {
+            // ADR 0056: sized from the reserve now, against what the card has free at this load
+            let set = GgufSet::open(&self.file).map_err(|e| EngineError::Failed(e.to_string()))?;
+            Some(
+                governed_expert_budget(&set, self.reserve_bytes, self.expert_ceiling)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?,
+            )
+        } else {
+            *self
+                .expert_vram
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
         let loaded = Loaded::open(
             &self.file,
             self.context,
             self.reserve_bytes,
             self.cap_bytes,
-            *self
-                .expert_vram
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+            expert_vram,
             self.kv_resident,
             self.kv_format,
             self.rope,
@@ -2280,6 +2383,11 @@ impl Engine for HipEngine {
         });
         loaded.apply_cpu_pool_default(self.options.spec_draft > 0);
         *crate::engine::lock_recover(&self.model) = Some(Arc::new(loaded));
+        *self
+            .expert_resident
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.settle_expert_cache().map_err(EngineError::Failed)?;
         Ok(())
     }
     fn load_info(&self) -> Option<LoadInfo> {
@@ -2538,6 +2646,97 @@ fn placement_profile(
     Some(Arc::new(base.blend(&routes.lifetime, weight)))
 }
 
+/// The counts a resize ranks the experts by (ADR 0021 D10): the recent route counts once the device has counted any
+/// traffic; before that (right after a load, where only the saved totals are seeded) the load placement's own ranking,
+/// as scores (the hottest expert of `n` ranked scores `n`, unranked experts 0). Without the fallback a resize right after
+/// a load saw no counts and took the lowest expert ids (ADR 0056 G1: a settle grow of 7 GB then decoded at ~40 tok/s
+/// against ~77 for the load's placement).
+fn resize_counts(tier: &HipTier, routes: &RouteTotals) -> Vec<u64> {
+    if routes.counts.iter().any(|&c| c > 0) {
+        return routes.counts.clone();
+    }
+    let Some(profile) = placement_profile(tier, routes) else {
+        return routes.counts.clone();
+    };
+    ranking_scores(&profile)
+}
+
+/// A profile's ranking as per-expert scores, layer-major: the first of `n` ranked experts scores `n`, the last 1, and an
+/// expert the ranking leaves out 0.
+fn ranking_scores(profile: &strata_engine::expert_plan::Profile) -> Vec<u64> {
+    let n_expert = profile.n_expert as usize;
+    let mut scores = vec![0u64; profile.n_layers as usize * n_expert];
+    let n = profile.ranked.len() as u64;
+    for (i, &(l, e)) in profile.ranked.iter().enumerate() {
+        if let Some(s) = scores.get_mut(l as usize * n_expert + e as usize) {
+            *s = n - i as u64;
+        }
+    }
+    scores
+}
+
+/// The stored bytes of a model file's tensors, split as `(non-expert, routed experts)` (the `_exps.` tensors).
+fn expert_split_bytes(set: &GgufSet) -> (u64, u64) {
+    let (mut non_expert, mut expert) = (0u64, 0u64);
+    for name in set.tensor_names() {
+        let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
+        if name.contains("_exps.") {
+            expert += bytes;
+        } else {
+            non_expert += bytes;
+        }
+    }
+    (non_expert, expert)
+}
+
+/// The non-expert bytes a load puts on the device, estimated from the file: every non-expert tensor but the ones the
+/// engines read from host memory, the per-layer embeddings (`per_layer_token_embd.*`, streamed, 14.6 GB of the Qwen4
+/// 35B pack) and the token embedding when the file has a separate `output.weight` (a host gather then). It errs high for
+/// an engine that keeps other tensors on the host (ADR 0056 G1).
+fn device_non_expert_bytes(set: &GgufSet) -> u64 {
+    let separate_output = set.tensor_info("output.weight").is_some();
+    set.tensor_names()
+        .filter(|n| {
+            !n.contains("_exps.")
+                && !n.starts_with("per_layer_token_embd")
+                && !(separate_output && *n == "token_embd.weight")
+        })
+        .map(|n| set.tensor_data(n).map_or(0, |d| d.len() as u64))
+        .sum()
+}
+
+/// The allowance a governed load adds to the non-expert weights for the rest of its fixed device bytes: the KV cache, the
+/// chunk buffers and the scratch (ADR 0056 G1, S19-R149). It errs high on purpose: the settle after the load grows the
+/// cache back into whatever it over-reserved, while a low estimate would eat into other programs' memory during the load.
+pub(crate) const GOVERNED_LOAD_ALLOWANCE: u64 = 2560 << 20;
+
+/// The expert budget of a governed load (ADR 0056, S19-R149): the card's free memory now, minus the reserve, the
+/// non-expert weights and [`GOVERNED_LOAD_ALLOWANCE`], capped by the ceiling and by the routed experts' bytes.
+fn governed_expert_budget(
+    set: &GgufSet,
+    reserve: u64,
+    ceiling: Option<u64>,
+) -> Result<u64, HipLoadError> {
+    let hip = Hip::open().map_err(|e| match e {
+        strata_hip::HipError::Missing => HipLoadError::NoDevice,
+        other => HipLoadError::Failed(other.to_string()),
+    })?;
+    let free = hip.info().free_bytes as u64;
+    drop(hip);
+    let (_, expert) = expert_split_bytes(set);
+    let non_expert = device_non_expert_bytes(set);
+    let budget = crate::vram_governor::initial_expert_budget(
+        free,
+        reserve,
+        non_expert.saturating_add(GOVERNED_LOAD_ALLOWANCE),
+        ceiling,
+        expert,
+    );
+    tracing::info!(target: "strata::device", free_mib = free >> 20, reserve_mib = reserve >> 20,
+        non_expert_mib = non_expert >> 20, budget_mib = budget >> 20, "governed expert budget");
+    Ok(budget)
+}
+
 /// The cold-start profile of the adaptive tier (ADR 0021 stage 4): every expert of every layer, ranked expert by expert
 /// (expert 0 of every layer, then expert 1 of every layer, ...), so the planner's prefix gives every layer the same number
 /// of slots (plus one for the first layers). A swap reuses a slot of its own layer, so a layer with no slot can never
@@ -2625,6 +2824,48 @@ mod tests {
     }
 
     // covers S08-R013 (a cold-start base carries no routing, so learned counts place alone)
+    // covers ADR 0056 G1 (S19-R150): a resize right after a load ranks by the load's placement
+    #[test]
+    fn ranking_scores_put_the_hottest_first_and_leave_unranked_experts_at_zero() {
+        let p = strata_engine::expert_plan::Profile {
+            n_layers: 2,
+            n_expert: 3,
+            slots: 0,
+            ranked: vec![(1, 2), (0, 0), (1, 0)],
+        };
+        assert_eq!(ranking_scores(&p), vec![2, 0, 0, 1, 0, 3]);
+    }
+
+    // covers ADR 0056 G1 (S19-R150)
+    #[test]
+    fn resize_counts_fall_back_to_the_placement_ranking_until_traffic_is_counted() {
+        let profile = strata_engine::expert_plan::Profile {
+            n_layers: 1,
+            n_expert: 3,
+            slots: 0,
+            ranked: vec![(0, 2), (0, 1)],
+        };
+        let tier = HipTier {
+            profile: Some(Arc::new(profile)),
+            ..HipTier::default()
+        };
+        let mut routes = RouteTotals::default();
+        assert_eq!(resize_counts(&tier, &routes), vec![0, 1, 2]);
+        routes.counts = vec![0, 0, 0];
+        assert_eq!(
+            resize_counts(&tier, &routes),
+            vec![0, 1, 2],
+            "all-zero counts are no traffic"
+        );
+        routes.counts = vec![5, 0, 1];
+        assert_eq!(resize_counts(&tier, &routes), vec![5, 0, 1]);
+        // no profile: the counts as they are
+        assert_eq!(
+            resize_counts(&HipTier::default(), &RouteTotals::default()),
+            Vec::<u64>::new()
+        );
+    }
+
     #[test]
     fn a_cold_start_base_places_by_the_learned_counts_alone() {
         let (layers, experts) = (2u16, 4u16);
@@ -2643,6 +2884,7 @@ mod tests {
         let cold = HipTier {
             profile: Some(Arc::new(cold_ranking(layers, experts))),
             cold_start: true,
+            vram_governor: false,
             adapt_every: Some(32),
             ..HipTier::default()
         };
@@ -2665,6 +2907,7 @@ mod tests {
         // rank above the routed (0, 2), which is what the cold-start base must not do
         let configured = HipTier {
             cold_start: false,
+            vram_governor: false,
             ..cold
         };
         let blended = placement_profile(&configured, &routes).expect("a placement");

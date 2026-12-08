@@ -29,6 +29,7 @@ pub mod stop;
 pub mod structured;
 pub mod think;
 pub mod toolcall;
+pub mod vram_governor;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 pub mod webapp;

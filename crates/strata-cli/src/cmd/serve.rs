@@ -308,6 +308,7 @@ pub(crate) fn serve(
             expert_profile_save_every,
             expert_profile: expert_profile.map(std::path::Path::new),
             expert_segment_mib,
+            vram_governor: cfg.and_then(|c| c.device.vram_governor).unwrap_or(false),
             mtp_draft_vocab: mtp_draft_vocab.as_deref(),
             spec_adaptive,
             mtp_tuning,

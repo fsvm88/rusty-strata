@@ -13,4 +13,4 @@ pub(super) fn wants_json(text: &str) -> Result<bool, CliError> {
 }
 
 /// Free device memory the device engine keeps free when config `device.vram_reserve_mib` is unset (spec S19-R071).
-pub(super) const DEFAULT_VRAM_RESERVE_MIB: u64 = 700;
+pub(super) const DEFAULT_VRAM_RESERVE_MIB: u64 = 1024;

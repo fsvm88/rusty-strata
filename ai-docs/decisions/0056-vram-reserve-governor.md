@@ -1,6 +1,6 @@
-# ADR 0056: a reserve-governed, elastic device expert cache (PROPOSED, not built)
+# ADR 0056: a reserve-governed, elastic device expert cache (G1 built; G2-G5 not built)
 
-Status: proposed (design agreed with the user); nothing implemented. Builds on ADR 0021 stage 5 (in-place
+Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"), G2-G5 not built. Builds on ADR 0021 stage 5 (in-place
 resize, `expert_shrink_pass` / `expert_grow_pass`, `POST /v1/vram {reserve_mib}`) and S19-R071 (`device.vram_reserve_mib`, applied at
 load only).
 
@@ -60,3 +60,35 @@ to **1,024**), and the engine sizes and resizes the device expert cache around i
 - The desktop's growth turning out faster than one pass plus the reserve can absorb (it would need a larger default reserve, not a
   different design).
 - Placement changes between requests costing more decode than the memory they free is worth.
+
+## G1 built
+- `device.vram_governor = true` (HIP only, off by default; S19-R149): the load's expert budget is `free - reserve - (device
+  non-expert bytes + 2,560 MiB allowance)`, capped by `device.expert_cache_mib` (now a ceiling) and the experts' total
+  (`strata-server/src/vram_governor.rs`, pure, unit-tested; `governed_expert_budget` in `hip.rs`). The non-expert estimate
+  leaves out what the engines read from host memory: `per_layer_token_embd.*` (14.6 GB of the Qwen4 35B pack, streamed) and
+  `token_embd.weight` when `output.weight` exists. The first version counted them and sized the budget to 0.
+- The settle (S19-R150): after every load, a shrink by the shortfall below the reserve or a grow within the ceiling when
+  the room is at least 64 MiB, in place (`settle_expert_cache`, on the stage-5 `resize_in_place`, split into a
+  decision-driven `resize_in_place_by`). Wrong placement fixed on the way: a resize right after a load ranked experts by
+  the recent route counts, which are empty until the device counts traffic, so it took the lowest expert ids. A 7 GB
+  settle grow from a zero budget then decoded at ~35-40 tok/s against ~77 for the load's own placement. It now ranks by
+  the load placement's ranking until traffic is counted (`resize_counts`). The bug was already there for any
+  `POST /v1/vram` issued right after a load.
+- `device.vram_reserve_mib` default 700 -> 1,024 MiB (CLI and the wgpu `DEFAULT_VRAM_RESERVE`).
+- **Measured (Qwen4-35B UD-Q5_K_XL, the like-for-like `cfgP7` plus `vram_governor = true`, reserve 1,024, ceiling 7,168,
+  quiet desktop, one run):**
+  - Free 13,846 MiB at load gave a budget of 7,168 (the ceiling binds), and the settle held.
+  - The three 8k requests gave the baseline's exact text hashes, decode 77.5 / 78.9 / 76.4 tok/s.
+  - Free VRAM was 1,835 MiB after load and 1,642 MiB at its lowest during the requests: the reserve held, but the first
+    request's lazy allocation still takes ~200 MiB (G2).
+- **Open, found while measuring (blocks G3):** a placement reached by an in-place shrink and then a grow decodes slower
+  than a load's placement of the same size. Shrink to 4,953 MiB, then grow to 7,065: 64.0 / 62.5 / 66.8 tok/s against
+  ~77 (one run each, ranking fix in). Grow to 8,042 with ~1 GB free: 61.8-68.9. Not yet explained. The suspects are
+  partly filled segments after the shrink (more segments per layer, so more launches), and the grow's per-segment greedy
+  choosing differently from the planner's global prefix. G3's between-requests grows would pay this, so it has to be
+  understood (or the governor made to re-place with the planner) first.
+- Also open: `POST /v1/vram` does not respect the governor's ceiling (it grew to 8,042 past 7,168). It is a manual
+  override for now.
+- Evidence level: unit tests for the sizing, settle and ranking; the config and refusal tests; the real-pack runs above,
+  one each. The 2,560 MiB allowance is a round figure above the ~2.4 GB the trace shows for KV plus chunk buffers plus
+  scratch on this pack, not derived per model.
