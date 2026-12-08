@@ -36,7 +36,7 @@ fn weights(kind: GgmlType, rows: usize, cols: usize, r: &mut Lcg) -> Vec<u8> {
         }
         let d = SCALES[(r.next() % SCALES.len() as u64) as usize];
         b[..2].copy_from_slice(&d.to_le_bytes());
-        if r.next() % 8 == 0 {
+        if r.next().is_multiple_of(8) {
             match kind {
                 GgmlType::Q8_0 => b[2..].fill(0),
                 // Q4_0: code 8 is zero; Q5_0: low nibble 0 with the high bit 1 is 16 - 16 = 0

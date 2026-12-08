@@ -1,13 +1,11 @@
 # Session state (resume log)
 
-## ADR 0051 open points, second pass (in progress)
-- Goal (user, 18:3x): work autonomously through the ADR 0051 open points; parity or better. **No shutdown at the end** (that was the earlier goal).
-- Harness copied to scratchpad `$SCRATCH` (paths rewritten; `ab.sh` = frozen-profile A/B arms, `ARMS="label:bin:cfg:ENV=..,.."`). Page cache warmed with `cat` of the GGUFs. The user was playing Factorio (7.2 GB VRAM): every GPU arm waits for it to exit.
-- Baseline trace `dp_k40` (HEAD `a6a4bab6`): 1,273 launches, 11.44 ms busy a token (profiled). Join wait ~16.4 x 28 us; route_pub 40 x 12 us; Q6_K gate/up in layers 32-39 as two `q6k_wave<0>` launches (16 a token).
-- First-request TTFT cause: `pinned chunk allocation 4.00 s` in request 0 (0.01 s in request 1); prefill idle 1.06 s vs 0.18 s.
-- Done and measured (one commit, S19-R141..R147; every reply hash equal to k40's, frozen profile, alternated arms): decode k40 70.1 -> R141 72.3 -> R142+R143 72.9 -> R144 73.1 -> R145 73.0 -> R146 74.9 -> R147 +0.2..0.4 (k46/k47 ~76 in the later rounds). R142: TTFT0 5.7 -> 5.5 s; the old "pinned chunk allocation" figure included the preload's chunks (counters now reset after load). Found: a native-style grid of exactly 512 blocks runs ~2x slower (`small_grid` pads it; R147 needed it).
-- Binaries in the scratchpad: `strata_k40`..`strata_k47` (k47 = this commit).
-- Next: trace k47 (`dprofP.sh`) for the new breakdown and other kernels launched at 512-block multiples; the like-for-like `lflP.sh`; VRAM chunk-rows vs expert-cache trade; Q6_K contiguous-load down retry; then docs (ADR 0051, research note, README), gates and `scripts/ci.sh`.
+## ADR 0051 open points, second pass (close-out in progress)
+- Goal (user, 18:3x): work autonomously through the ADR 0051 open points; parity or better. **No shutdown at the end.**
+- Commits: `650b91df` R141..R147 (decode 70.1 -> ~75.5 frozen-profile), `9b434d68` R148 (grid pad on multi/pair/triple; no server change), `bc4daf99` overload declarations (Q6_K contiguous down retried, not kept). Docs: ADR 0051 last entry, research note last section, README current state, harness `cfgP7.toml` + `ab.sh`.
+- Like-for-like: cache 6,144 gap ~4.1 (74.4 vs 78.1/79.0); cache 7,168 gap ~1.6 (77.3 vs 78.4/79.4), our min free 2,990 vs the reference's 2,746 (still less of the card). No shipped default changed.
+- Close-out done: gates `gates` qc pass, v1 7/7, fresh2 23/25; `scripts/ci.sh` exit 0 (452 s). Recorded in ADR 0051. No push, no shutdown.
+- Open after: the ~1.6 decode gap (CPU-pool join at the DRAM ceiling), first request ~0.5-0.7 s over warm, prefill last 2-3%.
 
 ## ADR 0051 goal met within ~5 tok/s (gap 4.7 at `d4f0faf2`), close-out done (gates pass, CI exit 0)
 - The user's goal: parity or better on ADR 0051 within ~5 tok/s; when done, update all docs, commit everything, then `sudo shutdown -h now`. **Met on the like-for-like harness.** Reference decode 75.8 / 75.7; ours 70.4 / 72.2 / 69.9 and 71.3 / 72.3 / 70.1 (mean 71.0, gap 4.7). Prefill: settled within ~2% of the reference's best rep, the first request ~17% slower (pinned allocation, open). Numbers and conditions are in the ADR 0051 entry; the harness is `ai-docs/research/qwen4-parity-harness/` (scripts copied verbatim from the scratchpad, paths hard-coded, README says what to change).
