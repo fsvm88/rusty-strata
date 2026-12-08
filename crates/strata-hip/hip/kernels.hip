@@ -5865,6 +5865,9 @@ __global__ void k_matvec_q8k_exact_pair(int ty, const uint8_t* w1, const uint8_t
 // exact, so splitting a block's sum across lanes cannot change it), then the block's float terms and the row's ordered
 // float chain exactly as `q8k_exact_body` (the chain runs on every lane from shuffled terms, lane 0 stores). The
 // one-thread-per-block kernel read each 176-byte block serially from one lane and left most of the wave idle.
+// Every load is issued first, as whole runs (S19-R136): the block's `d`/`dmin` word, its 12 scale bytes, the lane's 32 quant
+// bytes, the block's 32 high-bit bytes and the lane's 64 activation bytes (16-byte loads where the run allows). The form with
+// 4-byte loads in the loop and `d`/`dmin` read after the shuffles ran at ~380 GB/s on cold experts, this one at ~510.
 __global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* xd_all,
                                                               const int8_t* xq_all, float* y1, float* y2, int n_in, int n_out,
                                                               RowSel sel1, RowSel sel2) {
@@ -5884,37 +5887,51 @@ __global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uin
     const int b = lane >> 2;
     const int j = lane & 3;
     const bool has_qh = ty == 13;
+    const bool live = b < nb;
+    uint32_t dm = 0;
+    uint8_t scm[12];
+    uint32_t qa[8];
+    uint32_t ha[8];
+    int ya[8];
+    int yb[8];
+    float xd_b = 0.0f;
+    if (live) {
+        const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(has_qh ? 176 : 144);
+        __builtin_memcpy(&dm, blk, 4);
+        __builtin_memcpy(scm, blk + 4, 12);
+        __builtin_memcpy(qa, (has_qh ? blk + 48 : blk + 16) + j * 32, 32);
+        if (has_qh) {
+            __builtin_memcpy(ha, blk + 16, 32);
+        }
+        const int8_t* ylo = xq + b * 256 + j * 64;
+        __builtin_memcpy(ya, ylo, 32);
+        __builtin_memcpy(yb, ylo + 32, 32);
+        xd_b = xd[b];
+    }
     int tot = 0;
     int smin = 0;
-    const uint8_t* blk = w + (size_t(r) * size_t(nb) + size_t(b)) * size_t(has_qh ? 176 : 144);
-    if (b < nb) {
+    if (live) {
         uint8_t scales[8];
         uint8_t mins[8];
-        unpack_scales_mins(blk + 4, scales, mins);
-        const uint8_t* hm = blk + 16;
-        const uint8_t* q = (has_qh ? blk + 48 : blk + 16) + j * 32;
-        const int8_t* ylo = xq + b * 256 + j * 64;
-        const int8_t* yhi = ylo + 32;
+        unpack_scales_mins(scm, scales, mins);
         int lo = 0;
         int hi = 0;
         int slo = 0;
         int shi = 0;
         #pragma unroll
         for (int w4 = 0; w4 < 8; ++w4) {
-            const uint32_t qw = uint32_t(ld32(q + 4 * w4));
+            const uint32_t qw = qa[w4];
             uint32_t lw = qw & 0x0F0F0F0Fu;
             uint32_t hw = (qw >> 4) & 0x0F0F0F0Fu;
             if (has_qh) {
-                const uint32_t hmw = uint32_t(ld32(hm + 4 * w4));
+                const uint32_t hmw = ha[w4];
                 lw |= ((hmw >> (2 * j)) & 0x01010101u) << 4;
                 hw |= ((hmw >> (2 * j + 1)) & 0x01010101u) << 4;
             }
-            const int yl = ld32(ylo + 4 * w4);
-            const int yh = ld32(yhi + 4 * w4);
-            lo = dot4s(int(lw), yl, lo);
-            hi = dot4s(int(hw), yh, hi);
-            slo = dot4s(0x01010101, yl, slo);
-            shi = dot4s(0x01010101, yh, shi);
+            lo = dot4s(int(lw), ya[w4], lo);
+            hi = dot4s(int(hw), yb[w4], hi);
+            slo = dot4s(0x01010101, ya[w4], slo);
+            shi = dot4s(0x01010101, yb[w4], shi);
         }
         tot = int(scales[2 * j]) * lo + int(scales[2 * j + 1]) * hi;
         smin = int(mins[2 * j]) * slo + int(mins[2 * j + 1]) * shi;
@@ -5925,10 +5942,9 @@ __global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uin
     smin += __shfl_xor(smin, 2, 32);
     float c0 = 0.0f;
     float c1 = 0.0f;
-    if (b < nb) {
-        const float dd = f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-        const float dmin = f16_to_f32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
-        const float xd_b = xd[b];
+    if (live) {
+        const float dd = f16_to_f32(uint16_t(dm & 0xffffu));
+        const float dmin = f16_to_f32(uint16_t(dm >> 16));
         c0 = fmul(fmul(dd, xd_b), float(tot));
         c1 = fmul(fmul(dmin, xd_b), float(smin));
     }
@@ -5942,7 +5958,6 @@ __global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uin
         y[r] = __fsub_rn(sumf, neg);
     }
 }
-
 
 // Q6_K integer lane k (the CPU's `lanes[k]` in `q6_block`): elements k and k+8 of each 16-element group, each with the
 // group's scale. Integer sums, so one thread per lane gives the same value as `q6_block`'s whole-block loop.

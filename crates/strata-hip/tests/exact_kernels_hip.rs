@@ -403,6 +403,7 @@ fn the_quantisers_refuse_a_destination_that_cannot_hold_the_output() {
 }
 
 // covers S11-R013: the routed gate/up pair launch (ADR 0051 step 3) equals the CPU engine's matvec of each token's expert.
+// covers S19-R136 (the pair kernel's up-front 16-byte loads; Q4_K and Q5_K at one to eight blocks a row)
 #[test]
 fn the_routed_pair_launch_is_the_cpu_engines_bit_for_bit() {
     use strata_hip::RowSel;

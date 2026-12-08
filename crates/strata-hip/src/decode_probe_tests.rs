@@ -211,3 +211,134 @@ fn bf16_projection(hip: &Hip, n_in: usize, n_out: usize) {
     let f = fold(&hip.download(&y, n_out * 4).expect("y"));
     eprintln!("bf16 {n_in} -> {n_out}: {us:.2} us a launch; fold {f:016x}");
 }
+
+/// [`probe_routed_expert_matvecs_time`] with cold weights, as decode reads them: 96 experts per matrix (gate and up 138 MB,
+/// down 83 MB, more than the card's 64 MB last-level cache) and each launch a different set of eight through its own expert
+/// table, so a launch finds none of its weights cached by the previous ones. The fold is of one launch on set 0.
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn probe_routed_expert_matvecs_cold_time() {
+    use crate::RowSel;
+    use std::cell::Cell;
+    use strata_gguf::GgmlType;
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let (e, f, used, sets) = (2048usize, 512usize, 8usize, 12usize);
+    let tables_of = |w: &crate::Buffer, per: usize| -> Vec<crate::Buffer> {
+        let order = [5usize, 2, 7, 0, 3, 6, 1, 4];
+        (0..sets)
+            .map(|set| {
+                let addrs: Vec<u8> = order
+                    .iter()
+                    .flat_map(|&k| (w.ptr as u64 + ((set * used + k) * per) as u64).to_le_bytes())
+                    .collect();
+                hip.buffer(&addrs).expect("table")
+            })
+            .collect()
+    };
+    let ids_host: Vec<u8> = (0..used as i32).flat_map(|v| v.to_le_bytes()).collect();
+    let ids = hip.buffer(&ids_host).expect("ids");
+    let n_exp = sets * used;
+
+    let per_gu = f * (e / 256) * GgmlType::Q5K.block_bytes();
+    let (wg, wu) = (
+        hip.buffer(&rand_bytes(51, per_gu * n_exp)).expect("gate"),
+        hip.buffer(&rand_bytes(52, per_gu * n_exp)).expect("up"),
+    );
+    let (tg, tu) = (tables_of(&wg, per_gu), tables_of(&wu, per_gu));
+    let x = f32_buffer_of(&hip, &rand_floats(53, e, 2.0)).expect("x");
+    let (xd, xq) = (
+        hip.alloc(e / 256 * 4).expect("xd"),
+        hip.alloc(e).expect("xq"),
+    );
+    hip.quantize_q8_k(&x, &xd, &xq, e).expect("q8k");
+    let (yg, yu) = (
+        f32_buffer(&hip, used * f).expect("yg"),
+        f32_buffer(&hip, used * f).expect("yu"),
+    );
+    let sel_gu: Vec<(RowSel, RowSel)> = (0..sets)
+        .map(|k| {
+            (
+                RowSel::rows(used, 0, 0, f)
+                    .with_experts(&ids, 0, 1, per_gu)
+                    .with_table(&tg[k]),
+                RowSel::rows(used, 0, 0, f)
+                    .with_experts(&ids, 0, 1, per_gu)
+                    .with_table(&tu[k]),
+            )
+        })
+        .collect();
+    let at = Cell::new(0usize);
+    let gu_set = |k: usize| {
+        hip.matvec_q8k_pair_rows(
+            GgmlType::Q5K,
+            (&wg, &wu),
+            (&xd, &xq),
+            (&yg, &yu),
+            e,
+            f,
+            (&sel_gu[k].0, &sel_gu[k].1),
+        )
+        .expect("pair");
+    };
+    let gu = || {
+        let k = at.get();
+        at.set((k + 1) % sets);
+        gu_set(k);
+    };
+    let us_gu = time_us(&hip, 2400, &gu);
+    gu_set(0);
+    hip.sync().expect("sync");
+    let f_gu = fold(&hip.download(&yg, used * f * 4).expect("yg"))
+        ^ fold(&hip.download(&yu, used * f * 4).expect("yu")).rotate_left(1);
+
+    let per_d = e * (f / 256) * GgmlType::Q6K.block_bytes();
+    let wd = hip.buffer(&rand_bytes(54, per_d * n_exp)).expect("down");
+    let td = tables_of(&wd, per_d);
+    let xa = f32_buffer_of(&hip, &rand_floats(55, used * f, 2.0)).expect("act");
+    let (ad, aq) = (
+        hip.alloc(used * f / 256 * 4).expect("ad"),
+        hip.alloc(used * f).expect("aq"),
+    );
+    hip.quantize_q8_k(&xa, &ad, &aq, used * f)
+        .expect("q8k rows");
+    let yd = f32_buffer(&hip, used * e).expect("yd");
+    let sel_d: Vec<RowSel> = (0..sets)
+        .map(|k| {
+            RowSel::rows(used, f, f / 256, e)
+                .with_experts(&ids, 0, 1, per_d)
+                .with_table(&td[k])
+        })
+        .collect();
+    let down_set = |k: usize| {
+        hip.matvec_rows(
+            GgmlType::Q6K,
+            &wd,
+            0,
+            crate::RowsAct::Q8K(&ad, &aq),
+            &yd,
+            f,
+            e,
+            &sel_d[k],
+        )
+        .expect("down");
+    };
+    let down = || {
+        let k = at.get();
+        at.set((k + 1) % sets);
+        down_set(k);
+    };
+    let us_d = time_us(&hip, 2400, &down);
+    down_set(0);
+    hip.sync().expect("sync");
+    let f_d = fold(&hip.download(&yd, used * e * 4).expect("yd"));
+    let gb = |bytes: usize, us: f64| bytes as f64 / us / 1e3;
+    eprintln!(
+        "cold routed gate/up Q5_K {used} x 2 x {f}x{e}: {us_gu:.2} us ({:.0} GB/s), fold {f_gu:016x}; down Q6_K {used} x {e}x{f}: \
+         {us_d:.2} us ({:.0} GB/s), fold {f_d:016x}",
+        gb(2 * per_gu * used, us_gu),
+        gb(per_d * used, us_d)
+    );
+}
