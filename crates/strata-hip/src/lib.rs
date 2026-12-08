@@ -6457,6 +6457,9 @@ mod mmq_tests;
 mod delta_x4_tests;
 
 #[cfg(test)]
+mod delta_regs_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

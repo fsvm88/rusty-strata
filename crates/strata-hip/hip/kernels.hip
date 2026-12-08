@@ -1420,31 +1420,9 @@ __global__ void k_gdn_delta_rows(float* state, const float* conv, int q_off, int
     }
 }
 
-// `dot_f32_order` for a row held in registers (n = 128: four full 32-blocks, no tail), the same operations in the same order.
-__device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], const float* b) {
-    float acc[4][8];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        #pragma unroll
-        for (int l = 0; l < 8; ++l) {
-            acc[j][l] = 0.0f;
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < 128; i += 32) {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                const int at = i + j * 8 + l;
-                acc[j][l] = fmaf(a[at], b[at], acc[j][l]);
-            }
-            __builtin_amdgcn_sched_barrier(0);
-        }
-        // keep the scheduler from hoisting the next chunk's shared-memory loads above this one: all 128 operands live in
-        // registers at once otherwise and the kernel spills
-        __builtin_amdgcn_sched_barrier(0);
-    }
+// The final sum of `dot_f32_order` over 128 values from its 4 x 8 partial sums (`acc[j][l]` holds the products of the elements
+// `32 i + 8 j + l`, added in order of i): the pairing of `dot_f32_order`, so a dot product split this way keeps its bits.
+__device__ __forceinline__ float dot_f32_order_reduce4x8(const float (&acc)[4][8]) {
     float r[8];
     #pragma unroll
     for (int l = 0; l < 8; ++l) {
@@ -1452,6 +1430,23 @@ __device__ __forceinline__ float dot_f32_order_regs128(const float (&a)[128], co
     }
     return fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
 }
+
+// A workgroup barrier that orders shared memory only. `__syncthreads()` is a workgroup-scope fence for every address space, which
+// in WGP mode waits for every outstanding global load and store before the barrier: it would wait out loads issued ahead of
+// their use on purpose. For a barrier that publishes shared-memory writes only.
+__device__ __forceinline__ void lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+__device__ __forceinline__ float f4_at(const float4& v, int l) {
+    return l == 0 ? v.x : (l == 1 ? v.y : (l == 2 ? v.z : v.w));
+}
+
+// Operand steps of 8 values (two 16-byte shared-memory reads) `k_gdn_delta_rows_regs` requests ahead of the step that uses them
+// (S19-R130): 4 hides the latency; 5 makes the epilogue form spill and 6 the plain one.
+constexpr int GDN_REGS_PF = 4;
 
 // The delta-rule recurrence of `k_gdn_delta_rows` for a 128-wide head with the state row of each thread kept in registers
 // across all the token rows (one global read and write of the state per call instead of per token): the arithmetic is the
@@ -1474,7 +1469,20 @@ __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off
     // the token's k and q vectors are read by all 128 threads in all three passes: stage them once in LDS (two buffers, one
     // barrier per token: a thread writes buffer r % 2 only after the barrier of token r - 1, when every thread has finished
     // token r - 2). Only the source of the operands changes, not one operation or its order.
-    __shared__ float ks[2][128], qs[2][128];
+    __shared__ __attribute__((aligned(16))) float ks[2][128], qs[2][128];
+    // A token row's loads (its k and q element, value, decay input and beta) do not depend on the state: row r + 2's are issued
+    // before row r's arithmetic and are in flight for two rows, instead of a memory latency at the head of every step of the
+    // chain (a 4,096-row chunk's conv rows are larger than the caches; one row ahead left about 14% of the time waiting).
+    struct RowIn {
+        float k, q, v, g, beta;
+    };
+    const auto load = [&](int rr) {
+        const float* c = conv + size_t(rr) * size_t(stride);
+        return RowIn{c[k_off + size_t(kh) * 128 + j], c[q_off + size_t(kh) * 128 + j], c[v_off + size_t(h) * 128 + size_t(j)],
+                     g[size_t(rr) * size_t(n_v) + h], beta[size_t(rr) * size_t(n_v) + h]};
+    };
+    RowIn in1 = rows > 0 ? load(0) : RowIn{};
+    RowIn in2 = rows > 1 ? load(1) : RowIn{};
     for (int r = 0; r < rows; ++r) {
         if constexpr (SNAP) {
             // the state before this token row, for a rewind to just after the row before it (speculative verify windows)
@@ -1484,28 +1492,84 @@ __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off
                 sp[i] = row[i];
             }
         }
-        const float* cr = conv + size_t(r) * size_t(stride);
-        const float* vv = cr + v_off;
-        ks[r & 1][j] = cr[k_off + size_t(kh) * 128 + j];
-        qs[r & 1][j] = cr[q_off + size_t(kh) * 128 + j];
-        __syncthreads();
-        const float* kk = ks[r & 1];
-        const float* qh = qs[r & 1];
-        const float decay = expf_libm(g[size_t(r) * size_t(n_v) + h]);
-        #pragma unroll
-        for (int i = 0; i < 128; ++i) {
-            row[i] = fmul(row[i], decay);
+        const float v_cur = in1.v, g_cur = in1.g, beta_cur = in1.beta;
+        ks[r & 1][j] = in1.k;
+        qs[r & 1][j] = in1.q;
+        in1 = in2;
+        if (r + 2 < rows) {
+            in2 = load(r + 2);
         }
-        const float sk = dot_f32_order_regs128(row, kk);
-        const float d = fmul(fadd(vv[size_t(h) * 128 + size_t(j)], -sk), beta[size_t(r) * size_t(n_v) + h]);
+        lds_barrier();   // ks/qs only: the loads of rows r + 1 and r + 2 stay in flight
+        const float4* k4 = reinterpret_cast<const float4*>(ks[r & 1]);
+        const float4* q4 = reinterpret_cast<const float4*>(qs[r & 1]);
+        const float decay = expf_libm(g_cur);
+        // The row's operands as 48 steps of 8 values: steps 0..15 are k for the k dot, then step 16 + 2m is k and 17 + 2m is q
+        // of columns 8m..8m+7 for the update and the q dot. Each step's two reads are issued GDN_REGS_PF steps before its
+        // arithmetic (the scheduling barrier after every step keeps the scheduler from hoisting all of them, which spills), so
+        // the shared-memory latency is hidden behind earlier steps instead of waited out 48 times a row.
+        float4 op[48][2];
+        const auto fetch = [&](int c) {
+            const float4* src = c < 16 ? k4 + 2 * c : ((((c - 16) & 1) != 0) ? q4 : k4) + 2 * ((c - 16) >> 1);
+            op[c][0] = src[0];
+            op[c][1] = src[1];
+        };
         #pragma unroll
-        for (int i = 0; i < 128; ++i) {
-            row[i] = fadd(row[i], fmul(kk[i], d));
-            if ((i & 31) == 31) {
-                __builtin_amdgcn_sched_barrier(0);
+        for (int c = 0; c < GDN_REGS_PF; ++c) {
+            fetch(c);
+        }
+        float acc[4][8];
+        #pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                acc[a][l] = 0.0f;
             }
         }
-        const float ov = dot_f32_order_regs128(row, qh);
+        // the decay and the k dot (`dot_f32_order`: element 8c + l into acc[c % 4][l], in order of c)
+        #pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            if (c + GDN_REGS_PF < 48) {
+                fetch(c + GDN_REGS_PF);
+            }
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                row[8 * c + l] = fmul(row[8 * c + l], decay);
+            }
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                acc[c & 3][l] = fmaf(row[8 * c + l], f4_at(op[c][l >> 2], l & 3), acc[c & 3][l]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        const float sk = dot_f32_order_reduce4x8(acc);
+        const float d = fmul(fadd(v_cur, -sk), beta_cur);
+        #pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                acc[a][l] = 0.0f;
+            }
+        }
+        // the update and the q dot, eight columns at a time
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                if (16 + 2 * m + e + GDN_REGS_PF < 48) {
+                    fetch(16 + 2 * m + e + GDN_REGS_PF);
+                }
+            }
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                row[8 * m + l] = fadd(row[8 * m + l], fmul(f4_at(op[16 + 2 * m][l >> 2], l & 3), d));
+            }
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                acc[m & 3][l] = fmaf(row[8 * m + l], f4_at(op[17 + 2 * m][l >> 2], l & 3), acc[m & 3][l]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        const float ov = dot_f32_order_reduce4x8(acc);
         if constexpr (!EPI) {
             out[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = ov;
         } else {
