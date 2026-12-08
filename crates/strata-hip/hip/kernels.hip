@@ -8974,6 +8974,13 @@ int strata_hip_hc_norm_rows(const float* res, const float* norm, int e, int h, f
 // `k_hc_combine_norm` with the Q8_1 row of the normalised streams as a second output (the arithmetic of
 // `native_quantize_q8_1_kernel`: warp max, xor-butterfly sum), so the matvec that reads `xn` takes the row as it is and one
 // launch is gone. `e` is a multiple of 256, so every warp of the 256-thread block is whole in every pass.
+//
+// A decode launch is `h` blocks (4), so nothing on the card hides a memory latency (S19-R132). Up to `HC_REGS` values a thread
+// (`e` <= 2,048) every load (the residual, the block output and the norm weights) is issued at the start and the values stay in
+// registers through both passes; written as loops over `src`/`dst`, each iteration waited for its own loads (a store may alias
+// the next load). The norm weights are read before the residual is written: they are a weight tensor, never the residual or
+// `xn`. A wider `e` keeps the loops. The same arithmetic in the same order either way.
+constexpr int HC_REGS = 8;
 __global__ void k_hc_combine_norm_q81(float* res_all, const float* block_all, const float* inject_all, const float* norm, int e,
                                       int h, float eps, float* xn, Q81Out* q81) {
     __shared__ double red[256];
@@ -8984,45 +8991,73 @@ __global__ void k_hc_combine_norm_q81(float* res_all, const float* block_all, co
     float* dst = xn + row + size_t(c) * size_t(e);
     const float* block_out = block_all + size_t(blockIdx.y) * size_t(e);
     const float* inject = inject_all + size_t(blockIdx.y) * size_t(h);
+    const float* nrm = norm + size_t(c) * size_t(e);
+    const int n = e / 256;
+    const bool regs = n <= HC_REGS;
+    float rv[HC_REGS] = {}, bv[HC_REGS] = {}, nv[HC_REGS] = {};
+    if (regs) {
+#pragma unroll
+        for (int k = 0; k < HC_REGS; ++k) {
+            if (k < n) {
+                rv[k] = src[t + 256 * k];
+                bv[k] = block_out[t + 256 * k];
+                nv[k] = nrm[t + 256 * k];
+            }
+        }
+    }
     const float w = fmul(sigmoid_libm(fmul(inject[c], 1.0f / float(h))), 2.0f);
     double sum = 0.0;
-    for (int i = t; i < e; i += blockDim.x) {
-        const float r = fadd(src[i], fmul(block_out[i], w));
-        src[i] = r;
-        sum += double(fmul(r, r));
+    if (regs) {
+#pragma unroll
+        for (int k = 0; k < HC_REGS; ++k) {
+            if (k < n) {
+                const float r = fadd(rv[k], fmul(bv[k], w));
+                rv[k] = r;
+                src[t + 256 * k] = r;
+                sum += double(fmul(r, r));
+            }
+        }
+    } else {
+        for (int i = t; i < e; i += 256) {
+            const float r = fadd(src[i], fmul(block_out[i], w));
+            src[i] = r;
+            sum += double(fmul(r, r));
+        }
     }
     red[t] = sum;
     __syncthreads();
-    // the same pairing as the 128..1 tree (`red[t] += red[t + sh]`): the three cross-warp levels through shared memory, the
-    // last five inside warp 0 by shuffles (lane t reads lane t + sh), so the sum is bit-identical with five barriers less
-    for (int sh = 128; sh >= 32; sh >>= 1) {
-        if (t < sh) {
-            red[t] += red[t + sh];
-        }
-        __syncthreads();
+    // The 128..1 tree (`red[t] += red[t + sh]`), every wave for itself: lane l forms level 32's value l from the eight values that
+    // reach it, with the tree's pairs, then the last five levels by an xor butterfly. An f64 add is commutative, so every lane ends
+    // with the tree's sum bit for bit, and one barrier replaces five.
+    double v = ((red[t & 31] + red[(t & 31) + 128]) + (red[(t & 31) + 64] + red[(t & 31) + 192])) +
+               ((red[(t & 31) + 32] + red[(t & 31) + 160]) + (red[(t & 31) + 96] + red[(t & 31) + 224]));
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        v += __shfl_xor(v, sh, 32);
     }
-    if (t < 32) {
-        double v = red[t];
-        for (int sh = 16; sh > 0; sh >>= 1) {
-            v += __shfl_down(v, sh, 32);
-        }
-        if (t == 0) {
-            red[0] = v;
-        }
-    }
-    __syncthreads();
-    const float mean = float(red[0] / double(e));
+    const float mean = float(v / double(e));
     const float s = 1.0f / sqrtf(fadd(mean, eps));
     const int lane = t & 31;
-    for (int i = t; i < e; i += blockDim.x) {
-        const float v = fmul(fmul(src[i], s), norm[size_t(c) * size_t(e) + size_t(i)]);
-        dst[i] = v;
+    const auto out = [&](int i, float r, float nw) {
+        const float y = fmul(fmul(r, s), nw);
+        dst[i] = y;
         const size_t g = (row + size_t(c) * size_t(e)) + size_t(i);
-        const float amax = q3_wmax(fabsf(v));
-        const float vsum = q3_wsum(v);
+        const float amax = q3_wmax(fabsf(y));
+        const float vsum = q3_wsum(y);
         const float d = strata::kernels::q8_1_finite(amax / 127.0f);
-        q81[g / 32].qs[g % 32] = strata::kernels::q8_1_quant(v, d, amax);
+        q81[g / 32].qs[g % 32] = strata::kernels::q8_1_quant(y, d, amax);
         if (lane == 0) q81[g / 32].ds = strata::kernels::q8_1_ds(d, vsum);
+    };
+    if (regs) {
+#pragma unroll
+        for (int k = 0; k < HC_REGS; ++k) {
+            if (k < n) {
+                out(t + 256 * k, rv[k], nv[k]);
+            }
+        }
+    } else {
+        for (int i = t; i < e; i += 256) {
+            out(i, src[i], nrm[i]);
+        }
     }
 }
 
