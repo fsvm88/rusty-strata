@@ -66,7 +66,7 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
-    // covers: S19-R149
+    // covers S19-R149
     #[test]
     fn the_budget_is_free_minus_reserve_minus_fixed() {
         assert_eq!(
@@ -75,7 +75,7 @@ mod tests {
         );
     }
 
-    // covers: S19-R149
+    // covers S19-R149
     #[test]
     fn the_ceiling_and_the_experts_total_cap_the_budget() {
         let b = |ceiling, total| {
@@ -86,7 +86,7 @@ mod tests {
         assert_eq!(b(Some(9_000 * MIB), 20_000 * MIB), 7_976 * MIB);
     }
 
-    // covers: S19-R149
+    // covers S19-R149
     #[test]
     fn the_budget_saturates_at_zero() {
         assert_eq!(
@@ -99,7 +99,7 @@ mod tests {
         );
     }
 
-    // covers: S19-R150
+    // covers S19-R150
     #[test]
     fn below_the_reserve_the_settle_shrinks_by_the_shortfall() {
         assert_eq!(
@@ -108,7 +108,7 @@ mod tests {
         );
     }
 
-    // covers: S19-R150
+    // covers S19-R150
     #[test]
     fn above_the_reserve_the_settle_grows_within_the_ceiling() {
         let total = 20_000 * MIB;
@@ -134,7 +134,7 @@ mod tests {
         );
     }
 
-    // covers: S19-R150
+    // covers S19-R150
     #[test]
     fn a_grow_below_the_minimum_holds() {
         assert_eq!(

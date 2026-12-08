@@ -2824,7 +2824,7 @@ mod tests {
     }
 
     // covers S08-R013 (a cold-start base carries no routing, so learned counts place alone)
-    // covers ADR 0056 G1 (S19-R150): a resize right after a load ranks by the load's placement
+    // covers S19-R150 (ADR 0056 G1: a resize right after a load ranks by the load placement)
     #[test]
     fn ranking_scores_put_the_hottest_first_and_leave_unranked_experts_at_zero() {
         let p = strata_engine::expert_plan::Profile {
@@ -2836,7 +2836,7 @@ mod tests {
         assert_eq!(ranking_scores(&p), vec![2, 0, 0, 1, 0, 3]);
     }
 
-    // covers ADR 0056 G1 (S19-R150)
+    // covers S19-R150
     #[test]
     fn resize_counts_fall_back_to_the_placement_ranking_until_traffic_is_counted() {
         let profile = strata_engine::expert_plan::Profile {
