@@ -323,24 +323,43 @@ fn the_ple_row_streamer_keeps_the_embeddings_identical() {
         },
     )
     .unwrap();
+    // the server's default: streamed, no row cache (every row a read, the token's rows read in parallel)
+    let uncached = Qwen4Exp::load_with(
+        &set,
+        PleStream {
+            enabled: true,
+            cache_mib: 0,
+        },
+    )
+    .unwrap();
     assert!(plain.hp.ple.is_some());
     assert!(plain.ple_cache_stats().is_none());
     let mut plain_state = plain.new_state();
     let mut streamed_state = streamed.new_state();
+    let mut uncached_state = uncached.new_state();
     let mut rows = 0u64;
     for &t in &PROMPT {
         let a = plain.ple_embedding_for(&plain_state, t).unwrap();
         let b = streamed.ple_embedding_for(&streamed_state, t).unwrap();
+        let c = uncached.ple_embedding_for(&uncached_state, t).unwrap();
         assert_eq!(bits(&a), bits(&b), "token {t}");
+        assert_eq!(bits(&a), bits(&c), "token {t}, no row cache");
         rows += 4; // `heads_per_ngram = 2` for both n = 2 and n = 3
         plain.advance(&mut plain_state, t);
         streamed.advance(&mut streamed_state, t);
+        uncached.advance(&mut uncached_state, t);
     }
     let (hits, misses) = streamed.ple_cache_stats().unwrap();
     assert_eq!(hits + misses, rows);
     assert!(misses > 0, "the first row of every token is a miss");
+    assert_eq!(
+        uncached.ple_cache_stats(),
+        Some((0, rows)),
+        "every row read"
+    );
     drop(plain);
     drop(streamed);
+    drop(uncached);
     drop(set);
     std::fs::remove_file(path).unwrap();
 }

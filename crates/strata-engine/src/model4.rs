@@ -1772,7 +1772,8 @@ impl<'a> Qwen4Exp<'a> {
             cut = cut || raw < 0 || raw == p.eos;
             ctx.push(if cut { p.eos } else { raw });
         }
-        let mut emb = vec![0f32; p.n_heads() * p.row_dim];
+        // the table row of every head, in head order
+        let mut rows = Vec::with_capacity(p.n_heads());
         for n in 2..=p.ngram {
             let mut mixed = (ctx[0] as u64).wrapping_mul(p.multipliers[0]);
             for (c, m) in ctx.iter().zip(&p.multipliers).take(n).skip(1) {
@@ -1780,8 +1781,22 @@ impl<'a> Qwen4Exp<'a> {
             }
             for g in 0..p.heads_per_ngram {
                 let head = (n - 2) * p.heads_per_ngram + g;
-                let row = (mixed % p.vocab_sizes[head] + p.offsets[head]) as usize;
-                table.row_into(row, &mut emb[head * p.row_dim..(head + 1) * p.row_dim]);
+                rows.push((mixed % p.vocab_sizes[head] + p.offsets[head]) as usize);
+            }
+        }
+        let mut emb = vec![0f32; rows.len() * p.row_dim];
+        if table.stream {
+            // A streamed row is a read from storage (its pages are dropped after each read, readahead off): one after
+            // another the token's rows cost one storage latency each, with a one-token decode's device idle behind them
+            // (Q1 in `ai-docs/research/qwen4exp-ssd-queue.md`; measured in `qwen4-35b-a3b.md`). Issued
+            // together they cost about one. Each row lands in its own head's slice: the same bytes.
+            use rayon::prelude::*;
+            emb.par_chunks_mut(p.row_dim)
+                .zip(rows.par_iter())
+                .for_each(|(out, &r)| table.row_into(r, out));
+        } else {
+            for (out, &r) in emb.chunks_mut(p.row_dim).zip(&rows) {
+                table.row_into(r, out);
             }
         }
         Some(emb)
