@@ -1959,11 +1959,62 @@ __device__ float v_phase_int8_tiled(const unsigned char* vb, const float* vscale
     for (int l = 0; l < 8; ++l) {
         acc[l] = 0.0f;
     }
+    // Tile n + 1's loads (its rows, the rows' scales and weights) are issued right after tile n is stored and stay in flight
+    // through tile n's arithmetic: the barrier that publishes a stored tile orders shared memory only (`__syncthreads()` would
+    // wait for them). A one-row launch has one block a head, so nothing else on the card hid that latency, once a tile.
+    // The caller's last barrier is a full one, so the normalised weights `sc` are visible to every load here. 1,024 threads:
+    // two 16-byte pieces a thread cover a tile (V_TILE * 256 / 16 = 2,048).
+    static_assert(V_TILE * 256 / 16 <= 2 * 1024, "two pieces a thread");
+    using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
+    struct TileIn {
+        u32x4 v0, v1;
+        float sv, w;
+    };
+    const int per = hd / 16;
+    const auto tile_load = [&](int b) {
+        const int cnt = min(V_TILE, np - b);
+        const auto piece = [&](int idx) {
+            const int c = idx / per;
+            const int qd = idx - c * per;
+            const size_t row = size_t(tcell[b + c]) * size_t(nkv) + size_t(kvh);
+            return *reinterpret_cast<const u32x4*>(vb + row * size_t(hd) + size_t(qd) * 16);
+        };
+        TileIn in;
+        in.v0 = t < cnt * per ? piece(t) : u32x4{0u, 0u, 0u, 0u};
+        in.v1 = t + 1024 < cnt * per ? piece(t + 1024) : u32x4{0u, 0u, 0u, 0u};
+        in.sv = t < cnt ? vscale[size_t(tcell[b + t]) * size_t(nkv) + size_t(kvh)] : 0.0f;
+        in.w = t < cnt ? sc[b + t] : 0.0f;
+        return in;
+    };
+    const auto tile_store = [&](int b, const TileIn& in) {
+        const int cnt = min(V_TILE, np - b);
+        if (t < cnt * per) {
+            const int c = t / per;
+            *reinterpret_cast<u32x4*>(tile + size_t(c) * size_t(hd) + size_t(t - c * per) * 16) = in.v0;
+        }
+        if (t + 1024 < cnt * per) {
+            const int c = (t + 1024) / per;
+            *reinterpret_cast<u32x4*>(tile + size_t(c) * size_t(hd) + size_t(t + 1024 - c * per) * 16) = in.v1;
+        }
+        if (t < cnt) {
+            tscale[t] = in.sv;
+            tsc[t] = in.w;
+        }
+    };
+    TileIn next{};
+    if (np > 0) {
+        next = tile_load(0);
+    }
     for (int base = 0; base < np; base += V_TILE) {
         const int cnt = min(V_TILE, np - base);
-        __syncthreads();
-        stage_tile(vb, vscale, tcell, base, cnt, kvh, nkv, hd, hd, tile, tscale, sc, tsc);
-        __syncthreads();
+        if (base > 0) {
+            lds_barrier();   // every thread is done reading the previous tile
+        }
+        tile_store(base, next);
+        if (base + V_TILE < np) {
+            next = tile_load(base + V_TILE);
+        }
+        lds_barrier();
         if (d < hd) {
             for (int i = 0; i < cnt; i += 32) {
                 float a[8], w[8];
@@ -2035,7 +2086,8 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     float* out = out_all + size_t(blockIdx.y) * size_t(n_head) * size_t(hd);
     float* sc = scores + (size_t(blockIdx.y) * size_t(n_head) + size_t(h)) * size_t(score_stride);
     __shared__ float red[1024];
-    __shared__ float gsum[K_ATTN_GROUPS];
+    // the group sums already widened to f64 (exact) by the threads that formed them, so the serial sum below runs only its adds
+    __shared__ double gsum[K_ATTN_GROUPS];
     __shared__ float inv_sum;
     const float scale = 1.0f / sqrtf(float(hd));
 
@@ -2116,7 +2168,7 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
             x[j] = expf_ggml(fadd(x[j], -mx));
         }
         if (k < K_ATTN_GROUPS) {
-            gsum[k] = softmax_group8(x);
+            gsum[k] = double(softmax_group8(x));
         }
     }
     for (int i = 8 * ng + t; i < n_pos; i += nt) {
@@ -2124,12 +2176,17 @@ __global__ void k_attention(const float* q_all, const float* kc, const float* vc
     }
     __syncthreads();
 
-    // 4. the CPU's sum: group sums in cell order, then the tail in cell order, in f64; the reciprocal as f32
+    // 4. the CPU's sum: group sums in cell order, then the tail in cell order, in f64; the reciprocal as f32. The serial chain
+    // is only the f64 adds: FP64 runs at a small fraction of the f32 rate here, and the widenings (exact) and the per-group
+    // branch used to sit inside it (~44 us of a 2,051-cell decode launch). Same values added in the same order.
     if (t == 0) {
         double sum = 0.0;
-        for (int k = 0; k < ng; ++k) {
-            const float g = k < K_ATTN_GROUPS ? gsum[k] : softmax_group8(sc + 8 * k);
-            sum += double(g);
+        const int kept = min(ng, K_ATTN_GROUPS);
+        for (int k = 0; k < kept; ++k) {
+            sum += gsum[k];
+        }
+        for (int k = kept; k < ng; ++k) {
+            sum += double(softmax_group8(sc + 8 * k));
         }
         for (int i = 8 * ng; i < n_pos; ++i) {
             sum += double(sc[i]);
@@ -2218,7 +2275,6 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
     // head h0 + hh keeps its scores at sc0 + hh * score_stride (the layout `k_attention` uses)
     float* sc0 = scores + (size_t(blockIdx.y) * size_t(n_head) + size_t(h0)) * size_t(score_stride);
     __shared__ float red[1024];
-    __shared__ float gsum[HPB][TCELL_MAX / 8];
     __shared__ float inv_sum[HPB];
     __shared__ __attribute__((aligned(16))) unsigned char vtile[V_TILE * 256];
     __shared__ float vts[V_TILE];
@@ -2349,7 +2405,12 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
         }
     }
 
-    // 3. exponentials: each full 8-cell group of a head on one thread (expf_ggml), then the tail cells (libm expf)
+    // 3. exponentials: each full 8-cell group of a head on one thread (expf_ggml), then the tail cells (libm expf). The group
+    // sums are kept already widened to f64 (exact), so each head's serial sum below runs only its adds (FP64 is a small
+    // fraction of the f32 rate here and the widenings sat inside that chain); they live in the V tile, idle from the score
+    // phase's last barrier (its staged queries) to the V phase's first.
+    static_assert(HPB * (TCELL_MAX / 8) * sizeof(double) <= V_TILE * 256, "the group sums fit the V tile");
+    double(*gsum)[TCELL_MAX / 8] = reinterpret_cast<double(*)[TCELL_MAX / 8]>(vtile);
     const int ng = n_pos / 8;
     for (int w = t; w < ng * HPB; w += 1024) {
         const int k = w / HPB;
@@ -2359,7 +2420,7 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
         for (int j = 0; j < 8; ++j) {
             x[j] = expf_ggml(fadd(x[j], -mx));
         }
-        gsum[hh][k] = softmax_group8(x);
+        gsum[hh][k] = double(softmax_group8(x));
     }
     const int nt8 = n_pos - 8 * ng;
     for (int w = t; w < nt8 * HPB; w += 1024) {
@@ -2375,7 +2436,7 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
         const float* sc = sc0 + size_t(t) * size_t(score_stride);
         double sum = 0.0;
         for (int k = 0; k < ng; ++k) {
-            sum += double(gsum[t][k]);
+            sum += gsum[t][k];
         }
         for (int i = 8 * ng; i < n_pos; ++i) {
             sum += double(sc[i]);

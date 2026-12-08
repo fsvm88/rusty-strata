@@ -42,6 +42,7 @@ fn bytes_of(c: &[i32]) -> Vec<u8> {
 }
 
 // covers S19-R120
+// covers S19-R131 (the grouped and one-head softmax sums and the pipelined one-head V phase keep every bit)
 #[test]
 fn grouped_head_row_attention_equals_the_one_query_launches() {
     let Some(hip) = hip_or_skip() else { return };
@@ -173,11 +174,22 @@ fn grouped_head_row_attention_equals_the_one_query_launches() {
 #[test]
 #[ignore = "timing probe"]
 fn probe_cell_row_attention_time() {
+    probe_cell_rows(512, 20);
+}
+
+/// Timing probe, not a check: the one-row launch decode makes at the same shape (one head a block, `k_attention`), averaged
+/// over 500 launches.
+#[test]
+#[ignore = "timing probe"]
+fn probe_decode_cell_attention_time() {
+    probe_cell_rows(1, 500);
+}
+
+fn probe_cell_rows(rows: usize, reps: u32) {
     let Some(hip) = hip_or_skip() else { return };
     hip.set_kv_format(2, 2);
     let mut rng = Rng(0x005e_ed0f_7148);
-    let (n_head, nkv, hd, total, width, rows) =
-        (16usize, 2usize, 256usize, 7148usize, 2051usize, 512usize);
+    let (n_head, nkv, hd, total, width) = (16usize, 2usize, 256usize, 7148usize, 2051usize);
     let kc = hip
         .kv_cache_buffer(total, nkv, hd, KvSide::Keys)
         .expect("k cache");
@@ -211,14 +223,18 @@ fn probe_cell_row_attention_time() {
         )
         .expect("cell rows");
     };
-    launch();
-    hip.sync().expect("sync");
+    // a second of launches first, so the clocks have ramped up before the timed ones
+    let warm = std::time::Instant::now();
+    while warm.elapsed().as_secs_f64() < 1.0 {
+        launch();
+        hip.sync().expect("sync");
+    }
     let t0 = std::time::Instant::now();
-    for _ in 0..20 {
+    for _ in 0..reps {
         launch();
     }
     hip.sync().expect("sync");
-    let ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+    let ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(reps);
     let o = hip.download_f32(&out, rows * w).expect("out");
     let h = o
         .iter()
