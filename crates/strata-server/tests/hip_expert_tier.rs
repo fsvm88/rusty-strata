@@ -68,6 +68,7 @@ fn counting(path: &std::path::Path) -> HipTier {
         profile: None,
         profile_save: Some(path.to_path_buf()),
         profile_save_every: None,
+        cold_start: false,
     }
 }
 
@@ -229,6 +230,7 @@ fn the_periodic_save_is_written_while_loaded_once_the_interval_has_passed() {
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_millis(1)),
+            cold_start: false,
         },
     );
     std::thread::sleep(Duration::from_millis(20));
@@ -259,6 +261,7 @@ fn a_periodic_save_that_is_not_due_waits_for_the_unload() {
             profile: None,
             profile_save: Some(prof.clone()),
             profile_save_every: Some(Duration::from_secs(3600)),
+            cold_start: false,
         },
     );
     let _ = gen_stats(&engine, &request_default(vec![5, 17, 3, 90], 6));
@@ -398,6 +401,7 @@ fn the_tier_keys_without_their_prerequisites_are_refused_at_open() {
             profile: None,
             profile_save: None,
             profile_save_every: Some(Duration::from_secs(60)),
+            cold_start: false,
         },
     ) {
         Err(HipLoadError::Unsupported(m)) => {
@@ -444,6 +448,7 @@ fn a_profile_places_the_experts_and_the_text_is_the_same() {
             profile: Some(Arc::new(profile)),
             profile_save: None,
             profile_save_every: None,
+            cold_start: false,
         },
     )
     .expect("open with a profile");
@@ -498,6 +503,7 @@ fn adaptive(
             profile: None,
             profile_save: save,
             profile_save_every: None,
+            cold_start: false,
             adapt_every: Some(every),
             adapt_max_swaps: max,
             fast: false,
@@ -856,6 +862,7 @@ fn the_adaptive_keys_refusals_and_the_ignored_bound() {
             profile: None,
             profile_save: None,
             profile_save_every: None,
+            cold_start: false,
             adapt_every: Some(8),
             adapt_max_swaps: None,
             fast: false,
@@ -886,6 +893,7 @@ fn the_adaptive_keys_refusals_and_the_ignored_bound() {
             profile: None,
             profile_save: None,
             profile_save_every: None,
+            cold_start: false,
             adapt_every: None,
             adapt_max_swaps: Some(3),
             fast: false,
@@ -911,6 +919,7 @@ fn the_adaptive_keys_refusals_and_the_ignored_bound() {
             profile: None,
             profile_save: None,
             profile_save_every: None,
+            cold_start: false,
             adapt_every: Some(8),
             adapt_max_swaps: None,
             fast: false,

@@ -1301,6 +1301,10 @@ pub struct HipTier {
     /// `device.expert_adapt_max_swaps`: swaps per layer and pass; `None` is [`DEFAULT_EXPERT_ADAPT_MAX_SWAPS`]. Ignored
     /// without `adapt_every`, as the wgpu engine ignores it.
     pub adapt_max_swaps: Option<usize>,
+    /// Whether `profile` is the cold-start ranking `open` made for the adaptive tier (no `device.expert_profile`). It
+    /// carries no routing, so a load with learned counts places by the counts alone instead of blending over it (S08-R013,
+    ///). Set by `open`; `false` in a configuration.
+    pub cold_start: bool,
 }
 
 impl HipTier {
@@ -1543,6 +1547,7 @@ impl HipEngine {
         if tier.adapt_every.is_some() && tier.profile.is_none() {
             // a cold start: every expert ranked expert by expert, so every layer starts with about the same number of slots
             tier.profile = Some(Arc::new(cold_start_profile(&set)?));
+            tier.cold_start = true;
         }
         let routes = seeded_routes(&tier, &set);
         let placement = placement_profile(&tier, &routes);
@@ -2478,7 +2483,9 @@ fn seeded_routes(tier: &HipTier, set: &GgufSet) -> RouteTotals {
 }
 
 /// The ranking a load places by: once counts are learned (this process's, which carry across an idle unload, or a
-/// saved run's), their never-decayed totals blended over the configured profile; otherwise the configured profile.
+/// saved run's), their never-decayed totals blended over the configured profile, or alone over a cold-start ranking
+/// (which holds no routing: blending over it gave the low-numbered experts of every layer half the top shares);
+/// otherwise the configured or cold-start profile.
 fn placement_profile(
     tier: &HipTier,
     routes: &RouteTotals,
@@ -2491,7 +2498,12 @@ fn placement_profile(
     if routes.lifetime.len() != dims || routes.lifetime.iter().all(|&c| c == 0) {
         return Some(Arc::clone(base));
     }
-    Some(Arc::new(base.blend(&routes.lifetime, LEARNED_BLEND_WEIGHT)))
+    let weight = if tier.cold_start {
+        0.0
+    } else {
+        LEARNED_BLEND_WEIGHT
+    };
+    Some(Arc::new(base.blend(&routes.lifetime, weight)))
 }
 
 /// The cold-start profile of the adaptive tier (ADR 0021 stage 4): every expert of every layer, ranked expert by expert
@@ -2567,6 +2579,70 @@ fn slot_fail(e: strata_hip::HipError) -> SlotFail {
 mod tests {
     use super::*;
     use strata_gguf::writer::write_gguf;
+
+    /// The cold-start ranking of `layers x experts`: expert 0 of every layer, then expert 1, ...
+    fn cold_ranking(layers: u16, experts: u16) -> strata_engine::expert_plan::Profile {
+        strata_engine::expert_plan::Profile {
+            n_layers: u32::from(layers),
+            n_expert: u32::from(experts),
+            slots: 0,
+            ranked: (0..experts)
+                .flat_map(|e| (0..layers).map(move |l| (l, e)))
+                .collect(),
+        }
+    }
+
+    // covers S08-R013 (a cold-start base carries no routing, so learned counts place alone)
+    #[test]
+    fn a_cold_start_base_places_by_the_learned_counts_alone() {
+        let (layers, experts) = (2u16, 4u16);
+        // layer 0 routes to expert 3 and a little to 2, layer 1 to expert 1; experts 0 are never routed
+        let mut lifetime = vec![0u64; 8];
+        lifetime[3] = 900;
+        lifetime[2] = 100;
+        lifetime[4 + 1] = 700;
+        let routes = RouteTotals {
+            n_layers: 2,
+            n_expert: 4,
+            slots: 0,
+            counts: Vec::new(),
+            lifetime: lifetime.clone(),
+        };
+        let cold = HipTier {
+            profile: Some(Arc::new(cold_ranking(layers, experts))),
+            cold_start: true,
+            adapt_every: Some(32),
+            ..HipTier::default()
+        };
+        let placed = placement_profile(&cold, &routes).expect("a placement");
+        // the counted experts by their counts, then the uncounted ones in the cold-start order
+        assert_eq!(
+            placed.ranked,
+            vec![
+                (0, 3),
+                (1, 1),
+                (0, 2),
+                (0, 0),
+                (1, 0),
+                (0, 1),
+                (1, 2),
+                (1, 3)
+            ]
+        );
+        // a configured profile keeps the blend: its first experts get a prior, so here the never-routed (0, 0) and (1, 0)
+        // rank above the routed (0, 2), which is what the cold-start base must not do
+        let configured = HipTier {
+            cold_start: false,
+            ..cold
+        };
+        let blended = placement_profile(&configured, &routes).expect("a placement");
+        let want = cold_ranking(layers, experts).blend(&lifetime, LEARNED_BLEND_WEIGHT);
+        assert_eq!(blended.ranked, want.ranked);
+        assert_eq!(
+            &blended.ranked[..5],
+            &[(0, 3), (1, 1), (0, 0), (1, 0), (0, 2)]
+        );
+    }
 
     /// A profile is one (layer, expert) cell; 65535 x 65535 used to allocate ~17 GB.
     #[test]

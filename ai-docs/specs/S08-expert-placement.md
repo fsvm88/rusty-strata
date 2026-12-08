@@ -70,6 +70,14 @@ file, and the cost of a save. A process killed between saves loses what was coun
   `device.expert_profile` on the pack's file and save elsewhere. `STRATA_EXPERT_LEARNED_PLACEMENT=0` restores the
   profile-only placement. Supersedes "a reload replans from the initial ranking" (ADR 0021). See
   `research/upstream-speed-gap.md`.*
+  * (ADR 0051): without `device.expert_profile` the base is the cold-start ranking (expert 0 of every layer,
+  then expert 1, ...), which carries no routing; the 0.5 blend gave the low-numbered experts of every layer half of the
+  top learned shares whatever their counts, so the first adaptive pass after a start moved ~700 of ~2,650 device
+  experts (Qwen4-35B-A3B UD-Q5_K_XL, `expert_profile_save` set, no `expert_profile`) and the first request ran on the
+  half-arbitrary placement. A load with learned counts over a cold-start base now places by the counts alone (blend
+  weight 0: the cold-start ranking only orders the uncounted experts); a configured `device.expert_profile` keeps the
+  0.5 blend. Test `hip.rs` `a_cold_start_base_places_by_the_learned_counts_alone` (unit, no device). Real-file effect:
+  `research/qwen4-35b-a3b.md`.*
 - **S08-R014 CPU expert compute** must handle all quant types in S01 (IQ2_S, IQ2_XXS, IQ1_M, Q2_0 experts) and run multi-threaded with a bounded pool; token-batch grouping (several tokens routed to the same expert read it once) is an optimisation (implemented, S09-R005).
   *Note (not implemented as a pool):* the CPU path dequantises or dot-products all 17 S01 types (`strata-gguf` dequant table; `quant_types.rs` checks geometry and zero-block products only, not numerics per type). Expert matrices use the global rayon pool row-wise (`linear.rs`), not a bounded expert pool. Token grouping exists in `moe_forward_batch`. Non-zero per-type numerics for experts are untested here.
   * the CPU dot kernels were rewritten (`research/cpu-kernels.md`: one cold IQ3_S-pack expert on 16 threads
