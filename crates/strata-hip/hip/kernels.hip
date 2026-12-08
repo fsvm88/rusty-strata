@@ -1444,6 +1444,11 @@ __device__ __forceinline__ float f4_at(const float4& v, int l) {
     return l == 0 ? v.x : (l == 1 ? v.y : (l == 2 ? v.z : v.w));
 }
 
+struct Q81Out;
+// Element `i` (value `v`) of a Q8_1 row, written by the 32 lanes of a whole reconverged wave that hold one block (S19-R143); defined
+// after `Q81Out` and the DPP reductions, and equal to `native_quantize_q8_1_kernel` on the same floats bit for bit.
+extern "C" __device__ void q81_store_wave(Q81Out* q81, size_t i, float v);  // defined inside the extern "C" block
+
 // Operand steps of 8 values (two 16-byte shared-memory reads) `k_gdn_delta_rows_regs` requests ahead of the step that uses them
 // (S19-R130): 4 hides the latency; 5 makes the epilogue form spill and 6 the plain one.
 constexpr int GDN_REGS_PF = 4;
@@ -1456,7 +1461,8 @@ template<bool SNAP, bool EPI>
 __launch_bounds__(128, 1)
 __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off, int k_off, int v_off, int stride,
                                       const float* g, const float* beta, float* out, int n_v, int n_k, int rows,
-                                      const float* z, const float* normw, float eps, int sigmoid_gate, float* out2, float* snap) {
+                                      const float* z, const float* normw, float eps, int sigmoid_gate, float* out2, float* snap,
+                                      Q81Out* q81) {
     const int h = blockIdx.x;
     const int j = threadIdx.x;  // 128 threads, one state row each
     float* srow = state + size_t(h) * 128 * 128 + size_t(j) * 128;
@@ -1589,7 +1595,14 @@ __global__ void k_gdn_delta_rows_regs(float* state, const float* conv, int q_off
             const float nv_ = fmul(fmul(ov, sc), normw[j]);
             const float zz = z[h * 128 + j];
             const float gate = sigmoid_gate != 0 ? sigmoid_libm(zz) : silu_libm(zz);
-            out2[(size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j)] = fmul(nv_, gate);
+            const float o = fmul(nv_, gate);
+            const size_t oi = (size_t(r) * size_t(n_v) + size_t(h)) * 128 + size_t(j);
+            out2[oi] = o;
+            if (q81 != nullptr) {
+                // the out projection's Q8_1 row (S19-R143): every lane is here (after the reduction's barriers), and lanes
+                // 32w .. 32w + 31 of the block hold one whole 32-block of the row
+                q81_store_wave(q81, oi, o);
+            }
         }
     }
     #pragma unroll
@@ -5868,6 +5881,16 @@ __global__ void k_matvec_q8k_exact_pair(int ty, const uint8_t* w1, const uint8_t
 // Every load is issued first, as whole runs (S19-R136): the block's `d`/`dmin` word, its 12 scale bytes, the lane's 32 quant
 // bytes, the block's 32 high-bit bytes and the lane's 64 activation bytes (16-byte loads where the run allows). The form with
 // 4-byte loads in the loop and `d`/`dmin` read after the shuffles ran at ~380 GB/s on cold experts, this one at ~510.
+// `x[lane ^ M]` by DPP / permlane moves (defined with the other wave32 helpers below, S19-R140)
+template <int M>
+__device__ int wave32_xor_lane(int x);
+
+// Lane `l`'s float, read into a scalar register (`v_readlane_b32`): every lane gets the same value, with no `ds_bpermute`
+// (S19-R145). `l` must be wave-uniform.
+__device__ __forceinline__ float wave32_lane_value(float x, int l) {
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), l));
+}
+
 __global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* xd_all,
                                                               const int8_t* xq_all, float* y1, float* y2, int n_in, int n_out,
                                                               RowSel sel1, RowSel sel2) {
@@ -5936,10 +5959,12 @@ __global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uin
         tot = int(scales[2 * j]) * lo + int(scales[2 * j + 1]) * hi;
         smin = int(mins[2 * j]) * slo + int(mins[2 * j + 1]) * shi;
     }
-    tot += __shfl_xor(tot, 1, 32);
-    tot += __shfl_xor(tot, 2, 32);
-    smin += __shfl_xor(smin, 1, 32);
-    smin += __shfl_xor(smin, 2, 32);
+    // S19-R145: the same pairs as `__shfl_xor` (exact integer sums) and the same float chain over the blocks' lane-0 values,
+    // through DPP and scalar lane reads instead of `ds_bpermute`; every lane of the wave is here (a wave past `n_out` returned)
+    tot += wave32_xor_lane<1>(tot);
+    tot += wave32_xor_lane<2>(tot);
+    smin += wave32_xor_lane<1>(smin);
+    smin += wave32_xor_lane<2>(smin);
     float c0 = 0.0f;
     float c1 = 0.0f;
     if (live) {
@@ -5951,8 +5976,8 @@ __global__ void __launch_bounds__(128) k_matvec_q8k_kfast_pair(int ty, const uin
     float sumf = 0.0f;
     float neg = 0.0f;
     for (int bb = 0; bb < nb; ++bb) {
-        sumf = fadd(sumf, __shfl(c0, 4 * bb, 32));
-        neg = fadd(neg, __shfl(c1, 4 * bb, 32));
+        sumf = fadd(sumf, wave32_lane_value(c0, 4 * bb));
+        neg = fadd(neg, wave32_lane_value(c1, 4 * bb));
     }
     if (lane == 0) {
         y[r] = __fsub_rn(sumf, neg);
@@ -6041,8 +6066,8 @@ __global__ void k_matvec_q6k_lanes(const uint8_t* w_all, const float* xd_all, co
 // loop is unrolled, so every block's loads can be in flight together instead of one block's after the previous block's
 // arithmetic. The same operations in the same order.
 template <int NB>
-__global__ void __launch_bounds__(128) k_matvec_q6k_wave(const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
-                                                        float* y_all, int n_in, int n_out, RowSel sel) {
+__device__ __forceinline__ void q6k_wave_row(const uint8_t* w_all, const float* xd_all, const int8_t* xq_all, float* y_all, int n_in,
+                                             int n_out, const RowSel& sel) {
     const uint8_t* w = sel_weights(w_all, sel);
     const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
     const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
@@ -6084,17 +6109,38 @@ __global__ void __launch_bounds__(128) k_matvec_q6k_wave(const uint8_t* w_all, c
                 part += scale * int(y8[j * 16 + l]) * a;
             }
         }
-        part += __shfl_xor(part, 8, 32);
-        part += __shfl_xor(part, 16, 32);
+        // S19-R145: DPP / permlane partners instead of `ds_bpermute` (exact integer sums); a wave past `n_out` returned whole
+        part += wave32_xor_lane<8>(part);
+        part += wave32_xor_lane<16>(part);
         const float dd = f16_to_f32(uint16_t(blk[208]) | (uint16_t(blk[209]) << 8));
         sum_k = fadd(sum_k, fmul(fmul(dd, xd[b]), float(part)));
     }
     float sumf = 0.0f;
     for (int l = 0; l < 8; ++l) {
-        sumf = fadd(sumf, __shfl(sum_k, l, 32));
+        sumf = fadd(sumf, wave32_lane_value(sum_k, l));
     }
     if (lane == 0) {
         y[r] = sumf;
+    }
+}
+
+template <int NB>
+__global__ void __launch_bounds__(128) k_matvec_q6k_wave(const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
+                                                        float* y_all, int n_in, int n_out, RowSel sel) {
+    q6k_wave_row<NB>(w_all, xd_all, xq_all, y_all, n_in, n_out, sel);
+}
+
+// The routed gate (`blockIdx.z == 0`) and up (`1`) of one layer on the same Q8_K row and expert slots in one launch
+// (S19-R144): each matrix's rows run `k_matvec_q6k_wave`'s row body unchanged, so each output equals the single launch bit for
+// bit.
+template <int NB>
+__global__ void __launch_bounds__(128) k_matvec_q6k_wave_pair(const uint8_t* w1, const uint8_t* w2, const float* xd,
+                                                             const int8_t* xq, float* y1, float* y2, int n_in, int n_out,
+                                                             RowSel sel1, RowSel sel2) {
+    if (blockIdx.z == 0) {
+        q6k_wave_row<NB>(w1, xd, xq, y1, n_in, n_out, sel1);
+    } else {
+        q6k_wave_row<NB>(w2, xd, xq, y2, n_in, n_out, sel2);
     }
 }
 
@@ -8065,6 +8111,18 @@ __device__ __forceinline__ float q3_wsum(float x) {
     return wave32_xor_sum(x);
 }
 
+__device__ __forceinline__ void q81_store_wave_inline(Q81Out* q81, size_t i, float v) {
+    const float amax = q3_wmax(fabsf(v));
+    const float vsum = q3_wsum(v);
+    const float d = strata::kernels::q8_1_finite(amax / 127.0f);
+    q81[i / 32].qs[i % 32] = strata::kernels::q8_1_quant(v, d, amax);
+    if ((i & 31) == 0) q81[i / 32].ds = strata::kernels::q8_1_ds(d, vsum);
+}
+
+__device__ void q81_store_wave(Q81Out* q81, size_t i, float v) {
+    q81_store_wave_inline(q81, i, v);
+}
+
 // The `hc` mix's up matvec, its stream sum and the inject projection in one launch (one decode token). Blocks `0 .. e - 1` run
 // column `blockIdx.x` of the mix: the up matvec's four rows `c * e + col` (one per stream, Q8_0 weights against the Q8_1 row of the
 // rank vector, the small-K Q8_0 kernel's per-row arithmetic unchanged: the same dot, the same cross-warp adds, the same
@@ -9513,7 +9571,7 @@ int strata_hip_gdn_delta_rows(float* state, const float* conv, int q_off, int k_
     if (hd == 128) {
         k_gdn_delta_rows_regs<false, false><<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
                                                                                     g, beta, out, n_v, n_k, rows, nullptr, nullptr,
-                                                                                    0.0f, 0, nullptr, nullptr);
+                                                                                    0.0f, 0, nullptr, nullptr, nullptr);
         return int(hipGetLastError());
     }
     k_gdn_delta_rows<<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride,
@@ -9813,22 +9871,24 @@ int strata_hip_gdn_delta_rows_snap(float* state, const float* conv, int q_off, i
     STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k) && val::positive(rows), val::kPositive);
     k_gdn_delta_rows_regs<true, false><<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g, beta,
                                                                                 out, n_v, n_k, rows, nullptr, nullptr, 0.0f, 0,
-                                                                                nullptr, snap);
+                                                                                nullptr, snap, nullptr);
     return int(hipGetLastError());
 }
 
 // `strata_hip_gdn_delta_rows` for one decode token with `k_gdn_norm_gate` as its epilogue: `out` receives the normalised, gated
-// head outputs (128-wide heads only). Bit-identical to the delta launch followed by the norm-gate launch.
-int strata_hip_gdn_delta_norm_gate(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
-                                   const float* beta, const float* z, const float* normw, float eps, int sigmoid_gate, float* out,
-                                   int n_v, int n_k, void* stream) {
+// head outputs (128-wide heads only). Bit-identical to the delta launch followed by the norm-gate launch. When `q81` is not null
+// it also receives the Q8_1 row of `out` (S19-R143: the out projection then reads it instead of a quantise launch).
+int strata_hip_gdn_delta_norm_gate_q81(float* state, const float* conv, int q_off, int k_off, int v_off, int stride, const float* g,
+                                       const float* beta, const float* z, const float* normw, float eps, int sigmoid_gate, float* out,
+                                       void* q81, int n_v, int n_k, void* stream) {
     STRATA_REQUIRE(state != nullptr && conv != nullptr && g != nullptr && beta != nullptr && z != nullptr && normw != nullptr &&
                        out != nullptr, val::kNull);
     STRATA_REQUIRE(val::non_negative(q_off) && val::non_negative(k_off) && val::non_negative(v_off), val::kNonNegative);
     STRATA_REQUIRE(val::positive(stride) && val::positive(n_v) && val::positive(n_k), val::kPositive);
     k_gdn_delta_rows_regs<false, true><<<n_v, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(state, conv, q_off, k_off, v_off, stride, g,
                                                                                 beta, nullptr, n_v, n_k, 1, z, normw, eps,
-                                                                                sigmoid_gate, out, nullptr);
+                                                                                sigmoid_gate, out, nullptr,
+                                                                                static_cast<Q81Out*>(q81));
     return int(hipGetLastError());
 }
 
@@ -10812,6 +10872,87 @@ int strata_hip_silu_scale_q81(float* x, int n, float scale, void* q81, void* str
     return int(hipGetLastError());
 }
 
+// S19-R147: `k_silu_scale_q81` and the up matvec's small-K Q8_0 rows (`native_small_k_rows_kernel<Q80Block, 8, 4>`) in one
+// launch. Every block builds the Q8_1 row of `silu(x * scale)` in LDS with the quantiser's arithmetic (`q81_store_wave`, whole
+// waves), then each wave computes four rows: for every virtual wave `vw`, lane `l` evaluates what thread `32 * vw + l` of the
+// native kernel did (`hc_q8_dot` over its block indices: at most one, `rank < 1024`), the virtual waves are added in order
+// and reduced with the same xor butterfly. That kernel's file may contract its `0.0f + dot` into an fma, which gives the same
+// bits (one product added to +0). `x` is not written back (no reader on this path). Block 128 threads; `rank % 32 == 0`.
+__global__ __launch_bounds__(128, 1) void k_hc_up_silu_q80(const float* __restrict__ x, int rank, float scale,
+                                                           const HcQ80Block* __restrict__ w, float* __restrict__ y, int n_out) {
+    __shared__ Q81Out q[31];
+    constexpr int R = 4;
+    const int lane = int(threadIdx.x) & 31;
+    const int row0 = (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5)) * R;
+    const int blocks_per_row = rank / 32;
+    // `rank < 1024`: thread `tid` of the native kernel has at most one block, `tid / 4`. Its weights are loaded before the
+    // silu so the loads overlap it.
+    int wq[4][R][2];
+    float wd[4][R];
+#pragma unroll
+    for (int vw = 0; vw < 4; ++vw) {
+        const int tid = 32 * vw + lane;
+        const int kbx = tid / 4;
+        const int kqs = 2 * (tid % 4);
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            wq[vw][i][0] = 0;
+            wq[vw][i][1] = 0;
+            wd[vw][i] = 0.0f;
+            if (kbx < blocks_per_row && row0 + i < n_out) {
+                const HcQ80Block* b = w + size_t(row0 + i) * size_t(blocks_per_row) + size_t(kbx);
+                wq[vw][i][0] = hc_load_b2(b->qs, kqs);
+                wq[vw][i][1] = hc_load_b2(b->qs, kqs + 1);
+                wd[vw][i] = __half2float(b->d);
+            }
+        }
+    }
+    for (int i = int(threadIdx.x); i < rank; i += 128) {
+        q81_store_wave_inline(q, size_t(i), silu_libm(fmul(x[i], scale)));
+    }
+    __syncthreads();
+    if (row0 >= n_out) return;
+    float t[4][R];
+#pragma unroll
+    for (int vw = 0; vw < 4; ++vw) {
+        const int tid = 32 * vw + lane;
+        const int kbx = tid / 4;
+        const int kqs = 2 * (tid % 4);
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            t[vw][i] = 0.0f;
+            if (kbx < blocks_per_row && row0 + i < n_out) {
+                // `hc_q8_dot` on the loaded weights
+                const int* u = reinterpret_cast<const int*>(q[kbx].qs) + kqs;
+                const int sumi = __dp4a(wq[vw][i][1], u[1], __dp4a(wq[vw][i][0], u[0], 0));
+                const float d1 = __low2float(q[kbx].ds);
+                t[vw][i] += wd[vw][i] * d1 * float(sumi);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        float v = t[0][i];
+#pragma unroll
+        for (int vw = 1; vw < 4; ++vw) v += t[vw][i];
+        v = q3_wsum(v);
+        if (lane == 0 && row0 + i < n_out) y[row0 + i] = v;
+    }
+}
+
+int strata_hip_hc_up_silu_q80(const float* x, int rank, float scale, const void* w, float* y, int n_out, void* stream) {
+    STRATA_REQUIRE(x != nullptr && w != nullptr && y != nullptr && stream != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_out) && val::positive(rank), val::kPositive);
+    STRATA_REQUIRE(rank % 32 == 0 && rank < 1024, val::kRange);
+    unsigned blocks = unsigned((size_t(n_out) + 15) / 16);
+    // the native small-K launch's padding (`small_grid`): a grid of a multiple of 512 blocks (or 509..511 past one) runs
+    // several times slower on gfx1201 (8,192 rows: 15.1 us at 512 blocks); one spare block past it returns after the barrier
+    if (blocks % 512 == 0 || blocks % 512 >= 509) blocks = (blocks + 511) / 512 * 512 + 1;
+    strata::kernels::launch_ordered(k_hc_up_silu_q80, dim3(blocks), dim3(128), 0, reinterpret_cast<hipStream_t>(stream), x, rank,
+                                    scale, static_cast<const HcQ80Block*>(w), y, n_out);
+    return int(hipGetLastError());
+}
+
 int strata_hip_quantize_triple(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, void* q81, float* kd, int8_t* kq,
                                void* stream) {
     STRATA_REQUIRE(x != nullptr && stream != nullptr, val::kNull);
@@ -10821,6 +10962,13 @@ int strata_hip_quantize_triple(const float* x, int n, int flags, uint16_t* d8, i
                        ((flags & 4) == 0 || (kd != nullptr && kq != nullptr)), val::kNull);
     k_quant3<<<n / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, flags, d8, q8, static_cast<Q81Out*>(q81), kd, kq);
     return int(hipGetLastError());
+}
+
+// Sets the process-wide small-K rows switch (S19-R146, `native_mmvq_set_small_k_rows`); returns the previous value.
+int strata_hip_set_small_k_rows(int on) {
+    const int prev = strata::kernels::native_mmvq_small_k_rows() ? 1 : 0;
+    strata::kernels::native_mmvq_set_small_k_rows(on != 0);
+    return prev;
 }
 
 // Sets the calling thread's any-order launch flag (see `any_order_flag` in pdl.hpp); returns the previous value.
@@ -10971,13 +11119,28 @@ int launch_q8k_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* x
         return val::kStride;
     }
     const int nb = n_in / 256;
-    if (nb < 1 || nb > 256 || ty == 14) {
+    if (nb < 1 || nb > 256) {
         return val::kRange;
     }
     static const bool kfast_on = [] {
         const char* v = std::getenv("STRATA_KFAST");
         return v == nullptr || v[0] != '0';
     }();
+    if (ty == 14) {
+        // S19-R144: the Q6_K pair on the wave kernel's rows (the exact pair kernel below has no Q6_K form)
+        const dim3 grid((n_out + 3) / 4, sel1.rows, 2);
+        if (nb == 8) {
+            strata::kernels::launch_ordered(k_matvec_q6k_wave_pair<8>, grid, dim3(128), 0, reinterpret_cast<hipStream_t>(stream), w1,
+                                            w2, xd, xq, y1, y2, n_in, n_out, sel1, sel2);
+        } else if (nb == 2) {
+            strata::kernels::launch_ordered(k_matvec_q6k_wave_pair<2>, grid, dim3(128), 0, reinterpret_cast<hipStream_t>(stream), w1,
+                                            w2, xd, xq, y1, y2, n_in, n_out, sel1, sel2);
+        } else {
+            strata::kernels::launch_ordered(k_matvec_q6k_wave_pair<0>, grid, dim3(128), 0, reinterpret_cast<hipStream_t>(stream), w1,
+                                            w2, xd, xq, y1, y2, n_in, n_out, sel1, sel2);
+        }
+        return int(hipGetLastError());
+    }
     if (kfast_on && (ty == 12 || ty == 13) && nb <= 8) {
         strata::kernels::launch_ordered(k_matvec_q8k_kfast_pair, dim3((n_out + 3) / 4, sel1.rows, 2), dim3(128), 0,
                                         reinterpret_cast<hipStream_t>(stream), ty, w1, w2, xd, xq, y1, y2, n_in, n_out, sel1,

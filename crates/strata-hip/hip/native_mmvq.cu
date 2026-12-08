@@ -973,6 +973,50 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
     }
 }
 
+// S19-R146: the small-K form of `native_small_mmvq_kernel` with every warp busy. That kernel gives a block of WARPS warps
+// WARPS rows, but with fewer than BLOCKS_PER_ITER blocks a row only the first warps have a block to read (a Q8_0 row of 256
+// inputs: warp 0 alone), so three quarters of its waves idle and a 2,048-row matrix is 2,048 one-load blocks. Here each warp
+// computes R rows on its own: lane `l` evaluates, for every virtual warp `vw`, what thread `WARP * vw + l` of that kernel did
+// (`0.0f + small_q8_dot` over its block indices, or `0.0f` when it had none), adds the virtual warps in the order its
+// `partial` loop did (warp 0, then 1, 2, 3), and reduces with the same `warp_sum`: every output equals that kernel's bit for
+// bit (`mmvq_sweep_tests`). No shared memory and no barrier, so a warp past `n_out` returns at once.
+template<typename Weight, int Qi, int R>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_small_k_rows_kernel(const Weight* __restrict__ w,
+                                           const Q81Block* __restrict__ x,
+                                           float* __restrict__ y, int n_in, int n_out) {
+    constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
+    const int lane = int(threadIdx.x);
+    const int row0 = (int(blockIdx.x) * WARPS + int(threadIdx.y)) * R;
+    if (row0 >= n_out) return;
+    const int blocks_per_row = n_in / 32;
+    float t[WARPS][R];
+#pragma unroll
+    for (int vw = 0; vw < WARPS; ++vw) {
+        const int tid = WARP * vw + lane;
+        const int kqs = 2 * (tid % (Qi / 2));
+#pragma unroll
+        for (int i = 0; i < R; ++i) t[vw][i] = 0.0f;
+        for (int kbx = tid / (Qi / 2); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    t[vw][i] += small_q8_dot(w + block, x + kbx, kqs);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        float v = t[0][i];
+#pragma unroll
+        for (int vw = 1; vw < WARPS; ++vw) v += t[vw][i];
+        v = warp_sum(v);
+        if (lane == 0 && row0 + i < n_out) y[row0 + i] = v;
+    }
+}
+
 // ============================ plan v0.3 P3: ncols = 2..8 (speculative verify, small batches) ============================
 //
 // One generic kernel for every format, parameterized by the format's iteration traits below, which are
@@ -1997,6 +2041,11 @@ static const bool g_small_pad = [] {
     const char* v = std::getenv("STRATA_SMALL_GRID_PAD");
     return v == nullptr || v[0] != '0';
 }();
+// S19-R146: `native_small_k_rows_kernel` for the small-K rows (default); STRATA_SMALLK_ROWS=0 restores `native_small_mmvq_kernel`.
+static bool g_small_k_rows = [] {
+    const char* v = std::getenv("STRATA_SMALLK_ROWS");
+    return v == nullptr || v[0] != '0';
+}();
 static unsigned small_grid(unsigned blocks) {
     const unsigned m = blocks % 512;
     return g_small_pad && (m == 0 || m >= 509) ? (blocks + 511) / 512 * 512 + 1 : blocks;
@@ -2022,6 +2071,23 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
+        if (g_small_k_rows) {
+            // S19-R146: every warp computes its own rows, the same bits at any row count; four a warp from 4,096 rows (8,192 x 256:
+            // 16.5 -> 7.7 us a launch, two 9.1-9.7, eight 9.1), two below (2,048 x 512: 7.3 -> 6.1 us, four 7.4, eight 10.2)
+            if (n_out >= 4096) {
+                constexpr int R = 4;
+                const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R - 1) / (WARPS * R));
+                launch_ordered(native_small_k_rows_kernel<Weight, Qi, R>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in,
+                               n_out);
+            } else {
+                constexpr int R = 2;
+                const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R - 1) / (WARPS * R));
+                launch_ordered(native_small_k_rows_kernel<Weight, Qi, R>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in,
+                               n_out);
+            }
+            launch_check();
+            return;
+        }
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         launch_ordered(native_small_mmvq_kernel<Weight, Qi, true>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in, n_out);
     } else {
@@ -2468,6 +2534,8 @@ void native_q6_k_unpack(const void* weights) {
 }
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
+void native_mmvq_set_small_k_rows(bool on) { g_small_k_rows = on; }
+bool native_mmvq_small_k_rows() { return g_small_k_rows; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {

@@ -279,6 +279,16 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "MiB of the expert profile's hottest non-resident experts staged into the host LRU expert cache at load (upstream's `--resident-budget-gib`), so the first requests after a load do not stage them one miss at a time; 0 disables. Bounded by the cache's ceilings and `MemAvailable` reserve like any growth. Measured on Swift IQ2_XS 8k from an empty page cache: first-pass decode 15.0/18.5 -> 24.0/27.1 tok/s, load ~10 s longer, five requests 7 s sooner; warm decode unchanged. Only applies when the host LRU expert cache is on.",
     },
     EnvVar {
+        name: "STRATA_SMALLK_ROWS",
+        default: "on",
+        doc: "0 runs the small-K native matvecs (a Q8_0 row under 1,024 inputs, a Q4_0/Q5_0/IQ4_NL row under 2,048) on the four-warps-per-four-rows block kernel instead of the kernel where every warp computes its own rows (S19-R146). The same bits either way; measured 8,192 x 256 Q8_0 16.5 -> 7.7 us a launch (the Qwen4 hyper-connection up matrix).",
+    },
+    EnvVar {
+        name: "STRATA_HOST_EXPERT_SPARE_SLOTS",
+        default: "8",
+        doc: "Free pinned slots per routed matrix given to the host LRU expert cache at load, after the preload (S19-R142), so the first request's misses take a free slot instead of allocating pinned memory mid-request; 0 disables. Bounded by the cache's ceilings like any growth. Only applies when the host LRU expert cache is on.",
+    },
+    EnvVar {
         name: "STRATA_EXPERT_LEARNED_PLACEMENT",
         default: "on",
         doc: "0 places every HIP load and reload by `device.expert_profile` alone, as before. Otherwise, once route counts exist (this process's, or `<device.expert_profile_save>.counts` from an earlier run), the placement blends their never-decayed totals over the profile (weight 0.5). Evidence is an offline replay of real routing (device coverage 0.302 -> 0.378); tok/s was not measured.",

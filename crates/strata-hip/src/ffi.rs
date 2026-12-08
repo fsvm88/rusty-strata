@@ -126,6 +126,15 @@ unsafe extern "C" {
         n3: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_hc_up_silu_q80(
+        x: *const f32,
+        rank: c_int,
+        scale: f32,
+        w: *const c_void,
+        y: *mut f32,
+        n_out: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     pub(crate) fn strata_hip_silu_scale_q81(
         x: *mut f32,
         n: c_int,
@@ -1312,7 +1321,7 @@ unsafe extern "C" {
         l2_scale: f32,
         stream: HipStream,
     ) -> c_int;
-    pub(crate) fn strata_hip_gdn_delta_norm_gate(
+    pub(crate) fn strata_hip_gdn_delta_norm_gate_q81(
         state: *mut f32,
         conv: *const f32,
         q_off: c_int,
@@ -1326,6 +1335,7 @@ unsafe extern "C" {
         eps: f32,
         sigmoid_gate: c_int,
         out: *mut f32,
+        q81: *mut c_void,
         n_v: c_int,
         n_k: c_int,
         stream: HipStream,
@@ -1708,6 +1718,8 @@ unsafe extern "C" {
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_set_any_order(on: c_int) -> c_int;
+    #[cfg(test)]
+    pub(crate) fn strata_hip_set_small_k_rows(on: c_int) -> c_int;
     pub(crate) fn strata_hip_expert_split(
         ids: *const i32,
         wts: *const f32,

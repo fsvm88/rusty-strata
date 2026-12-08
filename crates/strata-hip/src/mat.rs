@@ -1341,6 +1341,27 @@ impl Mat {
             .preload(hip, &mut host, &t.dev, ids)
     }
 
+    /// Grows this matrix's host cache until `slots` live slots are free, as far as the policy grants (S19-R142); returns
+    /// the slots added, 0 for a matrix without a host cache or without a host-resident expert (a swap pass moves experts
+    /// within a layer, so such a matrix never misses).
+    pub(crate) fn reserve_host_free(&self, hip: &Hip, slots: usize) -> Result<usize, HipError> {
+        let (Some(cache), Some(t)) = (&self.host_cache, &self.table) else {
+            return Ok(0);
+        };
+        // the lock order of `ensure_host`: the table map, then the cache
+        let host = t
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !host.iter().any(|&(_, on_host)| on_host) {
+            return Ok(0);
+        }
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserve_free(hip, slots)
+    }
+
     /// The host-cached experts of this matrix as (expert, pinned address, pinned chunk), in address order, and the slot
     /// stride (S19-R121); empty for a matrix without a host cache.
     pub(crate) fn host_resident(&self) -> (Vec<(usize, usize, usize)>, usize) {
@@ -1970,7 +1991,7 @@ impl Mat {
         y_other: &Buffer,
         ntok: usize,
     ) -> Result<(), HipError> {
-        if !self.pairs_with(other) || ntok == 0 || ntok > CHUNK_ROWS {
+        if !self.pairs_in_one_launch(other) || ntok == 0 || ntok > CHUNK_ROWS {
             return Err(HipError::Invalid(
                 "the matrices do not form a routed pair of one shape".into(),
             ));
@@ -1993,8 +2014,24 @@ impl Mat {
         )
     }
 
-    /// Whether [`Self::matvec_slots_pair`] takes `self` and `other`: routed matrices of the same Q8_K kind (not Q6_K) and
-    /// shape, both with their own tables or both without.
+    /// Whether [`Self::matvec_slots_pair`] takes `self` and `other`: [`Self::pairs_with`], or the same shape in Q6_K
+    /// (S19-R144: the wave kernel's rows for both matrices in one launch). Only the one-token routed pair uses the Q6_K form;
+    /// the window paths keep [`Self::pairs_with`].
+    pub(crate) fn pairs_in_one_launch(&self, other: &Mat) -> bool {
+        self.pairs_with(other)
+            || (self.kind == GgmlType::Q6K
+                && other.kind == GgmlType::Q6K
+                && self.cols == other.cols
+                && self.rows == other.rows
+                && self.per_expert == other.per_expert
+                && self.cols.is_multiple_of(256)
+                && self.table.is_some() == other.table.is_some()
+                && self.fast.as_ref().is_none_or(|f| f.ids.is_none())
+                && other.fast.as_ref().is_none_or(|f| f.ids.is_none()))
+    }
+
+    /// Whether `self` and `other` are routed matrices of the same Q8_K kind (not Q6_K) and shape, both with their own tables
+    /// or both without: the pair the window paths and [`Self::matvec_slots_pair`] take.
     pub(crate) fn pairs_with(&self, other: &Mat) -> bool {
         self.wants_q8_k()
             && self.kind == other.kind

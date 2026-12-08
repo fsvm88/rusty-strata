@@ -31,6 +31,10 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 // graph capture; captured graphs keep the kernels they captured.
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
+/// S19-R146: whether small-K rows run on `native_small_k_rows_kernel` (every warp its own rows; the same bits as
+/// `native_small_mmvq_kernel`). Process-wide; STRATA_SMALLK_ROWS=0 starts it off.
+void native_mmvq_set_small_k_rows(bool on);
+bool native_mmvq_small_k_rows();
 
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does

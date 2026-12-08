@@ -208,3 +208,69 @@ fn a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits() {
         );
     }
 }
+
+/// S19-R142: free pinned slots reserved at load serve the first request's misses without a pinned allocation. With no
+/// preload and a reserve of a whole layer's experts per matrix, the steps still miss (the slots start empty), the policy's
+/// granted bytes do not move after the reserve, and every logit is the on-demand run's.
+// covers S19-R142
+#[test]
+fn reserved_free_slots_take_the_first_misses_without_growing_and_change_no_logit() {
+    let name = "reserved_free_slots_take_the_first_misses_without_growing_and_change_no_logit";
+    if !hip_enabled_for(name) {
+        return;
+    }
+    if std::env::var_os("STRATA_HOST_EXPERT_CACHE").is_some_and(|v| v == "0") {
+        eprintln!("SKIP: STRATA_HOST_EXPERT_CACHE=0");
+        return;
+    }
+    // 64 experts a layer: the reserve is eight growth chunks per matrix, not one
+    let (set, n_layer) = fixture_set_qwen4_experts(64);
+    let n_expert = n_experts(&set);
+    let prof = profile(n_layer, n_expert);
+    let budget = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64 / 4;
+    let base = run(&set, n_layer, &prof, budget, 0);
+    assert!(base.misses > 0, "the on-demand run misses");
+
+    let hip = Hip::open().expect("HIP opens");
+    hip.set_expert_vram_budget(budget);
+    hip.set_expert_profile(Some(prof.clone()));
+    hip.set_host_mem_available_bytes(Some(u64::MAX / 4));
+    hip.set_host_expert_cache_from_env();
+    let mask = vec![true; n_layer];
+    let mut m = HipQwen4::load_split(hip, &set, CTX, &mask).expect("load");
+    let added = m.reserve_host_expert_slots(n_expert).expect("reserve");
+    assert!(added > 0, "the reserve allocated slots");
+    let (_, before, granted0, _) = m.hip().host_expert_cache_stats();
+    // every layer has host experts here (a quarter on the device): `n_expert` free slots in each of its three matrices
+    let want = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64;
+    assert!(
+        granted0 >= want,
+        "the reserve holds {granted0} B, {want} B wanted"
+    );
+    assert_eq!(
+        m.reserve_host_expert_slots(n_expert)
+            .expect("reserve again"),
+        0,
+        "a second reserve finds the slots free"
+    );
+    m.prefill(&TOKENS[..PREFILL]).expect("prefill");
+    let steps: Vec<Vec<f32>> = TOKENS[PREFILL..]
+        .iter()
+        .map(|&t| m.forward(t).expect("forward"))
+        .collect();
+    let (_, after, granted1, _) = m.hip().host_expert_cache_stats();
+    assert_eq!(after - before, base.misses, "the same misses as on demand");
+    assert_eq!(granted1, granted0, "no pinned growth after the reserve");
+    assert_eq!(
+        m.expert_table_mismatches().expect("download"),
+        0,
+        "the device tables follow the host maps"
+    );
+    let got = Run {
+        steps,
+        preload: PreloadReport::default(),
+        misses: after - before,
+        resident: Vec::new(),
+    };
+    same(&base, &got, "spare slots reserved");
+}

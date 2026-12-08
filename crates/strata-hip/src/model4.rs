@@ -1153,6 +1153,22 @@ impl<'a> HipQwen4<'a> {
         expert_place::preload_host(&self.hip, placed, &mats, budget)
     }
 
+    /// Gives every routed matrix's host cache `slots` free pinned slots, as far as the host-cache policy grants (S19-R142),
+    /// so the first request's misses do not allocate pinned memory while the device works. Returns the slots added over
+    /// all matrices (each matrix has its own slots: an expert's three matrices take three).
+    ///
+    /// # Errors
+    /// [`HipError`] when a pinned allocation fails.
+    pub fn reserve_host_expert_slots(&self, slots: usize) -> Result<usize, HipError> {
+        let mut added = 0;
+        for x in self.layers.iter().flatten() {
+            for m in [&x.moe.gate, &x.moe.up, &x.moe.down] {
+                added += m.reserve_host_free(&self.hip, slots)?;
+            }
+        }
+        Ok(added)
+    }
+
     /// The bytes of the routed matrices' device expert tables (addresses and host-resident bytes) that differ from the host
     /// maps, summed over every layer (0 when they agree). A diagnostic for the ADR 0053 tests: the split kernel reads the
     /// host-resident bytes, so they must follow every publish.
@@ -3287,6 +3303,7 @@ fn hc_mix_rows(
     let mut up_done = false;
     let mut sum_done = false;
     let mut wrote81 = false;
+    let mut inject_done = false;
     // a prompt chunk: the inject projection reads the same `xn` as the down matvec, so it runs right after it and the two
     // GEMMs take one fp16 copy of `xn` (S19-R127). Nothing between them writes `xn`, `b` or `hc_inject`.
     let early_inject = if n > 1 { hc.inject.as_ref() } else { None };
@@ -3304,11 +3321,40 @@ fn hc_mix_rows(
         // the scaled silu and the Q8_1 row the up matvec reads, one launch; the up matvec takes that row as it is
         if down_q81 {
             hc.down.matvec_pre_q81(hip, &c.q81xn, &c.hc_lo)?;
+            if let Some(inj) = inject_beside_down(hc, s, down_q81) {
+                // S19-R141: the inject projection reads the same Q8_1 row of `xn` and writes only `hc_inject`, so it
+                // runs beside the down matvec instead of after the stream sum
+                any_order_group(hip, || inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject))?;
+                inject_done = true;
+            }
         } else {
             hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
         }
-        hip.silu_scale_q81(&c.hc_lo, s.rank, 1.0 / s.hc as f32, &c.q81x)?;
+        let fused_sum = hc.inject.as_ref().is_some_and(|inj| {
+            s.hc == 4
+                && hc.up.kind() == GgmlType::Q8_0
+                && hc.up.cols() == s.rank
+                && hc.up.rows() == s.hc * s.e
+                && inj.silu_epilogue_ok()
+                && inj.rows() == s.hc
+                && (s.e * s.hc).is_multiple_of(8)
+        });
+        if !fused_sum && hc.up.kind() == GgmlType::Q8_0 && hc.up.cols() == s.rank && s.rank < 1024 {
+            // S19-R147: the scaled silu, its Q8_1 row and the up matvec in one launch (`hc_lo` is not read again)
+            hip.hc_up_silu_q80(
+                &c.hc_lo,
+                s.rank,
+                1.0 / s.hc as f32,
+                hc.up.weights(),
+                &c.hc_gate,
+                hc.up.rows(),
+            )?;
+            up_done = true;
+        } else {
+            hip.silu_scale_q81(&c.hc_lo, s.rank, 1.0 / s.hc as f32, &c.q81x)?;
+        }
         match &hc.inject {
+            _ if up_done => {}
             // the up matvec, the stream sum and the inject projection in one launch
             Some(inj)
                 if s.hc == 4
@@ -3367,8 +3413,8 @@ fn hc_mix_rows(
             if !wrote81 {
                 hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
             }
-            // a prompt chunk made it right after the down matvec
-            if early_inject.is_none() {
+            // a prompt chunk made it right after the down matvec, a decode token beside it (S19-R141)
+            if early_inject.is_none() && !inject_done {
                 if down_q81 && inj.fast_q81_ok() && inj.cols() == s.hc * s.e {
                     // the Q8_1 row of `xn` the combine+norm launch wrote
                     inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject)?;
@@ -3384,6 +3430,15 @@ fn hc_mix_rows(
         }
     }
     Ok(wrote81)
+}
+
+/// The inject projection when a one-token decode can run it beside the hc down matvec (S19-R141): both read the Q8_1 row
+/// of `xn` the combine+norm launch wrote, and no fused sum+inject launch (`hc_sum_inject`, `hc_up_sum_inject`, which
+/// both need `silu_epilogue_ok`) takes the inject instead.
+fn inject_beside_down<'a>(hc: &'a Hc4, s: &Shape4, down_q81: bool) -> Option<&'a Mat> {
+    let inj = hc.inject.as_ref()?;
+    let fused = inj.silu_epilogue_ok() && inj.rows() == s.hc;
+    (down_q81 && !fused && inj.fast_q81_ok() && inj.cols() == s.hc * s.e).then_some(inj)
 }
 
 /// The stream sum and the Q8_1 row of its output in one launch, when one token's row is wanted (see `hc_mix_rows`).
@@ -4161,14 +4216,23 @@ impl HipQwen4<'_> {
                             scale,
                         )?;
                     }
+                    // S19-R143: the out projection reads the Q8_1 row the delta launch writes (one launch fewer)
+                    let out_q81 = self.fuse_quant
+                        && n == 1
+                        && hp.ssm_head == 128
+                        && self.dump.is_none()
+                        && l.out.fast_q81_ok()
+                        && !l.out.needs_q8_0_input()
+                        && l.out.cols() == s.vdim
+                        && s.vdim == nv * 128;
                     if self.fuse_quant && n == 1 && hp.ssm_head == 128 {
                         // one decode token: the delta rule with the gated head norm as its epilogue
-                        hip.gdn_delta_norm_gate(
+                        hip.gdn_delta_norm_gate_q81(
                             (&st.s, &c.conv_out),
                             (0, key, 2 * key, s.conv_dim),
                             (&c.g, &c.beta, &c.z, &l.norm),
                             (hp.eps, true),
-                            &c.normed,
+                            (&c.normed, out_q81.then_some(&c.q81xn)),
                             (nv, hp.n_k),
                         )?;
                     } else {
@@ -4200,10 +4264,14 @@ impl HipQwen4<'_> {
                     if let Some(d) = self.dump.as_mut() {
                         dump_dense(d, hip, Kind::MixOutIn, il, pos0, n, s.vdim, &c.normed)?;
                     }
-                    if l.out.needs_q8_0_input() {
-                        hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * s.vdim)?;
+                    if out_q81 {
+                        l.out.matvec_pre_q81(hip, &c.q81xn, &c.block)?;
+                    } else {
+                        if l.out.needs_q8_0_input() {
+                            hip.quantize_q8_0(&c.normed, &c.q8b_d, &c.q8b_s, n * s.vdim)?;
+                        }
+                        l.out.matvec_rows(hip, None, &c.normed, b8, &c.block, n)?;
                     }
-                    l.out.matvec_rows(hip, None, &c.normed, b8, &c.block, n)?;
                 }
             }
             // the FFN half: the attention block's write-back and the norm in one launch
@@ -4549,7 +4617,7 @@ impl HipQwen4<'_> {
                     None
                 };
                 match q8k {
-                    Some(q) if moe.gate.pairs_with(&moe.up) => {
+                    Some(q) if moe.gate.pairs_in_one_launch(&moe.up) => {
                         // with the host-cache overlap the shared expert's chain was queued ahead and this pair reads only
                         // the Q8_K row made before it: no barrier needed, so the two run side by side
                         let go = || {

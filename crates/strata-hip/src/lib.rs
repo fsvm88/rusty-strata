@@ -2887,6 +2887,48 @@ impl Hip {
         })
     }
 
+    /// `y = W * q81(silu(x * scale))` for a Q8_0 `W` of `n_out` rows of `rank` inputs, in one launch (S19-R147): the same bits
+    /// as [`Self::silu_scale_q81`] then [`Self::mmvq_pre`], except that `x` keeps its values.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a rank that is not a multiple of 32 under 1,024 or a buffer too small; [`HipError::Hip`] on a
+    /// launch failure.
+    pub(crate) fn hc_up_silu_q80(
+        &self,
+        x: &Buffer,
+        rank: usize,
+        scale: f32,
+        w: &Buffer,
+        y: &Buffer,
+        n_out: usize,
+    ) -> Result<(), HipError> {
+        if rank == 0
+            || !rank.is_multiple_of(32)
+            || rank >= 1024
+            || n_out == 0
+            || n_out > i32::MAX as usize
+            || x.bytes < rank * 4
+            || w.bytes < n_out.saturating_mul(rank / 32 * 34)
+            || y.bytes < n_out.saturating_mul(4)
+        {
+            return Err(HipError::Invalid(format!(
+                "hc_up_silu_q80({rank} -> {n_out}): bad shape or a buffer is too small"
+            )));
+        }
+        // SAFETY: the checks above prove `x` holds `rank` values, `w` the `n_out` rows and `y` the `n_out` outputs.
+        check("hc_up_silu_q80", unsafe {
+            ffi::strata_hip_hc_up_silu_q80(
+                x.ptr.cast(),
+                rank as i32,
+                scale,
+                w.ptr,
+                y.ptr.cast(),
+                n_out as i32,
+                self.stream,
+            )
+        })
+    }
+
     /// `x = silu(x * scale)`.
     ///
     /// # Errors
@@ -3536,7 +3578,37 @@ impl Hip {
         out: &Buffer,
         (n_v, n_k): (usize, usize),
     ) -> Result<(), HipError> {
+        self.gdn_delta_norm_gate_q81(
+            (state, conv),
+            (q_off, k_off, v_off, stride),
+            (g, beta, z, normw),
+            (eps, sigmoid_gate),
+            (out, None),
+            (n_v, n_k),
+        )
+    }
+
+    /// [`Self::gdn_delta_norm_gate`] that also writes the Q8_1 row of `out` (`n_v * 128 / 32` blocks of 36 bytes) to `out.1`
+    /// when given (S19-R143): the same bytes as [`Self::quantize_q8_1`] of `out`, without its launch.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a buffer too small; [`HipError::Hip`] on a launch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdn_delta_norm_gate_q81(
+        &self,
+        (state, conv): (&Buffer, &Buffer),
+        (q_off, k_off, v_off, stride): (usize, usize, usize, usize),
+        (g, beta, z, normw): (&Buffer, &Buffer, &Buffer, &Buffer),
+        (eps, sigmoid_gate): (f32, bool),
+        (out, q81): (&Buffer, Option<&Buffer>),
+        (n_v, n_k): (usize, usize),
+    ) -> Result<(), HipError> {
         let head = 128usize;
+        if q81.is_some_and(|q| q.bytes < n_v * head / 32 * 36) {
+            return Err(HipError::Invalid(
+                "gdn delta+norm-gate: the Q8_1 row is smaller than its shape".into(),
+            ));
+        }
         if n_v == 0
             || n_k == 0
             || !n_v.is_multiple_of(n_k)
@@ -3555,7 +3627,7 @@ impl Hip {
         }
         // SAFETY: the checks above prove every buffer holds its shape.
         check("gdn_delta_norm_gate", unsafe {
-            ffi::strata_hip_gdn_delta_norm_gate(
+            ffi::strata_hip_gdn_delta_norm_gate_q81(
                 state.ptr.cast(),
                 conv.ptr.cast(),
                 q_off as i32,
@@ -3569,6 +3641,7 @@ impl Hip {
                 eps,
                 i32::from(sigmoid_gate),
                 out.ptr.cast(),
+                q81.map_or(std::ptr::null_mut(), |q| q.ptr.cast()),
                 n_v as i32,
                 n_k as i32,
                 self.stream,
@@ -5323,6 +5396,15 @@ impl Hip {
         })
     }
 
+    /// Switches the small-K native matvecs between `native_small_k_rows_kernel` (`true`, the default unless
+    /// `STRATA_SMALLK_ROWS=0`) and `native_small_mmvq_kernel` (S19-R146; the same bits). Process-wide; returns the previous
+    /// setting. For tests that compare the two.
+    #[cfg(test)]
+    pub(crate) fn set_small_k_rows(&self, on: bool) -> bool {
+        // SAFETY: a plain flag setter with no pointer arguments.
+        unsafe { ffi::strata_hip_set_small_k_rows(i32::from(on)) != 0 }
+    }
+
     /// Makes this thread's next matvec launches (the native small and pair Q8_0 kernels) any-order launches until called
     /// again with `false`: they get no barrier before them, so they may start while the stream's previous kernels still run.
     /// Only the second and later members of a group of independent launches may be marked, and only when every input of the
@@ -6521,6 +6603,8 @@ mod fast_rows_tests;
 
 #[cfg(test)]
 mod mmvq_sweep_tests;
+#[cfg(test)]
+mod small_k_rows_tests;
 
 #[cfg(test)]
 mod hc_up_tests;

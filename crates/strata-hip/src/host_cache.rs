@@ -366,6 +366,26 @@ impl HostExpertCache {
         self.grow_by(hip, CHUNK_SLOTS)
     }
 
+    /// Grows the cache, as far as the policy grants, until at least `slots` live slots are free, and returns the slots
+    /// added (S19-R142). Called at load, after the preload: a miss in the first request then takes a free slot instead of
+    /// allocating a pinned chunk while the device works (the first 8k request on the real pack grew the cache by 772 MiB).
+    pub(crate) fn reserve_free(&mut self, hip: &Hip, slots: usize) -> Result<usize, HipError> {
+        let before = self.slot_addr.len();
+        let mut free_now = self
+            .free
+            .iter()
+            .filter(|&&s| self.slot_addr[s] != 0)
+            .count();
+        while free_now < slots {
+            let b = self.slot_addr.len();
+            if !self.grow_by(hip, (slots - free_now).min(CHUNK_SLOTS))? {
+                break;
+            }
+            free_now += self.slot_addr.len() - b;
+        }
+        Ok(self.slot_addr.len() - before)
+    }
+
     /// The pinned bytes of one slot (the padded expert size).
     pub(crate) fn slot_bytes(&self) -> usize {
         self.stride

@@ -1045,6 +1045,13 @@ impl Loaded {
                     // an optimisation only: the misses stage what the preload did not
                     tracing::warn!(target: "strata::device", error = %e, "host expert cache preload failed; serving without it");
                 }
+                if host_cache && let Err(e) = reserve_host_expert_slots(&m) {
+                    // an optimisation only: a miss grows the cache as before
+                    tracing::warn!(target: "strata::device", error = %e, "host expert cache spare slots failed; serving without them");
+                }
+                // the per-request staging/allocation figures start here: the preload's and the reserve's chunks are load
+                // time (they used to show up as the first request's "pinned chunk allocation")
+                let _ = m.hip().take_host_copy();
                 LoadedModel::Qwen4(m)
             }
             Arch::Deepseek2 | Arch::Deepseek32 => {
@@ -1245,6 +1252,31 @@ fn preload_host_experts(m: &HipQwen4<'_>) -> Result<(), strata_hip::HipError> {
         mib = r.bytes >> 20,
         seconds = began.elapsed().as_secs_f64(),
         "host expert cache preloaded from the profile"
+    );
+    Ok(())
+}
+
+/// Free pinned slots per routed matrix given to the host cache at load (S19-R142): one growth chunk. On the real UD-Q5_K_XL
+/// pack that is 960 slots (~740 MiB) against the 772 MiB the first 8k request grew the cache by without them.
+const DEFAULT_HOST_EXPERT_SPARE_SLOTS: usize = 8;
+
+/// Gives each routed matrix's host cache free pinned slots at load (`STRATA_HOST_EXPERT_SPARE_SLOTS`, 0 disables), so the
+/// first request's misses take a free slot instead of allocating pinned memory while the device works (S19-R142).
+fn reserve_host_expert_slots(m: &HipQwen4<'_>) -> Result<(), strata_hip::HipError> {
+    let slots = std::env::var("STRATA_HOST_EXPERT_SPARE_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_HOST_EXPERT_SPARE_SLOTS);
+    if slots == 0 {
+        return Ok(());
+    }
+    let began = std::time::Instant::now();
+    let added = m.reserve_host_expert_slots(slots)?;
+    tracing::info!(
+        target: "strata::device",
+        slots = added,
+        seconds = began.elapsed().as_secs_f64(),
+        "host expert cache spare slots allocated"
     );
     Ok(())
 }

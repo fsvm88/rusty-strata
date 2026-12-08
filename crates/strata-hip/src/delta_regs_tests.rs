@@ -84,7 +84,7 @@ const GOLDEN: [u64; 7] = [
     0x6bbc_5bea_655a_94f3,
 ];
 
-// covers S19-R130
+// covers S19-R130, S19-R143
 #[test]
 fn the_cpu_order_delta_rule_keeps_its_recorded_bits_in_all_three_forms() {
     if !Hip::is_available() {
@@ -155,7 +155,44 @@ fn the_cpu_order_delta_rule_keeps_its_recorded_bits_in_all_three_forms() {
         (n_v, x.n_k),
     )
     .expect("epilogue");
+    // S19-R143: the same launch writing the Q8_1 row of its output too; the floats and the state are the epilogue form's,
+    // and the row is the native quantiser's bytes on those floats
+    let (s4, o4) = (
+        f32_buffer_of(&hip, &x.state).expect("s4"),
+        f32_buffer(&hip, n_v * hd).expect("o4"),
+    );
+    let qbytes = Hip::q8_1_bytes(n_v * hd, 1);
+    let (q4, qref) = (
+        hip.buffer(&vec![0u8; qbytes]).expect("q4"),
+        hip.buffer(&vec![0u8; qbytes]).expect("qref"),
+    );
+    hip.gdn_delta_norm_gate_q81(
+        (&s4, &cb),
+        (q_off, k_off, v_off, x.stride),
+        (&gb, &bb, &zb, &nb),
+        (1e-6, true),
+        (&o4, Some(&q4)),
+        (n_v, x.n_k),
+    )
+    .expect("epilogue q81");
+    hip.quantize_q8_1_native(&o4, &qref, n_v * hd)
+        .expect("native quantiser");
     hip.sync().expect("sync");
+    assert_eq!(
+        hip.download_f32(&o4, n_v * hd).unwrap(),
+        hip.download_f32(&o3, n_v * hd).unwrap(),
+        "the Q8_1 epilogue changed the floats"
+    );
+    assert_eq!(
+        hip.download_f32(&s4, x.state.len()).unwrap(),
+        hip.download_f32(&s3, x.state.len()).unwrap(),
+        "the Q8_1 epilogue changed the state"
+    );
+    assert_eq!(
+        hip.download(&q4, qbytes).unwrap(),
+        hip.download(&qref, qbytes).unwrap(),
+        "the epilogue's Q8_1 row is not the native quantiser's"
+    );
 
     let n_state = x.state.len();
     let got = [
