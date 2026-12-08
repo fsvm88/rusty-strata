@@ -342,3 +342,151 @@ fn probe_routed_expert_matvecs_cold_time() {
         gb(per_d * used, us_d)
     );
 }
+
+/// The CPU pool's router chain at Qwen4-35B's shape (256 experts of 2,048 inputs, top 8, the 2,048-word activation published), with 40
+/// router matrices taken in turn so their 2 MB each are not cache-resident (as in decode): the three launches against the fused
+/// `k_route_pub` (S19-R137/R138), and each part alone.
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn probe_route_publish_time() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let (n, k, e, sets) = (256usize, 8usize, 2048usize, 40usize);
+    let ws: Vec<_> = (0..sets)
+        .map(|i| f32_buffer_of(&hip, &rand_floats(100 + i as u32, n * e, 0.05)).unwrap())
+        .collect();
+    let w2s: Vec<_> = (0..sets)
+        .map(|i| f32_buffer_of(&hip, &rand_floats(900 + i as u32, e, 0.05)).unwrap())
+        .collect();
+    let x = f32_buffer_of(&hip, &rand_floats(7, e, 1.0)).unwrap();
+    let (logits, probs) = (f32_buffer(&hip, n).unwrap(), f32_buffer(&hip, n).unwrap());
+    let (ids, wts, y2) = (
+        f32_buffer(&hip, k).unwrap(),
+        f32_buffer(&hip, k).unwrap(),
+        f32_buffer(&hip, 1).unwrap(),
+    );
+    let fetch = crate::PinnedFetch::new(&hip, 4 * k).unwrap();
+    let fw = crate::PinnedFetch::new(&hip, 4 * k).unwrap();
+    let fx = crate::PinnedFetch::new(&hip, 4 * e).unwrap();
+    let done = hip.alloc(4).unwrap();
+    hip.upload(&done, &[0u8; 4]).unwrap();
+    let at = std::cell::Cell::new(0usize);
+    let next = || {
+        let i = at.get();
+        at.set((i + 1) % sets);
+        i
+    };
+    let matvec = || {
+        let i = next();
+        hip.matvec_f32_fast_rows(&ws[i], &x, &logits, e, n, 1)
+            .unwrap();
+    };
+    let select = || {
+        hip.router_fast(&logits, n, k, true, &probs, &ids, &wts, 1)
+            .unwrap()
+    };
+    let publish = || {
+        fetch
+            .begin_with(
+                &hip,
+                (&ids, 4 * k, None),
+                [(&fw, &wts, 4 * k), (&fx, &x, 4 * e)],
+            )
+            .unwrap();
+    };
+    let three = || {
+        let i = next();
+        hip.matvec_f32_fast_rows(&w2s[i], &x, &y2, e, 1, 1).unwrap();
+        hip.matvec_f32_fast_rows(&ws[i], &x, &logits, e, n, 1)
+            .unwrap();
+        select();
+        publish();
+    };
+    let fused = || {
+        let i = next();
+        fetch
+            .begin_routed(
+                &hip,
+                (&ws[i], &x, e, n, k, true),
+                (&logits, &probs, &ids, &wts),
+                None,
+                [(&fw, 4 * k), (&fx, 4 * e)],
+                (&done, Some((&w2s[i], &y2))),
+            )
+            .unwrap();
+    };
+    let reps = 4000;
+    let us_m = time_us(&hip, reps, &matvec);
+    let us_s = time_us(&hip, reps, &select);
+    let us_p = time_us(&hip, reps, &publish);
+    let us_3 = time_us(&hip, reps, &three);
+    let us_f = time_us(&hip, reps, &fused);
+    eprintln!(
+        "router chain, {n} x {e} F32 cold: matvec {us_m:.2} us, selection {us_s:.2}, publish {us_p:.2}; gate + three launches \
+         {us_3:.2}; fused {us_f:.2} us a launch"
+    );
+}
+
+/// A fold of `router_fast`'s outputs (ids, weights, probabilities) over awkward rows: exact ties (logits on a coarse grid), -inf and
+/// NaN logits, widths that are not a multiple of 32, k up to 64. Run before and after a change to the selection's schedule: the
+/// fold must not move.
+#[test]
+#[ignore = "same-bits probe, run by hand"]
+fn probe_router_fast_fold() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let mut h = 0u64;
+    for (case, &(n, k, norm)) in [
+        (256usize, 8usize, true),
+        (256, 8, false),
+        (60, 4, true),
+        (200, 10, true),
+        (512, 64, true),
+        (512, 33, false),
+        (33, 33, true),
+        (128, 1, true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rows = 7usize;
+        let mut l = rand_floats(31 + case as u32, rows * n, 4.0);
+        for (i, v) in l.iter_mut().enumerate() {
+            match (i / n, i % 7) {
+                // coarse grid: many exact ties
+                (0 | 1, _) => *v = (*v * 2.0).round() / 2.0,
+                (2, 3) => *v = f32::NEG_INFINITY,
+                (3, 5) => *v = f32::NAN,
+                (4, _) => *v = f32::NEG_INFINITY,
+                _ => {}
+            }
+        }
+        let lb = f32_buffer_of(&hip, &l).unwrap();
+        let probs = f32_buffer(&hip, rows * n).unwrap();
+        let ids = f32_buffer(&hip, rows * k).unwrap();
+        let wts = f32_buffer(&hip, rows * k).unwrap();
+        hip.router_fast(&lb, n, k, norm, &probs, &ids, &wts, rows)
+            .unwrap();
+        hip.sync().unwrap();
+        let parts = [
+            fold(&hip.download(&ids, rows * k * 4).unwrap()),
+            fold(&hip.download(&wts, rows * k * 4).unwrap()),
+            fold(&hip.download(&probs, rows * n * 4).unwrap()),
+        ];
+        if std::env::var_os("PROBE_PARTS").is_some() {
+            eprintln!(
+                "case {case} n {n} k {k}: ids {:016x} wts {:016x} probs {:016x}",
+                parts[0], parts[1], parts[2]
+            );
+        }
+        for f in parts {
+            h ^= f;
+            h = h.rotate_left(7);
+        }
+    }
+    eprintln!("router_fast fold {h:016x}");
+}

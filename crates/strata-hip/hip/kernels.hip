@@ -6865,7 +6865,7 @@ __global__ void k_pub_words(const int* src, int* dst, int n, unsigned* flag, uns
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
+        // the release store is the one system-scope write-back the words need (S19-R139: no seq_cst fence before it)
         __hip_atomic_store(flag, gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
@@ -6904,10 +6904,13 @@ __device__ __forceinline__ void pub_words3_body(const PubRegion& a, const PubReg
     pub_copy(c);
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        __hip_atomic_store(a.flag, a.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(b.flag, b.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(c.flag, c.gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        // ONE system-scope release (one L2 write-back) orders every word above before the three flags, which are then relaxed
+        // stores; the host's acquire loads of the flags pair with the fence. `__threadfence_system()` (seq_cst: a write-back
+        // and an L2 invalidate) plus a release store per flag cost three more write-backs (S19-R139).
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        __hip_atomic_store(a.flag, a.gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(b.flag, b.gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(c.flag, c.gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -7299,8 +7302,33 @@ __global__ void k_rms_norm_fast(const float* x_all, const float* w, int n, float
     }
 }
 
+// `x[lane ^ M]` inside a wave32 for M in 1, 2, 4, 8 (DPP `row_xmask`, the partner inside the 16-lane row) and 16 (`v_permlanex16` with
+// the identity selects: the same position in the other row): `__shfl_xor(x, M, 32)` without the `ds_bpermute` round trip.
+extern "C++" {
+template <int M>
+__device__ __forceinline__ int wave32_xor_lane(int x) {
+    static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "a wave32 xor partner");
+    if constexpr (M == 16) {
+        return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xF, 0xF, false);
+    }
+}
+template <int M>
+__device__ __forceinline__ float wave32_xor_lane(float x) {
+    return __int_as_float(wave32_xor_lane<M>(__float_as_int(x)));
+}
+
+}  // extern "C++"
+
 // Softmax + top-k + renormalisation of one router row per wave (`blockIdx.y`), up to 512 experts: the row sits in
 // registers (16 per lane), the k selections are wave arg-max rounds (larger probability first, the lower index on a tie).
+// The whole wave must be active (the cross-lane steps are DPP/permlane moves and `readfirstlane`). S19-R139: a round is the
+// wave's largest remaining value (a `v_max` tree and DPP steps), then the lowest index holding it (a wave minimum), instead of a
+// per-lane scan and a (value, index) `ds_bpermute` butterfly; the cross-lane steps of the softmax are DPP/permlane moves in
+// `wave32_sum`'s order; selection `s` stays in lane `s % 32`'s registers (it was a 64-entry array in scratch, written out by
+// lane 0 one entry at a time). The same selection, sums and divisions in the same order: the same bits
+// (`probe_router_fast_fold`), 12.9 -> 9.9 us for the fused route-and-publish launch at 256 x 2,048.
 __device__ __forceinline__ void router_fast_row(const float* logits, int n, int k, int norm, float* probs, int32_t* ids,
                                                 float* wts) {
     const int lane = threadIdx.x & 31;
@@ -7315,10 +7343,12 @@ __device__ __forceinline__ void router_fast_row(const float* logits, int n, int 
         v[j] = isfinite(l) ? l : -INFINITY;
         m = fmaxf(m, v[j]);
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        m = fmaxf(m, __shfl_xor(m, off, 32));
-    }
+    // the maximum is exact in any order (no NaN reaches it)
+    m = fmaxf(m, wave32_xor_lane<16>(m));
+    m = fmaxf(m, wave32_xor_lane<8>(m));
+    m = fmaxf(m, wave32_xor_lane<4>(m));
+    m = fmaxf(m, wave32_xor_lane<2>(m));
+    m = fmaxf(m, wave32_xor_lane<1>(m));
     float sum = 0.0f;
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -7327,7 +7357,13 @@ __device__ __forceinline__ void router_fast_row(const float* logits, int n, int 
         v[j] = isfinite(e) ? e : 0.0f;
         sum += v[j];
     }
-    const float total_prob = wave32_sum(sum);
+    // `wave32_sum`'s butterfly (offsets 16, 8, 4, 2, 1): the same pairs, so the same bits
+    sum += wave32_xor_lane<16>(sum);
+    sum += wave32_xor_lane<8>(sum);
+    sum += wave32_xor_lane<4>(sum);
+    sum += wave32_xor_lane<2>(sum);
+    sum += wave32_xor_lane<1>(sum);
+    const float total_prob = sum;
     const float inv = (total_prob > 0.0f && isfinite(total_prob)) ? 1.0f / total_prob : 0.0f;
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -7335,50 +7371,77 @@ __device__ __forceinline__ void router_fast_row(const float* logits, int n, int 
         v[j] *= inv;
         if (i < n) {
             probs[i] = v[j];
+        } else {
+            v[j] = -1.0f;  // past the row: never a candidate (a candidate is >= 0, a retired slot -1)
         }
     }
     float tot = 0.0f;
-    float sel_p[64];
-    int32_t sel_i[64];
+    // selection s lives in lane s % 32: (p0, i0) for s < 32, (p1, i1) for 32 <= s < 64
+    float p0 = 0.0f, p1 = 0.0f;
+    int i0 = 0, i1 = 0;
     for (int s = 0; s < k; ++s) {
-        float bp = -1.0f;
-        int bi = 0x7fffffff;
+        // the largest value left (exact in any order: a maximum returns one of its inputs), then the lowest index holding it:
+        // each lane's first slot equal to it (slot j holds index lane + 32 j; 16 when none), the wave minimum of the indices.
+        // That is the (larger probability, lower index) arg-max of the old scan and butterfly. -1 (retired or past the row) is
+        // the maximum only when no candidate is left.
+        float t[8];
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int i = lane + 32 * j;
-            if (i < n && v[j] > bp) {  // ascending j means ascending i: the first of equal values has the lower index
-                bp = v[j];
-                bi = i;
-            }
+        for (int q = 0; q < 8; ++q) {
+            t[q] = fmaxf(v[2 * q], v[2 * q + 1]);
         }
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float op = __shfl_xor(bp, off, 32);
-            const int oi = __shfl_xor(bi, off, 32);
-            if (op > bp || (op == bp && oi < bi)) {
-                bp = op;
-                bi = oi;
-            }
+        for (int q = 0; q < 4; ++q) {
+            t[q] = fmaxf(t[2 * q], t[2 * q + 1]);
         }
+        t[0] = fmaxf(fmaxf(t[0], t[1]), fmaxf(t[2], t[3]));
+        float pm = t[0];
+        pm = fmaxf(pm, wave32_xor_lane<16>(pm));
+        pm = fmaxf(pm, wave32_xor_lane<8>(pm));
+        pm = fmaxf(pm, wave32_xor_lane<4>(pm));
+        pm = fmaxf(pm, wave32_xor_lane<2>(pm));
+        pm = fmaxf(pm, wave32_xor_lane<1>(pm));
+        pm = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(pm)));
+        int jf = 16;
+        #pragma unroll
+        for (int j = 15; j >= 0; --j) {
+            jf = v[j] == pm ? j : jf;
+        }
+        int idx = lane + 32 * jf;  // >= 512 when this lane holds none
+        idx = min(idx, wave32_xor_lane<16>(idx));
+        idx = min(idx, wave32_xor_lane<8>(idx));
+        idx = min(idx, wave32_xor_lane<4>(idx));
+        idx = min(idx, wave32_xor_lane<2>(idx));
+        idx = min(idx, wave32_xor_lane<1>(idx));
+        int bi = __builtin_amdgcn_readfirstlane(idx);
+        float bp = pm;
         // no finite candidate (every logit was NaN/inf, or the row is all -inf): select slot 0, never a wild index
-        if (bi == 0x7fffffff) {
+        if (!(pm > -1.0f)) {
             bi = 0;
             bp = 0.0f;
         }
-        sel_p[s] = bp;
-        sel_i[s] = bi;
+        if (lane == (s & 31)) {
+            if (s < 32) {
+                p0 = bp;
+                i0 = bi;
+            } else {
+                p1 = bp;
+                i1 = bi;
+            }
+        }
         tot += bp;
         // retire the winner: its owner lane clears the slot
         if (bi % 32 == lane) {
             v[bi / 32] = -1.0f;
         }
     }
-    if (lane == 0) {
-        const float dv = fmaxf(tot, 6.1035156e-5f);
-        for (int s = 0; s < k; ++s) {
-            ids[s] = sel_i[s];
-            wts[s] = norm != 0 ? sel_p[s] / dv : sel_p[s];
-        }
+    const float dv = fmaxf(tot, 6.1035156e-5f);
+    if (lane < k) {
+        ids[lane] = i0;
+        wts[lane] = norm != 0 ? p0 / dv : p0;
+    }
+    if (lane + 32 < k) {
+        ids[lane + 32] = i1;
+        wts[lane + 32] = norm != 0 ? p1 / dv : p1;
     }
 }
 

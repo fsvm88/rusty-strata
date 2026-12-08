@@ -744,6 +744,80 @@ fn the_fast_router_and_norm_agree_with_the_exact_kernels() {
     }
 }
 
+// covers S19-R139
+#[test]
+fn the_fast_router_picks_the_larger_probability_then_the_lower_index() {
+    // The fast kernel's selection against its own probabilities, exactly: the k largest, the lower index first among equal
+    // values, the weights each probability over the f32 sum of the selected ones in selection order (floored at 2^-14).
+    // Logits on a coarse grid make exact ties; -inf and NaN rows the degenerate cases; widths that are not a multiple of 32.
+    use common::Rng;
+    use strata_hip::{f32_buffer, f32_buffer_of};
+    if hip_or_skip_device_named("the_fast_router_picks_the_larger_probability_then_the_lower_index")
+        .is_none()
+    {
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    hip.set_fast_matvec(true);
+    let mut rng = Rng::new(0x7135_0139);
+    for (n, k, norm) in [
+        (256usize, 8usize, true),
+        (256, 8, false),
+        (60, 4, true),
+        (200, 10, true),
+        (512, 64, true),
+        (512, 33, false),
+        (33, 33, true),
+        (128, 1, true),
+    ] {
+        let rows = 6usize;
+        let logits: Vec<f32> = (0..rows * n)
+            .map(|i| {
+                let v = rng.unit() * 4.0;
+                match (i / n, i % 7) {
+                    (0 | 1, _) => (v * 2.0).round() / 2.0,
+                    (2, 3) => f32::NEG_INFINITY,
+                    (3, 5) => f32::NAN,
+                    (4, _) => f32::NEG_INFINITY,
+                    _ => v,
+                }
+            })
+            .collect();
+        let l = f32_buffer_of(&hip, &logits).unwrap();
+        let probs = f32_buffer(&hip, rows * n).unwrap();
+        let ids = hip.alloc(rows * k * 4).unwrap();
+        let wts = f32_buffer(&hip, rows * k).unwrap();
+        hip.router_rows(&l, n, k, norm, &probs, &ids, &wts, rows)
+            .unwrap();
+        let (ids, wts, probs) = (
+            hip.download_i32(&ids, rows * k).unwrap(),
+            hip.download_f32(&wts, rows * k).unwrap(),
+            hip.download_f32(&probs, rows * n).unwrap(),
+        );
+        for r in 0..rows {
+            let p = &probs[r * n..(r + 1) * n];
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+            let want: Vec<i32> = order[..k].iter().map(|&i| i as i32).collect();
+            assert_eq!(
+                &ids[r * k..(r + 1) * k],
+                &want[..],
+                "n {n} k {k} row {r}: selection"
+            );
+            let tot = order[..k].iter().fold(0f32, |t, &i| t + p[i]);
+            let dv = tot.max(6.103_515_6e-5);
+            for (s, &i) in order[..k].iter().enumerate() {
+                let w = if norm { p[i] / dv } else { p[i] };
+                assert_eq!(
+                    wts[r * k + s].to_bits(),
+                    w.to_bits(),
+                    "n {n} k {k} row {r} slot {s}: weight"
+                );
+            }
+        }
+    }
+}
+
 // covers S11-R015, S11-R016
 #[test]
 fn the_fp16_gemm_matches_the_dequantised_dot() {
