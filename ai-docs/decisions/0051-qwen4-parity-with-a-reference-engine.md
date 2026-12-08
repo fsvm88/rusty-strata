@@ -50,3 +50,34 @@ Reach the same measured numbers (targets below) on this machine by implementing 
 - Quality gates on the final build (`rs_bench.py`, int8 KV, cache 5632): `qc` pass, freshbench v1 **7/7**, fresh2 **23/25** (earlier seeded range 23.3-24.0 at T=1.0/0.6, so inside the noise; one run, not a variance study). `scripts/ci.sh` exit 0. Open: decode 55 vs the 60 target.
 - Final-build gates (`scripts/ci.sh` exit 0, 2,044 + 790 tests; `rs_bench.py`, int8 KV, cache 4,608 MiB, `expert_adapt_every=32`): `qc` pass, freshbench v1 **7/7**, fresh2 **24/25**. Decode is still below 60: about 48 tok/s at this cache with the desktop holding ~4.7 GB of VRAM (about 55 earlier at 1.5 GB); the same-day reference measured 71-79. **The decode target is not met.**
 - Session end: **status unchanged, decode target (60) NOT met.** Best same-state decode ~50-51 tok/s (cache 5,632 MiB, `expert_adapt_every=32`, desktop using ~2.5 GB VRAM; ~55 earlier at 1.5 GB); the reference measured 78.6 tok/s in the same state with fewer experts on the card. Prefill met (864-913 vs 800). Last committed: pinned logits readback (+1 to +3 tok/s, unmeasured beyond two pairs). The gates (qc, fresh 7/7, fresh2 24/25, `scripts/ci.sh` exit 0) were run on the build before the pinned-readback commit; they were not re-run on the final commit (bit-identical change, `cpu_pool_hip` passes). Clean-room: the user explicitly lifted the rule for reading the reference's docs and code (designs recorded in words in the research note).
+-** (build `d4f0faf2`, S19-R140): the decode target (60) is met, and decode is within ~5 tok/s of the reference on the like-for-like harness.** The harness is `ai-docs/research/qwen4-parity-harness/lflP.sh`, with the conditions in its README. The reference runs `bench --gpu --backend hip --pp 8192 --tg 200 --reps 3 --kv q8 --vram-margin 2800 --mtp 0 --ctx 16384` on a real 8,192-token document. Our server runs three streamed requests of 8,377 tokens on the same text: int8 KV, expert cache 6,144 MiB, `expert_adapt_every = 32`, the learned profile persisted with `expert_profile_save`. Two alternated rounds, idle card:
+
+  | | Reference decode | Our decode (three requests) | Our mean | Gap |
+  |---|---|---|---|---|
+  | Round 1 | 75.8 (75.0-76.6) | 70.4 / 72.2 / 69.9 | 70.8 | 5.0 |
+  | Round 2 | 75.7 (75.2-76.4) | 71.3 / 72.3 / 70.1 | 71.2 | 4.5 |
+
+  Overall: our mean 71.0 against 75.75, a **gap of 4.7 tok/s**. The same harness gave a gap of about 5.8 at `c04bd1c6` (R138) and 4.9 at R139.
+
+  **Prefill is near parity but not at it.** The reference's three-rep means are 1,711 and 1,704 tok/s (reps 1,517-1,809).
+  - Our settled requests (the second and third) reach 1,743-1,776, within about 2% of the reference's best rep.
+  - Our first request is 1,231-1,274: TTFT 6.6-6.8 s against 4.7-4.8 settled, about 17% below the reference's first rep.
+  - Our three-request mean is about 1,590, 7% behind.
+
+  The first-request gap is pinned host allocation, which is slow while the page cache is full. It is an open item.
+
+  Conditions the result depends on:
+  - **The profile must persist** (`device.expert_profile_save`). The reference persists its profile by default; without ours, every run starts from the synthesized ranking.
+  - **Reply bits depend on placement.** The CPU pool's CPU-order sums make the reply depend on which experts are host-resident, and the persisted profile changes between requests, so first and third replies differ between runs. A/B arms compare same-text pairs under a frozen profile; every change of the day kept the arms' hashes.
+  - **Host state drifts during the day.** Arms alternate.
+
+  The day's levers, all bit-identical with test or probe evidence, in the S19 spec and the research note:
+  - the delta-rule and combine-norm load schedules, and the attention softmax f64 sum (R130-R132);
+  - parallel PLE row reads;
+  - the routed Q6_K down and the Q4_K/Q5_K gate/up load schedules (R134-R136);
+  - learned placement over a cold-start base (S08-R013);
+  - the router, its selection and the publish in one launch, with the shared gate scalar riding on it (R137-R138);
+  - the selection rounds without scratch or `ds_bpermute`, and one write-back per publish (R139);
+  - wave reductions as DPP moves (R140).
+
+  Gates on this build: see the next entry.

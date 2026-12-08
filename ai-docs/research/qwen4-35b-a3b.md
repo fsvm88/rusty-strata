@@ -1,7 +1,9 @@
 # Qwen4-35B-A3B (released): what it needs from Strata
 
-Status: **research, nothing implemented or run.** Everything below is metadata read, not behaviour. Items marked
-`[UNVERIFIED]` have not been checked against a real file or against llama.cpp.
+Status: **implemented and measured; this note is the working log.** The sections up to "Plan" are the metadata research of
+ (read before anything ran; `[UNVERIFIED]` there means not checked against a real file or llama.cpp at the time).
+From "Results" on, the entries are runs on the real file: the engine, the CPU expert pool, and the ADR 0051
+parity work. The latest state is at the end ("Like-for-like at R140"), and the harness is in `qwen4-parity-harness/`.
 
 ## Sources
 
@@ -520,3 +522,4 @@ Same 23,600-character text (the first part of `research/memory-utilization-audit
 - **S19-R139 (built)**: the router selection's rounds (scratch arrays, sequential scans, `ds_bpermute` butterflies) cost about 5.5 us of the 14.3 us fused route-and-publish launch in every layer; rewritten as a wave maximum and a lowest-index minimum over DPP moves, the same bits, 12.9 -> 9.9 us a launch. One system-scope write-back per publish (a wash alone). Server +0.75 tok/s (68.8 -> 69.5), same reply hashes (spec entry).
 - **Like-for-like at R139**: `lflP.sh` alternated twice: reference 74.6 and 75.8 tok/s (prefill 1,706 / 1,714, its three-rep means including a cold first rep); ours 69.8 / 71.7 / 69.4 and 69.8 / 71.6 / 69.5 (mean 70.3; settled prefill 1,738-1,764, the first request 1,287-1,317). Decode gap 4.9 tok/s.
 - **S19-R140 (built)**: the remaining `ds_bpermute` butterflies of the hot decode kernels (`wave32_sum`, the Q8_1 quantisers' max and sum, `k_hc_combine_norm_q81`'s f64 sum) as DPP / permlane moves, same pairs and order, same bits. `hc_combine_norm_q81` 6.3 -> 5.4 us a launch. Server +0.77 tok/s (69.65 -> 70.4), same reply hashes (spec entry).
+- **Like-for-like at R140 (`d4f0faf2` code, harness `qwen4-parity-harness/lflP.sh`, no seed run: the profile carried over from the R139 like-for-like 15 minutes earlier)**: reference decode 75.8 (75.0-76.6) and 75.7 (75.2-76.4), prefill three-rep means 1,711 / 1,704 (reps 1,517-1,809); ours 70.4 / 72.2 / 69.9 and 71.3 / 72.3 / 70.1 (mean 71.0, **gap 4.7 tok/s**). Our prefill: settled requests 1,743-1,776 (within ~2% of the reference's best rep), the first request 1,231-1,274 (TTFT 6.6-6.8 s; ~17% below the reference's first rep: the pinned-allocation item), three-request mean ~1,590 (~7% behind). The day's gap at R138 / R139 / R140: 5.8 / 4.9 / 4.7. ADR 0051 status entry of the same date.

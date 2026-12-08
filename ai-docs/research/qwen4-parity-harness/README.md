@@ -1,0 +1,23 @@
+# Qwen4 parity harness (ADR 0051), as run
+
+These are the scripts behind the like-for-like and A/B numbers in `ai-docs/research/qwen4-35b-a3b.md` and ADR 0051's
+Status, copied verbatim from the session scratchpad. **They are not portable as they stand.** They hard-code that
+scratchpad (`$SCRATCH`), the card's sysfs node (`card1`), the model path under
+`/var/lib/strata/Strata-data/models/qwen4-35b-a3b/`, and the reference binary at `/var/tmp/rustingstrata-target/release/rustingstrata`.
+To rerun them, copy them into a scratch directory and change those paths. Binaries (`strata_kNN`) are copies of
+`target/release/strata` built with `--features hip` at the commit under test.
+
+| File | What it does |
+|---|---|
+| `lflP.sh` | **The like-for-like.** Runs the reference's `bench` (`--gpu --backend hip --pp 8192 --tg 200 --reps 3 --kv q8 --vram-margin 2800 --mtp 0 --ctx 16384 --prompt-file realprompt.txt`) and our server (`$OURS serve --config $OCFG`, then `realreq.py`), alternating `ref, ours, ref, ours`, with an optional seed run of ours first (`SEED=1`). Usage: `OCFG=cfgP.toml OURS=strata_kNN ./lflP.sh`. An arm starts only with 12,800 MiB of VRAM free and no game running. A run is VOID if free VRAM falls under 1,100 MiB. It kills only its own PIDs. |
+| `realreq.py` | Sends three streamed chat requests (`temperature 0`, 200 tokens out) built from `realprompt.txt`, 8,377 prompt tokens each. A `[rep]` prefix stops the prefix cache from skipping the prefill. Prints TTFT, decode tok/s (chunks after the first over the time after the first), prefill estimate (prompt tokens over TTFT), and a hash of the reply text. |
+| `realprompt.txt` | The first 23,600 characters of `ai-docs/research/memory-utilization-audit.md`, as it stood then. |
+| `cfgP.toml` | Our server config: int8 KV, context 16,384, dense budget 3,072 MiB, expert cache 6,144 MiB, `expert_adapt_every = 32`, a learned profile persisted with `expert_profile_save` (rewritten every 2 requests). The reference persists its profile by default, so this is the like-for-like condition. |
+| `abcfg.sh` | A/B between our builds. Before every arm it restores a frozen copy of the learned profile (`frozen.bin`, not kept: copy any `q5xl-learned.bin` pair). The arms are on its last line, as `CFGF=cfgP.toml arm <label> <binary> [ENV=..]`. |
+| `dprofP.sh`, `dana.py` | A `rocprofv3` kernel trace of an 8k bench (two reps, 200 tokens), and its per-token decode breakdown: kernels by total time, launches a token, median inter-launch gap. |
+| `gates.sh`, `wd_safe.sh` | The quality gates (`rs_bench.py` phases `qc,fresh` in the local-setup repo's `freshbench/rusty-strata-eval`, cache 6,144 MiB) under a VRAM watchdog. The watchdog spares `strata.service` and kills only other `strata` PIDs. |
+
+Reading the numbers:
+- **Reply bits depend on expert placement.** With the CPU pool on, CPU-order sums make the reply depend on which experts are host-resident. The learned profile changes between requests, so compare only same-text pairs. The first two requests of an arm usually give `94219ba94c87`; the third gives `69667ed50083` with a frozen profile.
+- **The first request is slow because of pinned allocation.** When the page cache is full, its TTFT is 6.4-7.7 s against 4.7-5.0 s settled. Settled prefill is the second and third requests.
+- **Host state drifts during the day.** Alternate the arms; never compare runs made hours apart.

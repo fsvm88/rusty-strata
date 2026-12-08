@@ -1,0 +1,17 @@
+[model]
+path = "/var/lib/strata/Strata-data/models/qwen4-35b-a3b/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"
+name = "q4"
+context = 16384
+kv = "int8"
+threads = 16
+cpu_set = "none"
+[device]
+kind = "hip"
+vram_budget_mib = 3072
+expert_cache_mib = 6144
+expert_adapt_every = 32
+expert_profile_save = "$SCRATCH/q5xl-learned.bin"
+expert_profile_save_every = 2
+[server]
+host = "127.0.0.1"
+port = 8099
