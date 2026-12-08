@@ -178,7 +178,7 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             expert_profile_save_every: None,
             expert_profile: None,
             expert_segment_mib: None,
-            vram_governor: false,
+            vram_governor: None,
             mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
             spec_adaptive: false,
             mtp_tuning: Default::default(),

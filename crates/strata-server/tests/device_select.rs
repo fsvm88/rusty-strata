@@ -54,7 +54,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
         expert_profile_save_every: None,
         expert_profile: None,
         expert_segment_mib: None,
-        vram_governor: false,
+        vram_governor: None,
         mtp_tuning: Default::default(),
         before_load: hook,
         lazy: false,
@@ -396,8 +396,10 @@ fn the_hip_engine_refuses_the_adaptive_pass_without_a_budget_and_a_profile_witho
     let p = header_only(d.path(), "qwen3moe");
     let hook: Vec<String> = Vec::new();
     // the adaptive pass swaps the experts of the expert budget: without `device.expert_cache_mib` it is refused by name
-    // (ADR 0021 stage 4; the HIP engine no longer refuses the key itself)
+    // (ADR 0021 stage 4; the HIP engine no longer refuses the key itself). The VRAM governor, on by default with a
+    // per-expert placement, stands in for the budget (S19-R149), so these refusals are for a configuration that opts out.
     let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.vram_governor = Some(false);
     spec.expert_adapt_every = Some(8);
     let r = reason(choose(&spec, Probe::Real));
     assert!(
@@ -473,8 +475,9 @@ fn the_hip_engine_refuses_an_expert_profile_without_a_budget_or_a_bad_file() {
     let prof = d.path().join("p.strp");
     std::fs::write(&prof, b"not a profile at all, just bytes").unwrap();
     let missing = d.path().join("missing.strp");
-    // no budget: refused by name
+    // no budget and the governor opted out: refused by name
     let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.vram_governor = Some(false);
     spec.expert_profile = Some(prof.as_path());
     let r = reason(choose(&spec, Probe::Real));
     assert!(
@@ -652,7 +655,7 @@ fn the_vram_governor_needs_a_per_expert_placement_and_stands_in_for_the_budget()
     let hook: Vec<String> = Vec::new();
     // alone: refused by name, it has nothing to resize
     let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.vram_governor = true;
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Real));
     assert!(
         r.to_string().contains(
@@ -677,11 +680,36 @@ fn the_wgpu_engine_refuses_the_vram_governor_by_name() {
     let p = header_only(d.path(), "qwen3moe");
     let hook: Vec<String> = Vec::new();
     let mut spec = request(DeviceKind::Gpu, &p, &hook);
-    spec.vram_governor = true;
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Real));
     assert!(
         r.to_string()
             .contains("device.vram_governor applies to the HIP engine only"),
         "{r}"
     );
+}
+
+// covers S19-R149
+#[cfg(feature = "hip")]
+#[test]
+fn the_vram_governor_is_on_by_default_with_a_per_expert_placement() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    // unset: a placement turns it on, so no budget is needed
+    let mut spec = request(DeviceKind::Hip, &p, &hook);
+    spec.expert_adapt_every = Some(8);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(
+        !r.to_string().contains("needs device.expert_cache_mib"),
+        "{r}"
+    );
+    // unset without a placement: off, and nothing is refused for it
+    let spec = request(DeviceKind::Hip, &p, &hook);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(!r.to_string().contains("device.vram_governor"), "{r}");
+    // the wgpu engine refuses only an explicit `true`
+    let spec = request(DeviceKind::Gpu, &p, &hook);
+    let r = reason(choose(&spec, Probe::Real));
+    assert!(!r.to_string().contains("device.vram_governor"), "{r}");
 }

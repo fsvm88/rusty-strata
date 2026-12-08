@@ -1,4 +1,4 @@
-# ADR 0056: a reserve-governed, elastic device expert cache (G1 built; G2-G5 not built)
+# ADR 0056: a reserve-governed, elastic device expert cache (G1 built, on by default; G2-G5 not built)
 
 Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"), G2-G5 not built. Builds on ADR 0021 stage 5 (in-place
 resize, `expert_shrink_pass` / `expert_grow_pass`, `POST /v1/vram {reserve_mib}`) and S19-R071 (`device.vram_reserve_mib`, applied at
@@ -110,3 +110,18 @@ to **1,024**), and the engine sizes and resizes the device expert cache around i
 - Evidence level: unit tests for the sizing, settle and ranking; the config and refusal tests; the real-pack runs above,
   one each. The 2,560 MiB allowance is a round figure above the ~2.4 GB the trace shows for KV plus chunk buffers plus
   scratch on this pack, not derived per model.
+
+## On by default (the user's decision)
+`device.vram_governor` unset now means on wherever the HIP engine places experts one by one (`expert_profile` or
+`expert_adapt_every`), and off otherwise without a refusal. `true` still requires a placement, and `false` opts out.
+Existing configurations all set `expert_cache_mib` with a placement (it was required), so that size becomes their
+ceiling: the governor holds it on a quiet card and lowers it when the card is short of `free - reserve`. It never grows
+past it. With the governor on, a placement no longer needs `expert_cache_mib`.
+
+Made default before G2: until the first request's lazy ~200-290 MiB moves into the load, a load settled at exactly the
+reserve sits under it by that much during requests. That happens only when the card is short; a quiet card is held at
+the ceiling.
+- Checked the same night: the unchanged harness config (`cfgP7.toml`, no governor key) loads governed. With 10,928 MiB
+  free it sized the cache to 4,858 MiB and settled to 5,096, against the fixed 7,168 it would have taken. The settle
+  grow left 961 MiB free, 63 MiB under the reserve: the grow does not count its tables or the allocation rounding.
+  Open, small; G2's accounting should cover it.

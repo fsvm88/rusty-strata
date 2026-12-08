@@ -206,7 +206,7 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         expert_profile_save_every: None,
         expert_profile: a.expert_profile.as_deref(),
         expert_segment_mib: None,
-        vram_governor: false,
+        vram_governor: None,
         mtp_draft_vocab: None,
         spec_adaptive: false,
         mtp_tuning: Default::default(),
