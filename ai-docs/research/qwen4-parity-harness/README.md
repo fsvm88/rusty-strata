@@ -17,6 +17,11 @@ To rerun them, copy them into a scratch directory and change those paths. Binari
 | `dprofP.sh`, `dana.py` | A `rocprofv3` kernel trace of an 8k bench (two reps, 200 tokens), and its per-token decode breakdown: kernels by total time, launches a token, median inter-launch gap. |
 | `gates.sh`, `wd_safe.sh` | The quality gates (`rs_bench.py` phases `qc,fresh` in the local-setup repo's `freshbench/rusty-strata-eval`, cache 6,144 MiB) under a VRAM watchdog. The watchdog spares `strata.service` and kills only other `strata` PIDs. |
 
+Profiles (`profile/`, the `expert_profile_save` file and its `.counts` file):
+- `q5xl-learned.bin` is the state after the R140 like-for-like (written). That run started from the state the last A/B arm left: `frozen.bin` plus one arm's updates. The ADR 0051 numbers were measured on this lineage.
+- `frozen.bin` is the copy `abcfg.sh` restores before every arm.
+- To reproduce, point `cfgP.toml`'s `expert_profile_save` at a copy of the learned pair. A cold start (no file) begins from the synthesized ranking and reads slower: run `lflP.sh` with `SEED=1` and a few rounds before comparing.
+
 Reading the numbers:
 - **Reply bits depend on expert placement.** With the CPU pool on, CPU-order sums make the reply depend on which experts are host-resident. The learned profile changes between requests, so compare only same-text pairs. The first two requests of an arm usually give `94219ba94c87`; the third gives `69667ed50083` with a frozen profile.
 - **The first request is slow because of pinned allocation.** When the page cache is full, its TTFT is 6.4-7.7 s against 4.7-5.0 s settled. Settled prefill is the second and third requests.
