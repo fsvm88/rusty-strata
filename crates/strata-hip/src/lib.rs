@@ -7551,6 +7551,7 @@ mod tests {
     }
 
     // covers S19-R132 (the register path up to 2,048 values a stream, the loop past it, two token rows)
+    // covers S19-R140 (its DPP f64 sum and Q8_1 max/sum against the two-launch path and the native quantiser's shuffles)
     #[test]
     fn the_combine_norm_q81_launch_writes_the_quantised_row_of_xn() {
         let Some(hip) = hip() else { return };

@@ -7268,12 +7268,54 @@ int strata_hip_embed(int kind, const void* table, int e, const int32_t* tokens, 
 // when the host selects them; the results differ from the exact kernels in the last bits.
 // ---------------------------------------------------------------------------------------------------------------
 
-__device__ __forceinline__ float wave32_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor(v, off, 32);
+// `x[lane ^ M]` inside a wave32 for M in 1, 2, 4, 8 (DPP `row_xmask`, the partner inside the 16-lane row) and 16 (`v_permlanex16` with
+// the identity selects: the same position in the other row): `__shfl_xor(x, M, 32)` without the `ds_bpermute` round trip.
+extern "C++" {
+template <int M>
+__device__ __forceinline__ int wave32_xor_lane(int x) {
+    static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "a wave32 xor partner");
+    if constexpr (M == 16) {
+        return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xF, 0xF, false);
     }
-    return v;
+}
+template <int M>
+__device__ __forceinline__ float wave32_xor_lane(float x) {
+    return __int_as_float(wave32_xor_lane<M>(__float_as_int(x)));
+}
+template <int M>
+__device__ __forceinline__ double wave32_xor_lane(double x) {
+    const long long b = __double_as_longlong(x);
+    const int lo = wave32_xor_lane<M>(int(b & 0xffffffffll));
+    const int hi = wave32_xor_lane<M>(int(b >> 32));
+    return __longlong_as_double((static_cast<long long>(hi) << 32) | static_cast<long long>(static_cast<unsigned>(lo)));
+}
+// `x += x[lane ^ off]` for off = 16, 8, 4, 2, 1 (the `__shfl_xor` butterfly's pairs and order, so the same bits); whole waves only
+template <typename T>
+__device__ __forceinline__ T wave32_xor_sum(T x) {
+    x += wave32_xor_lane<16>(x);
+    x += wave32_xor_lane<8>(x);
+    x += wave32_xor_lane<4>(x);
+    x += wave32_xor_lane<2>(x);
+    x += wave32_xor_lane<1>(x);
+    return x;
+}
+__device__ __forceinline__ float wave32_xor_max(float x) {
+    x = fmaxf(x, wave32_xor_lane<16>(x));
+    x = fmaxf(x, wave32_xor_lane<8>(x));
+    x = fmaxf(x, wave32_xor_lane<4>(x));
+    x = fmaxf(x, wave32_xor_lane<2>(x));
+    x = fmaxf(x, wave32_xor_lane<1>(x));
+    return x;
+}
+
+}  // extern "C++"
+
+// The wave32 xor-butterfly sum (offsets 16 .. 1) as DPP / permlane moves, the same pairs as the `__shfl_xor` loop it replaces, so
+// the same bits (S19-R140). Every caller sums a whole wave at a reconverged point.
+__device__ __forceinline__ float wave32_sum(float v) {
+    return wave32_xor_sum(v);
 }
 
 // RMS norm, one 256-thread block per row (`blockIdx.y`), float partial sums reduced by wave shuffles.
@@ -7302,24 +7344,6 @@ __global__ void k_rms_norm_fast(const float* x_all, const float* w, int n, float
     }
 }
 
-// `x[lane ^ M]` inside a wave32 for M in 1, 2, 4, 8 (DPP `row_xmask`, the partner inside the 16-lane row) and 16 (`v_permlanex16` with
-// the identity selects: the same position in the other row): `__shfl_xor(x, M, 32)` without the `ds_bpermute` round trip.
-extern "C++" {
-template <int M>
-__device__ __forceinline__ int wave32_xor_lane(int x) {
-    static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "a wave32 xor partner");
-    if constexpr (M == 16) {
-        return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-        return __builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xF, 0xF, false);
-    }
-}
-template <int M>
-__device__ __forceinline__ float wave32_xor_lane(float x) {
-    return __int_as_float(wave32_xor_lane<M>(__float_as_int(x)));
-}
-
-}  // extern "C++"
 
 // Softmax + top-k + renormalisation of one router row per wave (`blockIdx.y`), up to 512 experts: the row sits in
 // registers (16 per lane), the k selections are wave arg-max rounds (larger probability first, the lower index on a tie).
@@ -7343,12 +7367,7 @@ __device__ __forceinline__ void router_fast_row(const float* logits, int n, int 
         v[j] = isfinite(l) ? l : -INFINITY;
         m = fmaxf(m, v[j]);
     }
-    // the maximum is exact in any order (no NaN reaches it)
-    m = fmaxf(m, wave32_xor_lane<16>(m));
-    m = fmaxf(m, wave32_xor_lane<8>(m));
-    m = fmaxf(m, wave32_xor_lane<4>(m));
-    m = fmaxf(m, wave32_xor_lane<2>(m));
-    m = fmaxf(m, wave32_xor_lane<1>(m));
+    m = wave32_xor_max(m);  // exact in any order (no NaN reaches it)
     float sum = 0.0f;
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -7357,13 +7376,7 @@ __device__ __forceinline__ void router_fast_row(const float* logits, int n, int 
         v[j] = isfinite(e) ? e : 0.0f;
         sum += v[j];
     }
-    // `wave32_sum`'s butterfly (offsets 16, 8, 4, 2, 1): the same pairs, so the same bits
-    sum += wave32_xor_lane<16>(sum);
-    sum += wave32_xor_lane<8>(sum);
-    sum += wave32_xor_lane<4>(sum);
-    sum += wave32_xor_lane<2>(sum);
-    sum += wave32_xor_lane<1>(sum);
-    const float total_prob = sum;
+    const float total_prob = wave32_xor_sum(sum);  // `wave32_sum`'s pairs and order: the same bits
     const float inv = (total_prob > 0.0f && isfinite(total_prob)) ? 1.0f / total_prob : 0.0f;
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -7395,11 +7408,7 @@ __device__ __forceinline__ void router_fast_row(const float* logits, int n, int 
         }
         t[0] = fmaxf(fmaxf(t[0], t[1]), fmaxf(t[2], t[3]));
         float pm = t[0];
-        pm = fmaxf(pm, wave32_xor_lane<16>(pm));
-        pm = fmaxf(pm, wave32_xor_lane<8>(pm));
-        pm = fmaxf(pm, wave32_xor_lane<4>(pm));
-        pm = fmaxf(pm, wave32_xor_lane<2>(pm));
-        pm = fmaxf(pm, wave32_xor_lane<1>(pm));
+        pm = wave32_xor_max(pm);
         pm = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(pm)));
         int jf = 16;
         #pragma unroll
@@ -8045,16 +8054,15 @@ struct Q81Out {
     int8_t qs[32];
 };
 
+// The wave max and xor-butterfly sum of the Q8_1 quantisers (offsets 16 .. 1, as `__shfl_xor_sync` did: the same bits) as DPP /
+// permlane moves (S19-R140). Every caller runs whole waves (`e`/`n` a multiple of 32, or wave 0 of a (32, 4) block): a DPP read
+// of an inactive lane would give 0, not the lane's value.
 __device__ __forceinline__ float q3_wmax(float x) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, off, 32));
-    return x;
+    return wave32_xor_max(x);
 }
 
 __device__ __forceinline__ float q3_wsum(float x) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) x += __shfl_xor_sync(0xffffffff, x, off, 32);
-    return x;
+    return wave32_xor_sum(x);
 }
 
 // The `hc` mix's up matvec, its stream sum and the inject projection in one launch (one decode token). Blocks `0 .. e - 1` run
@@ -9279,9 +9287,7 @@ __global__ void k_hc_combine_norm_q81(float* res_all, const float* block_all, co
     // with the tree's sum bit for bit, and one barrier replaces five.
     double v = ((red[t & 31] + red[(t & 31) + 128]) + (red[(t & 31) + 64] + red[(t & 31) + 192])) +
                ((red[(t & 31) + 32] + red[(t & 31) + 160]) + (red[(t & 31) + 96] + red[(t & 31) + 224]));
-    for (int sh = 16; sh > 0; sh >>= 1) {
-        v += __shfl_xor(v, sh, 32);
-    }
+    v = wave32_xor_sum(v);  // the same pairs as `__shfl_xor` over 16 .. 1 (S19-R140)
     const float mean = float(v / double(e));
     const float s = 1.0f / sqrtf(fadd(mean, eps));
     const int lane = t & 31;

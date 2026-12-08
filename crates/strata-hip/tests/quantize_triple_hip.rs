@@ -21,6 +21,7 @@ fn row(rng: &mut Rng, n: usize, kind: usize) -> Vec<f32> {
         .collect()
 }
 
+// covers S19-R140 (k_quant3's DPP max and sum against the native quantiser's shuffles)
 #[test]
 fn the_triple_launch_equals_the_three_launches_bit_for_bit() {
     if !hip_enabled_for("the_triple_launch_equals_the_three_launches_bit_for_bit") {
@@ -105,6 +106,7 @@ fn combine_with_the_shared_gate_equals_the_two_launches() {
     }
 }
 
+// covers S19-R140 (k_silu_scale_q81's DPP max and sum against the native quantiser's shuffles)
 #[test]
 fn silu_scale_with_its_q8_1_row_equals_the_two_launches() {
     if !hip_enabled_for("silu_scale_with_its_q8_1_row_equals_the_two_launches") {

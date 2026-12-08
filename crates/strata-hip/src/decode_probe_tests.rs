@@ -423,9 +423,18 @@ fn probe_route_publish_time() {
     let us_p = time_us(&hip, reps, &publish);
     let us_3 = time_us(&hip, reps, &three);
     let us_f = time_us(&hip, reps, &fused);
+    at.set(0);
+    fused();
+    hip.sync().unwrap();
+    let f = [&logits, &probs, &ids, &wts, &y2]
+        .iter()
+        .enumerate()
+        .fold(0u64, |a, (i, b)| {
+            a ^ fold(&hip.download(b, b.bytes()).unwrap()).rotate_left(i as u32)
+        });
     eprintln!(
         "router chain, {n} x {e} F32 cold: matvec {us_m:.2} us, selection {us_s:.2}, publish {us_p:.2}; gate + three launches \
-         {us_3:.2}; fused {us_f:.2} us a launch"
+         {us_3:.2}; fused {us_f:.2} us a launch; fold {f:016x}"
     );
 }
 
@@ -489,4 +498,63 @@ fn probe_router_fast_fold() {
         }
     }
     eprintln!("router_fast fold {h:016x}");
+}
+
+/// The Q8_1-quantising decode kernels at Qwen4-35B's shapes (`hc_sum_q81` over four streams of 2,048, `silu_scale_q81` over 2,048,
+/// `quantize_triple` with all three formats over 2,048): time a launch and fold the outputs, so a change to their wave reductions
+/// can be checked for the same bits.
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn probe_q81_quantisers_time() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let (e, h) = (2048usize, 4usize);
+    let xn = f32_buffer_of(&hip, &rand_floats(41, h * e, 2.0)).expect("xn");
+    let gate = f32_buffer_of(&hip, &rand_floats(42, h * e, 3.0)).expect("gate");
+    let out = f32_buffer(&hip, e).expect("out");
+    let q = hip.alloc(Hip::q8_1_rows_bytes(e, 1)).expect("q81");
+    let hc = || {
+        hip.hc_sum_q81((&xn, &gate), (e, h), (&out, &q))
+            .expect("hc_sum_q81");
+    };
+    let us_hc = time_us(&hip, 2000, &hc);
+    hip.sync().expect("sync");
+    let f_hc = fold(&hip.download(&out, e * 4).expect("out"))
+        ^ fold(&hip.download(&q, e / 32 * 36).expect("q")).rotate_left(1);
+    let x0 = rand_floats(43, e, 4.0);
+    let x = f32_buffer_of(&hip, &x0).expect("x");
+    let silu = || hip.silu_scale_q81(&x, e, 0.75, &q).expect("silu_scale_q81");
+    let us_silu = time_us(&hip, 2000, &silu);
+    let xs = f32_buffer_of(&hip, &x0).expect("x0");
+    hip.silu_scale_q81(&xs, e, 0.75, &q)
+        .expect("silu_scale_q81");
+    hip.sync().expect("sync");
+    let f_silu = fold(&hip.download(&xs, e * 4).expect("x"))
+        ^ fold(&hip.download(&q, e / 32 * 36).expect("q")).rotate_left(1);
+    let (d8, q8) = (
+        hip.alloc(e / 32 * 2).expect("d8"),
+        hip.alloc(e).expect("q8"),
+    );
+    let (kd, kq) = (
+        hip.alloc(e / 256 * 4).expect("kd"),
+        hip.alloc(e).expect("kq"),
+    );
+    let tri = || {
+        hip.quantize_triple(&xs, e, Some((&d8, &q8)), Some(&q), Some((&kd, &kq)))
+            .expect("quantize_triple");
+    };
+    let us_tri = time_us(&hip, 2000, &tri);
+    hip.sync().expect("sync");
+    let f_tri = [&d8, &q8, &q, &kd, &kq]
+        .iter()
+        .enumerate()
+        .fold(0u64, |a, (k, b)| {
+            a ^ fold(&hip.download(b, b.bytes()).expect("tri")).rotate_left(k as u32)
+        });
+    eprintln!(
+        "hc_sum_q81 {us_hc:.2} us fold {f_hc:016x}; silu_scale_q81 {us_silu:.2} us fold {f_silu:016x}; quantize_triple {us_tri:.2} us \
+         fold {f_tri:016x}"
+    );
 }
