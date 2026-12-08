@@ -6883,6 +6883,16 @@ struct PubRegion {
 
 // The three publishes of one block (`k_pub_words3`, `k_route_pub`): every word copied once, the counts of region a's ids, then
 // one system-scope fence and the three flags.
+// One region's words, as 16-byte runs where both ends are 16-byte aligned (the same bytes either way: fewer stores over the bus).
+__device__ __forceinline__ void pub_copy(const PubRegion& r) {
+    const bool wide = ((reinterpret_cast<uintptr_t>(r.src) | reinterpret_cast<uintptr_t>(r.dst)) & 15) == 0;
+    const int n4 = wide ? r.n / 4 : 0;
+    const int4* s4 = reinterpret_cast<const int4*>(r.src);
+    int4* d4 = reinterpret_cast<int4*>(r.dst);
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    for (int i = 4 * n4 + threadIdx.x; i < r.n; i += blockDim.x) r.dst[i] = r.src[i];
+}
+
 __device__ __forceinline__ void pub_words3_body(const PubRegion& a, const PubRegion& b, const PubRegion& c, unsigned* counts,
                                                 int layer_off, int n_expert) {
     for (int i = threadIdx.x; i < a.n; i += blockDim.x) {
@@ -6890,8 +6900,8 @@ __device__ __forceinline__ void pub_words3_body(const PubRegion& a, const PubReg
         a.dst[i] = v;
         if (counts != nullptr && v >= 0 && v < n_expert) atomicAdd(counts + layer_off + v, 1u);
     }
-    for (int i = threadIdx.x; i < b.n; i += blockDim.x) b.dst[i] = b.src[i];
-    for (int i = threadIdx.x; i < c.n; i += blockDim.x) c.dst[i] = c.src[i];
+    pub_copy(b);
+    pub_copy(c);
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
@@ -7417,14 +7427,23 @@ __global__ void k_matvec_f32_fast(const float* w, const float* x_all, float* y_a
 // `k_matvec_f32_fast` does and counts itself on `done` (device scope, acquire-release); the block that brings the count to
 // `n` sees every logit, runs `k_router_fast`'s selection on its first wave, resets `done` for the next launch and
 // publishes the ids (region a, with the route counts), the weights (b) and the activation (c) as `k_pub_words3` does.
-// Every output is the three launches' bit for bit. Launched with exactly `n` blocks of 128 threads.
+// With `w2` (one more F32 row of `n_in`, S19-R138: the shared expert's gate scalar), block `n` computes it into `y2[0]` the same
+// way and does not count. Every output is the separate launches' bit for bit. Launched with `n` blocks of 128 threads, plus one
+// for `w2`.
 __global__ void k_route_pub(const float* w, const float* x, float* logits, int n_in, int n, int k, int norm, float* probs,
                             int32_t* ids, float* wts, PubRegion a, PubRegion b, PubRegion c, unsigned* counts, int layer_off,
-                            int n_expert, unsigned* done) {
+                            int n_expert, unsigned* done, const float* w2, float* y2) {
     __shared__ float wave_part[4];
     __shared__ int last;
     const int t = threadIdx.x;
     const int r = blockIdx.x;
+    if (r == n) {
+        const float g = f32_fast_block_dot(w2, x, n_in, wave_part);
+        if (t == 0) {
+            y2[0] = g;
+        }
+        return;
+    }
     const float v = f32_fast_block_dot(w + size_t(r) * size_t(n_in), x, n_in, wave_part);
     if (t == 0) {
         logits[r] = v;
@@ -7450,7 +7469,7 @@ __global__ void k_route_pub(const float* w, const float* x, float* logits, int n
 
 int strata_hip_route_pub(const float* w, const float* x, float* logits, int n_in, int n, int k, int norm, float* probs,
                          int32_t* ids, float* wts, const PubRegion* regions, unsigned* counts, int layer_off, int n_expert,
-                         unsigned* done, void* stream) {
+                         unsigned* done, const float* w2, float* y2, void* stream) {
     STRATA_REQUIRE(w != nullptr && x != nullptr && logits != nullptr && probs != nullptr && ids != nullptr && wts != nullptr &&
                        regions != nullptr && done != nullptr && stream != nullptr,
                    val::kNull);
@@ -7463,8 +7482,10 @@ int strata_hip_route_pub(const float* w, const float* x, float* logits, int n_in
         STRATA_REQUIRE(val::positive(regions[i].n) && regions[i].n <= (1 << 20), val::kRange);
     }
     STRATA_REQUIRE(counts == nullptr || (val::positive(n_expert) && val::non_negative(layer_off)), val::kRange);
-    k_route_pub<<<n, 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, x, logits, n_in, n, k, norm, probs, ids, wts, regions[0],
-                                                                       regions[1], regions[2], counts, layer_off, n_expert, done);
+    STRATA_REQUIRE((w2 == nullptr) == (y2 == nullptr), val::kNull);
+    k_route_pub<<<n + (w2 != nullptr ? 1 : 0), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        w, x, logits, n_in, n, k, norm, probs, ids, wts, regions[0], regions[1], regions[2], counts, layer_off, n_expert, done, w2,
+        y2);
     return int(hipGetLastError());
 }
 

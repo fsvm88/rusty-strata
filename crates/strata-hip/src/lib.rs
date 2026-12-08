@@ -6291,7 +6291,8 @@ impl PinnedFetch {
     /// renormalised when `norm`), and publishes the ids here (with the route counts), the weights into `others[0]` and
     /// the activation `x` into `others[1]`, each `others` entry with its byte count. Every output is the three separate
     /// launches' (`matvec_f32_fast_rows`, `router_fast`, `begin_with`) bit for bit. `done` is a zeroed device word only this
-    /// call uses; the kernel leaves it zero.
+    /// call uses; the kernel leaves it zero. `gate` (one F32 row of `n_in` and a one-value output) is computed in the same
+    /// launch as `matvec_f32_fast_rows` of that row would (S19-R138: the shared expert's gate scalar).
     ///
     /// # Errors
     /// [`HipError::Invalid`] for a shape the fused kernel does not take (`n_in` not a multiple of 4, more than 512 experts,
@@ -6303,7 +6304,7 @@ impl PinnedFetch {
         (logits, probs, ids, wts): (&Buffer, &Buffer, &Buffer, &Buffer),
         counts: Option<(&RouteCounts, usize)>,
         [(fw, w_bytes), (fx, x_bytes)]: [(&PinnedFetch, usize); 2],
-        done: &Buffer,
+        (done, gate): (&Buffer, Option<(&Buffer, &Buffer)>),
     ) -> Result<(), HipError> {
         if n_in == 0 || !n_in.is_multiple_of(4) || n == 0 || n > 512 || k == 0 || k > n.min(64) {
             return Err(HipError::Invalid(format!(
@@ -6318,7 +6319,8 @@ impl PinnedFetch {
             && fits(probs, n)
             && fits(ids, k)
             && fits(wts, k)
-            && fits(done, 1))
+            && fits(done, 1)
+            && gate.is_none_or(|(w2, y2)| fits(w2, n_in) && fits(y2, 1)))
         {
             return Err(HipError::Invalid(
                 "fused route publish: a buffer is smaller than its shape".into(),
@@ -6347,6 +6349,8 @@ impl PinnedFetch {
                 counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
                 counts.map_or(0, |(r, _)| r.n_expert as i32),
                 done.ptr.cast(),
+                gate.map_or(std::ptr::null(), |(w2, _)| w2.ptr.cast_const().cast()),
+                gate.map_or(std::ptr::null_mut(), |(_, y2)| y2.ptr.cast()),
                 hip.stream,
             )
         })
@@ -6552,7 +6556,7 @@ mod tests {
     }
 
     /// Everything one routed publish leaves behind: the device logits, probabilities, ids and weights, the three landing
-    /// buffers' words, and the route counts.
+    /// buffers' words, the route counts and the gate scalar of every token.
     type RoutedOut = (
         Vec<u32>,
         Vec<u32>,
@@ -6562,9 +6566,10 @@ mod tests {
         Vec<u32>,
         Vec<u32>,
         Vec<u64>,
+        Vec<u32>,
     );
 
-    // covers S19-R137
+    // covers S19-R137, S19-R138
     #[test]
     fn the_fused_route_publish_is_the_three_launches_bit_for_bit() {
         let Some(hip) = hip() else { return };
@@ -6582,6 +6587,8 @@ mod tests {
             (200, 8, true, 516),
         ] {
             let w: Vec<f32> = (0..n * e).map(|_| next()).collect();
+            let w2: Vec<f32> = (0..e).map(|_| next()).collect();
+            let bw2 = f32_buffer_of(&hip, &w2).unwrap();
             // three tokens, the third a repeat of the first (the fused kernel's counter must start from zero every launch)
             let mut xs: Vec<Vec<f32>> = (0..2).map(|_| (0..e).map(|_| next()).collect()).collect();
             xs.push(xs[0].clone());
@@ -6598,7 +6605,9 @@ mod tests {
                     .expect("counting is on");
                 let done = hip.alloc(4).unwrap();
                 hip.upload(&done, &[0u8; 4]).unwrap();
+                let y2 = f32_buffer(&hip, 1).unwrap();
                 let mut host = (Vec::new(), Vec::new(), Vec::new());
+                let mut gates = Vec::new();
                 for x in &xs {
                     hip.upload_f32(&bx, x).unwrap();
                     if fused {
@@ -6609,10 +6618,11 @@ mod tests {
                                 (&logits, &probs, &ids, &wts),
                                 Some((&rc, 1)),
                                 [(&fw, 4 * k), (&fx, 4 * e)],
-                                &done,
+                                (&done, Some((&bw2, &y2))),
                             )
                             .unwrap();
                     } else {
+                        hip.matvec_f32_fast_rows(&bw2, &bx, &y2, e, 1, 1).unwrap();
                         hip.matvec_f32_fast_rows(&bw, &bx, &logits, e, n, 1)
                             .unwrap();
                         hip.router_fast(&logits, n, k, norm, &probs, &ids, &wts, 1)
@@ -6630,6 +6640,7 @@ mod tests {
                         .extend(fw.finish_f32(k).unwrap().iter().map(|v| v.to_bits()));
                     host.2
                         .extend(fx.finish_f32(e).unwrap().iter().map(|v| v.to_bits()));
+                    gates.push(hip.download_f32(&y2, 1).unwrap()[0].to_bits());
                 }
                 let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
                 (
@@ -6641,6 +6652,7 @@ mod tests {
                     host.1,
                     host.2,
                     rc.take(&hip).unwrap(),
+                    gates,
                 )
             };
             let (a, b) = (run(false), run(true));

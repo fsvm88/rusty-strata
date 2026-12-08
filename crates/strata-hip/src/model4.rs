@@ -1881,7 +1881,7 @@ fn shared_expert(
     a8: Option<(&Buffer, &Buffer)>,
     bufs: (&Buffer, &Buffer, (&Buffer, &Buffer)),
     (q81, q81_ready, fuse_pair): (&Buffer, bool, bool),
-    out: (&Buffer, &Buffer),
+    out: (&Buffer, Option<&Buffer>),
     n_sh: usize,
     n: usize,
 ) -> Result<(), HipError> {
@@ -1929,13 +1929,19 @@ fn shared_expert(
         moe.sh_down
             .matvec_rows(hip, None, gate, Some((q8d, q8s)), out.0, n)?;
     }
+    // `None`: the caller's fused route publish computed the gate scalar (S19-R138)
+    let Some(scalar) = out.1 else {
+        return Ok(());
+    };
     if n == 1 && q81_ready && !moe.sh_gate_inp.needs_q8_0_input() && !moe.sh_gate_inp.wants_q8_k() {
         // a float matvec on the layer input made before the chain above: independent of it
         any_order_group(hip, || {
-            moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
+            moe.sh_gate_inp
+                .matvec_rows(hip, None, hc_cur, a8, scalar, n)
         })
     } else {
-        moe.sh_gate_inp.matvec_rows(hip, None, hc_cur, a8, out.1, n)
+        moe.sh_gate_inp
+            .matvec_rows(hip, None, hc_cur, a8, scalar, n)
     }
 }
 
@@ -4260,6 +4266,10 @@ impl HipQwen4<'_> {
                 && s.experts <= 512
                 && s.used <= 64
                 && moe.router.f32_fast_weights().is_some();
+            // the shared expert's gate scalar, one F32 row on the same input, rides on the fused launch as one more block (S19-R138)
+            let gate_w = moe.sh_gate_inp.f32_fast_weights().filter(|_| {
+                route_fused && moe.sh_gate_inp.rows() == 1 && moe.sh_gate_inp.cols() == s.e
+            });
             if !route_fused {
                 moe.router
                     .matvec_rows(hip, None, &c.hc_cur, a8, &c.logits, n)?;
@@ -4341,7 +4351,7 @@ impl HipQwen4<'_> {
                         (&c.logits, &c.probs, &c.ids, &c.wts),
                         counted,
                         [(&c.fetch_w, s.used * 4), (&c.fetch_x, s.e * 4)],
-                        &c.route_done,
+                        (&c.route_done, gate_w.map(|w2| (w2, &c.sscalar))),
                     )?;
                     self.route_pub_launches = self.route_pub_launches.wrapping_add(1);
                 } else if pool {
@@ -4363,7 +4373,7 @@ impl HipQwen4<'_> {
                     a8,
                     (&c.sgate, &c.sup, (&c.q8s_d, &c.q8s_s)),
                     (&c.q81x, fuse3, self.fuse_quant && n == 1),
-                    (&c.stmp, &c.sscalar),
+                    (&c.stmp, gate_w.is_none().then_some(&c.sscalar)),
                     hp.n_sh,
                     n,
                 )?;
@@ -4685,7 +4695,7 @@ impl HipQwen4<'_> {
                     a8,
                     (&c.gate, &c.up, (&c.q8b_d, &c.q8b_s)),
                     (&c.q81x, false, false),
-                    (&c.tmp, &c.scalar),
+                    (&c.tmp, Some(&c.scalar)),
                     hp.n_sh,
                     n,
                 )?;

@@ -48,6 +48,8 @@ unsafe extern "C" {
         layer_off: c_int,
         n_expert: c_int,
         done: *mut u32,
+        w2: *const f32,
+        y2: *mut f32,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_pub_words(
