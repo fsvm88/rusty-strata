@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## ADR 0056 G2 built (`b8f0027a`); next `/v1/vram` under the governor, then G3
+- User request: finish the open work (ADR 0056 G2-G5 and the `/v1/vram` interplay). Order (advisor): `/v1/vram` -> G3 (design into the ADR first; idle sampler, pure policy with a fake clock, freeze samples after our own resize) -> G5-lite -> G4 (check whether a shrink is refused mid-request first) -> G5.
+- G2: the first 8k request took 161 MiB (ours 101: GEMM scratch 4+64+32, rope 1; runtime ~60). Governed loads now warm up (one 4,096-row piece + one step, reset, counts dropped), seal, count late allocations (S19-R153..R155). Real pack: 0 MiB per request, same hashes, first TTFT 5.75 -> 4.70 s, load +2.3 s. Rope tables one per shape class. Settle grow trims an overshoot (not seen firing yet).
+- `scripts/ci.sh` NOT run since G2. Scratchpad `$SCRATCH`: `cfgP7.toml` (paths rewritten), `realreq.py`, the learned profile copied fresh before each run.
+
 ## governor docs pushed, installed binary updated
 - Docs updated and pushed (`640cc4a5`, `5ccce7d3`). Installed binary: built `--features gpu,hip` (same as the install), backup `/usr/local/bin/strata.bak`, `strata.service` restarted (lazy, health 200). One short Bonsai request loaded fine (whole model on the device; Bonsai has no per-expert placement, so the governor stays off; only the reserve default 1,024 applies). Next: ADR 0056 G2.
 

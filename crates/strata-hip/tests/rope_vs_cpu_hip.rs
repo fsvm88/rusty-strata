@@ -203,3 +203,56 @@ fn the_table_cache_keeps_rotate_lengths_apart_and_follows_a_scaling_change() {
         "after the scaling changed (the cached table of pos 6 was the old scaling's): {first}"
     );
 }
+
+// covers S19-R154
+/// Row-batched launches of shrinking, growing and repeated sizes at the same and at new start positions share one table
+/// per shape class (the prompt's tail chunk sizes): every launch gets its own positions' angles. That no launch allocates
+/// once the largest size was seen is checked at the engine level
+/// (`a_governed_load_is_warmed_up_and_its_requests_allocate_nothing_late`).
+#[test]
+fn row_tables_serve_any_size_from_one_buffer_and_stay_exact() {
+    let Some(hip) = hip_or_skip() else { return };
+    let scaling = RopeScaling::unscaled(1_000_000.0);
+    hip.resolve_rope(&scaling).expect("scaling");
+    let n_rot = 128;
+    let big = 40;
+    let (xb, out) = (
+        probe(&hip, n_rot, big),
+        hip.alloc(HD * big * 4).expect("out"),
+    );
+    let run = |pos0: usize, rows: usize| {
+        hip.rope_rows(
+            &xb,
+            1,
+            HD,
+            n_rot,
+            pos0,
+            theta_scale(&scaling, n_rot),
+            false,
+            &out,
+            rows,
+        )
+        .expect("rope_rows");
+        let (bad, first) = diff(
+            &floats(&hip, &out, HD * rows),
+            &scaling,
+            n_rot,
+            pos0 as u32,
+            rows,
+        );
+        assert_eq!(bad, 0, "pos0 {pos0} rows {rows}: {first}");
+    };
+    run(0, big);
+    for (pos0, rows) in [
+        (0, 7),
+        (0, big),
+        (40, 33),
+        (40, 2),
+        (73, 39),
+        (0, 5),
+        (1000, 17),
+        (1000, 17),
+    ] {
+        run(pos0, rows);
+    }
+}

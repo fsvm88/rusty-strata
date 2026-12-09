@@ -985,6 +985,7 @@ fn measure_the_tier_cost_on_the_synthetic_file() {
     }
 }
 
+// covers S19-R153, S19-R155
 /// ADR 0056 G2 (S19-R153, S19-R155): a governed load warms the device up and seals it, so requests of several prompt
 /// lengths (GEMM rows, distinct prompt-tail sizes, decode) allocate no device memory the governor did not plan, and the
 /// warm-up leaves no trace in the text: it equals the ungoverned resident engine's.

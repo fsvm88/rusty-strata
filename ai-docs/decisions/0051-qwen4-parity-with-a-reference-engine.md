@@ -96,3 +96,7 @@ Reach the same measured numbers (targets below) on this machine by implementing 
   - Tried and not kept: the Q6_K contiguous-load down (decode +0.3..0.6, warm prefill ~1% slower; research note), the 512-block padding on the routed Q6_K down's 2-D grid (no change), a 32-slot spare reserve (no gain over 8).
   - Gates on `bc4daf99` (`rs_bench.py`, int8 KV, dense 3,072 MiB, cache 6,144 MiB as at noon; label `gates`; lowest free VRAM 2,845 MiB): `qc` passes (492 tokens, finish stop), freshbench v1 **7/7**, fresh2 **23/25** (the same two tasks as at noon, `unique_suffixes` and `ring_sums`, both finishing with stop). The harness `gates.sh` now names the `fresh2` phase (the noon run had added it by hand). `scripts/ci.sh` exits 0 (452 s, 2,860 tests) after one test-code lint fix.
   - Open: the ~1.6 tok/s decode gap (the CPU-pool join wait is still ~16 launches a token at ~30 us, at the DRAM ceiling); the first request's remaining ~0.7 s; prefill's last 2-3%.
+- (observed, not closed): with the ADR 0056 G2 warm-up (governed loads only, the default with a placement), the
+  first request's lazy GEMM scratch and kernel code loading moved into the load: on `cfgP7` its TTFT was 4.70 s against
+  4.77 / 4.67 for the next two (5.75 s on the same machine an hour earlier without the warm-up). One run each, page cache
+  state not controlled; the load is ~2.3 s longer.
