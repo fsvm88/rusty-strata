@@ -2482,27 +2482,30 @@ __global__ void k_attention_grp(const float* q_all, const unsigned char* kc, con
         const int cnt = min(V_TILE, np - base);
         __syncthreads();
         {
-            // the tile's rows (two 16-byte loads a thread at most), their scales and the heads' weights: loads first
-            uint4 v[2];
-            #pragma unroll
-            for (int u = 0; u < 2; ++u) {
-                const int idx = t + u * 1024;
-                if (idx < cnt * per) {
-                    const int c = idx / per;
-                    const int qd = idx - c * per;
-                    const size_t row = size_t(tcell[base + c]) * size_t(nkv) + size_t(kvh);
-                    v[u] = *reinterpret_cast<const uint4*>(vc + row * size_t(hd) + size_t(qd) * 16);
-                }
-            }
+            // the tile's rows (two 16-byte loads a thread at most), their scales and the heads' weights: loads first. Two
+            // named registers, not a `uint4[2]`: the array, written under a per-thread condition, went to scratch, and each
+            // load then waited for its scratch store, so the two loads were never in flight together (S19-R161)
+            const int n16 = cnt * per;
+            const auto vrow = [&](int idx) {
+                const int c = idx / per;
+                const int qd = idx - c * per;
+                const size_t row = size_t(tcell[base + c]) * size_t(nkv) + size_t(kvh);
+                return *reinterpret_cast<const uint4*>(vc + row * size_t(hd) + size_t(qd) * 16);
+            };
+            const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v0 = t < n16 ? vrow(t) : zero4;
+            const uint4 v1 = t + 1024 < n16 ? vrow(t + 1024) : zero4;
             const float sv = t < cnt ? vscale[size_t(tcell[base + t]) * size_t(nkv) + size_t(kvh)] : 0.0f;
-            #pragma unroll
-            for (int u = 0; u < 2; ++u) {
-                const int idx = t + u * 1024;
-                if (idx < cnt * per) {
-                    const int c = idx / per;
-                    const int qd = idx - c * per;
-                    *reinterpret_cast<uint4*>(vtile + size_t(c) * size_t(hd) + size_t(qd) * 16) = v[u];
-                }
+            const auto vput = [&](int idx, uint4 val) {
+                const int c = idx / per;
+                const int qd = idx - c * per;
+                *reinterpret_cast<uint4*>(vtile + size_t(c) * size_t(hd) + size_t(qd) * 16) = val;
+            };
+            if (t < n16) {
+                vput(t, v0);
+            }
+            if (t + 1024 < n16) {
+                vput(t + 1024, v1);
             }
             if (t < cnt) {
                 vts[t] = sv;
