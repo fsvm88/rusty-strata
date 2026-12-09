@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## ADR 0056 G2-G4 deployed locally
+- Built `--features gpu,hip` at `0007d590`, installed to `/usr/local/bin/strata` (backup `/usr/local/bin/strata.bak`, the build), `strata.service` restarted (lazy, health 200). One short Bonsai request: loaded and answered (Bonsai has no per-expert placement, so no governor/warm-up there). Nothing pushed.
+- rust-analyzer back after the Claude Code restart (needs `strata-server/hip` in its `cargo.features` to see the HIP engine); codebase graph reindexed.
+- Open: ADR 0056 G5 like-for-like at the default reserve (several runs, alternating with `vram_governor = false`); faster pressure; interval tuning; `POST /v1/vram` without `reserve_mib` = 0 under the governor (footgun).
+
 ## ADR 0056 G2 built (`b8f0027a`), `/v1/vram` under the governor (S19-R156); next G3
 - User request: finish the open work (ADR 0056 G2-G5 and the `/v1/vram` interplay). Order (advisor): `/v1/vram` -> G3 (design into the ADR first; idle sampler, pure policy with a fake clock, freeze samples after our own resize) -> G5-lite -> G4 (check whether a shrink is refused mid-request first) -> G5.
 - G2: the first 8k request took 161 MiB (ours 101: GEMM scratch 4+64+32, rope 1; runtime ~60). Governed loads now warm up (one 4,096-row piece + one step, reset, counts dropped), seal, count late allocations (S19-R153..R155). Real pack: 0 MiB per request, same hashes, first TTFT 5.75 -> 4.70 s, load +2.3 s. Rope tables one per shape class. Settle grow trims an overshoot (not seen firing yet).

@@ -187,6 +187,9 @@ Outside `ai-docs/` but part of the evidence chain:
     Lowest free 609-621 MiB, each dip under the reserve one interval long; hashes unchanged.
   - Open (G5): the like-for-like at the default reserve with the governor on; faster-growing pressure; tuning the
     intervals.
+  - Gate: `scripts/ci.sh` exit 0 at `8c1a8172` (386 s). Installed as `/usr/local/bin/strata` (the service
+    serves Bonsai, which has no per-expert placement, so the governor is off there; only the 1,024 MiB reserve default
+    applies).
 
 **Note:** the ignored real-file oracle tests were re-run after the arithmetic-order change that made the synthetic
 qwen2moe Q8_0 oracle bit-identical to llama.cpp (S17c-U12); the numbers below are the new measurements.
