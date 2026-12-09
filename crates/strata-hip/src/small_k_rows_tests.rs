@@ -108,6 +108,70 @@ fn the_small_k_rows_kernel_equals_the_block_kernel_bit_for_bit() {
     assert!(checked > 100_000, "the sweep ran ({checked} rows)");
 }
 
+// covers S19-R165
+/// The long-K single-column kernel (`native_small_mmvq_kernel<_, _, false>`, one block a row, its K loop unrolled four times)
+/// against the multi-column kernel on two equal columns: both columns equal the single-column output bit for bit, at K up
+/// to 8,192 (the Qwen4 attention output) and the trip counts around the unroll factor.
+#[test]
+fn the_long_k_single_column_kernel_equals_the_multi_column_kernel_bit_for_bit() {
+    if !Hip::is_available() {
+        return;
+    }
+    let hip = Hip::open().expect("open");
+    let mut r = Lcg(0x5eed_0165);
+    let cases: [(GgmlType, &[usize]); 4] = [
+        (GgmlType::Q8_0, &[1024, 2048, 3072, 4096, 5120, 8192, 9216]),
+        (GgmlType::Q4_0, &[2048, 4096, 6144, 8192]),
+        (GgmlType::Q5_0, &[2048, 8192]),
+        (GgmlType::Iq4Nl, &[2048, 8192]),
+    ];
+    let rows_set = [1usize, 4, 5, 256, 2048];
+    let mut checked = 0;
+    for (kind, cols_set) in cases {
+        for &cols in cols_set {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| match i % 11 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => ((r.next() % 2001) as f32 - 1000.0) / 250.0,
+                })
+                .collect();
+            let xb = f32_buffer_of(&hip, &x).unwrap();
+            let q1 = hip.alloc(Hip::q8_1_bytes(cols, 1)).unwrap();
+            hip.quantize_q8_1_native(&xb, &q1, cols).unwrap();
+            let x2: Vec<f32> = x.iter().chain(&x).copied().collect();
+            let xb2 = f32_buffer_of(&hip, &x2).unwrap();
+            let q2 = hip.alloc(Hip::q8_1_rows_bytes(cols, 2)).unwrap();
+            hip.quantize_q8_1(&xb2, &q2, cols, 2).unwrap();
+            for &rows in &rows_set {
+                let wb = hip.buffer(&weights(kind, rows, cols, &mut r)).unwrap();
+                let (y1, y2) = (hip.alloc(rows * 4).unwrap(), hip.alloc(rows * 8).unwrap());
+                hip.mmvq_pre(kind, &wb, 0, &q1, &y1, cols, rows).unwrap();
+                hip.mmvq_pre_cols(kind, &wb, &q2, &y2, cols, rows, 2)
+                    .unwrap();
+                hip.sync().unwrap();
+                let (a, b) = (
+                    hip.download_f32(&y1, rows).unwrap(),
+                    hip.download_f32(&y2, rows * 2).unwrap(),
+                );
+                for (c, col) in b.chunks(rows).enumerate() {
+                    let bad = a
+                        .iter()
+                        .zip(col)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count();
+                    assert_eq!(
+                        bad, 0,
+                        "{kind:?} {rows}x{cols} column {c}: {bad} rows differ"
+                    );
+                }
+                checked += rows;
+            }
+        }
+    }
+    assert!(checked > 30_000, "the sweep ran ({checked} rows)");
+}
+
 /// Back-to-back launches of both kernels at the Qwen4-35B-A3B small-K shapes (the hc up, 8,192 x 256, and the shared expert's
 /// down, 2,048 x 512, Q8_0). Run alone:
 /// `cargo test -p strata-hip --release --lib small_k_rows_tests::probe -- --ignored --nocapture --test-threads=1`.

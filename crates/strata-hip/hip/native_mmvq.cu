@@ -947,6 +947,10 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
     if (row0 >= n_out) return;   // the spare block of `small_grid` (whole block, before any barrier)
     const int blocks_per_row = n_in / 32;
     float tmp[ROWS] = {};
+    // S19-R165: four iterations unrolled let a long-K row (one block a row) issue its loads together: 2,048 x 8,192 Q8_0
+    // 23.1 -> 19.1 us, 4 rows 7.2 -> 6.1 us, 256 rows 6.7 -> 6.1 us on the Qwen4 decode; the sum order is unchanged. Eight
+    // measured no better than none on the long-K case.
+#pragma unroll 4
     for (int kbx = tid / (Qi / 2); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kqs = 2 * (tid % (Qi / 2));
 #pragma unroll
