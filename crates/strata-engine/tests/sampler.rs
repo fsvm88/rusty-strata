@@ -568,3 +568,56 @@ fn greedy_is_unchanged_by_gumbel() {
         }
     }
 }
+
+/// Timing probe (ignored, not a check): the sampler on one 248,320-value row, greedy and the Qwen4 GGUF defaults.
+#[test]
+#[ignore = "timing probe"]
+fn sampler_time_on_a_qwen4_vocabulary() {
+    let n = 248_320usize;
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let logits: Vec<f32> = (0..n)
+        .map(|_| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32) * 30.0
+                - 10.0
+        })
+        .collect();
+    let history: Vec<i32> = (0..8192).map(|i| (i * 31) % n as i32).collect();
+    for (name, p) in [
+        (
+            "greedy",
+            SamplerParams {
+                temperature: 0.0,
+                ..SamplerParams::default()
+            },
+        ),
+        (
+            "defaults t1 k20 p0.95",
+            SamplerParams {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                ..SamplerParams::default()
+            },
+        ),
+        (
+            "top_k 0",
+            SamplerParams {
+                temperature: 1.0,
+                top_k: 0,
+                ..SamplerParams::default()
+            },
+        ),
+    ] {
+        let reps = 200;
+        let t = std::time::Instant::now();
+        let mut acc = 0u64;
+        for r in 0..reps {
+            acc += u64::from(sample_token(&logits, &history, &p, r).expect("sample"));
+        }
+        let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(reps as u32);
+        println!("{name}: {us:.1} us a token (checksum {acc})");
+    }
+}
