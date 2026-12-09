@@ -1,4 +1,4 @@
-# ADR 0056: a reserve-governed, elastic device expert cache (G1-G4 built, on by default; G5 partly measured)
+# ADR 0056: a reserve-governed, elastic device expert cache (G1-G4 built, on by default; G5 partly measured, freshbench run)
 
 Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"); G2 built (see "G2 built"); G3-G5 not built. Builds on ADR 0021 stage 5 (in-place
 resize, `expert_shrink_pass` / `expert_grow_pass`, `POST /v1/vram {reserve_mib}`) and S19-R071 (`device.vram_reserve_mib`, applied at
@@ -250,3 +250,18 @@ the ceiling.
   (S19-R160). Real pack, one load each: 64k estimates 1,144 MiB (lowest free 1,079 MiB through load, warm-up and settle);
   256k estimates 4,576 MiB (lowest 1,051; expert cache 5,430 MiB). Both settles grew and trimmed ~137 MiB, so the
   estimate still errs high, as intended.
+
+## G5: freshbench,
+- Harness: local-setup `freshbench/rusty-strata-eval/rs_bench.py`, Qwen4-35B-A3B UD-Q5_K_XL, int8 KV, learned profile,
+  adaptive tier every 32, a fresh server per context, one run each. Build `d7abd03e`. Raw results and table in the
+  local-setup `freshbench/rusty-strata-eval/README.md` ("Status").
+- Governor on (reserve 1,024 MiB, no ceiling): decode 67.9 / 66.0 / 65.6 / 63.6 / 55.9 tok/s at 8k / 32k / 64k / 128k /
+  256k, peak card use 15.35-15.38 GB at every context (the cache takes what the KV leaves). qc pass, freshbench 7/7,
+  freshbench2 25/25. Lowest free VRAM over the whole run 1,033 MiB.
+- Governor off, fixed 8,192 MiB cache (the pre-governor setting), same build: 64.6 / 63.8 / 64.6 tok/s at 8k / 32k / 64k,
+  peak 13.70 / 14.16 / 14.71 GB. So the governor buys +1.0 to +3.3 tok/s (2-5%) here by using the 1.6-2.4 GB the fixed
+  setting left idle, and makes 128k/256k fit without hand-tuning the cache. One run per arm: the 64k gap (1.0) is within
+  run-to-run noise seen elsewhere on this harness.
+- Not measured here: the governor's behaviour under external pressure during the benchmark (G3/G4 have their own runs
+  above); the quality runs were not repeated with the governor off (the gates are the comparison: fresh 7/7,
+  fresh2 23-24/25).

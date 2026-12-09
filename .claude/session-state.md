@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## ADR 0056 freshbench run, KV-aware load (S19-R160, `d7abd03e`)
+- User: "exercise it a bit ... run freshbench and freshbench2, collect stats at various contexts". First governed attempt killed at 64k (502 MiB free): the load ignored the KV cache; fixed (S19-R160). Rerun: 67.9/66.0/65.6/63.6/55.9 tok/s at 8k-256k, fresh 7/7, fresh2 25/25, lowest free 1,033 MiB. Governor off (8,192 fixed) A/B: 64.6/63.8/64.6 at 8k-64k. Numbers: ADR 0056 "G5: freshbench"; local-setup `freshbench/rusty-strata-eval/README.md` (uncommitted there).
+- Scratch: `rocm-smi` stand-in `$S/bin/rocm-smi` (ROCm install no longer ships it); `govbench.sh`, `offbench.sh`.
+- Not redeployed: the installed binary is `0007d590` (lacks S19-R160; matters only for governed loads at long context). CI not rerun since `8c1a8172`.
+
 ## ADR 0056 G2-G4 deployed locally
 - Built `--features gpu,hip` at `0007d590`, installed to `/usr/local/bin/strata` (backup `/usr/local/bin/strata.bak`, the build), `strata.service` restarted (lazy, health 200). One short Bonsai request: loaded and answered (Bonsai has no per-expert placement, so no governor/warm-up there). Nothing pushed.
 - rust-analyzer back after the Claude Code restart (needs `strata-server/hip` in its `cargo.features` to see the HIP engine); codebase graph reindexed.
