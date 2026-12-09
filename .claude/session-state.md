@@ -1,5 +1,8 @@
 # Session state (resume log)
 
+## governor docs pushed, installed binary updated
+- Docs updated and pushed (`640cc4a5`, `5ccce7d3`). Installed binary: built `--features gpu,hip` (same as the install), backup `/usr/local/bin/strata.bak`, `strata.service` restarted (lazy, health 200). One short Bonsai request loaded fine (whole model on the device; Bonsai has no per-expert placement, so the governor stays off; only the reserve default 1,024 applies). Next: ADR 0056 G2.
+
 ## ADR 0056 VRAM governor, G1 built (load sizing + settle, `device.vram_governor`)
 - User request: flip the knob, keep a reserve (1 GB default, configurable) free for other processes; look-ahead governor, per-request planning with deferred emergency eviction, EWMA plus hysteresis. Design agreed; ADR 0056 `f09780ca`. Desktop VRAM from GreptimeDB in the ADR context.
 - G1 built (S19-R149/R150): governed budget = free - reserve - (device non-expert + 2,560 MiB), ceiling = `expert_cache_mib`; settle after each load; reserve default 700 -> 1,024. Resize ranking fixed (empty recent counts after a load took the lowest ids). Real pack, `cfgGov.toml` (scratchpad): same hashes as the baseline, decode 76-79, min free 1,642 MiB.
