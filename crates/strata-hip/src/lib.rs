@@ -364,6 +364,14 @@ pub struct Hip {
     /// Bytes of the last allocation of any kind that ran out of memory in the current placement attempt (the replan
     /// takes it when no expert segment failed: a KV, scratch or dense allocation that did not fit beside the experts).
     alloc_failure: std::sync::Mutex<Option<u64>>,
+    /// ADR 0056 G2 (S19-R155): set once the engine's load and warm-up are done ([`Self::seal`]); from then on a device
+    /// allocation outside a declared scope is counted in `late_bytes`.
+    sealed: std::sync::atomic::AtomicBool,
+    /// Depth of the declared scopes ([`Self::declare`]): the in-place resize and the adaptive pass, whose bytes the
+    /// governor planned.
+    declared: std::sync::atomic::AtomicUsize,
+    /// Device bytes allocated after [`Self::seal`] outside a declared scope.
+    late_bytes: std::sync::atomic::AtomicU64,
     /// Whether the BF16 hyper-connection down/up matrices are requantised to Q8_0 at load ([`Self::set_hc_q8_0`]).
     hc_q8_0: std::sync::atomic::AtomicBool,
     /// A cap on the query rows one prompt-attention launch carries (0: the scores scratch decides); tests use it to force sub-blocks.
@@ -550,6 +558,9 @@ impl Hip {
             segment_allocs: std::sync::atomic::AtomicU64::new(0),
             segment_failure: std::sync::Mutex::new(None),
             alloc_failure: std::sync::Mutex::new(None),
+            sealed: std::sync::atomic::AtomicBool::new(false),
+            declared: std::sync::atomic::AtomicUsize::new(0),
+            late_bytes: std::sync::atomic::AtomicU64::new(0),
             // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
             attn_rows_cap: std::sync::atomic::AtomicUsize::new(0),
             chunk_arena: std::sync::atomic::AtomicBool::new(
@@ -605,6 +616,7 @@ impl Hip {
         }
         count_buffer(1);
         count_device_bytes(bytes as i64);
+        self.note_late_alloc(bytes);
         // Diagnostic (ADR 0042): with STRATA_HIP_POISON set, a fresh allocation holds a NaN pattern, so a kernel that
         // reads a region nobody wrote produces a visible non-finite value instead of the allocator's leftovers.
         if std::env::var_os("STRATA_HIP_POISON").is_some() {
@@ -621,6 +633,41 @@ impl Hip {
             pack_code: 0,
             aux: None,
         })
+    }
+
+    /// Marks the end of the load and its warm-up (ADR 0056 G2, S19-R155): a device allocation from now on outside a
+    /// [`Self::declare`] scope is a late one, counted in [`Self::late_alloc_bytes`] and logged at debug.
+    pub fn seal(&self) {
+        self.sealed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Opens (`true`) or closes (`false`) a declared scope: allocations inside one were planned by the caller (the
+    /// in-place expert resize, the adaptive pass) and are not late. Scopes nest; every open needs its close.
+    pub fn declare(&self, open: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if open {
+            self.declared.fetch_add(1, Relaxed);
+        } else {
+            let _ = self
+                .declared
+                .fetch_update(Relaxed, Relaxed, |d| d.checked_sub(1));
+        }
+    }
+
+    /// Device bytes allocated after [`Self::seal`] outside a declared scope (S19-R155): the allocations the governor
+    /// could not see coming. Zero on a well-warmed engine.
+    #[must_use]
+    pub fn late_alloc_bytes(&self) -> u64 {
+        self.late_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_late_alloc(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sealed.load(Relaxed) && self.declared.load(Relaxed) == 0 {
+            self.late_bytes.fetch_add(bytes as u64, Relaxed);
+            tracing::debug!(target: "strata::device", bytes, "device allocation after the load (not declared)");
+        }
     }
 
     /// Allocates one segment of the per-expert placement (ADR 0021 D5, S08-R015). A failure is recorded for the replan
@@ -958,11 +1005,17 @@ impl Hip {
             .rope_tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // S19-R154: one table per (rotated dims, step, one row or several); a table of `rows` positions from `pos0` serves
+        // any call from the same position with at most as many rows, and a miss rewrites it in place (the upload is
+        // ordered on the stream after the launches that read the old angles), growing its buffer only when too small:
+        // a prompt's tail chunk of a new size no longer allocates device memory inside a request
+        let multi = rows > 1;
         let at = tables
             .iter()
-            .position(|t| t.n_rot == n_rot && t.rows == rows && t.step == step);
+            .position(|t| t.n_rot == n_rot && t.step == step && (t.rows > 1) == multi);
         if let Some(i) = at
             && tables[i].pos0 == pos0
+            && rows <= tables[i].rows
         {
             cfg.tab = tables[i].buf.ptr as u64;
             return Ok(cfg);
@@ -979,25 +1032,35 @@ impl Hip {
                 bytes.extend_from_slice(&s.to_le_bytes());
             }
         }
+        let need = bytes.len().max(8);
         let i = match at {
-            Some(i) => i,
-            None => {
-                // bounded: a long run with many chunk sizes starts over rather than grow
-                if tables.len() >= 64 {
-                    tables.clear();
-                }
+            Some(i) if tables[i].buf.bytes >= need => i,
+            Some(i) => {
+                // free the small buffer before the larger one is made
+                tables.swap_remove(i);
                 tables.push(RopeTable {
                     n_rot,
                     rows,
                     step,
                     pos0,
-                    buf: self.alloc(bytes.len().max(8))?,
+                    buf: self.alloc(need)?,
+                });
+                tables.len() - 1
+            }
+            None => {
+                tables.push(RopeTable {
+                    n_rot,
+                    rows,
+                    step,
+                    pos0,
+                    buf: self.alloc(need)?,
                 });
                 tables.len() - 1
             }
         };
         self.upload(&tables[i].buf, &bytes)?;
         tables[i].pos0 = pos0;
+        tables[i].rows = rows;
         cfg.tab = tables[i].buf.ptr as u64;
         Ok(cfg)
     }

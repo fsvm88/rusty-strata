@@ -1,6 +1,6 @@
-# ADR 0056: a reserve-governed, elastic device expert cache (G1 built, on by default; G2-G5 not built)
+# ADR 0056: a reserve-governed, elastic device expert cache (G1-G2 built, on by default; G3-G5 not built)
 
-Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"), G2-G5 not built. Builds on ADR 0021 stage 5 (in-place
+Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"); G2 built (see "G2 built"); G3-G5 not built. Builds on ADR 0021 stage 5 (in-place
 resize, `expert_shrink_pass` / `expert_grow_pass`, `POST /v1/vram {reserve_mib}`) and S19-R071 (`device.vram_reserve_mib`, applied at
 load only).
 
@@ -125,3 +125,32 @@ the ceiling.
   free it sized the cache to 4,858 MiB and settled to 5,096, against the fixed 7,168 it would have taken. The settle
   grow left 961 MiB free, 63 MiB under the reserve: the grow does not count its tables or the allocation rounding.
   Open, small; G2's accounting should cover it.
+
+## G2 built
+- **What the first request allocated** (Qwen4-35B UD-Q5_K_XL, `cfgP7`, governed, one run, a debug log of the card's free memory
+  and our counted device bytes around each request): the first 8k request took 161 MiB of the card, 101 MiB of it ours
+  (the fp16 GEMM's weight and input scratch, 4 + 64 + 32 MiB, grown on first use in `gemm::Inner::ensure`, and a 1 MiB rope
+  table) and ~60 MiB the runtime's (kernel code objects and the BLAS libraries' kernels, loaded on first launch). The second
+  and third requests took nothing. Our allocations were found with a temporary backtrace hook in `Hip::alloc`.
+- **The warm-up (S19-R153).** A governed load runs one prompt piece (4,096 rows on this pack) of one fixed token and one
+  decode step (plus a rollback point and a verify window with drafting on, lazy loads only), resets the sequence, drops the
+  warm-up's expert counts and keeps the adaptive interval where it was, before the settle. A warm-up, not pre-sizing, because
+  it also catches the runtime's lazy loads, which no size we compute would. It runs only with the governor on.
+- **Rope tables (S19-R154).** One table per (rotated dims, step, one row or several), rewritten in place on a miss, its
+  buffer only growing; before, each distinct prompt-tail chunk size made a new device table (up to 64).
+- **The accounting (S19-R155).** After the warm-up the handle is sealed; a later `Hip::alloc` outside a declared scope (the
+  in-place resize and the adaptive pass declare theirs) is counted in `Hip::late_alloc_bytes` and logged at debug
+  (`device allocation after the load`). The request log has `request vram` at debug (card free, our bytes) at each
+  request's start and end. Test `a_governed_load_is_warmed_up_and_its_requests_allocate_nothing_late` (synthetic qwen3moe:
+  five requests of 2-51 prompt tokens; 5,120 late bytes without the warm-up, 0 with it; text equal to the ungoverned engine).
+- **The settle's grow now trims (the 63 MiB overshoot).** A settle that grew re-measures and shrinks by any
+  shortfall below the reserve (the grow's segment tables and the allocator's rounding are not in the bytes it was given).
+  Unit-tested only through the settle arithmetic; not yet seen firing on the real pack (the run below held at the ceiling).
+- **Measured (same pack and config, one run, quiet desktop):** `device warmed up rows=4096 seconds=2.312 took_mib=161`; the
+  settle held at the ceiling with 3,439 MiB free; the three requests then left the card at 3,439 / 3,439 / 3,438 MiB free
+  (our bytes 11,120 MiB throughout). Same text hashes as before (`5493d633b129`, `94219ba94c87`, `69667ed50083`). The first
+  request's TTFT fell from 5.75 s to 4.70 s (its lazy allocation and code loading moved into the load), decode 79.4 / 80.1 /
+  77.3 tok/s. The load is ~2.3 s longer.
+- Still open after G2: `POST /v1/vram` under the governor (see G1), G3-G5. The eager open's warm-up runs before the drafting
+  options are set, so with drafting on the rollback-point buffers are still allocated on the first drafted request (small:
+  the recurrent state of the linear layers).

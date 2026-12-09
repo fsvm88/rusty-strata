@@ -450,10 +450,12 @@ impl LoadedModel {
         counts: &[u64],
         max_swaps: usize,
     ) -> Result<usize, strata_hip::HipError> {
+        // S19-R155: the pass's allocations are planned, not late
+        self.hip().declare(true);
         let swaps = match self {
-            Self::Moe(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
-            Self::Qwen35(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
-            Self::Qwen4(m) => m.expert_swap_pass(counts, max_swaps)?.swaps.len(),
+            Self::Moe(m) => m.expert_swap_pass(counts, max_swaps).map(|r| r.swaps.len()),
+            Self::Qwen35(m) => m.expert_swap_pass(counts, max_swaps).map(|r| r.swaps.len()),
+            Self::Qwen4(m) => m.expert_swap_pass(counts, max_swaps).map(|r| r.swaps.len()),
             Self::Deepseek2(_)
             | Self::GptOss(_)
             | Self::Dsv4x(_)
@@ -461,9 +463,10 @@ impl LoadedModel {
             | Self::Granite(_)
             | Self::Bailing(_)
             | Self::Nemotron(_)
-            | Self::Gemma4(_) => 0,
+            | Self::Gemma4(_) => Ok(0),
         };
-        Ok(swaps)
+        self.hip().declare(false);
+        swaps
     }
     /// One in-place expert resize (ADR 0021 stage 5): a shrink frees at least `bytes` of the coldest segments, a grow adds
     /// segments within `bytes` of video memory.
@@ -473,7 +476,9 @@ impl LoadedModel {
         bytes: u64,
         grow: bool,
     ) -> Result<strata_hip::expert_place::ResizeReport, strata_hip::HipError> {
-        match (self, grow) {
+        // S19-R155: the resize's segments and tables are the governor's planned bytes, not late ones
+        self.hip().declare(true);
+        let out = match (&mut *self, grow) {
             (Self::Moe(m), false) => m.expert_shrink_pass(counts, bytes),
             (Self::Moe(m), true) => m.expert_grow_pass(counts, bytes),
             (Self::Qwen35(m), false) => m.expert_shrink_pass(counts, bytes),
@@ -493,7 +498,9 @@ impl LoadedModel {
             ) => Err(strata_hip::HipError::Unsupported(
                 "this architecture has no per-expert device placement (ADR 0025)".into(),
             )),
-        }
+        };
+        self.hip().declare(false);
+        out
     }
     /// The profile's expert slots of the model's placement (S08-R013); zero unless it counts.
     fn expert_slots(&self) -> u64 {
@@ -1673,7 +1680,13 @@ impl HipEngine {
             before_load: Vec::new(),
             tier,
         };
-        // ADR 0056 S19-R150: an eager governed load ends with the settle, as every later load does
+        // ADR 0056 S19-R150/R153: an eager governed load ends with the warm-up and the settle, as every later load does
+        // (the drafting options are set after the open, so this warm-up runs no verify window)
+        if engine.tier.vram_governor
+            && let Some(l) = &*crate::engine::lock_recover(&engine.model)
+        {
+            warm_up(l, 0).map_err(HipLoadError::Failed)?;
+        }
         if engine.is_loaded() {
             engine.settle_expert_cache().map_err(HipLoadError::Failed)?;
         }
@@ -1973,6 +1986,20 @@ impl HipEngine {
         Some(guard.model.hip().expert_placement_report())
     }
 
+    /// Device bytes the loaded model's handle allocated after its warm-up outside a declared scope (ADR 0056 G2,
+    /// S19-R155; test support): `None` when unloaded. Takes the sequence lock; not for a token callback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn late_alloc_bytes(&self) -> Option<u64> {
+        let loaded = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(guard.model.hip().late_alloc_bytes())
+    }
+
     /// Test switch (ADR 0021 stage 4): the `n`th expert-swap copy of the loaded model's next pass fails, once. Arms the
     /// current load only (a reload is a new handle). Not for a token callback. Hidden from the docs.
     #[doc(hidden)]
@@ -2008,6 +2035,28 @@ impl HipEngine {
                 crate::vram_governor::Settle::Hold => None,
             }
         });
+        // a grow's segment tables and the allocator's rounding are not in the bytes it was given: one shrink pass takes
+        // the card back to the reserve when the grow overshot it (seen: 63 MiB under)
+        let out = match out {
+            Ok(Some(v))
+                if v.get("added_mib")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|a| a > 0) =>
+            {
+                self.resize_in_place_by(reserve >> 20, |free, _| {
+                    (free < reserve).then(|| (false, reserve - free))
+                })
+                .map(|after| match after {
+                    Some(a)
+                        if a.get("status").and_then(serde_json::Value::as_str) != Some("held") =>
+                    {
+                        Some(serde_json::json!({ "grow": v, "trim": a }))
+                    }
+                    _ => Some(v),
+                })
+            }
+            other => other,
+        };
         match out {
             Ok(Some(v)) => {
                 tracing::info!(target: "strata::device", report = %v, "expert cache settled");
@@ -2392,6 +2441,9 @@ impl Engine for HipEngine {
             oom_retries: None,
         });
         loaded.apply_cpu_pool_default(self.options.spec_draft > 0);
+        if self.tier.vram_governor {
+            warm_up(&loaded, self.options.spec_draft).map_err(EngineError::Failed)?;
+        }
         *crate::engine::lock_recover(&self.model) = Some(Arc::new(loaded));
         *self
             .expert_resident
@@ -2569,8 +2621,20 @@ impl Engine for HipEngine {
             snapshots: &self.snapshots,
             turn: self.turn,
         };
+        // ADR 0056 G2: the card's free memory and our own counted device bytes around a request, so an allocation a request
+        // makes (ours, or the runtime's: kernel code objects, BLAS workspaces) shows in the debug log
+        let vram = |at: &str, hip: &Hip| {
+            if tracing::enabled!(target: "strata::device", tracing::Level::DEBUG) {
+                tracing::debug!(target: "strata::device", at,
+                    free_mib = hip.free_bytes_now().map_or(0, |b| b >> 20),
+                    ours_mib = strata_hip::live_device_bytes() >> 20, "request vram");
+            }
+        };
+        vram("begin", seq.model.hip());
         // the HIP sequence counts its own device steps (`Seq::adapt_tokens`)
-        run_request(&ctx, seq, req, cancel, on_token, &mut 0)
+        let out = run_request(&ctx, seq, req, cancel, on_token, &mut 0);
+        vram("end", seq.model.hip());
+        out
     }
 }
 
@@ -2654,6 +2718,53 @@ fn placement_profile(
         LEARNED_BLEND_WEIGHT
     };
     Some(Arc::new(base.blend(&routes.lifetime, weight)))
+}
+
+/// The warm-up of a governed load (ADR 0056 G2, S19-R153): one prompt piece of a fixed token and one decode step (and,
+/// with drafting on, a rollback point and a verify window of `spec_draft + 1` rows), then the sequence is reset and the
+/// expert counts the warm-up made are dropped. A request grows scratch on first use (the fp16 GEMM's, the rope tables)
+/// and the runtime loads a kernel's code object on its first launch; after this they are on the card before the settle
+/// measures it, and the handle is sealed: a later allocation outside a declared scope is counted (S19-R155).
+///
+/// # Errors
+/// A device error of the warm-up; the load then fails.
+fn warm_up(loaded: &Loaded, spec_draft: usize) -> Result<(), String> {
+    let began = Instant::now();
+    let mut guard = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
+    let seq = &mut *guard;
+    let hip_free = |seq: &Seq| seq.model.hip().free_bytes_now().map_or(0, |b| b >> 20);
+    let free_before = hip_free(seq);
+    let rows = seq
+        .prefill_piece()
+        .min(seq.context.saturating_sub(2))
+        .max(1);
+    let run = |seq: &mut Seq| -> Result<(), strata_hip::HipError> {
+        seq.prefill(&vec![0; rows])?;
+        seq.step(0)?;
+        if spec_draft > 0 && seq.device_mark() {
+            let n = (spec_draft + 1).min(seq.context.saturating_sub(rows + 1));
+            if n > 0 {
+                seq.window(&vec![0; n])?;
+            }
+        }
+        Ok(())
+    };
+    // the warm-up's tokens are not traffic: the adaptive interval counts from where it was
+    let adapt_tokens = seq.adapt_tokens;
+    let out = run(seq);
+    seq.adapt_tokens = adapt_tokens;
+    DeviceSeq::reset(seq);
+    let _ = seq.model.take_expert_stats();
+    let _ = seq.model.take_route_counts();
+    out.map_err(|e| format!("device warm-up: {e}"))?;
+    if seq.failed {
+        return Err("device warm-up: the sequence did not reset".into());
+    }
+    seq.model.hip().seal();
+    tracing::info!(target: "strata::device", rows,
+        seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3,
+        took_mib = free_before.saturating_sub(hip_free(seq)), "device warmed up");
+    Ok(())
 }
 
 /// The counts a resize ranks the experts by (ADR 0021 D10): the recent route counts once the device has counted any

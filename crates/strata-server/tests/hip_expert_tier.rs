@@ -984,3 +984,68 @@ fn measure_the_tier_cost_on_the_synthetic_file() {
         );
     }
 }
+
+/// ADR 0056 G2 (S19-R153, S19-R155): a governed load warms the device up and seals it, so requests of several prompt
+/// lengths (GEMM rows, distinct prompt-tail sizes, decode) allocate no device memory the governor did not plan, and the
+/// warm-up leaves no trace in the text: it equals the ungoverned resident engine's.
+#[test]
+fn a_governed_load_is_warmed_up_and_its_requests_allocate_nothing_late() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 83);
+    let counts: Vec<u64> = (0..16).map(|i| 100 - i as u64).collect();
+    let profile = Profile::from_counts(2, 8, 2, &counts);
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let governed = HipEngine::open_tiered(
+        &path,
+        "hip-governed",
+        64,
+        0,
+        None,
+        // the ceiling: two slots of this fixture
+        Some(2 << 20),
+        None,
+        KvFormat::F32,
+        None,
+        HipTier {
+            segment_mib: None,
+            adapt_every: None,
+            adapt_max_swaps: None,
+            fast: false,
+            profile: Some(Arc::new(profile)),
+            profile_save: None,
+            profile_save_every: None,
+            cold_start: false,
+            vram_governor: true,
+        },
+    )
+    .expect("open governed");
+    assert_eq!(
+        governed.late_alloc_bytes(),
+        Some(0),
+        "nothing is late right after the load"
+    );
+    let prompt = |n: usize, seed: u32| -> Vec<u32> {
+        (0..n as u32).map(|i| (i * 7 + seed) % 90 + 3).collect()
+    };
+    let reqs = [
+        request_default(prompt(4, 1), 6),
+        request_default(prompt(45, 2), 5),
+        request_default(prompt(33, 3), 4),
+        request_default(prompt(51, 4), 3),
+        request_default(prompt(2, 5), 8),
+    ];
+    for req in &reqs {
+        let (want, _) = gen_stats(&resident, req);
+        let (got, _) = gen_stats(&governed, req);
+        assert_eq!(got, want, "the governed text equals the resident text");
+    }
+    assert_eq!(
+        governed.late_alloc_bytes(),
+        Some(0),
+        "no request allocated device memory after the warm-up"
+    );
+}
