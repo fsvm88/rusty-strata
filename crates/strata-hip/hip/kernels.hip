@@ -9963,9 +9963,13 @@ __global__ void k_indexer_pool(const float* raw, int first, int ratio, int dim, 
     out[size_t(blockIdx.y) * size_t(dim) + size_t(i)] = fmul(sum, 1.0f / float(ratio));
 }
 
+// S19-R167: one block score per lane, SCORE_LANES lanes a workgroup (it was one single-lane workgroup per score: one active
+// lane in every wave). Each lane computes its score exactly as before, so every score has the same bits.
+constexpr int SCORE_LANES = 64;
+
 __global__ void k_indexer_scores(const float* qn, const float* pooled, int n_blocks, int n_head, int dim, float* scores) {
-    const int b = blockIdx.x;
-    if (threadIdx.x != 0 || b >= n_blocks) {
+    const int b = int(blockIdx.x) * SCORE_LANES + int(threadIdx.x);
+    if (b >= n_blocks) {
         return;
     }
     const float* key = pooled + size_t(b) * size_t(dim);
@@ -10007,8 +10011,11 @@ int strata_hip_indexer_scores(const float* qn, const float* pooled, int n_blocks
     STRATA_REQUIRE(qn != nullptr && pooled != nullptr && scores != nullptr, val::kNull);
     STRATA_REQUIRE(val::non_negative(n_blocks) && val::positive(n_head) && val::positive(dim), val::kPositive);
     STRATA_REQUIRE(val::product_fits(n_head, dim), val::kOverflow);
-    k_indexer_scores<<<n_blocks, 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(qn, pooled, n_blocks, n_head, dim,
-                                                                               scores);
+    if (n_blocks == 0) {
+        return 0;
+    }
+    k_indexer_scores<<<(n_blocks + SCORE_LANES - 1) / SCORE_LANES, SCORE_LANES, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        qn, pooled, n_blocks, n_head, dim, scores);
     return int(hipGetLastError());
 }
 
@@ -10088,8 +10095,8 @@ __global__ void k_indexer_scores_rows(const float* qn, const float* pooled, int 
                                       float* scores, int stride) {
     const int r = blockIdx.y;
     const int n_blocks = (cells0 + r) / ratio;
-    const int b = blockIdx.x;
-    if (threadIdx.x != 0 || b >= n_blocks) {
+    const int b = int(blockIdx.x) * SCORE_LANES + int(threadIdx.x);  // S19-R167: one score per lane
+    if (b >= n_blocks) {
         return;
     }
     const float* q = qn + size_t(r) * size_t(n_head) * size_t(dim);
@@ -10185,8 +10192,8 @@ int strata_hip_indexer_scores_rows(const float* qn, const float* pooled, int cel
     if (max_blocks < 1) {
         return 0;
     }
-    k_indexer_scores_rows<<<dim3(max_blocks, rows), 1, 0, reinterpret_cast<hipStream_t>(stream)>>>(qn, pooled, cells0, ratio,
-                                                                                                n_head, dim, scores, stride);
+    k_indexer_scores_rows<<<dim3((max_blocks + SCORE_LANES - 1) / SCORE_LANES, rows), SCORE_LANES, 0,
+                            reinterpret_cast<hipStream_t>(stream)>>>(qn, pooled, cells0, ratio, n_head, dim, scores, stride);
     return int(hipGetLastError());
 }
 

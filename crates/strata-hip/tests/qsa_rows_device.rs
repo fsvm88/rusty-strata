@@ -153,3 +153,102 @@ fn the_row_kernels_equal_the_one_query_launches() {
         }
     }
 }
+
+/// `dot_f32_order` (llama.cpp's f32 dot order) on the host: 32 accumulators over the 32-wide body (fused multiply-adds), their
+/// fixed pairwise reduction, then 8-wide steps of rounded products and a fused tail.
+fn dot_order(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len();
+    let np = n & !31;
+    let mut acc = [[0f32; 8]; 4];
+    for i in (0..np).step_by(32) {
+        for (j, row) in acc.iter_mut().enumerate() {
+            for (l, v) in row.iter_mut().enumerate() {
+                let at = i + j * 8 + l;
+                *v = a[at].mul_add(b[at], *v);
+            }
+        }
+    }
+    let r: Vec<f32> = (0..8)
+        .map(|l| (acc[0][l] + acc[2][l]) + (acc[1][l] + acc[3][l]))
+        .collect();
+    let mut sum = ((r[0] + r[4]) + (r[1] + r[5])) + ((r[2] + r[6]) + (r[3] + r[7]));
+    let mut i = np;
+    while i + 8 <= n {
+        for j in 0..8 {
+            sum += a[i + j] * b[i + j];
+        }
+        i += 8;
+    }
+    while i < n {
+        sum = a[i].mul_add(b[i], sum);
+        i += 1;
+    }
+    sum
+}
+
+/// A block's score: the heads' clamped dots summed in head order.
+fn score(q: &[f32], key: &[f32], n_head: usize, dim: usize) -> f32 {
+    (0..n_head).fold(0f32, |sum, h| {
+        let s = dot_order(&q[h * dim..(h + 1) * dim], key).max(0.0);
+        if h == 0 { s } else { sum + s }
+    })
+}
+
+// covers S19-R167
+/// Both score kernels (one query, and the rows form) against the host order, bit for bit, at widths that span several
+/// workgroups of block scores with a partial last one, dims with and without the 8-wide and scalar tails.
+#[test]
+fn the_block_scores_are_the_host_dot_order_bit_for_bit() {
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng(0x0167_5eed_0167_5eed);
+    for (n_head, dim, n_blocks, cells0, ratio, rows) in [
+        (4usize, 128usize, 300usize, 1190usize, 4usize, 7usize),
+        (8, 64, 64, 255, 4, 3),
+        (3, 45, 129, 515, 4, 9),
+        (1, 32, 1, 4, 4, 2),
+    ] {
+        let pooled_h = rng.vec(n_blocks.max((cells0 + rows) / ratio) * dim);
+        let pooled = f32_buffer_of(&hip, &pooled_h).expect("pooled");
+        // one query
+        let q1 = rng.vec(n_head * dim);
+        let qb = f32_buffer_of(&hip, &q1).expect("q");
+        let s = f32_buffer(&hip, n_blocks).expect("s");
+        hip.indexer_scores(&qb, &pooled, n_blocks, n_head, dim, &s)
+            .expect("scores");
+        let got = hip.download_f32(&s, n_blocks).expect("s");
+        for (b, g) in got.iter().enumerate() {
+            let want = score(&q1, &pooled_h[b * dim..(b + 1) * dim], n_head, dim);
+            assert_eq!(
+                g.to_bits(),
+                want.to_bits(),
+                "one query {n_head}x{dim} block {b}"
+            );
+        }
+        // rows: row r sees (cells0 + r) / ratio blocks
+        let stride = (cells0 + rows) / ratio;
+        let qr = rng.vec(rows * n_head * dim);
+        let qrb = f32_buffer_of(&hip, &qr).expect("qr");
+        let sr = f32_buffer(&hip, rows * stride).expect("sr");
+        hip.indexer_scores_rows(
+            &qrb,
+            &pooled,
+            (cells0, ratio, rows),
+            (n_head, dim),
+            &sr,
+            stride,
+        )
+        .expect("scores rows");
+        let got = hip.download_f32(&sr, rows * stride).expect("sr");
+        for r in 0..rows {
+            let q = &qr[r * n_head * dim..(r + 1) * n_head * dim];
+            for b in 0..(cells0 + r) / ratio {
+                let want = score(q, &pooled_h[b * dim..(b + 1) * dim], n_head, dim);
+                assert_eq!(
+                    got[r * stride + b].to_bits(),
+                    want.to_bits(),
+                    "rows {n_head}x{dim} row {r} block {b}"
+                );
+            }
+        }
+    }
+}
