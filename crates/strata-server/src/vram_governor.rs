@@ -61,8 +61,276 @@ pub fn settle(
     }
 }
 
+/// The between-requests governor's constants (ADR 0056 G3, S19-R157).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Policy {
+    /// Room kept above the reserve before a grow, besides the variance term.
+    pub hysteresis: u64,
+    /// Seconds the room must stay above the margin before a grow.
+    pub dwell_secs: f64,
+    /// The largest grow of one tick.
+    pub step: u64,
+    /// The smallest grow worth a pass.
+    pub min_grow: u64,
+    /// Seconds after one of our resizes during which samples are ignored (freed memory shows up late).
+    pub freeze_secs: f64,
+    /// The EWMA weight of a new sample of the other programs' usage.
+    pub alpha: f64,
+    /// Standard deviations of the other programs' usage added to the margin.
+    pub k_sigma: f64,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            hysteresis: 512 << 20,
+            dwell_secs: 30.0,
+            step: 512 << 20,
+            min_grow: MIN_GROW_BYTES,
+            freeze_secs: 5.0,
+            alpha: 0.1,
+            k_sigma: 2.0,
+        }
+    }
+}
+
+/// What one governor tick does (S19-R157).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Free this many bytes of the coldest resident experts.
+    Shrink(u64),
+    /// Add up to this many bytes of the hottest missing experts.
+    Grow(u64),
+    /// Nothing this tick.
+    Hold,
+}
+
+/// The between-requests governor's state (ADR 0056 G3, S19-R157): the other programs' usage as an EWMA and variance, the
+/// start of the current stretch of room above the margin, and the end of the freeze after our own resize. Time is passed
+/// in, in seconds from any origin.
+#[derive(Debug, Clone, Default)]
+pub struct Governor {
+    policy: Policy,
+    mean: f64,
+    var: f64,
+    seeded: bool,
+    above_since: Option<f64>,
+    frozen_until: f64,
+}
+
+impl Governor {
+    /// A governor with `policy`.
+    #[must_use]
+    pub fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
+    /// The other programs' usage as the governor sees it: (mean, standard deviation) in bytes.
+    #[must_use]
+    pub fn others(&self) -> (u64, u64) {
+        (self.mean.max(0.0) as u64, self.var.max(0.0).sqrt() as u64)
+    }
+
+    /// One sample at `now`: the card's `free` bytes, the other programs' usage `others`, the `reserve`, and the bytes the
+    /// experts may still grow by under the ceiling (`room_to_ceiling`).
+    pub fn observe(
+        &mut self,
+        now: f64,
+        free: u64,
+        others: u64,
+        reserve: u64,
+        room_to_ceiling: u64,
+    ) -> Action {
+        let p = self.policy;
+        if now < self.frozen_until {
+            return Action::Hold;
+        }
+        let x = others as f64;
+        if self.seeded {
+            let d = x - self.mean;
+            self.mean += p.alpha * d;
+            self.var = (1.0 - p.alpha) * (self.var + p.alpha * d * d);
+        } else {
+            (self.mean, self.var, self.seeded) = (x, 0.0, true);
+        }
+        if free < reserve {
+            self.above_since = None;
+            return Action::Shrink(reserve - free);
+        }
+        let margin = p.hysteresis + (p.k_sigma * self.var.max(0.0).sqrt()) as u64;
+        let room = free - reserve;
+        if room <= margin || room_to_ceiling == 0 {
+            self.above_since = None;
+            return Action::Hold;
+        }
+        let since = *self.above_since.get_or_insert(now);
+        if now - since < p.dwell_secs {
+            return Action::Hold;
+        }
+        let grow = (room - margin).min(p.step).min(room_to_ceiling);
+        if grow >= p.min_grow.min(room_to_ceiling).max(1) {
+            Action::Grow(grow)
+        } else {
+            Action::Hold
+        }
+    }
+
+    /// One of our resizes ran at `now`: samples are ignored for the freeze.
+    pub fn resized(&mut self, now: f64) {
+        self.frozen_until = now + self.policy.freeze_secs;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn quick() -> Governor {
+        Governor::new(Policy {
+            dwell_secs: 10.0,
+            ..Policy::default()
+        })
+    }
+
+    // covers S19-R157
+    #[test]
+    fn below_the_reserve_the_governor_shrinks_at_once() {
+        let mut g = quick();
+        assert_eq!(
+            g.observe(0.0, 700 * MIB, 3_000 * MIB, 1_024 * MIB, 0),
+            Action::Shrink(324 * MIB)
+        );
+    }
+
+    // covers S19-R157
+    #[test]
+    fn a_grow_waits_for_the_dwell_and_takes_one_step_above_the_margin() {
+        let mut g = quick();
+        // 4 GiB above the reserve, a steady desktop: no variance, margin = hysteresis
+        let free = 5_120 * MIB;
+        for t in 0..10 {
+            assert_eq!(
+                g.observe(f64::from(t), free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
+                Action::Hold,
+                "t {t}: inside the dwell"
+            );
+        }
+        assert_eq!(
+            g.observe(10.0, free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
+            Action::Grow(512 * MIB),
+            "one step"
+        );
+        // the ceiling and the room above the margin cap it
+        assert_eq!(
+            g.observe(11.0, free, 2_000 * MIB, 1_024 * MIB, 100 * MIB),
+            Action::Grow(100 * MIB)
+        );
+        assert_eq!(
+            g.observe(
+                12.0,
+                1_024 * MIB + 600 * MIB,
+                2_000 * MIB,
+                1_024 * MIB,
+                u64::MAX
+            ),
+            Action::Grow(88 * MIB)
+        );
+        assert_eq!(
+            g.observe(13.0, free, 2_000 * MIB, 1_024 * MIB, 0),
+            Action::Hold,
+            "at the ceiling"
+        );
+    }
+
+    // covers S19-R157
+    #[test]
+    fn a_dip_under_the_margin_restarts_the_dwell() {
+        let mut g = quick();
+        let (free, low) = (5_120 * MIB, 1_024 * MIB + 400 * MIB);
+        for t in 0..8 {
+            g.observe(f64::from(t), free, 2_000 * MIB, 1_024 * MIB, u64::MAX);
+        }
+        assert_eq!(
+            g.observe(8.0, low, 2_000 * MIB, 1_024 * MIB, u64::MAX),
+            Action::Hold
+        );
+        for t in 9..19 {
+            assert_eq!(
+                g.observe(f64::from(t), free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
+                Action::Hold,
+                "t {t}: the dwell starts over at 9"
+            );
+        }
+        assert!(matches!(
+            g.observe(19.0, free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
+            Action::Grow(_)
+        ));
+    }
+
+    // covers S19-R157
+    #[test]
+    fn a_varying_desktop_widens_the_margin() {
+        // the other programs swing by +-1 GiB (one governor) or stay put (the other); then 2,000 MiB of room for 10 s
+        let run = |swing: bool| {
+            let mut g = quick();
+            for t in 0..40 {
+                let others = if swing && t % 2 == 0 {
+                    1_000
+                } else if swing {
+                    3_000
+                } else {
+                    2_000
+                } * MIB;
+                g.observe(f64::from(t), 5_120 * MIB, others, 1_024 * MIB, u64::MAX);
+            }
+            let room_free = 1_024 * MIB + 2_000 * MIB;
+            let mut last = Action::Hold;
+            for t in 40..52 {
+                // the swing goes on: the room phase keeps the variance it learned
+                let others = if swing && t % 2 == 0 {
+                    1_000
+                } else if swing {
+                    3_000
+                } else {
+                    2_000
+                } * MIB;
+                last = g.observe(f64::from(t), room_free, others, 1_024 * MIB, u64::MAX);
+            }
+            (g.others().1, last)
+        };
+        let (sd, swinging) = run(true);
+        assert!(sd > 700 * MIB, "sd {}", sd / MIB);
+        // margin 512 + 2 sd > 1,900 MiB: 2,000 of room is not enough
+        assert_eq!(swinging, Action::Hold);
+        let (sd, quiet) = run(false);
+        assert_eq!(sd, 0);
+        assert_eq!(quiet, Action::Grow(512 * MIB));
+    }
+
+    // covers S19-R157
+    #[test]
+    fn samples_after_our_resize_are_ignored_for_the_freeze() {
+        let mut g = quick();
+        g.observe(0.0, 900 * MIB, 2_000 * MIB, 1_024 * MIB, 0);
+        g.resized(0.0);
+        // the freed memory is not visible yet and our counted bytes already dropped: a phantom rise of the others
+        assert_eq!(
+            g.observe(2.0, 900 * MIB, 2_500 * MIB, 1_024 * MIB, 0),
+            Action::Hold
+        );
+        assert_eq!(
+            g.others().0,
+            2_000 * MIB,
+            "the frozen sample is not folded in"
+        );
+        assert_eq!(
+            g.observe(5.0, 900 * MIB, 2_000 * MIB, 1_024 * MIB, 0),
+            Action::Shrink(124 * MIB),
+            "after the freeze a real shortfall still shrinks"
+        );
+    }
+
     use super::*;
 
     const MIB: u64 = 1 << 20;

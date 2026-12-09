@@ -165,3 +165,24 @@ the ceiling.
 - Tests (synthetic qwen3moe, two-slot ceiling): `a_governed_vram_post_settles_within_the_ceiling` (before: the grow placed
   all 16 experts past the ceiling) and `a_governed_vram_post_while_unloaded_sizes_the_next_load` (before: the load placed
   two experts despite a reserve above the card). Not run on the real pack.
+
+## G3 design (before the code)
+- **When it runs.** Not only at request boundaries: an idle server never sees a request, and the desktop growing while we
+  sit idle with a full cache is the compositor-OOM case this ADR exists for. A sampler thread (like the idle unloader:
+  it holds a weak reference to the server state, so it never keeps the engine alive) ticks every 2 s and skips the tick
+  while a request runs or waits (`busy`). The engine's tick also skips when its sequence lock is taken. So placement still
+  changes only between requests (Decision 4), and a request that arrives during a step waits for that one bounded step.
+- **The policy is pure** (`vram_governor::Governor`, time and usage passed in, unit-tested with a fake clock):
+  - it keeps an EWMA (weight 0.1 a sample) of the other programs' usage, `others = total - free - ours`, where `ours` is the
+    engine's counted device bytes (`live_device_bytes`; the runtime's own ~60 MiB counts as "others", a constant), and
+    its variance;
+  - below the reserve it shrinks at once by the shortfall;
+  - it grows only once `free - reserve` has stayed above the margin (`hysteresis` 512 MiB plus two standard deviations of
+    `others`) for the dwell (30 s), by at most one step (512 MiB) a tick and never into the margin, and only while
+    the resident bytes are under the ceiling; the dwell restarts when the room falls under the margin;
+  - after any resize of ours it ignores samples for 5 s: `hipFree`d memory shows in the free figure seconds later (measured
+    3 s, `resize_in_place_by`), while our counted bytes drop at once, so `others` would read a phantom rise and trigger a
+    second shrink.
+- **The actuator is the settle path** (`resize_in_place_by`): it re-measures free under the sequence lock, so a decision
+  made on a sample a moment old is applied to the card as it is.
+- Constants, not configuration, until a measurement says otherwise (G5).

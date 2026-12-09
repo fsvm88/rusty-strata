@@ -24,7 +24,7 @@ use crate::error::ApiError;
 
 use crate::admin::{
     config_edit, config_view, load_model, settings_edit, settings_view, spawn_idle_unloader,
-    unload_model, vram,
+    spawn_vram_governor, unload_model, vram,
 };
 use crate::chat::chat_completions;
 use crate::config::ServerConfig;
@@ -95,6 +95,9 @@ pub fn router(engine: Arc<dyn Engine>, config: ServerConfig) -> Router {
     });
     if let Some(idle) = state.config.idle_unload.filter(|d| !d.is_zero()) {
         spawn_idle_unloader(Arc::downgrade(&state), idle);
+    }
+    if state.engine.governs_vram() {
+        spawn_vram_governor(Arc::downgrade(&state));
     }
     Router::new()
         .route("/health", get(health))

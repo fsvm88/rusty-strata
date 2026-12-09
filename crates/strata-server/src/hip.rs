@@ -1236,6 +1236,12 @@ pub struct HipEngine {
     expert_pass_micros: AtomicU64,
     /// Set once a pass failed: no further pass runs on this engine (the model is reloaded fresh after the failure).
     adapt_disabled: AtomicBool,
+    /// The between-requests VRAM governor (ADR 0056 G3, S19-R157/R158), its clock origin and its applied resizes.
+    governor: Mutex<crate::vram_governor::Governor>,
+    governor_clock: Instant,
+    governor_resizes: AtomicU64,
+    /// The routed experts' stored bytes, read from the file once.
+    experts_total: std::sync::OnceLock<u64>,
     /// The `lifecycle.before_load` program, run before every load of the model (S13-R006); empty runs nothing.
     before_load: Vec<String>,
 }
@@ -1681,6 +1687,10 @@ impl HipEngine {
             expert_swaps: AtomicU64::new(0),
             expert_pass_micros: AtomicU64::new(0),
             adapt_disabled: AtomicBool::new(false),
+            governor: Mutex::new(crate::vram_governor::Governor::default()),
+            governor_clock: Instant::now(),
+            governor_resizes: AtomicU64::new(0),
+            experts_total: std::sync::OnceLock::new(),
             before_load: Vec::new(),
             tier,
         };
@@ -1992,6 +2002,22 @@ impl HipEngine {
         Some(guard.model.hip().expert_placement_report())
     }
 
+    /// Test support (ADR 0056 G3): replaces the governor's policy (and its learned state) and the governor's reserve,
+    /// without a settle. Hidden from the docs.
+    #[doc(hidden)]
+    pub fn set_governor(&self, policy: crate::vram_governor::Policy, reserve_bytes: u64) {
+        *self.governor.lock().unwrap_or_else(PoisonError::into_inner) =
+            crate::vram_governor::Governor::new(policy);
+        self.governor_reserve
+            .store(reserve_bytes, Ordering::Relaxed);
+    }
+
+    /// Resizes the governor's ticks have applied since the engine opened (ADR 0056 G3).
+    #[must_use]
+    pub fn governor_resizes(&self) -> u64 {
+        self.governor_resizes.load(Ordering::Relaxed)
+    }
+
     /// Device bytes the loaded model's handle allocated after its warm-up outside a declared scope (ADR 0056 G2,
     /// S19-R155; test support): `None` when unloaded. Takes the sequence lock; not for a token callback.
     #[doc(hidden)]
@@ -2083,7 +2109,9 @@ impl HipEngine {
 
     /// The stored bytes of every routed expert of the model file (the `_exps.` tensors), read from the mapped file.
     fn routed_expert_bytes(&self) -> u64 {
-        GgufSet::open(&self.file).map_or(u64::MAX, |set| expert_split_bytes(&set).1)
+        *self.experts_total.get_or_init(|| {
+            GgufSet::open(&self.file).map_or(u64::MAX, |set| expert_split_bytes(&set).1)
+        })
     }
 
     /// The in-place half of `POST /v1/vram` (ADR 0021 stage 5, D10): for a loaded model placed per expert, frees the
@@ -2339,6 +2367,90 @@ impl Engine for HipEngine {
 
     fn is_loaded(&self) -> bool {
         crate::engine::lock_recover(&self.model).is_some()
+    }
+
+    fn governs_vram(&self) -> bool {
+        self.tier.vram_governor
+    }
+
+    /// ADR 0056 G3 (S19-R158): samples the card while no request holds the sequence and applies the policy's shrink or
+    /// grow through the in-place resize, which re-measures the card under the lock.
+    fn governor_tick(&self) {
+        if !self.tier.vram_governor {
+            return;
+        }
+        let Some(loaded) = self
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        if loaded.probe.is_open() {
+            return;
+        }
+        let (free, total, resident) = {
+            let Ok(guard) = loaded.seq.try_lock() else {
+                return;
+            };
+            let hip = guard.model.hip();
+            if !hip.expert_placed() {
+                return;
+            }
+            let Ok(free) = hip.free_bytes_now() else {
+                return;
+            };
+            let resident = self
+                .expert_resident
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap_or_else(|| hip.expert_placement_report().resident_bytes);
+            (free as u64, hip.info().total_bytes as u64, resident)
+        };
+        drop(loaded);
+        let ours = strata_hip::live_device_bytes();
+        let others = total.saturating_sub(free).saturating_sub(ours);
+        let reserve = self.governor_reserve.load(Ordering::Relaxed);
+        let room_to_ceiling = self
+            .expert_ceiling
+            .unwrap_or(u64::MAX)
+            .min(self.routed_expert_bytes())
+            .saturating_sub(resident);
+        let now = self.governor_clock.elapsed().as_secs_f64();
+        let action = self
+            .governor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(now, free, others, reserve, room_to_ceiling);
+        let out = match action {
+            crate::vram_governor::Action::Hold => return,
+            crate::vram_governor::Action::Shrink(_) => self
+                .resize_in_place_by(reserve >> 20, |free, _| {
+                    (free < reserve).then(|| (false, reserve - free))
+                }),
+            crate::vram_governor::Action::Grow(b) => {
+                self.resize_in_place_by(reserve >> 20, |free, _| {
+                    let b = b.min(free.saturating_sub(reserve));
+                    (b > 0).then_some((true, b))
+                })
+            }
+        };
+        self.governor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resized(self.governor_clock.elapsed().as_secs_f64());
+        match out {
+            Ok(Some(v)) if v.get("status").and_then(serde_json::Value::as_str) != Some("held") => {
+                self.governor_resizes.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(target: "strata::device", ?action, others_mib = others >> 20,
+                    report = %v, "governor resize");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(target: "strata::device", ?action, error = %e, "governor resize failed")
+            }
+        }
     }
 
     /// `POST /v1/vram` (S08-R016): leave `reserve_mib` free on the card by moving routed experts between video memory and

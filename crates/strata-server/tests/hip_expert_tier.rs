@@ -1146,3 +1146,52 @@ fn a_governed_vram_post_while_unloaded_sizes_the_next_load() {
         "a reserve above the card leaves no expert on the device"
     );
 }
+
+// covers S19-R158
+/// The governor's tick (ADR 0056 G3) on a governed engine: a reserve above the card demotes every expert at the first
+/// tick; with the reserve back at zero and no dwell, ticks grow the cache again, never past the ceiling; the text stays
+/// the resident engine's throughout.
+#[test]
+fn governor_ticks_shrink_below_the_reserve_and_grow_back_within_the_ceiling() {
+    use strata_server::vram_governor::Policy;
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 89);
+    let engine = governed(&path, false);
+    assert!(engine.governs_vram());
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let req = request_default(vec![5, 17, 3, 90, 41], 5);
+    let (want, _) = gen_stats(&resident, &req);
+    let eager = Policy {
+        hysteresis: 0,
+        dwell_secs: 0.0,
+        step: u64::MAX,
+        min_grow: 0,
+        freeze_secs: 0.0,
+        alpha: 0.1,
+        k_sigma: 0.0,
+    };
+    assert!(resident_experts(&engine) > 0, "premise");
+    engine.set_governor(eager, 1 << 50);
+    engine.governor_tick();
+    assert_eq!(
+        resident_experts(&engine),
+        0,
+        "a reserve above the card shrinks to nothing"
+    );
+    assert_eq!(engine.governor_resizes(), 1);
+    assert_eq!(gen_stats(&engine, &req).0, want);
+    engine.set_governor(eager, 0);
+    for _ in 0..3 {
+        engine.governor_tick();
+    }
+    let n = resident_experts(&engine);
+    assert!(
+        n > 0 && n <= 2,
+        "grown back within the two-slot ceiling: {n}"
+    );
+    assert_eq!(gen_stats(&engine, &req).0, want);
+}

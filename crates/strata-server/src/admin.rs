@@ -115,6 +115,24 @@ pub(crate) fn spawn_idle_unloader(state: std::sync::Weak<AppState>, idle: std::t
     });
 }
 
+/// The VRAM governor's sampler (ADR 0056 G3, S19-R158): a tick every two seconds while the server state lives, skipped
+/// while a generation runs or waits, so the engine resizes only between requests.
+pub(crate) fn spawn_vram_governor(state: std::sync::Weak<AppState>) {
+    std::thread::Builder::new()
+        .name("vram-governor".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let Some(s) = state.upgrade() else { return };
+                if !busy(&s) {
+                    s.engine.governor_tick();
+                }
+            }
+        })
+        .map_err(|e| tracing::warn!(target: "strata::device", "the VRAM governor's sampler did not start: {e}"))
+        .ok();
+}
+
 /// `POST /v1/vram {reserve_mib}` (S08-R016, ADR 0018 slice 5a): resizes the expert cache to leave `reserve_mib` of VRAM
 /// free. The reply is the table of `docs/VRAM_ELASTIC.md`; an engine without an expert cache answers 400 with its reason
 /// and stays up. `null` is the reserve the engine started with (0 here: no reserve is kept).

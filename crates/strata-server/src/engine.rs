@@ -385,6 +385,15 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// Whether the engine runs the VRAM governor's between-requests ticks (ADR 0056 G3, S19-R158): the server then
+    /// starts a sampler that calls [`Self::governor_tick`]. The default engine has no governor.
+    fn governs_vram(&self) -> bool {
+        false
+    }
+
+    /// One tick of the VRAM governor (ADR 0056 G3, S19-R158), called between requests only. The default does nothing.
+    fn governor_tick(&self) {}
+
     /// Resizes the expert cache to leave `reserve_mib` free on the card (S08-R016, `POST /v1/vram`). The default engine
     /// has no expert cache and refuses with the upstream's message; a device engine with one overrides this.
     ///

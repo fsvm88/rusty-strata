@@ -4,6 +4,8 @@
 - User request: finish the open work (ADR 0056 G2-G5 and the `/v1/vram` interplay). Order (advisor): `/v1/vram` -> G3 (design into the ADR first; idle sampler, pure policy with a fake clock, freeze samples after our own resize) -> G5-lite -> G4 (check whether a shrink is refused mid-request first) -> G5.
 - G2: the first 8k request took 161 MiB (ours 101: GEMM scratch 4+64+32, rope 1; runtime ~60). Governed loads now warm up (one 4,096-row piece + one step, reset, counts dropped), seal, count late allocations (S19-R153..R155). Real pack: 0 MiB per request, same hashes, first TTFT 5.75 -> 4.70 s, load +2.3 s. Rope tables one per shape class. Settle grow trims an overshoot (not seen firing yet).
 - `/v1/vram` governed: sets the governor reserve (atomic), settles within the ceiling; unloaded -> next load sizes to it; layer split keeps the configured reserve. Two synthetic tests.
+- G3 built: `vram_governor::Governor` (EWMA, dwell 30 s, hysteresis 512 MiB + 2 sd, step 512 MiB, freeze 5 s), `Engine::governor_tick` + sampler thread `spawn_vram_governor` (2 s, skips when busy). Next: G5-lite on the real pack (allocator tool with a hard floor), then G4.
+- rust-analyzer component installed for toolchain 1.98.1 (the LSP plugin crashed without it; needs a Claude Code restart to pick up).
 - `scripts/ci.sh` NOT run since G2. Scratchpad `$SCRATCH`: `cfgP7.toml` (paths rewritten), `realreq.py`, the learned profile copied fresh before each run.
 
 ## governor docs pushed, installed binary updated
