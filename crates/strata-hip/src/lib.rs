@@ -5361,6 +5361,89 @@ impl Hip {
         })
     }
 
+    /// The `i32` scratch [`Self::logits_topk`] needs for a row of `n` values.
+    #[must_use]
+    pub fn logits_topk_scratch(n: usize) -> usize {
+        let n = i32::try_from(n).unwrap_or(i32::MAX);
+        // SAFETY: a pure size computation on an integer.
+        usize::try_from(unsafe { ffi::strata_hip_logits_topk_scratch_ints(n) }).unwrap_or(0)
+    }
+
+    /// The top `k` candidates of one logits row (`x`, `n` values) in the sampler's selection order (S05-R014: larger
+    /// value first, lower id on ties, NaN and -inf never candidates), and the row's first non-finite id. `out` gets
+    /// `2 + 2k` `i32`: the candidate count (`min(k, candidates)`), the first non-finite id (`i32::MAX`: none), `k` ids,
+    /// then `k` values as their bits.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `k` is 0 or above 64, the row is longer than 262,144 values, or a buffer is too small;
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn logits_topk(
+        &self,
+        x: &Buffer,
+        n: usize,
+        k: usize,
+        scratch: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        if k == 0 || k > 64 || n == 0 || n > 128 * 2048 {
+            return Err(HipError::Invalid(format!("logits top-k: n {n}, k {k}")));
+        }
+        if x.bytes < n * 4
+            || scratch.bytes < Self::logits_topk_scratch(n) * 4
+            || out.bytes < (2 + 2 * k) * 4
+        {
+            return Err(HipError::Invalid("logits top-k: buffers too small".into()));
+        }
+        // SAFETY: the checked buffers hold the row, the scratch for its parts and the `2 + 2k` outputs.
+        check("logits_topk", unsafe {
+            ffi::strata_hip_logits_topk(
+                x.ptr.cast(),
+                n as i32,
+                k as i32,
+                scratch.ptr.cast(),
+                out.ptr.cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// [`Self::logits_topk`] and its readback (S05-R014): the row's first `k` candidates as (value, id) in the selection
+    /// order, or the row's first non-finite value (id and value; the row is then read whole, once, to name it).
+    ///
+    /// # Errors
+    /// As [`Self::logits_topk`]; [`HipError::Hip`] on a copy failure.
+    pub fn logits_topk_read(
+        &self,
+        x: &Buffer,
+        n: usize,
+        k: usize,
+        scratch: &Buffer,
+        out: &Buffer,
+    ) -> Result<LogitsTop, HipError> {
+        self.logits_topk(x, n, k, scratch, out)?;
+        let o = self.download_i32(out, 2 + 2 * k)?;
+        if o[1] != i32::MAX {
+            let index = usize::try_from(o[1]).unwrap_or(0);
+            let value = self
+                .download_f32(x, n)?
+                .get(index)
+                .copied()
+                .unwrap_or(f32::NAN);
+            return Ok(LogitsTop {
+                candidates: Vec::new(),
+                first_bad: Some((index, value)),
+            });
+        }
+        let count = usize::try_from(o[0]).unwrap_or(0).min(k);
+        let candidates = (0..count)
+            .map(|r| (f32::from_bits(o[2 + k + r] as u32), o[2 + r] as u32))
+            .collect();
+        Ok(LogitsTop {
+            candidates,
+            first_bad: None,
+        })
+    }
+
     /// The decode FFN input's activation quantisations in one launch: Q8_0 (`q80` = scales, quants), the native Q8_1 row (`q81`)
     /// and Q8_K (`q8k` = scales, quants), whichever are given. Each output equals the one its own launch
     /// ([`Self::quantize_q8_0`], [`Self::quantize_q8_1_native`], [`Self::quantize_q8_k`]) makes, bit for bit.
@@ -6662,6 +6745,15 @@ impl Hip {
 /// As [`Hip::alloc`].
 pub fn f32_buffer(hip: &Hip, n: usize) -> Result<Buffer, HipError> {
     hip.alloc(n * 4)
+}
+
+/// The first candidates of a logits row read back from the device ([`Hip::logits_topk_read`], S05-R014).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogitsTop {
+    /// (value, id) in the sampler's selection order: larger value first, lower id on ties, NaN and -inf left out.
+    pub candidates: Vec<(f32, u32)>,
+    /// The row's first non-finite value (id, value); the candidates are then empty.
+    pub first_bad: Option<(usize, f32)>,
 }
 
 /// Uploads i32 values into a fresh buffer.

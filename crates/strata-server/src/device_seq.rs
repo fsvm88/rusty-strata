@@ -15,7 +15,7 @@ use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
-    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode,
+    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, TopRow, decode,
 };
 use strata_gguf::GgufSet;
 
@@ -283,6 +283,20 @@ pub trait DeviceSeq {
     fn last(&self) -> &[f32];
     /// Records the logits after the last fed token.
     fn set_last(&mut self, logits: Vec<f32>);
+    /// One token, returning the first `k` candidates of its logits instead of the row (S05-R014), when the engine can:
+    /// the row stays on the device and [`Self::last`] does not hold it until [`Self::sync_last`]. `None` (the default):
+    /// not offered, nothing was run.
+    fn step_top(&mut self, token: u32, k: usize) -> Option<Result<TopStep, Self::Error>> {
+        let _ = (token, k);
+        None
+    }
+    /// Brings the row of the last [`Self::step_top`] into [`Self::last`]. The default does nothing.
+    ///
+    /// # Errors
+    /// The row could not be read back.
+    fn sync_last(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Whether prompt-lookup drafts may run on this engine (a staged expert-cache engine has no window head, S19-R115).
     fn lookup_drafts_ok(&self) -> bool {
@@ -304,6 +318,17 @@ pub trait DeviceSeq {
     fn device_lost(&self) -> Option<bool> {
         None
     }
+}
+
+/// What [`DeviceSeq::step_top`] returns (S05-R014).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopStep {
+    /// The row's length.
+    pub n_vocab: usize,
+    /// (value, id) in the sampler's selection order (larger first, lower id on ties, NaN and -inf left out).
+    pub candidates: Vec<(f32, u32)>,
+    /// The row's first non-finite value (id, value): the step is refused as [`finite`] refuses a full row.
+    pub first_bad: Option<(usize, f32)>,
 }
 
 /// The MTP draft head of a request: its file and the token subset of the head, when there is one (S16-R007).
@@ -848,6 +873,32 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
         Ok(logits)
     }
 
+    fn feed_top(&mut self, token: u32, k: usize) -> Option<Result<TopRow, ModelError>> {
+        if let Err(e) = self.earlier_failure() {
+            return Some(Err(e));
+        }
+        Some(match self.seq.step_top(token, k)? {
+            Ok(top) => match top.first_bad {
+                // the error `finite` gives for the same row
+                Some((index, value)) => Err(ModelError::DeviceNonFinite {
+                    what: "logits",
+                    value,
+                    index,
+                    len: top.n_vocab,
+                }),
+                None => Ok(TopRow {
+                    n_vocab: top.n_vocab,
+                    candidates: top.candidates,
+                }),
+            },
+            Err(e) => Err(self.fail(e)),
+        })
+    }
+
+    fn sync_last(&mut self) -> Result<(), ModelError> {
+        self.seq.sync_last().map_err(|e| self.fail(e))
+    }
+
     /// A verify window: the logits after **every** token, row after row (the backend's `window`).
     fn feed_all(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.earlier_failure()?;
@@ -1033,6 +1084,13 @@ mod tests {
         fed: Vec<u32>,
         /// The threads the session encodings ran on (S19-R125).
         encode_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        /// Offer `step_top` (S05-R014): the row stays "on the device" (`pending`) until `sync_last`, and `last()` reads
+        /// as empty meanwhile, as the HIP sequence does.
+        top: bool,
+        pending: Option<Vec<f32>>,
+        top_steps: usize,
+        /// The logits every session read was given.
+        saved_logits: std::cell::RefCell<Vec<Vec<f32>>>,
     }
 
     fn row(token: u32) -> Vec<f32> {
@@ -1155,7 +1213,8 @@ mod tests {
         fn slot_bytes_estimate(&self) -> usize {
             self.slot_estimate
         }
-        fn slot_bytes(&self, _logits: &[f32]) -> Result<Vec<u8>, MockErr> {
+        fn slot_bytes(&self, logits: &[f32]) -> Result<Vec<u8>, MockErr> {
+            self.saved_logits.borrow_mut().push(logits.to_vec());
             if self.slot_fails {
                 return Err(MockErr("the state could not be read back".into()));
             }
@@ -1183,10 +1242,46 @@ mod tests {
             Ok((ids, logits))
         }
         fn last(&self) -> &[f32] {
-            &self.last
+            if self.pending.is_some() {
+                &[]
+            } else {
+                &self.last
+            }
         }
         fn set_last(&mut self, logits: Vec<f32>) {
             self.last = logits;
+            self.pending = None;
+        }
+        fn step_top(&mut self, token: u32, k: usize) -> Option<Result<TopStep, MockErr>> {
+            if !self.top {
+                return None;
+            }
+            self.pending = None;
+            self.top_steps += 1;
+            Some(self.step(token).map(|row| {
+                let first_bad = row.iter().position(|v| !v.is_finite()).map(|i| (i, row[i]));
+                let mut c: Vec<(f32, u32)> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (v, i as u32))
+                    .filter(|e| e.0 > f32::NEG_INFINITY)
+                    .collect();
+                c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                c.truncate(k);
+                let n_vocab = row.len();
+                self.pending = Some(row);
+                TopStep {
+                    n_vocab,
+                    candidates: if first_bad.is_some() { Vec::new() } else { c },
+                    first_bad,
+                }
+            }))
+        }
+        fn sync_last(&mut self) -> Result<(), MockErr> {
+            if let Some(row) = self.pending.take() {
+                self.last = row;
+            }
+            Ok(())
         }
         fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
             None
@@ -1628,6 +1723,66 @@ mod tests {
         };
         let (stats, _) = run(&fx, &mut fresh, &request(&next, 1, None)).unwrap();
         assert_eq!(stats.cached_tokens, 4);
+    }
+
+    // covers S05-R014
+    #[test]
+    fn the_candidate_steps_give_the_same_tokens_and_save_the_last_row() {
+        for sampling in [
+            SamplerParams {
+                temperature: 0.0,
+                ..SamplerParams::default()
+            },
+            SamplerParams {
+                temperature: 1.0,
+                top_k: 3,
+                seed: 5,
+                ..SamplerParams::default()
+            },
+        ] {
+            let mut outs = Vec::new();
+            for top in [false, true] {
+                let fx = Fixture::new();
+                let mut seq = Mock {
+                    recurrent: true,
+                    piece: usize::MAX,
+                    top,
+                    ..Mock::default()
+                };
+                let req = GenRequest {
+                    sampling,
+                    ..request(&[1, 2, 3], 4, None)
+                };
+                let (_, out) = run(&fx, &mut seq, &req).unwrap();
+                assert_eq!(seq.top_steps > 0, top);
+                // the reply-end session read got the row after the last fed token, never an empty or older one
+                let saved = seq
+                    .saved_logits
+                    .borrow()
+                    .last()
+                    .cloned()
+                    .expect("a reply-end session");
+                assert_eq!(saved, row(*seq.history.last().unwrap()), "top {top}");
+                assert!(seq.pending.is_none(), "synced");
+                outs.push((out, seq.history.clone()));
+            }
+            assert_eq!(outs[0], outs[1], "{sampling:?}");
+        }
+        // a non-finite logit fails the request with the full-row check's error
+        let fx = Fixture::new();
+        let mut seq = Mock {
+            piece: usize::MAX,
+            top: true,
+            nan_step_at: Some(3),
+            ..Mock::default()
+        };
+        let text = run(&fx, &mut seq, &request(&[1, 2, 3], 3, None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("non-finite") && text.contains("logits") && text.contains("index 3"),
+            "{text}"
+        );
     }
 
     #[test]

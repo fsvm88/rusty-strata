@@ -554,6 +554,9 @@ struct Seq {
     history: Vec<u32>,
     /// The logits after the last fed token (a slot save stores them).
     last: Vec<f32>,
+    /// The last row is still on the device (a `step_top`, S05-R014): `last` is stale until `settle_last`. Every pass
+    /// settles it first (the device buffer is reused), and `last()` reads as empty meanwhile, never as an old row.
+    last_on_device: bool,
     /// An earlier step failed: the sequence state is unknown, the next request starts over.
     failed: bool,
     /// The file's model id, for slot files.
@@ -591,7 +594,23 @@ impl Seq {
     /// The guard at the start of a pass (S19-R159): at most every `every`, reads the card; below the reserve it waits for
     /// the device and frees the coldest resident experts covering the shortfall, so the pass runs on the smaller placement.
     /// A failed shrink marks the sequence failed.
+    /// Reads the row a `step_top` left on the device into `last` (S05-R014), before anything reuses the buffer.
+    fn settle_last(&mut self) -> Result<(), strata_hip::HipError> {
+        if !self.last_on_device {
+            return Ok(());
+        }
+        let LoadedModel::Qwen4(m) = &self.model else {
+            self.last_on_device = false;
+            return Ok(());
+        };
+        let row = m.last_logits()?;
+        self.last = row;
+        self.last_on_device = false;
+        Ok(())
+    }
+
     fn guard_pass(&mut self) -> Result<(), strata_hip::HipError> {
+        self.settle_last()?;
         let Some(g) = self.guard.as_mut() else {
             return Ok(());
         };
@@ -809,6 +828,7 @@ impl DeviceSeq for Seq {
         }
         self.history.clear();
         self.last.clear();
+        self.last_on_device = false;
     }
 
     fn history(&self) -> &[u32] {
@@ -917,11 +937,54 @@ impl DeviceSeq for Seq {
     }
 
     fn last(&self) -> &[f32] {
-        &self.last
+        // a row still on the device reads as none (a slot save then fails its checks), never as the previous row
+        if self.last_on_device { &[] } else { &self.last }
     }
 
     fn set_last(&mut self, logits: Vec<f32>) {
         self.last = logits;
+        self.last_on_device = false;
+    }
+
+    fn step_top(
+        &mut self,
+        token: u32,
+        k: usize,
+    ) -> Option<Result<crate::device_seq::TopStep, strata_hip::HipError>> {
+        if !matches!(self.model, LoadedModel::Qwen4(_)) {
+            return None;
+        }
+        // the row a previous `step_top` left on the device is superseded by this step: dropped, not read back (the
+        // decode loop reads only the newest one, through `sync_last` at its end); `last` is empty until then
+        self.last.clear();
+        self.last_on_device = false;
+        if let Err(e) = self.guard_pass() {
+            return Some(Err(e));
+        }
+        let LoadedModel::Qwen4(m) = &mut self.model else {
+            return None;
+        };
+        let n_vocab = m.vocab();
+        Some(match m.forward_top(token, k) {
+            Ok(top) => {
+                self.history.push(token);
+                self.adapt_tokens += 1;
+                self.last_on_device = true;
+                Ok(crate::device_seq::TopStep {
+                    n_vocab,
+                    candidates: top.candidates,
+                    first_bad: top.first_bad,
+                })
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        })
+    }
+
+    fn sync_last(&mut self) -> Result<(), strata_hip::HipError> {
+        self.settle_last()
     }
 
     fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
@@ -1233,6 +1296,7 @@ impl Loaded {
                 model,
                 history: Vec::new(),
                 last: Vec::new(),
+                last_on_device: false,
                 failed: false,
                 model_id,
                 context,
@@ -2742,6 +2806,7 @@ impl Engine for HipEngine {
                 let tokens = ids.len();
                 seq.history = ids;
                 seq.last = logits;
+                seq.last_on_device = false;
                 seq.failed = false;
                 Ok(SlotInfo {
                     tokens,

@@ -1695,6 +1695,15 @@ unsafe extern "C" {
         out: *mut i32,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_logits_topk_scratch_ints(n: c_int) -> c_int;
+    pub(crate) fn strata_hip_logits_topk(
+        x: *const f32,
+        n: c_int,
+        k: c_int,
+        scratch: *mut i32,
+        out: *mut i32,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_quantize_q8_0(
         x: *const f32,
         d: *mut u16,

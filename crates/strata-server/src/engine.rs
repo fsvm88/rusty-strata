@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use strata_engine::model::ModelError;
 use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::Decoder;
+use strata_engine::speculate::{Decoder, TopRow};
 use strata_template::ChatTemplate;
 use strata_tok::Tokenizer;
 
@@ -236,6 +236,12 @@ impl<D: Decoder> Decoder for Timed<'_, D> {
         all_rows: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         self.time(all_rows, |d| d.feed_traced(tokens, all_rows))
+    }
+    fn feed_top(&mut self, token: u32, k: usize) -> Option<Result<TopRow, ModelError>> {
+        self.time(false, |d| d.feed_top(token, k))
+    }
+    fn sync_last(&mut self) -> Result<(), ModelError> {
+        self.inner.sync_last()
     }
     fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
         self.inner.self_draft(next, max_draft)

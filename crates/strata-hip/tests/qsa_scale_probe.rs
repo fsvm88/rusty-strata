@@ -23,7 +23,10 @@ fn qsa_selection_time_by_context() {
         hip.qsa_select(&s, &cells, n_cells, ratio, width)
             .expect("warm");
         hip.sync().expect("sync");
-        let reps = 20;
+        let reps: usize = std::env::var("QSA_PROBE_REPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
         let t = Instant::now();
         for _ in 0..reps {
             hip.qsa_select(&s, &cells, n_cells, ratio, width)

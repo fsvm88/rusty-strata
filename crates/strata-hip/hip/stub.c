@@ -122,6 +122,8 @@ int strata_hip_gdn_delta_norm_gate_q81(float* state, const float* conv, int q_of
 int strata_hip_add_inplace(float* a, const float* b, int n, void* stream) { (void)a; (void)b; (void)n; (void)stream; return STUB; }
 int strata_hip_axpy_weight(float* out, const float* tmp, float w, int n, void* stream) { (void)out; (void)tmp; (void)w; (void)n; (void)stream; return STUB; }
 int strata_hip_argmax(const float* x, int n, int32_t* out, void* stream) { (void)x; (void)n; (void)out; (void)stream; return STUB; }
+int strata_hip_logits_topk_scratch_ints(int n) { (void)n; return 0; }
+int strata_hip_logits_topk(const float* x, int n, int k, int* scratch, int* out, void* stream) { (void)x; (void)n; (void)k; (void)scratch; (void)out; (void)stream; return STUB; }
 int strata_hip_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n, void* stream) { (void)x; (void)d; (void)qs; (void)n; (void)stream; return STUB; }
 int strata_hip_quantize_q8_k(const float* x, float* d, int8_t* qs, int n, void* stream) { (void)x; (void)d; (void)qs; (void)n; (void)stream; return STUB; }
 int strata_hip_matvec_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, float* y, int n_in, int n_out, void* stream) { (void)ty; (void)w; (void)xd; (void)xq; (void)y; (void)n_in; (void)n_out; (void)stream; return STUB; }

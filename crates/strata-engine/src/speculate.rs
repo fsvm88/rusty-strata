@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use crate::sampler::{MAX_TOP_K, philox_uniform, sample_distribution, sample_token};
+use crate::sampler::{
+    MAX_TOP_K, philox_uniform, sample_distribution, sample_token, sample_token_top, top_k_for,
+};
 
 /// Tokens that must match before a continuation is proposed.
 pub const MIN_MATCH: usize = 3;
@@ -205,6 +207,17 @@ pub trait Drafter: Send {
     }
 }
 
+/// The first candidates of a logits row and the row's length (S05-R014): what [`Decoder::feed_top`] returns in place of
+/// the row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopRow {
+    /// The row's length (the vocabulary size).
+    pub n_vocab: usize,
+    /// (value, id) in the selection order: larger value first, lower id on ties, NaN and -inf left out; at most the `k`
+    /// asked for.
+    pub candidates: Vec<(f32, u32)>,
+}
+
 /// What the decode loop needs from a model run: feed tokens, and go back to an earlier point.
 pub trait Decoder {
     /// A point to roll back to.
@@ -253,6 +266,26 @@ pub trait Decoder {
     fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
         let _ = (next, max_draft);
         None
+    }
+    /// Feeds one token and returns the first `k` candidates of the logits after it instead of the row (S05-R014), when
+    /// the decoder can (the logits stay where they were computed). `None` (the default): not offered, and nothing was
+    /// fed. [`decode`] asks only during plain decoding (no drafts, so no checkpoint or window reads the row) and calls
+    /// [`Self::sync_last`] before it returns.
+    fn feed_top(
+        &mut self,
+        token: u32,
+        k: usize,
+    ) -> Option<Result<TopRow, crate::model::ModelError>> {
+        let _ = (token, k);
+        None
+    }
+    /// Brings the logits row of the last [`Self::feed_top`] to wherever the decoder keeps its last row, so a reader
+    /// after the decode loop (a session save) sees it. The default does nothing.
+    ///
+    /// # Errors
+    /// The model's error.
+    fn sync_last(&mut self) -> Result<(), crate::model::ModelError> {
+        Ok(())
     }
     /// Notes the current point.
     fn checkpoint(&self) -> Self::Checkpoint;
@@ -528,11 +561,49 @@ pub fn decode<D: Decoder>(
     d: &mut D,
     drafter: &mut dyn Drafter,
     prompt: &[u32],
-    mut logits: Vec<f32>,
+    logits: Vec<f32>,
     p: &DecodeParams<'_>,
     cancelled: &dyn Fn() -> bool,
     on_token: &mut dyn FnMut(u32),
 ) -> Result<(usize, Ending), DecodeError> {
+    let mut used_top = false;
+    let out = decode_loop(
+        d,
+        drafter,
+        prompt,
+        logits,
+        p,
+        cancelled,
+        on_token,
+        &mut used_top,
+    )?;
+    // every exit of a loop that fed through `feed_top` (S05-R014): the decoder's last row is brought back before any
+    // later reader (a session save) sees it
+    if used_top {
+        d.sync_last()?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_loop<D: Decoder>(
+    d: &mut D,
+    drafter: &mut dyn Drafter,
+    prompt: &[u32],
+    mut logits: Vec<f32>,
+    p: &DecodeParams<'_>,
+    cancelled: &dyn Fn() -> bool,
+    on_token: &mut dyn FnMut(u32),
+    used_top: &mut bool,
+) -> Result<(usize, Ending), DecodeError> {
+    // plain decoding with neutral penalties may feed through `feed_top` (S05-R014); `top` is then the row the next pick
+    // reads instead of `logits`
+    let top_k = if p.max_draft == 0 {
+        top_k_for(p.sampling)
+    } else {
+        None
+    };
+    let mut top: Option<TopRow> = None;
     let mut history: Vec<i32> = prompt.iter().map(|&i| i as i32).collect();
     // with `max_draft` 0 the drafter is never used, so it is not fed either (plain decoding does no drafter work)
     let drafting = p.max_draft > 0;
@@ -554,7 +625,12 @@ pub fn decode<D: Decoder>(
             Some(t) => t,
             None => {
                 let t = std::time::Instant::now();
-                let tok = sample_token(&logits, &history, p.sampling, produced as u64)?;
+                let tok = match top.take() {
+                    Some(row) => {
+                        sample_token_top(&row.candidates, row.n_vocab, p.sampling, produced as u64)?
+                    }
+                    None => sample_token(&logits, &history, p.sampling, produced as u64)?,
+                };
                 {
                     let e = t.elapsed().as_secs_f64();
                     timing.sample += e;
@@ -672,15 +748,18 @@ pub fn decode<D: Decoder>(
         let residuals = drafting && drafter.wants_residuals();
         if drafts.is_empty() {
             let t_f = std::time::Instant::now();
-            logits = if residuals {
+            if residuals {
                 let (l, res) = d.feed_traced(&[next], false)?;
                 if let Some(res) = res {
                     drafter.observe_residuals(&res);
                 }
-                l
+                logits = l;
+            } else if let Some(row) = top_k.and_then(|k| d.feed_top(next, k)) {
+                top = Some(row?);
+                *used_top = true;
             } else {
-                d.feed(&[next])?
-            };
+                logits = d.feed(&[next])?;
+            }
             timing.plain += t_f.elapsed().as_secs_f64();
             timing.plain_n += 1;
             continue;

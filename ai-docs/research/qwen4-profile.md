@@ -65,9 +65,9 @@ prologue).
 - **QSA rank kernels were O(n^2) in the blocks**: done in S19-R168 (radix select, one workgroup a selection; at 64k a
   decode call ~634 -> ~35-46 us, a 256-row prefill call 117 -> 0.2-0.3 ms). Still open: the decode call is one
   workgroup and latency-bound; the real-model harness A/B is not yet run (the GPU was shared).
-- **Device-side greedy pick:** the 1 MB logits readback plus the host check and argmax cost ~130 us of the boundary; a
-  device argmax would remove most of it for greedy requests but changes the engine/server interface (the sampler and
-  `set_last` take the full logits). Not built.
+- **Device-side greedy pick**: built as a device top-K for plain decoding (S05-R014; greedy and the sampled defaults),
+  after S05-R013 cut the host sampler at the GGUF defaults from ~420 to ~78 us a token (the sampled path, not greedy,
+  was the larger cost). Real-model harness not yet run.
 - **The `set_last` clone** (~17 us a token): removing it needs an ownership change in the `Decoder` interface across all
   backends; not worth it alone.
 - **CPU expert pool spinning while active** (~78% of its samples in the spin loop during decode): by design (the device

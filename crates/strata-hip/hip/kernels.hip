@@ -5119,6 +5119,233 @@ __global__ void k_argmax(const float* x, int n, int32_t* out) {
     }
 }
 
+// Top-K candidates of one logits row on the device (S05-R014): the selection order of the sampler (larger value first,
+// lower id on ties; NaN and -inf never candidates; -0 ties +0), K <= 64, and the first non-finite value's id (the
+// server refuses such a row). Two launches, each a radix select over keys held in registers (8 consecutive ids a
+// thread). Part: workgroup g takes the ids [g * TOPK_SLICE, ...) and writes its own top K (key, id) in id order. Merge:
+// one workgroup selects the row's top K among the parts' lists (flattened they are in id order, so a tie's ordinal is a
+// scan) and ranks those K by counting (key descending, id ascending).
+constexpr int TOPK_PART_THREADS = 256;
+constexpr int TOPK_ITEMS = 8;
+constexpr int TOPK_SLICE = TOPK_PART_THREADS * TOPK_ITEMS;
+constexpr int TOPK_MAX_K = 64;
+constexpr int TOPK_MERGE_THREADS = 1024;
+constexpr int TOPK_MAX_PARTS = TOPK_MERGE_THREADS * TOPK_ITEMS / TOPK_MAX_K;  // 128: rows up to 262,144 values
+
+__device__ __forceinline__ unsigned topk_key(float v) {
+    // 0 marks "not a candidate": below every candidate's key (the smallest is -FLT_MAX's, 0x00800000)
+    if (v != v || v == -INFINITY) {
+        return 0u;
+    }
+    return f32_key(v == 0.0f ? 0.0f : v);
+}
+
+// Exclusive prefix sum of `v` over the NT threads of the workgroup; `total` is the sum. `wsum` holds NT / 16 ints.
+template <int NT>
+__device__ __forceinline__ int topk_scan(int v, int* wsum, int& total) {
+    const int lane = int(threadIdx.x) % warpSize;
+    const int wid = int(threadIdx.x) / warpSize;
+    const int nw = NT / warpSize;
+    int x = v;
+    for (int o = 1; o < warpSize; o <<= 1) {
+        const int y = __shfl_up(x, o, warpSize);
+        if (lane >= o) {
+            x += y;
+        }
+    }
+    if (lane == warpSize - 1) {
+        wsum[wid] = x;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        int w = lane < nw ? wsum[lane] : 0;
+        for (int o = 1; o < warpSize; o <<= 1) {
+            const int y = __shfl_up(w, o, warpSize);
+            if (lane >= o) {
+                w += y;
+            }
+        }
+        if (lane < nw) {
+            wsum[lane] = w;
+        }
+    }
+    __syncthreads();
+    const int excl = x - v + (wid > 0 ? wsum[wid - 1] : 0);
+    total = wsum[nw - 1];
+    __syncthreads();
+    return excl;
+}
+
+// Keeps the `take` best of the workgroup's keys (0 = not a candidate; `take` <= the candidates) in id order: `kept[u]`
+// marks them and the return value is the thread's first output slot. Every thread must call it.
+template <int NT>
+__device__ int topk_keep(const unsigned (&key)[TOPK_ITEMS], int take, int (&kept)[TOPK_ITEMS], unsigned* hist,
+                         int* wsum, unsigned* prefix_s, int* need_s) {
+    const int t = int(threadIdx.x);
+    unsigned prefix = 0u, mask = 0u;
+    int need = take;
+    for (int shift = 24; shift >= 0 && take > 0; shift -= 8) {
+        if (t < 256) {
+            hist[t] = 0u;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int u = 0; u < TOPK_ITEMS; ++u) {
+            if (key[u] != 0u && (key[u] & mask) == prefix) {
+                atomicAdd(&hist[(key[u] >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        // thread i holds digit 255 - i: the exclusive scan counts the keys in larger digits
+        const int c = t < 256 ? int(hist[255 - t]) : 0;
+        int total;
+        const int above = topk_scan<NT>(c, wsum, total);
+        if (t < 256 && above < need && need <= above + c) {
+            *prefix_s = prefix | (unsigned(255 - t) << shift);
+            *need_s = need - above;
+        }
+        __syncthreads();
+        prefix = *prefix_s;
+        need = *need_s;
+        mask |= 255u << shift;
+    }
+    int ties = 0;
+    #pragma unroll
+    for (int u = 0; u < TOPK_ITEMS; ++u) {
+        ties += (take > 0 && key[u] == prefix) ? 1 : 0;
+    }
+    int tie_total;
+    int tie_ord = topk_scan<NT>(ties, wsum, tie_total);
+    int mine = 0;
+    #pragma unroll
+    for (int u = 0; u < TOPK_ITEMS; ++u) {
+        kept[u] = 0;
+        if (take > 0 && key[u] != 0u) {
+            if (key[u] > prefix) {
+                kept[u] = 1;
+            } else if (key[u] == prefix) {
+                kept[u] = tie_ord < need ? 1 : 0;
+                ++tie_ord;
+            }
+        }
+        mine += kept[u];
+    }
+    int kept_total;
+    return topk_scan<NT>(mine, wsum, kept_total);
+}
+
+__global__ void __launch_bounds__(TOPK_PART_THREADS) k_logits_topk_part(const float* x, int n, int k, unsigned* part_key,
+                                                                         int* part_id, int* part_bad) {
+    __shared__ unsigned hist[256];
+    __shared__ int wsum[TOPK_PART_THREADS / 16];
+    __shared__ unsigned prefix_s;
+    __shared__ int need_s;
+    const int t = int(threadIdx.x);
+    const int g = int(blockIdx.x);
+    const int base = g * TOPK_SLICE + t * TOPK_ITEMS;
+    unsigned key[TOPK_ITEMS];
+    int valid = 0;
+    int bad = INT_MAX;
+    #pragma unroll
+    for (int u = 0; u < TOPK_ITEMS; ++u) {
+        const int i = base + u;
+        key[u] = 0u;
+        if (i < n) {
+            const float v = x[i];
+            if (!isfinite(v) && bad == INT_MAX) {
+                bad = i;
+            }
+            key[u] = topk_key(v);
+            valid += key[u] != 0u ? 1 : 0;
+        }
+    }
+    int all_valid;
+    (void)topk_scan<TOPK_PART_THREADS>(valid, wsum, all_valid);
+    // the first non-finite id: a min through the same scan slot is not available, so a shared atomic
+    __shared__ int bad_s;
+    if (t == 0) {
+        bad_s = INT_MAX;
+    }
+    __syncthreads();
+    if (bad != INT_MAX) {
+        atomicMin(&bad_s, bad);
+    }
+    const int take = min(k, all_valid);
+    int kept[TOPK_ITEMS];
+    int at = topk_keep<TOPK_PART_THREADS>(key, take, kept, hist, wsum, &prefix_s, &need_s);
+    // the list: `take` entries in id order, the rest of the K slots key 0 (not a candidate)
+    #pragma unroll
+    for (int u = 0; u < TOPK_ITEMS; ++u) {
+        if (kept[u]) {
+            part_key[g * TOPK_MAX_K + at] = key[u];
+            part_id[g * TOPK_MAX_K + at] = base + u;
+            ++at;
+        }
+    }
+    if (t >= take && t < TOPK_MAX_K) {
+        part_key[g * TOPK_MAX_K + t] = 0u;
+    }
+    if (t == 0) {
+        part_bad[g] = bad_s;
+    }
+}
+
+// out: [0] the candidate count (min(K, the row's candidates)), [1] the first non-finite id (INT_MAX: none), then K ids,
+// then K values (the row's own bits), in the selection order.
+__global__ void __launch_bounds__(TOPK_MERGE_THREADS) k_logits_topk_merge(const float* x, int parts, int k,
+                                                                           const unsigned* part_key, const int* part_id,
+                                                                           const int* part_bad, int* out) {
+    __shared__ unsigned hist[256];
+    __shared__ int wsum[TOPK_MERGE_THREADS / 16];
+    __shared__ unsigned prefix_s;
+    __shared__ int need_s, bad_s;
+    __shared__ unsigned sel_key[TOPK_MAX_K];
+    __shared__ int sel_id[TOPK_MAX_K];
+    const int t = int(threadIdx.x);
+    const int e0 = t * TOPK_ITEMS;
+    unsigned key[TOPK_ITEMS];
+    int valid = 0;
+    #pragma unroll
+    for (int u = 0; u < TOPK_ITEMS; ++u) {
+        key[u] = e0 + u < parts * TOPK_MAX_K ? part_key[e0 + u] : 0u;
+        valid += key[u] != 0u ? 1 : 0;
+    }
+    if (t == 0) {
+        bad_s = INT_MAX;
+    }
+    int all_valid;
+    (void)topk_scan<TOPK_MERGE_THREADS>(valid, wsum, all_valid);
+    if (t < parts) {
+        atomicMin(&bad_s, part_bad[t]);
+    }
+    const int count = min(k, all_valid);
+    int kept[TOPK_ITEMS];
+    int at = topk_keep<TOPK_MERGE_THREADS>(key, count, kept, hist, wsum, &prefix_s, &need_s);
+    #pragma unroll
+    for (int u = 0; u < TOPK_ITEMS; ++u) {
+        if (kept[u]) {
+            sel_key[at] = key[u];
+            sel_id[at] = part_id[e0 + u];
+            ++at;
+        }
+    }
+    __syncthreads();
+    if (t < count) {
+        const unsigned ka = sel_key[t];
+        const int ia = sel_id[t];
+        int rank = 0;
+        for (int b = 0; b < count; ++b) {
+            rank += (sel_key[b] > ka || (sel_key[b] == ka && sel_id[b] < ia)) ? 1 : 0;
+        }
+        out[2 + rank] = ia;
+        out[2 + k + rank] = __float_as_int(x[ia]);
+    }
+    if (t == 0) {
+        out[0] = count;
+        out[1] = bad_s;
+    }
+}
+
 // Exact matvecs -----------------------------------------------------------------------------------------------
 
 __global__ void k_quantize_q8_0(const float* x, uint16_t* d, int8_t* qs, int n) {
@@ -10781,6 +11008,35 @@ int strata_hip_axpy_weight(float* out, const float* tmp, float w, int n, void* s
     STRATA_REQUIRE(out != nullptr && tmp != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(n), val::kPositive);
     k_axpy_weight<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(out, tmp, w, n);
+    return int(hipGetLastError());
+}
+
+int strata_hip_logits_topk_scratch_ints(int n) {
+    // part keys and ids (parts * TOPK_MAX_K each), then the first bad id of each part
+    const int parts = (n + TOPK_SLICE - 1) / TOPK_SLICE;
+    return parts * (2 * TOPK_MAX_K + 1);
+}
+
+int strata_hip_logits_topk(const float* x, int n, int k, int* scratch, int* out, void* stream) {
+    STRATA_REQUIRE(x != nullptr && scratch != nullptr && out != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n) && val::positive(k), val::kPositive);
+    if (k > TOPK_MAX_K) {
+        return val::kRange;
+    }
+    const int parts = (n + TOPK_SLICE - 1) / TOPK_SLICE;
+    if (parts > TOPK_MAX_PARTS) {
+        return val::kRange;
+    }
+    unsigned* part_key = reinterpret_cast<unsigned*>(scratch);
+    int* part_id = scratch + parts * TOPK_MAX_K;
+    int* part_bad = part_id + parts * TOPK_MAX_K;
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    k_logits_topk_part<<<parts, TOPK_PART_THREADS, 0, s>>>(x, n, k, part_key, part_id, part_bad);
+    int err = int(hipGetLastError());
+    if (err != 0) {
+        return err;
+    }
+    k_logits_topk_merge<<<1, TOPK_MERGE_THREADS, 0, s>>>(x, parts, k, part_key, part_id, part_bad, out);
     return int(hipGetLastError());
 }
 

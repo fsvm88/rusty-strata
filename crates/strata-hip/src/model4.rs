@@ -26,7 +26,8 @@ use crate::model35::Moe35;
 use crate::shared_impl::expert_resize_methods;
 use crate::shared_impl::{expert_slots_fn, take_expert_stats_fn, take_route_counts_fn};
 use crate::{
-    Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
+    Buffer, ExpertCount, ExpertStats, Hip, HipError, LogitsTop, RouteCounts, f32_buffer,
+    f32_buffer_of,
 };
 use strata_engine::actdump::Kind;
 
@@ -197,6 +198,9 @@ struct Work4 {
     logits: Buffer,
     /// Pinned host staging for the logits readback (one token).
     logits_host: Buffer,
+    /// The device top-K of the logits (S05-R014): its part scratch and its `2 + 2 * 64` outputs.
+    topk_scratch: Buffer,
+    topk_out: Buffer,
     probs: Buffer,
     ids: Buffer,
     wts: Buffer,
@@ -272,6 +276,8 @@ impl Work4 {
             normed: f(s.vdim)?,
             logits: f(s.vocab)?,
             logits_host: hip.buffer_host_uninit(s.vocab * 4)?,
+            topk_scratch: hip.alloc(Hip::logits_topk_scratch(s.vocab).max(1) * 4)?,
+            topk_out: hip.alloc((2 + 2 * 64) * 4)?,
             probs: f(s.experts)?,
             ids: hip.alloc(s.used * 4)?,
             wts: hip.alloc(s.used * 4)?,
@@ -1002,6 +1008,8 @@ impl<'a> HipQwen4<'a> {
             pos: 0,
             residual: None,
             keep_residual: false,
+            head_top: None,
+            top_out: None,
             phase_ns: [0; 4],
             experts,
             routes,
@@ -1324,6 +1332,43 @@ impl<'a> HipQwen4<'a> {
         self.step(token, true)
     }
 
+    /// Runs one token and returns the first `k` candidates of its logits (S05-R014: the sampler's selection order, `k`
+    /// at most 64) instead of the row; the row stays on the device until the next pass, readable with
+    /// [`Self::last_logits`]. A non-finite logit is named in `first_bad`.
+    ///
+    /// # Errors
+    /// As [`Self::forward`]; [`HipError::Invalid`] for `k` outside 1..=64.
+    pub fn forward_top(&mut self, token: u32, k: usize) -> Result<LogitsTop, HipError> {
+        if k == 0 || k > 64 {
+            return Err(HipError::Invalid(format!("top-K of {k} candidates")));
+        }
+        self.head_top = Some(k);
+        self.top_out = None;
+        let r = self.forward(token);
+        self.head_top = None;
+        r?;
+        self.top_out.take().ok_or_else(|| {
+            HipError::Unsupported("this token's head did not read its candidates".into())
+        })
+    }
+
+    /// The vocabulary size (the logits row's length).
+    #[must_use]
+    pub fn vocab(&self) -> usize {
+        self.shape.vocab
+    }
+
+    /// The logits row of the last single-token head (after [`Self::forward_top`]), read from the device. Valid only
+    /// until the next pass: every pass reuses the buffer (the router's scratch too).
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] on a copy failure.
+    pub fn last_logits(&self) -> Result<Vec<f32>, HipError> {
+        let w = &self.work;
+        self.hip
+            .download_f32_pinned(&w.logits, self.shape.vocab, &w.logits_host)
+    }
+
     /// Runs one token and returns its logits with the residual stream after the last layer (`hc * e` values), which an
     /// MTP draft head pairs with the token ids (S06-R015).
     ///
@@ -1576,7 +1621,19 @@ impl<'a> HipQwen4<'a> {
         hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
         let q8 = Some((&w.q8d, &w.q8s));
         self.output.matvec(hip, None, &w.hc_cur, q8, &w.logits)?;
-        let logits = hip.download_f32(&w.logits, s.vocab)?;
+        let logits = match self.head_top {
+            Some(k) => {
+                self.top_out = Some(hip.logits_topk_read(
+                    &w.logits,
+                    s.vocab,
+                    k,
+                    &w.topk_scratch,
+                    &w.topk_out,
+                )?);
+                Vec::new()
+            }
+            None => hip.download_f32(&w.logits, s.vocab)?,
+        };
         // the device head and the trailing device layers end at this readback
         self.phase_ns[1] += seg.elapsed().as_nanos() as u64;
         self.cpu.advance(&mut self.cpu_state, token);
@@ -2147,6 +2204,10 @@ pub struct HipQwen4<'a> {
     /// The residual stream (`hc * e` values) of the token just run, kept for an MTP draft head when requested.
     residual: Option<Vec<f32>>,
     keep_residual: bool,
+    /// Set by [`HipQwen4::forward_top`] for one token: the head reads back the row's first K candidates
+    /// (`Hip::logits_topk_read`) into `top_out` instead of the row (S05-R014).
+    head_top: Option<usize>,
+    top_out: Option<LogitsTop>,
     /// Nanoseconds the step spent in `[embed, layers_device, layers_cpu, head]` since the last
     /// [`take_phase_secs`](Self::take_phase_secs) (S23-R010); read-only profiling, no numeric effect. As on the other
     /// HIP families the host embedding is inside `layers_device` (`embed` stays zero); the device head is inside it too
@@ -4840,7 +4901,19 @@ impl HipQwen4<'_> {
         hip.quantize_q8_0(&w.hc_cur, &w.q8d, &w.q8s, s.e)?;
         let q8 = Some((&w.q8d, &w.q8s));
         self.output.matvec(hip, None, &w.hc_cur, q8, &w.logits)?;
-        let logits = hip.download_f32_pinned(&w.logits, s.vocab, &w.logits_host)?;
+        let logits = match self.head_top {
+            Some(k) => {
+                self.top_out = Some(hip.logits_topk_read(
+                    &w.logits,
+                    s.vocab,
+                    k,
+                    &w.topk_scratch,
+                    &w.topk_out,
+                )?);
+                Vec::new()
+            }
+            None => hip.download_f32_pinned(&w.logits, s.vocab, &w.logits_host)?,
+        };
         // the whole model is on the device: the embedding, the layers and the head end at this readback (S23-R010)
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         Ok(logits)
