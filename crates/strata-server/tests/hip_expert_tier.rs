@@ -1050,3 +1050,99 @@ fn a_governed_load_is_warmed_up_and_its_requests_allocate_nothing_late() {
         "no request allocated device memory after the warm-up"
     );
 }
+
+/// A governed engine on the synthetic file: a two-slot ceiling, the profile ranking the low experts hottest.
+fn governed(path: &std::path::Path, lazy: bool) -> HipEngine {
+    let counts: Vec<u64> = (0..16).map(|i| 100 - i as u64).collect();
+    let tier = HipTier {
+        segment_mib: None,
+        adapt_every: None,
+        adapt_max_swaps: None,
+        fast: false,
+        profile: Some(Arc::new(Profile::from_counts(2, 8, 2, &counts))),
+        profile_save: None,
+        profile_save_every: None,
+        cold_start: false,
+        vram_governor: true,
+    };
+    let open = if lazy {
+        HipEngine::open_tiered_lazy
+    } else {
+        HipEngine::open_tiered
+    };
+    open(
+        path,
+        "hip-governed",
+        64,
+        0,
+        None,
+        Some(2 << 20),
+        None,
+        KvFormat::F32,
+        None,
+        tier,
+    )
+    .expect("open governed")
+}
+
+/// Resident experts of the synthetic file's two layers of eight (the placement report is the load's; the mask follows a
+/// resize).
+fn resident_experts(engine: &HipEngine) -> usize {
+    resident_mask(engine, 2, 8).iter().filter(|&&r| r).count()
+}
+
+// covers S19-R156
+/// `POST /v1/vram` on a governed, loaded engine sets the reserve and settles: a reserve above the card demotes every
+/// expert, and a reserve of zero grows back only to the ceiling (two slots), not to every expert the card could hold.
+#[test]
+fn a_governed_vram_post_settles_within_the_ceiling() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 85);
+    let engine = governed(&path, false);
+    let at_load = resident_experts(&engine);
+    // two slots of ~768 KiB fit the 2 MiB ceiling
+    assert!(at_load > 0 && at_load <= 2, "premise: {at_load}");
+    let shrunk = engine.resize_expert_cache(1 << 30).expect("shrink");
+    assert_eq!(resident_experts(&engine), 0, "{shrunk}");
+    let grown = engine.resize_expert_cache(0).expect("grow");
+    let after = resident_experts(&engine);
+    assert!(after > 0, "the grow placed experts again: {grown}");
+    assert!(
+        after <= 2,
+        "the grow stays within the ceiling: {after} experts, {grown}"
+    );
+    assert!(
+        grown["expert_cache_mib"].as_u64().is_some_and(|m| m <= 2),
+        "{grown}"
+    );
+}
+
+// covers S19-R156
+/// On an unloaded governed engine the POST's reserve is the one the next load sizes the expert cache to.
+#[test]
+fn a_governed_vram_post_while_unloaded_sizes_the_next_load() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 87);
+    let engine = governed(&path, true);
+    assert!(!engine.is_loaded(), "premise: lazy");
+    let answer = engine.resize_expert_cache(1 << 30).expect("post");
+    assert_eq!(answer["status"], "not loaded", "{answer}");
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let req = request_default(vec![5, 17, 3, 90], 4);
+    let (want, _) = gen_stats(&resident, &req);
+    let (got, _) = gen_stats(&engine, &req);
+    assert_eq!(got, want, "the text is the resident engine's");
+    assert_eq!(
+        resident_experts(&engine),
+        0,
+        "a reserve above the card leaves no expert on the device"
+    );
+}

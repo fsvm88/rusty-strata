@@ -35,8 +35,8 @@ pub enum Settle {
 
 /// The settle decision from the card's measured `free` memory, the `reserve`, the bytes the resident experts hold, the
 /// ceiling and the routed experts' total bytes: a shrink by the shortfall below the reserve; else a grow by the room above
-/// it, capped so the resident bytes stay within the ceiling and the experts' total, when that is at least
-/// [`MIN_GROW_BYTES`]; else hold.
+/// it, capped so the resident bytes stay within the ceiling and the experts' total, when that is at least `min_grow`
+/// ([`MIN_GROW_BYTES`] for the automatic settles; an operator's `POST /v1/vram` takes any room, S19-R156); else hold.
 #[must_use]
 pub fn settle(
     free: u64,
@@ -44,6 +44,7 @@ pub fn settle(
     resident: u64,
     ceiling: Option<u64>,
     experts_total: u64,
+    min_grow: u64,
 ) -> Settle {
     if free < reserve {
         return Settle::Shrink(reserve - free);
@@ -53,7 +54,7 @@ pub fn settle(
         .min(experts_total)
         .saturating_sub(resident);
     let grow = (free - reserve).min(cap);
-    if grow >= MIN_GROW_BYTES {
+    if grow > 0 && grow >= min_grow {
         Settle::Grow(grow)
     } else {
         Settle::Hold
@@ -103,7 +104,14 @@ mod tests {
     #[test]
     fn below_the_reserve_the_settle_shrinks_by_the_shortfall() {
         assert_eq!(
-            settle(600 * MIB, 1_024 * MIB, 7_000 * MIB, None, u64::MAX),
+            settle(
+                600 * MIB,
+                1_024 * MIB,
+                7_000 * MIB,
+                None,
+                u64::MAX,
+                MIN_GROW_BYTES
+            ),
             Settle::Shrink(424 * MIB)
         );
     }
@@ -113,7 +121,14 @@ mod tests {
     fn above_the_reserve_the_settle_grows_within_the_ceiling() {
         let total = 20_000 * MIB;
         assert_eq!(
-            settle(3_024 * MIB, 1_024 * MIB, 5_000 * MIB, None, total),
+            settle(
+                3_024 * MIB,
+                1_024 * MIB,
+                5_000 * MIB,
+                None,
+                total,
+                MIN_GROW_BYTES
+            ),
             Settle::Grow(2_000 * MIB)
         );
         // the ceiling leaves 500 MiB of room
@@ -123,13 +138,34 @@ mod tests {
                 1_024 * MIB,
                 6_668 * MIB,
                 Some(7_168 * MIB),
-                total
+                total,
+                MIN_GROW_BYTES
             ),
             Settle::Grow(500 * MIB)
         );
         // every expert is already resident
         assert_eq!(
-            settle(3_024 * MIB, 1_024 * MIB, total, None, total),
+            settle(3_024 * MIB, 1_024 * MIB, total, None, total, MIN_GROW_BYTES),
+            Settle::Hold
+        );
+    }
+
+    // covers S19-R156
+    #[test]
+    fn an_operator_settle_takes_any_room_within_the_ceiling() {
+        assert_eq!(
+            settle(9_000 * MIB, 1_024 * MIB, 0, Some(2 * MIB), u64::MAX, 0),
+            Settle::Grow(2 * MIB)
+        );
+        assert_eq!(
+            settle(
+                9_000 * MIB,
+                1_024 * MIB,
+                2 * MIB,
+                Some(2 * MIB),
+                u64::MAX,
+                0
+            ),
             Settle::Hold
         );
     }
@@ -138,15 +174,15 @@ mod tests {
     #[test]
     fn a_grow_below_the_minimum_holds() {
         assert_eq!(
-            settle(1_087 * MIB, 1_024 * MIB, 0, None, u64::MAX),
+            settle(1_087 * MIB, 1_024 * MIB, 0, None, u64::MAX, MIN_GROW_BYTES),
             Settle::Hold
         );
         assert_eq!(
-            settle(1_088 * MIB, 1_024 * MIB, 0, None, u64::MAX),
+            settle(1_088 * MIB, 1_024 * MIB, 0, None, u64::MAX, MIN_GROW_BYTES),
             Settle::Grow(MIN_GROW_BYTES)
         );
         assert_eq!(
-            settle(1_024 * MIB, 1_024 * MIB, 0, None, u64::MAX),
+            settle(1_024 * MIB, 1_024 * MIB, 0, None, u64::MAX, MIN_GROW_BYTES),
             Settle::Hold
         );
         // at the ceiling: no room, whatever the card has free
@@ -156,7 +192,8 @@ mod tests {
                 1_024 * MIB,
                 7_168 * MIB,
                 Some(7_168 * MIB),
-                u64::MAX
+                u64::MAX,
+                MIN_GROW_BYTES
             ),
             Settle::Hold
         );

@@ -154,3 +154,14 @@ the ceiling.
 - Still open after G2: `POST /v1/vram` under the governor (see G1), G3-G5. The eager open's warm-up runs before the drafting
   options are set, so with drafting on the rollback-point buffers are still allocated on the first drafted request (small:
   the recurrent state of the linear layers).
+
+## `POST /v1/vram` under the governor (S19-R156)
+- With the governor on, the POST sets the governor's reserve (one atomic value the load sizing and the settle read; G3
+  reads it too) and runs the settle, which caps a grow at the ceiling. An unloaded engine answers `"not loaded"` and its
+  next load sizes to the new reserve. The layer split keeps the configured `device.vram_reserve_mib`, so a POST does not
+  move dense layers to the CPU at the next load. An operator's POST grows into any room (no 64 MiB minimum); the automatic
+  settles keep the minimum. A body without `reserve_mib` still means 0, as before (S08-R016): under the governor that is
+  "keep nothing free" up to the ceiling.
+- Tests (synthetic qwen3moe, two-slot ceiling): `a_governed_vram_post_settles_within_the_ceiling` (before: the grow placed
+  all 16 experts past the ceiling) and `a_governed_vram_post_while_unloaded_sizes_the_next_load` (before: the load placed
+  two experts despite a reserve above the card). Not run on the real pack.

@@ -1198,6 +1198,9 @@ pub struct HipEngine {
     path: String,
     context: usize,
     reserve_bytes: u64,
+    /// The governor's reserve (ADR 0056): starts as `reserve_bytes`; `POST /v1/vram` replaces it (S19-R156). The load's
+    /// expert sizing and the settle read it; the layer split keeps `reserve_bytes`.
+    governor_reserve: AtomicU64,
     cap_bytes: Option<u64>,
     expert_vram: Mutex<Option<u64>>,
     /// The configured expert budget, kept as the governor's ceiling (ADR 0056; `expert_vram` follows the resizes).
@@ -1657,6 +1660,7 @@ impl HipEngine {
             path: path.display().to_string(),
             context,
             reserve_bytes,
+            governor_reserve: AtomicU64::new(reserve_bytes),
             cap_bytes,
             expert_vram: Mutex::new(expert_vram),
             expert_ceiling: ceiling,
@@ -1688,7 +1692,9 @@ impl HipEngine {
             warm_up(l, 0).map_err(HipLoadError::Failed)?;
         }
         if engine.is_loaded() {
-            engine.settle_expert_cache().map_err(HipLoadError::Failed)?;
+            engine
+                .settle_expert_cache(crate::vram_governor::MIN_GROW_BYTES)
+                .map_err(HipLoadError::Failed)?;
         }
         Ok(engine)
     }
@@ -2021,15 +2027,15 @@ impl HipEngine {
     ///
     /// # Errors
     /// The message of a failed resize.
-    fn settle_expert_cache(&self) -> Result<(), String> {
+    fn settle_expert_cache(&self, min_grow: u64) -> Result<Option<serde_json::Value>, String> {
         if !self.tier.vram_governor {
-            return Ok(());
+            return Ok(None);
         }
-        let reserve = self.reserve_bytes;
+        let reserve = self.governor_reserve.load(Ordering::Relaxed);
         let ceiling = self.expert_ceiling;
         let total = self.routed_expert_bytes();
         let out = self.resize_in_place_by(reserve >> 20, |free, resident| {
-            match crate::vram_governor::settle(free, reserve, resident, ceiling, total) {
+            match crate::vram_governor::settle(free, reserve, resident, ceiling, total, min_grow) {
                 crate::vram_governor::Settle::Shrink(b) => Some((false, b)),
                 crate::vram_governor::Settle::Grow(b) => Some((true, b)),
                 crate::vram_governor::Settle::Hold => None,
@@ -2047,10 +2053,11 @@ impl HipEngine {
                     (free < reserve).then(|| (false, reserve - free))
                 })
                 .map(|after| match after {
-                    Some(a)
+                    Some(mut a)
                         if a.get("status").and_then(serde_json::Value::as_str) != Some("held") =>
                     {
-                        Some(serde_json::json!({ "grow": v, "trim": a }))
+                        a["grow"] = v;
+                        Some(a)
                     }
                     _ => Some(v),
                 })
@@ -2060,13 +2067,15 @@ impl HipEngine {
         match out {
             Ok(Some(v)) => {
                 tracing::info!(target: "strata::device", report = %v, "expert cache settled");
-                Ok(())
+                Ok(Some(v))
             }
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(None),
             // a grow whose first segment did not allocate leaves the placement as it was: serve with it
             Err(e) if self.is_loaded() => {
                 tracing::warn!(target: "strata::device", error = %e, "expert cache settle skipped; serving the load's placement");
-                Ok(())
+                Ok(Some(
+                    serde_json::json!({ "status": "skipped", "in_place": true, "error": e }),
+                ))
             }
             Err(e) => Err(e),
         }
@@ -2338,6 +2347,23 @@ impl Engine for HipEngine {
     /// the free memory with the model unloaded, minus the reserve, the non-expert weights and a 128 MiB allowance for
     /// the KV cache and scratch. An unloaded engine keeps the new budget for its next load.
     fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
+        if self.tier.vram_governor {
+            // S19-R156: the POST sets the governor's reserve; a loaded model settles to it within the ceiling, and an
+            // unloaded engine's next load sizes to it
+            self.governor_reserve
+                .store(reserve_mib.saturating_mul(1 << 20), Ordering::Relaxed);
+            if !self.is_loaded() {
+                return Ok(serde_json::json!({
+                    "status": "not loaded",
+                    "reserve_mib": reserve_mib,
+                    "governor": true,
+                    "note": "the next load sizes the expert cache to this reserve"
+                }));
+            }
+            return Ok(self.settle_expert_cache(0)?.unwrap_or_else(|| {
+                serde_json::json!({ "status": "held", "in_place": true, "reserve_mib": reserve_mib })
+            }));
+        }
         if let Some(done) = self.resize_in_place(reserve_mib)? {
             return Ok(done);
         }
@@ -2401,8 +2427,12 @@ impl Engine for HipEngine {
             // ADR 0056: sized from the reserve now, against what the card has free at this load
             let set = GgufSet::open(&self.file).map_err(|e| EngineError::Failed(e.to_string()))?;
             Some(
-                governed_expert_budget(&set, self.reserve_bytes, self.expert_ceiling)
-                    .map_err(|e| EngineError::Failed(e.to_string()))?,
+                governed_expert_budget(
+                    &set,
+                    self.governor_reserve.load(Ordering::Relaxed),
+                    self.expert_ceiling,
+                )
+                .map_err(|e| EngineError::Failed(e.to_string()))?,
             )
         } else {
             *self
@@ -2449,7 +2479,8 @@ impl Engine for HipEngine {
             .expert_resident
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        self.settle_expert_cache().map_err(EngineError::Failed)?;
+        self.settle_expert_cache(crate::vram_governor::MIN_GROW_BYTES)
+            .map_err(EngineError::Failed)?;
         Ok(())
     }
     fn load_info(&self) -> Option<LoadInfo> {
