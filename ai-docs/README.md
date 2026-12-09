@@ -116,7 +116,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 - [0047](decisions/0047-native-vulkan-backend.md) A native Vulkan backend (the user's choice of the full backend): the `strata-vulkan` crate (ash, GLSL via glslc, no wgpu) runs the whole dense Ternary Bonsai 27B on RADV through `--device vulkan` (feature `vulkan` of `strata-server` and `strata-cli`; `--device auto` tries it between HIP and wgpu in builds with the feature): cooperative-matrix GEMM and flash attention for prompt chunks (prefill 850-1,235 tok/s at 256-2,048 tokens, 1,109 at 21k and 751 on average over a 120k prompt after the 128-row tile change, the fork's Vulkan 1,284-1,419 at short depth), int8-activation matvec kernels for decode and verify windows (decode 47.6 tok/s through the server at short depth, 41.6 at 21k and 24 at 120k; the fork 55-56 at short depth; a 4-row window costs about 1.03 plain steps), slot save/restore in the CPU engine's own `qwen35` slot kind (both directions checked), lookup drafts with a device rollback point, and the MTP draft head (default 3, text identical to plain decoding; decode 68-69 tok/s against 47.6 plain through the server at short depth, 57 against 40 at 21k). Checked on the real Q2_0 file by hand (`tests/bonsai_real.rs`, always `--test-threads=1`); the synthetic kernel tests run in CI. Per-row rewind of verify windows built; `--kv f32|f16|int8` (f16, int8, speed-neutral against f16). KV formats f32, f16, int8, q4_0 and k8v4 all built, other architectures (out of scope by decision), `/v1/vram` (not applicable to a dense engine); a lost device unloads the engine and the next request reloads it (no CPU fallback). Details and every number in the ADR
 - [0046](decisions/0046-bonsai-on-the-wgpu-engine.md) Ternary Bonsai on the wgpu (Vulkan) engine: the Hadamard transform as a bit-identical WGSL kernel applied inside the layers' graphs (four sites), F32 `ssm_alpha`/`ssm_beta`, the refusal narrowed to what is not built; all three real 27B packings run 64 of 64 layers on RADV (44.8 tok/s decode and about 110 prefill for all three packings after the profile-driven fixes and the aligned 2-bit device form of ADR 0046 items 8-9; the fork's Vulkan backend on the same card: 55.1 tok/s decode and 1,146 pp256 on the `Q2_0` file) and agree with the CPU engine (9e-3 of the largest logit, top-1 8/8); new `PQ2_0` and `PTQ1_0` WGSL kinds (PTQ1_0 repacked to the 2-bit layout at upload); prefill about 150 tok/s with chunked mixers and a batched dense FFN (ADR 0046 items 7, 10-12; decode holds 47-49 tok/s at any context up to 2k; the fork's Vulkan prefill is 1,146)
 - [0045](decisions/0045-bonsai-on-the-hip-engine.md) Ternary Bonsai 2.5 on the HIP engine: the Hadamard transform as a bit-identical device kernel (out-of-place, because alpha/beta are unfolded), PQ2_0/PTQ1_0 native kernels and GEMM dequantisers, a fused decode lane (norm + residual + Hadamard + Q8_1 in one launch), device gates for every dense/MoE `qwen35`, swept launch layouts, wgpu refusal by name; Q2_0 decode 3.95 (CPU) -> 52.7 tok/s, int8 matrix-core prompt chunks (815 tok/s)
-- [0056](decisions/0056-vram-reserve-governor.md) the device expert cache sized and resized around a reserve kept free for other processes (look-ahead before a pass, deferred eviction, EWMA with hysteresis) instead of a fixed `expert_cache_mib` (proposed; G1, load sizing and settle, built the same night; `device.vram_governor` on by default wherever the HIP engine places experts one by one). ADRs 0046-0055 are not indexed here yet.
+- [0056](decisions/0056-vram-reserve-governor.md) the device expert cache sized and resized around a reserve kept free for other processes (look-ahead before a pass, deferred eviction, EWMA with hysteresis) instead of a fixed `expert_cache_mib` (proposed; G1, load sizing and settle, built the same night; G2-G4, warm-up, between-requests sampler and in-request guard, built; `device.vram_governor` on by default wherever the HIP engine places experts one by one). ADRs 0046-0055 are not indexed here yet.
 
 ## Research (`research/`)
 
@@ -159,7 +159,7 @@ Outside `ai-docs/` but part of the evidence chain:
 
 **Implemented and verified**
 
-- **VRAM reserve governor (ADR 0056, S19-R149..R152):**
+- **VRAM reserve governor (ADR 0056, S19-R149..R159):**
   - What it does: the HIP expert cache is sized from the VRAM kept free for other programs (`device.vram_reserve_mib`,
     default raised 700 -> 1,024 MiB) instead of a fixed size. After each load the cache is resized in place to that
     reserve.
@@ -173,9 +173,20 @@ Outside `ai-docs/` but part of the evidence chain:
   - Measured on the real Qwen4 35B pack, one run each:
     - quiet card: baseline hashes and decode;
     - busy card: same-condition A/B equal.
-  - Built so far: G1 (sizing and settle). Not built: G2 (the first request's lazy ~200-290 MiB), G3 (the
-    between-requests loop), G4 (per-pass eviction), G5 (stress measurement).
-  - Open: `POST /v1/vram` under the governor.
+  - Built:
+    - G2: a governed load warms the device up (one prompt piece and one decode step) before the settle, so requests
+      allocate nothing afterwards (the first 8k request took 161 MiB before; its TTFT 5.75 -> 4.70 s, load +2.3 s);
+      late allocations are counted (`Hip::late_alloc_bytes`).
+    - `POST /v1/vram` under the governor sets its reserve and settles within the ceiling.
+    - G3: a sampler every 2 s between requests (EWMA of the other programs' usage; shrink at once below the reserve,
+      grow after a 30 s dwell in 512 MiB steps).
+    - G4: an in-request guard (every 250 ms at a pass boundary) demotes experts mid-request when the card falls below
+      the reserve.
+  - Measured with a pressure tool taking 4 GiB in 512 MiB steps (one run each): idle, the cache shrank in four
+    0.16-0.20 s steps and grew back to the ceiling after the release; during requests, four 0-39 ms emergency shrinks.
+    Lowest free 609-621 MiB, each dip under the reserve one interval long; hashes unchanged.
+  - Open (G5): the like-for-like at the default reserve with the governor on; faster-growing pressure; tuning the
+    intervals.
 
 **Note:** the ignored real-file oracle tests were re-run after the arithmetic-order change that made the synthetic
 qwen2moe Q8_0 oracle bit-identical to llama.cpp (S17c-U12); the numbers below are the new measurements.
