@@ -784,7 +784,22 @@ enum RunCheckpoint {
 /// layer; the HIP kernels have no per-layer check (a full pass per layer would cost more than the gate is worth), so the
 /// shared host layer checks what they return, before a poisoned logit reaches the sampler (S11-R012).
 fn finite(values: &[f32], what: &'static str) -> Result<(), ModelError> {
-    match values.iter().position(|v| !v.is_finite()) {
+    // Each chunk is checked without an early exit, so the check vectorises; only a chunk that holds a non-finite value is
+    // scanned for the first one. The decode thread runs this on every token's 248k logits while the device idles: 102 us
+    // as one `position` scan, ~15 us chunked (S19-R163).
+    const CHUNK: usize = 256;
+    let first = values.chunks(CHUNK).enumerate().find_map(|(c, chunk)| {
+        let bad = chunk.iter().fold(false, |acc, v| acc | !v.is_finite());
+        if bad {
+            chunk
+                .iter()
+                .position(|v| !v.is_finite())
+                .map(|i| c * CHUNK + i)
+        } else {
+            None
+        }
+    });
+    match first {
         Some(index) => Err(ModelError::DeviceNonFinite {
             what,
             value: values[index],
@@ -942,6 +957,32 @@ mod tests {
     use super::*;
     use crate::engine::Prefill;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn finite_names_the_first_non_finite_value_in_any_chunk() {
+        for n in [1usize, 255, 256, 257, 1000, 248_320] {
+            assert!(finite(&vec![0.5f32; n], "x").is_ok(), "{n} finite values");
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for at in [0, n / 2, n.saturating_sub(1), 255, 256, 511] {
+                    if at >= n {
+                        continue;
+                    }
+                    let mut v = vec![0.5f32; n];
+                    v[at] = bad;
+                    // a later bad value must not be the one reported
+                    if at + 300 < n {
+                        v[at + 300] = f32::NAN;
+                    }
+                    match finite(&v, "x") {
+                        Err(ModelError::DeviceNonFinite { index, len, .. }) => {
+                            assert_eq!((index, len), (at, n), "{bad} at {at} of {n}");
+                        }
+                        other => panic!("{bad} at {at} of {n}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
 
     const V: usize = 16;
 

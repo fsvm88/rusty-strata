@@ -191,6 +191,29 @@ fn penalised_logits<'a>(
     }
 }
 
+/// The greedy pick without penalties (S05-R001): the lowest index of the largest value, NaN never wins, 0 when nothing is
+/// above `-inf`; the same index as the one-pass loop. Two passes: the maximum over chunks (each chunk's fold has no early exit,
+/// so it vectorises; `b > a` skips NaN as the loop's `s > bv` does), then the first index equal to it. A server decode runs
+/// it on every token's 248k logits with the device idle: ~78 us as the one-pass loop, ~45 us here (S19-R163).
+fn greedy_plain(logits: &[f32]) -> u32 {
+    let mut m = f32::NEG_INFINITY;
+    for chunk in logits.chunks(256) {
+        let cm = chunk
+            .iter()
+            .fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+        if cm > m {
+            m = cm;
+        }
+    }
+    if m > f32::NEG_INFINITY {
+        // `m` is one of the values and not NaN, so it compares equal to itself (and `-0.0 == 0.0`, as the loop's `>` keeps
+        // the first of the two)
+        logits.iter().position(|&x| x == m).map_or(0, |i| i as u32)
+    } else {
+        0
+    }
+}
+
 /// The sampled chain of one row (S05-R002..R006, temperature > 0): the kept candidate ids in candidate order and their
 /// probabilities (f64, the sampler's own `ex`). Both lists have the same length, at least one. The parameters are checked.
 fn sampled_chain(
@@ -331,6 +354,12 @@ pub fn sample_token(
     }
     if params.temperature <= 0.0 {
         // greedy: argmax, lowest index wins ties, NaN never wins
+        let neutral = params.penalty_repeat == 1.0
+            && params.penalty_freq == 0.0
+            && params.penalty_present == 0.0;
+        if neutral {
+            return Ok(greedy_plain(logits));
+        }
         let penalised = penalised_logits(logits, history, params);
         let (mut best, mut bv) = (n, f32::NEG_INFINITY);
         for v in 0..n {

@@ -139,6 +139,70 @@ fn greedy_is_argmax_with_lowest_index_on_ties_and_ignores_nan() {
     );
 }
 
+// covers S05-R001 (a vocabulary of many chunks: the spec's loop, ties across chunk boundaries, NaN, infinities, signed zeros)
+#[test]
+fn greedy_over_a_large_vocabulary_is_the_plain_argmax_loop() {
+    let p = SamplerParams {
+        temperature: 0.0,
+        ..SamplerParams::default()
+    };
+    // the definition (S05-R001): first strictly greater wins, NaN never wins, nothing above -inf gives index 0
+    let plain = |l: &[f32]| -> u32 {
+        let (mut best, mut bv) = (l.len(), f32::NEG_INFINITY);
+        for (v, &s) in l.iter().enumerate() {
+            if s > bv {
+                (bv, best) = (s, v);
+            }
+        }
+        if best < l.len() { best as u32 } else { 0 }
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..400 {
+        let n = 1 + (next() % 3000) as usize;
+        let mut l: Vec<f32> = (0..n)
+            .map(|_| (next() % 2001) as f32 * 0.01 - 10.0)
+            .collect();
+        // a tied maximum in several places, some across the 256-value chunk boundaries
+        let top = 11.0 + (case % 3) as f32;
+        for _ in 0..(case % 4) {
+            let at = (next() as usize) % n;
+            l[at] = top;
+        }
+        for &at in &[255usize, 256, 511, 512] {
+            if case % 5 == 0 && at < n {
+                l[at] = top;
+            }
+        }
+        match case % 7 {
+            0 => l.iter_mut().for_each(|x| *x = f32::NEG_INFINITY),
+            1 => {
+                let at = (next() as usize) % n;
+                l[at] = f32::NAN;
+            }
+            2 => {
+                let at = (next() as usize) % n;
+                l[at] = f32::INFINITY;
+            }
+            3 => l
+                .iter_mut()
+                .for_each(|x| *x = if next() % 2 == 0 { 0.0 } else { -0.0 }),
+            4 => l.iter_mut().for_each(|x| *x = f32::NAN),
+            _ => {}
+        }
+        assert_eq!(
+            sample_token(&l, &[], &p, 0).unwrap(),
+            plain(&l),
+            "case {case}, {n} logits"
+        );
+    }
+}
+
 // covers S05-R002
 // covers S05-R006
 #[test]
