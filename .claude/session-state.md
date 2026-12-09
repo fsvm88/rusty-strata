@@ -6,7 +6,7 @@
 - `/v1/vram` governed: sets the governor reserve (atomic), settles within the ceiling; unloaded -> next load sizes to it; layer split keeps the configured reserve. Two synthetic tests.
 - G3 built: `vram_governor::Governor` (EWMA, dwell 30 s, hysteresis 512 MiB + 2 sd, step 512 MiB, freeze 5 s), `Engine::governor_tick` + sampler thread `spawn_vram_governor` (2 s, skips when busy). G5-lite done (ADR 0056 "G3 built, and a first G5 run"; tool `$S/tools/vgrow STEP STEPS SECS HOLD FLOOR`); two policy fixes from it. G4 built (S19-R159, in-request guard, shrink-only exception to D7) and measured under pressure. Next: docs sweep (README current state, architecture, CLAUDE.md), full `scripts/ci.sh`.
 - rust-analyzer component installed for toolchain 1.98.1 (the LSP plugin crashed without it; needs a Claude Code restart to pick up).
-- `scripts/ci.sh` NOT run since G2. Scratchpad `$SCRATCH`: `cfgP7.toml` (paths rewritten), `realreq.py`, the learned profile copied fresh before each run.
+- `scripts/ci.sh` exit 0 at `8c1a8172` (386 s, 2,085 tests in the main run). Scratchpad `$SCRATCH`: `cfgP7.toml` (paths rewritten), `realreq.py`, the learned profile copied fresh before each run.
 
 ## governor docs pushed, installed binary updated
 - Docs updated and pushed (`640cc4a5`, `5ccce7d3`). Installed binary: built `--features gpu,hip` (same as the install), backup `/usr/local/bin/strata.bak`, `strata.service` restarted (lazy, health 200). One short Bonsai request loaded fine (whole model on the device; Bonsai has no per-expert placement, so the governor stays off; only the reserve default 1,024 applies). Next: ADR 0056 G2.
