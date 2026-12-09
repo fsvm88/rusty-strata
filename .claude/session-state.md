@@ -1,5 +1,11 @@
 # Session state (resume log)
 
+## Qwen4 profile pass, S19-R161..R167
+- User: "profile the Qwen4 kernel and correct any performance issues: underutilized resources, register spills, locking and waiting". Write-up: `ai-docs/research/qwen4-profile.md` (method, static audit, fixes, open list).
+- Commits: R161 `afa450cf` (attention V loads off scratch), R162 `e3301627` (swap pass stages from the device), R163 `1b527328` (vectorised finite/greedy), R164 `382d61f0` (idle spin pool parks), R165 `a277caba` (+`35cef7de`, Q8_0 long-K unroll), R166 `c3abd493` + `ecbcf195` + `4e2a5196` (PLE rows by pread/RWF_NOWAIT; DONTNEED docs corrected), R167 `c1256b6c` (QSA scores one per lane). Every fix: same reply hashes on `realreq.py`.
+- Net on the 8k harness: decode ~77-80 -> ~79-82 tok/s, TTFT ~4.6-4.9 -> ~4.3-4.6 s, idle CPU 44% -> 0.2%.
+- `scripts/ci.sh` exit 0 at `c1256b6c` (408 s). Open: QSA rank O(n^2); device-side greedy; not deployed (installed binary still `cc552ebd`).
+
 ## ADR 0056 freshbench run, KV-aware load (S19-R160, `d7abd03e`)
 - User: "exercise it a bit ... run freshbench and freshbench2, collect stats at various contexts". First governed attempt killed at 64k (502 MiB free): the load ignored the KV cache; fixed (S19-R160). Rerun: 67.9/66.0/65.6/63.6/55.9 tok/s at 8k-256k, fresh 7/7, fresh2 25/25, lowest free 1,033 MiB. Governor off (8,192 fixed) A/B: 64.6/63.8/64.6 at 8k-64k. Numbers: ADR 0056 "G5: freshbench"; local-setup `freshbench/rusty-strata-eval/README.md` (uncommitted there).
 - Scratch: `rocm-smi` stand-in `$S/bin/rocm-smi` (ROCm install no longer ships it); `govbench.sh`, `offbench.sh`.

@@ -1,0 +1,77 @@
+# Qwen4-35B-A3B HIP profile pass
+
+The user asked: "profile the Qwen4 kernel and correct any performance issues: fix any underutilized resource, any register
+spills, any potential issues with locking and waiting". This note records the method, what was found, what was fixed
+(S19-R161..R167) and what was left open. All runs: UD-Q5_K_XL pack, RX 9070 XT (gfx1201), `cfgP7.toml` with the
+frozen learned profile restored before each server start (`ai-docs/research/qwen4-parity-harness/`).
+
+## Method
+
+- **Static resource audit:** each HIP source compiled as `build.rs` does, plus `-Rpass-analysis=kernel-resource-usage`
+  (VGPRs, SGPRs, scratch bytes per lane, spills, occupancy), 995 functions. Then each spiller checked against a kernel
+  trace to see whether the Qwen4 path runs it.
+- **Kernel trace:** `rocprofv3 --kernel-trace --memory-copy-trace` (and `--hip-runtime-trace` for host attribution) of
+  the server under `strata bench --prompt-tokens 8192 --gen 200 --reps 2`; decode windows taken from the last request,
+  GPU-idle gaps grouped by (previous op, next op).
+- **Host:** `perf record` (decode thread, spin pool), `top -H` on an idle loaded server, and temporary timers
+  (removed before each commit) around the logits path, the PLE gather and the row reads.
+- **Every fix A/B'd** with `realreq.py` (three 8k requests, reply text hashes) in alternated rounds; hashes identical in
+  every arm of every fix (`d1b8db37e454`, `94219ba94c87`, `69667ed50083`).
+
+## Static audit
+
+Spilling or scratch-using functions after the pass (none of them run on the Qwen4 path except the one fixed):
+
+| kernel | scratch B/lane | VGPR spill | SGPR spill | on the Qwen4 path? |
+|---|---|---|---|---|
+| `k_gdn_delta_chunk` | 2,024 | 505 | 0 | no (not in the trace; the decode/prefill use `k_gdn_delta_rows_regs`) |
+| `native_mmq128_kernel<64,8,4>` | 196 | 48 | 0 | no |
+| `native_mmq_wmma_kernel<128,8>` / `<64,8>` | 140 / 124 | 34 / 30 | 0 | no |
+| `k_attn_wmma2_part` | 80 | 31 | 0 | no |
+| `k_route_ds2` | 272 | 0 | 7 | no (DeepSeek2 routing) |
+| `k_indexer_scores_rows` | 0 | 0 | 2 | **yes**: fixed as an underused-lanes problem (R167) |
+
+Fixed on the way: `k_attention_grp` (Qwen4 prefill attention) staged its V loads through 48 B/lane of scratch (an
+indexed `uint4 v[2]`); now registers (R161). The R165 unroll was checked: no spill, occupancy unchanged.
+
+## Findings and fixes
+
+| id | what | before -> after |
+|---|---|---|
+| R161 | `k_attention_grp` V loads in scratch | 48 -> 0 B/lane scratch |
+| R162 | adaptive swap pass re-staged demoted experts from the file (inside TTFT) | 850-swap pass 322 -> 171 ms; 193-swap 88 -> 39 ms |
+| R163 | logits `finite` check and greedy argmax were scalar scans of 248k values | 102 -> ~15 us; 78 -> 45 us; decode +1.3% |
+| R164 | idle CPU expert pool re-spun 4 ms of every 54 ms forever | idle server 44% -> 0.2% of a core |
+| R165 | long-K native Q8_0 matvec: eight dependent K iterations | 2,048 x 8,192 23.1 -> 19.1 us (x40 a token); decode +1.7% |
+| R166 | streamed PLE rows read through the mapping then `MADV_DONTNEED` (~8 us TLB shootdown a row) | decode gather 93-106 -> 30-42 us; prefill PLE stalls 138 -> ~44 ms |
+| R167 | QSA block scores as one single-lane workgroup each | rows kernel 2,389 -> 245 us; TTFT -0.27 s at 8k |
+
+R166 also corrected a long-standing belief: `MADV_DONTNEED` on a file mapping does not evict the page cache, so the
+"streamed" PLE table was always served from the page cache (see the correction in `qwen4exp-ssd-queue.md`).
+
+## Decode token anatomy after the pass (8k, kernel trace, profiler on)
+
+~14.3 ms span, ~11.1 ms of kernels, ~3.1 ms of gaps. The kernels: `native_small_mmvq` 4.5 ms (the LM head reads ~630 GB/s,
+the 8,192 x 2,048 matvecs ~560 GB/s: at the bus), the Q6_K/Q8_K expert matvecs ~1.5 ms, `k_hc_up_silu_q80` 0.72 ms,
+`k_route_pub` 0.48 ms (10 us a launch: a 5.7 us router matvec, then a one-wave selection and publish), `k_attention` 0.41 ms,
+`k_combine_join_gate` 0.38 ms (the device waiting on the CPU expert pool). The gaps: ~1,155 launches at a uniform
+1.4-3.6 us (launch submission; graphs, software PDL and persistent kernels measured as no gain earlier) plus one
+~240 us token boundary: ~41 us for the 1 MB logits copy to land (the copy kernel ends before the PCIe writes drain) and
+~164 us of host work (the logits copies, check and greedy pick ~94 us, the rest server per-token work and the next step's
+prologue).
+
+## Open (not done, with the reason)
+
+- **QSA rank kernels are O(n^2) in the blocks** (`k_qsa_rank`, `k_qsa_rank_rows`; `k_qsa_cells` has an O(n) prefix per
+  thread): 709 us a prefill call and 10 us a decode call at 8k (~1.5% of prefill, ~0.7% of decode). They grow with the
+  square of the context (unmeasured beyond 8k). An exact replacement is a per-row radix select of the (score descending,
+  index ascending) key that reproduces the ties; not built.
+- **Device-side greedy pick:** the 1 MB logits readback plus the host check and argmax cost ~130 us of the boundary; a
+  device argmax would remove most of it for greedy requests but changes the engine/server interface (the sampler and
+  `set_last` take the full logits). Not built.
+- **The `set_last` clone** (~17 us a token): removing it needs an ownership change in the `Decoder` interface across all
+  backends; not worth it alone.
+- **CPU expert pool spinning while active** (~78% of its samples in the spin loop during decode): by design (the device
+  waits on it in `k_combine_join_gate`); idle burn is fixed (R164).
+- **`k_hc_up_silu_q80`** (9 us x 80 a token, ~245 GB/s on 8,192 x 256 Q8_0): small-K rows, latency-bound; not studied
+  further.

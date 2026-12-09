@@ -121,6 +121,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 ## Research (`research/`)
 
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
+- [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list (QSA rank O(n^2), device-side greedy)
 - [hip-expert-placement-sites.md](research/hip-expert-placement-sites.md): where the HIP engine places per-expert weights (inputs to ADR 0021)
 - [qwen4exp-fast-hip.md](research/qwen4exp-fast-hip.md): the fast-mode pass on the Swift IQ2_XS pack (BF16/F16 fast matvecs, host expert reads, the 7.9 -> 23.9 tok/s measurements, the profile, and the remaining levers)
 - [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md): the SSD/quant queue, **complete (Q1-Q9)**, with the results and a "Supported configurations" section: the PLE SSD streamer, the 84 GB IQ3_S fit, the host LRU cold-expert tier (plus its prefetch/shrink follow-up), the table-aware grouped expert verify, the UD-Q4_K_XL 111.3 GB stress test (test only, not a supported configuration), the UD-IQ1_M A/B and the small agentic quality gate**:** cold-start decomposition (pinned chunk allocation 20-31 s of a 74-83 s first TTFT) and the pre-pin experiments that did not pay (section at the end).
