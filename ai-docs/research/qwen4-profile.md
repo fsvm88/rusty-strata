@@ -62,10 +62,9 @@ prologue).
 
 ## Open (not done, with the reason)
 
-- **QSA rank kernels are O(n^2) in the blocks** (`k_qsa_rank`, `k_qsa_rank_rows`; `k_qsa_cells` has an O(n) prefix per
-  thread): 709 us a prefill call and 10 us a decode call at 8k (~1.5% of prefill, ~0.7% of decode). They grow with the
-  square of the context (unmeasured beyond 8k). An exact replacement is a per-row radix select of the (score descending,
-  index ascending) key that reproduces the ties; not built.
+- **QSA rank kernels were O(n^2) in the blocks**: done in S19-R168 (radix select, one workgroup a selection; at 64k a
+  decode call ~634 -> ~35-46 us, a 256-row prefill call 117 -> 0.2-0.3 ms). Still open: the decode call is one
+  workgroup and latency-bound; the real-model harness A/B is not yet run (the GPU was shared).
 - **Device-side greedy pick:** the 1 MB logits readback plus the host check and argmax cost ~130 us of the boundary; a
   device argmax would remove most of it for greedy requests but changes the engine/server interface (the sampler and
   `set_last` take the full logits). Not built.

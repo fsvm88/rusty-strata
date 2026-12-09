@@ -4,7 +4,7 @@
 //! The device plan is per layer (not a prefix): every layer that fits the budget runs on the device, including the
 //! per-layer-embedding (PLE) layer and the hyper-connection head. QSA runs on the device too: the indexer key/query
 //! projections, the block pooling, the per-head norm + rope, the `sum(relu(q . k))` block scores and the cell selection
-//! (ranks, then the ascending cell list, `Hip::qsa_select`, S19-R111) are device kernels, with no readback; the masked
+//! (a radix select of the boundary block, then the ascending cell list, `Hip::qsa_select`, S19-R111/R168) are device kernels, with no readback; the masked
 //! attention over those cells is the device attention kernel. The host reference path (`debug_host_selection`) downloads
 //! the scores and runs the engine's own `strata_engine::qsa::selection`; the two are tested to give the same cells and
 //! logits. Before the cache passes the indexer's `top_k + ratio - 1` width the layer is plain dense attention, as on the
@@ -107,8 +107,6 @@ struct Index4 {
     pooled: Buffer,
     /// One score per complete block.
     scores: Buffer,
-    /// The CPU's sort position of each complete block (`i32`, one per block; S19-R111).
-    rank: Buffer,
 }
 
 /// One delta-net layer.
@@ -697,7 +695,6 @@ impl<'a> HipQwen4<'a> {
                                     raw: f32_buffer(&hip, context * dim)?,
                                     pooled: f32_buffer(&hip, blocks * dim)?,
                                     scores: f32_buffer(&hip, blocks)?,
-                                    rank: hip.alloc(blocks * 4)?,
                                 })
                             }
                             _ => None,
@@ -1669,7 +1666,7 @@ fn device_layer(
                         hip.upload(&w.cells, &bytes)?;
                         cells.len()
                     } else {
-                        hip.qsa_select(&idx.scores, &idx.rank, &w.cells, n_cells, ratio, width)?
+                        hip.qsa_select(&idx.scores, &w.cells, n_cells, ratio, width)?
                     };
                     *qsa_calls += 1;
                     if record {
@@ -2669,14 +2666,13 @@ struct Chunk4 {
     /// Query rows one attention launch may carry (the scores scratch holds this many rows); a sub-block reads its query,
     /// gate and indexer rows and writes its output rows in place, as views of the chunk's row buffers.
     acap: usize,
-    /// The batched QSA rows: query rows of the indexer, block scores and ranks, the cell lists and the attention scratch of
+    /// The batched QSA rows: query rows of the indexer, block scores, the cell lists and the attention scratch of
     /// one sub-block of `qcap` rows. `q_width` is the widest selection, `q_stride` the blocks per row. A QSA row's scratch is
     /// its selection wide (`q_width` cells a head), not the context, so `qcap` is its own bound, not `acap`.
     qcap: usize,
     idx_q: View,
     idx_qn: View,
     q_sc: Buffer,
-    q_rank: Buffer,
     q_cells: Buffer,
     q_att: Buffer,
     q_width: usize,
@@ -2847,10 +2843,10 @@ impl Chunk4 {
             }
             _ => (0, 0, 0),
         };
-        // the QSA sub-block: as many rows as the same budget holds of the per-row selection scratch (scores and ranks of
-        // `q_stride` blocks, `q_width` cells, `q_width` scores a head); 108 rows a launch at a 16k context became ~700,
-        // ~+2% 8k prefill on Qwen4-35B-A3B (fewer launches, fuller grids)
-        let q_row = (2 * q_stride + q_width * (1 + s.n_head)) * 4;
+        // the QSA sub-block: as many rows as the same budget holds of the per-row selection scratch (scores of `q_stride`
+        // blocks, `q_width` cells, `q_width` scores a head); 108 rows a launch at a 16k context became ~700, ~+2% 8k
+        // prefill on Qwen4-35B-A3B (fewer launches, fuller grids). The ranks are no longer kept (S19-R168).
+        let q_row = (q_stride + q_width * (1 + s.n_head)) * 4;
         let qcap = ((budget_mib << 20) / q_row.max(1)).clamp(1, rows);
         let qcap = match hip.attn_rows_cap() {
             0 => qcap,
@@ -2962,7 +2958,6 @@ impl Chunk4 {
             idx_qn,
             qcap,
             q_sc: f32_buffer(hip, q_stride.max(1) * qcap)?,
-            q_rank: f32_buffer(hip, q_stride.max(1) * qcap)?,
             q_cells: f32_buffer(hip, q_width.max(1) * qcap)?,
             q_att: f32_buffer(hip, q_width.max(1) * s.n_head * qcap)?,
             q_width,
@@ -3977,14 +3972,8 @@ impl HipQwen4<'_> {
                                 dim,
                                 &idx.scores,
                             )?;
-                            let n_sel = hip.qsa_select(
-                                &idx.scores,
-                                &idx.rank,
-                                &w.cells,
-                                n_cells,
-                                ratio,
-                                width,
-                            )?;
+                            let n_sel =
+                                hip.qsa_select(&idx.scores, &w.cells, n_cells, ratio, width)?;
                             self.qsa_calls += 1;
                             hip.attention(
                                 &c.q,
@@ -4044,7 +4033,6 @@ impl HipQwen4<'_> {
                                 )?;
                                 hip.qsa_select_rows(
                                     &c.q_sc,
-                                    &c.q_rank,
                                     &c.q_cells,
                                     (n_cells + r0, ratio, width, rn),
                                     c.q_stride,
@@ -4096,14 +4084,8 @@ impl HipQwen4<'_> {
                                     dim,
                                     &idx.scores,
                                 )?;
-                                let n_sel = hip.qsa_select(
-                                    &idx.scores,
-                                    &idx.rank,
-                                    &w.cells,
-                                    cells_t,
-                                    ratio,
-                                    width,
-                                )?;
+                                let n_sel =
+                                    hip.qsa_select(&idx.scores, &w.cells, cells_t, ratio, width)?;
                                 self.qsa_calls += 1;
                                 hip.copy_range(&c.q, t * qd, &w.q, qd)?;
                                 hip.copy_range(&c.gate_a, t * qd, &w.gate_a, qd)?;

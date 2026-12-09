@@ -4,6 +4,7 @@
 
 mod common;
 use common::hip_or_skip;
+use strata_engine::qsa::selection;
 use strata_hip::{f32_buffer, f32_buffer_of};
 
 struct Rng(u64);
@@ -50,7 +51,6 @@ fn the_row_kernels_equal_the_one_query_launches() {
         let qn = f32_buffer_of(&hip, &rng.vec(rows * n_head * dim)).expect("qn");
         let pooled = f32_buffer_of(&hip, &rng.vec(n_blocks_max.max(1) * dim)).expect("pooled");
         let scores = f32_buffer(&hip, rows * stride).expect("scores");
-        let rank = f32_buffer(&hip, rows * stride).expect("rank");
         let cells = f32_buffer(&hip, rows * width).expect("cells");
         hip.indexer_scores_rows(
             &qn,
@@ -61,13 +61,12 @@ fn the_row_kernels_equal_the_one_query_launches() {
             stride,
         )
         .expect("scores rows");
-        hip.qsa_select_rows(&scores, &rank, &cells, (cells0, ratio, width, rows), stride)
+        hip.qsa_select_rows(&scores, &cells, (cells0, ratio, width, rows), stride)
             .expect("select rows");
         let got = i32s(&hip.download(&cells, rows * width * 4).expect("cells"));
         // the one-query launches
         let one_q = f32_buffer(&hip, n_head * dim).expect("q");
         let one_s = f32_buffer(&hip, stride).expect("s");
-        let one_r = f32_buffer(&hip, stride).expect("r");
         let one_c = f32_buffer(&hip, width).expect("c");
         let all_q = hip.download_f32(&qn, rows * n_head * dim).expect("q");
         for r in 0..rows {
@@ -78,7 +77,7 @@ fn the_row_kernels_equal_the_one_query_launches() {
             hip.indexer_scores(&one_q, &pooled, nb, n_head, dim, &one_s)
                 .expect("scores one");
             let n = hip
-                .qsa_select(&one_s, &one_r, &one_c, n_cells, ratio, width)
+                .qsa_select(&one_s, &one_c, n_cells, ratio, width)
                 .expect("select one");
             assert_eq!(n, width);
             let want = i32s(&hip.download(&one_c, width * 4).expect("c"));
@@ -249,6 +248,67 @@ fn the_block_scores_are_the_host_dot_order_bit_for_bit() {
                     "rows {n_head}x{dim} row {r} block {b}"
                 );
             }
+        }
+    }
+}
+
+// covers S19-R168
+#[test]
+fn the_row_selection_is_the_cpu_selection_over_long_tied_rows() {
+    let Some(hip) = hip_or_skip() else { return };
+    // rows whose block counts cross the selection kernel's 1,024-item chunks, with per-row score modes: continuous,
+    // three levels, all equal, +-0 among zeros and +inf, so the boundary block is often a tie
+    let mut rng = Rng(0x0dd_ba11_5eed_cafe);
+    for (cells0, ratio, width, rows) in [
+        (4_095usize, 4usize, 2_051usize, 9usize),
+        (9_000, 4, 2_051, 5),
+        (3_000, 1, 1_024, 4),
+        (70_001, 4, 2_051, 3),
+        (2_052, 4, 2_051, 6),
+    ] {
+        let stride = (cells0 + rows - 1) / ratio;
+        let mut host = vec![0f32; rows * stride];
+        for r in 0..rows {
+            let nb = (cells0 + r) / ratio;
+            for b in 0..nb {
+                let u = rng.next() + 0.5;
+                host[r * stride + b] = match (r + b / 997) % 5 {
+                    0 => u,
+                    1 => (u * 3.0).floor(),
+                    2 => 0.75,
+                    3 => {
+                        if u < 0.25 {
+                            f32::INFINITY
+                        } else if u < 0.5 {
+                            -0.0
+                        } else if u < 0.75 {
+                            0.0
+                        } else {
+                            1.0
+                        }
+                    }
+                    _ => (u * 1024.0).floor() / 1024.0,
+                };
+            }
+        }
+        let scores = f32_buffer_of(&hip, &host).expect("scores");
+        let cells = f32_buffer(&hip, rows * width).expect("cells");
+        hip.qsa_select_rows(&scores, &cells, (cells0, ratio, width, rows), stride)
+            .expect("select rows");
+        let got = i32s(&hip.download(&cells, rows * width * 4).expect("cells"));
+        for r in 0..rows {
+            let n_cells = cells0 + r;
+            let nb = n_cells / ratio;
+            let want: Vec<i32> =
+                selection(&host[r * stride..r * stride + nb], n_cells, ratio, width)
+                    .into_iter()
+                    .map(|c| c as i32)
+                    .collect();
+            assert_eq!(
+                &got[r * width..(r + 1) * width],
+                &want[..],
+                "cells0 {cells0} ratio {ratio} width {width} row {r}"
+            );
         }
     }
 }

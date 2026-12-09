@@ -504,7 +504,6 @@ unsafe extern "C" {
     ) -> c_int;
     pub(crate) fn strata_hip_qsa_select_rows(
         scores: *const f32,
-        rank: *mut c_int,
         cells: *mut c_int,
         cells0: c_int,
         ratio: c_int,
@@ -532,14 +531,8 @@ unsafe extern "C" {
         vscale: *const f32,
         stream: HipStream,
     ) -> c_int;
-    pub(crate) fn strata_hip_qsa_rank(
+    pub(crate) fn strata_hip_qsa_select(
         scores: *const f32,
-        n_blocks: c_int,
-        rank: *mut c_int,
-        stream: HipStream,
-    ) -> c_int;
-    pub(crate) fn strata_hip_qsa_cells(
-        rank: *const c_int,
         n_blocks: c_int,
         ratio: c_int,
         whole: c_int,

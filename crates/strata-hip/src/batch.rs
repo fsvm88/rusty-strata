@@ -822,8 +822,8 @@ impl Hip {
     }
 
     /// The QSA cell lists of `rows` consecutive queries on the device: row `r` (seeing `cells0 + r` cells, all more than
-    /// `width`) gets its `width` ascending cells at `cells[r * width ..]`, in the order of [`Self::qsa_select`]. `scores` and
-    /// `rank` have `stride` values per row.
+    /// `width`) gets its `width` ascending cells at `cells[r * width ..]`, in the order of [`Self::qsa_select`] (one
+    /// workgroup per row, S19-R168). `scores` has `stride` values per row.
     ///
     /// # Errors
     /// [`HipError::Invalid`] when a row has no more cells than the width, or a buffer is too small.
@@ -831,7 +831,6 @@ impl Hip {
     pub fn qsa_select_rows(
         &self,
         scores: &Buffer,
-        rank: &Buffer,
         cells: &Buffer,
         (cells0, ratio, width, rows): (usize, usize, usize, usize),
         stride: usize,
@@ -842,17 +841,13 @@ impl Hip {
                 "QSA rows: ratio {ratio}, rows {rows}, cells {cells0}, width {width}, stride {stride}"
             )));
         }
-        if scores.bytes < rows * stride * 4
-            || rank.bytes < rows * stride * 4
-            || cells.bytes < rows * width * 4
-        {
+        if scores.bytes < rows * stride * 4 || cells.bytes < rows * width * 4 {
             return Err(HipError::Invalid("QSA rows: buffers too small".into()));
         }
         // SAFETY: the buffers hold the checked sizes; the kernels index `stride` per row and `width` cells per row.
         check("qsa_select_rows", unsafe {
             ffi::strata_hip_qsa_select_rows(
                 scores.ptr.cast(),
-                rank.ptr.cast(),
                 cells.ptr.cast(),
                 cells0 as i32,
                 ratio as i32,

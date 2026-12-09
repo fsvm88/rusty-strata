@@ -10019,78 +10019,193 @@ int strata_hip_indexer_scores(const float* qn, const float* pooled, int n_blocks
     return int(hipGetLastError());
 }
 
-// QSA cell selection on the device (S04-R060, S19-R111): the order of `strata_engine::qsa::selection`.
-// rank[b] = #{c : s_c > s_b} + #{c < b : s_c == s_b} is the block's position in the CPU's sort (score descending, equal
-// scores by lower block index). The scores are never NaN (every term is max(dot, 0)), so this is a total order and the
-// ranks are a permutation of 0 .. n_blocks-1. One thread per block; the scores go through a 256-entry LDS tile.
-__global__ void k_qsa_rank(const float* scores, int n_blocks, int* rank) {
-    // 64 blocks per workgroup, four threads each: thread (b, q) counts the comparison range `q` (a quarter of the blocks,
-    // read with wave-uniform loads) and the four partial counts are added through shared memory. The counts are integers,
-    // so the split and the order do not change a rank.
-    __shared__ int part[4][64];
-    const int lane = threadIdx.x & 63;
-    const int q = threadIdx.x >> 6;
-    const int b = blockIdx.x * 64 + lane;
-    const bool live = b < n_blocks;
-    const float sb = live ? scores[b] : 0.0f;
-    const int chunk = (n_blocks + 3) / 4;
-    const int c0 = q * chunk;
-    const int c1 = min(n_blocks, c0 + chunk);
-    int r = 0;
-    #pragma unroll 8
-    for (int c = c0; c < c1; ++c) {
-        const float sc = scores[c];
-        r += (sc > sb || (sc == sb && c < b)) ? 1 : 0;
+// QSA cell selection on the device (S04-R060, S19-R111, S19-R168): the cells of `strata_engine::qsa::selection`.
+// The CPU sorts the blocks by score descending, equal scores by lower block index (the scores are never NaN: every term
+// is max(dot, 0); -0 and +0 compare equal there), takes `whole` blocks and the first `rest` cells of the next one, and
+// lists the cells ascending, then the incomplete tail's `rem` cells at `budget`. One workgroup of QSA_SEL_THREADS per
+// selection: a radix select finds the score key of the block at sort position `whole` and how many blocks of that key
+// precede it in the sort (`need - 1`); one ordered pass then gives every block its cell count (`ratio` when it sorts
+// before position `whole`, `rest` at it, else 0) and its offset (an exclusive scan of the counts in block order).
+// O(n) per selection; the earlier rank kernel counted every pair, O(n^2) (634 us a decode call at 64k).
+constexpr int QSA_SEL_THREADS = 1024;
+// histogram copies: 4, 8, 16 and one per wave (32) measured; 8 was fastest at every context (8k-256k)
+constexpr int QSA_SEL_HISTS = 8;
+// consecutive blocks a thread owns in the ordered cell pass (one chunk is QSA_SEL_THREADS * QSA_SEL_ITEMS blocks)
+constexpr int QSA_SEL_ITEMS = 8;
+
+// The order key: larger is a better score; -0 maps to +0's key so the two tie as on the CPU.
+__device__ __forceinline__ unsigned qsa_sel_key(float f) {
+    return f32_key(f == 0.0f ? 0.0f : f);
+}
+
+// Exclusive block-wide prefix sum of `v` over QSA_SEL_THREADS threads (wave shuffles, then the wave totals); `total` is
+// the sum over the block. `wsum` holds one entry per wave. Every thread must call it.
+__device__ __forceinline__ int qsa_sel_scan(int v, int* wsum, int& total) {
+    const int lane = int(threadIdx.x) % warpSize;
+    const int wid = int(threadIdx.x) / warpSize;
+    const int nw = QSA_SEL_THREADS / warpSize;
+    int x = v;
+    for (int o = 1; o < warpSize; o <<= 1) {
+        const int y = __shfl_up(x, o, warpSize);
+        if (lane >= o) {
+            x += y;
+        }
     }
-    part[q][lane] = r;
+    if (lane == warpSize - 1) {
+        wsum[wid] = x;
+    }
     __syncthreads();
-    if (q == 0 && live) {
-        rank[b] = part[0][lane] + part[1][lane] + part[2][lane] + part[3][lane];
+    if (wid == 0) {
+        int w = lane < nw ? wsum[lane] : 0;
+        for (int o = 1; o < warpSize; o <<= 1) {
+            const int y = __shfl_up(w, o, warpSize);
+            if (lane >= o) {
+                w += y;
+            }
+        }
+        if (lane < nw) {
+            wsum[lane] = w;
+        }
+    }
+    __syncthreads();
+    const int excl = x - v + (wid > 0 ? wsum[wid - 1] : 0);
+    total = wsum[nw - 1];
+    __syncthreads();
+    return excl;
+}
+
+// Adds one count for `digit` to `h` when `act`: when every active lane of the wave has the same digit (the common case in
+// the high key bytes) one lane adds the wave's count, otherwise each lane adds its own.
+__device__ __forceinline__ void qsa_sel_count(unsigned* h, bool act, unsigned digit) {
+    const unsigned long long live = __ballot(act);
+    if (live == 0) {
+        return;
+    }
+    const int first = __ffsll((long long)live) - 1;
+    const unsigned lead = __shfl(digit, first, warpSize);
+    const unsigned long long same = __ballot(act && digit == lead);
+    if (same == live) {
+        if (int(threadIdx.x) % warpSize == first) {
+            atomicAdd(&h[lead], unsigned(__popcll(live)));
+        }
+    } else if (act) {
+        atomicAdd(&h[digit], 1u);
     }
 }
 
-// The selected cells, ascending, as the CPU lists them. A block with rank < whole contributes its `ratio` cells, the
-// block with rank == whole its first `rest` cells; the blocks land in block order (the offset of block g is the sum of
-// the counts of the blocks before it, one tile loop per thread), then the tail cells (n_blocks * ratio ..) at `budget`.
-// Items: thread g < n_blocks is block g, thread n_blocks + i is tail cell i (rem = the incomplete tail's length).
-__global__ void k_qsa_cells(const int* rank, int n_blocks, int ratio, int whole, int rest, int rem, int budget,
-                            int* cells) {
-    __shared__ int tile[256];
-    const int g = blockIdx.x * 256 + int(threadIdx.x);
-    const bool block_item = g < n_blocks;
-    int pre = 0;
-    for (int base = 0; base < n_blocks; base += 256) {
-        const int b = base + int(threadIdx.x);
-        int v = 0;
-        if (b < n_blocks) {
-            const int r = rank[b];
-            v = r < whole ? ratio : (r == whole ? rest : 0);
+__device__ void qsa_select_one(const float* scores, int n_blocks, int ratio, int whole, int rest, int rem, int budget,
+                               int* cells) {
+    // QSA_SEL_HISTS 256-bin histograms, waves spread over them: the high key bytes (sign, exponent) are nearly the same
+    // for every score, so one shared histogram serialises every thread's atomic on a single bin
+    __shared__ unsigned hist[QSA_SEL_HISTS][256];
+    __shared__ int wsum[QSA_SEL_THREADS / 16];
+    __shared__ unsigned prefix_s;
+    __shared__ int need_s;
+    const int t = int(threadIdx.x);
+    unsigned* my_hist = hist[(t / warpSize) % QSA_SEL_HISTS];
+    // radix select, most significant byte first: the key at sort position `whole` (need = whole + 1 keys from the top)
+    unsigned prefix = 0, mask = 0;
+    int need = whole + 1;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < QSA_SEL_HISTS * 256; i += QSA_SEL_THREADS) {
+            hist[i / 256][i % 256] = 0;
         }
-        tile[threadIdx.x] = v;
         __syncthreads();
-        if (block_item) {
-            const int m = min(256, max(0, g - base));
-            for (int j = 0; j < m; ++j) {
-                pre += tile[j];
+        // eight loads in flight before their counts: one thread walks n / 1024 scores a pass, and one dependent load at a
+        // time made the pass latency-bound
+        int b = t;
+        for (; b + 7 * QSA_SEL_THREADS < n_blocks; b += 8 * QSA_SEL_THREADS) {
+            unsigned keys[8];
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                keys[u] = qsa_sel_key(scores[b + u * QSA_SEL_THREADS]);
+            }
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                qsa_sel_count(my_hist, (keys[u] & mask) == prefix, (keys[u] >> shift) & 255u);
+            }
+        }
+        // the tail: the loop bound is per thread, so the wave can diverge here; count per lane
+        for (; b < n_blocks; b += QSA_SEL_THREADS) {
+            const unsigned key = qsa_sel_key(scores[b]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&my_hist[(key >> shift) & 255u], 1u);
             }
         }
         __syncthreads();
-    }
-    if (block_item) {
-        const int r = rank[g];
-        const int cnt = r < whole ? ratio : (r == whole ? rest : 0);
-        for (int j = 0; j < cnt; ++j) {
-            cells[pre + j] = g * ratio + j;
+        // thread i holds digit 255 - i: the exclusive scan is the count of keys in larger digits
+        int c = 0;
+        if (t < 256) {
+            for (int w = 0; w < QSA_SEL_HISTS; ++w) {
+                c += int(hist[w][255 - t]);
+            }
         }
-    } else if (g < n_blocks + rem) {
-        const int i = g - n_blocks;
+        int total;
+        const int above = qsa_sel_scan(c, wsum, total);
+        if (t < 256 && above < need && need <= above + c) {
+            prefix_s = prefix | (unsigned(255 - t) << shift);
+            need_s = need - above;
+        }
+        __syncthreads();
+        prefix = prefix_s;
+        need = need_s;
+        mask |= 255u << shift;
+    }
+    // `prefix` is the key at position `whole`; it is the (need)-th block of that key in block order
+    const int tie_at = need - 1;
+    int tie_base = 0, off_base = 0;
+    for (int base = 0; base < n_blocks; base += QSA_SEL_THREADS * QSA_SEL_ITEMS) {
+        const int b0 = base + t * QSA_SEL_ITEMS;
+        // per item: 0 sorts after the boundary key, 1 before it (selected whole), 2 has it (decided by its tie ordinal)
+        int kind[QSA_SEL_ITEMS];
+        int ties = 0;
+        #pragma unroll
+        for (int u = 0; u < QSA_SEL_ITEMS; ++u) {
+            kind[u] = 0;
+            if (b0 + u < n_blocks) {
+                const unsigned key = qsa_sel_key(scores[b0 + u]);
+                kind[u] = key > prefix ? 1 : (key == prefix ? 2 : 0);
+                ties += kind[u] == 2 ? 1 : 0;
+            }
+        }
+        int tie_total;
+        int tie_ord = tie_base + qsa_sel_scan(ties, wsum, tie_total);
+        int cnt[QSA_SEL_ITEMS];
+        int sum = 0;
+        #pragma unroll
+        for (int u = 0; u < QSA_SEL_ITEMS; ++u) {
+            cnt[u] = kind[u] == 1 ? ratio : 0;
+            if (kind[u] == 2) {
+                cnt[u] = tie_ord < tie_at ? ratio : (tie_ord == tie_at ? rest : 0);
+                ++tie_ord;
+            }
+            sum += cnt[u];
+        }
+        int off_total;
+        int off = off_base + qsa_sel_scan(sum, wsum, off_total);
+        #pragma unroll
+        for (int u = 0; u < QSA_SEL_ITEMS; ++u) {
+            for (int j = 0; j < cnt[u]; ++j) {
+                cells[off + j] = (b0 + u) * ratio + j;
+            }
+            off += cnt[u];
+        }
+        tie_base += tie_total;
+        off_base += off_total;
+    }
+    for (int i = t; i < rem; i += QSA_SEL_THREADS) {
         cells[budget + i] = n_blocks * ratio + i;
     }
 }
 
-// Row forms of the three QSA kernels: row r (blockIdx.y) is the query at cell count `cells0 + r`, so it sees
-// (cells0 + r) / ratio complete blocks; `stride` is the per-row stride of scores and ranks (>= the widest row's blocks) and
-// `width` the selection width (the cell list stride).
+__global__ void __launch_bounds__(QSA_SEL_THREADS) k_qsa_select(const float* scores, int n_blocks, int ratio, int whole,
+                                                                 int rest, int rem, int budget, int* cells) {
+    qsa_select_one(scores, n_blocks, ratio, whole, rest, rem, budget, cells);
+}
+
+// Row forms of the QSA kernels: row r is the query at cell count `cells0 + r`, so it sees (cells0 + r) / ratio complete
+// blocks; `stride` is the per-row stride of the scores (>= the widest row's blocks) and `width` the selection width (the
+// cell list stride).
 __global__ void k_indexer_scores_rows(const float* qn, const float* pooled, int cells0, int ratio, int n_head, int dim,
                                       float* scores, int stride) {
     const int r = blockIdx.y;
@@ -10109,75 +10224,17 @@ __global__ void k_indexer_scores_rows(const float* qn, const float* pooled, int 
     scores[size_t(r) * size_t(stride) + size_t(b)] = sum;
 }
 
-__global__ void k_qsa_rank_rows(const float* scores_all, int cells0, int ratio, int* rank_all, int stride) {
-    __shared__ float tile[256];
-    const int r = blockIdx.y;
-    const int n_blocks = (cells0 + r) / ratio;
-    const float* scores = scores_all + size_t(r) * size_t(stride);
-    int* rank = rank_all + size_t(r) * size_t(stride);
-    const int b = blockIdx.x * 256 + threadIdx.x;
-    const bool live = b < n_blocks;
-    const float sb = live ? scores[b] : 0.0f;
-    int rk = 0;
-    for (int base = 0; base < n_blocks; base += 256) {
-        const int c = base + int(threadIdx.x);
-        tile[threadIdx.x] = c < n_blocks ? scores[c] : 0.0f;
-        __syncthreads();
-        if (live) {
-            const int m = min(256, n_blocks - base);
-            for (int j = 0; j < m; ++j) {
-                const float sc = tile[j];
-                rk += (sc > sb || (sc == sb && base + j < b)) ? 1 : 0;
-            }
-        }
-        __syncthreads();
-    }
-    if (live) {
-        rank[b] = rk;
-    }
-}
-
-__global__ void k_qsa_cells_rows(const int* rank_all, int cells0, int ratio, int width, int* cells_all, int stride) {
-    __shared__ int tile[256];
-    const int row = blockIdx.y;
+// One workgroup per row (blockIdx.x): the query at cell count `cells0 + r`, its scores at `r * stride`, its `width` cells
+// at `r * width`; the arithmetic of `Hip::qsa_select` per row.
+__global__ void __launch_bounds__(QSA_SEL_THREADS) k_qsa_select_rows(const float* scores_all, int cells0, int ratio,
+                                                                      int width, int* cells_all, int stride) {
+    const int row = int(blockIdx.x);
     const int n_cells = cells0 + row;
     const int rem = n_cells % ratio;
     const int n_blocks = n_cells / ratio;
     const int budget = width - rem;
-    const int whole = budget / ratio;
-    const int rest = budget % ratio;
-    const int* rank = rank_all + size_t(row) * size_t(stride);
-    int* cells = cells_all + size_t(row) * size_t(width);
-    const int g = blockIdx.x * 256 + int(threadIdx.x);
-    const bool block_item = g < n_blocks;
-    int pre = 0;
-    for (int base = 0; base < n_blocks; base += 256) {
-        const int b = base + int(threadIdx.x);
-        int v = 0;
-        if (b < n_blocks) {
-            const int rk = rank[b];
-            v = rk < whole ? ratio : (rk == whole ? rest : 0);
-        }
-        tile[threadIdx.x] = v;
-        __syncthreads();
-        if (block_item) {
-            const int m = min(256, max(0, g - base));
-            for (int j = 0; j < m; ++j) {
-                pre += tile[j];
-            }
-        }
-        __syncthreads();
-    }
-    if (block_item) {
-        const int rk = rank[g];
-        const int cnt = rk < whole ? ratio : (rk == whole ? rest : 0);
-        for (int j = 0; j < cnt; ++j) {
-            cells[pre + j] = g * ratio + j;
-        }
-    } else if (g < n_blocks + rem) {
-        const int i = g - n_blocks;
-        cells[budget + i] = n_blocks * ratio + i;
-    }
+    qsa_select_one(scores_all + size_t(row) * size_t(stride), n_blocks, ratio, budget / ratio, budget % ratio, rem, budget,
+                   cells_all + size_t(row) * size_t(width));
 }
 
 int strata_hip_indexer_scores_rows(const float* qn, const float* pooled, int cells0, int ratio, int rows, int n_head,
@@ -10197,9 +10254,9 @@ int strata_hip_indexer_scores_rows(const float* qn, const float* pooled, int cel
     return int(hipGetLastError());
 }
 
-int strata_hip_qsa_select_rows(const float* scores, int* rank, int* cells, int cells0, int ratio, int width, int rows,
-                               int stride, void* stream) {
-    STRATA_REQUIRE(scores != nullptr && rank != nullptr && cells != nullptr, val::kNull);
+int strata_hip_qsa_select_rows(const float* scores, int* cells, int cells0, int ratio, int width, int rows, int stride,
+                               void* stream) {
+    STRATA_REQUIRE(scores != nullptr && cells != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(ratio) && val::positive(rows) && val::positive(width), val::kPositive);
     STRATA_REQUIRE(val::non_negative(cells0) && val::sum_fits(cells0, rows), val::kOverflow);
     // every row must have more cells than the width, and its budget must end inside the blocks (as `qsa_select` requires)
@@ -10210,38 +10267,31 @@ int strata_hip_qsa_select_rows(const float* scores, int* rank, int* cells, int c
     if (max_blocks > stride) {
         return val::kStride;
     }
-    for (int r : {0, rows - 1}) {
+    // every row: a middle row can have a longer tail than the first and the last
+    for (int r = 0; r < rows; ++r) {
         const int n_cells = cells0 + r;
         const int tail = n_cells % ratio;
         if (width < tail || (width - tail) / ratio >= n_cells / ratio) {
             return val::kRange;
         }
     }
-    k_qsa_rank_rows<<<dim3((max_blocks + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        scores, cells0, ratio, rank, stride);
-    int err = int(hipGetLastError());
-    if (err != 0) {
-        return err;
-    }
-    k_qsa_cells_rows<<<dim3((max_blocks + ratio + 255) / 256, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        rank, cells0, ratio, width, cells, stride);
+    k_qsa_select_rows<<<rows, QSA_SEL_THREADS, 0, reinterpret_cast<hipStream_t>(stream)>>>(scores, cells0, ratio, width,
+                                                                                         cells, stride);
     return int(hipGetLastError());
 }
 
-int strata_hip_qsa_rank(const float* scores, int n_blocks, int* rank, void* stream) {
-    STRATA_REQUIRE(scores != nullptr && rank != nullptr, val::kNull);
-    STRATA_REQUIRE(val::non_negative(n_blocks), val::kNonNegative);
-    k_qsa_rank<<<(n_blocks + 63) / 64, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(scores, n_blocks, rank);
-    return int(hipGetLastError());
-}
-
-int strata_hip_qsa_cells(const int* rank, int n_blocks, int ratio, int whole, int rest, int rem, int budget, int* cells,
-                         void* stream) {
-    STRATA_REQUIRE(rank != nullptr && cells != nullptr, val::kNull);
-    STRATA_REQUIRE(val::non_negative(n_blocks) && val::non_negative(ratio) && val::non_negative(whole) && val::non_negative(rest) && val::non_negative(rem) && val::non_negative(budget), val::kNonNegative);
+int strata_hip_qsa_select(const float* scores, int n_blocks, int ratio, int whole, int rest, int rem, int budget, int* cells,
+                          void* stream) {
+    STRATA_REQUIRE(scores != nullptr && cells != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(ratio), val::kPositive);
+    STRATA_REQUIRE(val::non_negative(whole) && val::non_negative(rest) && val::non_negative(rem) && val::non_negative(budget), val::kNonNegative);
     STRATA_REQUIRE(val::sum_fits(budget, rem), val::kOverflow);
-    k_qsa_cells<<<(n_blocks + rem + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        rank, n_blocks, ratio, whole, rest, rem, budget, cells);
+    // the block at sort position `whole` must exist (the host checks `whole < n_blocks`)
+    if (whole >= n_blocks) {
+        return val::kRange;
+    }
+    k_qsa_select<<<1, QSA_SEL_THREADS, 0, reinterpret_cast<hipStream_t>(stream)>>>(scores, n_blocks, ratio, whole, rest, rem,
+                                                                                  budget, cells);
     return int(hipGetLastError());
 }
 

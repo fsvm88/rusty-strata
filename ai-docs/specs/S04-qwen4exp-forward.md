@@ -205,7 +205,7 @@ Conv history is part of recurrent state (`(K-1)*dil = 9` columns × Dh channels)
 
 ### QSA: sparse attention block selection (attention layers with `r > 0`) (**S04-R060**)
 
-**Status.** The CPU engine (`strata_engine::qsa`) is the contract. The HIP device selects the same cells on the device (`Hip::qsa_select`, ranks plus the ascending list; S19-R111, ADR 0019 eighth pass), tested on synthetic files only (400-seed tie-heavy kernel test; whole-model logit bit-equality with the host reference path, 2060 tokens past the 2051 budget).
+**Status.** The CPU engine (`strata_engine::qsa`) is the contract. The HIP device selects the same cells on the device (`Hip::qsa_select`, a radix select of the boundary block plus the ascending list since S19-R168, ranks before; S19-R111, ADR 0019 eighth pass), tested on synthetic files only (400-seed tie-heavy kernel test; whole-model logit bit-equality with the host reference path, 2060 tokens past the 2051 budget).
 
 Indexer keys are cached **raw** (per cell): `k_raw = Wik · cur [128]`. Blocks = groups of `r=4` consecutive positions (position index `idx`; block `b = idx / r`); only **complete** blocks (all r slots present) are pooled; cells in the incomplete tail are never pooled and always visible to the current query.
 ```
