@@ -1,5 +1,9 @@
 # Session state (resume log)
 
+## the profile pass's open list, one by one
+- User: "Queue the left open topics, then address them one by one." Queue: (1) QSA rank O(n^2) -> **done, S19-R168 `d30d411d`** (radix select; real-model A/B still to run when the GPU is idle: the user was gaming, ~2 GB less VRAM made hashes vary between rounds of one binary); (2) device-side greedy/top-k pick (design first: Decoder/sampler interface); (3) launch gaps (~3 ms/token; graphs/PDL/persistent measured as no gain before) plus the small items (`set_last` clone, `k_hc_up_silu_q80`, pool spin).
+- Probe: `crates/strata-hip/tests/qsa_scale_probe.rs` (ignored); kernel times via `$S/prof/qprobe.sh`. Binaries `$S/prof/strata_r167`, `strata_r168`.
+
 ## Qwen4 profile pass, S19-R161..R167
 - User: "profile the Qwen4 kernel and correct any performance issues: underutilized resources, register spills, locking and waiting". Write-up: `ai-docs/research/qwen4-profile.md` (method, static audit, fixes, open list).
 - Commits: R161 `afa450cf` (attention V loads off scratch), R162 `e3301627` (swap pass stages from the device), R163 `1b527328` (vectorised finite/greedy), R164 `382d61f0` (idle spin pool parks), R165 `a277caba` (+`35cef7de`, Q8_0 long-K unroll), R166 `c3abd493` + `ecbcf195` + `4e2a5196` (PLE rows by pread/RWF_NOWAIT; DONTNEED docs corrected), R167 `c1256b6c` (QSA scores one per lane). Every fix: same reply hashes on `realreq.py`.
