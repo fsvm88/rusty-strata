@@ -159,6 +159,24 @@ Outside `ai-docs/` but part of the evidence chain:
 
 **Implemented and verified**
 
+- **VRAM reserve governor (ADR 0056, S19-R149..R152):**
+  - What it does: the HIP expert cache is sized from the VRAM kept free for other programs (`device.vram_reserve_mib`,
+    default raised 700 -> 1,024 MiB) instead of a fixed size. After each load the cache is resized in place to that
+    reserve.
+  - On by default wherever the HIP engine places experts one by one; `expert_cache_mib` is then a ceiling, and
+    `vram_governor = false` opts out. The `strata-server/src/vram_governor.rs` module holds the arithmetic.
+  - Two in-place resize fixes built along the way:
+    - a grow follows the planner's global order (amends ADR 0021 D10);
+    - a shrink restages the experts it demoted into the host cache.
+    Before them, a shrink-then-grow placement served 21% more expert uses from the host and decoded at 62-67 against
+    ~77 tok/s.
+  - Measured on the real Qwen4 35B pack, one run each:
+    - quiet card: baseline hashes and decode;
+    - busy card: same-condition A/B equal.
+  - Built so far: G1 (sizing and settle). Not built: G2 (the first request's lazy ~200-290 MiB), G3 (the
+    between-requests loop), G4 (per-pass eviction), G5 (stress measurement).
+  - Open: `POST /v1/vram` under the governor.
+
 **Note:** the ignored real-file oracle tests were re-run after the arithmetic-order change that made the synthetic
 qwen2moe Q8_0 oracle bit-identical to llama.cpp (S17c-U12); the numbers below are the new measurements.
 
