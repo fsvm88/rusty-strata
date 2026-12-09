@@ -2547,6 +2547,7 @@ name = "strata-gguf"
 version = "0.0.1"
 dependencies = [
  "hex",
+ "libc",
  "memmap2",
  "sha2 0.11.2",
  "tempfile",

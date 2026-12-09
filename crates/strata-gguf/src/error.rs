@@ -20,6 +20,13 @@ pub enum GgufError {
         #[source]
         source: std::io::Error,
     },
+    /// A positioned read of a tensor range failed.
+    #[error("tensor range read failed: {source}")]
+    Read {
+        /// Underlying error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The file does not start with `GGUF`.
     #[error("not a GGUF file (bad magic)")]
     BadMagic,

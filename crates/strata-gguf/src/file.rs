@@ -227,14 +227,15 @@ impl TensorInfo {
 }
 
 enum Backing {
-    Map(memmap2::Mmap),
+    /// The mapping and the file it maps (kept for positioned reads that bypass the mapping, S19-R166).
+    Map(memmap2::Mmap, std::fs::File),
     Owned(Vec<u8>),
 }
 
 impl Backing {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Map(m) => m,
+            Self::Map(m, _) => m,
             Self::Owned(v) => v,
         }
     }
@@ -398,7 +399,7 @@ impl GgufFile {
         // SAFETY: the mapping is read-only and private; we never expose mutable access. As with any mmap, another
         // process truncating the file while mapped could fault (SIGBUS); model files are treated as immutable.
         let map = unsafe { memmap2::Mmap::map(&f) }.map_err(io)?;
-        Self::parse(Backing::Map(map))
+        Self::parse(Backing::Map(map, f))
     }
 
     /// Parses an in-memory file (tests, small fixtures).
@@ -602,6 +603,103 @@ impl GgufFile {
         }
     }
 
+    /// Copies `out.len()` bytes at `offset` (relative to the tensor's data) of `t` into `out`: the bytes of
+    /// [`Self::tensor_data`] at that range. A mapped file reads them with a positioned read (`pread`) instead of through the
+    /// mapping, so the pages never enter this process's page tables: a streamed table needs no `DontNeed` after each row
+    /// (that drop zaps the row's page-table entries, a TLB shootdown on every core running the process, ~8 us a row
+    /// measured, S19-R166); the pages stay in the shared, reclaimable page cache as they did with the drop.
+    ///
+    /// # Errors
+    /// [`GgufError::DataOutOfRange`] for a range outside the tensor, [`GgufError::Read`] when the read fails.
+    pub fn read_tensor_range(&self, t: &TensorInfo, offset: u64, out: &mut [u8]) -> Result<()> {
+        let (src, at) = self.tensor_range(t, offset, out.len())?;
+        match &self.backing {
+            #[cfg(unix)]
+            Backing::Map(_, f) => {
+                use std::os::unix::fs::FileExt as _;
+                f.read_exact_at(out, at)
+                    .map_err(|source| GgufError::Read { source })
+            }
+            _ => {
+                out.copy_from_slice(src);
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Self::read_tensor_range`] without waiting for storage: `Ok(true)` with the bytes in `out`, `Ok(false)` (and `out`
+    /// unspecified) when some of them are not in the page cache, so a read would block. On Linux a mapped file reads with
+    /// `preadv2(RWF_NOWAIT)`; a file system without it, another OS, and an in-memory file read as [`Self::read_tensor_range`]
+    /// does. A caller serves the cached rows of a small batch inline and sends only the others to a parallel blocking read
+    /// (S19-R166).
+    ///
+    /// # Errors
+    /// As [`Self::read_tensor_range`].
+    #[allow(unsafe_code)] // preadv2; see the SAFETY comment inside
+    pub fn try_read_tensor_range(
+        &self,
+        t: &TensorInfo,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Backing::Map(_, f) = &self.backing {
+            use std::os::fd::AsRawFd as _;
+            let (_, at) = self.tensor_range(t, offset, out.len())?;
+            let at = libc::off_t::try_from(at).map_err(|_| GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: offset,
+                end: offset.saturating_add(out.len() as u64),
+                len: at,
+            })?;
+            let iov = libc::iovec {
+                iov_base: out.as_mut_ptr().cast(),
+                iov_len: out.len(),
+            };
+            // SAFETY: `iov` describes `out`, valid for writes of `out.len()` bytes for the whole call; the descriptor is
+            // the open file `f` owns; one iovec.
+            let n = unsafe { libc::preadv2(f.as_raw_fd(), &iov, 1, at, libc::RWF_NOWAIT) };
+            if usize::try_from(n).is_ok_and(|n| n == out.len()) {
+                return Ok(true);
+            }
+            if n >= 0 {
+                // a short read: the tail is not cached
+                return Ok(false);
+            }
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::EAGAIN | libc::EINTR) => Ok(false),
+                // no RWF_NOWAIT here (an old kernel or a file system without it): the blocking read
+                Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => {
+                    self.read_tensor_range(t, offset, out).map(|()| true)
+                }
+                _ => Err(GgufError::Read { source: e }),
+            };
+        }
+        self.read_tensor_range(t, offset, out).map(|()| true)
+    }
+
+    /// The `len` bytes at `offset` of `t`'s data as a slice of the backing, and their absolute file position.
+    fn tensor_range(&self, t: &TensorInfo, offset: u64, len: usize) -> Result<(&[u8], u64)> {
+        let data = self.tensor_data(t)?;
+        let len = len as u64;
+        let end = offset.checked_add(len).filter(|&e| e <= data.len() as u64);
+        let Some(end) = end else {
+            return Err(GgufError::DataOutOfRange {
+                tensor: t.name.clone(),
+                start: offset,
+                end: offset.saturating_add(len),
+                len: data.len() as u64,
+            });
+        };
+        // usize: `end` is at most `data.len()`; `tensor_data` proved data_start + t.offset + end lies inside the file, so
+        // the sum cannot overflow
+        Ok((
+            &data[offset as usize..end as usize],
+            self.data_start + t.offset + offset,
+        ))
+    }
+
     /// Advises the OS about `len` bytes at `offset` (relative to the tensor's data) of `t`.
     ///
     /// A non-mapped file (an in-memory test set) treats every advice as a no-op. The range is checked before any
@@ -658,9 +756,31 @@ impl GgufFile {
             }
         };
         match &self.backing {
-            Backing::Map(map) => {
+            Backing::Map(map, _file) => {
                 let result = match advice {
-                    TensorAdvice::Random => map.advise_range(memmap2::Advice::Random, start, len),
+                    TensorAdvice::Random => {
+                        // the positioned reads of `read_tensor_range` go through the descriptor, not the mapping: without
+                        // the hint there a missed row reads ahead (S19-R166). Linux keeps it per open file, not per range.
+                        #[cfg(target_os = "linux")]
+                        {
+                            use std::os::fd::AsRawFd as _;
+                            // SAFETY: an advisory call on a descriptor `_file` owns; no memory is passed.
+                            let rc = unsafe {
+                                libc::posix_fadvise(
+                                    _file.as_raw_fd(),
+                                    0,
+                                    0,
+                                    libc::POSIX_FADV_RANDOM,
+                                )
+                            };
+                            if rc != 0 {
+                                return Err(GgufError::Advise {
+                                    source: std::io::Error::from_raw_os_error(rc),
+                                });
+                            }
+                        }
+                        map.advise_range(memmap2::Advice::Random, start, len)
+                    }
                     TensorAdvice::WillNeed => {
                         map.advise_range(memmap2::Advice::WillNeed, start, len)
                     }

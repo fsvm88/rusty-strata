@@ -335,6 +335,58 @@ fn page_cache_advice_is_a_no_op_on_an_owned_set() {
     assert!(set.advise_tensor("missing", TensorAdvice::Random).is_err());
 }
 
+// covers S19-R166
+#[test]
+fn a_tensor_range_read_is_the_mapped_bytes_on_an_owned_and_a_file_set() {
+    use strata_gguf::GgufSet;
+
+    let bytes = write(3, &[], &[q8_tensor("a", 2, 64), q8_tensor("t", 3, 64)], 32);
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("r.gguf");
+    std::fs::write(&p, &bytes).unwrap();
+    let owned = GgufSet::from_bytes(bytes).unwrap();
+    let file = GgufSet::open(&p).unwrap();
+    for set in [&owned, &file] {
+        let want = set.tensor_data("t").unwrap().to_vec();
+        for (off, len) in [
+            (0usize, 34usize),
+            (34, 34),
+            (17, 51),
+            (0, want.len()),
+            (want.len() - 1, 1),
+            (5, 0),
+        ] {
+            let mut got = vec![0xa5u8; len];
+            set.read_tensor_range("t", off as u64, &mut got).unwrap();
+            assert_eq!(got, want[off..off + len], "{off}+{len}");
+        }
+        // the non-blocking read: the bytes when it reads, false only when they are not in memory (never for an owned set);
+        // after a blocking read of the range the pages are cached, so it reads
+        for (off, len) in [(0usize, 34usize), (17, 51), (want.len() - 1, 1)] {
+            let mut got = vec![0u8; len];
+            set.read_tensor_range("t", off as u64, &mut got).unwrap();
+            let mut fast = vec![0x5au8; len];
+            assert!(
+                set.try_read_tensor_range("t", off as u64, &mut fast)
+                    .unwrap(),
+                "{off}+{len} cached"
+            );
+            assert_eq!(fast, want[off..off + len], "{off}+{len}");
+        }
+        let mut past = vec![0u8; 2];
+        assert!(
+            set.try_read_tensor_range("t", want.len() as u64 - 1, &mut past)
+                .is_err()
+        );
+        assert!(
+            set.read_tensor_range("t", want.len() as u64 - 1, &mut past)
+                .is_err()
+        );
+        assert!(set.read_tensor_range("t", u64::MAX, &mut past).is_err());
+        assert!(set.read_tensor_range("missing", 0, &mut past).is_err());
+    }
+}
+
 #[test]
 fn page_cache_advice_on_a_mapped_file_checks_the_range() {
     use std::io::Write as _;

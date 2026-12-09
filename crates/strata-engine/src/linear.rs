@@ -160,6 +160,24 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// [`Self::row_into`] for a row's bytes read elsewhere (a positioned file read of the same row, S19-R166): `src` must
+    /// be the bytes of one row of this matrix; the same dequantisation and transform, so the same values.
+    ///
+    /// # Panics
+    /// If `src` is not one row's bytes or `out` has the wrong length (programming errors).
+    #[allow(
+        clippy::expect_used,
+        reason = "the lengths are asserted; the type was validated in Matrix::new"
+    )]
+    pub fn row_from_bytes(&self, src: &[u8], out: &mut [f32]) {
+        assert_eq!(src.len(), self.row_bytes, "one row's bytes");
+        assert_eq!(out.len(), self.cols, "one row's values");
+        dequantize_row(self.ty, src, out).expect("sizes validated in Matrix::new");
+        if let Some(t) = self.row_tx {
+            out.copy_from_slice(&t.apply(out));
+        }
+    }
+
     /// The dequantised row without the latent-table transform (the product paths use it: their activation carries the
     /// folded weight's transform instead).
     #[allow(

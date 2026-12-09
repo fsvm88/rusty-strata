@@ -13,6 +13,10 @@ sha2 = "0.11.2"
 hex = "0.4.3"
 thiserror = "2.0.21"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# preadv2(RWF_NOWAIT) for the non-blocking tensor range read (S19-R166); already the workspace's version
+libc = "0.2.191"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 

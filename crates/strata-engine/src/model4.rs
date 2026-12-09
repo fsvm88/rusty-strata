@@ -505,6 +505,13 @@ impl<'a> PleTable<'a> {
     }
 
     fn row_into(&self, r: usize, out: &mut [f32]) {
+        let read = self.row_read(r, out, true);
+        debug_assert!(read, "a waiting read always reads");
+    }
+
+    /// Row `r` into `out`: `true` when it is there. Without `wait`, a streamed row that is neither in the row cache nor in
+    /// the page cache is not read (`false`, nothing counted, `out` unspecified): the caller reads it with `wait` later.
+    fn row_read(&self, r: usize, out: &mut [f32], wait: bool) -> bool {
         debug_assert_eq!(out.len(), self.row_dim);
         if let Some(cache) = &self.cache {
             let cache = cache
@@ -513,16 +520,42 @@ impl<'a> PleTable<'a> {
             if let Some(row) = cache.get(r) {
                 out.copy_from_slice(row);
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return;
+                return true;
             }
         }
-        self.table.row_into(r, out);
-        if self.stream {
-            let offset = (r as u64).saturating_mul(self.row_bytes as u64);
-            // the row has been copied into `out`; dropping its pages makes the next read come from storage
-            let _ = self
-                .set
-                .drop_tensor_range(self.name, offset, self.row_bytes as u64);
+        let offset = (r as u64).saturating_mul(self.row_bytes as u64);
+        // S19-R166: a streamed row is a positioned read of its bytes, not a read through the mapping: the pages never
+        // enter this process's page tables, so there is nothing to drop (the per-row `DontNeed` cost ~8 us in TLB
+        // shootdowns, on the decode's critical path). The bytes are the mapped row's, the values the same.
+        // Without `wait` the read must not block (`preadv2(RWF_NOWAIT)`): a cached row costs ~1 us, so a token's rows are
+        // read inline and only the others go to the pool (whose round trip cost more than all the cached reads).
+        let read = self.stream && {
+            let mut buf = vec![0u8; self.row_bytes];
+            let ok = if wait {
+                self.set
+                    .read_tensor_range(self.name, offset, &mut buf)
+                    .is_ok()
+            } else {
+                self.set
+                    .try_read_tensor_range(self.name, offset, &mut buf)
+                    .unwrap_or(false)
+            };
+            if ok {
+                self.table.row_from_bytes(&buf, out);
+            }
+            ok
+        };
+        if !read && !wait && self.stream {
+            return false;
+        }
+        if !read {
+            self.table.row_into(r, out);
+            if self.stream {
+                // the positioned read failed: the row came through the mapping, so its pages are dropped as before
+                let _ = self
+                    .set
+                    .drop_tensor_range(self.name, offset, self.row_bytes as u64);
+            }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         if let Some(cache) = &self.cache {
@@ -531,6 +564,7 @@ impl<'a> PleTable<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(r, out);
         }
+        true
     }
 
     fn cache_stats(&self) -> Option<(u64, u64)> {
@@ -1790,10 +1824,21 @@ impl<'a> Qwen4Exp<'a> {
             // another the token's rows cost one storage latency each, with a one-token decode's device idle behind them
             // (Q1 in `ai-docs/research/qwen4exp-ssd-queue.md`; measured in `qwen4-35b-a3b.md`). Issued
             // together they cost about one. Each row lands in its own head's slice: the same bytes.
+            // S19-R166: the rows in memory first, inline (a decode token's cached rows took ~28 us inline against ~65 us
+            // through the pool); only the rest go to the pool.
             use rayon::prelude::*;
-            emb.par_chunks_mut(p.row_dim)
-                .zip(rows.par_iter())
-                .for_each(|(out, &r)| table.row_into(r, out));
+            let pending: Vec<bool> = emb
+                .chunks_mut(p.row_dim)
+                .zip(&rows)
+                .map(|(out, &r)| !table.row_read(r, out, false))
+                .collect();
+            if pending.contains(&true) {
+                emb.par_chunks_mut(p.row_dim)
+                    .zip(rows.par_iter())
+                    .zip(pending.par_iter())
+                    .filter(|(_, todo)| **todo)
+                    .for_each(|((out, &r), _)| table.row_into(r, out));
+            }
         } else {
             for (out, &r) in emb.chunks_mut(p.row_dim).zip(&rows) {
                 table.row_into(r, out);

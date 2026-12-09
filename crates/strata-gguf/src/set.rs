@@ -215,6 +215,32 @@ impl GgufSet {
         self.advise_range(name, offset, len, TensorAdvice::DontNeed)
     }
 
+    /// Copies `out.len()` bytes at `offset` (relative to the tensor's data) of tensor `name` into `out`, bypassing the
+    /// mapping (see [`crate::GgufFile::read_tensor_range`]).
+    ///
+    /// # Errors
+    /// [`GgufError::NoSuchTensor`], [`GgufError::DataOutOfRange`] for a range outside the tensor, [`GgufError::Read`].
+    pub fn read_tensor_range(&self, name: &str, offset: u64, out: &mut [u8]) -> Result<()> {
+        let &(s, t) = self
+            .index
+            .get(name)
+            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        self.shards[s].read_tensor_range(&self.shards[s].tensors()[t], offset, out)
+    }
+
+    /// [`Self::read_tensor_range`] without waiting for storage: `Ok(false)` when the bytes are not in memory (see
+    /// [`crate::GgufFile::try_read_tensor_range`]).
+    ///
+    /// # Errors
+    /// As [`Self::read_tensor_range`].
+    pub fn try_read_tensor_range(&self, name: &str, offset: u64, out: &mut [u8]) -> Result<bool> {
+        let &(s, t) = self
+            .index
+            .get(name)
+            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        self.shards[s].try_read_tensor_range(&self.shards[s].tensors()[t], offset, out)
+    }
+
     /// Asks the kernel to read `len` bytes at `offset` of tensor `name` ahead (`MADV_WILLNEED`), without waiting: a later
     /// copy of the range finds the pages in memory, or at least with the reads already queued. A non-mapped set is a no-op.
     ///
