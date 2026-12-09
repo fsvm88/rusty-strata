@@ -1185,6 +1185,24 @@ impl<'a> HipQwen4<'a> {
         Ok(bad)
     }
 
+    /// The staged host experts of the routed matrices whose pinned bytes differ from the GGUF's, summed over every layer
+    /// (0 when every staged copy is exact). A diagnostic for the swap-pass tests (S19-R162): a staged slot is what the
+    /// kernels and the CPU pool read for a host-resident expert.
+    ///
+    /// # Errors
+    /// [`HipError`] when the sync fails or a range is outside its tensor.
+    #[doc(hidden)]
+    pub fn host_staged_mismatches(&self) -> Result<usize, HipError> {
+        self.hip.sync()?;
+        let mut bad = 0;
+        for x in self.layers.iter().flatten() {
+            for m in [&x.moe.gate, &x.moe.up, &x.moe.down] {
+                bad += m.host_staged_mismatches()?;
+            }
+        }
+        Ok(bad)
+    }
+
     expert_slots_fn! {
     /// The expert slots of the profile: device layers whose experts are all in video memory, times the experts per
     /// layer. Zero unless counting is on.

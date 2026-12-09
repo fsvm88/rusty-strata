@@ -362,6 +362,49 @@ impl HostExpertCache {
         ))
     }
 
+    /// Stages expert `id` from its device slot `dev_addr` instead of the file (S19-R162): takes a slot (never the slot
+    /// `avoid` holds, the swap's hot expert, whose upload reads it), enqueues a device-to-host copy into it on the stream,
+    /// and points the table entry at it. A swap pass calls it before the hot expert's upload overwrites `dev_addr`; the
+    /// one stream orders the two copies, and the pass syncs before anything reads the slot. `false` (nothing changed)
+    /// when no slot can be had without evicting `avoid`: the expert is then staged from the file as before.
+    ///
+    /// # Errors
+    /// [`HipError`] when the slot allocation or the copy fails.
+    pub(crate) fn stage_from_device(
+        &mut self,
+        hip: &Hip,
+        host: &mut [(usize, bool)],
+        id: usize,
+        dev_addr: usize,
+        avoid: Option<usize>,
+    ) -> Result<bool, HipError> {
+        if id >= self.slot_of.len() || self.slot_of[id].is_some() {
+            return Ok(false);
+        }
+        // hide `avoid` from the eviction scan for this one take; its LRU entry, if popped meanwhile, is re-added
+        let hidden = avoid.and_then(|a| self.slot_expert.get_mut(a).and_then(Option::take));
+        let taken = self.take_slot(hip, host);
+        if let (Some(a), Some(e)) = (avoid, hidden) {
+            self.slot_expert[a] = Some(e);
+            self.touch(a);
+        }
+        let slot = match taken {
+            Ok(slot) => slot,
+            Err(HipError::Unsupported(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = hip.download_to_pinned(dev_addr, self.slot_addr[slot], self.per_expert) {
+            self.free.push(slot);
+            return Err(e);
+        }
+        self.slot_of[id] = Some(slot);
+        self.slot_expert[slot] = Some(id);
+        self.touch(slot);
+        host[id] = (self.slot_addr[slot], true);
+        self.dirty = true;
+        Ok(true)
+    }
+
     fn grow(&mut self, hip: &Hip) -> Result<bool, HipError> {
         self.grow_by(hip, CHUNK_SLOTS)
     }
@@ -549,6 +592,11 @@ impl HostExpertCache {
         Ok(freed)
     }
 
+    /// The index of expert `id`'s slot, or `None` when it is not cached.
+    pub(crate) fn slot_index_of(&self, id: usize) -> Option<usize> {
+        self.slot_of.get(id).copied().flatten()
+    }
+
     /// The pinned slot address that holds expert `id` now, if it is staged.
     pub(crate) fn slot_addr_of(&self, id: usize) -> Option<usize> {
         self.slot_of
@@ -567,6 +615,11 @@ impl HostExpertCache {
         // (`grow_by` allocated it, `copy` wrote all `per_expert` bytes before `slot_of` named it), and the returned
         // borrow of `self` keeps the chunk alive and the slot unchanged: freeing or reusing a slot takes `&mut self`.
         Some(unsafe { std::slice::from_raw_parts(addr as *const u8, self.per_expert) })
+    }
+
+    /// The experts of the matrix (the table's length).
+    pub(crate) fn experts(&self) -> usize {
+        self.slot_of.len()
     }
 
     /// The bytes of expert `id` as the GGUF stores them.

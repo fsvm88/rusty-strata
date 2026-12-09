@@ -1423,6 +1423,31 @@ impl Hip {
         self.upload_at(dst, 0, data)
     }
 
+    /// Enqueues a copy of `len` bytes from device address `src` into the pinned host range at `dst`, on the stream, without
+    /// waiting (S19-R162: a swap pass stages a demoted expert from its device slot).
+    ///
+    /// The caller guarantees `src..src + len` is inside a live device allocation, `dst..dst + len` inside a live pinned
+    /// host allocation that nothing reads or writes until the stream is synced, and that the allocations outlive the copy.
+    ///
+    /// # Errors
+    /// [`HipError::Hip`] when the copy cannot be enqueued.
+    pub(crate) fn download_to_pinned(
+        &self,
+        src: usize,
+        dst: usize,
+        len: usize,
+    ) -> Result<(), HipError> {
+        // SAFETY: the caller's contract above: both ranges are live, the destination is pinned and unaliased until the sync.
+        check("memcpy d2h (staged expert)", unsafe {
+            ffi::strata_hip_memcpy_d2h(
+                dst as *mut std::os::raw::c_void,
+                src as *const std::os::raw::c_void,
+                len,
+                self.stream,
+            )
+        })
+    }
+
     /// Publishes a swap pass (ADR 0021 stage 3): the resident set (each cold expert replaced by its hot one), the
     /// offloaded bytes, and the tables of the matrices the pass touched, so the placement report follows the placement.
     pub(crate) fn expert_placement_swapped(

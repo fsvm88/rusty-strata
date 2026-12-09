@@ -274,3 +274,148 @@ fn reserved_free_slots_take_the_first_misses_without_growing_and_change_no_logit
     };
     same(&base, &got, "spare slots reserved");
 }
+
+/// One load, prefill and the first steps; then, with `pass`, a swap pass whose counts invert the profile (the cold experts
+/// become the hot ones, so many swap); then the remaining steps. Returns the logits of the steps after the pass point, and
+/// for the pass: its swap count, the host-cache misses and the bytes staged from the GGUF while it ran.
+fn swap_run(
+    set: &GgufSet,
+    n_layer: usize,
+    prof: &Profile,
+    budget: u64,
+    pass: bool,
+    squeeze: bool,
+) -> (Vec<Vec<f32>>, usize, u64, u64) {
+    let hip = Hip::open().expect("HIP opens");
+    hip.set_expert_vram_budget(budget);
+    hip.set_expert_profile(Some(prof.clone()));
+    hip.set_host_mem_available_bytes(Some(u64::MAX / 4));
+    hip.set_host_expert_cache_from_env();
+    assert!(hip.host_expert_cache_enabled(), "the host cache is on");
+    let mask = vec![true; n_layer];
+    let mut m = HipQwen4::load_split(hip, set, CTX, &mask).expect("load");
+    if squeeze {
+        // the whole cold set staged, then no room to grow: every staging in the pass must evict
+        m.preload_host_experts(u64::MAX / 4).expect("preload");
+        let reserve = std::env::var("STRATA_HOST_EXPERT_CACHE_RESERVE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2048)
+            << 20;
+        m.hip().set_host_mem_available_bytes(Some(reserve));
+    }
+    m.prefill(&TOKENS[..PREFILL]).expect("prefill");
+    let split = PREFILL + 4;
+    for &t in &TOKENS[PREFILL..split] {
+        m.forward(t).expect("forward");
+    }
+    let (mut swaps, mut misses, mut staged) = (0, 0, 0);
+    if pass {
+        let n_expert = n_experts(set);
+        let mut counts = vec![0u64; n_layer * n_expert];
+        for (rank, &(l, e)) in prof.ranked.iter().enumerate() {
+            // the profile's coldest expert gets the highest count
+            counts[usize::from(l) * n_expert + usize::from(e)] = rank as u64 + 1;
+        }
+        let _ = m.hip().take_host_copy();
+        let (_, before, _, _) = m.hip().host_expert_cache_stats();
+        swaps = m
+            .expert_swap_pass(&counts, usize::MAX)
+            .expect("pass")
+            .swaps
+            .len();
+        let (_, after, _, _) = m.hip().host_expert_cache_stats();
+        misses = after - before;
+        staged = m.hip().take_host_copy().1;
+        assert_eq!(
+            m.expert_table_mismatches().expect("download"),
+            0,
+            "the device tables follow the host maps"
+        );
+        assert_eq!(
+            m.host_staged_mismatches().expect("compare"),
+            0,
+            "every staged slot holds the GGUF's bytes"
+        );
+    }
+    let steps = TOKENS[split..]
+        .iter()
+        .map(|&t| m.forward(t).expect("forward"))
+        .collect();
+    assert_eq!(
+        m.host_staged_mismatches().expect("compare"),
+        0,
+        "every staged slot still holds the GGUF's bytes"
+    );
+    (steps, swaps, misses, staged)
+}
+
+// covers S19-R162
+#[test]
+fn a_swap_pass_stages_its_demoted_experts_from_the_device_and_changes_no_logit() {
+    if !hip_enabled_for(
+        "a_swap_pass_stages_its_demoted_experts_from_the_device_and_changes_no_logit",
+    ) {
+        return;
+    }
+    if std::env::var_os("STRATA_HOST_EXPERT_CACHE").is_some_and(|v| v == "0") {
+        eprintln!("SKIP: STRATA_HOST_EXPERT_CACHE=0");
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
+    let n_expert = n_experts(&set);
+    let prof = profile(n_layer, n_expert);
+    let budget = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64 / 4;
+    let (plain, _, _, _) = swap_run(&set, n_layer, &prof, budget, false, false);
+    let (after, swaps, misses, staged) = swap_run(&set, n_layer, &prof, budget, true, false);
+    assert!(swaps > 0, "the inverted counts swap");
+    // the demoted experts' bytes were on the device until their slots were reused: the pass copies them back from
+    // there, so it neither misses nor reads the file
+    assert_eq!(misses, 0, "{swaps} swaps: the pass took host-cache misses");
+    assert_eq!(
+        staged, 0,
+        "{swaps} swaps: the pass staged bytes from the GGUF"
+    );
+    for (i, (x, y)) in plain.iter().zip(&after).enumerate() {
+        let bad = x
+            .iter()
+            .zip(y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        assert_eq!(
+            bad, 0,
+            "step {i} after the pass: {bad} logits differ from the run without it"
+        );
+    }
+}
+
+// covers S19-R162 (a full cache that cannot grow: every staging evicts, never the hot expert's slot)
+#[test]
+fn a_swap_pass_on_a_full_cache_keeps_every_staged_byte_and_logit() {
+    if !hip_enabled_for("a_swap_pass_on_a_full_cache_keeps_every_staged_byte_and_logit") {
+        return;
+    }
+    if std::env::var_os("STRATA_HOST_EXPERT_CACHE").is_some_and(|v| v == "0") {
+        eprintln!("SKIP: STRATA_HOST_EXPERT_CACHE=0");
+        return;
+    }
+    let (set, n_layer) = fixture_set_qwen4_experts(64);
+    let n_expert = n_experts(&set);
+    let prof = profile(n_layer, n_expert);
+    let budget = (0..n_layer).map(|l| slot_bytes(&set, l)).sum::<u64>() * n_expert as u64 / 4;
+    let (plain, _, _, _) = swap_run(&set, n_layer, &prof, budget, false, true);
+    let (after, swaps, misses, staged) = swap_run(&set, n_layer, &prof, budget, true, true);
+    eprintln!("{swaps} swaps, {misses} misses, {staged} B staged from the file");
+    assert!(swaps > 0, "the inverted counts swap");
+    for (i, (x, y)) in plain.iter().zip(&after).enumerate() {
+        let bad = x
+            .iter()
+            .zip(y)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        assert_eq!(
+            bad, 0,
+            "step {i} after the pass on a full cache: {bad} logits differ from the run without it"
+        );
+    }
+}

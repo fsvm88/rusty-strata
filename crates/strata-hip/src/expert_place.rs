@@ -873,7 +873,9 @@ pub(crate) fn swap_pass(
         }
     }
     // D9: the uses counted so far keep the placement they were made under
+    let t0 = std::time::Instant::now();
     placed.settle(hip, routes)?;
+    let t_settle = t0.elapsed();
     let mut touched: Vec<(usize, usize)> = Vec::new();
     for &(layer, hot, cold) in &swaps {
         let ms = by_layer[layer].as_mut().expect("checked above");
@@ -887,7 +889,9 @@ pub(crate) fn swap_pass(
     for &(layer, matrix) in &touched {
         by_layer[layer].as_ref().expect("touched")[matrix].upload_table(hip)?;
     }
+    let t_copies = t0.elapsed();
     hip.sync()?;
+    let t_sync = t0.elapsed();
     // The demoted experts leave video memory: stage them in the host cache now, between requests, as `ensure` would on
     // first use. Left cold, the next request reads each from the file inside its decode (measured: 3 GB staged in-request
     // after a large pass, decode 35 -> 27 tok/s even at a higher tier hit rate). A matrix without a host cache is a no-op.
@@ -904,6 +908,10 @@ pub(crate) fn swap_pass(
         }
     }
     hip.sync()?;
+    let t_demoted = t0.elapsed();
+    tracing::debug!(target: "strata::device", swaps = swaps.len(), settle_ms = t_settle.as_millis() as u64,
+        copies_ms = (t_copies - t_settle).as_millis() as u64, copy_sync_ms = (t_sync - t_copies).as_millis() as u64,
+        demoted_ms = (t_demoted - t_sync).as_millis() as u64, "expert swap pass stages");
     for &(layer, hot, cold) in &swaps {
         placed.swap(layer, hot, cold);
     }

@@ -1011,9 +1011,23 @@ impl Mat {
         // is `per` bytes, so the range is inside it; homes are never written after load.
         let dst = Buffer::borrowed(slot as *mut std::os::raw::c_void, per, false);
         hip.swap_copy_check()?;
+        // S19-R162: with the host cache the demoted expert's bytes are copied out of its device slot first, before the hot
+        // upload below overwrites it (one stream orders them), so the pass needs no file read for it afterwards
+        let staged_cold = match &self.host_cache {
+            Some(cache) => {
+                let mut c = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let avoid = c.slot_index_of(hot);
+                c.stage_from_device(hip, &mut entries, cold, slot, avoid)?
+            }
+            None => false,
+        };
         self.upload_expert(hip, &dst, hot)?;
         entries[hot] = (slot, false);
-        entries[cold] = self.demoted_entry(cold);
+        if !staged_cold {
+            entries[cold] = self.demoted_entry(cold);
+        }
         self.release_staged(hot);
         Ok(())
     }
@@ -1254,6 +1268,29 @@ impl Mat {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ensure(hip, &mut host, &t.dev, ids, keep)
+    }
+
+    /// The staged host experts whose pinned bytes differ from the GGUF's (0 without a host cache). The caller syncs the
+    /// stream first, so no copy into a slot is in flight.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when an expert's range is outside its tensor.
+    pub(crate) fn host_staged_mismatches(&self) -> Result<usize, HipError> {
+        let Some(cache) = &self.host_cache else {
+            return Ok(0);
+        };
+        let cache = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut bad = 0;
+        for id in 0..cache.experts() {
+            if let Some(staged) = cache.staged_bytes(id)
+                && staged != cache.file_bytes(id)?
+            {
+                bad += 1;
+            }
+        }
+        Ok(bad)
     }
 
     /// The weight type.
