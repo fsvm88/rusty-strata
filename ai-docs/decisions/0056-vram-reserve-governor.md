@@ -240,3 +240,13 @@ the ceiling.
 - Still open (G5): the like-for-like at the default reserve with the governor and guard on; a desktop growing faster
   than one step per tick or check; whether the guard's 250 ms and the tick's 2 s should be tighter (each dip lasted at
   most one interval in these runs).
+
+## The load counts the KV cache of its context (S19-R160)
+- Found by the first freshbench run with the governor on (no ceiling, int8 KV, a fresh server per context): with the
+  fixed 2,560 MiB allowance the settle trimmed ~100 MiB at 8k and ~340 MiB at 32k, and at 64k the load itself (the KV
+  and chunk buffers are allocated after the experts) took the card to 502 MiB free before the settle could act; the
+  benchmark's watchdog (600 MiB) stopped the run. The G1 assumption "the estimate errs high" held only up to ~16k.
+- Fix: the load's fixed bytes add a KV estimate from the file's metadata for the configured context and format
+  (S19-R160). Real pack, one load each: 64k estimates 1,144 MiB (lowest free 1,079 MiB through load, warm-up and settle);
+  256k estimates 4,576 MiB (lowest 1,051; expert cache 5,430 MiB). Both settles grew and trimmed ~137 MiB, so the
+  estimate still errs high, as intended.

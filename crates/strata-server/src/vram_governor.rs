@@ -22,6 +22,35 @@ pub fn initial_expert_budget(
         .min(experts_total)
 }
 
+/// The attention shape a KV estimate needs (S19-R160), read from the file's metadata by the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvShape {
+    /// Layers that keep a KV cache (the non-recurrent ones of a hybrid model).
+    pub attn_layers: u64,
+    /// KV heads per layer (the largest, when they vary).
+    pub kv_heads: u64,
+    /// Key length per head.
+    pub key_len: u64,
+    /// Value length per head.
+    pub value_len: u64,
+    /// The indexer's key length per attention layer (0 without one): its keys are kept in f32.
+    pub index_key_len: u64,
+}
+
+/// The device bytes of the KV cache of `context` tokens (S19-R160), for keys and values stored at `k_milli` and `v_milli`
+/// thousandths of a byte per element (f32 4000, f16 2000, int8 1125, q4 625: the block scales included, rounded up). It
+/// errs high on purpose: a load sizes the expert cache with it before the KV is allocated, and the settle grows back into
+/// what it over-reserved.
+#[must_use]
+pub fn kv_bytes_estimate(shape: KvShape, context: u64, k_milli: u64, v_milli: u64) -> u64 {
+    let per_token_milli = shape.attn_layers.saturating_mul(
+        shape.kv_heads.saturating_mul(
+            shape.key_len.saturating_mul(k_milli) + shape.value_len.saturating_mul(v_milli),
+        ) + shape.index_key_len.saturating_mul(4000),
+    );
+    per_token_milli.saturating_mul(context) / 1000
+}
+
 /// What the settle after a load does (S19-R150).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settle {
@@ -360,6 +389,26 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    // covers S19-R160
+    #[test]
+    fn the_kv_estimate_scales_with_the_context_and_the_format() {
+        // Qwen4 35B: 11 attention layers, 2 KV heads of 256 + 256, an indexer of 128
+        let q4 = KvShape {
+            attn_layers: 11,
+            kv_heads: 2,
+            key_len: 256,
+            value_len: 256,
+            index_key_len: 128,
+        };
+        let int8_64k = kv_bytes_estimate(q4, 65_536, 1125, 1125);
+        // 11 * (2 * 512 * 1.125 + 128 * 4) = 18,304 bytes a token
+        assert_eq!(int8_64k, 18_304 * 65_536);
+        assert_eq!(kv_bytes_estimate(q4, 131_072, 1125, 1125), 2 * int8_64k);
+        assert!(kv_bytes_estimate(q4, 65_536, 2000, 2000) > int8_64k);
+        assert!(kv_bytes_estimate(q4, 65_536, 1125, 625) < int8_64k);
+        assert_eq!(kv_bytes_estimate(q4, 0, 1125, 1125), 0);
+    }
 
     // covers S19-R149
     #[test]

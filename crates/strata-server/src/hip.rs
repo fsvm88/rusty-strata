@@ -1687,7 +1687,7 @@ impl HipEngine {
             Some(if lazy {
                 ceiling.unwrap_or(0)
             } else {
-                governed_expert_budget(&set, reserve_bytes, ceiling)?
+                governed_expert_budget(&set, reserve_bytes, ceiling, context, kv_format)?
             })
         } else {
             expert_vram
@@ -2631,6 +2631,8 @@ impl Engine for HipEngine {
                     &set,
                     self.governor_reserve.load(Ordering::Relaxed),
                     self.expert_ceiling,
+                    self.context,
+                    self.kv_format,
                 )
                 .map_err(|e| EngineError::Failed(e.to_string()))?,
             )
@@ -3097,12 +3099,59 @@ fn device_non_expert_bytes(set: &GgufSet) -> u64 {
 /// cache back into whatever it over-reserved, while a low estimate would eat into other programs' memory during the load.
 pub(crate) const GOVERNED_LOAD_ALLOWANCE: u64 = 2560 << 20;
 
+/// The KV cache a governed load adds for `context` tokens (S19-R160), from the file's attention metadata: the layers that
+/// keep a cache (all, or the non-recurrent ones of `attention.recurrent_layers`), the KV heads (the largest of a per-layer
+/// array), the key and value lengths (default the embedding width over the heads) and the indexer's key length. Zero
+/// when the file has no `attention.head_count_kv`: the fixed allowance then stands alone, as before.
+fn governed_kv_estimate(set: &GgufSet, context: usize, kv_format: KvFormat) -> u64 {
+    let Some(arch) = set.get_str("general.architecture") else {
+        return 0;
+    };
+    let key = |k: &str| set.get(&format!("{arch}.{k}"));
+    let num = |k: &str| key(k).and_then(strata_gguf::Value::as_u64);
+    let kv_heads = match key("attention.head_count_kv") {
+        Some(strata_gguf::Value::Array(v)) => v.iter().filter_map(strata_gguf::Value::as_u64).max(),
+        Some(v) => v.as_u64(),
+        None => None,
+    };
+    let Some(kv_heads) = kv_heads.filter(|&h| h > 0) else {
+        return 0;
+    };
+    let blocks = num("block_count").unwrap_or(0);
+    let attn_layers = match key("attention.recurrent_layers") {
+        Some(strata_gguf::Value::Array(v)) => v
+            .iter()
+            .filter(|x| matches!(x, strata_gguf::Value::Bool(false)))
+            .count() as u64,
+        _ => blocks,
+    };
+    let heads = num("attention.head_count").filter(|&h| h > 0).unwrap_or(1);
+    let head_dim = num("embedding_length").unwrap_or(0) / heads;
+    let shape = crate::vram_governor::KvShape {
+        attn_layers,
+        kv_heads,
+        key_len: num("attention.key_length").unwrap_or(head_dim),
+        value_len: num("attention.value_length").unwrap_or(head_dim),
+        index_key_len: num("attention.indexer.key_length").unwrap_or(0),
+    };
+    let (k, v) = match kv_format {
+        KvFormat::F32 => (4000, 4000),
+        KvFormat::F16 => (2000, 2000),
+        KvFormat::Int8 => (1125, 1125),
+        KvFormat::Q4 => (625, 625),
+        KvFormat::K8V4 => (1125, 625),
+    };
+    crate::vram_governor::kv_bytes_estimate(shape, context as u64, k, v)
+}
+
 /// The expert budget of a governed load (ADR 0056, S19-R149): the card's free memory now, minus the reserve, the
 /// non-expert weights and [`GOVERNED_LOAD_ALLOWANCE`], capped by the ceiling and by the routed experts' bytes.
 fn governed_expert_budget(
     set: &GgufSet,
     reserve: u64,
     ceiling: Option<u64>,
+    context: usize,
+    kv_format: KvFormat,
 ) -> Result<u64, HipLoadError> {
     let hip = Hip::open().map_err(|e| match e {
         strata_hip::HipError::Missing => HipLoadError::NoDevice,
@@ -3112,15 +3161,18 @@ fn governed_expert_budget(
     drop(hip);
     let (_, expert) = expert_split_bytes(set);
     let non_expert = device_non_expert_bytes(set);
+    let kv = governed_kv_estimate(set, context, kv_format);
     let budget = crate::vram_governor::initial_expert_budget(
         free,
         reserve,
-        non_expert.saturating_add(GOVERNED_LOAD_ALLOWANCE),
+        non_expert
+            .saturating_add(GOVERNED_LOAD_ALLOWANCE)
+            .saturating_add(kv),
         ceiling,
         expert,
     );
     tracing::info!(target: "strata::device", free_mib = free >> 20, reserve_mib = reserve >> 20,
-        non_expert_mib = non_expert >> 20, budget_mib = budget >> 20, "governed expert budget");
+        non_expert_mib = non_expert >> 20, kv_mib = kv >> 20, budget_mib = budget >> 20, "governed expert budget");
     Ok(budget)
 }
 
