@@ -145,6 +145,13 @@ impl Governor {
         room_to_ceiling: u64,
     ) -> Action {
         let p = self.policy;
+        // a shortfall is acted on at once, frozen or not: the resize returns only once most of what it freed shows in the
+        // free figure, so a shortfall seen now is real (G5: a 5 s freeze left the card ~400 MiB under the reserve while
+        // another program kept growing)
+        if free < reserve {
+            self.above_since = None;
+            return Action::Shrink(reserve - free);
+        }
         if now < self.frozen_until {
             return Action::Hold;
         }
@@ -156,13 +163,9 @@ impl Governor {
         } else {
             (self.mean, self.var, self.seeded) = (x, 0.0, true);
         }
-        if free < reserve {
-            self.above_since = None;
-            return Action::Shrink(reserve - free);
-        }
         let margin = p.hysteresis + (p.k_sigma * self.var.max(0.0).sqrt()) as u64;
         let room = free - reserve;
-        if room <= margin || room_to_ceiling == 0 {
+        if room <= margin || room_to_ceiling < p.min_grow.max(1) {
             self.above_since = None;
             return Action::Hold;
         }
@@ -171,7 +174,7 @@ impl Governor {
             return Action::Hold;
         }
         let grow = (room - margin).min(p.step).min(room_to_ceiling);
-        if grow >= p.min_grow.min(room_to_ceiling).max(1) {
+        if grow >= p.min_grow.max(1) {
             Action::Grow(grow)
         } else {
             Action::Hold
@@ -310,25 +313,48 @@ mod tests {
 
     // covers S19-R157
     #[test]
-    fn samples_after_our_resize_are_ignored_for_the_freeze() {
+    fn samples_after_our_resize_are_not_folded_in_and_do_not_grow() {
         let mut g = quick();
-        g.observe(0.0, 900 * MIB, 2_000 * MIB, 1_024 * MIB, 0);
-        g.resized(0.0);
-        // the freed memory is not visible yet and our counted bytes already dropped: a phantom rise of the others
+        // seed the others at 2,000 MiB, then a stretch of room long enough to grow
+        for t in 0..11 {
+            g.observe(
+                f64::from(t),
+                5_120 * MIB,
+                2_000 * MIB,
+                1_024 * MIB,
+                u64::MAX,
+            );
+        }
+        g.resized(11.0);
+        // during the freeze our counted bytes may have moved before the card shows it: a phantom change of the others
         assert_eq!(
-            g.observe(2.0, 900 * MIB, 2_500 * MIB, 1_024 * MIB, 0),
-            Action::Hold
+            g.observe(12.0, 5_120 * MIB, 2_500 * MIB, 1_024 * MIB, u64::MAX),
+            Action::Hold,
+            "no grow while frozen"
         );
         assert_eq!(
             g.others().0,
             2_000 * MIB,
             "the frozen sample is not folded in"
         );
+        // a shortfall is real however recent our resize: another program is growing
         assert_eq!(
-            g.observe(5.0, 900 * MIB, 2_000 * MIB, 1_024 * MIB, 0),
-            Action::Shrink(124 * MIB),
-            "after the freeze a real shortfall still shrinks"
+            g.observe(13.0, 900 * MIB, 2_000 * MIB, 1_024 * MIB, u64::MAX),
+            Action::Shrink(124 * MIB)
         );
+    }
+
+    // covers S19-R157
+    #[test]
+    fn under_the_minimum_grow_to_the_ceiling_the_governor_holds() {
+        let mut g = quick();
+        for t in 0..20 {
+            assert_eq!(
+                g.observe(f64::from(t), 5_120 * MIB, 2_000 * MIB, 1_024 * MIB, MIB),
+                Action::Hold,
+                "less than a minimum grow left under the ceiling (G5: a futile pass every tick)"
+            );
+        }
     }
 
     use super::*;

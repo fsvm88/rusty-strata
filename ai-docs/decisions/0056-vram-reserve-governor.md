@@ -1,4 +1,4 @@
-# ADR 0056: a reserve-governed, elastic device expert cache (G1-G2 built, on by default; G3-G5 not built)
+# ADR 0056: a reserve-governed, elastic device expert cache (G1-G3 built, on by default; G4 not built; G5 partly measured)
 
 Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"); G2 built (see "G2 built"); G3-G5 not built. Builds on ADR 0021 stage 5 (in-place
 resize, `expert_shrink_pass` / `expert_grow_pass`, `POST /v1/vram {reserve_mib}`) and S19-R071 (`device.vram_reserve_mib`, applied at
@@ -186,3 +186,25 @@ the ceiling.
 - **The actuator is the settle path** (`resize_in_place_by`): it re-measures free under the sequence lock, so a decision
   made on a sample a moment old is applied to the card as it is.
 - Constants, not configuration, until a measurement says otherwise (G5).
+
+## G3 built, and a first G5 run
+- Built as designed above (S19-R157 policy, S19-R158 sampler and tick), with two changes the real-pack run forced:
+  - **A shortfall shrinks even during the freeze.** With the freeze blocking shrinks, the pressure tool's next 512 MiB
+    step landed inside it and the card sat ~400 MiB under the reserve for up to 5 s. The resize already returns only
+    after ~90% of what it freed shows in the free figure, so a shortfall seen during the freeze is real. The freeze now
+    only keeps samples out of the EWMA and blocks grows.
+  - **No grow under the 64 MiB minimum, even to reach the ceiling.** With 0.7 MiB left under the ceiling (less than a
+    segment), a futile grow pass ran every 7 s.
+- **The run** (`cfgP7`, governed, reserve 1,024 MiB, ceiling 7,168, idle server; a pressure tool `vgrow` in the scratchpad
+  (`hipMalloc` + memset of 512 MiB every 5 s up to 4 GiB, a hard floor of 300 MiB free, held 40 s, then released at the same
+  pace); card free from sysfs each second; one run per build):
+  - Four shrinks of 428-522 MiB, 0.16-0.20 s each (with the R152 host-cache restage), the cache 7,167 -> 5,291 MiB.
+  - Lowest free 609 MiB. Each dip under the reserve lasted 1-2 s with the final build (the 2 s tick), against ~5 s with the
+    freeze blocking shrinks; 6 s under 1,000 MiB in all, against 11 s.
+  - Grow-back after the release: three steps of 512 / 512 / 358 MiB in 8-30 ms each, then ~70 MiB steps. The tool's
+    4 GiB swing raised the others' variance, so the margin stays wide until the EWMA forgets it. Back at the ceiling
+    after ~1.5 minutes.
+  - Then the three 8k requests: same hashes as a fresh load (`5493d633b129`, `94219ba94c87`, `69667ed50083`), decode
+    78.7 / 79.6 / 76.6 tok/s (79.4 / 80.1 / 77.3 on a fresh load the same afternoon).
+- Not measured yet (G5): pressure during a request (that is G4's case; G3 waits for the request to end), a desktop that
+  grows faster than one step per tick, the like-for-like at the default reserve.
