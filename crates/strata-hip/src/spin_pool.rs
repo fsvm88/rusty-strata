@@ -3,7 +3,7 @@
 //! The rayon path pays a thread wake-up for every job and two fork-joins inside it; one decode layer's CPU job is a few
 //! hundred microseconds, so that latency sits on the critical path (the device waits for the result in `k_cpu_join`).
 //! This pool keeps its workers spinning on an epoch counter while work is flowing and parks them after a quiet spell
-//! (so an idle server burns nothing). It is written for one caller at a time: [`SpinPool::par_for`] is a synchronous
+//! (so an idle server burns nothing: a park that brings no work parks again at once, S19-R164). It is written for one caller at a time: [`SpinPool::par_for`] is a synchronous
 //! parallel loop, the calling thread works too, and when it returns no worker touches the closure any more.
 
 use std::cell::UnsafeCell;
@@ -35,6 +35,9 @@ struct Shared {
     /// Workers that are parked (or about to park); `par_for` unparks all when it is non-zero.
     sleepers: AtomicUsize,
     threads: Mutex<Vec<Thread>>,
+    /// Spin phases a worker began after a park that brought no work (a timeout): each is `SPIN_BEFORE_PARK` of a core burnt
+    /// by an idle pool. A diagnostic for the tests.
+    idle_respins: AtomicUsize,
 }
 
 // SAFETY: `func` is written only by the one `par_for` caller, before the epoch is bumped with release order, and read by
@@ -62,6 +65,7 @@ impl SpinPool {
             stop: AtomicBool::new(false),
             sleepers: AtomicUsize::new(0),
             threads: Mutex::new(Vec::new()),
+            idle_respins: AtomicUsize::new(0),
         });
         let mut handles = Vec::with_capacity(workers);
         for i in 0..workers {
@@ -173,6 +177,7 @@ fn drain(sh: &Shared) {
 fn worker(sh: &Shared) {
     let mut seen = sh.epoch.load(Ordering::Acquire);
     let mut idle_since = Instant::now();
+    let mut parked_without_work = false;
     loop {
         if sh.stop.load(Ordering::Acquire) {
             return;
@@ -182,9 +187,14 @@ fn worker(sh: &Shared) {
             seen = e;
             drain(sh);
             idle_since = Instant::now();
+            parked_without_work = false;
             continue;
         }
         if idle_since.elapsed() < SPIN_BEFORE_PARK {
+            if parked_without_work {
+                sh.idle_respins.fetch_add(1, Ordering::Relaxed);
+                parked_without_work = false;
+            }
             std::hint::spin_loop();
             continue;
         }
@@ -194,7 +204,10 @@ fn worker(sh: &Shared) {
             thread::park_timeout(Duration::from_millis(50));
         }
         sh.sleepers.fetch_sub(1, Ordering::AcqRel);
-        idle_since = Instant::now();
+        // S19-R164: `idle_since` is NOT reset here. A wake with work bumps the epoch and the next pass drains it (which
+        // resets the spin window); a timeout or spurious wake parks again at once. Resetting it made every idle worker
+        // spin 4 ms out of each 54 ms (7.4% of a core each, forever, on an idle server).
+        parked_without_work = sh.epoch.load(Ordering::Acquire) == seen;
     }
 }
 
@@ -206,6 +219,8 @@ struct Mailbox {
     ready: AtomicBool,
     parked: AtomicBool,
     stop: AtomicBool,
+    /// As `Shared::idle_respins`, for the coordinator.
+    idle_respins: AtomicUsize,
 }
 
 /// One thread that runs submitted jobs in order, spinning for a while after each so the next job starts without a wake-up.
@@ -221,12 +236,14 @@ impl Coordinator {
             ready: AtomicBool::new(false),
             parked: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            idle_respins: AtomicUsize::new(0),
         });
         let m = Arc::clone(&mb);
         let thread = thread::Builder::new()
             .name("strata-cpu-coord".into())
             .spawn(move || {
                 let mut idle_since = Instant::now();
+                let mut parked_without_work = false;
                 loop {
                     if m.stop.load(Ordering::Acquire) {
                         return;
@@ -238,7 +255,12 @@ impl Coordinator {
                             job();
                         }
                         idle_since = Instant::now();
+                        parked_without_work = false;
                     } else if idle_since.elapsed() < SPIN_BEFORE_PARK {
+                        if parked_without_work {
+                            m.idle_respins.fetch_add(1, Ordering::Relaxed);
+                            parked_without_work = false;
+                        }
                         std::hint::spin_loop();
                     } else {
                         m.parked.store(true, Ordering::SeqCst);
@@ -246,7 +268,8 @@ impl Coordinator {
                             thread::park_timeout(Duration::from_millis(50));
                         }
                         m.parked.store(false, Ordering::SeqCst);
-                        idle_since = Instant::now();
+                        // S19-R164: no reset of `idle_since` (see `worker`): a job resets it when it runs
+                        parked_without_work = !m.ready.load(Ordering::Acquire);
                     }
                 }
             })
@@ -308,6 +331,35 @@ mod tests {
             sum.fetch_add(i, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 45);
+    }
+
+    // covers S19-R164
+    #[test]
+    fn an_idle_pool_stays_parked_and_still_wakes_for_work() {
+        let pool = SpinPool::new(3);
+        let c = Coordinator::new();
+        c.submit(Box::new(|| {}));
+        pool.par_for(8, &|_| {});
+        // four park timeouts (50 ms) with no work: an idle worker must go back to sleep, not spin again
+        std::thread::sleep(std::time::Duration::from_millis(230));
+        assert_eq!(
+            pool.shared.idle_respins.load(Ordering::Relaxed),
+            0,
+            "idle workers spun again after a park"
+        );
+        assert_eq!(
+            c.mb.idle_respins.load(Ordering::Relaxed),
+            0,
+            "the idle coordinator spun again after a park"
+        );
+        let sum = AtomicUsize::new(0);
+        pool.par_for(64, &|i| {
+            sum.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 63 * 64 / 2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.submit(Box::new(move || tx.send(7).unwrap()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(1)), Ok(7));
     }
 
     #[test]
