@@ -571,9 +571,68 @@ struct Seq {
     /// the context a step is bound by reading the KV cache, and the draft passes plus the multi-row verify add reads without
     /// shortening it (the PrismML fork's `n_depth_max`).
     mtp_depth_max: usize,
+    /// The in-request VRAM guard of a governed request (ADR 0056 G4, S19-R159); `None` outside one.
+    guard: Option<PassGuard>,
+}
+
+/// The in-request VRAM guard (ADR 0056 G4, S19-R159): the reserve and the expert counts at the request's start, the check
+/// interval, and what the emergency shrinks of this request did.
+struct PassGuard {
+    reserve: u64,
+    counts: Vec<u64>,
+    every: Duration,
+    last: Option<Instant>,
+    shrinks: u32,
+    freed: u64,
+    resident: Option<u64>,
 }
 
 impl Seq {
+    /// The guard at the start of a pass (S19-R159): at most every `every`, reads the card; below the reserve it waits for
+    /// the device and frees the coldest resident experts covering the shortfall, so the pass runs on the smaller placement.
+    /// A failed shrink marks the sequence failed.
+    fn guard_pass(&mut self) -> Result<(), strata_hip::HipError> {
+        let Some(g) = self.guard.as_mut() else {
+            return Ok(());
+        };
+        if g.last.is_some_and(|t| t.elapsed() < g.every) {
+            return Ok(());
+        }
+        g.last = Some(Instant::now());
+        if !self.model.hip().expert_placed() {
+            return Ok(());
+        }
+        let free = self.model.hip().free_bytes_now()? as u64;
+        if free >= g.reserve {
+            return Ok(());
+        }
+        let need = g.reserve - free;
+        let began = Instant::now();
+        let out = self.model.hip().sync().and_then(|()| {
+            self.model.hip().allow_resize_in_request(true);
+            let r = self.model.expert_resize(&g.counts, need, false);
+            self.model.hip().allow_resize_in_request(false);
+            r
+        });
+        match out {
+            // nothing left to free (every expert already off the card): the shortfall is not ours to cover
+            Ok(r) if r.freed_bytes == 0 => Ok(()),
+            Ok(r) => {
+                g.shrinks += 1;
+                g.freed += r.freed_bytes;
+                g.resident = Some(r.resident_bytes);
+                tracing::warn!(target: "strata::device", free_mib = free >> 20, need_mib = need >> 20,
+                    freed_mib = r.freed_bytes >> 20, resident_mib = r.resident_bytes >> 20,
+                    ms = began.elapsed().as_millis(), "emergency expert shrink");
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
     /// What a prompt of `n` tokens adds to the adaptive-pass tick. A `qwen4exp` model keeps the prompt's routing out of the
     /// route counts (ADR 0051 step 2), so a prompt carries no new evidence and does not bring a pass (which would decay the
     /// totals for nothing) any nearer.
@@ -617,6 +676,7 @@ impl DeviceSeq for Seq {
 
     /// One token through the model; the sequence is marked failed on an error.
     fn step(&mut self, token: u32) -> Result<Vec<f32>, strata_hip::HipError> {
+        self.guard_pass()?;
         match self.model.forward(token) {
             Ok(l) => {
                 self.history.push(token);
@@ -632,6 +692,7 @@ impl DeviceSeq for Seq {
 
     /// Reads `tokens` without logits; the sequence is marked failed on an error.
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
+        self.guard_pass()?;
         match self.model.prefill(tokens) {
             Ok(()) => {
                 self.history.extend_from_slice(tokens);
@@ -647,6 +708,7 @@ impl DeviceSeq for Seq {
 
     /// The logits after every token, row after row; `qwen4exp` uses its token-batched window (grouped experts for n > 1).
     fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
+        self.guard_pass()?;
         match self.model.window(tokens) {
             Ok(rows) => {
                 self.history.extend_from_slice(tokens);
@@ -675,6 +737,7 @@ impl DeviceSeq for Seq {
 
     /// One token with its residual stream; the sequence is marked failed on an error.
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
+        self.guard_pass()?;
         match self.model.forward_residual(token) {
             Ok(r) => {
                 self.history.push(token);
@@ -690,6 +753,7 @@ impl DeviceSeq for Seq {
 
     /// The prompt's residual rows in chunks; the sequence is marked failed on an error.
     fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
+        self.guard_pass()?;
         match self.model.prefill_residual(tokens) {
             Ok(r) => {
                 self.history.extend_from_slice(tokens);
@@ -709,6 +773,7 @@ impl DeviceSeq for Seq {
         &mut self,
         tokens: &[u32],
     ) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
+        self.guard_pass()?;
         match self.model.window_residual(tokens) {
             Ok(r) => {
                 self.history.extend_from_slice(tokens);
@@ -1178,6 +1243,7 @@ impl Loaded {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
+                guard: None,
             }),
             probe,
             view: static_set,
@@ -1242,6 +1308,9 @@ pub struct HipEngine {
     governor_resizes: AtomicU64,
     /// The routed experts' stored bytes, read from the file once.
     experts_total: std::sync::OnceLock<u64>,
+    /// The in-request guard's check interval in microseconds (S19-R159; 250 ms) and its emergency shrinks so far.
+    guard_every_us: AtomicU64,
+    emergency_shrinks: AtomicU64,
     /// The `lifecycle.before_load` program, run before every load of the model (S13-R006); empty runs nothing.
     before_load: Vec<String>,
 }
@@ -1691,6 +1760,8 @@ impl HipEngine {
             governor_clock: Instant::now(),
             governor_resizes: AtomicU64::new(0),
             experts_total: std::sync::OnceLock::new(),
+            guard_every_us: AtomicU64::new(250_000),
+            emergency_shrinks: AtomicU64::new(0),
             before_load: Vec::new(),
             tier,
         };
@@ -2010,6 +2081,19 @@ impl HipEngine {
             crate::vram_governor::Governor::new(policy);
         self.governor_reserve
             .store(reserve_bytes, Ordering::Relaxed);
+    }
+
+    /// Test support (ADR 0056 G4): the in-request guard's check interval (250 ms by default). Hidden from the docs.
+    #[doc(hidden)]
+    pub fn set_guard_every(&self, every: Duration) {
+        self.guard_every_us
+            .store(every.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// Emergency shrinks the in-request guard has made since the engine opened (ADR 0056 G4, S19-R159).
+    #[must_use]
+    pub fn emergency_shrinks(&self) -> u64 {
+        self.emergency_shrinks.load(Ordering::Relaxed)
     }
 
     /// Resizes the governor's ticks have applied since the engine opened (ADR 0056 G3).
@@ -2441,7 +2525,11 @@ impl Engine for HipEngine {
             .unwrap_or_else(PoisonError::into_inner)
             .resized(self.governor_clock.elapsed().as_secs_f64());
         match out {
-            Ok(Some(v)) if v.get("status").and_then(serde_json::Value::as_str) != Some("held") => {
+            Ok(Some(v))
+                if ["freed_mib", "added_mib"]
+                    .iter()
+                    .any(|k| v.get(*k).and_then(serde_json::Value::as_u64).unwrap_or(0) > 0) =>
+            {
                 self.governor_resizes.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(target: "strata::device", ?action, others_mib = others >> 20,
                     report = %v, "governor resize");
@@ -2774,9 +2862,44 @@ impl Engine for HipEngine {
             }
         };
         vram("begin", seq.model.hip());
+        // ADR 0056 G4 (S19-R159): a governed request carries the in-request guard
+        seq.guard = self.tier.vram_governor.then(|| PassGuard {
+            reserve: self.governor_reserve.load(Ordering::Relaxed),
+            counts: resize_counts(
+                &self.tier,
+                &self.routes.lock().unwrap_or_else(PoisonError::into_inner),
+            ),
+            every: Duration::from_micros(self.guard_every_us.load(Ordering::Relaxed)),
+            last: None,
+            shrinks: 0,
+            freed: 0,
+            resident: None,
+        });
         // the HIP sequence counts its own device steps (`Seq::adapt_tokens`)
         let out = run_request(&ctx, seq, req, cancel, on_token, &mut 0);
         vram("end", seq.model.hip());
+        if let Some(g) = seq.guard.take()
+            && g.shrinks > 0
+        {
+            self.emergency_shrinks
+                .fetch_add(u64::from(g.shrinks), Ordering::Relaxed);
+            if let Some(r) = g.resident {
+                *self
+                    .expert_resident
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(r);
+                *self
+                    .expert_vram
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(r);
+            }
+            self.governor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .resized(self.governor_clock.elapsed().as_secs_f64());
+            tracing::warn!(target: "strata::device", shrinks = g.shrinks, freed_mib = g.freed >> 20,
+                "the request ran below the VRAM reserve; experts were demoted mid-request");
+        }
         out
     }
 }

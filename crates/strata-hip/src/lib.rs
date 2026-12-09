@@ -372,6 +372,8 @@ pub struct Hip {
     declared: std::sync::atomic::AtomicUsize,
     /// Device bytes allocated after [`Self::seal`] outside a declared scope.
     late_bytes: std::sync::atomic::AtomicU64,
+    /// ADR 0056 G4 (S19-R159): a shrink may run while a request is open (the in-request guard, at a pass boundary).
+    resize_in_request: std::sync::atomic::AtomicBool,
     /// Whether the BF16 hyper-connection down/up matrices are requantised to Q8_0 at load ([`Self::set_hc_q8_0`]).
     hc_q8_0: std::sync::atomic::AtomicBool,
     /// A cap on the query rows one prompt-attention launch carries (0: the scores scratch decides); tests use it to force sub-blocks.
@@ -561,6 +563,7 @@ impl Hip {
             sealed: std::sync::atomic::AtomicBool::new(false),
             declared: std::sync::atomic::AtomicUsize::new(0),
             late_bytes: std::sync::atomic::AtomicU64::new(0),
+            resize_in_request: std::sync::atomic::AtomicBool::new(false),
             // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
             attn_rows_cap: std::sync::atomic::AtomicUsize::new(0),
             chunk_arena: std::sync::atomic::AtomicBool::new(
@@ -1347,6 +1350,20 @@ impl Hip {
         RequestScope {
             open: std::sync::Arc::clone(&self.requests),
         }
+    }
+
+    /// Allows (`true`) or forbids again (`false`) an expert shrink while a request is open (ADR 0056 G4, S19-R159): the
+    /// in-request guard opens it around its own call, at a pass boundary, after waiting for the device. Grows and swap
+    /// passes stay between requests (ADR 0021 D7).
+    pub fn allow_resize_in_request(&self, on: bool) {
+        self.resize_in_request
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::allow_resize_in_request`] is on.
+    pub(crate) fn resize_in_request_allowed(&self) -> bool {
+        self.resize_in_request
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether a request is open on this handle ([`Self::begin_request`]).

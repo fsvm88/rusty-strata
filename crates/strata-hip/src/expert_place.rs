@@ -1083,7 +1083,8 @@ fn resize_setup<'a>(
     mats: Vec<(usize, [&'a mut Mat; 3])>,
     what: &str,
 ) -> Result<(usize, Vec<u64>, LayerMats<'a>), HipError> {
-    if hip.in_request() {
+    // ADR 0056 G4 (S19-R159): the in-request guard's shrink is the one exception, at a pass boundary
+    if hip.in_request() && !(what == "shrink" && hip.resize_in_request_allowed()) {
         return Err(HipError::RequestOpen(format!(
             "an expert {what} runs between requests (ADR 0021 D7, D10)"
         )));

@@ -1,4 +1,4 @@
-# ADR 0056: a reserve-governed, elastic device expert cache (G1-G3 built, on by default; G4 not built; G5 partly measured)
+# ADR 0056: a reserve-governed, elastic device expert cache (G1-G4 built, on by default; G5 partly measured)
 
 Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"); G2 built (see "G2 built"); G3-G5 not built. Builds on ADR 0021 stage 5 (in-place
 resize, `expert_shrink_pass` / `expert_grow_pass`, `POST /v1/vram {reserve_mib}`) and S19-R071 (`device.vram_reserve_mib`, applied at
@@ -208,3 +208,35 @@ the ceiling.
     78.7 / 79.6 / 76.6 tok/s (79.4 / 80.1 / 77.3 on a fresh load the same afternoon).
 - Not measured yet (G5): pressure during a request (that is G4's case; G3 waits for the request to end), a desktop that
   grows faster than one step per tick, the like-for-like at the default reserve.
+
+## G4 design (before the code)
+- A shrink is refused while a request is open (`resize_setup`, ADR 0021 D7). Its body syncs the device, detaches
+  segments, republishes the tables and syncs again, so at a pass boundary (the previous pass finished: the guard syncs
+  first) it is safe: the next pass reads the new tables. G4 adds one sanctioned exception, shrink only, opened by the
+  guard around its own call.
+- "Deferred eviction" (Decision 4) becomes: the check runs at the start of a pass, after the previous one completed; the
+  victims are freed before the new pass launches. No kernel ever runs on freed segments, and no pass is split.
+- The check is gated to once per 250 ms (the free query is `hipGetDeviceProperties` + `hipMemGetInfo` + a sysfs read):
+  at ~80 tok/s about one check per 20 tokens.
+- The R152 restage is skipped on this path (it reads the GGUF from disk); the demoted experts miss once and stage.
+- Spec S19-R159.
+
+## G4 built
+- Built as designed (S19-R159). Two details from the test: a guard check that finds nothing left to free (every expert
+  already off the card) does nothing and logs nothing; the G3 tick likewise counts and logs only a resize that moved bytes.
+- Test `the_in_request_guard_shrinks_at_a_pass_boundary_and_the_text_holds` (synthetic qwen3moe, reserve raised above the
+  card between requests, guard interval 0): every expert demoted at the request's first pass, the text equal to the
+  resident engine's, and the next request unaffected.
+- **Measured** (`cfgP7`, the three 8k requests, the pressure tool taking 512 MiB every 2 s up to 4 GiB from 6 s after the
+  first request began, held 10 s, released; free from sysfs every 0.25 s; one run):
+  - Four emergency shrinks of 428-522 MiB, 0-39 ms each (sync included; no restage), the cache 7,167 -> 5,284 MiB: one
+    in the first request and three in the second (the log's per-request summaries).
+  - Lowest free 621 MiB; 12 samples of 200 under the reserve (~3 s in all over four steps: the 250 ms gate plus the
+    sampling).
+  - The text hashes were the fresh load's on all three requests (`5493d633b129`, `94219ba94c87`, `69667ed50083`); with
+    the CPU pool on, the bits could change with the placement (Decision 4); this run they did not.
+  - Decode 79.2 / 67.1 / 51.5 tok/s: the cache was 26% smaller and the demoted experts staged on first use (no restage on
+    this path). The cost of keeping the reserve while another program takes 4 GiB, not a regression of the steady state.
+- Still open (G5): the like-for-like at the default reserve with the governor and guard on; a desktop growing faster
+  than one step per tick or check; whether the guard's 250 ms and the tick's 2 s should be tighter (each dip lasted at
+  most one interval in these runs).

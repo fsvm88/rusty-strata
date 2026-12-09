@@ -1195,3 +1195,33 @@ fn governor_ticks_shrink_below_the_reserve_and_grow_back_within_the_ceiling() {
     );
     assert_eq!(gen_stats(&engine, &req).0, want);
 }
+
+// covers S19-R159
+/// The in-request guard (ADR 0056 G4): with the reserve raised above the card while the engine is idle, the next request
+/// demotes the experts at its first pass, mid-request, and finishes with the resident engine's text; a request without
+/// a shortfall shrinks nothing.
+#[test]
+fn the_in_request_guard_shrinks_at_a_pass_boundary_and_the_text_holds() {
+    use strata_server::vram_governor::Policy;
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = model_file(dir.path(), 91);
+    let engine = governed(&path, false);
+    let resident = HipEngine::open(&path, "hip", 64).expect("resident");
+    let req = request_default(vec![5, 17, 3, 90, 41, 8, 8, 30], 8);
+    let (want, _) = gen_stats(&resident, &req);
+    engine.set_guard_every(std::time::Duration::ZERO);
+    assert_eq!(gen_stats(&engine, &req).0, want);
+    assert_eq!(engine.emergency_shrinks(), 0, "no shortfall, no shrink");
+    assert!(resident_experts(&engine) > 0, "premise");
+    engine.set_governor(Policy::default(), 1 << 50);
+    let (got, _) = gen_stats(&engine, &req);
+    assert_eq!(got, want, "the text holds across the mid-request shrink");
+    assert!(engine.emergency_shrinks() >= 1);
+    assert_eq!(resident_experts(&engine), 0, "every expert demoted");
+    // the next request runs on the shrunk placement without failing
+    assert_eq!(gen_stats(&engine, &req).0, want);
+}
