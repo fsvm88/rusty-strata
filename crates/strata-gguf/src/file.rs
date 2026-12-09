@@ -244,15 +244,17 @@ impl Backing {
 /// Page-cache advice for a tensor range (S01-R006 page hints; S04's PLE table).
 ///
 /// The advice is advisory: the bytes are always correct, and a non-mapped [`GgufFile`] (an in-memory test set) treats
-/// every advice as a no-op. `DontNeed` drops clean file-backed pages, so the next access reads them from storage again;
-/// the caller must not hold a slice across it (the engine drops after copying the row).
+/// every advice as a no-op. `DontNeed` unmaps the range from this process (`MADV_DONTNEED`): the pages leave its resident
+/// set, but on a file mapping the page cache keeps them (they become reclaimable), so the next access is often a page-cache
+/// hit, not a storage read (measured on the PLE table, S19-R166). Each call is a TLB shootdown on the cores running the
+/// process. The caller must not hold a slice across it (the engine drops after copying).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TensorAdvice {
     /// Expect random access: disable readahead.
     Random,
     /// Read the pages ahead.
     WillNeed,
-    /// Drop the pages from the page cache.
+    /// Unmap the pages from this process (the page cache may keep them; see above).
     DontNeed,
 }
 
@@ -756,31 +758,9 @@ impl GgufFile {
             }
         };
         match &self.backing {
-            Backing::Map(map, _file) => {
+            Backing::Map(map, _) => {
                 let result = match advice {
-                    TensorAdvice::Random => {
-                        // the positioned reads of `read_tensor_range` go through the descriptor, not the mapping: without
-                        // the hint there a missed row reads ahead (S19-R166). Linux keeps it per open file, not per range.
-                        #[cfg(target_os = "linux")]
-                        {
-                            use std::os::fd::AsRawFd as _;
-                            // SAFETY: an advisory call on a descriptor `_file` owns; no memory is passed.
-                            let rc = unsafe {
-                                libc::posix_fadvise(
-                                    _file.as_raw_fd(),
-                                    0,
-                                    0,
-                                    libc::POSIX_FADV_RANDOM,
-                                )
-                            };
-                            if rc != 0 {
-                                return Err(GgufError::Advise {
-                                    source: std::io::Error::from_raw_os_error(rc),
-                                });
-                            }
-                        }
-                        map.advise_range(memmap2::Advice::Random, start, len)
-                    }
+                    TensorAdvice::Random => map.advise_range(memmap2::Advice::Random, start, len),
                     TensorAdvice::WillNeed => {
                         map.advise_range(memmap2::Advice::WillNeed, start, len)
                     }

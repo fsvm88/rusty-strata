@@ -1146,7 +1146,9 @@ needs ~40 GB of host RAM and the 84 GB IQ3_S is tight even with the PLE table st
 as the pinned home; the pointer table initially points every non-resident expert at it. On a routed miss
 `HostExpertCache::ensure` copies the expert's `per_expert` bytes from the mapping into a pinned host slot,
 `GgufSet::drop_tensor_range` drops the just-read pages (so the page cache does not become an unbounded
-second cache), and the whole table is re-uploaded to the device. Slots are allocated in 8-slot chunks only
+second cache), and the whole table is re-uploaded to the device. (Correction, S19-R166: on a file mapping that
+drop only unmaps the range from the process; the page cache keeps the pages as reclaimable cache, measured on the PLE
+table. The expert reads were not re-measured; R162 made the swap pass stage demoted experts from the device instead.) Slots are allocated in 8-slot chunks only
 when the free list is empty; eviction is LRU over the slots, and an evicted expert's table entry returns to
 the dummy. Because the device-resident experts keep their device addresses, the same table mixes VRAM, the
 pinned LRU and the dummy.

@@ -203,10 +203,11 @@ impl GgufSet {
         self.shards[s].advise_tensor(&self.shards[s].tensors()[t], advice)
     }
 
-    /// Drops `len` bytes at `offset` (relative to the tensor's data) of tensor `name` from the page cache.
+    /// Unmaps `len` bytes at `offset` (relative to the tensor's data) of tensor `name` from this process
+    /// ([`TensorAdvice::DontNeed`]): they leave the resident set; the page cache may keep them, so a later access is often
+    /// a page-cache hit rather than a storage read (S19-R166).
     ///
-    /// The caller must have copied whatever it needs: a later access re-reads the bytes from storage. A non-mapped set
-    /// is a no-op.
+    /// The caller must have copied whatever it needs. A non-mapped set is a no-op.
     ///
     /// # Errors
     /// [`GgufError::NoSuchTensor`], [`GgufError::DataOutOfRange`] for a range outside the tensor, or

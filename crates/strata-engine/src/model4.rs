@@ -423,7 +423,8 @@ struct PleTable<'a> {
     name: &'static str,
     row_bytes: usize,
     row_dim: usize,
-    /// `true` when the pages are dropped after each read (the explicit SSD path).
+    /// `true` for the streamed table: rows are positioned reads (`pread`), off this process's resident set; the pages stay
+    /// in the shared, reclaimable page cache (S19-R166; before it, read through the mapping and unmapped after each row).
     stream: bool,
     /// A bounded direct-mapped cache of dequantised rows, when enabled.
     cache: Option<Mutex<RowCache>>,
@@ -1820,12 +1821,11 @@ impl<'a> Qwen4Exp<'a> {
         }
         let mut emb = vec![0f32; rows.len() * p.row_dim];
         if table.stream {
-            // A streamed row is a read from storage (its pages are dropped after each read, readahead off): one after
-            // another the token's rows cost one storage latency each, with a one-token decode's device idle behind them
-            // (Q1 in `ai-docs/research/qwen4exp-ssd-queue.md`; measured in `qwen4-35b-a3b.md`). Issued
-            // together they cost about one. Each row lands in its own head's slice: the same bytes.
-            // S19-R166: the rows in memory first, inline (a decode token's cached rows took ~28 us inline against ~65 us
-            // through the pool); only the rest go to the pool.
+            // A streamed row not in the page cache is a storage read: one after another the token's rows would cost one
+            // storage latency each, with a one-token decode's device idle behind them (Q1 in
+            // `ai-docs/research/qwen4exp-ssd-queue.md`), so those go to the pool together (they cost about one). S19-R166:
+            // the rows in memory are read first, inline (~1.3 us each: a decode token's cached rows took ~28 us inline
+            // against ~65 us through the pool). Each row lands in its own head's slice: the same bytes.
             use rayon::prelude::*;
             let pending: Vec<bool> = emb
                 .chunks_mut(p.row_dim)

@@ -105,6 +105,12 @@ state (Q4b); IQ1_M ran with the Swift profile (Q7). The 9 GB expert cache helps 
   process serving the same pack (the upstream `strata.service` here) can lose its PLE pages and re-read them. Keep the
   streamer off while that service is loaded, or measure the interaction; the runs had the upstream service
   unloaded.
+- **Correction (S19-R166):** `MADV_DONTNEED` on a file mapping only unmaps the range from this process; the
+  page cache keeps the pages (reclaimable), so neither the load-time drop nor the per-row drop evicted anything, and the
+  streamed rows were page-cache hits (~2.7 us a row measured on the Qwen4 decode, 96-byte rows), not storage reads. The
+  per-row drop cost ~8 us in TLB shootdowns. The rows are now positioned reads (`pread`, cached ones via
+  `preadv2(RWF_NOWAIT)` inline), never mapped, with no per-row drop; the memory profile (off the process RSS, in the
+  reclaimable page cache) is the same. The caveat above about the shared service therefore does not apply.
 
 ### Q2: measured
 
