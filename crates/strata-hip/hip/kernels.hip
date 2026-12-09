@@ -10074,25 +10074,6 @@ __device__ __forceinline__ int qsa_sel_scan(int v, int* wsum, int& total) {
     return excl;
 }
 
-// Adds one count for `digit` to `h` when `act`: when every active lane of the wave has the same digit (the common case in
-// the high key bytes) one lane adds the wave's count, otherwise each lane adds its own.
-__device__ __forceinline__ void qsa_sel_count(unsigned* h, bool act, unsigned digit) {
-    const unsigned long long live = __ballot(act);
-    if (live == 0) {
-        return;
-    }
-    const int first = __ffsll((long long)live) - 1;
-    const unsigned lead = __shfl(digit, first, warpSize);
-    const unsigned long long same = __ballot(act && digit == lead);
-    if (same == live) {
-        if (int(threadIdx.x) % warpSize == first) {
-            atomicAdd(&h[lead], unsigned(__popcll(live)));
-        }
-    } else if (act) {
-        atomicAdd(&h[digit], 1u);
-    }
-}
-
 __device__ void qsa_select_one(const float* scores, int n_blocks, int ratio, int whole, int rest, int rem, int budget,
                                int* cells) {
     // QSA_SEL_HISTS 256-bin histograms, waves spread over them: the high key bytes (sign, exponent) are nearly the same
@@ -10122,10 +10103,11 @@ __device__ void qsa_select_one(const float* scores, int n_blocks, int ratio, int
             }
             #pragma unroll
             for (int u = 0; u < 8; ++u) {
-                qsa_sel_count(my_hist, (keys[u] & mask) == prefix, (keys[u] >> shift) & 255u);
+                if ((keys[u] & mask) == prefix) {
+                    atomicAdd(&my_hist[(keys[u] >> shift) & 255u], 1u);
+                }
             }
         }
-        // the tail: the loop bound is per thread, so the wave can diverge here; count per lane
         for (; b < n_blocks; b += QSA_SEL_THREADS) {
             const unsigned key = qsa_sel_key(scores[b]);
             if ((key & mask) == prefix) {
