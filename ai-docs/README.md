@@ -121,7 +121,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 ## Research (`research/`)
 
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
-- [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list, worked through (S19-R168, S05-R013/R014; launch gaps closed as measured earlier)
+- [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list, worked through (S19-R168..R171, S05-R013/R014; launch gaps re-traced, QSA multi-workgroup rejected)
 - [hip-expert-placement-sites.md](research/hip-expert-placement-sites.md): where the HIP engine places per-expert weights (inputs to ADR 0021)
 - [qwen4exp-fast-hip.md](research/qwen4exp-fast-hip.md): the fast-mode pass on the Swift IQ2_XS pack (BF16/F16 fast matvecs, host expert reads, the 7.9 -> 23.9 tok/s measurements, the profile, and the remaining levers)
 - [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md): the SSD/quant queue, **complete (Q1-Q9)**, with the results and a "Supported configurations" section: the PLE SSD streamer, the 84 GB IQ3_S fit, the host LRU cold-expert tier (plus its prefetch/shrink follow-up), the table-aware grouped expert verify, the UD-Q4_K_XL 111.3 GB stress test (test only, not a supported configuration), the UD-IQ1_M A/B and the small agentic quality gate**:** cold-start decomposition (pinned chunk allocation 20-31 s of a 74-83 s first TTFT) and the pre-pin experiments that did not pay (section at the end).
@@ -168,6 +168,12 @@ Outside `ai-docs/` but part of the evidence chain:
   every reply hash equal; top-K decode +3.4% greedy / +3.2% sampled; R168 TTFT -4%, decode +1.3%. Freshbench rerun
   (governor on): 69.5 / 69.2 / 67.4 / 61.5 / 55.5 tok/s at 8k..256k, qc pass, fresh 7/7, fresh2 22/25 then 25/25
   (clock-seeded sampling; ADR 0056 "G5 rerun"). One run per point.
+  Later (S19-R169..R171): the decode FFN's stream sum and triple quantiser are one launch (+1.2% decode);
+  a host-cache miss reads the expert with `pread` (staging 4x faster; +2-3% decode and -22% first-request TTFT when the
+  cache misses); and a correctness bug is fixed: a miss could evict an expert of the running layer (zeros on the device,
+  a failed request through the CPU pool), seen only with a host cache smaller than a layer's working set. The cache now
+  grows past its soft cap for that working set. Rejected with numbers: the shared-expert down fusion (-1.7%) and the
+  multi-workgroup QSA selection (<= 0.4% at 64k by estimate).
 - **VRAM reserve governor (ADR 0056, S19-R149..R159):**
   - What it does: the HIP expert cache is sized from the VRAM kept free for other programs (`device.vram_reserve_mib`,
     default raised 700 -> 1,024 MiB) instead of a fixed size. After each load the cache is resized in place to that

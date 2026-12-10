@@ -4,6 +4,10 @@
 - User: "Queue all still open tasks, and investigate whether any of them makes sense. If so, implement them".
 - Queue: (A) launch gaps: find fusible adjacent launches in a decode trace; (B) host expert LRU copy: `pread` into the pinned slot vs mmap copy + `MADV_DONTNEED` (microbench first); (C) multi-workgroup QSA decode selection (value grows with context; check the share in a trace first).
 - Scratchpad was wiped by the reboot; harness scripts are in `ai-docs/research/qwen4-parity-harness/`.
+- (A) done: R169 kept `0397295b` (decode +1.2%); shared-expert down fusion built and rejected (A/B -1.7%, reverted); other fusions rejected by estimate. PLE gap was a cold page cache.
+- (B) done `e0e45e47`: R170 pread (staging 4x faster, TTFT -22% on the first request, decode +2-3% under misses) and R171, a real bug: a miss evicted the running layer's own expert (zeros on the device, "not staged" failure in the CPU pool). Fixed; forced growth past the soft cap.
+- (C) rejected by arithmetic (<=0.4% at 64k, a loss at 8k); recorded in the profile note.
+- Closed: docs (profile note, README, S19 spec), `scripts/ci.sh` exit 0 at `e0e45e47` (378 s). Not deployed; nothing pushed.
 
 ## real-model checks, freshbench rerun, docs (closing; the user asked for a shutdown after)
 - A/B (governor off, 7,168 MiB, `abh2.sh`): every hash equal. Top-K greedy 79.5 -> 82.2, sampled 80.4 -> 83.0 tok/s; R168 TTFT 4.42 -> 4.25 s, decode 80.2 -> 81.3. Logs `$S/prof/ab_*.log`.
