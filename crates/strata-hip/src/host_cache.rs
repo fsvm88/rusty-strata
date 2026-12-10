@@ -139,6 +139,16 @@ impl HostExpertPolicy {
         self.soft.min(available.saturating_sub(self.reserve))
     }
 
+    /// Grants `bytes` past every ceiling (S19-R171): a miss whose layer already holds every live slot must still be
+    /// staged, or the device reads the dummy slot's zeros. The shrink path gives the bytes back once memory is tight.
+    pub(crate) fn force(&mut self, bytes: u64) -> u64 {
+        if !self.enabled {
+            return 0;
+        }
+        self.granted = self.granted.saturating_add(bytes);
+        bytes
+    }
+
     /// Returns `bytes` to the budget after the cache drops chunks, so growth can use the space again.
     pub(crate) fn release(&mut self, bytes: u64) {
         self.granted = self.granted.saturating_sub(bytes);
@@ -256,6 +266,8 @@ impl HostExpertCache {
         keep: &[usize],
     ) -> Result<(), HipError> {
         self.relieve(hip, host, keep)?;
+        // a miss below evicts neither the running layer's experts nor one this call stages (S19-R171)
+        let guard: Vec<usize> = keep.iter().chain(ids).copied().collect();
         for &id in ids {
             let Some(&(_, on_host)) = host.get(id) else {
                 return Err(HipError::Invalid(format!("expert {id} outside its table")));
@@ -269,15 +281,20 @@ impl HostExpertCache {
                 continue;
             }
             hip.note_host_expert(false);
-            let slot = self.take_slot(hip, host)?;
+            let slot = self.take_slot(hip, host, &guard)?;
             let t0 = std::time::Instant::now();
-            self.copy(id, slot)?;
+            if let Err(e) = self.copy(id, slot) {
+                self.free.push(slot);
+                return Err(e);
+            }
             hip.note_host_copy(
                 u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 self.per_expert as u64,
             );
             self.slot_of[id] = Some(slot);
             self.slot_expert[slot] = Some(id);
+            // the newest entry of the LRU: a slot staged now is the most recently used, not its last occupant's age
+            self.touch(slot);
             host[id] = (self.slot_addr[slot], true);
             self.dirty = true;
         }
@@ -328,7 +345,12 @@ impl HostExpertCache {
         self.lru.extend(live);
     }
 
-    fn take_slot(&mut self, hip: &Hip, host: &mut [(usize, bool)]) -> Result<usize, HipError> {
+    fn take_slot(
+        &mut self,
+        hip: &Hip,
+        host: &mut [(usize, bool)],
+        keep: &[usize],
+    ) -> Result<usize, HipError> {
         while let Some(slot) = self.free.pop() {
             if self.slot_addr[slot] != 0 {
                 return Ok(slot);
@@ -339,22 +361,31 @@ impl HostExpertCache {
         {
             return Ok(slot);
         }
-        while let Some(slot) = self.lru.pop_front() {
-            if self.slot_addr[slot] == 0 {
-                continue;
-            }
-            if let Some(old) = self.slot_expert[slot].take() {
-                self.slot_of[old] = None;
-                host[old] = (self.dummy, true);
-                return Ok(slot);
+        // S19-R171: never an expert of `keep` (the running layer's set): evicting one pointed its table entry at the dummy
+        // slot, so a device kernel read zeros for it and the CPU pool failed the request ("expert is not staged")
+        let mut kept = vec![false; self.slot_of.len()];
+        for &e in keep {
+            if let Some(k) = kept.get_mut(e) {
+                *k = true;
             }
         }
-        // The queue can be shorter than the live slots after a rebuild; fall back to a scan.
-        if let Some(slot) = self.slot_expert.iter().position(Option::is_some) {
-            if let Some(old) = self.slot_expert[slot].take() {
-                self.slot_of[old] = None;
-                host[old] = (self.dummy, true);
-            }
+        if let Some(slot) = pick_victim(
+            &mut self.lru,
+            &self.slot_addr,
+            &self.slot_expert,
+            &self.last,
+            &kept,
+        ) && let Some(old) = self.slot_expert[slot].take()
+        {
+            self.slot_of[old] = None;
+            host[old] = (self.dummy, true);
+            return Ok(slot);
+        }
+        // every live slot holds an expert the layer reads: grow past the policy rather than serve zeros
+        if !keep.is_empty()
+            && self.grow_with(hip, keep.len().min(CHUNK_SLOTS), true)?
+            && let Some(slot) = self.free.pop()
+        {
             return Ok(slot);
         }
         Err(HipError::Unsupported(
@@ -383,7 +414,7 @@ impl HostExpertCache {
         }
         // hide `avoid` from the eviction scan for this one take; its LRU entry, if popped meanwhile, is re-added
         let hidden = avoid.and_then(|a| self.slot_expert.get_mut(a).and_then(Option::take));
-        let taken = self.take_slot(hip, host);
+        let taken = self.take_slot(hip, host, &[]);
         if let (Some(a), Some(e)) = (avoid, hidden) {
             self.slot_expert[a] = Some(e);
             self.touch(a);
@@ -507,8 +538,17 @@ impl HostExpertCache {
     /// Adds one pinned chunk of up to `max_slots` slots, as far as the policy grants. `false` when it grants less than
     /// one slot.
     fn grow_by(&mut self, hip: &Hip, max_slots: usize) -> Result<bool, HipError> {
+        self.grow_with(hip, max_slots, false)
+    }
+
+    /// [`Self::grow_by`], or with `force` the whole chunk granted past the policy's ceilings (S19-R171).
+    fn grow_with(&mut self, hip: &Hip, max_slots: usize, force: bool) -> Result<bool, HipError> {
         let want = (max_slots.max(1) * self.stride) as u64;
-        let granted = hip.host_expert_cache_grant(want);
+        let granted = if force {
+            hip.host_expert_cache_force(want)
+        } else {
+            hip.host_expert_cache_grant(want)
+        };
         if granted < self.stride as u64 {
             return Ok(false);
         }
@@ -677,35 +717,75 @@ impl HostExpertCache {
         let offset = id
             .checked_mul(per)
             .ok_or_else(|| HipError::Invalid("expert offset overflows".into()))?;
-        let src = {
-            let data = set
-                .tensor_data(&self.name)
-                .map_err(|e| HipError::Invalid(format!("{}: {e}", self.name)))?;
-            let end = offset
-                .checked_add(per)
-                .ok_or_else(|| HipError::Invalid("expert range overflows".into()))?;
-            if end > data.len() {
-                return Err(HipError::Invalid(format!(
-                    "{}: expert {id} outside {} bytes",
-                    self.name,
-                    data.len()
-                )));
-            }
-            // SAFETY: `end <= data.len()` is checked above, so the offset is inside the mapping.
-            unsafe { data.as_ptr().add(offset) }
-        };
-        // SAFETY: the source range is checked against the tensor and the destination is one reserved slot.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src, self.slot_addr[slot] as *mut u8, per);
+        let end = offset
+            .checked_add(per)
+            .ok_or_else(|| HipError::Invalid("expert range overflows".into()))?;
+        let len = set
+            .tensor_data(&self.name)
+            .map_err(|e| HipError::Invalid(format!("{}: {e}", self.name)))?
+            .len();
+        if end > len {
+            return Err(HipError::Invalid(format!(
+                "{}: expert {id} outside {len} bytes",
+                self.name
+            )));
         }
-        // The cold store is the file itself. This unmaps the just-read pages from this process (`MADV_DONTNEED` on
-        // a file mapping): they leave the process's resident set, but the kernel's page cache keeps them as
-        // reclaimable memory (they are not evicted; S19-R166 measured the same call on the PLE rows). Open: read with
-        // `pread` instead (no page-table entries, no TLB shootdown), or evict with `POSIX_FADV_DONTNEED`; both
-        // unmeasured on this path.
+        // SAFETY: `slot` is one reserved slot of `per` bytes of pinned host memory this cache owns; nothing else writes it
+        // during the copy (the same contract as the mapped copy below).
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.slot_addr[slot] as *mut u8, per) };
+        // A positioned read of the cold store (the GGUF file): the pages never enter this process's page tables, so there
+        // is nothing to unmap afterwards. Against a copy through the mapping plus `MADV_DONTNEED` (a fault per page and a
+        // TLB shootdown) it measured ~105 against ~215 us for a 2.3 MB expert already in the page cache.
+        if set
+            .read_tensor_range(&self.name, offset as u64, dst)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // the read failed: the bytes come through the mapping, whose pages are then unmapped from this process
+        // (`MADV_DONTNEED` on a file mapping: they leave the resident set, the kernel's page cache keeps them)
+        let data = set
+            .tensor_data(&self.name)
+            .map_err(|e| HipError::Invalid(format!("{}: {e}", self.name)))?;
+        dst.copy_from_slice(&data[offset..end]);
         let _ = set.drop_tensor_range(&self.name, offset as u64, per as u64);
         Ok(())
     }
+}
+
+/// The slot a miss evicts (S19-R171): the least recently used live slot whose expert is not kept (`keep[expert]`). `lru` is the queue of
+/// touched slots, oldest first; it can hold stale entries (a slot touched again, freed or refilled since), which are popped
+/// and dropped, and entries of kept experts, which are put back at the front in order so they keep their place. When the
+/// queue runs out, a scan picks the live slot with the oldest touch outside `keep`. `None`: every live slot is kept.
+fn pick_victim(
+    lru: &mut VecDeque<usize>,
+    slot_addr: &[usize],
+    slot_expert: &[Option<usize>],
+    last: &[u64],
+    keep: &[bool],
+) -> Option<usize> {
+    let kept = |slot: usize| slot_expert[slot].is_some_and(|e| keep.get(e) == Some(&true));
+    let mut held = Vec::new();
+    let mut found = None;
+    while let Some(slot) = lru.pop_front() {
+        if slot_addr.get(slot).is_none_or(|&a| a == 0) || slot_expert[slot].is_none() {
+            continue;
+        }
+        if kept(slot) {
+            held.push(slot);
+            continue;
+        }
+        found = Some(slot);
+        break;
+    }
+    for &slot in held.iter().rev() {
+        lru.push_front(slot);
+    }
+    found.or_else(|| {
+        (0..slot_expert.len())
+            .filter(|&s| slot_addr[s] != 0 && slot_expert[s].is_some() && !kept(s))
+            .min_by_key(|&s| last[s])
+    })
 }
 
 /// Picks the chunks to drop so `need` bytes are freed: newest first, skipping any chunk that still holds an expert in
@@ -892,6 +972,43 @@ mod tests {
         ];
         let slots = std::array::from_fn(Some);
         (plan, slots)
+    }
+
+    // covers S19-R171
+    #[test]
+    fn a_miss_never_evicts_an_expert_the_layer_keeps() {
+        use std::collections::VecDeque;
+        // slots 0..4 hold experts 10..14; slot 4 is not allocated
+        let addr = [1usize, 1, 1, 1, 0];
+        let expert = [Some(10usize), Some(11), Some(12), Some(13), None];
+        let last = [5u64, 1, 9, 3, 0];
+        // the queue has a stale duplicate of slot 0 at the front (touched twice), the dead slot 4, then the rest
+        let mut lru: VecDeque<usize> = [0, 4, 1, 0, 3, 2].into_iter().collect();
+        // experts 10 and 11 are the running layer's: slot 0 and 1 must survive
+        let mask = |ids: &[usize]| {
+            let mut m = vec![false; 16];
+            for &i in ids {
+                m[i] = true;
+            }
+            m
+        };
+        let v = super::pick_victim(&mut lru, &addr, &expert, &last, &mask(&[10, 11]));
+        assert_eq!(v, Some(3), "the least recent slot outside the keep set");
+        // the kept entries are back at the front, in order, so they keep their place
+        assert_eq!(lru.iter().copied().collect::<Vec<_>>(), [0, 1, 0, 2]);
+        // an empty queue falls back to a scan for the least recent slot outside the keep set
+        let mut empty = VecDeque::new();
+        assert_eq!(
+            super::pick_victim(&mut empty, &addr, &expert, &last, &mask(&[13])),
+            Some(1)
+        );
+        // nothing outside the keep set: no victim
+        let mut q: VecDeque<usize> = [0, 1].into_iter().collect();
+        assert_eq!(
+            super::pick_victim(&mut q, &addr, &expert, &last, &mask(&[10, 11, 12, 13])),
+            None
+        );
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), [0, 1]);
     }
 
     #[test]

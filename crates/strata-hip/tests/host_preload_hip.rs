@@ -177,17 +177,19 @@ fn a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits() {
     let need = granted0 / 4;
     m.hip()
         .set_host_mem_available_bytes(Some(reserve.saturating_sub(need)));
-    let mut first = Vec::new();
+    // every pass, not just the first: once the cache has shrunk below a layer's set, a miss must not evict an expert the
+    // layer reads (S19-R171: that pointed its table entry at the dummy's zeros)
+    let mut passes = Vec::new();
     // 64 lookups pass between two memory checks of one cache: sixteen short passes reach it
-    for pass in 0..16 {
+    for _ in 0..16 {
         m.reset().expect("reset");
         m.prefill(&TOKENS[..PREFILL]).expect("prefill");
-        for &t in &TOKENS[PREFILL..] {
-            let l = m.forward(t).expect("forward");
-            if pass == 0 {
-                first.push(l);
-            }
-        }
+        passes.push(
+            TOKENS[PREFILL..]
+                .iter()
+                .map(|&t| m.forward(t).expect("forward"))
+                .collect::<Vec<_>>(),
+        );
     }
     let (_, _, granted1, _) = m.hip().host_expert_cache_stats();
     eprintln!("preload {granted0} B, pressure {need} B, after {granted1} B");
@@ -196,16 +198,18 @@ fn a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits() {
         "under {need} B of pressure the cache gave back {} B of {granted0} B",
         granted0 - granted1
     );
-    for (i, (x, y)) in first.iter().zip(&base.steps).enumerate() {
-        let bad = x
-            .iter()
-            .zip(y)
-            .filter(|(p, q)| p.to_bits() != q.to_bits())
-            .count();
-        assert_eq!(
-            bad, 0,
-            "step {i} has {bad} logits that differ under pressure"
-        );
+    for (pass, steps) in passes.iter().enumerate() {
+        for (i, (x, y)) in steps.iter().zip(&base.steps).enumerate() {
+            let bad = x
+                .iter()
+                .zip(y)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            assert_eq!(
+                bad, 0,
+                "pass {pass} step {i} has {bad} logits that differ under pressure"
+            );
+        }
     }
 }
 
