@@ -698,8 +698,11 @@ impl HostExpertCache {
         unsafe {
             std::ptr::copy_nonoverlapping(src, self.slot_addr[slot] as *mut u8, per);
         }
-        // The cold store is the file itself. Drop the just-read pages so the page cache does not become the
-        // unbounded host cache this tier replaces.
+        // The cold store is the file itself. This unmaps the just-read pages from this process (`MADV_DONTNEED` on
+        // a file mapping): they leave the process's resident set, but the kernel's page cache keeps them as
+        // reclaimable memory (they are not evicted; S19-R166 measured the same call on the PLE rows). Open: read with
+        // `pread` instead (no page-table entries, no TLB shootdown), or evict with `POSIX_FADV_DONTNEED`; both
+        // unmeasured on this path.
         let _ = set.drop_tensor_range(&self.name, offset as u64, per as u64);
         Ok(())
     }

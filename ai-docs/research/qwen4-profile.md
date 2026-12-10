@@ -82,3 +82,8 @@ prologue).
   8,000 calls of `small_k_rows_tests::probe_fused_hc_up_time`: R = 2: 13.0 us, **4 (built): 9.84 us**, 8: 9.60 us,
   16: 12.24 us. The best gains ~0.24 us a call (~0.15% of a token), below what the end-to-end harness resolves: not
   changed. What is left is the launch and the per-block silu/quantiser prologue, not bandwidth.
+- **Host expert LRU copy** (`host_cache.rs` `copy`): it reads the expert through the mapping and then calls
+  `drop_tensor_range`, whose comment claimed the page cache was kept from growing. On a file mapping that call only
+  unmaps the pages (the page cache keeps them, reclaimable), as S19-R166 found for the PLE rows; the comment is
+  corrected. A `pread` into the pinned slot (no page-table entries, no shootdown) or a real eviction
+  (`POSIX_FADV_DONTNEED`) would change the cold-miss behaviour and needs a run on the LRU pack: not done.
