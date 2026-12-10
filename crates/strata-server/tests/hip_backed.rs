@@ -1008,3 +1008,75 @@ fn lazy_load_starts_the_hip_engine_unloaded_and_the_first_request_loads_it() {
     assert!(engine.unload());
     assert!(!engine.is_loaded());
 }
+
+// covers S05-R014
+#[test]
+fn the_device_top_k_gives_the_full_rows_text_through_sessions_and_slots() {
+    if !strata_hip::Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (name, path) = recurrent_files(dir.path())
+        .into_iter()
+        .find(|(n, _)| *n == "qwen4exp")
+        .expect("the qwen4exp fixture");
+    let mk = |off: bool| {
+        HipEngine::open(&path, name, 64)
+            .expect("hip engine")
+            .with_options(HipOptions {
+                no_device_topk: off,
+                ..HipOptions::default()
+            })
+    };
+    for greedy in [true, false] {
+        let req = |ids: Vec<u32>, n: usize| {
+            if greedy {
+                common::generation::request_greedy(ids, n)
+            } else {
+                let mut r = request_default(ids, n);
+                r.sampling.seed = 1234;
+                r
+            }
+        };
+        // the same request sequence on both engines: a reply, a follow-up on the live state, an unrelated request,
+        // the follow-up again (restored from the saved session), then a slot round trip into a fresh engine
+        let script = |engine: &HipEngine, slot: &std::path::Path| {
+            let mut out = Vec::new();
+            let (g1, _) = gen_stats(engine, &req(vec![5, 17, 3, 90], 6));
+            let mut ids = vec![5, 17, 3, 90];
+            ids.extend(&g1);
+            ids.extend([7, 11]);
+            let (g2, s2) = gen_stats(engine, &req(ids.clone(), 6));
+            assert!(
+                s2.cached_tokens >= 4,
+                "greedy {greedy}: cached {}",
+                s2.cached_tokens
+            );
+            let (g3, _) = gen_stats(engine, &req(vec![200, 201, 202], 4));
+            let (g4, s4) = gen_stats(engine, &req(ids.clone(), 6));
+            assert!(
+                s4.cached_tokens >= 4,
+                "greedy {greedy}: restored {}",
+                s4.cached_tokens
+            );
+            engine.slot_save(slot).expect("save");
+            let fresh = mk(true);
+            fresh.slot_restore(slot).expect("restore");
+            let mut more = ids;
+            more.extend(&g4);
+            more.extend([33]);
+            let (g5, s5) = gen_stats(&fresh, &req(more, 5));
+            assert!(s5.cached_tokens > 0);
+            out.extend([g1, g2, g3, g4, g5]);
+            out
+        };
+        let on = script(&mk(false), &dir.path().join(format!("on-{greedy}.slot")));
+        let off = script(&mk(true), &dir.path().join(format!("off-{greedy}.slot")));
+        assert_eq!(
+            on, off,
+            "greedy {greedy}: the device top-K changed the text"
+        );
+        assert!(on.iter().all(|g| !g.is_empty()));
+    }
+}

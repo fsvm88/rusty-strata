@@ -130,6 +130,70 @@ fn the_device_names_the_first_non_finite_value() {
     }
 }
 
+/// End to end, one decode boundary each way, back to back: the old path (the pinned 1 MB row, the chunked finite check,
+/// the host sampler at the GGUF defaults) against the new one (top-K launches, sync, the pinned 168-byte read, the
+/// sampler on the list).
+#[test]
+#[ignore = "timing probe"]
+fn logits_topk_end_to_end_time() {
+    use strata_engine::sampler::{SamplerParams, sample_token, sample_token_top};
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng(5);
+    let n = 248_320usize;
+    let x = row(&mut rng, n, 0);
+    let xb = f32_buffer_of(&hip, &x).expect("row");
+    let staging = hip.buffer_host_uninit(n * 4).expect("staging");
+    let scratch = f32_buffer(&hip, Hip::logits_topk_scratch(n)).expect("scratch");
+    let out = hip.buffer_host_uninit((2 + 2 * 64) * 4).expect("out");
+    for (name, p) in [
+        (
+            "greedy",
+            SamplerParams {
+                temperature: 0.0,
+                ..SamplerParams::default()
+            },
+        ),
+        (
+            "defaults",
+            SamplerParams {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                ..SamplerParams::default()
+            },
+        ),
+    ] {
+        let k = strata_engine::sampler::top_k_for(&p).expect("neutral");
+        for _ in 0..2 {
+            let reps = 300u32;
+            let t = std::time::Instant::now();
+            let mut a = 0u64;
+            for r in 0..reps {
+                let row = hip.download_f32_pinned(&xb, n, &staging).expect("row");
+                assert!(
+                    row.chunks(256)
+                        .all(|c| c.iter().fold(true, |acc, v| acc & v.is_finite()))
+                );
+                a += u64::from(sample_token(&row, &[], &p, u64::from(r)).expect("sample"));
+            }
+            let old = t.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
+            let t = std::time::Instant::now();
+            let mut b = 0u64;
+            for r in 0..reps {
+                let top = hip
+                    .logits_topk_read(&xb, n, k, &scratch, &out)
+                    .expect("top");
+                b += u64::from(
+                    sample_token_top(&top.candidates, n, &p, u64::from(r)).expect("sample"),
+                );
+            }
+            let new = t.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
+            assert_eq!(a, b, "the same picks");
+            println!("{name}: full row {old:.1} us, top-{k} {new:.1} us a token");
+        }
+    }
+}
+
 #[test]
 #[ignore = "timing probe"]
 fn logits_topk_time() {

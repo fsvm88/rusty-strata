@@ -557,6 +557,8 @@ struct Seq {
     /// The last row is still on the device (a `step_top`, S05-R014): `last` is stale until `settle_last`. Every pass
     /// settles it first (the device buffer is reused), and `last()` reads as empty meanwhile, never as an old row.
     last_on_device: bool,
+    /// `step_top` may run (S05-R014): set per request from [`HipOptions::no_device_topk`].
+    device_topk: bool,
     /// An earlier step failed: the sequence state is unknown, the next request starts over.
     failed: bool,
     /// The file's model id, for slot files.
@@ -951,8 +953,11 @@ impl DeviceSeq for Seq {
         token: u32,
         k: usize,
     ) -> Option<Result<crate::device_seq::TopStep, strata_hip::HipError>> {
-        if !matches!(self.model, LoadedModel::Qwen4(_)) {
-            return None;
+        // only Qwen4 has the top-K head tail; a vocabulary past the kernel's row limit keeps the whole row
+        match &self.model {
+            LoadedModel::Qwen4(m)
+                if self.device_topk && m.vocab() <= strata_hip::Hip::LOGITS_TOPK_MAX_N => {}
+            _ => return None,
         }
         // the row a previous `step_top` left on the device is superseded by this step: dropped, not read back (the
         // decode loop reads only the newest one, through `sync_last` at its end); `last` is empty until then
@@ -1297,6 +1302,7 @@ impl Loaded {
                 history: Vec::new(),
                 last: Vec::new(),
                 last_on_device: false,
+                device_topk: false,
                 failed: false,
                 model_id,
                 context,
@@ -1450,6 +1456,9 @@ pub struct HipOptions {
     pub mtp_path: Option<PathBuf>,
     /// The draft head's token subset file (`--mtp-draft-vocab`, S16-R007).
     pub mtp_draft_vocab: Option<PathBuf>,
+    /// Keep the whole logits row on the host for plain decoding instead of the device top-K (S05-R014;
+    /// `STRATA_DEVICE_TOPK=0`). The same tokens either way.
+    pub no_device_topk: bool,
 }
 
 /// The default swaps per layer and adaptive pass (S08-R013). 32 (16 earlier then, 8 before, the wgpu engine's;
@@ -2942,6 +2951,7 @@ impl Engine for HipEngine {
             freed: 0,
             resident: None,
         });
+        seq.device_topk = !self.options.no_device_topk;
         // the HIP sequence counts its own device steps (`Seq::adapt_tokens`)
         let out = run_request(&ctx, seq, req, cancel, on_token, &mut 0);
         vram("end", seq.model.hip());

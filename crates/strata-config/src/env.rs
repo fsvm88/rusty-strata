@@ -369,6 +369,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 starts the CPU expert pool's job after the host has queued the device experts' launches (the previous order). On (default) it starts right after the host picks the CPU's experts, so the pool has the host's enqueue time as a head start on the join. Same job, same inputs, same output bits. ADR 0051.",
     },
     EnvVar {
+        name: "STRATA_DEVICE_TOPK",
+        default: "on",
+        doc: "0 copies the whole logits row back for each plain-decoding token on the HIP `qwen4exp` engine instead of selecting the sampler's top-K candidates on the device (same tokens; S05-R014).",
+    },
+    EnvVar {
         name: "STRATA_QSA_ROWS",
         default: "on",
         doc: "0 keeps the per-token sparse-attention loop for a `qwen4exp` prompt chunk past the indexer's window instead of the row-batched indexer, selection and cell-attention kernels (bit-equal; tests `qsa_rows_device.rs`). ADR 0051 step 3.",

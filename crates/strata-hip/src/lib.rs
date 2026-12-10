@@ -5361,6 +5361,9 @@ impl Hip {
         })
     }
 
+    /// The longest row [`Self::logits_topk`] takes (128 parts of 2,048 values).
+    pub const LOGITS_TOPK_MAX_N: usize = 128 * 2048;
+
     /// The `i32` scratch [`Self::logits_topk`] needs for a row of `n` values.
     #[must_use]
     pub fn logits_topk_scratch(n: usize) -> usize {
@@ -5385,7 +5388,7 @@ impl Hip {
         scratch: &Buffer,
         out: &Buffer,
     ) -> Result<(), HipError> {
-        if k == 0 || k > 64 || n == 0 || n > 128 * 2048 {
+        if k == 0 || k > 64 || n == 0 || n > Self::LOGITS_TOPK_MAX_N {
             return Err(HipError::Invalid(format!("logits top-k: n {n}, k {k}")));
         }
         if x.bytes < n * 4
@@ -5408,10 +5411,13 @@ impl Hip {
     }
 
     /// [`Self::logits_topk`] and its readback (S05-R014): the row's first `k` candidates as (value, id) in the selection
-    /// order, or the row's first non-finite value (id and value; the row is then read whole, once, to name it).
+    /// order, or the row's first non-finite value (id and value; the row is then read whole, once, to name it). `out` is
+    /// pinned host memory: the merge kernel writes it over the bus and the host reads it after the stream syncs (the
+    /// runtime's D2H copy cost 52-88 us for these few hundred bytes, more than the 1 MB pinned row it replaces).
     ///
     /// # Errors
-    /// As [`Self::logits_topk`]; [`HipError::Hip`] on a copy failure.
+    /// As [`Self::logits_topk`]; [`HipError::Invalid`] when `out` is not pinned host memory; [`HipError::Hip`] on a
+    /// copy failure.
     pub fn logits_topk_read(
         &self,
         x: &Buffer,
@@ -5420,8 +5426,16 @@ impl Hip {
         scratch: &Buffer,
         out: &Buffer,
     ) -> Result<LogitsTop, HipError> {
+        if !out.host {
+            return Err(HipError::Invalid(
+                "logits top-k readback: `out` must be pinned host memory".into(),
+            ));
+        }
         self.logits_topk(x, n, k, scratch, out)?;
-        let o = self.download_i32(out, 2 + 2 * k)?;
+        self.sync()?;
+        // SAFETY: the launch above wrote `2 + 2k` i32 into this pinned allocation (`logits_topk` checked its size) and
+        // the stream is synchronised; the allocation is 4-byte aligned.
+        let o = unsafe { std::slice::from_raw_parts(out.ptr.cast::<i32>(), 2 + 2 * k) }.to_vec();
         if o[1] != i32::MAX {
             let index = usize::try_from(o[1]).unwrap_or(0);
             let value = self

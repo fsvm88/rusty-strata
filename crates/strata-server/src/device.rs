@@ -705,6 +705,7 @@ fn hip_attempt(
                 mtp_tuning: req.mtp_tuning,
                 mtp_path: req.mtp_path.map(Path::to_path_buf),
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
+                no_device_topk: std::env::var("STRATA_DEVICE_TOPK").is_ok_and(|v| v.trim() == "0"),
             })
     })
     .map_err(|e| {

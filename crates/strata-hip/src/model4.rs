@@ -198,7 +198,8 @@ struct Work4 {
     logits: Buffer,
     /// Pinned host staging for the logits readback (one token).
     logits_host: Buffer,
-    /// The device top-K of the logits (S05-R014): its part scratch and its `2 + 2 * 64` outputs.
+    /// The device top-K of the logits (S05-R014): its part scratch and its `2 + 2 * 64` outputs (pinned host memory, written
+    /// by the merge kernel).
     topk_scratch: Buffer,
     topk_out: Buffer,
     probs: Buffer,
@@ -277,7 +278,7 @@ impl Work4 {
             logits: f(s.vocab)?,
             logits_host: hip.buffer_host_uninit(s.vocab * 4)?,
             topk_scratch: hip.alloc(Hip::logits_topk_scratch(s.vocab).max(1) * 4)?,
-            topk_out: hip.alloc((2 + 2 * 64) * 4)?,
+            topk_out: hip.buffer_host_uninit((2 + 2 * 64) * 4)?,
             probs: f(s.experts)?,
             ids: hip.alloc(s.used * 4)?,
             wts: hip.alloc(s.used * 4)?,
