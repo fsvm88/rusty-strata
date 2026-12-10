@@ -1359,12 +1359,14 @@ impl Hip {
             .relief(available)
     }
 
-    /// Grants `bytes` to the host cache past its ceilings (see `HostExpertPolicy::force`); 0 when the cache is off.
+    /// Grants `bytes` to the host cache past its ceilings but within the `MemAvailable - reserve` headroom (see
+    /// `HostExpertPolicy::force`); 0 when the cache is off or `MemAvailable` is unknown.
     pub(crate) fn host_expert_cache_force(&self, bytes: u64) -> u64 {
+        let available = self.host_mem_available_bytes().unwrap_or(0);
         self.host_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .force(bytes)
+            .force(bytes, available)
     }
 
     /// Returns `bytes` to the host cache's budget after a shrink, so growth can use the space again (Q5).

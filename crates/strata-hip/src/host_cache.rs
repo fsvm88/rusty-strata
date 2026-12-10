@@ -139,14 +139,17 @@ impl HostExpertPolicy {
         self.soft.min(available.saturating_sub(self.reserve))
     }
 
-    /// Grants `bytes` past every ceiling (S19-R171): a miss whose layer already holds every live slot must still be
-    /// staged, or the device reads the dummy slot's zeros. The shrink path gives the bytes back once memory is tight.
-    pub(crate) fn force(&mut self, bytes: u64) -> u64 {
+    /// Grants `bytes` past the soft and hard ceilings, never past the `MemAvailable - reserve` headroom (S19-R171): a
+    /// miss whose layer already holds every live slot must still be staged, or the device reads the dummy slot's zeros.
+    /// Pinned memory cannot be swapped, so with no headroom this grants nothing and the miss fails the request instead
+    /// of pushing the host towards the OOM killer.
+    pub(crate) fn force(&mut self, bytes: u64, available: u64) -> u64 {
         if !self.enabled {
             return 0;
         }
-        self.granted = self.granted.saturating_add(bytes);
-        bytes
+        let grant = bytes.min(available.saturating_sub(self.reserve));
+        self.granted = self.granted.saturating_add(grant);
+        grant
     }
 
     /// Returns `bytes` to the budget after the cache drops chunks, so growth can use the space again.
@@ -873,6 +876,19 @@ mod tests {
             "a low rate after the warmup uses the hard ceiling"
         );
         assert_eq!(p.grant(100, 100), 15, "and stops at the hard ceiling");
+    }
+
+    // covers S19-R171
+    #[test]
+    fn a_forced_grant_passes_the_ceilings_but_never_the_reserve() {
+        let mut p = HostExpertPolicy::test(40, 75, 30, 80);
+        assert_eq!(p.grant(40, 1000), 40);
+        assert_eq!(p.grant(10, 1000), 0, "at the soft ceiling");
+        assert_eq!(p.force(50, 1000), 50, "past both ceilings with headroom");
+        assert_eq!(p.force(50, 60), 30, "60 available - 30 reserve");
+        assert_eq!(p.force(50, 30), 0, "no headroom: nothing");
+        let mut off = HostExpertPolicy::off();
+        assert_eq!(off.force(50, 1000), 0, "a cache that is off grants nothing");
     }
 
     #[test]

@@ -178,18 +178,22 @@ fn a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits() {
     m.hip()
         .set_host_mem_available_bytes(Some(reserve.saturating_sub(need)));
     // every pass, not just the first: once the cache has shrunk below a layer's set, a miss must not evict an expert the
-    // layer reads (S19-R171: that pointed its table entry at the dummy's zeros)
+    // layer reads (S19-R171: that pointed its table entry at the dummy's zeros). With the pressure held below the reserve
+    // the cache cannot grow back to a layer's set either, so a pass may fail cleanly; it must never give wrong logits.
+    let pass = |m: &mut HipQwen4<'_>| -> Result<Vec<Vec<f32>>, strata_hip::HipError> {
+        m.reset()?;
+        m.prefill(&TOKENS[..PREFILL])?;
+        TOKENS[PREFILL..].iter().map(|&t| m.forward(t)).collect()
+    };
     let mut passes = Vec::new();
+    let mut refused = 0;
     // 64 lookups pass between two memory checks of one cache: sixteen short passes reach it
     for _ in 0..16 {
-        m.reset().expect("reset");
-        m.prefill(&TOKENS[..PREFILL]).expect("prefill");
-        passes.push(
-            TOKENS[PREFILL..]
-                .iter()
-                .map(|&t| m.forward(t).expect("forward"))
-                .collect::<Vec<_>>(),
-        );
+        match pass(&mut m) {
+            Ok(steps) => passes.push(steps),
+            Err(strata_hip::HipError::Unsupported(e)) if e.contains("cannot grow") => refused += 1,
+            Err(e) => panic!("pass under pressure: {e:?}"),
+        }
     }
     let (_, _, granted1, _) = m.hip().host_expert_cache_stats();
     eprintln!("preload {granted0} B, pressure {need} B, after {granted1} B");
@@ -198,6 +202,12 @@ fn a_preloaded_cache_gives_memory_back_under_pressure_with_the_same_logits() {
         "under {need} B of pressure the cache gave back {} B of {granted0} B",
         granted0 - granted1
     );
+    // the pressure ends: the cache grows back to the layer's set and every pass runs again
+    m.hip().set_host_mem_available_bytes(Some(u64::MAX / 4));
+    for _ in 0..2 {
+        passes.push(pass(&mut m).expect("a pass once the pressure has ended"));
+    }
+    eprintln!("{refused} of 16 passes refused under pressure");
     for (pass, steps) in passes.iter().enumerate() {
         for (i, (x, y)) in steps.iter().zip(&base.steps).enumerate() {
             let bad = x
