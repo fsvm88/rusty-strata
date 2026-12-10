@@ -59,6 +59,34 @@ pub(crate) fn f32_fits(at: usize, n: usize, bytes: usize) -> bool {
     n.checked_mul(4).is_some_and(|need| fits(at, need, bytes))
 }
 
+/// The format flags of a triple quantisation of `n` values (bit 0 Q8_0, bit 1 Q8_1, bit 2 Q8_K) after checking that `n` is
+/// whole 256-blocks, at least one format is asked for, and every destination holds what the kernel writes.
+fn triple_flags(
+    n: usize,
+    q80: Option<(&Buffer, &Buffer)>,
+    q81: Option<&Buffer>,
+    q8k: Option<(&Buffer, &Buffer)>,
+) -> Result<i32, HipError> {
+    let flags = i32::from(q80.is_some())
+        | (i32::from(q81.is_some()) << 1)
+        | (i32::from(q8k.is_some()) << 2);
+    if flags == 0 || n == 0 || !n.is_multiple_of(256) || n > 1 << 24 {
+        return Err(HipError::Invalid(format!(
+            "triple quantisation of {n} values (formats {flags}): bad width"
+        )));
+    }
+    let small = |b: &Buffer, need: usize| b.bytes < need;
+    if q80.is_some_and(|(d, q)| small(d, n / 32 * 2) || small(q, n))
+        || q81.is_some_and(|b| small(b, n / 32 * 36))
+        || q8k.is_some_and(|(d, q)| small(d, n / 256 * 4) || small(q, n))
+    {
+        return Err(HipError::Invalid(format!(
+            "triple quantisation of {n} values: a destination is too small"
+        )));
+    }
+    Ok(flags)
+}
+
 /// Checked buffer sizes of a PLE dilated convolution: the history `(kern - 1) * dil * dh`, the weights `dh * kern`,
 /// and `rows` rows of activations/out (`rows * dh`), all in bytes. Shared by the single-token and row-batched entry
 /// points so the two cannot drift: kernel 1 or dilation 0 makes the history window zero and the kernel's tail index
@@ -5473,23 +5501,12 @@ impl Hip {
         q81: Option<&Buffer>,
         q8k: Option<(&Buffer, &Buffer)>,
     ) -> Result<(), HipError> {
-        let flags = i32::from(q80.is_some())
-            | (i32::from(q81.is_some()) << 1)
-            | (i32::from(q8k.is_some()) << 2);
-        if flags == 0 || n == 0 || !n.is_multiple_of(256) || x.bytes() < n * 4 {
+        if !f32_fits(0, n, x.bytes) {
             return Err(HipError::Invalid(format!(
-                "quantize_triple({n}, formats {flags}): bad width or source"
+                "quantize_triple({n}): the source is too small"
             )));
         }
-        let small = |b: &Buffer, need: usize| b.bytes() < need;
-        if q80.is_some_and(|(d, q)| small(d, n / 32 * 2) || small(q, n))
-            || q81.is_some_and(|b| small(b, n / 32 * 36))
-            || q8k.is_some_and(|(d, q)| small(d, n / 256 * 4) || small(q, n))
-        {
-            return Err(HipError::Invalid(format!(
-                "quantize_triple({n}): a destination is too small"
-            )));
-        }
+        let flags = triple_flags(n, q80, q81, q8k)?;
         let ptr = |b: &Buffer| b.ptr;
         let none = std::ptr::null_mut::<std::os::raw::c_void>();
         // SAFETY: every destination was checked against the sizes the kernel writes for `n` values.
@@ -5497,6 +5514,56 @@ impl Hip {
             ffi::strata_hip_quantize_triple(
                 x.ptr.cast(),
                 n as i32,
+                flags,
+                q80.map_or(none, |(d, _)| ptr(d)).cast(),
+                q80.map_or(none, |(_, q)| ptr(q)).cast(),
+                q81.map_or(none, ptr),
+                q8k.map_or(none, |(d, _)| ptr(d)).cast(),
+                q8k.map_or(none, |(_, q)| ptr(q)).cast(),
+                self.stream,
+            )
+        })
+    }
+
+    /// The stream sum of one token row ([`Self::hc_sum_rows`] with one row: `h` streams of width `e` in `xn` and `gate`, into
+    /// `out`) and [`Self::quantize_triple`] of its output in one launch (S19-R169). `out` and every format given equal the
+    /// two launches' bit for bit.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `e` is not a multiple of 256, no format is asked for, or a buffer is too small;
+    /// [`HipError::Hip`] on a launch failure.
+    pub fn hc_sum_quantize_triple(
+        &self,
+        (xn, gate): (&Buffer, &Buffer),
+        (e, h): (usize, usize),
+        out: &Buffer,
+        q80: Option<(&Buffer, &Buffer)>,
+        q81: Option<&Buffer>,
+        q8k: Option<(&Buffer, &Buffer)>,
+    ) -> Result<(), HipError> {
+        let he = h.saturating_mul(e);
+        if h == 0
+            || h > 64
+            || !f32_fits(0, he, xn.bytes)
+            || !f32_fits(0, he, gate.bytes)
+            || !f32_fits(0, e, out.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "hc sum+triple: {h} streams of {e} do not fit the buffers"
+            )));
+        }
+        let flags = triple_flags(e, q80, q81, q8k)?;
+        let ptr = |b: &Buffer| b.ptr;
+        let none = std::ptr::null_mut::<std::os::raw::c_void>();
+        // SAFETY: the sources hold `h * e` values, `out` holds `e`, and every destination was checked against the sizes
+        // the kernel writes for `e` values.
+        check("hc_sum_quantize_triple", unsafe {
+            ffi::strata_hip_hc_sum_quant3(
+                xn.ptr.cast(),
+                gate.ptr.cast(),
+                e as i32,
+                h as i32,
+                out.ptr.cast(),
                 flags,
                 q80.map_or(none, |(d, _)| ptr(d)).cast(),
                 q80.map_or(none, |(_, q)| ptr(q)).cast(),
@@ -7936,6 +8003,86 @@ mod tests {
         assert_eq!(
             hip.download(&qa, n).expect("qa"),
             hip.download(&qb, n).expect("qb")
+        );
+    }
+
+    // covers S19-R169
+    #[test]
+    fn the_hc_sum_triple_launch_equals_the_sum_then_the_triple_quantiser_bit_for_bit() {
+        let Some(hip) = hip() else { return };
+        let h = 4usize;
+        for e in [256usize, 2048, 4096] {
+            let mut xs = rand_floats(51 + e as u32, h * e, 3.0);
+            // one all-zero 256-block (the Q8_K zero-scale branch) and signed zeros
+            for c in 0..h {
+                xs[c * e..c * e + 256].fill(0.0);
+                if e > 300 {
+                    xs[c * e + 300] = -0.0;
+                }
+            }
+            let xn = f32_buffer_of(&hip, &xs).expect("xn");
+            let gate = f32_buffer_of(&hip, &rand_floats(61, h * e, 2.0)).expect("gate");
+            for flags in 1..8u32 {
+                let bufs = || {
+                    (
+                        f32_buffer(&hip, e).expect("out"),
+                        hip.alloc(e / 32 * 2).expect("d8"),
+                        hip.alloc(e).expect("q8"),
+                        hip.alloc(Hip::q8_1_rows_bytes(e, 1)).expect("q81"),
+                        hip.alloc(e / 256 * 4).expect("kd"),
+                        hip.alloc(e).expect("kq"),
+                    )
+                };
+                let a = bufs();
+                let b = bufs();
+                type Six = (Buffer, Buffer, Buffer, Buffer, Buffer, Buffer);
+                type Picked<'a> = (
+                    Option<(&'a Buffer, &'a Buffer)>,
+                    Option<&'a Buffer>,
+                    Option<(&'a Buffer, &'a Buffer)>,
+                );
+                fn pick(x: &Six, flags: u32) -> Picked<'_> {
+                    (
+                        (flags & 1 != 0).then_some((&x.1, &x.2)),
+                        (flags & 2 != 0).then_some(&x.3),
+                        (flags & 4 != 0).then_some((&x.4, &x.5)),
+                    )
+                }
+                hip.hc_sum_rows(&xn, &gate, e, h, &a.0, 1).expect("sum");
+                let (p80, p81, pk) = pick(&a, flags);
+                hip.quantize_triple(&a.0, e, p80, p81, pk).expect("triple");
+                let (p80, p81, pk) = pick(&b, flags);
+                hip.hc_sum_quantize_triple((&xn, &gate), (e, h), &b.0, p80, p81, pk)
+                    .expect("fused");
+                let ctx = format!("e {e} flags {flags}");
+                let same = |x: &Buffer, y: &Buffer, n: usize, what: &str| {
+                    assert_eq!(
+                        hip.download(x, n).expect("x"),
+                        hip.download(y, n).expect("y"),
+                        "{ctx}: {what}"
+                    );
+                };
+                same(&a.0, &b.0, e * 4, "sum");
+                if flags & 1 != 0 {
+                    same(&a.1, &b.1, e / 32 * 2, "q8_0 scales");
+                    same(&a.2, &b.2, e, "q8_0 quants");
+                }
+                if flags & 2 != 0 {
+                    same(&a.3, &b.3, Hip::q8_1_rows_bytes(e, 1), "q8_1 row");
+                }
+                if flags & 4 != 0 {
+                    same(&a.4, &b.4, e / 256 * 4, "q8_k scales");
+                    same(&a.5, &b.5, e, "q8_k quants");
+                }
+            }
+        }
+        // a width that is not whole 256-blocks is refused
+        let small = f32_buffer(&hip, 4 * 288).expect("small");
+        let out = f32_buffer(&hip, 288).expect("out");
+        let q81 = hip.alloc(Hip::q8_1_rows_bytes(288, 1)).expect("q81");
+        assert!(
+            hip.hc_sum_quantize_triple((&small, &small), (288, 4), &out, None, Some(&q81), None)
+                .is_err()
         );
     }
 

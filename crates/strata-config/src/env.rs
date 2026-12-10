@@ -374,6 +374,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 copies the whole logits row back for each plain-decoding token on the HIP `qwen4exp` engine instead of selecting the sampler's top-K candidates on the device (same tokens; S05-R014).",
     },
     EnvVar {
+        name: "STRATA_SUM_TRIPLE",
+        default: "on",
+        doc: "0 keeps the decode FFN's stream sum and its Q8_0/Q8_1/Q8_K quantiser as two launches on the HIP `qwen4exp` engine instead of one (same bits; S19-R169).",
+    },
+    EnvVar {
         name: "STRATA_QSA_ROWS",
         default: "on",
         doc: "0 keeps the per-token sparse-attention loop for a `qwen4exp` prompt chunk past the indexer's window instead of the row-batched indexer, selection and cell-attention kernels (bit-equal; tests `qsa_rows_device.rs`). ADR 0051 step 3.",

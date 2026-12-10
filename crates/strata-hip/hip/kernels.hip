@@ -11098,12 +11098,11 @@ int strata_hip_silu_scale_quant(float* x, int n, float scale, uint16_t* d, int8_
 // the same groups (the block max is order independent, the Q8_1 sum uses the native kernel's xor butterfly, the Q8_K scale is
 // the block's first element of largest magnitude). `flags` picks the formats: 1 = Q8_0, 2 = Q8_1, 4 = Q8_K. `n` is a
 // multiple of 256; one block of 256 threads per 256 values (eight wave32 groups of 32 for the first two formats).
-__global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, Q81Out* q81, float* kd, int8_t* kq) {
-    const int b = blockIdx.x;
-    const int t = threadIdx.x;
-    const int i = b * 256 + t;
-    if (i >= n) return;
-    const float v = x[i];
+// The three quantisations of one value `v` of a 256-value block (`k_quant3`'s body): thread `t` of block `b` holds element
+// `i = b * 256 + t`. `sv` is the block's 256 values in LDS (the Q8_K branch reads the signed value of the largest magnitude
+// from it, which is what `x[b * 256 + at]` held); every thread of the block must call this (it has barriers).
+__device__ __forceinline__ void quant3_value(float v, int b, int t, int i, int flags, uint16_t* d8, int8_t* q8, Q81Out* q81,
+                                             float* kd, int8_t* kq, float* sv) {
     const int lane = t & 31;
     const float amax = q3_wmax(fabsf(v));
     if (flags & 1) {
@@ -11121,6 +11120,7 @@ __global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t*
     if (flags & 4) {
         __shared__ float sa[256];
         __shared__ int si[256];
+        sv[t] = v;
         sa[t] = fabsf(v);
         si[t] = t;
         __syncthreads();
@@ -11142,7 +11142,7 @@ __global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t*
             kq[b * 256 + t] = 0;
             if (t == 0) kd[b] = 0.0f;
         } else {
-            const float mx = x[b * 256 + at];
+            const float mx = sv[at];
             const float iscale = __fdiv_rn(-127.0f, mx);
             int q = nearest_int(fmul(iscale, v));
             if (q > 127) q = 127;
@@ -11150,6 +11150,34 @@ __global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t*
             if (t == 0) kd[b] = __fdiv_rn(1.0f, iscale);
         }
     }
+}
+
+__global__ void k_quant3(const float* x, int n, int flags, uint16_t* d8, int8_t* q8, Q81Out* q81, float* kd, int8_t* kq) {
+    __shared__ float sv[256];
+    const int b = blockIdx.x;
+    const int t = threadIdx.x;
+    const int i = b * 256 + t;
+    if (i >= n) return;
+    quant3_value(x[i], b, t, i, flags, d8, q8, q81, kd, kq, sv);
+}
+
+// S19-R169: `k_hc_sum` for one token row and `k_quant3` on its output in one launch (the decode FFN input): each thread
+// computes its sum element with `k_hc_sum`'s arithmetic, writes it to `out` and quantises it as `k_quant3` would have
+// after reading it back. `e % 256 == 0`; block 256.
+__global__ void k_hc_sum_quant3(const float* xn, const float* gate, int e, int h, float* out, int flags, uint16_t* d8,
+                                int8_t* q8, Q81Out* q81, float* kd, int8_t* kq) {
+    __shared__ float sv[256];
+    const int b = blockIdx.x;
+    const int t = threadIdx.x;
+    const int i = b * 256 + t;
+    float mixed = 0.0f;
+    for (int c = 0; c < h; ++c) {
+        const float g = fmul(xn[size_t(c) * size_t(e) + size_t(i)], sigmoid_libm(gate[size_t(c) * size_t(e) + size_t(i)]));
+        mixed = c == 0 ? g : fadd(mixed, g);
+    }
+    const float v = fmul(mixed, 1.0f / float(h));
+    out[i] = v;
+    quant3_value(v, b, t, i, flags, d8, q8, q81, kd, kq, sv);
 }
 
 // `k_silu_scale` followed by the native Q8_1 quantiser in one launch: `x` is overwritten with `silu(x * scale)` as before, and the
@@ -11265,6 +11293,18 @@ int strata_hip_quantize_triple(const float* x, int n, int flags, uint16_t* d8, i
     STRATA_REQUIRE(((flags & 1) == 0 || (d8 != nullptr && q8 != nullptr)) && ((flags & 2) == 0 || q81 != nullptr) &&
                        ((flags & 4) == 0 || (kd != nullptr && kq != nullptr)), val::kNull);
     k_quant3<<<n / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(x, n, flags, d8, q8, static_cast<Q81Out*>(q81), kd, kq);
+    return int(hipGetLastError());
+}
+
+int strata_hip_hc_sum_quant3(const float* xn, const float* gate, int e, int h, float* out, int flags, uint16_t* d8, int8_t* q8,
+                             void* q81, float* kd, int8_t* kq, void* stream) {
+    STRATA_REQUIRE(xn != nullptr && gate != nullptr && out != nullptr && stream != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(e) && val::positive(h) && flags >= 1 && flags <= 7, val::kPositive);
+    STRATA_REQUIRE(e % 256 == 0 && e <= (1 << 24) && h <= 64, val::kRange);
+    STRATA_REQUIRE(((flags & 1) == 0 || (d8 != nullptr && q8 != nullptr)) && ((flags & 2) == 0 || q81 != nullptr) &&
+                       ((flags & 4) == 0 || (kd != nullptr && kq != nullptr)), val::kNull);
+    k_hc_sum_quant3<<<e / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(xn, gate, e, h, out, flags, d8, q8,
+                                                                               static_cast<Q81Out*>(q81), kd, kq);
     return int(hipGetLastError());
 }
 

@@ -63,6 +63,20 @@ unsafe extern "C" {
         n_expert: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_hc_sum_quant3(
+        xn: *const f32,
+        gate: *const f32,
+        e: c_int,
+        h: c_int,
+        out: *mut f32,
+        flags: c_int,
+        d8: *mut u16,
+        q8: *mut i8,
+        q81: *mut c_void,
+        kd: *mut f32,
+        kq: *mut i8,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_quantize_triple(
         x: *const f32,
         n: c_int,

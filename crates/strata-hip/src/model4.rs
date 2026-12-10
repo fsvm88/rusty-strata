@@ -1033,6 +1033,7 @@ impl<'a> HipQwen4<'a> {
             split_shadow: std::env::var("STRATA_SPLIT_SHADOW").is_ok_and(|v| v.trim() == "1"),
             cpu_early: !std::env::var("STRATA_CPU_EARLY").is_ok_and(|v| v.trim() == "0"),
             route_pub: !std::env::var("STRATA_ROUTE_PUB").is_ok_and(|v| v.trim() == "0"),
+            sum_triple: !std::env::var("STRATA_SUM_TRIPLE").is_ok_and(|v| v.trim() == "0"),
             route_pub_launches: 0,
             cpu_experts: crate::cpu_pool::from_env(),
             pool_stats: Arc::default(),
@@ -2170,6 +2171,9 @@ pub struct HipQwen4<'a> {
     /// One decode token on the CPU pool: the router matvec, its selection and the publish as one launch (S19-R137,
     /// `STRATA_ROUTE_PUB`, on unless `0`; the outputs are the same bits either way).
     route_pub: bool,
+    /// `STRATA_SUM_TRIPLE`, on unless `0` (S19-R169): a decode token's FFN stream sum also writes the three quantised rows
+    /// of its output, one launch instead of two. The same bits either way.
+    sum_triple: bool,
     /// Fused route publishes launched (S19-R137; wrapping).
     route_pub_launches: u64,
     cpu: Qwen4Exp<'a>,
@@ -3343,7 +3347,7 @@ fn hc_mix_rows(
     eps: f32,
     n: usize,
     combine: Option<(&Buffer, &Buffer)>,
-    (fuse, q81_out): (bool, Option<&Buffer>),
+    (fuse, q81_out): (bool, SumQuant<'_>),
 ) -> Result<bool, HipError> {
     let b = Some((&c.q8b_d, &c.q8b_s));
     let r = Some((&c.q8c_d, &c.q8c_s));
@@ -3516,17 +3520,44 @@ fn inject_beside_down<'a>(hc: &'a Hc4, s: &Shape4, down_q81: bool) -> Option<&'a
     (down_q81 && !fused && inj.fast_q81_ok() && inj.cols() == s.hc * s.e).then_some(inj)
 }
 
-/// The stream sum and the Q8_1 row of its output in one launch, when one token's row is wanted (see `hc_mix_rows`).
+/// The quantised rows of the stream sum's output a one-token caller of `hc_mix_rows` wants written by the sum's own launch.
+#[derive(Clone, Copy)]
+enum SumQuant<'a> {
+    /// None: the caller quantises (or does not need) the sum.
+    No,
+    /// The native Q8_1 row (the attention input).
+    Q81(&'a Buffer),
+    /// The decode FFN input's Q8_0 (when a matrix reads it), Q8_1 and Q8_K rows: `quantize_triple`'s outputs (S19-R169).
+    Triple {
+        q80: Option<(&'a Buffer, &'a Buffer)>,
+        q81: &'a Buffer,
+        q8k: (&'a Buffer, &'a Buffer),
+    },
+}
+
+/// The stream sum and the wanted quantised rows of its output in one launch, when one token's row is wanted (see
+/// `hc_mix_rows`). Returns whether it ran (the caller then skips its own quantiser).
 fn sum_q81(
     hip: &Hip,
     c: &Chunk4,
     s: &Shape4,
     n: usize,
-    q81_out: Option<&Buffer>,
+    q81_out: SumQuant<'_>,
 ) -> Result<bool, HipError> {
     match q81_out {
-        Some(q) if n == 1 && s.e.is_multiple_of(32) => {
+        SumQuant::Q81(q) if n == 1 && s.e.is_multiple_of(32) => {
             hip.hc_sum_q81((&c.xn, &c.hc_gate), (s.e, s.hc), (&c.hc_cur, q))?;
+            Ok(true)
+        }
+        SumQuant::Triple { q80, q81, q8k } if n == 1 && s.e.is_multiple_of(256) && s.hc <= 64 => {
+            hip.hc_sum_quantize_triple(
+                (&c.xn, &c.hc_gate),
+                (s.e, s.hc),
+                &c.hc_cur,
+                q80,
+                Some(q81),
+                Some(q8k),
+            )?;
             Ok(true)
         }
         _ => Ok(false),
@@ -3845,7 +3876,14 @@ impl HipQwen4<'_> {
                 hp.eps,
                 n,
                 prev,
-                (self.fuse_quant, want81.then_some(&c.q81x)),
+                (
+                    self.fuse_quant,
+                    if want81 {
+                        SumQuant::Q81(&c.q81x)
+                    } else {
+                        SumQuant::No
+                    },
+                ),
             )?;
             if let Some(d) = self.dump.as_mut() {
                 dump_dense(d, hip, Kind::MixIn, il, pos0, n, s.e, &c.hc_cur)?;
@@ -4337,16 +4375,6 @@ impl HipQwen4<'_> {
                 }
             }
             // the FFN half: the attention block's write-back and the norm in one launch
-            hc_mix_rows(
-                hip,
-                &layer.hc_ffn,
-                c,
-                s,
-                hp.eps,
-                n,
-                Some((&c.block, &c.hc_inject)),
-                (self.fuse_quant, None),
-            )?;
             let any_q80 = [
                 &layer.moe.router,
                 &layer.moe.gate,
@@ -4367,15 +4395,38 @@ impl HipQwen4<'_> {
                 && layer.moe.gate.wants_q8_k()
                 && layer.moe.up.wants_q8_k()
                 && s.e.is_multiple_of(256);
-            if fuse3 {
+            let q80 = any_q80.then_some((&c.q8a_d, &c.q8a_s));
+            // S19-R169: the stream sum writes the three rows itself when its own launch is the separate sum
+            let fused3 = hc_mix_rows(
+                hip,
+                &layer.hc_ffn,
+                c,
+                s,
+                hp.eps,
+                n,
+                Some((&c.block, &c.hc_inject)),
+                (
+                    self.fuse_quant,
+                    if fuse3 && self.sum_triple {
+                        SumQuant::Triple {
+                            q80,
+                            q81: &c.q81x,
+                            q8k: (&c.q8k_d, &c.q8k_s),
+                        }
+                    } else {
+                        SumQuant::No
+                    },
+                ),
+            )?;
+            if fuse3 && !fused3 {
                 hip.quantize_triple(
                     &c.hc_cur,
                     s.e,
-                    any_q80.then_some((&c.q8a_d, &c.q8a_s)),
+                    q80,
                     Some(&c.q81x),
                     Some((&c.q8k_d, &c.q8k_s)),
                 )?;
-            } else if any_q80 {
+            } else if !fuse3 && any_q80 {
                 hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             }
             let a8 = Some((&c.q8a_d, &c.q8a_s));
@@ -4885,7 +4936,7 @@ impl HipQwen4<'_> {
                 hp.eps,
                 n,
                 None,
-                (self.fuse_quant, None),
+                (self.fuse_quant, SumQuant::No),
             )?;
             hip.quantize_q8_0(&c.hc_cur, &c.q8a_d, &c.q8a_s, n * s.e)?;
             let a8 = Some((&c.q8a_d, &c.q8a_s));
