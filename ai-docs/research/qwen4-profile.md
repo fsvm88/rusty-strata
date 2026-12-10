@@ -64,11 +64,12 @@ prologue).
 
 - **QSA rank kernels were O(n^2) in the blocks**: done in S19-R168 (radix select, one workgroup a selection; at 64k a
   decode call ~634 -> ~27 us kernel time (~35 us wall), a 256-row prefill call 117 -> 0.17-0.23 ms). Still open: the decode call is one
-  workgroup and latency-bound; the real-model harness A/B is not yet run (the GPU was shared).
+  workgroup and latency-bound. Real-model A/B (8k): hashes equal, TTFT -4%, decode +1.3% (S19-R168).
 - **Device-side greedy pick**: built as a device top-K for plain decoding (S05-R014; greedy and the sampled defaults),
   after S05-R013 cut the host sampler at the GGUF defaults from ~420 to ~78 us a token (the sampled path, not greedy,
   was the larger cost). Against this trace's ~94 us (greedy) and ~170 us (defaults) the new path's ~60-67 us (synthetic
-  loop) suggests ~35 and ~100 us a token saved; an estimate, the real-model harness is not yet run.
+  loop) suggested ~35 and ~100 us a token saved; the real-model A/B measured +3.4% greedy and +3.2% sampled
+  decode (~0.4 ms a token), hashes equal (S05-R014).
 - **The `set_last` clone** (~17 us a token): gone on the Qwen4 HIP plain-decode path with S05-R014 (`feed_top` keeps
   the row on the device; `sync_last` reads it once at the end). The other engines keep the clone (an ownership change in
   the `Decoder` interface across all backends; not worth it alone).
