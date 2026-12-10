@@ -67,7 +67,8 @@ prologue).
   workgroup and latency-bound; the real-model harness A/B is not yet run (the GPU was shared).
 - **Device-side greedy pick**: built as a device top-K for plain decoding (S05-R014; greedy and the sampled defaults),
   after S05-R013 cut the host sampler at the GGUF defaults from ~420 to ~78 us a token (the sampled path, not greedy,
-  was the larger cost). Real-model harness not yet run.
+  was the larger cost). Against this trace's ~94 us (greedy) and ~170 us (defaults) the new path's ~60-67 us (synthetic
+  loop) suggests ~35 and ~100 us a token saved; an estimate, the real-model harness is not yet run.
 - **The `set_last` clone** (~17 us a token): gone on the Qwen4 HIP plain-decode path with S05-R014 (`feed_top` keeps
   the row on the device; `sync_last` reads it once at the end). The other engines keep the clone (an ownership change in
   the `Decoder` interface across all backends; not worth it alone).
