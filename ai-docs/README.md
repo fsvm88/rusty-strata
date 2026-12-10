@@ -174,6 +174,11 @@ Outside `ai-docs/` but part of the evidence chain:
   a failed request through the CPU pool), seen only with a host cache smaller than a layer's working set. The cache now
   grows past its soft cap for that working set. Rejected with numbers: the shared-expert down fusion (-1.7%) and the
   multi-workgroup QSA selection (<= 0.4% at 64k by estimate).
+- **Deployed daily driver (local-setup ADR 0009):** `strata.service` runs `a1e949e5` with Qwen4-35B-A3B
+  UD-Q5_K_XL on HIP (64k, int8 KV, governor with a 500 MiB reserve, learned profile, adapt 32, CPU pool auto); the
+  Bonsai config is the fallback. UD-Q6_K on the same settings, same session: 3-7% slower decode, no measurable quality
+  gain (qc, fresh 7/7, fresh2 22/25; `research/qwen4-35b-a3b.md`); the user plans to try Q6 in real use later with a
+  fixed-seed replay of saved prompts.
 - **VRAM reserve governor (ADR 0056, S19-R149..R159):**
   - What it does: the HIP expert cache is sized from the VRAM kept free for other programs (`device.vram_reserve_mib`,
     default raised 700 -> 1,024 MiB) instead of a fixed size. After each load the cache is resized in place to that

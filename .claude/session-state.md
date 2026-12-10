@@ -9,6 +9,8 @@
 - `22ea327c`: forced growth bounded by `MemAvailable - reserve` (clean refusal otherwise); earlier shrunken-cache runs flagged as possibly affected (unverified). 
 - Deployed `a1e949e5` (`--features gpu,hip`) to `/usr/local/bin/strata` (backup `strata.bak` = `cc552ebd`), `strata.service` restarted, health 200, Bonsai request answered (lazy load, 3.9 s).
 - `strata.service` switched to Qwen4-35B-A3B UD-Q5_K_XL (local-setup ADR 0009, `76e2b3c`-amended): governed, 64k, int8 KV, learned profile, adapt 32; Bonsai config kept as `strata-bonsai.toml`, `/etc/strata/strata.toml.bonsai`.
+- Later: VRAM reserve 1,024 -> 500 MiB (user's call; cache settled 9,131 MiB, 527 free). Q6_K vs Q5_K_XL same session, deployed settings: 59.0/60.5/62.5 vs 63.2/62.3/64.2 tok/s, Q6 qc/fresh 7/7/fresh2 22/25: stay on Q5; user will try Q6 later (fixed-seed replay of saved prompts), switch = `model.path` + restart + ADR 0009 update.
+- CLAUDE.md corrected: `strata.service` runs this repo's binary now (was "upstream"). Installed binary == HEAD build (only docs since `a1e949e5`).
 - (C) rejected by arithmetic (<=0.4% at 64k, a loss at 8k); recorded in the profile note.
 - Closed: docs (profile note, README, S19 spec), `scripts/ci.sh` exit 0 at `e0e45e47` (378 s). Deployed (below); nothing pushed.
 

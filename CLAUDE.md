@@ -23,7 +23,11 @@ Solo personal/research repo. Global defaults in `~/.claude/CLAUDE.md` apply (ai-
   - Qwen4-35B-A3B on HIP (ADR 0051): decode within ~1.6 tok/s of the reference engine at expert cache 7,168 MiB (still less of the card than the reference uses), ~4.1 at 6,144, on the like-for-like harness (`ai-docs/research/qwen4-parity-harness/`; numbers and conditions in the ADR's status). Kernel changes there stay bit-identical, checked by `decode_probe_tests` folds and tests. Reply bits depend on expert placement under the CPU pool, so A/B only same-text pairs.
   - Read `ai-docs/README.md` first; resume from `.claude/session-state.md`.
 - Upstream reference checkout (read-only, older source-install revision): `/var/lib/strata/strata`. Do not edit it.
-  Upstream runs as `strata.service` on testbox; do not stop/restart it for experiments.
+  `strata.service` on testbox runs **this repo's** installed binary (`/usr/local/bin/strata`, `a1e949e5`)
+  serving Qwen4-35B-A3B UD-Q5_K_XL (config `/etc/strata/strata.toml`, copy and rationale in local-setup
+  `testbox/systemd/strata.toml` and ADR 0009; VRAM reserve 500 MiB). Do not stop/restart it for experiments: free the
+  card with `scripts/unload.sh` (it reloads on the next request). local-setup's stock `vram_watchdog.sh` kills every
+  process named `strata`, the service included: use a copy that kills only the harness's port.
 - Honesty rule: mark every stub/untested/unmeasured claim as such in the docs.
 - Upstream is MIT: keep attribution and the LICENSE notice when porting code or kernels.
 
