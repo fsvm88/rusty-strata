@@ -1,4 +1,4 @@
-# ADR 0056: a reserve-governed, elastic device expert cache (G1-G4 built, on by default; G5 partly measured, freshbench run)
+# ADR 0056: a reserve-governed, elastic device expert cache (G1-G4 built, on by default; G5 partly measured, freshbench runs -10)
 
 Status: proposed (design agreed with the user); G1 built and measured the same night (see "G1 built"); G2 built (see "G2 built"); G3-G5 not built. Builds on ADR 0021 stage 5 (in-place
 resize, `expert_shrink_pass` / `expert_grow_pass`, `POST /v1/vram {reserve_mib}`) and S19-R071 (`device.vram_reserve_mib`, applied at
@@ -265,3 +265,13 @@ the ceiling.
 - Not measured here: the governor's behaviour under external pressure during the benchmark (G3/G4 have their own runs
   above); the quality runs were not repeated with the governor off (the gates are the comparison: fresh 7/7,
   fresh2 23-24/25).
+
+## G5 rerun: freshbench,
+- Same harness and settings as then, build `eaba0683` (R168 radix QSA selection, S05-R013/R014 device top-K),
+  GPU otherwise idle (a browser open). Raw results: local-setup `results/gov{,-fresh2b}.{json,log}`.
+- Decode 69.5 / 69.2 / 67.4 / 61.5 / 55.5 tok/s at 8k / 32k / 64k / 128k / 256k (67.9 / 66.0 / 65.6 / 63.6 /
+  55.9); peak card use 14.64-14.7 GB against 15.35-15.38 (the governor settled ~0.7 GB less cache: the desktop held more
+  VRAM at load), which probably explains the 128k drop; one run per point, not separated further.
+- qc pass, freshbench 7/7. freshbench2 22/25 on the first run (`odd_pal_parts`, `kth_nonsquare_missing`, `ring_sums`),
+  25/25 on a fresh2-only rerun: the server samples with a clock seed, so this is sampling spread (earlier runs 23-25),
+  and the same-seed A/B of these changes gives identical text (S05-R014, S19-R168). Lowest free VRAM 1,038 MiB.

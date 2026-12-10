@@ -121,7 +121,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 ## Research (`research/`)
 
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
-- [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list (QSA rank O(n^2), device-side greedy)
+- [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list, worked through (S19-R168, S05-R013/R014; launch gaps closed as measured earlier)
 - [hip-expert-placement-sites.md](research/hip-expert-placement-sites.md): where the HIP engine places per-expert weights (inputs to ADR 0021)
 - [qwen4exp-fast-hip.md](research/qwen4exp-fast-hip.md): the fast-mode pass on the Swift IQ2_XS pack (BF16/F16 fast matvecs, host expert reads, the 7.9 -> 23.9 tok/s measurements, the profile, and the remaining levers)
 - [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md): the SSD/quant queue, **complete (Q1-Q9)**, with the results and a "Supported configurations" section: the PLE SSD streamer, the 84 GB IQ3_S fit, the host LRU cold-expert tier (plus its prefetch/shrink follow-up), the table-aware grouped expert verify, the UD-Q4_K_XL 111.3 GB stress test (test only, not a supported configuration), the UD-IQ1_M A/B and the small agentic quality gate**:** cold-start decomposition (pinned chunk allocation 20-31 s of a 74-83 s first TTFT) and the pre-pin experiments that did not pay (section at the end).
@@ -160,6 +160,14 @@ Outside `ai-docs/` but part of the evidence chain:
 
 **Implemented and verified**
 
+- **Qwen4 profile follow-ups (S19-R168, S05-R013, S05-R014, `research/qwen4-profile.md`):**
+  the QSA block selection is an exact radix select (one decode call 634 -> 27 us kernel time at 64k); the host sampler
+  skips 256-value chunks below the K-th candidate (420 -> 78 us a token at the GGUF defaults); plain decoding on the
+  HIP `qwen4exp` engine selects the sampler's top-K on the device and reads back only that list through pinned memory
+  (`STRATA_DEVICE_TOPK=0` opts out). Real model (Qwen4-35B-A3B UD-Q5_K_XL, 8k harness, GPU idle, fixed placement):
+  every reply hash equal; top-K decode +3.4% greedy / +3.2% sampled; R168 TTFT -4%, decode +1.3%. Freshbench rerun
+  (governor on): 69.5 / 69.2 / 67.4 / 61.5 / 55.5 tok/s at 8k..256k, qc pass, fresh 7/7, fresh2 22/25 then 25/25
+  (clock-seeded sampling; ADR 0056 "G5 rerun"). One run per point.
 - **VRAM reserve governor (ADR 0056, S19-R149..R159):**
   - What it does: the HIP expert cache is sized from the VRAM kept free for other programs (`device.vram_reserve_mib`,
     default raised 700 -> 1,024 MiB) instead of a fixed size. After each load the cache is resized in place to that

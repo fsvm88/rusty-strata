@@ -1,5 +1,12 @@
 # Session state (resume log)
 
+## real-model checks, freshbench rerun, docs (closing; the user asked for a shutdown after)
+- A/B (governor off, 7,168 MiB, `abh2.sh`): every hash equal. Top-K greedy 79.5 -> 82.2, sampled 80.4 -> 83.0 tok/s; R168 TTFT 4.42 -> 4.25 s, decode 80.2 -> 81.3. Logs `$S/prof/ab_*.log`.
+- Hash split from the void run: placement (governor sized different caches while a game held VRAM); idle governed runs settle at 7,167 MiB on both binaries and agree; a fixed 6,144 MiB cache moves request 1's hash for both alike. No fix needed. Commit `205950ac`.
+- Freshbench rerun (local-setup `6987c68`, ADR 0056 "G5 rerun"): 69.5/69.2/67.4/61.5/55.5 tok/s, qc pass, 7/7, fresh2 22/25 then 25/25.
+- CI: `scripts/ci.sh` exit 0 at `e8359735` (only docs since). Not deployed (installed binary still `cc552ebd`); nothing pushed.
+- Open: multi-workgroup QSA decode selection; `pread`/fadvise for the host LRU copy (unmeasured); launch-gap fusion kernel by kernel.
+
 ## the profile pass's open list, one by one
 - User: "Queue the left open topics, then address them one by one." Queue: (1) QSA rank O(n^2) -> **done, S19-R168 `d30d411d`** (radix select; real-model A/B still to run when the GPU is idle: the user was gaming, ~2 GB less VRAM made hashes vary between rounds of one binary); (2) device-side greedy/top-k pick (design first: Decoder/sampler interface); (3) launch gaps (~3 ms/token; graphs/PDL/persistent measured as no gain before) plus the small items (`set_last` clone, `k_hc_up_silu_q80`, pool spin).
 - Probe: `crates/strata-hip/tests/qsa_scale_probe.rs` (ignored); kernel times via `$S/prof/qprobe.sh`. Binaries `$S/prof/strata_r167`, `strata_r168`.
