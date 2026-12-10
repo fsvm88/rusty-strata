@@ -186,6 +186,8 @@ Vulkan: **not built, by decision (user agreed it is not worth it).** ADR 0047's 
 
 Sizes from the unsloth repo tree: `UD-Q6_K_XL` core 28.36 GiB (Q6_K 27.18), `Q8_0` core 35.61 GiB, each plus a 20.27 GiB Q8_0 PLE table that streams from SSD; BF16 is 105 GiB. Host RAM is 62 GB with the host-expert cache soft limit at 65% of `MemTotal` (about 40.7 GiB). Q6_K_XL should fit like Q6_K with a slightly smaller expert cache. Q8_0 should fit in host memory but puts about 30% more expert bytes per token over the PCIe 4.0 link, so decode would probably fall (a guess; not run, a 56 GiB download). BF16 cannot be held in RAM and would read cold experts from SSD every token. Q6_K scored the same as Q5_K_XL within noise (s13), so a larger quant is not expected to show on these benchmarks.
 
+**Q6_K rerun on the current engine (`a1e949e5`, the daily-driver settings: governor on, learned profile, adapt 32, int8 KV; same session for both packs; local-setup `freshbench/rusty-strata-eval/README.md`, "Status (afternoon)").** Decode Q6_K 59.0 / 60.5 / 62.5 against Q5_K_XL 63.2 / 62.3 / 64.2 tok/s at 8k / 32k / 64k (-6.6 / -2.9 / -2.7%). Q6_K qc pass, fresh 7/7, fresh2 22/25, within Q5's spread. Same verdict as then: no measurable quality gain for the speed cost; the daily driver stays on Q5_K_XL. One run per point.
+
 ## Perplexity, Q5_K_XL vs Q6_K (narrow measurement)
 
 CPU engine, teacher-forced, `crates/strata-engine/tests/qwen4_real_ppl.rs` (ignored developer test; `STRATA_QWEN4_MODEL`, `STRATA_QWEN4_VOCAB`, `STRATA_PPL_TEXT`, `STRATA_PPL_TOKENS`). Text: this repo's `ai-docs/vision.md`, `architecture.md`, `glossary.md` and `process.md` concatenated (22 KB of technical English), first 2,048 tokens, 2,047 scored positions, one run per file (300 s each).
