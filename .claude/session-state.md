@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## the remaining open tasks, investigate then build if worth it
+- User: "Queue all still open tasks, and investigate whether any of them makes sense. If so, implement them".
+- Queue: (A) launch gaps: find fusible adjacent launches in a decode trace; (B) host expert LRU copy: `pread` into the pinned slot vs mmap copy + `MADV_DONTNEED` (microbench first); (C) multi-workgroup QSA decode selection (value grows with context; check the share in a trace first).
+- Scratchpad was wiped by the reboot; harness scripts are in `ai-docs/research/qwen4-parity-harness/`.
+
 ## real-model checks, freshbench rerun, docs (closing; the user asked for a shutdown after)
 - A/B (governor off, 7,168 MiB, `abh2.sh`): every hash equal. Top-K greedy 79.5 -> 82.2, sampled 80.4 -> 83.0 tok/s; R168 TTFT 4.42 -> 4.25 s, decode 80.2 -> 81.3. Logs `$S/prof/ab_*.log`.
 - Hash split from the void run: placement (governor sized different caches while a game held VRAM); idle governed runs settle at 7,167 MiB on both binaries and agree; a fixed 6,144 MiB cache moves request 1's hash for both alike. No fix needed. Commit `205950ac`.
