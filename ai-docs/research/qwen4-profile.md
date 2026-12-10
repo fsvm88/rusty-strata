@@ -63,7 +63,7 @@ prologue).
 ## Open (not done, with the reason)
 
 - **QSA rank kernels were O(n^2) in the blocks**: done in S19-R168 (radix select, one workgroup a selection; at 64k a
-  decode call ~634 -> ~35-46 us, a 256-row prefill call 117 -> 0.2-0.3 ms). Still open: the decode call is one
+  decode call ~634 -> ~27 us kernel time (~35 us wall), a 256-row prefill call 117 -> 0.17-0.23 ms). Still open: the decode call is one
   workgroup and latency-bound; the real-model harness A/B is not yet run (the GPU was shared).
 - **Device-side greedy pick**: built as a device top-K for plain decoding (S05-R014; greedy and the sampled defaults),
   after S05-R013 cut the host sampler at the GGUF defaults from ~420 to ~78 us a token (the sampled path, not greedy,
