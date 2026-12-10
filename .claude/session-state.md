@@ -8,6 +8,7 @@
 - (B) done `e0e45e47`: R170 pread (staging 4x faster, TTFT -22% on the first request, decode +2-3% under misses) and R171, a real bug: a miss evicted the running layer's own expert (zeros on the device, "not staged" failure in the CPU pool). Fixed; forced growth past the soft cap.
 - `22ea327c`: forced growth bounded by `MemAvailable - reserve` (clean refusal otherwise); earlier shrunken-cache runs flagged as possibly affected (unverified). 
 - Deployed `a1e949e5` (`--features gpu,hip`) to `/usr/local/bin/strata` (backup `strata.bak` = `cc552ebd`), `strata.service` restarted, health 200, Bonsai request answered (lazy load, 3.9 s).
+- `strata.service` switched to Qwen4-35B-A3B UD-Q5_K_XL (local-setup ADR 0009, `76e2b3c`-amended): governed, 64k, int8 KV, learned profile, adapt 32; Bonsai config kept as `strata-bonsai.toml`, `/etc/strata/strata.toml.bonsai`.
 - (C) rejected by arithmetic (<=0.4% at 64k, a loss at 8k); recorded in the profile note.
 - Closed: docs (profile note, README, S19 spec), `scripts/ci.sh` exit 0 at `e0e45e47` (378 s). Deployed (below); nothing pushed.
 
