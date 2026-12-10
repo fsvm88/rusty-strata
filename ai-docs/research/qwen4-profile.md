@@ -68,9 +68,17 @@ prologue).
 - **Device-side greedy pick**: built as a device top-K for plain decoding (S05-R014; greedy and the sampled defaults),
   after S05-R013 cut the host sampler at the GGUF defaults from ~420 to ~78 us a token (the sampled path, not greedy,
   was the larger cost). Real-model harness not yet run.
-- **The `set_last` clone** (~17 us a token): removing it needs an ownership change in the `Decoder` interface across all
-  backends; not worth it alone.
+- **The `set_last` clone** (~17 us a token): gone on the Qwen4 HIP plain-decode path with S05-R014 (`feed_top` keeps
+  the row on the device; `sync_last` reads it once at the end). The other engines keep the clone (an ownership change in
+  the `Decoder` interface across all backends; not worth it alone).
+- **Launch gaps** (~1,155 launches a token at 1.4-3.6 us each, ~3 ms a token): not re-run. Graphs, software PDL and a
+  persistent kernel were measured earlier as no gain or not buildable without rewriting the decode path
+  (`qwen4-35b-a3b.md`, the ADR 0051 profiling sections); the lever left is fewer launches (fusion), kernel by kernel.
 - **CPU expert pool spinning while active** (~78% of its samples in the spin loop during decode): by design (the device
   waits on it in `k_combine_join_gate`); idle burn is fixed (R164).
-- **`k_hc_up_silu_q80`** (9 us x 80 a token, ~245 GB/s on 8,192 x 256 Q8_0): small-K rows, latency-bound; not studied
-  further.
+- **`k_hc_up_silu_q80`** (9 us x 80 a token, ~245 GB/s on 8,192 x 256 Q8_0): studied. At rank 256 only the
+  first of the kernel's four virtual waves has a block (8 Q8_0 blocks a row, four lanes a block), and the 34-byte blocks
+  force 16-bit loads. Rows a wave (same lane mapping and sum order, so the same bits), kernel time with `rocprofv3` over
+  8,000 calls of `small_k_rows_tests::probe_fused_hc_up_time`: R = 2: 13.0 us, **4 (built): 9.84 us**, 8: 9.60 us,
+  16: 12.24 us. The best gains ~0.24 us a call (~0.15% of a token), below what the end-to-end harness resolves: not
+  changed. What is left is the launch and the per-block silu/quantiser prologue, not bandwidth.
