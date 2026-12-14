@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 /// The files of a release that an install puts in place, relative to the release directory, with where each goes
 /// relative to the prefix (S14-R025, the same set `scripts/install.sh` installs).
-pub const INSTALL_FILES: [(&str, &str); 10] = [
+pub const INSTALL_FILES: [(&str, &str); 11] = [
     ("strata", "bin/strata"),
     ("data/draft_vocab.bin", "share/strata/data/draft_vocab.bin"),
     (
@@ -40,6 +40,7 @@ pub const INSTALL_FILES: [(&str, &str); 10] = [
         "share/strata/THIRD_PARTY_NOTICES.md",
     ),
     ("RELEASE.md", "share/strata/RELEASE.md"),
+    ("LICENSE", "share/strata/LICENSE"),
 ];
 
 /// Whether `name` looks like a `scripts/package.sh` tarball: `strata-<version>-<arch>-linux.tar.gz`.

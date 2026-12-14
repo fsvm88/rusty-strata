@@ -49,7 +49,7 @@ esac
 install -Dm755 "$dir/strata" "$prefix/bin/strata"
 install -d "$prefix/share/strata/data"
 install -m644 "$dir"/data/*.bin "$dir/data/README.md" "$prefix/share/strata/data/"
-install -m644 "$dir/THIRD_PARTY_NOTICES.md" "$prefix/share/strata/"
+install -m644 "$dir/LICENSE" "$dir/THIRD_PARTY_NOTICES.md" "$prefix/share/strata/"
 install -m644 "$dir/RELEASE.md" "$prefix/share/strata/"
 echo "installed $prefix/bin/strata"
 echo "installed the data assets in $prefix/share/strata/data (draft_vocab*.bin, expert-profile*.bin)"

@@ -26,7 +26,7 @@ echo "building the release binary (feature gpu) ..."
 cargo build --release -p strata-cli --features gpu
 cp target/release/strata "$out/strata"
 cp data/*.bin data/README.md "$out/data/"
-cp THIRD_PARTY_NOTICES.md "$out/"
+cp LICENSE THIRD_PARTY_NOTICES.md "$out/"
 cat > "$out/RELEASE.md" <<EOF
 # strata $version ($arch, linux)
 
@@ -38,11 +38,13 @@ Built with \`scripts/package.sh\` (\`cargo build --release -p strata-cli --featu
 - \`data/expert-profile.bin\`: the expert-cache skeleton in the S08 profile format (40 layers x 256 experts).
 - \`data/draft_vocab_en.bin\`, \`draft_vocab_fr.bin\`, \`draft_vocab_cyrillic.bin\`, \`expert-profile-coder.bin\`: upstream
   Strata's data assets, copied unchanged (MIT); see \`data/README.md\` for what each is and what was checked.
-- \`THIRD_PARTY_NOTICES.md\`: the attribution notices, including upstream Strata (MIT).
+- \`LICENSE\`: this project's license (MIT).
+- \`THIRD_PARTY_NOTICES.md\`: the attribution notices and license texts of the third-party material (upstream Strata,
+  ggml/llama.cpp and others).
 
 The generated assets come from \`strata assets --model <gguf> --out data --add cjk,cyrillic\`; see \`data/README.md\`.
 EOF
-(cd "$out" && sha256sum strata data/*.bin data/README.md THIRD_PARTY_NOTICES.md RELEASE.md > SHA256SUMS)
+(cd "$out" && sha256sum strata data/*.bin data/README.md LICENSE THIRD_PARTY_NOTICES.md RELEASE.md > SHA256SUMS)
 tar -C dist -czf "dist/$name.tar.gz" "$name"
 echo "wrote dist/$name.tar.gz"
 tar -tzf "dist/$name.tar.gz"

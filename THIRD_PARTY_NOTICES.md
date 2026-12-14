@@ -1,17 +1,101 @@
 # Third-party notices
 
-- **ggml / llama.cpp** (MIT, Copyright (c) 2023-2026 The ggml authors): lookup tables in `crates/strata-gguf/src/tables.rs` are generated from `ggml-common.h`; quantisation formats and dequantisation algorithms are re-implemented from `ggml-quants.c`; test vectors in `testdata/quant` are outputs of ggml's reference functions. `testdata/oracle/qwen3moe_synth_f32.txt` is llama.cpp's logit output (CPU, F32 K/V) on a synthetic model (ADR 0005).
-- **Strata HIP/CUDA kernels** (MIT, Niko1221 and contributors) and **ggml/llama.cpp** (MIT, Copyright (c) 2023-2026 The ggml authors): `crates/strata-hip/hip/native_mmvq.cu`, `iq_kernels.cu`, `s26_tsum.cuh`, `include/strata/kernels/*`, `include/strata/hip_compat/*` and `ggml/ggml-common.h` are vendored unchanged from the upstream Strata checkout, which derives the quantised matvec kernels from ggml/llama.cpp. They are built only by the optional `hip` feature; see ADR 0019 and `crates/strata-hip/hip/README.md`.
-- **Strata** (MIT, Niko1221 and contributors): this project is a compatible reimplementation; behaviour specs in `ai-docs/` are derived from its source and documentation. Small reference kernels and arithmetic are ported with attribution in their source headers: `gumbel_exp` in `crates/strata-engine/src/sampler.rs` (from `src/kernels/sampler_parity.cpp`), the `spec_verify_row`/`spec_pick` decision and the `spec_verify_row` test vectors in `crates/strata-engine/src/speculate.rs` and `crates/strata-engine/tests/coupled_draft.rs` (from `include/strata/core/spec_prob.hpp`, `src/core/coupled_draft_test.cpp`), and the cell/counter/penalty-ring arithmetic in `crates/strata-engine/src/coupled.rs` (from `include/strata/core/coupled_draft.hpp`). No other Strata source code is copied.
+rusty-strata is MIT-licensed (see [LICENSE](LICENSE)). This file lists the material in this repository, or in a release
+built from it, that comes from other projects, and under which terms. Every item is MIT unless it says otherwise; the full
+license texts are at the end.
 
-## data/ (Strata, MIT)
+## Upstream Strata
 
-`data/draft_vocab_en.bin`, `data/draft_vocab_fr.bin`, `data/draft_vocab_cyrillic.bin` and `data/expert-profile-coder.bin`
-are copied unchanged from the upstream Strata checkout's `data/` directory, https://github.com/Niko1221/Strata, MIT License,
-Copyright (c) 2026 Niko1221 and the Strata contributors. They are lists of integer ids (token ids and expert ranks), not
-weights or text. The license text is in `crates/strata-server/web/NOTICE.md`.
+https://github.com/Niko1221/Strata, MIT, Copyright (c) 2026 Niko1221 and the Strata contributors.
 
-## docs/monitoring/ (Strata, MIT)
+rusty-strata is a compatible reimplementation: the behaviour specs in `ai-docs/` are derived from Strata's source and
+documentation. Material taken from it:
 
-`grafana-strata.json`, `prometheus.yml` and `servicemonitor.yaml` are copied unchanged from https://github.com/Niko1221/Strata (`docs/monitoring/`), MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors. The license text is in `crates/strata-server/web/NOTICE.md`.
-- **PrismML llama.cpp fork** (`PrismML-Eng/llama.cpp`, MIT, Copyright (c) 2023-2026 The ggml authors, with PrismML's additions): the `PQ2_0` and `PTQ1_0` block formats and dequantisation (`crates/strata-gguf/src/dequant.rs`, `vecdot.rs`), the `prism.hadamard.*` fold semantics (`crates/strata-engine/src/hadamard.rs`) are re-implemented from its `ggml-quants.c`, `ggml-cpu/quants.c`, `llama-model.cpp` and `llama-graph.cpp`; `testdata/quant/pq2_0.bin` and `ptq1_0.bin` are outputs of its reference functions (S01-R033, S17-R009).
+- **HIP kernels** (`crates/strata-hip/hip/`, built only with the `hip` feature; see that directory's `README.md` and
+  ADR 0019). Copied unchanged and still unchanged: `s26_tsum.cuh`, `include/strata/kernels/dp4a.hpp`,
+  `include/strata/kernels/q8_1_finite.hpp`, `include/strata/hip_compat/*`. Copied, then **modified in this repository**:
+  `native_mmvq.cu`, `iq_kernels.cu`, `include/strata/kernels/native_mmvq.hpp`, `include/strata/kernels/iq_kernels.hpp`,
+  `include/strata/kernels/pdl.hpp`. Strata derives these quantised matvec kernels from ggml/llama.cpp (below).
+- **Ported reference code,** attributed in the source headers: `gumbel_exp` in `crates/strata-engine/src/sampler.rs`
+  (from `src/kernels/sampler_parity.cpp`); the `spec_verify_row`/`spec_pick` decision and its test vectors in
+  `crates/strata-engine/src/speculate.rs` and `crates/strata-engine/tests/coupled_draft.rs` (from
+  `include/strata/core/spec_prob.hpp`, `src/core/coupled_draft_test.cpp`); the cell, counter and penalty-ring arithmetic
+  in `crates/strata-engine/src/coupled.rs` (from `include/strata/core/coupled_draft.hpp`). No other Strata source code is
+  copied into the Rust crates.
+- **The built-in web app** (`crates/strata-server/web/`: HTML, CSS, JavaScript, SVG), copied unchanged from
+  `serve/web/`. Its own notice is `crates/strata-server/web/NOTICE.md`. The bundled Outfit font is under the SIL Open
+  Font License 1.1 (Copyright 2021 The Outfit Project Authors), text in `crates/strata-server/web/fonts/OFL.txt`.
+- **Data assets** (`data/`), copied unchanged: `draft_vocab_en.bin`, `draft_vocab_fr.bin`, `draft_vocab_cyrillic.bin`,
+  `expert-profile-coder.bin`. `data/draft_vocab.bin` is generated by this repository's `strata assets` and is
+  byte-identical to Strata's file of the same name. They are lists of integer ids (token ids and expert ranks), not
+  weights or text; `data/README.md` says what each is.
+- **Monitoring examples** (`docs/monitoring/`): `grafana-strata.json`, `prometheus.yml` and `servicemonitor.yaml`,
+  copied unchanged.
+
+## ggml / llama.cpp
+
+https://github.com/ggml-org/llama.cpp, MIT, Copyright (c) 2023-2026 The ggml authors.
+
+- `crates/strata-hip/hip/ggml/ggml-common.h`, copied unchanged (with the HIP kernels above, which are adapted from
+  llama.cpp's CUDA kernels; `native_mmvq.cu` carries the license in its header).
+- The lookup tables in `crates/strata-gguf/src/tables.rs`, generated from `ggml-common.h`.
+- The quantisation formats and dequantisation algorithms (`strata-gguf`), re-implemented from `ggml-quants.c`.
+- The model graphs of the CPU engine (`crates/strata-engine/src/`), re-derived from llama.cpp's model sources and named
+  in each module's header; the code is written fresh, not copied.
+- Test data produced by running ggml or llama.cpp: the quant vectors in `testdata/quant/` (outputs of ggml's reference
+  functions, see `testdata/quant/PROVENANCE.md`) and the logit fixtures in `testdata/oracle/` (llama.cpp on synthetic
+  models). The oracle programs in `tools/oracle/` that produce them link against llama.cpp and are not part of a release.
+
+## PrismML's llama.cpp fork
+
+https://github.com/PrismML-Eng/llama.cpp, MIT, Copyright (c) 2023-2026 The ggml authors, with PrismML's additions.
+
+The `PQ2_0` and `PTQ1_0` block formats and dequantisation (`crates/strata-gguf/src/dequant.rs`, `vecdot.rs`) and the
+`prism.hadamard.*` fold semantics (`crates/strata-engine/src/hadamard.rs`) are re-implemented from its `ggml-quants.c`,
+`ggml-cpu/quants.c`, `llama-model.cpp` and `llama-graph.cpp`; `testdata/quant/pq2_0.bin` and `ptq1_0.bin` are outputs of
+its reference functions.
+
+## Unicode character data
+
+`crates/strata-tok/src/unicode_tables.rs` holds code-point ranges derived from the Unicode Character Database (through
+Python's `regex` module, by `tools/gen_unicode_tables.py`). Unicode data is under the Unicode License v3
+(https://www.unicode.org/license.txt), Copyright (c) Unicode, Inc.
+
+## Model files (test data only)
+
+`testdata/template/*.jinja` are the chat templates (`tokenizer.chat_template`) of the named model releases (DeepSeek,
+gpt-oss, Qwen), and the tokenizer goldens in `testdata/tokenizer/` hold token ids and strings of their vocabularies. They
+are kept to test rendering and tokenisation against the Python reference, are not built into the program, and remain
+under the terms of the model releases they come from.
+
+## Rust dependencies
+
+The program links about 375 crates from crates.io. All are under permissive licenses (most `MIT OR Apache-2.0`; a few
+under ISC, Zlib, BSD, Unicode-3.0, CDLA-Permissive-2.0, BSL-1.0 or WTFPL; the crates that offer LGPL or MPL offer MIT or
+Apache-2.0 as well). `cargo metadata --format-version 1` lists each crate's license; a release does not yet bundle their
+license texts.
+
+## License texts
+
+### MIT (Strata; ggml / llama.cpp; PrismML's fork)
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

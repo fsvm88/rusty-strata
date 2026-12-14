@@ -1,14 +1,19 @@
 # Vendored HIP kernels (MIT)
 
-- `native_mmvq.cu`, `iq_kernels.cu`, `s26_tsum.cuh`, `include/strata/kernels/*` and `ggml/ggml-common.h` are copied
-  from the MIT upstream Strata checkout (`src/kernels/cuda/`, `include/strata/kernels/`, `third_party/ggml/`), which
-  derives them from ggml/llama.cpp (MIT). They provide the quantised matrix-vector kernels (`native_*_f32`), including
-  the Q8_1 activation quantiser.
-- `include/strata/hip_compat/*` is upstream's HIP compatibility layer for the CUDA runtime API (MIT).
-- `kernels.hip` is ours: embedding gather, RMS norm, QK norm, NEOK rope, KV append, decode attention, router
-  softmax/top-k, SiLU, add/axpy and argmax for the first backend milestone.
-- The upstream sources are unchanged except for paths (they keep their own headers). Upstream is MIT, Copyright (c)
-  Niko1221 and contributors; llama.cpp is MIT, Copyright (c) 2023-2026 The ggml authors.
+- Copied from the MIT upstream Strata checkout (`src/kernels/cuda/`, `include/strata/kernels/`,
+  `include/strata/hip_compat/`, `third_party/ggml/`), which derives the quantised matrix-vector kernels from
+  ggml/llama.cpp (MIT):
+  - **unchanged:** `s26_tsum.cuh`, `include/strata/kernels/dp4a.hpp`, `include/strata/kernels/q8_1_finite.hpp`,
+    `include/strata/hip_compat/*` (upstream's HIP compatibility layer for the CUDA runtime API) and
+    `ggml/ggml-common.h` (ggml's license is in `ggml/LICENSE`);
+  - **modified here since the copy:** `native_mmvq.cu`, `iq_kernels.cu`, `include/strata/kernels/native_mmvq.hpp`,
+    `include/strata/kernels/iq_kernels.hpp`, `include/strata/kernels/pdl.hpp` (the decode kernels added for the Qwen4
+    work, among others; `git log` on each file lists the changes). They keep their upstream headers.
+- Ours: `kernels.hip` (embedding gather, norms, rope, KV append, attention, routing, the exact matvecs and the later
+  decode kernels; its exact paths reproduce ggml's arithmetic order, such as `ggml_v_expf`, which is why its header names
+  the ggml authors), `blas.hip`, `include/strata/kernels/block_layout.h` and `include/strata/kernels/validate.h`.
+- Upstream is MIT, Copyright (c) 2026 Niko1221 and the Strata contributors; llama.cpp is MIT, Copyright (c) 2023-2026
+  The ggml authors. Both are listed in the repository's `THIRD_PARTY_NOTICES.md`.
 - Build: `build.rs` compiles these with the ROCm `hipcc` for the local GPU arch (`STRATA_HIP_ARCH`, default discovered
   from `rocminfo`, fallback `gfx1201`). Without `hipcc` the crate builds a stub and every device call returns
   `HipError::Missing`.

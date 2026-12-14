@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use strata_cli::runstate::RunState;
 use strata_cli::update::{default_prefix, is_release_tarball, newest_tarball};
 
-const FILES: [(&str, &[u8]); 9] = [
+const FILES: [(&str, &[u8]); 10] = [
     ("data/draft_vocab.bin", b"vocab"),
     ("data/expert-profile.bin", b"profile"),
     ("data/draft_vocab_en.bin", b"vocab en"),
@@ -18,6 +18,7 @@ const FILES: [(&str, &[u8]); 9] = [
     ("data/README.md", b"readme"),
     ("THIRD_PARTY_NOTICES.md", b"notices"),
     ("RELEASE.md", b"release"),
+    ("LICENSE", b"license"),
 ];
 
 fn sha(bytes: &[u8]) -> String {
