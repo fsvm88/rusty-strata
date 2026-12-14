@@ -1,5 +1,11 @@
 # Session state (resume log)
 
+## Betelgeuse candidates (user: "skip 5, try all the others, then I want to publish this")
+- Read-through `ai-docs/research/betelgeuse.md` (`b656d8b8`). Candidates: (1) prefill, (2) decode hit/miss overlap, (3) short-row kernel waste, (4) MADV_DONTNEED on mapped expert/dense pages, (6) bench reporting/qualification; (5) skipped by the user. "Publish" at the end: ask what (artifact page vs git push).
+- (2) already covered: decode misses run on the CPU pool beside the device (no PCIe copy). (1) mostly explored (S19-R121..R127); the untried variant is a cache shrink during long prefills only.
+- (4) done as S19-R172 + R173: release of device tensors' mappings, and pinned bounce uploads (ROCm pinned the mmap sources in place and repopulated them after DONTNEED). Real pack: resident GGUF 10,034 -> 14 MiB, RSS 27.7 -> 17.4 GB, load -1 s, hashes equal, decode same.
+- Harness: scratchpad `ab/` (`memarm.sh label bin cfg7.toml`, governor off, frozen profile from the parity harness), `tools/residency.py PID GGUF` (per-tensor pagemap census).
+
 ## the remaining open tasks, investigate then build if worth it
 - User: "Queue all still open tasks, and investigate whether any of them makes sense. If so, implement them".
 - Queue: (A) launch gaps: find fusible adjacent launches in a decode trace; (B) host expert LRU copy: `pread` into the pinned slot vs mmap copy + `MADV_DONTNEED` (microbench first); (C) multi-workgroup QSA decode selection (value grows with context; check the share in a trace first).

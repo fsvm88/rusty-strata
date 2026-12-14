@@ -687,6 +687,17 @@ impl HostExpertCache {
         })
     }
 
+    /// Unmaps expert `id`'s file pages from this process after a caller copied them off the mapping
+    /// ([`Self::file_bytes`]): the page cache keeps them (S19-R172). Advisory: an out-of-range id or a refused advice
+    /// leaves the pages mapped.
+    pub(crate) fn release_file_bytes(&self, id: usize) {
+        // SAFETY: as in `copy`: the set outlives the cache.
+        let set = unsafe { &*(self.set as *const GgufSet) };
+        if let Some(offset) = id.checked_mul(self.per_expert) {
+            let _ = set.drop_tensor_range(&self.name, offset as u64, self.per_expert as u64);
+        }
+    }
+
     /// Gives expert `id`'s slot back (the expert moved to a device segment): the slot is free for the next miss and
     /// the expert is no longer staged. A no-op for an expert that holds no slot. The caller publishes the table.
     pub(crate) fn release_expert(&mut self, id: usize) {

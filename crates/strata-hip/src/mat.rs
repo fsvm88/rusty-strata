@@ -1054,7 +1054,12 @@ impl Mat {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.slot_addr_of(e) {
             Some(addr) => hip.upload_from_pinned(dst, addr, per),
-            None => hip.upload(dst, cache.file_bytes(e)?),
+            None => {
+                hip.upload(dst, cache.file_bytes(e)?)?;
+                // the device holds the expert now: its file pages need not stay mapped (S19-R172)
+                cache.release_file_bytes(e);
+                Ok(())
+            }
         }
     }
 

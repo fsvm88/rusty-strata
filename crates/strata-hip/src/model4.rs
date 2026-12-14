@@ -1115,6 +1115,38 @@ impl<'a> HipQwen4<'a> {
 
     expert_resize_methods!(optional, resize_mats);
 
+    /// Unmaps from this process the GGUF pages of the tensors the load copied off the mapping (S19-R172): every tensor of
+    /// a device layer and a separate `output.weight`. The load read them through the mapping into device or pinned memory,
+    /// and nothing on the host reads them there again, but the mapped pages stayed in the resident set (~10 GiB on the
+    /// real Qwen4-35B-A3B pack at a 7 GiB expert cache). The CPU layers' tensors and the token embedding stay mapped: the
+    /// host reads them every token. The page cache keeps the pages, so a later read through the mapping (an expert
+    /// promoted from the file) refaults them from it. An advice the OS refuses is skipped: the pages only stay mapped.
+    ///
+    /// Returns the bytes advised.
+    pub fn release_host_mappings(&self, set: &GgufSet) -> u64 {
+        let device = |name: &str| {
+            name.strip_prefix("blk.")
+                .and_then(|rest| rest.split_once('.'))
+                .and_then(|(layer, _)| layer.parse::<usize>().ok())
+                .is_some_and(|il| self.mask.get(il).copied().unwrap_or(false))
+        };
+        let names: Vec<String> = set
+            .tensor_names()
+            .filter(|&n| n == "output.weight" || device(n))
+            .map(str::to_owned)
+            .collect();
+        let mut advised = 0u64;
+        for name in names {
+            let Some(len) = set.tensor_info(&name).and_then(|t| t.n_bytes().ok()) else {
+                continue;
+            };
+            if len > 0 && set.drop_tensor_range(&name, 0, len).is_ok() {
+                advised += len;
+            }
+        }
+        advised
+    }
+
     /// Number of layers on the device.
     #[must_use]
     pub fn device_layers(&self) -> usize {

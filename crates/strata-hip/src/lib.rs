@@ -362,6 +362,8 @@ pub struct Hip {
     rope_tables: std::sync::Mutex<Vec<RopeTable>>,
     /// Staging rows of the packed MLA latent cache writes (grown on demand).
     mla_stage: std::sync::Mutex<Option<Buffer>>,
+    /// The pinned bounce buffers of large uploads from pageable memory (S19-R173), made on first use.
+    bounce: std::sync::Mutex<Option<Bounce>>,
     /// The test-only expert-table layout (ADR 0021 stage 1): `None` in production, so no table is built.
     expert_table: std::sync::Mutex<Option<ExpertTableLayout>>,
     /// Expert tables uploaded to the device so far.
@@ -574,6 +576,7 @@ impl Hip {
             rope: std::sync::Mutex::new(strata_engine::rope::RopeScaling::none()),
             rope_tables: std::sync::Mutex::new(Vec::new()),
             mla_stage: std::sync::Mutex::new(None),
+            bounce: std::sync::Mutex::new(None),
             expert_table: std::sync::Mutex::new(None),
             expert_tables: std::sync::atomic::AtomicU64::new(0),
             expert_profile: std::sync::Mutex::new(None),
@@ -1458,7 +1461,8 @@ impl Hip {
     ) -> Result<(), HipError> {
         // SAFETY: the caller's contract above: a live, read-only pinned range of `len` bytes.
         let data = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
-        self.upload_at(dst, 0, data)
+        // already pinned: the direct copy, no bounce
+        self.upload_direct(dst, 0, data)
     }
 
     /// Enqueues a copy of `len` bytes from device address `src` into the pinned host range at `dst`, on the stream, without
@@ -1703,7 +1707,6 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when `data` does not fit; [`HipError::Hip`] on a runtime failure.
     pub fn upload(&self, dst: &Buffer, data: &[u8]) -> Result<(), HipError> {
-        note_event("upload");
         if data.len() > dst.bytes {
             return Err(HipError::Invalid(format!(
                 "upload {} bytes into a {}-byte buffer",
@@ -1711,17 +1714,87 @@ impl Hip {
                 dst.bytes
             )));
         }
-        // SAFETY: the destination is at least `data.len()` bytes and both pointers are valid for the copy.
-        check("memcpy h2d", unsafe {
-            ffi::strata_hip_memcpy_h2d(dst.ptr, data.as_ptr().cast(), data.len(), self.stream)
-        })
+        self.upload_at(dst, 0, data)
     }
 
     /// Uploads `data` to `dst` at a byte offset.
     ///
+    /// `data` is taken to be pageable memory: from [`BOUNCE_MIN`] bytes up it is copied through pinned bounce buffers
+    /// (S19-R173). A direct copy from pageable memory that large makes the runtime pin the source in place, and a pinned
+    /// file mapping then stays in the process's page tables: the runtime repopulates it after `MADV_DONTNEED` (~10 GiB of
+    /// the Qwen4 pack stayed resident that way). `STRATA_UPLOAD_BOUNCE=0` restores the direct copy. The bytes on the
+    /// device are the same either way.
+    ///
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit.
     pub fn upload_at(&self, dst: &Buffer, offset: usize, data: &[u8]) -> Result<(), HipError> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if data.len() < BOUNCE_MIN
+            || *OFF.get_or_init(|| {
+                std::env::var("STRATA_UPLOAD_BOUNCE").is_ok_and(|v| v.trim() == "0")
+            })
+        {
+            return self.upload_direct(dst, offset, data);
+        }
+        if !fits(offset, data.len(), dst.bytes) {
+            return Err(HipError::Invalid(format!(
+                "upload {} bytes at {offset} into a {}-byte buffer",
+                data.len(),
+                dst.bytes
+            )));
+        }
+        note_event("upload");
+        let mut guard = self
+            .bounce
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            match Bounce::new(self) {
+                Ok(b) => *guard = Some(b),
+                // no pinned memory for the bounce: the direct copy still lands the same bytes
+                Err(_) => {
+                    drop(guard);
+                    return self.upload_direct(dst, offset, data);
+                }
+            }
+        }
+        let Some(b) = guard.as_mut() else {
+            return self.upload_direct(dst, offset, data);
+        };
+        for (i, piece) in data.chunks(BOUNCE_CHUNK).enumerate() {
+            let k = i % 2;
+            // the copy queued from this bounce buffer last time must have read it before it is refilled
+            if b.queued[k] {
+                self.event_sync(&b.done[k])?;
+                b.queued[k] = false;
+            }
+            // SAFETY: the bounce buffer is `BOUNCE_CHUNK >= piece.len()` bytes of pinned host memory this Hip owns, and no
+            // queued copy reads it (synced above).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    piece.as_ptr(),
+                    b.bufs[k].ptr.cast::<u8>(),
+                    piece.len(),
+                );
+            }
+            // SAFETY: the destination range `offset + i * BOUNCE_CHUNK .. + piece.len()` is inside the checked range above;
+            // the source is the bounce buffer, which stays alive and unwritten until `done[k]` completes.
+            check("memcpy h2d (bounce)", unsafe {
+                ffi::strata_hip_memcpy_h2d(
+                    dst.ptr.cast::<u8>().add(offset + i * BOUNCE_CHUNK).cast(),
+                    b.bufs[k].ptr.cast_const(),
+                    piece.len(),
+                    self.stream,
+                )
+            })?;
+            self.record(&b.done[k], None)?;
+            b.queued[k] = true;
+        }
+        Ok(())
+    }
+
+    /// [`Self::upload_at`] without the bounce: one copy straight from `data` (pinned sources, and small ones).
+    fn upload_direct(&self, dst: &Buffer, offset: usize, data: &[u8]) -> Result<(), HipError> {
         note_event("upload");
         if !fits(offset, data.len(), dst.bytes) {
             return Err(HipError::Invalid(format!(
@@ -6047,8 +6120,56 @@ unsafe impl Sync for Hip {}
 
 impl Drop for Hip {
     fn drop(&mut self) {
+        // the bounce buffers wait for their queued copies while the stream still exists
+        drop(
+            self.bounce
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
         // SAFETY: the stream was created by `open` and is not used after this drop.
         let _ = unsafe { ffi::strata_hip_stream_destroy(self.stream) };
+    }
+}
+
+/// Uploads from pageable memory of at least this many bytes go through the pinned bounce buffers (S19-R173). Smaller
+/// ones are copied directly: the runtime stages those through its own pinned buffers and does not pin the source. A probe
+/// on ROCm 7 (gfx1201) found sources of 64 KiB and less staged and sources from 128 KiB up pinned in place.
+pub(crate) const BOUNCE_MIN: usize = 64 << 10;
+
+/// Bytes of one bounce buffer; two alternate, so one is refilled while the copy from the other runs.
+pub(crate) const BOUNCE_CHUNK: usize = 8 << 20;
+
+/// The two pinned bounce buffers of [`Hip::upload_at`] and the events that say when the copy queued from each finished.
+struct Bounce {
+    bufs: [Buffer; 2],
+    done: [HipEvent; 2],
+    /// Whether a copy from `bufs[k]` was queued and not yet waited for.
+    queued: [bool; 2],
+}
+
+impl Bounce {
+    fn new(hip: &Hip) -> Result<Self, HipError> {
+        Ok(Self {
+            bufs: [
+                hip.buffer_host_uninit(BOUNCE_CHUNK)?,
+                hip.buffer_host_uninit(BOUNCE_CHUNK)?,
+            ],
+            done: [hip.event()?, hip.event()?],
+            queued: [false; 2],
+        })
+    }
+}
+
+impl Drop for Bounce {
+    fn drop(&mut self) {
+        // a queued copy still reads its bounce buffer: wait for it before the pinned memory is freed
+        for k in 0..2 {
+            if self.queued[k] {
+                // SAFETY: a live event made by `Hip::event`.
+                let _ = unsafe { ffi::strata_hip_event_sync(self.done[k].ev) };
+            }
+        }
     }
 }
 

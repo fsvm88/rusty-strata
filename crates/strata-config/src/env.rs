@@ -359,6 +359,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Device scratch in MiB of the HIP `qwen4exp` prompt-chunk expert staging (S19-R121): while one layer of a chunk of at least 256 rows runs, the next layer's host-cached experts are copied into the scratch on a second stream, so the grouped expert launches read device memory instead of pulling them across PCIe. Same output bits either way. 768 holds a layer's host experts at the 8,192 MiB expert cache: 8k prefill pass 6.15 -> 5.79 s at 2,048-row chunks, a wash at 4,096-row chunks; off by default for its VRAM (ADR 0051).",
     },
     EnvVar {
+        name: "STRATA_UPLOAD_BOUNCE",
+        default: "on",
+        doc: "0 copies every HIP upload straight from its source. On (default), an upload of 64 KiB or more from pageable memory (a weight read through the GGUF mapping at load) goes through two pinned 8 MiB bounce buffers (S19-R173): a direct copy that large makes the ROCm runtime pin the source in place, and the pinned mapping then stays in the process's resident set (the runtime repopulates it after `MADV_DONTNEED`; ~10 GiB of the Qwen4-35B-A3B pack at a 7 GiB expert cache). Same bytes on the device either way.",
+    },
+    EnvVar {
         name: "STRATA_ANY_ORDER",
         default: "on",
         doc: "0 launches every kernel of the `qwen4exp` one-token decode path in stream order. On (default) the second and later members of each group of independent native matvecs (attention q/k/v, the delta-net projections, the shared expert's gate/up beside the router) are `hipExtAnyOrderLaunch` launches that skip the stream barrier (~3.5 us each). Same output bits either way. ADR 0051.",

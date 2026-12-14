@@ -1192,6 +1192,9 @@ impl Loaded {
                 // the per-request staging/allocation figures start here: the preload's and the reserve's chunks are load
                 // time (they used to show up as the first request's "pinned chunk allocation")
                 let _ = m.hip().take_host_copy();
+                // S19-R172: the device copies are made, so their file pages leave this process's resident set
+                let released = m.release_host_mappings(&set);
+                tracing::info!(target: "strata::device", mib = released >> 20, "released the device tensors' file mappings");
                 LoadedModel::Qwen4(m)
             }
             Arch::Deepseek2 | Arch::Deepseek32 => {
