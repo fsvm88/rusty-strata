@@ -1,6 +1,6 @@
 # 0048: Dependency refresh to latest
 
-Status: done (user request: "bring everything to latest version"). `scripts/ci.sh` exit 0 after each step (commits `f0145d3b`, `fadea8cb`).
+Status: done (user request: "bring everything to latest version"). `scripts/ci.sh` exit 0 after each step (commits `b2364890`, `89de9d1f`).
 
 ## What changed
 Every workspace dependency requirement now names the latest release on crates.io (`cargo upgrade --incompatible allow`; `cargo upgrade --dry-run` reports nothing outdated). Majors:

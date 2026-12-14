@@ -16,7 +16,7 @@ Server path (HTTP streaming, thinking off) not a direct engine bench; **12288 Mi
 quality check = the round 13 run-length-encoding bug, graded by executing the returned function (the first judge concatenated all code blocks and wrongly failed a correct answer; fixed); freshbench graded with the original `run_bench.py` functions, server-default sampling (temperature 0).
 The HIP engine runs **fast mode** throughout: `device.rs` sets `fast` unless `STRATA_HIP_EXACT` is set, and `rs_bench.py` never sets it (granite, LFM2, Ling and the other fast-only architectures cannot even load in exact mode). The Nov-12 claims that these are fast-mode numbers were correct.
 
-## First run (commit `c2ee8ce`; single runs)
+## First run (commit `760b84f`; single runs)
 
 | model (quant) | layers on device | weights VRAM GB | tok/s @8k/32k/64k/128k/256k | quality check | HellaSwag/WinoGrande (gen. MC) | freshbench | RWS (not comparable) |
 |---|---|---|---|---|---|---|---|
@@ -32,10 +32,10 @@ not because attention gets slower; models with small or no KV growth (LFM2, Gran
 The recurrent/short-conv models run at their direct-bench speeds (LFM2 250, Granite 112-113); the dense and MoE attention models run slower through the server than in `strata bench` (Qwen3-4B 62 tok/s here against 96-106 direct; **cause found: the sweep's `--kv f16` cache, not the server path** — see "The f16 KV slowdown" below).
 Freshbench: Qwen3-4B 7/7 here against 6/7 for the Lemonade row (it is non-thinking and answered in 96-610 tokens); Granite 5/7 matches its Lemonade row (same two problems missed).
 
-## Second run (HEAD `6b104e2`)
+## Second run (HEAD `6df3eee`)
 
 Method: the same `rs_bench.py`, labels suffixed `-r2` so both runs stay on disk. Headline numbers are one quiet-window sweep (idle VRAM 1.16 GB, no other GPU client) at an f16 sweep KV.
-Because a first sweep was **polluted** (a desktop GPU consumer held 2.1-2.5 GB and faked drops of 20% on granite and 4% on Ling), the regression evidence is a set of **adjacent interleaved old/new A/B pairs** (the Nov-12 binary `c2ee8ce` rebuilt at `/tmp/opencode/target-old`, alternating each server start with the HEAD one; LFM2 and Qwen3.5 also run in reverse order).
+Because a first sweep was **polluted** (a desktop GPU consumer held 2.1-2.5 GB and faked drops of 20% on granite and 4% on Ling), the regression evidence is a set of **adjacent interleaved old/new A/B pairs** (the Nov-12 binary `760b84f` rebuilt at `/tmp/opencode/target-old`, alternating each server start with the HEAD one; LFM2 and Qwen3.5 also run in reverse order).
 Run-to-run drift is ±5% on this machine; only the A/B pairs are used for the improve/regress verdict. Peak VRAM at every unchanged context is bit-identical between the two binaries, so the memory measurements are not noisy, only the tok/s are.
 
 | model (quant) | layers on device (8k) | weights VRAM GB | tok/s @8k/32k/64k/128k/256k | delta vs first run | quality check | HellaSwag/WinoGrande | freshbench | RWS |
@@ -48,24 +48,24 @@ Run-to-run drift is ±5% on this machine; only the A/B pairs are used for the im
 | Qwen3.5-9B Q4_K_M | 32/32 | 6.76 | 41.9 / 41.9 / 42.4 / 16.0 / 10.1 | +0.1 / +0.1 / +0.2 / -0.2 / **-5.5%** | pass 3.8 s | 93.5 / 70.7 (first complete run) | 4/7 (first run) | 78.2 |
 
 `*` the 8k row of each model is its first server start after the binary changed, so it also pays a cold page cache: the A/B pairs measured Ling 98.9 -> 98.8 and gpt-oss 107.9 -> 108.1, i.e. unchanged. The same applies to the Nov-12 8k rows.
-Qwen3.5's 128k row stays 28/32; its 256k row is 18/32 against 19/32 (the `model35` plan now counts its chunk scores, the intended fix of `906596d`).
+Qwen3.5's 128k row stays 28/32; its 256k row is 18/32 against 19/32 (the `model35` plan now counts its chunk scores, the intended fix of `a361efa`).
 
 **Verdict.** The dedup/hardening work between the two runs is **speed-neutral**: every unchanged configuration lands within ±0.5%, and the interleaved pairs rule out environment drift. Quality is unchanged within the MC noise (0.2-0.3 points, same freshbench items, RWS identical to 0.1).
-The diff has exactly two regressions, both from the plan accounting of `906596d` (`hip: count every device cache and chunk-scratch term`), not from the hardening:
+The diff has exactly two regressions, both from the plan accounting of `a361efa` (`hip: count every device cache and chunk-scratch term`), not from the hardening:
 1. **Qwen3-4B 128k**: 11 -> 10 device layers, -4.8%; 256k -1.7%. Intended: the newer plan also counts the 16-row score block; one fewer layer is a fair price for not overcommitting.
 2. **gpt-oss 32k-256k**: 24/24 -> 21/17/12/7 layers and -72/-80/-63/-69%. This one is a **bug**, see below.
 
 Both are resolved by the `plan_split` fix and retest in the next section: gpt-oss returns to 24/24 at 128k/256k (36-37 tok/s), Qwen3-4B to 36/36 at 64k and 20/36 at 128k.
 
-## The gpt-oss placement regression (`906596d`, `crates/strata-hip/src/gptoss.rs:171-219`)
+## The gpt-oss placement regression (`a361efa`, `crates/strata-hip/src/gptoss.rs:171-219`)
 
 `plan_split` charges every layer `attn = context * (2*n_head_kv*head_dim + n_head) * 4` bytes plus `16*n_head*context*4` of score scratch. Two errors make that over-count:
 - The `* 4` assumes an f32 KV cache. The speed sweep (like the Nov-12 one) runs `--kv f16`, and `Hip::kv_cache_buffer` allocates per the configured format (`cell_side_bytes`, f16 = 2 bytes). The plan therefore charges **twice** the real cache. `set_kv_format` runs before `plan_split` (`crates/strata-server/src/hip.rs:725-735` then `:809`), so the information is available; `plan_split` just takes no format argument.
 - At context >= 128k the engine sets `device_attn = false` (16-row score block over 256 MiB, `gptoss.rs:259-263`) and allocates **no device KV at all** (`dkv = None`, `gptoss.rs:391`); the layer's KV is the CPU state. The plan still charges the f32 term on all 24 layers plus the score scratch, 14.2 GB at 128k and 28.5 GB at 256k of memory that is never allocated, so 12 and 17 layers move to the CPU.
-The moved MoE layers dominate: gpt-oss is a 3.6B-active model, so a handful of CPU-resident layers cost more than their share of the weights, and throughput collapses from ~106 to 21-30 tok/s. The Nov-12 binary gave 24/24 at every context because it charged no cache at all (the behaviour `906596d` meant to fix).
+The moved MoE layers dominate: gpt-oss is a 3.6B-active model, so a handful of CPU-resident layers cost more than their share of the weights, and throughput collapses from ~106 to 21-30 tok/s. The Nov-12 binary gave 24/24 at every context because it charged no cache at all (the behaviour `a361efa` meant to fix).
 A fix keeps the intent and drops the over-count: pass the KV format (or the two `cell_side_bytes` figures) into `plan_split`, and return 0 for the `attn` and score terms when the `device_attn` condition is false. **Fixed, retested below.**
 
-## Fix and retest (after `2680a7c`, commit `e2d0a59`)
+## Fix and retest (after `3d381b5`, commit `a3bb4b6`)
 
 The fix is in the plan functions themselves (`crates/strata-hip/src/{gptoss,moe,model35,deepseek2}.rs`), not only in gpt-oss, because the same f32-KV literal sat in every split plan. `KvPlan` (`crates/strata-hip/src/kvfmt.rs`) carries the configured `KvFormat` and the KV window; `layer_bytes(context, nkv, hd)` returns two f32 rings of `min(window, context)` cells when a window is set (the dense sequence caches allocate f32 rings), else both `cell_side_bytes` sides in the format, so `--kv f16` is half of f32 and `int8`/`q4`/`k8v4` are their packed sizes plus a scale per head row. `gptoss::plan_split` also takes the fast-mode flag and charges the KV, the per-layer score row and the shared 16-row score block **only** when its `device_attn` condition is true; one private helper (`device_attn_enabled`) now guards both the plan and `load_split`, so they cannot drift. `deepseek2` counts its latent cache in the format and keeps the V3.2 indexer key in f32 (the indexer is never packed); `model35` takes no window, so it takes the format alone. The server passes `KvPlan::of(&hip)` (the format it just set and the window it has) and the same `fast` flag it gives the loader. Tests: `KvPlan` arithmetic (every format, window and no-window), a qwen3moe plan where two f16 layers fit the f32 one-layer budget, the gpt-oss exact-total/f16/`device_attn`-off cases, and every existing plan call updated.
 
@@ -111,7 +111,7 @@ and after rows use the same counting, so the delta is real. Qwen3.5-9B is unchan
 its attention is not the bottleneck. Prefill on the f16 path still takes the generic row kernel (620 against 928 tok/s f32 at 2048); the
 split prompt path is f32-only (noted in S24-R031), which the benchmark's decode numbers do not measure.
 
-## Third run: the three qwen4exp packs at HEAD (`de94875`, labels `-r3`)
+## Third run: the three qwen4exp packs at HEAD (`120b752`, labels `-r3`)
 
 Request (user): "run a freshbench pass and lets retest the numbers. The machine is free". Same protocol as the
 sweep (`research/qwen4exp-ssd-queue.md`, "Freshbench sweep of the three packs"): `run_qwen38.sh` copied as
@@ -140,10 +140,10 @@ binary was rebuilt from HEAD with `--features hip`. Single runs. Results are scr
 The run peaked at 16.68 GB on a card with 16,048 MiB free: about 140 MiB of margin. Reproduced twice (the
 sweep and a separate rerun, GPU idle at 60 MB). Evidence, in order:
 
-- **Not a code regression:** `f1166cb` (before the 11-16 cache-policy change), `5d5fc53` and `3127db7` each failed the
+- **Not a code regression:** `895654c` (before the 11-16 cache-policy change), `d0f6eb0` and `24a59d3` each failed the
   same 64k start when built in a separate worktree and run with the same flags. (A first bisect was **invalid**: its
   test script could not import the harness's `problems` module, so every step counted as "bad"; redone with direct
-  endpoint builds.) The difference to is therefore not in the engine commits after `f1166cb`; what changed in
+  endpoint builds.) The difference to is therefore not in the engine commits after `895654c`; what changed in
   the environment was not identified.
 - **Margin confirmed:** the same 64k config with `device.expert_cache_mib=7680` (512 MiB less) starts and decodes at
   **21.7 tok/s**, peak 16.15 GB (`-r3c`).
@@ -157,7 +157,7 @@ sweep and a separate rerun, GPU idle at 60 MB). Evidence, in order:
   allocate the post-closure scratch before the experts, or move it into the closure, so the expert budget absorbs it.
   Until then the working setting is a smaller expert cache at 64k on IQ3_S.
 
-### Short sweep after the hc-to-Q8_0 default (labels `-r4`, HEAD `d4e2f71`)
+### Short sweep after the hc-to-Q8_0 default (labels `-r4`, HEAD `015c488`)
 
 User: "run a short sweep with 32k/64k, and validate the numbers". `run_r4.sh` (local-setup harness): phases `vram,speed,qc`,
 contexts 32k and 64k, f16 KV, the same daily placement and 2 warm passes; single runs; compared with the `-r3` rows above.
@@ -227,7 +227,7 @@ Harness: `local-setup/freshbench/rusty-strata-eval/rs_bench.py` (phases vram, sp
 | Qwen3.8 Swift IQ3_S | Qwen3.8-Flash-Next_Swift-IQ3_S-r4 | 25.0 / - | 24.9 / 22.2 | 25.4 / 22.4 | 7/7 / - | 45.3s / 57.8s |
 | Qwen3.8 Unsloth UD-IQ1_M | Qwen3.8-Flash-Next_Unsloth-UD-IQ1_M-r4 | 29.5 / - | 30.1 / 27.1 | 30.6 / 27.0 | 7/7 / - | 20.2s / 32.0s |
 
-Earlier rounds differ in method (r2: HEAD `6b104e2`; r4: short sweep 32k/64k, daily placement with an 8192 MiB cache; bonsai25-final), so read the deltas as directional.
+Earlier rounds differ in method (r2: HEAD `6df3eee`; r4: short sweep 32k/64k, daily placement with an 8192 MiB cache; bonsai25-final), so read the deltas as directional.
 
 ### Run notes
 

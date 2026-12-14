@@ -31,7 +31,7 @@ Support more than `qwen4exp` without turning the engine into a pile of special c
 
 ### R002 status (pass 1)
 
-Inventory before the pass (tree at commit e08d539; `model.rs` 918 lines, `model4.rs` 1269 lines). Each duplicated arithmetic
+Inventory before the pass (tree at commit fd87cfe; `model.rs` 918 lines, `model4.rs` 1269 lines). Each duplicated arithmetic
 region exists once in the one-token `forward` and once in the chunk `run_batch` of each model, so four copies per region.
 
 - Gated attention prep (per token: query split into query and gate per head, query norm, key norm, RoPE on both):

@@ -8,8 +8,12 @@ use std::path::Path;
 use strata_gguf::GgufSet;
 use strata_tok::{DraftVocab, DraftVocabError, Script, Tokenizer};
 
-/// The real Qwen3.6 tokenizer, when this machine has the file (the asset in `data/` is generated from it).
-const QWEN36: &str = "~/src/strata-eval/baseline/Qwen3.6-35B-A3B-UD-IQ2_M.gguf";
+/// The real Qwen3.6 tokenizer (the asset in `data/` is generated from it): the GGUF named by `STRATA_REAL_QWEN35`
+/// (for example `Qwen3.6-35B-A3B-UD-IQ2_M.gguf`); the tests that need it return early when it is unset or missing.
+fn qwen36() -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(std::env::var_os("STRATA_REAL_QWEN35")?);
+    p.exists().then_some(p)
+}
 
 fn shipped(path: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -121,10 +125,10 @@ fn the_shipped_variants_are_valid_and_nested() {
 // covers S16-R007
 #[test]
 fn the_cyrillic_variant_is_the_en_base_plus_the_cyrillic_script() {
-    if !Path::new(QWEN36).exists() {
+    let Some(qwen36) = qwen36() else {
         return;
-    }
-    let set = GgufSet::open(Path::new(QWEN36)).expect("the Qwen3.6 file");
+    };
+    let set = GgufSet::open(&qwen36).expect("the Qwen3.6 file");
     let tok = Tokenizer::from_gguf(&set).expect("its tokenizer");
     let en = DraftVocab::from_bytes(&data("draft_vocab_en.bin")).expect("int32 format");
     let v = DraftVocab::from_tokenizer(&tok, &en, &Script::parse("cyrillic").unwrap(), &[], 0.99)
@@ -144,10 +148,10 @@ fn upstream_default_subset_is_the_en_base_plus_cjk() {
     let Ok(upstream) = std::fs::read("/var/lib/strata/strata/data/draft_vocab.bin") else {
         return;
     };
-    if !Path::new(QWEN36).exists() {
+    let Some(qwen36) = qwen36() else {
         return;
-    }
-    let set = GgufSet::open(Path::new(QWEN36)).expect("the Qwen3.6 file");
+    };
+    let set = GgufSet::open(&qwen36).expect("the Qwen3.6 file");
     let tok = Tokenizer::from_gguf(&set).expect("its tokenizer");
     let en = DraftVocab::from_bytes(&data("draft_vocab_en.bin")).expect("int32 format");
     let v = DraftVocab::from_tokenizer(&tok, &en, &Script::parse("cjk").unwrap(), &[], 0.99)
@@ -174,10 +178,10 @@ fn the_upstream_file_reads_back() {
 // covers S16-R007
 #[test]
 fn the_shipped_asset_regenerates_byte_for_byte() {
-    if !Path::new(QWEN36).exists() {
+    let Some(qwen36) = qwen36() else {
         return;
-    }
-    let set = GgufSet::open(Path::new(QWEN36)).expect("the Qwen3.6 file");
+    };
+    let set = GgufSet::open(&qwen36).expect("the Qwen3.6 file");
     let tok = Tokenizer::from_gguf(&set).expect("its tokenizer");
     assert_eq!(tok.vocab_size(), 248_320);
     // the same selection the asset was generated with: upstream's English subset plus the CJK tokens

@@ -1,5 +1,6 @@
 import numpy as np
-K="~/src/kld-work/"
+import os
+K=os.path.join(os.environ.get("KLD_WORK", os.path.expanduser("~/src/kld-work")), "")
 dt=np.dtype([("l","u1"),("pos","<u4"),("id","<u2",(10,)),("w","<f4",(10,))])
 def recs(d):
     a=np.fromfile(K+d+"/route.bin",dtype=dt); return a["l"].astype(np.int32),a["pos"].astype(np.int64),a["id"].astype(np.int32)

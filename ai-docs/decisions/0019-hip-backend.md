@@ -315,7 +315,7 @@ outside the window and is not measured at long context).
 
 ## Addendum (second pass): Q6_K, expert buckets, QSA
 
-Commits `1b34614` (Q6_K) and `bf5a177` (expert buckets). The three open items from the first pass were: expert-bucketed
+Commits `cd05ed6` (Q6_K) and `7afd7df` (expert buckets). The three open items from the first pass were: expert-bucketed
 kernels, Q6_K speed, and the QSA top-k on the device.
 
 **Built**
@@ -343,7 +343,7 @@ kernels, Q6_K speed, and the QSA top-k on the device.
 | 48/48 layers, 2048 MiB of experts resident (offloaded; about 3.1 GB VRAM), fixed paragraph prompt | 30.30 (30.29-31.51); 30.27 (30.26-30.82) | 16.80 (16.79-18.12); 16.10 (16.06-16.60) |
 | 13/48 layers on the device (5500 MiB; experts VRAM-resident), earlier two-document prompt | 134, 101, 95 (medians; the last on the final build, per-slot path) | 165, 136, 122, 97 (medians of experiments with the bucketed path forced on; not kept) |
 
-The first offload pairs (commit `bf5a177`, two-document prompt) read per-slot 30.09 and 29.76, bucketed 16.48 and 20.85; the
+The first offload pairs (commit `7afd7df`, two-document prompt) read per-slot 30.09 and 29.76, bucketed 16.48 and 20.85; the
 fixed paragraph prompt (the bench's prompt from this pass on) is the one in the table. The resident rows are from the earlier
 prompt: that path is off there, so they were not re-measured.
 
@@ -506,7 +506,7 @@ Where the position cost sits (not isolated; a hypothesis with the code read, not
 (`crates/strata-hip/hip/kernels.hip`) runs the score pass on thread 0 of each head's block over all `n_pos` cells
 (a dot product of `hd` = 128 per cell, then a serial softmax), and each output dimension of the V pass is a serial dot
 over `n_pos`. Its cost is therefore linear in the cell count with one thread per head doing the walk. This loop comes
-from the first HIP slice (cf6a051), so it is not a recent change. The CPU tail (35 layers) also attends over
+from the first HIP slice (7eb9ddd), so it is not a recent change. The CPU tail (35 layers) also attends over
 the cached cells on the host, and was not separated out. The device share can be confirmed with a kernel trace (rocprofv3)
 at two prompt lengths; not done here.
 
@@ -549,7 +549,7 @@ attention kernel would bound the decode gain at about 6% at this context. This i
 - `-ffp-contract=off` is unchanged; no atomics and no tree reduction over cells.
 
 **Bit identity.** A new golden test, `crates/strata-hip/tests/attention_golden_hip.rs` (committed before the kernel change,
-`19c2fe7`), runs 768 cases: head shapes (32/4/128, 8/2/64, 4/4/80), cell counts 1 to 2053 (1024 and above included), KV
+`4567316`), runs 768 cases: head shapes (32/4/128, 8/2/64, 4/4/80), cell counts 1 to 2053 (1024 and above included), KV
 formats f32, f16, int8, q4 and the mixed k8v4, gate on and off, a cell list, token-batched rows (3), and the windowed ring plus
 host mirror. Its FNV-1a total over the output bits is `9a0b67c9f381ff0b` before and after the change. On the real file the
 logits hash matches at every length measured (below), and the full strata-hip suite passes serially.
@@ -559,7 +559,7 @@ KFD process on the card):**
 
 | prompt | kernel | prefill (s) | decode ms/token median (min..max) | logits hash |
 |---|---|---|---|---|
-| 16 | before (`865efb1`) | 1.5 | 99.1 (96.9..102.5) | `3e91395aa6c602ce` |
+| 16 | before (`e3dbe75`) | 1.5 | 99.1 (96.9..102.5) | `3e91395aa6c602ce` |
 | 16 | after | 1.5 | 98.0 (97.6..136.5) | `3e91395aa6c602ce` |
 | 1024 | before | 178.7 | 316.2 (315.5..327.6) | `a126d34817da2d54` |
 | 1024 | after | 179.8 | 294.7 (292.1..320.6) | `a126d34817da2d54` |
@@ -842,13 +842,13 @@ so only the launch counts are comparable, not the kernel times. One control run 
 
 ## Addendum (fourteenth pass): the Qwen3-30B and Mixtral HIP-vs-CPU real-file parity numbers moved; bisected, not explained
 
-**Observation.** On this machine at `e50f97a` the hand-run real-file parity tests (`tests/moe_real_hip.rs` for Mixtral and the Qwen3-30B test, 6144 MiB, 15 of 48
+**Observation.** On this machine at `c12f607` the hand-run real-file parity tests (`tests/moe_real_hip.rs` for Mixtral and the Qwen3-30B test, 6144 MiB, 15 of 48
 and 11 of 32 layers) fail: Qwen3-30B worst relative 1.147e-1 against the 8.309e-2 floor (documented 5.656e-2), Mixtral 2.105e-1 against 1.804e-1 (documented 6.210e-2);
 top-1 agrees on all five tokens. Qwen1.5-MoE passes (7.306e-2). These tests are `#[ignore]` and not in `scripts/ci.sh`, so nothing flagged it.
 
-**Bisect (Qwen3-30B, 205 candidate commits, each built in its own worktree).** Token-1 worst relative: 5.656e-2 up to `a5cde27` (the documented value);
-`f5293a0` ("block-parallel K-quant/IQ matvec ... `-ffp-contract=off`") makes it 5.939e-2, makes token 0 exactly 0 (from 6.3e-3) and adds a top-1 flip at token 3
-(HIP 220, CPU 262); `cfb540ae` ("exact expf") makes it 1.147e-1 and removes that flip (tokens 2-4 move closer to the CPU: token 4 from 3.97e-2 to 2.63e-2). Every later commit
+**Bisect (Qwen3-30B, 205 candidate commits, each built in its own worktree).** Token-1 worst relative: 5.656e-2 up to `1cfbe1b` (the documented value);
+`7e19061` ("block-parallel K-quant/IQ matvec ... `-ffp-contract=off`") makes it 5.939e-2, makes token 0 exactly 0 (from 6.3e-3) and adds a top-1 flip at token 3
+(HIP 220, CPU 262); `3424c8ac` ("exact expf") makes it 1.147e-1 and removes that flip (tokens 2-4 move closer to the CPU: token 4 from 3.97e-2 to 2.63e-2). Every later commit
 up to HEAD gives the same 1.147e-1. Neither commit touched the CPU engine or the test.
 
 **What this does and does not say.** Both commits made the device arithmetic closer to the CPU engine's, and the documented numbers predate them. The jump is a
@@ -876,7 +876,7 @@ buffers), `model35.rs` and `model4.rs` each have their own `step_rows` and still
 the last bit for 77,143 of 537,600 values (14%) over the angles Qwen3 uses (`tests/rope_vs_cpu_hip.rs`, before the fix). Position 0 has angle 0 for every
 pair, where both give 1 and 0 exactly, which is why token 0 was exact and token 1 was not; the first layer alone (`STRATA_HIP_SPLIT=1`) already differed at
 token 1. One last-bit difference in a rotation then moves the logits by up to 1e-1 relative to the largest (the file's own sensitivity, 8.309e-2 under a 1e-5
-nudge, S17b). This was not a regression of the "exact expf" and "-ffp-contract=off" commits (`cfb540ae`, `f5293a0`): they made the other kernels exact, which
+nudge, S17b). This was not a regression of the "exact expf" and "-ffp-contract=off" commits (`3424c8ac`, `7e19061`): they made the other kernels exact, which
 made the remaining difference stand out; the documented numbers (5.656e-2 and 6.210e-2) were never exactness.
 
 **Fix.** `Hip::rope_cfg` builds, for each launch, a device table of the (cos, sin) pairs of the launch's positions with the engine's own
@@ -916,7 +916,7 @@ to the host (the CPU's `exp`); that round trip is a separate cost not touched he
 
 ## Eighteenth pass: real-file re-runs after the rope fix and grouped launches
 
-Hand-run, one at a time, under the 12 GB cap, on `8b2b64c` (`scripts/ci.sh` exit 0, 87 s):
+Hand-run, one at a time, under the 12 GB cap, on `dca9ee4` (`scripts/ci.sh` exit 0, 87 s):
 - **Qwen3.6-35B-A3B UD-IQ2_M** (`~/src/strata-eval/baseline/`, 11.5 GB; the earlier "no files here" note was stale): `qwen35_real_hip`, budget 6144 MiB (21 of 40 layers) and 11000 MiB (39 of 40): worst relative **0e0**, top-1 5/5 (was 4.479e-2 before the host-made rope table). HIP logits equal the CPU engine bit for bit on this file too. Grouped expert launches (17th) are exercised on a real recurrent file by this run.
 - **`expert_place_real`** (Qwen3-30B Q4_K_M, three placement configs): top-1 16/16, worst 0.000e0 (0.00x the 8.309e-2 floor) in all three.
 - The `Qwen3.8-...-Distill-Q6_K.gguf` in the same directory is a truncated download (515 MB file, tensor data ends at 845 MB): unusable.
@@ -1007,7 +1007,7 @@ card to 14.3 GB, over the 12 GB test cap; the guard killed the server there (my 
 
 ## Nineteenth pass: Qwen3.6 grouped-launch timing, measured
 
-Hand-run under the 12 GB cap (budgets 11000 and 6144 MiB), one run at a time, `strata bench --device hip --threads 8 --prompt-tokens 64 --gen 32 --reps 3`, Qwen3.6-35B-A3B UD-IQ2_M, two runs per row, decode tok/s (min-to-max inside a run was under 1 tok/s). Three builds, each with only the `bench --vram-budget-mib` flag backported (c1b198f) so the cap holds: **before** = `b6a2702~1`, **grouped** = `b6a2702` (the seventeenth pass's Qwen3.6/qwen4exp grouped launches), **head** = this tree run with `--cpu-set none` so none of the three pins.
+Hand-run under the 12 GB cap (budgets 11000 and 6144 MiB), one run at a time, `strata bench --device hip --threads 8 --prompt-tokens 64 --gen 32 --reps 3`, Qwen3.6-35B-A3B UD-IQ2_M, two runs per row, decode tok/s (min-to-max inside a run was under 1 tok/s). Three builds, each with only the `bench --vram-budget-mib` flag backported (4077ff8) so the cap holds: **before** = `ea06763~1`, **grouped** = `ea06763` (the seventeenth pass's Qwen3.6/qwen4exp grouped launches), **head** = this tree run with `--cpu-set none` so none of the three pins.
 
 | budget | before | grouped | head |
 |---|---|---|---|

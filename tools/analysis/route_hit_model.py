@@ -1,5 +1,6 @@
 import numpy as np, struct
-K="~/src/kld-work/"
+import os
+K=os.path.join(os.environ.get("KLD_WORK", os.path.expanduser("~/src/kld-work")), "")
 dt=np.dtype([("l","u1"),("pos","<u4"),("id","<u2",(10,)),("w","<f4",(10,))],align=False)
 assert dt.itemsize==65
 def load(d):

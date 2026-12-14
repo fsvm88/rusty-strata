@@ -6,7 +6,7 @@ unchanged (MIT, see the last section of this file and `THIRD_PARTY_NOTICES.md`):
 - `draft_vocab_en.bin` (40,525 ids), `draft_vocab_fr.bin` (46,211 ids), `draft_vocab_cyrillic.bin` (58,963 ids): upstream's
   English, French and Cyrillic draft subsets, all from the Qwen3.6-35B-A3B vocabulary. The Cyrillic subset is reproduced
   byte for byte by `strata assets --model <Qwen3.6 gguf> --out <dir> --base data/draft_vocab_en.bin --add cyrillic`
-  (`strata-tok/tests/draft_vocab.rs`, when the Qwen3.6 file is on the machine). The French one is not reproducible here:
+  (`strata-tok/tests/draft_vocab.rs`, with `STRATA_REAL_QWEN35` naming the Qwen3.6 file). The French one is not reproducible here:
   its extra ids come from a French text corpus that is not in this repository.
 - `expert-profile-coder.bin` (48 layers x 256 experts, 12,288 pairs): upstream's coder ranking, a routing trace of the
   pruned GSQ-RCO Coder model. It is the S08 format and every pair is ranked once (tested); its meaning for a model is
