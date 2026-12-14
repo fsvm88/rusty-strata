@@ -129,6 +129,6 @@ cargo test -p <crate> <name>  # scoped tests; GPU tests one at a time (--test-th
 
 ## License and credits
 
-MIT. rusty-strata ports kernels and data assets from upstream [Strata](https://github.com/Niko1221/Strata) (MIT,
+MIT, see [LICENSE](LICENSE). rusty-strata ports kernels and data assets from upstream [Strata](https://github.com/Niko1221/Strata) (MIT,
 Copyright (c) 2026 Niko1221 and the Strata contributors) and follows llama.cpp/ggml's quant formats; attributions are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
