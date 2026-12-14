@@ -253,7 +253,7 @@ the ceiling.
 
 ## G5: freshbench,
 - Harness: local-setup `freshbench/rusty-strata-eval/rs_bench.py`, Qwen4-35B-A3B UD-Q5_K_XL, int8 KV, learned profile,
-  adaptive tier every 32, a fresh server per context, one run each. Build `d7abd03e`. Raw results and table in the
+  adaptive tier every 32, a fresh server per context, one run each. Build `5d0718fd`. Raw results and table in the
   local-setup `freshbench/rusty-strata-eval/README.md` ("Status").
 - Governor on (reserve 1,024 MiB, no ceiling): decode 67.9 / 66.0 / 65.6 / 63.6 / 55.9 tok/s at 8k / 32k / 64k / 128k /
   256k, peak card use 15.35-15.38 GB at every context (the cache takes what the KV leaves). qc pass, freshbench 7/7,
@@ -267,7 +267,7 @@ the ceiling.
   fresh2 23-24/25).
 
 ## G5 rerun: freshbench,
-- Same harness and settings as then, build `eaba0683` (R168 radix QSA selection, S05-R013/R014 device top-K),
+- Same harness and settings as then, build `59bf65e2` (R168 radix QSA selection, S05-R013/R014 device top-K),
   GPU otherwise idle (a browser open). Raw results: local-setup `results/gov{,-fresh2b}.{json,log}`.
 - Decode 69.5 / 69.2 / 67.4 / 61.5 / 55.5 tok/s at 8k / 32k / 64k / 128k / 256k (67.9 / 66.0 / 65.6 / 63.6 /
   55.9); peak card use 14.64-14.7 GB against 15.35-15.38 (the governor settled ~0.7 GB less cache: the desktop held more

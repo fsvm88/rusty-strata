@@ -88,7 +88,7 @@ Per-phase timers around the decode loop (env-gated, printed once per request). W
 Upstream swaps experts into the VRAM tier *during* a request: every 4 verify windows, the top 96 swaps by decayed-count
 gain (decay 0.7; a candidate needs 2.0 uses and must beat its victim by 1.5), copied from its pinned RAM copy on a side
 stream and applied a window later. Our analogue (`STRATA_ADAPT_LIVE=every,swaps`, a per-layer cap, a pass after a device
-sync, copies on the single stream) is on branch `exp/live-adapt` (`324174c`). Greedy text was identical to the arm
+sync, copies on the single stream) is on branch `exp/live-adapt` (`8ffcce2`). Greedy text was identical to the arm
 without it on all four requests, so the in-request pass is correct. Speed, IQ2_XS 8k, 8 GiB device tier, host cache
 capped at 40/45%, one fresh server per arm, decode tok/s for pass 1 (cold) and pass 2 (warm), two prompts each:
 

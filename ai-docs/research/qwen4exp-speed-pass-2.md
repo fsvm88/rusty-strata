@@ -4,7 +4,7 @@ Goal (user): make qwen4exp faster on this machine. One item at a time: implement
 the baseline, keep it only if it measurably helps, then record the decision (ADR or a section here) and commit.
 Qwen3 (`qwen3moe`, Qwen3-4B) comes after this pass. Status: **done for now; five changes kept (ADR 0043), decode on the IQ3_S daily placement 17.5 -> 22.0 tok/s (+26%), text identical.** The sections below are in the order they were run; the item-1/item-4 notes and the "PCIe-bound" reading were superseded by the profile-guided work in "Kept changes".
 
-## Baseline (measured, commit `d3a31bc`)
+## Baseline (measured, commit `dd853be`)
 
 Swift 1.5 GSQ-RCO IQ3_S (the daily-driver pack), `--device hip`, 48/48 layers, context 8192, 16 threads,
 `--cpu-set none`, `device.vram_budget_mib=4096`, `device.expert_cache_mib=8192`, pack profile (`iq3s-profile.bin`),
@@ -39,7 +39,7 @@ more reps and a warm pass, and a gain below the observed spread is "not shown", 
 
 ## Profiler status (updated): `rocprofv3` works again
 
-The blocker below was cleared by the `rocprofiler-sdk` 10.1-2 -> 10.1-3 update (`rocprofv3 --kernel-trace --stats -- /bin/true` exits 0). Baseline kernel profile, `d3a31bc`, IQ3_S, KV Q8, warmup + 3x 128/128 (all phases): `k_matvec_bf16_fast_u4` 19.4%, `k_matvec_q8k_exact` 18.0%, `k_matvec_q80act_exact` 11.1% (**the exact kernels are 29%: item 4 confirmed**), `native_q6_k_mmvq` 8.5%, `k_quantize_q8_0` 5.7%, `k_attention` 3.9%, `mmvq_grouped` (prefill) about 8%. `mmvq_ids` does not appear: decode never takes it on a per-expert placement.
+The blocker below was cleared by the `rocprofiler-sdk` 10.1-2 -> 10.1-3 update (`rocprofv3 --kernel-trace --stats -- /bin/true` exits 0). Baseline kernel profile, `dd853be`, IQ3_S, KV Q8, warmup + 3x 128/128 (all phases): `k_matvec_bf16_fast_u4` 19.4%, `k_matvec_q8k_exact` 18.0%, `k_matvec_q80act_exact` 11.1% (**the exact kernels are 29%: item 4 confirmed**), `native_q6_k_mmvq` 8.5%, `k_quantize_q8_0` 5.7%, `k_attention` 3.9%, `mmvq_grouped` (prefill) about 8%. `mmvq_ids` does not appear: decode never takes it on a per-expert placement.
 
 ## Item 1 result: not shown, reverted
 
@@ -73,7 +73,7 @@ Net result of the pass so far: no engine change kept; every measured candidate w
 
 After the advisor review of the first pass (the GPU was idle about 40% of the profiled window), two changes were kept; both are bit-identical (same greedy text) and the full A/B is in ADR 0043: the **shared expert now runs while the routed ids come back** (pinned read-back + event, host cache on, one token), and a **one-wave-per-row BF16 matvec for rows up to 1024 inputs** (`hc` up 47.3 -> 21.5 us in a microbenchmark). Interleaved A/B on IQ3_S KV Q8: base 16.91 / 17.63, overlap 18.31 / 18.01, overlap + BF16 18.56 / 18.39 tok/s. The earlier "PCIe-bound, nothing left" reading above was too strong: the kernels read at PCIe-like rates for host-resident experts, but a large part of the wall time was launch gaps and the per-layer sync.
 
-**Final interleaved A/B (3 rounds x 6 reps, one server per run, IQ3_S, KV Q8, 8k, 128/128 over HTTP, base = `a22e465`):** base 17.26 / 17.41 / 17.76 tok/s median, final 21.65 / 22.11 / 22.33; the 200-token greedy text is identical in all six runs. Steps, in order: shared-expert overlap with the id read-back (+5%), one-wave BF16 short rows (+2%), host `dt`/`ssm_a` (+9%), device gate scalars (+6.5%), batched WILLNEED for host-cache misses (+5.7%; measured as 21.0 -> 22.2). The profile after the last step: GPU busy 59% of a decode window under the tracer, the exact expert kernels (about 35% of kernel time, 45 GB/s per expert launch) and about 2,300 launches per token remain.
+**Final interleaved A/B (3 rounds x 6 reps, one server per run, IQ3_S, KV Q8, 8k, 128/128 over HTTP, base = `17c0ffc`):** base 17.26 / 17.41 / 17.76 tok/s median, final 21.65 / 22.11 / 22.33; the 200-token greedy text is identical in all six runs. Steps, in order: shared-expert overlap with the id read-back (+5%), one-wave BF16 short rows (+2%), host `dt`/`ssm_a` (+9%), device gate scalars (+6.5%), batched WILLNEED for host-cache misses (+5.7%; measured as 21.0 -> 22.2). The profile after the last step: GPU busy 59% of a decode window under the tracer, the exact expert kernels (about 35% of kernel time, 45 GB/s per expert launch) and about 2,300 launches per token remain.
 
 **Long context (added after review, same day):** every figure above is at about 300 tokens of context, i.e. the chunk path. Past the indexer window (2,051 cells on this pack) decode used the older one-token path (10.6 tok/s at 4096, no gain from the changes above); ADR 0043 item 6 moved single-token decode onto the chunk step with an on-device sparse selection: 4096-context decode 10.9-11.5 -> 14.8-15.3 tok/s (+34%). Correction to earlier notes: `moe4` *is* the qwen4exp one-token FFN (same file as `Linear4`/`Hc4`), so the item-1 "not shown" measurement was of a path the short-context benchmark never ran.
 
@@ -140,4 +140,4 @@ It runs `lazy_load = true`, `idle_unload_s = 900`. No benchmark process of ours 
 
 ## Related, same day: `lifecycle.lazy_load` on the device engines
 
-HIP and wgpu now honour it (`d3a31bc`, S13-R005, S19-R072): the engine starts unloaded and the first request loads it.
+HIP and wgpu now honour it (`dd853be`, S13-R005, S19-R072): the engine starts unloaded and the first request loads it.

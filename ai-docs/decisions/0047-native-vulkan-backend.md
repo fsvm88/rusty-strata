@@ -125,7 +125,7 @@ Measured (Q2_0 file, `the_window_profile` at 32k, `the_deep_prefill_rate`): the 
 
 ## Update: rescale skip in the cooperative attention
 
-- `attention_coop.glsl` skips the per-block accumulator rescale (16 elementwise multiplies of the 16x16 tiles) when no row of the subgroup raised its running max (`subgroupAny(alpha != 1.0)`; a multiply by 1.0 is the identity, so the output is bit-identical). `the_window_profile` at 32k, 256 rows: `attention_coop_part_f16` 74.8 -> 72.7 ms per chunk (-2.8%, two runs), chunk 246.7 -> 245.3 ms. `kernels_mixer`, `kv_int8`, `kv_q4` pass. The kernel stays within about 11% of its no-load bound (64 ms), so staging overlap would buy at most that; 64-cell blocks do not fit the 58 KB of shared memory. The attention is about 30% of a chunk at 32k; the rest of the chunk is the GEMM (125 ms at about 100 TFLOP/s). The HIP experiment of the same idea (commit 2d02dfce) measured no gain there.
+- `attention_coop.glsl` skips the per-block accumulator rescale (16 elementwise multiplies of the 16x16 tiles) when no row of the subgroup raised its running max (`subgroupAny(alpha != 1.0)`; a multiply by 1.0 is the identity, so the output is bit-identical). `the_window_profile` at 32k, 256 rows: `attention_coop_part_f16` 74.8 -> 72.7 ms per chunk (-2.8%, two runs), chunk 246.7 -> 245.3 ms. `kernels_mixer`, `kv_int8`, `kv_q4` pass. The kernel stays within about 11% of its no-load bound (64 ms), so staging overlap would buy at most that; 64-cell blocks do not fit the 58 KB of shared memory. The attention is about 30% of a chunk at 32k; the rest of the chunk is the GEMM (125 ms at about 100 TFLOP/s). The HIP experiment of the same idea (commit aa174e10) measured no gain there.
 
 ## Update: the session snapshot and restore at depth
 

@@ -217,7 +217,7 @@ start, as `gpu.rs:546` does. Use the D9 metrics.
 
 ## Stage 1 built (synthetic evidence only)
 
-What is in the tree (commits `4a7a5ce`, `d68384d`, `b9fb929`, and the docs commit):
+What is in the tree (commits `81203ed`, `486945a`, `24276c1`, and the docs commit):
 - The kernels read the table. `RowSel` has `eptrs` after `per_expert` (48 bytes; `static_assert`s in `kernels.hip` and a
   `const` assert in `batch.rs`). `sel_weights` returns `eptrs[eid]` when the table is set and the stride otherwise. The
   two bucketed kernels read `eptrs[tile_expert[tile]]` the same way. `plain_sel` sets `eptrs = nullptr`. The tiled
@@ -278,7 +278,7 @@ run while another session had the card busy (76% GPU use), spread from 3.5 to 20
 discarded. The timing is of a launch-bound 8-layer synthetic model.
 **Real file, measured:** Qwen3-30B-A3B Q4_K_M, `strata bench --device hip`, 12,000 MiB cap (32 of 48 layers on
 the device, the CPU runs the other 16), 64-token prompt, 64 generated, 3 reps per run, 5 alternating process pairs, release
-builds of `d68384de^` (before stage 1) and `d68384de` (stage 1), both with a one-line patch that reads the cap from an env
+builds of `486945ae^` (before stage 1) and `486945ae` (stage 1), both with a one-line patch that reads the cap from an env
 var (their `bench` has no cap flag; the patch is not in the repo). Decode medians of the runs, baseline 12.995, 13.004,
 12.972, 12.924, 12.931 (mean 12.965 tok/s); stage 1 12.946, 12.941, 12.957, 12.967, 12.996 (mean 12.961): **-0.03%**,
 inside the spread. Prefill is 22.4-22.9 tok/s on both. This is the exact-kernel build of then, on a run where a third
@@ -297,7 +297,7 @@ device layers take the per-token path (the test asserts the tables and the outpu
 
 ## Stage 2 built (synthetic evidence only)
 
-What is in the tree (commits `17c12be` planner and loaders, `5d07eb1` config and server, `38187a1` and the test commits
+What is in the tree (commits `020543c` planner and loaders, `2dd3e14` config and server, `782fab4` and the test commits
 after it):
 - **Config.** `device.expert_profile` (a path; unset keeps the per-tensor placement). The server reads and parses the file
   at HIP engine open (a refusal names the path and the reader's message), refuses it without `device.expert_cache_mib`,
@@ -589,7 +589,7 @@ Run 3's test took 69 s.
 
 ## Stage 3 built (synthetic evidence only)
 
-What is in the tree (commits `316d6bb` the planner, `38f2c03` the pass, `c452c83` its tests):
+What is in the tree (commits `33952e4` the planner, `a8eb804` the pass, `f5bb562` its tests):
 - `strata_engine::expert_plan::plan_swaps(counts, resident, n_expert, max_swaps) -> Vec<(layer, hot, cold)>` (D6, pure,
   layer-major slices, the tie-break above). Panics on a length mismatch: the HIP side checks the counts first and returns
   a typed error.
@@ -688,8 +688,8 @@ Not done, and what is uncertain:
 
 ## Stage 4 built (synthetic evidence only)
 
-What is in the tree (commits `b364603` the request probe and the swap-copy fault switch, `ae7c930` the server wiring,
-`79538de` the tests, then the docs commit):
+What is in the tree (commits `6b9f738` the request probe and the swap-copy fault switch, `eddc3d3` the server wiring,
+`8465de1` the tests, then the docs commit):
 - **Keys.** `device.expert_adapt_every` and `device.expert_adapt_max_swaps` are taken on `--device hip`; the refusal in
   `device.rs` is gone. The adaptive pass needs `device.expert_cache_mib`, refused by name in
   `device.rs` and again in `HipEngine::open_tiered`. `device.expert_adapt_max_swaps` without `device.expert_adapt_every`
@@ -1249,7 +1249,7 @@ dropping one segment (44-65 MB) each, then a load error.
 - **Tests:** `the_host_cache_needs_its_floor_but_not_the_whole_cold_set` (unit, floor arithmetic) and a block in `a_per_expert_placement_is_refused_without_a_budget_or_when_the_homes_do_not_fit` (cache on: a faked 1 MiB `MemAvailable` gives the floor message, 2 GiB + 64 MiB loads).
 - **Not measured:** a real IQ3_S load and decode at 38.9 GB available. The floor is derived from the chunk size, not from a run: a layer's prompt chunk can route to far more than two chunks' worth of experts, and whether the cache then evicts instead of failing ("no slot and the cache cannot grow") is untested under a small ceiling. The `STRATA_HOST_EXPERT_CACHE_SOFT_PCT` runs of Q7/Q8 (40% thrashed but ran) are the only evidence.
 
-## Real-file re-run at `c623451a` (Qwen3-30B-A3B Q4_K_M, the only real MoE file on disk)
+## Real-file re-run at `796948bb` (Qwen3-30B-A3B Q4_K_M, the only real MoE file on disk)
 `qwen3moe_real_hip` (layer split 32 of 48 under 12,000 MiB): 5 prompt tokens, worst relative **0e0**, top-1 equal. `expert_place_real` (7,168 MiB of experts, cap 12.3 GB card-wide, peak 11.66 GB, exact kernels as the test uses them): the three placements are bit-equal to each other and to the CPU engine over 17 free-running and 16 teacher-forced rows (worst relative 0e0), greedy tokens equal the CPU engine's. Timing, 5 reps each, 48-token prompt + 16 decode: per-tensor 11.4 / 42.2 ms per prompt / decode token (41.7% hit), per-expert layer-major 11.7 / 43.2 (42.9%), per-expert **learned 9.0 / 36.1 (54.9%)**: about 15% faster decode and 21% faster prompt than per-tensor from a profile learned on four prompts of 309 tokens (top 25% of the (layer, expert) pairs cover 55.5% of the uses). One run each, a held-out prompt of 86 tokens. **Still not evidenced on a real file:** `qwen2moe`, `mixtral`, `deepseek2`, `gpt-oss` (files absent), the in-place `/v1/vram` resize (stage 5) and the host LRU tier (stage 6) on Qwen3 (stage 6 was run on the Swift pack, see `research/qwen4exp-ssd-queue.md`).
 
 ## Amendment (ADR 0056): the grow follows the global order

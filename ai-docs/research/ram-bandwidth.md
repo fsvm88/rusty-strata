@@ -95,7 +95,7 @@ the same way as the hc change (`vram-reduction.md` 8.1).
 
 ## 6. Result: channel dropping by |up| scored with KLD
 
-Built the plan's candidate A as an emulation (commit `838afba`): `STRATA_EMU_UP_TAU=FILE` (per-layer thresholds, `strata-up-tau v1`)
+Built the plan's candidate A as an emulation (commit `d902e5c`): `STRATA_EMU_UP_TAU=FILE` (per-layer thresholds, `strata-up-tau v1`)
 makes `k_up_mask` zero the gate of every routed expert channel whose `|up|` is under its layer threshold before the SiLU, so
 the channel's term is exactly 0 (the shared expert is not masked; every unmasked one-token path refuses to run). The
 thresholds come from `strata actstat DUMP --tau-out PREFIX --tau-sparsity ...` (a log-scale histogram per layer; thresholds are

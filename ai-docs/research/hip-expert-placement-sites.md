@@ -1,10 +1,10 @@
 # HIP routed-expert read sites (appendix to ADR 0021)
 
-Date:. Basis: the source at commit `4206ee4` (worktree branch `worktree-agent-a2498a6b9dd298559`), read
+Date:. Basis: the source at commit `15e10ff` (worktree branch `worktree-agent-a2498a6b9dd298559`), read
 without running anything. Every line reference below was read in that source. Statements marked *(inferred)* come from
 reasoning over the code, not from a run. Nothing here is measured.
 
-**Line numbers are as of `4206ee4` and have drifted:** ADR 0021 stages 1-4 edited most of the files named here (`qwen3moe.rs`, `moe.rs`, `model4.rs`, `lib.rs` of `strata-hip`). Look the symbol up by name; do not trust the numbers. The *sites* (every place a routed expert address is computed) are what the stage 1 pointer table replaced; ADR 0021 "Stage 1 built" is the current record.
+**Line numbers are as of `15e10ff` and have drifted:** ADR 0021 stages 1-4 edited most of the files named here (`qwen3moe.rs`, `moe.rs`, `model4.rs`, `lib.rs` of `strata-hip`). Look the symbol up by name; do not trust the numbers. The *sites* (every place a routed expert address is computed) are what the stage 1 pointer table replaced; ADR 0021 "Stage 1 built" is the current record.
 
 ## 1. How an expert address is computed today
 

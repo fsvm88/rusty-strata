@@ -125,7 +125,7 @@ vendors' own, `qwen4exp-ssd-queue.md`); the server has no logprobs.
 
 ## 8. The KLD tool, step 2 (hc to Q8_0) and the 2b / 3 re-estimates
 
-### 8.1 `strata kld` (new developer command, commit `445387b`)
+### 8.1 `strata kld` (new developer command, commit `afaf339`)
 
 `strata kld --model GGUF [--vram-budget-mib N --expert-cache-mib N --expert-profile F --kv q8] --text F... --save REF`
 writes the token ids and the full f32 logits of every position (HIP engine only, `Engine::teacher_logits`, windows of 8
