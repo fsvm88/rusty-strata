@@ -5749,6 +5749,15 @@ impl Hip {
         unsafe { ffi::strata_hip_set_small_k_rows(i32::from(on)) != 0 }
     }
 
+    /// Switches the two-block Q6_K rows (a routed expert's down projection) between `k_matvec_q6k_row16` (`true`, the default
+    /// unless `STRATA_Q6K_ROW16=0`) and `k_matvec_q6k_wave<2>` (S19-R174; the same bits). Process-wide; returns the previous
+    /// setting. For tests that compare the two.
+    #[cfg(test)]
+    pub(crate) fn set_q6k_row16(&self, on: bool) -> bool {
+        // SAFETY: a plain flag setter with no pointer arguments.
+        unsafe { ffi::strata_hip_set_q6k_row16(i32::from(on)) != 0 }
+    }
+
     /// Makes this thread's next matvec launches (the native small and pair Q8_0 kernels) any-order launches until called
     /// again with `false`: they get no barrier before them, so they may start while the stream's previous kernels still run.
     /// Only the second and later members of a group of independent launches may be marked, and only when every input of the
@@ -7004,6 +7013,8 @@ mod fast_rows_tests;
 
 #[cfg(test)]
 mod mmvq_sweep_tests;
+#[cfg(test)]
+mod q6k_row16_tests;
 #[cfg(test)]
 mod small_k_rows_tests;
 

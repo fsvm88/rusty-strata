@@ -284,6 +284,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "0 runs the small-K native matvecs (a Q8_0 row under 1,024 inputs, a Q4_0/Q5_0/IQ4_NL row under 2,048) on the four-warps-per-four-rows block kernel instead of the kernel where every warp computes its own rows (S19-R146). The same bits either way; measured 8,192 x 256 Q8_0 16.5 -> 7.7 us a launch (the Qwen4 hyper-connection up matrix).",
     },
     EnvVar {
+        name: "STRATA_Q6K_ROW16",
+        default: "on",
+        doc: "0 runs the two-block Q6_K rows (a routed expert's down projection at 512 inputs) on the one-wave-per-row kernel with byte loads instead of the 16-lanes-per-block kernel with wide loads (S19-R174). The same bits either way; measured on Qwen4-35B-A3B decode 19.5 -> 15.9 us a launch, about 1% of a token.",
+    },
+    EnvVar {
         name: "STRATA_HOST_EXPERT_SPARE_SLOTS",
         default: "8",
         doc: "Free pinned slots per routed matrix given to the host LRU expert cache at load, after the preload (S19-R142), so the first request's misses take a free slot instead of allocating pinned memory mid-request; 0 disables. Bounded by the cache's ceilings like any growth. Only applies when the host LRU expert cache is on.",

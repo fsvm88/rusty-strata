@@ -1736,6 +1736,8 @@ unsafe extern "C" {
     pub(crate) fn strata_hip_set_any_order(on: c_int) -> c_int;
     #[cfg(test)]
     pub(crate) fn strata_hip_set_small_k_rows(on: c_int) -> c_int;
+    #[cfg(test)]
+    pub(crate) fn strata_hip_set_q6k_row16(on: c_int) -> c_int;
     pub(crate) fn strata_hip_expert_split(
         ids: *const i32,
         wts: *const f32,

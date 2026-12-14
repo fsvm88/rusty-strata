@@ -15,6 +15,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -6366,6 +6367,98 @@ __global__ void __launch_bounds__(128) k_matvec_q6k_wave(const uint8_t* w_all, c
     q6k_wave_row<NB>(w_all, xd_all, xq_all, y_all, n_in, n_out, sel);
 }
 
+// Two bytes of a row whose blocks are 210 bytes: every field offset used below is even, so a 2-byte load is aligned at
+// any block (the second block of a row starts 2 bytes past a 4-byte boundary).
+__device__ __forceinline__ unsigned q6k_u16(const uint8_t* p) {
+    return unsigned(*reinterpret_cast<const uint16_t*>(p));
+}
+
+// S19-R174: `k_matvec_q6k_wave<2>` (a routed expert's down projection, two Q6_K blocks a row) with wide loads. The wave
+// kernel's lanes each issued ~56 one-byte loads a row (8-byte strips), so it ran at ~350 GB/s against ~500 for the gate/up
+// kernels. Here lane `t` takes block `t >> 4`, half `n = (t >> 3) & 1` and positions `4p .. 4p+3` (`p = t & 7`) of all four
+// quads of that half: 16 values from three 4-byte weight runs (2-byte loads), four 4-byte activation runs and four scale
+// bytes. Its four integer partials are the value-index-mod-8 classes `k = 4 * (p & 1) + i`, the same classes the wave kernel
+// sums per lane `k`; integer sums are exact in any grouping, so after the xor moves over `p` bits 1-2 and the half every
+// lane of a class holds the block's sum of each of its `k`. The float terms and chains are then the wave kernel's: per `k`,
+// `fadd` from 0 over block 0 then block 1 of `(d * xd[b]) * float(part)`, then `fadd` from 0 over `k = 0..7`. Bit-identical.
+__global__ void __launch_bounds__(128) k_matvec_q6k_row16(const uint8_t* w_all, const float* xd_all, const int8_t* xq_all,
+                                                         float* y_all, int n_out, RowSel sel) {
+    const uint8_t* w = sel_weights(w_all, sel);
+    const float* xd = xd_all + size_t(blockIdx.y) * size_t(sel.xd_stride);
+    const int8_t* xq = xq_all + size_t(blockIdx.y) * size_t(sel.x_stride);
+    float* y = y_all + size_t(blockIdx.y) * size_t(sel.y_stride);
+    const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= n_out) {
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const int b = lane >> 4;
+    const int n = (lane >> 3) & 1;
+    const int p = lane & 7;
+    const uint8_t* blk = w + (size_t(r) * 2 + size_t(b)) * size_t(210);
+    const uint8_t* ql = blk + n * 64 + 4 * p;
+    const uint8_t* qh = blk + 128 + n * 32 + 4 * p;
+    const uint8_t* sc = blk + 192 + n * 8;
+    const int8_t* y8 = xq + b * 256 + n * 128 + 4 * p;
+    // every load first: weights, scales (the even byte of each pair for p < 4, the odd one otherwise), activations, d
+    const unsigned ql0 = q6k_u16(ql) | (q6k_u16(ql + 2) << 16);       // quads 0 (low nibbles) and 2 (high)
+    const unsigned ql1 = q6k_u16(ql + 32) | (q6k_u16(ql + 34) << 16);  // quads 1 and 3
+    const unsigned qhw = q6k_u16(qh) | (q6k_u16(qh + 2) << 16);
+    const unsigned s01 = q6k_u16(sc) | (q6k_u16(sc + 2) << 16);
+    const unsigned s23 = q6k_u16(sc + 4) | (q6k_u16(sc + 6) << 16);
+    int yv[4];
+#pragma unroll
+    for (int quad = 0; quad < 4; ++quad) {
+        yv[quad] = *reinterpret_cast<const int*>(y8 + quad * 32);
+    }
+    const unsigned dbits = q6k_u16(blk + 208);
+    const int odd = (p >> 2) * 8;  // the scale of positions 16..31 of a quad's 32 is the odd byte of the pair
+    const int scale[4] = {
+        int(int8_t(uint8_t(s01 >> odd))),
+        int(int8_t(uint8_t(s01 >> (16 + odd)))),
+        int(int8_t(uint8_t(s23 >> odd))),
+        int(int8_t(uint8_t(s23 >> (16 + odd)))),
+    };
+    int acc[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int quad = 0; quad < 4; ++quad) {
+        const unsigned qlw = (quad & 1) != 0 ? ql1 : ql0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned qb = (qlw >> (8 * i)) & 0xFFu;
+            const int low = quad < 2 ? int(qb & 0xFu) : int(qb >> 4);
+            const int hi2 = int((qhw >> (8 * i + 2 * quad)) & 3u);
+            const int a = (low | (hi2 << 4)) - 32;
+            const int yy = int(int8_t(uint8_t(unsigned(yv[quad]) >> (8 * i))));
+            acc[i] += scale[quad] * yy * a;
+        }
+    }
+    // the classes: lanes with the same `p & 1` in the same block hold the same four `k`
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc[i] += wave32_xor_lane<2>(acc[i]);
+        acc[i] += wave32_xor_lane<4>(acc[i]);
+        acc[i] += wave32_xor_lane<8>(acc[i]);
+    }
+    // lane 0: block 0, k 0..3; lane 1: block 0, k 4..7; lanes 16 and 17: block 1
+    const float t0 = fmul(f16_to_f32(uint16_t(__builtin_amdgcn_readlane(int(dbits), 0))), xd[0]);
+    const float t1 = fmul(f16_to_f32(uint16_t(__builtin_amdgcn_readlane(int(dbits), 16))), xd[1]);
+    float sumf = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int src = k >> 2;
+        const int p0 = __builtin_amdgcn_readlane(acc[k & 3], src);
+        const int p1 = __builtin_amdgcn_readlane(acc[k & 3], 16 + src);
+        float sum_k = 0.0f;
+        sum_k = fadd(sum_k, fmul(t0, float(p0)));
+        sum_k = fadd(sum_k, fmul(t1, float(p1)));
+        sumf = fadd(sumf, sum_k);
+    }
+    if (lane == 0) {
+        y[r] = sumf;
+    }
+}
+
 // The routed gate (`blockIdx.z == 0`) and up (`1`) of one layer on the same Q8_K row and expert slots in one launch
 // (S19-R144): each matrix's rows run `k_matvec_q6k_wave`'s row body unchanged, so each output equals the single launch bit for
 // bit.
@@ -7022,6 +7115,13 @@ __global__ void k_matvec_bf16_exact(const uint16_t* w_all, const float* x_all, f
 // ---------------------------------------------------------------------------------------------------------------
 // C ABI: device and stream helpers
 // ---------------------------------------------------------------------------------------------------------------
+
+// S19-R174: the two-block Q6_K rows (a routed expert's down projection) take `k_matvec_q6k_row16`; off, `k_matvec_q6k_wave<2>`.
+// Same bits either way. `STRATA_Q6K_ROW16=0` sets the start value; `strata_hip_set_q6k_row16` switches it (the tests).
+static std::atomic<bool> g_q6k_row16{[] {
+    const char* v = std::getenv("STRATA_Q6K_ROW16");
+    return v == nullptr || v[0] != '0';
+}()};
 
 extern "C" {
 
@@ -11308,6 +11408,11 @@ int strata_hip_hc_sum_quant3(const float* xn, const float* gate, int e, int h, f
     return int(hipGetLastError());
 }
 
+// Sets the process-wide two-block Q6_K rows switch (S19-R174, `g_q6k_row16`); returns the previous value.
+int strata_hip_set_q6k_row16(int on) {
+    return g_q6k_row16.exchange(on != 0) ? 1 : 0;
+}
+
 // Sets the process-wide small-K rows switch (S19-R146, `native_mmvq_set_small_k_rows`); returns the previous value.
 int strata_hip_set_small_k_rows(int on) {
     const int prev = strata::kernels::native_mmvq_small_k_rows() ? 1 : 0;
@@ -11413,6 +11518,15 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
         const char* v = std::getenv("STRATA_KFAST");
         return v == nullptr || v[0] != '0';
     }();
+    // the row16 kernel's 2-byte weight and 4-byte activation loads: an odd weight address (a byte offset into a buffer) or
+    // a misaligned activation keeps the byte-load wave kernel. Expert-table pointers are slot bases, so always aligned.
+    const bool row16_aligned = (reinterpret_cast<uintptr_t>(w) & 1) == 0 && (reinterpret_cast<uintptr_t>(xq) & 3) == 0 &&
+                               (sel.per_expert & 1) == 0 && (sel.x_stride & 3) == 0;
+    if (ty == 14 && q6wave_on && nb == 2 && row16_aligned && g_q6k_row16.load(std::memory_order_relaxed)) {
+        k_matvec_q6k_row16<<<dim3((n_out + 3) / 4, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y,
+                                                                                                           n_out, sel);
+        return int(hipGetLastError());
+    }
     if (ty == 14 && q6wave_on && nb == 2) {
         k_matvec_q6k_wave<2><<<dim3((n_out + 3) / 4, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, xd, xq, y,
                                                                                                              n_in, n_out, sel);
