@@ -7,7 +7,10 @@ mod support;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
-use strata_cli::bench::{self, Plan, Settings, decode_tok_s, prefill_tok_s, summarize};
+use strata_cli::bench::{
+    self, Plan, Settings, WINDOW_TOKENS, decode_tok_s, prefill_tok_s, summarize, window_rates,
+    window_summary,
+};
 use strata_server::engine::{
     Engine, EngineError, GenRequest, GenStats, MockEngine, Phase, StepStats,
 };
@@ -481,4 +484,76 @@ fn bench_reports_a_model_that_does_not_open_as_one_sentence() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).expect("json error object");
     assert_eq!(v["ok"], false);
     assert!(v["error"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+// covers S14-R027
+#[test]
+fn decode_windows_are_whole_32_token_windows_after_the_first_token() {
+    assert_eq!(WINDOW_TOKENS, 32);
+    // token i at i * 10 ms, then token 33.. at 20 ms steps: window 0 at 100 tok/s, window 1 at 50 tok/s
+    let mut t: Vec<f64> = (0..=32).map(|i| f64::from(i) * 0.01).collect();
+    t.extend((1..=32).map(|i| 0.32 + f64::from(i) * 0.02));
+    assert_eq!(t.len(), 65);
+    let r = window_rates(&t, 32);
+    assert_eq!(r.len(), 2);
+    assert!(
+        (r[0] - 100.0).abs() < 1e-9 && (r[1] - 50.0).abs() < 1e-9,
+        "{r:?}"
+    );
+    // a partial last window is dropped; 32 tokens (31 after the first) make no window
+    assert_eq!(window_rates(&t[..64], 32).len(), 1);
+    assert!(window_rates(&t[..32], 32).is_empty());
+    assert!(window_rates(&[], 32).is_empty());
+    // a window whose clock did not move is skipped, not infinite
+    assert!(window_rates(&[0.0; 33], 32).is_empty());
+}
+
+// covers S14-R027
+#[test]
+fn the_window_summary_is_the_median_and_the_nearest_rank_p10() {
+    let xs: Vec<f64> = (1..=20).rev().map(f64::from).collect();
+    let s = window_summary(&xs).unwrap();
+    assert_eq!((s.count, s.median, s.p10), (20, 10.5, 2.0));
+    let s = window_summary(&[7.0]).unwrap();
+    assert_eq!((s.count, s.median, s.p10), (1, 7.0, 7.0));
+    let s = window_summary(&(1..=11).map(f64::from).collect::<Vec<_>>()).unwrap();
+    assert_eq!((s.median, s.p10), (6.0, 2.0));
+    assert!(window_summary(&[]).is_none());
+}
+
+// covers S14-R027
+#[test]
+fn a_run_reports_pooled_decode_windows_in_both_outputs() {
+    let plan = Plan {
+        prompt_tokens: 8,
+        gen_tokens: 70,
+        reps: 2,
+    };
+    let rep = bench::run(&mock(200), &plan, settings(0)).unwrap();
+    assert!(rep.reps.iter().all(|r| r.token_times.len() == 70));
+    let w = rep
+        .windows()
+        .expect("70 tokens make two windows a repetition");
+    assert_eq!(w.count, 4);
+    assert!(w.p10 > 0.0 && w.p10 <= w.median);
+    let v = rep.to_json();
+    assert_eq!(v["decode_windows"]["tokens"], 32);
+    assert_eq!(v["decode_windows"]["count"], 4);
+    let text = rep.render_human();
+    assert!(
+        text.contains("windows  median")
+            && text.contains("p10")
+            && text.contains("4 windows of 32 tokens"),
+        "{text}"
+    );
+    // too short for one window: null and n/a
+    let short = Plan {
+        prompt_tokens: 8,
+        gen_tokens: 6,
+        reps: 1,
+    };
+    let rep = bench::run(&mock(0), &short, settings(0)).unwrap();
+    assert!(rep.windows().is_none());
+    assert!(rep.to_json()["decode_windows"].is_null());
+    assert!(rep.render_human().contains("windows  n/a"));
 }

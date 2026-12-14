@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::bench::{BENCH_TEXT, Plan, Summary, decode_tok_s, prefill_tok_s, summarize};
+use crate::bench::{
+    BENCH_TEXT, Plan, Summary, WINDOW_TOKENS, WindowSummary, decode_tok_s, prefill_tok_s,
+    summarize, window_rates, window_summary, windows_json, windows_line,
+};
 
 /// Largest single SSE line `bench --url` accepts (a tool-call delta is far below this).
 const MAX_STREAM_LINE: u64 = 4 << 20;
@@ -75,6 +78,8 @@ pub struct UrlRep {
     pub client_total_s: f64,
     /// How the server record was matched to this request.
     pub attribution: Attribution,
+    /// Client seconds at each text delta, in order (S14-R027); at most `gen_tokens + 1` are kept.
+    pub delta_times: Vec<f64>,
 }
 
 /// The `strata bench --url` report (S14-R026).
@@ -119,6 +124,18 @@ impl UrlReport {
                 .filter_map(|r| decode_tok_s(r.output_tokens, r.ttft_s, r.ttft_s + r.decode_s))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Decode windows from the client's text-delta times, pooled over the attributed repetitions whose deltas cover
+    /// enough of the server's tokens ([`deltas_cover`], S14-R027).
+    #[must_use]
+    pub fn windows(&self) -> Option<WindowSummary> {
+        let rates: Vec<f64> = self
+            .attributed()
+            .filter(|r| deltas_cover(r.delta_times.len(), r.output_tokens))
+            .flat_map(|r| window_rates(&r.delta_times, WINDOW_TOKENS))
+            .collect();
+        window_summary(&rates)
     }
 
     /// The server's time to the first token, seconds, over the attributed repetitions.
@@ -177,7 +194,21 @@ impl UrlReport {
                 "{no_record} repetition(s) had no record in /metrics: their server numbers are left out"
             ));
         }
+        let (mut deltas, mut tokens) = (0usize, 0usize);
         for (i, r) in self.reps.iter().enumerate() {
+            if r.attribution != Attribution::Ours {
+                // a foreign or missing record has no server token count to compare with
+            } else if deltas_cover(r.delta_times.len(), r.output_tokens) {
+                deltas += r.delta_times.len();
+                tokens += r.output_tokens;
+            } else {
+                notes.push(format!(
+                    "repetition {}: {} text deltas for {} tokens, so its decode windows are left out",
+                    i + 1,
+                    r.delta_times.len(),
+                    r.output_tokens
+                ));
+            }
             if r.cached_tokens > 0 {
                 notes.push(format!(
                     "repetition {}: {} prompt tokens came from the server's cache; prefill is over the rest",
@@ -185,6 +216,11 @@ impl UrlReport {
                     r.cached_tokens
                 ));
             }
+        }
+        if deltas < tokens {
+            notes.push(format!(
+                "decode windows count text deltas on the client clock: {deltas} of {tokens} tokens wrote one, so a window can span a few more tokens than {WINDOW_TOKENS}"
+            ));
         }
         notes.push(
             "rates and ttft are the server's own clock (/metrics, whole milliseconds); client_ttft_s includes the HTTP round trip"
@@ -218,6 +254,7 @@ impl UrlReport {
             "attributed_reps": self.attributed_count(),
             "prefill_tok_s": summary(self.prefill()),
             "decode_tok_s": summary(self.decode()),
+            "decode_windows": windows_json(self.windows()),
             "ttft_s": summary(self.ttft()),
             "client_ttft_s": summary(self.client_ttft()),
             "kv_window": null,
@@ -271,6 +308,7 @@ impl UrlReport {
         };
         let _ = writeln!(out, "{}", line("prefill", self.prefill(), "tok/s"));
         let _ = writeln!(out, "{}", line("decode ", self.decode(), "tok/s"));
+        let _ = writeln!(out, "{}", windows_line(self.windows()));
         let _ = writeln!(out, "{}", line("ttft   ", self.ttft(), "s"));
         let _ = writeln!(
             out,
@@ -292,11 +330,20 @@ pub struct Client {
     key: Option<String>,
 }
 
+/// Whether a repetition's text deltas stand in for its tokens in the decode windows (S14-R027): no more deltas than
+/// tokens, and at least 95% as many (a reasoning tag or a held-back piece writes no text).
+#[must_use]
+pub fn deltas_cover(deltas: usize, tokens: usize) -> bool {
+    deltas <= tokens && deltas.saturating_mul(20) >= tokens.saturating_mul(19)
+}
+
 /// One streamed chat request as the client saw it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Streamed {
     /// Seconds to the first text delta (`None` when none arrived).
     pub first_text_s: Option<f64>,
+    /// Seconds at each text delta, in order (S14-R027); at most `gen_tokens + 1` are kept.
+    pub delta_times: Vec<f64>,
     /// Seconds for the whole stream.
     pub total_s: f64,
 }
@@ -365,6 +412,8 @@ impl Client {
         })?;
         let reader = BufReader::new(res.into_body().into_reader());
         let mut first: Option<f64> = None;
+        let keep = gen_tokens.saturating_add(1);
+        let mut delta_times: Vec<f64> = Vec::with_capacity(keep.min(1 << 16));
         // a hostile or broken server must not make the CLI grow a line (or a stream) without bound
         let mut total = 0u64;
         let mut read = reader;
@@ -413,12 +462,18 @@ impl Client {
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
             });
-            if has_text && first.is_none() {
-                first = Some(start.elapsed().as_secs_f64());
+            if has_text {
+                let now = start.elapsed().as_secs_f64();
+                first.get_or_insert(now);
+                // more deltas than the request could produce tokens are a mismatch anyway: stop keeping them
+                if delta_times.len() < keep {
+                    delta_times.push(now);
+                }
             }
         }
         Ok(Streamed {
             first_text_s: first,
+            delta_times,
             total_s: start.elapsed().as_secs_f64(),
         })
     }
@@ -527,6 +582,7 @@ pub fn run(client: &Client, url: &str, plan: &Plan) -> Result<UrlReport, String>
             client_ttft_s: streamed.first_text_s,
             client_total_s: streamed.total_s,
             attribution,
+            delta_times: streamed.delta_times,
         });
     }
     Ok(UrlReport {
@@ -559,7 +615,63 @@ mod tests {
             client_ttft_s: Some(ttft + 0.01),
             client_total_s: ttft + decode + 0.02,
             attribution: attr,
+            delta_times: Vec::new(),
         }
+    }
+
+    // covers S14-R027
+    #[test]
+    fn url_windows_use_only_attributed_reps_whose_delta_count_matches() {
+        let times = |n: usize| (0..n).map(|i| i as f64 * 0.01).collect::<Vec<f64>>();
+        let mut ok = rep(Attribution::Ours, 100, 0, 65, 0.5, 0.64);
+        ok.delta_times = times(65);
+        let mut short = rep(Attribution::Ours, 100, 0, 65, 0.5, 0.64);
+        short.delta_times = times(61);
+        let mut foreign = rep(Attribution::Contended, 100, 0, 65, 0.5, 0.64);
+        foreign.delta_times = times(65);
+        let report = UrlReport {
+            url: "http://x".into(),
+            model: "m".into(),
+            plan: Plan {
+                prompt_tokens: 100,
+                gen_tokens: 65,
+                reps: 3,
+            },
+            reps: vec![ok, short, foreign],
+        };
+        let w = report.windows().expect("one matching repetition");
+        assert_eq!(w.count, 2);
+        assert!((w.median - 100.0).abs() < 1e-6);
+        assert!(
+            report
+                .notes()
+                .iter()
+                .any(|n| n.contains("repetition 2: 61 text deltas for 65 tokens")),
+            "{:?}",
+            report.notes()
+        );
+        assert_eq!(report.to_json()["decode_windows"]["count"], 2);
+        assert!(report.render_human().contains("2 windows of 32 tokens"));
+        // a few tokens without text still count, and the note says the windows are in deltas
+        let mut near = rep(Attribution::Ours, 100, 0, 65, 0.5, 0.64);
+        near.delta_times = times(62);
+        let report = UrlReport {
+            reps: vec![near],
+            ..report
+        };
+        assert_eq!(report.windows().map(|w| w.count), Some(1));
+        assert!(
+            report
+                .notes()
+                .iter()
+                .any(|n| n.contains("62 of 65 tokens wrote one"))
+        );
+        assert!(
+            deltas_cover(95, 100)
+                && !deltas_cover(94, 100)
+                && !deltas_cover(101, 100)
+                && deltas_cover(0, 0)
+        );
     }
 
     #[test]

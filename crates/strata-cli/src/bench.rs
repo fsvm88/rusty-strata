@@ -103,7 +103,7 @@ pub struct Settings {
 }
 
 /// One timed repetition.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Rep {
     /// Prompt ids sent.
     pub prompt_tokens: usize,
@@ -113,6 +113,8 @@ pub struct Rep {
     pub total_s: f64,
     /// What the engine reported for the request.
     pub stats: GenStats,
+    /// Seconds from the request to each generated token's callback, in order (S14-R027).
+    pub token_times: Vec<f64>,
 }
 
 /// Median, min and max over the repetitions.
@@ -145,6 +147,71 @@ pub fn summarize(xs: &[f64]) -> Option<Summary> {
         min: v[0],
         max: v[n - 1],
     })
+}
+
+/// Tokens a decode window holds (S14-R027).
+pub const WINDOW_TOKENS: usize = 32;
+
+/// The rate of each consecutive whole window of `w` tokens after the first (S14-R027): with `times[i]` the arrival of
+/// token `i`, window `k` is `w / (times[w(k+1)] - times[wk])`. A partial last window is dropped, and a window whose clock
+/// did not move is skipped.
+#[must_use]
+pub fn window_rates(times: &[f64], w: usize) -> Vec<f64> {
+    if w == 0 || times.len() <= w {
+        return Vec::new();
+    }
+    (0..(times.len() - 1) / w)
+        .filter_map(|k| {
+            let dt = times[w * (k + 1)] - times[w * k];
+            (dt > 0.0).then(|| w as f64 / dt)
+        })
+        .collect()
+}
+
+/// Pooled decode windows (S14-R027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowSummary {
+    /// How many windows.
+    pub count: usize,
+    /// Their median (the mean of the two middle values for an even count).
+    pub median: f64,
+    /// Their 10th percentile, nearest rank: the `ceil(count / 10)`-th smallest.
+    pub p10: f64,
+}
+
+/// Median and p10 of window rates; `None` for an empty list.
+#[must_use]
+pub fn window_summary(rates: &[f64]) -> Option<WindowSummary> {
+    let s = summarize(rates)?;
+    let mut v = rates.to_vec();
+    v.sort_by(f64::total_cmp);
+    let rank = v.len().div_ceil(10).max(1);
+    Some(WindowSummary {
+        count: v.len(),
+        median: s.median,
+        p10: v[rank - 1],
+    })
+}
+
+/// The JSON form of [`WindowSummary`] (S14-R027): `null` without a window.
+#[must_use]
+pub fn windows_json(w: Option<WindowSummary>) -> Value {
+    w.map_or(
+        Value::Null,
+        |w| json!({"tokens": WINDOW_TOKENS, "count": w.count, "median": w.median, "p10": w.p10}),
+    )
+}
+
+/// The human line of [`WindowSummary`] (S14-R027).
+#[must_use]
+pub fn windows_line(w: Option<WindowSummary>) -> String {
+    match w {
+        Some(w) => format!(
+            "windows  median {:.2} tok/s, p10 {:.2} tok/s ({} windows of {WINDOW_TOKENS} tokens)",
+            w.median, w.p10, w.count
+        ),
+        None => format!("windows  n/a (fewer than {} tokens)", WINDOW_TOKENS + 1),
+    }
 }
 
 /// Prompt tokens read per second: `read` tokens over the time to the first token (S14-R020). `None` when either is zero.
@@ -220,6 +287,17 @@ impl Report {
             .iter()
             .filter_map(|r| decode_tok_s(r.stats.completion_tokens, r.ttft_s, r.total_s))
             .collect()
+    }
+
+    /// Decode windows pooled over the repetitions (S14-R027).
+    #[must_use]
+    pub fn windows(&self) -> Option<WindowSummary> {
+        let rates: Vec<f64> = self
+            .reps
+            .iter()
+            .flat_map(|r| window_rates(&r.token_times, WINDOW_TOKENS))
+            .collect();
+        window_summary(&rates)
     }
 
     /// Time to first token, seconds.
@@ -354,6 +432,7 @@ impl Report {
             "kv": self.settings.kv,
             "prefill_tok_s": summary(self.prefill()),
             "decode_tok_s": summary(self.decode()),
+            "decode_windows": windows_json(self.windows()),
             "ttft_s": summary(self.ttft()),
             "draft": {
                 "drafter": drafter,
@@ -406,6 +485,7 @@ impl Report {
         };
         let _ = writeln!(out, "{}", line("prefill", self.prefill(), "tok/s"));
         let _ = writeln!(out, "{}", line("decode ", self.decode(), "tok/s"));
+        let _ = writeln!(out, "{}", windows_line(self.windows()));
         let _ = writeln!(out, "{}", line("ttft   ", self.ttft(), "s"));
         let (drafter, proposed, accepted, windows) = self.drafts();
         match (drafter, proposed) {
@@ -472,18 +552,19 @@ pub fn run(engine: &dyn Engine, plan: &Plan, settings: Settings) -> Result<Repor
         };
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
-        let mut first: Option<f64> = None;
+        let mut token_times = Vec::with_capacity(plan.gen_tokens);
         let stats = engine
             .generate(&req, &cancel, &mut |_| {
-                first.get_or_insert_with(|| start.elapsed().as_secs_f64());
+                token_times.push(start.elapsed().as_secs_f64());
             })
             .map_err(|e| e.to_string())?;
         let total_s = start.elapsed().as_secs_f64();
         reps.push(Rep {
             prompt_tokens: plan.prompt_tokens,
-            ttft_s: first.unwrap_or(total_s),
+            ttft_s: token_times.first().copied().unwrap_or(total_s),
             total_s,
             stats,
+            token_times,
         });
     }
     Ok(Report {
