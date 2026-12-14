@@ -5,6 +5,8 @@
 - (2) already covered: decode misses run on the CPU pool beside the device (no PCIe copy). (1) mostly explored (S19-R121..R127); the untried variant is a cache shrink during long prefills only.
 - (4) done as S19-R172 + R173: release of device tensors' mappings, and pinned bounce uploads (ROCm pinned the mmap sources in place and repopulated them after DONTNEED). Real pack: resident GGUF 10,034 -> 14 MiB, RSS 27.7 -> 17.4 GB, load -1 s, hashes equal, decode same.
 - Harness: scratchpad `ab/` (`memarm.sh label bin cfg7.toml`, governor off, frozen profile from the parity harness), `tools/residency.py PID GGUF` (per-tensor pagemap census).
+- (3) done `aeb137b1`: S19-R174 `k_matvec_q6k_row16` (down projection 19.5 -> 15.9 us/launch, ~1% token; hashes equal). (6) done `a3939205`: S14-R027 bench median/p10 32-token windows (URL mode counts text deltas, >= 95% coverage). (1) re-measured: 8,192 rows at cache 6,144 TTFT -3..6%, decode -3..4%; shrink-during-prefill not built (open, ~4% TTFT est.).
+- Docs: betelgeuse.md "Outcomes", README current state, qwen4-35b-a3b.md log. Next: `scripts/ci.sh`, then ask the user what "publish" means.
 
 ## the remaining open tasks, investigate then build if worth it
 - User: "Queue all still open tasks, and investigate whether any of them makes sense. If so, implement them".
