@@ -59,6 +59,9 @@ Bonsai-only scope, on the same request.
 - **S27-R010 Visibility.** A device product that fails is computed by the CPU (same bits), counted and logged once.
 - **S27-R011 `auto`** keeps the CPU engine for `nemochonk` until a measurement supports another choice.
 
+- **S27-R012 Reasoning split.** This model writes its reasoning as `[THINK]...[/THINK]` (its chat template). A reply that starts with
+  `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text.
+
 ## Later steps (no requirements yet)
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and

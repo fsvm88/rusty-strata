@@ -1,7 +1,10 @@
-//! Splits the model's text into reasoning (`<think>..</think>`) and content, never emitting a partial tag.
+//! Splits the model's text into reasoning (`<think>..</think>`) and content, never emitting a partial tag. A reply that *starts* with
+//! `[THINK]` (Mistral's form, S27-R012) is split on `[THINK]..[/THINK]` instead.
 
 const CLOSE: &str = "</think>";
 const OPEN: &str = "<think>";
+const BRACKET_OPEN: &str = "[THINK]";
+const BRACKET_CLOSE: &str = "[/THINK]";
 
 /// What a chunk of text is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +21,10 @@ pub struct ThinkSplitter {
     reasoning: bool,
     buf: String,
     lead: bool,
+    /// Nothing but blanks or a partial `[THINK]` has arrived yet.
+    start: bool,
+    open: &'static str,
+    close: &'static str,
 }
 
 impl ThinkSplitter {
@@ -28,6 +35,9 @@ impl ThinkSplitter {
             reasoning: thinking,
             buf: String::new(),
             lead: false,
+            start: !thinking,
+            open: OPEN,
+            close: CLOSE,
         }
     }
 
@@ -48,18 +58,29 @@ impl ThinkSplitter {
     pub fn push(&mut self, text: &str) -> Vec<(Kind, String)> {
         self.buf.push_str(text);
         let mut out = Vec::new();
+        if self.start {
+            let head = self.buf.trim_start();
+            if let Some(rest) = head.strip_prefix(BRACKET_OPEN) {
+                self.buf = rest.to_owned();
+                (self.open, self.close) = (BRACKET_OPEN, BRACKET_CLOSE);
+                self.reasoning = true;
+            } else if BRACKET_OPEN.starts_with(head) {
+                return out;
+            }
+            self.start = false;
+        }
         loop {
             if self.reasoning {
-                if let Some(i) = self.buf.find(CLOSE) {
+                if let Some(i) = self.buf.find(self.close) {
                     if i > 0 {
                         out.push((Kind::Reasoning, self.buf[..i].to_owned()));
                     }
-                    self.buf.drain(..i + CLOSE.len());
+                    self.buf.drain(..i + self.close.len());
                     self.reasoning = false;
                     self.lead = true;
                     continue;
                 }
-                let keep = Self::holdback(&self.buf, CLOSE);
+                let keep = Self::holdback(&self.buf, self.close);
                 let emit = self.buf.len() - keep;
                 if emit > 0 {
                     out.push((Kind::Reasoning, self.buf[..emit].to_owned()));
@@ -75,16 +96,16 @@ impl ThinkSplitter {
                     self.buf = trimmed.to_owned();
                     self.lead = false;
                 }
-                if let Some(i) = self.buf.find(OPEN) {
+                if let Some(i) = self.buf.find(self.open) {
                     // a model re-opening <think> after answering: treat the rest as reasoning again
                     if i > 0 {
                         out.push((Kind::Content, self.buf[..i].to_owned()));
                     }
-                    self.buf.drain(..i + OPEN.len());
+                    self.buf.drain(..i + self.open.len());
                     self.reasoning = true;
                     continue;
                 }
-                let keep = Self::holdback(&self.buf, OPEN);
+                let keep = Self::holdback(&self.buf, self.open);
                 let emit = self.buf.len() - keep;
                 if emit > 0 {
                     out.push((Kind::Content, self.buf[..emit].to_owned()));
@@ -113,6 +134,37 @@ impl ThinkSplitter {
 #[cfg(test)]
 mod tests {
     use super::{Kind, ThinkSplitter};
+
+    // covers S27-R012
+    #[test]
+    fn a_reply_that_starts_with_the_bracket_tag_splits_on_the_bracket_pair() {
+        let mut t = ThinkSplitter::new(false);
+        let mut got = Vec::new();
+        // split inside both tags
+        for chunk in ["[THI", "NK]why [/TH", "INK]\n\nanswer <think> literal"] {
+            got.extend(t.push(chunk));
+        }
+        got.extend(t.finish());
+        let join = |k: Kind| -> String {
+            got.iter()
+                .filter(|(x, _)| *x == k)
+                .map(|(_, s)| s.as_str())
+                .collect()
+        };
+        assert_eq!(join(Kind::Reasoning), "why ");
+        assert_eq!(join(Kind::Content), "answer <think> literal");
+    }
+
+    // covers S27-R012
+    #[test]
+    fn the_bracket_tag_later_in_a_reply_is_plain_text() {
+        let mut t = ThinkSplitter::new(false);
+        let mut got = t.push("[x] then [THINK] quoted");
+        got.extend(t.finish());
+        assert!(got.iter().all(|(k, _)| *k == Kind::Content));
+        let text: String = got.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(text, "[x] then [THINK] quoted");
+    }
 
     #[test]
     fn a_think_tag_after_content_opens_reasoning() {
