@@ -207,9 +207,13 @@ request. N1-N7 are unchanged.
 - Not covered: prefill is token by token (no batched path); the `output.weight` product is on the card, the embedding lookup is not.
 
 **Benchmark snapshot (Vulkan, 2026-12-24, partial):** freshbench 7/7. freshbench2 reached 3 of 25 (all passed) before the 60-minute cap
-stopped the run: the fourth problem (`odd_pal_parts`) was still generating after about 45 minutes, against 17-133 s for the ten before it. Its text was
-not captured, so a very long answer and a repetition loop cannot be told apart. Replies past 2,048 tokens also take the indexer's top-k
-selection, which has not been checked against llama.cpp on the real file (S26 open item). No full freshbench2 figure exists.
+stopped the run: the fourth problem (`odd_pal_parts`) was still generating after about 50 minutes, against 17-133 s for the ten before it.
+
+**The stuck reply (replayed, greedy, capped at 5,000 tokens):** coherent reasoning, then from about token 4,800 the word `start?` repeated
+until the cap. llama.cpp, given the same 148 prompt and 5,000 reply tokens, has the same top-1 next token at 98.0-99.8% of positions in
+every 500-token band, the loop included, and no miss has a logit gap above 2: the loop is the model's greedy behaviour, not this engine's
+or the device's. No sampling or repetition-penalty setting was tried against it. Decode slowed from 14.3 to about 10.5 tok/s over the reply,
+so a 25,000-token cap is about 40 minutes for one looping problem. No full freshbench2 figure exists.
 
 ## Expected result (an estimate, to be replaced by measurement)
 

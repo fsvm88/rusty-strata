@@ -60,8 +60,9 @@ prompts, one seed, one eps. The weights are Q4_K_XL's MXFP4/Q8_0/F32 only; activ
 
 ## Not done, not measured (honesty list)
 
-- **The indexer's top-2048 selection has not run on the real file**: every real prompt was at most 62 tokens. It is covered by the
-  synthetic oracle only (`top_k` 4). A real prompt past 2,048 tokens against llama.cpp is the check to make.
+- ~~The indexer's top-2048 selection has not run on the real file~~ **Checked 2026-12-24:** a 5,148-token sequence (148 prompt, 5,000 reply,
+  generated with the Vulkan matvec offload of ADR 0058 I1) fed to llama.cpp gives the same top-1 next token at 98.0-99.8% of positions in
+  every 500-token band, before and after 2,048; no miss has a logit gap above 2. One sequence, hand-run, top-1 only (no logit distances).
 - **Prefill is the decode path**, one token at a time: 7 tok/s. A batched prefill (as `nemotron_h` has) is not built; a long
   prompt takes minutes. The CPU decode ceiling estimated in ADR 0057 was about 9 tok/s; 7.0 is measured with 8 threads and a warm
   cache, not tuned (`strata tune` not run).
