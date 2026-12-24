@@ -14,7 +14,7 @@ use strata_engine::arch::Arch;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::model::{ModelError, SeqState};
-use strata_engine::offload::{BATCH_MAX, Job, MatvecOffload, Registration, register};
+use strata_engine::offload::{BATCH_MAX, Job, MatvecOffload, Registration, Stored, register};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::mat::{Mat, exact_kind, model_error};
@@ -60,6 +60,7 @@ pub struct HipOffload {
     calls: AtomicU64,
     groups_run: AtomicU64,
     batches_run: AtomicU64,
+    ffns_run: AtomicU64,
     /// Products the device could not compute and the CPU took over (a lost device, an OOM).
     failed: AtomicU64,
 }
@@ -268,6 +269,7 @@ impl HipOffload {
             calls: AtomicU64::new(0),
             groups_run: AtomicU64::new(0),
             batches_run: AtomicU64::new(0),
+            ffns_run: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         })
     }
@@ -300,6 +302,12 @@ impl HipOffload {
     #[must_use]
     pub fn groups_run(&self) -> u64 {
         self.groups_run.load(Ordering::Relaxed)
+    }
+
+    /// FFNs done in one submission.
+    #[must_use]
+    pub fn ffns_run(&self) -> u64 {
+        self.ffns_run.load(Ordering::Relaxed)
     }
 
     /// Submissions that carried several activations.
@@ -376,9 +384,105 @@ impl HipOffload {
         }
         self.hip.download_f32_pinned(&s.gather, at, &s.pinned)
     }
+
+    /// One upload of the `n` activations in `x`, the `up` product, the activation on the device, the `down` product and one
+    /// read-back.
+    #[allow(clippy::too_many_arguments)]
+    fn run_ffn(
+        &self,
+        s: &mut Scratch,
+        up: (&Held, usize),
+        down: (&Held, usize),
+        x: &[f32],
+        n: usize,
+        inv: f32,
+        clamp: f32,
+    ) -> Result<Vec<f32>, HipError> {
+        let (hidden, total) = (up.0.rows * n, down.0.rows * n);
+        while s.ys.len() < 2 {
+            s.ys.push(f32_buffer(&self.hip, s.y.bytes() / 4)?);
+        }
+        for (y, need) in s.ys.iter_mut().zip([hidden, total]) {
+            if need * 4 > y.bytes() {
+                *y = f32_buffer(&self.hip, need)?;
+            }
+        }
+        if total * 4 > s.pinned.bytes() {
+            s.pinned = self.hip.buffer_host_uninit(total * 4)?;
+        }
+        let one = |m: &(&Held, usize), x: &Buffer, y: &Buffer| {
+            let q8 = Some((&s.q8d, &s.q8s));
+            if n == 1 {
+                m.0.mat.matvec(&self.hip, Some(m.1), x, q8, y)
+            } else {
+                m.0.mat.matvec_rows(&self.hip, None, x, q8, y, n)
+            }
+        };
+        self.hip.upload_f32(&s.x, x)?;
+        if up.0.mat.wants_q8_0() {
+            self.hip.quantize_q8_0(&s.x, &s.q8d, &s.q8s, x.len())?;
+        }
+        one(&up, &s.x, &s.ys[0])?;
+        self.hip.relu_sq_clamped(&s.ys[0], hidden, inv, clamp)?;
+        if down.0.mat.wants_q8_0() {
+            self.hip.quantize_q8_0(&s.ys[0], &s.q8d, &s.q8s, hidden)?;
+        }
+        one(&down, &s.ys[0], &s.ys[1])?;
+        self.hip.download_f32_pinned(&s.ys[1], total, &s.pinned)
+    }
 }
 
 impl MatvecOffload for HipOffload {
+    fn ffn(
+        &self,
+        up: Stored<'_>,
+        down: Stored<'_>,
+        x: &[f32],
+        inv: f32,
+        clamp: f32,
+        out: &mut [f32],
+    ) -> bool {
+        let n = x.len() / up.cols.max(1);
+        if n == 0
+            || n > BATCH_MAX
+            || n * up.cols != x.len()
+            || up.rows != down.cols
+            || out.len() != n * down.rows
+        {
+            return false;
+        }
+        let held = |m: Stored<'_>| {
+            self.find(m.data, m.ty, m.rows, m.cols)
+                .filter(|(h, copy)| *copy == 0 && h.len == h.per_copy)
+        };
+        let (Some(u), Some(d)) = (held(up), held(down)) else {
+            return false;
+        };
+        let mut s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        // the quantisation buffers hold `BATCH_MAX` of the widest input; a wider hidden layer runs in two submissions
+        if down.cols.div_ceil(32) * 32 * n > s.q8s.bytes() {
+            return false;
+        }
+        let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
+        let done = self.run_ffn(&mut s, u, d, x, n, inv, clamp);
+        drop(span);
+        match done {
+            Ok(y) => {
+                out.copy_from_slice(&y);
+                self.calls.fetch_add(2, Ordering::Relaxed);
+                self.ffns_run.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                if self.failed.fetch_add(2, Ordering::Relaxed) == 0 {
+                    tracing::warn!(target: "strata::device",
+                        "a device FFN failed ({e}); the CPU engine computes it instead");
+                }
+                false
+            }
+        }
+    }
+
     fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
         let Some(cols) = jobs.first().map(|j| j.cols) else {
             return false;

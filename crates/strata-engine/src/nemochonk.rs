@@ -35,7 +35,8 @@ use crate::routetrace::TraceWriter;
 pub const ARCH: &str = "nemochonk";
 
 /// Squared-ReLU clamp scale (`squared_relu_tanh_clamp_scale` in `params.json`, hard-coded by llama.cpp's loader).
-const RELU_CLAMP: f32 = 16.0;
+/// The clamp of the FFN activation ([`relu_sq_clamped`]).
+pub const RELU_CLAMP: f32 = 16.0;
 /// Householder steps per token (`gdp.num_householder`, hard-coded by llama.cpp's loader).
 const HOUSEHOLDER: usize = 3;
 /// L2 epsilon of the GDP queries and keys.
@@ -309,7 +310,7 @@ fn per_block(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, ModelErro
 }
 
 /// `relu(limit * tanh(x / limit))^2` in place: the squared ReLU of every FFN of the model.
-fn relu_sq_clamped(v: &mut [f32]) {
+pub fn relu_sq_clamped(v: &mut [f32]) {
     for x in v.iter_mut() {
         let c = (*x * (1.0 / RELU_CLAMP)).tanh() * RELU_CLAMP;
         let r = c.max(0.0);
@@ -345,6 +346,15 @@ struct Routed {
 /// The FFN on `n` activations (`x`: `n` rows).
 fn relu_ffn(f: &ReluFfn<'_>, x: &[f32]) -> Vec<f32> {
     let n = x.len() / f.up.cols;
+    // a device that holds both matrices does the whole FFN in one submission
+    if crate::offload::active()
+        && let (Some(up), Some(down)) = (f.up.stored(), f.down.stored())
+    {
+        let mut out = vec![0f32; n * f.down.rows];
+        if crate::offload::try_ffn(up, down, x, 1.0 / RELU_CLAMP, RELU_CLAMP, &mut out) {
+            return out;
+        }
+    }
     let mut h = vec![0f32; n * f.up.rows];
     Matrix::matvec_batch(&mut [(&f.up, &mut h)], x);
     relu_sq_clamped(&mut h);

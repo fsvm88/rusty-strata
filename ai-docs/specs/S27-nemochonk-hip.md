@@ -84,6 +84,11 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
   hash). A prompt token that is not the last gets no output head and so no logit finite check; block outputs are still checked. With
   the router trace on, tokens go one at a time.
 
+- **S27-R017 Fused FFN (HIP).** A dense or shared FFN whose two matrices the HIP device holds runs as one submission: `up`, the
+  activation `max(tanh(x / c) * c, 0)^2`, `down`. The device's activation gives the CPU engine's bits for every `f32`
+  (`strata-hip/tests/relu_sq_exact.rs`, exhaustive with `--ignored`; glibc 2.44's `tanhf` is matched by the double `tanh` rounded to
+  float, so a C library change needs that run again). Vulkan has no double-precision `tanh` and keeps two submissions.
+
 ## Later steps (no requirements yet)
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and

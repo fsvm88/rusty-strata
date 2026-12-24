@@ -31,6 +31,19 @@ pub struct Job<'a> {
 /// One constant, because a chunk larger than a device's limit would fall back to one submission per token without a word.
 pub const BATCH_MAX: usize = 32;
 
+/// A stored matrix, as [`MatvecOffload::matvec`] takes it.
+#[derive(Clone, Copy)]
+pub struct Stored<'a> {
+    /// Its stored bytes.
+    pub data: &'a [u8],
+    /// Its type.
+    pub ty: GgmlType,
+    /// Its rows.
+    pub rows: usize,
+    /// Its row length.
+    pub cols: usize,
+}
+
 /// A device holding some weight matrices.
 pub trait MatvecOffload: Send + Sync {
     /// Computes `out = W * x` for the matrix whose stored bytes are `data` (`rows` rows of `cols` values of `ty`) and returns `true`,
@@ -49,6 +62,20 @@ pub trait MatvecOffload: Send + Sync {
     /// in one device submission and returns `true`; or returns `false` (no
     /// output touched) when it does not hold all of them or cannot group them, and the caller runs them one by one.
     fn matvec_group(&self, _jobs: &mut [Job<'_>], _x: &[f32]) -> bool {
+        false
+    }
+
+    /// `out = down * f(up * x)` for the `n` activations in `x`, with `f(v) = max(tanh(v * inv) * clamp, 0)^2` as the CPU
+    /// computes it, in one device submission; `false` (nothing written) when it does not do that for these matrices.
+    fn ffn(
+        &self,
+        _up: Stored<'_>,
+        _down: Stored<'_>,
+        _x: &[f32],
+        _inv: f32,
+        _clamp: f32,
+        _out: &mut [f32],
+    ) -> bool {
         false
     }
 }
@@ -88,6 +115,19 @@ impl Drop for Registration {
 #[inline]
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire) != 0
+}
+
+/// Asks the registered offloads for [`MatvecOffload::ffn`]; `true` when one did it.
+pub(crate) fn try_ffn(
+    up: Stored<'_>,
+    down: Stored<'_>,
+    x: &[f32],
+    inv: f32,
+    clamp: f32,
+    out: &mut [f32],
+) -> bool {
+    let reg = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    reg.iter().any(|(_, o)| o.ffn(up, down, x, inv, clamp, out))
 }
 
 /// Asks the registered offloads to compute all `jobs` on `x` at once; `true` when one did.

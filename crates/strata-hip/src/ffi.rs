@@ -1162,6 +1162,13 @@ unsafe extern "C" {
         n_out: c_int,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_relu_sq_clamped(
+        v: *mut f32,
+        n: c_int,
+        inv: f32,
+        clamp: f32,
+        stream: HipStream,
+    ) -> c_int;
     /// S19-R128's exhaustive check (`expf_tests`); test-only.
     #[cfg(test)]
     pub(crate) fn strata_hip_expf_check(

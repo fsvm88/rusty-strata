@@ -5658,6 +5658,27 @@ impl Hip {
         })
     }
 
+    /// `v[i] = max(tanh(v[i] * inv) * clamp, 0)^2` over the first `n` values of `v`, with the CPU's bits (S27-R017).
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] when `v` does not hold `n` values; [`HipError::Hip`] on a launch failure.
+    pub fn relu_sq_clamped(
+        &self,
+        v: &Buffer,
+        n: usize,
+        inv: f32,
+        clamp: f32,
+    ) -> Result<(), HipError> {
+        let count = i32::try_from(n)
+            .ok()
+            .filter(|&c| c > 0 && n.saturating_mul(4) <= v.bytes())
+            .ok_or_else(|| HipError::Invalid(format!("{n} values do not fit the buffer")))?;
+        // SAFETY: the check above proves the kernel's `n` values are inside the buffer.
+        check("relu_sq_clamped", unsafe {
+            ffi::strata_hip_relu_sq_clamped(v.ptr.cast(), count, inv, clamp, self.stream)
+        })
+    }
+
     /// Quantises `n` f32 values to Q8_0 blocks (`d` u16, `qs` i8), the CPU's `quantize_q8_0`.
     ///
     /// # Errors

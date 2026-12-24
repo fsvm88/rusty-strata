@@ -9816,6 +9816,26 @@ __global__ void k_expf_check(unsigned lo, unsigned stride, unsigned long long co
     }
 }
 
+// `nemochonk`'s FFN activation in place, `(max(tanh(v * inv) * clamp, 0))^2` (S27-R017). The CPU's `tanhf` (glibc's, correctly
+// rounded) is matched by the double `tanh` rounded to float; `tests/relu_sq_exact.rs` compares every input.
+__global__ void k_relu_sq_clamped(float* v, int n, float inv, float clamp) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i >= n) {
+        return;
+    }
+    const float t = float(tanh(double(fmul(v[i], inv))));
+    const float c = fmul(t, clamp);
+    const float r = c > 0.0f ? c : 0.0f;
+    v[i] = fmul(r, r);
+}
+
+int strata_hip_relu_sq_clamped(float* v, int n, float inv, float clamp, void* stream) {
+    STRATA_REQUIRE(v != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n), val::kPositive);
+    k_relu_sq_clamped<<<(n + 255) / 256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(v, n, inv, clamp);
+    return int(hipGetLastError());
+}
+
 int strata_hip_expf_check(unsigned lo, unsigned stride, unsigned long long count, unsigned long long* out, void* stream) {
     STRATA_REQUIRE(out != nullptr, val::kNull);
     k_expf_check<<<4096, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(lo, stride, count, out);

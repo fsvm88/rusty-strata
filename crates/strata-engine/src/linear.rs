@@ -298,6 +298,16 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// The matrix as a device offload names it, or `None` for one with a folded transform.
+    pub(crate) fn stored(&self) -> Option<crate::offload::Stored<'a>> {
+        self.pre.is_none().then_some(crate::offload::Stored {
+            data: self.data,
+            ty: self.ty,
+            rows: self.rows,
+            cols: self.cols,
+        })
+    }
+
     /// Several matrices on the same activation `x` at once: each `jobs[i].1` gets what `jobs[i].0.matvec(x, ..)` would give,
     /// bit for bit. The matrices are issued inside one `rayon` scope, so the pool wakes once and the small ones (the key and
     /// value projections) fill the threads the big one leaves idle, instead of three regions one after another.
