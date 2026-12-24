@@ -148,6 +148,28 @@ pub fn vec_dot_q8_0_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Op
     })
 }
 
+/// [`vec_dot_q8_0`] of one row against several activations `(d, qs)` at once, `out[a]` for activation `a`, decoding each
+/// weight block once. `true` for the types with such a kernel (`MXFP4`), with the bits [`vec_dot_q8_0`] gives each
+/// activation; `false` (nothing written) otherwise.
+#[must_use]
+pub fn vec_dot_q8_0_many(
+    ty: GgmlType,
+    row: &[u8],
+    acts: &[(&[f32], &[i8])],
+    out: &mut [f32],
+) -> bool {
+    if ty != GgmlType::Mxfp4 || acts.len() != out.len() {
+        return false;
+    }
+    if simd::mxfp4_many(row, acts, out) {
+        return true;
+    }
+    for ((d, qs), o) in acts.iter().zip(out) {
+        *o = mxfp4(row, d, qs);
+    }
+    true
+}
+
 /// Dot of one weight row (`row` = whole blocks of `ty`) with the activation: `d[i]` is the scale of Q8_K block `i`
 /// and `qs[i * 256 ..]` its quants. `None` when [`has_kernel`] is false. Lengths must match (checked by the caller).
 #[must_use]

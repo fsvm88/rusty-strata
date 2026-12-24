@@ -13,7 +13,7 @@
 
 use crate::hadamard::Transform;
 use rayon::prelude::*;
-use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0};
+use strata_gguf::vecdot::{has_kernel, has_kernel_q8_0, vec_dot, vec_dot_q8_0, vec_dot_q8_0_many};
 use strata_gguf::{GgmlType, GgufError, dequantize_row, f16_to_f32};
 
 use crate::ops::dot;
@@ -52,6 +52,12 @@ impl QAct {
         } else {
             None
         }
+    }
+
+    /// [`Self::dot`] of one row with each of `acts`, decoding the row once; `false` (nothing written) when there is no such
+    /// kernel.
+    fn dot_many(ty: GgmlType, row: &[u8], acts: &[(&[f32], &[i8])], out: &mut [f32]) -> bool {
+        vec_dot_q8_0_many(ty, row, acts, out)
     }
 
     #[allow(
@@ -412,13 +418,16 @@ impl<'a> Matrix<'a> {
                 .map(|r| QAct::for_type(self.ty, r).expect("checked"))
                 .collect();
             let mut tmp = vec![0f32; self.rows * t];
+            let parts: Vec<(&[f32], &[i8])> = acts.iter().map(|a| (&a.d[..], &a.qs[..])).collect();
             tmp.par_chunks_mut(t * 8)
                 .enumerate()
                 .for_each(|(ci, chunk)| {
                     for (k, res) in chunk.chunks_mut(t).enumerate() {
                         let row = self.row_bytes_of(ci * 8 + k);
-                        for (o, a) in res.iter_mut().zip(&acts) {
-                            *o = a.dot(self.ty, row);
+                        if !QAct::dot_many(self.ty, row, &parts, res) {
+                            for (o, a) in res.iter_mut().zip(&acts) {
+                                *o = a.dot(self.ty, row);
+                            }
                         }
                     }
                 });

@@ -100,6 +100,26 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> Option<f32> {
     }
 }
 
+/// [`crate::vecdot::vec_dot_q8_0_many`] for `MXFP4` with AVX2, or `false` when the kernel is off.
+#[must_use]
+pub(crate) fn mxfp4_many(row: &[u8], acts: &[(&[f32], &[i8])], out: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !enabled() {
+            return false;
+        }
+        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2, the only feature `x86::mxfp4_many` requires;
+        // it reads its slices with bounds checks.
+        unsafe { x86::mxfp4_many(row, acts, out) };
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (row, acts, out);
+        false
+    }
+}
+
 /// `y += x * k` with AVX2, one rounded multiply then one rounded add per element as the scalar loop does (no FMA), or `false`
 /// when the kernel is off or the lengths differ.
 #[must_use]
@@ -145,10 +165,39 @@ mod x86 {
         KVALUES_IQ4NL, KVALUES_MXFP4,
     };
     use crate::vecdot::{
-        iq1_m_dot_with, iq2_s_dot_with, iq2_xs_dot_with, iq2_xxs_dot_with, iq3_s_dot_with,
-        iq3_xxs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with, pq2_0_q8_k_with,
-        q2_k_dot_with, q8_0_dot_with, q8_0_x4_dot_with, q8_1_style_dot_with, unpack_scales_mins,
+        e8m0_to_f32_half, iq1_m_dot_with, iq2_s_dot_with, iq2_xs_dot_with, iq2_xxs_dot_with,
+        iq3_s_dot_with, iq3_xxs_dot_with, k_dot_with, lanes_dot_with, mxfp4_dot_with,
+        pq2_0_q8_k_with, q2_k_dot_with, q8_0_dot_with, q8_0_x4_dot_with, q8_1_style_dot_with,
+        unpack_scales_mins,
     };
+
+    /// `mxfp4_dot_with` for several activations: a block's nibbles are mapped and widened once, then each activation takes its
+    /// integer sum and adds its own scaled term, in block order as alone.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn mxfp4_many(row: &[u8], acts: &[(&[f32], &[i8])], out: &mut [f32]) {
+        let table = load16_i8(&KVALUES_MXFP4);
+        let m4 = _mm_set1_epi8(0x0F);
+        out.fill(0.0);
+        for (i, b) in row.as_chunks::<17>().0.iter().enumerate() {
+            let q = load16_u8(&b[1..17]);
+            let lo = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(table, _mm_and_si128(q, m4)));
+            let hi = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(
+                table,
+                _mm_and_si128(_mm_srli_epi16::<4>(q), m4),
+            ));
+            let half = e8m0_to_f32_half(b[0]);
+            for (&(d, qs), o) in acts.iter().zip(out.iter_mut()) {
+                let q8 = &qs[i * 32..(i + 1) * 32];
+                let y_lo = _mm256_cvtepi8_epi16(load16_i8(&q8[..16]));
+                let y_hi = _mm256_cvtepi8_epi16(load16_i8(&q8[16..32]));
+                let sum = hsum(_mm256_add_epi32(
+                    _mm256_madd_epi16(y_lo, lo),
+                    _mm256_madd_epi16(y_hi, hi),
+                ));
+                *o += (d[i] * half) * sum as f32;
+            }
+        }
+    }
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
     #[target_feature(enable = "avx2")]
