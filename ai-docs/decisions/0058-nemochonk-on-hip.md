@@ -486,6 +486,20 @@ the code and closed by a tester, a developer and a reviewer.
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
 13 ms. Moving attention and KV to the card, or the routed chain's remaining parts (ADR 0058 N1-N7), is not built.
 
+**What is left of a token, and why it stays (2026-12-24).** Every row has a measured ceiling, a paired run or a sweep, as named; what was
+not measured is said. The shares overlap and do not add up.
+
+| Remaining cost | Evidence | Why it stays |
+|---|---|---|
+| CPU experts that miss the store (17-21 ms a token at 7,024) | store sizes 2,000-8,000 MiB: flat from 4,000 up; threads 8-24: 12 best; sharing the quantisation and serial products: slower (synthetic) | the experts are 44.6 GiB and the card holds about 6; what one task does is not what limits it. The adaptive policy itself was compared in simulation only |
+| Admissions to the store | free admissions would save at most 3.5-3.7% (HIP) and 6.4% (Vulkan, before its change) of decode after 7,024 | Vulkan's change is built; HIP's gave nothing outside the noise |
+| Device round trips (~150 submissions a token) | polling the fence, the second Vulkan queue, a second HIP stream: none, none, slower | fewer trips need the state on the card, the next row |
+| GDP state and attention on the CPU | ceiling: 18-21% at depth if the experts chain does not get longer, about nothing if it does | proposed to the user, not built ("Device state: ceiling") |
+| Products on the card | HIP: S27-R023; Vulkan: one lane per invocation, slower; no spills on this path | the memory clock was at its maximum; no further variant is known that was not tried. The share of the card's bandwidth in use was not measured |
+| Gathering a chunk's inputs (HIP) | 0.1 ms of a prompt token's ~11 | too small |
+| CPU steps of attention | vector softmax built; heads per task and packed selection keys swept | what remains is the row above ("GDP state and attention") |
+| HIP's speed varying between hours (prompt 83-106) | same binary in three alternated pairs: equal | cause unknown |
+
 ## Device state: ceiling
 
 **Decision (2026-12-24): propose the port to the user; nothing is built.** The threshold was set before measuring: propose only if the

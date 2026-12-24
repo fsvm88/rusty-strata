@@ -127,7 +127,9 @@ On Vulkan the projections that share an activation go to the device in one submi
   real file's 262,144 tokens of vocabulary make that 32 MiB of logits a full chunk beside the result: HIP's pinned output buffer grows
   to it and stays, HIP and the CPU each have one more copy while the product runs, and Vulkan's buffers have that size from the load
   on. On both devices a full chunk through a head of 262,144 rows, but only 64 inputs wide, has the CPU's bits (`nemochonk_offload_hip`,
-  `nemochonk_offload`). The speed of the batched head was not measured, nor was it run on the real file, whose head is 3,072 wide.
+  `nemochonk_offload`). On the real file (head 3,072 wide), `--lookup-draft 4` on a 604-token reply that repeats a piece of code gave the
+  text of plain decoding on both devices, over 166 verify windows in two replies; second reply 33.3 against 30.7 tok/s on HIP and 35.3
+  against 31.8 on Vulkan (one run per arm). Lookup is off by default. The batched head was not timed against one head product per token.
 
 - **S27-R017 Fused FFN (HIP).** A dense or shared FFN whose two matrices the HIP device holds runs as one submission: `up`, the
   activation `max(tanh(x / c) * c, 0)^2`, `down`. The device's activation gives the CPU engine's bits for every `f32`
