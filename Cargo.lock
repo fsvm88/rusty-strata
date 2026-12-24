@@ -2665,7 +2665,9 @@ dependencies = [
  "rayon",
  "strata-engine",
  "strata-gguf",
+ "strata-testkit",
  "strata-tok",
+ "tracing",
 ]
 
 [[package]]

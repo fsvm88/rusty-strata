@@ -10,6 +10,8 @@ use ash::{khr, vk};
 
 pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
+pub mod offload;
+pub use offload::VkOffload;
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
