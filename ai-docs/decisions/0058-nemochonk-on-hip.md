@@ -301,12 +301,11 @@ about 20 on Vulkan (from 15.5) and 16.5-20 on HIP; shallow decode 23.5 on Vulkan
 (cause unknown; start of the pass: 14.7 and 9.5). A sampled CPU profile of a prompt puts about 70% of the time in the expert kernels;
 decode's experts read about 935 MB a token at about 43 GB/s, near this machine's DRAM ceiling.
 
-**Expert cache on top of I1: measured, not worth building (2026-12-24).** With only 5 of the 10 chosen experts run on the CPU (output then
-wrong, only time counts), shallow decode goes 23.5 -> 28.0 tok/s (Vulkan); on HIP in its slow state 20.5 -> 23.4. That is the ceiling at a
-~50% hit rate. Adding back the device's share, as one extra shared-FFN submission per MoE block from the experts' thread (26 MB of
-weights against about 17 MB for five experts, fewer launches than five experts), gives **19.3 on HIP (below the 20.5 it started from) and
-23.2 on Vulkan (23.7)**: the device queue the mixer uses becomes the limit. This is an emulation on I1's topology; it says nothing about
-stages N2-N4, where the whole non-expert token is on the device without round trips, and those are a separate build.
+**Expert cache on top of I1: worth building (emulated, 2026-12-24).** A first emulation ran the device's share before the CPU experts and
+showed no gain; that was the emulation's fault. With 5 of the 10 experts on the CPU and, beside them, one extra shared-FFN submission per
+MoE block (26 MB of weights against about 17 MB for five experts), three interleaved rounds give HIP 20.3 -> 22.6 tok/s (+11%, slow
+state) and Vulkan 23.5 -> 26.8 (+14%), against ceilings of +15% and +19% with nothing added. Delta-rule heads on the side pool add nothing
+on top. Built first on HIP as S27-R018 (static, first come).
 
 ## Expected result (an estimate, to be replaced by measurement)
 

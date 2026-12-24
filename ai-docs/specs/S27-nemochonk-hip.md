@@ -89,6 +89,12 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
   (`strata-hip/tests/relu_sq_exact.rs`, exhaustive with `--ignored`; glibc 2.44's `tanhf` is matched by the double `tanh` rounded to
   float, so a C library change needs that run again). Vulkan has no double-precision `tanh` and keeps two submissions.
 
+- **S27-R018 Expert cache (HIP, decode).** With `device.expert_cache_mib` set (off when unset: nothing yet shrinks it for other
+  programs), the HIP device keeps routed experts in a slot store of at most that many MiB, never more than the free memory less
+  `device.vram_reserve_mib`. An expert takes a slot at its first use until the store is full; there is no eviction. A decode token's held
+  experts run on the device while the others run on the CPU pool, and the outputs are combined in the CPU engine's slot order: logits and
+  replies are bit-identical with the store off, partly filled or holding everything. Prompts taken in chunks do not use it yet.
+
 ## Later steps (no requirements yet)
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and
