@@ -155,9 +155,11 @@ On Vulkan the projections that share an activation go to the device in one submi
   (the sum of the file's sizes, as before, was 278 too low). Opening the device takes 199 MiB more, already gone from the
   free memory that is read. After the load that memory is read again: when less than the reserve is left, one warning says so and the
   model is served. That is tested with another process that takes memory during the load.
-  The free memory is the smaller of `hipMemGetInfo` and the kernel's counters (`mem_info_vram_total` less `_used`). Only the
-  second sees other processes: with another one holding 2 GiB the result followed it, and the raw `hipMemGetInfo` did not. Without the amdgpu
-  counters the reserve is therefore blind to other programs (untested). On the real file at 6,000 MiB (2026-12-24, one run, reserve 1,024): 1,878
+  The free memory is the smaller of `hipMemGetInfo` and the kernel's counters (`mem_info_vram_total` less `_used`). Raw
+  `hipMemGetInfo` follows other HIP processes but not Vulkan ones (measured with 2 GiB held by each) and gives 3.5 GiB more than the
+  counters with nothing but the desktop beside it; only the counters see everything. Without the amdgpu counters the reserve is
+  therefore blind to the desktop and to graphics programs (untested).
+  On the real file at 6,000 MiB (2026-12-24, one run, reserve 1,024): 1,878
   experts, 5,999 MiB of which 13 scratch, 9,254 MiB free before, at most 13,051 of the card's 16,304 MiB in use (sampled every
   0.25 s). With a reserve of 5,000 MiB, which is then the limit (one run): 1,330 experts, 4,252 MiB, 5,000 MiB left at the peak of
   the bench and 4,998 after 40 prompts of growing length. The failed allocation is tested by injection (R010). Replacement is least-recently-used with a frequency gate
