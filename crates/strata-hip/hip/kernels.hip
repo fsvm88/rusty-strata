@@ -6952,10 +6952,18 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
     }
 }
 
+// A half as a float by the hardware's conversion: exact for every value (subnormals included), as `f16_to_f32`.
+__device__ __forceinline__ float q8x_half(const void* p) {
+    _Float16 h;
+    __builtin_memcpy(&h, p, 2);
+    return float(h);
+}
+
 // Eight threads per row, one per accumulator lane of the CPU's Q8_0 dot (`q8_0_dot_llama`): lane `l` walks the blocks in order with
 // `acc = fma(dall, sum of four exact products, acc)`, as the single-thread loop did, so every lane value is the same; the lanes are
 // then combined in the CPU's fixed order ((a0+a4)+(a2+a6))+((a1+a5)+(a3+a7)) through lane shuffles. The same bits as before, with
-// eight times the threads (the weights of a row are read by eight neighbouring threads, which the cache serves as one stream).
+// eight times the threads (the weights of a row are read by eight neighbouring threads, which the cache serves as one stream). Words
+// and the packed dot product instead of single bytes took a `nemochonk` token's device time from 33 to 21 ms (S27-R023).
 __global__ void k_matvec_q8_0_exact(const uint8_t* w_all, const uint16_t* xd_all, const int8_t* xq_all, float* y_all,
                                     int n_in, int n_out, RowSel sel) {
     const int gid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -6979,12 +6987,8 @@ __global__ void k_matvec_q8_0_exact(const uint8_t* w_all, const uint16_t* xd_all
             #pragma unroll
             for (int k = 0; k < kAhead; ++k) {
                 const uint8_t* blk = row + size_t(b + k) * 34u;
-                dall[k] = fmul(f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)), f16_to_f32(xd[b + k]));
-                s[k] = 0;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s[k] += int(int8_t(blk[2 + 4 * l + j])) * int(xq[(b + k) * 32 + 4 * l + j]);
-                }
+                dall[k] = fmul(q8x_half(blk), q8x_half(xd + b + k));
+                s[k] = dot4s(ld32(blk + 2 + 4 * l), ld32(xq + (b + k) * 32 + 4 * l), 0);
             }
             #pragma unroll
             for (int k = 0; k < kAhead; ++k) {
@@ -6993,12 +6997,8 @@ __global__ void k_matvec_q8_0_exact(const uint8_t* w_all, const uint16_t* xd_all
         }
         for (; b < nb; ++b) {
             const uint8_t* blk = row + size_t(b) * 34u;
-            const float dall = fmul(f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)), f16_to_f32(xd[b]));
-            int s = 0;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                s += int(int8_t(blk[2 + 4 * l + j])) * int(xq[b * 32 + 4 * l + j]);
-            }
+            const float dall = fmul(q8x_half(blk), q8x_half(xd + b));
+            const int s = dot4s(ld32(blk + 2 + 4 * l), ld32(xq + b * 32 + 4 * l), 0);
             acc = fmaf(dall, float(s), acc);
         }
     }

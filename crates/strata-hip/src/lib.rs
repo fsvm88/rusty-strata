@@ -1869,6 +1869,24 @@ impl Hip {
         Ok(values.to_vec())
     }
 
+    /// The first `n` values that kernels wrote straight into the pinned host buffer `out`, after waiting for the stream.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a device buffer or one smaller than `n` values; [`HipError::Hip`] on a runtime failure.
+    pub(crate) fn read_pinned(&self, out: &Buffer, n: usize) -> Result<Vec<f32>, HipError> {
+        if !out.host || n > out.bytes / 4 {
+            return Err(HipError::Invalid(format!(
+                "{n} values from a {}-byte {} buffer",
+                out.bytes,
+                if out.host { "host" } else { "device" }
+            )));
+        }
+        self.sync()?;
+        // SAFETY: the stream is idle and the checked range is inside the 4-byte aligned pinned allocation.
+        let values = unsafe { std::slice::from_raw_parts(out.ptr.cast::<f32>(), n) };
+        Ok(values.to_vec())
+    }
+
     /// [`Self::download_f32_pinned`] in two steps, so that only the work queued so far is waited for: this queues the copy and
     /// records `done` after it; [`Self::wait_download`] reads the values.
     pub(crate) fn queue_download_pinned(
@@ -6421,6 +6439,27 @@ impl Buffer {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.cast::<u8>(), data.len()) };
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+
+    /// A non-owning view of the `n` values from value `at` of a pinned host buffer, for a kernel to write.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a device buffer or a range outside it.
+    pub(crate) fn host_part(
+        &self,
+        at: usize,
+        n: usize,
+    ) -> Result<std::mem::ManuallyDrop<Self>, HipError> {
+        let end = at.checked_add(n).and_then(|e| e.checked_mul(4));
+        if !self.host || end.is_none_or(|e| e > self.bytes) {
+            return Err(HipError::Invalid(format!(
+                "{n} values at {at} of a {}-byte buffer",
+                self.bytes
+            )));
+        }
+        // SAFETY: the checked offset stays inside the allocation.
+        let ptr = unsafe { self.ptr.cast::<u8>().add(at * 4) };
+        Ok(Self::borrowed(ptr.cast(), n * 4, true))
     }
 
     /// Bytes of the per-row scales of a packed KV cache buffer (0 otherwise).

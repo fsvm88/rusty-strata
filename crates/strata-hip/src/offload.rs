@@ -41,14 +41,16 @@ struct Held {
 }
 
 struct Scratch {
+    /// The activations on the device, for matrices that read them as floats, and in pinned host memory, where the device
+    /// quantises them from.
     x: Buffer,
-    y: Buffer,
+    x_host: Buffer,
     q8d: Buffer,
     q8s: Buffer,
-    /// For grouped products: one output buffer per job, and the buffer they are gathered into for one read-back.
-    ys: Vec<Buffer>,
-    gather: Buffer,
-    pinned: Buffer,
+    /// An FFN's hidden values.
+    hidden: Buffer,
+    /// The outputs in pinned host memory, written by the last kernels themselves, one matrix after the other.
+    out: Buffer,
 }
 
 /// Jobs a grouped product takes at most.
@@ -403,12 +405,11 @@ impl HipOffload {
     ) -> Result<Self, HipError> {
         let scratch = Scratch {
             x: f32_buffer(&hip, max_cols * BATCH_MAX)?,
-            y: f32_buffer(&hip, max_rows)?,
+            x_host: hip.buffer_host_uninit(max_cols * BATCH_MAX * 4)?,
             q8d: hip.alloc(max_cols.div_ceil(32) * 2 * BATCH_MAX)?,
             q8s: hip.alloc(max_cols.div_ceil(32) * 32 * BATCH_MAX)?,
-            ys: Vec::new(),
-            gather: f32_buffer(&hip, max_rows)?,
-            pinned: hip.buffer_host_uninit(max_rows * 4)?,
+            hidden: f32_buffer(&hip, max_rows)?,
+            out: hip.buffer_host_uninit(max_rows * 4)?,
         };
         held.sort_by_key(|h| h.start);
         Ok(Self {
@@ -524,8 +525,48 @@ impl HipOffload {
             .then(|| (h, off / h.per_copy))
     }
 
-    /// One upload and quantisation of the `n` activations in `x`, a launch per matrix, a gather and one read-back: the
-    /// result is each matrix's `n` rows, one matrix after the other.
+    /// Puts the activations in `x` where the products of `mats` read them. Nothing of an earlier call is still queued: every
+    /// call ends by waiting for the stream.
+    fn set_input(&self, s: &Scratch, mats: &[(&Held, usize)], x: &[f32]) -> Result<(), HipError> {
+        let q8 = |(h, _): &(&Held, usize)| h.mat.wants_q8_0();
+        if !mats.iter().all(q8) {
+            self.hip.upload_f32(&s.x, x)?;
+        }
+        if mats.iter().any(q8) {
+            let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            s.x_host.write_host(&bytes)?;
+            self.hip.quantize_q8_0(&s.x_host, &s.q8d, &s.q8s, x.len())?;
+        }
+        Ok(())
+    }
+
+    /// `r`, after waiting for what a failed call left queued: the next call writes the same buffers.
+    fn settled<T>(&self, r: Result<T, HipError>) -> Result<T, HipError> {
+        if r.is_err() {
+            let _ = self.hip.sync();
+        }
+        r
+    }
+
+    /// Queues the product of `m` with the `n` activations in place (`x` as floats, or the quantised ones), into `y`.
+    fn product(
+        &self,
+        s: &Scratch,
+        m: &(&Held, usize),
+        x: &Buffer,
+        y: &Buffer,
+        n: usize,
+    ) -> Result<(), HipError> {
+        let q8 = Some((&s.q8d, &s.q8s));
+        if n == 1 {
+            m.0.mat.matvec(&self.hip, Some(m.1), x, q8, y)
+        } else {
+            m.0.mat.matvec_rows(&self.hip, None, x, q8, y, n)
+        }
+    }
+
+    /// The `n` activations in `x` through every matrix, one launch each, straight into host memory: the result is each
+    /// matrix's `n` rows, one matrix after the other.
     fn run_group(
         &self,
         s: &mut Scratch,
@@ -535,39 +576,20 @@ impl HipOffload {
     ) -> Result<Vec<f32>, HipError> {
         let total = found.iter().map(|(h, _)| h.rows).sum::<usize>() * n;
         // grown at first need: a batch is up to `BATCH_MAX` times a single product's output
-        if total * 4 > s.gather.bytes() {
-            s.gather = f32_buffer(&self.hip, total)?;
-            s.pinned = self.hip.buffer_host_uninit(total * 4)?;
+        if total * 4 > s.out.bytes() {
+            s.out = self.hip.buffer_host_uninit(total * 4)?;
         }
-        while s.ys.len() < found.len() {
-            s.ys.push(f32_buffer(&self.hip, s.y.bytes() / 4)?);
-        }
-        for ((h, _), y) in found.iter().zip(&mut s.ys) {
-            if h.rows * n * 4 > y.bytes() {
-                *y = f32_buffer(&self.hip, h.rows * n)?;
-            }
-        }
-        self.hip.upload_f32(&s.x, x)?;
-        if found.iter().any(|(h, _)| h.mat.wants_q8_0()) {
-            self.hip.quantize_q8_0(&s.x, &s.q8d, &s.q8s, x.len())?;
-        }
+        self.set_input(s, found, x)?;
         let mut at = 0;
-        for ((h, copy), y) in found.iter().zip(&s.ys) {
-            if n == 1 {
-                h.mat
-                    .matvec(&self.hip, Some(*copy), &s.x, Some((&s.q8d, &s.q8s)), y)?;
-            } else {
-                h.mat
-                    .matvec_rows(&self.hip, None, &s.x, Some((&s.q8d, &s.q8s)), y, n)?;
-            }
-            self.hip.copy_at(y, &s.gather, at, h.rows * n)?;
-            at += h.rows * n;
+        for m in found {
+            let y = s.out.host_part(at, m.0.rows * n)?;
+            self.product(s, m, &s.x, &y, n)?;
+            at += m.0.rows * n;
         }
-        self.hip.download_f32_pinned(&s.gather, at, &s.pinned)
+        self.hip.read_pinned(&s.out, at)
     }
 
-    /// One upload of the `n` activations in `x`, the `up` product, the activation on the device, the `down` product and one
-    /// read-back.
+    /// The `up` product of the `n` activations in `x`, the activation on the device, and the `down` product into host memory.
     #[allow(clippy::too_many_arguments)]
     fn run_ffn(
         &self,
@@ -580,36 +602,21 @@ impl HipOffload {
         clamp: f32,
     ) -> Result<Vec<f32>, HipError> {
         let (hidden, total) = (up.0.rows * n, down.0.rows * n);
-        while s.ys.len() < 2 {
-            s.ys.push(f32_buffer(&self.hip, s.y.bytes() / 4)?);
+        if hidden * 4 > s.hidden.bytes() {
+            s.hidden = f32_buffer(&self.hip, hidden)?;
         }
-        for (y, need) in s.ys.iter_mut().zip([hidden, total]) {
-            if need * 4 > y.bytes() {
-                *y = f32_buffer(&self.hip, need)?;
-            }
+        if total * 4 > s.out.bytes() {
+            s.out = self.hip.buffer_host_uninit(total * 4)?;
         }
-        if total * 4 > s.pinned.bytes() {
-            s.pinned = self.hip.buffer_host_uninit(total * 4)?;
-        }
-        let one = |m: &(&Held, usize), x: &Buffer, y: &Buffer| {
-            let q8 = Some((&s.q8d, &s.q8s));
-            if n == 1 {
-                m.0.mat.matvec(&self.hip, Some(m.1), x, q8, y)
-            } else {
-                m.0.mat.matvec_rows(&self.hip, None, x, q8, y, n)
-            }
-        };
-        self.hip.upload_f32(&s.x, x)?;
-        if up.0.mat.wants_q8_0() {
-            self.hip.quantize_q8_0(&s.x, &s.q8d, &s.q8s, x.len())?;
-        }
-        one(&up, &s.x, &s.ys[0])?;
-        self.hip.relu_sq_clamped(&s.ys[0], hidden, inv, clamp)?;
+        self.set_input(s, &[up], x)?;
+        self.product(s, &up, &s.x, &s.hidden, n)?;
+        self.hip.relu_sq_clamped(&s.hidden, hidden, inv, clamp)?;
         if down.0.mat.wants_q8_0() {
-            self.hip.quantize_q8_0(&s.ys[0], &s.q8d, &s.q8s, hidden)?;
+            self.hip.quantize_q8_0(&s.hidden, &s.q8d, &s.q8s, hidden)?;
         }
-        one(&down, &s.ys[0], &s.ys[1])?;
-        self.hip.download_f32_pinned(&s.ys[1], total, &s.pinned)
+        let y = s.out.host_part(0, total)?;
+        self.product(s, &down, &s.hidden, &y, n)?;
+        self.hip.read_pinned(&s.out, total)
     }
 }
 
@@ -743,7 +750,7 @@ impl MatvecOffload for HipOffload {
             return false;
         }
         let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
-        let done = self.run_ffn(&mut s, u, d, x, n, inv, clamp);
+        let done = self.settled(self.run_ffn(&mut s, u, d, x, n, inv, clamp));
         drop(span);
         match done {
             Ok(y) => {
@@ -786,7 +793,7 @@ impl MatvecOffload for HipOffload {
         };
         let mut s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
-        let done = self.run_group(&mut s, &found, x, n);
+        let done = self.settled(self.run_group(&mut s, &found, x, n));
         drop(span);
         let count = jobs.len() as u64;
         match done {
@@ -826,18 +833,9 @@ impl MatvecOffload for HipOffload {
         let Some((h, copy)) = self.find(data, ty, rows, cols) else {
             return false;
         };
-        let s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        let run = || -> Result<Vec<f32>, HipError> {
-            self.hip.upload_f32(&s.x, x)?;
-            if h.mat.wants_q8_0() {
-                self.hip.quantize_q8_0(&s.x, &s.q8d, &s.q8s, cols)?;
-            }
-            h.mat
-                .matvec(&self.hip, Some(copy), &s.x, Some((&s.q8d, &s.q8s)), &s.y)?;
-            self.hip.download_f32_pinned(&s.y, rows, &s.pinned)
-        };
+        let mut s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
-        let done = run();
+        let done = self.settled(self.run_group(&mut s, &[(h, copy)], x, 1));
         drop(span);
         match done {
             Ok(y) => {

@@ -114,6 +114,10 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
 - **S27-R022 CPU side of the mixers.** The softmax's `expf` runs on AVX2 and FMA with the one-lane reference's bits on every `f32`
   (`strata-reference/tests/expf_simd.rs`), the attention adds four values per pass (`strata-gguf/tests/simd_parity.rs`), the GDP
   convolution runs lag by lag, and a token alone shares out its convolution channels and delta-rule heads on the side pool (six threads).
+- **S27-R023 Exact `Q8_0` product on HIP.** The kernel reads its blocks as words, multiplies with the packed dot product and converts
+  the block scales in hardware; the bits are the CPU's for every finite half-precision scale (`strata-hip/tests/rows_hip.rs`). The
+  offload quantises from pinned host memory and its last kernels write into pinned host memory; a failed call waits for what it
+  queued before the buffers are used again.
 
 ## Later steps (no requirements yet)
 

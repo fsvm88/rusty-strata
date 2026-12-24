@@ -456,3 +456,42 @@ fn the_tiled_q4_k_q5_k_matvec_equals_one_row_launches() {
         }
     }
 }
+
+// covers S27-R023: the hardware's half conversion and packed dot product against the CPU's dot, for every finite block scale
+#[test]
+fn a_q8_0_matvec_equals_the_cpu_for_every_half_precision_scale() {
+    let Some(hip) = hip_or_skip() else { return };
+    let scales: Vec<u16> = (0..=u16::MAX).filter(|h| h >> 10 & 0x1F != 0x1F).collect();
+    let mut rng = Rng::new(0x5CA1E);
+    let n_in = 32;
+    let x: Vec<f32> = (0..n_in).map(|_| rng.unit() * 3.0).collect();
+    let w: Vec<u8> = scales
+        .iter()
+        .enumerate()
+        .flat_map(|(r, s)| {
+            let q = (0..32).map(move |i| ((r * 31 + i * 97) % 255) as u8);
+            s.to_le_bytes().into_iter().chain(q)
+        })
+        .collect();
+    let (wbuf, xbuf) = (hip.buffer(&w).unwrap(), hip.buffer(&f32_bytes(&x)).unwrap());
+    let (d, q) = (hip.alloc(2).unwrap(), hip.alloc(n_in).unwrap());
+    let y = hip.alloc(scales.len() * 4).unwrap();
+    hip.quantize_q8_0(&xbuf, &d, &q, n_in).unwrap();
+    hip.matvec_q8_0_at(&wbuf, 0, &d, &q, &y, n_in, scales.len())
+        .unwrap();
+    let blocks = strata_engine::quant::quantize_q8_0(&x);
+    let want: Vec<u8> = w
+        .chunks(34)
+        .flat_map(|row| {
+            strata_gguf::vecdot::vec_dot_q8_0_scalar(
+                GgmlType::Q8_0,
+                row,
+                &[strata_gguf::f16_to_f32(blocks[0].d)],
+                &blocks[0].qs,
+            )
+            .unwrap()
+            .to_le_bytes()
+        })
+        .collect();
+    assert_eq!(dl(&hip, &y, scales.len()), want);
+}
