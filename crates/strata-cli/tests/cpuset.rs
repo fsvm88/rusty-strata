@@ -84,6 +84,8 @@ fn a_device_offload_defaults_to_three_quarters_of_the_cores_unpinned() {
         strata_cli::cpuset::offload_defaults(&two, None, None),
         (Some("none".into()), Some(12))
     );
+    // covers S27-R024: with that default the side pool keeps the six threads it was measured with
+    assert_eq!(strata_engine::threads::side_threads(12), 6);
     // any explicit choice is kept as it is
     assert_eq!(
         strata_cli::cpuset::offload_defaults(&two, Some("ccd"), None),

@@ -106,6 +106,7 @@ pub struct ModelCfg {
     /// `STRATA_CACHE_MESSAGE_BOUNDARY`). Never changes the text.
     pub cache_message_boundary: Option<bool>,
     /// CPU worker threads, 1 to 256 (spec S13-R010). Unset = one per logical CPU. Never changes the text.
+    /// `nemochonk` runs a side pool beside them, half as many and at most 6 (none at 1 thread; spec S27-R024).
     pub threads: Option<u64>,
     /// Pin the worker threads to one L3 cache domain: `ccd` or `ccd-smt` (spec S13-R010). Never changes the text.
     pub cpu_set: Option<String>,

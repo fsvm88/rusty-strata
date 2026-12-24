@@ -833,8 +833,13 @@ impl CpuEngine {
             None => ("cpu", None),
         };
         let m = Arc::new(loaded);
+        let arch = Arch::from_gguf(&m.set).ok();
+        let threads = strata_engine::threads::workers();
+        // the only model with a side pool (S27-R024)
+        let side_threads =
+            (arch == Some(Arch::Nemochonk)).then(|| strata_engine::threads::side_threads(threads));
         tracing::info!(target: "strata::load", model = %self.name, device,
-            arch = Arch::from_gguf(&m.set).map_or("unknown", Arch::name),
+            arch = arch.map_or("unknown", Arch::name), threads, side_threads,
             file_bytes = std::fs::metadata(&self.file).map_or(0, |md| md.len()),
             seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
         *self
@@ -845,9 +850,7 @@ impl CpuEngine {
             .load_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LoadInfo {
-            arch: Arch::from_gguf(&m.set)
-                .map_or("unknown", Arch::name)
-                .to_owned(),
+            arch: arch.map_or("unknown", Arch::name).to_owned(),
             device,
             seconds: began.elapsed().as_secs_f64(),
             quant: crate::engine::dominant_quant(&m.set),

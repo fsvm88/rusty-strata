@@ -223,6 +223,8 @@ fn whatever_an_offload_fails_at_the_logits_are_the_cpu_engines() {
     for bytes in [
         common::tiny_nemochonk_mxfp4(5),
         common::tiny_nemochonk_q8(7),
+        // F32 experts have no integer kernel, so no quantised activation to share
+        common::tiny_nemochonk_with(3, &[]),
     ] {
         with_bytes(&bytes, check);
     }

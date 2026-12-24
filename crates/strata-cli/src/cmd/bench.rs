@@ -29,6 +29,7 @@ pub(crate) struct BenchArgs {
     #[arg(long)]
     context: Option<usize>,
     /// CPU worker threads (default: one per logical CPU). Process-wide, set once.
+    /// `nemochonk` runs a side pool beside them, half as many and at most 6 (none at 1 thread; spec S27-R024).
     #[arg(long)]
     threads: Option<usize>,
     /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none` (default `ccd`; see `strata tune`).

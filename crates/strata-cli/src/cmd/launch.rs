@@ -92,6 +92,7 @@ pub(crate) struct LaunchArgs {
     #[arg(long, value_name = "P")]
     spec_min_p: Option<f64>,
     /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010).
+    /// `nemochonk` runs a side pool beside them, half as many and at most 6 (none at 1 thread; spec S27-R024).
     #[arg(long)]
     threads: Option<usize>,
     /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none`, forwarded to `serve`.

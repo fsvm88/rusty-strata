@@ -366,6 +366,34 @@ tokens, measured with temporary timers:
 | Polling the fence instead of sleeping on it (two pairs) | none | rejected: the fence itself arrives ~20 us after the data |
 | Mixer on the main pool in the 12 blocks without experts (five pairs) | none | rejected: mean difference 0.3 tok/s, both signs |
 
+**CPU misses: repeated quantisation and the nested region (2026-12-24, synthetic only).** Random `MXFP4` weights of the real expert
+shape (768 -> 4,096 -> 768, a 128-expert stack read from DRAM), 12 workers, three runs, median µs, with a game on about four or five
+cores and the GPU. For that reason there is no A/B on the real file, neither tok/s nor the phase profile; none of the variants is built.
+
+| Variant | One token, 7 misses (base 619, 612, 611) | One token, 10 misses (base 827, 833, 841) | Verdict |
+|---|---|---|---|
+| Base again (the noise) | 620, 614, 614 | 827, 836, 841 | - |
+| Latent quantised once per token (`rows_with`) | 631, 629, 629 | 864, 872, 871 | rejected |
+| Serial products in each expert's task (`matvec_seq`) | 939, 938, 941 | 970, 975, 976 | rejected |
+| Both | 935, 934, 937 | 967, 972, 974 | rejected |
+
+Quantising a latent takes 2.0 µs and the experts' tasks do it side by side, so sharing it could save about that much per block; why it
+came out slower was not looked into. For a prompt chunk (32 tokens, experts that only one token chose; the scratch program is not kept)
+the base took 3,634, 3,599, 3,671 µs at 60 items and 8,002, 7,945, 8,112 at 160 (the base again: 3,636, 3,547, 3,656 and 8,025, 7,987,
+8,129), sharing the latent 3,716, 3,667, 3,720 and 8,074, 8,038, 8,134, serial products 3,740, 3,696, 3,757 and 8,199, 8,050, 8,264:
+rejected too. That form of sharing quantises all 32 latents on one thread before the tasks start, about 64 µs, which is about the whole
+loss at 60 items: the figures speak against this form, not against every one. What any form could save is one 2 µs quantisation for
+each of the 32-43 single-token experts, spread over 12 workers: less than 10 µs a chunk and block. Sharing it in the grouped `matmul` was not tried: one quantisation is 2 µs for each expert and token.
+Output buffers are not reused: no profile was taken that shows allocation cost.
+
+HIP gathers a chunk's inputs once per expert and token (`Slots::launch`) where Vulkan sends each token once. The gather of 320 rows, every
+expert of a chunk held, takes 0.11-0.13 ms on the host: about 0.1 ms of a prompt token's ~11 ms over 28 blocks. Its larger upload
+(0.94 MiB against 0.09) was not measured. Left as it is.
+
+The side pool now follows the thread setting (S27-R024). The sweep of 8 / 12 / 16 / 24 threads above ran with four side
+threads throughout (the limit was raised to six later the same day): 8 workers still get four, 12 and more now get six, and the sweep
+was not repeated with them.
+
 A submission costs about 10 us of quantising, 25 us in `vkQueueSubmit` and 95 us until its results are there, 72 us of them GPU
 time (timestamps; about 11 ms of a token's 23 ms of device time).
 

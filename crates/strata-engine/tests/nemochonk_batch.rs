@@ -17,6 +17,8 @@ fn chunks_give_the_logits_and_state_of_one_token_at_a_time() {
     for bytes in [
         common::tiny_nemochonk_with(3, &[]),
         common::tiny_nemochonk_q8(5),
+        // the experts as the real file stores them: the integer path, one activation quantised per latent
+        common::tiny_nemochonk_mxfp4(5),
     ] {
         with_bytes(&bytes, |set| {
             let m = NemoChonk::load(set).unwrap();

@@ -169,11 +169,18 @@ On Vulkan the projections that share an activation go to the device in one submi
   the next submission and before any buffer is dropped.
 - **S27-R022 CPU side of the mixers.** The softmax's `expf` runs on AVX2 and FMA with the one-lane reference's bits on every `f32`
   (`strata-reference/tests/expf_simd.rs`), the attention adds four values per pass (`strata-gguf/tests/simd_parity.rs`), the GDP
-  convolution runs lag by lag, and a token alone shares out its convolution channels and delta-rule heads on the side pool (six threads).
+  convolution runs lag by lag, and a token alone shares out its convolution channels and delta-rule heads on the side pool (S27-R024).
 - **S27-R023 Exact `Q8_0` product on HIP.** The kernel reads its blocks as words, multiplies with the packed dot product and converts
   the block scales in hardware; the bits are the CPU's for every finite half-precision scale (`strata-hip/tests/rows_hip.rs`). The
   offload quantises from pinned host memory and its last kernels write into pinned host memory; a failed call waits for what it
   queued before the buffers are used again.
+- **S27-R024 The side pool follows the thread setting.** The second pool of the mixers has half as many threads as there are
+  workers (`--threads`, `model.threads` or the default), at most six, and does not exist with one worker, where its work runs on the
+  calling thread. It comes on top of the workers. The defaults keep the size they had: 6 beside the 12 workers of an offload
+  (S27-R015) and 4 beside the 8 of the CPU engine on the two-domain 16-core machine, 6 beside 32 unpinned ones. The `model loaded`
+  log line gives `threads`, and for this model `side_threads` (0 is none); `strata bench` and `strata tune` print the workers only.
+  Logits do not depend on either (synthetic models, 1 to 32 workers against the default, `strata-engine/tests/expert_threads.rs`;
+  `strata-server/tests/load_log_threads.rs`). The speed at other counts than the defaults was not measured with this rule.
 
 ## Later steps (no requirements yet)
 

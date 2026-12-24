@@ -102,6 +102,7 @@ enum Cmd {
         #[arg(long)]
         prefill: Option<String>,
         /// CPU worker threads, 1 to 256 (default: one per logical CPU; spec S13-R010). Same text for any value.
+        /// `nemochonk` runs a side pool beside them, half as many and at most 6 (none at 1 thread; spec S27-R024).
         /// Also config model.threads.
         #[arg(long)]
         threads: Option<usize>,
