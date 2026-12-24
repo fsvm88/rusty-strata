@@ -6,6 +6,7 @@
 // block, eight lanes of four values each take one fused multiply-add of (w scale * x scale) and the integer sum; the eight lane
 // accumulators are then summed as ((a0+a4)+(a2+a6))+((a1+a5)+(a3+a7)). W is repacked to 9 words per block: the scale as f32
 // bits, then the 32 int8 values. `precise` keeps the compiler from reordering or contracting anything.
+// Dispatched [rows / 64, n, 1] for n activations: workgroup row t reads activation t and writes output row t.
 layout(local_size_x = 64) in;
 const uint AHEAD = 8u;
 layout(push_constant) uniform Pc { uint rows; uint nb; } pc;
@@ -16,6 +17,8 @@ layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
 void main() {
     const uint r = gl_GlobalInvocationID.x;
     if (r >= pc.rows) { return; }
+    const uint t = gl_WorkGroupID.y;
+    const uint first = t * pc.nb; // the activation's first block
     precise float a[8];
     for (int l = 0; l < 8; ++l) { a[l] = 0.0; }
     // a row's blocks are read several at a time: one thread walking them one by one is bound by the memory latency of each load
@@ -25,18 +28,18 @@ void main() {
         const uint from = (r * pc.nb + b) * 9u;
         [[unroll]] for (uint j = 0u; j < AHEAD * 9u; ++j) { words[j] = uint(w[from + j]); }
         [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
-            precise float d = uintBitsToFloat(words[k * 9u]) * xd[b + k];
+            precise float d = uintBitsToFloat(words[k * 9u]) * xd[first + b + k];
             [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                const int s = dotPacked4x8EXT(int(words[k * 9u + 1u + l]), xq[(b + k) * 8u + l]);
+                const int s = dotPacked4x8EXT(int(words[k * 9u + 1u + l]), xq[(first + b + k) * 8u + l]);
                 a[l] = fma(d, float(s), a[l]);
             }
         }
     }
     for (; b < pc.nb; ++b) {
         const uint at = (r * pc.nb + b) * 9u;
-        precise float d = intBitsToFloat(w[at]) * xd[b];
+        precise float d = intBitsToFloat(w[at]) * xd[first + b];
         for (uint l = 0u; l < 8u; ++l) {
-            const int s = dotPacked4x8EXT(w[at + 1u + l], xq[b * 8u + l]);
+            const int s = dotPacked4x8EXT(w[at + 1u + l], xq[(first + b) * 8u + l]);
             a[l] = fma(d, float(s), a[l]);
         }
     }
@@ -47,5 +50,5 @@ void main() {
     precise float even = s04 + s26;
     precise float odd = s15 + s37;
     precise float sum = even + odd;
-    y[r] = sum;
+    y[t * pc.rows + r] = sum;
 }

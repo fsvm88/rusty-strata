@@ -19,6 +19,10 @@ const BLOCK: usize = 34;
 const PACKED_WORDS: usize = 9;
 /// Rows per workgroup of `matvec_q8_0_exact`.
 const LOCAL: usize = 64;
+/// Activations one grouped submission takes (the CPU engine's prompt chunk).
+const BATCH_MAX: usize = 32;
+/// Matrices one grouped submission takes.
+const GROUP_MAX: usize = 8;
 
 struct Held {
     start: usize,
@@ -39,8 +43,9 @@ struct Device {
     d_dev: Buffer,
     y_dev: Buffer,
     y_host: HostBuffer,
-    /// Command buffers of the groups seen, by their matrices' indices.
-    groups: HashMap<Vec<usize>, Recorder>,
+    /// Command buffers of the groups seen, by their matrices' indices and activation count (at most [`BATCH_MAX`] counts
+    /// per group).
+    groups: HashMap<(Vec<usize>, usize), Recorder>,
     /// Bytes of the output buffers.
     y_bytes: u64,
     vk: Vulkan,
@@ -60,6 +65,7 @@ pub struct VkOffload {
     calls: AtomicU64,
     failed: AtomicU64,
     groups_run: AtomicU64,
+    batches_run: AtomicU64,
 }
 
 /// The stored blocks of a matrix as the shader reads them.
@@ -120,7 +126,7 @@ impl VkOffload {
         let vk = Vulkan::new()?;
         let name = vk.name();
         let pipeline = vk.pipeline(code, 4, 8, None)?;
-        let (mut max_rows, mut max_cols) = (1, 32);
+        let mut max_cols = 32;
         let mut held = Vec::with_capacity(found.len());
         for (tensor, rows, cols, data) in found {
             let packed = repack(data);
@@ -135,27 +141,34 @@ impl VkOffload {
                 weights,
                 rec: None,
             });
-            max_rows = max_rows.max(rows);
             max_cols = max_cols.max(cols);
         }
         held.sort_by_key(|h| h.start);
         let matrices = held.len();
-        let x_bytes = max_cols as u64;
-        let d_bytes = (max_cols / 32 * 4) as u64;
+        let x_bytes = (max_cols * BATCH_MAX) as u64;
+        let d_bytes = (max_cols / 32 * 4 * BATCH_MAX) as u64;
+        // the largest group's outputs for a whole batch, each matrix at its aligned offset
+        let mut widest: Vec<u64> = held.iter().map(|h| h.rows as u64 * 4).collect();
+        widest.sort_unstable_by(|a, b| b.cmp(a));
+        let y_bytes: u64 = widest
+            .iter()
+            .take(GROUP_MAX)
+            .map(|&b| (b * BATCH_MAX as u64).next_multiple_of(256))
+            .sum();
         let mut device = Device {
             x_host: vk.host_buffer_mapped(x_bytes + d_bytes)?,
             x_dev: vk.buffer(x_bytes)?,
             d_dev: vk.buffer(d_bytes)?,
-            y_dev: vk.buffer((max_rows * 4) as u64)?,
-            y_host: vk.host_readback_mapped((max_rows * 4) as u64)?,
+            y_dev: vk.buffer(y_bytes)?,
+            y_host: vk.host_readback_mapped(y_bytes)?,
             pipeline,
             held,
             groups: HashMap::new(),
-            y_bytes: (max_rows * 4) as u64,
+            y_bytes,
             vk,
         };
         for i in 0..device.held.len() {
-            let rec = device.record(&[i])?;
+            let rec = device.record(&[i], 1)?;
             device.held[i].rec = Some(rec);
         }
         Ok(Self {
@@ -166,6 +179,7 @@ impl VkOffload {
             calls: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             groups_run: AtomicU64::new(0),
+            batches_run: AtomicU64::new(0),
         })
     }
 
@@ -199,6 +213,12 @@ impl VkOffload {
         self.groups_run.load(Ordering::Relaxed)
     }
 
+    /// Submissions that carried several activations.
+    #[must_use]
+    pub fn batches_run(&self) -> u64 {
+        self.batches_run.load(Ordering::Relaxed)
+    }
+
     /// Products the device could not compute (the CPU ran them).
     #[must_use]
     pub fn failed_calls(&self) -> u64 {
@@ -209,11 +229,12 @@ impl VkOffload {
 impl Device {
     /// The command buffer computing the matrices `group`, which share one input length, one after the other in the output
     /// buffer (each at [`Self::offsets`]): every shape and binding is fixed, only the host buffer's bytes change per call.
-    fn record(&self, group: &[usize]) -> Result<Recorder, VkError> {
+    fn record(&self, group: &[usize], n: usize) -> Result<Recorder, VkError> {
         let vk = &self.vk;
         let cols = self.held[group[0]].cols;
-        let (x_bytes, d_bytes) = (cols as u64, (cols / 32 * 4) as u64);
-        let (offsets, total) = self.offsets(group);
+        let (x_bytes, d_bytes) = ((n * cols) as u64, (n * cols / 32 * 4) as u64);
+        let (offsets, total) = self.offsets(group, n);
+        let count = u32::try_from(n).map_err(|e| VkError(e.to_string()))?;
         let mut rec = vk.record()?;
         vk.copy_range(
             &mut rec,
@@ -241,10 +262,10 @@ impl Device {
                     Bind::all(&h.weights),
                     Bind::all(&self.x_dev),
                     Bind::all(&self.d_dev),
-                    Bind::range(&self.y_dev, at, (h.rows * 4) as u64),
+                    Bind::range(&self.y_dev, at, (n * h.rows * 4) as u64),
                 ],
                 &push,
-                [groups, 1, 1],
+                [groups, count, 1],
             )?;
         }
         vk.barrier(&mut rec);
@@ -260,13 +281,13 @@ impl Device {
     }
 
     /// Where each matrix of a group writes, and the bytes they span (offsets are multiples of 256, which every device accepts).
-    fn offsets(&self, group: &[usize]) -> (Vec<u64>, u64) {
+    fn offsets(&self, group: &[usize], n: usize) -> (Vec<u64>, u64) {
         let mut at = 0u64;
         let offsets = group
             .iter()
             .map(|&i| {
                 let start = at;
-                at += ((self.held[i].rows * 4) as u64).next_multiple_of(256);
+                at += ((n * self.held[i].rows * 4) as u64).next_multiple_of(256);
                 start
             })
             .collect();
@@ -301,9 +322,9 @@ impl Device {
     }
 
     /// The output of matrix `i` of the last submission, written at byte `at`.
-    fn read_output(&self, i: usize, at: u64, out: &mut [f32]) -> Result<(), VkError> {
+    fn read_output(&self, at: u64, out: &mut [f32]) -> Result<(), VkError> {
         let at = usize::try_from(at).map_err(|e| VkError(e.to_string()))?;
-        let raw = self.y_host.read(at, self.held[i].rows * 4)?;
+        let raw = self.y_host.read(at, out.len() * 4)?;
         for (o, b) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
             *o = f32::from_le_bytes(*b);
         }
@@ -317,7 +338,7 @@ impl Device {
             .as_ref()
             .ok_or_else(|| VkError("no command buffer for this matrix".into()))?;
         self.vk.submit(rec)?;
-        self.read_output(i, 0, out)
+        self.read_output(0, out)
     }
 
     /// As [`Self::run`] for several matrices in one submission; the command buffer is recorded at the group's first use.
@@ -325,17 +346,19 @@ impl Device {
         &mut self,
         group: Vec<usize>,
         x: &[f32],
+        n: usize,
         jobs: &mut [Job<'_>],
     ) -> Result<(), VkError> {
         self.set_input(x)?;
-        let (offsets, _) = self.offsets(&group);
-        if !self.groups.contains_key(&group) {
-            let rec = self.record(&group)?;
-            self.groups.insert(group.clone(), rec);
+        let (offsets, _) = self.offsets(&group, n);
+        let key = (group, n);
+        if !self.groups.contains_key(&key) {
+            let rec = self.record(&key.0, n)?;
+            self.groups.insert(key.clone(), rec);
         }
-        self.vk.submit(&self.groups[&group])?;
-        for ((&i, &at), job) in group.iter().zip(&offsets).zip(jobs) {
-            self.read_output(i, at, job.out)?;
+        self.vk.submit(&self.groups[&key])?;
+        for (&at, job) in offsets.iter().zip(jobs) {
+            self.read_output(at, job.out)?;
         }
         Ok(())
     }
@@ -378,11 +401,18 @@ impl MatvecOffload for VkOffload {
     }
 
     fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
+        let Some(cols) = jobs.first().map(|j| j.cols) else {
+            return false;
+        };
+        let n = x.len() / cols.max(1);
+        if jobs.len() > GROUP_MAX || n == 0 || n > BATCH_MAX || n * cols != x.len() {
+            return false;
+        }
         let mut device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(group) = jobs
             .iter()
             .map(|j| {
-                (j.ty == GgmlType::Q8_0 && j.cols == x.len() && j.out.len() == j.rows)
+                (j.ty == GgmlType::Q8_0 && j.cols == cols && j.out.len() == n * j.rows)
                     .then(|| device.find(j.data, j.rows, j.cols))
                     .flatten()
             })
@@ -390,21 +420,24 @@ impl MatvecOffload for VkOffload {
         else {
             return false;
         };
-        if group.is_empty() || device.offsets(&group).1 > device.y_bytes {
+        if device.offsets(&group, n).1 > device.y_bytes {
             return false;
         }
-        let n = group.len() as u64;
+        let count = group.len() as u64;
         let span = prof::span(Phase::Device);
-        let r = device.run_group(group, x, jobs);
+        let r = device.run_group(group, x, n, jobs);
         drop(span);
         match r {
             Ok(()) => {
-                self.calls.fetch_add(n, Ordering::Relaxed);
+                self.calls.fetch_add(count, Ordering::Relaxed);
                 self.groups_run.fetch_add(1, Ordering::Relaxed);
+                if n > 1 {
+                    self.batches_run.fetch_add(1, Ordering::Relaxed);
+                }
                 true
             }
             Err(e) => {
-                if self.failed.fetch_add(n, Ordering::Relaxed) == 0 {
+                if self.failed.fetch_add(count, Ordering::Relaxed) == 0 {
                     tracing::warn!(target: "strata::device",
                         "a device matvec group failed ({e}); the CPU engine computes those products instead");
                 }

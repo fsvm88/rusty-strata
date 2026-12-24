@@ -42,12 +42,25 @@ fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
         assert_eq!(off.matrices(), dense.len());
         let reg = register(off.clone());
         let got = run(&m);
+        // a prompt in chunks: several activations per submission (S27-R016)
+        assert_eq!(off.batches_run(), 0);
+        let mut st = m.new_state_with(KvFormat::F32);
+        let all = m.forward_batch_all(&mut st, &TOKENS).unwrap();
+        assert!(off.batches_run() > 0, "no batched submission");
         drop(reg);
+        let chunked: Vec<Vec<u32>> = all
+            .chunks(all.len() / TOKENS.len())
+            .map(|r| r.iter().map(|v| v.to_bits()).collect())
+            .collect();
         assert!(off.calls() > 100, "{} device products", off.calls());
         assert_eq!(off.failed_calls(), 0);
         assert!(off.groups_run() > 0, "no grouped submission");
         for (p, (a, b)) in want.iter().zip(&got).enumerate() {
             assert!(a == b, "position {p} differs");
+        }
+        assert_eq!(off.failed_calls(), 0);
+        for (p, (a, b)) in want.iter().zip(&chunked).enumerate() {
+            assert!(a == b, "chunked position {p} differs");
         }
     });
 }
