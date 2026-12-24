@@ -251,6 +251,29 @@ End of this table: **Vulkan 23.4, HIP 22.9 tok/s.** Register spills: none on thi
 `-Rpass-analysis=kernel-resource-usage`: the three spilling kernels in the library belong to other architectures and were recorded before,
 `research/qwen4-profile.md`). Not yet measured: decode past 2,048 tokens, prefill.
 
+**Second round: depth and prefill (2026-12-24).** A 2,624-token prompt, past the indexer's 2,048-cell `top_k`, then 96 tokens of
+decode. Same reply hash in every row (`bdfbeb6fc90b`). Start of the round: Vulkan 15.5 tok/s decode, 18.6 prefill; attention 26.8 ms per
+token.
+
+| Change | Result | Verdict |
+|---|---|---|
+| Attention: `F32` cache read in place, heads on a second pool of 4 threads, selection instead of a full sort | decode 15.5 -> 19.4 (HIP 19.9); attention 26.8 -> 15.3 ms | kept |
+| Attention heads on the global pool / serial | 17.5 / 17.4 (on the global pool the experts slow from 23 to 30 ms) | rejected |
+| Side pool of 2, 6, 8 threads | 18.4, 18.7, 19.3 (4: 19.4) | 4 kept |
+| Router and `latent_down` as one CPU group | decode 23.7 -> 21.2 | rejected |
+| Delta rule row by row (decay, updates and read in one pass), serial or on the side pool | no gain | rejected |
+| Chunked prompts, 32 tokens through each block (S27-R016) | prefill 21.9 -> 30.8 | kept |
+| Experts, router, `latent_down` (and dense matrices without a device) by `matmul` | prefill 30.8 -> 35.5 (HIP 27.3 -> 28.4) | kept |
+| HIP: one launch per matrix for a chunk's activations | prefill 28.4 -> 47.6 | kept |
+| Vulkan: one dispatch per matrix for a chunk's activations | prefill 35.5 -> 48.5 | kept |
+| Delta-rule heads on the side pool across a chunk | prefill 48.5 -> 49.5 | kept |
+| Chunk of 16, 64, 128 instead of 32 | 48.4, 50.2, 46.3 (HIP 46.2, 47.3, 43.9) | 32 kept |
+
+Two things to know when measuring this path. Merging the single-token and chunk forms of the routed experts into one function cost 1-2 ms of
+expert time per token (more idle scheduling in the pool, same kernel time; cause not found), so they are separate. HIP device time per token
+is sometimes 33 ms instead of 25 ms for unchanged code, across server starts; the cause is not established (card power state is a guess), so
+compare HIP runs in interleaved pairs.
+
 ## Expected result (an estimate, to be replaced by measurement)
 
 Bandwidth model, nothing measured on the device: per token about 4.3 GiB of dense weights read from VRAM (the card's bandwidth is an order of
