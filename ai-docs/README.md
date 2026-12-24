@@ -123,6 +123,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 
 ## Research (`research/`)
 
+- [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md): `nemochonk` HIP/Vulkan speed before and after tuning, freshbench 7/7 and freshbench2 23/25 with the expert cache
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
 - [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list, worked through (S19-R168..R171, S05-R013/R014; launch gaps re-traced, QSA multi-workgroup rejected)
 - [hip-expert-placement-sites.md](research/hip-expert-placement-sites.md): where the HIP engine places per-expert weights (inputs to ADR 0021)
