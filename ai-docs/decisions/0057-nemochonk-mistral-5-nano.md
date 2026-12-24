@@ -1,8 +1,10 @@
 # ADR 0057: Mistral 5 Nano (`nemochonk`) as a CPU-first architecture, Q4 first, Nano only
 
-Status: proposed (user goal 2026-12-24: "run the latest Mistral models"; this ADR is the design and the Q4 feasibility answer).
-Nothing is built, nothing is downloaded, nothing here is measured on this machine. Every number below is either read from a GGUF
-header, derived from those shapes, or copied from a third party and marked as such.
+Status: **accepted; steps 1-5 done (2026-12-24)**, the Q4 file runs on this machine: CPU engine, real-file check against llama.cpp
+within the model's own float-order noise, 7.0 tok/s decode. Spec and evidence: [S26](../specs/S26-nemochonk.md). Prefill is still
+token by token (7 tok/s), the indexer's top-2048 selection has not run on the real file, and there is no device path, MTP or Q2 run.
+The feasibility numbers below were estimates when written; the measured ones are in S26. The sections that follow are the original
+design text and keep their "proposed" wording where they describe what was then unbuilt.
 
 ## Context
 
@@ -177,7 +179,7 @@ and by the user's own prompts on both files, not by the table above). Q3 and `IQ
 
 ## Plan (each step a small commit, spec first, tests first)
 
-0. **This ADR** and the `ai-docs/README.md` entry. No code.
+0. **This ADR** and the `ai-docs/README.md` entry. No code. (Done.)
 1. **Inspect and pin:** a tiny header-only inspector (tensor names, shapes, types, metadata) as an `xtask` or a gguf-crate test,
    keyed to the Q4 header read above. Write `S26-nemochonk.md` with numbered requirements and the numeric rules that matter
    (the tanh clamp, the router bias space, the three-step Householder order, the indexer, the top-k tie order).
@@ -189,9 +191,9 @@ and by the user's own prompts on both files, not by the table above). Q3 and `IQ
    Householder variant where not), sparse attention with the indexer (reusing `qsa.rs` pieces), latent MoE with the sigmoid and
    score-space-bias router, MXFP4 experts. Bit-compare against the oracle at float tolerances, with mutants for each of the
    rules above (the S17g/h pattern).
-4. **Tokenizer and template** (`tekken-num3`, Jinja v15 with `reasoning_effort`), checked against Unsloth's vocabulary dump and,
+4. (Tokenizer done: 461 cases equal to llama.cpp on the real vocabulary; the Jinja template renders and the model answers in chat.) **Tokenizer and template** (`tekken-num3`, Jinja v15 with `reasoning_effort`), checked against Unsloth's vocabulary dump and,
    once the real file exists, against llama.cpp token for token.
-5. **Real file, with the user's go:** download `UD-Q4_K_XL` (53.38 GB, two shards; `mtp` and `mmproj` not needed), unload
+5. (Done: top-1 6/6 and 61/62, distance 1.3x the noise floor, decode 7.0 tok/s; not run against upstream Strata, and memory over a long chat unmeasured.) **Real file, with the user's go:** download `UD-Q4_K_XL` (53.38 GB, two shards; `mtp` and `mmproj` not needed), unload
    `strata.service`, run five positions against llama.cpp, then against upstream Strata's CPU path. Record top-1, worst-logit
    distance against the noise floor, resident memory and decode/prefill tok/s with the machine state.
 6. **Q2 daily driver:** `UD-Q2_K_XL` (see its section); same checks as step 5, plus KLD against the Q4 run on shared prompts.
@@ -234,7 +236,7 @@ and by the user's own prompts on both files, not by the table above). Q3 and `IQ
    float behaviour we would have to match to the same tolerance.
 4. Top-k tie order of the indexer (libstdc++ order mattered for `deepseek32`).
 5. Whether `exp_probs_b` ever enters the weights (llama.cpp: no).
-6. `tekken-num3` pre-tokenizer regex.
+6. `tekken-num3` pre-tokenizer regex (answered: llama.cpp's, implemented and checked, S26-R008).
 7. The MTP head's graph (it is a separate attention + MoE block with its own indexer) for the later decision.
 
 ## Sources

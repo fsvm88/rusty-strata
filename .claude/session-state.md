@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## Mistral 5 Nano (`nemochonk`), goal "Make Q4_K_XL run on this hardware" (2026-12-24)
+- Done and committed: ADR 0057 (`fd013317`, `12ecf1f4`), CPU engine `c3c7fc2a` (synthetic oracle 6.3e-6), tokenizer `fd1f96f8` (461 cases), real file `048d4dda`. Spec S26 holds the evidence and the not-done list.
+- Real file: `/var/lib/strata/Strata-data/models/nemochonk-nano-q4/` (both shards). Oracle scratch `~/src/scratch-strata-oracle/llama-nc/` (`oracle_nc`, `oracle_ub`, `tokenize_batch`, `real_p1/p2.logits`, `p1/p2.ids`). Real-file test: see the doc comment of `tests/nemochonk_real_oracle.rs`.
+- Open, in order: batched prefill (7 tok/s now), a real prompt past 2,048 tokens against llama.cpp (indexer selection), slot round-trip test, memory over a long chat and next to `strata.service`, `strata tune`, Q2_K_XL run, HIP decision, MTP. Not pushed; full `scripts/ci.sh` not yet run for this feature.
+
 ## Betelgeuse candidates (user: "skip 5, try all the others, then I want to publish this")
 - Read-through `ai-docs/research/betelgeuse.md` (`06d8dc61`). Candidates: (1) prefill, (2) decode hit/miss overlap, (3) short-row kernel waste, (4) MADV_DONTNEED on mapped expert/dense pages, (6) bench reporting/qualification; (5) skipped by the user. "Publish" at the end: ask what (artifact page vs git push).
 - (2) already covered: decode misses run on the CPU pool beside the device (no PCIe copy). (1) mostly explored (S19-R121..R127); the untried variant is a cache shrink during long prefills only.
