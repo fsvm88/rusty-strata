@@ -300,6 +300,28 @@ fn the_device_activation_matches_on_every_input() {
     assert_eq!(bad, 0, "first {first_bad:x?}");
 }
 
+// covers S27-R019: the divisions of the quantisation at the ends of the range of `f32`. A block whose stored scale, an f16, is
+// zero adds nothing whatever its quants are, so those may differ there; everything else has the CPU's bits.
+#[test]
+fn the_device_quantisation_matches_the_cpu_on_extreme_blocks() {
+    if relu_sq_on_device(&[0], 1.0, 1.0).is_err() {
+        eprintln!("SKIP: no Vulkan device with double precision");
+        return;
+    }
+    let mut seen = (0, 0);
+    for (clamp, input) in common::q8_extremes::inputs() {
+        let (q, d) = act_q8_on_device(&input, 1.0 / clamp, clamp).unwrap();
+        let q: Vec<u8> = q.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (zero, free) = common::q8_extremes::check(&input, clamp, &q, &d);
+        seen = (seen.0 + zero, seen.1 + free);
+    }
+    eprintln!(
+        "{} blocks with a zero scale, {} of them with other quants than the CPU's",
+        seen.0, seen.1
+    );
+    assert!(seen.0 > 0);
+}
+
 // covers S27-R019: the quantisation after the activation divides twice, and a driver's division is not exact
 #[test]
 fn the_device_quantisation_matches_the_cpu_on_many_blocks() {

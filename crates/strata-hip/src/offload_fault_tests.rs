@@ -132,6 +132,28 @@ fn many_newcomers_keep_the_bits() {
     });
 }
 
+// covers S27-R018, S01-R028
+#[test]
+fn a_corrupt_weight_scale_adds_nothing_on_the_card_and_on_the_cpu() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_corrupt_scale_adds_nothing(&|b| subject(set, b));
+    });
+}
+
+// covers S27-R018
+#[test]
+fn tiny_activations_keep_the_bits() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::tiny_activations_keep_the_bits(&|b| subject(set, b));
+    });
+}
+
 // covers S27-R010: the dense products wait on the stream the experts' uploads are queued on
 #[test]
 fn a_dense_failure_leaves_no_expert_resident() {

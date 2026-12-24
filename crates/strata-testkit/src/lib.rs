@@ -19,6 +19,7 @@ pub mod faults;
 pub mod moe_engine;
 pub mod moe_trio;
 pub mod oracle;
+pub mod q8_extremes;
 
 use std::path::PathBuf;
 use strata_gguf::writer::{TensorSpec, write_gguf};

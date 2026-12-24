@@ -98,6 +98,96 @@ fn q4_0_q5_0_q4_1_q5_1_and_mxfp4_matvecs_are_the_cpu_engines_bit_for_bit() {
     }
 }
 
+// covers S24-R001, S01-R028
+/// An MXFP4 block whose scale byte is 255 (NaN) contributes 0 in the exact kernel and on the CPU (ADR 0042).
+#[test]
+fn an_mxfp4_block_with_a_nan_scale_adds_nothing_on_either_side() {
+    if !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    let mut rng = Rng(0x0ff0_9e37_79b9_7f4a);
+    let (cols, rows) = (736usize, 77usize);
+    let mut w = blocks(&mut rng, GgmlType::Mxfp4, rows, cols);
+    let mut zeroed = w.clone();
+    // one block of every row, at another place in each
+    for r in 0..rows {
+        let at = (r * (cols / 32) + r % (cols / 32)) * 17;
+        w[at] = 0xFF;
+        zeroed[at] = 128;
+        zeroed[at + 1..at + 17].fill(0);
+    }
+    let x: Vec<f32> = (0..cols).map(|_| rng.unit() * 3.0).collect();
+    let cpu = |w: &[u8]| {
+        let mut y = vec![0f32; rows];
+        let m = Matrix::new(w, GgmlType::Mxfp4, rows, cols).unwrap();
+        m.matvec(&x, &mut y);
+        y.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    };
+    let want = cpu(&zeroed);
+    let wbuf = hip.buffer(&w).unwrap();
+    let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
+    let y = hip.alloc(rows * 4).unwrap();
+    let nb = cols / 32;
+    let (d, q) = (hip.alloc(nb * 2).unwrap(), hip.alloc(cols).unwrap());
+    hip.quantize_q8_0(&xbuf, &d, &q, cols).unwrap();
+    let sel = RowSel::rows(1, cols, nb, rows);
+    let act = RowsAct::Q8_0(&d, &q);
+    hip.matvec_rows(GgmlType::Mxfp4, &wbuf, 0, act, &y, cols, rows, &sel)
+        .unwrap();
+    let got = hip.download_f32(&y, rows).unwrap();
+    let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+    assert!(got == want, "the device");
+    let on_the_cpu = cpu(&w) == want;
+
+    // the native kernel is not bit-exact: within the rounding of its other activation format
+    let scratch = hip.alloc(Hip::q8_1_bytes(cols, 1)).unwrap();
+    hip.mmvq_f32(GgmlType::Mxfp4, &wbuf, &xbuf, &scratch, &y, cols, rows, 1)
+        .unwrap();
+    let native = hip.download_f32(&y, rows).unwrap();
+    let want: Vec<f32> = want.into_iter().map(f32::from_bits).collect();
+    let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs()));
+    for (r, (n, w)) in native.iter().zip(&want).enumerate() {
+        assert!((n - w).abs() <= 2e-2 * scale, "row {r}: {n}, not {w}");
+    }
+    assert!(on_the_cpu, "the CPU");
+}
+
+// covers S27-R018
+/// The quantiser at the ends of the range of `f32`: see [`strata_testkit::q8_extremes`].
+#[test]
+fn the_quantiser_matches_the_cpu_on_extreme_blocks() {
+    if !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    let mut seen = (0, 0);
+    for (clamp, input) in strata_testkit::q8_extremes::inputs() {
+        let n = input.len();
+        let x = hip.buffer(&f32_bytes(&input)).unwrap();
+        hip.relu_sq_clamped(&x, n, 1.0 / clamp, clamp).unwrap();
+        let (d, q) = (hip.alloc(n / 32 * 2).unwrap(), hip.alloc(n).unwrap());
+        hip.quantize_q8_0(&x, &d, &q, n).unwrap();
+        let d = hip.download(&d, n / 32 * 2).unwrap();
+        let d: Vec<u32> = d
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| strata_gguf::f16_to_f32(u16::from_le_bytes(*b)).to_bits())
+            .collect();
+        let q = hip.download(&q, n).unwrap();
+        let (zero, free) = strata_testkit::q8_extremes::check(&input, clamp, &q, &d);
+        seen = (seen.0 + zero, seen.1 + free);
+    }
+    eprintln!(
+        "{} blocks with a zero scale, {} of them with other quants than the CPU's",
+        seen.0, seen.1
+    );
+    assert!(seen.0 > 0);
+}
+
 // covers S01-R034
 /// The real Q4_1 / Q5_1 tensors of a model file through the CPU engine and the device, bit for bit (gated: set
 /// `STRATA_REAL_Q51_GGUF` to a file that has such tensors, e.g. a Gemma 4 or Nemotron-3 Q4_K_M; up to 4 tensors of each

@@ -23,7 +23,8 @@ float round_f16(float v) {
 // difference from `a` this close to the quotient.
 float div_exact(float a, float b) {
     const uint at = floatBitsToUint(a / b);
-    if (a == 0.0) { return 0.0; }
+    // under 3 the first neighbours would be NaN patterns; so small a quotient is a scale whose f16 is 0
+    if (a == 0.0 || at < 3u) { return 0.0; }
     float best = 0.0;
     double left = 0.0lf;
     for (int step = -3; step <= 3; ++step) {

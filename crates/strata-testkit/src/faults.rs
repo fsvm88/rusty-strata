@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use strata_engine::attention::KvFormat;
-use strata_engine::nemochonk::{NemoChonk, RELU_CLAMP};
+use strata_engine::linear::Matrix;
+use strata_engine::nemochonk::{NemoChonk, RELU_CLAMP, relu_sq_clamped};
 use strata_engine::offload::{ExpertRuns, Experts, MatvecOffload, OffloadStats, Stack, register};
 use strata_gguf::{GgmlType, GgufSet};
 
@@ -484,6 +485,82 @@ impl Large {
         let out = out?;
         let rows = out.chunks(Self::COLS).zip(held);
         Some(rows.map(|(o, h)| h.then(|| bits(o))).collect())
+    }
+}
+
+/// What the CPU engine gives for expert `e` of `l`.
+fn on_the_cpu(l: &Large, e: usize) -> Vec<u32> {
+    let per = Large::ROWS * Large::COLS / 32 * 17;
+    let matvec = |stack: &[u8], rows, cols, x: &[f32]| {
+        let mut y = vec![0f32; rows];
+        Matrix::new(&stack[e * per..][..per], GgmlType::Mxfp4, rows, cols)
+            .unwrap()
+            .matvec(x, &mut y);
+        y
+    };
+    let mut h = matvec(&l.up, Large::ROWS, Large::COLS, &l.x);
+    relu_sq_clamped(&mut h);
+    bits(&matvec(&l.down, Large::COLS, Large::ROWS, &h))
+}
+
+/// A weight block whose scale byte is 255 (NaN) contributes 0 on the device and on the CPU, to the bit (ADR 0042): in `up`
+/// (expert 1), in `down` (expert 2), in both (expert 3), beside valid blocks of the same row.
+pub fn a_corrupt_scale_adds_nothing(make: &dyn Fn(u64) -> Subject) {
+    let _one = lock();
+    let (mut corrupt, mut zeroed) = (Large::new(), Large::new());
+    let per = Large::ROWS * Large::COLS / 32;
+    for block in (0..per).step_by(37) {
+        for (in_down, e) in [(false, 1), (true, 2), (false, 3), (true, 3)] {
+            let at = (e * per + block) * 17;
+            for (l, scale) in [(&mut corrupt, 255), (&mut zeroed, 128)] {
+                let stack = if in_down { &mut l.down } else { &mut l.up };
+                stack[at] = scale;
+            }
+            let stack = if in_down {
+                &mut zeroed.down
+            } else {
+                &mut zeroed.up
+            };
+            stack[at + 1..at + 17].fill(0);
+        }
+    }
+    let s = make(4 * ALL);
+    let got = corrupt.run(&*s.off, &[0, 1, 2, 3], &mut || {}).unwrap();
+    let valid = Large::new();
+    for (e, got) in got.into_iter().enumerate() {
+        let want = on_the_cpu(&zeroed, e);
+        assert_eq!(want != on_the_cpu(&valid, e), e > 0, "expert {e}");
+        assert!(got.unwrap() == want, "expert {e}: the device");
+        assert!(on_the_cpu(&corrupt, e) == want, "expert {e}: the CPU");
+    }
+}
+
+/// Activations from 2^-150 up, each block of 32 its own magnitude, before a `down` with large scales: the quantisation divides
+/// denormals and overflows there, and the values have to be the CPU's all the same.
+pub fn tiny_activations_keep_the_bits(make: &dyn Fn(u64) -> Subject) {
+    let _one = lock();
+    let mut l = Large::new();
+    for (i, b) in l.up.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+        let act_block = i / (Large::COLS / 32) / 32;
+        // every other block where the stored scale, an f16, goes from zero over its denormals to a normal value
+        b[0] = if act_block.is_multiple_of(2) {
+            50 + (act_block / 2 * 5 % 74) as u8
+        } else {
+            110 + (act_block / 2 % 16) as u8
+        };
+    }
+    for (i, b) in l.down.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+        b[0] = [120, 200, 220][i % 3];
+    }
+    let s = make(4 * ALL);
+    let ids: Vec<usize> = (0..Large::N).collect();
+    let got = l.run(&*s.off, &ids, &mut || {}).unwrap();
+    for (e, got) in got.into_iter().enumerate() {
+        let want = on_the_cpu(&l, e);
+        let values = || want.iter().map(|&w| f32::from_bits(w));
+        assert!(values().all(f32::is_finite), "expert {e} overflows");
+        assert!(values().any(|v| v != 0.0), "expert {e} is all zeros");
+        assert!(got.unwrap() == want, "expert {e}");
     }
 }
 

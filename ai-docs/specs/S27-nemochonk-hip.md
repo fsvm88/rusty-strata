@@ -193,6 +193,11 @@ On Vulkan the projections that share an activation go to the device in one submi
   division, through a double too, came out one ULP off on RADV and changed one quant in about 55,000 blocks
   (`strata-vulkan/tests/nemochonk_expert_cache_vk.rs`). Last exhaustive run of the activation: 2026-12-24 at `13eb156d`, all 2^32
   inputs, none differ, 39 s (glibc 2.44, RADV of Mesa 26.3.3).
+  At the ends of the `f32` range (block maxima from the smallest denormal to `f32::MAX`) the stored scales have the CPU's bits on
+  Vulkan and on HIP. The quants may differ only in blocks whose scale, an `f16`, is 0 (4,700 of 5,912 such test blocks on Vulkan,
+  2,656 on HIP): those blocks add 0 either way, so the outputs are equal, also through the store. The model can reach such
+  tiny activations (not looked for on the real file) but none above 256, the clamp squared. The shaders set no denormal mode;
+  tested on RADV only. A weight block with the scale byte 255 adds 0, as on the CPU (S01-R028).
 - **S27-R020 Fused FFN (Vulkan).** As S27-R017 on `--device vulkan`, with the activation and quantisation of S27-R019, on the
   offload's own Vulkan device; without `shaderFloat64`, or for a matrix the set does not hold, the two products stay separate
   submissions, with the same bits (`strata-vulkan/tests/nemochonk_offload.rs`, on a device opened with the feature and without).

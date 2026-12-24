@@ -62,14 +62,14 @@ pub fn ksigns_iq2xs() -> &'static [u8; 128] {
     &KSIGNS_IQ2XS
 }
 
-/// ggml's `ggml_e8m0_to_fp32_half`: `2^(x - 128)`, with the two smallest codes as denormals. NaN (255) is not handled,
-/// as there.
+/// ggml's `ggml_e8m0_to_fp32_half`: `2^(x - 128)`, with the two smallest codes as denormals. Unlike there, 255 (NaN, a corrupt
+/// block) gives 0, as on the devices (ADR 0042).
 #[must_use]
 pub(crate) fn e8m0_to_f32_half(x: u8) -> f32 {
-    let bits = if x < 2 {
-        0x0020_0000u32 << x
-    } else {
-        (u32::from(x) - 1) << 23
+    let bits = match x {
+        0 | 1 => 0x0020_0000u32 << x,
+        255 => 0,
+        _ => (u32::from(x) - 1) << 23,
     };
     f32::from_bits(bits)
 }
