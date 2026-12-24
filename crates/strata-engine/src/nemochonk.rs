@@ -248,6 +248,9 @@ pub fn dense_tensors(set: &GgufSet) -> Vec<DenseTensor> {
     let mut out: Vec<DenseTensor> = set
         .tensor_names()
         .filter(|n| (n.starts_with("blk.") || *n == "output.weight") && !n.contains("_exps"))
+        // the latent projection runs on the experts' task, which overlaps the mixer: on the device it would wait for the
+        // mixer's submission (measured: 22.4 -> 23.5 tok/s with it on the CPU)
+        .filter(|n| !n.ends_with("ffn_latent_down.weight"))
         .filter_map(|n| {
             let info = set.tensor_info(n)?;
             // the converter pads a matrix to four dimensions with ones

@@ -47,7 +47,8 @@ matrices through `strata_engine::offload::MatvecOffload` (ADR 0025). It also bri
 Bonsai-only scope, on the same request.
 
 - **S27-R006 Tensor set.** `nemochonk::dense_tensors` lists every `Q8_0` matrix the engine multiplies by (all blocks, plus
-  `output.weight`): no expert stack (`*_exps`), no `token_embd.weight`, no vector or `F32` tensor.
+  `output.weight`): no expert stack (`*_exps`), no `token_embd.weight`, no vector or `F32` tensor, and not `ffn_latent_down` (it
+  belongs to the experts' task, which runs beside the mixer's device work).
 - **S27-R007 HIP.** `HipOffload` holds the whole set (or refuses with the bytes needed against the budget) and its products are the CPU's
   bits: logits with the offload registered equal logits without it at every position (synthetic Q8_0 model with the indexer path, and
   the real file). The test also asserts the device ran (`calls > 0`, `failed_calls == 0`).

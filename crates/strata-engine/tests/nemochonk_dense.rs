@@ -19,7 +19,6 @@ fn the_dense_set_is_every_q8_0_product_matrix_and_nothing_else() {
             "blk.0.ffn_up.weight",
             "blk.2.indexer.attn_k.weight",
             "blk.2.ffn_up_shexp.weight",
-            "blk.2.ffn_latent_down.weight",
         ] {
             assert!(names.contains(&want), "{want} missing");
         }
@@ -29,6 +28,8 @@ fn the_dense_set_is_every_q8_0_product_matrix_and_nothing_else() {
             assert_eq!(info.ty, strata_gguf::GgmlType::Q8_0, "{}", d.name);
             assert_eq!((d.cols as u64, d.rows as u64), (info.dims[0], info.dims[1]));
         }
+        // the latent projection stays on the CPU with the router and the experts (S27-R006)
+        assert!(!names.iter().any(|n| n.ends_with("ffn_latent_down.weight")));
         // the router, the indexer's head weights and a latent too narrow for Q8_0 stay F32 on the CPU
         assert!(!names.iter().any(|n| n.ends_with("ffn_gate_inp.weight")));
         assert!(!names.iter().any(|n| n.ends_with("ffn_latent_up.weight")));
