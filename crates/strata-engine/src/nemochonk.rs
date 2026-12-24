@@ -314,6 +314,13 @@ fn relu_sq_clamped(v: &mut [f32]) {
     }
 }
 
+/// What the routed half of a MoE FFN hands to the closing half.
+struct Routed {
+    latent: Vec<f32>,
+    ids: Vec<i32>,
+    weights: Vec<f32>,
+}
+
 fn relu_ffn(f: &ReluFfn<'_>, x: &[f32]) -> Vec<f32> {
     let mut h = vec![0f32; f.up.rows];
     f.up.matvec(x, &mut h);
@@ -862,13 +869,9 @@ impl<'a> NemoChonk<'a> {
         res
     }
 
-    /// The block's FFN output and, for the router trace, the chosen expert ids and their final weights.
-    fn moe_token(
-        &self,
-        m: &MoeFfn<'_>,
-        x: &[f32],
-        routed: &[f32],
-    ) -> (Vec<f32>, Vec<i32>, Vec<f32>) {
+    /// The routed half of a MoE FFN: router, latent projection and the chosen experts' weighted sum (in the latent space), plus the
+    /// expert ids and final weights for the router trace. It reads only `routed`, which no mixer changes.
+    fn moe_experts(&self, m: &MoeFfn<'_>, routed: &[f32]) -> Routed {
         let hp = &self.hp;
         let mut logits = vec![0f32; hp.n_expert];
         m.router.matvec(routed, &mut logits);
@@ -914,49 +917,71 @@ impl<'a> NemoChonk<'a> {
                 }
             }
         }
-        let mut normed = vec![0f32; out.len()];
-        rms_norm_weighted(&out, &m.routed_norm, hp.eps, &mut normed);
+        Routed {
+            latent: out,
+            ids: sel.iter().map(|&e| e as i32).collect(),
+            weights,
+        }
+    }
+
+    /// The closing half of a MoE FFN: the routed sum, normed and projected back, plus the shared FFN's output.
+    fn moe_close(&self, m: &MoeFfn<'_>, latent: &[f32], shared: &[f32]) -> Vec<f32> {
+        let mut normed = vec![0f32; latent.len()];
+        rms_norm_weighted(latent, &m.routed_norm, self.hp.eps, &mut normed);
         let mut up = vec![0f32; m.latent_up.rows];
         m.latent_up.matvec(&normed, &mut up);
-        let shared = relu_ffn(&m.shared, x);
-        let out = up.iter().zip(&shared).map(|(a, b)| a + b).collect();
-        (out, sel.iter().map(|&e| e as i32).collect(), weights)
+        up.iter().zip(shared).map(|(a, b)| a + b).collect()
     }
 
     /// One token through block `il` on the residual `streams` (`n_stream` rows of `n_embd`).
+    ///
+    /// In a MoE block the routed experts read the streams as they were *before* the mixer, so they run at the same time as the mixer
+    /// and the shared FFN: the experts on the pool (CPU), the rest on this thread (mostly the device when an offload is attached).
     fn block_token(&self, il: usize, pos: usize, st: &mut LayerState, streams: &mut [f32]) {
         let b = &self.blocks[il];
         let cur = self.read(streams, &b.hc_attn.read, &b.hc_attn.norm);
-        // the MoE's shortcut read sees the streams before the mixer's update
-        let shortcut = match &b.ffn {
-            Ffn::Moe(m) => Some(self.read(streams, &m.shortcut.0, &m.shortcut.1)),
-            _ => None,
-        };
-        let out = match (&b.mixer, st) {
-            (Mixer::Gdp(g), LayerState::Linear(s)) => self.gdp_token(g, s, &cur),
-            (Mixer::Attn(a), LayerState::Attn(c)) => self.attn_token(a, c, &cur),
-            _ => unreachable!("the state kind always matches the block kind"),
-        };
-        self.write(streams, &b.hc_attn, &out);
-        if let (Some(hc), ffn) = (&b.hc_ffn, &b.ffn) {
-            let x = self.read(streams, &hc.read, &hc.norm);
-            let out = match ffn {
-                Ffn::Dense(f) => relu_ffn(f, &x),
-                Ffn::Moe(m) => {
-                    let (out, ids, wts) = self.moe_token(m, &x, shortcut.as_deref().unwrap_or(&x));
-                    if let Some(w) = self
-                        .trace
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .as_mut()
-                    {
-                        w.layer_rows(il, pos, &ids, &wts);
-                    }
-                    out
-                }
-                Ffn::None => return,
+        let mix = |streams: &mut [f32]| {
+            let out = match (&b.mixer, st) {
+                (Mixer::Gdp(g), LayerState::Linear(s)) => self.gdp_token(g, s, &cur),
+                (Mixer::Attn(a), LayerState::Attn(c)) => self.attn_token(a, c, &cur),
+                _ => unreachable!("the state kind always matches the block kind"),
             };
-            self.write(streams, hc, &out);
+            self.write(streams, &b.hc_attn, &out);
+            b.hc_ffn
+                .as_ref()
+                .map(|hc| (hc, self.read(streams, &hc.read, &hc.norm)))
+        };
+        match &b.ffn {
+            Ffn::Moe(m) => {
+                let shortcut = self.read(streams, &m.shortcut.0, &m.shortcut.1);
+                let mut routed = None;
+                // `in_place_scope`: this thread, which waits on the device, is not taken from the pool
+                let ffn = rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| routed = Some(self.moe_experts(m, &shortcut)));
+                    mix(streams).map(|(hc, x)| (hc, relu_ffn(&m.shared, &x)))
+                });
+                let (Some((hc, shared)), Some(routed)) = (ffn, routed) else {
+                    return;
+                };
+                let out = self.moe_close(m, &routed.latent, &shared);
+                if let Some(w) = self
+                    .trace
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    w.layer_rows(il, pos, &routed.ids, &routed.weights);
+                }
+                self.write(streams, hc, &out);
+            }
+            ffn => {
+                let Some((hc, x)) = mix(streams) else { return };
+                let out = match ffn {
+                    Ffn::Dense(f) => relu_ffn(f, &x),
+                    _ => return,
+                };
+                self.write(streams, hc, &out);
+            }
         }
     }
 
