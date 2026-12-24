@@ -844,6 +844,19 @@ impl<'a> NemoChonk<'a> {
     /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
         let x = self.embed(token)?;
+        self.forward_embedding(st, x)
+    }
+
+    /// As [`forward`](Self::forward) for an embedding row already looked up (the noise-floor probe of the real-file oracle
+    /// test perturbs it).
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`].
+    pub fn forward_embedding(
+        &self,
+        st: &mut SeqState,
+        x: Vec<f32>,
+    ) -> Result<Vec<f32>, ModelError> {
         let e = self.hp.n_embd;
         let mut streams = Vec::with_capacity(self.hp.n_stream * e);
         for _ in 0..self.hp.n_stream {

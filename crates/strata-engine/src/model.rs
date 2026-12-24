@@ -523,6 +523,13 @@ pub(crate) fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f3
     Ok(out)
 }
 
+/// `dims` equals `want` once trailing dimensions of 1 are dropped from both: the Mistral 5 Nano file stores its matrices as
+/// `[cols, rows, 1, 1]`, which has the same layout and meaning as `[cols, rows]`.
+pub(crate) fn dims_match(dims: &[u64], want: &[u64]) -> bool {
+    let trim = |d: &[u64]| d.iter().rposition(|&x| x != 1).map_or(0, |i| i + 1);
+    dims[..trim(dims)] == want[..trim(want)]
+}
+
 pub(crate) fn matrix<'a>(
     set: &'a GgufSet,
     name: &str,
@@ -532,7 +539,7 @@ pub(crate) fn matrix<'a>(
     let info = set
         .tensor_info(name)
         .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
-    if info.dims != [cols as u64, rows as u64] {
+    if !dims_match(&info.dims, &[cols as u64, rows as u64]) {
         return Err(ModelError::Shape {
             name: name.to_owned(),
             expected: vec![cols as u64, rows as u64],
@@ -552,7 +559,7 @@ pub(crate) fn experts<'a>(
     let info = set
         .tensor_info(name)
         .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
-    if info.dims != [cols as u64, rows as u64, n as u64] {
+    if !dims_match(&info.dims, &[cols as u64, rows as u64, n as u64]) {
         return Err(ModelError::Shape {
             name: name.to_owned(),
             expected: vec![cols as u64, rows as u64, n as u64],
@@ -1262,4 +1269,25 @@ pub(crate) fn kv_bytes(layers: &[LayerState]) -> usize {
             LayerState::Linear(_) => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod dims_tests {
+    use super::dims_match;
+
+    #[test]
+    fn trailing_ones_are_padding() {
+        assert!(dims_match(&[3072, 262_144], &[3072, 262_144]));
+        assert!(dims_match(&[3072, 262_144, 1, 1], &[3072, 262_144]));
+        assert!(dims_match(&[8, 4, 2, 1], &[8, 4, 2]));
+        assert!(dims_match(&[8], &[8, 1]));
+    }
+
+    #[test]
+    fn real_differences_still_fail() {
+        assert!(!dims_match(&[3072, 262_144], &[262_144, 3072]));
+        assert!(!dims_match(&[8, 4], &[8, 4, 2]));
+        assert!(!dims_match(&[8, 4, 2, 1], &[8, 2, 4]));
+        assert!(!dims_match(&[8, 1, 4], &[8, 4]));
+    }
 }
