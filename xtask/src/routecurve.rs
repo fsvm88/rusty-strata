@@ -21,8 +21,9 @@ pub struct Corpus {
 }
 
 /// Reads trace files into sequences: a new sequence starts at each new `(file, seq)`; a layer record joins the latest token
-/// record. Every file must have the same dimensions.
-pub fn load(files: &[PathBuf]) -> Result<Corpus, String> {
+/// record. Every file must have the same dimensions. With `prompt_lens` (one per sequence, in trace order), the rows at
+/// `pos < len` are dropped, so only generated tokens remain.
+pub fn load(files: &[PathBuf], prompt_lens: Option<&[usize]>) -> Result<Corpus, String> {
     let mut dims: Option<(u16, u16)> = None;
     let mut seqs: Vec<Seq> = Vec::new();
     for f in files {
@@ -43,15 +44,22 @@ pub fn load(files: &[PathBuf]) -> Result<Corpus, String> {
             Some(_) => {}
         }
         let mut cur_seq: Option<u32> = None;
+        // the latest token record was dropped as prompt, and its layer records go with it
+        let mut skipped = false;
         for r in &t.recs {
             match r {
-                Rec::Token { seq, .. } => {
+                Rec::Token { seq, pos, .. } => {
                     if cur_seq != Some(*seq) {
                         seqs.push(Vec::new());
                         cur_seq = Some(*seq);
                     }
-                    seqs.last_mut().ok_or("no sequence")?.push(Vec::new());
+                    let len = prompt_lens.and_then(|l| l.get(seqs.len() - 1));
+                    skipped = len.is_some_and(|&n| (*pos as usize) < n);
+                    if !skipped {
+                        seqs.last_mut().ok_or("no sequence")?.push(Vec::new());
+                    }
                 }
+                Rec::Layer { .. } if skipped => {}
                 Rec::Layer { layer, ids, .. } => {
                     let tok = seqs.last_mut().and_then(|s| s.last_mut()).ok_or_else(|| {
                         format!("{}: a layer record before any token", f.display())
@@ -70,6 +78,16 @@ pub fn load(files: &[PathBuf]) -> Result<Corpus, String> {
         }
     }
     let (l, e) = dims.ok_or("no trace files")?;
+    if let Some(lens) = prompt_lens
+        && lens.len() != seqs.len()
+    {
+        return Err(format!(
+            "{} prompt lengths for {} sequences",
+            lens.len(),
+            seqs.len()
+        ));
+    }
+    seqs.retain(|s| !s.is_empty());
     Ok(Corpus {
         total: usize::from(l) * usize::from(e),
         seqs,
@@ -340,5 +358,30 @@ mod tests {
                 .count()
                 >= 2
         );
+    }
+
+    // covers S27-R004
+    #[test]
+    fn prompt_rows_are_dropped_per_sequence_and_a_wrong_count_is_refused() {
+        use strata_engine::routetrace::TraceWriter;
+        let dir = std::env::temp_dir().join(format!("routecurve-lens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = TraceWriter::open(&dir, 1, 2, 8, 1 << 20).expect("open");
+        // two sequences of 3 rows each; row p reads experts p and 7
+        for _ in 0..2 {
+            for pos in 0..3usize {
+                w.begin_rows(pos, &[1]);
+                w.layer_rows(0, pos, &[pos as i32, 7], &[0.5, 0.5]);
+            }
+        }
+        w.flush();
+        let files = expand(&[dir.display().to_string()]).expect("files");
+        let all = load(&files, None).expect("load");
+        assert_eq!(all.seqs.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+        let dec = load(&files, Some(&[2, 1])).expect("load");
+        assert_eq!(dec.seqs, [vec![vec![2, 7]], vec![vec![1, 7], vec![2, 7]]]);
+        assert!(load(&files, Some(&[2])).is_err());
+        assert!(load(&files, Some(&[2, 1, 1])).is_err());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

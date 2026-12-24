@@ -31,6 +31,8 @@ can answer that now, with no device code.
   Unit-tested on synthetic traces: a skewed distribution must beat uniform on the held-out column; a uniform-random trace must stay within
   a stated tolerance of the uniform baseline on it; the adaptive column must follow a distribution that changes between sequences where the
   static one does not.
+  **Decode only:** `--prompt-lens N,N,...` gives the prompt length of each sequence, in trace order; rows at `pos < N` are dropped, so the
+  curve covers generated tokens alone (the gate is about decode). The count must equal the number of sequences, else the tool refuses.
 - **S27-R005 What the numbers can and cannot say.** The curve is over the corpora named in the ADR's status (ordered by when they are
   run); it measures the model's routing on that text, not the user's traffic, and it is computed with equal-size experts (every expert is
   3,342,336 bytes in this file). It does not include the host tier, the CPU pool's cost, or PCIe.

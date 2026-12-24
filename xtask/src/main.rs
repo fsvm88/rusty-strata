@@ -16,7 +16,7 @@ fn main() -> ExitCode {
         Some("route-curve") => route_curve(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             eprintln!(
-                "usage: xtask spec-coverage|hip-layout|trace-counts <trace dir or files...> <out.counts>|route-curve <trace dir or files...> [--sizes N,N] [--every N] [--decay F] [--expert-mib F]"
+                "usage: xtask spec-coverage|hip-layout|trace-counts <trace dir or files...> <out.counts>|route-curve <trace dir or files...> [--sizes N,N] [--every N] [--decay F] [--expert-mib F] [--prompt-lens N,N]"
             );
             ExitCode::from(2)
         }
@@ -167,6 +167,7 @@ fn spec_coverage() -> ExitCode {
 /// `route-curve` (S27-R004): the hit rate of an N-expert cache over router traces, for four placements.
 fn route_curve(args: &[String]) -> ExitCode {
     let mut inputs = Vec::new();
+    let mut prompt_lens: Option<Vec<usize>> = None;
     let mut sizes: Vec<usize> = vec![500, 1000, 1500, 2000, 2500, 3000, 4000, 6000, 8000];
     let (mut every, mut decay, mut expert_mib) = (32usize, 0.5f64, 3_342_336.0 / 1_048_576.0);
     let mut it = args.iter();
@@ -186,6 +187,11 @@ fn route_curve(args: &[String]) -> ExitCode {
                             .map_err(|e| format!("--sizes: {e}"))
                     })
                     .collect::<Result<_, _>>()?;
+                Ok(())
+            }),
+            "--prompt-lens" => val("--prompt-lens").and_then(|v| {
+                let lens: Result<Vec<usize>, _> = v.split(',').map(|x| x.trim().parse()).collect();
+                prompt_lens = Some(lens.map_err(|e| format!("--prompt-lens: {e}"))?);
                 Ok(())
             }),
             "--every" => val("--every").and_then(|v| {
@@ -212,11 +218,11 @@ fn route_curve(args: &[String]) -> ExitCode {
     }
     if inputs.is_empty() || sizes.is_empty() {
         eprintln!(
-            "usage: xtask route-curve <trace dir or files...> [--sizes N,N] [--every N] [--decay F] [--expert-mib F]"
+            "usage: xtask route-curve <trace dir or files...> [--sizes N,N] [--every N] [--decay F] [--expert-mib F] [--prompt-lens N,N]"
         );
         return ExitCode::from(2);
     }
-    match routecurve::expand(&inputs).and_then(|f| routecurve::load(&f)) {
+    match routecurve::expand(&inputs).and_then(|f| routecurve::load(&f, prompt_lens.as_deref())) {
         Ok(c) => {
             print!(
                 "{}",
