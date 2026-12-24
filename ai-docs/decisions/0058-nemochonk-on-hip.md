@@ -220,6 +220,11 @@ comparable with other snapshots):** coding 14/15, reasoning 5/6 of the 10 (two r
 `late_runner_meetings`), 19/21 in all; the last four reasoning problems were not reached in the 53-minute limit. With freshbench's 6.4 min,
 28 of the 32 problems take about an hour: **the two suites do not fit in 1 h on this path, even capped** (about 70 min estimated).
 
+**The four unreached problems (label `nemochonk-q4-vulkan-cap5000-rest`, same cap):** 2/4 (`clock_sixty` and
+`dice_total_twelve` hit the cap, 7.5 min each). **Complete at the 5,000 cap:** freshbench 7/7, freshbench2 21/25 (coding 14/15, reasoning
+7/10). Measured problem time: 6.4 min (freshbench) + 49.0 + 17.6 min (freshbench2) = 73 min, loads excluded: **the two suites do not fit in
+1 h**, and would take longer at the standard 25,000 cap.
+
 ## Expected result (an estimate, to be replaced by measurement)
 
 Bandwidth model, nothing measured on the device: per token about 4.3 GiB of dense weights read from VRAM (the card's bandwidth is an order of
