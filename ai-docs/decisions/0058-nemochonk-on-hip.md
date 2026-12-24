@@ -268,6 +268,15 @@ token.
 | Vulkan: one dispatch per matrix for a chunk's activations | prefill 35.5 -> 48.5 | kept |
 | Delta-rule heads on the side pool across a chunk | prefill 48.5 -> 49.5 | kept |
 | Chunk of 16, 64, 128 instead of 32 | 48.4, 50.2, 46.3 (HIP 46.2, 47.3, 43.9) | 32 kept |
+| `MXFP4` `matmul` decodes each weight block once for all activations (3.2 tokens per chosen expert in a chunk) | prefill 50.3 -> 56.5 | kept |
+| Indexer scores on the side pool | attention unchanged (15.2 ms) | rejected |
+| Attention: a task takes 4 heads and walks the cells once for them (1, 2, 8 tried) | attention 15.2 -> 12.7-14.3 ms, decode at depth 19.4 -> ~20 | 4 kept |
+| Side pool of 8 with 2 heads per task | no gain over 4 and 4 | rejected |
+| Prompts on a second pool of 16 threads | prefill 56.5 -> 51.6 (`--threads 16` for everything: 57-58, decode 2-4% down) | rejected |
+
+**Expert cache ceiling (measured, not built).** With only 5 of the 10 chosen experts run (the output is then wrong; only the time counts),
+shallow decode goes 23.5 -> 28.0 tok/s, with 1 of 10 to 32.4. This bounds what stage N3 (D2) could give on top of I1 at a ~50% hit rate:
+at most +19%, less whatever the device spends on the other half. The delta-rule and device side then limit the token.
 
 Two things to know when measuring this path. Merging the single-token and chunk forms of the routed experts into one function cost 1-2 ms of
 expert time per token (more idle scheduling in the pool, same kernel time; cause not found), so they are separate. HIP device time per token
