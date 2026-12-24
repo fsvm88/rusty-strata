@@ -14,7 +14,7 @@ use strata_engine::arch::Arch;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::model::{ModelError, SeqState};
-use strata_engine::offload::{MatvecOffload, Registration, register};
+use strata_engine::offload::{Job, MatvecOffload, Registration, register};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::mat::{Mat, exact_kind, model_error};
@@ -41,7 +41,14 @@ struct Scratch {
     y: Buffer,
     q8d: Buffer,
     q8s: Buffer,
+    /// For grouped products: one output buffer per job, and the buffer they are gathered into for one read-back.
+    ys: Vec<Buffer>,
+    gather: Buffer,
+    pinned: Buffer,
 }
+
+/// Jobs a grouped product takes at most.
+const GROUP_MAX: usize = 8;
 
 /// The weight matrices of the first layers of a CPU engine, on the device.
 pub struct HipOffload {
@@ -51,6 +58,7 @@ pub struct HipOffload {
     bytes: u64,
     layers: usize,
     calls: AtomicU64,
+    groups_run: AtomicU64,
     /// Products the device could not compute and the CPU took over (a lost device, an OOM).
     failed: AtomicU64,
 }
@@ -245,6 +253,9 @@ impl HipOffload {
             y: f32_buffer(&hip, max_rows)?,
             q8d: hip.alloc(max_cols.div_ceil(32) * 2)?,
             q8s: hip.alloc(max_cols.div_ceil(32) * 32)?,
+            ys: Vec::new(),
+            gather: f32_buffer(&hip, max_rows)?,
+            pinned: hip.buffer_host_uninit(max_rows * 4)?,
         };
         held.sort_by_key(|h| h.start);
         Ok(Self {
@@ -254,6 +265,7 @@ impl HipOffload {
             bytes,
             layers,
             calls: AtomicU64::new(0),
+            groups_run: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         })
     }
@@ -282,6 +294,12 @@ impl HipOffload {
         self.calls.load(Ordering::Relaxed)
     }
 
+    /// Submissions that carried a group of products.
+    #[must_use]
+    pub fn groups_run(&self) -> u64 {
+        self.groups_run.load(Ordering::Relaxed)
+    }
+
     /// Products the device could not compute (they ran on the CPU instead).
     #[must_use]
     pub fn failed_calls(&self) -> u64 {
@@ -295,7 +313,91 @@ impl HipOffload {
     }
 }
 
+impl HipOffload {
+    /// The held matrix (and copy) stored at `data`, if this is one.
+    fn find(&self, data: &[u8], ty: GgmlType, rows: usize, cols: usize) -> Option<(&Held, usize)> {
+        let addr = data.as_ptr() as usize;
+        let i = self.held.partition_point(|h| h.start <= addr);
+        let h = &self.held[i.checked_sub(1)?];
+        let off = addr - h.start;
+        (off < h.len
+            && off.is_multiple_of(h.per_copy)
+            && data.len() == h.per_copy
+            && (h.ty, h.rows, h.cols) == (ty, rows, cols))
+            .then(|| (h, off / h.per_copy))
+    }
+
+    /// One upload and quantisation of `x`, a launch per matrix, a gather and one read-back.
+    fn run_group(
+        &self,
+        s: &mut Scratch,
+        found: &[(&Held, usize)],
+        x: &[f32],
+    ) -> Result<Vec<f32>, HipError> {
+        while s.ys.len() < found.len() {
+            s.ys.push(f32_buffer(&self.hip, s.gather.bytes() / 4)?);
+        }
+        self.hip.upload_f32(&s.x, x)?;
+        if found.iter().any(|(h, _)| h.mat.wants_q8_0()) {
+            self.hip.quantize_q8_0(&s.x, &s.q8d, &s.q8s, x.len())?;
+        }
+        let mut at = 0;
+        for ((h, copy), y) in found.iter().zip(&s.ys) {
+            h.mat
+                .matvec(&self.hip, Some(*copy), &s.x, Some((&s.q8d, &s.q8s)), y)?;
+            self.hip.copy_at(y, &s.gather, at, h.rows)?;
+            at += h.rows;
+        }
+        self.hip.download_f32_pinned(&s.gather, at, &s.pinned)
+    }
+}
+
 impl MatvecOffload for HipOffload {
+    fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
+        if jobs.is_empty() || jobs.len() > GROUP_MAX {
+            return false;
+        }
+        let Some(found) = jobs
+            .iter()
+            .map(|j| {
+                (j.cols == x.len() && j.out.len() == j.rows)
+                    .then(|| self.find(j.data, j.ty, j.rows, j.cols))
+                    .flatten()
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let mut s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        // the gather buffer holds the widest matrix; a longer group runs job by job
+        if found.iter().map(|(h, _)| h.rows).sum::<usize>() * 4 > s.gather.bytes() {
+            return false;
+        }
+        let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
+        let done = self.run_group(&mut s, &found, x);
+        drop(span);
+        let n = jobs.len() as u64;
+        match done {
+            Ok(y) => {
+                let mut at = 0;
+                for j in jobs {
+                    j.out.copy_from_slice(&y[at..at + j.rows]);
+                    at += j.rows;
+                }
+                self.calls.fetch_add(n, Ordering::Relaxed);
+                self.groups_run.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                if self.failed.fetch_add(n, Ordering::Relaxed) == 0 {
+                    tracing::warn!(target: "strata::device",
+                        "a device matvec group failed ({e}); the CPU engine computes those products instead");
+                }
+                false
+            }
+        }
+    }
+
     fn matvec(
         &self,
         data: &[u8],
@@ -305,20 +407,9 @@ impl MatvecOffload for HipOffload {
         x: &[f32],
         out: &mut [f32],
     ) -> bool {
-        let addr = data.as_ptr() as usize;
-        let i = self.held.partition_point(|h| h.start <= addr);
-        let Some(h) = i.checked_sub(1).map(|i| &self.held[i]) else {
+        let Some((h, copy)) = self.find(data, ty, rows, cols) else {
             return false;
         };
-        let off = addr - h.start;
-        if off >= h.len
-            || !off.is_multiple_of(h.per_copy)
-            || data.len() != h.per_copy
-            || (h.ty, h.rows, h.cols) != (ty, rows, cols)
-        {
-            return false;
-        }
-        let copy = off / h.per_copy;
         let s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         let run = || -> Result<Vec<f32>, HipError> {
             self.hip.upload_f32(&s.x, x)?;
