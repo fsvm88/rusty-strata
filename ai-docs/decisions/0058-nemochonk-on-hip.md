@@ -279,9 +279,19 @@ shallow decode goes 23.5 -> 28.0 tok/s, with 1 of 10 to 32.4. This bounds what s
 at most +19%, less whatever the device spends on the other half. The delta-rule and device side then limit the token.
 
 Two things to know when measuring this path. Merging the single-token and chunk forms of the routed experts into one function cost 1-2 ms of
-expert time per token (more idle scheduling in the pool, same kernel time; cause not found), so they are separate. HIP device time per token
-is sometimes 33 ms instead of 25 ms for unchanged code, across server starts; the cause is not established (card power state is a guess), so
-compare HIP runs in interleaved pairs.
+expert time per token (more idle scheduling in the pool, same kernel time; cause not found), so they are separate. HIP decode runs at one of
+two speeds, about 23 or 20 tok/s (device time 25 or 33 ms per token), for the same binary: the same build measured both on the same day.
+The card was idle otherwise and its core clock averaged 1.5-1.6 GHz during the slow runs (memory clock at maximum; the fast state's clocks
+were not sampled), so clock management under the `auto` power level is a guess, not established. Compare HIP runs in interleaved pairs.
+
+| Later change | Result | Verdict |
+|---|---|---|
+| The delta-rule mixer's convolution and norms across a chunk's tokens on the side pool | mixer at prefill 8.6 -> 5.5 ms, prefill 56.5 -> 58.3 | kept |
+
+**Where the round ended** (2,624-token prompt): prefill **58 tok/s on Vulkan, 54 on HIP** (from 18.6-21.9); decode at that depth about 20
+on Vulkan (from 15.5) and 17.5-20 on HIP; shallow decode unchanged at 23.4 / 22.9 (20 in HIP's slow state). Not done, with the reason:
+an exact `tanhf` on the device, so that each dense or shared FFN is one submission (an estimate of at most ~5% of decode, and a bit-exact
+libm port for two backends); the expert cache (stage N3, below); a multi-token MTP or draft path (none exists for this model).
 
 ## Expected result (an estimate, to be replaced by measurement)
 
