@@ -418,7 +418,7 @@ impl MatvecOffload for HipOffload {
             }
             h.mat
                 .matvec(&self.hip, Some(copy), &s.x, Some((&s.q8d, &s.q8s)), &s.y)?;
-            self.hip.download_f32(&s.y, rows)
+            self.hip.download_f32_pinned(&s.y, rows, &s.pinned)
         };
         let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
         let done = run();

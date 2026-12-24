@@ -6970,7 +6970,28 @@ __global__ void k_matvec_q8_0_exact(const uint8_t* w_all, const uint16_t* xd_all
     float acc = 0.0f;
     if (live) {
         const uint8_t* row = w + size_t(r) * size_t(nb) * 34u;
-        for (int b = 0; b < nb; ++b) {
+        // the blocks are fetched `kAhead` at a time: a lane that loads them one by one waits out the memory latency per block
+        constexpr int kAhead = 8;
+        int b = 0;
+        for (; b + kAhead <= nb; b += kAhead) {
+            float dall[kAhead];
+            int s[kAhead];
+            #pragma unroll
+            for (int k = 0; k < kAhead; ++k) {
+                const uint8_t* blk = row + size_t(b + k) * 34u;
+                dall[k] = fmul(f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)), f16_to_f32(xd[b + k]));
+                s[k] = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    s[k] += int(int8_t(blk[2 + 4 * l + j])) * int(xq[(b + k) * 32 + 4 * l + j]);
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < kAhead; ++k) {
+                acc = fmaf(dall[k], float(s[k]), acc);
+            }
+        }
+        for (; b < nb; ++b) {
             const uint8_t* blk = row + size_t(b) * 34u;
             const float dall = fmul(f16_to_f32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)), f16_to_f32(xd[b]));
             int s = 0;
