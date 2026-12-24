@@ -1,6 +1,6 @@
 # S27 - `nemochonk` on the HIP engine
 
-Status: **N0 done** (gate passed, numbers in ADR 0058 "N0 result"); N1-N7 are listed in [ADR 0058](../decisions/0058-nemochonk-on-hip.md) D11 and
+Status: **N0 done** (gate passed, numbers in ADR 0058 "N0 result"; S27-R003 checked on the real file: `trace-counts` took the 40 x 512 trace unchanged); N1-N7 are listed in [ADR 0058](../decisions/0058-nemochonk-on-hip.md) D11 and
 have **no requirements written yet**: they are written when each step starts (spec first), not before. Nothing device-side is built.
 Honesty rule: every figure here is marked measured or estimated; the routing curve is measured on the corpora named, which are small and
 not the user's real traffic.

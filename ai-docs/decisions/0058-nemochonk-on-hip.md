@@ -2,7 +2,7 @@
 
 Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); nothing device-side built** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
 while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
-governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Nothing in this ADR is built. Every throughput
+governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Only N0's measurement tooling is built, nothing device-side. Every throughput
 figure is an **estimate** derived from tensor sizes and earlier measurements (marked as such); the only measured numbers are the CPU
 engine's (S26) and the Qwen4 results cited from their own ADRs. The new-subsystem question (a device engine for a new arch) is the user's
 call and was made in the quote above; the per-step go-aheads still follow the project rules (spec first, tests first, measured).
@@ -176,14 +176,14 @@ first 16 requests and evaluates on the other 17.
 
 - **Gate: passed.** At 2,300-2,900 resident experts the held-out static hit rate is 2.5-2.8x the uniform baseline, so D2, D6 and the learned
   profile stay in the plan.
-- **Per block:** every block is skewed; the 82 most used of 512 experts (16%) take 36-59% of that block's reads, more in later blocks. An equal
+- **Per block:** every block is skewed; the 82 most used of 512 experts (16%) take 36-59% of that block's reads (in sample: ranked and counted on the same reads), more in later blocks. An equal
   per-block quota loses almost nothing against a global ranking (44.4% vs 44.5% at 2,300; 50.8% vs 51.2% at 2,900), consistent with leaving
   cross-block slot rebalancing unbuilt.
-- **Adaptive swaps** add up to about 20 points over static at these sizes, as an upper bound: the model allows unlimited swaps every 32 tokens.
+- **Adaptive swaps** add up to about 20 points over static at these sizes, as an upper bound: the model allows unlimited swaps every 32 tokens. The gap is indicative only: adaptive is evaluated on all 33 requests from an empty cache, static held out on the last 17.
 - **All tokens** (prompt included, 21,855) gives nearly the same curve (44.5% / 50.8% static held out).
 - **Limits:** one run, one seed; a small constructed corpus, not the user's traffic; every reply hit the 320-token cap, so decode is largely
   reasoning text; short sessions only. It says nothing about speed, the host tier or PCIe. Traces, requests and curves:
-  `~/src/scratch-strata-oracle/nc-route/` (local, not in the repo); `run1.counts` there is a route-counts file for seeding a placement.
+  `~/src/scratch-strata-oracle/nc-route/` (local, not in the repo); `run1.counts` there is a route-counts file over prompt **and** decode tokens of this one small corpus; it is not the D6 profile, which needs more than one workload.
 
 ## Expected result (an estimate, to be replaced by measurement)
 
