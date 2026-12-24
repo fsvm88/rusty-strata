@@ -19,6 +19,8 @@ pub(crate) struct Variant {
     pub(crate) max_digits: usize,
     /// `true`: the case-aware word alternation of `gpt-4o` (S02-R047); the other fields are then unused.
     pub(crate) gpt4o: bool,
+    /// `true`: the case-aware words and right-aligned digit groups of `tekken-num3` (ADR 0057); the other fields are then unused.
+    pub(crate) tekken: bool,
     /// Not `Seq::None`: a list of regexes applied in order (the `deepseek-*` pre-tokenizers, S02-R048); the other fields are then unused.
     pub(crate) seq: Seq,
 }
@@ -28,6 +30,7 @@ pub(crate) const QWEN35: Variant = Variant {
     marks_are_letters: true,
     max_digits: 1,
     gpt4o: false,
+    tekken: false,
     seq: Seq::None,
 };
 
@@ -36,6 +39,7 @@ pub(crate) const QWEN2: Variant = Variant {
     marks_are_letters: false,
     max_digits: 1,
     gpt4o: false,
+    tekken: false,
     seq: Seq::None,
 };
 
@@ -44,6 +48,7 @@ pub(crate) const LLAMA3: Variant = Variant {
     marks_are_letters: false,
     max_digits: 3,
     gpt4o: false,
+    tekken: false,
     seq: Seq::None,
 };
 
@@ -52,6 +57,16 @@ pub(crate) const GPT4O: Variant = Variant {
     marks_are_letters: false,
     max_digits: 3,
     gpt4o: true,
+    tekken: false,
+    seq: Seq::None,
+};
+
+/// `tekken-num3` (ADR 0057): Mistral's Tekken words, digits in right-aligned groups of three.
+pub(crate) const TEKKEN_NUM3: Variant = Variant {
+    marks_are_letters: false,
+    max_digits: 3,
+    gpt4o: false,
+    tekken: true,
     seq: Seq::None,
 };
 
@@ -67,6 +82,7 @@ const fn seq_variant(seq: Seq) -> Variant {
         marks_are_letters: false,
         max_digits: 0,
         gpt4o: false,
+        tekken: false,
         seq,
     }
 }
@@ -124,6 +140,9 @@ pub(crate) fn split(v: Variant, text: &str) -> Vec<&str> {
 fn match_at(v: Variant, s: &str) -> usize {
     if v.gpt4o {
         return match_gpt4o(s);
+    }
+    if v.tekken {
+        return match_tekken(s);
     }
     // 1. contractions
     let n = contraction(s);
@@ -234,42 +253,113 @@ pub(crate) fn match_gpt4o(s: &str) -> usize {
     whitespace(s, c)
 }
 
-/// The two case-aware word alternatives with their optional prefix and trailing contraction, or 0.
+/// The two case-aware word alternatives of `gpt-4o` with their optional prefix and trailing contraction, or 0.
 fn word_gpt4o(s: &str) -> usize {
-    let upper = |c: char| is_letter(c) && !c.is_ascii_lowercase();
-    let lower = |c: char| is_letter(c) && !c.is_ascii_uppercase();
+    word_cased(
+        s,
+        |c| is_letter(c) && !c.is_ascii_lowercase(),
+        |c| is_letter(c) && !c.is_ascii_uppercase(),
+        true,
+    )
+}
+
+/// The two case-aware word alternatives `P? U* L+` and `P? U+ L*` (`P` is a character that is not a newline, letter or
+/// number; `U` and `L` are the given predicates, which may overlap), with the contractions after them when `contractions`.
+/// Returns the length of the match at the start of `s`, or 0.
+fn word_cased(
+    s: &str,
+    upper: impl Fn(char) -> bool,
+    lower: impl Fn(char) -> bool,
+    contractions: bool,
+) -> usize {
     let Some(c) = s.chars().next() else { return 0 };
-    // the optional prefix: greedy, and without it the match would have to start at a letter, which `c` is not
-    let start = if !is_nl(c) && !is_letter(c) && !is_number(c) {
-        c.len_utf8()
-    } else {
-        0
+    // the body at byte `start`: `U* L+` (greedy `U*` backtracking to the last position where an L can begin) or, when no L
+    // is reachable, `U+ L*`; 0 when neither matches
+    let body_len = |start: usize| -> usize {
+        let body = &s[start..];
+        let u_chars: Vec<(usize, char)> =
+            body.char_indices().take_while(|&(_, x)| upper(x)).collect();
+        let after_u = u_chars.last().map_or(0, |&(i, x)| i + x.len_utf8());
+        let found = if body[after_u..].chars().next().is_some_and(&lower) {
+            Some(after_u)
+        } else {
+            u_chars
+                .iter()
+                .rev()
+                .find(|&&(_, x)| lower(x))
+                .map(|&(i, _)| i)
+        };
+        let end = if let Some(at) = found {
+            at + run_len(&body[at..], &lower)
+        } else if !u_chars.is_empty() {
+            after_u + run_len(&body[after_u..], &lower)
+        } else {
+            return 0;
+        };
+        let tail = if contractions {
+            contraction(&body[end..])
+        } else {
+            0
+        };
+        start + end + tail
     };
-    let body = &s[start..];
-    // U* L+ : the longest run of U, then the last position in that run (or just after it) where an L begins
-    let u_chars: Vec<(usize, char)> = body.char_indices().take_while(|&(_, x)| upper(x)).collect();
-    let after_u = u_chars.last().map_or(0, |&(i, x)| i + x.len_utf8());
-    let mut found = None;
-    // k = number of U characters consumed before the L run; greedy U* backtracks from the longest
-    let tail_first = body[after_u..].chars().next();
-    if tail_first.is_some_and(lower) {
-        found = Some(after_u);
-    } else {
-        for &(i, x) in u_chars.iter().rev() {
-            if lower(x) {
-                found = Some(i);
-                break;
-            }
+    // the optional prefix is greedy; when the body fails after it, the match may start at `c` itself if `c` is a cased
+    // character that the prefix class also admits (a combining mark)
+    if !is_nl(c) && !is_letter(c) && !is_number(c) {
+        let n = body_len(c.len_utf8());
+        if n > 0 {
+            return n;
+        }
+        if upper(c) || lower(c) {
+            return body_len(0);
+        }
+        return 0;
+    }
+    body_len(0)
+}
+
+/// `Lu | Lt | Lm | Lo | M`: the characters of a Tekken word's upper-case part.
+fn tekken_upper(c: char) -> bool {
+    crate::unicode::is_upper_cat(c)
+        || crate::unicode::is_title(c)
+        || crate::unicode::is_modifier(c)
+        || crate::unicode::is_other_letter(c)
+        || is_mark(c)
+}
+
+/// `Ll | Lm | Lo | M`: the characters of a Tekken word's lower-case part.
+fn tekken_lower(c: char) -> bool {
+    crate::unicode::is_lower_cat(c)
+        || crate::unicode::is_modifier(c)
+        || crate::unicode::is_other_letter(c)
+        || is_mark(c)
+}
+
+/// `tekken-num3` (ADR 0057): llama.cpp's `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3`, the o200k word alternation without contractions,
+/// then `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` (a digit run is cut into groups of three from its right end), punctuation
+/// runs with a trailing `[\r\n/]*`, and whitespace.
+pub(crate) fn match_tekken(s: &str) -> usize {
+    let Some(c) = s.chars().next() else { return 0 };
+    let word = word_cased(s, tekken_upper, tekken_lower, false);
+    if word > 0 {
+        return word;
+    }
+    if is_number(c) {
+        let run = s.chars().take_while(|&x| is_number(x)).count();
+        let first = if run % 3 == 0 { 3 } else { run % 3 };
+        return s.chars().take(first).map(char::len_utf8).sum();
+    }
+    {
+        let lead = usize::from(c == ' ');
+        let rest = &s[lead..];
+        let punct = run_len(rest, |x| !is_space(x) && !is_letter(x) && !is_number(x));
+        if punct > 0 {
+            let tail = rest[punct..]
+                .chars()
+                .take_while(|&x| is_nl(x) || x == '/')
+                .count();
+            return lead + punct + tail;
         }
     }
-    let end = if let Some(at) = found {
-        // alternative 1: L+ from `at`
-        at + run_len(&body[at..], lower)
-    } else if !u_chars.is_empty() {
-        // alternative 2: U+ L*
-        after_u + run_len(&body[after_u..], lower)
-    } else {
-        return 0;
-    };
-    start + end + contraction(&body[end..])
+    whitespace(s, c)
 }

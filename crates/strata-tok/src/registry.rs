@@ -6,7 +6,8 @@
 
 use crate::error::TokError;
 use crate::pretok::{
-    self, DEEPSEEK_CODER, DEEPSEEK_LLM, DEEPSEEK_V3, GPT4O, LLAMA3, QWEN2, QWEN35, Variant,
+    self, DEEPSEEK_CODER, DEEPSEEK_LLM, DEEPSEEK_V3, GPT4O, LLAMA3, QWEN2, QWEN35, TEKKEN_NUM3,
+    Variant,
 };
 
 /// One pre-tokenizer as the registry knows it (read-only view, S02-R016).
@@ -157,6 +158,16 @@ const REGISTRY: &[PreSpec] = &[
         regex: r"'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+",
         source: "llama-vocab.cpp:476-483 (regex, LLAMA_VOCAB_PRE_TYPE_BAILINGMOE; it matches exactly as qwen2's: the contraction set is the same and `\\s*[\\r\\n]` ends at the last newline of a whitespace run as `\\s*[\\r\\n]+` does), 2365-2370 (names bailingmoe, bailingmoe2 and llada-moe, clean_spaces false)",
     },
+    PreSpec {
+        name: "tekken-num3",
+        aliases: &[],
+        variant: TEKKEN_NUM3,
+        ignore_merges: true,
+        clean_spaces: false,
+        add_bos: true,
+        regex: r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        source: "llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 regexes, `tekken_words` and `num3_right`; name, clean_spaces false, ignore_merges true, add_bos true at the `tekken-num3` branch of the pre-type table), llama-vocab-regex.cpp (case categories; its `Lm` set is a copy of `Lo` there, which this entry does not copy: `\\p{Lm}` is the real category, as in Mistral's tokenizer.json)",
+    },
 ];
 
 /// The canonical names, in registry order. Shown in the error for an unknown `pre`.
@@ -172,6 +183,7 @@ pub const SUPPORTED_PRE: &[&str] = &[
     "dbrx",
     "glm4",
     "bailingmoe",
+    "tekken-num3",
 ];
 
 /// Looks up a `tokenizer.ggml.pre` value (canonical name or alias).

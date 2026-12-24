@@ -1,6 +1,7 @@
 //! Unicode classes used by the pre-tokenizer: `\p{L}`, `\p{M}`, `\p{N}`, `\s` (S02-R005).
 //! Tables come from the reference regex engine and are verified against llama.cpp over every code point.
 
+use crate::unicode_case_tables::{LOWER, MODIFIER, OTHER, TITLE, UPPER};
 use crate::unicode_tables::{LETTER, MARK, NUMBER, PUNCT, SPACE, SYMBOL};
 
 fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
@@ -62,6 +63,44 @@ pub fn is_symbol(c: char) -> bool {
     } else {
         in_ranges(&SYMBOL, c)
     }
+}
+
+/// `\p{Lu}` (ADR 0057).
+#[must_use]
+pub fn is_upper_cat(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_uppercase()
+    } else {
+        in_ranges(&UPPER, c)
+    }
+}
+
+/// `\p{Ll}` (ADR 0057).
+#[must_use]
+pub fn is_lower_cat(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_lowercase()
+    } else {
+        in_ranges(&LOWER, c)
+    }
+}
+
+/// `\p{Lt}` (ADR 0057).
+#[must_use]
+pub fn is_title(c: char) -> bool {
+    !c.is_ascii() && in_ranges(&TITLE, c)
+}
+
+/// `\p{Lm}` (ADR 0057).
+#[must_use]
+pub fn is_modifier(c: char) -> bool {
+    !c.is_ascii() && in_ranges(&MODIFIER, c)
+}
+
+/// `\p{Lo}` (ADR 0057).
+#[must_use]
+pub fn is_other_letter(c: char) -> bool {
+    !c.is_ascii() && in_ranges(&OTHER, c)
 }
 
 /// `\s` as the reference engine defines it (includes U+001C..U+001F and U+0085).

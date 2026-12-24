@@ -17,6 +17,7 @@ mod spm;
 mod stdsort;
 mod tokenizer;
 mod unicode;
+mod unicode_case_tables;
 mod unicode_tables;
 
 pub use alphabet::{byte_to_char, char_to_byte};
