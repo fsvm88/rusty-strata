@@ -288,10 +288,25 @@ were not sampled), so clock management under the `auto` power level is a guess, 
 |---|---|---|
 | The delta-rule mixer's convolution and norms across a chunk's tokens on the side pool | mixer at prefill 8.6 -> 5.5 ms, prefill 56.5 -> 58.3 | kept |
 
-**Where the round ended** (2,624-token prompt): prefill **58 tok/s on Vulkan, 54 on HIP** (from 18.6-21.9); decode at that depth about 20
-on Vulkan (from 15.5) and 17.5-20 on HIP; shallow decode unchanged at 23.4 / 22.9 (20 in HIP's slow state). Not done, with the reason:
-an exact `tanhf` on the device, so that each dense or shared FFN is one submission (an estimate of at most ~5% of decode, and a bit-exact
-libm port for two backends); the expert cache (stage N3, below); a multi-token MTP or draft path (none exists for this model).
+| Chunk of 32, 64, 96 again with the new kernel, two runs each | 57.5, 58.9, 57.8 (64 doubles the device scratch) | 32 kept; one constant, `offload::BATCH_MAX` |
+| Indexer scores on the side pool, measured at 7,024 tokens | decode 18.2 -> 19.6, prefill 50 -> 54 | kept past `top_k` cells |
+| Prompt tokens read their own prefix of the attention cache in parallel | prefill 58 -> 62 (2,624), 54 -> 57 (7,024) | kept |
+| FFN activation over a chunk on the side pool | 61.7 -> 60.7 | rejected |
+| HIP: a dense or shared FFN as one submission with an exact device activation (S27-R017) | decode ~19.8 -> ~20.4 (four interleaved pairs, slow HIP state); 32 fewer submissions per token | kept |
+
+The HIP figures of the first chunk sweep above (46.2, 47.3, 43.9 against 47.6) mix the two HIP speeds and do not compare.
+
+**Where the round ended** (2,624-token prompt): prefill **about 61 tok/s on Vulkan and 55 on HIP** (from 18.6-21.9); decode at that depth
+about 20 on Vulkan (from 15.5) and 16.5-20 on HIP; shallow decode 23.5 on Vulkan and on HIP about 20 in its slow state, 23 in the fast one
+(cause unknown; start of the pass: 14.7 and 9.5). A sampled CPU profile of a prompt puts about 70% of the time in the expert kernels;
+decode's experts read about 935 MB a token at about 43 GB/s, near this machine's DRAM ceiling.
+
+**Expert cache on top of I1: measured, not worth building (2026-12-24).** With only 5 of the 10 chosen experts run on the CPU (output then
+wrong, only time counts), shallow decode goes 23.5 -> 28.0 tok/s (Vulkan); on HIP in its slow state 20.5 -> 23.4. That is the ceiling at a
+~50% hit rate. Adding back the device's share, as one extra shared-FFN submission per MoE block from the experts' thread (26 MB of
+weights against about 17 MB for five experts, fewer launches than five experts), gives **19.3 on HIP (below the 20.5 it started from) and
+23.2 on Vulkan (23.7)**: the device queue the mixer uses becomes the limit. This is an emulation on I1's topology; it says nothing about
+stages N2-N4, where the whole non-expert token is on the device without round trips, and those are a separate build.
 
 ## Expected result (an estimate, to be replaced by measurement)
 
