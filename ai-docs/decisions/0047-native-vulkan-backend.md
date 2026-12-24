@@ -2,6 +2,8 @@
 
 Date:. Status: stages 1-3 first cut built: the whole 27B Ternary Bonsai runs on the native Vulkan engine (`VkBonsai`), correct against the CPU engine; prefill 1,142 tok/s at 1k and 1,237 at 2k tokens, decode 46 tok/s (the fork's Vulkan: 1,415 and 56 on the same file and card).
 
+**Scope addendum (2026-12-24, user request):** the crate also serves `nemochonk` through a `Q8_0` matvec offload (`offload.rs`, ADR 0058 "Interim stage I1"). The full-model engine stays Bonsai-only.
+
 ## Context
 
 ADR 0046 brought Ternary Bonsai to the wgpu engine (Vulkan through wgpu, RADV): decode 48 tok/s (the PrismML fork's Vulkan backend: 55.1 on the same card) but prefill about 150 tok/s against the fork's 1,146 (pp256). The profile says what is left: the 16-token tiled kernels are ALU-bound, and the fork's number comes from the matrix cores (`VK_KHR_cooperative_matrix`, the f16 and int8 16x16 forms). wgpu 30 cannot express them (`EXPERIMENTAL_COOPERATIVE_MATRIX` is 8x8 f32 only). The user decided (asked as a new-subsystem check-in) on a **full native Vulkan backend**, decode and prefill, rather than a prefill-only add-on, a wait for wgpu, or other work.

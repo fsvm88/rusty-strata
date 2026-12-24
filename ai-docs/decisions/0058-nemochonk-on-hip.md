@@ -1,8 +1,8 @@
 # ADR 0058: `nemochonk` (Mistral 5 Nano) on the HIP engine: dense parts on the device, routed experts behind a governed cache
 
-Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); nothing device-side built** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
+Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); interim stage I1 (matvec offload, HIP and Vulkan) built; N1-N7 not started** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
 while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
-governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Only N0's measurement tooling is built, nothing device-side. Every throughput
+governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Of N1-N7 nothing is built. Every throughput
 figure is an **estimate** derived from tensor sizes and earlier measurements (marked as such); the only measured numbers are the CPU
 engine's (S26) and the Qwen4 results cited from their own ADRs. The new-subsystem question (a device engine for a new arch) is the user's
 call and was made in the quote above; the per-step go-aheads still follow the project rules (spec first, tests first, measured).
@@ -193,6 +193,21 @@ the `hc` mixes, the router and every expert on the CPU. It is not D1: each produ
 far below the paper figure for a whole-device forward (unmeasured when written). It is bit-identical to the CPU engine by the same test
 rule as D3, and it keeps the CPU server path. The Vulkan half supersedes ADR 0047's "Bonsai only" scope for this arch, by the user's
 request. N1-N7 are unchanged.
+
+**Built (2026-12-24), measured on the real UD-Q4_K_XL file:**
+
+- 393 dense matrices on the card: 4,265 MiB on HIP, 4,512 MiB on Vulkan (its 36-byte repacked blocks).
+- Text identical to the CPU engine's on the probe prompts, both backends; the synthetic `Q8_0` model is bit-identical at every position.
+- Decode, one prompt, 128 tokens (single runs): CPU 7.0 tok/s, HIP 9.0, Vulkan 11.5 before grouping and about 14.7 after.
+- **What limits it:** about 100 us per device submission on this queue (measured; polling the fence and pre-recording command buffers did not
+  change it). Grouping the products that share an activation halves the submissions; only Vulkan groups (HIP's `matvec_group` is the default,
+  one launch at a time). Parallelising the shader across blocks was tried and was slower.
+- Not covered: prefill is token by token (no batched path); the `output.weight` product is on the card, the embedding lookup is not.
+
+**Benchmark snapshot (Vulkan, 2026-12-24, partial):** freshbench 7/7. freshbench2 reached 3 of 25 (all passed) before the 60-minute cap
+stopped the run: the fourth problem (`odd_pal_parts`) was still generating after about 45 minutes, against 17-133 s for the ten before it. Its text was
+not captured, so a very long answer and a repetition loop cannot be told apart. Replies past 2,048 tokens also take the indexer's top-k
+selection, which has not been checked against llama.cpp on the real file (S26 open item). No full freshbench2 figure exists.
 
 ## Expected result (an estimate, to be replaced by measurement)
 
