@@ -317,6 +317,9 @@ fn relu_sq_clamped(v: &mut [f32]) {
     }
 }
 
+/// Head-and-cell pairs from which the sparse attention's heads go to the side pool.
+const PARALLEL_CELLS: usize = 8192;
+
 /// What the routed half of a MoE FFN hands to the closing half.
 struct Routed {
     latent: Vec<f32>,
@@ -819,10 +822,8 @@ impl<'a> NemoChonk<'a> {
         c.k.push(&kv_, hd);
         c.v.push(&vv, hd);
         let n = c.k.len() / hd;
-        let mut kbuf = vec![0f32; n * hd];
-        let mut vbuf = vec![0f32; n * hd];
-        c.k.read(0, &mut kbuf, hd);
-        c.v.read(0, &mut vbuf, hd);
+        // an `F32` cache is read where it is; other formats are dequantised into a copy
+        let (kbuf, vbuf) = (c.k.as_f32(), c.v.as_f32());
         // all cells, or the best `top_k` by the lightning indexer once the context is longer
         let chosen: Vec<usize> = if n > hp.idx_top_k {
             let (ih, id) = (hp.idx_heads, hp.idx_dim);
@@ -834,9 +835,10 @@ impl<'a> NemoChonk<'a> {
             m.idx.proj.matvec(x, &mut w);
             let ws = 1.0 / ((id * ih) as f32).sqrt();
             w.iter_mut().for_each(|v| *v *= ws);
+            let raw = &c.index.raw;
             let scores: Vec<f32> = (0..n)
                 .map(|p| {
-                    let key = &c.index.raw[p * id..(p + 1) * id];
+                    let key = &raw[p * id..(p + 1) * id];
                     let mut sum = 0f32;
                     for (hh, qh) in iq.chunks(id).enumerate() {
                         sum += dot(qh, key).max(0.0) * w[hh];
@@ -844,7 +846,16 @@ impl<'a> NemoChonk<'a> {
                     sum
                 })
                 .collect();
-            let mut sel = top_k(&scores, hp.idx_top_k);
+            // only the set matters (it is put back in position order), so a selection replaces a full sort; the order of
+            // comparison is `top_k`'s, so the set is the same
+            let mut sel: Vec<usize> = (0..n).collect();
+            sel.select_nth_unstable_by(hp.idx_top_k - 1, |&a, &b| {
+                scores[b]
+                    .partial_cmp(&scores[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            sel.truncate(hp.idx_top_k);
             sel.sort_unstable();
             sel
         } else {
@@ -852,7 +863,8 @@ impl<'a> NemoChonk<'a> {
         };
         let scale = 1.0 / (hd as f32).sqrt();
         let mut att = vec![0f32; nh * hd];
-        for (h, out) in att.chunks_mut(hd).enumerate() {
+        // the heads share K and V and nothing else
+        let head = |(h, out): (usize, &mut [f32])| {
             let qh = &q[h * hd..(h + 1) * hd];
             let mut scores: Vec<f32> = chosen
                 .iter()
@@ -860,10 +872,15 @@ impl<'a> NemoChonk<'a> {
                 .collect();
             softmax(&mut scores);
             for (&p, &s) in chosen.iter().zip(&scores) {
-                for (o, &vv_) in out.iter_mut().zip(&vbuf[p * hd..(p + 1) * hd]) {
-                    *o += s * vv_;
-                }
+                axpy(out, &vbuf[p * hd..(p + 1) * hd], s);
             }
+        };
+        // worth handing out only when there is real work; the global pool is busy with this block's experts
+        match crate::threads::side_pool() {
+            Some(pool) if chosen.len() * nh >= PARALLEL_CELLS => {
+                pool.install(|| att.par_chunks_mut(hd).enumerate().for_each(head));
+            }
+            _ => att.chunks_mut(hd).enumerate().for_each(head),
         }
         let mut res = vec![0f32; hp.n_embd];
         m.o.matvec(&att, &mut res);
