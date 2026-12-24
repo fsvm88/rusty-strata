@@ -576,7 +576,7 @@ impl MatvecOffload for VkOffload {
             || n > BATCH_MAX
             || n * up.cols != x.len()
             || up.rows != down.cols
-            || up.rows % 32 != 0
+            || !up.rows.is_multiple_of(32)
             || out.len() != n * down.rows
             || up.ty != GgmlType::Q8_0
             || down.ty != GgmlType::Q8_0
