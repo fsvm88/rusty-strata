@@ -10,7 +10,19 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
   load of the same program, nothing about the crash itself). Do not rerun it as it was: set `use_extra_bufts = false` (no repacked copy), and cap it (`systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0`),
   only with the user's OK. Input ready: `nc-dev/deepreplay.txt` (7,024 prompt + 169 reply tokens).
 - After the crash: `git fsck` clean, all commits and doc edits intact. A second review, `mistral5_report2.txt` (user's, untracked), has not been worked on.
-- Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p3-tester/src/gpucore.*.gpu` are two 4.2 GB dumps of a probe's page faults, `p2-tester` a source copy: can go, ask first).
+- Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
+
+## Queue (user, 2026-12-24 evening): second review, then `auto`, then the HIP experiment
+Same method as the first report (one developer/reviewer/tester trio per point, turns by touchfile mtime; files in `~/src/scratch-strata-oracle/nc-dev/trio/`). Sources: `mistral5_report2.txt`, `mistral5_writeout.txt` (user's, untracked). Commit per point, no push.
+1. q1 exactness on corrupt and extreme inputs: MXFP4 scale 0xFF, Vulkan `div_exact`, checked buffer offsets.
+2. q2 Vulkan memory budget enabled and per heap; reserve: ledger, check after load, between-requests guard, degraded state, pressure from another process.
+3. q3 evidence: strict device-test mode, `real-files.sh`, real-file slot round trip, stale S26/ADR 0057/S27 statements. (llama.cpp at 7,024 tokens: ask first.)
+4. q4 warm expert profile for this model, decay 64/128 and margin, judged by token time.
+5. q5 fewer round trips: which readbacks can share a packet. Then the small sweeps: staging depth, retained command buffers, packed layouts, queue.
+6. q6 `clock_sixty` and sampling; MTP: feasibility only (new subsystem, needs the user's OK).
+7. `--device auto` for `nemochonk` with a CPU fallback (S27-R011): user said yes.
+8. Last: the injected-work HIP experiment of ADR 0058 "Device state: ceiling": user said yes. A port still needs the user's OK.
+Cleanup done: GPU dumps, `target/debug` (220 GB), profiling data; `target/release/strata` (`fb4f388b`) is the benchmarked build.
 
 ## `nemochonk` on HIP (ADR 0058, S27) and the crash recovery (2026-12-24)
 - **Tuning round 2 done and closed (2026-12-24):** expert cache on both backends (S27-R018/R019), Vulkan batched admissions and fused FFN (S27-R020), full `ci.sh` exit 0 (327 s) on the code of `a0596294`; freshbench 7/7 (HIP and Vulkan), freshbench2 23/25 (HIP): `ai-docs/research/nemochonk-freshbench-2026-12-24.md`. Nothing pushed; the user asked for a shutdown after this commit.
