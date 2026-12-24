@@ -26,6 +26,7 @@ pub struct Corpus {
 pub fn load(files: &[PathBuf], prompt_lens: Option<&[usize]>) -> Result<Corpus, String> {
     let mut dims: Option<(u16, u16)> = None;
     let mut seqs: Vec<Seq> = Vec::new();
+    let mut routing = std::collections::BTreeSet::new();
     for f in files {
         let t = routetrace::read(f)?;
         let d = (t.n_layer, t.n_expert);
@@ -47,6 +48,9 @@ pub fn load(files: &[PathBuf], prompt_lens: Option<&[usize]>) -> Result<Corpus, 
         // the latest token record was dropped as prompt, and its layer records go with it
         let mut skipped = false;
         for r in &t.recs {
+            if let Rec::Layer { layer, .. } = r {
+                routing.insert(*layer);
+            }
             match r {
                 Rec::Token { seq, pos, .. } => {
                     if cur_seq != Some(*seq) {
@@ -77,7 +81,7 @@ pub fn load(files: &[PathBuf], prompt_lens: Option<&[usize]>) -> Result<Corpus, 
             }
         }
     }
-    let (l, e) = dims.ok_or("no trace files")?;
+    let (_, e) = dims.ok_or("no trace files")?;
     if let Some(lens) = prompt_lens
         && lens.len() != seqs.len()
     {
@@ -89,7 +93,7 @@ pub fn load(files: &[PathBuf], prompt_lens: Option<&[usize]>) -> Result<Corpus, 
     }
     seqs.retain(|s| !s.is_empty());
     Ok(Corpus {
-        total: usize::from(l) * usize::from(e),
+        total: routing.len() * usize::from(e),
         seqs,
     })
 }
@@ -100,6 +104,12 @@ fn top(score: &[f64], size: usize) -> Vec<usize> {
     idx.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
     idx.truncate(size);
     idx
+}
+
+/// One slot per global id: ids are `layer * n_expert + expert`, so they can exceed the number of experts that exist.
+fn id_space(seqs: &[Seq], total: usize) -> usize {
+    let max = seqs.iter().flatten().flatten().max();
+    total.max(max.map_or(0, |&m| m as usize + 1))
 }
 
 fn counts(seqs: &[Seq], total: usize) -> Vec<f64> {
@@ -146,14 +156,16 @@ pub fn split(seqs: &[Seq]) -> (Vec<Seq>, Vec<Seq>) {
 
 /// Static placement: the global top-`size` by `train` counts, evaluated on `test`.
 pub fn static_hit(train: &[Seq], test: &[Seq], total: usize, size: usize) -> f64 {
-    let ids = top(&counts(train, total), size);
-    hit_rate(&mask(&ids, total), test)
+    let space = id_space(test, id_space(train, total));
+    let ids = top(&counts(train, space), size);
+    hit_rate(&mask(&ids, space), test)
 }
 
 /// Adaptive placement over `seqs` in order: starts empty; at every `every`-th token boundary the cache becomes the top-`size`
 /// by `score = score * decay + (reads of the period)`, and the next period is evaluated against it.
 pub fn adaptive_hit(seqs: &[Seq], total: usize, size: usize, every: usize, decay: f64) -> f64 {
     let every = every.max(1);
+    let total = id_space(seqs, total);
     let mut score = vec![0f64; total];
     let mut period = vec![0f64; total];
     let mut resident = vec![false; total];
@@ -382,6 +394,26 @@ mod tests {
         assert_eq!(dec.seqs, [vec![vec![2, 7]], vec![vec![1, 7], vec![2, 7]]]);
         assert!(load(&files, Some(&[2])).is_err());
         assert!(load(&files, Some(&[2, 1, 1])).is_err());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    // covers S27-R004
+    #[test]
+    fn the_expert_total_counts_only_the_layers_that_route() {
+        use strata_engine::routetrace::TraceWriter;
+        let dir = std::env::temp_dir().join(format!("routecurve-total-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 4 blocks, of which 1 and 3 have experts
+        let mut w = TraceWriter::open(&dir, 4, 2, 8, 1 << 20).expect("open");
+        for pos in 0..2usize {
+            w.begin_rows(pos, &[1]);
+            w.layer_rows(1, pos, &[0, 1], &[0.5, 0.5]);
+            w.layer_rows(3, pos, &[2, 3], &[0.5, 0.5]);
+        }
+        w.flush();
+        let files = expand(&[dir.display().to_string()]).expect("files");
+        assert_eq!(load(&files, None).expect("load").total, 16);
+        assert_eq!(load(&files, Some(&[1])).expect("load").total, 16);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }
