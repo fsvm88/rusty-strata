@@ -104,6 +104,9 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
   flushed to zero), and the `Q8_0` quantisation after it takes the correctly rounded quotient by an exact residual: a shader
   division, through a double too, came out one ULP off on RADV and changed one quant in about 55,000 blocks
   (`strata-vulkan/tests/nemochonk_expert_cache_vk.rs`).
+- **S27-R020 Fused FFN (Vulkan).** As S27-R017 on `--device vulkan`, with the activation and quantisation of S27-R019, on the
+  offload's own Vulkan device; without `shaderFloat64`, or for a matrix the set does not hold, the two products stay separate
+  submissions (`strata-vulkan/tests/nemochonk_offload.rs`).
 
 ## Later steps (no requirements yet)
 

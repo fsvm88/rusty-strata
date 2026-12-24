@@ -318,9 +318,37 @@ chunks using the store, which also leaves it warm for the reply. A second HIP st
 mixer's device time rose from 32 to 38 ms a token and prompts slowed). Delta-rule heads on the side pool added nothing on top.
 The `off` figures are single runs or three-run arms of one sitting; this machine's HIP speed has two states.
 
-**The same store on Vulkan (S27-R019).** 6,000 MiB against off, same reply hashes: shallow decode 23.6 -> 28.5 tok/s, prompts 61.6 ->
-71.3 (2,624 tokens) and 57.7 -> 68.9 (7,024), decode after them unchanged (20.5 and 19.9). Two bit differences showed up only on the
-real file, both in the quantisation after the activation: the driver's division, then an `fma` residual, each one ULP off.
+**The same store on Vulkan (S27-R019), then batched admissions and the fused FFN (S27-R020).** Real file, 6,000 MiB against off,
+same reply hashes on every build:
+
+| Vulkan build | Shallow decode | Prompt, 2,624 / 7,024 | Decode after them |
+|---|---|---|---|
+| Store off | 23.6 | 61.6 / 57.7 | 20.9 / 19.5 |
+| Store, one copy submission per half-expert | 28.5 | 71.3 / 68.9 | 20.5 / 19.9 |
+| Store, a launch's newcomers in one submission | 29.6 | 77-78 / 72.4 | 21.1-22.2 / 20.5-20.9 |
+| Store and fused FFN | not rerun (24 with the store off) | 84-85 / 79-80 | 21.9-22.3 / 22.2 |
+
+Two bit differences showed up only on the real file, both in the quantisation after the activation: the driver's division, then an
+`fma` residual, each one ULP off.
+
+**Parameters swept and left as they were** (real file, mostly one run per arm; differences of 1-2 tok/s are within the run-to-run
+spread of this machine):
+
+| Sweep | Result |
+|---|---|
+| Cache 2,000 / 4,000 / 6,000 / 8,000 MiB, prompt of 7,024 | HIP 66.9 / 73.0 / ~75 / 73.5 tok/s, Vulkan 65.2 / 71.7 / 72.4 / 71.3: flat from 4,000 up (HIP caps 8,000 at 6,071) |
+| Threads 8 / 12 / 16 / 24, prompt of 7,024 | 12 best on both (HIP 69.4 / 74.7 / 72.1 / 70.0, Vulkan 66.6 / 72.9 / 68.1 / 67.8); the default matches it |
+| Admission margin 0 / 2 / 6 (HIP, 4,000 MiB, one run) | no consistent difference; 2 kept |
+| Chunk 32 against 64, two runs each backend | no difference; 32 kept |
+| The Vulkan store on the device's second queue | no difference; not kept |
+
+**Register spills and scratch.** None on this model's path: the 19 Vulkan pipelines of the offload and store tests report zero
+(`RADV_DEBUG=shaderstats`), and of the 169 HIP kernels in `kernels.hip` the three that spill (`k_gdn_delta_chunk`,
+`k_attn_wmma2_part`, `k_route_ds2`) belong to other paths (`ai-docs/research/qwen4-profile.md`).
+
+**Open costs at depth** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
+the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
+13 ms. Moving attention and KV to the card, or the routed chain's remaining parts (ADR 0058 N1-N7), is not built.
 
 ## Expected result (an estimate, to be replaced by measurement)
 

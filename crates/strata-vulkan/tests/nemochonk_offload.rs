@@ -55,6 +55,8 @@ fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
         assert!(off.calls() > 100, "{} device products", off.calls());
         assert_eq!(off.failed_calls(), 0);
         assert!(off.groups_run() > 0, "no grouped submission");
+        // covers S27-R020: the FFNs ran as one submission each (every driver with double precision in shaders)
+        assert!(off.ffns_run() > 0, "no fused FFN");
         for (p, (a, b)) in want.iter().zip(&got).enumerate() {
             assert!(a == b, "position {p} differs");
         }

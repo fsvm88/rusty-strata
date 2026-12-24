@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload};
+use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload, Stored};
 use strata_engine::prof::{self, Phase};
 use strata_engine::quant::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
@@ -36,6 +36,10 @@ struct Held {
 /// The per-product buffers. Field order: every buffer goes before the device.
 struct Device {
     pipeline: Pipeline,
+    /// The activation and quantisation between the two matrices of an FFN; `None` without double precision in shaders.
+    act: Option<Pipeline>,
+    /// Command buffers of the FFNs seen, by their matrices' indices, activation count and the activation's two constants.
+    ffns: HashMap<(usize, usize, usize, u32, u32), Recorder>,
     held: Vec<Held>,
     x_host: HostBuffer,
     x_dev: Buffer,
@@ -68,6 +72,7 @@ pub struct VkOffload {
     experts: Option<Mutex<Store>>,
     expert_products: AtomicU64,
     experts_held: AtomicU64,
+    ffns_run: AtomicU64,
 }
 
 /// The stored blocks of a matrix as the shader reads them.
@@ -128,6 +133,13 @@ impl VkOffload {
         let vk = Vulkan::new()?;
         let name = vk.name();
         let pipeline = vk.pipeline(code, 4, 8, None)?;
+        let act = if vk.float64() {
+            let code = shader("expert_act_q8")
+                .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+            Some(vk.pipeline(code, 3, 12, None)?)
+        } else {
+            None
+        };
         let mut max_cols = 32;
         let mut held = Vec::with_capacity(found.len());
         for (tensor, rows, cols, data) in found {
@@ -164,6 +176,8 @@ impl VkOffload {
             y_dev: vk.buffer(y_bytes)?,
             y_host: vk.host_readback_mapped(y_bytes)?,
             pipeline,
+            act,
+            ffns: HashMap::new(),
             held,
             groups: HashMap::new(),
             y_bytes,
@@ -185,6 +199,7 @@ impl VkOffload {
             experts: None,
             expert_products: AtomicU64::new(0),
             experts_held: AtomicU64::new(0),
+            ffns_run: AtomicU64::new(0),
         })
     }
 
@@ -233,6 +248,12 @@ impl VkOffload {
     #[must_use]
     pub fn calls(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
+    }
+
+    /// FFNs that ran as one submission.
+    #[must_use]
+    pub fn ffns_run(&self) -> u64 {
+        self.ffns_run.load(Ordering::Relaxed)
     }
 
     /// Submissions that carried a group of products.
@@ -306,6 +327,105 @@ impl Device {
         vk.barrier(&mut rec);
         vk.finish(&rec)?;
         Ok(rec)
+    }
+
+    /// The command buffer of `down * f(up * x)` over `n` activations: `up` into the output buffer, the activation and
+    /// quantisation back into the input buffers, `down` into the output buffer again.
+    fn record_ffn(
+        &self,
+        act: &Pipeline,
+        (up, down, n): (usize, usize, usize),
+        (inv, clamp): (f32, f32),
+    ) -> Result<Recorder, VkError> {
+        let vk = &self.vk;
+        let (u, d) = (&self.held[up], &self.held[down]);
+        let count = |v: usize| u32::try_from(v).map_err(|e| VkError(e.to_string()));
+        let x_bytes = (n * u.cols) as u64;
+        let d_bytes = (n * u.cols / 32 * 4) as u64;
+        let h_bytes = (n * u.rows * 4) as u64;
+        let y_bytes = (n * d.rows * 4) as u64;
+        let mut rec = vk.record()?;
+        vk.copy_range(
+            &mut rec,
+            Bind::range(self.x_host.buffer(), 0, x_bytes),
+            Bind::all(&self.x_dev),
+            x_bytes,
+        );
+        vk.copy_range(
+            &mut rec,
+            Bind::range(self.x_host.buffer(), x_bytes, d_bytes),
+            Bind::all(&self.d_dev),
+            d_bytes,
+        );
+        vk.barrier(&mut rec);
+        let product = |rec: &mut Recorder, h: &Held, bytes: u64| {
+            let mut push = [0u8; 8];
+            push[..4].copy_from_slice(&count(h.rows)?.to_le_bytes());
+            push[4..].copy_from_slice(&count(h.cols / 32)?.to_le_bytes());
+            vk.dispatch(
+                rec,
+                &self.pipeline,
+                &[
+                    Bind::all(&h.weights),
+                    Bind::all(&self.x_dev),
+                    Bind::all(&self.d_dev),
+                    Bind::range(&self.y_dev, 0, bytes),
+                ],
+                &push,
+                [count(h.rows.div_ceil(LOCAL))?, count(n)?, 1],
+            )
+        };
+        product(&mut rec, u, h_bytes)?;
+        vk.barrier(&mut rec);
+        let blocks = n * u.rows / 32;
+        let mut push = [0u8; 12];
+        push[..4].copy_from_slice(&count(blocks)?.to_le_bytes());
+        push[4..8].copy_from_slice(&inv.to_le_bytes());
+        push[8..].copy_from_slice(&clamp.to_le_bytes());
+        vk.dispatch(
+            &mut rec,
+            act,
+            &[
+                Bind::range(&self.y_dev, 0, h_bytes),
+                Bind::all(&self.x_dev),
+                Bind::all(&self.d_dev),
+            ],
+            &push,
+            [count(blocks.div_ceil(LOCAL))?, 1, 1],
+        )?;
+        vk.barrier(&mut rec);
+        product(&mut rec, d, y_bytes)?;
+        vk.barrier(&mut rec);
+        vk.copy_range(
+            &mut rec,
+            Bind::range(&self.y_dev, 0, y_bytes),
+            Bind::range(self.y_host.buffer(), 0, y_bytes),
+            y_bytes,
+        );
+        vk.barrier(&mut rec);
+        vk.finish(&rec)?;
+        Ok(rec)
+    }
+
+    /// As [`Self::run`] for an FFN; the command buffer is recorded at the first use.
+    fn run_ffn(
+        &mut self,
+        key: (usize, usize, usize, u32, u32),
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), VkError> {
+        self.set_input(x)?;
+        if !self.ffns.contains_key(&key) {
+            let Some(act) = self.act.as_ref() else {
+                return Err(VkError("no double precision in shaders".into()));
+            };
+            let (up, down, n, inv, clamp) = key;
+            let constants = (f32::from_bits(inv), f32::from_bits(clamp));
+            let rec = self.record_ffn(act, (up, down, n), constants)?;
+            self.ffns.insert(key, rec);
+        }
+        self.vk.submit(&self.ffns[&key])?;
+        self.read_output(0, out)
     }
 
     /// Where each matrix of a group writes, and the bytes they span (offsets are multiples of 256, which every device accepts).
@@ -436,6 +556,58 @@ impl MatvecOffload for VkOffload {
                 if self.failed.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(target: "strata::device",
                         "a device matvec failed ({e}); the CPU engine computes that product instead");
+                }
+                false
+            }
+        }
+    }
+
+    fn ffn(
+        &self,
+        up: Stored<'_>,
+        down: Stored<'_>,
+        x: &[f32],
+        inv: f32,
+        clamp: f32,
+        out: &mut [f32],
+    ) -> bool {
+        let n = x.len() / up.cols.max(1);
+        if n == 0
+            || n > BATCH_MAX
+            || n * up.cols != x.len()
+            || up.rows != down.cols
+            || up.rows % 32 != 0
+            || out.len() != n * down.rows
+            || up.ty != GgmlType::Q8_0
+            || down.ty != GgmlType::Q8_0
+        {
+            return false;
+        }
+        let mut device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Some(u), Some(d)) = (
+            device.find(up.data, up.rows, up.cols),
+            device.find(down.data, down.rows, down.cols),
+        ) else {
+            return false;
+        };
+        // the hidden quants go through the input buffers, which hold a batch of the widest input
+        let widest = device.held.iter().map(|h| h.cols).max().unwrap_or(0);
+        if device.act.is_none() || down.cols > widest || (n * up.rows * 4) as u64 > device.y_bytes {
+            return false;
+        }
+        let span = prof::span(Phase::Device);
+        let r = device.run_ffn((u, d, n, inv.to_bits(), clamp.to_bits()), x, out);
+        drop(span);
+        match r {
+            Ok(()) => {
+                self.calls.fetch_add(2, Ordering::Relaxed);
+                self.ffns_run.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                if self.failed.fetch_add(2, Ordering::Relaxed) == 0 {
+                    tracing::warn!(target: "strata::device",
+                        "a device FFN failed ({e}); the CPU engine computes it instead");
                 }
                 false
             }
