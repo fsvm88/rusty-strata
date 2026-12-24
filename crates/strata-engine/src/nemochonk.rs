@@ -959,109 +959,147 @@ impl<'a> NemoChonk<'a> {
             ],
             cur,
         );
-        // the indexer's queries, taken together once any token of this run sees more than `top_k` cells
+        // the cells each token of this run sees: the ones before it and its own
+        let first = c.k.len() / hd + 1;
+        // the indexer's queries and head weights, taken together once any token of this run sees more than `top_k` cells
         let (ih, id) = (hp.idx_heads, hp.idx_dim);
-        let mut iq = Vec::new();
-        if c.k.len() / hd + n > hp.idx_top_k {
+        let (mut iq, mut iw) = (Vec::new(), Vec::new());
+        if first + n - 1 > hp.idx_top_k {
             let mut qn = vec![0f32; cur.len()];
             for (x, o) in cur.chunks(hp.n_embd).zip(qn.chunks_mut(hp.n_embd)) {
                 layer_norm(x, &m.idx.q_norm, &m.idx.q_norm_b, hp.ln_eps, o);
             }
             iq = vec![0f32; n * ih * id];
             Matrix::matvec_batch(&mut [(&m.idx.q_b, &mut iq)], &qn);
+            iw = vec![0f32; n * ih];
+            Matrix::matvec_batch(&mut [(&m.idx.proj, &mut iw)], cur);
+            let ws = 1.0 / ((id * ih) as f32).sqrt();
+            iw.iter_mut().for_each(|v| *v *= ws);
         }
-        let mut att = vec![0f32; n * nh * hd];
-        for (t, (x, att)) in cur
-            .chunks(hp.n_embd)
-            .zip(att.chunks_mut(nh * hd))
-            .enumerate()
-        {
-            self.attn_step(
-                m,
-                c,
-                x,
-                &q[t * nh * hd..(t + 1) * nh * hd],
-                &kv_[t * hd..(t + 1) * hd],
-                &vv[t * hd..(t + 1) * hd],
+        // every key, value and indexer key of the run joins the cache; a token then reads its own prefix of it
+        c.index.dim = id;
+        c.index.ratio = RAW_ONLY_RATIO;
+        for t in 0..n {
+            let mut ik = vec![0f32; id];
+            layer_norm(
                 &ik_raw[t * id..(t + 1) * id],
-                iq.get(t * ih * id..(t + 1) * ih * id).unwrap_or(&[]),
-                att,
+                &m.idx.k_norm,
+                &m.idx.k_norm_b,
+                hp.ln_eps,
+                &mut ik,
             );
+            c.index.raw.extend_from_slice(&ik);
+            c.k.push(&kv_[t * hd..(t + 1) * hd], hd);
+            c.v.push(&vv[t * hd..(t + 1) * hd], hd);
         }
+        // an `F32` cache is read where it is; other formats are dequantised into a copy
+        let (kbuf, vbuf) = (c.k.as_f32(), c.v.as_f32());
+        let raw = &c.index.raw;
+        let mut att = vec![0f32; n * nh * hd];
+        let read = |(t, att): (usize, &mut [f32]), pool: Option<&rayon::ThreadPool>| {
+            let cells = first + t;
+            let query = |v: &[f32], each: usize| -> std::ops::Range<usize> {
+                if v.is_empty() {
+                    0..0
+                } else {
+                    t * each..(t + 1) * each
+                }
+            };
+            let chosen = self.attn_cells(
+                raw,
+                cells,
+                &iq[query(&iq, ih * id)],
+                &iw[query(&iw, ih)],
+                pool,
+            );
+            self.attn_heads(
+                &q[t * nh * hd..(t + 1) * nh * hd],
+                &kbuf,
+                &vbuf,
+                &chosen,
+                att,
+                pool,
+            );
+        };
+        let side = crate::threads::side_pool();
+        match side {
+            // several tokens: they share nothing but what they read, so each runs on its own
+            Some(pool) if n > 1 => pool.install(|| {
+                att.par_chunks_mut(nh * hd)
+                    .enumerate()
+                    .for_each(|token| read(token, None));
+            }),
+            // one token: its own cells and heads are handed out instead
+            _ => att
+                .chunks_mut(nh * hd)
+                .enumerate()
+                .for_each(|token| read(token, side)),
+        }
+        drop((kbuf, vbuf));
         let mut res = vec![0f32; n * hp.n_embd];
         Matrix::matvec_batch(&mut [(&m.o, &mut res)], &att);
         res
     }
 
-    /// One token of attention: its key, value and indexer key join the cache, then the heads read the chosen cells into `att`.
-    #[allow(clippy::too_many_arguments)]
-    fn attn_step(
+    /// The cells a token reads, out of the first `cells`: all of them, or the best `top_k` by the lightning indexer (`iq`
+    /// its queries, `w` its head weights) once the context is longer.
+    fn attn_cells(
         &self,
-        m: &Mqa<'_>,
-        c: &mut KvCache,
-        x: &[f32],
-        q: &[f32],
-        kv_: &[f32],
-        vv: &[f32],
-        ik_raw: &[f32],
+        raw: &[f32],
+        cells: usize,
         iq: &[f32],
-        att: &mut [f32],
-    ) {
+        w: &[f32],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Vec<usize> {
         let hp = &self.hp;
-        let (nh, hd) = (hp.n_head, hp.head_dim);
-        // the indexer key of this token joins the cache first
-        let mut ik = vec![0f32; hp.idx_dim];
-        layer_norm(ik_raw, &m.idx.k_norm, &m.idx.k_norm_b, hp.ln_eps, &mut ik);
-        c.index.dim = hp.idx_dim;
-        c.index.ratio = RAW_ONLY_RATIO;
-        c.index.raw.extend_from_slice(&ik);
-        c.k.push(kv_, hd);
-        c.v.push(vv, hd);
-        let n = c.k.len() / hd;
-        // an `F32` cache is read where it is; other formats are dequantised into a copy
-        let (kbuf, vbuf) = (c.k.as_f32(), c.v.as_f32());
-        // all cells, or the best `top_k` by the lightning indexer once the context is longer
-        let chosen: Vec<usize> = if n > hp.idx_top_k {
-            let (ih, id) = (hp.idx_heads, hp.idx_dim);
-            let mut w = vec![0f32; ih];
-            m.idx.proj.matvec(x, &mut w);
-            let ws = 1.0 / ((id * ih) as f32).sqrt();
-            w.iter_mut().for_each(|v| *v *= ws);
-            let raw = &c.index.raw;
-            let score = |p: usize| {
-                let key = &raw[p * id..(p + 1) * id];
-                let mut sum = 0f32;
-                for (hh, qh) in iq.chunks(id).enumerate() {
-                    sum += dot(qh, key).max(0.0) * w[hh];
-                }
-                sum
-            };
-            // one score per cell, independent of the others; past this many cells they are worth handing out
-            let scores: Vec<f32> = match crate::threads::side_pool() {
-                Some(pool) if n > hp.idx_top_k => pool.install(|| {
-                    (0..n)
-                        .into_par_iter()
-                        .with_min_len(512)
-                        .map(score)
-                        .collect()
-                }),
-                _ => (0..n).map(score).collect(),
-            };
-            // only the set matters (it is put back in position order), so a selection replaces a full sort; the order of
-            // comparison is `top_k`'s, so the set is the same
-            let mut sel: Vec<usize> = (0..n).collect();
-            sel.select_nth_unstable_by(hp.idx_top_k - 1, |&a, &b| {
-                scores[b]
-                    .partial_cmp(&scores[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.cmp(&b))
-            });
-            sel.truncate(hp.idx_top_k);
-            sel.sort_unstable();
-            sel
-        } else {
-            (0..n).collect()
+        if cells <= hp.idx_top_k {
+            return (0..cells).collect();
+        }
+        let id = hp.idx_dim;
+        let score = |p: usize| {
+            let key = &raw[p * id..(p + 1) * id];
+            let mut sum = 0f32;
+            for (hh, qh) in iq.chunks(id).enumerate() {
+                sum += dot(qh, key).max(0.0) * w[hh];
+            }
+            sum
         };
+        // one score per cell, independent of the others
+        let scores: Vec<f32> = match pool {
+            Some(pool) => pool.install(|| {
+                (0..cells)
+                    .into_par_iter()
+                    .with_min_len(512)
+                    .map(score)
+                    .collect()
+            }),
+            None => (0..cells).map(score).collect(),
+        };
+        // only the set matters (it is put back in position order), so a selection replaces a full sort; the order of
+        // comparison is `top_k`'s, so the set is the same
+        let mut sel: Vec<usize> = (0..cells).collect();
+        sel.select_nth_unstable_by(hp.idx_top_k - 1, |&a, &b| {
+            scores[b]
+                .partial_cmp(&scores[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+        sel.truncate(hp.idx_top_k);
+        sel.sort_unstable();
+        sel
+    }
+
+    /// One token's heads over the chosen cells, into `att`.
+    fn attn_heads(
+        &self,
+        q: &[f32],
+        kbuf: &[f32],
+        vbuf: &[f32],
+        chosen: &[usize],
+        att: &mut [f32],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        let (nh, hd) = (self.hp.n_head, self.hp.head_dim);
         let scale = 1.0 / (hd as f32).sqrt();
         // the heads share K and V and nothing else. A task takes several heads and walks the cells once for all of them, so
         // each K and V row comes from the far caches once instead of once per head; every head sees the cells in order.
@@ -1086,7 +1124,7 @@ impl<'a> NemoChonk<'a> {
             }
         };
         // worth handing out only when there is real work; the global pool is busy with this block's experts
-        match crate::threads::side_pool() {
+        match pool {
             Some(pool) if chosen.len() * nh >= PARALLEL_CELLS => {
                 pool.install(|| {
                     att.par_chunks_mut(HEADS_PER_TASK * hd)
