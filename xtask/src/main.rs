@@ -6,14 +6,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod routecurve;
+
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("spec-coverage") => spec_coverage(),
         Some("hip-layout") => hip_layout(),
         Some("trace-counts") => trace_counts(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("route-curve") => route_curve(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             eprintln!(
-                "usage: xtask spec-coverage|hip-layout|trace-counts <trace dir or files...> <out.counts>"
+                "usage: xtask spec-coverage|hip-layout|trace-counts <trace dir or files...> <out.counts>|route-curve <trace dir or files...> [--sizes N,N] [--every N] [--decay F] [--expert-mib F]"
             );
             ExitCode::from(2)
         }
@@ -158,6 +161,73 @@ fn spec_coverage() -> ExitCode {
             eprintln!("error: test covers unknown requirement {u}");
         }
         ExitCode::FAILURE
+    }
+}
+
+/// `route-curve` (S27-R004): the hit rate of an N-expert cache over router traces, for four placements.
+fn route_curve(args: &[String]) -> ExitCode {
+    let mut inputs = Vec::new();
+    let mut sizes: Vec<usize> = vec![500, 1000, 1500, 2000, 2500, 3000, 4000, 6000, 8000];
+    let (mut every, mut decay, mut expert_mib) = (32usize, 0.5f64, 3_342_336.0 / 1_048_576.0);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |what: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("route-curve: {what} needs a value"))
+        };
+        let r: Result<(), String> = match a.as_str() {
+            "--sizes" => val("--sizes").and_then(|v| {
+                sizes = v
+                    .split(',')
+                    .map(|x| {
+                        x.trim()
+                            .parse::<usize>()
+                            .map_err(|e| format!("--sizes: {e}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(())
+            }),
+            "--every" => val("--every").and_then(|v| {
+                every = v.parse().map_err(|e| format!("--every: {e}"))?;
+                Ok(())
+            }),
+            "--decay" => val("--decay").and_then(|v| {
+                decay = v.parse().map_err(|e| format!("--decay: {e}"))?;
+                Ok(())
+            }),
+            "--expert-mib" => val("--expert-mib").and_then(|v| {
+                expert_mib = v.parse().map_err(|e| format!("--expert-mib: {e}"))?;
+                Ok(())
+            }),
+            other => {
+                inputs.push(other.to_owned());
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    }
+    if inputs.is_empty() || sizes.is_empty() {
+        eprintln!(
+            "usage: xtask route-curve <trace dir or files...> [--sizes N,N] [--every N] [--decay F] [--expert-mib F]"
+        );
+        return ExitCode::from(2);
+    }
+    match routecurve::expand(&inputs).and_then(|f| routecurve::load(&f)) {
+        Ok(c) => {
+            print!(
+                "{}",
+                routecurve::report(&c, &sizes, every, decay, expert_mib)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("route-curve: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

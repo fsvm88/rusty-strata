@@ -1,6 +1,7 @@
 # ADR 0058: `nemochonk` (Mistral 5 Nano) on the HIP engine: dense parts on the device, routed experts behind a governed cache
 
-Status: **proposed** (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
+Status: **accepted, nothing built** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
+while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
 governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Nothing in this ADR is built. Every throughput
 figure is an **estimate** derived from tensor sizes and earlier measurements (marked as such); the only measured numbers are the CPU
 engine's (S26) and the Qwen4 results cited from their own ADRs. The new-subsystem question (a device engine for a new arch) is the user's
@@ -26,9 +27,11 @@ call and was made in the quote above; the per-step go-aheads still follow the pr
   **shortcut read taken from the streams before the mixer updates them**. Only the shared expert reads the post-mixer activation. So the routed
   chain of block `L` does not depend on block `L`'s GDP/attention mixer: its expert ids are known as soon as block `L-1` has written the
   streams, and it can run beside the mixer instead of after it.
-- Hardware and constraints that stay as they are: RX 9070 XT (gfx1201), 13.5 GB cap for model + KV (memory note, since 2026-12-04), 62 GiB
-  host RAM (about 54 GiB available), one real-model GPU test at a time, `strata.service` (Qwen4-35B-A3B) cannot stay hot next to a 45 GiB
-  expert set and must be unloaded with `scripts/unload.sh`, never stopped, never `pkill`ed by name.
+- Hardware and constraints: RX 9070 XT (gfx1201, 16 GB), 62 GiB host RAM (about 54 GiB available), one real-model GPU test at a time.
+  **The 13.5 GB cap of the Qwen4 work does not apply to this engine** (user, 2026-12-24): the VRAM governor (D5) keeps 768 MiB free for
+  everyone else and uses the rest. `strata.service` (Qwen4-35B-A3B) cannot stay hot next to a 45 GiB expert set; the user allows it to be
+  disabled while this is developed (the standing rule against stopping or `pkill`ing it by name is lifted for that, and for that only; a
+  PID-targeted kill of test servers stays the rule).
 - **Float-order sensitivity is the new risk.** The real file moves its logits by up to 1.4 under a 1e-6 relative nudge of the embedding and
   flips top-1 at 2 of 62 positions (S26). A device path that is only "within tolerance" of the CPU engine would be indistinguishable from
   that noise, so *a bug could not be seen*. Qwen4's lesson (ADR 0043 "Exactness": a 0.68% libm difference in one gate changed the greedy
@@ -45,9 +48,11 @@ Each item below names the Qwen4 mechanism it reuses and what changes for this ar
 (ADR 0035's recurrent engines are the pattern; ADR 0019's layer split, where the CPU takes "the rest", is *not* used: there is no rest).
 The embedding table (0.8 GiB, one row per token) stays on the host. Only the routed experts are placed per expert (D2). Sizing, an estimate
 from the file: non-expert weights on the device about 4.3 GiB (head included, embedding excluded), KV about 10 KiB/token at f16 (0.64 GiB at
-64k, less at int8/q4_0/k8v4 as for Qwen4), GDP state about 24 MiB, chunk buffers and indexer scratch unknown (Qwen4's were 1.67 GB). That
-leaves roughly **5-6 GiB of the 12.6 GiB cap for the expert cache: about 1,600-1,900 of the 14,336 experts, 11-13% by count** (estimate; the
-governor sets the real number at load, D5).
+64k, less at int8/q4_0/k8v4 as for Qwen4), GDP state about 24 MiB, chunk buffers and indexer scratch unknown (Qwen4's were 1.67 GB). With
+no cap, the governor sizes the cache to what the card has free after the 768 MiB reserve and the desktop's own use (Qwen4's measured desktop
+use: mean 1.7 GB, p95 3.1 GB): on the 16 GB card that is roughly **7-9 GiB for the expert cache, about 2,300-2,900 of the 14,336 experts,
+16-20% by count** (estimate; the governor sets the real number at load, D5, and it moves with the desktop). The earlier figure for a 13.5 GB
+cap was 5-6 GiB, 11-13%.
 
 **D2. Per-expert placement and the pointer table (reuses ADR 0021 D1-D5, D7, D8 unchanged).** Each routed matrix (`up`, `down`; two, not three)
 of a block gets a device pointer table `ptrs[512]`; a slot in a device segment or the expert's host home. Segments, the 256-byte slot stride,
@@ -76,7 +81,7 @@ actually hide behind the mixer is **unmeasured**; D11 step N4 measures it before
 over PCIe by the GPU: the activations are 768 floats while an expert is 3.19 MiB, and host DRAM (about 50 GB/s) beats PCIe zero-copy; a
 zero-copy read is kept as a second path the planner may use when the CPU pool is the busier side, as in ADR 0021's stage 1.
 
-**D5. The VRAM governor (reuses ADR 0056 G1-G4 as built; the one-line summary is theirs).** `device.vram_reserve_mib` (default 1,024 MiB) is
+**D5. The VRAM governor (reuses ADR 0056 G1-G4 as built; the one-line summary is theirs).** `device.vram_reserve_mib` (**768 MiB for this engine**, the user's choice; the code default stays 1,024 for the other engines) is
 kept free for everyone else; the expert cache is sized at load to `free - reserve - (remaining load-time allocations)`, with
 `expert_cache_mib` as an optional ceiling and `device.vram_governor = false` as the opt-out. Load counts the KV of its context and the chunk
 buffers before the cache is filled (S19-R160); no device allocation happens after load without a declared size (the test that fails on an
@@ -135,8 +140,8 @@ engine stays as the fallback and as the oracle.
 - **N0 Spec and measurement harness.** Write `S27-nemochonk-hip.md` (numbered requirements for D1-D10 and the honesty list). Build the **routing
   trace** for this model on the CPU engine (the ADR 0044 router trace pattern) and run it over the freshbench/freshbench2 outputs and a few
   chat transcripts: the per-block routing histogram and the **hit-rate-versus-cache-size curve** (a pure computation over the trace for the
-  count-LFU placement, with and without the adaptive swaps). **Gate:** if the curve at 1,600-1,900 resident experts is near the uniform
-  baseline (a hit rate close to 11-13%), decode still gains from D1 (the dense bytes) but the ADR's expert-cache machinery (D2, D6, the learned
+  count-LFU placement, with and without the adaptive swaps). **Gate:** if the curve at 2,300-2,900 resident experts is near the uniform
+  baseline (a hit rate close to 16-20%), decode still gains from D1 (the dense bytes) but the ADR's expert-cache machinery (D2, D6, the learned
   profile) is expected to buy little, and its steps drop to "built only if the curve says so". If the curve is skewed (as Qwen4's was), they
   stay. This is the single cheapest experiment and it comes first because it decides how much of the Qwen4 machinery is worth porting.
 - **N1 Exact device kernels, unit-tested against `strata-reference`:** `MXFP4` expert matvec (`up`, `down`, with the squared-ReLU clamp),
@@ -157,9 +162,9 @@ engine stays as the fallback and as the oracle.
 ## Expected result (an estimate, to be replaced by measurement)
 
 Bandwidth model, nothing measured on the device: per token about 4.3 GiB of dense weights read from VRAM (the card's bandwidth is an order of
-magnitude above host DRAM; a conservative 400 GB/s effective gives about 12 ms) plus the miss work. At a 12% cache hit rate (the uniform
-case) a token has about 0.82 GB of expert bytes on the CPU pool, about 16 ms at 50 GB/s, and the two overlap only partly. Taking the sum
-(no overlap) as the pessimistic end, about 28 ms or **35 tok/s**; with the D4 overlap and a skewed profile the same arithmetic gives 50 or
+magnitude above host DRAM; a conservative 400 GB/s effective gives about 12 ms) plus the miss work. At a 16-20% cache hit rate (the uniform
+case, for an 8 GiB cache) a token has about 0.76 GB of expert bytes on the CPU pool, about 15 ms at 50 GB/s, and the two overlap only partly. Taking the sum
+(no overlap) as the pessimistic end, about 27 ms or **37 tok/s**; with the D4 overlap and a skewed profile the same arithmetic gives 50 or
 more; the ADR 0057 estimate was about 53 tok/s before cache hits. Against 7 tok/s on the CPU, that is a **factor of about 5 even at uniform
 routing** because the dense part dominates, which is why N2 (no expert cache at all) is the first real-file measurement. These are paper
 numbers: launch overheads (Qwen4's token was 2,500+ launches and 16% launch gaps at 56 ms), the 28-per-token read-back stalls, a new GDP
@@ -196,7 +201,17 @@ on the device, so a first device version of this engine should be expected to la
   engine proving impossible to alternate without a reload cost the user won't accept.
 - A HIP-visible driver or ROCm change on gfx1201 that moves the Qwen4 numbers this ADR leans on.
 
-## Open questions for the user
+## Decisions on the open questions (user, 2026-12-24)
+
+1. **Target file: Q4_K_XL first, Q2_K_XL after** on the finished engine.
+2. **`strata.service` may be disabled while this work runs.** It is not stopped until a step needs its RAM or card; when it is, that is
+   recorded in the session state, and it is brought back at the end.
+3. **No VRAM cap; the Qwen4 governor, reserve 768 MiB.** Real-file runs are labelled with the reserve, not a cap; results are not
+   comparable with the 12/13.5/14 GB-cap runs. The compositor-out-of-memory history (memory note, 2026-11-17 and 2026-11-29) is why the
+   governor's in-request guard and the harness watchdog still apply to every real run.
+4. **N0 first.**
+
+The original questions, kept for the record:
 
 1. **Target file for the device path:** Q4_K_XL only (the checked file), or Q2_K_XL in parallel (38 GB, fits the host soft limit, lower
    quality)? Recommendation: Q4 through N3, then Q2 on the finished engine, since the repo's docs list kernels for its IQ types (not verified against that file; ADR 0057 flags it).

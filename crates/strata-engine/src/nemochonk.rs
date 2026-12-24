@@ -10,6 +10,9 @@
     reason = "block kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
 )]
 
+use std::path::Path;
+use std::sync::Mutex;
+
 use rayon::prelude::*;
 use strata_gguf::{GgufSet, Value};
 
@@ -25,6 +28,7 @@ use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
 use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
+use crate::routetrace::TraceWriter;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "nemochonk";
@@ -236,6 +240,8 @@ pub struct NemoChonk<'a> {
     output: Matrix<'a>,
     blocks: Vec<Block<'a>>,
     rope_scaling: RopeScaling,
+    /// The router trace (`STRATA_ROUTE_TRACE`, S27-R001); `None` unless enabled.
+    trace: Mutex<Option<TraceWriter>>,
 }
 
 fn per_block(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, ModelError> {
@@ -489,7 +495,7 @@ impl<'a> NemoChonk<'a> {
                 ffn,
             });
         }
-        Ok(Self {
+        let model = Self {
             output_norm: f32_tensor(set, "output_norm.weight", e)?,
             hc_head_read: f32_tensor(set, "hc_head_read.weight", s)?,
             hp,
@@ -497,7 +503,63 @@ impl<'a> NemoChonk<'a> {
             output,
             blocks,
             rope_scaling: RopeScaling::default(),
-        })
+            trace: Mutex::new(None),
+        };
+        model.route_trace_from_env();
+        Ok(model)
+    }
+
+    /// Starts the router trace in `dir` (S27-R001, ADR 0044 format; `cap_bytes` bounds the bytes under `dir`). One file per call.
+    ///
+    /// # Errors
+    /// The writer's message for an unusable directory or a shape the format cannot hold.
+    pub fn enable_route_trace(&self, dir: &Path, cap_bytes: u64) -> Result<(), String> {
+        let w = TraceWriter::open(
+            dir,
+            self.hp.n_layer,
+            self.hp.n_expert_used,
+            self.hp.n_expert,
+            cap_bytes,
+        )?;
+        *self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(w);
+        Ok(())
+    }
+
+    /// Flushes the router trace to its file (a no-op without one).
+    pub fn flush_route_trace(&self) {
+        if let Some(w) = self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            w.flush();
+        }
+    }
+
+    /// `STRATA_ROUTE_TRACE=DIR` (cap `STRATA_ROUTE_TRACE_MAX_GIB`, default 200). A trace that cannot open is reported and the model
+    /// runs without one: a trace must never keep a model from loading.
+    fn route_trace_from_env(&self) {
+        let Some(dir) = std::env::var_os("STRATA_ROUTE_TRACE").filter(|d| !d.is_empty()) else {
+            return;
+        };
+        let gib = std::env::var("STRATA_ROUTE_TRACE_MAX_GIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(200);
+        if let Err(e) = self.enable_route_trace(Path::new(&dir), gib << 30) {
+            tracing::warn!(target: "strata::engine", "route trace disabled: {e}");
+        }
+    }
+
+    /// Does block `il` carry a routed-expert FFN?
+    #[must_use]
+    pub fn is_moe(&self, il: usize) -> bool {
+        matches!(self.blocks[il].ffn, Ffn::Moe(_))
     }
 
     /// The rope scaling the file carries: none (the model has no position encoding), kept for the shared trait.
@@ -748,7 +810,13 @@ impl<'a> NemoChonk<'a> {
         res
     }
 
-    fn moe_token(&self, m: &MoeFfn<'_>, x: &[f32], routed: &[f32]) -> Vec<f32> {
+    /// The block's FFN output and, for the router trace, the chosen expert ids and their final weights.
+    fn moe_token(
+        &self,
+        m: &MoeFfn<'_>,
+        x: &[f32],
+        routed: &[f32],
+    ) -> (Vec<f32>, Vec<i32>, Vec<f32>) {
         let hp = &self.hp;
         let mut logits = vec![0f32; hp.n_expert];
         m.router.matvec(routed, &mut logits);
@@ -797,11 +865,12 @@ impl<'a> NemoChonk<'a> {
         let mut up = vec![0f32; m.latent_up.rows];
         m.latent_up.matvec(&normed, &mut up);
         let shared = relu_ffn(&m.shared, x);
-        up.iter().zip(&shared).map(|(a, b)| a + b).collect()
+        let out = up.iter().zip(&shared).map(|(a, b)| a + b).collect();
+        (out, sel.iter().map(|&e| e as i32).collect(), weights)
     }
 
     /// One token through block `il` on the residual `streams` (`n_stream` rows of `n_embd`).
-    fn block_token(&self, il: usize, st: &mut LayerState, streams: &mut [f32]) {
+    fn block_token(&self, il: usize, pos: usize, st: &mut LayerState, streams: &mut [f32]) {
         let b = &self.blocks[il];
         let cur = self.read(streams, &b.hc_attn.read, &b.hc_attn.norm);
         // the MoE's shortcut read sees the streams before the mixer's update
@@ -819,7 +888,18 @@ impl<'a> NemoChonk<'a> {
             let x = self.read(streams, &hc.read, &hc.norm);
             let out = match ffn {
                 Ffn::Dense(f) => relu_ffn(f, &x),
-                Ffn::Moe(m) => self.moe_token(m, &x, shortcut.as_deref().unwrap_or(&x)),
+                Ffn::Moe(m) => {
+                    let (out, ids, wts) = self.moe_token(m, &x, shortcut.as_deref().unwrap_or(&x));
+                    if let Some(w) = self
+                        .trace
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                    {
+                        w.layer_rows(il, pos, &ids, &wts);
+                    }
+                    out
+                }
                 Ffn::None => return,
             };
             self.write(streams, hc, &out);
@@ -844,6 +924,14 @@ impl<'a> NemoChonk<'a> {
     /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
         let x = self.embed(token)?;
+        if let Some(w) = self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            w.begin_rows(st.pos as usize, &[token]);
+        }
         self.forward_embedding(st, x)
     }
 
@@ -863,7 +951,7 @@ impl<'a> NemoChonk<'a> {
             streams.extend_from_slice(&x);
         }
         for il in 0..self.hp.n_layer {
-            self.block_token(il, &mut st.layers[il], &mut streams);
+            self.block_token(il, st.pos as usize, &mut st.layers[il], &mut streams);
             ensure_finite(&streams, il, "block output")?;
         }
         let logits = self.head(&streams)?;
