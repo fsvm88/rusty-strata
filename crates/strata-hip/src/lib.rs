@@ -20,7 +20,6 @@ pub use cpu_pool::{PoolCounts, PoolStats};
 pub mod deepseek2;
 pub mod expert_place;
 mod expert_stage;
-mod expert_store;
 pub use expert_stage::StageCounts;
 mod gemm;
 pub mod gptoss;

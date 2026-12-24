@@ -1,0 +1,473 @@
+//! The routed experts `nemochonk` keeps on the card (S27-R019): MXFP4 weights in slots, chosen by
+//! [`strata_engine::residency`], computed by `expert_mxfp4` → `expert_act_q8` → `expert_mxfp4` with the CPU engine's bits.
+//! The store has its own Vulkan device and queue, so a submission of it can run while the CPU computes the other experts and
+//! beside the mixer's products.
+
+use std::collections::HashMap;
+
+use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts};
+use strata_engine::quant::quantize_q8_0;
+use strata_engine::residency::ExpertStore;
+use strata_gguf::{GgmlType, f16_to_f32};
+
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
+
+/// The most items (expert and token) of one launch.
+const ITEMS_MAX: usize = BATCH_MAX * 16;
+/// Invocations per workgroup of the three shaders.
+const LOCAL: usize = 64;
+/// Bytes of a stored MXFP4 block and of the form the shader reads.
+const BLOCK: usize = 17;
+const PACKED: usize = 20;
+/// The largest storage buffer every supported device binds.
+const BUFFER_MAX: u64 = (4 << 30) - 256;
+
+/// The store: its device and, from the first token on, its slots. Field order: buffers go before the device.
+pub(crate) struct Store {
+    slots: Option<Slots>,
+    mxfp4: Pipeline,
+    act: Pipeline,
+    budget: u64,
+    /// The device could not take the slots; do not ask again.
+    failed: bool,
+    vk: Vulkan,
+}
+
+// SAFETY: as for the offload's device: the handles are only reached through the `Mutex` around this struct.
+#[allow(unsafe_code)]
+unsafe impl Send for Store {}
+
+/// The shape every layer's stacks share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    lat: usize,
+    ffe: usize,
+    inv: u32,
+    clamp: u32,
+}
+
+struct Slots {
+    shape: Shape,
+    store: ExpertStore,
+    recorded: HashMap<usize, Recorder>,
+    host_in: HostBuffer,
+    y_host: HostBuffer,
+    up: Buffer,
+    down: Buffer,
+    xq: Buffer,
+    xd: Buffer,
+    items: Buffer,
+    h: Buffer,
+    hq: Buffer,
+    hd: Buffer,
+    y: Buffer,
+}
+
+/// The blocks of one expert as the shader reads them: the E8M0 scale as the float the CPU multiplies by, then the nibbles.
+fn repack(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / BLOCK * PACKED);
+    for block in data.as_chunks::<BLOCK>().0 {
+        let e = u32::from(block[0]);
+        let scale: u32 = match e {
+            0 | 1 => 0x0020_0000 << e,
+            // 255 is NaN: a corrupt scale contributes 0, as on the CPU
+            255 => 0,
+            _ => (e - 1) << 23,
+        };
+        out.extend_from_slice(&scale.to_le_bytes());
+        out.extend_from_slice(&block[1..]);
+    }
+    out
+}
+
+/// Bytes of the parts of the host input buffer: the quantised inputs, their scales, the items.
+fn input_bytes(lat: usize) -> (u64, u64, u64) {
+    (
+        (BATCH_MAX * lat) as u64,
+        (BATCH_MAX * lat / 32 * 4) as u64,
+        (ITEMS_MAX * 8) as u64,
+    )
+}
+
+fn words<const N: usize>(v: [u32; N]) -> Vec<u8> {
+    v.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn count(n: usize) -> Result<u32, VkError> {
+    u32::try_from(n).map_err(|e| VkError(e.to_string()))
+}
+
+impl Store {
+    pub(crate) fn new(budget: u64) -> Result<Self, VkError> {
+        let vk = Vulkan::new()?;
+        if !vk.float64() {
+            return Err(VkError(
+                "the expert store needs double precision in shaders".into(),
+            ));
+        }
+        let code = |name: &str| {
+            shader(name).ok_or_else(|| VkError("built without shaders (no glslc)".into()))
+        };
+        let mxfp4 = vk.pipeline(code("expert_mxfp4")?, 5, 16, None)?;
+        let act = vk.pipeline(code("expert_act_q8")?, 3, 12, None)?;
+        Ok(Self {
+            slots: None,
+            mxfp4,
+            act,
+            budget,
+            failed: false,
+            vk,
+        })
+    }
+
+    /// See [`strata_engine::offload::MatvecOffload::experts`]; the second value is the number of experts resident and of
+    /// items the device computed.
+    pub(crate) fn run(
+        &mut self,
+        job: &Experts<'_>,
+        rest: &mut dyn FnMut(&[bool]),
+    ) -> Option<(ExpertRuns, usize, usize)> {
+        let (up, down) = (&job.up, &job.down);
+        let (lat, ffe) = (up.cols, up.rows);
+        let whole = |s: &strata_engine::offload::Stack<'_>| {
+            s.ty == GgmlType::Mxfp4
+                && s.n > 0
+                && Some(s.data.len()) == (s.rows * s.cols / 32 * BLOCK).checked_mul(s.n)
+        };
+        if self.failed
+            || !(whole(up) && whole(down))
+            || (down.cols, down.rows) != (ffe, lat)
+            || !lat.is_multiple_of(32)
+            || !ffe.is_multiple_of(32)
+            || job.ids.len() > ITEMS_MAX
+            || job.ids.iter().any(|&e| e >= up.n.min(down.n))
+            || job.token.len() != job.ids.len()
+            || !job.x.len().is_multiple_of(lat)
+            || job.x.len() / lat > BATCH_MAX
+            || job.token.iter().any(|&t| t >= job.x.len() / lat)
+        {
+            return None;
+        }
+        let shape = Shape {
+            lat,
+            ffe,
+            inv: job.inv.to_bits(),
+            clamp: job.clamp.to_bits(),
+        };
+        if self.slots.is_none() {
+            match self.allocate(shape) {
+                Ok(s) => self.slots = Some(s),
+                Err(e) => {
+                    self.failed = true;
+                    tracing::warn!(target: "strata::device", "no expert store on the card ({e})");
+                    return None;
+                }
+            }
+        }
+        let slots = self.slots.as_mut()?;
+        if slots.shape != shape {
+            return None;
+        }
+        let per = lat / 32 * ffe * BLOCK;
+        let (vk, up_slots, down_slots) = (&self.vk, &slots.up, &slots.down);
+        let packed = (per / BLOCK * PACKED) as u64;
+        let admitted = slots.store.admit(job, |slot, e| {
+            let at = slot as u64 * packed;
+            vk.upload_at(up_slots, at, &repack(&job.up.data[e * per..(e + 1) * per]))?;
+            vk.upload_at(
+                down_slots,
+                at,
+                &repack(&job.down.data[e * per..(e + 1) * per]),
+            )
+        });
+        let admitted: strata_engine::residency::Admitted = match admitted {
+            Ok(a) => a,
+            Err::<_, VkError>(e) => {
+                tracing::warn!(target: "strata::device", "an expert upload failed ({e})");
+                return None;
+            }
+        };
+        let k = admitted.slots.len();
+        let pending = if k == 0 {
+            Ok(None)
+        } else {
+            self.launch(job, &admitted.slots, &admitted.held).map(Some)
+        };
+        rest(&admitted.held);
+        let out = pending.and_then(|p| {
+            let mut out = vec![0f32; job.ids.len() * lat];
+            if let Some(p) = p {
+                self.vk.wait(p)?;
+                let y_host = &self
+                    .slots
+                    .as_ref()
+                    .ok_or_else(|| VkError("no slots".into()))?
+                    .y_host;
+                let raw = y_host.read(0, k * lat * 4)?;
+                let into = out.chunks_mut(lat).zip(&admitted.held).filter(|(_, h)| **h);
+                for ((o, _), r) in into.zip(raw.chunks(lat * 4)) {
+                    for (v, b) in o.iter_mut().zip(r.as_chunks::<4>().0) {
+                        *v = f32::from_le_bytes(*b);
+                    }
+                }
+            }
+            Ok(out)
+        });
+        if let Err(e) = &out {
+            tracing::warn!(target: "strata::device", "the experts failed on the card ({e}); the CPU computes them");
+        }
+        let resident = self.slots.as_ref().map_or(0, |s| s.store.len());
+        Some(((admitted.held, out.ok()), resident, k))
+    }
+
+    fn allocate(&self, shape: Shape) -> Result<Slots, VkError> {
+        let Shape { lat, ffe, .. } = shape;
+        // `up` and `down` have the same number of blocks
+        let per = (lat / 32 * ffe * PACKED) as u64;
+        let n = (self.budget / (2 * per)).min(BUFFER_MAX / per);
+        if n == 0 {
+            return Err(VkError(format!(
+                "{} bytes do not hold one expert of {} bytes",
+                self.budget,
+                2 * per
+            )));
+        }
+        let vk = &self.vk;
+        let (x, d, items) = input_bytes(lat);
+        let out = (ITEMS_MAX * lat * 4) as u64;
+        let h_values = (ITEMS_MAX * ffe) as u64;
+        Ok(Slots {
+            shape,
+            store: ExpertStore::new(usize::try_from(n).map_err(|e| VkError(e.to_string()))?),
+            recorded: HashMap::new(),
+            host_in: vk.host_buffer_mapped(x + d + items)?,
+            y_host: vk.host_readback_mapped(out)?,
+            up: vk.buffer(n * per)?,
+            down: vk.buffer(n * per)?,
+            xq: vk.buffer(x)?,
+            xd: vk.buffer(d)?,
+            items: vk.buffer(items)?,
+            h: vk.buffer(h_values * 4)?,
+            hq: vk.buffer(h_values)?,
+            hd: vk.buffer(h_values / 32 * 4)?,
+            y: vk.buffer(out)?,
+        })
+    }
+
+    /// Writes the inputs and starts the launch for the held items; `slot_of` holds their slots in item order.
+    fn launch(
+        &mut self,
+        job: &Experts<'_>,
+        slot_of: &[usize],
+        held: &[bool],
+    ) -> Result<crate::Pending, VkError> {
+        let k = slot_of.len();
+        let Some(slots) = self.slots.as_mut() else {
+            return Err(VkError("no slots".into()));
+        };
+        let Shape { lat, .. } = slots.shape;
+        let (x_bytes, d_bytes, _) = input_bytes(lat);
+        let blocks = quantize_q8_0(job.x);
+        let qs: Vec<u8> = blocks
+            .iter()
+            .flat_map(|b| b.qs.iter().map(|&q| q.to_le_bytes()[0]))
+            .collect();
+        let ds: Vec<u8> = blocks
+            .iter()
+            .flat_map(|b| f16_to_f32(b.d).to_le_bytes())
+            .collect();
+        let tokens = job
+            .token
+            .iter()
+            .zip(held)
+            .filter_map(|(&t, &h)| h.then_some(t));
+        let mut items = Vec::with_capacity(k * 8);
+        for (&slot, token) in slot_of.iter().zip(tokens) {
+            items.extend(words([count(slot)?, count(token)?]));
+        }
+        let at = |v: u64| usize::try_from(v).map_err(|e| VkError(e.to_string()));
+        slots.host_in.write(0, &qs)?;
+        slots.host_in.write(at(x_bytes)?, &ds)?;
+        slots.host_in.write(at(x_bytes + d_bytes)?, &items)?;
+        if !slots.recorded.contains_key(&k) {
+            let rec = record(&self.vk, &self.mxfp4, &self.act, slots, k)?;
+            slots.recorded.insert(k, rec);
+        }
+        self.vk.start(&slots.recorded[&k])
+    }
+}
+
+/// The command buffer of a launch of `k` items.
+fn record(
+    vk: &Vulkan,
+    mxfp4: &Pipeline,
+    act: &Pipeline,
+    s: &Slots,
+    k: usize,
+) -> Result<Recorder, VkError> {
+    let Shape {
+        lat,
+        ffe,
+        inv,
+        clamp,
+    } = s.shape;
+    let (x_bytes, d_bytes, i_bytes) = input_bytes(lat);
+    let mut rec = vk.record()?;
+    let host = s.host_in.buffer();
+    vk.copy_range(
+        &mut rec,
+        Bind::range(host, 0, x_bytes),
+        Bind::all(&s.xq),
+        x_bytes,
+    );
+    vk.copy_range(
+        &mut rec,
+        Bind::range(host, x_bytes, d_bytes),
+        Bind::all(&s.xd),
+        d_bytes,
+    );
+    vk.copy_range(
+        &mut rec,
+        Bind::range(host, x_bytes + d_bytes, i_bytes),
+        Bind::all(&s.items),
+        i_bytes,
+    );
+    vk.barrier(&mut rec);
+    let groups = |n: usize| count(n.div_ceil(LOCAL));
+    let slot_words = |rows: usize, cols: usize| count(rows * cols / 32 * PACKED / 4);
+    let push = words([count(ffe)?, count(lat / 32)?, slot_words(ffe, lat)?, 1]);
+    vk.dispatch(
+        &mut rec,
+        mxfp4,
+        &[
+            Bind::all(&s.up),
+            Bind::all(&s.xq),
+            Bind::all(&s.xd),
+            Bind::all(&s.h),
+            Bind::all(&s.items),
+        ],
+        &push,
+        [groups(ffe)?, count(k)?, 1],
+    )?;
+    vk.barrier(&mut rec);
+    let n_blocks = k * ffe / 32;
+    vk.dispatch(
+        &mut rec,
+        act,
+        &[Bind::all(&s.h), Bind::all(&s.hq), Bind::all(&s.hd)],
+        &words([count(n_blocks)?, inv, clamp]),
+        [groups(n_blocks)?, 1, 1],
+    )?;
+    vk.barrier(&mut rec);
+    let push = words([count(lat)?, count(ffe / 32)?, slot_words(lat, ffe)?, 0]);
+    vk.dispatch(
+        &mut rec,
+        mxfp4,
+        &[
+            Bind::all(&s.down),
+            Bind::all(&s.hq),
+            Bind::all(&s.hd),
+            Bind::all(&s.y),
+            Bind::all(&s.items),
+        ],
+        &push,
+        [groups(lat)?, count(k)?, 1],
+    )?;
+    vk.barrier(&mut rec);
+    let bytes = (k * lat * 4) as u64;
+    vk.copy_range(
+        &mut rec,
+        Bind::range(&s.y, 0, bytes),
+        Bind::range(s.y_host.buffer(), 0, bytes),
+        bytes,
+    );
+    vk.barrier(&mut rec);
+    vk.finish(&rec)?;
+    Ok(rec)
+}
+
+/// The store's activation on its own, over the bit patterns in `values`, so that a test can compare it with the CPU's.
+///
+/// # Errors
+/// [`VkError`] without a device that has double precision, or when an API call fails.
+pub fn relu_sq_on_device(values: &[u32], inv: f32, clamp: f32) -> Result<Vec<u32>, VkError> {
+    let vk = Vulkan::new()?;
+    if !vk.float64() {
+        return Err(VkError("no double precision in shaders".into()));
+    }
+    let code = shader("relu_sq_exact")
+        .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+    let pipeline = vk.pipeline(code, 1, 12, None)?;
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = vk.buffer(bytes.len() as u64)?;
+    vk.upload(&buf, &bytes)?;
+    let mut rec = vk.record()?;
+    vk.dispatch(
+        &mut rec,
+        &pipeline,
+        &[Bind::all(&buf)],
+        &words([count(values.len())?, inv.to_bits(), clamp.to_bits()]),
+        [count(values.len().div_ceil(LOCAL))?, 1, 1],
+    )?;
+    vk.barrier(&mut rec);
+    vk.finish(&rec)?;
+    vk.submit(&rec)?;
+    vk.free_recorder(rec);
+    let out = vk.download(&buf, bytes.len() as u64)?;
+    Ok(out
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect())
+}
+
+/// The store's activation and `Q8_0` quantisation over `values` (whole 32-blocks): the four-to-a-word quants and each block's
+/// scale as bits, so that a test can compare them with the CPU's.
+///
+/// # Errors
+/// As [`relu_sq_on_device`].
+pub fn act_q8_on_device(
+    values: &[f32],
+    inv: f32,
+    clamp: f32,
+) -> Result<(Vec<u32>, Vec<u32>), VkError> {
+    let vk = Vulkan::new()?;
+    if !vk.float64() {
+        return Err(VkError("no double precision in shaders".into()));
+    }
+    let code = shader("expert_act_q8")
+        .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+    let pipeline = vk.pipeline(code, 3, 12, None)?;
+    let blocks = values.len() / 32;
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let h = vk.buffer(bytes.len() as u64)?;
+    vk.upload(&h, &bytes)?;
+    let (q, d) = (
+        vk.buffer((blocks * 32) as u64)?,
+        vk.buffer((blocks * 4) as u64)?,
+    );
+    let mut rec = vk.record()?;
+    vk.dispatch(
+        &mut rec,
+        &pipeline,
+        &[Bind::all(&h), Bind::all(&q), Bind::all(&d)],
+        &words([count(blocks)?, inv.to_bits(), clamp.to_bits()]),
+        [count(blocks.div_ceil(LOCAL))?, 1, 1],
+    )?;
+    vk.barrier(&mut rec);
+    vk.finish(&rec)?;
+    vk.submit(&rec)?;
+    vk.free_recorder(rec);
+    let words_of = |b: Vec<u8>| -> Vec<u32> {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect()
+    };
+    Ok((
+        words_of(vk.download(&q, (blocks * 32) as u64)?),
+        words_of(vk.download(&d, (blocks * 4) as u64)?),
+    ))
+}

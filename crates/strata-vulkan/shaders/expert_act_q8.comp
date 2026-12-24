@@ -1,0 +1,65 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// The experts' activation and its `Q8_0` quantisation in one pass (S27-R019), one invocation per block of 32 values:
+// h -> d = max|a| / 127 (kept as the f16 it is stored as, widened again) and q = round(a * (1 / d)), four int8 to a word.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint blocks; float inv; float clamp_to; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufH { float h[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQ { uint xq[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufD { float xd[]; };
+#include "relu_sq.glsl"
+
+// the nearest f16 (ties to even) as a float; the values here are positive and finite
+float round_f16(float v) {
+    if (v < 6.103515625e-05) { return roundEven(v * 16777216.0) / 16777216.0; }
+    const uint bits = floatBitsToUint(v);
+    const uint up = (bits + 0x0FFFu + ((bits >> 13u) & 1u)) & 0xFFFFE000u;
+    return up >= 0x47800000u ? uintBitsToFloat(0x7F800000u) : uintBitsToFloat(up);
+}
+
+// `a / b` correctly rounded, as the CPU divides, for `a >= 0`, `b > 0`. A shader division is only good to 2.5 ULP (on RADV
+// `1 / d` came out one ULP off, through a double too, and a float `fma` residual did not fix it), so take the neighbour of
+// the device's quotient whose remainder `a - b q` is smallest: a product of two floats is exact as a double, and so is its
+// difference from `a` this close to the quotient.
+float div_exact(float a, float b) {
+    const uint at = floatBitsToUint(a / b);
+    if (a == 0.0) { return 0.0; }
+    float best = 0.0;
+    double left = 0.0lf;
+    for (int step = -3; step <= 3; ++step) {
+        const float q = uintBitsToFloat(uint(int(at) + step));
+        precise double bq = double(b) * double(q);
+        precise double r = abs(double(a) - bq);
+        if (step == -3 || r < left) {
+            best = q;
+            left = r;
+        }
+    }
+    return best;
+}
+
+void main() {
+    const uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.blocks) { return; }
+    float a[32];
+    float amax = 0.0;
+    for (uint j = 0u; j < 32u; ++j) {
+        a[j] = relu_sq(h[b * 32u + j], pc.inv, pc.clamp_to);
+        amax = max(amax, abs(a[j]));
+    }
+    // a float division is only good to 2.5 ULP here; through double it rounds correctly
+    const float dd = div_exact(amax, 127.0);
+    const float id = dd != 0.0 ? div_exact(1.0, dd) : 0.0;
+    xd[b] = round_f16(dd);
+    for (uint w = 0u; w < 8u; ++w) {
+        uint word = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            precise float s = a[w * 4u + j] * id;
+            // half away from zero; the values are not negative
+            const float t = trunc(s);
+            const int q = int(s - t >= 0.5 ? t + 1.0 : t);
+            word |= (uint(q) & 0xFFu) << (8u * j);
+        }
+        xq[b * 8u + w] = word;
+    }
+}

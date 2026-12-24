@@ -17,10 +17,10 @@ use strata_engine::model::{ModelError, SeqState};
 use strata_engine::offload::{
     BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload, Registration, Stack, Stored, register,
 };
+use strata_engine::residency::ExpertStore;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::batch::{RowSel, RowsAct};
-use crate::expert_store::Residency;
 use crate::mat::{Mat, exact_kind, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer};
@@ -67,8 +67,7 @@ struct Store {
 /// The slot store, sized for the first stack shape seen (every layer of the model has the same one).
 struct Slots {
     shape: (GgmlType, GgmlType, usize, usize),
-    residency: Residency,
-    stacks: std::collections::HashSet<usize>,
+    store: ExpertStore,
     per_up: usize,
     per_down: usize,
     up: Buffer,
@@ -94,8 +93,7 @@ impl Slots {
         let blocks = (up.cols * EXPERTS_MAX).max(h).div_ceil(32);
         Ok(Self {
             shape: (up.ty, down.ty, up.rows, up.cols),
-            residency: Residency::new(n),
-            stacks: std::collections::HashSet::new(),
+            store: ExpertStore::new(n),
             per_up,
             per_down,
             up: hip.alloc((n * per_up).max(1))?,
@@ -113,26 +111,18 @@ impl Slots {
 
     /// Chooses the residents among `job.ids`, uploading the new ones: their slots, and which were held.
     fn admit(&mut self, hip: &Hip, job: &Experts<'_>) -> Result<(Vec<i32>, Vec<bool>), HipError> {
-        let stack = job.up.data.as_ptr() as usize;
-        self.stacks.insert(stack);
-        let tokens = job.x.len() / job.up.cols.max(1);
-        self.residency.tick(self.stacks.len(), tokens);
-        self.residency.begin();
-        let mut slots = Vec::with_capacity(job.ids.len());
-        let mut held = Vec::with_capacity(job.ids.len());
-        for &e in job.ids {
-            let at = self.residency.choose((stack, e));
-            held.push(at.is_some());
-            let Some((slot, fresh)) = at else { continue };
-            if fresh {
-                let up = &job.up.data[e * self.per_up..(e + 1) * self.per_up];
-                let down = &job.down.data[e * self.per_down..(e + 1) * self.per_down];
-                hip.upload_at(&self.up, slot * self.per_up, up)?;
-                hip.upload_at(&self.down, slot * self.per_down, down)?;
-            }
-            slots.push(slot as i32);
-        }
-        Ok((slots, held))
+        let (per_up, per_down) = (self.per_up, self.per_down);
+        let (up, down) = (&self.up, &self.down);
+        let got = self.store.admit(job, |slot, e| {
+            hip.upload_at(
+                up,
+                slot * per_up,
+                &job.up.data[e * per_up..(e + 1) * per_up],
+            )?;
+            let bytes = &job.down.data[e * per_down..(e + 1) * per_down];
+            hip.upload_at(down, slot * per_down, bytes)
+        })?;
+        Ok((got.slots.iter().map(|&s| s as i32).collect(), got.held))
     }
 
     /// Launches `up`, the activation and `down` for the experts in `slots`, whose tokens are `tokens`.
@@ -671,13 +661,11 @@ impl HipOffload {
             return None;
         }
         let Ok((ids, held)) = s.admit(&self.hip, job) else {
-            // a slot may have half its bytes: forget them all
-            s.residency.clear();
             self.failed.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         self.experts_held
-            .store(s.residency.len() as u64, Ordering::Relaxed);
+            .store(s.store.len() as u64, Ordering::Relaxed);
         let tokens: Vec<usize> = job
             .token
             .iter()

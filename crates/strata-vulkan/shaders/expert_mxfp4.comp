@@ -1,0 +1,44 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// y[t][r] = W(slot of item t)[r] . x(activation of item t) for MXFP4 experts held in slots, in the CPU engine's float order,
+// bit for bit (S27-R019): per block the exact integer sum, times (x scale * E8M0 scale), added up block after block.
+// A block is 5 words: the E8M0 scale already as the float the CPU uses, then the 16 nibble bytes.
+// Dispatched [rows / 64, items, 1].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint rows; uint nb; uint slot_words; uint per_token; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufI { uvec2 item[]; };
+
+// the four int8 values of the four nibbles (one a byte lane): MXFP4's sign-magnitude table 0 1 2 3 4 6 8 12
+int values(uint n) {
+    const uint m = n & 0x07070707u;
+    const uint mag = m + (m & (((m >> 2u) & 0x01010101u) * 3u)) + (((m + 0x01010101u) >> 3u) & 0x01010101u) * 2u;
+    const uint neg = ((n >> 3u) & 0x01010101u) & (((mag + 0x7F7F7F7Fu) >> 7u) & 0x01010101u);
+    return int((mag ^ (neg * 0xFFu)) + neg);
+}
+
+void main() {
+    const uint r = gl_GlobalInvocationID.x;
+    if (r >= pc.rows) { return; }
+    const uint t = gl_WorkGroupID.y;
+    // the input of `up` is its token's vector; the input of `down` is its item's own
+    const uint first = (pc.per_token != 0u ? item[t].y : t) * pc.nb;
+    uint at = item[t].x * pc.slot_words + r * pc.nb * 5u;
+    precise float sum = 0.0;
+    for (uint b = 0u; b < pc.nb; ++b, at += 5u) {
+        const uint q = (first + b) * 8u;
+        int s = 0;
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint word = w[at + 1u + k];
+            s += dotPacked4x8EXT(xq[q + k], values(word & 0x0F0F0F0Fu));
+            s += dotPacked4x8EXT(xq[q + 4u + k], values((word >> 4u) & 0x0F0F0F0Fu));
+        }
+        precise float d = xd[first + b] * uintBitsToFloat(w[at]);
+        precise float term = d * float(s);
+        sum += term;
+    }
+    y[t * pc.rows + r] = sum;
+}

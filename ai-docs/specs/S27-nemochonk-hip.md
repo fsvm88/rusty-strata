@@ -97,7 +97,13 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
   (one launch of up to 512 expert-token pairs), while the others run on the CPU pool; outputs are combined in the CPU engine's slot
   order, so logits and replies are bit-identical with the store off, partly filled or holding everything. The read-back is queued
   with the launch and waited for by event, so it does not wait for what other threads queue on the stream meanwhile. A request that
-  finds the store busy runs its experts on the CPU. Vulkan has no store (the option is refused there).
+  finds the store busy runs its experts on the CPU.
+- **S27-R019 Expert cache (Vulkan).** The same option and policy on `--device vulkan`, for MXFP4 experts, on a second Vulkan device
+  (its own queue); it needs `shaderFloat64`. There is no free-memory query: only the budget cap and 4 GiB a stack bound the store.
+  The activation is `tanhf` rebuilt in double precision in the shader (every `f32` checked against the CPU, denormal results may be
+  flushed to zero), and the `Q8_0` quantisation after it takes the correctly rounded quotient by an exact residual: a shader
+  division, through a double too, came out one ULP off on RADV and changed one quant in about 55,000 blocks
+  (`strata-vulkan/tests/nemochonk_expert_cache_vk.rs`).
 
 ## Later steps (no requirements yet)
 

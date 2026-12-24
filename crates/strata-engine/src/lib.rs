@@ -38,6 +38,7 @@ pub mod qsa;
 pub mod quant;
 pub mod qwen2moe;
 pub mod qwen3moe;
+pub mod residency;
 pub mod rope;
 pub mod routetrace;
 pub mod sampler;

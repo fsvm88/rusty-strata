@@ -318,6 +318,10 @@ chunks using the store, which also leaves it warm for the reply. A second HIP st
 mixer's device time rose from 32 to 38 ms a token and prompts slowed). Delta-rule heads on the side pool added nothing on top.
 The `off` figures are single runs or three-run arms of one sitting; this machine's HIP speed has two states.
 
+**The same store on Vulkan (S27-R019).** 6,000 MiB against off, same reply hashes: shallow decode 23.6 -> 28.5 tok/s, prompts 61.6 ->
+71.3 (2,624 tokens) and 57.7 -> 68.9 (7,024), decode after them unchanged (20.5 and 19.9). Two bit differences showed up only on the
+real file, both in the quantisation after the activation: the driver's division, then an `fma` residual, each one ULP off.
+
 ## Expected result (an estimate, to be replaced by measurement)
 
 Bandwidth model, nothing measured on the device: per token about 4.3 GiB of dense weights read from VRAM (the card's bandwidth is an order of

@@ -41,11 +41,6 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
     }
     for (set, key) in [
         (req.expert_profile.is_some(), "device.expert_profile"),
-        (
-            // the HIP device keeps experts (S27-R018); Vulkan has no such store
-            req.expert_cache_mib.is_some() && req.kind != DeviceKind::Hip,
-            "device.expert_cache_mib",
-        ),
         (req.vram_governor == Some(true), "device.vram_governor"),
         (req.kv_resident.is_some(), "device.kv_resident"),
         (
@@ -61,14 +56,12 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
         }
     }
     let cap = req.vram_budget_mib.map(|m| m.saturating_mul(1 << 20));
+    let experts = req
+        .expert_cache_mib
+        .map_or(0, |m| m.saturating_mul(1 << 20));
     let offload = match req.kind {
-        DeviceKind::Hip => hip(
-            req.vram_reserve_mib.saturating_mul(1 << 20),
-            cap,
-            req.expert_cache_mib
-                .map_or(0, |m| m.saturating_mul(1 << 20)),
-        )?,
-        _ => vulkan(cap)?,
+        DeviceKind::Hip => hip(req.vram_reserve_mib.saturating_mul(1 << 20), cap, experts)?,
+        _ => vulkan(cap, experts)?,
     };
     Ok(Some(offload))
 }
@@ -116,15 +109,28 @@ fn hip(_reserve: u64, _cap: Option<u64>, _experts: u64) -> Result<Offload, Refus
 }
 
 #[cfg(feature = "vulkan")]
-fn vulkan(cap: Option<u64>) -> Result<Offload, Refusal> {
+fn vulkan(cap: Option<u64>, experts: u64) -> Result<Offload, Refusal> {
     let factory: OffloadFactory = Arc::new(move |set| {
         let off = strata_vulkan::VkOffload::load(set, &tensors(set), cap.unwrap_or(u64::MAX))
             .map_err(|e| format!("Vulkan: {e}"))?;
-        let summary = summary(
+        // there is no free-memory query here: only the budget cap bounds the store
+        let store = experts.min(cap.unwrap_or(u64::MAX).saturating_sub(off.bytes()));
+        let off = off
+            .with_expert_store(store)
+            .map_err(|e| format!("Vulkan: {e}"))?;
+        let mut summary = summary(
             &format!("Vulkan ({})", off.device_name()),
             off.matrices(),
             off.bytes(),
         );
+        if store > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                summary,
+                "; up to {} MiB of routed experts on the card",
+                store >> 20
+            );
+        }
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
     });
     Ok(Offload {
@@ -134,7 +140,7 @@ fn vulkan(cap: Option<u64>) -> Result<Offload, Refusal> {
 }
 
 #[cfg(not(feature = "vulkan"))]
-fn vulkan(_cap: Option<u64>) -> Result<Offload, Refusal> {
+fn vulkan(_cap: Option<u64>, _experts: u64) -> Result<Offload, Refusal> {
     Err(Refusal::NotBuiltVulkan)
 }
 

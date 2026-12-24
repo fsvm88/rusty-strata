@@ -1,21 +1,23 @@
-//! Which routed experts stay on the device, and the buffers they run in (S27-R018).
+//! Which routed experts stay on a device (S27-R018, S27-R019): the bookkeeping, with no device in it.
 //!
 //! The policy is least-recently-used with a frequency gate: once full, an expert takes the oldest slot only when it has been
 //! chosen clearly more often than the one there (otherwise that one goes to the back of the queue). Plain LRU hits more often
 //! on the real model's routing but replaces 75-99 experts a token; this replaces about 5.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::offload::Experts;
 
 /// A layer's expert: the address of its stack and its index.
-pub(crate) type Key = (usize, usize);
+pub type Key = (usize, usize);
 
 /// How much more often than the oldest resident a newcomer must have been chosen.
 const MARGIN: u32 = 2;
 /// The counts are halved every this many tokens, so the store follows the text.
 const AGE_TOKENS: u64 = 64;
 
-/// The bookkeeping, with no device in it.
-pub(crate) struct Residency {
+/// The replacement policy.
+pub struct Residency {
     slots: usize,
     /// Resident experts: their slot and last use.
     held: HashMap<Key, (usize, u64)>,
@@ -29,7 +31,9 @@ pub(crate) struct Residency {
 }
 
 impl Residency {
-    pub(crate) fn new(slots: usize) -> Self {
+    /// An empty store of `slots` slots.
+    #[must_use]
+    pub fn new(slots: usize) -> Self {
         Self {
             slots,
             held: HashMap::new(),
@@ -42,12 +46,19 @@ impl Residency {
     }
 
     /// Experts resident.
-    pub(crate) fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.held.len()
     }
 
+    /// Whether nothing is resident.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
     /// One layer of `tokens` tokens was routed; `layers` is how many layers have been seen.
-    pub(crate) fn tick(&mut self, layers: usize, tokens: usize) {
+    pub fn tick(&mut self, layers: usize, tokens: usize) {
         let period = AGE_TOKENS * layers.max(1) as u64;
         let before = self.calls / period;
         self.calls += tokens as u64;
@@ -60,12 +71,12 @@ impl Residency {
     }
 
     /// Starts one token's choices.
-    pub(crate) fn begin(&mut self) {
+    pub fn begin(&mut self) {
         self.floor = self.clock;
     }
 
     /// Records that `key` was chosen. `Some((slot, fresh))` when it is resident now; `fresh` means its bytes are not there yet.
-    pub(crate) fn choose(&mut self, key: Key) -> Option<(usize, bool)> {
+    pub fn choose(&mut self, key: Key) -> Option<(usize, bool)> {
         let count = {
             let c = self.chosen.entry(key).or_insert(0);
             *c = c.saturating_add(1);
@@ -101,9 +112,75 @@ impl Residency {
     }
 
     /// Forgets a resident whose bytes never arrived; its slot is not reused until the next reset.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.held.clear();
         self.order.clear();
+    }
+}
+
+/// What [`ExpertStore::admit`] decided for one job.
+pub struct Admitted {
+    /// The slot of each held item, in item order.
+    pub slots: Vec<usize>,
+    /// Which items are held.
+    pub held: Vec<bool>,
+}
+
+/// [`Residency`] over the layers of one model.
+pub struct ExpertStore {
+    residency: Residency,
+    stacks: HashSet<usize>,
+}
+
+impl ExpertStore {
+    /// An empty store of `slots` slots.
+    #[must_use]
+    pub fn new(slots: usize) -> Self {
+        Self {
+            residency: Residency::new(slots),
+            stacks: HashSet::new(),
+        }
+    }
+
+    /// Experts resident.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.residency.len()
+    }
+
+    /// Whether nothing is resident.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Chooses the residents among the items of one launch; `upload(slot, expert)` puts a newcomer's bytes in its slot.
+    ///
+    /// # Errors
+    /// The first error of `upload`; the store is then emptied, since that slot may hold half an expert.
+    pub fn admit<E>(
+        &mut self,
+        job: &Experts<'_>,
+        mut upload: impl FnMut(usize, usize) -> Result<(), E>,
+    ) -> Result<Admitted, E> {
+        let stack = job.up.data.as_ptr() as usize;
+        self.stacks.insert(stack);
+        self.residency
+            .tick(self.stacks.len(), job.x.len() / job.up.cols.max(1));
+        self.residency.begin();
+        let mut slots = Vec::with_capacity(job.ids.len());
+        let mut held = Vec::with_capacity(job.ids.len());
+        for &expert in job.ids {
+            let at = self.residency.choose((stack, expert));
+            held.push(at.is_some());
+            let Some((slot, fresh)) = at else { continue };
+            if fresh && let Err(e) = upload(slot, expert) {
+                self.residency.clear();
+                return Err(e);
+            }
+            slots.push(slot);
+        }
+        Ok(Admitted { slots, held })
     }
 }
 

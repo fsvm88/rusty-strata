@@ -10,6 +10,8 @@ use ash::{khr, vk};
 
 pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
+mod experts;
+pub use experts::{act_q8_on_device, relu_sq_on_device};
 pub mod offload;
 pub use offload::VkOffload;
 
@@ -68,6 +70,7 @@ pub struct Vulkan {
     subgroup_range: (u32, u32),
     /// The staging buffer of [`Vulkan::download_many`], kept between calls (a fresh allocation page-faults on first touch: 1.5 GB/s).
     readback: std::cell::RefCell<Option<HostBuffer>>,
+    float64: bool,
 }
 
 /// The most host-visible memory [`Vulkan::download_many`] keeps as its staging buffer.
@@ -256,6 +259,10 @@ impl HostBuffer {
     }
 }
 
+/// A submission not waited for yet ([`Vulkan::start`]).
+#[must_use = "a submission must be waited for before its buffers are used again"]
+pub struct Pending(vk::Fence);
+
 /// A command buffer being recorded: dispatches with barriers between them, copies, and timestamps. Submit it with [`Vulkan::submit`]
 /// (it can be submitted again and again: it is recorded without `ONE_TIME_SUBMIT`).
 pub struct Recorder {
@@ -357,7 +364,13 @@ impl Vulkan {
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut fdp = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
             .shader_integer_dot_product(true);
-        let base = vk::PhysicalDeviceFeatures::default().shader_int16(true);
+        // double precision where the device has it: the expert store's exact activation needs it (S27-R019)
+        // SAFETY: a physical device of this instance.
+        let float64 =
+            unsafe { instance.get_physical_device_features(pdev) }.shader_float64 == vk::TRUE;
+        let base = vk::PhysicalDeviceFeatures::default()
+            .shader_int16(true)
+            .shader_float64(float64);
         let exts = [
             khr::cooperative_matrix::NAME.as_ptr(),
             khr::push_descriptor::NAME.as_ptr(),
@@ -404,6 +417,7 @@ impl Vulkan {
             props,
             subgroup_range,
             readback: std::cell::RefCell::new(None),
+            float64,
         })
     }
 
@@ -414,6 +428,12 @@ impl Vulkan {
         unsafe { CStr::from_ptr(self.props.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Whether shaders may use double precision.
+    #[must_use]
+    pub fn float64(&self) -> bool {
+        self.float64
     }
 
     /// The (min, max) subgroup sizes a compute pipeline can require.
@@ -532,6 +552,33 @@ impl Vulkan {
         }
         let r = self.copy(&stage, dst, data.len() as u64);
         self.free_buffer(stage);
+        r
+    }
+
+    /// As [`Self::upload`] at `offset` bytes of `dst`.
+    ///
+    /// # Errors
+    /// As [`Self::upload`].
+    pub fn upload_at(&self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<(), VkError> {
+        let len = data.len() as u64;
+        if offset.checked_add(len).is_none_or(|end| end > dst.size) {
+            return Err(VkError(format!(
+                "{len} bytes at {offset} into a buffer of {}",
+                dst.size
+            )));
+        }
+        let mut stage = self.host_buffer_mapped(len)?;
+        stage.write(0, data)?;
+        let mut rec = self.record()?;
+        self.copy_range(
+            &mut rec,
+            Bind::range(stage.buffer(), 0, len),
+            Bind::range(dst, offset, len),
+            len,
+        );
+        let r = self.finish(&rec).and_then(|()| self.submit(&rec));
+        self.free_recorder(rec);
+        self.free_host_buffer(stage);
         r
     }
 
@@ -1214,6 +1261,41 @@ impl Vulkan {
                 .and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX));
             self.device.destroy_fence(fence, None);
             r.map_err(|e| vk_err("submit", e))
+        }
+    }
+
+    /// Submits a finished command buffer without waiting. The caller must [`Vulkan::wait`] for it before touching what it
+    /// uses, submitting it again or dropping anything it reads or writes.
+    ///
+    /// # Errors
+    /// [`VkError`] when the submission fails.
+    pub fn start(&self, rec: &Recorder) -> Result<Pending, VkError> {
+        let cbs = [rec.cb];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        // SAFETY: the command buffer is complete and the queue belongs to this device; `wait` ends the use of the fence.
+        unsafe {
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| vk_err("create_fence", e))?;
+            if let Err(e) = self.device.queue_submit(self.queue, &submit, fence) {
+                self.device.destroy_fence(fence, None);
+                return Err(vk_err("queue_submit", e));
+            }
+            Ok(Pending(fence))
+        }
+    }
+
+    /// Waits for a submission of [`Vulkan::start`].
+    ///
+    /// # Errors
+    /// [`VkError`] when the device reports a failure.
+    pub fn wait(&self, pending: Pending) -> Result<(), VkError> {
+        // SAFETY: the fence was created by `start` on this device and is waited for exactly once (`Pending` is consumed).
+        unsafe {
+            let r = self.device.wait_for_fences(&[pending.0], true, u64::MAX);
+            self.device.destroy_fence(pending.0, None);
+            r.map_err(|e| vk_err("wait_for_fences", e))
         }
     }
 

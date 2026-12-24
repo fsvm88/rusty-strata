@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use strata_engine::offload::{BATCH_MAX, Job, MatvecOffload};
+use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload};
 use strata_engine::prof::{self, Phase};
 use strata_engine::quant::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
+use crate::experts::Store;
 use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
 
 /// Bytes of a stored `Q8_0` block: an f16 scale and 32 int8 values.
@@ -64,6 +65,9 @@ pub struct VkOffload {
     failed: AtomicU64,
     groups_run: AtomicU64,
     batches_run: AtomicU64,
+    experts: Option<Mutex<Store>>,
+    expert_products: AtomicU64,
+    experts_held: AtomicU64,
 }
 
 /// The stored blocks of a matrix as the shader reads them.
@@ -178,7 +182,33 @@ impl VkOffload {
             failed: AtomicU64::new(0),
             groups_run: AtomicU64::new(0),
             batches_run: AtomicU64::new(0),
+            experts: None,
+            expert_products: AtomicU64::new(0),
+            experts_held: AtomicU64::new(0),
         })
+    }
+
+    /// Keeps up to `budget` bytes of routed experts on the device (S27-R019); zero keeps none.
+    ///
+    /// # Errors
+    /// [`VkError`] when the device cannot run the store (no double precision) or the second device cannot be opened.
+    pub fn with_expert_store(mut self, budget: u64) -> Result<Self, VkError> {
+        if budget > 0 {
+            self.experts = Some(Mutex::new(Store::new(budget)?));
+        }
+        Ok(self)
+    }
+
+    /// Routed experts resident on the device.
+    #[must_use]
+    pub fn experts_held_count(&self) -> usize {
+        usize::try_from(self.experts_held.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+    }
+
+    /// Routed experts the device has computed.
+    #[must_use]
+    pub fn expert_products(&self) -> u64 {
+        self.expert_products.load(Ordering::Relaxed)
     }
 
     /// The device's name.
@@ -363,6 +393,20 @@ impl Device {
 }
 
 impl MatvecOffload for VkOffload {
+    fn experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
+        // never wait: the caller holds this across CPU work that shares the rayon pool with other requests
+        let mut store = self.experts.as_ref()?.try_lock().ok()?;
+        let (runs, resident, ran) = store.run(job, rest)?;
+        self.experts_held.store(resident as u64, Ordering::Relaxed);
+        if runs.1.is_some() {
+            self.expert_products
+                .fetch_add(ran as u64, Ordering::Relaxed);
+        } else {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(runs)
+    }
+
     fn matvec(
         &self,
         data: &[u8],
