@@ -45,6 +45,7 @@ fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
         drop(reg);
         assert!(off.calls() > 100, "{} device products", off.calls());
         assert_eq!(off.failed_calls(), 0);
+        assert!(off.groups_run() > 0, "no grouped submission");
         for (p, (a, b)) in want.iter().zip(&got).enumerate() {
             assert!(a == b, "position {p} differs");
         }

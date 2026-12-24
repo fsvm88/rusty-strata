@@ -13,6 +13,20 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use strata_gguf::GgmlType;
 
+/// One product of a group: the matrix as [`MatvecOffload::matvec`] takes it, and where its result goes.
+pub struct Job<'a> {
+    /// The matrix's stored bytes.
+    pub data: &'a [u8],
+    /// Its type.
+    pub ty: GgmlType,
+    /// Its rows.
+    pub rows: usize,
+    /// Its row length.
+    pub cols: usize,
+    /// `rows` values.
+    pub out: &'a mut [f32],
+}
+
 /// A device holding some weight matrices.
 pub trait MatvecOffload: Send + Sync {
     /// Computes `out = W * x` for the matrix whose stored bytes are `data` (`rows` rows of `cols` values of `ty`) and returns `true`,
@@ -26,6 +40,12 @@ pub trait MatvecOffload: Send + Sync {
         x: &[f32],
         out: &mut [f32],
     ) -> bool;
+
+    /// Computes every job on the same activation `x` in one device submission and returns `true`; or returns `false` (no
+    /// output touched) when it does not hold all of them or cannot group them, and the caller runs them one by one.
+    fn matvec_group(&self, _jobs: &mut [Job<'_>], _x: &[f32]) -> bool {
+        false
+    }
 }
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -57,6 +77,18 @@ impl Drop for Registration {
             ACTIVE.fetch_sub(1, Ordering::Release);
         }
     }
+}
+
+/// Whether any offload is registered.
+#[inline]
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Acquire) != 0
+}
+
+/// Asks the registered offloads to compute all `jobs` on `x` at once; `true` when one did.
+pub(crate) fn try_matvec_group(jobs: &mut [Job<'_>], x: &[f32]) -> bool {
+    let reg = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    reg.iter().any(|(_, o)| o.matvec_group(jobs, x))
 }
 
 /// Asks the registered offloads to compute `out = W * x`; `true` when one did.

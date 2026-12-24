@@ -2,14 +2,15 @@
 //! CPU's bits. The activation is quantised by the CPU's own code; the device does the integer products and the float sums in the
 //! CPU's order. All of the set is loaded or none of it.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use strata_engine::offload::MatvecOffload;
+use strata_engine::offload::{Job, MatvecOffload};
 use strata_engine::quant::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
-use crate::{Bind, Buffer, HostBuffer, Pipeline, VkError, Vulkan, shader};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
 
 /// Bytes of a stored `Q8_0` block: an f16 scale and 32 int8 values.
 const BLOCK: usize = 34;
@@ -24,6 +25,8 @@ struct Held {
     rows: usize,
     cols: usize,
     weights: Buffer,
+    /// The product's whole command buffer (input copies, dispatch, read-back), recorded once and submitted per call.
+    rec: Option<Recorder>,
 }
 
 /// The per-product buffers. Field order: every buffer goes before the device.
@@ -35,6 +38,10 @@ struct Device {
     d_dev: Buffer,
     y_dev: Buffer,
     y_host: HostBuffer,
+    /// Command buffers of the groups seen, by their matrices' indices.
+    groups: HashMap<Vec<usize>, Recorder>,
+    /// Bytes of the output buffers.
+    y_bytes: u64,
     vk: Vulkan,
 }
 
@@ -51,6 +58,7 @@ pub struct VkOffload {
     bytes: u64,
     calls: AtomicU64,
     failed: AtomicU64,
+    groups_run: AtomicU64,
 }
 
 /// The stored blocks of a matrix as the shader reads them.
@@ -124,6 +132,7 @@ impl VkOffload {
                 rows,
                 cols,
                 weights,
+                rec: None,
             });
             max_rows = max_rows.max(rows);
             max_cols = max_cols.max(cols);
@@ -132,7 +141,7 @@ impl VkOffload {
         let matrices = held.len();
         let x_bytes = max_cols as u64;
         let d_bytes = (max_cols / 32 * 4) as u64;
-        let device = Device {
+        let mut device = Device {
             x_host: vk.host_buffer_mapped(x_bytes + d_bytes)?,
             x_dev: vk.buffer(x_bytes)?,
             d_dev: vk.buffer(d_bytes)?,
@@ -140,8 +149,14 @@ impl VkOffload {
             y_host: vk.host_readback_mapped((max_rows * 4) as u64)?,
             pipeline,
             held,
+            groups: HashMap::new(),
+            y_bytes: (max_rows * 4) as u64,
             vk,
         };
+        for i in 0..device.held.len() {
+            let rec = device.record(&[i])?;
+            device.held[i].rec = Some(rec);
+        }
         Ok(Self {
             device: Mutex::new(device),
             name,
@@ -149,6 +164,7 @@ impl VkOffload {
             bytes: need,
             calls: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            groups_run: AtomicU64::new(0),
         })
     }
 
@@ -176,6 +192,12 @@ impl VkOffload {
         self.calls.load(Ordering::Relaxed)
     }
 
+    /// Submissions that carried a group of products.
+    #[must_use]
+    pub fn groups_run(&self) -> u64 {
+        self.groups_run.load(Ordering::Relaxed)
+    }
+
     /// Products the device could not compute (the CPU ran them).
     #[must_use]
     pub fn failed_calls(&self) -> u64 {
@@ -184,7 +206,86 @@ impl VkOffload {
 }
 
 impl Device {
-    fn run(&mut self, i: usize, x: &[f32], out: &mut [f32]) -> Result<(), VkError> {
+    /// The command buffer computing the matrices `group`, which share one input length, one after the other in the output
+    /// buffer (each at [`Self::offsets`]): every shape and binding is fixed, only the host buffer's bytes change per call.
+    fn record(&self, group: &[usize]) -> Result<Recorder, VkError> {
+        let vk = &self.vk;
+        let cols = self.held[group[0]].cols;
+        let (x_bytes, d_bytes) = (cols as u64, (cols / 32 * 4) as u64);
+        let (offsets, total) = self.offsets(group);
+        let mut rec = vk.record()?;
+        vk.copy_range(
+            &mut rec,
+            Bind::range(self.x_host.buffer(), 0, x_bytes),
+            Bind::all(&self.x_dev),
+            x_bytes,
+        );
+        vk.copy_range(
+            &mut rec,
+            Bind::range(self.x_host.buffer(), x_bytes, d_bytes),
+            Bind::all(&self.d_dev),
+            d_bytes,
+        );
+        vk.barrier(&mut rec);
+        for (&i, &at) in group.iter().zip(&offsets) {
+            let h = &self.held[i];
+            let mut push = [0u8; 8];
+            push[..4].copy_from_slice(&u32::try_from(h.rows).unwrap_or(0).to_le_bytes());
+            push[4..].copy_from_slice(&u32::try_from(h.cols / 32).unwrap_or(0).to_le_bytes());
+            let groups = u32::try_from(h.rows.div_ceil(LOCAL)).unwrap_or(0);
+            vk.dispatch(
+                &mut rec,
+                &self.pipeline,
+                &[
+                    Bind::all(&h.weights),
+                    Bind::all(&self.x_dev),
+                    Bind::all(&self.d_dev),
+                    Bind::range(&self.y_dev, at, (h.rows * 4) as u64),
+                ],
+                &push,
+                [groups, 1, 1],
+            )?;
+        }
+        vk.barrier(&mut rec);
+        vk.copy_range(
+            &mut rec,
+            Bind::range(&self.y_dev, 0, total),
+            Bind::range(self.y_host.buffer(), 0, total),
+            total,
+        );
+        vk.barrier(&mut rec);
+        vk.finish(&rec)?;
+        Ok(rec)
+    }
+
+    /// Where each matrix of a group writes, and the bytes they span (offsets are multiples of 256, which every device accepts).
+    fn offsets(&self, group: &[usize]) -> (Vec<u64>, u64) {
+        let mut at = 0u64;
+        let offsets = group
+            .iter()
+            .map(|&i| {
+                let start = at;
+                at += ((self.held[i].rows * 4) as u64).next_multiple_of(256);
+                start
+            })
+            .collect();
+        (offsets, at)
+    }
+
+    /// The held matrix stored at `data`, if this is one.
+    fn find(&self, data: &[u8], rows: usize, cols: usize) -> Option<usize> {
+        let addr = data.as_ptr() as usize;
+        let at = self.held.partition_point(|h| h.start < addr);
+        self.held
+            .get(at)
+            .is_some_and(|h| {
+                h.start == addr && h.len == data.len() && (h.rows, h.cols) == (rows, cols)
+            })
+            .then_some(at)
+    }
+
+    /// Quantises `x` as the CPU does and puts it where the command buffers read it.
+    fn set_input(&mut self, x: &[f32]) -> Result<(), VkError> {
         let blocks = quantize_q8_0(x);
         let qs: Vec<u8> = blocks
             .iter()
@@ -195,54 +296,45 @@ impl Device {
             .flat_map(|b| f16_to_f32(b.d).to_le_bytes())
             .collect();
         self.x_host.write(0, &qs)?;
-        self.x_host.write(qs.len(), &ds)?;
-        let h = &self.held[i];
-        let vk = &self.vk;
-        let mut rec = vk.record()?;
-        vk.copy_range(
-            &mut rec,
-            Bind::range(self.x_host.buffer(), 0, qs.len() as u64),
-            Bind::all(&self.x_dev),
-            qs.len() as u64,
-        );
-        vk.copy_range(
-            &mut rec,
-            Bind::range(self.x_host.buffer(), qs.len() as u64, ds.len() as u64),
-            Bind::all(&self.d_dev),
-            ds.len() as u64,
-        );
-        vk.barrier(&mut rec);
-        let mut push = [0u8; 8];
-        push[..4].copy_from_slice(&u32::try_from(h.rows).unwrap_or(0).to_le_bytes());
-        push[4..].copy_from_slice(&u32::try_from(h.cols / 32).unwrap_or(0).to_le_bytes());
-        let groups = u32::try_from(h.rows.div_ceil(LOCAL)).unwrap_or(0);
-        vk.dispatch(
-            &mut rec,
-            &self.pipeline,
-            &[
-                Bind::all(&h.weights),
-                Bind::all(&self.x_dev),
-                Bind::all(&self.d_dev),
-                Bind::all(&self.y_dev),
-            ],
-            &push,
-            [groups, 1, 1],
-        )?;
-        vk.barrier(&mut rec);
-        let bytes = (h.rows * 4) as u64;
-        vk.copy_range(
-            &mut rec,
-            Bind::range(&self.y_dev, 0, bytes),
-            Bind::range(self.y_host.buffer(), 0, bytes),
-            bytes,
-        );
-        vk.barrier(&mut rec);
-        let done = vk.finish(&rec).and_then(|()| vk.submit(&rec));
-        vk.free_recorder(rec);
-        done?;
-        let raw = self.y_host.read(0, h.rows * 4)?;
+        self.x_host.write(qs.len(), &ds)
+    }
+
+    /// The output of matrix `i` of the last submission, written at byte `at`.
+    fn read_output(&self, i: usize, at: u64, out: &mut [f32]) -> Result<(), VkError> {
+        let at = usize::try_from(at).map_err(|e| VkError(e.to_string()))?;
+        let raw = self.y_host.read(at, self.held[i].rows * 4)?;
         for (o, b) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
             *o = f32::from_le_bytes(*b);
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, i: usize, x: &[f32], out: &mut [f32]) -> Result<(), VkError> {
+        self.set_input(x)?;
+        let rec = self.held[i]
+            .rec
+            .as_ref()
+            .ok_or_else(|| VkError("no command buffer for this matrix".into()))?;
+        self.vk.submit(rec)?;
+        self.read_output(i, 0, out)
+    }
+
+    /// As [`Self::run`] for several matrices in one submission; the command buffer is recorded at the group's first use.
+    fn run_group(
+        &mut self,
+        group: Vec<usize>,
+        x: &[f32],
+        jobs: &mut [Job<'_>],
+    ) -> Result<(), VkError> {
+        self.set_input(x)?;
+        let (offsets, _) = self.offsets(&group);
+        if !self.groups.contains_key(&group) {
+            let rec = self.record(&group)?;
+            self.groups.insert(group.clone(), rec);
+        }
+        self.vk.submit(&self.groups[&group])?;
+        for ((&i, &at), job) in group.iter().zip(&offsets).zip(jobs) {
+            self.read_output(i, at, job.out)?;
         }
         Ok(())
     }
@@ -262,14 +354,9 @@ impl MatvecOffload for VkOffload {
             return false;
         }
         let mut device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
-        let addr = data.as_ptr() as usize;
-        let at = device.held.partition_point(|h| h.start < addr);
-        let found = device.held.get(at).is_some_and(|h| {
-            h.start == addr && h.len == data.len() && (h.rows, h.cols) == (rows, cols)
-        });
-        if !found {
+        let Some(at) = device.find(data, rows, cols) else {
             return false;
-        }
+        };
         match device.run(at, x, out) {
             Ok(()) => {
                 self.calls.fetch_add(1, Ordering::Relaxed);
@@ -280,6 +367,39 @@ impl MatvecOffload for VkOffload {
                 if self.failed.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(target: "strata::device",
                         "a device matvec failed ({e}); the CPU engine computes that product instead");
+                }
+                false
+            }
+        }
+    }
+
+    fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
+        let mut device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(group) = jobs
+            .iter()
+            .map(|j| {
+                (j.ty == GgmlType::Q8_0 && j.cols == x.len() && j.out.len() == j.rows)
+                    .then(|| device.find(j.data, j.rows, j.cols))
+                    .flatten()
+            })
+            .collect::<Option<Vec<usize>>>()
+        else {
+            return false;
+        };
+        if group.is_empty() || device.offsets(&group).1 > device.y_bytes {
+            return false;
+        }
+        let n = group.len() as u64;
+        match device.run_group(group, x, jobs) {
+            Ok(()) => {
+                self.calls.fetch_add(n, Ordering::Relaxed);
+                self.groups_run.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                if self.failed.fetch_add(n, Ordering::Relaxed) == 0 {
+                    tracing::warn!(target: "strata::device",
+                        "a device matvec group failed ({e}); the CPU engine computes those products instead");
                 }
                 false
             }

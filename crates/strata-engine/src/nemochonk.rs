@@ -687,7 +687,21 @@ impl<'a> NemoChonk<'a> {
         let mut qkv = vec![0f32; cd];
         let (q_part, rest) = qkv.split_at_mut(h * dk);
         let (k_part, v_part) = rest.split_at_mut(h * dk * r);
-        Matrix::matvec_group(&mut [(&g.q, q_part), (&g.k, k_part), (&g.v, v_part)], x);
+        // every projection of this activation in one group (a device runs it as one submission)
+        let mut beta = vec![0f32; h * r];
+        let mut alpha = vec![0f32; h];
+        let mut gate = vec![0f32; h * dv];
+        Matrix::matvec_group(
+            &mut [
+                (&g.q, q_part),
+                (&g.k, k_part),
+                (&g.v, v_part),
+                (&g.beta, &mut beta),
+                (&g.alpha, &mut alpha),
+                (&g.gate, &mut gate),
+            ],
+            x,
+        );
         // causal depthwise convolution over [state columns | this token], then SiLU
         let kernel = hp.conv_kernel;
         let mut mixed = vec![0f32; cd];
@@ -712,11 +726,7 @@ impl<'a> NemoChonk<'a> {
         for c in k.chunks_mut(dk) {
             l2_norm(c, GDP_L2_EPS);
         }
-        let mut beta = vec![0f32; h * r];
-        g.beta.matvec(x, &mut beta);
         beta.iter_mut().for_each(|b| *b = sigmoid(*b));
-        let mut alpha = vec![0f32; h];
-        g.alpha.matvec(x, &mut alpha);
         let decay: Vec<f32> = (0..h)
             .map(|i| {
                 let mut gv = softplus(alpha[i] + g.dt_b[i]) * g.a[i];
@@ -755,8 +765,6 @@ impl<'a> NemoChonk<'a> {
             }
         }
         // output gate, per-head RMS norm, scale, projection
-        let mut gate = vec![0f32; h * dv];
-        g.gate.matvec(x, &mut gate);
         for (o, &gt) in out.iter_mut().zip(&gate) {
             *o *= silu(gt);
         }
@@ -779,10 +787,17 @@ impl<'a> NemoChonk<'a> {
         let mut q = vec![0f32; nh * hd];
         let mut kv_ = vec![0f32; hd];
         let mut vv = vec![0f32; hd];
-        Matrix::matvec_group(&mut [(&m.q, &mut q), (&m.k, &mut kv_), (&m.v, &mut vv)], x);
-        // the indexer key of this token joins the cache first
         let mut ik_raw = vec![0f32; hp.idx_dim];
-        m.idx.k.matvec(x, &mut ik_raw);
+        Matrix::matvec_group(
+            &mut [
+                (&m.q, &mut q),
+                (&m.k, &mut kv_),
+                (&m.v, &mut vv),
+                (&m.idx.k, &mut ik_raw),
+            ],
+            x,
+        );
+        // the indexer key of this token joins the cache first
         let mut ik = vec![0f32; hp.idx_dim];
         layer_norm(&ik_raw, &m.idx.k_norm, &m.idx.k_norm_b, hp.ln_eps, &mut ik);
         c.index.dim = hp.idx_dim;

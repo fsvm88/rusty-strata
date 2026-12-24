@@ -234,6 +234,26 @@ impl<'a> Matrix<'a> {
     /// bit for bit. The matrices are issued inside one `rayon` scope, so the pool wakes once and the small ones (the key and
     /// value projections) fill the threads the big one leaves idle, instead of three regions one after another.
     pub fn matvec_group(jobs: &mut [(&Matrix<'_>, &mut [f32])], x: &[f32]) {
+        // a device that holds them all takes the group in one submission
+        if crate::offload::active()
+            && jobs
+                .iter()
+                .all(|(m, out)| m.pre.is_none() && m.cols == x.len() && out.len() == m.rows)
+        {
+            let mut group: Vec<crate::offload::Job<'_>> = jobs
+                .iter_mut()
+                .map(|(m, out)| crate::offload::Job {
+                    data: m.data,
+                    ty: m.ty,
+                    rows: m.rows,
+                    cols: m.cols,
+                    out,
+                })
+                .collect();
+            if crate::offload::try_matvec_group(&mut group, x) {
+                return;
+            }
+        }
         rayon::scope(|s| {
             for (m, out) in jobs.iter_mut() {
                 let (m, out): (&Matrix<'_>, &mut [f32]) = (m, out);
