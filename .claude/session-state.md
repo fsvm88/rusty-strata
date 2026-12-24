@@ -1,5 +1,16 @@
 # Session state (resume log)
 
+## Resume here (2026-12-24, 14:20): `mistral5_report.txt`, point by point
+
+Goal (user): work through all points of the report autonomously; per point three sub-agents (developer, reviewer, tester) that take turns by touchfile mtime; the main session directs and commits.
+Branch `nemochonk`, no push. **No shutdown is requested any more** (any older note below that says so is out of date).
+- Done: 4 (`02131c3b`), 1 (`8e29f0cb`), 6 (`c2099d30`), 5 (the commit "threads: the side pool follows ...").
+- Left, in this order: 2 (expert admissions, measure first), 7 plus small items, 3 (GDP/attention on the card, ceiling only). Briefs, protocol and turn script: `~/src/scratch-strata-oracle/nc-dev/trio/`
+  (the paths inside still name the old /tmp scratchpad: adjust).
+- Not run yet for points 1/5/6: real-file reply hashes with point 5, `memory_another_program_*` tests after point 5, full `scripts/ci.sh`.
+- Close-out: verdict table for all points in ADR 0058, HIP results (S27-R023: ranges, not best runs), full CI, rebuild, `fresh,fresh2` on HIP and Vulkan with one binary, report
+  `ai-docs/research/nemochonk-freshbench-2026-12-24.md`. The card must be free: the user was gaming from 13:55.
+
 ## `nemochonk` on HIP (ADR 0058, S27) and the crash recovery (2026-12-24)
 - **Tuning round 2 done and closed (2026-12-24):** expert cache on both backends (S27-R018/R019), Vulkan batched admissions and fused FFN (S27-R020), full `ci.sh` exit 0 (327 s) on the code of `a0596294`; freshbench 7/7 (HIP and Vulkan), freshbench2 23/25 (HIP): `ai-docs/research/nemochonk-freshbench-2026-12-24.md`. Nothing pushed; the user asked for a shutdown after this commit.
 - **Speed pass done** (2026-12-24; user's goal: improve the HIP and Vulkan paths until nothing is left to tune): tables in ADR 0058, S27-R013..R017, `STRATA_PHASE_PROFILE=1`. Shallow decode 14.7/9.5 -> 23.5/20-23 tok/s (Vulkan/HIP; HIP has a slow and a fast state, cause unknown), prefill 19-22 -> ~61/55, decode at 2,624 tokens 15.5 -> ~20. Expert cache on top of I1 measured by emulation: no gain, not built; ADR 0058 N1-N3 (N1 activation kernel now exists for HIP) remain the larger rewrite. Scratch harness: `~/src/scratch-strata-oracle/nc-dev/` (`bench.sh`, `deep.sh`, `gate.sh`).
