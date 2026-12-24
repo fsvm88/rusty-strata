@@ -216,6 +216,18 @@ impl<'a> Matrix<'a> {
             });
             return;
         }
+        // F32 rows are read where they are: copying each one to a scratch row first cost more than its dot
+        if self.ty == GgmlType::F32
+            && let Some(weights) = strata_gguf::vecdot::f32_view(self.data)
+        {
+            out.par_chunks_mut(32).enumerate().for_each(|(ci, chunk)| {
+                for (k, o) in chunk.iter_mut().enumerate() {
+                    let at = (ci * 32 + k) * self.cols;
+                    *o = dot(&weights[at..at + self.cols], x);
+                }
+            });
+            return;
+        }
         // the activation as ggml's quantised dot sees it (S11-R002)
         let quantised = ActQuant::for_type(self.ty).apply(x);
         let x = quantised.as_slice();

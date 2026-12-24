@@ -209,6 +209,12 @@ pub(crate) fn unpack_scales_mins(s: &[u8]) -> ([u8; 8], [u8; 8]) {
     (scales, mins)
 }
 
+/// `bytes` borrowed as little-endian `f32`s, or `None` when misaligned or not a whole number of values.
+#[must_use]
+pub fn f32_view(bytes: &[u8]) -> Option<&[f32]> {
+    simd::f32_view(bytes)
+}
+
 /// `y[i] += x[i] * k` over the shorter of the two, AVX2 when active; the same bits either way.
 pub fn axpy_f32(y: &mut [f32], x: &[f32], k: f32) {
     if !simd::axpy_f32(y, x, k) {

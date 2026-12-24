@@ -123,6 +123,17 @@ pub(crate) fn axpy_f32(y: &mut [f32], x: &[f32], k: f32) -> bool {
     }
 }
 
+/// `bytes` as little-endian `f32`s without copying, or `None` when the address or length does not allow it.
+#[must_use]
+pub(crate) fn f32_view(bytes: &[u8]) -> Option<&[f32]> {
+    if !cfg!(target_endian = "little") {
+        return None;
+    }
+    // SAFETY: every bit pattern is a valid `f32`, and `align_to` puts only correctly aligned whole values in the middle part.
+    let (head, mid, tail) = unsafe { bytes.align_to::<f32>() };
+    (head.is_empty() && tail.is_empty()).then_some(mid)
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
