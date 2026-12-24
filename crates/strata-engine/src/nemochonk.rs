@@ -788,23 +788,30 @@ impl<'a> NemoChonk<'a> {
             ],
             cur,
         );
-        // the convolution and what depends on it alone, token by token
-        let mut qkv = vec![0f32; cd];
-        let steps: Vec<GdpStep> = (0..n)
-            .map(|t| {
-                // q | k (step, head, dk) | v (step, head, dv), the channel order of the convolution
-                qkv[..nq].copy_from_slice(&q[t * nq..(t + 1) * nq]);
-                qkv[nq..nq + nk].copy_from_slice(&k[t * nk..(t + 1) * nk]);
-                qkv[nq + nk..].copy_from_slice(&v[t * nv..(t + 1) * nv]);
-                self.gdp_inputs(
-                    g,
-                    st,
-                    &qkv,
-                    &beta[t * h * r..(t + 1) * h * r],
-                    &alpha[t * h..(t + 1) * h],
-                )
-            })
-            .collect();
+        // the convolution reads the raw projections of the last `kernel - 1` tokens: with the carried columns in front of
+        // this run's, every token's window is there, so the tokens do not wait for each other
+        let hist = (hp.conv_kernel - 1) * cd;
+        let mut raw = vec![0f32; hist + n * cd];
+        raw[..hist].copy_from_slice(&st.conv);
+        for (t, row) in raw[hist..].chunks_mut(cd).enumerate() {
+            // q | k (step, head, dk) | v (step, head, dv), the channel order of the convolution
+            row[..nq].copy_from_slice(&q[t * nq..(t + 1) * nq]);
+            row[nq..nq + nk].copy_from_slice(&k[t * nk..(t + 1) * nk]);
+            row[nq + nk..].copy_from_slice(&v[t * nv..(t + 1) * nv]);
+        }
+        st.conv.copy_from_slice(&raw[n * cd..]);
+        let inputs = |t: usize| {
+            self.gdp_inputs(
+                g,
+                &raw[t * cd..t * cd + hist + cd],
+                &beta[t * h * r..(t + 1) * h * r],
+                &alpha[t * h..(t + 1) * h],
+            )
+        };
+        let steps: Vec<GdpStep> = match crate::threads::side_pool() {
+            Some(pool) if n > 1 => pool.install(|| (0..n).into_par_iter().map(inputs).collect()),
+            _ => (0..n).map(inputs).collect(),
+        };
         // the delta rule: the heads share nothing, and each takes the tokens in order
         let mut out = vec![0f32; n * h * dv];
         let width = dv * dk;
@@ -862,16 +869,10 @@ impl<'a> NemoChonk<'a> {
         res
     }
 
-    /// What one token brings to the delta rule: the causal convolution over [state columns | this token] (which advances
-    /// the convolution state), then the normalised queries and keys, the values, the update rates and the decays.
-    fn gdp_inputs(
-        &self,
-        g: &Gdp<'_>,
-        st: &mut LinearState,
-        qkv: &[f32],
-        beta: &[f32],
-        alpha: &[f32],
-    ) -> GdpStep {
+    /// What one token brings to the delta rule: the causal convolution over `window` (the raw projections of the last
+    /// `kernel - 1` tokens and this one, oldest first), then the normalised queries and keys, the values, the update rates
+    /// and the decays.
+    fn gdp_inputs(&self, g: &Gdp<'_>, window: &[f32], beta: &[f32], alpha: &[f32]) -> GdpStep {
         let hp = &self.hp;
         let (h, dk, r) = (hp.gdp_heads, hp.gdp_dk, HOUSEHOLDER);
         let cd = hp.conv_dim();
@@ -879,15 +880,11 @@ impl<'a> NemoChonk<'a> {
         let mut mixed = vec![0f32; cd];
         for ch in 0..cd {
             let mut acc = 0f32;
-            for kk in 0..kernel - 1 {
-                acc += st.conv[kk * cd + ch] * g.conv[ch * kernel + kk];
+            for kk in 0..kernel {
+                acc += window[kk * cd + ch] * g.conv[ch * kernel + kk];
             }
-            acc += qkv[ch] * g.conv[ch * kernel + kernel - 1];
             mixed[ch] = silu(acc);
         }
-        st.conv.copy_within(cd.., 0);
-        let tail = (kernel - 2) * cd;
-        st.conv[tail..tail + cd].copy_from_slice(qkv);
 
         let mut q = mixed[..h * dk].to_vec();
         let mut k = mixed[h * dk..h * dk * (1 + r)].to_vec();
