@@ -8,6 +8,93 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::offload::Experts;
 
+/// What a device's expert store took when it was allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreSize {
+    /// Experts it can hold.
+    pub slots: u64,
+    /// Device bytes of one expert.
+    pub per_expert: u64,
+    /// Device bytes of the buffers beside the slots.
+    pub scratch: u64,
+    /// The free device memory seen just before; `None` when the driver does not say.
+    pub free: Option<u64>,
+}
+
+impl StoreSize {
+    /// The size [`store_slots`] gives.
+    ///
+    /// # Errors
+    /// The figures, when not one expert fits.
+    pub fn fit(
+        budget: u64,
+        free: Option<u64>,
+        reserve: u64,
+        scratch: u64,
+        per_expert: u64,
+        max_slots: u64,
+    ) -> Result<Self, String> {
+        let slots = store_slots(budget, free, reserve, scratch, per_expert, max_slots);
+        if slots == 0 {
+            let free = free.map_or("unknown".into(), |f| format!("{f} bytes"));
+            return Err(format!(
+                "no room for one expert of {per_expert} bytes beside {scratch} of scratch: budget {budget} bytes, free \
+                 memory {free}, reserve {reserve} bytes"
+            ));
+        }
+        Ok(Self {
+            slots,
+            per_expert,
+            scratch,
+            free,
+        })
+    }
+
+    /// Device bytes of the whole store.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.slots
+            .saturating_mul(self.per_expert)
+            .saturating_add(self.scratch)
+    }
+}
+
+impl std::fmt::Display for StoreSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "room for {} routed experts on the card: {} MiB, {} of them scratch; ",
+            self.slots,
+            self.bytes() >> 20,
+            self.scratch >> 20
+        )?;
+        match self.free {
+            Some(free) => write!(f, "{} MiB were free before", free >> 20),
+            None => write!(f, "free memory unknown"),
+        }
+    }
+}
+
+/// How many experts of `per_expert` bytes a store may hold, at most `max_slots`: slots and `scratch` together stay within
+/// `budget` and leave `reserve` of the `free` device memory (`None`: unknown, only the budget bounds the store).
+#[must_use]
+pub fn store_slots(
+    budget: u64,
+    free: Option<u64>,
+    reserve: u64,
+    scratch: u64,
+    per_expert: u64,
+    max_slots: u64,
+) -> u64 {
+    let room = free.map_or(u64::MAX, |f| f.saturating_sub(reserve));
+    budget
+        .min(room)
+        .saturating_sub(scratch)
+        .checked_div(per_expert)
+        .unwrap_or(0)
+        .min(max_slots)
+}
+
 /// A layer's expert: the address of its stack and its index.
 pub type Key = (usize, usize);
 
@@ -191,7 +278,103 @@ impl ExpertStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARGIN, Residency};
+    use super::{MARGIN, Residency, store_slots};
+
+    const MIB: u64 = 1 << 20;
+
+    // covers S27-R018, S27-R019
+    #[test]
+    fn a_store_leaves_the_reserve_free() {
+        // 1,000 MiB free, 600 reserved: 400 for slots of 3 MiB and 10 MiB of scratch
+        let n = store_slots(
+            6000 * MIB,
+            Some(1000 * MIB),
+            600 * MIB,
+            10 * MIB,
+            3 * MIB,
+            u64::MAX,
+        );
+        assert_eq!(n, 130);
+        // the budget when it is the smaller one, scratch inside it too
+        let n = store_slots(
+            100 * MIB,
+            Some(1000 * MIB),
+            600 * MIB,
+            10 * MIB,
+            3 * MIB,
+            u64::MAX,
+        );
+        assert_eq!(n, 30);
+        // free memory unknown: the budget alone
+        let n = store_slots(100 * MIB, None, 600 * MIB, 10 * MIB, 3 * MIB, u64::MAX);
+        assert_eq!(n, 30);
+        let n = store_slots(100 * MIB, None, 600 * MIB, 10 * MIB, 3 * MIB, 7);
+        assert_eq!(n, 7);
+    }
+
+    // covers S27-R018, S27-R019
+    #[test]
+    fn a_store_without_room_for_one_expert_has_no_slots() {
+        // reserve larger than the free memory, equal to it, and no budget
+        assert_eq!(store_slots(1000, Some(500), 501, 0, 1, u64::MAX), 0);
+        assert_eq!(store_slots(1000, Some(500), 500, 0, 1, u64::MAX), 0);
+        assert_eq!(store_slots(0, Some(500), 0, 0, 1, u64::MAX), 0);
+        assert_eq!(store_slots(0, None, 0, 0, 1, u64::MAX), 0);
+        // one byte short of one expert beside the scratch, by the free memory and by the budget; then exactly one
+        assert_eq!(store_slots(u64::MAX, Some(1149), 1000, 50, 100, 9), 0);
+        assert_eq!(store_slots(u64::MAX, Some(1150), 1000, 50, 100, 9), 1);
+        assert_eq!(store_slots(149, Some(u64::MAX), 1000, 50, 100, 9), 0);
+        assert_eq!(store_slots(150, Some(u64::MAX), 1000, 50, 100, 9), 1);
+        // the scratch alone does not fit
+        assert_eq!(store_slots(49, None, 0, 50, 1, u64::MAX), 0);
+        assert_eq!(store_slots(u64::MAX, None, 0, 0, 1, 0), 0);
+    }
+
+    // covers S27-R018, S27-R019
+    #[test]
+    fn the_store_size_is_the_largest_that_fits_for_any_values() {
+        let v = [
+            0,
+            1,
+            2,
+            50,
+            99,
+            100,
+            1 << 32,
+            u64::MAX / 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for budget in v {
+            for free in v.into_iter().map(Some).chain([None]) {
+                for reserve in v {
+                    for scratch in v {
+                        for per in v {
+                            for cap in [0, 1, 1 << 20, u64::MAX] {
+                                let n = store_slots(budget, free, reserve, scratch, per, cap);
+                                let limit = budget
+                                    .min(free.map_or(u64::MAX, |f| f.saturating_sub(reserve)));
+                                let need =
+                                    |n: u64| u128::from(n) * u128::from(per) + u128::from(scratch);
+                                let at = format!(
+                                    "budget {budget} free {free:?} reserve {reserve} scratch {scratch} per {per} cap {cap}: {n}"
+                                );
+                                assert!(n <= cap, "{at}");
+                                assert!(n == 0 || need(n) <= u128::from(limit), "{at}");
+                                // an expert of no bytes is no expert: any answer within the cap will do
+                                if n < cap && per > 0 {
+                                    assert!(
+                                        need(n) + u128::from(per) > u128::from(limit),
+                                        "{at}: one more fits"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // covers S27-R018
     #[test]

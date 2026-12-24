@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts};
 use strata_engine::quant::quantize_q8_0;
-use strata_engine::residency::ExpertStore;
+use strata_engine::residency::{ExpertStore, StoreSize};
 use strata_gguf::{GgmlType, f16_to_f32};
 
 use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
@@ -23,6 +23,11 @@ const PACKED: usize = 20;
 const BUFFER_MAX: u64 = (4 << 30) - 256;
 /// Newcomers one copy submission carries (a decode token brings about one a layer; a cold prompt chunk many).
 const STAGED: usize = 8;
+/// The largest launch whose command buffer is kept: a decode token's experts.
+const KEPT: usize = ITEMS_MAX / BATCH_MAX;
+/// The card's memory the command buffers take after the slots are sized: the kept ones, one larger launch and one copy, about
+/// 96 KiB each (measured on RADV).
+const RECORDERS: u64 = (KEPT as u64 + 2) * (96 << 10);
 
 /// The store: its device and, from the first token on, its slots. Field order: buffers go before the device.
 pub(crate) struct Store {
@@ -30,6 +35,7 @@ pub(crate) struct Store {
     mxfp4: Pipeline,
     act: Pipeline,
     budget: u64,
+    reserve: u64,
     /// The device could not take the slots; do not ask again.
     failed: bool,
     vk: Vulkan,
@@ -51,7 +57,10 @@ struct Shape {
 struct Slots {
     shape: Shape,
     store: ExpertStore,
+    size: StoreSize,
+    /// The command buffers of launches of up to [`KEPT`] items, by their items; the last one of a larger launch.
     recorded: HashMap<usize, Recorder>,
+    once: Option<Recorder>,
     /// Newcomers on their way to the card: [`STAGED`] places of one expert's `up` then `down`.
     stage: HostBuffer,
     host_in: HostBuffer,
@@ -102,7 +111,7 @@ fn count(n: usize) -> Result<u32, VkError> {
 }
 
 impl Store {
-    pub(crate) fn new(budget: u64) -> Result<Self, VkError> {
+    pub(crate) fn new(budget: u64, reserve: u64) -> Result<Self, VkError> {
         let vk = Vulkan::new()?;
         if !vk.float64() {
             return Err(VkError(
@@ -119,9 +128,14 @@ impl Store {
             mxfp4,
             act,
             budget,
+            reserve,
             failed: false,
             vk,
         })
+    }
+
+    pub(crate) fn size(&self) -> Option<StoreSize> {
+        self.slots.as_ref().map(|s| s.size)
     }
 
     /// See [`strata_engine::offload::MatvecOffload::experts`]; the second value is the number of experts resident and of
@@ -160,10 +174,14 @@ impl Store {
         };
         if self.slots.is_none() {
             match self.allocate(shape) {
-                Ok(s) => self.slots = Some(s),
+                Ok(s) => {
+                    tracing::info!(target: "strata::device", "Vulkan: {}", s.size);
+                    self.slots = Some(s);
+                }
                 Err(e) => {
                     self.failed = true;
-                    tracing::warn!(target: "strata::device", "no expert store on the card ({e})");
+                    tracing::warn!(target: "strata::device",
+                        "no expert store on the card ({e}); the CPU computes the routed experts");
                     return None;
                 }
             }
@@ -240,24 +258,37 @@ impl Store {
         let Shape { lat, ffe, .. } = shape;
         // `up` and `down` have the same number of blocks
         let per = (lat / 32 * ffe * PACKED) as u64;
-        let n = (self.budget / (2 * per)).min(BUFFER_MAX / per);
-        if n == 0 {
-            return Err(VkError(format!(
-                "{} bytes do not hold one expert of {} bytes",
-                self.budget,
-                2 * per
-            )));
-        }
         let vk = &self.vk;
         let (x, d, items) = input_bytes(lat);
         let out = (ITEMS_MAX * lat * 4) as u64;
         let h_values = (ITEMS_MAX * ffe) as u64;
+        let (stage, host_in) = (STAGED as u64 * 2 * per, x + d + items);
+        let mut scratch = x + d + items + h_values * 5 + h_values / 32 * 4 + out;
+        let (written, read) = vk.host_buffers_on_card();
+        if written {
+            scratch += stage + host_in;
+        }
+        if read {
+            scratch += out;
+        }
+        let size = StoreSize::fit(
+            self.budget,
+            vk.free_bytes_now().map(|f| f.saturating_sub(RECORDERS)),
+            self.reserve,
+            scratch,
+            2 * per,
+            BUFFER_MAX.checked_div(per).unwrap_or(0),
+        )
+        .map_err(VkError)?;
+        let n = size.slots;
         Ok(Slots {
             shape,
             store: ExpertStore::new(usize::try_from(n).map_err(|e| VkError(e.to_string()))?),
+            size,
             recorded: HashMap::new(),
-            stage: vk.host_buffer_mapped(STAGED as u64 * 2 * per)?,
-            host_in: vk.host_buffer_mapped(x + d + items)?,
+            once: None,
+            stage: vk.host_buffer_mapped(stage)?,
+            host_in: vk.host_buffer_mapped(host_in)?,
             y_host: vk.host_readback_mapped(out)?,
             up: vk.buffer(n * per)?,
             down: vk.buffer(n * per)?,
@@ -306,6 +337,14 @@ impl Store {
         slots.host_in.write(0, &qs)?;
         slots.host_in.write(at(x_bytes)?, &ds)?;
         slots.host_in.write(at(x_bytes + d_bytes)?, &items)?;
+        if k > KEPT {
+            // the launch that used it has been waited for
+            if let Some(old) = slots.once.take() {
+                self.vk.free_recorder(old);
+            }
+            let rec = record(&self.vk, &self.mxfp4, &self.act, slots, k)?;
+            return self.vk.start(slots.once.insert(rec));
+        }
         if !slots.recorded.contains_key(&k) {
             let rec = record(&self.vk, &self.mxfp4, &self.act, slots, k)?;
             slots.recorded.insert(k, rec);

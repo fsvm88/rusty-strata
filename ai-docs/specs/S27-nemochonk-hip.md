@@ -97,16 +97,40 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
   float, so a C library change needs that run again). Vulkan has no double-precision `tanh` and keeps two submissions.
 
 - **S27-R018 Expert cache (HIP).** With `device.expert_cache_mib` set (off when unset: nothing yet shrinks it for other programs),
-  the HIP device keeps routed experts in a slot store of at most that many MiB, never more than the free memory less
-  `device.vram_reserve_mib`. The slots are allocated at the first token. Replacement is least-recently-used with a frequency gate
-  (`strata-hip/src/expert_store.rs`): once full, a newcomer takes the oldest slot only when it has been chosen clearly more often;
+  the HIP device keeps routed experts in a slot store of at most that many MiB, its device scratch buffers included, never more than
+  the free memory less `device.vram_reserve_mib`. The free memory is read at the load (the bound in the load log) and again at the
+  first token, just before the slots are allocated; the log then says once how many experts and MiB were allocated and how much was
+  free. If not one expert fits, at either point, or the allocation fails (what it had allocated is freed), one warning gives the
+  reason and the CPU computes the experts, with the same bits, until the model is loaded again. The size is fixed after that: what
+  another program takes later, or between the query and the allocation, can still eat into the reserve, and nothing shrinks the
+  store (no governor, ADR 0058). The sizing is `strata_engine::residency::store_slots`, shared with Vulkan; tests take memory between
+  the load and the first token on the synthetic model. On the real file at 6,000 MiB (2026-12-24, one run, reserve 1,024): 1,878
+  experts, 5,999 MiB of which 13 scratch, 9,254 MiB free before, at most 13,051 of the card's 16,304 MiB in use (sampled every
+  0.25 s). With a reserve of 5,000 MiB, which is then the limit (one run): 1,330 experts, 4,252 MiB, 5,000 MiB left at the peak of
+  the bench and 4,998 after 40 prompts of growing length. The failed allocation is checked by reading only. Replacement is least-recently-used with a frequency gate
+  (`strata-engine/src/residency.rs`): once full, a newcomer takes the oldest slot only when it has been chosen clearly more often;
   an expert is never evicted by the launch that uses it. Held experts run on the device, for a decode token and for a prompt chunk
   (one launch of up to 512 expert-token pairs), while the others run on the CPU pool; outputs are combined in the CPU engine's slot
   order, so logits and replies are bit-identical with the store off, partly filled or holding everything. The read-back is queued
   with the launch and waited for by event, so it does not wait for what other threads queue on the stream meanwhile. A request that
   finds the store busy runs its experts on the CPU.
 - **S27-R019 Expert cache (Vulkan).** The same option and policy on `--device vulkan`, for MXFP4 experts, on a second Vulkan device
-  (its own queue); it needs `shaderFloat64`. There is no free-memory query: only the budget cap and 4 GiB a stack bound the store.
+  (its own queue); it needs `shaderFloat64`. Sizing, log, warning and limits are those of S27-R018, plus 4 GiB a stack; the free
+  memory is the device-local heap's budget less its usage (`VK_EXT_memory_budget`), and host buffers count when the driver puts them
+  in the card's memory. The matrices too are refused at the load when they do not fit beside the reserve, as on HIP. Without the
+  extension only the configured caps bound the matrices and the store, and a warning at the load says that the reserve cannot be
+  checked (untested: no such driver here). Same real-file run as in S27-R018: 1,596 experts, 5,996 MiB of which 11 scratch, 9,474 MiB
+  free before, at most 12,862 MiB in use.
+  Command buffers take the card's memory too, about 96 KiB each on RADV, which gives freed ones to the next recording and not back to
+  the card. Kept for every prompt length they went 439 MiB into the reserve after 40 prompts of growing length, so only those that
+  decode uses are kept: one a matrix from the load on, which a group or an FFN of one token replaces when it is first seen, and in
+  the store those for up to 16 experts; the others are recorded for each launch. The store's own (18 at most, 1.7 MiB) are left out
+  of the free memory it is sized from, but are not in the logged size nor in `expert_cache_mib`. Same 40 prompts afterwards, reserve
+  5,000 MiB (the limit there), three runs: about 1,200 experts, 5,000-5,003 MiB left after the first prompt. In the run that also
+  read the server's own memory (DRM fdinfo) it went from 8,987 to 8,988 MiB. In another the card had 4,870-4,917 MiB left from the
+  25th prompt on; the server's own memory was not read there, so that other programs took it is likely but not shown.
+  Recording again costs no measurable speed (three alternated pairs each, before / after, same hashes): short decode 33.4 / 33.6
+  tok/s, prompt of 2,624 tokens 70.5, 93.9, 94.2 / 92.8, 95.4, 94.5 tok/s, decode after it 19.9, 25.3, 26.1 / 24.4, 25.3, 25.2.
   The activation is `tanhf` rebuilt in double precision in the shader (every `f32` checked against the CPU, denormal results may be
   flushed to zero), and the `Q8_0` quantisation after it takes the correctly rounded quotient by an exact residual: a shader
   division, through a double too, came out one ULP off on RADV and changed one quant in about 55,000 blocks

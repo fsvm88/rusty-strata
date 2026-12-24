@@ -71,6 +71,8 @@ pub struct Vulkan {
     /// The staging buffer of [`Vulkan::download_many`], kept between calls (a fresh allocation page-faults on first touch: 1.5 GB/s).
     readback: std::cell::RefCell<Option<HostBuffer>>,
     float64: bool,
+    /// The driver has `VK_EXT_memory_budget`.
+    memory_budget: bool,
 }
 
 /// The most host-visible memory [`Vulkan::download_many`] keeps as its staging buffer.
@@ -315,7 +317,7 @@ impl Vulkan {
         // SAFETY: a live instance.
         let pdevs = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| vk_err("enumerate_physical_devices", e))?;
-        let mut pick: Option<(vk::PhysicalDevice, u32, bool)> = None;
+        let mut pick: Option<(vk::PhysicalDevice, u32, bool, bool)> = None;
         for pd in pdevs {
             // SAFETY: `pd` came from this instance.
             let exts =
@@ -347,11 +349,12 @@ impl Vulkan {
             // SAFETY: as above.
             let props = unsafe { instance.get_physical_device_properties(pd) };
             let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
-            if pick.as_ref().is_none_or(|(_, _, d)| !*d && discrete) {
-                pick = Some((pd, fam as u32, discrete));
+            if pick.as_ref().is_none_or(|(_, _, d, _)| !*d && discrete) {
+                let budget = has(ash::ext::memory_budget::NAME);
+                pick = Some((pd, fam as u32, discrete, budget));
             }
         }
-        let Some((pdev, fam, _)) = pick else {
+        let Some((pdev, fam, _, memory_budget)) = pick else {
             // SAFETY: nothing was created from the instance.
             unsafe { instance.destroy_instance(None) };
             return Err(VkError(
@@ -432,6 +435,7 @@ impl Vulkan {
             subgroup_range,
             readback: std::cell::RefCell::new(None),
             float64,
+            memory_budget,
         })
     }
 
@@ -448,6 +452,26 @@ impl Vulkan {
     #[must_use]
     pub fn float64(&self) -> bool {
         self.float64
+    }
+
+    /// Free memory of the card right now in bytes, whoever holds the rest; `None` when the driver has no
+    /// `VK_EXT_memory_budget`.
+    #[must_use]
+    pub fn free_bytes_now(&self) -> Option<u64> {
+        if !self.memory_budget {
+            return None;
+        }
+        // the heap [`Self::buffer`] allocates from
+        let ty = self.memory_type(u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let heap = self.mem.memory_types[ty as usize].heap_index as usize;
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        // SAFETY: `pdev` belongs to this instance and has the extension whose structure is chained; both live through the call.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.pdev, &mut p2);
+        }
+        Some(b.heap_budget[heap].saturating_sub(b.heap_usage[heap]))
     }
 
     /// The (min, max) subgroup sizes a compute pipeline can require.
@@ -488,6 +512,29 @@ impl Vulkan {
         })
     }
 
+    /// The memory type of a host buffer: with `prefer` when there is one (read-back buffers want cached memory:
+    /// uncached/write-combined host memory reads at a fraction of a GB/s).
+    fn host_type(&self, bits: u32, prefer: vk::MemoryPropertyFlags) -> Option<u32> {
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        self.memory_type(bits, want | prefer)
+            .or_else(|| self.memory_type(bits, want))
+    }
+
+    /// Whether [`Self::host_buffer_mapped`] and [`Self::host_readback_mapped`] take the card's own memory on this driver.
+    pub(crate) fn host_buffers_on_card(&self) -> (bool, bool) {
+        let on_card = |prefer| {
+            self.host_type(u32::MAX, prefer).is_some_and(|i| {
+                self.mem.memory_types[i as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+        };
+        (
+            on_card(vk::MemoryPropertyFlags::empty()),
+            on_card(vk::MemoryPropertyFlags::HOST_CACHED),
+        )
+    }
+
     /// A device-local storage buffer of `size` bytes (also a transfer source and destination).
     ///
     /// # Errors
@@ -525,21 +572,26 @@ impl Vulkan {
                 return Err(vk_err("allocate_memory", e));
             }
         };
-        // SAFETY: the memory was sized and typed from the buffer's requirements.
-        unsafe { self.device.bind_buffer_memory(raw, mem, 0) }
-            .map_err(|e| vk_err("bind_buffer_memory", e))?;
         {
             use std::sync::atomic::Ordering::Relaxed;
             let live = LIVE_BYTES.fetch_add(req.size, Relaxed) + req.size;
             PEAK_BYTES.fetch_max(live, Relaxed);
         }
-        Ok(Buffer {
+        self.bound(Buffer {
             raw,
             mem,
             size: size.max(4),
             alloc: req.size,
             dev: self.device.clone(),
         })
+    }
+
+    /// `b` with its memory bound; a failure frees both.
+    fn bound(&self, b: Buffer) -> Result<Buffer, VkError> {
+        // SAFETY: the memory was sized and typed from the buffer's requirements, and neither has been bound yet.
+        unsafe { self.device.bind_buffer_memory(b.raw, b.mem, 0) }
+            .map_err(|e| vk_err("bind_buffer_memory", e))?;
+        Ok(b)
     }
 
     /// Copies `data` into the device-local buffer `dst` (at offset 0) through a host-visible staging buffer; waits for the copy.
@@ -684,12 +736,7 @@ impl Vulkan {
             .map_err(|e| vk_err("create_buffer", e))?;
         // SAFETY: `raw` was just created on this device.
         let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
-        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        // read-back buffers: cached memory when there is some (uncached/write-combined host memory reads at a fraction of a GB/s)
-        let ty = self
-            .memory_type(req.memory_type_bits, want | prefer)
-            .or_else(|| self.memory_type(req.memory_type_bits, want));
-        let Some(ty) = ty else {
+        let Some(ty) = self.host_type(req.memory_type_bits, prefer) else {
             // SAFETY: the buffer is unused.
             unsafe { self.device.destroy_buffer(raw, None) };
             return Err(VkError("no host-visible memory type".into()));
@@ -706,10 +753,7 @@ impl Vulkan {
                 return Err(vk_err("allocate_memory", e));
             }
         };
-        // SAFETY: the memory was sized and typed from the buffer's requirements.
-        unsafe { self.device.bind_buffer_memory(raw, mem, 0) }
-            .map_err(|e| vk_err("bind_buffer_memory", e))?;
-        Ok(Buffer {
+        self.bound(Buffer {
             raw,
             mem,
             size: size.max(4),

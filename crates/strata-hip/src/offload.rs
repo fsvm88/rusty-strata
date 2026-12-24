@@ -17,7 +17,7 @@ use strata_engine::model::{ModelError, SeqState};
 use strata_engine::offload::{
     BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload, Registration, Stack, Stored, register,
 };
-use strata_engine::residency::ExpertStore;
+use strata_engine::residency::{ExpertStore, StoreSize};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::batch::{RowSel, RowsAct};
@@ -61,6 +61,7 @@ const EXPERTS_MAX: usize = BATCH_MAX * 16;
 
 struct Store {
     budget: u64,
+    reserve: u64,
     slots: Option<Slots>,
     /// The device could not take the slots; do not ask again.
     failed: bool,
@@ -70,6 +71,7 @@ struct Store {
 struct Slots {
     shape: (GgmlType, GgmlType, usize, usize),
     store: ExpertStore,
+    size: StoreSize,
     per_up: usize,
     per_down: usize,
     up: Buffer,
@@ -86,27 +88,39 @@ struct Slots {
 }
 
 impl Slots {
-    fn new(hip: &Hip, job: &Experts<'_>, budget: u64) -> Result<Self, HipError> {
+    /// At most `budget` bytes, leaving `reserve` of what is free now.
+    fn new(hip: &Hip, job: &Experts<'_>, budget: u64, reserve: u64) -> Result<Self, HipError> {
         let (up, down) = (job.up, job.down);
         let per_up = up.data.len() / up.n.max(1);
         let per_down = down.data.len() / down.n.max(1);
-        let n = (budget / (per_up + per_down).max(1) as u64).min(1 << 20) as usize;
-        let h = up.rows * EXPERTS_MAX;
-        let blocks = (up.cols * EXPERTS_MAX).max(h).div_ceil(32);
+        let blocks = (up.cols.max(up.rows) * EXPERTS_MAX).div_ceil(32);
+        let (ids, q8d, q8s) = (EXPERTS_MAX * 4, blocks * 2, blocks * 32);
+        let [x, h, y] = [up.cols, up.rows, down.rows].map(|n| n * EXPERTS_MAX * 4);
+        let size = StoreSize::fit(
+            budget,
+            Some(hip.free_bytes_now()? as u64),
+            reserve,
+            (ids + x + q8d + q8s + h + y) as u64,
+            (per_up + per_down) as u64,
+            1 << 20,
+        )
+        .map_err(HipError::Unsupported)?;
+        let n = size.slots as usize;
         Ok(Self {
             shape: (up.ty, down.ty, up.rows, up.cols),
             store: ExpertStore::new(n),
+            size,
             per_up,
             per_down,
-            up: hip.alloc((n * per_up).max(1))?,
-            down: hip.alloc((n * per_down).max(1))?,
-            ids: hip.alloc(EXPERTS_MAX * 4)?,
-            x: f32_buffer(hip, up.cols * EXPERTS_MAX)?,
-            q8d: hip.alloc(blocks * 2)?,
-            q8s: hip.alloc(blocks * 32)?,
-            h: f32_buffer(hip, h)?,
-            y: f32_buffer(hip, down.rows * EXPERTS_MAX)?,
-            pinned: hip.buffer_host_uninit(down.rows * EXPERTS_MAX * 4)?,
+            up: hip.alloc(n * per_up)?,
+            down: hip.alloc(n * per_down)?,
+            ids: hip.alloc(ids)?,
+            x: hip.alloc(x)?,
+            q8d: hip.alloc(q8d)?,
+            q8s: hip.alloc(q8s)?,
+            h: hip.alloc(h)?,
+            y: hip.alloc(y)?,
+            pinned: hip.buffer_host_uninit(y)?,
             done: hip.event()?,
         })
     }
@@ -471,19 +485,32 @@ impl HipOffload {
         self.batches_run.load(Ordering::Relaxed)
     }
 
-    /// Keeps up to `budget` bytes of routed experts on the device (S27-R018). The slots are allocated at the first token.
+    /// Keeps up to `budget` bytes of routed experts on the device (S27-R018), scratch included, and `reserve` bytes of the
+    /// device memory free. The slots are allocated at the first token.
     ///
     /// # Errors
     /// A device allocation error.
-    pub fn with_expert_store(mut self, budget: u64) -> Result<Self, HipError> {
+    pub fn with_expert_store(mut self, budget: u64, reserve: u64) -> Result<Self, HipError> {
         if budget > 0 {
             self.experts = Some(Mutex::new(Store {
                 budget,
+                reserve,
                 slots: None,
                 failed: false,
             }));
         }
         Ok(self)
+    }
+
+    /// What the expert store took of the device; `None` before the first token and when there is no store.
+    #[must_use]
+    pub fn expert_store_size(&self) -> Option<StoreSize> {
+        let store = self
+            .experts
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        store.slots.as_ref().map(|s| s.size)
     }
 
     /// Routed experts resident on the device.
@@ -626,6 +653,7 @@ impl HipOffload {
         let mut store = self.experts.as_ref()?.try_lock().ok()?;
         let Store {
             budget,
+            reserve,
             slots,
             failed,
         } = &mut *store;
@@ -655,10 +683,15 @@ impl HipOffload {
             return None;
         }
         if slots.is_none() {
-            match Slots::new(&self.hip, job, *budget) {
-                Ok(s) => *slots = Some(s),
-                Err(_) => {
+            match Slots::new(&self.hip, job, *budget, *reserve) {
+                Ok(s) => {
+                    tracing::info!(target: "strata::device", "HIP: {}", s.size);
+                    *slots = Some(s);
+                }
+                Err(e) => {
                     *failed = true;
+                    tracing::warn!(target: "strata::device",
+                        "no expert store on the card ({e}); the CPU computes the routed experts");
                     return None;
                 }
             }

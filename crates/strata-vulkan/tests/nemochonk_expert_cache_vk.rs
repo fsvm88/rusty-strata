@@ -1,5 +1,5 @@
-//! S27-R019: routed experts held on the Vulkan device give the CPU engine's bits, whatever part of them it holds, and the
-//! device's activation gives the CPU's bits for every `f32`.
+//! S27-R019: routed experts held on the Vulkan device give the CPU engine's bits, whatever part of them it holds, the store
+//! leaves the reserve of the card free, and the device's activation gives the CPU's bits for every `f32`.
 #![allow(missing_docs)]
 use std::sync::Arc;
 
@@ -8,13 +8,17 @@ use strata_testkit as common;
 use common::moe_engine::with_bytes;
 use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::{self, NemoChonk, RELU_CLAMP, relu_sq_clamped};
-use strata_engine::offload::register;
+use strata_engine::offload::{BATCH_MAX, register};
 use strata_engine::quant::quantize_q8_0;
-use strata_gguf::f16_to_f32;
+use strata_engine::residency::StoreSize;
+use strata_gguf::{GgufSet, f16_to_f32};
 use strata_vulkan::offload::VkOffload;
-use strata_vulkan::{Vulkan, act_q8_on_device, relu_sq_on_device, shader};
+use strata_vulkan::{Vulkan, act_q8_on_device, device_bytes, relu_sq_on_device, shader};
 
 const TOKENS: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 7, 11, 13];
+const MIB: u64 = 1 << 20;
+/// What the desktop and other programs may take or give back while a test runs.
+const DRIFT: u64 = 128 * MIB;
 
 fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
     let mut st = m.new_state_with(KvFormat::F32);
@@ -28,6 +32,37 @@ fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
                 .collect()
         })
         .collect()
+}
+
+fn offload(set: &GgufSet, budget: u64, reserve: u64) -> Arc<VkOffload> {
+    let dense: Vec<_> = nemochonk::dense_tensors(set)
+        .into_iter()
+        .map(|d| (d.name, d.rows, d.cols))
+        .collect();
+    let off = VkOffload::load(set, &dense, 1 << 30)
+        .unwrap()
+        .with_expert_store(budget, reserve)
+        .unwrap();
+    Arc::new(off)
+}
+
+/// The tokens one by one, then as one chunk (the experts of several tokens in one launch), against the CPU's bits.
+fn check_bits(m: &NemoChonk<'_>, off: &Arc<VkOffload>, want: &[Vec<u32>], at: &str) {
+    let reg = register(off.clone());
+    let got = run(m);
+    let before = off.expert_products();
+    let mut st = m.new_state_with(KvFormat::F32);
+    let all = m.forward_batch_all(&mut st, &TOKENS).unwrap();
+    drop(reg);
+    for (p, (a, b)) in want.iter().zip(&got).enumerate() {
+        assert!(a == b, "{at}: position {p} differs");
+    }
+    let all: Vec<u32> = all.iter().map(|v| v.to_bits()).collect();
+    assert!(all == want.concat(), "{at}: the chunk differs");
+    let store = off.expert_store_size().is_some();
+    assert_eq!(off.expert_products() > before, store, "{at}: chunk");
+    assert_eq!(before > 0, store, "{at}: tokens");
+    assert_eq!(off.failed_calls(), 0, "{at}");
 }
 
 // covers S27-R019
@@ -45,46 +80,129 @@ fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
         with_bytes(&bytes, |set| {
             let m = NemoChonk::load(set).unwrap();
             let want = run(&m);
-            let dense: Vec<_> = nemochonk::dense_tensors(set)
-                .into_iter()
-                .map(|d| (d.name, d.rows, d.cols))
-                .collect();
-            // no store, one that holds a few experts, one that holds all 24
-            for (budget, slots) in [(0u64, 0..=0), (13_000, 0..=11), (1 << 24, 0..=24)] {
-                let off = VkOffload::load(set, &dense, 1 << 30)
-                    .unwrap()
-                    .with_expert_store(budget)
-                    .unwrap();
-                let off = Arc::new(off);
-                let reg = register(off.clone());
-                let got = run(&m);
-                drop(reg);
-                for (p, (a, b)) in want.iter().zip(&got).enumerate() {
-                    assert!(a == b, "budget {budget}: position {p} differs");
-                }
-                // the same tokens as one chunk: the experts of several tokens in one launch
-                let before = off.expert_products();
-                let reg = register(off.clone());
-                let mut st = m.new_state_with(KvFormat::F32);
-                let all = m.forward_batch_all(&mut st, &TOKENS).unwrap();
-                drop(reg);
-                let all: Vec<u32> = all.iter().map(|v| v.to_bits()).collect();
-                assert!(all == want.concat(), "budget {budget}: the chunk differs");
-                assert_eq!(
-                    off.expert_products() > before,
-                    budget > 0,
-                    "budget {budget}: chunk"
-                );
-                assert_eq!(off.failed_calls(), 0);
+            // one that holds all 24
+            let off = offload(set, 1 << 24, 0);
+            let before = device_bytes().0;
+            check_bits(&m, &off, &want, "all");
+            let took = device_bytes().0 - before;
+            let all = off.expert_store_size().unwrap();
+            assert!(all.slots >= 24 && all.bytes() <= 1 << 24, "{all:?}");
+            // the size reported is what the driver gave, up to its rounding of each buffer
+            assert!(took.abs_diff(all.bytes()) <= 1 << 20, "{took}: {all:?}");
+            assert!((1..=24).contains(&off.experts_held_count()));
+            // one that holds five, and a byte less: the scratch counts
+            let five = all.scratch + 5 * all.per_expert;
+            for (budget, slots) in [(five, 5), (five - 1, 4)] {
+                let off = offload(set, budget, 0);
+                check_bits(&m, &off, &want, &format!("budget {budget}"));
+                let size = off.expert_store_size().unwrap();
+                assert_eq!(size.slots, slots, "budget {budget}: {size:?}");
                 let held = off.experts_held_count();
-                assert!(
-                    slots.contains(&held),
-                    "budget {budget}: {held} experts held"
-                );
-                assert_eq!(off.expert_products() > 0, budget > 0, "budget {budget}");
+                assert!((1..=slots as usize).contains(&held), "{held} held");
+            }
+            // none: no budget, or one byte short of one expert
+            for budget in [0, all.scratch + all.per_expert - 1] {
+                let off = offload(set, budget, 0);
+                check_bits(&m, &off, &want, &format!("budget {budget}"));
+                assert_eq!(off.expert_store_size(), None, "budget {budget}");
+                assert_eq!(off.experts_held_count(), 0);
             }
         });
     }
+}
+
+/// The free memory of the card, or `None` where the test cannot run. RADV always reports it.
+fn free_memory() -> Option<u64> {
+    let vk = Vulkan::new().ok()?;
+    shader("expert_mxfp4")?;
+    let free = vk.free_bytes_now();
+    assert!(
+        free.is_some() || !vk.name().contains("RADV"),
+        "RADV has VK_EXT_memory_budget"
+    );
+    free
+}
+
+// covers S27-R019
+#[test]
+fn a_reserve_larger_than_the_free_memory_keeps_the_experts_on_the_cpu() {
+    if free_memory().is_none() {
+        eprintln!("SKIP: no Vulkan device, no shaders or no memory budget");
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        for reserve in [1 << 40, u64::MAX] {
+            let off = offload(set, 1 << 24, reserve);
+            check_bits(&m, &off, &want, &format!("reserve {reserve}"));
+            assert_eq!(off.expert_store_size(), None);
+            assert_eq!((off.experts_held_count(), off.expert_products()), (0, 0));
+        }
+    });
+}
+
+/// Builds an offload that may take all but `reserve` of the card, lets another program take `pressure` bytes, and runs.
+fn store_under(set: &GgufSet, reserve: u64, pressure: u64) -> (StoreSize, u64) {
+    let vk = Vulkan::new().unwrap();
+    let m = NemoChonk::load(set).unwrap();
+    let want = run(&m);
+    let off = offload(set, 8 << 30, reserve);
+    let before = vk.free_bytes_now().unwrap();
+    let other = (pressure > 0).then(|| vk.buffer(pressure).unwrap());
+    let after = vk.free_bytes_now().unwrap();
+    assert!(
+        after <= before + DRIFT - pressure,
+        "the query does not see an allocation: {before} then {after}"
+    );
+    check_bits(&m, &off, &want, &format!("pressure {pressure}"));
+    // chunks of every length: the offload keeps a command buffer for each, in the card's memory
+    let reg = register(off.clone());
+    for n in 1..=BATCH_MAX {
+        let tokens: Vec<u32> = TOKENS.into_iter().cycle().take(n).collect();
+        let mut st = m.new_state_with(KvFormat::F32);
+        m.forward_batch_all(&mut st, &tokens).unwrap();
+    }
+    drop(reg);
+    let left = vk.free_bytes_now().unwrap();
+    drop(other);
+    (off.expert_store_size().unwrap(), left)
+}
+
+// covers S27-R019: the free memory is asked for again when the slots are allocated
+#[test]
+fn memory_another_program_took_after_the_load_shrinks_the_store() {
+    let Some(free) = free_memory() else {
+        eprintln!("SKIP: no Vulkan device, no shaders or no memory budget");
+        return;
+    };
+    // at most 768 MiB are taken in all, and 1.5 GiB stay for the desktop
+    if free < 2304 * MIB + DRIFT {
+        eprintln!("SKIP: only {} MiB free", free >> 20);
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let reserve = free - 768 * MIB;
+        let (alone, left) = store_under(set, reserve, 0);
+        assert!(alone.bytes() > 768 * MIB - 2 * DRIFT, "{alone:?}");
+        assert!(alone.bytes() <= 768 * MIB + DRIFT, "{alone:?}");
+        assert!(alone.free.is_some_and(|f| f > reserve), "{alone:?}");
+        // tighter than `DRIFT`: the command buffers of this small model are a few dozen MiB, the real one's hundreds
+        assert!(
+            left + 12 * MIB >= reserve,
+            "{} MiB of the reserve used after the store was sized",
+            (reserve - left) >> 20
+        );
+        // the driver gives freed memory back a little later
+        let start = std::time::Instant::now();
+        while free_memory().unwrap() + 64 * MIB < free {
+            assert!(start.elapsed().as_secs() < 10, "the store was not freed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (pressed, left) = store_under(set, reserve, 512 * MIB);
+        assert!(pressed.bytes() <= 256 * MIB + DRIFT, "{pressed:?}");
+        assert!(left + DRIFT >= reserve, "{left} left of {reserve}");
+    });
 }
 
 /// Inputs per launch.

@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload, Stored};
 use strata_engine::prof::{self, Phase};
 use strata_engine::quant::quantize_q8_0;
+use strata_engine::residency::StoreSize;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
 use crate::experts::Store;
@@ -31,7 +32,8 @@ struct Held {
     rows: usize,
     cols: usize,
     weights: Buffer,
-    /// The product's whole command buffer (input copies, dispatch, read-back), recorded once and submitted per call.
+    /// The product's whole command buffer (input copies, dispatch, read-back), recorded at the load and submitted per call;
+    /// `None` once a group or an FFN has taken its place.
     rec: Option<Recorder>,
 }
 
@@ -40,8 +42,11 @@ struct Device {
     pipeline: Pipeline,
     /// The activation and quantisation between the two matrices of an FFN; `None` without double precision in shaders.
     act: Option<Pipeline>,
-    /// Command buffers of the FFNs seen, by their matrices' indices, activation count and the activation's two constants.
-    ffns: HashMap<(usize, usize, usize, u32, u32), Recorder>,
+    /// Command buffers of the FFNs seen with one activation, by their matrices' indices and the activation's two constants.
+    ///
+    /// A command buffer holds some of the card's memory (about 96 KiB on RADV), so the ones for several activations are not kept
+    /// (one for every prompt length came to hundreds of MiB), and one kept here takes the place of its matrices' own.
+    ffns: HashMap<(usize, usize, u32, u32), Recorder>,
     held: Vec<Held>,
     /// The quantised activations and their block scales, written by the CPU into the card's memory (host memory without
     /// resizable BAR); an FFN's activation writes its hidden ones here too.
@@ -50,9 +55,10 @@ struct Device {
     /// An FFN's hidden values.
     y_dev: Buffer,
     y_host: HostBuffer,
-    /// Command buffers of the groups seen, by their matrices' indices and activation count (at most [`BATCH_MAX`] counts
-    /// per group).
-    groups: HashMap<(Vec<usize>, usize), Recorder>,
+    /// Command buffers of the groups seen with one activation, by their matrices' indices.
+    groups: HashMap<Vec<usize>, Recorder>,
+    /// The last command buffer that is not kept; freed once the next one has been submitted.
+    once: Option<Recorder>,
     /// Bytes of the output buffers.
     y_bytes: u64,
     /// Set at the end of every command buffer here; the submission that set it last.
@@ -195,6 +201,7 @@ impl VkOffload {
             ffns: HashMap::new(),
             held,
             groups: HashMap::new(),
+            once: None,
             y_bytes,
             done: vk.new_signal()?,
             last: None,
@@ -220,15 +227,26 @@ impl VkOffload {
         })
     }
 
-    /// Keeps up to `budget` bytes of routed experts on the device (S27-R019); zero keeps none.
+    /// Keeps up to `budget` bytes of routed experts on the device (S27-R019), scratch included, and `reserve` bytes of the
+    /// device memory free; a `budget` of zero keeps none.
     ///
     /// # Errors
     /// [`VkError`] when the device cannot run the store (no double precision) or the second device cannot be opened.
-    pub fn with_expert_store(mut self, budget: u64) -> Result<Self, VkError> {
+    pub fn with_expert_store(mut self, budget: u64, reserve: u64) -> Result<Self, VkError> {
         if budget > 0 {
-            self.experts = Some(Mutex::new(Store::new(budget)?));
+            self.experts = Some(Mutex::new(Store::new(budget, reserve)?));
         }
         Ok(self)
+    }
+
+    /// What the expert store took of the device; `None` before the first token and when there is no store.
+    #[must_use]
+    pub fn expert_store_size(&self) -> Option<StoreSize> {
+        self.experts
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .size()
     }
 
     /// Routed experts resident on the device.
@@ -380,25 +398,58 @@ impl Device {
         Ok(rec)
     }
 
-    /// As [`Self::run`] for an FFN; the command buffer is recorded at the first use.
+    /// Submits a command buffer that is not kept.
+    fn submit_once(&mut self, rec: Recorder) -> Result<(), VkError> {
+        let r = self.vk.submit_signalled(&rec, &self.done, &mut self.last);
+        // `submit_signalled` has waited for the submission before this one, so the previous `once` is done with
+        if let Some(old) = self.once.replace(rec) {
+            self.vk.free_recorder(old);
+        }
+        r
+    }
+
+    /// Frees the matrices' own command buffers: the one about to be kept for all of them reuses that memory.
+    fn release(&mut self, matrices: &[usize]) -> Result<(), VkError> {
+        if let Some(p) = self.last.take() {
+            self.vk.wait(p)?;
+        }
+        for &i in matrices {
+            if let Some(rec) = self.held[i].rec.take() {
+                self.vk.free_recorder(rec);
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`Self::run`] for an FFN over `n` activations.
     fn run_ffn(
         &mut self,
-        key: (usize, usize, usize, u32, u32),
+        key: (usize, usize, u32, u32),
+        n: usize,
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), VkError> {
-        self.set_input(x)?;
-        if !self.ffns.contains_key(&key) {
-            let Some(act) = self.act.as_ref() else {
+        let (up, down, inv, clamp) = key;
+        let record = |device: &Self| {
+            let Some(act) = device.act.as_ref() else {
                 return Err(VkError("no double precision in shaders".into()));
             };
-            let (up, down, n, inv, clamp) = key;
             let constants = (f32::from_bits(inv), f32::from_bits(clamp));
-            let rec = self.record_ffn(act, (up, down, n), constants)?;
-            self.ffns.insert(key, rec);
+            device.record_ffn(act, (up, down, n), constants)
+        };
+        self.set_input(x)?;
+        if n > 1 {
+            let rec = record(self)?;
+            self.submit_once(rec)?;
+        } else {
+            if !self.ffns.contains_key(&key) {
+                self.release(&[up, down])?;
+                let rec = record(self)?;
+                self.ffns.insert(key, rec);
+            }
+            self.vk
+                .submit_signalled(&self.ffns[&key], &self.done, &mut self.last)?;
         }
-        self.vk
-            .submit_signalled(&self.ffns[&key], &self.done, &mut self.last)?;
         self.read_output(0, out)
     }
 
@@ -455,15 +506,16 @@ impl Device {
 
     fn run(&mut self, i: usize, x: &[f32], out: &mut [f32]) -> Result<(), VkError> {
         self.set_input(x)?;
-        let rec = self.held[i]
-            .rec
-            .as_ref()
-            .ok_or_else(|| VkError("no command buffer for this matrix".into()))?;
+        let rec = match self.held[i].rec.take() {
+            Some(rec) => rec,
+            None => self.record(&[i], 1)?,
+        };
+        let rec = self.held[i].rec.insert(rec);
         self.vk.submit_signalled(rec, &self.done, &mut self.last)?;
         self.read_output(0, out)
     }
 
-    /// As [`Self::run`] for several matrices in one submission; the command buffer is recorded at the group's first use.
+    /// As [`Self::run`] for several matrices in one submission.
     fn run_group(
         &mut self,
         group: Vec<usize>,
@@ -473,13 +525,18 @@ impl Device {
     ) -> Result<(), VkError> {
         self.set_input(x)?;
         let (offsets, _) = self.offsets(&group, n);
-        let key = (group, n);
-        if !self.groups.contains_key(&key) {
-            let rec = self.record(&key.0, n)?;
-            self.groups.insert(key.clone(), rec);
+        if n > 1 {
+            let rec = self.record(&group, n)?;
+            self.submit_once(rec)?;
+        } else {
+            if !self.groups.contains_key(&group) {
+                self.release(&group)?;
+                let rec = self.record(&group, n)?;
+                self.groups.insert(group.clone(), rec);
+            }
+            self.vk
+                .submit_signalled(&self.groups[&group], &self.done, &mut self.last)?;
         }
-        self.vk
-            .submit_signalled(&self.groups[&key], &self.done, &mut self.last)?;
         for (&at, job) in offsets.iter().zip(jobs) {
             self.read_output(at, job.out)?;
         }
@@ -571,7 +628,7 @@ impl MatvecOffload for VkOffload {
             return false;
         }
         let span = prof::span(Phase::Device);
-        let r = device.run_ffn((u, d, n, inv.to_bits(), clamp.to_bits()), x, out);
+        let r = device.run_ffn((u, d, inv.to_bits(), clamp.to_bits()), n, x, out);
         drop(span);
         match r {
             Ok(()) => {
