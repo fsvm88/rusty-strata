@@ -320,6 +320,9 @@ fn relu_sq_clamped(v: &mut [f32]) {
 /// Tokens of a prompt taken through a block together (S27-R016).
 const CHUNK: usize = 32;
 
+/// Attention heads one side-pool task takes.
+const HEADS_PER_TASK: usize = 4;
+
 /// Head-and-cell pairs from which the sparse attention's heads go to the side pool.
 const PARALLEL_CELLS: usize = 8192;
 
@@ -1054,24 +1057,41 @@ impl<'a> NemoChonk<'a> {
             (0..n).collect()
         };
         let scale = 1.0 / (hd as f32).sqrt();
-        // the heads share K and V and nothing else
-        let head = |(h, out): (usize, &mut [f32])| {
-            let qh = &q[h * hd..(h + 1) * hd];
-            let mut scores: Vec<f32> = chosen
-                .iter()
-                .map(|&p| dot(qh, &kbuf[p * hd..(p + 1) * hd]) * scale)
-                .collect();
-            softmax(&mut scores);
-            for (&p, &s) in chosen.iter().zip(&scores) {
-                axpy(out, &vbuf[p * hd..(p + 1) * hd], s);
+        // the heads share K and V and nothing else. A task takes several heads and walks the cells once for all of them, so
+        // each K and V row comes from the far caches once instead of once per head; every head sees the cells in order.
+        let group = |(g, out): (usize, &mut [f32])| {
+            let heads = out.len() / hd;
+            let qs = &q[g * HEADS_PER_TASK * hd..][..heads * hd];
+            let mut scores = vec![0f32; heads * chosen.len()];
+            for (at, &p) in chosen.iter().enumerate() {
+                let key = &kbuf[p * hd..(p + 1) * hd];
+                for (h, qh) in qs.chunks(hd).enumerate() {
+                    scores[h * chosen.len() + at] = dot(qh, key) * scale;
+                }
+            }
+            for row in scores.chunks_mut(chosen.len()) {
+                softmax(row);
+            }
+            for (at, &p) in chosen.iter().enumerate() {
+                let value = &vbuf[p * hd..(p + 1) * hd];
+                for (h, o) in out.chunks_mut(hd).enumerate() {
+                    axpy(o, value, scores[h * chosen.len() + at]);
+                }
             }
         };
         // worth handing out only when there is real work; the global pool is busy with this block's experts
         match crate::threads::side_pool() {
             Some(pool) if chosen.len() * nh >= PARALLEL_CELLS => {
-                pool.install(|| att.par_chunks_mut(hd).enumerate().for_each(head));
+                pool.install(|| {
+                    att.par_chunks_mut(HEADS_PER_TASK * hd)
+                        .enumerate()
+                        .for_each(group);
+                });
             }
-            _ => att.chunks_mut(hd).enumerate().for_each(head),
+            _ => att
+                .chunks_mut(HEADS_PER_TASK * hd)
+                .enumerate()
+                .for_each(group),
         }
     }
 
