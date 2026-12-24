@@ -166,13 +166,18 @@ CPU engine, real UD-Q4_K_XL file, `STRATA_ROUTE_TRACE`, 33 requests (11 freshben
 reads, 14,336 routed experts (28 blocks x 512). `xtask route-curve`, decode tokens only (`--prompt-lens`); "held out" ranks experts on the
 first 16 requests and evaluates on the other 17.
 
-| experts | GiB | uniform | static held out | adaptive (optimistic) |
-|---|---|---|---|---|
-| 1,000 | 3.11 | 7.0% | 26.4% | 45.1% |
-| 2,300 | 7.16 | 16.0% | 44.5% | 64.0% |
-| 2,900 | 9.03 | 20.2% | 51.2% | 69.9% |
-| 4,500 | 14.01 | 31.4% | 65.4% | 80.9% |
-| 6,000 | 18.68 | 41.9% | 75.5% | 87.5% |
+| experts | GiB | uniform | static held out | adaptive (optimistic) | built policy | its uploads per token |
+|---|---|---|---|---|---|---|
+| 1,000 | 3.11 | 7.0% | 26.4% | 45.1% | 44.5% | 4.8 (15.3 MiB) |
+| 1,880 | 5.85 | 13.1% | 39.3% | 59.3% | 58.0% | 6.6 (20.9 MiB) |
+| 2,300 | 7.16 | 16.0% | 44.5% | 64.0% | 62.8% | 7.0 (22.3 MiB) |
+| 2,900 | 9.03 | 20.2% | 51.2% | 69.9% | 68.4% | 7.3 (23.3 MiB) |
+| 4,500 | 14.01 | 31.4% | 65.4% | 81.0% | 79.0% | 7.0 (22.3 MiB) |
+| 6,000 | 18.68 | 41.9% | 75.5% | 87.5% | 85.7% | 5.8 (18.3 MiB) |
+
+Recomputed 2026-12-24 from the same trace: `route-curve` had ranked experts of blocks that do not route (count 0) ahead of real unread ones.
+One figure of the table moved: adaptive at 4,500, 80.9% -> 81.0%. The 1,880 row (the store at 6,000 MiB) and the last two columns are new:
+the replacement of S27-R018 replayed on this trace, from an empty store and one token a call, not a device measurement.
 
 - **Gate: passed.** At 2,300-2,900 resident experts the held-out static hit rate is 2.5-2.8x the uniform baseline, so D2, D6 and the learned
   profile stay in the plan.
@@ -180,10 +185,10 @@ first 16 requests and evaluates on the other 17.
   per-block quota loses almost nothing against a global ranking (44.4% vs 44.5% at 2,300; 50.8% vs 51.2% at 2,900), consistent with leaving
   cross-block slot rebalancing unbuilt.
 - **Adaptive swaps** add up to about 20 points over static at these sizes, as an upper bound: the model allows unlimited swaps every 32 tokens. The gap is indicative only: adaptive is evaluated on all 33 requests from an empty cache, static held out on the last 17.
-- **All tokens** (prompt included, 21,855) gives nearly the same curve (44.5% / 50.8% static held out).
+- **All tokens** (prompt included, 21,855) gives nearly the same curve (44.5% / 50.8% static held out; recomputed 2026-12-24, unchanged).
 - **Limits:** one run, one seed; a small constructed corpus, not the user's traffic; every reply hit the 320-token cap, so decode is largely
   reasoning text; short sessions only. It says nothing about speed, the host tier or PCIe. Traces, requests and curves:
-  `~/src/scratch-strata-oracle/nc-route/` (local, not in the repo); `run1.counts` there is a route-counts file over prompt **and** decode tokens of this one small corpus; it is not the D6 profile, which needs more than one workload.
+  `~/src/scratch-strata-oracle/nc-route/` (local, not in the repo; its `curve-*.txt` predate the recomputation above); `run1.counts` there is a route-counts file over prompt **and** decode tokens of this one small corpus; it is not the D6 profile, which needs more than one workload.
 
 ## Interim stage I1: matvec offload on HIP and Vulkan (decided 2026-12-24)
 

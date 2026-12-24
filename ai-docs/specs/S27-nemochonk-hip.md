@@ -21,18 +21,25 @@ can answer that now, with no device code.
   HIP engine seeds a placement from; it must accept this trace unchanged (40 x 512, ids below 512).
 - **S27-R004 The hit-rate curve.** `cargo run -p xtask -- route-curve <trace files or dirs...> [--sizes N,N,...] [--every 32] [--decay F]`
   prints, for each cache size (in experts, with the GiB at the model's expert size), the fraction of routed expert reads that hit a cache of
-  that size, for four placements:
+  that size, for five placements:
   1. **uniform**: `size / total experts`, the no-skew baseline;
   2. **static, held out**: the global top-`size` experts by counts over the training sequences (the first half of the sequences, by `seq`),
      evaluated on the held-out second half; the figure to believe;
   3. **static, in sample**: the same ranking evaluated on the sequences it was built from; an upper bound, not a result;
   4. **adaptive**: a cache that every `--every` tokens re-ranks by exponentially decayed counts (`--decay` per period) and takes the top
-     `size`, evaluated online over all sequences in order; **optimistic** (unlimited swaps per period; the real swap rule moves fewer).
-  Unit-tested on synthetic traces: a skewed distribution must beat uniform on the held-out column; a uniform-random trace must stay within
+     `size`, evaluated online over all sequences in order; **optimistic** (unlimited swaps per period; the real swap rule moves fewer);
+  5. **built**: the policy of S27-R018 itself (`strata_engine::residency::Residency`), replayed over all sequences in order from an empty
+     store, one token a call, with its admissions and uploaded MiB per token. A hit was already resident; the read that causes an admission
+     is not a hit (the engine runs both on the device, so its held share is hits plus admissions). Compare it with the adaptive column, not
+     with the held-out one. It does not model the 32-token prompt chunks of S27-R016, and it is wrong for traces written in chunks (HIP
+     prompts of other models), whose layer records all join the chunk's last token; `nemochonk` traces have one token a call.
+  Unit-tested on synthetic traces: the built column must equal what `ExpertStore::admit` does on the same tokens; a skewed distribution
+  must beat uniform on the held-out column; a uniform-random trace must stay within
   a stated tolerance of the uniform baseline on it; the adaptive column must follow a distribution that changes between sequences where the
   static one does not.
   The model's expert total is (blocks that appear in the trace) x `n_expert`: dense and attention-only blocks have no experts and must
-  not dilute the uniform baseline.
+  not dilute the uniform baseline, nor take a slot in a ranking: ids are numbered over the routing blocks of all files, prompt rows
+  included, so the curve does not depend on the block numbers (test).
   **Decode only:** `--prompt-lens N,N,...` gives the prompt length of each sequence, in trace order; rows at `pos < N` are dropped, so the
   curve covers generated tokens alone (the gate is about decode). The count must equal the number of sequences, else the tool refuses.
 - **S27-R005 What the numbers can and cannot say.** The curve is over the corpora named in the ADR's status (ordered by when they are

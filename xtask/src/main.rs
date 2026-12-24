@@ -164,7 +164,7 @@ fn spec_coverage() -> ExitCode {
     }
 }
 
-/// `route-curve` (S27-R004): the hit rate of an N-expert cache over router traces, for four placements.
+/// `route-curve` (S27-R004): the hit rate of an N-expert cache over router traces, for five placements.
 fn route_curve(args: &[String]) -> ExitCode {
     let mut inputs = Vec::new();
     let mut prompt_lens: Option<Vec<usize>> = None;

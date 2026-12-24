@@ -8,5 +8,8 @@ publish.workspace = true
 [dependencies]
 strata-engine = { path = "../crates/strata-engine" }
 
+[dev-dependencies]
+strata-gguf = { path = "../crates/strata-gguf" }
+
 [lints]
 workspace = true
