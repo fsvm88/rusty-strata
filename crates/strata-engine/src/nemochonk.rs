@@ -323,6 +323,15 @@ const CHUNK: usize = 32;
 /// Head-and-cell pairs from which the sparse attention's heads go to the side pool.
 const PARALLEL_CELLS: usize = 8192;
 
+/// One token's inputs to the delta rule.
+struct GdpStep {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    beta: Vec<f32>,
+    decay: Vec<f32>,
+}
+
 /// What the routed half of a MoE FFN hands to the closing half.
 struct Routed {
     latent: Vec<f32>,
@@ -776,44 +785,93 @@ impl<'a> NemoChonk<'a> {
             ],
             cur,
         );
-        let mut normed = vec![0f32; n * h * dv];
+        // the convolution and what depends on it alone, token by token
         let mut qkv = vec![0f32; cd];
-        for (t, normed) in normed.chunks_mut(h * dv).enumerate() {
-            // q | k (step, head, dk) | v (step, head, dv), the channel order of the convolution
-            qkv[..nq].copy_from_slice(&q[t * nq..(t + 1) * nq]);
-            qkv[nq..nq + nk].copy_from_slice(&k[t * nk..(t + 1) * nk]);
-            qkv[nq + nk..].copy_from_slice(&v[t * nv..(t + 1) * nv]);
-            self.gdp_step(
-                g,
-                st,
-                &qkv,
-                &mut beta[t * h * r..(t + 1) * h * r],
-                &alpha[t * h..(t + 1) * h],
-                &gate[t * h * dv..(t + 1) * h * dv],
-                normed,
-            );
+        let steps: Vec<GdpStep> = (0..n)
+            .map(|t| {
+                // q | k (step, head, dk) | v (step, head, dv), the channel order of the convolution
+                qkv[..nq].copy_from_slice(&q[t * nq..(t + 1) * nq]);
+                qkv[nq..nq + nk].copy_from_slice(&k[t * nk..(t + 1) * nk]);
+                qkv[nq + nk..].copy_from_slice(&v[t * nv..(t + 1) * nv]);
+                self.gdp_inputs(
+                    g,
+                    st,
+                    &qkv,
+                    &beta[t * h * r..(t + 1) * h * r],
+                    &alpha[t * h..(t + 1) * h],
+                )
+            })
+            .collect();
+        // the delta rule: the heads share nothing, and each takes the tokens in order
+        let mut out = vec![0f32; n * h * dv];
+        let width = dv * dk;
+        match crate::threads::side_pool() {
+            // one token is too little work to hand out (measured: no gain)
+            Some(pool) if n > 1 => {
+                let mut per_head: Vec<Vec<&mut [f32]>> =
+                    (0..h).map(|_| Vec::with_capacity(n)).collect();
+                for row in out.chunks_mut(h * dv) {
+                    for (list, part) in per_head.iter_mut().zip(row.chunks_mut(dv)) {
+                        list.push(part);
+                    }
+                }
+                pool.install(|| {
+                    st.s.par_chunks_mut(width)
+                        .zip(per_head)
+                        .enumerate()
+                        .for_each(|(head, (s, outs))| {
+                            for (step, out) in steps.iter().zip(outs) {
+                                self.delta_rule(head, step, s, out);
+                            }
+                        });
+                });
+            }
+            _ => {
+                for (step, out) in steps.iter().zip(out.chunks_mut(h * dv)) {
+                    for (head, (s, out)) in
+                        st.s.chunks_mut(width).zip(out.chunks_mut(dv)).enumerate()
+                    {
+                        self.delta_rule(head, step, s, out);
+                    }
+                }
+            }
+        }
+        // output gate, per-head RMS norm, scale
+        let mut normed = vec![0f32; n * h * dv];
+        let ones = vec![1f32; dv];
+        for ((out, normed), gate) in out
+            .chunks_mut(h * dv)
+            .zip(normed.chunks_mut(h * dv))
+            .zip(gate.chunks(h * dv))
+        {
+            for (o, &gt) in out.iter_mut().zip(gate) {
+                *o *= silu(gt);
+            }
+            for (head, c) in out.chunks(dv).enumerate() {
+                rms_norm_weighted(c, &ones, hp.eps, &mut normed[head * dv..(head + 1) * dv]);
+            }
+            for (o, &w) in normed.iter_mut().zip(&g.norm) {
+                *o *= w;
+            }
         }
         let mut res = vec![0f32; n * hp.n_embd];
         Matrix::matvec_batch(&mut [(&g.o, &mut res)], &normed);
         res
     }
 
-    /// One token of the recurrence: the convolution, the delta rule and the gated, normed read in `normed`.
-    #[allow(clippy::too_many_arguments)]
-    fn gdp_step(
+    /// What one token brings to the delta rule: the causal convolution over [state columns | this token] (which advances
+    /// the convolution state), then the normalised queries and keys, the values, the update rates and the decays.
+    fn gdp_inputs(
         &self,
         g: &Gdp<'_>,
         st: &mut LinearState,
         qkv: &[f32],
-        beta: &mut [f32],
+        beta: &[f32],
         alpha: &[f32],
-        gate: &[f32],
-        normed: &mut [f32],
-    ) {
+    ) -> GdpStep {
         let hp = &self.hp;
-        let (h, dk, dv, r) = (hp.gdp_heads, hp.gdp_dk, hp.gdp_dv, HOUSEHOLDER);
+        let (h, dk, r) = (hp.gdp_heads, hp.gdp_dk, HOUSEHOLDER);
         let cd = hp.conv_dim();
-        // causal depthwise convolution over [state columns | this token], then SiLU
         let kernel = hp.conv_kernel;
         let mut mixed = vec![0f32; cd];
         for ch in 0..cd {
@@ -830,15 +888,15 @@ impl<'a> NemoChonk<'a> {
 
         let mut q = mixed[..h * dk].to_vec();
         let mut k = mixed[h * dk..h * dk * (1 + r)].to_vec();
-        let v = &mixed[h * dk * (1 + r)..];
+        let v = mixed[h * dk * (1 + r)..].to_vec();
         for c in q.chunks_mut(dk) {
             l2_norm(c, GDP_L2_EPS);
         }
         for c in k.chunks_mut(dk) {
             l2_norm(c, GDP_L2_EPS);
         }
-        beta.iter_mut().for_each(|b| *b = sigmoid(*b));
-        let decay: Vec<f32> = (0..h)
+        let beta = beta.iter().map(|&b| sigmoid(b)).collect();
+        let decay = (0..h)
             .map(|i| {
                 let mut gv = softplus(alpha[i] + g.dt_b[i]) * g.a[i];
                 if hp.decay_min < 0.0 {
@@ -847,41 +905,38 @@ impl<'a> NemoChonk<'a> {
                 gv.exp()
             })
             .collect();
-        // the delta rule, `r` updates per token: the decay on the first, the read on the last
+        GdpStep {
+            q,
+            k,
+            v,
+            beta,
+            decay,
+        }
+    }
+
+    /// The delta rule of one head for one token on its state `s` (`dv` rows of `dk`): `r` updates, the decay on the first,
+    /// the read into `out` on the last.
+    fn delta_rule(&self, head: usize, step: &GdpStep, s: &mut [f32], out: &mut [f32]) {
+        let hp = &self.hp;
+        let (h, dk, dv, r) = (hp.gdp_heads, hp.gdp_dk, hp.gdp_dv, HOUSEHOLDER);
         let scale = 1.0 / (dk as f32).sqrt();
-        let mut out = vec![0f32; h * dv];
-        for (head, (s, out)) in st.s.chunks_mut(dv * dk).zip(out.chunks_mut(dv)).enumerate() {
-            for step in 0..r {
-                if step == 0 {
-                    for x in s.iter_mut() {
-                        *x *= decay[head];
-                    }
-                }
-                let kk = &k[(step * h + head) * dk..(step * h + head + 1) * dk];
-                let vv = &v[(step * h + head) * dv..(step * h + head + 1) * dv];
-                let b = beta[step * h + head];
-                for j in 0..dv {
-                    let row = &mut s[j * dk..(j + 1) * dk];
-                    let sk = dot(row, kk);
-                    let d = (vv[j] - sk) * b;
-                    axpy(row, kk, d);
-                    if step == r - 1 {
-                        let qh = &q[head * dk..(head + 1) * dk];
-                        out[j] = dot(row, qh) * scale;
-                    }
+        for x in s.iter_mut() {
+            *x *= step.decay[head];
+        }
+        for i in 0..r {
+            let kk = &step.k[(i * h + head) * dk..(i * h + head + 1) * dk];
+            let vv = &step.v[(i * h + head) * dv..(i * h + head + 1) * dv];
+            let b = step.beta[i * h + head];
+            for j in 0..dv {
+                let row = &mut s[j * dk..(j + 1) * dk];
+                let sk = dot(row, kk);
+                let d = (vv[j] - sk) * b;
+                axpy(row, kk, d);
+                if i == r - 1 {
+                    let qh = &step.q[head * dk..(head + 1) * dk];
+                    out[j] = dot(row, qh) * scale;
                 }
             }
-        }
-        // output gate, per-head RMS norm, scale
-        for (o, &gt) in out.iter_mut().zip(gate) {
-            *o *= silu(gt);
-        }
-        for (head, c) in out.chunks(dv).enumerate() {
-            let ones = vec![1f32; dv];
-            rms_norm_weighted(c, &ones, hp.eps, &mut normed[head * dv..(head + 1) * dv]);
-        }
-        for (o, &w) in normed.iter_mut().zip(&g.norm) {
-            *o *= w;
         }
     }
 
