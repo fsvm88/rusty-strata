@@ -211,8 +211,8 @@ pub struct Admitted {
     pub slots: Vec<usize>,
     /// Which items are held.
     pub held: Vec<bool>,
-    /// How many experts were uploaded.
-    pub fresh: usize,
+    /// The newcomers, whose bytes are not in their slots yet: `(slot, expert)`, each slot once.
+    pub fresh: Vec<(usize, usize)>,
 }
 
 /// [`Residency`] over the layers of one model.
@@ -248,15 +248,10 @@ impl ExpertStore {
         self.residency.clear();
     }
 
-    /// Chooses the residents among the items of one launch; `upload(slot, expert)` puts a newcomer's bytes in its slot.
-    ///
-    /// # Errors
-    /// The first error of `upload`; the store is then emptied, since that slot may hold half an expert.
-    pub fn admit<E>(
-        &mut self,
-        job: &Experts<'_>,
-        mut upload: impl FnMut(usize, usize) -> Result<(), E>,
-    ) -> Result<Admitted, E> {
+    /// Chooses the residents among the items of one launch. The caller puts the bytes of [`Admitted::fresh`] in their slots
+    /// before anything reads those, and calls [`Self::clear`] when it cannot.
+    #[must_use]
+    pub fn admit(&mut self, job: &Experts<'_>) -> Admitted {
         let stack = job.up.data.as_ptr() as usize;
         self.stacks.insert(stack);
         self.residency
@@ -264,25 +259,17 @@ impl ExpertStore {
         self.residency.begin();
         let mut slots = Vec::with_capacity(job.ids.len());
         let mut held = Vec::with_capacity(job.ids.len());
-        let mut uploads = 0;
+        let mut fresh = Vec::new();
         for &expert in job.ids {
             let at = self.residency.choose((stack, expert));
             held.push(at.is_some());
-            let Some((slot, fresh)) = at else { continue };
-            if fresh {
-                if let Err(e) = upload(slot, expert) {
-                    self.residency.clear();
-                    return Err(e);
-                }
-                uploads += 1;
+            let Some((slot, new)) = at else { continue };
+            if new {
+                fresh.push((slot, expert));
             }
             slots.push(slot);
         }
-        Ok(Admitted {
-            slots,
-            held,
-            fresh: uploads,
-        })
+        Admitted { slots, held, fresh }
     }
 }
 

@@ -252,6 +252,26 @@ impl HostBuffer {
         Ok(())
     }
 
+    /// The `len` mapped bytes from `offset`, to be written in place (reading them can be very slow). The caller has waited for
+    /// the GPU work that uses this range.
+    ///
+    /// # Errors
+    /// [`VkError`] when the range would leave the buffer.
+    pub(crate) fn part_mut(&mut self, offset: usize, len: usize) -> Result<&mut [u8], VkError> {
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > self.buf.size as usize)
+        {
+            return Err(VkError(format!(
+                "{len} bytes at {offset} of a host buffer of {}",
+                self.buf.size
+            )));
+        }
+        // SAFETY: the mapping covers `size` bytes, the range was checked and `&mut self` makes this the only host reference;
+        // GPU work that reads other ranges meanwhile does not touch this one.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), len) })
+    }
+
     /// Reads `len` bytes from `offset` (after the GPU work that wrote them has completed).
     ///
     /// # Errors
@@ -1351,6 +1371,8 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when the device reports a failure.
     pub fn wait(&self, pending: Pending) -> Result<(), VkError> {
+        #[cfg(test)]
+        strata_testkit::faults::waited();
         // SAFETY: the fence was created by `start` on this device and is waited for exactly once (`Pending` is consumed).
         unsafe {
             let r = self.device.wait_for_fences(&[pending.0], true, u64::MAX);

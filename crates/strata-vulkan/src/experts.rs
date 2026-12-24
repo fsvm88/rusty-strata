@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use rayon::prelude::*;
 use strata_engine::offload::{BATCH_MAX, Counters, ExpertRuns, Experts};
 use strata_engine::quant::quantize_q8_0;
 use strata_engine::residency::{ExpertStore, StoreSize};
@@ -14,7 +15,7 @@ use strata_testkit::faults::Fault;
 
 #[cfg(test)]
 use crate::fault;
-use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
+use crate::{Bind, Buffer, HostBuffer, Pending, Pipeline, Recorder, VkError, Vulkan, shader};
 
 /// The most items (expert and token) of one launch.
 const ITEMS_MAX: usize = BATCH_MAX * 16;
@@ -25,13 +26,15 @@ const BLOCK: usize = 17;
 const PACKED: usize = 20;
 /// The largest storage buffer every supported device binds.
 const BUFFER_MAX: u64 = (4 << 30) - 256;
-/// Newcomers one copy submission carries (a decode token brings about one a layer; a cold prompt chunk many).
-const STAGED: usize = 8;
+/// Newcomers one copy submission carries at most (a decode token brings about six over all layers, a cold prompt chunk many).
+const STAGED: usize = 4;
+/// Blocks one task repacks: a newcomer's matrix is several tasks, because most launches that have one have only one.
+const TASK_BLOCKS: usize = 8192;
 /// The largest launch whose command buffer is kept: a decode token's experts.
 const KEPT: usize = ITEMS_MAX / BATCH_MAX;
-/// The card's memory the command buffers take after the slots are sized: the kept ones, one larger launch and one copy, about
+/// The card's memory the command buffers take after the slots are sized: the kept ones, one larger launch and two copies, about
 /// 96 KiB each (measured on RADV).
-const RECORDERS: u64 = (KEPT as u64 + 2) * (96 << 10);
+const RECORDERS: u64 = (KEPT as u64 + 3) * (96 << 10);
 
 /// The store: its device and, from the first token on, its slots. Field order: buffers go before the device.
 pub(crate) struct Store {
@@ -66,8 +69,10 @@ struct Slots {
     recorded: HashMap<usize, Recorder>,
     /// The command buffer of the last larger launch, recorded for that launch only.
     once: Option<Recorder>,
-    /// Newcomers on their way to the card: [`STAGED`] places of one expert's `up` then `down`.
+    /// Newcomers on their way to the card: two halves of [`STAGED`] places of one expert's `up` then `down`.
     stage: HostBuffer,
+    /// The copy submitted from each half of the stage and not waited for yet; none is left between calls.
+    copies: [Option<(Pending, Recorder)>; 2],
     host_in: HostBuffer,
     y_host: HostBuffer,
     up: Buffer,
@@ -81,10 +86,10 @@ struct Slots {
     y: Buffer,
 }
 
-/// The blocks of one expert as the shader reads them: the E8M0 scale as the float the CPU multiplies by, then the nibbles.
-fn repack(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() / BLOCK * PACKED);
-    for block in data.as_chunks::<BLOCK>().0 {
+/// Writes the blocks of `data` as the shader reads them: the E8M0 scale as the float the CPU multiplies by, then the nibbles.
+fn repack(data: &[u8], out: &mut [u8]) {
+    let blocks = data.as_chunks::<BLOCK>().0;
+    for (block, to) in blocks.iter().zip(out.as_chunks_mut::<PACKED>().0) {
         let e = u32::from(block[0]);
         let scale: u32 = match e {
             0 | 1 => 0x0020_0000 << e,
@@ -92,10 +97,12 @@ fn repack(data: &[u8]) -> Vec<u8> {
             255 => 0,
             _ => (e - 1) << 23,
         };
-        out.extend_from_slice(&scale.to_le_bytes());
-        out.extend_from_slice(&block[1..]);
+        // built first, then stored whole: `to` is usually write-combined memory
+        let mut packed = [0; PACKED];
+        packed[..4].copy_from_slice(&scale.to_le_bytes());
+        packed[4..].copy_from_slice(&block[1..]);
+        *to = packed;
     }
-    out
 }
 
 /// Bytes of the parts of the host input buffer: the quantised inputs, their scales, the items.
@@ -148,6 +155,9 @@ impl Store {
     fn failure(&mut self, e: &VkError, counters: &Counters) {
         self.vk.settle();
         if let Some(s) = &mut self.slots {
+            for copy in &mut s.copies {
+                let _ = retire(&self.vk, copy);
+            }
             s.store.clear();
         }
         counters.resident(0);
@@ -208,34 +218,12 @@ impl Store {
         }
         let per = lat / 32 * ffe * BLOCK;
         let packed = per / BLOCK * PACKED;
-        let (vk, stage) = (&self.vk, &mut slots.stage);
-        let (up_slots, down_slots) = (&slots.up, &slots.down);
-        // the slots of the newcomers written to the stage and not yet copied
-        let mut staged: Vec<usize> = Vec::with_capacity(STAGED);
-        let admitted = slots
-            .store
-            .admit(job, |slot, e| {
-                let at = staged.len() * 2 * packed;
-                stage.write(at, &repack(&job.up.data[e * per..(e + 1) * per]))?;
-                stage.write(at + packed, &repack(&job.down.data[e * per..(e + 1) * per]))?;
-                staged.push(slot);
-                if staged.len() == STAGED {
-                    copy_staged(vk, stage, (up_slots, down_slots), packed, &mut staged)?;
-                }
-                Ok(())
-            })
-            .and_then(|a| {
-                copy_staged(vk, stage, (up_slots, down_slots), packed, &mut staged)?;
-                Ok(a)
-            });
-        let admitted: strata_engine::residency::Admitted = match admitted {
-            Ok(a) => a,
-            Err::<_, VkError>(e) => {
-                self.failure(&e, counters);
-                return None;
-            }
-        };
-        counters.admitted(admitted.fresh, slots.size.per_expert);
+        let admitted = slots.store.admit(job);
+        if let Err(e) = copy_newcomers(&self.vk, slots, job, &admitted.fresh, (per, packed)) {
+            self.failure(&e, counters);
+            return None;
+        }
+        counters.admitted(admitted.fresh.len(), slots.size.per_expert);
         counters.resident(slots.store.len());
         let k = admitted.slots.len();
         let pending = if k == 0 {
@@ -250,12 +238,15 @@ impl Store {
                 #[cfg(test)]
                 fault(Fault::ExpertReadback)?;
                 self.vk.wait(p)?;
-                let y_host = &self
+                let slots = self
                     .slots
-                    .as_ref()
-                    .ok_or_else(|| VkError("no slots".into()))?
-                    .y_host;
-                let raw = y_host.read(0, k * lat * 4)?;
+                    .as_mut()
+                    .ok_or_else(|| VkError("no slots".into()))?;
+                // over already: the launch came after them on the queue
+                for copy in &mut slots.copies {
+                    retire(&self.vk, copy)?;
+                }
+                let raw = slots.y_host.read(0, k * lat * 4)?;
                 let into = out.chunks_mut(lat).zip(&admitted.held).filter(|(_, h)| **h);
                 for ((o, _), r) in into.zip(raw.chunks(lat * 4)) {
                     for (v, b) in o.iter_mut().zip(r.as_chunks::<4>().0) {
@@ -279,7 +270,7 @@ impl Store {
         let (x, d, items) = input_bytes(lat);
         let out = (ITEMS_MAX * lat * 4) as u64;
         let h_values = (ITEMS_MAX * ffe) as u64;
-        let (stage, host_in) = (STAGED as u64 * 2 * per, x + d + items);
+        let (stage, host_in) = (2 * STAGED as u64 * 2 * per, x + d + items);
         let mut scratch = x + d + items + h_values * 5 + h_values / 32 * 4 + out;
         let (written, read) = vk.host_buffers_on_card();
         if written {
@@ -307,6 +298,7 @@ impl Store {
             size,
             recorded: HashMap::new(),
             once: None,
+            copies: [None, None],
             stage: vk.host_buffer_mapped(stage)?,
             host_in: vk.host_buffer_mapped(host_in)?,
             y_host: vk.host_readback_mapped(out)?,
@@ -377,37 +369,72 @@ impl Store {
     }
 }
 
-/// Copies the staged newcomers into their slots, in one submission, and empties `staged`.
-fn copy_staged(
+/// Submits the copies of the newcomers `(slot, expert)` into their slots, waiting only for a half of the stage that is needed
+/// again. A launch submitted next reads them in place: the queue is the same and each copy ends with a barrier. After an
+/// error, and once that launch has been waited for, what is left in `copies` must be retired. `per` and `packed` are the bytes
+/// of one matrix in the file and on the card.
+fn copy_newcomers(
     vk: &Vulkan,
-    stage: &HostBuffer,
-    (up, down): (&Buffer, &Buffer),
-    packed: usize,
-    staged: &mut Vec<usize>,
+    slots: &mut Slots,
+    job: &Experts<'_>,
+    fresh: &[(usize, usize)],
+    (per, packed): (usize, usize),
 ) -> Result<(), VkError> {
-    if staged.is_empty() {
-        return Ok(());
-    }
     let len = packed as u64;
-    let rec = vk.recorded(|rec| {
-        for (i, slot) in staged.drain(..).enumerate() {
-            let from = i as u64 * 2 * len;
-            let to = slot as u64 * len;
-            for (dst, from) in [(up, from), (down, from + len)] {
-                let src = Bind::range(stage.buffer(), from, len);
-                vk.copy_range(rec, src, Bind::range(dst, to, len), len);
+    for (i, batch) in fresh.chunks(STAGED).enumerate() {
+        let half = i % 2;
+        retire(vk, &mut slots.copies[half])?;
+        let base = half * STAGED * 2 * packed;
+        let from: Vec<&[u8]> = batch
+            .iter()
+            .flat_map(|&(_, e)| [job.up.data, job.down.data].map(|d| &d[e * per..(e + 1) * per]))
+            .collect();
+        let stage = slots.stage.part_mut(base, from.len() * packed)?;
+        stage
+            .par_chunks_mut(packed)
+            .zip(from)
+            .for_each(|(to, from)| {
+                to.par_chunks_mut(TASK_BLOCKS * PACKED)
+                    .zip(from.par_chunks(TASK_BLOCKS * BLOCK))
+                    .for_each(|(to, from)| repack(from, to));
+            });
+        let rec = vk.recorded(|rec| {
+            for (i, &(slot, _)) in batch.iter().enumerate() {
+                let from = (base + i * 2 * packed) as u64;
+                let to = slot as u64 * len;
+                for (dst, from) in [(&slots.up, from), (&slots.down, from + len)] {
+                    let src = Bind::range(slots.stage.buffer(), from, len);
+                    vk.copy_range(rec, src, Bind::range(dst, to, len), len);
+                }
+            }
+            vk.barrier(rec);
+            Ok(())
+        })?;
+        #[cfg(test)]
+        if let Err(e) = fault(Fault::ExpertUpload) {
+            vk.free_recorder(rec);
+            return Err(e);
+        }
+        match vk.start(&rec) {
+            Ok(pending) => slots.copies[half] = Some((pending, rec)),
+            Err(e) => {
+                vk.free_recorder(rec);
+                return Err(e);
             }
         }
-        vk.barrier(rec);
-        Ok(())
-    })?;
-    #[cfg(test)]
-    if let Err(e) = fault(Fault::ExpertUpload) {
-        vk.free_recorder(rec);
-        return Err(e);
     }
-    let r = vk.submit(&rec);
+    Ok(())
+}
+
+/// Waits for a submitted copy, if there is one, and frees its command buffer.
+fn retire(vk: &Vulkan, copy: &mut Option<(Pending, Recorder)>) -> Result<(), VkError> {
+    let Some((pending, rec)) = copy.take() else {
+        return Ok(());
+    };
+    let r = vk.wait(pending);
     vk.free_recorder(rec);
+    #[cfg(test)]
+    fault(Fault::ExpertCopy)?;
     r
 }
 

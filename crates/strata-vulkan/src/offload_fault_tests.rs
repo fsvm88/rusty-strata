@@ -115,6 +115,32 @@ fn a_failed_store_call_leaves_nothing_behind() {
     });
 }
 
+// covers S27-R019
+#[test]
+fn the_copies_of_newcomers_are_not_waited_for() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::admissions_are_not_waited_for(&|b| subject(set, b));
+    });
+}
+
+// covers S27-R019, S27-R010
+#[test]
+fn many_newcomers_keep_the_bits() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        // 40 newcomers are ten submissions; eight are waited for between them and the last two after the launch
+        let upload = [0, 1, 3, 9].map(|skip| (Fault::ExpertUpload, skip));
+        let copy = [0, 1, 7, 8, 9].map(|skip| (Fault::ExpertCopy, skip));
+        let fail = [&upload[..], &copy[..]].concat();
+        faults::many_admissions_keep_the_bits(&|b| subject(set, b), &fail, &|| true);
+    });
+}
+
 // covers S27-R010: the store has its own device and queue, so a dense failure says nothing about it
 #[test]
 fn a_dense_failure_leaves_the_experts_alone() {

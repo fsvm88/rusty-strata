@@ -366,6 +366,38 @@ tokens, measured with temporary timers:
 | Polling the fence instead of sleeping on it (two pairs) | none | rejected: the fence itself arrives ~20 us after the data |
 | Mixer on the main pool in the 12 blocks without experts (five pairs) | none | rejected: mean difference 0.3 tok/s, both signs |
 
+**Admissions: where their time goes, and staging them on the pool (2026-12-24; store 6,000 MiB, same reply hashes).** Temporary timers,
+two runs a backend. "Critical" is the part of an admission by which its block's expert chain ends after the mixer, in % of the model's
+wall time: what admissions that cost nothing would save.
+
+| Before the change | HIP | Vulkan |
+|---|---|---|
+| One admission | ~336 us: copy to the bounce buffer 144, waits 105, API calls 56 | ~675 us: repack and write to the stage 434, waits ~200 |
+| Prompt of 2,624 tokens on an empty store: admissions a token, critical | 2.6, 5.8-6.1% | 2.3, 11.4-12.2% |
+| A second, different prompt (3,002) | 4.3, 8.2-8.9% | 4.0, 16% |
+| Prompt of 7,024 | 1.5, 2.0-2.1% | 1.5, 5.8% |
+| Decode at short context, new text | 6.2, 5.6-5.9% | 5.6, 9.6-9.9% |
+| Decode after 7,024 | 6.1, 3.5-3.7% | 5.5, 6.4% |
+
+So the waits for the copies, the reason to look, were the smaller part. Tried on both: the pool fills a stage of two halves of four
+experts, one newcomer shared out over several tasks, and the copies are queued without waiting. Alternated saved binaries after a
+discarded run, tok/s, every run (before / after):
+
+| | Vulkan | HIP |
+|---|---|---|
+| Prompt of 2,624 tokens, empty store | 95.2, 94.8, 95.0 / 104.6, 101.6, 102.2 | 84.9, 85.4, 85.6, 84.4 / 88.0, 87.0, 86.9, 84.2 |
+| Second prompt (3,002) | 74.2, 76.7, 74.7 / 83.2, 81.6, 82.6 | 81.2, 79.4, 79.5, 79.6 / 81.9, 80.4, 80.0, 81.7 |
+| Prompt of 7,024 | 92.4, 95.0, 93.0 / 98.7, 95.6, 96.0 | 88.8, 87.7, 88.1 / 87.2, 88.0, 88.1 |
+| Decode at short context | 29.4, 28.2, 29.0 / 31.3, 30.2, 30.6 | 30.5, 30.6, 29.9 / 30.5, 30.4, 30.4 |
+| Decode after 2,624 | 26.1, 25.7, 24.7 / 27.7, 26.1, 26.3 | 27.1, 27.8, 27.6, 27.3 / 26.9, 26.9, 27.2, 27.3 |
+| Decode after 3,002 | 25.3, 25.8, 25.6 / 26.8, 25.4, 26.9 | 27.5, 26.7, 26.6, 26.6 / 27.1, 27.0, 27.1, 26.2 |
+| Decode after 7,024 | 24.0, 25.0, 23.8 / 24.4, 24.9, 25.4 | 25.5, 25.8, 26.1 / 25.8, 26.1, 26.2 |
+| Verdict | kept (S27-R019) | not kept: within the noise of 1-2 tok/s |
+
+Why HIP gains so little was not measured. The store shares its stream with the mixer there, and the expert chain already waited for its
+launch for 15-17% of the time of the first prompt (3% on Vulkan, which has a queue of its own): what the host saves may only lengthen
+that wait. A stream of the store's own was not tried.
+
 **CPU misses: repeated quantisation and the nested region (2026-12-24, synthetic only).** Random `MXFP4` weights of the real expert
 shape (768 -> 4,096 -> 768, a 128-expert stack read from DRAM), 12 workers, three runs, median µs, with a game on about four or five
 cores and the GPU. For that reason there is no A/B on the real file, neither tok/s nor the phase profile; none of the variants is built.

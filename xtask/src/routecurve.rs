@@ -641,12 +641,8 @@ mod tests {
                     inv: 1.0,
                     clamp: 1.0,
                 };
-                let got = store
-                    .admit(&job, |_, _| {
-                        admissions += 1;
-                        Ok::<(), ()>(())
-                    })
-                    .expect("no upload fails");
+                let got = store.admit(&job);
+                admissions += got.fresh.len() as u64;
                 held += got.held.iter().filter(|&&h| h).count() as u64;
             }
         }

@@ -141,21 +141,23 @@ impl Slots {
         })
     }
 
-    /// Chooses the residents among `job.ids` and queues the upload of the new ones.
-    fn admit(&mut self, hip: &Hip, job: &Experts<'_>) -> Result<Admitted, HipError> {
+    /// Queues the upload of the newcomers `(slot, expert)` into their slots.
+    fn copy_newcomers(
+        &self,
+        hip: &Hip,
+        job: &Experts<'_>,
+        fresh: &[(usize, usize)],
+    ) -> Result<(), HipError> {
         let (per_up, per_down) = (self.per_up, self.per_down);
-        let (up, down) = (&self.up, &self.down);
-        self.store.admit(job, |slot, e| {
-            hip.upload_at(
-                up,
-                slot * per_up,
-                &job.up.data[e * per_up..(e + 1) * per_up],
-            )?;
+        for &(slot, e) in fresh {
+            let up = &job.up.data[e * per_up..(e + 1) * per_up];
+            hip.upload_at(&self.up, slot * per_up, up)?;
             #[cfg(test)]
             fault(Fault::ExpertUpload)?;
-            let bytes = &job.down.data[e * per_down..(e + 1) * per_down];
-            hip.upload_at(down, slot * per_down, bytes)
-        })
+            let down = &job.down.data[e * per_down..(e + 1) * per_down];
+            hip.upload_at(&self.down, slot * per_down, down)?;
+        }
+        Ok(())
     }
 
     /// Launches `up`, the activation and `down` for the experts in `slots`, whose tokens are `tokens`.
@@ -751,16 +753,16 @@ impl HipOffload {
         if self.dense_failed.swap(false, Ordering::Acquire) {
             self.empty_store(&mut s.store);
         }
-        let (ids, held) = match s.admit(&self.hip, job) {
-            Ok(a) => {
-                self.counters.admitted(a.fresh, s.size.per_expert);
-                (a.slots, a.held)
-            }
-            Err(e) => {
-                self.expert_failure(&mut s.store, &e);
-                return None;
-            }
-        };
+        let Admitted {
+            slots: ids,
+            held,
+            fresh,
+        } = s.store.admit(job);
+        if let Err(e) = s.copy_newcomers(&self.hip, job, &fresh) {
+            self.expert_failure(&mut s.store, &e);
+            return None;
+        }
+        self.counters.admitted(fresh.len(), s.size.per_expert);
         self.counters.resident(s.store.len());
         let tokens: Vec<usize> = job
             .token

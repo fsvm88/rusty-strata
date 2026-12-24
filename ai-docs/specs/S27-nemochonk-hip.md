@@ -138,7 +138,8 @@ On Vulkan the projections that share an activation go to the device in one submi
   (one launch of up to 512 expert-token pairs), while the others run on the CPU pool; outputs are combined in the CPU engine's slot
   order, so logits and replies are bit-identical with the store off, partly filled or holding everything. The read-back is queued
   with the launch and waited for by event, so it does not wait for what other threads queue on the stream meanwhile. A request that
-  finds the store busy runs its experts on the CPU.
+  finds the store busy runs its experts on the CPU. Newcomers are uploaded one matrix after the other
+  through `Hip::upload_at`; a stage filled by the CPU pool, as on Vulkan, was measured and not kept (ADR 0058).
 - **S27-R019 Expert cache (Vulkan).** The same option and policy on `--device vulkan`, for MXFP4 experts, on a second Vulkan device
   (its own queue); it needs `shaderFloat64`. Sizing, log, warning and limits are those of S27-R018, plus 4 GiB a stack; the free
   memory is the device-local heap's budget less its usage (`VK_EXT_memory_budget`), and host buffers count when the driver puts them
@@ -149,13 +150,18 @@ On Vulkan the projections that share an activation go to the device in one submi
   Command buffers take the card's memory too, about 96 KiB each on RADV, which gives freed ones to the next recording and not back to
   the card. Kept for every prompt length they went 439 MiB into the reserve after 40 prompts of growing length, so only those that
   decode uses are kept: one a matrix from the load on, which a group or an FFN of one token replaces when it is first seen, and in
-  the store those for up to 16 experts; the others are recorded for each launch. The store's own (18 at most, 1.7 MiB) are left out
+  the store those for up to 16 experts; the others are recorded for each launch. The store's own (19 at most, 1.8 MiB) are left out
   of the free memory it is sized from, but are not in the logged size nor in `expert_cache_mib`. Same 40 prompts afterwards, reserve
   5,000 MiB (the limit there), three runs: about 1,200 experts, 5,000-5,003 MiB left after the first prompt. In the run that also
   read the server's own memory (DRM fdinfo) it went from 8,987 to 8,988 MiB. In another the card had 4,870-4,917 MiB left from the
   25th prompt on; the server's own memory was not read there, so that other programs took it is likely but not shown.
   Recording again costs no measurable speed (three alternated pairs each, before / after, same hashes): short decode 33.4 / 33.6
   tok/s, prompt of 2,624 tokens 70.5, 93.9, 94.2 / 92.8, 95.4, 94.5 tok/s, decode after it 19.9, 25.3, 26.1 / 24.4, 25.3, 25.2.
+  Newcomers go through a host stage of two halves of four experts: the CPU pool repacks them (17 -> 20 bytes a block) straight into the
+  mapped stage, in tasks of 8,192 blocks so that a single newcomer is shared out too, and each half is one copy submission. A copy is
+  waited for only when its half is needed again in the same launch, so not before the CPU's share starts; the launch comes after the
+  copies on the same queue, behind the barrier that ends each. Every copy is waited for by the end of the call. A copy that fails, at
+  the submission or at a later wait, is a failed call (R010): the queue is waited for and nothing stays resident.
   The activation is `tanhf` rebuilt in double precision in the shader (every `f32` checked against the CPU, denormal results may be
   flushed to zero), and the `Q8_0` quantisation after it takes the correctly rounded quotient by an exact residual: a shader
   division, through a double too, came out one ULP off on RADV and changed one quant in about 55,000 blocks

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::{NemoChonk, RELU_CLAMP};
 use strata_engine::offload::{ExpertRuns, Experts, MatvecOffload, OffloadStats, Stack, register};
-use strata_gguf::GgufSet;
+use strata_gguf::{GgmlType, GgufSet};
 
 /// Where a device call fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,13 +33,16 @@ pub enum Fault {
     Readback,
     /// Vulkan: ending the recording of a command buffer (`Vulkan::finish`).
     Record,
+    /// Vulkan: waiting for the submitted copies of some newcomers, after the wait.
+    ExpertCopy,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 /// Calls of each kind still to let through, and then to fail.
 static ARMED: Mutex<[(usize, usize); KINDS]> = Mutex::new([(0, 0); KINDS]);
 static FIRED: AtomicUsize = AtomicUsize::new(0);
 static RECORDERS: AtomicI64 = AtomicI64::new(0);
+static WAITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether this call of `kind` has to fail.
 #[must_use]
@@ -67,6 +70,11 @@ pub fn recorder(delta: i64) {
 #[must_use]
 pub fn recorders() -> i64 {
     RECORDERS.load(Ordering::Relaxed)
+}
+
+/// The host waits for something the device was given.
+pub fn waited() {
+    WAITS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Lets `skip` calls of `kind` pass and fails the `times` after them. Hold [`lock`].
@@ -413,6 +421,176 @@ pub fn store_calls_survive(
             assert_eq!(s.off.stats().expert_hits, 3 + 3 * round, "{at}");
             assert_eq!(warnings().len(), usize::from(round == 1), "{at}");
         }
+    }
+}
+
+/// Experts large enough (68 KiB a matrix) for the backends' staged uploads, which the small model's never reach.
+struct Large {
+    up: Vec<u8>,
+    down: Vec<u8>,
+    x: Vec<f32>,
+}
+
+impl Large {
+    const N: usize = 48;
+    const ROWS: usize = 256;
+    const COLS: usize = 512;
+
+    fn new() -> Self {
+        let mut state = 1u32;
+        let mut stack = || -> Vec<u8> {
+            (0..Self::N * Self::ROWS * Self::COLS / 32 * 17)
+                .map(|i| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let b = state.to_le_bytes()[3];
+                    // a block is its scale's exponent and 32 nibbles
+                    if i % 17 == 0 { 118 + b % 5 } else { b }
+                })
+                .collect()
+        };
+        let (up, down) = (stack(), stack());
+        let x = (0..Self::COLS).map(|i| ((i * 7) % 29) as f32 * 0.11 - 1.5);
+        Self {
+            up,
+            down,
+            x: x.collect(),
+        }
+    }
+
+    /// One token's `ids`; `beside` runs in place of the CPU's experts. The values of the held items, `None` for the others.
+    fn run(
+        &self,
+        off: &dyn MatvecOffload,
+        ids: &[usize],
+        beside: &mut dyn FnMut(),
+    ) -> Option<Vec<Option<Vec<u32>>>> {
+        let stack = |data, rows, cols| Stack {
+            data,
+            ty: GgmlType::Mxfp4,
+            rows,
+            cols,
+            n: Self::N,
+        };
+        let job = Experts {
+            up: stack(&self.up, Self::ROWS, Self::COLS),
+            down: stack(&self.down, Self::COLS, Self::ROWS),
+            ids,
+            token: &vec![0; ids.len()],
+            x: &self.x,
+            inv: 1.0 / RELU_CLAMP,
+            clamp: RELU_CLAMP,
+        };
+        let (held, out) = off.experts(&job, &mut |_| beside())?;
+        let out = out?;
+        let rows = out.chunks(Self::COLS).zip(held);
+        Some(rows.map(|(o, h)| h.then(|| bits(o))).collect())
+    }
+}
+
+/// The copies of newcomers are only queued: nothing is waited for between them, nor before the CPU's share starts.
+pub fn admissions_are_not_waited_for(make: &dyn Fn(u64) -> Subject) {
+    let _one = lock();
+    let large = Large::new();
+    let s = make(4 * ALL);
+    WAITS.store(0, Ordering::Relaxed);
+    let mut at_rest = usize::MAX;
+    let out = large.run(&*s.off, &[4, 9, 2], &mut || {
+        at_rest = WAITS.load(Ordering::Relaxed);
+    });
+    assert!(out.is_some(), "{:?}", s.off.stats());
+    assert_eq!(s.off.stats().admissions, 3);
+    assert_eq!(at_rest, 0, "waits for the copies of 3 newcomers");
+    assert!(
+        WAITS.load(Ordering::Relaxed) > 0,
+        "waits are not counted: the result cannot have been read without one"
+    );
+}
+
+/// More newcomers in a launch than any staging holds, launches one after the other, newcomers in the slots of others, and
+/// copies that fail with others queued (each of `fail`: the fault and the calls of it to let through): every item has the
+/// bits of a store that copied one expert a call. `settled` as in [`store_calls_survive`].
+pub fn many_admissions_keep_the_bits(
+    make: &dyn Fn(u64) -> Subject,
+    fail: &[(Fault, usize)],
+    settled: &dyn Fn() -> bool,
+) {
+    let _one = lock();
+    let large = Large::new();
+    let clean = make(4 * ALL);
+    let alone = |e| large.run(&*clean.off, &[e], &mut || {}).unwrap().remove(0);
+    let want: Vec<Vec<u32>> = (0..Large::N).map(|e| alone(e).unwrap()).collect();
+    for (i, w) in want.iter().enumerate() {
+        assert!(
+            !want[..i].contains(w),
+            "experts {i} and an earlier one agree"
+        );
+    }
+    let check = |s: &Subject, ids: &[usize], at: &str| {
+        let got = large.run(&*s.off, ids, &mut || {});
+        let got = got.unwrap_or_else(|| panic!("{at}: not run"));
+        for (&e, g) in ids.iter().zip(&got) {
+            let g = g.as_ref().unwrap_or_else(|| panic!("{at}: {e} not held"));
+            assert!(*g == want[e], "{at}: other values for expert {e}");
+        }
+    };
+    let s = make(4 * ALL);
+    check(&s, &(0..40).collect::<Vec<_>>(), "40 newcomers");
+    check(&s, &(0..Large::N).rev().collect::<Vec<_>>(), "8 beside 40");
+    assert_eq!(s.off.stats().admissions, Large::N as u64);
+
+    let s = make(4 * ALL);
+    for start in (0..Large::N).step_by(3) {
+        check(&s, &[start, start + 1, start + 2], "3 a launch");
+    }
+    check(&s, &(0..Large::N).collect::<Vec<_>>(), "all of them again");
+    assert_eq!(s.off.stats().admissions, Large::N as u64);
+
+    // room for some of them: the ones left out are asked for until they have taken the slots of others
+    let s = make(ALL * 3 / 8);
+    let all: Vec<usize> = (0..Large::N).collect();
+    let first = large.run(&*s.off, &all, &mut || {}).unwrap();
+    let slots = s.off.stats().admissions;
+    assert!((8..Large::N as u64 - 8).contains(&slots), "{slots} slots");
+    let left: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|&e| first[e].is_none())
+        .collect();
+    for round in 0..8 {
+        for ids in [&left, &left, &all] {
+            let got = large.run(&*s.off, ids, &mut || {}).unwrap();
+            for (&e, g) in ids.iter().zip(&got) {
+                let same = g.as_ref().is_none_or(|g| *g == want[e]);
+                assert!(same, "round {round}: other values for expert {e}");
+            }
+        }
+    }
+    let st = s.off.stats();
+    assert!(
+        st.admissions >= slots + left.len() as u64,
+        "{slots}: {st:?}"
+    );
+    assert_eq!((st.experts_resident, st.failed_calls), (slots, 0));
+
+    for &(kind, skip) in fail {
+        let at = format!("{kind:?} {skip} fails");
+        let s = make(4 * ALL);
+        check(&s, &[40, 41, 42], &at);
+        let recorded = recorders();
+        disarm();
+        arm(kind, skip, 1);
+        let ids: Vec<usize> = (0..40).collect();
+        let got = large.run(&*s.off, &ids, &mut || {});
+        assert_eq!(disarm(), 1, "{at}: nothing failed");
+        assert!(settled(), "{at}: the device was not waited for");
+        assert!(got.is_none(), "{at}: values from a failed call");
+        assert_eq!(s.off.stats().experts_resident, 0, "{at}");
+        // the launch's own may be kept, those of the copies not
+        let kept = recorders() - recorded;
+        assert!(kept <= 1, "{at}: {kept} command buffers left");
+        // the residents of before the failure too, and the staging is written again at once
+        check(&s, &(0..Large::N).rev().collect::<Vec<_>>(), &at);
+        assert_eq!(s.off.stats().failed_calls, 1, "{at}");
     }
 }
 

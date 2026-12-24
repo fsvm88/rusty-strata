@@ -117,6 +117,21 @@ fn a_failed_store_call_leaves_nothing_behind() {
     }
 }
 
+// covers S27-R018, S27-R010
+#[test]
+fn many_newcomers_keep_the_bits() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        record_device_events(true);
+        let settled = || take_device_events().last() == Some(&"sync");
+        let fail = [0, 1, 3, 39].map(|skip| (Fault::ExpertUpload, skip));
+        faults::many_admissions_keep_the_bits(&|b| subject(set, b), &fail, &settled);
+        record_device_events(false);
+    });
+}
+
 // covers S27-R010: the dense products wait on the stream the experts' uploads are queued on
 #[test]
 fn a_dense_failure_leaves_no_expert_resident() {
