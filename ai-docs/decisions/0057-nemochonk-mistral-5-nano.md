@@ -145,6 +145,36 @@ Verdicts (host-memory rows are arithmetic; the speed rows are ceilings, not meas
 for speed. The one real risk is host memory: the `strata.service` Qwen4 model and Nano cannot both stay hot (about 25 GB and 50 GB
 of page cache against 62 GiB), so a Nano run means the service is unloaded (`scripts/unload.sh`, per the project rules).
 
+## Q2 as the day-to-day file (after the graph is proven on Q4)
+
+Question from the user: would Q2 give half-decent results, given the model is large? Answer from the evidence we have, which is
+Unsloth's own KLD table against their lossless `UD-Q8_K_XL` conversion (10 task sets; not our measurement, no task benchmark exists):
+
+| File | GB | Mean top-1 | Mean KLD | Weakest sets |
+|---|---:|---:|---:|---|
+| `UD-IQ2_XXS` | 26.8 | 81.8% | 0.229 | multilingual 77.6% |
+| `UD-Q2_K_XL` | 38.3 | 91.3% | 0.051 | multilingual 89.4%, long 32K 90.9% |
+| `UD-IQ3_XXS` | 41.4 | 92.2% | 0.042 | |
+| `UD-Q3_K_XL` | 49.9 | 96.3% | 0.008 | |
+| `UD-Q4_K_XL` | 53.4 | 98.3% | 0.0016 | |
+
+- Q2_K_XL picks a different top token from the reference about 1 time in 11. Probably fine for chat and short code (code 94.6%,
+  math 96.5%); long agentic chains compound small errors and nothing has measured that here. `UD-IQ2_XXS` is not a candidate.
+- "Bigger model, so quantisation hurts less" mostly does not carry over: the experts are natively MXFP4 (`experts_fake_quant:
+  mxfp4`, trained at MXFP8), so Q4 is Mistral's own precision and Q2 goes below what the model was trained to tolerate; and only
+  6.7B parameters are active per token, so the experts that run carry all the damage.
+- Q3 is poor value: `UD-IQ3_XXS` adds 3 GB over Q2_K_XL for under 1 point; `UD-Q3_K_XL` saves only 3.5 GB against Q4.
+- Header read (first 64 MiB, range request, nothing downloaded): `UD-Q2_K_XL` is one 38.33 GB file, 1,048 tensors, with experts in
+  `IQ3_XXS` (up, 24 layers; `IQ3_S` in 4) and `IQ3_S`/`IQ2_S`/`IQ2_XS`/`IQ3_XXS`/`Q2_K` (down), the rest `Q6_K`, `Q5_K`, `Q8_0`, 36
+  `BF16` and `F32`. The repo has kernels for these types per its docs (S01, ADR 0029); **not verified against this file**.
+- Host memory: 35.7 GiB leaves about 18 GiB free of the 54 GiB available, which removes Q4's memory risk and lets the page cache
+  keep a second model warm. The cost is mixed IQ/K-quant expert formats on top of a new architecture, which is why the first
+  real target stays Q4.
+
+**Decision:** Q4_K_XL is the oracle and correctness target (step 5). Once it passes, `UD-Q2_K_XL` becomes the day-to-day target
+and gets its own real-file check against llama.cpp (the noise floor will be larger; judge it by KLD against our own Q4 run,
+and by the user's own prompts on both files, not by the table above). Q3 and `IQ2_XXS` are not planned.
+
 ## Plan (each step a small commit, spec first, tests first)
 
 0. **This ADR** and the `ai-docs/README.md` entry. No code.
@@ -164,7 +194,8 @@ of page cache against 62 GiB), so a Nano run means the service is unloaded (`scr
 5. **Real file, with the user's go:** download `UD-Q4_K_XL` (53.38 GB, two shards; `mtp` and `mmproj` not needed), unload
    `strata.service`, run five positions against llama.cpp, then against upstream Strata's CPU path. Record top-1, worst-logit
    distance against the noise floor, resident memory and decode/prefill tok/s with the machine state.
-6. **Device paths** only after step 5: a HIP decision of its own (ADR), reusing the expert-placement and host-LRU machinery.
+6. **Q2 daily driver:** `UD-Q2_K_XL` (see its section); same checks as step 5, plus KLD against the Q4 run on shared prompts.
+7. **Device paths** only after step 6: a HIP decision of its own (ADR), reusing the expert-placement and host-LRU machinery.
 
 ## Alternatives considered
 
