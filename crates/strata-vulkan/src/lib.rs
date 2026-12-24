@@ -505,8 +505,9 @@ impl Vulkan {
         self.float64
     }
 
-    /// Free memory of the card right now in bytes, whoever holds the rest; `None` when the driver has no
-    /// `VK_EXT_memory_budget`.
+    /// What this process can still allocate on the card by the driver's estimate, in bytes (`VK_EXT_memory_budget`: the heap's
+    /// budget less this process's usage); `None` when the driver does not have the extension. Vulkan promises no more than
+    /// that; on RADV it is the card's free memory, also when another process takes some (`tests/vram_accounting.rs`).
     #[must_use]
     pub fn free_bytes_now(&self) -> Option<u64> {
         if !self.memory_budget {

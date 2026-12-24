@@ -104,8 +104,8 @@ Bonsai-only scope, on the same request.
   allocation that fails for lack of memory), on either backend or on the real file.
 - **A green run is not proof that a device ran.** These print `SKIP` and pass without a device, its compiler or the real file, and there
   is no switch that makes them fail instead (`STRATA_TEST_HIP=0` and `STRATA_TEST_GPU=0` only force other tests to skip): `strata-hip`
-  `nemochonk_offload_hip`, `nemochonk_expert_cache`, `relu_sq_exact` and `offload_fault_tests`; `strata-vulkan` `nemochonk_offload`,
-  `nemochonk_expert_cache_vk` and `offload_fault_tests`; the device tests in `strata-server/src/offload_device.rs`; `strata-engine`
+  `nemochonk_offload_hip`, `nemochonk_expert_cache`, `vram_accounting_hip`, `relu_sq_exact` and `offload_fault_tests`; `strata-vulkan`
+  `nemochonk_offload`, `nemochonk_expert_cache_vk`, `vram_accounting` and `offload_fault_tests`; the device tests in `strata-server/src/offload_device.rs`; `strata-engine`
   `nemochonk_real_oracle`; `strata-tok` `nemochonk_real`. Look for `SKIP` with `-- --nocapture`.
 
 On Vulkan the projections that share an activation go to the device in one submission (`matvec_group`); HIP launches them one at a time.
@@ -147,8 +147,17 @@ On Vulkan the projections that share an activation go to the device in one submi
   free. If not one expert fits, at either point, or the allocation fails (what it had allocated is freed), one warning gives the
   reason and the CPU computes the experts, with the same bits, until the model is loaded again. The size is fixed after that: what
   another program takes later, or between the query and the allocation, can still eat into the reserve, and nothing shrinks the
-  store (no governor, ADR 0058). The sizing is `strata_engine::residency::store_slots`, shared with Vulkan; tests take memory between
-  the load and the first token on the synthetic model. On the real file at 6,000 MiB (2026-12-24, one run, reserve 1,024): 1,878
+  store (no governor, ADR 0058). The sizing is `strata_engine::residency::store_slots`, shared with Vulkan; in the server's tests
+  another process takes memory between the load and the first token, on the synthetic model.
+  What the matrices take is counted before the load, against the free memory less the reserve and against `device.vram_budget_mib`:
+  each matrix as the driver allocates it (above 1 MiB in whole steps of 2 MiB; measured on the RX 9070 XT, not documented by ROCm)
+  and 64 MiB for the scratch buffers. Real file, 2026-12-24, one run: 365 matrices, 4,134 MiB, counted as 4,538; the load took 4,476
+  (the sum of the file's sizes, as before, was 278 too low). Opening the device takes 199 MiB more, already gone from the
+  free memory that is read. After the load that memory is read again: when less than the reserve is left, one warning says so and the
+  model is served. That is tested with another process that takes memory during the load.
+  The free memory is the smaller of `hipMemGetInfo` and the kernel's counters (`mem_info_vram_total` less `_used`). Only the
+  second sees other processes: with another one holding 2 GiB the result followed it, and the raw `hipMemGetInfo` did not. Without the amdgpu
+  counters the reserve is therefore blind to other programs (untested). On the real file at 6,000 MiB (2026-12-24, one run, reserve 1,024): 1,878
   experts, 5,999 MiB of which 13 scratch, 9,254 MiB free before, at most 13,051 of the card's 16,304 MiB in use (sampled every
   0.25 s). With a reserve of 5,000 MiB, which is then the limit (one run): 1,330 experts, 4,252 MiB, 5,000 MiB left at the peak of
   the bench and 4,998 after 40 prompts of growing length. The failed allocation is tested by injection (R010). Replacement is least-recently-used with a frequency gate
@@ -162,14 +171,25 @@ On Vulkan the projections that share an activation go to the device in one submi
   The store takes `F32`, `Q8_0`, `Q4_0` and `MXFP4` stacks (`EXPERT_KINDS`), with the same kinds in every block, because its slots have
   one shape. For any other file no store is made: one warning at the load names the file's kinds and the supported ones, or says that
   the file has no routed experts, the load line says "no expert store", and the expert counters stay 0.
-- **S27-R019 Expert cache (Vulkan).** The same option and policy on `--device vulkan`, for MXFP4 experts, on a second Vulkan device
-  (its own queue); it needs `shaderFloat64`. Other kinds are handled as in S27-R018. When the store cannot be made at the load (no
+- **S27-R019 Expert cache (Vulkan).** The same option and policy on `--device vulkan`, for MXFP4 experts, on a second logical Vulkan
+  device; it needs `shaderFloat64`. Both logical devices ask for queue 0 of the same family, so nothing says that the card runs their
+  work side by side; the one measurement is that the store on the family's second queue made no difference (ADR 0058). Other kinds are handled as in S27-R018. When the store cannot be made at the load (no
   `shaderFloat64`, or the second device or its pipelines fail) the model is served with its matrices on the card and without the
   store, with one warning and "no expert store" in the load line: the refusal of S27-R009 is for the matrices, and a store that fails
   later does not stop the model either (S27-R010). Tested on a device opened without the feature; a card that lacks it was never
   seen, and the other two failures are not tested. Sizing, log, warning and limits are those of S27-R018, plus 4 GiB a stack; the free
   memory is the device-local heap's budget less its usage (`VK_EXT_memory_budget`), and host buffers count when the driver puts them
-  in the card's memory. The matrices too are refused at the load when they do not fit beside the reserve, as on HIP. Without the
+  in the card's memory. By the Vulkan specification that is an estimate of what this process can still allocate, not the card's free memory.
+  On RADV (Mesa 26.3.3) it was the kernel's free memory to the MiB, also with another process holding 2 GiB and with 512 MiB of our
+  own (`strata-vulkan/tests/vram_accounting.rs`); other drivers were not looked at. This card has one device-local heap, the one that
+  is asked about, and the weights, the inputs and the FFN's hidden values are in it.
+  The query needs no enabling: "Physical-Device-Level functionality does not have any enabling mechanism and can be used as long as
+  the `VkPhysicalDevice` supports the device extension [...]" (<https://raw.githubusercontent.com/KhronosGroup/Vulkan-Docs/main/chapters/extensions.adoc>,
+  for instance and device versions from 1.1; the instance asks for 1.3).
+  The matrices too are refused at the load when they do not fit beside the reserve, as on HIP. Counted are the repacked weights, the
+  output buffer (the eight widest matrices for 32 tokens), 96 KiB for each matrix's command buffer and 64 MiB for the rest. Real
+  file, 2026-12-24, one run: 4,377 + 41 + 34 + 64 = 4,517 MiB counted, 4,455 taken (with the 64 MiB alone, as before, 14 too low). The
+  warning after the load is that of S27-R018. Without the
   extension only the configured caps bound the matrices and the store, and a warning at the load says that the reserve cannot be
   checked (untested: no such driver here). Same real-file run as in S27-R018: 1,596 experts, 5,996 MiB of which 11 scratch, 9,474 MiB
   free before, at most 12,862 MiB in use.

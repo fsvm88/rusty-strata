@@ -1,7 +1,7 @@
 //! The routed experts `nemochonk` keeps on the card (S27-R019): MXFP4 weights in slots, chosen by
 //! [`strata_engine::residency`], computed by `expert_mxfp4` → `expert_act_q8` → `expert_mxfp4` with the CPU engine's bits.
-//! The store has its own Vulkan device and queue, so a submission of it can run while the CPU computes the other experts and
-//! beside the mixer's products.
+//! The store has its own Vulkan device, so a submission of it is queued while the CPU computes the other experts and does not
+//! wait for the lock of the mixer's products (whether the card runs the two side by side is not known, S27-R019).
 
 use std::collections::HashMap;
 
@@ -15,6 +15,7 @@ use strata_testkit::faults::Fault;
 
 #[cfg(test)]
 use crate::fault;
+use crate::offload::RECORDER;
 use crate::{Bind, Buffer, HostBuffer, Pending, Pipeline, Recorder, VkError, Vulkan, shader};
 
 /// The kinds of expert stacks the store takes.
@@ -34,9 +35,8 @@ const STAGED: usize = 4;
 const TASK_BLOCKS: usize = 8192;
 /// The largest launch whose command buffer is kept: a decode token's experts.
 const KEPT: usize = ITEMS_MAX / BATCH_MAX;
-/// The card's memory the command buffers take after the slots are sized: the kept ones, one larger launch and two copies, about
-/// 96 KiB each (measured on RADV).
-const RECORDERS: u64 = (KEPT as u64 + 3) * (96 << 10);
+/// The card's memory the command buffers take after the slots are sized: the kept ones, one larger launch and two copies.
+const RECORDERS: u64 = (KEPT as u64 + 3) * RECORDER;
 
 /// The store: its device and, from the first token on, its slots. Field order: buffers go before the device.
 pub(crate) struct Store {

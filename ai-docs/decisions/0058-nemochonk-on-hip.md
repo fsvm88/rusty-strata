@@ -560,7 +560,7 @@ At depth (c) is 7.5-7.7 ms of 38.6-43.0 on HIP (23.3 -> 28.2-28.3 and 25.9 -> 32
    below the threshold in every combination. The worst case is the row in the table: the whole mixer, products included, in front of every
    chain, which leaves nothing. HIP is the more exposed, because its store shares the mixer's stream: today the store's launch can slip
    between the mixer's calls, while after the port a whole mixer (255-262 us, or 395-398 with attention) may sit in front of it. At depth the CPU misses seem to end most chains (waiting for the launch at the end was 1.8% of the wall time), but a block
-   with few misses would feel it. On Vulkan the store has its own queue but shares the card. The opposite is possible too: attention off
+   with few misses would feel it. On Vulkan the store has a logical device of its own but shares the card (S27-R019). The opposite is possible too: attention off
    the CPU frees cores and DRAM bandwidth for the misses. In one run per backend with the chain run alone it took 792-831 us at depth,
    against 830-1,064 beside the mixer, but the chain also moves by 140-170 us between two equal HIP runs.
 2. **The kernel times are borrowed.** They come from HIP kernels written for other models, run alone on an idle card. Vulkan uses the HIP

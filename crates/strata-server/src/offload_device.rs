@@ -93,6 +93,17 @@ fn store_bound(
     store
 }
 
+/// One warning when the matrices ended with less than the reserve free: another program took memory during the load, or the load
+/// took more than it counted. What is loaded stays.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+fn warn_below_reserve(device: &str, free: Option<u64>, reserve: u64) {
+    if let Some(free) = free.filter(|&f| f < reserve) {
+        tracing::warn!(target: "strata::device",
+            "{device}: {} MiB free with the matrices on the card, less than device.vram_reserve_mib (reserve {} MiB)",
+            free >> 20, reserve >> 20);
+    }
+}
+
 /// `experts`, the bytes asked for the store, when it can take the file's expert stacks: they have one kind in all blocks (a
 /// store's slots have one shape) and `takes` has it. Else 0, and one warning when a store was asked for.
 #[cfg(any(feature = "hip", feature = "vulkan"))]
@@ -128,11 +139,28 @@ fn store_for_kinds(device: &str, experts: u64, set: &GgufSet, takes: &[GgmlType]
 
 #[cfg(feature = "hip")]
 fn hip(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal> {
+    hip_with(open_hip, reserve, cap, experts)
+}
+
+/// The HIP device and the free memory of the card.
+#[cfg(feature = "hip")]
+fn open_hip() -> Result<(strata_hip::Hip, u64), strata_hip::HipError> {
+    let hip = strata_hip::Hip::open()?;
+    let free = hip.info().free_bytes as u64;
+    Ok((hip, free))
+}
+
+/// [`hip`] on the device `open` gives.
+#[cfg(feature = "hip")]
+fn hip_with(
+    open: fn() -> Result<(strata_hip::Hip, u64), strata_hip::HipError>,
+    reserve: u64,
+    cap: Option<u64>,
+    experts: u64,
+) -> Result<Offload, Refusal> {
     let factory: OffloadFactory = Arc::new(move |set| {
         let tensors = tensors(set)?;
-        let hip = strata_hip::Hip::open().map_err(|e| format!("HIP: {e}"))?;
-        let info = hip.info();
-        let free = info.free_bytes as u64;
+        let (hip, free) = open().map_err(|e| format!("HIP: {e}"))?;
         let budget = free.saturating_sub(reserve).min(cap.unwrap_or(u64::MAX));
         let off = strata_hip::offload::HipOffload::load_tensors(hip, set, &tensors, budget)
             .map_err(|e| format!("HIP: {e}"))?;
@@ -140,8 +168,10 @@ fn hip(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal>
             .hip()
             .free_bytes_now()
             .map_err(|e| format!("HIP: {e}"))?;
+        let free = Some(free as u64);
+        warn_below_reserve("HIP", free, reserve);
         let store = store_for_kinds("HIP", experts, set, &strata_hip::offload::EXPERT_KINDS);
-        let store = store_bound("HIP", store, Some(free as u64), reserve, cap, off.bytes());
+        let store = store_bound("HIP", store, free, reserve, cap, off.bytes());
         let off = off
             .with_expert_store(store, reserve)
             .map_err(|e| format!("HIP: {e}"))?;
@@ -189,6 +219,7 @@ fn vulkan_with(
             .and_then(|vk| strata_vulkan::VkOffload::load_on(vk, set, &tensors, budget))
             .map_err(|e| format!("Vulkan: {e}"))?;
         let free = card.free_bytes_now();
+        warn_below_reserve("Vulkan", free, reserve);
         let store = store_for_kinds("Vulkan", experts, set, &strata_vulkan::EXPERT_KINDS);
         let mut store = store_bound("Vulkan", store, free, reserve, cap, off.bytes());
         // the matrices are what the request asked for; the store only makes it faster (S27-R019)
@@ -256,8 +287,7 @@ mod tests {
     use strata_engine::attention::KvFormat;
     use strata_engine::nemochonk::NemoChonk;
     use strata_testkit as common;
-
-    const MIB: u64 = 1 << 20;
+    use strata_testkit::vram::{Holder, MIB, hold_when_asked, wait_for_free};
 
     fn request(kind: DeviceKind, path: &std::path::Path, reserve_mib: u64) -> DeviceRequest<'_> {
         DeviceRequest {
@@ -357,20 +387,50 @@ mod tests {
         assert_eq!(bound(0, Some(700 * m), 1024 * m, None, 50 * m), (0, vec![]));
     }
 
-    /// [`check_room`] with enough left for a store after the pressure, and with nothing left.
-    fn check<T>(kind: DeviceKind, free: impl Fn() -> u64, press: impl Fn() -> T) {
+    #[cfg(feature = "hip")]
+    #[test]
+    fn hold_hip_memory_for_another_process() {
+        hold_when_asked(|bytes| {
+            let hip = strata_hip::Hip::open().unwrap();
+            (hip.alloc(usize::try_from(bytes).unwrap()).unwrap(), hip)
+        });
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn hold_vulkan_memory_for_another_process() {
+        hold_when_asked(|bytes| {
+            let vk = strata_vulkan::Vulkan::new().unwrap();
+            (vk.buffer(bytes).unwrap(), vk)
+        });
+    }
+
+    /// Another process that takes `mib` MiB of the card in all, through HIP or Vulkan.
+    fn other_process(kind: DeviceKind, mib: u64) -> Holder {
+        // a process with an open HIP device holds 199 MiB besides its buffers
+        let (test, own) = match kind {
+            DeviceKind::Hip => ("hold_hip_memory_for_another_process", 199),
+            _ => ("hold_vulkan_memory_for_another_process", 0),
+        };
+        Holder::start(&format!("offload_device::tests::{test}"), (mib - own) * MIB)
+    }
+
+    /// [`check_room`] with enough left for a store after the pressure, and with nothing left; the pressure is another process on
+    /// each of the backends built.
+    fn check(kind: DeviceKind, free: impl Fn() -> u64) {
         let before = free();
-        check_room(kind, 512, &free, &press);
-        // the driver gives freed memory back a little later
-        let start = std::time::Instant::now();
-        while free() + 64 * MIB < before {
-            assert!(
-                start.elapsed().as_secs() < 10,
-                "the first store was not freed"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        for (by, built) in [
+            (DeviceKind::Hip, cfg!(feature = "hip")),
+            (DeviceKind::Vulkan, cfg!(feature = "vulkan")),
+        ] {
+            if !built {
+                continue;
+            }
+            for room in [512, 192] {
+                wait_for_free(&free, before - 64 * MIB);
+                check_room(kind, room, &free, &|| other_process(by, 384));
+            }
         }
-        check_room(kind, 192, &free, &press);
     }
 
     /// The request path with a reserve of all but `room` MiB of the `free` ones: the bound found at the load, then, after
@@ -626,19 +686,27 @@ mod tests {
         }
     }
 
+    /// A HIP device to ask for the free memory. The runtime keeps about 30 MiB for each of the first four streams of a process,
+    /// also after they are closed, so they are opened before a test reads what is free at its start.
+    #[cfg(feature = "hip")]
+    fn warm_hip() -> Option<strata_hip::Hip> {
+        for _ in 0..4 {
+            if strata_hip::Hip::open().is_err() {
+                eprintln!("SKIP: no HIP device");
+                return None;
+            }
+        }
+        strata_hip::Hip::open().ok()
+    }
+
     // covers S27-R018
     #[cfg(feature = "hip")]
     #[test]
     fn the_reserve_reaches_the_hip_expert_store() {
-        let Ok(hip) = strata_hip::Hip::open() else {
-            eprintln!("SKIP: no HIP device");
+        let Some(hip) = warm_hip() else {
             return;
         };
-        check(
-            DeviceKind::Hip,
-            || hip.free_bytes_now().unwrap() as u64,
-            || hip.alloc((384 * MIB) as usize).unwrap(),
-        );
+        check(DeviceKind::Hip, || hip.free_bytes_now().unwrap() as u64);
     }
 
     // covers S27-R019
@@ -654,10 +722,89 @@ mod tests {
             eprintln!("SKIP: the driver has no memory budget");
             return;
         }
-        check(
-            DeviceKind::Vulkan,
-            || free().expect("RADV has VK_EXT_memory_budget"),
-            || vk.buffer(384 * MIB).unwrap(),
+        check(DeviceKind::Vulkan, || {
+            free().expect("RADV has VK_EXT_memory_budget")
+        });
+    }
+
+    /// The process that takes memory during a load.
+    static DURING: std::sync::Mutex<Option<Holder>> = std::sync::Mutex::new(None);
+
+    /// A load during which another process takes 512 MiB, where the reserve leaves room for 384 besides the matrices: it is
+    /// served, and the log says that the reserve is not kept. The same load alone says nothing.
+    fn check_after_load(
+        free: impl Fn() -> u64,
+        pressed: impl Fn(u64, u64) -> Offload,
+        alone: impl Fn(u64, u64) -> Offload,
+    ) {
+        let before = free();
+        if before < 3072 * MIB {
+            eprintln!("SKIP: only {} MiB free", before / MIB);
+            return;
+        }
+        let bytes = common::tiny_nemochonk_mxfp4(5);
+        let reserve = before / MIB - 384;
+        for experts in [0, 64 * MIB] {
+            let (summary, log, _) = serve(&bytes, |_| pressed(reserve * MIB, experts));
+            let left = free() / MIB;
+            assert!(DURING.lock().unwrap().take().is_some(), "no pressure");
+            assert!(left < reserve, "{left} MiB left of {reserve}: {summary}");
+            let figure = format!("reserve {reserve} MiB");
+            let named = log
+                .iter()
+                .any(|l| l.contains(&figure) && l.contains(" MiB free"));
+            assert!(named, "{left} MiB left, {figure}: {log:?}");
+            assert!(log.len() <= 2, "{log:?}");
+            wait_for_free(&free, before - 64 * MIB);
+            let (_, log, _) = serve(&bytes, |_| alone(reserve * MIB, experts));
+            assert_eq!(log, [""; 0]);
+            wait_for_free(&free, before - 64 * MIB);
+        }
+    }
+
+    // covers S27-R018: what the card has left is looked at again after the load
+    #[cfg(feature = "hip")]
+    #[test]
+    fn a_hip_load_that_ends_below_the_reserve_says_so() {
+        let Some(hip) = warm_hip() else {
+            return;
+        };
+        let open = || {
+            let device = open_hip()?;
+            *DURING.lock().unwrap() = Some(other_process(DeviceKind::Hip, 512));
+            Ok(device)
+        };
+        check_after_load(
+            || hip.free_bytes_now().unwrap() as u64,
+            |reserve, experts| hip_with(open, reserve, None, experts).unwrap(),
+            |reserve, experts| super::hip(reserve, None, experts).unwrap(),
+        );
+    }
+
+    // covers S27-R019: the same on Vulkan
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_vulkan_load_that_ends_below_the_reserve_says_so() {
+        static OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if !vulkan_store_here() {
+            return;
+        }
+        let vk = strata_vulkan::Vulkan::new().unwrap();
+        if vk.free_bytes_now().is_none() {
+            eprintln!("SKIP: the driver has no memory budget");
+            return;
+        }
+        // the first device is asked for the free memory, the second takes the matrices
+        let open = || {
+            if OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 1 {
+                *DURING.lock().unwrap() = Some(other_process(DeviceKind::Vulkan, 512));
+            }
+            strata_vulkan::Vulkan::new()
+        };
+        check_after_load(
+            || vk.free_bytes_now().unwrap(),
+            |reserve, experts| vulkan_with(open, reserve, None, experts).unwrap(),
+            |reserve, experts| super::vulkan(reserve, None, experts).unwrap(),
         );
     }
 }

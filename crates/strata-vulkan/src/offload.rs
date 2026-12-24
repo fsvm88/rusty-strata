@@ -32,6 +32,8 @@ const PACKED_WORDS: usize = 9;
 const LOCAL: usize = 64;
 /// Matrices one grouped submission takes.
 const GROUP_MAX: usize = 8;
+/// The card's memory one command buffer takes, about (measured on RADV).
+pub(crate) const RECORDER: u64 = 96 << 10;
 
 struct Held {
     start: usize,
@@ -140,6 +142,7 @@ impl VkOffload {
             return Err(VkError("no matrices to offload".into()));
         }
         let mut found = Vec::with_capacity(tensors.len());
+        // the input buffers, the pipelines and the device itself, on top of what is counted below
         let mut need = 64u64 << 20;
         for (name, rows, cols) in tensors {
             let data = set
@@ -159,8 +162,20 @@ impl VkOffload {
                     "{name}: not a {rows} x {cols} Q8_0 matrix"
                 )));
             }
-            need += (data.len() / BLOCK * PACKED_WORDS * 4) as u64;
+            need += (data.len() / BLOCK * PACKED_WORDS * 4) as u64 + RECORDER;
             found.push((name, *rows, *cols, data));
+        }
+        // the largest group's outputs for a whole batch, each matrix at its aligned offset
+        let mut widest: Vec<u64> = found.iter().map(|f| f.1 as u64 * 4).collect();
+        widest.sort_unstable_by(|a, b| b.cmp(a));
+        let y_bytes: u64 = widest
+            .iter()
+            .take(GROUP_MAX)
+            .map(|&b| (b * BATCH_MAX as u64).next_multiple_of(256))
+            .sum();
+        need += y_bytes;
+        if vk.host_buffers_on_card().1 {
+            need += y_bytes;
         }
         if need > budget {
             return Err(VkError(format!(
@@ -199,14 +214,6 @@ impl VkOffload {
         let matrices = held.len();
         let x_bytes = (max_cols * BATCH_MAX) as u64;
         let d_bytes = (max_cols / 32 * 4 * BATCH_MAX) as u64;
-        // the largest group's outputs for a whole batch, each matrix at its aligned offset
-        let mut widest: Vec<u64> = held.iter().map(|h| h.rows as u64 * 4).collect();
-        widest.sort_unstable_by(|a, b| b.cmp(a));
-        let y_bytes: u64 = widest
-            .iter()
-            .take(GROUP_MAX)
-            .map(|&b| (b * BATCH_MAX as u64).next_multiple_of(256))
-            .sum();
         let mut device = Device {
             x_dev: vk.device_buffer_mapped(x_bytes)?,
             d_dev: vk.device_buffer_mapped(d_bytes)?,
@@ -297,7 +304,7 @@ impl VkOffload {
         self.matrices
     }
 
-    /// Device bytes of the weights (with the fixed allowance for the scratch buffers).
+    /// Device bytes the load counts: the weights, the output buffer, a command buffer a matrix and a fixed allowance for the rest.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes

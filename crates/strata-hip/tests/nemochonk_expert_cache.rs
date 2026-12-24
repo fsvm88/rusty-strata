@@ -127,7 +127,8 @@ fn a_reserve_larger_than_the_free_memory_keeps_the_experts_on_the_cpu() {
     });
 }
 
-/// Builds an offload that may take all but `reserve` of the card, lets another program take `pressure` bytes, and runs.
+/// Builds an offload that may take all but `reserve` of the card, takes `pressure` bytes beside it (in this process; the server's
+/// tests do it from another one), and runs.
 fn store_under(set: &GgufSet, reserve: u64, pressure: u64) -> (StoreSize, u64) {
     let hip = Hip::open().unwrap();
     let m = NemoChonk::load(set).unwrap();
@@ -148,7 +149,7 @@ fn store_under(set: &GgufSet, reserve: u64, pressure: u64) -> (StoreSize, u64) {
 
 // covers S27-R018: the free memory is asked for again when the slots are allocated
 #[test]
-fn memory_another_program_took_after_the_load_shrinks_the_store() {
+fn memory_taken_after_the_load_shrinks_the_store() {
     let Ok(hip) = Hip::open() else {
         eprintln!("SKIP: no HIP device");
         return;

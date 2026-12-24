@@ -71,6 +71,16 @@ const GROUP_MAX: usize = 8;
 /// The most items (expert and token) the store runs together: a full prompt chunk at 16 experts a token.
 const EXPERTS_MAX: usize = BATCH_MAX * 16;
 
+/// The card's memory an allocation of `bytes` takes: above 1 MiB whole steps of 2 MiB, and smaller ones share a step (measured,
+/// `tests/vram_accounting_hip.rs`).
+fn allocated(bytes: u64) -> u64 {
+    if bytes > 1 << 20 {
+        bytes.next_multiple_of(2 << 20)
+    } else {
+        bytes
+    }
+}
+
 /// An error where a unit test asked for one.
 #[cfg(test)]
 fn fault(kind: Fault) -> Result<(), HipError> {
@@ -400,6 +410,7 @@ impl HipOffload {
         if tensors.is_empty() {
             return Err(HipError::Invalid("no matrices to offload".into()));
         }
+        // the scratch buffers, on top of the matrices
         let mut need = 64u64 << 20;
         let mut found = Vec::with_capacity(tensors.len());
         for (name, rows, cols) in tensors {
@@ -412,7 +423,7 @@ impl HipOffload {
             let data = set
                 .tensor_data(name)
                 .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-            need = need.saturating_add(data.len() as u64);
+            need = need.saturating_add(allocated(data.len() as u64));
             found.push((name, *rows, *cols, info.ty, data));
         }
         if need > budget {
@@ -484,7 +495,8 @@ impl HipOffload {
         self.held.len()
     }
 
-    /// Device bytes of the weights held.
+    /// Device bytes the load counts: the weights ([`Self::load_tensors`]: as the driver allocates them) and a fixed allowance for
+    /// the scratch buffers.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes

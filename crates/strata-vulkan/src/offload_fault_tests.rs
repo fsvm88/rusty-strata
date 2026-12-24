@@ -162,7 +162,7 @@ fn tiny_activations_keep_the_bits() {
     });
 }
 
-// covers S27-R010: the store has its own device and queue, so a dense failure says nothing about it
+// covers S27-R010: the store has its own logical device, so a dense failure says nothing about it
 #[test]
 fn a_dense_failure_leaves_the_experts_alone() {
     if no_device() {

@@ -10,5 +10,5 @@ test-group = 'device'
 
 # These compare the card's free memory before and after (S27-R018, S27-R019): nothing else may run beside them.
 [[profile.default.overrides]]
-filter = '(package(strata-server) & test(/^offload_device::tests::the_reserve_reaches_/)) | ((package(strata-hip) | package(strata-vulkan)) & test(=memory_another_program_took_after_the_load_shrinks_the_store))'
+filter = '(package(strata-server) & test(/^offload_device::tests::(the_reserve_reaches_|a_(hip|vulkan)_load_that_ends_below_)/)) | ((package(strata-hip) | package(strata-vulkan)) & (test(=memory_taken_after_the_load_shrinks_the_store) | test(=the_free_memory_follows_what_another_process_holds)))'
 threads-required = 'num-test-threads'
