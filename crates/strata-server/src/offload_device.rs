@@ -249,7 +249,8 @@ fn summary(device: &str, matrices: usize, bytes: u64, asked: u64, store: u64) ->
     )
 }
 
-#[cfg(all(test, any(feature = "hip", feature = "vulkan")))]
+#[cfg(test)]
+#[cfg(any(feature = "hip", feature = "vulkan"))]
 mod tests {
     use super::*;
     use strata_engine::attention::KvFormat;

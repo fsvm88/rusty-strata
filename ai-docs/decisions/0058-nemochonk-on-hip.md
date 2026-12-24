@@ -474,7 +474,7 @@ the code and closed by a tester, a developer and a reviewer.
 |---|---|---|
 | 1. The VRAM reserve is not enforced at allocation | yes, both backends; "every resize" does not apply (the store never resizes) | S27-R018/R019, `8e29f0cb`. Also found: kept Vulkan command buffers grew 439 MiB into the reserve |
 | 2. Expert admissions are serialised | partly: the waits are the smaller cost, copying and repacking on the host the larger | Vulkan built (`13eb156d`), HIP within noise and reverted |
-| 3. Next ceiling: GDP and attention state on the CPU | see "Device state: ceiling" | measured only |
+| 3. Next ceiling: GDP and attention state on the CPU | at depth only, and only for both together: an estimated 18-21% of a token after 7,024 tokens; each alone, or at short context, around or below 15% | proposed to the user, not built; see "Device state: ceiling" for the assumptions that could turn it and the first experiment |
 | 4. `route-curve` counts phantom experts | yes; not in sample (that column was right), only held out and adaptive | `02131c3b`; one published figure moved by 0.1 points |
 | 5. The CPU miss path quantises repeatedly; the side pool ignores the thread setting | both true; the first costs nothing measurable | sharing rejected (synthetic), S27-R024 built (`e18e3319`) |
 | 6. Health, metrics and failure behaviour | yes | S27-R009/R010, `c2099d30`. Also found: on HIP a failed upload could leave an expert with bad bytes resident |
@@ -485,6 +485,111 @@ the code and closed by a tester, a developer and a reviewer.
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
 13 ms. Moving attention and KV to the card, or the routed chain's remaining parts (ADR 0058 N1-N7), is not built.
+
+## Device state: ceiling
+
+**Decision (2026-12-24): propose the port to the user; nothing is built.** The threshold was set before measuring: propose only if the
+estimated saving is above 15% of a decoded token at either depth. GDP state **and** attention on the card together save an estimated 18-21%
+after a 7,024-token prompt. Either one alone stays below 15%, and both at short context are around or below it (12.7-15.4%). **The estimate
+assumes that the experts chain does not get longer. In the worst case, where every chain waits for the whole mixer in front of it on the
+card, the saving is gone or nearly so:** at depth -2.4 to -1.4% on HIP (slower than today) and 1.3 to 3.9% on Vulkan, before
+any VRAM taken from the store. Which of the two is
+closer to the truth is not measured; the experiment at the end of this section is meant to tell. This is a new subsystem, so it starts only
+with the user's OK.
+
+**How it was obtained.** The block times are measured: a scratch copy of `94e22ac3` with timers, real UD-Q4_K_XL file, store at 6,000 MiB,
+`f32` KV, two runs per backend and depth, reply hashes as expected in every run. Short is 128 decoded tokens after a 23-token prompt, deep is
+96 after 7,024. The saving is computed. A block with experts becomes `close + max(mixer on the card, experts chain)`, where `close` is one
+round trip with `latent_up` and the streams' reads and writes (87 / 86 us on HIP, 61 / 68 on Vulkan). A block without experts becomes its
+device time. That device time comes from a probe on an idle card: the model's own dense products on each backend, plus existing HIP
+kernels of about the same shapes for the rest (on Vulkan too, where none were measured). The probe ran twice per backend, and every
+estimate below is given over both probe runs.
+
+Time per block, us, deep. The first three columns of a backend are measured, decode run 1 / run 2; the fourth is the estimate, probe run 1 /
+run 2. In the two rows with experts the estimate is the mixer (with the shared FFN) only: it runs beside the experts chain, and `close`
+comes after both.
+
+| Block (count) | HIP: block | mixer | experts chain | on the card | Vulkan: block | mixer | experts chain | on the card |
+|---|---|---|---|---|---|---|---|---|
+| GDP with experts (20) | 1,090 / 954 | 699 / 689 | 970 / 830 | 262 / 255 | 971 / 1,014 | 728 / 820 | 880 / 914 | 224 / 229 |
+| Attention with experts (8) | 1,675 / 1,488 | 1,499 / 1,413 | 1,064 / 897 | 398 / 395 | 1,599 / 1,658 | 1,532 / 1,591 | 955 / 941 | 329 / 334 |
+| GDP with a dense FFN (4) | 630 / 631 | - | - | 380 / 362 | 631 / 629 | - | - | 333 / 338 |
+| GDP alone (8) | 402 / 400 | - | - | 188 / 185 | 352 / 348 | - | - | 160 / 165 |
+
+Where the time goes (HIP, deep, run 1):
+
+- A GDP block without FFN: 254 us in its two device calls, 80 in the convolution and gates, 51 in the delta rule, 7 in the output gate.
+- An attention block: 737 us in the heads (almost all in the key products and the value sums; the softmax is about 1% of the summed
+  task time), 319 in the indexer (223 scoring, the rest selection), 82 for its queries, and 225 in the projections before and after.
+
+Estimated saving, % of a decoded token, lowest to highest of the four combinations of two decode runs and two probe runs:
+
+| On the card | HIP short | HIP deep | Vulkan short | Vulkan deep |
+|---|---|---|---|---|
+| (a) GDP state | 13.9 to 14.7 | 7.8 to 9.2 | 12.6 to 14.4 | 8.0 to 8.5 |
+| (b) attention and KV | -0.1 to 0.0 | 9.8 to 10.5 | 0.1 to 1.0 | 11.7 to 12.9 |
+| **(c) both** | 13.8 to 14.7 | **17.6 to 19.7** | 12.7 to 15.4 | **19.7 to 21.4** |
+| (c) if the new kernels take twice as long | 11.9 to 13.0 | 16.1 to 18.2 | 11.1 to 13.8 | 18.4 to 20.2 |
+| (c) worst case: every experts chain waits for the whole mixer | -7.6 to -6.0 | **-2.4 to -1.4** | -6.9 to -2.6 | **1.3 to 3.9** |
+| (c) if the mixers and `close` cost nothing, the experts chain unchanged (not reachable) | 31.3 to 31.6 | 30.3 to 33.6 | 28.1 to 29.0 | 31.3 to 32.1 |
+
+At depth (c) is 7.5-7.7 ms of 38.6-43.0 on HIP (23.3 -> 28.2-28.3 and 25.9 -> 32.2-32.3 tok/s) and 7.7-8.7 ms of 39.4-40.7 on Vulkan
+(25.4 -> 31.6-31.9 and 24.6 -> 31.1-31.3). The attention blocks give 4.0-5.3 ms of it and the 12 GDP blocks without experts 2.6-2.8. The
+20 GDP blocks with experts give only 0.5-0.8, because their experts chain is already the longer side.
+
+**What could turn the decision** (none of it measured):
+
+1. **The experts chain gets longer.** The model keeps it as measured, and after the port it sets the time of all 28 expert blocks. At depth
+   (c) falls to 15% if each chain grows by 40-65 us on HIP or 65-93 us on Vulkan. The new kernels add 95-101 us of device time per expert
+   block on average (HIP's times for both). If all of it lengthened the chain, (c) would be 11.0-12.8% on HIP and 12.9-14.5% on Vulkan,
+   below the threshold in every combination. The worst case is the row in the table: the whole mixer, products included, in front of every
+   chain, which leaves nothing. HIP is the more exposed, because its store shares the mixer's stream: today the store's launch can slip
+   between the mixer's calls, while after the port a whole mixer (255-262 us, or 395-398 with attention) may sit in front of it. At depth the CPU misses seem to end most chains (waiting for the launch at the end was 1.8% of the wall time), but a block
+   with few misses would feel it. On Vulkan the store has its own queue but shares the card. The opposite is possible too: attention off
+   the CPU frees cores and DRAM bandwidth for the misses. In one run per backend with the chain run alone it took 792-831 us at depth,
+   against 830-1,064 beside the mixer, but the chain also moves by 140-170 us between two equal HIP runs.
+2. **The kernel times are borrowed.** They come from HIP kernels written for other models, run alone on an idle card. Vulkan uses the HIP
+   times. Three of the attention's steps do not have this engine's operation order (next paragraph), and the kernel used for the streams'
+   write does less than this model's three-stream mix. Twice the time still passes, as the table shows; an exact value sum was not timed.
+3. **VRAM comes out of the store.** At the measured 8,192-cell context, KV and indexer keys take 160 MiB and the GDP state about 30: about 60
+   HIP experts of 1,878, if the card is full. At 65,536 cells it is about 1,310 MiB, 410 experts. Read off the N0 curve (built policy), that
+   costs about 6 points of hit rate, 18 more CPU experts a token, about 49 us a chain at 43 GB/s: by itself more than the HIP margin of
+   run 1 (40-44 us). A smaller KV format reduces this.
+4. **Left out:** appending the KV rows; moving the streams between host and card where only (a) or (b) is there, so those two are a
+   little high; device copies for the prompt cache, slot files and rewinds, which now read host memory. Prompt speed and other
+   depths were not computed, so where between short context and 7,024 tokens the 15% is crossed is unknown.
+
+The 12 GDP blocks without experts do not depend on point 1: they alone are 6.3-7.2% of a deep token and 8.2-9.4% of a short one.
+
+**What exactness (D3) would need.** From reading the code; no kernel was compared with this engine:
+
+| Step | CPU engine | On HIP today | On Vulkan today |
+|---|---|---|---|
+| `expf`, `logf` in SiLU, sigmoid, softplus and the decay | the host C library's | ported (`expf_libm`, `logf_libm`), checked against the host by sampling (`expf`: one of 60 million inputs differed) | none; the shaders use GLSL `exp` and `log` |
+| `tanhf` in the FFN | the host C library's | exact (S27-R017) | exact (S27-R019) |
+| Delta rule, key products | `dot_f32` order (32 accumulators), unfused `axpy` | the same dot and update order, but for one step and heads of 128 rows, with `1/sqrt(dk)` applied to the query before the read; needs three steps, 64 rows and the scale after the read | another order |
+| Streams: read and three-stream mix | unfused `axpy`, stream after stream, from zero | none for the mix (`k_hc_combine` only adds the block's output) | not checked |
+| Softmax | `ggml` `expf` in groups of eight, group sums added in `f64` in order, C library `expf` for the tail | the same order in `k_attention` | another order |
+| Attention's value sum | cell after cell, unfused | **another order**: `k_attention` uses the fused 32-accumulator dot | another order |
+| Indexer score | `dot_f32` order | **another order** (`k_idx_score` is a fast-mode kernel) | none |
+| Top-k | ties to the lower cell, cells back in ascending order | the same rule (`k_topk_select`) | none |
+| Indexer `LayerNorm` | two serial `f32` sums, 3,072 long for the query | **another order** (a tree) | none |
+| RMS and L2 norms | squares added serially in `f64` | added in a tree in `f64`; can differ in a rare last bit | another order |
+
+An indexer score that is off by one bit can change which cells are read, so the score, the `LayerNorm` before it and the tie rule have to be exact together.
+
+**First and cheapest experiment, before any port** (not run). It tests point 1 on HIP, the tighter backend, in a scratch copy: during a
+real decode at depth, queue the borrowed kernels as extra work on the mixer's stream and throw their results away. They have to go in at the
+start of the block, in one piece with the first projections, or the store's launch slips between them as it does today. The CPU still
+computes every value, so the reply hash must not change. Do it on every other token, then in a second run on the other half, and compare
+each token and block with itself: the reply is the same, and separate runs differ by more than the margin. Then repeat with the store
+smaller by 190 and by 1,310 MiB for point 3. If the chain grows by less than 40-65 us, the next step is the exact attention kernels with
+unit tests against the CPU engine (part of N1); if by more, HIP drops below the threshold and the port is not worth it there. Two limits: the
+CPU mixer still runs beside the chain (too strict), and the products after the first ones are still queued apart (too lenient).
+
+If the user declines, or the experiment fails, two things would reopen this: a shorter experts chain (a higher hit rate or faster misses),
+which makes the mixer the longer side in the 20 GDP blocks too, or typical use at depths well past 7,024 tokens, where the CPU's scan of
+the indexer keys keeps growing.
 
 ## Expected result (an estimate, to be replaced by measurement)
 
