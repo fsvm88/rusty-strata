@@ -225,6 +225,32 @@ comparable with other snapshots):** coding 14/15, reasoning 5/6 of the 10 (two r
 7/10). Measured problem time: 6.4 min (freshbench) + 49.0 + 17.6 min (freshbench2) = 73 min, loads excluded: **the two suites do not fit in
 1 h**, and would take longer at the standard 25,000 cap.
 
+**Speed pass (user goal 2026-12-24, "improve performance of HIP and Vulkan path").** Decode tok/s over 128 tokens at shallow depth, one
+cached prompt, three runs per arm, real file; every kept change gives the same reply hash and passes the offload and llama.cpp tests.
+Phase figures come from `STRATA_PHASE_PROFILE=1`. Start: Vulkan 14.7 (67.5 ms/token: experts 25.5, device 25.8), HIP 9.5 (105 ms: device
+58.7).
+
+| Change | Vulkan | HIP | Verdict |
+|---|---|---|---|
+| Routed experts run while the mixer runs | 14.7 -> 19.7 | 9.5 -> 14.1 | kept |
+| HIP grouped submission (one upload and read-back per shared input; 385 -> 201 calls) | - | 14.1 -> 15.4 | kept |
+| Fetch 8 `Q8_0` blocks per loop turn in the exact matvec (0.1 MB product 92 -> 60 us on Vulkan) | 19.7 -> 20.8 | 15.4 -> 16.5 | kept (4/16/24 tried: 4 and 16 near, none better) |
+| AVX2 `axpy` in the delta rule | GDP 20.7 -> 20.0 ms | same | kept (no token-time change) |
+| Offload default: unpinned, 3/4 of the cores (was 8 workers pinned to one CCD; S27-R015) | 20.8 -> 22.4 | 16.7 -> 20.6 | kept (10-14 threads within 1%; 8, 16, 24, 31, pinned layouts worse) |
+| `ffn_latent_down` on the CPU | 22.4 -> 23.4 | 20.6 -> 22.5 | kept |
+| `F32` matvec reads mapped rows in place | 23.4 -> 23.4 | 22.5 -> 22.6 | kept (`memcpy` ~11% -> <1% of samples) |
+| Hyper-connection streams with `axpy` (streams 1.9 -> 0.7 ms) | 23.4 -> 23.4 | 22.6 -> 22.9 | kept |
+| Delta-rule heads in parallel (grain 1 and 4 heads; before and after the thread change) | no gain or -3% | no gain | rejected (the pool is busy with the experts) |
+| One Vulkan shader workgroup per row, parallel over blocks | 108 -> 159 us per product | - | rejected |
+| Vulkan: shader reads and writes host memory directly (no copies) | no change | - | rejected |
+| Vulkan: polled fence; pre-recorded command buffers | no change (polling), kept recording | - | polling rejected |
+| A second process keeping the card awake | +1% | -17% | rejected (idle power-down is not the cost) |
+| `latent_up`, `ffn_shexp` or `attn_gate` on the CPU | worse or no gain | - | rejected |
+
+End of this table: **Vulkan 23.4, HIP 22.9 tok/s.** Register spills: none on this path (RADV shader stats for the exact matvec; HIP
+`-Rpass-analysis=kernel-resource-usage`: the three spilling kernels in the library belong to other architectures and were recorded before,
+`research/qwen4-profile.md`). Not yet measured: decode past 2,048 tokens, prefill.
+
 ## Expected result (an estimate, to be replaced by measurement)
 
 Bandwidth model, nothing measured on the device: per token about 4.3 GiB of dense weights read from VRAM (the card's bandwidth is an order of
