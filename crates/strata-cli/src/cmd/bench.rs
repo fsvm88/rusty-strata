@@ -134,8 +134,18 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         parse_prefill(&prefill_text).map_err(|e| CliError::Usage(format!("--prefill: {e}")))?;
     let kv_text = a.kv.clone().unwrap_or_else(|| "f32".into());
     let kv = KvFormat::parse(&kv_text).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
+    // with a matvec offload the default leaves cores for the thread driving the device (S27-R015)
+    let (cpu_set, threads) = if strata_server::offload_device::offloads(device, model_path) {
+        strata_cli::cpuset::offload_defaults(
+            &strata_cli::cpuset::detect(),
+            a.cpu_set.as_deref(),
+            a.threads,
+        )
+    } else {
+        (a.cpu_set.clone(), a.threads)
+    };
     let threads =
-        strata_cli::cpuset::apply(a.cpu_set.as_deref(), a.threads).map_err(CliError::Usage)?;
+        strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
     if let Some(n) = threads {
         strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
     }

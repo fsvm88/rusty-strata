@@ -71,3 +71,35 @@ fn no_cpu_set_leaves_the_thread_count_alone() {
     assert_eq!(apply(Some("none"), None).unwrap(), None);
     assert!(apply(Some("bogus"), None).is_err());
 }
+
+// covers S27-R015
+#[test]
+fn a_device_offload_defaults_to_three_quarters_of_the_cores_unpinned() {
+    let domain = |first: usize, n: usize| strata_cli::cpuset::Domain {
+        cpus: (first..first + n).collect(),
+        cores: (first..first + n).collect(),
+    };
+    let two = [domain(0, 8), domain(8, 8)];
+    assert_eq!(
+        strata_cli::cpuset::offload_defaults(&two, None, None),
+        (Some("none".into()), Some(12))
+    );
+    // any explicit choice is kept as it is
+    assert_eq!(
+        strata_cli::cpuset::offload_defaults(&two, Some("ccd"), None),
+        (Some("ccd".into()), None)
+    );
+    assert_eq!(
+        strata_cli::cpuset::offload_defaults(&two, None, Some(5)),
+        (None, Some(5))
+    );
+    // too few cores to hold any back, or no topology: the usual default
+    assert_eq!(
+        strata_cli::cpuset::offload_defaults(&[domain(0, 2)], None, None),
+        (None, None)
+    );
+    assert_eq!(
+        strata_cli::cpuset::offload_defaults(&[], None, None),
+        (None, None)
+    );
+}

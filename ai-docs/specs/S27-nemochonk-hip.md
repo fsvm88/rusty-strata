@@ -74,6 +74,9 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
 - **S27-R014 Phase profile.** `STRATA_PHASE_PROFILE=1` prints, every 64 tokens, the per-token time of each phase (`strata_engine::prof`).
   Off by default; it changes nothing else. Every speed step is measured with it and listed in ADR 0058, kept or rejected.
 
+- **S27-R015 Threads with an offload.** When a device offloads part of the model and neither `--threads` nor `--cpu-set` (nor the
+  config) says otherwise, `serve` and `bench` leave the process unpinned with three quarters of the physical cores as workers.
+
 ## Later steps (no requirements yet)
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and

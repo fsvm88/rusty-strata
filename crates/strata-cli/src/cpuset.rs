@@ -143,6 +143,23 @@ pub fn default_layouts(
     v
 }
 
+/// The `(cpu_set, threads)` to use when a device computes part of the model and the caller chose neither: unpinned, three
+/// quarters of the physical cores (S27-R015). The thread driving the device and the runtime's own helpers then have cores to
+/// run on; pinned to one domain with a worker per core they wait behind the workers. Measured on one two-domain 16-core
+/// machine (ADR 0058); an explicit choice is returned unchanged.
+#[must_use]
+pub fn offload_defaults(
+    domains: &[Domain],
+    spec: Option<&str>,
+    threads: Option<usize>,
+) -> (Option<String>, Option<usize>) {
+    let cores: usize = domains.iter().map(|d| d.cores.len()).sum();
+    if spec.is_none() && threads.is_none() && cores >= 4 {
+        return (Some("none".to_owned()), Some(cores * 3 / 4));
+    }
+    (spec.map(str::to_owned), threads)
+}
+
 /// Pins the calling process (and so the threads it starts later) to `cpus`.
 ///
 /// # Errors

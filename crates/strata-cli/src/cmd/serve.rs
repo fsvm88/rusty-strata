@@ -187,6 +187,20 @@ pub(crate) fn serve(
     let cpu_set = cpu_set
         .map(str::to_owned)
         .or_else(|| cfg.and_then(|c| c.model.cpu_set.clone()));
+    // with a matvec offload the default leaves cores for the thread driving the device (S27-R015)
+    let offloaded = device
+        .or_else(|| cfg.and_then(|c| c.device.kind.as_deref()))
+        .and_then(|d| strata_server::device::DeviceKind::parse(d).ok())
+        .is_some_and(|k| strata_server::offload_device::offloads(k, path));
+    let (cpu_set, threads) = if offloaded {
+        strata_cli::cpuset::offload_defaults(
+            &strata_cli::cpuset::detect(),
+            cpu_set.as_deref(),
+            threads,
+        )
+    } else {
+        (cpu_set, threads)
+    };
     let threads =
         strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
     if let Some(n) = threads {

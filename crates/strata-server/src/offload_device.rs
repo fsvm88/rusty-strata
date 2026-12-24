@@ -20,19 +20,23 @@ pub struct Offload {
     pub factory: OffloadFactory,
 }
 
+/// Would `--device kind` serve the file at `path` as the CPU engine with a matvec offload? An unreadable file is left to the
+/// normal path, which reports it.
+#[must_use]
+pub fn offloads(kind: DeviceKind, path: &std::path::Path) -> bool {
+    matches!(kind, DeviceKind::Hip | DeviceKind::Vulkan)
+        && GgufSet::open(path).is_ok_and(|s| {
+            s.get_str("general.architecture") == Some(strata_engine::nemochonk::ARCH)
+        })
+}
+
 /// `Some` when `req` asks for a device that serves its architecture through the matvec offload; `None` for every other request,
 /// which [`crate::device::choose`] handles as before.
 ///
 /// # Errors
 /// An option the offload path does not have, or a build without that device.
 pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> {
-    if !matches!(req.kind, DeviceKind::Hip | DeviceKind::Vulkan) {
-        return Ok(None);
-    }
-    // an unreadable file is left to the normal path, which reports it
-    let nemochonk = GgufSet::open(req.path)
-        .is_ok_and(|s| s.get_str("general.architecture") == Some(strata_engine::nemochonk::ARCH));
-    if !nemochonk {
+    if !offloads(req.kind, req.path) {
         return Ok(None);
     }
     for (set, key) in [
