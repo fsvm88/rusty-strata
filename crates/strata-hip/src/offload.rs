@@ -14,7 +14,7 @@ use strata_engine::arch::Arch;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::model::{ModelError, SeqState};
-use strata_engine::offload::{Job, MatvecOffload, Registration, register};
+use strata_engine::offload::{BATCH_MAX, Job, MatvecOffload, Registration, register};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::mat::{Mat, exact_kind, model_error};
@@ -49,8 +49,6 @@ struct Scratch {
 
 /// Jobs a grouped product takes at most.
 const GROUP_MAX: usize = 8;
-/// Activations one grouped submission takes (the CPU engine's prompt chunk).
-const BATCH_MAX: usize = 32;
 
 /// The weight matrices of the first layers of a CPU engine, on the device.
 pub struct HipOffload {

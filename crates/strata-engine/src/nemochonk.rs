@@ -318,7 +318,7 @@ fn relu_sq_clamped(v: &mut [f32]) {
 }
 
 /// Tokens of a prompt taken through a block together (S27-R016).
-const CHUNK: usize = 32;
+const CHUNK: usize = crate::offload::BATCH_MAX;
 
 /// Attention heads one side-pool task takes.
 const HEADS_PER_TASK: usize = 4;

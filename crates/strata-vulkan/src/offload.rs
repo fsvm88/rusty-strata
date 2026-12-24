@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use strata_engine::offload::{Job, MatvecOffload};
+use strata_engine::offload::{BATCH_MAX, Job, MatvecOffload};
 use strata_engine::prof::{self, Phase};
 use strata_engine::quant::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
@@ -19,8 +19,6 @@ const BLOCK: usize = 34;
 const PACKED_WORDS: usize = 9;
 /// Rows per workgroup of `matvec_q8_0_exact`.
 const LOCAL: usize = 64;
-/// Activations one grouped submission takes (the CPU engine's prompt chunk).
-const BATCH_MAX: usize = 32;
 /// Matrices one grouped submission takes.
 const GROUP_MAX: usize = 8;
 

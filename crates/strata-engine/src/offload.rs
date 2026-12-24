@@ -27,6 +27,10 @@ pub struct Job<'a> {
     pub out: &'a mut [f32],
 }
 
+/// The most activations one group takes: the CPU engine's prompt chunk (S27-R016) and what the devices size their buffers for.
+/// One constant, because a chunk larger than a device's limit would fall back to one submission per token without a word.
+pub const BATCH_MAX: usize = 32;
+
 /// A device holding some weight matrices.
 pub trait MatvecOffload: Send + Sync {
     /// Computes `out = W * x` for the matrix whose stored bytes are `data` (`rows` rows of `cols` values of `ty`) and returns `true`,
