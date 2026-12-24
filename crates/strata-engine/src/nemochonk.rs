@@ -666,9 +666,7 @@ impl<'a> NemoChonk<'a> {
         let e = self.hp.n_embd;
         let mut sum = vec![0f32; e];
         for (s, &ws) in w.iter().enumerate() {
-            for (o, &v) in sum.iter_mut().zip(&streams[s * e..(s + 1) * e]) {
-                *o += ws * v;
-            }
+            axpy(&mut sum, &streams[s * e..(s + 1) * e], ws);
         }
         let mut out = vec![0f32; e];
         rms_norm_weighted(&sum, norm, self.hp.eps, &mut out);
@@ -681,14 +679,13 @@ impl<'a> NemoChonk<'a> {
         let (e, n) = (self.hp.n_embd, self.hp.n_stream);
         let old = streams.to_vec();
         for o in 0..n {
+            // per element: 0 + mix[0] * old[0] + .. + mix[n-1] * old[n-1] + write * update, taken a stream at a time
             let dst = &mut streams[o * e..(o + 1) * e];
-            for (c, d) in dst.iter_mut().enumerate() {
-                let mut acc = 0f32;
-                for i in 0..n {
-                    acc += hc.mix[o * n + i] * old[i * e + c];
-                }
-                *d = acc + hc.write[o] * update[c];
+            dst.fill(0.0);
+            for i in 0..n {
+                axpy(dst, &old[i * e..(i + 1) * e], hc.mix[o * n + i]);
             }
+            axpy(dst, update, hc.write[o]);
         }
     }
 
