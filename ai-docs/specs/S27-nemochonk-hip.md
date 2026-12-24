@@ -1,7 +1,7 @@
 # S27 - `nemochonk` on the devices (HIP and Vulkan)
 
-Status: **N0 done** (gate passed, numbers in ADR 0058 "N0 result"; S27-R003 checked on the real file: `trace-counts` took the 40 x 512 trace unchanged); N1-N7 are listed in [ADR 0058](../decisions/0058-nemochonk-on-hip.md) D11 and
-have **no requirements written yet**: they are written when each step starts (spec first), not before. Nothing device-side is built.
+Status: **N0 done** (gate passed, numbers in ADR 0058 "N0 result"; S27-R003 checked on the real file: `trace-counts` took the 40 x 512 trace unchanged); the interim stage **I1** (matvec offload) is built (below); N1-N7 are listed in [ADR 0058](../decisions/0058-nemochonk-on-hip.md) D11 and
+have **no requirements written yet**: they are written when each step starts (spec first), not before. Of N1-N7 nothing is built.
 Honesty rule: every figure here is marked measured or estimated; the routing curve is measured on the corpora named, which are small and
 not the user's real traffic.
 
@@ -61,6 +61,11 @@ Bonsai-only scope, on the same request.
 
 - **S27-R012 Reasoning split.** This model writes its reasoning as `[THINK]...[/THINK]` (its chat template). A reply that starts with
   `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text.
+
+**State (2026-12-24):** built. Tests cover R006, R007, R008 and R012. **R009, R010 and R011 have no test**: R009 is checked by hand on the
+real file (both backends serve it, the load log names the device; unload freeing memory and the refusal of an unloadable device are not
+checked); R010 (no failure was ever injected) and R011 are by code reading only. On Vulkan the projections that share an activation go to
+the device in one submission (`matvec_group`); HIP launches them one at a time.
 
 ## Later steps (no requirements yet)
 

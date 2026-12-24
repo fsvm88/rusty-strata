@@ -198,7 +198,9 @@ request. N1-N7 are unchanged.
 
 - 393 dense matrices on the card: 4,265 MiB on HIP, 4,512 MiB on Vulkan (its 36-byte repacked blocks).
 - Text identical to the CPU engine's on the probe prompts, both backends; the synthetic `Q8_0` model is bit-identical at every position.
-- Decode, one prompt, 128 tokens (single runs): CPU 7.0 tok/s, HIP 9.0, Vulkan 11.5 before grouping and about 14.7 after.
+- Decode, one prompt, 128 tokens (single runs, whole-request time): CPU 7.1 tok/s, HIP 11.0, Vulkan 14.7 (grouped; about 11.5 before).
+- Parity beyond the probes: the ten benchmark problems finished on Vulkan have the same completion-token counts as an earlier CPU-engine run
+  (157 to 1,208 tokens). `spiral_labels` stopped normally at 2,758 tokens on Vulkan.
 - **What limits it:** about 100 us per device submission on this queue (measured; polling the fence and pre-recording command buffers did not
   change it). Grouping the products that share an activation halves the submissions; only Vulkan groups (HIP's `matvec_group` is the default,
   one launch at a time). Parallelising the shader across blocks was tried and was slower.
