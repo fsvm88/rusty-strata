@@ -15,6 +15,7 @@
 
 pub mod device;
 pub mod experts;
+pub mod faults;
 pub mod moe_engine;
 pub mod moe_trio;
 pub mod oracle;

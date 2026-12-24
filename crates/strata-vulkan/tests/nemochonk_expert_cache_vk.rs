@@ -156,7 +156,7 @@ fn store_under(set: &GgufSet, reserve: u64, pressure: u64) -> (StoreSize, u64) {
         "the query does not see an allocation: {before} then {after}"
     );
     check_bits(&m, &off, &want, &format!("pressure {pressure}"));
-    // chunks of every length: the offload keeps a command buffer for each, in the card's memory
+    // chunks of every length: a command buffer takes some of the card's memory, so the offload must not keep one for each
     let reg = register(off.clone());
     for n in 1..=BATCH_MAX {
         let tokens: Vec<u32> = TOKENS.into_iter().cycle().take(n).collect();
@@ -187,9 +187,9 @@ fn memory_another_program_took_after_the_load_shrinks_the_store() {
         assert!(alone.bytes() > 768 * MIB - 2 * DRIFT, "{alone:?}");
         assert!(alone.bytes() <= 768 * MIB + DRIFT, "{alone:?}");
         assert!(alone.free.is_some_and(|f| f > reserve), "{alone:?}");
-        // tighter than `DRIFT`: the command buffers of this small model are a few dozen MiB, the real one's hundreds
+        // tighter than `DRIFT`: a command buffer kept for every chunk length took 67 MiB here; an idle desktop moved by 16
         assert!(
-            left + 12 * MIB >= reserve,
+            left + 40 * MIB >= reserve,
             "{} MiB of the reserve used after the store was sized",
             (reserve - left) >> 20
         );

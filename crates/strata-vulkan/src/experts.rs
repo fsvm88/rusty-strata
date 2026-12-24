@@ -5,11 +5,15 @@
 
 use std::collections::HashMap;
 
-use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts};
+use strata_engine::offload::{BATCH_MAX, Counters, ExpertRuns, Experts};
 use strata_engine::quant::quantize_q8_0;
 use strata_engine::residency::{ExpertStore, StoreSize};
 use strata_gguf::{GgmlType, f16_to_f32};
+#[cfg(test)]
+use strata_testkit::faults::Fault;
 
+#[cfg(test)]
+use crate::fault;
 use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
 
 /// The most items (expert and token) of one launch.
@@ -58,8 +62,9 @@ struct Slots {
     shape: Shape,
     store: ExpertStore,
     size: StoreSize,
-    /// The command buffers of launches of up to [`KEPT`] items, by their items; the last one of a larger launch.
+    /// The command buffers of launches of up to [`KEPT`] items, by their number of items.
     recorded: HashMap<usize, Recorder>,
+    /// The command buffer of the last larger launch, recorded for that launch only.
     once: Option<Recorder>,
     /// Newcomers on their way to the card: [`STAGED`] places of one expert's `up` then `down`.
     stage: HostBuffer,
@@ -138,13 +143,24 @@ impl Store {
         self.slots.as_ref().map(|s| s.size)
     }
 
-    /// See [`strata_engine::offload::MatvecOffload::experts`]; the second value is the number of experts resident and of
-    /// items the device computed.
+    /// Counts a failed call and leaves the store fit for the next one: nothing it submitted is still running, and nothing is
+    /// resident, because a slot may hold half an expert, or none of it.
+    fn failure(&mut self, e: &VkError, counters: &Counters) {
+        self.vk.settle();
+        if let Some(s) = &mut self.slots {
+            s.store.clear();
+        }
+        counters.resident(0);
+        counters.failed("a launch of routed experts", e);
+    }
+
+    /// See [`strata_engine::offload::MatvecOffload::experts`]; the caller counts the items.
     pub(crate) fn run(
         &mut self,
         job: &Experts<'_>,
         rest: &mut dyn FnMut(&[bool]),
-    ) -> Option<(ExpertRuns, usize, usize)> {
+        counters: &Counters,
+    ) -> Option<ExpertRuns> {
         let (up, down) = (&job.up, &job.down);
         let (lat, ffe) = (up.cols, up.rows);
         let whole = |s: &strata_engine::offload::Stack<'_>| {
@@ -215,12 +231,12 @@ impl Store {
         let admitted: strata_engine::residency::Admitted = match admitted {
             Ok(a) => a,
             Err::<_, VkError>(e) => {
-                // a slot may hold half an expert, or none of it
-                slots.store.clear();
-                tracing::warn!(target: "strata::device", "an expert upload failed ({e})");
+                self.failure(&e, counters);
                 return None;
             }
         };
+        counters.admitted(admitted.fresh, slots.size.per_expert);
+        counters.resident(slots.store.len());
         let k = admitted.slots.len();
         let pending = if k == 0 {
             Ok(None)
@@ -231,6 +247,8 @@ impl Store {
         let out = pending.and_then(|p| {
             let mut out = vec![0f32; job.ids.len() * lat];
             if let Some(p) = p {
+                #[cfg(test)]
+                fault(Fault::ExpertReadback)?;
                 self.vk.wait(p)?;
                 let y_host = &self
                     .slots
@@ -248,10 +266,9 @@ impl Store {
             Ok(out)
         });
         if let Err(e) = &out {
-            tracing::warn!(target: "strata::device", "the experts failed on the card ({e}); the CPU computes them");
+            self.failure(e, counters);
         }
-        let resident = self.slots.as_ref().map_or(0, |s| s.store.len());
-        Some(((admitted.held, out.ok()), resident, k))
+        Some((admitted.held, out.ok()))
     }
 
     fn allocate(&self, shape: Shape) -> Result<Slots, VkError> {
@@ -281,6 +298,9 @@ impl Store {
         )
         .map_err(VkError)?;
         let n = size.slots;
+        let up = vk.buffer(n * per)?;
+        #[cfg(test)]
+        fault(Fault::ExpertAlloc)?;
         Ok(Slots {
             shape,
             store: ExpertStore::new(usize::try_from(n).map_err(|e| VkError(e.to_string()))?),
@@ -290,7 +310,7 @@ impl Store {
             stage: vk.host_buffer_mapped(stage)?,
             host_in: vk.host_buffer_mapped(host_in)?,
             y_host: vk.host_readback_mapped(out)?,
-            up: vk.buffer(n * per)?,
+            up,
             down: vk.buffer(n * per)?,
             xq: vk.buffer(x)?,
             xd: vk.buffer(d)?,
@@ -337,19 +357,23 @@ impl Store {
         slots.host_in.write(0, &qs)?;
         slots.host_in.write(at(x_bytes)?, &ds)?;
         slots.host_in.write(at(x_bytes + d_bytes)?, &items)?;
-        if k > KEPT {
+        let rec = if k > KEPT {
             // the launch that used it has been waited for
             if let Some(old) = slots.once.take() {
                 self.vk.free_recorder(old);
             }
             let rec = record(&self.vk, &self.mxfp4, &self.act, slots, k)?;
-            return self.vk.start(slots.once.insert(rec));
-        }
-        if !slots.recorded.contains_key(&k) {
-            let rec = record(&self.vk, &self.mxfp4, &self.act, slots, k)?;
-            slots.recorded.insert(k, rec);
-        }
-        self.vk.start(&slots.recorded[&k])
+            &*slots.once.insert(rec)
+        } else {
+            if !slots.recorded.contains_key(&k) {
+                let rec = record(&self.vk, &self.mxfp4, &self.act, slots, k)?;
+                slots.recorded.insert(k, rec);
+            }
+            &slots.recorded[&k]
+        };
+        #[cfg(test)]
+        fault(Fault::ExpertLaunch)?;
+        self.vk.start(rec)
     }
 }
 
@@ -365,19 +389,25 @@ fn copy_staged(
         return Ok(());
     }
     let len = packed as u64;
-    let mut rec = vk.record()?;
-    for (i, &slot) in staged.iter().enumerate() {
-        let from = i as u64 * 2 * len;
-        let to = slot as u64 * len;
-        for (dst, from) in [(up, from), (down, from + len)] {
-            let src = Bind::range(stage.buffer(), from, len);
-            vk.copy_range(&mut rec, src, Bind::range(dst, to, len), len);
+    let rec = vk.recorded(|rec| {
+        for (i, slot) in staged.drain(..).enumerate() {
+            let from = i as u64 * 2 * len;
+            let to = slot as u64 * len;
+            for (dst, from) in [(up, from), (down, from + len)] {
+                let src = Bind::range(stage.buffer(), from, len);
+                vk.copy_range(rec, src, Bind::range(dst, to, len), len);
+            }
         }
+        vk.barrier(rec);
+        Ok(())
+    })?;
+    #[cfg(test)]
+    if let Err(e) = fault(Fault::ExpertUpload) {
+        vk.free_recorder(rec);
+        return Err(e);
     }
-    vk.barrier(&mut rec);
-    let r = vk.finish(&rec).and_then(|()| vk.submit(&rec));
+    let r = vk.submit(&rec);
     vk.free_recorder(rec);
-    staged.clear();
     r
 }
 
@@ -396,78 +426,78 @@ fn record(
         clamp,
     } = s.shape;
     let (x_bytes, d_bytes, i_bytes) = input_bytes(lat);
-    let mut rec = vk.record()?;
-    let host = s.host_in.buffer();
-    vk.copy_range(
-        &mut rec,
-        Bind::range(host, 0, x_bytes),
-        Bind::all(&s.xq),
-        x_bytes,
-    );
-    vk.copy_range(
-        &mut rec,
-        Bind::range(host, x_bytes, d_bytes),
-        Bind::all(&s.xd),
-        d_bytes,
-    );
-    vk.copy_range(
-        &mut rec,
-        Bind::range(host, x_bytes + d_bytes, i_bytes),
-        Bind::all(&s.items),
-        i_bytes,
-    );
-    vk.barrier(&mut rec);
     let groups = |n: usize| count(n.div_ceil(LOCAL));
     let slot_words = |rows: usize, cols: usize| count(rows * cols / 32 * PACKED / 4);
-    let push = words([count(ffe)?, count(lat / 32)?, slot_words(ffe, lat)?, 1]);
-    vk.dispatch(
-        &mut rec,
-        mxfp4,
-        &[
-            Bind::all(&s.up),
+    vk.recorded(|rec| {
+        let host = s.host_in.buffer();
+        vk.copy_range(
+            rec,
+            Bind::range(host, 0, x_bytes),
             Bind::all(&s.xq),
+            x_bytes,
+        );
+        vk.copy_range(
+            rec,
+            Bind::range(host, x_bytes, d_bytes),
             Bind::all(&s.xd),
-            Bind::all(&s.h),
+            d_bytes,
+        );
+        vk.copy_range(
+            rec,
+            Bind::range(host, x_bytes + d_bytes, i_bytes),
             Bind::all(&s.items),
-        ],
-        &push,
-        [groups(ffe)?, count(k)?, 1],
-    )?;
-    vk.barrier(&mut rec);
-    let n_blocks = k * ffe / 32;
-    vk.dispatch(
-        &mut rec,
-        act,
-        &[Bind::all(&s.h), Bind::all(&s.hq), Bind::all(&s.hd)],
-        &words([count(n_blocks)?, inv, clamp]),
-        [groups(n_blocks)?, 1, 1],
-    )?;
-    vk.barrier(&mut rec);
-    let push = words([count(lat)?, count(ffe / 32)?, slot_words(lat, ffe)?, 0]);
-    vk.dispatch(
-        &mut rec,
-        mxfp4,
-        &[
-            Bind::all(&s.down),
-            Bind::all(&s.hq),
-            Bind::all(&s.hd),
-            Bind::all(&s.y),
-            Bind::all(&s.items),
-        ],
-        &push,
-        [groups(lat)?, count(k)?, 1],
-    )?;
-    vk.barrier(&mut rec);
-    let bytes = (k * lat * 4) as u64;
-    vk.copy_range(
-        &mut rec,
-        Bind::range(&s.y, 0, bytes),
-        Bind::range(s.y_host.buffer(), 0, bytes),
-        bytes,
-    );
-    vk.barrier(&mut rec);
-    vk.finish(&rec)?;
-    Ok(rec)
+            i_bytes,
+        );
+        vk.barrier(rec);
+        let push = words([count(ffe)?, count(lat / 32)?, slot_words(ffe, lat)?, 1]);
+        vk.dispatch(
+            rec,
+            mxfp4,
+            &[
+                Bind::all(&s.up),
+                Bind::all(&s.xq),
+                Bind::all(&s.xd),
+                Bind::all(&s.h),
+                Bind::all(&s.items),
+            ],
+            &push,
+            [groups(ffe)?, count(k)?, 1],
+        )?;
+        vk.barrier(rec);
+        let n_blocks = k * ffe / 32;
+        vk.dispatch(
+            rec,
+            act,
+            &[Bind::all(&s.h), Bind::all(&s.hq), Bind::all(&s.hd)],
+            &words([count(n_blocks)?, inv, clamp]),
+            [groups(n_blocks)?, 1, 1],
+        )?;
+        vk.barrier(rec);
+        let push = words([count(lat)?, count(ffe / 32)?, slot_words(lat, ffe)?, 0]);
+        vk.dispatch(
+            rec,
+            mxfp4,
+            &[
+                Bind::all(&s.down),
+                Bind::all(&s.hq),
+                Bind::all(&s.hd),
+                Bind::all(&s.y),
+                Bind::all(&s.items),
+            ],
+            &push,
+            [groups(lat)?, count(k)?, 1],
+        )?;
+        vk.barrier(rec);
+        let bytes = (k * lat * 4) as u64;
+        vk.copy_range(
+            rec,
+            Bind::range(&s.y, 0, bytes),
+            Bind::range(s.y_host.buffer(), 0, bytes),
+            bytes,
+        );
+        vk.barrier(rec);
+        Ok(())
+    })
 }
 
 /// The store's activation on its own, over the bit patterns in `values`, so that a test can compare it with the CPU's.

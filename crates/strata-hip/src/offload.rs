@@ -7,17 +7,21 @@
 //! copy (a row subset) is not held and the CPU computes it. Tensors of a type with no exact kernel (IQ1_S) are not
 //! registered, so those matrices stay on the CPU.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+#[cfg(test)]
+use strata_testkit::faults::Fault;
 
 use strata_engine::arch::Arch;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::model::{ModelError, SeqState};
 use strata_engine::offload::{
-    BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload, Registration, Stack, Stored, register,
+    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, Registration,
+    Stack, Stored, register,
 };
-use strata_engine::residency::{ExpertStore, StoreSize};
+use strata_engine::residency::{Admitted, ExpertStore, StoreSize};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::batch::{RowSel, RowsAct};
@@ -58,6 +62,15 @@ const GROUP_MAX: usize = 8;
 
 /// The most items (expert and token) the store runs together: a full prompt chunk at 16 experts a token.
 const EXPERTS_MAX: usize = BATCH_MAX * 16;
+
+/// An error where a unit test asked for one.
+#[cfg(test)]
+fn fault(kind: Fault) -> Result<(), HipError> {
+    if strata_testkit::faults::hit(kind) {
+        return Err(HipError::Invalid(format!("injected: {kind:?}")));
+    }
+    Ok(())
+}
 
 struct Store {
     budget: u64,
@@ -106,13 +119,16 @@ impl Slots {
         )
         .map_err(HipError::Unsupported)?;
         let n = size.slots as usize;
+        let up_slots = hip.alloc(n * per_up)?;
+        #[cfg(test)]
+        fault(Fault::ExpertAlloc)?;
         Ok(Self {
             shape: (up.ty, down.ty, up.rows, up.cols),
             store: ExpertStore::new(n),
             size,
             per_up,
             per_down,
-            up: hip.alloc(n * per_up)?,
+            up: up_slots,
             down: hip.alloc(n * per_down)?,
             ids: hip.alloc(ids)?,
             x: hip.alloc(x)?,
@@ -125,20 +141,21 @@ impl Slots {
         })
     }
 
-    /// Chooses the residents among `job.ids`, uploading the new ones: their slots, and which were held.
-    fn admit(&mut self, hip: &Hip, job: &Experts<'_>) -> Result<(Vec<i32>, Vec<bool>), HipError> {
+    /// Chooses the residents among `job.ids` and queues the upload of the new ones.
+    fn admit(&mut self, hip: &Hip, job: &Experts<'_>) -> Result<Admitted, HipError> {
         let (per_up, per_down) = (self.per_up, self.per_down);
         let (up, down) = (&self.up, &self.down);
-        let got = self.store.admit(job, |slot, e| {
+        self.store.admit(job, |slot, e| {
             hip.upload_at(
                 up,
                 slot * per_up,
                 &job.up.data[e * per_up..(e + 1) * per_up],
             )?;
+            #[cfg(test)]
+            fault(Fault::ExpertUpload)?;
             let bytes = &job.down.data[e * per_down..(e + 1) * per_down];
             hip.upload_at(down, slot * per_down, bytes)
-        })?;
-        Ok((got.slots.iter().map(|&s| s as i32).collect(), got.held))
+        })
     }
 
     /// Launches `up`, the activation and `down` for the experts in `slots`, whose tokens are `tokens`.
@@ -146,12 +163,15 @@ impl Slots {
         &self,
         hip: &Hip,
         job: &Experts<'_>,
-        slots: &[i32],
+        slots: &[usize],
         tokens: &[usize],
     ) -> Result<(), HipError> {
         let k = slots.len();
         let (up, down) = (job.up, job.down);
-        let bytes: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let bytes: Vec<u8> = slots
+            .iter()
+            .flat_map(|&s| (s as i32).to_le_bytes())
+            .collect();
         hip.upload(&self.ids, &bytes)?;
         // one token: every row reads the same input (strides 0); several: each row its own token's
         let shared = job.x.len() == up.cols;
@@ -186,6 +206,8 @@ impl Slots {
             let act = RowsAct::Q8_0(&self.q8d, &self.q8s);
             hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
         }
+        #[cfg(test)]
+        fault(Fault::ExpertLaunch)?;
         hip.relu_sq_clamped(&self.h, k * up.rows, job.inv, job.clamp)?;
         if down.ty == GgmlType::F32 {
             let sel = RowSel::rows(k, down.cols, 0, down.rows).with_experts(
@@ -221,15 +243,14 @@ pub struct HipOffload {
     scratch: Mutex<Scratch>,
     bytes: u64,
     layers: usize,
-    calls: AtomicU64,
+    counters: Counters,
     groups_run: AtomicU64,
     batches_run: AtomicU64,
     ffns_run: AtomicU64,
     experts: Option<Mutex<Store>>,
-    expert_products: AtomicU64,
-    experts_held: AtomicU64,
-    /// Products the device could not compute and the CPU took over (a lost device, an OOM).
-    failed: AtomicU64,
+    /// A dense call has failed since the store last looked: they share the stream, so the error may be that of an expert's
+    /// queued upload.
+    dense_failed: AtomicBool,
 }
 
 impl HipOffload {
@@ -432,14 +453,12 @@ impl HipOffload {
             scratch: Mutex::new(scratch),
             bytes,
             layers,
-            calls: AtomicU64::new(0),
+            counters: Counters::default(),
             groups_run: AtomicU64::new(0),
             batches_run: AtomicU64::new(0),
             ffns_run: AtomicU64::new(0),
             experts: None,
-            expert_products: AtomicU64::new(0),
-            experts_held: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
+            dense_failed: AtomicBool::new(false),
         })
     }
 
@@ -464,7 +483,7 @@ impl HipOffload {
     /// Products the device has computed.
     #[must_use]
     pub fn calls(&self) -> u64 {
-        self.calls.load(Ordering::Relaxed)
+        self.counters.stats().products
     }
 
     /// Submissions that carried a group of products.
@@ -516,19 +535,19 @@ impl HipOffload {
     /// Routed experts resident on the device.
     #[must_use]
     pub fn experts_held_count(&self) -> usize {
-        self.experts_held.load(Ordering::Relaxed) as usize
+        self.counters.stats().experts_resident as usize
     }
 
     /// Routed experts the device has computed.
     #[must_use]
     pub fn expert_products(&self) -> u64 {
-        self.expert_products.load(Ordering::Relaxed)
+        self.counters.stats().expert_hits
     }
 
-    /// Products the device could not compute (they ran on the CPU instead).
+    /// Device calls that failed (what they were for ran on the CPU instead).
     #[must_use]
     pub fn failed_calls(&self) -> u64 {
-        self.failed.load(Ordering::Relaxed)
+        self.counters.stats().failed_calls
     }
 
     /// The device.
@@ -567,9 +586,11 @@ impl HipOffload {
         Ok(())
     }
 
-    /// `r`, after waiting for what a failed call left queued: the next call writes the same buffers.
+    /// The result `r` of a dense call, after waiting for what a failed one left queued: the next call writes the same buffers.
     fn settled<T>(&self, r: Result<T, HipError>) -> Result<T, HipError> {
         if r.is_err() {
+            // first, so that an expert call running beside this one sees it as early as it can
+            self.dense_failed.store(true, Ordering::Release);
             let _ = self.hip.sync();
         }
         r
@@ -586,10 +607,20 @@ impl HipOffload {
     ) -> Result<(), HipError> {
         let q8 = Some((&s.q8d, &s.q8s));
         if n == 1 {
-            m.0.mat.matvec(&self.hip, Some(m.1), x, q8, y)
+            m.0.mat.matvec(&self.hip, Some(m.1), x, q8, y)?;
         } else {
-            m.0.mat.matvec_rows(&self.hip, None, x, q8, y, n)
+            m.0.mat.matvec_rows(&self.hip, None, x, q8, y, n)?;
         }
+        #[cfg(test)]
+        fault(Fault::Launch)?;
+        Ok(())
+    }
+
+    /// The first `n` output values, after waiting for the stream.
+    fn read(&self, s: &Scratch, n: usize) -> Result<Vec<f32>, HipError> {
+        #[cfg(test)]
+        fault(Fault::Readback)?;
+        self.hip.read_pinned(&s.out, n)
     }
 
     /// The `n` activations in `x` through every matrix, one launch each, straight into host memory: the result is each
@@ -613,7 +644,7 @@ impl HipOffload {
             self.product(s, m, &s.x, &y, n)?;
             at += m.0.rows * n;
         }
-        self.hip.read_pinned(&s.out, at)
+        self.read(s, at)
     }
 
     /// The `up` product of the `n` activations in `x`, the activation on the device, and the `down` product into host memory.
@@ -643,20 +674,37 @@ impl HipOffload {
         }
         let y = s.out.host_part(0, total)?;
         self.product(s, &down, &s.hidden, &y, n)?;
-        self.hip.read_pinned(&s.out, total)
+        self.read(s, total)
     }
 }
 
 impl HipOffload {
-    fn run_experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
-        // never wait: the caller holds this across CPU work that shares the rayon pool with other requests
-        let mut store = self.experts.as_ref()?.try_lock().ok()?;
+    /// Leaves the store fit for the next call after an error on the stream: nothing queued is still running, and nothing is
+    /// resident, because the uploads are only queued and one that failed may show at any later step.
+    fn empty_store(&self, store: &mut ExpertStore) {
+        let _ = self.hip.sync();
+        store.clear();
+        self.counters.resident(0);
+    }
+
+    /// [`Self::empty_store`] for a failed call of the store itself, which is counted.
+    fn expert_failure(&self, store: &mut ExpertStore, e: &HipError) {
+        self.empty_store(store);
+        self.counters.failed("a launch of routed experts", e);
+    }
+
+    fn run_experts(
+        &self,
+        store: &mut Store,
+        job: &Experts<'_>,
+        rest: &mut dyn FnMut(&[bool]),
+    ) -> Option<ExpertRuns> {
         let Store {
             budget,
             reserve,
             slots,
             failed,
-        } = &mut *store;
+        } = store;
         // a quantised product reads its activation in blocks of 32 values
         let fits = |s: &Stack<'_>| {
             s.n > 0
@@ -700,12 +748,20 @@ impl HipOffload {
         if s.shape != (up.ty, down.ty, up.rows, up.cols) {
             return None;
         }
-        let Ok((ids, held)) = s.admit(&self.hip, job) else {
-            self.failed.fetch_add(1, Ordering::Relaxed);
-            return None;
+        if self.dense_failed.swap(false, Ordering::Acquire) {
+            self.empty_store(&mut s.store);
+        }
+        let (ids, held) = match s.admit(&self.hip, job) {
+            Ok(a) => {
+                self.counters.admitted(a.fresh, s.size.per_expert);
+                (a.slots, a.held)
+            }
+            Err(e) => {
+                self.expert_failure(&mut s.store, &e);
+                return None;
+            }
         };
-        self.experts_held
-            .store(s.store.len() as u64, Ordering::Relaxed);
+        self.counters.resident(s.store.len());
         let tokens: Vec<usize> = job
             .token
             .iter()
@@ -726,6 +782,8 @@ impl HipOffload {
         let out = launched.and_then(|()| {
             let mut out = vec![0f32; job.ids.len() * down.rows];
             if n > 0 {
+                #[cfg(test)]
+                fault(Fault::ExpertReadback)?;
                 let rows = self.hip.wait_download(&s.pinned, n, &s.done)?;
                 let into = out.chunks_mut(down.rows).zip(&held).filter(|(_, h)| **h);
                 for ((o, _), r) in into.zip(rows.chunks(down.rows)) {
@@ -734,22 +792,36 @@ impl HipOffload {
             }
             Ok(out)
         });
-        match &out {
-            Ok(_) => {
-                self.expert_products
-                    .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        let dense_failed = self.dense_failed.swap(false, Ordering::Acquire);
+        let out = match out {
+            Ok(_) if dense_failed => {
+                // counted as the dense call it was
+                self.empty_store(&mut s.store);
+                None
             }
-            Err(_) => {
-                self.failed.fetch_add(1, Ordering::Relaxed);
+            Ok(out) => Some(out),
+            Err(e) => {
+                self.expert_failure(&mut s.store, &e);
+                None
             }
-        }
-        Some((held, out.ok()))
+        };
+        Some((held, out))
     }
 }
 
 impl MatvecOffload for HipOffload {
+    fn stats(&self) -> OffloadStats {
+        self.counters.stats()
+    }
+
     fn experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
-        self.run_experts(job, rest)
+        // never wait: the caller holds this across CPU work that shares the rayon pool with other requests
+        let store = self.experts.as_ref()?.try_lock();
+        let runs = store
+            .ok()
+            .and_then(|mut store| self.run_experts(&mut store, job, rest));
+        self.counters.experts(job.ids.len(), runs.as_ref());
+        runs
     }
 
     fn ffn(
@@ -788,15 +860,12 @@ impl MatvecOffload for HipOffload {
         match done {
             Ok(y) => {
                 out.copy_from_slice(&y);
-                self.calls.fetch_add(2, Ordering::Relaxed);
+                self.counters.products(2);
                 self.ffns_run.fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(e) => {
-                if self.failed.fetch_add(2, Ordering::Relaxed) == 0 {
-                    tracing::warn!(target: "strata::device",
-                        "a device FFN failed ({e}); the CPU engine computes it instead");
-                }
+                self.counters.failed("an FFN", &e);
                 false
             }
         }
@@ -837,7 +906,7 @@ impl MatvecOffload for HipOffload {
                     j.out.copy_from_slice(&y[at..at + len]);
                     at += len;
                 }
-                self.calls.fetch_add(count, Ordering::Relaxed);
+                self.counters.products(count);
                 self.groups_run.fetch_add(1, Ordering::Relaxed);
                 if n > 1 {
                     self.batches_run.fetch_add(1, Ordering::Relaxed);
@@ -845,10 +914,7 @@ impl MatvecOffload for HipOffload {
                 true
             }
             Err(e) => {
-                if self.failed.fetch_add(count, Ordering::Relaxed) == 0 {
-                    tracing::warn!(target: "strata::device",
-                        "a device matvec group failed ({e}); the CPU engine computes those products instead");
-                }
+                self.counters.failed("a group of products", &e);
                 false
             }
         }
@@ -873,16 +939,13 @@ impl MatvecOffload for HipOffload {
         match done {
             Ok(y) => {
                 out.copy_from_slice(&y);
-                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.counters.products(1);
                 true
             }
             // a device failure leaves the CPU to compute the product (same bits), but the caller must be able to see
             // that the device path stopped: a silent fallback turns a device run into a slow CPU run
             Err(e) => {
-                if self.failed.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(target: "strata::device",
-                        "a device matvec failed ({e}); the CPU engine computes that product from now on");
-                }
+                self.counters.failed("a product", &e);
                 false
             }
         }

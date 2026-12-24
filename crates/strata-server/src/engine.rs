@@ -417,6 +417,11 @@ pub trait Engine: Send + Sync + 'static {
     fn load_info(&self) -> Option<LoadInfo> {
         None
     }
+    /// The counters of the matvec offload the loaded model runs with (S27-R009, S27-R010); `None` without one. Never waits
+    /// for a load or a generation.
+    fn offload_stats(&self) -> Option<strata_engine::offload::OffloadStats> {
+        None
+    }
     /// Whether the weights are in memory.
     fn is_loaded(&self) -> bool {
         true

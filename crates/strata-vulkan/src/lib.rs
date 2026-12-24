@@ -13,6 +13,8 @@ pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
 mod experts;
 pub use experts::{act_q8_on_device, relu_sq_on_device};
 pub mod offload;
+#[cfg(test)]
+mod offload_fault_tests;
 pub use offload::VkOffload;
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
@@ -34,6 +36,15 @@ impl std::fmt::Display for VkError {
 }
 
 impl std::error::Error for VkError {}
+
+/// An error where a unit test asked for one.
+#[cfg(test)]
+pub(crate) fn fault(kind: strata_testkit::faults::Fault) -> Result<(), VkError> {
+    if strata_testkit::faults::hit(kind) {
+        return Err(VkError(format!("injected: {kind:?}")));
+    }
+    Ok(())
+}
 
 fn vk_err(what: &str, e: vk::Result) -> VkError {
     VkError(format!("{what}: {e:?}"))
@@ -1089,15 +1100,35 @@ impl Vulkan {
         // SAFETY: a live device and pool.
         let cb = unsafe { self.device.allocate_command_buffers(&cbai) }
             .map_err(|e| vk_err("allocate_command_buffers", e))?[0];
-        let bi = vk::CommandBufferBeginInfo::default();
-        // SAFETY: a fresh command buffer in the initial state.
-        unsafe { self.device.begin_command_buffer(cb, &bi) }
-            .map_err(|e| vk_err("begin_command_buffer", e))?;
-        Ok(Recorder {
+        #[cfg(test)]
+        strata_testkit::faults::recorder(1);
+        let rec = Recorder {
             cb,
             dispatches: 0,
             prof: None,
-        })
+        };
+        let bi = vk::CommandBufferBeginInfo::default();
+        // SAFETY: a fresh command buffer in the initial state.
+        if let Err(e) = unsafe { self.device.begin_command_buffer(cb, &bi) } {
+            self.free_recorder(rec);
+            return Err(vk_err("begin_command_buffer", e));
+        }
+        Ok(rec)
+    }
+
+    /// A finished command buffer of what `fill` records; a failure frees it.
+    pub(crate) fn recorded(
+        &self,
+        fill: impl FnOnce(&mut Recorder) -> Result<(), VkError>,
+    ) -> Result<Recorder, VkError> {
+        let mut rec = self.record()?;
+        match fill(&mut rec).and_then(|()| self.finish(&rec)) {
+            Ok(()) => Ok(rec),
+            Err(e) => {
+                self.free_recorder(rec);
+                Err(e)
+            }
+        }
     }
 
     /// As [`Vulkan::record`], with a timestamp before and after each of up to `max_dispatches` dispatches; read them with
@@ -1289,21 +1320,8 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when ending, submitting or waiting fails.
     pub fn submit(&self, rec: &Recorder) -> Result<(), VkError> {
-        let cbs = [rec.cb];
-        let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
-        // SAFETY: the command buffer is complete (ended by `finish`) and the queue belongs to this device; the wait below ends the use.
-        unsafe {
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| vk_err("create_fence", e))?;
-            let r = self
-                .device
-                .queue_submit(self.queue, &submit, fence)
-                .and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX));
-            self.device.destroy_fence(fence, None);
-            r.map_err(|e| vk_err("submit", e))
-        }
+        let pending = self.start(rec)?;
+        self.wait(pending)
     }
 
     /// Submits a finished command buffer without waiting. The caller must [`Vulkan::wait`] for it before touching what it
@@ -1336,9 +1354,19 @@ impl Vulkan {
         // SAFETY: the fence was created by `start` on this device and is waited for exactly once (`Pending` is consumed).
         unsafe {
             let r = self.device.wait_for_fences(&[pending.0], true, u64::MAX);
+            if r.is_err() {
+                self.settle();
+            }
             self.device.destroy_fence(pending.0, None);
             r.map_err(|e| vk_err("wait_for_fences", e))
         }
+    }
+
+    /// Waits until nothing submitted is running, after a wait that failed: the caller goes on to use, or to free, what the
+    /// submission used. A lost device runs nothing more, so its error is not one here.
+    pub(crate) fn settle(&self) {
+        // SAFETY: a live device whose one queue is used by the calling thread only (as for `submit`).
+        let _ = unsafe { self.device.device_wait_idle() };
     }
 
     /// A new, unset signal.
@@ -1391,6 +1419,8 @@ impl Vulkan {
         }
         // SAFETY: no submission that sets the event is pending (waited for above).
         unsafe { self.device.reset_event(signal.event) }.map_err(|e| vk_err("reset_event", e))?;
+        #[cfg(test)]
+        fault(strata_testkit::faults::Fault::Launch)?;
         let pending = self.start(rec)?;
         let from = std::time::Instant::now();
         let is_set = || {
@@ -1413,6 +1443,8 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when ending fails.
     pub fn finish(&self, rec: &Recorder) -> Result<(), VkError> {
+        #[cfg(test)]
+        fault(strata_testkit::faults::Fault::Record)?;
         // SAFETY: the command buffer is in the recording state.
         unsafe { self.device.end_command_buffer(rec.cb) }
             .map_err(|e| vk_err("end_command_buffer", e))
@@ -1420,6 +1452,8 @@ impl Vulkan {
 
     /// Frees a recorder's command buffer.
     pub fn free_recorder(&self, rec: Recorder) {
+        #[cfg(test)]
+        strata_testkit::faults::recorder(-1);
         // SAFETY: no submission of it is pending (every submit waits).
         unsafe { self.device.free_command_buffers(self.pool, &[rec.cb]) };
         if let Some((qp, _)) = rec.prof {

@@ -62,18 +62,43 @@ Bonsai-only scope, on the same request.
 - **S27-R008 Vulkan.** `VkOffload` with the same set and the same bit-exactness requirement as R007: the shader keeps the CPU's order
   (eight lane accumulators per row, one fused multiply-add per block, the fixed horizontal sum).
 - **S27-R009 Selection.** `--device hip|vulkan` on a `nemochonk` file serves the CPU engine with the offload attached: slots, prompt
-  cache and lifecycle are the CPU path's; unloading frees the device memory; the load log and `/health` metrics name the device and say
-  "matvec offload". A device that cannot load refuses the request; it does not silently serve on the CPU.
-- **S27-R010 Visibility.** A device product that fails is computed by the CPU (same bits), counted and logged once.
+  cache and lifecycle are the CPU path's; unloading frees the device memory. A device that cannot load refuses the request; it does not
+  silently serve on the CPU. The load log names the device, "matvec offload", the matrices and the bound of the expert store.
+  `/health` has `device` (`cpu`, `hip`, ...; null while unloaded) and `offload` (`"matvec"`; null while unloaded and without one), and
+  `strata:model_info` ends with `mode="matvec"` when there is an offload. `deepseek4`/`deepseek41` on HIP (S24) run a matvec offload
+  inside the device engine and do not report it as one.
+- **S27-R010 Visibility and failures.** The same policy on both backends:
+  - A device call that fails (upload, recording, launch, read-back; dense or expert) is computed by the CPU with the same bits and
+    counted once, whatever it carried. The first one since the load is logged, the later ones are only counted.
+  - After a failed call the device is waited for before a buffer is used again. A failed expert call also empties the store: on HIP the
+    uploads are only queued, so a copy that failed can show at any later step, and no slot is trusted after an error. The next calls
+    fill it again, so a card on which every launch fails also uploads on every call (its cost is not measured).
+  - On HIP the dense products share the stream with the experts, so the error of an expert's upload may be reported to a dense call. A
+    dense failure therefore empties the store too: before the next expert call, or at the end of the one it ran beside, whose values
+    are then dropped (misses, not a second failed call). A dense failure that shows after that check is caught only at the next expert
+    call. Whether ROCm reports a failed copy this way is not known; this is the safe reading. Vulkan's store has its own device and
+    waits for its uploads, so a dense failure leaves it alone.
+  - A store that cannot be allocated is one warning and no failed call; it stays off until the model is loaded again.
+  - `MatvecOffload::stats` reads relaxed counters and never waits for a running call. `/metrics` has them as
+    `strata:offload_*` (S23-R017), read at the scrape, from zero again after a reload.
 - **S27-R011 `auto`** keeps the CPU engine for `nemochonk` until a measurement supports another choice.
 
 - **S27-R012 Reasoning split.** This model writes its reasoning as `[THINK]...[/THINK]` (its chat template). A reply that starts with
   `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text.
 
-**State (2026-12-24):** built. Tests cover R006, R007, R008 and R012. **R009, R010 and R011 have no test**: R009 is checked by hand on the
-real file (both backends serve it, the load log names the device; unload freeing memory and the refusal of an unloadable device are not
-checked); R010 (no failure was ever injected) and R011 are by code reading only. On Vulkan the projections that share an activation go to
-the device in one submission (`matvec_group`); HIP launches them one at a time.
+**State (2026-12-24):** built. Tests cover R006 to R010 and R012, on synthetic models. **R011 has no test** (by code reading only).
+- R009: `strata-server/tests/offload_reporting.rs`, with a mock offload: `/health`, `/metrics`, unloading drops the offload, a factory
+  that fails refuses the request. That dropping a real offload gives the card's memory back was not checked through the server. Both
+  backends were served by hand on the real file on 2026-12-24, before `/health` and `/metrics` had the new fields.
+- R010: failures are injected in the backends' unit tests (`offload_fault_tests.rs` in `strata-hip` and `strata-vulkan`; the cases and
+  the places are in `strata-testkit/src/faults.rs`, and the hooks exist only under `cfg(test)`): allocation, upload, launch and
+  read-back of the experts, launch and read-back of the dense products (also before and during an expert call), and on Vulkan the
+  recording of a command buffer. Logits are
+  bit-identical during and after them. `strata-engine/tests/nemochonk_offload_faults.rs` does the same to the engine with a mock.
+  Checked by reading only: that Vulkan waits for the queue after a failed read-back. Never seen: a real failure (a lost device, an
+  allocation that fails for lack of memory), on either backend or on the real file.
+
+On Vulkan the projections that share an activation go to the device in one submission (`matvec_group`); HIP launches them one at a time.
 
 ## I1 performance (user goal 2026-12-24: improve the HIP and Vulkan paths)
 
@@ -107,7 +132,7 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
   the load and the first token on the synthetic model. On the real file at 6,000 MiB (2026-12-24, one run, reserve 1,024): 1,878
   experts, 5,999 MiB of which 13 scratch, 9,254 MiB free before, at most 13,051 of the card's 16,304 MiB in use (sampled every
   0.25 s). With a reserve of 5,000 MiB, which is then the limit (one run): 1,330 experts, 4,252 MiB, 5,000 MiB left at the peak of
-  the bench and 4,998 after 40 prompts of growing length. The failed allocation is checked by reading only. Replacement is least-recently-used with a frequency gate
+  the bench and 4,998 after 40 prompts of growing length. The failed allocation is tested by injection (R010). Replacement is least-recently-used with a frequency gate
   (`strata-engine/src/residency.rs`): once full, a newcomer takes the oldest slot only when it has been chosen clearly more often;
   an expert is never evicted by the launch that uses it. Held experts run on the device, for a decode token and for a prompt chunk
   (one launch of up to 512 expert-token pairs), while the others run on the CPU pool; outputs are combined in the CPU engine's slot

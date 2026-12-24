@@ -1,0 +1,181 @@
+//! S27-R010 on Vulkan: injected failures of the matvec offload. The cases are in [`strata_testkit::faults`], which says where
+//! each [`Fault`] has to be raised.
+use std::sync::Arc;
+
+use strata_engine::nemochonk::{self, NemoChonk};
+use strata_engine::offload::register;
+use strata_gguf::GgufSet;
+use strata_testkit::faults::{self, ALL, Fault, Subject};
+use strata_testkit::moe_engine::with_bytes;
+use strata_testkit::tiny_nemochonk_mxfp4;
+
+use crate::{VkOffload, Vulkan, device_bytes, shader};
+
+fn offload(set: &GgufSet, budget: u64) -> Arc<VkOffload> {
+    let dense: Vec<_> = nemochonk::dense_tensors(set)
+        .into_iter()
+        .map(|d| (d.name, d.rows, d.cols))
+        .collect();
+    let off = VkOffload::load(set, &dense, 1 << 30)
+        .unwrap()
+        .with_expert_store(budget, 0)
+        .unwrap();
+    Arc::new(off)
+}
+
+fn subject(set: &GgufSet, budget: u64) -> Subject {
+    let off = offload(set, budget);
+    Subject {
+        off: off.clone(),
+        per_expert: Box::new(move || off.expert_store_size().map(|s| s.per_expert)),
+    }
+}
+
+/// A budget for five experts: some are replaced while the model runs.
+fn five(set: &GgufSet) -> u64 {
+    let _one = faults::lock();
+    let m = NemoChonk::load(set).unwrap();
+    let off = offload(set, ALL);
+    let reg = register(off.clone());
+    m.forward(&mut m.new_state(), 5).unwrap();
+    drop(reg);
+    let all = off.expert_store_size().unwrap();
+    all.scratch + 5 * all.per_expert
+}
+
+fn no_device() -> bool {
+    let none = Vulkan::new().is_err() || shader("expert_mxfp4").is_none();
+    if none {
+        eprintln!("SKIP: no Vulkan device or no shaders");
+    }
+    none
+}
+
+fn survives(kind: Fault) {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let budgets = [ALL, five(set)];
+        faults::model_survives(set, &|b| subject(set, b), &budgets, kind);
+    });
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_allocation_of_the_store_leaves_the_logits() {
+    survives(Fault::ExpertAlloc);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_expert_upload_leaves_the_logits() {
+    survives(Fault::ExpertUpload);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_expert_launch_leaves_the_logits() {
+    survives(Fault::ExpertLaunch);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_expert_read_back_leaves_the_logits() {
+    survives(Fault::ExpertReadback);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_dense_launch_leaves_the_logits() {
+    survives(Fault::Launch);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_dense_read_back_leaves_the_logits() {
+    survives(Fault::Readback);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_recording_leaves_the_logits() {
+    survives(Fault::Record);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_store_call_leaves_nothing_behind() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        // whether the queue was waited for cannot be seen from here
+        faults::store_calls_survive(set, &|b| subject(set, b), &|| true);
+    });
+}
+
+// covers S27-R010: the store has its own device and queue, so a dense failure says nothing about it
+#[test]
+fn a_dense_failure_leaves_the_experts_alone() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_dense_failure_beside_the_store(set, &|b| subject(set, b), false);
+    });
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_allocation_turns_the_store_off_and_gives_the_memory_back() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_failed_allocation_turns_the_store_off(set, &|b| subject(set, b), &|| {
+            device_bytes().0
+        });
+    });
+}
+
+// covers S27-R010: `Vulkan::record` and `Vulkan::free_recorder` report to `faults::recorder`
+#[test]
+fn a_failed_recording_frees_its_command_buffer() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let _one = faults::lock();
+        let m = NemoChonk::load(set).unwrap();
+        let before = faults::recorders();
+        let off = offload(set, ALL);
+        assert!(faults::recorders() > before, "command buffers not counted");
+        let reg = register(off);
+        let tokens: Vec<u32> = (0..32).map(|i| (i * 7 + 3) % 90).collect();
+        let run = || {
+            let mut st = m.new_state();
+            m.forward_batch(&mut st, &tokens).unwrap();
+            m.forward(&mut st, 9).unwrap();
+        };
+        // the ones that are kept
+        (0..3).for_each(|_| run());
+        let kept = faults::recorders();
+        run();
+        assert_eq!(faults::recorders(), kept, "still growing without a failure");
+        let mut failed = 0;
+        for skip in 0..12 {
+            faults::arm(Fault::Record, skip, 1);
+            run();
+            failed += faults::disarm();
+        }
+        assert!(failed >= 8, "{failed} recordings failed");
+        run();
+        drop(reg);
+        let now = faults::recorders();
+        assert!(
+            now <= kept + 1,
+            "{kept} command buffers, then {now} after {failed} failures"
+        );
+    });
+}

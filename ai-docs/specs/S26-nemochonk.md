@@ -38,7 +38,10 @@ oracle (the repo's clean-room habit for new arches).
 - **S26-R008 Tokenizer.** `tokenizer.ggml.pre = tekken-num3` (`strata-tok`, registry entry, case-category tables from
   `tools/gen_unicode_case_tables.py`, Unicode 16.0.0): Tekken words, digits in right-aligned groups of three, `ignore_merges`,
   `clean_spaces` off, BOS added. The registry notes that llama.cpp's own `Lm` set is a copy of `Lo`; this build uses the real `Lm`.
-- **S26-R009 Slots.** `KIND_NEMOCHONK = 15` in the slot file (`encode_nemochonk` / `into_nemochonk`). **No round-trip test yet.**
+- **S26-R009 Slots.** `KIND_NEMOCHONK = 15` in the slot file (`encode_nemochonk` / `into_nemochonk`). A saved and restored
+  session continues with the bits of one never saved (`strata-engine/tests/nemochonk_slots.rs`: five KV formats, eight cuts around the
+  32-token chunk, recurrent state and raw indexer keys), and through the server's slots (`strata-server/tests/offload_reporting.rs`).
+  Synthetic models only.
 
 ## Evidence
 
@@ -68,7 +71,7 @@ prompts, one seed, one eps. The weights are Q4_K_XL's MXFP4/Q8_0/F32 only; activ
   cache, not tuned (`strata tune` not run).
 - Memory: a 24-token `generate` peaked at 13.2 GB resident (mapped pages touched, not a steady state); the working set over a long
   chat, and coexistence with `strata.service` (Qwen4-35B-A3B on the same RAM), are unmeasured.
-- Not built: MTP head, vision, Flash, any device path, context past what was run, slot round-trip test, `--kv` formats other than
-  F32 on this arch (not exercised), Q2_K_XL (its IQ2/IQ3 kernels exist in the repo; not run on this file).
+- Not built: MTP head, vision, Flash, any device path, context past what was run, `--kv` formats other than F32 on the real file (only
+  their slot round trip is tested, on synthetic models), Q2_K_XL (its IQ2/IQ3 kernels exist in the repo; not run on this file).
 - ADR open question 1 (vLLM clamp in dense and shared FFNs), 2 (`dsa.sharing`), 4 (top-k tie order on the real file) remain open;
   llama.cpp, the oracle used, clamps everywhere and uses the indexer on all eight attention blocks.

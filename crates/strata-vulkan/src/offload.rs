@@ -6,13 +6,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use strata_engine::offload::{BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload, Stored};
+use strata_engine::offload::{
+    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, Stored,
+};
 use strata_engine::prof::{self, Phase};
 use strata_engine::quant::quantize_q8_0;
 use strata_engine::residency::StoreSize;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
 use crate::experts::Store;
+#[cfg(test)]
+use crate::fault;
+#[cfg(test)]
+use strata_testkit::faults::Fault;
+
 use crate::{
     Bind, Buffer, HostBuffer, Pending, Pipeline, Recorder, Signal, VkError, Vulkan, shader,
 };
@@ -87,13 +94,10 @@ pub struct VkOffload {
     name: String,
     matrices: usize,
     bytes: u64,
-    calls: AtomicU64,
-    failed: AtomicU64,
+    counters: Counters,
     groups_run: AtomicU64,
     batches_run: AtomicU64,
     experts: Option<Mutex<Store>>,
-    expert_products: AtomicU64,
-    experts_held: AtomicU64,
     ffns_run: AtomicU64,
 }
 
@@ -216,13 +220,10 @@ impl VkOffload {
             name,
             matrices,
             bytes: need,
-            calls: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
+            counters: Counters::default(),
             groups_run: AtomicU64::new(0),
             batches_run: AtomicU64::new(0),
             experts: None,
-            expert_products: AtomicU64::new(0),
-            experts_held: AtomicU64::new(0),
             ffns_run: AtomicU64::new(0),
         })
     }
@@ -252,13 +253,13 @@ impl VkOffload {
     /// Routed experts resident on the device.
     #[must_use]
     pub fn experts_held_count(&self) -> usize {
-        usize::try_from(self.experts_held.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+        usize::try_from(self.counters.stats().experts_resident).unwrap_or(usize::MAX)
     }
 
     /// Routed experts the device has computed.
     #[must_use]
     pub fn expert_products(&self) -> u64 {
-        self.expert_products.load(Ordering::Relaxed)
+        self.counters.stats().expert_hits
     }
 
     /// The device's name.
@@ -282,7 +283,7 @@ impl VkOffload {
     /// Products the device has computed.
     #[must_use]
     pub fn calls(&self) -> u64 {
-        self.calls.load(Ordering::Relaxed)
+        self.counters.stats().products
     }
 
     /// FFNs that ran as one submission.
@@ -303,10 +304,10 @@ impl VkOffload {
         self.batches_run.load(Ordering::Relaxed)
     }
 
-    /// Products the device could not compute (the CPU ran them).
+    /// Device calls that failed (the CPU ran what they were for).
     #[must_use]
     pub fn failed_calls(&self) -> u64 {
-        self.failed.load(Ordering::Relaxed)
+        self.counters.stats().failed_calls
     }
 }
 
@@ -317,29 +318,29 @@ impl Device {
         let vk = &self.vk;
         let (offsets, _) = self.offsets(group, n);
         let count = u32::try_from(n).map_err(|e| VkError(e.to_string()))?;
-        let mut rec = vk.record()?;
-        for (&i, &at) in group.iter().zip(&offsets) {
-            let h = &self.held[i];
-            let mut push = [0u8; 8];
-            push[..4].copy_from_slice(&u32::try_from(h.rows).unwrap_or(0).to_le_bytes());
-            push[4..].copy_from_slice(&u32::try_from(h.cols / 32).unwrap_or(0).to_le_bytes());
-            let groups = u32::try_from(h.rows.div_ceil(LOCAL)).unwrap_or(0);
-            vk.dispatch(
-                &mut rec,
-                &self.pipeline,
-                &[
-                    Bind::all(&h.weights),
-                    Bind::all(self.x_dev.buffer()),
-                    Bind::all(self.d_dev.buffer()),
-                    Bind::range(self.y_host.buffer(), at, (n * h.rows * 4) as u64),
-                ],
-                &push,
-                [groups, count, 1],
-            )?;
-        }
-        vk.signal(&mut rec, &self.done);
-        vk.finish(&rec)?;
-        Ok(rec)
+        vk.recorded(|rec| {
+            for (&i, &at) in group.iter().zip(&offsets) {
+                let h = &self.held[i];
+                let mut push = [0u8; 8];
+                push[..4].copy_from_slice(&u32::try_from(h.rows).unwrap_or(0).to_le_bytes());
+                push[4..].copy_from_slice(&u32::try_from(h.cols / 32).unwrap_or(0).to_le_bytes());
+                let groups = u32::try_from(h.rows.div_ceil(LOCAL)).unwrap_or(0);
+                vk.dispatch(
+                    rec,
+                    &self.pipeline,
+                    &[
+                        Bind::all(&h.weights),
+                        Bind::all(self.x_dev.buffer()),
+                        Bind::all(self.d_dev.buffer()),
+                        Bind::range(self.y_host.buffer(), at, (n * h.rows * 4) as u64),
+                    ],
+                    &push,
+                    [groups, count, 1],
+                )?;
+            }
+            vk.signal(rec, &self.done);
+            Ok(())
+        })
     }
 
     /// The command buffer of `down * f(up * x)` over `n` activations: `up` into the output buffer, the activation and
@@ -355,7 +356,6 @@ impl Device {
         let count = |v: usize| u32::try_from(v).map_err(|e| VkError(e.to_string()));
         let h_bytes = (n * u.rows * 4) as u64;
         let y_bytes = (n * d.rows * 4) as u64;
-        let mut rec = vk.record()?;
         let product = |rec: &mut Recorder, h: &Held, y: &Buffer, bytes: u64| {
             let mut push = [0u8; 8];
             push[..4].copy_from_slice(&count(h.rows)?.to_le_bytes());
@@ -373,29 +373,30 @@ impl Device {
                 [count(h.rows.div_ceil(LOCAL))?, count(n)?, 1],
             )
         };
-        product(&mut rec, u, &self.y_dev, h_bytes)?;
-        vk.barrier(&mut rec);
         let blocks = n * u.rows / 32;
         let mut push = [0u8; 12];
         push[..4].copy_from_slice(&count(blocks)?.to_le_bytes());
         push[4..8].copy_from_slice(&inv.to_le_bytes());
         push[8..].copy_from_slice(&clamp.to_le_bytes());
-        vk.dispatch(
-            &mut rec,
-            act,
-            &[
-                Bind::range(&self.y_dev, 0, h_bytes),
-                Bind::all(self.x_dev.buffer()),
-                Bind::all(self.d_dev.buffer()),
-            ],
-            &push,
-            [count(blocks.div_ceil(LOCAL))?, 1, 1],
-        )?;
-        vk.barrier(&mut rec);
-        product(&mut rec, d, self.y_host.buffer(), y_bytes)?;
-        vk.signal(&mut rec, &self.done);
-        vk.finish(&rec)?;
-        Ok(rec)
+        vk.recorded(|rec| {
+            product(rec, u, &self.y_dev, h_bytes)?;
+            vk.barrier(rec);
+            vk.dispatch(
+                rec,
+                act,
+                &[
+                    Bind::range(&self.y_dev, 0, h_bytes),
+                    Bind::all(self.x_dev.buffer()),
+                    Bind::all(self.d_dev.buffer()),
+                ],
+                &push,
+                [count(blocks.div_ceil(LOCAL))?, 1, 1],
+            )?;
+            vk.barrier(rec);
+            product(rec, d, self.y_host.buffer(), y_bytes)?;
+            vk.signal(rec, &self.done);
+            Ok(())
+        })
     }
 
     /// Submits a command buffer that is not kept.
@@ -450,6 +451,8 @@ impl Device {
             self.vk
                 .submit_signalled(&self.ffns[&key], &self.done, &mut self.last)?;
         }
+        #[cfg(test)]
+        fault(Fault::Readback)?;
         self.read_output(0, out)
     }
 
@@ -506,12 +509,15 @@ impl Device {
 
     fn run(&mut self, i: usize, x: &[f32], out: &mut [f32]) -> Result<(), VkError> {
         self.set_input(x)?;
-        let rec = match self.held[i].rec.take() {
-            Some(rec) => rec,
-            None => self.record(&[i], 1)?,
-        };
-        let rec = self.held[i].rec.insert(rec);
-        self.vk.submit_signalled(rec, &self.done, &mut self.last)?;
+        if let Some(rec) = &self.held[i].rec {
+            self.vk.submit_signalled(rec, &self.done, &mut self.last)?;
+        } else {
+            // a group or an FFN took this one's place and has failed; its command buffer stays the one that is kept
+            let rec = self.record(&[i], 1)?;
+            self.submit_once(rec)?;
+        }
+        #[cfg(test)]
+        fault(Fault::Readback)?;
         self.read_output(0, out)
     }
 
@@ -537,6 +543,8 @@ impl Device {
             self.vk
                 .submit_signalled(&self.groups[&group], &self.done, &mut self.last)?;
         }
+        #[cfg(test)]
+        fault(Fault::Readback)?;
         for (&at, job) in offsets.iter().zip(jobs) {
             self.read_output(at, job.out)?;
         }
@@ -545,18 +553,18 @@ impl Device {
 }
 
 impl MatvecOffload for VkOffload {
+    fn stats(&self) -> OffloadStats {
+        self.counters.stats()
+    }
+
     fn experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
         // never wait: the caller holds this across CPU work that shares the rayon pool with other requests
-        let mut store = self.experts.as_ref()?.try_lock().ok()?;
-        let (runs, resident, ran) = store.run(job, rest)?;
-        self.experts_held.store(resident as u64, Ordering::Relaxed);
-        if runs.1.is_some() {
-            self.expert_products
-                .fetch_add(ran as u64, Ordering::Relaxed);
-        } else {
-            self.failed.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(runs)
+        let store = self.experts.as_ref()?.try_lock();
+        let runs = store
+            .ok()
+            .and_then(|mut store| store.run(job, rest, &self.counters));
+        self.counters.experts(job.ids.len(), runs.as_ref());
+        runs
     }
 
     fn matvec(
@@ -580,15 +588,11 @@ impl MatvecOffload for VkOffload {
         drop(span);
         match r {
             Ok(()) => {
-                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.counters.products(1);
                 true
             }
-            // the CPU computes the product instead (same bits); said once, counted always
             Err(e) => {
-                if self.failed.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(target: "strata::device",
-                        "a device matvec failed ({e}); the CPU engine computes that product instead");
-                }
+                self.counters.failed("a product", &e);
                 false
             }
         }
@@ -632,15 +636,12 @@ impl MatvecOffload for VkOffload {
         drop(span);
         match r {
             Ok(()) => {
-                self.calls.fetch_add(2, Ordering::Relaxed);
+                self.counters.products(2);
                 self.ffns_run.fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(e) => {
-                if self.failed.fetch_add(2, Ordering::Relaxed) == 0 {
-                    tracing::warn!(target: "strata::device",
-                        "a device FFN failed ({e}); the CPU engine computes it instead");
-                }
+                self.counters.failed("an FFN", &e);
                 false
             }
         }
@@ -675,7 +676,7 @@ impl MatvecOffload for VkOffload {
         drop(span);
         match r {
             Ok(()) => {
-                self.calls.fetch_add(count, Ordering::Relaxed);
+                self.counters.products(count);
                 self.groups_run.fetch_add(1, Ordering::Relaxed);
                 if n > 1 {
                     self.batches_run.fetch_add(1, Ordering::Relaxed);
@@ -683,10 +684,7 @@ impl MatvecOffload for VkOffload {
                 true
             }
             Err(e) => {
-                if self.failed.fetch_add(count, Ordering::Relaxed) == 0 {
-                    tracing::warn!(target: "strata::device",
-                        "a device matvec group failed ({e}); the CPU engine computes those products instead");
-                }
+                self.counters.failed("a group of products", &e);
                 false
             }
         }

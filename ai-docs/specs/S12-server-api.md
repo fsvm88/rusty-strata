@@ -22,7 +22,7 @@ test_server 264, responses 39, slots 30, mcp 25, security 23, reasoning_rescue 2
 | POST `/v1/messages/count_tokens` | Anthropic token count | S12b |
 | POST `/v1/responses` | OpenAI Responses, **stateless**; `GET/DELETE/POST /v1/responses/{id}...` => 404 with Responses-style error "this server keeps no responses" | S12c |
 | GET `/v1/models`, `/models` | model list; status `loaded`/`unloaded`; `meta.n_ctx`; aliases listed each with `alias_of`; empty list if engine not running and not lazy | |
-| GET `/health`, `/api/health` | `{status:"ok", max_context, model, images, api_key, loaded, service:"strata"}` | unauthenticated |
+| GET `/health`, `/api/health` | `{status:"ok", max_context, model, images, api_key, loaded, service:"strata", device, offload}`; `device` null while unloaded, `offload` `"matvec"` or null (S27-R009) | unauthenticated |
 | GET `/props` (`?model=`) | llama.cpp-style props: `default_generation_settings{n_ctx,params{temperature,top_p,top_k,min_p,seed,repeat_penalty,presence_penalty,frequency_penalty,repeat_last_n}, n_predict}`, `total_slots`, `model_alias`, `chat_template`, `chat_template_caps`, `modalities`, `models_autoload`, `is_sleeping`, `model_path`, `build_info`; 404 unknown model; 503 engine not running | |
 | GET `/slots` | llama.cpp-style slots: `[{id,n_ctx,is_processing,n_prompt_tokens}]` | |
 | POST `/slots/{id}?action=save|restore|erase` body `{filename}` | save/restore conversation to `slot_save_path`; filename rules below | S10/S12f |

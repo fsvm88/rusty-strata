@@ -1,0 +1,142 @@
+//! S27-R010 on HIP: injected failures of the matvec offload. The cases are in [`strata_testkit::faults`], which says where
+//! each [`Fault`] has to be raised.
+use std::sync::Arc;
+
+use strata_engine::nemochonk;
+use strata_gguf::GgufSet;
+use strata_testkit::faults::{self, ALL, Fault, Subject};
+use strata_testkit::moe_engine::with_bytes;
+use strata_testkit::{tiny_nemochonk_mxfp4, tiny_nemochonk_q8};
+
+use crate::offload::HipOffload;
+use crate::{Hip, live_device_bytes, record_device_events, take_device_events};
+
+fn subject(set: &GgufSet, budget: u64) -> Subject {
+    let dense: Vec<_> = nemochonk::dense_tensors(set)
+        .into_iter()
+        .map(|d| (d.name, d.rows, d.cols))
+        .collect();
+    let off = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
+        .unwrap()
+        .with_expert_store(budget, 0)
+        .unwrap();
+    let off = Arc::new(off);
+    Subject {
+        off: off.clone(),
+        per_expert: Box::new(move || off.expert_store_size().map(|s| s.per_expert)),
+    }
+}
+
+/// A budget for five experts: some are replaced while the model runs.
+fn five(set: &GgufSet) -> u64 {
+    let _one = faults::lock();
+    let m = nemochonk::NemoChonk::load(set).unwrap();
+    let dense = [("blk.2.ffn_latent_down.weight".to_owned(), 32, 64)];
+    let off = Arc::new(
+        HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
+            .unwrap()
+            .with_expert_store(ALL, 0)
+            .unwrap(),
+    );
+    let reg = strata_engine::offload::register(off.clone());
+    m.forward(&mut m.new_state(), 5).unwrap();
+    drop(reg);
+    let all = off.expert_store_size().unwrap();
+    all.scratch + 5 * all.per_expert
+}
+
+fn no_device() -> bool {
+    let none = !Hip::is_available();
+    if none {
+        eprintln!("SKIP: no HIP device");
+    }
+    none
+}
+
+fn survives(kind: Fault) {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let budgets = [ALL, five(set)];
+        faults::model_survives(set, &|b| subject(set, b), &budgets, kind);
+    });
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_allocation_of_the_store_leaves_the_logits() {
+    survives(Fault::ExpertAlloc);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_expert_upload_leaves_the_logits() {
+    survives(Fault::ExpertUpload);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_expert_launch_leaves_the_logits() {
+    survives(Fault::ExpertLaunch);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_expert_read_back_leaves_the_logits() {
+    survives(Fault::ExpertReadback);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_dense_launch_leaves_the_logits() {
+    survives(Fault::Launch);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_dense_read_back_leaves_the_logits() {
+    survives(Fault::Readback);
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_store_call_leaves_nothing_behind() {
+    if no_device() {
+        return;
+    }
+    // the F32 experts of the other fixture take the other kernel path
+    for bytes in [tiny_nemochonk_mxfp4(5), tiny_nemochonk_q8(7)] {
+        with_bytes(&bytes, |set| {
+            record_device_events(true);
+            // the last thing a failed call does on the device is wait for it
+            let settled = || take_device_events().last() == Some(&"sync");
+            faults::store_calls_survive(set, &|b| subject(set, b), &settled);
+            record_device_events(false);
+        });
+    }
+}
+
+// covers S27-R010: the dense products wait on the stream the experts' uploads are queued on
+#[test]
+fn a_dense_failure_leaves_no_expert_resident() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_dense_failure_beside_the_store(set, &|b| subject(set, b), true);
+    });
+}
+
+// covers S27-R010
+#[test]
+fn a_failed_allocation_turns_the_store_off_and_gives_the_memory_back() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_failed_allocation_turns_the_store_off(set, &|b| subject(set, b), &|| {
+            live_device_bytes()
+        });
+    });
+}

@@ -51,7 +51,7 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
     ] {
         if set {
             return Err(Refusal::Option(format!(
-                "{key} for nemochonk on a device (the experts, the KV cache and the recurrent state stay on the CPU, ADR 0058 I1)"
+                "{key} for nemochonk on a device (only the dense matrices and the experts of device.expert_cache_mib go on it, ADR 0058 I1)"
             )));
         }
     }
@@ -108,15 +108,7 @@ fn hip(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal>
         let off = off
             .with_expert_store(store, reserve)
             .map_err(|e| format!("HIP: {e}"))?;
-        let mut summary = summary("HIP", off.matrices(), off.bytes());
-        if store > 0 {
-            use std::fmt::Write as _;
-            let _ = write!(
-                summary,
-                "; up to {} MiB of routed experts on the card",
-                store >> 20
-            );
-        }
+        let summary = summary("HIP", off.matrices(), off.bytes(), store);
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
     });
     Ok(Offload {
@@ -151,19 +143,8 @@ fn vulkan(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refus
         let off = off
             .with_expert_store(store, reserve)
             .map_err(|e| format!("Vulkan: {e}"))?;
-        let mut summary = summary(
-            &format!("Vulkan ({})", off.device_name()),
-            off.matrices(),
-            off.bytes(),
-        );
-        if store > 0 {
-            use std::fmt::Write as _;
-            let _ = write!(
-                summary,
-                "; up to {} MiB of routed experts on the card",
-                store >> 20
-            );
-        }
+        let device = format!("Vulkan ({})", off.device_name());
+        let summary = summary(&device, off.matrices(), off.bytes(), store);
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
     });
     Ok(Offload {
@@ -185,11 +166,21 @@ fn tensors(set: &GgufSet) -> Vec<(String, usize, usize)> {
         .collect()
 }
 
+/// The load's line; `store` is the bound of the expert store, 0 without one.
 #[cfg(any(feature = "hip", feature = "vulkan"))]
-fn summary(device: &str, matrices: usize, bytes: u64) -> String {
+fn summary(device: &str, matrices: usize, bytes: u64, store: u64) -> String {
+    let (store, experts) = if store > 0 {
+        let store = format!(
+            " and up to {} MiB of routed experts on the card",
+            store >> 20
+        );
+        (store, "the other experts")
+    } else {
+        (String::new(), "experts")
+    };
     format!(
-        "nemochonk on {device}: matvec offload of {matrices} dense matrices ({} MiB); experts, KV, recurrent state and attention \
-         stay on the CPU (ADR 0058 I1)",
+        "nemochonk on {device}: matvec offload of {matrices} dense matrices ({} MiB){store}; {experts}, KV, recurrent state and \
+         attention stay on the CPU (ADR 0058 I1)",
         bytes >> 20
     )
 }
@@ -340,6 +331,8 @@ mod tests {
             .map(|(n, _)| n.parse().unwrap())
             .unwrap_or_else(|| panic!("no store: {summary}"));
         assert!((1..=room + 128).contains(&bound), "{summary}");
+        // covers S27-R009: the line does not also say that the experts stay on the CPU
+        assert!(!summary.contains("; experts,"), "{summary}");
 
         let pressure = press();
         let m = NemoChonk::load(set).unwrap();

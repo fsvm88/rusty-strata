@@ -198,7 +198,7 @@ impl Residency {
         Some((slot, true))
     }
 
-    /// Forgets a resident whose bytes never arrived; its slot is not reused until the next reset.
+    /// Forgets every resident; the slots are filled again from the first one.
     pub fn clear(&mut self) {
         self.held.clear();
         self.order.clear();
@@ -211,6 +211,8 @@ pub struct Admitted {
     pub slots: Vec<usize>,
     /// Which items are held.
     pub held: Vec<bool>,
+    /// How many experts were uploaded.
+    pub fresh: usize,
 }
 
 /// [`Residency`] over the layers of one model.
@@ -262,17 +264,25 @@ impl ExpertStore {
         self.residency.begin();
         let mut slots = Vec::with_capacity(job.ids.len());
         let mut held = Vec::with_capacity(job.ids.len());
+        let mut uploads = 0;
         for &expert in job.ids {
             let at = self.residency.choose((stack, expert));
             held.push(at.is_some());
             let Some((slot, fresh)) = at else { continue };
-            if fresh && let Err(e) = upload(slot, expert) {
-                self.residency.clear();
-                return Err(e);
+            if fresh {
+                if let Err(e) = upload(slot, expert) {
+                    self.residency.clear();
+                    return Err(e);
+                }
+                uploads += 1;
             }
             slots.push(slot);
         }
-        Ok(Admitted { slots, held })
+        Ok(Admitted {
+            slots,
+            held,
+            fresh: uploads,
+        })
     }
 }
 

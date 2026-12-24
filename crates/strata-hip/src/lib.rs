@@ -7136,6 +7136,9 @@ mod delta_regs_tests;
 mod decode_probe_tests;
 
 #[cfg(test)]
+mod offload_fault_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

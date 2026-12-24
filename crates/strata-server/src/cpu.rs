@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use strata_engine::arch::{Arch, ArchError};
 use strata_engine::attention::KvFormat;
@@ -23,6 +23,7 @@ use strata_engine::mtp::{
 };
 use strata_engine::nemochonk::NemoChonk;
 use strata_engine::nemotron_h::NemotronH;
+use strata_engine::offload::{MatvecOffload, OffloadStats};
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -433,13 +434,15 @@ impl Loaded {
 impl Loaded {
     /// Puts the matrices `factory` picks on its device and registers them for this model's products.
     #[allow(unsafe_code)] // the same self-reference as `open`
-    fn attach(&mut self, offload: &Offload) -> Result<String, String> {
-        // SAFETY: as in `open`: `set` is heap-allocated and owned by `self`, and the registration (the only holder of anything that
-        // refers into it) is the first field, so it drops before `set`.
+    fn attach(&mut self, offload: &Offload) -> Result<(Weak<dyn MatvecOffload>, String), String> {
+        // SAFETY: as in `open`: `set` is heap-allocated and owned by `self`, and the registration (which keeps the offload) is the
+        // first field, so it drops before `set`. A `/metrics` scrape may hold the offload a moment longer (`offload_stats`): it
+        // reads counters only, and the offloads keep addresses of the mapping to compare, never references to read.
         let set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*self.set) };
         let (device, summary) = (offload.factory)(set)?;
+        let attached = Arc::downgrade(&device);
         self.offload = Some(strata_engine::offload::register(device));
-        Ok(summary)
+        Ok((attached, summary))
     }
 }
 
@@ -500,6 +503,8 @@ pub struct CpuEngine {
     load_info: Mutex<Option<LoadInfo>>,
     /// The device that computes the dense matrices, run at every load (S27-R009); `None` for a plain CPU engine.
     offload: Option<Offload>,
+    /// The offload of the loaded weights, for its counters only: the registration in [`Loaded`] is what keeps it.
+    attached: Mutex<Option<Weak<dyn MatvecOffload>>>,
 }
 
 impl CpuEngine {
@@ -565,6 +570,7 @@ impl CpuEngine {
             last_reused: std::sync::atomic::AtomicUsize::new(0),
             load_info: Mutex::new(None),
             offload: None,
+            attached: Mutex::new(None),
         })
     }
 
@@ -818,19 +824,23 @@ impl CpuEngine {
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
         // a device that cannot take the matrices fails the load: no silent serving on the CPU (S27-R009)
-        let device = match &self.offload {
+        let (device, attached) = match &self.offload {
             Some(o) => {
-                let summary = loaded.attach(o).map_err(EngineError::Failed)?;
+                let (attached, summary) = loaded.attach(o).map_err(EngineError::Failed)?;
                 tracing::info!(target: "strata::device", "{summary}");
-                o.device
+                (o.device, Some(attached))
             }
-            None => "cpu",
+            None => ("cpu", None),
         };
         let m = Arc::new(loaded);
         tracing::info!(target: "strata::load", model = %self.name, device,
             arch = Arch::from_gguf(&m.set).map_or("unknown", Arch::name),
             file_bytes = std::fs::metadata(&self.file).map_or(0, |md| md.len()),
             seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
+        *self
+            .attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = attached;
         *self
             .load_info
             .lock()
@@ -866,6 +876,13 @@ impl Engine for CpuEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+    fn offload_stats(&self) -> Option<OffloadStats> {
+        let attached = self
+            .attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(attached.as_ref()?.upgrade()?.stats())
     }
     fn load(&self) -> Result<(), EngineError> {
         self.weights().map(|_| ())
@@ -947,6 +964,10 @@ impl Engine for CpuEngine {
         let freed = self.slot().take().is_some();
         *self
             .load_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .attached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         freed

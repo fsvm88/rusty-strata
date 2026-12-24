@@ -6,9 +6,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use strata_engine::offload::OffloadStats;
 
 use crate::engine::{LoadInfo, Phase, Prefill, StepStats};
 use crate::request_log::{Record as RequestRecord, RequestLog};
+
+/// How `/health` and `strata:model_info` name an offload (S27-R009).
+pub(crate) const OFFLOAD_MODE: &str = "matvec";
 
 /// vLLM's histogram buckets (seconds).
 pub const BUCKETS: [f64; 22] = [
@@ -175,6 +179,8 @@ struct Strata {
     /// Prompt tokens the prefix cache served for the running request.
     reused_now: usize,
     load: Option<LoadInfo>,
+    /// Read from the engine at the scrape.
+    offload: Option<OffloadStats>,
     /// Highest cumulative load-time OOM retry count any `LoadInfo` reported; survives an unload.
     oom_loads: Option<u64>,
 }
@@ -209,6 +215,7 @@ impl Default for Strata {
             queue_s: 0.0,
             reused_now: 0,
             load: None,
+            offload: None,
         }
     }
 }
@@ -919,12 +926,14 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             "gauge",
             &[(
                 format!(
-                    ",arch=\"{}\",device=\"{}\"{}",
+                    ",arch=\"{}\",device=\"{}\"{}{}",
                     escape(&l.arch),
                     l.device,
                     l.quant
                         .as_ref()
-                        .map_or_else(String::new, |q| format!(",quant=\"{}\"", escape(q)))
+                        .map_or_else(String::new, |q| format!(",quant=\"{}\"", escape(q))),
+                    m.offload
+                        .map_or_else(String::new, |_| format!(",mode=\"{OFFLOAD_MODE}\""))
                 ),
                 1.0,
             )],
@@ -937,6 +946,54 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             "gauge",
             &one(Some(l.seconds)),
         );
+    }
+    if let Some(o) = &m.offload {
+        for (name, kind, help, v) in [
+            (
+                "offload_products_total",
+                "counter",
+                "Dense products the device computed for the CPU engine.",
+                o.products,
+            ),
+            (
+                "offload_failed_calls_total",
+                "counter",
+                "Device calls that failed (the CPU computed what they were for).",
+                o.failed_calls,
+            ),
+            (
+                "offload_experts_resident",
+                "gauge",
+                "Routed experts on the device.",
+                o.experts_resident,
+            ),
+            (
+                "offload_expert_hits_total",
+                "counter",
+                "Expert items (expert and token) the device computed.",
+                o.expert_hits,
+            ),
+            (
+                "offload_expert_misses_total",
+                "counter",
+                "Expert items the CPU computed beside an expert store (zero without a store).",
+                o.expert_misses,
+            ),
+            (
+                "offload_expert_admissions_total",
+                "counter",
+                "Experts copied to the device.",
+                o.admissions,
+            ),
+            (
+                "offload_expert_admission_bytes_total",
+                "counter",
+                "Device bytes of the experts copied.",
+                o.admission_bytes,
+            ),
+        ] {
+            family(out, lab, name, help, kind, &one(Some(v as f64)));
+        }
     }
     let gpus = hardware["gpus"].as_array().map_or(&[][..], Vec::as_slice);
     let vram = |f: &dyn Fn(f64, f64) -> f64| -> Vec<(String, f64)> {
@@ -1663,6 +1720,11 @@ impl Metrics {
             i.strata.oom_loads = Some(i.strata.oom_loads.map_or(r, |o| o.max(r)));
         }
         i.strata.load = info;
+    }
+
+    /// The counters of the loaded model's offload, as `Engine::offload_stats` reports them (S27-R010).
+    pub fn set_offload(&self, stats: Option<OffloadStats>) {
+        self.lock().strata.offload = stats;
     }
 
     /// Time since the last request arrived or finished (since start if none).

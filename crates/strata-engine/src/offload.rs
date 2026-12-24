@@ -8,7 +8,7 @@
 //! `matmul` (the batched prefill) is not offloaded: it reads each weight once for many rows on the CPU. With nothing registered
 //! the cost is one relaxed atomic load per product.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use strata_gguf::GgmlType;
@@ -81,8 +81,100 @@ pub struct Experts<'a> {
     pub clamp: f32,
 }
 
+/// What an offload has done since it was loaded (S27-R009, S27-R010).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OffloadStats {
+    /// Dense products the device computed.
+    pub products: u64,
+    /// Device calls that failed; the CPU computed what they were for.
+    pub failed_calls: u64,
+    /// Routed experts resident on the device now.
+    pub experts_resident: u64,
+    /// Expert items (expert and token) the device computed.
+    pub expert_hits: u64,
+    /// Expert items the CPU computed although the offload was given a store: not resident, a failed call, or a store that could
+    /// not be allocated.
+    pub expert_misses: u64,
+    /// Experts copied to the device.
+    pub admissions: u64,
+    /// Device bytes of those copies.
+    pub admission_bytes: u64,
+}
+
+/// The counters a backend keeps for its [`OffloadStats`], and its one warning about failed calls.
+#[derive(Default)]
+pub struct Counters {
+    products: AtomicU64,
+    failed_calls: AtomicU64,
+    experts_resident: AtomicU64,
+    expert_hits: AtomicU64,
+    expert_misses: AtomicU64,
+    admissions: AtomicU64,
+    admission_bytes: AtomicU64,
+}
+
+impl Counters {
+    /// The device computed `n` dense products.
+    pub fn products(&self, n: u64) {
+        self.products.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// A device call for `what` failed; the first one is logged.
+    pub fn failed(&self, what: &str, e: &dyn std::fmt::Display) {
+        if self.failed_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(target: "strata::device",
+                "{what} failed on the device ({e}); the CPU engine computes it instead (later failures are only counted)");
+        }
+    }
+
+    /// A configured store was offered `items` expert items and answered `runs`.
+    pub fn experts(&self, items: usize, runs: Option<&ExpertRuns>) {
+        let hits = match runs {
+            Some((held, Some(_))) => held.iter().filter(|h| **h).count(),
+            _ => 0,
+        };
+        self.expert_hits.fetch_add(hits as u64, Ordering::Relaxed);
+        self.expert_misses
+            .fetch_add(items.saturating_sub(hits) as u64, Ordering::Relaxed);
+    }
+
+    /// `n` experts of `bytes` device bytes each were copied to the device.
+    pub fn admitted(&self, n: usize, bytes: u64) {
+        if n > 0 {
+            self.admissions.fetch_add(n as u64, Ordering::Relaxed);
+            self.admission_bytes
+                .fetch_add((n as u64).saturating_mul(bytes), Ordering::Relaxed);
+        }
+    }
+
+    /// `n` experts are resident now.
+    pub fn resident(&self, n: usize) {
+        self.experts_resident.store(n as u64, Ordering::Relaxed);
+    }
+
+    /// What was counted so far.
+    #[must_use]
+    pub fn stats(&self) -> OffloadStats {
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        OffloadStats {
+            products: get(&self.products),
+            failed_calls: get(&self.failed_calls),
+            experts_resident: get(&self.experts_resident),
+            expert_hits: get(&self.expert_hits),
+            expert_misses: get(&self.expert_misses),
+            admissions: get(&self.admissions),
+            admission_bytes: get(&self.admission_bytes),
+        }
+    }
+}
+
 /// A device holding some weight matrices.
 pub trait MatvecOffload: Send + Sync {
+    /// The counters, for `/metrics`: never waits for a running product.
+    fn stats(&self) -> OffloadStats {
+        OffloadStats::default()
+    }
+
     /// Runs the experts of `job` this device holds (S27-R018) while `rest`, given which those are, computes the others on the
     /// caller's thread. `None` (and `rest` not called) when it holds no experts at all.
     fn experts(&self, _job: &Experts<'_>, _rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
