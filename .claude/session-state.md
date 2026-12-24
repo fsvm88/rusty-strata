@@ -6,9 +6,7 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 - All seven points closed, each by a developer/reviewer/tester trio; verdict table in ADR 0058, "The external review of 2026-12-24, point by point"; what is left of a token and why: the table after it.
 - Full `scripts/ci.sh` exit 0 at `82ebb813` (412 s; 2,204 + 840 tests). freshbench 7/7 and freshbench2 23/25 on HIP and Vulkan with that build, all answers equal: `ai-docs/research/nemochonk-freshbench-2026-12-24.md`.
 - Waiting for the user: (1) the cheap HIP experiment of ADR 0058 "Device state: ceiling", before any port of GDP/attention to the card; (2) `--device auto` for this model, which first needs a CPU fallback (S27-R011).
-- **Open: llama.cpp at 7,024 tokens.** The machine crashed at about 21:56 during it (`argmax_nc`; the kernel log shows a failed page allocation in the swap path at 21:50:57 under an earlier
-  load of the same program, nothing about the crash itself). Do not rerun it as it was: set `use_extra_bufts = false` (no repacked copy), and cap it (`systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0`),
-  only with the user's OK. Input ready: `nc-dev/deepreplay.txt` (7,024 prompt + 169 reply tokens).
+- llama.cpp at 7,024 tokens: done (168 of 169 top-1). Tool: `nc-dev/argmax_nc2` (no repacked weights: `use_extra_bufts = false`, 207 s, 52 GB stayed available). The crash at about 21:56 came during a run of the older `argmax_nc`; cause not proven.
 - After the crash: `git fsck` clean, all commits and doc edits intact. A second review, `mistral5_report2.txt` (user's, untracked), has not been worked on.
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
 
@@ -16,10 +14,10 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 Same method as the first report (one developer/reviewer/tester trio per point, turns by touchfile mtime; files in `~/src/scratch-strata-oracle/nc-dev/trio/`). Sources: `mistral5_report2.txt`, `mistral5_writeout.txt` (user's, untracked). Commit per point, no push.
 1. q1 exactness on corrupt and extreme inputs: MXFP4 scale 0xFF, Vulkan `div_exact`, checked buffer offsets.
 2. q2 Vulkan memory budget enabled and per heap; reserve: ledger, check after load, between-requests guard, degraded state, pressure from another process.
-3. q3 evidence: strict device-test mode, `real-files.sh`, real-file slot round trip, stale S26/ADR 0057/S27 statements. (llama.cpp at 7,024 tokens: ask first.)
+3. q3 evidence: strict device-test mode, `real-files.sh`, real-file slot round trip, stale S26/ADR 0057/S27 statements.
 4. q4 warm expert profile for this model, decay 64/128 and margin, judged by token time.
 5. q5 fewer round trips: which readbacks can share a packet. Then the small sweeps: staging depth, retained command buffers, packed layouts, queue.
-6. q6 `clock_sixty` and sampling; MTP: feasibility only (new subsystem, needs the user's OK).
+6. q6 `clock_sixty` and sampling; MTP: measure what a 3-token verify window costs, estimate only (3.5 GB download and a new subsystem: back to the user if 15% or more looks likely).
 7. `--device auto` for `nemochonk` with a CPU fallback (S27-R011): user said yes.
 8. Last: the injected-work HIP experiment of ADR 0058 "Device state: ceiling": user said yes. A port still needs the user's OK.
 Cleanup done: GPU dumps, `target/debug` (220 GB), profiling data; `target/release/strata` (`fb4f388b`) is the benchmarked build.

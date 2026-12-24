@@ -42,8 +42,8 @@ Vulkan for 3,002 tokens (earlier build of the same day, same store code). HIP wa
 short decode up to 37.6 with one binary); the cause is unknown.
 
 The CPU engine of the same build: prompts 20.3 / 20.1 tok/s and decode 7.4 / 7.2 tok/s at 2,624 / 7,024 tokens (one run each). Its
-96-token greedy replies at both depths are the ones HIP and Vulkan give (same hashes). llama.cpp was compared over the 5,148 tokens
-named above, not at 7,024. The expert cache is opt-in; its default (off) was not measured on this build.
+96-token greedy replies at both depths are the ones HIP and Vulkan give (same hashes). llama.cpp, given the
+7,024-token prompt and our 169-token reply to it, has our token as its top choice at 168 positions; the one miss is a near tie (0.009). The expert cache is opt-in; its default (off) was not measured on this build.
 
 Result files (local-setup, not committed there): `results/nemochonk-q4-{hip,vulkan}-final-2026-12-24.{json,log}`.
 
@@ -52,6 +52,4 @@ Result files (local-setup, not committed there): `results/nemochonk-q4-{hip,vulk
 - GDP state and attention stay on the CPU. Moving both to the card is estimated to save 18-21% of a token at depth if the experts chain
   does not get longer, and about nothing if it does (ADR 0058, "Device state: ceiling"): proposed, not built.
 - `--device auto` keeps the CPU engine for this model (S27-R011 says why), and no Q2 file was run on the card.
-- No comparison with llama.cpp at 7,024 tokens. The attempt ended with the machine crashing (2026-12-24, about 21:56) while llama.cpp had the
-  model loaded with its repacked copy of the weights; an earlier load had already run the 64 GB of memory out. No result, cause of the crash not proven.
 - HIP's change of speed between hours is unexplained.
