@@ -1028,16 +1028,25 @@ impl<'a> NemoChonk<'a> {
             let ws = 1.0 / ((id * ih) as f32).sqrt();
             w.iter_mut().for_each(|v| *v *= ws);
             let raw = &c.index.raw;
-            let scores: Vec<f32> = (0..n)
-                .map(|p| {
-                    let key = &raw[p * id..(p + 1) * id];
-                    let mut sum = 0f32;
-                    for (hh, qh) in iq.chunks(id).enumerate() {
-                        sum += dot(qh, key).max(0.0) * w[hh];
-                    }
-                    sum
-                })
-                .collect();
+            let score = |p: usize| {
+                let key = &raw[p * id..(p + 1) * id];
+                let mut sum = 0f32;
+                for (hh, qh) in iq.chunks(id).enumerate() {
+                    sum += dot(qh, key).max(0.0) * w[hh];
+                }
+                sum
+            };
+            // one score per cell, independent of the others; past this many cells they are worth handing out
+            let scores: Vec<f32> = match crate::threads::side_pool() {
+                Some(pool) if n > hp.idx_top_k => pool.install(|| {
+                    (0..n)
+                        .into_par_iter()
+                        .with_min_len(512)
+                        .map(score)
+                        .collect()
+                }),
+                _ => (0..n).map(score).collect(),
+            };
             // only the set matters (it is put back in position order), so a selection replaces a full sort; the order of
             // comparison is `top_k`'s, so the set is the same
             let mut sel: Vec<usize> = (0..n).collect();
