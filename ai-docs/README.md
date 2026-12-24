@@ -123,7 +123,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table (S01-S22) w
 
 ## Research (`research/`)
 
-- [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md): `nemochonk` HIP/Vulkan speed before and after tuning, freshbench 7/7 and freshbench2 23/25 with the expert cache
+- [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md): `nemochonk` HIP/Vulkan speed before and after tuning; freshbench 7/7 and freshbench2 23/25 on both backends with one build, same answers, 28-29 tok/s
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
 - [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list, worked through (S19-R168..R171, S05-R013/R014; launch gaps re-traced, QSA multi-workgroup rejected)
 - [hip-expert-placement-sites.md](research/hip-expert-placement-sites.md): where the HIP engine places per-expert weights (inputs to ADR 0021)
@@ -180,7 +180,7 @@ every number below comes from the ADR or research note it cites. Numbers are sin
   path; `deepseek4`/`deepseek41` run through a matvec offload that is slower than the CPU engine, so `auto` keeps them on
   the CPU (S24-R010). Kernel changes stay bit-identical to the CPU engine (decode-probe folds and per-kernel tests).
 - **wgpu** (`strata-gpu`, ADRs 0009-0018): `qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`, `qwen4exp`, dense
-  `qwen3`/`qwen35`. **Native Vulkan** (`strata-vulkan`, ADR 0047): the dense Ternary Bonsai 27B family, plus `nemochonk`'s matvec offload. **`nemochonk` on `--device hip|vulkan`** (ADR 0058 I1, S27-R006..R017; speed pass measured in the ADR: shallow decode 23.5 tok/s on Vulkan and 20-23 on HIP, prompts 55-61 tok/s; device failures tested by injection only (R010); `auto` (R011) untested): the CPU engine with its dense `Q8_0` matrices on the card, text identical to the CPU's; experts, KV, state and attention stay on the CPU, except that the opt-in `device.expert_cache_mib` keeps routed experts on the card (S27-R018/R019, measured in ADR 0058: with 6,000 MiB prompts 55-61 -> 75-85 tok/s).
+  `qwen3`/`qwen35`. **Native Vulkan** (`strata-vulkan`, ADR 0047): the dense Ternary Bonsai 27B family, plus `nemochonk`'s matvec offload. **`nemochonk` on `--device hip|vulkan`** (ADR 0058 I1, S27-R006..R017; speed in the ADR and the freshbench report; device failures tested by injection only (R010); `auto` (R011) untested): the CPU engine with its dense `Q8_0` matrices on the card, text identical to the CPU's; experts, KV, state and attention stay on the CPU, except that the opt-in `device.expert_cache_mib` keeps routed experts on the card (S27-R018/R019, with 6,000 MiB on the final build of 2026-12-24: decode 24-37 tok/s, prompts 83-106).
 - **Device selection** (ADR 0026): `--device auto` tries HIP, Vulkan, wgpu, then the CPU, and logs each skip.
 
 **Qwen4-35B-A3B on HIP, the daily driver** (ADR 0051, `research/qwen4-35b-a3b.md`, local-setup ADR 0009)

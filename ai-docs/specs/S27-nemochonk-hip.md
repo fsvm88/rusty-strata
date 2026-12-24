@@ -83,7 +83,10 @@ Bonsai-only scope, on the same request.
   - A store that cannot be allocated is one warning and no failed call; it stays off until the model is loaded again.
   - `MatvecOffload::stats` reads relaxed counters and never waits for a running call. `/metrics` has them as
     `strata:offload_*` (S23-R017), read at the scrape, from zero again after a reload.
-- **S27-R011 `auto`** keeps the CPU engine for `nemochonk` until a measurement supports another choice.
+- **S27-R011 `auto`** keeps the CPU engine for `nemochonk`. The measurements now favour the card on both backends (freshbench report of
+  2026-12-24), but `auto` promises a working fallback and this path has none: the offload is made when the model loads, and a factory
+  that fails (a full card, say) refuses the request instead of running it on the CPU (R009). Changing the default needs that fallback
+  first, and is the user's choice.
 
 - **S27-R012 Reasoning split.** This model writes its reasoning as `[THINK]...[/THINK]` (its chat template). A reply that starts with
   `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text.

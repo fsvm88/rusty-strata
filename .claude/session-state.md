@@ -1,15 +1,12 @@
 # Session state (resume log)
 
-## Resume here (2026-12-24, 17:40): `mistral5_report.txt`, point by point
+## Resume here (2026-12-24, 21:45): `mistral5_report.txt` is worked through
 
-Goal (user): work through all points of the report autonomously; per point three sub-agents (developer, reviewer, tester) that take turns by touchfile mtime; the main session directs and commits.
-Branch `nemochonk`, no push. **No shutdown is requested any more** (any older note below that says so is out of date).
-- Done: 4 (`02131c3b`), 1 (`8e29f0cb`), 6 (`c2099d30`), 5 (`e18e3319`), 2 (`13eb156d`), 7 (`94e22ac3`). Verdict table: ADR 0058, "The external review of 2026-12-24, point by point".
-- Left: 3 (ceiling of GDP/attention state on the card, no port). The tester's instrumented build, probes and scripts are ready in `~/src/scratch-strata-oracle/nc-dev/p3-tester/`; nothing measured yet because
-  the user's game (Civ6) holds the card. Brief and protocol: `~/src/scratch-strata-oracle/nc-dev/trio/`. Result goes to ADR 0058 "Device state: ceiling" and row 3 of the verdict table.
-- Then the close-out: full `scripts/ci.sh` (not run since `a0596294`), rebuild with `hip,vulkan`, `fresh,fresh2` on HIP and Vulkan with that one binary, report `ai-docs/research/nemochonk-freshbench-2026-12-24.md`,
-  README line, commit, no push. CI and benchmarks need the card free (`pgrep -x Civ6`).
-- Real-file reply hashes checked after points 5 and 2 on both backends; after point 7 (batched head) not yet.
+Branch `nemochonk`, no push (the user pushes later and rewrites history and times). No shutdown is requested any more.
+- All seven points closed, each by a developer/reviewer/tester trio; verdict table in ADR 0058, "The external review of 2026-12-24, point by point"; what is left of a token and why: the table after it.
+- Full `scripts/ci.sh` exit 0 at `82ebb813` (412 s; 2,204 + 840 tests). freshbench 7/7 and freshbench2 23/25 on HIP and Vulkan with that build, all answers equal: `ai-docs/research/nemochonk-freshbench-2026-12-24.md`.
+- Waiting for the user: (1) the cheap HIP experiment of ADR 0058 "Device state: ceiling", before any port of GDP/attention to the card; (2) `--device auto` for this model, which first needs a CPU fallback (S27-R011).
+- Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p3-tester/src/gpucore.*.gpu` are two 4.2 GB dumps of a probe's page faults, `p2-tester` a source copy: can go, ask first).
 
 ## `nemochonk` on HIP (ADR 0058, S27) and the crash recovery (2026-12-24)
 - **Tuning round 2 done and closed (2026-12-24):** expert cache on both backends (S27-R018/R019), Vulkan batched admissions and fused FFN (S27-R020), full `ci.sh` exit 0 (327 s) on the code of `a0596294`; freshbench 7/7 (HIP and Vulkan), freshbench2 23/25 (HIP): `ai-docs/research/nemochonk-freshbench-2026-12-24.md`. Nothing pushed; the user asked for a shutdown after this commit.
