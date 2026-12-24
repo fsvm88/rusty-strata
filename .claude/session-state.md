@@ -1,15 +1,15 @@
 # Session state (resume log)
 
-## Resume here (2026-12-24, 14:20): `mistral5_report.txt`, point by point
+## Resume here (2026-12-24, 17:40): `mistral5_report.txt`, point by point
 
 Goal (user): work through all points of the report autonomously; per point three sub-agents (developer, reviewer, tester) that take turns by touchfile mtime; the main session directs and commits.
 Branch `nemochonk`, no push. **No shutdown is requested any more** (any older note below that says so is out of date).
-- Done: 4 (`02131c3b`), 1 (`8e29f0cb`), 6 (`c2099d30`), 5 (the commit "threads: the side pool follows ...").
-- Left, in this order: 2 (expert admissions, measure first), 7 plus small items, 3 (GDP/attention on the card, ceiling only). Briefs, protocol and turn script: `~/src/scratch-strata-oracle/nc-dev/trio/`
-  (the paths inside still name the old /tmp scratchpad: adjust).
-- Not run yet for points 1/5/6: real-file reply hashes with point 5, `memory_another_program_*` tests after point 5, full `scripts/ci.sh`.
-- Close-out: verdict table for all points in ADR 0058, HIP results (S27-R023: ranges, not best runs), full CI, rebuild, `fresh,fresh2` on HIP and Vulkan with one binary, report
-  `ai-docs/research/nemochonk-freshbench-2026-12-24.md`. The card must be free: the user was gaming from 13:55.
+- Done: 4 (`02131c3b`), 1 (`8e29f0cb`), 6 (`c2099d30`), 5 (`e18e3319`), 2 (`13eb156d`), 7 (`94e22ac3`). Verdict table: ADR 0058, "The external review of 2026-12-24, point by point".
+- Left: 3 (ceiling of GDP/attention state on the card, no port). The tester's instrumented build, probes and scripts are ready in `~/src/scratch-strata-oracle/nc-dev/p3-tester/`; nothing measured yet because
+  the user's game (Civ6) holds the card. Brief and protocol: `~/src/scratch-strata-oracle/nc-dev/trio/`. Result goes to ADR 0058 "Device state: ceiling" and row 3 of the verdict table.
+- Then the close-out: full `scripts/ci.sh` (not run since `a0596294`), rebuild with `hip,vulkan`, `fresh,fresh2` on HIP and Vulkan with that one binary, report `ai-docs/research/nemochonk-freshbench-2026-12-24.md`,
+  README line, commit, no push. CI and benchmarks need the card free (`pgrep -x Civ6`).
+- Real-file reply hashes checked after points 5 and 2 on both backends; after point 7 (batched head) not yet.
 
 ## `nemochonk` on HIP (ADR 0058, S27) and the crash recovery (2026-12-24)
 - **Tuning round 2 done and closed (2026-12-24):** expert cache on both backends (S27-R018/R019), Vulkan batched admissions and fused FFN (S27-R020), full `ci.sh` exit 0 (327 s) on the code of `a0596294`; freshbench 7/7 (HIP and Vulkan), freshbench2 23/25 (HIP): `ai-docs/research/nemochonk-freshbench-2026-12-24.md`. Nothing pushed; the user asked for a shutdown after this commit.

@@ -447,6 +447,41 @@ was not repeated with them.
 A submission costs about 10 us of quantising, 25 us in `vkQueueSubmit` and 95 us until its results are there, 72 us of them GPU
 time (timestamps; about 11 ms of a token's 23 ms of device time).
 
+**HIP kernel pass (S27-R023, 2026-12-24, commit `42e2b6f9`; store 6,000 MiB, same reply hashes).** After the reboot HIP was the slower
+backend. The exact `Q8_0` kernel loaded and multiplied its bytes one at a time; it now reads words, uses the packed dot product and
+converts block scales in hardware (every finite half-precision scale tested against the CPU).
+
+| HIP, real file | Prompt of 2,624 / 7,024 | Decode after them | Short context | Device time per token |
+|---|---|---|---|---|
+| Before (one run each) | 64.3 / 64.9 | 20.5 / 20.4 | 25.8-27.1 | 33 ms |
+| New kernel (two runs) | 86.1, 85.1 / not run | 27.2, 26.7 / not run | 30.7-31.4 | 21.5 ms |
+| And no copy kernels: pinned input, output written in place (all later runs that day) | 83-106 / 87-103 | 24.6-29.1 / 25.6-27.6 | 30-37.6 | 16.5-19.2 ms |
+
+The last row's spread is one binary at different times of the day: ~103-106 tok/s in the first runs, 83-88 from the afternoon on, with
+no source change that explains it (this morning's binary and the current one gave the same in three alternated pairs). What removing the
+copies is worth on its own was not measured in pairs. The memory clock was at its 1,258 MHz maximum in every sample on both backends
+and the shader clock about 1,540 MHz on HIP and 1,480 on Vulkan, so clocks did not explain the slow HIP kernel; they were not sampled again
+during the fast and slow runs of the last row. First runs after another program has displaced the page cache are far slower (65 / 15 tok/s once): discarded.
+
+Tried in the same pass and not kept: on Vulkan, one shader lane per invocation as the HIP kernel does (prompt 94.8, 95.8 against 96.0,
+short context 31.5-32.8 against 33.6-35.3); packed integer keys for the indexer's selection with the attention logits cell by cell (HIP, two
+pairs at 7,024: decode 26.8, 26.0 against 26.6, 26.5).
+
+**The external review of 2026-12-24, point by point.** A read-only assessment of `aee94da8` listed seven points; each was checked against
+the code and closed by a tester, a developer and a reviewer.
+
+| Point | Holds? | Outcome |
+|---|---|---|
+| 1. The VRAM reserve is not enforced at allocation | yes, both backends; "every resize" does not apply (the store never resizes) | S27-R018/R019, `8e29f0cb`. Also found: kept Vulkan command buffers grew 439 MiB into the reserve |
+| 2. Expert admissions are serialised | partly: the waits are the smaller cost, copying and repacking on the host the larger | Vulkan built (`13eb156d`), HIP within noise and reverted |
+| 3. Next ceiling: GDP and attention state on the CPU | see "Device state: ceiling" | measured only |
+| 4. `route-curve` counts phantom experts | yes; not in sample (that column was right), only held out and adaptive | `02131c3b`; one published figure moved by 0.1 points |
+| 5. The CPU miss path quantises repeatedly; the side pool ignores the thread setting | both true; the first costs nothing measurable | sharing rejected (synthetic), S27-R024 built (`e18e3319`) |
+| 6. Health, metrics and failure behaviour | yes | S27-R009/R010, `c2099d30`. Also found: on HIP a failed upload could leave an expert with bad bytes resident |
+| 7. Capability limits, tests without FP64, all-logits head | yes; the KV accounting already counted the indexer keys | `94e22ac3` |
+| `--device auto` | the review itself advises waiting | S27-R011 unchanged |
+| Its note on the then uncommitted HIP edits | out of date | `42e2b6f9`: all-scales test, waits after errors |
+
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
 13 ms. Moving attention and KV to the card, or the routed chain's remaining parts (ADR 0058 N1-N7), is not built.
