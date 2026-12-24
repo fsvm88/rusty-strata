@@ -185,6 +185,15 @@ first 16 requests and evaluates on the other 17.
   reasoning text; short sessions only. It says nothing about speed, the host tier or PCIe. Traces, requests and curves:
   `~/src/scratch-strata-oracle/nc-route/` (local, not in the repo); `run1.counts` there is a route-counts file over prompt **and** decode tokens of this one small corpus; it is not the D6 profile, which needs more than one workload.
 
+## Interim stage I1: matvec offload on HIP and Vulkan (decided 2026-12-24)
+
+The user asked for working HIP and Vulkan paths first, speed later. I1 (spec S27-R006..R011) puts the dense `Q8_0` matrices (about
+4.3 GiB read per token) on the device behind the existing `MatvecOffload` seam (ADR 0025) and leaves KV, GDP state, indexer, attention,
+the `hc` mixes, the router and every expert on the CPU. It is not D1: each product is a host-device round trip, so it is expected to be
+far below the paper figure for a whole-device forward (unmeasured when written). It is bit-identical to the CPU engine by the same test
+rule as D3, and it keeps the CPU server path. The Vulkan half supersedes ADR 0047's "Bonsai only" scope for this arch, by the user's
+request. N1-N7 are unchanged.
+
 ## Expected result (an estimate, to be replaced by measurement)
 
 Bandwidth model, nothing measured on the device: per token about 4.3 GiB of dense weights read from VRAM (the card's bandwidth is an order of

@@ -175,6 +175,71 @@ impl HipOffload {
                 "not even the first layer's matrices fit the HIP budget of {budget} bytes"
             )));
         }
+        Self::finish(hip, held, used, layers, max_cols, max_rows)
+    }
+
+    /// Loads exactly the named single-copy matrices `(tensor, rows, cols)`, all of them or none (S27-R007: `nemochonk`'s dense set).
+    ///
+    /// # Errors
+    /// [`HipError::Unsupported`] when they do not fit `budget` bytes (the message carries both figures); [`HipError::Invalid`] for an
+    /// empty set or a tensor whose kind has no exact kernel; any device error.
+    pub fn load_tensors(
+        hip: Hip,
+        set: &GgufSet,
+        tensors: &[(String, usize, usize)],
+        budget: u64,
+    ) -> Result<Self, HipError> {
+        if tensors.is_empty() {
+            return Err(HipError::Invalid("no matrices to offload".into()));
+        }
+        let mut need = 64u64 << 20;
+        let mut found = Vec::with_capacity(tensors.len());
+        for (name, rows, cols) in tensors {
+            let info = set
+                .tensor_info(name)
+                .filter(|i| exact_kind(i.ty))
+                .ok_or_else(|| {
+                    HipError::Invalid(format!("{name}: no tensor with an exact kernel"))
+                })?;
+            let data = set
+                .tensor_data(name)
+                .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+            need = need.saturating_add(data.len() as u64);
+            found.push((name, *rows, *cols, info.ty, data));
+        }
+        if need > budget {
+            return Err(HipError::Unsupported(format!(
+                "the dense matrices need {need} bytes of device memory and {budget} are available"
+            )));
+        }
+        let mut held = Vec::with_capacity(found.len());
+        let (mut max_cols, mut max_rows) = (1usize, 1usize);
+        for (name, rows, cols, ty, data) in found {
+            let mat = Mat::load(&hip, set, name, cols, rows, 1)?;
+            held.push(Held {
+                start: data.as_ptr() as usize,
+                len: data.len(),
+                per_copy: data.len(),
+                rows,
+                cols,
+                ty,
+                mat,
+            });
+            max_cols = max_cols.max(cols);
+            max_rows = max_rows.max(rows);
+        }
+        Self::finish(hip, held, need, 0, max_cols, max_rows)
+    }
+
+    /// The scratch buffers and the address order a loaded set needs.
+    fn finish(
+        hip: Hip,
+        mut held: Vec<Held>,
+        bytes: u64,
+        layers: usize,
+        max_cols: usize,
+        max_rows: usize,
+    ) -> Result<Self, HipError> {
         let scratch = Scratch {
             x: f32_buffer(&hip, max_cols)?,
             y: f32_buffer(&hip, max_rows)?,
@@ -186,7 +251,7 @@ impl HipOffload {
             hip,
             held,
             scratch: Mutex::new(scratch),
-            bytes: used,
+            bytes,
             layers,
             calls: AtomicU64::new(0),
             failed: AtomicU64::new(0),

@@ -1,4 +1,4 @@
-# S27 - `nemochonk` on the HIP engine
+# S27 - `nemochonk` on the devices (HIP and Vulkan)
 
 Status: **N0 done** (gate passed, numbers in ADR 0058 "N0 result"; S27-R003 checked on the real file: `trace-counts` took the 40 x 512 trace unchanged); N1-N7 are listed in [ADR 0058](../decisions/0058-nemochonk-on-hip.md) D11 and
 have **no requirements written yet**: they are written when each step starts (spec first), not before. Nothing device-side is built.
@@ -38,6 +38,26 @@ can answer that now, with no device code.
 - **S27-R005 What the numbers can and cannot say.** The curve is over the corpora named in the ADR's status (ordered by when they are
   run); it measures the model's routing on that text, not the user's traffic, and it is computed with equal-size experts (every expert is
   3,342,336 bytes in this file). It does not include the host tier, the CPU pool's cost, or PCIe.
+
+## I1 - dense matrices on the device (matvec offload, HIP and Vulkan)
+
+User, 2026-12-24: "implement Nemochonk Nano on HIP and Vulkan paths, no need to make it super-fast yet, just make it work". This is an
+interim stage before N1-N7 (ADR 0058 "Interim stage I1"): the CPU engine runs unchanged and a device computes the products of the dense
+matrices through `strata_engine::offload::MatvecOffload` (ADR 0025). It also brings `nemochonk` to Vulkan, against ADR 0047's
+Bonsai-only scope, on the same request.
+
+- **S27-R006 Tensor set.** `nemochonk::dense_tensors` lists every `Q8_0` matrix the engine multiplies by (all blocks, plus
+  `output.weight`): no expert stack (`*_exps`), no `token_embd.weight`, no vector or `F32` tensor.
+- **S27-R007 HIP.** `HipOffload` holds the whole set (or refuses with the bytes needed against the budget) and its products are the CPU's
+  bits: logits with the offload registered equal logits without it at every position (synthetic Q8_0 model with the indexer path, and
+  the real file). The test also asserts the device ran (`calls > 0`, `failed_calls == 0`).
+- **S27-R008 Vulkan.** `VkOffload` with the same set and the same bit-exactness requirement as R007: the shader keeps the CPU's order
+  (eight lane accumulators per row, one fused multiply-add per block, the fixed horizontal sum).
+- **S27-R009 Selection.** `--device hip|vulkan` on a `nemochonk` file serves the CPU engine with the offload attached: slots, prompt
+  cache and lifecycle are the CPU path's; unloading frees the device memory; the load log and `/health` metrics name the device and say
+  "matvec offload". A device that cannot load refuses the request; it does not silently serve on the CPU.
+- **S27-R010 Visibility.** A device product that fails is computed by the CPU (same bits), counted and logged once.
+- **S27-R011 `auto`** keeps the CPU engine for `nemochonk` until a measurement supports another choice.
 
 ## Later steps (no requirements yet)
 

@@ -2701,6 +2701,16 @@ fn tiny_nemotron_h_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8>
 /// selection bias in `score` space, weights normalised and scaled by 3.16), a 32-wide shared expert, vocabulary [`N_VOCAB`].
 /// `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `nemochonk.` prefix).
 pub fn tiny_nemochonk_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    tiny_nemochonk_bytes(seed, extra, false)
+}
+
+/// [`tiny_nemochonk_with`] with the matrices the real file stores as `Q8_0` (every 2D product matrix with a whole number of 32-blocks
+/// per row, except the router and the indexer's head weights) stored as random `Q8_0` blocks (spec S27-R006..R008).
+pub fn tiny_nemochonk_q8(seed: u64) -> Vec<u8> {
+    tiny_nemochonk_bytes(seed, &[], true)
+}
+
+fn tiny_nemochonk_bytes(seed: u64, extra: &[(&str, Value)], quantised: bool) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let p = |s: &str| format!("nemochonk.{s}");
@@ -2759,11 +2769,23 @@ pub fn tiny_nemochonk_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
+        let q8 = quantised
+            && dims.len() == 2
+            && dims[0].is_multiple_of(32)
+            && name != "token_embd.weight"
+            && !name.ends_with("ffn_gate_inp.weight")
+            && !name.ends_with("indexer.proj.weight")
+            && !name.ends_with("ssm_conv1d.weight");
+        let (ty, data) = if q8 {
+            (GgmlType::Q8_0, q8_bytes(r, n))
+        } else {
+            (GgmlType::F32, f32_bytes(r, n, scale, offset))
+        };
         ts.push(TensorSpec {
             name,
             dims: dims.to_vec(),
-            ty: GgmlType::F32,
-            data: f32_bytes(r, n, scale, offset),
+            ty,
+            data,
         });
     };
     add(

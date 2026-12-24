@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rayon::prelude::*;
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::{GgmlType, GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
 use crate::deltanet::LinearState;
@@ -228,6 +228,36 @@ struct Block<'a> {
     mixer: Mixer<'a>,
     hc_ffn: Option<Hc<'a>>,
     ffn: Ffn<'a>,
+}
+
+/// One dense matrix a device offload can hold.
+pub struct DenseTensor {
+    /// The tensor name in the file.
+    pub name: String,
+    /// Output rows.
+    pub rows: usize,
+    /// Inputs per row.
+    pub cols: usize,
+}
+
+/// Every `Q8_0` matrix the engine multiplies by: all blocks' and the output head (S27-R006). The routed expert stacks and the
+/// embedding table are not in it, nor any vector or `F32` tensor. Sorted by name.
+#[must_use]
+pub fn dense_tensors(set: &GgufSet) -> Vec<DenseTensor> {
+    let mut out: Vec<DenseTensor> = set
+        .tensor_names()
+        .filter(|n| (n.starts_with("blk.") || *n == "output.weight") && !n.contains("_exps"))
+        .filter_map(|n| {
+            let info = set.tensor_info(n)?;
+            (info.ty == GgmlType::Q8_0 && info.dims.len() == 2).then(|| DenseTensor {
+                name: n.to_owned(),
+                cols: info.dims[0] as usize,
+                rows: info.dims[1] as usize,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 /// A loaded `nemochonk` model borrowing the GGUF mapping.
