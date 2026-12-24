@@ -1,6 +1,6 @@
 # ADR 0058: `nemochonk` (Mistral 5 Nano) on the HIP engine: dense parts on the device, routed experts behind a governed cache
 
-Status: **accepted, nothing built** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
+Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); nothing device-side built** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
 while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
 governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Nothing in this ADR is built. Every throughput
 figure is an **estimate** derived from tensor sizes and earlier measurements (marked as such); the only measured numbers are the CPU
@@ -158,6 +158,32 @@ engine stays as the fallback and as the oracle.
 - **N6 Prefill** (D8) and the **adaptive tier** (D6) with the learned profile; then the **decode speed pass** (D9) by the paired method.
 - **N7 Selection and docs:** the `auto` rule (D10), the `strata.service` config template and the swap procedure next to Qwen4, README,
   `architecture.md`, session state; the like-for-like numbers go in this ADR's status.
+
+## N0 result (measured 2026-12-24): routing is skewed, the expert-cache machinery stays
+
+CPU engine, real UD-Q4_K_XL file, `STRATA_ROUTE_TRACE`, 33 requests (11 freshbench coding problems, 11 tasks over this repo's docs and code,
+11 general chat prompts, interleaved), temperature 0.7, 320 generated tokens each, context 8,192: 10,527 decode tokens, 2,947,560 expert
+reads, 14,336 routed experts (28 blocks x 512). `xtask route-curve`, decode tokens only (`--prompt-lens`); "held out" ranks experts on the
+first 16 requests and evaluates on the other 17.
+
+| experts | GiB | uniform | static held out | adaptive (optimistic) |
+|---|---|---|---|---|
+| 1,000 | 3.11 | 7.0% | 26.4% | 45.1% |
+| 2,300 | 7.16 | 16.0% | 44.5% | 64.0% |
+| 2,900 | 9.03 | 20.2% | 51.2% | 69.9% |
+| 4,500 | 14.01 | 31.4% | 65.4% | 80.9% |
+| 6,000 | 18.68 | 41.9% | 75.5% | 87.5% |
+
+- **Gate: passed.** At 2,300-2,900 resident experts the held-out static hit rate is 2.5-2.8x the uniform baseline, so D2, D6 and the learned
+  profile stay in the plan.
+- **Per block:** every block is skewed; the 82 most used of 512 experts (16%) take 36-59% of that block's reads, more in later blocks. An equal
+  per-block quota loses almost nothing against a global ranking (44.4% vs 44.5% at 2,300; 50.8% vs 51.2% at 2,900), consistent with leaving
+  cross-block slot rebalancing unbuilt.
+- **Adaptive swaps** add up to about 20 points over static at these sizes, as an upper bound: the model allows unlimited swaps every 32 tokens.
+- **All tokens** (prompt included, 21,855) gives nearly the same curve (44.5% / 50.8% static held out).
+- **Limits:** one run, one seed; a small constructed corpus, not the user's traffic; every reply hit the 320-token cap, so decode is largely
+  reasoning text; short sessions only. It says nothing about speed, the host tier or PCIe. Traces, requests and curves:
+  `~/src/scratch-strata-oracle/nc-route/` (local, not in the repo); `run1.counts` there is a route-counts file for seeding a placement.
 
 ## Expected result (an estimate, to be replaced by measurement)
 
