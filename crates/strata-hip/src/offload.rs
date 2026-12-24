@@ -49,6 +49,8 @@ struct Scratch {
 
 /// Jobs a grouped product takes at most.
 const GROUP_MAX: usize = 8;
+/// Activations one grouped submission takes (the CPU engine's prompt chunk).
+const BATCH_MAX: usize = 32;
 
 /// The weight matrices of the first layers of a CPU engine, on the device.
 pub struct HipOffload {
@@ -59,6 +61,7 @@ pub struct HipOffload {
     layers: usize,
     calls: AtomicU64,
     groups_run: AtomicU64,
+    batches_run: AtomicU64,
     /// Products the device could not compute and the CPU took over (a lost device, an OOM).
     failed: AtomicU64,
 }
@@ -249,10 +252,10 @@ impl HipOffload {
         max_rows: usize,
     ) -> Result<Self, HipError> {
         let scratch = Scratch {
-            x: f32_buffer(&hip, max_cols)?,
+            x: f32_buffer(&hip, max_cols * BATCH_MAX)?,
             y: f32_buffer(&hip, max_rows)?,
-            q8d: hip.alloc(max_cols.div_ceil(32) * 2)?,
-            q8s: hip.alloc(max_cols.div_ceil(32) * 32)?,
+            q8d: hip.alloc(max_cols.div_ceil(32) * 2 * BATCH_MAX)?,
+            q8s: hip.alloc(max_cols.div_ceil(32) * 32 * BATCH_MAX)?,
             ys: Vec::new(),
             gather: f32_buffer(&hip, max_rows)?,
             pinned: hip.buffer_host_uninit(max_rows * 4)?,
@@ -266,6 +269,7 @@ impl HipOffload {
             layers,
             calls: AtomicU64::new(0),
             groups_run: AtomicU64::new(0),
+            batches_run: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         })
     }
@@ -300,6 +304,12 @@ impl HipOffload {
         self.groups_run.load(Ordering::Relaxed)
     }
 
+    /// Submissions that carried several activations.
+    #[must_use]
+    pub fn batches_run(&self) -> u64 {
+        self.batches_run.load(Ordering::Relaxed)
+    }
+
     /// Products the device could not compute (they ran on the CPU instead).
     #[must_use]
     pub fn failed_calls(&self) -> u64 {
@@ -327,15 +337,28 @@ impl HipOffload {
             .then(|| (h, off / h.per_copy))
     }
 
-    /// One upload and quantisation of `x`, a launch per matrix, a gather and one read-back.
+    /// One upload and quantisation of the `n` activations in `x`, a launch per matrix, a gather and one read-back: the
+    /// result is each matrix's `n` rows, one matrix after the other.
     fn run_group(
         &self,
         s: &mut Scratch,
         found: &[(&Held, usize)],
         x: &[f32],
+        n: usize,
     ) -> Result<Vec<f32>, HipError> {
+        let total = found.iter().map(|(h, _)| h.rows).sum::<usize>() * n;
+        // grown at first need: a batch is up to `BATCH_MAX` times a single product's output
+        if total * 4 > s.gather.bytes() {
+            s.gather = f32_buffer(&self.hip, total)?;
+            s.pinned = self.hip.buffer_host_uninit(total * 4)?;
+        }
         while s.ys.len() < found.len() {
-            s.ys.push(f32_buffer(&self.hip, s.gather.bytes() / 4)?);
+            s.ys.push(f32_buffer(&self.hip, s.y.bytes() / 4)?);
+        }
+        for ((h, _), y) in found.iter().zip(&mut s.ys) {
+            if h.rows * n * 4 > y.bytes() {
+                *y = f32_buffer(&self.hip, h.rows * n)?;
+            }
         }
         self.hip.upload_f32(&s.x, x)?;
         if found.iter().any(|(h, _)| h.mat.wants_q8_0()) {
@@ -343,10 +366,15 @@ impl HipOffload {
         }
         let mut at = 0;
         for ((h, copy), y) in found.iter().zip(&s.ys) {
-            h.mat
-                .matvec(&self.hip, Some(*copy), &s.x, Some((&s.q8d, &s.q8s)), y)?;
-            self.hip.copy_at(y, &s.gather, at, h.rows)?;
-            at += h.rows;
+            if n == 1 {
+                h.mat
+                    .matvec(&self.hip, Some(*copy), &s.x, Some((&s.q8d, &s.q8s)), y)?;
+            } else {
+                h.mat
+                    .matvec_rows(&self.hip, None, &s.x, Some((&s.q8d, &s.q8s)), y, n)?;
+            }
+            self.hip.copy_at(y, &s.gather, at, h.rows * n)?;
+            at += h.rows * n;
         }
         self.hip.download_f32_pinned(&s.gather, at, &s.pinned)
     }
@@ -354,42 +382,49 @@ impl HipOffload {
 
 impl MatvecOffload for HipOffload {
     fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
-        if jobs.is_empty() || jobs.len() > GROUP_MAX {
+        let Some(cols) = jobs.first().map(|j| j.cols) else {
+            return false;
+        };
+        let n = x.len() / cols.max(1);
+        if jobs.len() > GROUP_MAX || n == 0 || n > BATCH_MAX || n * cols != x.len() {
             return false;
         }
         let Some(found) = jobs
             .iter()
             .map(|j| {
-                (j.cols == x.len() && j.out.len() == j.rows)
+                (j.cols == cols && j.out.len() == n * j.rows)
                     .then(|| self.find(j.data, j.ty, j.rows, j.cols))
                     .flatten()
+                    // a batch reads one stored matrix, not a copy of a fused stack
+                    .filter(|(_, copy)| n == 1 || *copy == 0)
+                    .filter(|(h, _)| n == 1 || h.len == h.per_copy)
             })
             .collect::<Option<Vec<_>>>()
         else {
             return false;
         };
         let mut s = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-        // the gather buffer holds the widest matrix; a longer group runs job by job
-        if found.iter().map(|(h, _)| h.rows).sum::<usize>() * 4 > s.gather.bytes() {
-            return false;
-        }
         let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
-        let done = self.run_group(&mut s, &found, x);
+        let done = self.run_group(&mut s, &found, x, n);
         drop(span);
-        let n = jobs.len() as u64;
+        let count = jobs.len() as u64;
         match done {
             Ok(y) => {
                 let mut at = 0;
                 for j in jobs {
-                    j.out.copy_from_slice(&y[at..at + j.rows]);
-                    at += j.rows;
+                    let len = j.out.len();
+                    j.out.copy_from_slice(&y[at..at + len]);
+                    at += len;
                 }
-                self.calls.fetch_add(n, Ordering::Relaxed);
+                self.calls.fetch_add(count, Ordering::Relaxed);
                 self.groups_run.fetch_add(1, Ordering::Relaxed);
+                if n > 1 {
+                    self.batches_run.fetch_add(1, Ordering::Relaxed);
+                }
                 true
             }
             Err(e) => {
-                if self.failed.fetch_add(n, Ordering::Relaxed) == 0 {
+                if self.failed.fetch_add(count, Ordering::Relaxed) == 0 {
                     tracing::warn!(target: "strata::device",
                         "a device matvec group failed ({e}); the CPU engine computes those products instead");
                 }
