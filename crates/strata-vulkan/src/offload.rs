@@ -12,7 +12,9 @@ use strata_engine::quant::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
 use crate::experts::Store;
-use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
+use crate::{
+    Bind, Buffer, HostBuffer, Pending, Pipeline, Recorder, Signal, VkError, Vulkan, shader,
+};
 
 /// Bytes of a stored `Q8_0` block: an f16 scale and 32 int8 values.
 const BLOCK: usize = 34;
@@ -41,9 +43,11 @@ struct Device {
     /// Command buffers of the FFNs seen, by their matrices' indices, activation count and the activation's two constants.
     ffns: HashMap<(usize, usize, usize, u32, u32), Recorder>,
     held: Vec<Held>,
-    x_host: HostBuffer,
-    x_dev: Buffer,
-    d_dev: Buffer,
+    /// The quantised activations and their block scales, written by the CPU into the card's memory (host memory without
+    /// resizable BAR); an FFN's activation writes its hidden ones here too.
+    x_dev: HostBuffer,
+    d_dev: HostBuffer,
+    /// An FFN's hidden values.
     y_dev: Buffer,
     y_host: HostBuffer,
     /// Command buffers of the groups seen, by their matrices' indices and activation count (at most [`BATCH_MAX`] counts
@@ -51,7 +55,19 @@ struct Device {
     groups: HashMap<(Vec<usize>, usize), Recorder>,
     /// Bytes of the output buffers.
     y_bytes: u64,
+    /// Set at the end of every command buffer here; the submission that set it last.
+    done: Signal,
+    last: Option<Pending>,
     vk: Vulkan,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // the buffers go right after this: nothing may still use them
+        if let Some(p) = self.last.take() {
+            let _ = self.vk.wait(p);
+        }
+    }
 }
 
 // SAFETY: the Vulkan handles are only reached through the `Mutex` around this struct, so one thread at a time uses the device,
@@ -170,9 +186,8 @@ impl VkOffload {
             .map(|&b| (b * BATCH_MAX as u64).next_multiple_of(256))
             .sum();
         let mut device = Device {
-            x_host: vk.host_buffer_mapped(x_bytes + d_bytes)?,
-            x_dev: vk.buffer(x_bytes)?,
-            d_dev: vk.buffer(d_bytes)?,
+            x_dev: vk.device_buffer_mapped(x_bytes)?,
+            d_dev: vk.device_buffer_mapped(d_bytes)?,
             y_dev: vk.buffer(y_bytes)?,
             y_host: vk.host_readback_mapped(y_bytes)?,
             pipeline,
@@ -181,6 +196,8 @@ impl VkOffload {
             held,
             groups: HashMap::new(),
             y_bytes,
+            done: vk.new_signal()?,
+            last: None,
             vk,
         };
         for i in 0..device.held.len() {
@@ -280,24 +297,9 @@ impl Device {
     /// buffer (each at [`Self::offsets`]): every shape and binding is fixed, only the host buffer's bytes change per call.
     fn record(&self, group: &[usize], n: usize) -> Result<Recorder, VkError> {
         let vk = &self.vk;
-        let cols = self.held[group[0]].cols;
-        let (x_bytes, d_bytes) = ((n * cols) as u64, (n * cols / 32 * 4) as u64);
-        let (offsets, total) = self.offsets(group, n);
+        let (offsets, _) = self.offsets(group, n);
         let count = u32::try_from(n).map_err(|e| VkError(e.to_string()))?;
         let mut rec = vk.record()?;
-        vk.copy_range(
-            &mut rec,
-            Bind::range(self.x_host.buffer(), 0, x_bytes),
-            Bind::all(&self.x_dev),
-            x_bytes,
-        );
-        vk.copy_range(
-            &mut rec,
-            Bind::range(self.x_host.buffer(), x_bytes, d_bytes),
-            Bind::all(&self.d_dev),
-            d_bytes,
-        );
-        vk.barrier(&mut rec);
         for (&i, &at) in group.iter().zip(&offsets) {
             let h = &self.held[i];
             let mut push = [0u8; 8];
@@ -309,22 +311,15 @@ impl Device {
                 &self.pipeline,
                 &[
                     Bind::all(&h.weights),
-                    Bind::all(&self.x_dev),
-                    Bind::all(&self.d_dev),
-                    Bind::range(&self.y_dev, at, (n * h.rows * 4) as u64),
+                    Bind::all(self.x_dev.buffer()),
+                    Bind::all(self.d_dev.buffer()),
+                    Bind::range(self.y_host.buffer(), at, (n * h.rows * 4) as u64),
                 ],
                 &push,
                 [groups, count, 1],
             )?;
         }
-        vk.barrier(&mut rec);
-        vk.copy_range(
-            &mut rec,
-            Bind::range(&self.y_dev, 0, total),
-            Bind::range(self.y_host.buffer(), 0, total),
-            total,
-        );
-        vk.barrier(&mut rec);
+        vk.signal(&mut rec, &self.done);
         vk.finish(&rec)?;
         Ok(rec)
     }
@@ -340,25 +335,10 @@ impl Device {
         let vk = &self.vk;
         let (u, d) = (&self.held[up], &self.held[down]);
         let count = |v: usize| u32::try_from(v).map_err(|e| VkError(e.to_string()));
-        let x_bytes = (n * u.cols) as u64;
-        let d_bytes = (n * u.cols / 32 * 4) as u64;
         let h_bytes = (n * u.rows * 4) as u64;
         let y_bytes = (n * d.rows * 4) as u64;
         let mut rec = vk.record()?;
-        vk.copy_range(
-            &mut rec,
-            Bind::range(self.x_host.buffer(), 0, x_bytes),
-            Bind::all(&self.x_dev),
-            x_bytes,
-        );
-        vk.copy_range(
-            &mut rec,
-            Bind::range(self.x_host.buffer(), x_bytes, d_bytes),
-            Bind::all(&self.d_dev),
-            d_bytes,
-        );
-        vk.barrier(&mut rec);
-        let product = |rec: &mut Recorder, h: &Held, bytes: u64| {
+        let product = |rec: &mut Recorder, h: &Held, y: &Buffer, bytes: u64| {
             let mut push = [0u8; 8];
             push[..4].copy_from_slice(&count(h.rows)?.to_le_bytes());
             push[4..].copy_from_slice(&count(h.cols / 32)?.to_le_bytes());
@@ -367,15 +347,15 @@ impl Device {
                 &self.pipeline,
                 &[
                     Bind::all(&h.weights),
-                    Bind::all(&self.x_dev),
-                    Bind::all(&self.d_dev),
-                    Bind::range(&self.y_dev, 0, bytes),
+                    Bind::all(self.x_dev.buffer()),
+                    Bind::all(self.d_dev.buffer()),
+                    Bind::range(y, 0, bytes),
                 ],
                 &push,
                 [count(h.rows.div_ceil(LOCAL))?, count(n)?, 1],
             )
         };
-        product(&mut rec, u, h_bytes)?;
+        product(&mut rec, u, &self.y_dev, h_bytes)?;
         vk.barrier(&mut rec);
         let blocks = n * u.rows / 32;
         let mut push = [0u8; 12];
@@ -387,22 +367,15 @@ impl Device {
             act,
             &[
                 Bind::range(&self.y_dev, 0, h_bytes),
-                Bind::all(&self.x_dev),
-                Bind::all(&self.d_dev),
+                Bind::all(self.x_dev.buffer()),
+                Bind::all(self.d_dev.buffer()),
             ],
             &push,
             [count(blocks.div_ceil(LOCAL))?, 1, 1],
         )?;
         vk.barrier(&mut rec);
-        product(&mut rec, d, y_bytes)?;
-        vk.barrier(&mut rec);
-        vk.copy_range(
-            &mut rec,
-            Bind::range(&self.y_dev, 0, y_bytes),
-            Bind::range(self.y_host.buffer(), 0, y_bytes),
-            y_bytes,
-        );
-        vk.barrier(&mut rec);
+        product(&mut rec, d, self.y_host.buffer(), y_bytes)?;
+        vk.signal(&mut rec, &self.done);
         vk.finish(&rec)?;
         Ok(rec)
     }
@@ -424,7 +397,8 @@ impl Device {
             let rec = self.record_ffn(act, (up, down, n), constants)?;
             self.ffns.insert(key, rec);
         }
-        self.vk.submit(&self.ffns[&key])?;
+        self.vk
+            .submit_signalled(&self.ffns[&key], &self.done, &mut self.last)?;
         self.read_output(0, out)
     }
 
@@ -465,8 +439,8 @@ impl Device {
             .iter()
             .flat_map(|b| f16_to_f32(b.d).to_le_bytes())
             .collect();
-        self.x_host.write(0, &qs)?;
-        self.x_host.write(qs.len(), &ds)
+        self.x_dev.write(0, &qs)?;
+        self.d_dev.write(0, &ds)
     }
 
     /// The output of matrix `i` of the last submission, written at byte `at`.
@@ -485,7 +459,7 @@ impl Device {
             .rec
             .as_ref()
             .ok_or_else(|| VkError("no command buffer for this matrix".into()))?;
-        self.vk.submit(rec)?;
+        self.vk.submit_signalled(rec, &self.done, &mut self.last)?;
         self.read_output(0, out)
     }
 
@@ -504,7 +478,8 @@ impl Device {
             let rec = self.record(&key.0, n)?;
             self.groups.insert(key.clone(), rec);
         }
-        self.vk.submit(&self.groups[&key])?;
+        self.vk
+            .submit_signalled(&self.groups[&key], &self.done, &mut self.last)?;
         for (&at, job) in offsets.iter().zip(jobs) {
             self.read_output(at, job.out)?;
         }

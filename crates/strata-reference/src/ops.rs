@@ -12,6 +12,11 @@ pub fn axpy(y: &mut [f32], x: &[f32], k: f32) {
     strata_gguf::vecdot::axpy_f32(y, x, k);
 }
 
+/// `y[i] += rows[r][i] * k[r]` for the four rows in turn (`strata_gguf::vecdot::axpy4_f32`: one pass, the same bits).
+pub fn axpy4(y: &mut [f32], rows: [&[f32]; 4], k: [f32; 4]) {
+    strata_gguf::vecdot::axpy4_f32(y, rows, k);
+}
+
 /// `x / (1 + e^-x)`
 #[must_use]
 pub fn silu(x: f32) -> f32 {
@@ -126,10 +131,13 @@ pub fn softmax_with_sink(x: &mut [f32], sink: f32) {
         .max(sink);
     let mut sum = 0f64;
     let mut i = 0;
-    while i + 8 <= x.len() {
-        for j in 0..8 {
-            x[i + j] = expf_ggml(x[i + j] - max);
+    let whole = x.len() & !7;
+    if !strata_gguf::vecdot::expf_ggml_f32(&mut x[..whole], max) {
+        for v in &mut x[..whole] {
+            *v = expf_ggml(*v - max);
         }
+    }
+    while i + 8 <= x.len() {
         let v = &x[i..i + 8];
         sum += f64::from(((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7])));
         i += 8;

@@ -143,6 +143,50 @@ pub(crate) fn axpy_f32(y: &mut [f32], x: &[f32], k: f32) -> bool {
     }
 }
 
+/// [`crate::vecdot::axpy4_f32`] with AVX2, or `false` when the kernel is off or a length differs.
+#[must_use]
+pub(crate) fn axpy4_f32(y: &mut [f32], rows: [&[f32]; 4], k: [f32; 4]) -> bool {
+    if rows.iter().any(|r| r.len() != y.len()) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !enabled() {
+            return false;
+        }
+        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2, the only feature `x86::axpy4_f32` requires.
+        unsafe { x86::axpy4_f32(y, rows, k) };
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = k;
+        false
+    }
+}
+
+/// [`crate::vecdot::expf_ggml_f32`], or `false` when the kernel is off or the length is not a multiple of eight.
+#[must_use]
+pub(crate) fn expf_ggml_f32(x: &mut [f32], shift: f32) -> bool {
+    if !x.len().is_multiple_of(8) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !enabled() || !std::arch::is_x86_feature_detected!("fma") {
+            return false;
+        }
+        // SAFETY: AVX2 (`enabled()`) and FMA were both detected on the running CPU.
+        unsafe { x86::expf_ggml_f32(x, shift) };
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = shift;
+        false
+    }
+}
+
 /// `bytes` as little-endian `f32`s without copying, or `None` when the address or length does not allow it.
 #[must_use]
 pub(crate) fn f32_view(bytes: &[u8]) -> Option<&[f32]> {
@@ -217,6 +261,75 @@ mod x86 {
         }
         for (y, &x) in yt.iter_mut().zip(xt) {
             *y += x * k;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn axpy4_f32(y: &mut [f32], rows: [&[f32]; 4], k: [f32; 4]) {
+        let kv = k.map(|k| _mm256_set1_ps(k));
+        let whole = y.len() / 8;
+        let (ys, yt) = y.as_chunks_mut::<8>();
+        let xs = rows.map(|r| r.as_chunks::<8>());
+        let [a, b, c, d] = xs.map(|(x, _)| &x[..whole]);
+        for ((((y8, a), b), c), d) in ys.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+            // SAFETY: every chunk is exactly eight `f32`s; the unaligned loads and store take any address.
+            unsafe {
+                let mut v = _mm256_loadu_ps(y8.as_ptr());
+                for (x8, kv) in [a, b, c, d].into_iter().zip(kv) {
+                    v = _mm256_add_ps(v, _mm256_mul_ps(_mm256_loadu_ps(x8.as_ptr()), kv));
+                }
+                _mm256_storeu_ps(y8.as_mut_ptr(), v);
+            }
+        }
+        for ((_, xt), k) in xs.into_iter().zip(k) {
+            for (y, &x) in yt.iter_mut().zip(xt) {
+                *y += x * k;
+            }
+        }
+    }
+
+    /// ggml's `ggml_v_expf` (AVX2 and FMA) on `x - shift`; the one-lane form with its comments is `expf_ggml` in
+    /// `strata-reference`. A length that is not a multiple of eight leaves the tail untouched (the caller rules it out).
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn expf_ggml_f32(x: &mut [f32], shift: f32) {
+        let set = |v: f32| _mm256_set1_ps(v);
+        let bits = |v: u32| _mm256_set1_epi32(v.cast_signed());
+        let r = set(12_582_912.0);
+        let log2e = set(f32::from_bits(0x3fb8_aa3b));
+        let abs = _mm256_castsi256_ps(bits(0x7fff_ffff));
+        let shift = set(shift);
+        for x8 in x.as_chunks_mut::<8>().0 {
+            // SAFETY: the chunk is exactly eight `f32`s; the unaligned load takes any address.
+            let x = _mm256_sub_ps(unsafe { _mm256_loadu_ps(x8.as_ptr()) }, shift);
+            let z = _mm256_fmadd_ps(x, log2e, r);
+            let n = _mm256_sub_ps(z, r);
+            let inner = _mm256_fnmadd_ps(n, set(0.693_145_75), x);
+            let b = _mm256_fnmadd_ps(n, set(1.428_606_8e-6), inner);
+            let e = _mm256_slli_epi32::<23>(_mm256_castps_si256(z));
+            let k = _mm256_castsi256_ps(_mm256_add_epi32(e, bits(0x3f80_0000)));
+            let u = _mm256_mul_ps(b, b);
+            let t1 = _mm256_fmadd_ps(set(0.008_247_39), b, set(f32::from_bits(0x3d2b_9f17)));
+            let t2 = _mm256_fmadd_ps(set(0.166_683_96), b, set(0.499_991_27));
+            let j = _mm256_fmadd_ps(
+                _mm256_fmadd_ps(t1, u, t2),
+                u,
+                _mm256_mul_ps(set(0.999_999_4), b),
+            );
+            let mut out = _mm256_fmadd_ps(j, k, k);
+            let size = _mm256_and_ps(n, abs);
+            let far = _mm256_cmp_ps::<_CMP_GT_OQ>(size, set(126.0));
+            if _mm256_movemask_ps(far) != 0 {
+                let low = _mm256_cmp_ps::<_CMP_LE_OQ>(n, _mm256_setzero_ps());
+                let g = _mm256_and_si256(_mm256_castps_si256(low), bits(0x8200_0000));
+                let s1 = _mm256_castsi256_ps(_mm256_add_epi32(g, bits(0x7f00_0000)));
+                let s2 = _mm256_castsi256_ps(_mm256_sub_epi32(e, g));
+                let two_steps = _mm256_mul_ps(_mm256_fmadd_ps(s2, j, s2), s1);
+                let beyond = _mm256_cmp_ps::<_CMP_GT_OQ>(size, set(192.0));
+                let special = _mm256_blendv_ps(two_steps, _mm256_mul_ps(s1, s1), beyond);
+                out = _mm256_blendv_ps(out, special, far);
+            }
+            // SAFETY: as the load.
+            unsafe { _mm256_storeu_ps(x8.as_mut_ptr(), out) };
         }
     }
 

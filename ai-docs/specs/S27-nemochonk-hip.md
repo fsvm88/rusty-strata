@@ -107,6 +107,13 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
 - **S27-R020 Fused FFN (Vulkan).** As S27-R017 on `--device vulkan`, with the activation and quantisation of S27-R019, on the
   offload's own Vulkan device; without `shaderFloat64`, or for a matrix the set does not hold, the two products stay separate
   submissions (`strata-vulkan/tests/nemochonk_offload.rs`).
+- **S27-R021 No staging copies, completion by event (Vulkan offload).** The CPU writes the quantised activations into the card's
+  memory (resizable BAR; host memory without it), the last shader writes its output into host memory, and the command buffer ends by
+  setting a Vulkan event that the host polls for up to 2 ms before it sleeps on the fence. A submission's fence is waited for before
+  the next submission and before any buffer is dropped.
+- **S27-R022 CPU side of the mixers.** The softmax's `expf` runs on AVX2 and FMA with the one-lane reference's bits on every `f32`
+  (`strata-reference/tests/expf_simd.rs`), the attention adds four values per pass (`strata-gguf/tests/simd_parity.rs`), the GDP
+  convolution runs lag by lag, and a token alone shares out its convolution channels and delta-rule heads on the side pool (six threads).
 
 ## Later steps (no requirements yet)
 

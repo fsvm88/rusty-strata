@@ -373,3 +373,25 @@ fn f32_dot_matches_scalar_bit_for_bit() {
         );
     }
 }
+
+// covers S11-R010: four rows at once give the bits of four rows one after the other
+#[test]
+fn four_axpys_in_one_pass_equal_four_in_turn() {
+    use strata_gguf::vecdot::{axpy_f32, axpy4_f32};
+    for n in [0usize, 1, 7, 8, 9, 63, 64, 65, 71, 256, 300] {
+        let value = |i: usize| ((i * 7919 + 13) % 2003) as f32 / 517.0 - 1.9;
+        let rows: Vec<Vec<f32>> = (0..4)
+            .map(|r| (0..n).map(|i| value(i + r * 977)).collect())
+            .collect();
+        let k = [0.37f32, -1.0e-3, 2.5, 0.123_456_7];
+        let start: Vec<f32> = (0..n).map(|i| value(i + 5000)).collect();
+        let mut want = start.clone();
+        for (row, k) in rows.iter().zip(k) {
+            axpy_f32(&mut want, row, k);
+        }
+        let mut got = start;
+        axpy4_f32(&mut got, [&rows[0], &rows[1], &rows[2], &rows[3]], k);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&want), bits(&got), "length {n}");
+    }
+}

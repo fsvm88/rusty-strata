@@ -25,7 +25,7 @@ use crate::model::{
 };
 use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, top_k};
-use crate::ops::{axpy, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
+use crate::ops::{axpy, axpy4, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
 use crate::prof::{self, Phase};
 use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
@@ -321,6 +321,16 @@ pub fn relu_sq_clamped(v: &mut [f32]) {
 /// Tokens of a prompt taken through a block together (S27-R016).
 const CHUNK: usize = crate::offload::BATCH_MAX;
 
+/// The causal convolution's weights, stored channel by channel, reordered lag by lag.
+fn by_lag(w: &[f32], kernel: usize) -> Vec<f32> {
+    (0..kernel)
+        .flat_map(|k| w.iter().skip(k).step_by(kernel).copied())
+        .collect()
+}
+
+/// Convolution channels one side-pool task takes (one token's inputs).
+const CHANNELS_PER_TASK: usize = 2048;
+
 /// Attention heads one side-pool task takes.
 const HEADS_PER_TASK: usize = 4;
 
@@ -610,7 +620,10 @@ impl<'a> NemoChonk<'a> {
                     gate: matrix(set, &t("attn_gate.weight"), e, h * dv)?,
                     alpha: matrix(set, &t("ssm_alpha.weight"), e, h)?,
                     beta: matrix(set, &t("ssm_beta.weight"), e, h * HOUSEHOLDER)?,
-                    conv: f32_tensor(set, &t("ssm_conv1d.weight"), hp.conv_dim() * hp.conv_kernel)?,
+                    conv: by_lag(
+                        &f32_tensor(set, &t("ssm_conv1d.weight"), hp.conv_dim() * hp.conv_kernel)?,
+                        hp.conv_kernel,
+                    ),
                     a: f32_tensor(set, &t("ssm_a.weight"), h)?,
                     dt_b: f32_tensor(set, &t("ssm_dt.bias"), h)?,
                     norm: f32_tensor(set, &t("ssm_norm.weight"), h * dv)?,
@@ -863,24 +876,28 @@ impl<'a> NemoChonk<'a> {
             row[nq + nk..].copy_from_slice(&v[t * nv..(t + 1) * nv]);
         }
         st.conv.copy_from_slice(&raw[n * cd..]);
-        let inputs = |t: usize| {
+        let inputs = |t: usize, pool: Option<&rayon::ThreadPool>| {
             self.gdp_inputs(
                 g,
                 &raw[t * cd..t * cd + hist + cd],
                 &beta[t * h * r..(t + 1) * h * r],
                 &alpha[t * h..(t + 1) * h],
+                pool,
             )
         };
-        let steps: Vec<GdpStep> = match crate::threads::side_pool() {
-            Some(pool) if n > 1 => pool.install(|| (0..n).into_par_iter().map(inputs).collect()),
-            _ => (0..n).map(inputs).collect(),
+        let side = crate::threads::side_pool();
+        let steps: Vec<GdpStep> = match side {
+            Some(pool) if n > 1 => {
+                pool.install(|| (0..n).into_par_iter().map(|t| inputs(t, None)).collect())
+            }
+            _ => (0..n).map(|t| inputs(t, side)).collect(),
         };
         // the delta rule: the heads share nothing, and each takes the tokens in order
         let mut out = vec![0f32; n * h * dv];
         let width = dv * dk;
         match crate::threads::side_pool() {
-            // one token is too little work to hand out (measured: no gain)
-            Some(pool) if n > 1 => {
+            // a token alone too: the heads are enough work for the side pool
+            Some(pool) => {
                 let mut per_head: Vec<Vec<&mut [f32]>> =
                     (0..h).map(|_| Vec::with_capacity(n)).collect();
                 for row in out.chunks_mut(h * dv) {
@@ -934,19 +951,40 @@ impl<'a> NemoChonk<'a> {
 
     /// What one token brings to the delta rule: the causal convolution over `window` (the raw projections of the last
     /// `kernel - 1` tokens and this one, oldest first), then the normalised queries and keys, the values, the update rates
-    /// and the decays.
-    fn gdp_inputs(&self, g: &Gdp<'_>, window: &[f32], beta: &[f32], alpha: &[f32]) -> GdpStep {
+    /// and the decays. `pool` shares out the channels of a token that runs alone.
+    fn gdp_inputs(
+        &self,
+        g: &Gdp<'_>,
+        window: &[f32],
+        beta: &[f32],
+        alpha: &[f32],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> GdpStep {
         let hp = &self.hp;
         let (h, dk, r) = (hp.gdp_heads, hp.gdp_dk, HOUSEHOLDER);
         let cd = hp.conv_dim();
-        let kernel = hp.conv_kernel;
+        // lag by lag over the channels (`g.conv` is stored that way), so the loop vectorises; each channel adds its lags in
+        // the same order as a loop over channels would
         let mut mixed = vec![0f32; cd];
-        for ch in 0..cd {
-            let mut acc = 0f32;
-            for kk in 0..kernel {
-                acc += window[kk * cd + ch] * g.conv[ch * kernel + kk];
+        let channels = |from: usize, out: &mut [f32]| {
+            for (w, x) in g.conv.chunks_exact(cd).zip(window.chunks_exact(cd)) {
+                let at = from..from + out.len();
+                for ((m, &w), &x) in out.iter_mut().zip(&w[at.clone()]).zip(&x[at]) {
+                    *m += x * w;
+                }
             }
-            mixed[ch] = silu(acc);
+            for m in out {
+                *m = silu(*m);
+            }
+        };
+        match pool {
+            Some(pool) => pool.install(|| {
+                mixed
+                    .par_chunks_mut(CHANNELS_PER_TASK)
+                    .enumerate()
+                    .for_each(|(i, out)| channels(i * CHANNELS_PER_TASK, out));
+            }),
+            None => channels(0, &mut mixed),
         }
 
         let mut q = mixed[..h * dk].to_vec();
@@ -1179,10 +1217,18 @@ impl<'a> NemoChonk<'a> {
             for row in scores.chunks_mut(chosen.len()) {
                 softmax(row);
             }
-            for (at, &p) in chosen.iter().enumerate() {
-                let value = &vbuf[p * hd..(p + 1) * hd];
+            let value = |p: usize| &vbuf[p * hd..(p + 1) * hd];
+            let (fours, rest) = chosen.as_chunks::<4>();
+            for (i, four) in fours.iter().enumerate() {
+                let rows = four.map(value);
                 for (h, o) in out.chunks_mut(hd).enumerate() {
-                    axpy(o, value, scores[h * chosen.len() + at]);
+                    let w = &scores[h * chosen.len() + i * 4..][..4];
+                    axpy4(o, rows, [w[0], w[1], w[2], w[3]]);
+                }
+            }
+            for (at, &p) in rest.iter().enumerate() {
+                for (h, o) in out.chunks_mut(hd).enumerate() {
+                    axpy(o, value(p), scores[h * chosen.len() + fours.len() * 4 + at]);
                 }
             }
         };

@@ -246,6 +246,29 @@ pub fn axpy_f32(y: &mut [f32], x: &[f32], k: f32) {
     }
 }
 
+/// Four [`axpy_f32`] in turn (`rows[0]` first) in one pass over `y`: the same rounded operations per element, so the same bits.
+///
+/// # Panics
+/// When a row is not as long as `y`.
+pub fn axpy4_f32(y: &mut [f32], rows: [&[f32]; 4], k: [f32; 4]) {
+    assert!(
+        rows.iter().all(|r| r.len() == y.len()),
+        "rows of another length"
+    );
+    if !simd::axpy4_f32(y, rows, k) {
+        for (row, k) in rows.iter().zip(k) {
+            axpy_f32(y, row, k);
+        }
+    }
+}
+
+/// `x = expf(x - shift)` with ggml's `ggml_v_expf` on AVX2 and FMA, for a length that is a multiple of eight; `false` (nothing
+/// written) for another length or without those features, and the caller runs its one-lane form (the same bits).
+#[must_use]
+pub fn expf_ggml_f32(x: &mut [f32], shift: f32) -> bool {
+    simd::expf_ggml_f32(x, shift)
+}
+
 /// Eight-lane f32 dot with a fixed combination order: `a` and `b` must have the same length. AVX2 when active; the
 /// result is bit-identical to [`dot_f32_scalar`] either way, so it does not depend on the SIMD width or the thread count.
 #[must_use]

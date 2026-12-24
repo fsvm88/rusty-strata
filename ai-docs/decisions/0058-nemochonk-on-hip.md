@@ -346,7 +346,25 @@ spread of this machine):
 (`RADV_DEBUG=shaderstats`), and of the 169 HIP kernels in `kernels.hip` the three that spill (`k_gdn_delta_chunk`,
 `k_attn_wmma2_part`, `k_route_ds2`) belong to other paths (`ai-docs/research/qwen4-profile.md`).
 
-**Open costs at depth** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
+**Third pass (2026-12-24, after a reboot into kernel 7.3.10; Vulkan, store 6,000 MiB, same reply hashes).** Per decoded token at 7,024
+tokens, measured with temporary timers:
+
+| Change | Step, ms per token | Whole model |
+|---|---|---|
+| GDP convolution lag by lag (vectorises), then channels on the side pool | 3.9 -> 2.4 | decode 20.7 -> 22.4-22.7 with the next row |
+| Delta-rule heads of a single token on the side pool (an earlier measurement had found no gain) | 5.7 -> 1.9-2.9 | as above |
+| Vector `expf` in the softmax, four values per pass (S27-R022) | attention read 10.1 -> 8.1 | prompt 86.5 -> 89.8, decode 22.5 -> 23.2 |
+| Side pool of 4 / 6 / 8 threads | - | prompt 80 / 86.5 / 86, decode equal: 6 |
+| Input written into VRAM, output into host memory, event instead of fence (S27-R021) | device 23 -> 21-23 | short context 30.0 -> 32.2, prompt 89.8 -> 92 |
+| Attention heads per task 1 / 2 / 4 / 8 | - | prompt 68 / 82 / 88 / 87, decode 21.9 / 22.3 / 22.6 / 21.2: 4 kept |
+| Main pool 10 or 8 threads beside 6 or 8 side threads | - | no gain; rejected |
+| Polling the fence instead of sleeping on it (two pairs) | none | rejected: the fence itself arrives ~20 us after the data |
+| Mixer on the main pool in the 12 blocks without experts (five pairs) | none | rejected: mean difference 0.3 tok/s, both signs |
+
+A submission costs about 10 us of quantising, 25 us in `vkQueueSubmit` and 95 us until its results are there, 72 us of them GPU
+time (timestamps; about 11 ms of a token's 23 ms of device time).
+
+**Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
 13 ms. Moving attention and KV to the card, or the routed chain's remaining parts (ADR 0058 N1-N7), is not built.
 

@@ -25,14 +25,14 @@ pub fn init_global_pool(n: usize) -> Result<(), String> {
 
 /// A second, small pool for a parallel kernel that runs at the same time as a large one on the global pool (`nemochonk`'s
 /// sparse attention beside its routed experts): queued behind the large kernel's tasks it would wait, and slow them. At most
-/// four threads, and no more than half the logical CPUs. `None` when the pool cannot be built: the caller runs serially.
+/// six threads, and no more than half the logical CPUs. `None` when the pool cannot be built: the caller runs serially.
 #[must_use]
 pub fn side_pool() -> Option<&'static rayon::ThreadPool> {
     static SIDE: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     SIDE.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         rayon::ThreadPoolBuilder::new()
-            .num_threads((cpus / 2).clamp(1, 4))
+            .num_threads((cpus / 2).clamp(1, 6))
             .build()
             .ok()
     })

@@ -263,6 +263,20 @@ impl HostBuffer {
 #[must_use = "a submission must be waited for before its buffers are used again"]
 pub struct Pending(vk::Fence);
 
+/// What a command buffer sets when its results are in place ([`Vulkan::signal`]) and the host polls: it arrives some 20 us before
+/// the submission's fence.
+pub struct Signal {
+    event: vk::Event,
+    dev: ash::Device,
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        // SAFETY: the owner waits for every submission that sets the event before dropping it ([`Vulkan::submit_signalled`]).
+        unsafe { self.dev.destroy_event(self.event, None) };
+    }
+}
+
 /// A command buffer being recorded: dispatches with barriers between them, copies, and timestamps. Submit it with [`Vulkan::submit`]
 /// (it can be submitted again and again: it is recorded without `ONE_TIME_SUBMIT`).
 pub struct Recorder {
@@ -540,7 +554,7 @@ impl Vulkan {
                 dst.size
             )));
         }
-        let stage = self.host_buffer(data.len() as u64, false)?;
+        let stage = self.host_buffer(data.len() as u64, vk::MemoryPropertyFlags::empty())?;
         // SAFETY: the staging memory is host-visible and coherent, mapped for its whole size, and `data` fits it.
         unsafe {
             let ptr = self
@@ -566,7 +580,7 @@ impl Vulkan {
                 src.size
             )));
         }
-        let stage = self.host_buffer(size, true)?;
+        let stage = self.host_buffer(size, vk::MemoryPropertyFlags::HOST_CACHED)?;
         let r = self.copy(src, &stage, size);
         let out = r.and_then(|()| {
             // SAFETY: the copy finished (waited for); the staging memory is host-visible and coherent and holds `size` bytes.
@@ -656,10 +670,14 @@ impl Vulkan {
     }
 
     /// A host-visible, host-coherent buffer (the staging side of [`Vulkan::upload`] and [`Vulkan::download`]).
-    fn host_buffer(&self, size: u64, cached: bool) -> Result<Buffer, VkError> {
+    fn host_buffer(&self, size: u64, prefer: vk::MemoryPropertyFlags) -> Result<Buffer, VkError> {
         let bci = vk::BufferCreateInfo::default()
             .size(size.max(4))
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a live device and a valid create info.
         let raw = unsafe { self.device.create_buffer(&bci, None) }
@@ -668,14 +686,8 @@ impl Vulkan {
         let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
         let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         // read-back buffers: cached memory when there is some (uncached/write-combined host memory reads at a fraction of a GB/s)
-        let ty = cached
-            .then(|| {
-                self.memory_type(
-                    req.memory_type_bits,
-                    want | vk::MemoryPropertyFlags::HOST_CACHED,
-                )
-            })
-            .flatten()
+        let ty = self
+            .memory_type(req.memory_type_bits, want | prefer)
             .or_else(|| self.memory_type(req.memory_type_bits, want));
         let Some(ty) = ty else {
             // SAFETY: the buffer is unused.
@@ -978,7 +990,7 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when the buffer, its memory or the mapping fails.
     pub fn host_buffer_mapped(&self, size: u64) -> Result<HostBuffer, VkError> {
-        self.host_buffer_mapped_with(size, false)
+        self.host_buffer_mapped_with(size, vk::MemoryPropertyFlags::empty())
     }
 
     /// As [`Vulkan::host_buffer_mapped`] for data the CPU reads back (logits): host-cached memory when the device has it.
@@ -986,11 +998,24 @@ impl Vulkan {
     /// # Errors
     /// As [`Vulkan::host_buffer_mapped`].
     pub fn host_readback_mapped(&self, size: u64) -> Result<HostBuffer, VkError> {
-        self.host_buffer_mapped_with(size, true)
+        self.host_buffer_mapped_with(size, vk::MemoryPropertyFlags::HOST_CACHED)
     }
 
-    fn host_buffer_mapped_with(&self, size: u64, cached: bool) -> Result<HostBuffer, VkError> {
-        let buf = self.host_buffer(size, cached)?;
+    /// As [`Vulkan::host_buffer_mapped`] for data the shaders read many times: the card's own memory when the CPU can reach it
+    /// (resizable BAR), so it needs no copy; host memory otherwise. Write it only: reading it back is very slow.
+    ///
+    /// # Errors
+    /// As [`Vulkan::host_buffer_mapped`].
+    pub fn device_buffer_mapped(&self, size: u64) -> Result<HostBuffer, VkError> {
+        self.host_buffer_mapped_with(size, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }
+
+    fn host_buffer_mapped_with(
+        &self,
+        size: u64,
+        prefer: vk::MemoryPropertyFlags,
+    ) -> Result<HostBuffer, VkError> {
+        let buf = self.host_buffer(size, prefer)?;
         // SAFETY: the memory is host-visible and was just allocated; it stays mapped until `free_host_buffer`.
         let ptr = unsafe {
             self.device
@@ -1270,6 +1295,73 @@ impl Vulkan {
             self.device.destroy_fence(pending.0, None);
             r.map_err(|e| vk_err("wait_for_fences", e))
         }
+    }
+
+    /// A new, unset signal.
+    ///
+    /// # Errors
+    /// [`VkError`] when the event cannot be created.
+    pub fn new_signal(&self) -> Result<Signal, VkError> {
+        // SAFETY: a live device and a valid create info.
+        let event = unsafe {
+            self.device
+                .create_event(&vk::EventCreateInfo::default(), None)
+        }
+        .map_err(|e| vk_err("create_event", e))?;
+        Ok(Signal {
+            event,
+            dev: self.device.clone(),
+        })
+    }
+
+    /// Records the end of a command buffer for [`Vulkan::submit_signalled`]: everything before it is finished and visible to
+    /// the host, then `signal` is set.
+    pub fn signal(&self, rec: &mut Recorder, signal: &Signal) {
+        self.barrier(rec);
+        // SAFETY: the command buffer is in the recording state and the event belongs to this device.
+        unsafe {
+            self.device.cmd_set_event(
+                rec.cb,
+                signal.event,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            )
+        };
+    }
+
+    /// Submits a command buffer that ends with [`Vulkan::signal`] and returns when its results can be read. `last` holds the
+    /// previous such submission: its fence is taken care of here, before anything it used is submitted again. The caller waits
+    /// for `last` ([`Vulkan::wait`]) before dropping a buffer, recorder or signal it uses.
+    ///
+    /// # Errors
+    /// [`VkError`] when a submission fails.
+    pub fn submit_signalled(
+        &self,
+        rec: &Recorder,
+        signal: &Signal,
+        last: &mut Option<Pending>,
+    ) -> Result<(), VkError> {
+        /// Longer than any product here takes; a thread that waits longer sleeps on the fence instead.
+        const POLL: std::time::Duration = std::time::Duration::from_millis(2);
+        if let Some(p) = last.take() {
+            self.wait(p)?;
+        }
+        // SAFETY: no submission that sets the event is pending (waited for above).
+        unsafe { self.device.reset_event(signal.event) }.map_err(|e| vk_err("reset_event", e))?;
+        let pending = self.start(rec)?;
+        let from = std::time::Instant::now();
+        let is_set = || {
+            // SAFETY: a live event of this device.
+            let status = unsafe { self.device.get_event_status(signal.event) };
+            matches!(status, Ok(true))
+        };
+        while !is_set() {
+            if from.elapsed() > POLL {
+                return self.wait(pending);
+            }
+            std::hint::spin_loop();
+        }
+        *last = Some(pending);
+        Ok(())
     }
 
     /// Ends the recording (call once, before the first [`Vulkan::submit`]).
