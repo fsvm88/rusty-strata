@@ -2781,9 +2781,14 @@ fn tiny_nemochonk_bytes(seed: u64, extra: &[(&str, Value)], quantised: bool) -> 
         } else {
             (GgmlType::F32, f32_bytes(r, n, scale, offset))
         };
+        let mut dims = dims.to_vec();
+        if quantised {
+            // as the real file's converter writes its matrices: four dimensions, the last two 1
+            dims.resize(dims.len().max(4), 1);
+        }
         ts.push(TensorSpec {
             name,
-            dims: dims.to_vec(),
+            dims,
             ty,
             data,
         });

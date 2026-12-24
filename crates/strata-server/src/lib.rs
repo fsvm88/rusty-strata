@@ -16,6 +16,7 @@ pub mod hook;
 pub mod logging;
 pub mod mcp;
 pub mod metrics;
+pub mod offload_device;
 pub mod openai;
 pub mod prompt;
 pub mod prompt_cache;

@@ -286,38 +286,47 @@ pub(crate) fn serve(
             kind.name()
         )));
     }
-    let choice = strata_server::device::choose(
-        &strata_server::device::DeviceRequest {
-            kind,
-            path,
-            name: &name,
-            context,
-            vram_reserve_mib,
-            vram_budget_mib,
-            lookup_draft: draft_len,
-            mtp_path: mtp.as_deref(),
-            kv,
-            rope_scaling: rope_args.any(),
-            rope_args,
-            gumbel,
-            expert_cache_mib,
-            kv_resident,
-            expert_adapt_every,
-            expert_adapt_max_swaps,
-            expert_profile_save: expert_profile_save.map(std::path::Path::new),
-            expert_profile_save_every,
-            expert_profile: expert_profile.map(std::path::Path::new),
-            expert_segment_mib,
-            vram_governor: cfg.and_then(|c| c.device.vram_governor),
-            mtp_draft_vocab: mtp_draft_vocab.as_deref(),
-            spec_adaptive,
-            mtp_tuning,
-            before_load: &hook,
-            lazy,
+    let request = strata_server::device::DeviceRequest {
+        kind,
+        path,
+        name: &name,
+        context,
+        vram_reserve_mib,
+        vram_budget_mib,
+        lookup_draft: draft_len,
+        mtp_path: mtp.as_deref(),
+        kv,
+        rope_scaling: rope_args.any(),
+        rope_args,
+        gumbel,
+        expert_cache_mib,
+        kv_resident,
+        expert_adapt_every,
+        expert_adapt_max_swaps,
+        expert_profile_save: expert_profile_save.map(std::path::Path::new),
+        expert_profile_save_every,
+        expert_profile: expert_profile.map(std::path::Path::new),
+        expert_segment_mib,
+        vram_governor: cfg.and_then(|c| c.device.vram_governor),
+        mtp_draft_vocab: mtp_draft_vocab.as_deref(),
+        spec_adaptive,
+        mtp_tuning,
+        before_load: &hook,
+        lazy,
+    };
+    let refused = |r: strata_server::device::Refusal| {
+        CliError::Engine(format!("--device {}: {r}", kind.name()))
+    };
+    // a matvec offload runs under the CPU engine, with all its settings (S27-R009)
+    let offload = strata_server::offload_device::for_request(&request).map_err(refused)?;
+    let choice = match offload {
+        Some(_) => strata_server::device::Choice::Cpu {
+            reason: None,
+            skipped: Vec::new(),
         },
-        strata_server::device::Probe::Real,
-    )
-    .map_err(|r| CliError::Engine(format!("--device {}: {r}", kind.name())))?;
+        None => strata_server::device::choose(&request, strata_server::device::Probe::Real)
+            .map_err(refused)?,
+    };
     let engine: std::sync::Arc<dyn strata_server::engine::Engine> = match choice {
         strata_server::device::Choice::Device {
             engine,
@@ -363,6 +372,9 @@ pub(crate) fn serve(
                     .map_err(|e| CliError::Engine(e.to_string()))?;
             }
             engine = engine.with_mtp_tuning(mtp_tuning);
+            if let Some(o) = offload {
+                engine = engine.with_offload(o);
+            }
             if !lazy {
                 strata_server::engine::Engine::load(&engine)
                     .map_err(|e| CliError::Engine(e.to_string()))?;

@@ -249,7 +249,9 @@ pub fn dense_tensors(set: &GgufSet) -> Vec<DenseTensor> {
         .filter(|n| (n.starts_with("blk.") || *n == "output.weight") && !n.contains("_exps"))
         .filter_map(|n| {
             let info = set.tensor_info(n)?;
-            (info.ty == GgmlType::Q8_0 && info.dims.len() == 2).then(|| DenseTensor {
+            // the converter pads a matrix to four dimensions with ones
+            let matrix = info.dims.len() >= 2 && info.dims[2..].iter().all(|&d| d == 1);
+            (info.ty == GgmlType::Q8_0 && matrix).then(|| DenseTensor {
                 name: n.to_owned(),
                 cols: info.dims[0] as usize,
                 rows: info.dims[1] as usize,

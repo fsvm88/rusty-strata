@@ -56,7 +56,7 @@ pub struct VkOffload {
 /// The stored blocks of a matrix as the shader reads them.
 fn repack(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / BLOCK * PACKED_WORDS * 4);
-    for block in data.chunks_exact(BLOCK) {
+    for block in data.as_chunks::<BLOCK>().0 {
         let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         out.extend_from_slice(&d.to_le_bytes());
         out.extend_from_slice(&block[2..]);

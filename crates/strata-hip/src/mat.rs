@@ -650,7 +650,11 @@ impl Mat {
         let vector_ok = experts == 1 && rows == 1 && info.dims == [cols as u64];
         // a grouped tensor may be stored flat, `[cols, rows * groups]` (DeepSeek V4's `wo_a`): the same bytes
         let flat_ok = experts > 1 && info.dims == [cols as u64, (rows * experts) as u64];
-        if info.dims != want && !vector_ok && !flat_ok {
+        // some converters pad a matrix to four dimensions with ones (`nemochonk`): the same bytes
+        let padded_ok = info.dims.len() > want.len()
+            && info.dims.starts_with(&want)
+            && info.dims[want.len()..].iter().all(|&d| d == 1);
+        if info.dims != want && !vector_ok && !flat_ok && !padded_ok {
             return Err(HipError::Invalid(format!(
                 "{name}: dims {:?}, expected {want:?}",
                 info.dims

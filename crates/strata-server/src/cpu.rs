@@ -37,6 +37,7 @@ use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
 use strata_tok::{SpecialTokens, TokError, Tokenizer};
 
+use crate::offload_device::Offload;
 use crate::prompt_cache::Schedule;
 
 use crate::engine::{
@@ -311,6 +312,8 @@ impl AnyModel {
 
 /// The weights and the mapping they borrow. `model` is declared first so it drops before `set`.
 struct Loaded {
+    /// The device offload of this model's matrices (S27-R009); declared first so it is gone before the mapping is.
+    offload: Option<strata_engine::offload::Registration>,
     /// Fingerprint session files are bound to (spec S16-R002).
     model_id: String,
     /// Snapshots of processed prompts (spec S10); dies with the weights.
@@ -416,6 +419,7 @@ impl Loaded {
         let model_id = static_set.model_id().to_string();
         let mtp_embedded = draft_head_report(static_set, None).embedded;
         Ok(Self {
+            offload: None,
             model_id,
             cache: Mutex::new(PrefixCache::new(cache_bytes, cache_entries)),
             model,
@@ -423,6 +427,19 @@ impl Loaded {
             mtp_embedded,
             set,
         })
+    }
+}
+
+impl Loaded {
+    /// Puts the matrices `factory` picks on its device and registers them for this model's products.
+    #[allow(unsafe_code)] // the same self-reference as `open`
+    fn attach(&mut self, offload: &Offload) -> Result<String, String> {
+        // SAFETY: as in `open`: `set` is heap-allocated and owned by `self`, and the registration (the only holder of anything that
+        // refers into it) is the first field, so it drops before `set`.
+        let set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*self.set) };
+        let (device, summary) = (offload.factory)(set)?;
+        self.offload = Some(strata_engine::offload::register(device));
+        Ok(summary)
     }
 }
 
@@ -481,6 +498,8 @@ pub struct CpuEngine {
     pub last_reused: std::sync::atomic::AtomicUsize,
     /// Architecture and load time of the loaded model (S23-R017).
     load_info: Mutex<Option<LoadInfo>>,
+    /// The device that computes the dense matrices, run at every load (S27-R009); `None` for a plain CPU engine.
+    offload: Option<Offload>,
 }
 
 impl CpuEngine {
@@ -545,6 +564,7 @@ impl CpuEngine {
             prompt_cache_bytes: DEFAULT_PROMPT_CACHE_MIB << 20,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
             load_info: Mutex::new(None),
+            offload: None,
         })
     }
 
@@ -560,6 +580,13 @@ impl CpuEngine {
     #[must_use]
     pub fn turn_marker(&self) -> Option<u32> {
         self.turn
+    }
+
+    /// Serves with the dense matrices on a device (spec S27-R009); the device is opened at each load of the weights.
+    #[must_use]
+    pub fn with_offload(mut self, offload: Offload) -> Self {
+        self.offload = Some(offload);
+        self
     }
 
     /// Sets the KV cache precision for new sessions (default full precision; `Int8` needs a quarter of the memory).
@@ -781,18 +808,26 @@ impl CpuEngine {
         let _load =
             tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
         let began = std::time::Instant::now();
-        let m = Arc::new(
-            Loaded::open(
-                &self.file,
-                self.mtp.as_deref(),
-                self.dspark.as_deref(),
-                &self.rope,
-                self.prompt_cache_entries,
-                self.prompt_cache_bytes,
-            )
-            .map_err(|e| EngineError::Failed(e.to_string()))?,
-        );
-        tracing::info!(target: "strata::load", model = %self.name, device = "cpu",
+        let mut loaded = Loaded::open(
+            &self.file,
+            self.mtp.as_deref(),
+            self.dspark.as_deref(),
+            &self.rope,
+            self.prompt_cache_entries,
+            self.prompt_cache_bytes,
+        )
+        .map_err(|e| EngineError::Failed(e.to_string()))?;
+        // a device that cannot take the matrices fails the load: no silent serving on the CPU (S27-R009)
+        let device = match &self.offload {
+            Some(o) => {
+                let summary = loaded.attach(o).map_err(EngineError::Failed)?;
+                tracing::info!(target: "strata::device", "{summary}");
+                o.device
+            }
+            None => "cpu",
+        };
+        let m = Arc::new(loaded);
+        tracing::info!(target: "strata::load", model = %self.name, device,
             arch = Arch::from_gguf(&m.set).map_or("unknown", Arch::name),
             file_bytes = std::fs::metadata(&self.file).map_or(0, |md| md.len()),
             seconds = (began.elapsed().as_secs_f64() * 1e3).round() / 1e3, "model loaded");
@@ -803,7 +838,7 @@ impl CpuEngine {
             arch: Arch::from_gguf(&m.set)
                 .map_or("unknown", Arch::name)
                 .to_owned(),
-            device: "cpu",
+            device,
             seconds: began.elapsed().as_secs_f64(),
             quant: crate::engine::dominant_quant(&m.set),
             oom_retries: None,

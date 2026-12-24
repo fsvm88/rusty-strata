@@ -249,6 +249,27 @@ pub enum Choice {
 /// # Errors
 /// Only for `gpu` and `hip`: the [`Refusal`] that keeps the device engine from starting.
 pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> {
+    // an architecture served by the matvec offload (S27-R009); callers with their own CPU engine settings ask
+    // `offload_device::for_request` first
+    if let Some(offload) = crate::offload_device::for_request(req)? {
+        let device = offload.device;
+        let engine = crate::cpu::CpuEngine::open_lazy(req.path, req.name, req.context)
+            .map_err(|e| Refusal::Failed(e.to_string()))?
+            .with_before_load(req.before_load.to_vec())
+            .with_kv(req.kv)
+            .with_speculation(req.lookup_draft)
+            .with_rope_scaling(req.rope_args)
+            .with_gumbel(req.gumbel)
+            .with_offload(offload);
+        if !req.lazy {
+            Engine::load(&engine).map_err(|e| Refusal::Failed(e.to_string()))?;
+        }
+        return Ok(Choice::Device {
+            engine: Arc::new(engine),
+            summary: format!("the CPU engine with its dense matrices on {device} (matvec offload)"),
+            skipped: Vec::new(),
+        });
+    }
     match req.kind {
         DeviceKind::Cpu => Ok(Choice::Cpu {
             reason: None,

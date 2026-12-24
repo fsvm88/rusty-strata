@@ -269,7 +269,7 @@ impl<D: Decoder> Decoder for Timed<'_, D> {
 pub struct LoadInfo {
     /// Architecture name.
     pub arch: String,
-    /// `cpu`, `gpu` or `hip`.
+    /// `cpu`, `gpu`, `hip` or `vulkan`.
     pub device: &'static str,
     /// Seconds the load took.
     pub seconds: f64,
