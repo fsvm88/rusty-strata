@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## `nemochonk` on HIP (ADR 0058, S27) and the crash recovery (2026-12-24)
+- The crash left 17 empty git objects (the last commit: 1 commit, 16 trees/blobs). Working files were intact: the 16 trees/blobs were regenerated with identical hashes, and the commit was remade as `ea191b04` (the old signed `8050fe71` cannot be reproduced). `git fsck --full` clean. Pre-repair copy: `~/src/rusty-strata-git-backup/` (delete when no longer wanted). Cause of the crash not established (no GPU reset/OOM/btrfs error in the journal; NFS `nas` timeouts until the log stops).
+- ADR 0058 accepted decisions: Q4_K_XL first, `strata.service` may be disabled while needed, no VRAM cap with a 768 MiB governor reserve, N0 first.
+- N0 (S27-R001..R005): trace hook (`STRATA_ROUTE_TRACE`, CPU engine) and `xtask route-curve` built and unit-tested. `scripts/ci.sh` exit 0 after a clippy fix in `routecurve.rs` (299 s; spec-coverage shows S26 0/9, S27 2/5). **Next: run the measurement** on the real Q4_K_XL file (freshbench/freshbench2 outputs + chat transcripts), put the hit-rate curve in ADR 0058's status; its gate decides D2/D6. N1-N7 not started.
+
 ## Mistral 5 Nano (`nemochonk`), goal "Make Q4_K_XL run on this hardware" (2026-12-24)
 - Done and committed: ADR 0057 (`fd013317`, `12ecf1f4`), CPU engine `c3c7fc2a` (synthetic oracle 6.3e-6), tokenizer `fd1f96f8` (461 cases), real file `048d4dda`. Spec S26 holds the evidence and the not-done list.
 - Real file: `/var/lib/strata/Strata-data/models/nemochonk-nano-q4/` (both shards). Oracle scratch `~/src/scratch-strata-oracle/llama-nc/` (`oracle_nc`, `oracle_ub`, `tokenize_batch`, `real_p1/p2.logits`, `p1/p2.ids`). Real-file test: see the doc comment of `tests/nemochonk_real_oracle.rs`.

@@ -334,12 +334,11 @@ mod tests {
         };
         let r = report(&c, &[50, 5_000], 32, 0.5, 3.19);
         assert!(r.contains("uniform") && r.contains("static held-out") && r.contains("adaptive"));
-        assert_eq!(
+        assert!(
             r.lines()
                 .filter(|l| l.trim_start().starts_with(|ch: char| ch.is_ascii_digit()))
                 .count()
-                >= 2,
-            true
+                >= 2
         );
     }
 }
