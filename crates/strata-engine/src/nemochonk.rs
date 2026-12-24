@@ -317,6 +317,9 @@ fn relu_sq_clamped(v: &mut [f32]) {
     }
 }
 
+/// Tokens of a prompt taken through a block together (S27-R016).
+const CHUNK: usize = 32;
+
 /// Head-and-cell pairs from which the sparse attention's heads go to the side pool.
 const PARALLEL_CELLS: usize = 8192;
 
@@ -327,12 +330,14 @@ struct Routed {
     weights: Vec<f32>,
 }
 
+/// The FFN on `n` activations (`x`: `n` rows).
 fn relu_ffn(f: &ReluFfn<'_>, x: &[f32]) -> Vec<f32> {
-    let mut h = vec![0f32; f.up.rows];
-    f.up.matvec(x, &mut h);
+    let n = x.len() / f.up.cols;
+    let mut h = vec![0f32; n * f.up.rows];
+    Matrix::matvec_batch(&mut [(&f.up, &mut h)], x);
     relu_sq_clamped(&mut h);
-    let mut out = vec![0f32; f.down.rows];
-    f.down.matvec(&h, &mut out);
+    let mut out = vec![0f32; n * f.down.rows];
+    Matrix::matvec_batch(&mut [(&f.down, &mut out)], &h);
     out
 }
 
@@ -692,30 +697,70 @@ impl<'a> NemoChonk<'a> {
         }
     }
 
-    fn gdp_token(&self, g: &Gdp<'_>, st: &mut LinearState, x: &[f32]) -> Vec<f32> {
+    /// The gated delta-rule mixer on `n` tokens (`cur`: `n` rows of `n_embd`): the projections and the output projection are
+    /// taken together, the recurrence token by token in order.
+    fn gdp_mix(&self, g: &Gdp<'_>, st: &mut LinearState, cur: &[f32]) -> Vec<f32> {
         let _t = prof::span(Phase::Gdp);
         let hp = &self.hp;
         let (h, dk, dv, r) = (hp.gdp_heads, hp.gdp_dk, hp.gdp_dv, HOUSEHOLDER);
+        let n = cur.len() / hp.n_embd;
         let cd = hp.conv_dim();
-        // q | k (step, head, dk) | v (step, head, dv), the channel order of the convolution
-        let mut qkv = vec![0f32; cd];
-        let (q_part, rest) = qkv.split_at_mut(h * dk);
-        let (k_part, v_part) = rest.split_at_mut(h * dk * r);
-        // every projection of this activation in one group (a device runs it as one submission)
-        let mut beta = vec![0f32; h * r];
-        let mut alpha = vec![0f32; h];
-        let mut gate = vec![0f32; h * dv];
-        Matrix::matvec_group(
+        let (nq, nk, nv) = (h * dk, h * dk * r, h * dv * r);
+        // every projection of these activations in one group (a device runs it as one submission)
+        let mut q = vec![0f32; n * nq];
+        let mut k = vec![0f32; n * nk];
+        let mut v = vec![0f32; n * nv];
+        let mut beta = vec![0f32; n * h * r];
+        let mut alpha = vec![0f32; n * h];
+        let mut gate = vec![0f32; n * h * dv];
+        Matrix::matvec_batch(
             &mut [
-                (&g.q, q_part),
-                (&g.k, k_part),
-                (&g.v, v_part),
+                (&g.q, &mut q),
+                (&g.k, &mut k),
+                (&g.v, &mut v),
                 (&g.beta, &mut beta),
                 (&g.alpha, &mut alpha),
                 (&g.gate, &mut gate),
             ],
-            x,
+            cur,
         );
+        let mut normed = vec![0f32; n * h * dv];
+        let mut qkv = vec![0f32; cd];
+        for (t, normed) in normed.chunks_mut(h * dv).enumerate() {
+            // q | k (step, head, dk) | v (step, head, dv), the channel order of the convolution
+            qkv[..nq].copy_from_slice(&q[t * nq..(t + 1) * nq]);
+            qkv[nq..nq + nk].copy_from_slice(&k[t * nk..(t + 1) * nk]);
+            qkv[nq + nk..].copy_from_slice(&v[t * nv..(t + 1) * nv]);
+            self.gdp_step(
+                g,
+                st,
+                &qkv,
+                &mut beta[t * h * r..(t + 1) * h * r],
+                &alpha[t * h..(t + 1) * h],
+                &gate[t * h * dv..(t + 1) * h * dv],
+                normed,
+            );
+        }
+        let mut res = vec![0f32; n * hp.n_embd];
+        Matrix::matvec_batch(&mut [(&g.o, &mut res)], &normed);
+        res
+    }
+
+    /// One token of the recurrence: the convolution, the delta rule and the gated, normed read in `normed`.
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_step(
+        &self,
+        g: &Gdp<'_>,
+        st: &mut LinearState,
+        qkv: &[f32],
+        beta: &mut [f32],
+        alpha: &[f32],
+        gate: &[f32],
+        normed: &mut [f32],
+    ) {
+        let hp = &self.hp;
+        let (h, dk, dv, r) = (hp.gdp_heads, hp.gdp_dk, hp.gdp_dv, HOUSEHOLDER);
+        let cd = hp.conv_dim();
         // causal depthwise convolution over [state columns | this token], then SiLU
         let kernel = hp.conv_kernel;
         let mut mixed = vec![0f32; cd];
@@ -729,7 +774,7 @@ impl<'a> NemoChonk<'a> {
         }
         st.conv.copy_within(cd.., 0);
         let tail = (kernel - 2) * cd;
-        st.conv[tail..tail + cd].copy_from_slice(&qkv);
+        st.conv[tail..tail + cd].copy_from_slice(qkv);
 
         let mut q = mixed[..h * dk].to_vec();
         let mut k = mixed[h * dk..h * dk * (1 + r)].to_vec();
@@ -753,37 +798,32 @@ impl<'a> NemoChonk<'a> {
         // the delta rule, `r` updates per token: the decay on the first, the read on the last
         let scale = 1.0 / (dk as f32).sqrt();
         let mut out = vec![0f32; h * dv];
-        // the heads share nothing, so they run on the pool; each does its own updates in order
-        st.s.chunks_mut(dv * dk)
-            .zip(out.chunks_mut(dv))
-            .enumerate()
-            .for_each(|(head, (s, out))| {
-                for step in 0..r {
-                    if step == 0 {
-                        for x in s.iter_mut() {
-                            *x *= decay[head];
-                        }
-                    }
-                    let kk = &k[(step * h + head) * dk..(step * h + head + 1) * dk];
-                    let vv = &v[(step * h + head) * dv..(step * h + head + 1) * dv];
-                    let b = beta[step * h + head];
-                    for j in 0..dv {
-                        let row = &mut s[j * dk..(j + 1) * dk];
-                        let sk = dot(row, kk);
-                        let d = (vv[j] - sk) * b;
-                        axpy(row, kk, d);
-                        if step == r - 1 {
-                            let qh = &q[head * dk..(head + 1) * dk];
-                            out[j] = dot(row, qh) * scale;
-                        }
+        for (head, (s, out)) in st.s.chunks_mut(dv * dk).zip(out.chunks_mut(dv)).enumerate() {
+            for step in 0..r {
+                if step == 0 {
+                    for x in s.iter_mut() {
+                        *x *= decay[head];
                     }
                 }
-            });
-        // output gate, per-head RMS norm, scale, projection
-        for (o, &gt) in out.iter_mut().zip(&gate) {
+                let kk = &k[(step * h + head) * dk..(step * h + head + 1) * dk];
+                let vv = &v[(step * h + head) * dv..(step * h + head + 1) * dv];
+                let b = beta[step * h + head];
+                for j in 0..dv {
+                    let row = &mut s[j * dk..(j + 1) * dk];
+                    let sk = dot(row, kk);
+                    let d = (vv[j] - sk) * b;
+                    axpy(row, kk, d);
+                    if step == r - 1 {
+                        let qh = &q[head * dk..(head + 1) * dk];
+                        out[j] = dot(row, qh) * scale;
+                    }
+                }
+            }
+        }
+        // output gate, per-head RMS norm, scale
+        for (o, &gt) in out.iter_mut().zip(gate) {
             *o *= silu(gt);
         }
-        let mut normed = vec![0f32; h * dv];
         for (head, c) in out.chunks(dv).enumerate() {
             let ones = vec![1f32; dv];
             rms_norm_weighted(c, &ones, hp.eps, &mut normed[head * dv..(head + 1) * dv]);
@@ -791,46 +831,91 @@ impl<'a> NemoChonk<'a> {
         for (o, &w) in normed.iter_mut().zip(&g.norm) {
             *o *= w;
         }
-        let mut res = vec![0f32; hp.n_embd];
-        g.o.matvec(&normed, &mut res);
-        res
     }
 
-    fn attn_token(&self, m: &Mqa<'_>, c: &mut KvCache, x: &[f32]) -> Vec<f32> {
+    /// The sparse attention mixer on `n` tokens: the projections are taken together, the cache grows and is read token by token.
+    fn attn_mix(&self, m: &Mqa<'_>, c: &mut KvCache, cur: &[f32]) -> Vec<f32> {
         let _t = prof::span(Phase::Attention);
         let hp = &self.hp;
         let (nh, hd) = (hp.n_head, hp.head_dim);
-        let mut q = vec![0f32; nh * hd];
-        let mut kv_ = vec![0f32; hd];
-        let mut vv = vec![0f32; hd];
-        let mut ik_raw = vec![0f32; hp.idx_dim];
-        Matrix::matvec_group(
+        let n = cur.len() / hp.n_embd;
+        let mut q = vec![0f32; n * nh * hd];
+        let mut kv_ = vec![0f32; n * hd];
+        let mut vv = vec![0f32; n * hd];
+        let mut ik_raw = vec![0f32; n * hp.idx_dim];
+        Matrix::matvec_batch(
             &mut [
                 (&m.q, &mut q),
                 (&m.k, &mut kv_),
                 (&m.v, &mut vv),
                 (&m.idx.k, &mut ik_raw),
             ],
-            x,
+            cur,
         );
+        // the indexer's queries, taken together once any token of this run sees more than `top_k` cells
+        let (ih, id) = (hp.idx_heads, hp.idx_dim);
+        let mut iq = Vec::new();
+        if c.k.len() / hd + n > hp.idx_top_k {
+            let mut qn = vec![0f32; cur.len()];
+            for (x, o) in cur.chunks(hp.n_embd).zip(qn.chunks_mut(hp.n_embd)) {
+                layer_norm(x, &m.idx.q_norm, &m.idx.q_norm_b, hp.ln_eps, o);
+            }
+            iq = vec![0f32; n * ih * id];
+            Matrix::matvec_batch(&mut [(&m.idx.q_b, &mut iq)], &qn);
+        }
+        let mut att = vec![0f32; n * nh * hd];
+        for (t, (x, att)) in cur
+            .chunks(hp.n_embd)
+            .zip(att.chunks_mut(nh * hd))
+            .enumerate()
+        {
+            self.attn_step(
+                m,
+                c,
+                x,
+                &q[t * nh * hd..(t + 1) * nh * hd],
+                &kv_[t * hd..(t + 1) * hd],
+                &vv[t * hd..(t + 1) * hd],
+                &ik_raw[t * id..(t + 1) * id],
+                iq.get(t * ih * id..(t + 1) * ih * id).unwrap_or(&[]),
+                att,
+            );
+        }
+        let mut res = vec![0f32; n * hp.n_embd];
+        Matrix::matvec_batch(&mut [(&m.o, &mut res)], &att);
+        res
+    }
+
+    /// One token of attention: its key, value and indexer key join the cache, then the heads read the chosen cells into `att`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_step(
+        &self,
+        m: &Mqa<'_>,
+        c: &mut KvCache,
+        x: &[f32],
+        q: &[f32],
+        kv_: &[f32],
+        vv: &[f32],
+        ik_raw: &[f32],
+        iq: &[f32],
+        att: &mut [f32],
+    ) {
+        let hp = &self.hp;
+        let (nh, hd) = (hp.n_head, hp.head_dim);
         // the indexer key of this token joins the cache first
         let mut ik = vec![0f32; hp.idx_dim];
-        layer_norm(&ik_raw, &m.idx.k_norm, &m.idx.k_norm_b, hp.ln_eps, &mut ik);
+        layer_norm(ik_raw, &m.idx.k_norm, &m.idx.k_norm_b, hp.ln_eps, &mut ik);
         c.index.dim = hp.idx_dim;
         c.index.ratio = RAW_ONLY_RATIO;
         c.index.raw.extend_from_slice(&ik);
-        c.k.push(&kv_, hd);
-        c.v.push(&vv, hd);
+        c.k.push(kv_, hd);
+        c.v.push(vv, hd);
         let n = c.k.len() / hd;
         // an `F32` cache is read where it is; other formats are dequantised into a copy
         let (kbuf, vbuf) = (c.k.as_f32(), c.v.as_f32());
         // all cells, or the best `top_k` by the lightning indexer once the context is longer
         let chosen: Vec<usize> = if n > hp.idx_top_k {
             let (ih, id) = (hp.idx_heads, hp.idx_dim);
-            let mut qn = vec![0f32; x.len()];
-            layer_norm(x, &m.idx.q_norm, &m.idx.q_norm_b, hp.ln_eps, &mut qn);
-            let mut iq = vec![0f32; ih * id];
-            m.idx.q_b.matvec(&qn, &mut iq);
             let mut w = vec![0f32; ih];
             m.idx.proj.matvec(x, &mut w);
             let ws = 1.0 / ((id * ih) as f32).sqrt();
@@ -862,7 +947,6 @@ impl<'a> NemoChonk<'a> {
             (0..n).collect()
         };
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut att = vec![0f32; nh * hd];
         // the heads share K and V and nothing else
         let head = |(h, out): (usize, &mut [f32])| {
             let qh = &q[h * hd..(h + 1) * hd];
@@ -882,19 +966,13 @@ impl<'a> NemoChonk<'a> {
             }
             _ => att.chunks_mut(hd).enumerate().for_each(head),
         }
-        let mut res = vec![0f32; hp.n_embd];
-        m.o.matvec(&att, &mut res);
-        res
     }
 
-    /// The routed half of a MoE FFN: router, latent projection and the chosen experts' weighted sum (in the latent space), plus the
-    /// expert ids and final weights for the router trace. It reads only `routed`, which no mixer changes.
-    fn moe_experts(&self, m: &MoeFfn<'_>, routed: &[f32]) -> Routed {
+    /// The expert ids and final weights the router gives for one token.
+    fn route(&self, m: &MoeFfn<'_>, logits: &[f32]) -> (Vec<usize>, Vec<f32>) {
         let hp = &self.hp;
-        let mut logits = vec![0f32; hp.n_expert];
-        m.router.matvec(routed, &mut logits);
         let probs: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
-        let base = if hp.bias_on_logits { &logits } else { &probs };
+        let base = if hp.bias_on_logits { logits } else { &probs };
         let sel_scores: Vec<f32> = base
             .iter()
             .zip(&m.select_bias)
@@ -909,69 +987,127 @@ impl<'a> NemoChonk<'a> {
         if hp.weights_scale != 0.0 && hp.weights_scale != 1.0 {
             weights.iter_mut().for_each(|w| *w *= hp.weights_scale);
         }
-        let mut lat = vec![0f32; m.latent_down.rows];
-        m.latent_down.matvec(routed, &mut lat);
+        (sel, weights)
+    }
+
+    /// The routed half of a MoE FFN on `n` tokens: router, latent projection and the chosen experts' weighted sum (in the latent
+    /// space). It reads only `routed`, which no mixer changes. An expert chosen by several tokens is run for all of them by one
+    /// task, so its weights are read from memory once.
+    fn moe_experts(&self, m: &MoeFfn<'_>, routed: &[f32]) -> Vec<Routed> {
+        let hp = &self.hp;
+        let mut picks = Vec::new();
+        let mut lats = Vec::new();
+        for x in routed.chunks(hp.n_embd) {
+            let mut logits = vec![0f32; hp.n_expert];
+            m.router.matvec(x, &mut logits);
+            picks.push(self.route(m, &logits));
+            let mut lat = vec![0f32; m.latent_down.rows];
+            m.latent_down.matvec(x, &mut lat);
+            lats.push(lat);
+        }
+        // (expert, token, slot), grouped by expert
+        let mut work: Vec<(usize, usize, usize)> = picks
+            .iter()
+            .enumerate()
+            .flat_map(|(t, (sel, _))| sel.iter().enumerate().map(move |(slot, &ex)| (ex, t, slot)))
+            .collect();
+        work.sort_unstable();
+        let groups: Vec<&[(usize, usize, usize)]> = work.chunk_by(|a, b| a.0 == b.0).collect();
         let t_experts = prof::span(Phase::Experts);
-        let runs: Vec<Vec<f32>> = sel
+        let done: Vec<(usize, usize, Vec<f32>)> = groups
             .par_iter()
-            .map(|&ex| {
-                let (up, down) = (m.up.get(ex), m.down.get(ex));
-                let mut h = vec![0f32; up.rows];
-                up.matvec(&lat, &mut h);
-                relu_sq_clamped(&mut h);
-                let mut o = vec![0f32; down.rows];
-                down.matvec(&h, &mut o);
-                o
+            .flat_map_iter(|group| {
+                let (up, down) = (m.up.get(group[0].0), m.down.get(group[0].0));
+                let lats = &lats;
+                group.iter().map(move |&(_, t, slot)| {
+                    let mut h = vec![0f32; up.rows];
+                    up.matvec(&lats[t], &mut h);
+                    relu_sq_clamped(&mut h);
+                    let mut o = vec![0f32; down.rows];
+                    down.matvec(&h, &mut o);
+                    (t, slot, o)
+                })
             })
             .collect();
         drop(t_experts);
-        let mut out = vec![0f32; lat.len()];
-        for (slot, run) in runs.iter().enumerate() {
-            for (o, &t) in out.iter_mut().zip(run) {
-                if slot == 0 {
-                    *o = t * weights[slot];
-                } else {
-                    *o += t * weights[slot];
+        let mut runs: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; picks.len()];
+        for (t, slot, o) in done {
+            runs[t][slot] = o;
+        }
+        picks
+            .into_iter()
+            .zip(runs)
+            .zip(lats)
+            .map(|(((sel, weights), runs), lat)| {
+                let mut out = vec![0f32; lat.len()];
+                for (slot, run) in runs.iter().take(sel.len()).enumerate() {
+                    for (o, &t) in out.iter_mut().zip(run) {
+                        if slot == 0 {
+                            *o = t * weights[slot];
+                        } else {
+                            *o += t * weights[slot];
+                        }
+                    }
                 }
-            }
-        }
-        Routed {
-            latent: out,
-            ids: sel.iter().map(|&e| e as i32).collect(),
-            weights,
-        }
+                Routed {
+                    latent: out,
+                    ids: sel.iter().map(|&e| e as i32).collect(),
+                    weights,
+                }
+            })
+            .collect()
     }
 
-    /// The closing half of a MoE FFN: the routed sum, normed and projected back, plus the shared FFN's output.
-    fn moe_close(&self, m: &MoeFfn<'_>, latent: &[f32], shared: &[f32]) -> Vec<f32> {
-        let mut normed = vec![0f32; latent.len()];
-        rms_norm_weighted(latent, &m.routed_norm, self.hp.eps, &mut normed);
-        let mut up = vec![0f32; m.latent_up.rows];
-        m.latent_up.matvec(&normed, &mut up);
+    /// The closing half of a MoE FFN: each token's routed sum, normed and projected back, plus the shared FFN's output.
+    fn moe_close(&self, m: &MoeFfn<'_>, routed: &[Routed], shared: &[f32]) -> Vec<f32> {
+        let len = m.latent_up.cols;
+        let mut normed = vec![0f32; routed.len() * len];
+        for (r, o) in routed.iter().zip(normed.chunks_mut(len)) {
+            rms_norm_weighted(&r.latent, &m.routed_norm, self.hp.eps, o);
+        }
+        let mut up = vec![0f32; routed.len() * m.latent_up.rows];
+        Matrix::matvec_batch(&mut [(&m.latent_up, &mut up)], &normed);
         up.iter().zip(shared).map(|(a, b)| a + b).collect()
     }
 
-    /// One token through block `il` on the residual `streams` (`n_stream` rows of `n_embd`).
+    /// `n` tokens through block `il` on their residual streams (`n` groups of `n_stream` rows of `n_embd`), the first at
+    /// position `pos`. The block's state advances token by token in order; what does not depend on that order is taken together.
     ///
     /// In a MoE block the routed experts read the streams as they were *before* the mixer, so they run at the same time as the mixer
     /// and the shared FFN: the experts on the pool (CPU), the rest on this thread (mostly the device when an offload is attached).
-    fn block_token(&self, il: usize, pos: usize, st: &mut LayerState, streams: &mut [f32]) {
+    fn block_run(&self, il: usize, pos: usize, st: &mut LayerState, streams: &mut [f32]) {
         let b = &self.blocks[il];
-        let cur = self.read(streams, &b.hc_attn.read, &b.hc_attn.norm);
+        let width = self.hp.n_stream * self.hp.n_embd;
+        let read_all = |streams: &[f32], w: &[f32], norm: &[f32]| -> Vec<f32> {
+            if streams.len() == width {
+                return self.read(streams, w, norm);
+            }
+            let mut out = Vec::with_capacity(streams.len() / self.hp.n_stream);
+            for s in streams.chunks(width) {
+                out.extend_from_slice(&self.read(s, w, norm));
+            }
+            out
+        };
+        let write_all = |streams: &mut [f32], hc: &Hc<'_>, update: &[f32]| {
+            for (s, u) in streams.chunks_mut(width).zip(update.chunks(self.hp.n_embd)) {
+                self.write(s, hc, u);
+            }
+        };
+        let cur = read_all(streams, &b.hc_attn.read, &b.hc_attn.norm);
         let mix = |streams: &mut [f32]| {
             let out = match (&b.mixer, st) {
-                (Mixer::Gdp(g), LayerState::Linear(s)) => self.gdp_token(g, s, &cur),
-                (Mixer::Attn(a), LayerState::Attn(c)) => self.attn_token(a, c, &cur),
+                (Mixer::Gdp(g), LayerState::Linear(s)) => self.gdp_mix(g, s, &cur),
+                (Mixer::Attn(a), LayerState::Attn(c)) => self.attn_mix(a, c, &cur),
                 _ => unreachable!("the state kind always matches the block kind"),
             };
-            self.write(streams, &b.hc_attn, &out);
+            write_all(streams, &b.hc_attn, &out);
             b.hc_ffn
                 .as_ref()
-                .map(|hc| (hc, self.read(streams, &hc.read, &hc.norm)))
+                .map(|hc| (hc, read_all(streams, &hc.read, &hc.norm)))
         };
         match &b.ffn {
             Ffn::Moe(m) => {
-                let shortcut = self.read(streams, &m.shortcut.0, &m.shortcut.1);
+                let shortcut = read_all(streams, &m.shortcut.0, &m.shortcut.1);
                 let mut routed = None;
                 // `in_place_scope`: this thread, which waits on the device, is not taken from the pool
                 let ffn = rayon::in_place_scope(|scope| {
@@ -981,16 +1117,18 @@ impl<'a> NemoChonk<'a> {
                 let (Some((hc, shared)), Some(routed)) = (ffn, routed) else {
                     return;
                 };
-                let out = self.moe_close(m, &routed.latent, &shared);
+                let out = self.moe_close(m, &routed, &shared);
                 if let Some(w) = self
                     .trace
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_mut()
                 {
-                    w.layer_rows(il, pos, &routed.ids, &routed.weights);
+                    for (t, r) in routed.iter().enumerate() {
+                        w.layer_rows(il, pos + t, &r.ids, &r.weights);
+                    }
                 }
-                self.write(streams, hc, &out);
+                write_all(streams, hc, &out);
             }
             ffn => {
                 let Some((hc, x)) = mix(streams) else { return };
@@ -998,9 +1136,29 @@ impl<'a> NemoChonk<'a> {
                     Ffn::Dense(f) => relu_ffn(f, &x),
                     _ => return,
                 };
-                self.write(streams, hc, &out);
+                write_all(streams, hc, &out);
             }
         }
+    }
+
+    /// Runs the embedded tokens `xs` (`n` rows) through every block and returns their streams. `st.pos` is advanced.
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`].
+    fn run_streams(&self, st: &mut SeqState, xs: &[f32]) -> Result<Vec<f32>, ModelError> {
+        let e = self.hp.n_embd;
+        let mut streams = Vec::with_capacity(xs.len() * self.hp.n_stream);
+        for x in xs.chunks(e) {
+            for _ in 0..self.hp.n_stream {
+                streams.extend_from_slice(x);
+            }
+        }
+        for il in 0..self.hp.n_layer {
+            self.block_run(il, st.pos as usize, &mut st.layers[il], &mut streams);
+            ensure_finite(&streams, il, "block output")?;
+        }
+        st.pos += u32::try_from(xs.len() / e).unwrap_or(u32::MAX);
+        Ok(streams)
     }
 
     /// The output read, norm and head on the streams after the last block.
@@ -1044,18 +1202,8 @@ impl<'a> NemoChonk<'a> {
         st: &mut SeqState,
         x: Vec<f32>,
     ) -> Result<Vec<f32>, ModelError> {
-        let e = self.hp.n_embd;
-        let mut streams = Vec::with_capacity(self.hp.n_stream * e);
-        for _ in 0..self.hp.n_stream {
-            streams.extend_from_slice(&x);
-        }
-        for il in 0..self.hp.n_layer {
-            self.block_token(il, st.pos as usize, &mut st.layers[il], &mut streams);
-            ensure_finite(&streams, il, "block output")?;
-        }
-        let logits = self.head(&streams)?;
-        st.pos += 1;
-        Ok(logits)
+        let streams = self.run_streams(st, &x)?;
+        self.head(&streams)
     }
 
     fn check_tokens(&self, tokens: &[u32]) -> Result<(), ModelError> {
@@ -1068,17 +1216,62 @@ impl<'a> NemoChonk<'a> {
         Ok(())
     }
 
-    /// Runs `tokens` and returns the logits after the last one.
+    /// Runs `tokens` in chunks of [`CHUNK`], calling `each` with the streams of every token of a chunk.
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`].
+    fn run_chunks(
+        &self,
+        st: &mut SeqState,
+        tokens: &[u32],
+        mut each: impl FnMut(&[f32]) -> Result<(), ModelError>,
+    ) -> Result<(), ModelError> {
+        // the router trace writes one token's records after the other's: one token per chunk while it is on
+        let chunk = if self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            1
+        } else {
+            CHUNK
+        };
+        for part in tokens.chunks(chunk) {
+            let mut xs = Vec::with_capacity(part.len() * self.hp.n_embd);
+            for &t in part {
+                xs.extend(self.embed(t)?);
+            }
+            if let Some(w) = self
+                .trace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                w.begin_rows(st.pos as usize, part);
+            }
+            let _t = prof::tokens(part.len());
+            each(&self.run_streams(st, &xs)?)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `tokens` and returns the logits after the last one. The head is computed for that one only.
     ///
     /// # Errors
     /// [`ModelError::BadToken`] or [`ModelError::EmptyBatch`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward_batch(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.check_tokens(tokens)?;
-        let mut last = Vec::new();
-        for &t in tokens {
-            last = self.forward(st, t)?;
+        if let [t] = tokens {
+            return self.forward(st, *t);
         }
-        Ok(last)
+        let width = self.hp.n_stream * self.hp.n_embd;
+        let mut last = Vec::new();
+        self.run_chunks(st, tokens, |streams| {
+            last = streams[streams.len() - width..].to_vec();
+            Ok(())
+        })?;
+        self.head(&last)
     }
 
     /// As [`Self::forward_batch`], returning the logits after every token, row after row.
@@ -1091,10 +1284,17 @@ impl<'a> NemoChonk<'a> {
         tokens: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
         self.check_tokens(tokens)?;
-        let mut out = Vec::with_capacity(tokens.len() * self.hp.n_vocab);
-        for &t in tokens {
-            out.extend(self.forward(st, t)?);
+        if let [t] = tokens {
+            return self.forward(st, *t);
         }
+        let width = self.hp.n_stream * self.hp.n_embd;
+        let mut out = Vec::with_capacity(tokens.len() * self.hp.n_vocab);
+        self.run_chunks(st, tokens, |streams| {
+            for s in streams.chunks(width) {
+                out.extend(self.head(s)?);
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
 }

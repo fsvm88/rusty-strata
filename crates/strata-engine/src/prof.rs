@@ -47,20 +47,28 @@ fn on() -> bool {
 /// Charges the time until the guard drops to `phase`.
 #[must_use]
 pub fn span(phase: Phase) -> Span {
-    Span(on().then(|| (phase, Instant::now())))
+    Span(on().then(|| (phase, Instant::now(), 1)))
+}
+
+/// [`span`] of [`Phase::Token`] for `n` tokens taken together.
+#[must_use]
+pub fn tokens(n: usize) -> Span {
+    Span(on().then(|| (Phase::Token, Instant::now(), n as u64)))
 }
 
 /// The guard of [`span`].
 #[derive(Debug)]
-pub struct Span(Option<(Phase, Instant)>);
+pub struct Span(Option<(Phase, Instant, u64)>);
 
 impl Drop for Span {
     fn drop(&mut self) {
-        let Some((phase, start)) = self.0 else { return };
+        let Some((phase, start, n)) = self.0 else {
+            return;
+        };
         let i = phase as usize;
         let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         NANOS[i].fetch_add(ns, Ordering::Relaxed);
-        HITS[i].fetch_add(1, Ordering::Relaxed);
+        HITS[i].fetch_add(n, Ordering::Relaxed);
         if phase == Phase::Token && HITS[i].load(Ordering::Relaxed) >= EVERY {
             report();
         }

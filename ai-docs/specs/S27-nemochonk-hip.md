@@ -78,6 +78,12 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
 - **S27-R015 Threads with an offload.** When a device offloads part of the model and neither `--threads` nor `--cpu-set` (nor the
   config) says otherwise, `serve` and `bench` leave the process unpinned with three quarters of the physical cores as workers.
 
+- **S27-R016 Chunked prompts.** A prompt is taken through a block 32 tokens at a time: the recurrence, the K/V cache and the expert choice
+  advance token by token; what does not depend on that order (matrix products, the routed experts) is taken together. The logits, the
+  state and the replies are bit-identical to one token at a time (`strata-engine/tests/nemochonk_batch.rs`, and the real-file reply
+  hash). A prompt token that is not the last gets no output head and so no logit finite check; block outputs are still checked. With
+  the router trace on, tokens go one at a time.
+
 ## Later steps (no requirements yet)
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and

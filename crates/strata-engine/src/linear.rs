@@ -242,6 +242,49 @@ impl<'a> Matrix<'a> {
         );
     }
 
+    /// Every matrix of `jobs` on each of the `n` activations in `xs` (`n` rows of `cols`): `jobs[i].1` holds `n` rows of
+    /// `jobs[i].0.rows`, row `t` being what `jobs[i].0.matvec(xs[t])` gives, bit for bit. A device that can takes all of it in one
+    /// submission; otherwise the activations go one at a time through [`Self::matvec_group`].
+    pub fn matvec_batch(jobs: &mut [(&Matrix<'_>, &mut [f32])], xs: &[f32]) {
+        let Some(cols) = jobs.first().map(|(m, _)| m.cols) else {
+            return;
+        };
+        let n = xs.len() / cols.max(1);
+        if n <= 1 {
+            // one product is one product: no group, which would hand it to the pool or gather it on the device
+            if let [(m, out)] = jobs {
+                return m.matvec(xs, out);
+            }
+            return Self::matvec_group(jobs, xs);
+        }
+        if crate::offload::active()
+            && jobs
+                .iter()
+                .all(|(m, out)| m.pre.is_none() && m.cols == cols && out.len() == n * m.rows)
+        {
+            let mut group: Vec<crate::offload::Job<'_>> = jobs
+                .iter_mut()
+                .map(|(m, out)| crate::offload::Job {
+                    data: m.data,
+                    ty: m.ty,
+                    rows: m.rows,
+                    cols: m.cols,
+                    out,
+                })
+                .collect();
+            if crate::offload::try_matvec_group(&mut group, xs) {
+                return;
+            }
+        }
+        for (t, x) in xs.chunks(cols).enumerate() {
+            let mut row: Vec<(&Matrix<'_>, &mut [f32])> = jobs
+                .iter_mut()
+                .map(|(m, out)| (*m, &mut out[t * m.rows..(t + 1) * m.rows]))
+                .collect();
+            Self::matvec_group(&mut row, x);
+        }
+    }
+
     /// Several matrices on the same activation `x` at once: each `jobs[i].1` gets what `jobs[i].0.matvec(x, ..)` would give,
     /// bit for bit. The matrices are issued inside one `rayon` scope, so the pool wakes once and the small ones (the key and
     /// value projections) fill the threads the big one leaves idle, instead of three regions one after another.

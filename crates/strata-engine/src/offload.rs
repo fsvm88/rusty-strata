@@ -41,7 +41,8 @@ pub trait MatvecOffload: Send + Sync {
         out: &mut [f32],
     ) -> bool;
 
-    /// Computes every job on the same activation `x` in one device submission and returns `true`; or returns `false` (no
+    /// Computes every job on the `n` activations in `x` (`n` rows of the jobs' `cols`; each `out` holds `n` rows of its `rows`)
+    /// in one device submission and returns `true`; or returns `false` (no
     /// output touched) when it does not hold all of them or cannot group them, and the caller runs them one by one.
     fn matvec_group(&self, _jobs: &mut [Job<'_>], _x: &[f32]) -> bool {
         false
