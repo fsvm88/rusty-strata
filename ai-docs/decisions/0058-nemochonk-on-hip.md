@@ -2,9 +2,9 @@
 
 Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); interim stage I1 (matvec offload, HIP and Vulkan) built; N1-N7 not started** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
 while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
-governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Of N1-N7 nothing is built. Every throughput
-figure is an **estimate** derived from tensor sizes and earlier measurements (marked as such); the only measured numbers are the CPU
-engine's (S26) and the Qwen4 results cited from their own ADRs. The new-subsystem question (a device engine for a new arch) is the user's
+governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Of N1-N7 nothing is built. The figures of the
+design sections (D1-D11, "Expected result") are **estimates** derived from tensor sizes and earlier measurements; the sections from "N0 result" to
+"Device state: ceiling" hold measurements of the interim stage on the real file, each with its conditions. The new-subsystem question (a device engine for a new arch) is the user's
 call and was made in the quote above; the per-step go-aheads still follow the project rules (spec first, tests first, measured).
 
 ## Context
@@ -480,15 +480,15 @@ the code and closed by a tester, a developer and a reviewer.
 | 6. Health, metrics and failure behaviour | yes | S27-R009/R010, `c2099d30`. Also found: on HIP a failed upload could leave an expert with bad bytes resident |
 | 7. Capability limits, tests without FP64, all-logits head | yes; the KV accounting already counted the indexer keys | `94e22ac3` |
 | `--device auto`, Q2 | the results it asked to wait for now exist (freshbench2 23/25 on both backends, the same answers, 28-29 tok/s against ~7 on the CPU) | default not changed: S27-R011 names what is missing. No Q2 file was run on the card; its limits are reported (point 7) |
-| Parity on the real file around 2,048 and 7,024 tokens (its order of work, 1) | was missing for the CPU engine | after 2,624 and 7,024 tokens the CPU engine, HIP and Vulkan give the same 96-token greedy reply; teacher-forced against llama.cpp over 5,148 tokens only, not at 7,024 |
+| Parity on the real file around 2,048 and 7,024 tokens (its order of work, 1) | yes | **partly closed.** After 2,624 and 7,024 tokens the CPU engine, HIP and Vulkan give the same 96-token greedy reply, but all three share the CPU's GDP, attention and indexer, so that does not test those. Against llama.cpp (teacher-forced, top-1) 5,148 tokens are covered, which passes 2,048; **7,024 is open**: the run was cut off by a crash of the machine before it gave a result |
 | Its note on the then uncommitted HIP edits | out of date | `42e2b6f9`: all-scales test, waits after errors |
 
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
 13 ms. Moving attention and KV to the card, or the routed chain's remaining parts (ADR 0058 N1-N7), is not built.
 
-**What is left of a token, and why it stays (2026-12-24).** Every row has a measured ceiling, a paired run or a sweep, as named; what was
-not measured is said. The shares overlap and do not add up.
+**What is left of a token, and why it stays (2026-12-24).** Most rows have a measured ceiling, a paired run or a sweep, as named; what was
+not measured, and the one cause not found, are said. The shares overlap and do not add up.
 
 | Remaining cost | Evidence | Why it stays |
 |---|---|---|

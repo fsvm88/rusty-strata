@@ -26,14 +26,20 @@ every 10 s: 15.2 GB on HIP, 14.1 GB on Vulkan.
 
 ## Speed, first working device path to now
 
-Greedy, real file, expert cache 6,000 MiB in the last two columns. Tok/s, given as ranges over the day's runs; one binary moved by this
-much between hours (HIP above all), cause unknown.
+Greedy, real file, tok/s. The last two columns are the benchmarked binary with the expert cache at 6,000 MiB, every run that evening (a
+first run discarded), HIP and Vulkan in turn.
 
-| | First device path, HIP / Vulkan | HIP now | Vulkan now |
+| | First device path, HIP / Vulkan | HIP | Vulkan |
 |---|---|---|---|
-| Decode, short context | 9.5 / 14.7 | 30-37.6 | 30-35 |
-| Prompt of 2,624 to 7,024 tokens | 19-22 | 83-106 | 96-105 |
-| Decode after those prompts | ~15.5 | 25-29 | 24-28 |
+| Decode, short context | 9.5 / 14.7 | 31.4, 31.7, 32.3 | 32.7, 33.1, 34.3 |
+| Prompt of 2,624 tokens, empty store | 19-22 | 83.4, 82.2 | 99.4, 99.6 |
+| Prompt of 7,024 tokens, empty store | 19-22 | 83.1, 84.1 | 94.2, 96.5 |
+| Decode after 2,624 | ~15.5 | 26.6, 26.8 | 25.3, 26.7 |
+| Decode after 7,024 | not measured | 25.0, 25.7 | 24.4, 24.9 |
+
+A prompt that follows one of another text is slower, because the store holds the first one's experts: 79.4-81.2 on HIP and 81.6-83.2 on
+Vulkan for 3,002 tokens (earlier build of the same day, same store code). HIP was faster in some hours of the day (prompts up to 106,
+short decode up to 37.6 with one binary); the cause is unknown.
 
 The CPU engine of the same build: prompts 20.3 / 20.1 tok/s and decode 7.4 / 7.2 tok/s at 2,624 / 7,024 tokens (one run each). Its
 96-token greedy replies at both depths are the ones HIP and Vulkan give (same hashes). llama.cpp was compared over the 5,148 tokens
@@ -46,4 +52,6 @@ Result files (local-setup, not committed there): `results/nemochonk-q4-{hip,vulk
 - GDP state and attention stay on the CPU. Moving both to the card is estimated to save 18-21% of a token at depth if the experts chain
   does not get longer, and about nothing if it does (ADR 0058, "Device state: ceiling"): proposed, not built.
 - `--device auto` keeps the CPU engine for this model (S27-R011 says why), and no Q2 file was run on the card.
+- No comparison with llama.cpp at 7,024 tokens. The attempt ended with the machine crashing (2026-12-24, about 21:56) while llama.cpp had the
+  model loaded with its repacked copy of the weights; an earlier load had already run the 64 GB of memory out. No result, cause of the crash not proven.
 - HIP's change of speed between hours is unexplained.

@@ -6,6 +6,10 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 - All seven points closed, each by a developer/reviewer/tester trio; verdict table in ADR 0058, "The external review of 2026-12-24, point by point"; what is left of a token and why: the table after it.
 - Full `scripts/ci.sh` exit 0 at `82ebb813` (412 s; 2,204 + 840 tests). freshbench 7/7 and freshbench2 23/25 on HIP and Vulkan with that build, all answers equal: `ai-docs/research/nemochonk-freshbench-2026-12-24.md`.
 - Waiting for the user: (1) the cheap HIP experiment of ADR 0058 "Device state: ceiling", before any port of GDP/attention to the card; (2) `--device auto` for this model, which first needs a CPU fallback (S27-R011).
+- **Open: llama.cpp at 7,024 tokens.** The machine crashed at about 21:56 during it (`argmax_nc`; the kernel log shows a failed page allocation in the swap path at 21:50:57 under an earlier
+  load of the same program, nothing about the crash itself). Do not rerun it as it was: set `use_extra_bufts = false` (no repacked copy), and cap it (`systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0`),
+  only with the user's OK. Input ready: `nc-dev/deepreplay.txt` (7,024 prompt + 169 reply tokens).
+- After the crash: `git fsck` clean, all commits and doc edits intact. A second review, `mistral5_report2.txt` (user's, untracked), has not been worked on.
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p3-tester/src/gpucore.*.gpu` are two 4.2 GB dumps of a probe's page faults, `p2-tester` a source copy: can go, ask first).
 
 ## `nemochonk` on HIP (ADR 0058, S27) and the crash recovery (2026-12-24)
