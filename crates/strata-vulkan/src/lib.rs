@@ -555,33 +555,6 @@ impl Vulkan {
         r
     }
 
-    /// As [`Self::upload`] at `offset` bytes of `dst`.
-    ///
-    /// # Errors
-    /// As [`Self::upload`].
-    pub fn upload_at(&self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<(), VkError> {
-        let len = data.len() as u64;
-        if offset.checked_add(len).is_none_or(|end| end > dst.size) {
-            return Err(VkError(format!(
-                "{len} bytes at {offset} into a buffer of {}",
-                dst.size
-            )));
-        }
-        let mut stage = self.host_buffer_mapped(len)?;
-        stage.write(0, data)?;
-        let mut rec = self.record()?;
-        self.copy_range(
-            &mut rec,
-            Bind::range(stage.buffer(), 0, len),
-            Bind::range(dst, offset, len),
-            len,
-        );
-        let r = self.finish(&rec).and_then(|()| self.submit(&rec));
-        self.free_recorder(rec);
-        self.free_host_buffer(stage);
-        r
-    }
-
     /// Reads `size` bytes from the start of the device-local buffer `src` through a host-visible staging buffer.
     ///
     /// # Errors

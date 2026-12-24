@@ -21,6 +21,8 @@ const BLOCK: usize = 17;
 const PACKED: usize = 20;
 /// The largest storage buffer every supported device binds.
 const BUFFER_MAX: u64 = (4 << 30) - 256;
+/// Newcomers one copy submission carries (a decode token brings about one a layer; a cold prompt chunk many).
+const STAGED: usize = 8;
 
 /// The store: its device and, from the first token on, its slots. Field order: buffers go before the device.
 pub(crate) struct Store {
@@ -50,6 +52,8 @@ struct Slots {
     shape: Shape,
     store: ExpertStore,
     recorded: HashMap<usize, Recorder>,
+    /// Newcomers on their way to the card: [`STAGED`] places of one expert's `up` then `down`.
+    stage: HostBuffer,
     host_in: HostBuffer,
     y_host: HostBuffer,
     up: Buffer,
@@ -169,20 +173,32 @@ impl Store {
             return None;
         }
         let per = lat / 32 * ffe * BLOCK;
-        let (vk, up_slots, down_slots) = (&self.vk, &slots.up, &slots.down);
-        let packed = (per / BLOCK * PACKED) as u64;
-        let admitted = slots.store.admit(job, |slot, e| {
-            let at = slot as u64 * packed;
-            vk.upload_at(up_slots, at, &repack(&job.up.data[e * per..(e + 1) * per]))?;
-            vk.upload_at(
-                down_slots,
-                at,
-                &repack(&job.down.data[e * per..(e + 1) * per]),
-            )
-        });
+        let packed = per / BLOCK * PACKED;
+        let (vk, stage) = (&self.vk, &mut slots.stage);
+        let (up_slots, down_slots) = (&slots.up, &slots.down);
+        // the slots of the newcomers written to the stage and not yet copied
+        let mut staged: Vec<usize> = Vec::with_capacity(STAGED);
+        let admitted = slots
+            .store
+            .admit(job, |slot, e| {
+                let at = staged.len() * 2 * packed;
+                stage.write(at, &repack(&job.up.data[e * per..(e + 1) * per]))?;
+                stage.write(at + packed, &repack(&job.down.data[e * per..(e + 1) * per]))?;
+                staged.push(slot);
+                if staged.len() == STAGED {
+                    copy_staged(vk, stage, (up_slots, down_slots), packed, &mut staged)?;
+                }
+                Ok(())
+            })
+            .and_then(|a| {
+                copy_staged(vk, stage, (up_slots, down_slots), packed, &mut staged)?;
+                Ok(a)
+            });
         let admitted: strata_engine::residency::Admitted = match admitted {
             Ok(a) => a,
             Err::<_, VkError>(e) => {
+                // a slot may hold half an expert, or none of it
+                slots.store.clear();
                 tracing::warn!(target: "strata::device", "an expert upload failed ({e})");
                 return None;
             }
@@ -240,6 +256,7 @@ impl Store {
             shape,
             store: ExpertStore::new(usize::try_from(n).map_err(|e| VkError(e.to_string()))?),
             recorded: HashMap::new(),
+            stage: vk.host_buffer_mapped(STAGED as u64 * 2 * per)?,
             host_in: vk.host_buffer_mapped(x + d + items)?,
             y_host: vk.host_readback_mapped(out)?,
             up: vk.buffer(n * per)?,
@@ -295,6 +312,34 @@ impl Store {
         }
         self.vk.start(&slots.recorded[&k])
     }
+}
+
+/// Copies the staged newcomers into their slots, in one submission, and empties `staged`.
+fn copy_staged(
+    vk: &Vulkan,
+    stage: &HostBuffer,
+    (up, down): (&Buffer, &Buffer),
+    packed: usize,
+    staged: &mut Vec<usize>,
+) -> Result<(), VkError> {
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let len = packed as u64;
+    let mut rec = vk.record()?;
+    for (i, &slot) in staged.iter().enumerate() {
+        let from = i as u64 * 2 * len;
+        let to = slot as u64 * len;
+        for (dst, from) in [(up, from), (down, from + len)] {
+            let src = Bind::range(stage.buffer(), from, len);
+            vk.copy_range(&mut rec, src, Bind::range(dst, to, len), len);
+        }
+    }
+    vk.barrier(&mut rec);
+    let r = vk.finish(&rec).and_then(|()| vk.submit(&rec));
+    vk.free_recorder(rec);
+    staged.clear();
+    r
 }
 
 /// The command buffer of a launch of `k` items.

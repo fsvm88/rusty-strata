@@ -154,6 +154,11 @@ impl ExpertStore {
         self.len() == 0
     }
 
+    /// Forgets every resident (their slots no longer hold them).
+    pub fn clear(&mut self) {
+        self.residency.clear();
+    }
+
     /// Chooses the residents among the items of one launch; `upload(slot, expert)` puts a newcomer's bytes in its slot.
     ///
     /// # Errors
