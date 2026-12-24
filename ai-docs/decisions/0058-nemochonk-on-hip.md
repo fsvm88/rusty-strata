@@ -326,7 +326,7 @@ same reply hashes on every build:
 | Store off | 23.6 | 61.6 / 57.7 | 20.9 / 19.5 |
 | Store, one copy submission per half-expert | 28.5 | 71.3 / 68.9 | 20.5 / 19.9 |
 | Store, a launch's newcomers in one submission | 29.6 | 77-78 / 72.4 | 21.1-22.2 / 20.5-20.9 |
-| Store and fused FFN | not rerun (24 with the store off) | 84-85 / 79-80 | 21.9-22.3 / 22.2 |
+| Store and fused FFN | 30.0 (24 with the store off) | 84-85 / 79-80 | 21.9-22.3 / 22.2 |
 
 Two bit differences showed up only on the real file, both in the quantisation after the activation: the driver's division, then an
 `fma` residual, each one ULP off.

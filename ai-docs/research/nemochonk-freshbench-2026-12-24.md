@@ -10,12 +10,11 @@ expert cache at `device.expert_cache_mib = 6000`. Single runs or short arms; thi
 
 | | Before, HIP / Vulkan | After, HIP / Vulkan |
 |---|---|---|
-| Decode, short context | 9.5 / 14.7 tok/s | ~29.5 / 28-30 tok/s |
+| Decode, short context | 9.5 / 14.7 tok/s | ~29.5 / ~30 tok/s |
 | Prompt | 19-22 tok/s | 75-81 / 79-85 tok/s |
 | Decode after a 2,624 or 7,024 token prompt | ~15.5 tok/s | 22-23 / ~22 tok/s |
 
-The Vulkan short-context figure is from the build before the fused FFN. Without the cache (the default) short-context decode is
-about 23.5 tok/s on Vulkan.
+Without the cache (the default) short-context decode is about 24 tok/s on Vulkan.
 
 ## freshbench and freshbench2
 
