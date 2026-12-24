@@ -2702,26 +2702,32 @@ fn tiny_nemotron_h_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8>
 /// selection bias in `score` space, weights normalised and scaled by 3.16), a 32-wide shared expert, vocabulary [`N_VOCAB`].
 /// `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `nemochonk.` prefix).
 pub fn tiny_nemochonk_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, extra, false, false)
+    tiny_nemochonk_bytes(seed, extra, false, None)
 }
 
 /// [`tiny_nemochonk_with`] with the matrices the real file stores as `Q8_0` (every 2D product matrix with a whole number of 32-blocks
 /// per row, except the router and the indexer's head weights) stored as random `Q8_0` blocks (spec S27-R006..R008).
 pub fn tiny_nemochonk_q8(seed: u64) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true, false)
+    tiny_nemochonk_bytes(seed, &[], true, None)
 }
 
 /// [`tiny_nemochonk_q8`] with the expert stacks in MXFP4 and a latent width of 32.
 #[must_use]
 pub fn tiny_nemochonk_mxfp4(seed: u64) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true, true)
+    tiny_nemochonk_experts(seed, &|_| GgmlType::Mxfp4)
+}
+
+/// [`tiny_nemochonk_mxfp4`] with the kind `kind_of` gives for each expert stack's name: `F32`, `F16`, `Q8_0` or `MXFP4`.
+#[must_use]
+pub fn tiny_nemochonk_experts(seed: u64, kind_of: &dyn Fn(&str) -> GgmlType) -> Vec<u8> {
+    tiny_nemochonk_bytes(seed, &[], true, Some(kind_of))
 }
 
 fn tiny_nemochonk_bytes(
     seed: u64,
     extra: &[(&str, Value)],
     quantised: bool,
-    mxfp4_experts: bool,
+    experts: Option<&dyn Fn(&str) -> GgmlType>,
 ) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
@@ -2730,7 +2736,7 @@ fn tiny_nemochonk_bytes(
     let d_inner = ng * dv;
     let cd = ng * (dk + hr * (dk + dv));
     // MXFP4 blocks hold 32 values: the latent width is one block then
-    let lat = if mxfp4_experts { 32u64 } else { 24u64 };
+    let lat = if experts.is_some() { 32u64 } else { 24u64 };
     let (nx, nxu, ffe, ffs) = (8u64, 3u32, 32u64, 32u64);
     let (nh, hd, ih, idim) = (2u64, 16u64, 2u64, 8u64);
     let kvh = [0u32, 0, 1, 0, 1, 0];
@@ -2902,16 +2908,74 @@ fn tiny_nemochonk_bytes(
             add(t("ffn_down_shexp.weight"), &[ffs, e], &mut r, 0.25, 0.0);
         }
     }
-    if mxfp4_experts {
-        // the expert stacks as the real file stores them
+    if let Some(kind_of) = experts {
         let mut r = Rng(seed.wrapping_add(17) | 1);
         for t in ts.iter_mut().filter(|t| t.name.ends_with("_exps.weight")) {
-            let n: u64 = t.dims.iter().product();
-            t.ty = GgmlType::Mxfp4;
-            t.data = mxfp4_bytes(&mut r, n as usize);
+            let n = t.dims.iter().product::<u64>() as usize;
+            t.ty = kind_of(&t.name);
+            t.data = match t.ty {
+                GgmlType::F32 => f32_bytes(&mut r, n, 0.25, 0.0),
+                GgmlType::F16 => (0..n)
+                    .flat_map(|_| strata_gguf::f32_to_f16(0.25 * r.next()).to_le_bytes())
+                    .collect(),
+                GgmlType::Q8_0 => q8_signed_bytes(&mut r, n),
+                GgmlType::Q4_0 => (0..n / 32)
+                    .flat_map(|_| {
+                        let mut block = [0u8; 18];
+                        block[..2].copy_from_slice(&strata_gguf::f32_to_f16(0.03).to_le_bytes());
+                        block[2..].fill_with(|| ((r.next() + 1.0) * 127.9) as u8);
+                        block
+                    })
+                    .collect(),
+                GgmlType::Mxfp4 => mxfp4_bytes(&mut r, n),
+                other => panic!("no {} expert stacks here", other.name()),
+            };
         }
     }
     write_gguf(&meta, &ts, 32)
+}
+
+/// A file of one `Q8_0` `output.weight` with as many rows as `nemochonk`'s real vocabulary, 64 values each.
+#[must_use]
+pub fn large_head() -> Vec<u8> {
+    let (rows, cols) = (262_144u64, 64u64);
+    let head = TensorSpec {
+        name: "output.weight".into(),
+        dims: vec![cols, rows],
+        ty: GgmlType::Q8_0,
+        data: q8_signed_bytes(&mut Rng(77), (rows * cols) as usize),
+    };
+    write_gguf(&[], &[head], 32)
+}
+
+/// `off`, which holds the matrix of [`large_head`], multiplies a full chunk of activations by it with the CPU's bits.
+pub fn check_large_head(
+    set: &strata_gguf::GgufSet,
+    off: &dyn strata_engine::offload::MatvecOffload,
+) {
+    let (rows, cols, n) = (262_144, 64, strata_engine::offload::BATCH_MAX);
+    let data = set.tensor_data("output.weight").unwrap();
+    let mut r = Rng(5);
+    let x: Vec<f32> = (0..n * cols).map(|_| r.next()).collect();
+    let mut want = vec![0f32; n * rows];
+    strata_engine::linear::Matrix::new(data, GgmlType::Q8_0, rows, cols)
+        .unwrap()
+        .matmul(&x, n, &mut want);
+    let mut got = vec![0f32; n * rows];
+    let mut jobs = [strata_engine::offload::Job {
+        data,
+        ty: GgmlType::Q8_0,
+        rows,
+        cols,
+        out: &mut got,
+    }];
+    assert!(off.matvec_group(&mut jobs, &x), "the device declined");
+    assert_eq!(off.stats().failed_calls, 0);
+    let bad = got
+        .iter()
+        .zip(&want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits());
+    assert_eq!(bad.count(), 0, "of {} logits", want.len());
 }
 
 /// A tiny random `lfm2moe` model (spec S17-R012): four layers (short convolution, short convolution, attention, short

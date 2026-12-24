@@ -17,6 +17,8 @@ use strata_testkit::faults::Fault;
 use crate::fault;
 use crate::{Bind, Buffer, HostBuffer, Pending, Pipeline, Recorder, VkError, Vulkan, shader};
 
+/// The kinds of expert stacks the store takes.
+pub const EXPERT_KINDS: [GgmlType; 1] = [GgmlType::Mxfp4];
 /// The most items (expert and token) of one launch.
 const ITEMS_MAX: usize = BATCH_MAX * 16;
 /// Invocations per workgroup of the three shaders.
@@ -125,11 +127,6 @@ fn count(n: usize) -> Result<u32, VkError> {
 impl Store {
     pub(crate) fn new(budget: u64, reserve: u64) -> Result<Self, VkError> {
         let vk = Vulkan::new()?;
-        if !vk.float64() {
-            return Err(VkError(
-                "the expert store needs double precision in shaders".into(),
-            ));
-        }
         let code = |name: &str| {
             shader(name).ok_or_else(|| VkError("built without shaders (no glslc)".into()))
         };
@@ -174,7 +171,7 @@ impl Store {
         let (up, down) = (&job.up, &job.down);
         let (lat, ffe) = (up.cols, up.rows);
         let whole = |s: &strata_engine::offload::Stack<'_>| {
-            s.ty == GgmlType::Mxfp4
+            EXPERT_KINDS.contains(&s.ty)
                 && s.n > 0
                 && Some(s.data.len()) == (s.rows * s.cols / 32 * BLOCK).checked_mul(s.n)
         };

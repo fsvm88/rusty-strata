@@ -242,12 +242,9 @@ pub struct DenseTensor {
     pub cols: usize,
 }
 
-/// Every `Q8_0` matrix the engine multiplies by: all blocks' and the output head (S27-R006). The routed expert stacks and the
-/// embedding table are not in it, nor any vector or `F32` tensor. Sorted by name.
-#[must_use]
-pub fn dense_tensors(set: &GgufSet) -> Vec<DenseTensor> {
-    let mut out: Vec<DenseTensor> = set
-        .tensor_names()
+/// The matrices a device could hold if it took their kind, with that kind.
+fn dense_matrices(set: &GgufSet) -> impl Iterator<Item = (GgmlType, DenseTensor)> {
+    set.tensor_names()
         .filter(|n| (n.starts_with("blk.") || *n == "output.weight") && !n.contains("_exps"))
         // the latent projection runs on the experts' task, which overlaps the mixer: on the device it would wait for the
         // mixer's submission (measured: 22.4 -> 23.5 tok/s with it on the CPU)
@@ -256,15 +253,67 @@ pub fn dense_tensors(set: &GgufSet) -> Vec<DenseTensor> {
             let info = set.tensor_info(n)?;
             // the converter pads a matrix to four dimensions with ones
             let matrix = info.dims.len() >= 2 && info.dims[2..].iter().all(|&d| d == 1);
-            (info.ty == GgmlType::Q8_0 && matrix).then(|| DenseTensor {
-                name: n.to_owned(),
-                cols: info.dims[0] as usize,
-                rows: info.dims[1] as usize,
+            matrix.then(|| {
+                let t = DenseTensor {
+                    name: n.to_owned(),
+                    cols: info.dims[0] as usize,
+                    rows: info.dims[1] as usize,
+                };
+                (info.ty, t)
             })
         })
+}
+
+/// Every `Q8_0` matrix the engine multiplies by: all blocks' and the output head (S27-R006). The routed expert stacks and the
+/// embedding table are not in it, nor any vector or `F32` tensor. Sorted by name.
+#[must_use]
+pub fn dense_tensors(set: &GgufSet) -> Vec<DenseTensor> {
+    let mut out: Vec<DenseTensor> = dense_matrices(set)
+        .filter(|(ty, _)| *ty == GgmlType::Q8_0)
+        .map(|(_, t)| t)
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// The names of the kinds the file's dense matrices have, sorted: what to say when [`dense_tensors`] is empty.
+#[must_use]
+pub fn dense_kinds(set: &GgufSet) -> Vec<&'static str> {
+    let mut kinds: Vec<_> = dense_matrices(set).map(|(ty, _)| ty.name()).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
+}
+
+/// The distinct kinds (`up`, `down`) of the routed expert stacks, in block order.
+#[must_use]
+pub fn expert_kinds(set: &GgufSet) -> Vec<(GgmlType, GgmlType)> {
+    let blocks = run_blocks(set).unwrap_or(0);
+    let kind = |il: usize, side: &str| {
+        let info = set.tensor_info(&format!("blk.{il}.ffn_{side}_exps.weight"))?;
+        Some(info.ty)
+    };
+    let mut kinds = Vec::new();
+    for il in 0..blocks {
+        if let (Some(up), Some(down)) = (kind(il, "up"), kind(il, "down"))
+            && !kinds.contains(&(up, down))
+        {
+            kinds.push((up, down));
+        }
+    }
+    kinds
+}
+
+/// The blocks the engine runs: all but the draft layers at the end.
+fn run_blocks(set: &GgufSet) -> Result<usize, ModelError> {
+    let n_all = key_u(set, &format!("{ARCH}.block_count"))?;
+    check_layer_count(n_all)?;
+    let nextn = opt_u(set, &format!("{ARCH}.nextn_predict_layers"))?.unwrap_or(0);
+    Ok(if nextn > 0 && nextn < n_all {
+        n_all - nextn
+    } else {
+        n_all
+    })
 }
 
 /// A loaded `nemochonk` model borrowing the GGUF mapping.
@@ -501,14 +550,7 @@ impl<'a> NemoChonk<'a> {
             return Err(ModelError::Arch(arch.to_owned()));
         }
         let p = |s: &str| format!("{ARCH}.{s}");
-        let n_all = key_u(set, &p("block_count"))?;
-        check_layer_count(n_all)?;
-        let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
-        let n_layer = if nextn > 0 && nextn < n_all {
-            n_all - nextn
-        } else {
-            n_all
-        };
+        let n_layer = run_blocks(set)?;
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         let n_kv = per_block(set, &p("attention.head_count_kv"), n_layer)?;
@@ -1504,17 +1546,32 @@ impl<'a> NemoChonk<'a> {
         Ok(streams)
     }
 
-    /// The output read, norm and head on the streams after the last block.
+    /// The output read, norm and head on one token's streams after the last block.
     ///
     /// # Errors
     /// [`ModelError::NonFinite`].
     pub fn head(&self, streams: &[f32]) -> Result<Vec<f32>, ModelError> {
-        let _t = prof::span(Phase::Head);
-        let cur = self.read(streams, &self.hc_head_read, &self.output_norm);
-        let mut logits = vec![0f32; self.hp.n_vocab];
-        self.output.matvec(&cur, &mut logits);
-        ensure_finite(&logits, self.hp.n_layer, "logits")?;
+        let mut logits = Vec::new();
+        self.head_rows(streams, &mut logits)?;
         Ok(logits)
+    }
+
+    /// [`Self::head`] on the streams of a chunk's tokens, all in one product: their logits go to the end of `out`, row after row.
+    ///
+    /// # Errors
+    /// [`ModelError::NonFinite`], whichever token it is.
+    fn head_rows(&self, streams: &[f32], out: &mut Vec<f32>) -> Result<(), ModelError> {
+        let _t = prof::span(Phase::Head);
+        let width = self.hp.n_stream * self.hp.n_embd;
+        let cur: Vec<f32> = streams
+            .chunks(width)
+            .flat_map(|s| self.read(s, &self.hc_head_read, &self.output_norm))
+            .collect();
+        let at = out.len();
+        out.resize(at + streams.len() / width * self.hp.n_vocab, 0.0);
+        let logits = &mut out[at..];
+        Matrix::matvec_batch(&mut [(&self.output, &mut *logits)], &cur);
+        ensure_finite(logits, self.hp.n_layer, "logits")
     }
 
     /// Runs one token through the model and returns the logits.
@@ -1630,14 +1687,8 @@ impl<'a> NemoChonk<'a> {
         if let [t] = tokens {
             return self.forward(st, *t);
         }
-        let width = self.hp.n_stream * self.hp.n_embd;
         let mut out = Vec::with_capacity(tokens.len() * self.hp.n_vocab);
-        self.run_chunks(st, tokens, |streams| {
-            for s in streams.chunks(width) {
-                out.extend(self.head(s)?);
-            }
-            Ok(())
-        })?;
+        self.run_chunks(st, tokens, |streams| self.head_rows(streams, &mut out))?;
         Ok(out)
     }
 }

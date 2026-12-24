@@ -16,10 +16,8 @@ fn offload(set: &GgufSet, budget: u64) -> Arc<VkOffload> {
         .into_iter()
         .map(|d| (d.name, d.rows, d.cols))
         .collect();
-    let off = VkOffload::load(set, &dense, 1 << 30)
-        .unwrap()
-        .with_expert_store(budget, 0)
-        .unwrap();
+    let mut off = VkOffload::load(set, &dense, 1 << 30).unwrap();
+    off.add_expert_store(budget, 0).unwrap();
     Arc::new(off)
 }
 
@@ -44,11 +42,12 @@ fn five(set: &GgufSet) -> u64 {
 }
 
 fn no_device() -> bool {
-    let none = Vulkan::new().is_err() || shader("expert_mxfp4").is_none();
-    if none {
-        eprintln!("SKIP: no Vulkan device or no shaders");
+    // the store needs double precision (S27-R019)
+    let able = Vulkan::new().is_ok_and(|vk| vk.float64()) && shader("expert_mxfp4").is_some();
+    if !able {
+        eprintln!("SKIP: no Vulkan device with double precision or no shaders");
     }
-    none
+    !able
 }
 
 fn survives(kind: Fault) {

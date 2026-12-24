@@ -8,7 +8,7 @@ use common::moe_engine::with_bytes;
 use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::{self, NemoChonk};
 use strata_engine::offload::register;
-use strata_vulkan::{VkOffload, Vulkan, shader};
+use strata_vulkan::{VkError, VkOffload, Vulkan, shader};
 
 const TOKENS: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 7, 11, 13];
 
@@ -23,13 +23,41 @@ fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
         .collect()
 }
 
-// covers S27-R008
+// covers S27-R016: the head's product for a full chunk, with the real vocabulary's number of rows
 #[test]
-fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
+fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
     if Vulkan::new().is_err() || shader("matvec_q8_0_exact").is_none() {
         eprintln!("SKIP: no Vulkan device or no shaders");
         return;
     }
+    with_bytes(&common::large_head(), |set| {
+        let head = [("output.weight".to_owned(), 262_144, 64)];
+        let off = VkOffload::load(set, &head, 1 << 30).unwrap();
+        common::check_large_head(set, &off);
+    });
+}
+
+// covers S27-R008
+#[test]
+fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
+    check(Vulkan::new);
+}
+
+// covers S27-R020: without double precision in shaders the two products of an FFN stay apart
+#[test]
+fn a_device_without_double_precision_gives_the_same_bits() {
+    if let Ok(vk) = Vulkan::new_without_float64() {
+        assert!(!vk.float64());
+    }
+    check(Vulkan::new_without_float64);
+}
+
+fn check(open: fn() -> Result<Vulkan, VkError>) {
+    let (Ok(vk), Some(_)) = (open(), shader("matvec_q8_0_exact")) else {
+        eprintln!("SKIP: no Vulkan device or no shaders");
+        return;
+    };
+    let fused = vk.float64();
     with_bytes(&common::tiny_nemochonk_q8(7), |set| {
         let m = NemoChonk::load(set).unwrap();
         let want = run(&m);
@@ -38,7 +66,7 @@ fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
             .map(|d| (d.name, d.rows, d.cols))
             .collect();
         assert!(VkOffload::load(set, &dense, 1000).is_err());
-        let off = Arc::new(VkOffload::load(set, &dense, 1 << 30).unwrap());
+        let off = Arc::new(VkOffload::load_on(vk, set, &dense, 1 << 30).unwrap());
         assert_eq!(off.matrices(), dense.len());
         let reg = register(off.clone());
         let got = run(&m);
@@ -55,8 +83,8 @@ fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
         assert!(off.calls() > 100, "{} device products", off.calls());
         assert_eq!(off.failed_calls(), 0);
         assert!(off.groups_run() > 0, "no grouped submission");
-        // covers S27-R020: the FFNs ran as one submission each (every driver with double precision in shaders)
-        assert!(off.ffns_run() > 0, "no fused FFN");
+        // covers S27-R020: the FFNs ran as one submission each where the device has double precision in shaders
+        assert_eq!(off.ffns_run() > 0, fused, "{} fused FFNs", off.ffns_run());
         for (p, (a, b)) in want.iter().zip(&got).enumerate() {
             assert!(a == b, "position {p} differs");
         }

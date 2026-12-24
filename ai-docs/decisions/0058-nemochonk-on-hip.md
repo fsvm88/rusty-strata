@@ -47,12 +47,30 @@ Each item below names the Qwen4 mechanism it reuses and what changes for this ar
 **D1. Topology: no layer split.** All 40 blocks' non-expert weights, the head, the KV and the GDP state live on the device
 (ADR 0035's recurrent engines are the pattern; ADR 0019's layer split, where the CPU takes "the rest", is *not* used: there is no rest).
 The embedding table (0.8 GiB, one row per token) stays on the host. Only the routed experts are placed per expert (D2). Sizing, an estimate
-from the file: non-expert weights on the device about 4.3 GiB (head included, embedding excluded), KV about 10 KiB/token at f16 (0.64 GiB at
-64k, less at int8/q4_0/k8v4 as for Qwen4), GDP state about 24 MiB, chunk buffers and indexer scratch unknown (Qwen4's were 1.67 GB). With
+from the file: non-expert weights on the device about 4.3 GiB (head included, embedding excluded), KV 12 KiB/token at f16 (0.75 GiB at
+64k; the table below, corrected 2026-12-24 from "about 10 KiB"), GDP state about 24 MiB, chunk buffers and indexer scratch unknown (Qwen4's were 1.67 GB). With
 no cap, the governor sizes the cache to what the card has free after the 768 MiB reserve and the desktop's own use (Qwen4's measured desktop
 use: mean 1.7 GB, p95 3.1 GB): on the 16 GB card that is roughly **7-9 GiB for the expert cache, about 2,300-2,900 of the 14,336 experts,
 16-20% by count** (estimate; the governor sets the real number at load, D5, and it moves with the desktop). The earlier figure for a 13.5 GB
 cap was 5-6 GiB, 11-13%.
+
+The KV plan has a part that no KV format shrinks: the indexer's raw keys are always F32 (`IndexCache::raw`), attention layers x context x
+`attention.indexer.key_length` x 4 bytes. In this file that is 8 x 128 x 4 = 4 KiB a token, 256 MiB at 65,536 tokens. (This model keeps
+no pooled keys; Qwen4's cache has them on top.) Keys and values are 8 layers x 1 KV head x (256 + 256) values a token. Computed from the
+metadata, not measured:
+
+| KV format | keys and values, KiB/token | with the indexer | at 65,536 tokens |
+|---|---|---|---|
+| f32 | 16 | 20 | 1,280 MiB |
+| f16 | 8 | 12 | 768 MiB |
+| int8 | 4.5 | 8.5 | 544 MiB |
+| k8v4 | 3.5 | 7.5 | 480 MiB |
+| q4_0 | 2.5 | 6.5 | 416 MiB |
+
+Checked in the code: the bytes a sequence reports (`SeqState::kv_bytes`, and `bytes` for the prompt cache's limit) include these keys in
+every format. The server makes no estimate of the KV before a load for this model: `max_context` is the configured context. The governor's
+estimate for the HIP engines (`kv_bytes_estimate`) has the indexer term, but it counts all 40 blocks as attention layers when a file has no
+`attention.recurrent_layers`, as this one: N5 has to count the non-zero entries of `attention.head_count_kv` instead.
 
 **D2. Per-expert placement and the pointer table (reuses ADR 0021 D1-D5, D7, D8 unchanged).** Each routed matrix (`up`, `down`; two, not three)
 of a block gets a device pointer table `ptrs[512]`; a slot in a device segment or the expert's host home. Segments, the 256-byte slot stride,

@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use strata_engine::offload::MatvecOffload;
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 
 use crate::device::{DeviceKind, DeviceRequest, Refusal};
@@ -91,24 +93,59 @@ fn store_bound(
     store
 }
 
+/// `experts`, the bytes asked for the store, when it can take the file's expert stacks: they have one kind in all blocks (a
+/// store's slots have one shape) and `takes` has it. Else 0, and one warning when a store was asked for.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+fn store_for_kinds(device: &str, experts: u64, set: &GgufSet, takes: &[GgmlType]) -> u64 {
+    if experts == 0 {
+        return 0;
+    }
+    let kinds = strata_engine::nemochonk::expert_kinds(set);
+    if let [(up, down)] = kinds[..]
+        && takes.contains(&up)
+        && takes.contains(&down)
+    {
+        return experts;
+    }
+    let why = if kinds.is_empty() {
+        "the file has no routed experts".into()
+    } else {
+        let found: Vec<String> = kinds
+            .iter()
+            .map(|(up, down)| format!("{} up and {} down", up.name(), down.name()))
+            .collect();
+        let takes: Vec<&str> = takes.iter().map(|t| t.name()).collect();
+        format!(
+            "the file's expert stacks are {}; the store takes {}, the same in every block; the CPU computes the routed experts",
+            found.join(", then "),
+            takes.join(", ")
+        )
+    };
+    tracing::warn!(target: "strata::device",
+        "{device}: no expert store on the card for device.expert_cache_mib = {}: {why}", experts >> 20);
+    0
+}
+
 #[cfg(feature = "hip")]
 fn hip(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal> {
     let factory: OffloadFactory = Arc::new(move |set| {
+        let tensors = tensors(set)?;
         let hip = strata_hip::Hip::open().map_err(|e| format!("HIP: {e}"))?;
         let info = hip.info();
         let free = info.free_bytes as u64;
         let budget = free.saturating_sub(reserve).min(cap.unwrap_or(u64::MAX));
-        let off = strata_hip::offload::HipOffload::load_tensors(hip, set, &tensors(set), budget)
+        let off = strata_hip::offload::HipOffload::load_tensors(hip, set, &tensors, budget)
             .map_err(|e| format!("HIP: {e}"))?;
         let free = off
             .hip()
             .free_bytes_now()
             .map_err(|e| format!("HIP: {e}"))?;
-        let store = store_bound("HIP", experts, Some(free as u64), reserve, cap, off.bytes());
+        let store = store_for_kinds("HIP", experts, set, &strata_hip::offload::EXPERT_KINDS);
+        let store = store_bound("HIP", store, Some(free as u64), reserve, cap, off.bytes());
         let off = off
             .with_expert_store(store, reserve)
             .map_err(|e| format!("HIP: {e}"))?;
-        let summary = summary("HIP", off.matrices(), off.bytes(), store);
+        let summary = summary("HIP", off.matrices(), off.bytes(), experts, store);
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
     });
     Ok(Offload {
@@ -124,8 +161,20 @@ fn hip(_reserve: u64, _cap: Option<u64>, _experts: u64) -> Result<Offload, Refus
 
 #[cfg(feature = "vulkan")]
 fn vulkan(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal> {
+    vulkan_with(strata_vulkan::Vulkan::new, reserve, cap, experts)
+}
+
+/// [`vulkan`] on the devices `open` gives: one to ask for the free memory, one for the matrices.
+#[cfg(feature = "vulkan")]
+fn vulkan_with(
+    open: fn() -> Result<strata_vulkan::Vulkan, strata_vulkan::VkError>,
+    reserve: u64,
+    cap: Option<u64>,
+    experts: u64,
+) -> Result<Offload, Refusal> {
     let factory: OffloadFactory = Arc::new(move |set| {
-        let card = strata_vulkan::Vulkan::new().map_err(|e| format!("Vulkan: {e}"))?;
+        let tensors = tensors(set)?;
+        let card = open().map_err(|e| format!("Vulkan: {e}"))?;
         let free = card.free_bytes_now();
         if free.is_none() {
             tracing::warn!(target: "strata::device",
@@ -136,15 +185,20 @@ fn vulkan(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refus
         let budget = free
             .map_or(u64::MAX, |f| f.saturating_sub(reserve))
             .min(cap.unwrap_or(u64::MAX));
-        let off = strata_vulkan::VkOffload::load(set, &tensors(set), budget)
+        let mut off = open()
+            .and_then(|vk| strata_vulkan::VkOffload::load_on(vk, set, &tensors, budget))
             .map_err(|e| format!("Vulkan: {e}"))?;
         let free = card.free_bytes_now();
-        let store = store_bound("Vulkan", experts, free, reserve, cap, off.bytes());
-        let off = off
-            .with_expert_store(store, reserve)
-            .map_err(|e| format!("Vulkan: {e}"))?;
+        let store = store_for_kinds("Vulkan", experts, set, &strata_vulkan::EXPERT_KINDS);
+        let mut store = store_bound("Vulkan", store, free, reserve, cap, off.bytes());
+        // the matrices are what the request asked for; the store only makes it faster (S27-R019)
+        if let Err(e) = off.add_expert_store(store, reserve) {
+            tracing::warn!(target: "strata::device",
+                "Vulkan: no expert store on the card ({e}); the CPU computes the routed experts");
+            store = 0;
+        }
         let device = format!("Vulkan ({})", off.device_name());
-        let summary = summary(&device, off.matrices(), off.bytes(), store);
+        let summary = summary(&device, off.matrices(), off.bytes(), experts, store);
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
     });
     Ok(Offload {
@@ -159,22 +213,32 @@ fn vulkan(_reserve: u64, _cap: Option<u64>, _experts: u64) -> Result<Offload, Re
 }
 
 #[cfg(any(feature = "hip", feature = "vulkan"))]
-fn tensors(set: &GgufSet) -> Vec<(String, usize, usize)> {
-    strata_engine::nemochonk::dense_tensors(set)
+fn tensors(set: &GgufSet) -> Result<Vec<(String, usize, usize)>, String> {
+    use strata_engine::nemochonk::{dense_kinds, dense_tensors};
+    let tensors: Vec<_> = dense_tensors(set)
         .into_iter()
         .map(|d| (d.name, d.rows, d.cols))
-        .collect()
+        .collect();
+    if tensors.is_empty() {
+        return Err(format!(
+            "no matrix of this file can go on the device: the nemochonk offload takes Q8_0, the dense matrices here are {}",
+            dense_kinds(set).join(", ")
+        ));
+    }
+    Ok(tensors)
 }
 
-/// The load's line; `store` is the bound of the expert store, 0 without one.
+/// The load's line; `store` is the bound of the expert store, 0 without one, and `asked` what was asked for.
 #[cfg(any(feature = "hip", feature = "vulkan"))]
-fn summary(device: &str, matrices: usize, bytes: u64, store: u64) -> String {
+fn summary(device: &str, matrices: usize, bytes: u64, asked: u64, store: u64) -> String {
     let (store, experts) = if store > 0 {
         let store = format!(
             " and up to {} MiB of routed experts on the card",
             store >> 20
         );
         (store, "the other experts")
+    } else if asked > 0 {
+        (" and no expert store".into(), "experts")
     } else {
         (String::new(), "experts")
     };
@@ -364,6 +428,203 @@ mod tests {
         }
     }
 
+    /// Three tokens' logits.
+    fn logits(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
+        let mut st = m.new_state_with(KvFormat::F32);
+        [5, 17, 3]
+            .map(|t| {
+                let l = m.forward(&mut st, t).unwrap();
+                l.iter().map(|v| v.to_bits()).collect()
+            })
+            .to_vec()
+    }
+
+    /// Loads `bytes` with the factory of `offload`, runs three tokens with the CPU's bits, and gives the load's line, the
+    /// warnings of the load and the tokens, and the counters.
+    fn serve(
+        bytes: &[u8],
+        offload: impl Fn(&std::path::Path) -> Offload,
+    ) -> (String, Vec<String>, strata_engine::offload::OffloadStats) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nemochonk.gguf");
+        std::fs::write(&path, bytes).unwrap();
+        let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(&path).unwrap()));
+        let m = NemoChonk::load(set).unwrap();
+        let want = logits(&m);
+        Sink::process().take();
+        let (off, summary) = (offload(&path).factory)(set).unwrap();
+        let reg = strata_engine::offload::register(off.clone());
+        let got = logits(&m);
+        drop(reg);
+        assert!(got == want, "other bits: {summary}");
+        let mut log = Sink::process().take();
+        log.retain(|l| l.contains("WARN") && l.contains("strata::device"));
+        let stats = off.stats();
+        assert!(stats.products > 0, "no matrix on the device: {summary}");
+        assert_eq!(stats.failed_calls, 0);
+        (summary, log, stats)
+    }
+
+    /// The store was asked for and is off: one warning with `parts`, and neither the load's line nor the counters show one.
+    fn assert_store_off(
+        (summary, log, stats): (String, Vec<String>, strata_engine::offload::OffloadStats),
+        parts: &[&str],
+    ) {
+        assert_eq!(log.len(), 1, "{log:?}");
+        for part in parts {
+            assert!(log[0].contains(part), "{part}: {log:?}");
+        }
+        assert!(!summary.contains("up to"), "{summary}");
+        assert!(summary.contains("no expert store"), "{summary}");
+        assert!(summary.contains("; experts,"), "{summary}");
+        let counted = (stats.expert_hits, stats.expert_misses, stats.admissions);
+        assert_eq!((counted, stats.experts_resident), ((0, 0, 0), 0));
+    }
+
+    /// The offload of a request with 64 MiB for the experts, or without the option.
+    fn small(kind: DeviceKind, path: &std::path::Path, store: bool) -> Offload {
+        let mut req = request(kind, path, 0);
+        req.expert_cache_mib = store.then_some(64);
+        for_request(&req).unwrap().unwrap()
+    }
+
+    /// The kind of an expert stack by its name.
+    type KindOf<'a> = &'a dyn Fn(&str) -> GgmlType;
+
+    /// The stores by the kinds of the file's expert stacks: `good` are taken, `bad` are not and are named with `takes`.
+    fn check_kinds(kind: DeviceKind, good: &[KindOf], bad: &[(KindOf, &str)], takes: &[&str]) {
+        for g in good {
+            let bytes = common::tiny_nemochonk_experts(5, g);
+            let (summary, log, stats) = serve(&bytes, |p| small(kind, p, true));
+            assert!(summary.contains("up to 64 MiB"), "{summary}");
+            assert!(!summary.contains("no expert store"), "{summary}");
+            assert_eq!(log, [""; 0]);
+            assert!(stats.expert_hits > 0, "{summary}: {stats:?}");
+        }
+        for (b, name) in bad {
+            let bytes = common::tiny_nemochonk_experts(5, b);
+            let parts = [&[*name], takes].concat();
+            assert_store_off(serve(&bytes, |p| small(kind, p, true)), &parts);
+        }
+        // not asked for: nothing to say
+        let bytes = common::tiny_nemochonk_experts(5, bad[0].0);
+        let (summary, log, _) = serve(&bytes, |p| small(kind, p, false));
+        assert_eq!(log, [""; 0]);
+        assert!(!summary.contains("no expert store"), "{summary}");
+    }
+
+    // covers S27-R018
+    #[cfg(feature = "hip")]
+    #[test]
+    fn the_hip_store_is_off_for_expert_kinds_it_does_not_take() {
+        use strata_gguf::GgmlType::{F16, F32, Mxfp4, Q4_0, Q8_0};
+        if strata_hip::Hip::open().is_err() {
+            eprintln!("SKIP: no HIP device");
+            return;
+        }
+        let taken = |n: &str| if n.contains("down") { Q8_0 } else { Mxfp4 };
+        let one_side = |n: &str| if n.contains("down") { F16 } else { Mxfp4 };
+        // both kinds are taken, but not in one store
+        let one_block = |n: &str| if n.starts_with("blk.4.") { Q8_0 } else { Mxfp4 };
+        check_kinds(
+            DeviceKind::Hip,
+            &[&|_| Mxfp4, &|_| F32, &|_| Q8_0, &|_| Q4_0, &taken],
+            &[
+                (&|_| F16, "F16"),
+                (&one_side, "F16"),
+                (&one_block, "same in every block"),
+            ],
+            &["F32", "Q8_0", "Q4_0", "MXFP4"],
+        );
+    }
+
+    // covers S27-R018, S27-R019: experts are optional; the warning then has no kinds to name
+    #[test]
+    fn a_store_asked_for_a_file_without_experts_says_so() {
+        let meta = [(
+            "nemochonk.block_count".to_owned(),
+            strata_gguf::Value::U32(2),
+        )];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense.gguf");
+        std::fs::write(&path, strata_gguf::writer::write_gguf(&meta, &[], 32)).unwrap();
+        let set = GgufSet::open(&path).unwrap();
+        let log = Sink::default();
+        let store = tracing::subscriber::with_default(log.subscriber(), || {
+            store_for_kinds("X", MIB, &set, &[GgmlType::Mxfp4])
+        });
+        let log = log.take();
+        assert_eq!((store, log.len()), (0, 1), "{log:?}");
+        assert!(log[0].contains("no routed experts"), "{log:?}");
+        assert!(!log[0].contains("MXFP4"), "{log:?}");
+    }
+
+    // covers S27-R019
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn the_vulkan_store_is_off_for_expert_kinds_it_does_not_take() {
+        use strata_gguf::GgmlType::{F32, Mxfp4, Q8_0};
+        if !vulkan_store_here() {
+            return;
+        }
+        let one_block = |n: &str| if n.starts_with("blk.4.") { F32 } else { Mxfp4 };
+        check_kinds(
+            DeviceKind::Vulkan,
+            &[&|_| Mxfp4],
+            &[(&|_| Q8_0, "Q8_0"), (&|_| F32, "F32"), (&one_block, "F32")],
+            &["MXFP4"],
+        );
+    }
+
+    /// Whether this machine can run the Vulkan store: a device with double precision, and the shaders.
+    #[cfg(feature = "vulkan")]
+    fn vulkan_store_here() -> bool {
+        let able = strata_vulkan::Vulkan::new().is_ok_and(|vk| vk.float64())
+            && strata_vulkan::shader("expert_mxfp4").is_some();
+        if !able {
+            eprintln!("SKIP: no Vulkan device with double precision or no shaders");
+        }
+        able
+    }
+
+    // covers S27-R019: the matrices are served, the store is not, and the log says why
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_vulkan_device_without_double_precision_serves_without_the_store() {
+        let open = strata_vulkan::Vulkan::new_without_float64;
+        if open().is_err() || strata_vulkan::shader("matvec_q8_0_exact").is_none() {
+            eprintln!("SKIP: no Vulkan device or no shaders");
+            return;
+        }
+        let bytes = common::tiny_nemochonk_mxfp4(5);
+        let with = |experts| vulkan_with(open, 0, None, experts).unwrap();
+        assert_store_off(serve(&bytes, |_| with(64 * MIB)), &["double precision"]);
+        let (_, log, _) = serve(&bytes, |_| with(0));
+        assert_eq!(log, [""; 0]);
+    }
+
+    // covers S27-R009: nothing to put on the device is a refusal that says so, not a model served by the CPU alone
+    #[test]
+    fn a_file_without_a_matrix_the_device_takes_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nemochonk.gguf");
+        std::fs::write(&path, common::tiny_nemochonk_with(3, &[])).unwrap();
+        let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(&path).unwrap()));
+        for (kind, built) in [
+            (DeviceKind::Hip, cfg!(feature = "hip")),
+            (DeviceKind::Vulkan, cfg!(feature = "vulkan")),
+        ] {
+            if !built {
+                continue;
+            }
+            let Err(e) = (small(kind, &path, true).factory)(set) else {
+                panic!("loaded");
+            };
+            // the file's kind and the one that is needed, also on a machine without the device
+            assert!(e.contains("F32") && e.contains("Q8_0"), "{e}");
+        }
+    }
+
     // covers S27-R018
     #[cfg(feature = "hip")]
     #[test]
@@ -383,14 +644,10 @@ mod tests {
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_reserve_reaches_the_vulkan_expert_store() {
-        let Ok(vk) = strata_vulkan::Vulkan::new() else {
-            eprintln!("SKIP: no Vulkan device");
-            return;
-        };
-        if strata_vulkan::shader("expert_mxfp4").is_none() {
-            eprintln!("SKIP: no shaders");
+        if !vulkan_store_here() {
             return;
         }
+        let vk = strata_vulkan::Vulkan::new().unwrap();
         let free = || vk.free_bytes_now();
         if free().is_none() && !vk.name().contains("RADV") {
             eprintln!("SKIP: the driver has no memory budget");

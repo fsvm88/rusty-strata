@@ -128,8 +128,9 @@ the last blocks):
 Bytes touched per decoded token: 10 of 512 experts per MoE layer = **0.87 GiB**, plus every non-expert tensor except the embedding
 table (a one-row gather) = **4.29 GiB**; total **5.16 GiB (5.54 GB)**.
 
-State that must live next to the weights, for context n: sparse-attention K/V 1 KiB per token per layer plus 256 B of indexer keys,
-x 8 layers, about **10 KiB per token at f16** (32k context 0.31 GiB; 256k 2.5 GiB; 1M 10 GiB); GDP state about 30 MiB for all 32
+State that must live next to the weights, for context n: sparse-attention K/V 1 KiB per token per layer plus 512 B of indexer keys (kept
+in F32 whatever the K/V format; corrected 2026-12-24 from 256 B), x 8 layers, **12 KiB per token at f16** (32k context 0.38 GiB; 256k
+3 GiB; 1M 12 GiB; other formats in ADR 0058 D1); GDP state about 30 MiB for all 32
 layers. Context is therefore cheap compared with the weights, and quantised K/V formats can come later.
 
 Verdicts (host-memory rows are arithmetic; the speed rows are ceilings, not measurements):

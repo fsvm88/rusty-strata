@@ -29,6 +29,14 @@ use crate::mat::{Mat, exact_kind, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer};
 
+/// The kinds of expert stacks the store of [`HipOffload::with_expert_store`] takes: those with a row-batched kernel form here.
+pub const EXPERT_KINDS: [GgmlType; 4] = [
+    GgmlType::F32,
+    GgmlType::Q8_0,
+    GgmlType::Q4_0,
+    GgmlType::Mxfp4,
+];
+
 /// A tensor that may be registered: its name, columns, rows per copy, copies, kind and bytes.
 type Candidate = (String, usize, usize, usize, GgmlType, u64);
 
@@ -713,13 +721,7 @@ impl HipOffload {
                 && s.data.len().is_multiple_of(s.n)
                 && (s.ty == GgmlType::F32 || s.cols.is_multiple_of(32))
         };
-        // the kinds `launch` has a row-batched kernel form for
-        let kind = |t: GgmlType| {
-            matches!(
-                t,
-                GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Mxfp4
-            )
-        };
+        let kind = |t: GgmlType| EXPERT_KINDS.contains(&t);
         let (up, down) = (&job.up, &job.down);
         if *failed
             || !(fits(up) && fits(down) && kind(up.ty) && kind(down.ty))

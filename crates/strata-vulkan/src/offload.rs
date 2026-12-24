@@ -123,6 +123,19 @@ impl VkOffload {
         tensors: &[(String, usize, usize)],
         budget: u64,
     ) -> Result<Self, VkError> {
+        Self::load_on(Vulkan::new()?, set, tensors, budget)
+    }
+
+    /// [`Self::load`] on the device `vk`.
+    ///
+    /// # Errors
+    /// As [`Self::load`].
+    pub fn load_on(
+        vk: Vulkan,
+        set: &GgufSet,
+        tensors: &[(String, usize, usize)],
+        budget: u64,
+    ) -> Result<Self, VkError> {
         if tensors.is_empty() {
             return Err(VkError("no matrices to offload".into()));
         }
@@ -156,7 +169,6 @@ impl VkOffload {
         }
         let code = shader("matvec_q8_0_exact")
             .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
-        let vk = Vulkan::new()?;
         let name = vk.name();
         let pipeline = vk.pipeline(code, 4, 8, None)?;
         let act = if vk.float64() {
@@ -229,15 +241,26 @@ impl VkOffload {
     }
 
     /// Keeps up to `budget` bytes of routed experts on the device (S27-R019), scratch included, and `reserve` bytes of the
-    /// device memory free; a `budget` of zero keeps none.
+    /// device memory free; a `budget` of zero keeps none. After an error the matrices are still held and there is no store.
     ///
     /// # Errors
     /// [`VkError`] when the device cannot run the store (no double precision) or the second device cannot be opened.
-    pub fn with_expert_store(mut self, budget: u64, reserve: u64) -> Result<Self, VkError> {
-        if budget > 0 {
-            self.experts = Some(Mutex::new(Store::new(budget, reserve)?));
+    pub fn add_expert_store(&mut self, budget: u64, reserve: u64) -> Result<(), VkError> {
+        if budget == 0 {
+            return Ok(());
         }
-        Ok(self)
+        // the store opens a second device on the same card
+        let device = self
+            .device
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !device.vk.float64() {
+            return Err(VkError(
+                "the expert store needs double precision in shaders".into(),
+            ));
+        }
+        self.experts = Some(Mutex::new(Store::new(budget, reserve)?));
+        Ok(())
     }
 
     /// What the expert store took of the device; `None` before the first token and when there is no store.

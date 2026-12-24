@@ -43,3 +43,25 @@ fn an_f32_file_has_no_dense_set() {
         assert!(nemochonk::dense_tensors(set).is_empty());
     });
 }
+
+// covers S27-R018, S27-R019: what a backend's store is compared with at the load
+#[test]
+fn the_expert_kinds_are_the_distinct_pairs_of_the_moe_blocks() {
+    use strata_gguf::GgmlType::{self, F16, F32, Mxfp4};
+    let kinds = |bytes: &[u8]| {
+        with_bytes(bytes, |set| {
+            NemoChonk::load(set).unwrap();
+            nemochonk::expert_kinds(set)
+        })
+    };
+    assert_eq!(kinds(&common::tiny_nemochonk_q8(3)), [(F32, F32)]);
+    assert_eq!(kinds(&common::tiny_nemochonk_mxfp4(3)), [(Mxfp4, Mxfp4)]);
+    // `up` and `down` apart
+    let down = |n: &str| -> GgmlType { if n.contains("down") { F16 } else { Mxfp4 } };
+    let bytes = common::tiny_nemochonk_experts(3, &down);
+    assert_eq!(kinds(&bytes), [(Mxfp4, F16)]);
+    // one block unlike the others, in block order: 2, 3 and 4 have experts
+    let last = |n: &str| -> GgmlType { if n.starts_with("blk.4.") { F32 } else { Mxfp4 } };
+    let bytes = common::tiny_nemochonk_experts(3, &last);
+    assert_eq!(kinds(&bytes), [(Mxfp4, Mxfp4), (F32, F32)]);
+}

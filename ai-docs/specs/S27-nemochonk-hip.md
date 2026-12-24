@@ -63,7 +63,9 @@ Bonsai-only scope, on the same request.
   (eight lane accumulators per row, one fused multiply-add per block, the fixed horizontal sum).
 - **S27-R009 Selection.** `--device hip|vulkan` on a `nemochonk` file serves the CPU engine with the offload attached: slots, prompt
   cache and lifecycle are the CPU path's; unloading frees the device memory. A device that cannot load refuses the request; it does not
-  silently serve on the CPU. The load log names the device, "matvec offload", the matrices and the bound of the expert store.
+  silently serve on the CPU. Nor does a file without one `Q8_0` matrix of R006: the refusal names the kinds it has. (A file with only
+  some in `Q8_0` is served with those; the load log gives their number.) The load log names the device, "matvec offload", the matrices
+  and the bound of the expert store, or "no expert store" when one was asked for and there is none.
   `/health` has `device` (`cpu`, `hip`, ...; null while unloaded) and `offload` (`"matvec"`; null while unloaded and without one), and
   `strata:model_info` ends with `mode="matvec"` when there is an offload. `deepseek4`/`deepseek41` on HIP (S24) run a matvec offload
   inside the device engine and do not report it as one.
@@ -97,6 +99,11 @@ Bonsai-only scope, on the same request.
   bit-identical during and after them. `strata-engine/tests/nemochonk_offload_faults.rs` does the same to the engine with a mock.
   Checked by reading only: that Vulkan waits for the queue after a failed read-back. Never seen: a real failure (a lost device, an
   allocation that fails for lack of memory), on either backend or on the real file.
+- **A green run is not proof that a device ran.** These print `SKIP` and pass without a device, its compiler or the real file, and there
+  is no switch that makes them fail instead (`STRATA_TEST_HIP=0` and `STRATA_TEST_GPU=0` only force other tests to skip): `strata-hip`
+  `nemochonk_offload_hip`, `nemochonk_expert_cache`, `relu_sq_exact` and `offload_fault_tests`; `strata-vulkan` `nemochonk_offload`,
+  `nemochonk_expert_cache_vk` and `offload_fault_tests`; the device tests in `strata-server/src/offload_device.rs`; `strata-engine`
+  `nemochonk_real_oracle`; `strata-tok` `nemochonk_real`. Look for `SKIP` with `-- --nocapture`.
 
 On Vulkan the projections that share an activation go to the device in one submission (`matvec_group`); HIP launches them one at a time.
 
@@ -115,11 +122,18 @@ On Vulkan the projections that share an activation go to the device in one submi
   state and the replies are bit-identical to one token at a time (`strata-engine/tests/nemochonk_batch.rs`, and the real-file reply
   hash). A prompt token that is not the last gets no output head and so no logit finite check; block outputs are still checked. With
   the router trace on, tokens go one at a time.
+  Where the logits of every token are wanted (`forward_batch_all`, which checks the drafts of the prompt lookup), the head too is one
+  product a chunk, and each token's logits are checked (`strata-engine/tests/nemochonk_batch_head.rs`, and the device tests). The
+  real file's 262,144 tokens of vocabulary make that 32 MiB of logits a full chunk beside the result: HIP's pinned output buffer grows
+  to it and stays, HIP and the CPU each have one more copy while the product runs, and Vulkan's buffers have that size from the load
+  on. On both devices a full chunk through a head of 262,144 rows, but only 64 inputs wide, has the CPU's bits (`nemochonk_offload_hip`,
+  `nemochonk_offload`). The speed of the batched head was not measured, nor was it run on the real file, whose head is 3,072 wide.
 
 - **S27-R017 Fused FFN (HIP).** A dense or shared FFN whose two matrices the HIP device holds runs as one submission: `up`, the
   activation `max(tanh(x / c) * c, 0)^2`, `down`. The device's activation gives the CPU engine's bits for every `f32`
   (`strata-hip/tests/relu_sq_exact.rs`, exhaustive with `--ignored`; glibc 2.44's `tanhf` is matched by the double `tanh` rounded to
-  float, so a C library change needs that run again). Vulkan has no double-precision `tanh` and keeps two submissions.
+  float, so a C library change needs that run again). Last exhaustive run: 2026-12-24 at `13eb156d`, all 2^32 inputs, none differ,
+  25 s (glibc 2.44, HIP runtime 10.2). Vulkan does it its own way (S27-R020).
 
 - **S27-R018 Expert cache (HIP).** With `device.expert_cache_mib` set (off when unset: nothing yet shrinks it for other programs),
   the HIP device keeps routed experts in a slot store of at most that many MiB, its device scratch buffers included, never more than
@@ -140,8 +154,15 @@ On Vulkan the projections that share an activation go to the device in one submi
   with the launch and waited for by event, so it does not wait for what other threads queue on the stream meanwhile. A request that
   finds the store busy runs its experts on the CPU. Newcomers are uploaded one matrix after the other
   through `Hip::upload_at`; a stage filled by the CPU pool, as on Vulkan, was measured and not kept (ADR 0058).
+  The store takes `F32`, `Q8_0`, `Q4_0` and `MXFP4` stacks (`EXPERT_KINDS`), with the same kinds in every block, because its slots have
+  one shape. For any other file no store is made: one warning at the load names the file's kinds and the supported ones, or says that
+  the file has no routed experts, the load line says "no expert store", and the expert counters stay 0.
 - **S27-R019 Expert cache (Vulkan).** The same option and policy on `--device vulkan`, for MXFP4 experts, on a second Vulkan device
-  (its own queue); it needs `shaderFloat64`. Sizing, log, warning and limits are those of S27-R018, plus 4 GiB a stack; the free
+  (its own queue); it needs `shaderFloat64`. Other kinds are handled as in S27-R018. When the store cannot be made at the load (no
+  `shaderFloat64`, or the second device or its pipelines fail) the model is served with its matrices on the card and without the
+  store, with one warning and "no expert store" in the load line: the refusal of S27-R009 is for the matrices, and a store that fails
+  later does not stop the model either (S27-R010). Tested on a device opened without the feature; a card that lacks it was never
+  seen, and the other two failures are not tested. Sizing, log, warning and limits are those of S27-R018, plus 4 GiB a stack; the free
   memory is the device-local heap's budget less its usage (`VK_EXT_memory_budget`), and host buffers count when the driver puts them
   in the card's memory. The matrices too are refused at the load when they do not fit beside the reserve, as on HIP. Without the
   extension only the configured caps bound the matrices and the store, and a warning at the load says that the reserve cannot be
@@ -165,10 +186,11 @@ On Vulkan the projections that share an activation go to the device in one submi
   The activation is `tanhf` rebuilt in double precision in the shader (every `f32` checked against the CPU, denormal results may be
   flushed to zero), and the `Q8_0` quantisation after it takes the correctly rounded quotient by an exact residual: a shader
   division, through a double too, came out one ULP off on RADV and changed one quant in about 55,000 blocks
-  (`strata-vulkan/tests/nemochonk_expert_cache_vk.rs`).
+  (`strata-vulkan/tests/nemochonk_expert_cache_vk.rs`). Last exhaustive run of the activation: 2026-12-24 at `13eb156d`, all 2^32
+  inputs, none differ, 39 s (glibc 2.44, RADV of Mesa 26.3.3).
 - **S27-R020 Fused FFN (Vulkan).** As S27-R017 on `--device vulkan`, with the activation and quantisation of S27-R019, on the
   offload's own Vulkan device; without `shaderFloat64`, or for a matrix the set does not hold, the two products stay separate
-  submissions (`strata-vulkan/tests/nemochonk_offload.rs`).
+  submissions, with the same bits (`strata-vulkan/tests/nemochonk_offload.rs`, on a device opened with the feature and without).
 - **S27-R021 No staging copies, completion by event (Vulkan offload).** The CPU writes the quantised activations into the card's
   memory (resizable BAR; host memory without it), the last shader writes its output into host memory, and the command buffer ends by
   setting a Vulkan event that the host polls for up to 2 ms before it sleeps on the fence. A submission's fence is waited for before

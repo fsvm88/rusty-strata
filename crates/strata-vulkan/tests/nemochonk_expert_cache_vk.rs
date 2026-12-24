@@ -8,7 +8,7 @@ use strata_testkit as common;
 use common::moe_engine::with_bytes;
 use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::{self, NemoChonk, RELU_CLAMP, relu_sq_clamped};
-use strata_engine::offload::{BATCH_MAX, register};
+use strata_engine::offload::{BATCH_MAX, MatvecOffload, register};
 use strata_engine::quant::quantize_q8_0;
 use strata_engine::residency::StoreSize;
 use strata_gguf::{GgufSet, f16_to_f32};
@@ -34,16 +34,28 @@ fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn offload(set: &GgufSet, budget: u64, reserve: u64) -> Arc<VkOffload> {
+/// The offload without a store, on the device `vk`.
+fn matrices(vk: Vulkan, set: &GgufSet) -> VkOffload {
     let dense: Vec<_> = nemochonk::dense_tensors(set)
         .into_iter()
         .map(|d| (d.name, d.rows, d.cols))
         .collect();
-    let off = VkOffload::load(set, &dense, 1 << 30)
-        .unwrap()
-        .with_expert_store(budget, reserve)
-        .unwrap();
+    VkOffload::load_on(vk, set, &dense, 1 << 30).unwrap()
+}
+
+fn offload(set: &GgufSet, budget: u64, reserve: u64) -> Arc<VkOffload> {
+    let mut off = matrices(Vulkan::new().unwrap(), set);
+    off.add_expert_store(budget, reserve).unwrap();
     Arc::new(off)
+}
+
+/// Whether this machine can run the store: a device with double precision, and the shaders.
+fn no_store_here() -> bool {
+    let able = Vulkan::new().is_ok_and(|vk| vk.float64()) && shader("expert_mxfp4").is_some();
+    if !able {
+        eprintln!("SKIP: no Vulkan device with double precision or no shaders");
+    }
+    !able
 }
 
 /// The tokens one by one, then as one chunk (the experts of several tokens in one launch), against the CPU's bits.
@@ -68,8 +80,7 @@ fn check_bits(m: &NemoChonk<'_>, off: &Arc<VkOffload>, want: &[Vec<u32>], at: &s
 // covers S27-R019
 #[test]
 fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
-    if Vulkan::new().is_err() || shader("expert_mxfp4").is_none() {
-        eprintln!("SKIP: no Vulkan device or no shaders");
+    if no_store_here() {
         return;
     }
     // MXFP4 experts as the real file has them (the only kind the Vulkan store takes)
@@ -111,10 +122,38 @@ fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
     }
 }
 
+// covers S27-R019: the store is refused, and the offload goes on with its matrices
+#[test]
+fn a_device_without_double_precision_refuses_the_store_and_keeps_the_matrices() {
+    let (Ok(vk), Some(_)) = (
+        Vulkan::new_without_float64(),
+        shader("matvec_q8_0_exact").and(shader("expert_mxfp4")),
+    ) else {
+        eprintln!("SKIP: no Vulkan device or no shaders");
+        return;
+    };
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        let mut off = matrices(vk, set);
+        let e = off.add_expert_store(1 << 24, 0).unwrap_err().to_string();
+        assert!(e.contains("double precision"), "{e}");
+        let off = Arc::new(off);
+        check_bits(&m, &off, &want, "no double precision");
+        assert_eq!(off.expert_store_size(), None);
+        assert!(off.calls() > 100, "{} device products", off.calls());
+        assert_eq!(off.ffns_run(), 0);
+        // the experts are not offered to a store that is not there
+        assert_eq!(off.stats().expert_misses, 0);
+    });
+}
+
 /// The free memory of the card, or `None` where the test cannot run. RADV always reports it.
 fn free_memory() -> Option<u64> {
+    if no_store_here() {
+        return None;
+    }
     let vk = Vulkan::new().ok()?;
-    shader("expert_mxfp4")?;
     let free = vk.free_bytes_now();
     assert!(
         free.is_some() || !vk.name().contains("RADV"),

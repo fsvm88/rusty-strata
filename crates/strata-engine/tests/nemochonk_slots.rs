@@ -26,6 +26,30 @@ fn parts(st: &SeqState) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
     (recurrent, keys)
 }
 
+// covers S23-R018: the indexer keys stay `F32` whatever the cache's format, and are counted
+#[test]
+fn the_reported_kv_bytes_count_the_indexer_keys() {
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let tokens: Vec<u32> = (0..64).map(|i| (i * 7 + 3) % 90).collect();
+        for kv in [KvFormat::F32, KvFormat::F16, KvFormat::Int8, KvFormat::Q4] {
+            let mut st = m.new_state_with(kv);
+            m.forward_batch(&mut st, &tokens).unwrap();
+            let (mut stored, mut raw, mut pooled) = (0, 0, 0);
+            for l in &st.layers {
+                if let LayerState::Attn(c) = l {
+                    stored += c.k.bytes() + c.v.bytes();
+                    raw += c.index.raw.len() * 4;
+                    pooled += c.index.pooled.len() * 4;
+                }
+            }
+            // two attention layers, a key of eight values per position
+            assert_eq!(raw, 2 * tokens.len() * 8 * 4, "{kv:?}");
+            assert_eq!(st.kv_bytes(), stored + raw + pooled, "{kv:?}");
+        }
+    });
+}
+
 // covers S10-R004
 #[test]
 fn a_restored_session_continues_with_the_bits_of_one_never_saved() {

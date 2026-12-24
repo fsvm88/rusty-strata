@@ -25,6 +25,20 @@ fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
         .collect()
 }
 
+// covers S27-R016: the head's product for a full chunk, with the real vocabulary's number of rows
+#[test]
+fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
+    let Ok(hip) = Hip::open() else {
+        eprintln!("SKIP: no HIP device");
+        return;
+    };
+    with_bytes(&common::large_head(), |set| {
+        let head = [("output.weight".to_owned(), 262_144, 64)];
+        let off = HipOffload::load_tensors(hip, set, &head, 1 << 30).unwrap();
+        common::check_large_head(set, &off);
+    });
+}
+
 // covers S27-R007
 #[test]
 fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {

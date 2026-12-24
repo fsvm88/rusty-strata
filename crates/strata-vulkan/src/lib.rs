@@ -11,7 +11,7 @@ use ash::{khr, vk};
 pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
 mod experts;
-pub use experts::{act_q8_on_device, relu_sq_on_device};
+pub use experts::{EXPERT_KINDS, act_q8_on_device, relu_sq_on_device};
 pub mod offload;
 #[cfg(test)]
 mod offload_fault_tests;
@@ -335,6 +335,11 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when no Vulkan loader or no suitable device is present, or an API call fails.
     pub fn new() -> Result<Self, VkError> {
+        Self::open(true)
+    }
+
+    /// [`Self::new`]; the device has double precision in shaders where the card has it and `want_float64` asks for it.
+    fn open(want_float64: bool) -> Result<Self, VkError> {
         // SAFETY: loading the system Vulkan loader; the entry outlives everything created from it (it is stored in the struct).
         let entry =
             unsafe { ash::Entry::load() }.map_err(|e| VkError(format!("no Vulkan loader: {e}")))?;
@@ -414,8 +419,8 @@ impl Vulkan {
             .shader_integer_dot_product(true);
         // double precision where the device has it: the expert store's exact activation needs it (S27-R019)
         // SAFETY: a physical device of this instance.
-        let float64 =
-            unsafe { instance.get_physical_device_features(pdev) }.shader_float64 == vk::TRUE;
+        let features = unsafe { instance.get_physical_device_features(pdev) };
+        let float64 = want_float64 && features.shader_float64 == vk::TRUE;
         let base = vk::PhysicalDeviceFeatures::default()
             .shader_int16(true)
             .shader_float64(float64);
@@ -468,6 +473,15 @@ impl Vulkan {
             float64,
             memory_budget,
         })
+    }
+
+    /// [`Self::new`] on a device made without `shaderFloat64`, as a driver without it would give, for the tests of that path.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    #[doc(hidden)]
+    pub fn new_without_float64() -> Result<Self, VkError> {
+        Self::open(false)
     }
 
     /// The device's name.
