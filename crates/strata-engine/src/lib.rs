@@ -33,6 +33,7 @@ pub mod offload;
 pub mod ops;
 pub mod phases;
 pub mod prefix_cache;
+pub mod prof;
 pub mod qsa;
 pub mod quant;
 pub mod qwen2moe;

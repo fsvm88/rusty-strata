@@ -329,7 +329,10 @@ impl MatvecOffload for HipOffload {
                 .matvec(&self.hip, Some(copy), &s.x, Some((&s.q8d, &s.q8s)), &s.y)?;
             self.hip.download_f32(&s.y, rows)
         };
-        match run() {
+        let span = strata_engine::prof::span(strata_engine::prof::Phase::Device);
+        let done = run();
+        drop(span);
+        match done {
             Ok(y) => {
                 out.copy_from_slice(&y);
                 self.calls.fetch_add(1, Ordering::Relaxed);

@@ -26,6 +26,7 @@ use crate::model::{
 use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, top_k};
 use crate::ops::{dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
+use crate::prof::{self, Phase};
 use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
 use crate::routetrace::TraceWriter;
@@ -651,6 +652,7 @@ impl<'a> NemoChonk<'a> {
 
     /// `RMSNorm(sum_s w[s] * streams[s]) * norm`.
     fn read(&self, streams: &[f32], w: &[f32], norm: &[f32]) -> Vec<f32> {
+        let _t = prof::span(Phase::Streams);
         let e = self.hp.n_embd;
         let mut sum = vec![0f32; e];
         for (s, &ws) in w.iter().enumerate() {
@@ -665,6 +667,7 @@ impl<'a> NemoChonk<'a> {
 
     /// `streams[o] = sum_i mix[o * n + i] * streams[i] + write[o] * update`.
     fn write(&self, streams: &mut [f32], hc: &Hc<'_>, update: &[f32]) {
+        let _t = prof::span(Phase::Streams);
         let (e, n) = (self.hp.n_embd, self.hp.n_stream);
         let old = streams.to_vec();
         for o in 0..n {
@@ -680,6 +683,7 @@ impl<'a> NemoChonk<'a> {
     }
 
     fn gdp_token(&self, g: &Gdp<'_>, st: &mut LinearState, x: &[f32]) -> Vec<f32> {
+        let _t = prof::span(Phase::Gdp);
         let hp = &self.hp;
         let (h, dk, dv, r) = (hp.gdp_heads, hp.gdp_dk, hp.gdp_dv, HOUSEHOLDER);
         let cd = hp.conv_dim();
@@ -782,6 +786,7 @@ impl<'a> NemoChonk<'a> {
     }
 
     fn attn_token(&self, m: &Mqa<'_>, c: &mut KvCache, x: &[f32]) -> Vec<f32> {
+        let _t = prof::span(Phase::Attention);
         let hp = &self.hp;
         let (nh, hd) = (hp.n_head, hp.head_dim);
         let mut q = vec![0f32; nh * hd];
@@ -885,6 +890,7 @@ impl<'a> NemoChonk<'a> {
         }
         let mut lat = vec![0f32; m.latent_down.rows];
         m.latent_down.matvec(routed, &mut lat);
+        let t_experts = prof::span(Phase::Experts);
         let runs: Vec<Vec<f32>> = sel
             .par_iter()
             .map(|&ex| {
@@ -897,6 +903,7 @@ impl<'a> NemoChonk<'a> {
                 o
             })
             .collect();
+        drop(t_experts);
         let mut out = vec![0f32; lat.len()];
         for (slot, run) in runs.iter().enumerate() {
             for (o, &t) in out.iter_mut().zip(run) {
@@ -958,6 +965,7 @@ impl<'a> NemoChonk<'a> {
     /// # Errors
     /// [`ModelError::NonFinite`].
     pub fn head(&self, streams: &[f32]) -> Result<Vec<f32>, ModelError> {
+        let _t = prof::span(Phase::Head);
         let cur = self.read(streams, &self.hc_head_read, &self.output_norm);
         let mut logits = vec![0f32; self.hp.n_vocab];
         self.output.matvec(&cur, &mut logits);
@@ -970,6 +978,7 @@ impl<'a> NemoChonk<'a> {
     /// # Errors
     /// [`ModelError::BadToken`] (nothing is consumed); [`ModelError::NonFinite`].
     pub fn forward(&self, st: &mut SeqState, token: u32) -> Result<Vec<f32>, ModelError> {
+        let _t = prof::span(Phase::Token);
         let x = self.embed(token)?;
         if let Some(w) = self
             .trace

@@ -67,6 +67,13 @@ real file (both backends serve it, the load log names the device; unload freeing
 checked); R010 (no failure was ever injected) and R011 are by code reading only. On Vulkan the projections that share an activation go to
 the device in one submission (`matvec_group`); HIP launches them one at a time.
 
+## I1 performance (user goal 2026-12-24: improve the HIP and Vulkan paths)
+
+- **S27-R013 Bits.** No speed change may alter a logit: both offload tests, the llama.cpp oracle test and the real-file probe text stay
+  as they are.
+- **S27-R014 Phase profile.** `STRATA_PHASE_PROFILE=1` prints, every 64 tokens, the per-token time of each phase (`strata_engine::prof`).
+  Off by default; it changes nothing else. Every speed step is measured with it and listed in ADR 0058, kept or rejected.
+
 ## Later steps (no requirements yet)
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use strata_engine::offload::{Job, MatvecOffload};
+use strata_engine::prof::{self, Phase};
 use strata_engine::quant::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
@@ -357,7 +358,10 @@ impl MatvecOffload for VkOffload {
         let Some(at) = device.find(data, rows, cols) else {
             return false;
         };
-        match device.run(at, x, out) {
+        let span = prof::span(Phase::Device);
+        let r = device.run(at, x, out);
+        drop(span);
+        match r {
             Ok(()) => {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 true
@@ -390,7 +394,10 @@ impl MatvecOffload for VkOffload {
             return false;
         }
         let n = group.len() as u64;
-        match device.run_group(group, x, jobs) {
+        let span = prof::span(Phase::Device);
+        let r = device.run_group(group, x, jobs);
+        drop(span);
+        match r {
             Ok(()) => {
                 self.calls.fetch_add(n, Ordering::Relaxed);
                 self.groups_run.fetch_add(1, Ordering::Relaxed);
