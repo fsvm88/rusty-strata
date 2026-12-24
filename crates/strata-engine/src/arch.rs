@@ -55,10 +55,13 @@ pub enum Arch {
     /// `deepseek41` (DeepSeek V4.1): V4's residual structure with a lagged pre-mix, shared compressor and indexer rows, an
     /// optional two-level indexer selection and an optional n-gram embedding (spec S17i). CPU engine only.
     Deepseek41,
+    /// `nemochonk` (Mistral 5 Nano): three wide residual streams, gated-delta-product and sparse multi-query attention
+    /// blocks, dense and latent-MoE feed-forward blocks (ADR 0057, spec S26). CPU engine only.
+    Nemochonk,
 }
 
 /// The families [`Arch::from_name`] resolves, as listed in the errors.
-const SUPPORTED: &str = "qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, granitehybrid, nemotron_h_moe, lfm2moe, gemma4, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)";
+const SUPPORTED: &str = "qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, bailingmoe3, granitehybrid, nemotron_h_moe, lfm2moe, gemma4, gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, nemochonk, llama (mixture of experts)";
 
 /// Why an architecture cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -110,6 +113,7 @@ impl Arch {
         Arch::Deepseek32,
         Arch::Deepseek4,
         Arch::Deepseek41,
+        Arch::Nemochonk,
     ];
 
     /// The `general.architecture` string.
@@ -133,6 +137,7 @@ impl Arch {
             Self::Deepseek32 => "deepseek32",
             Self::Deepseek4 => "deepseek4",
             Self::Deepseek41 => "deepseek41",
+            Self::Nemochonk => "nemochonk",
         }
     }
 

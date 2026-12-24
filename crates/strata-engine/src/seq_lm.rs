@@ -19,6 +19,7 @@ use crate::granitehybrid::GraniteHybrid;
 use crate::lfm2::Lfm2Moe;
 use crate::mixtral::Mixtral;
 use crate::model::{ModelError, Qwen35Moe, SeqState};
+use crate::nemochonk::NemoChonk;
 use crate::nemotron_h::NemotronH;
 use crate::qwen2moe::Qwen2Moe;
 use crate::qwen3moe::Qwen3Moe;
@@ -127,6 +128,7 @@ seq_lm! {
     BailingMoe3 => encode_bailingmoe3, into_bailingmoe3;
     GraniteHybrid => encode_granitehybrid, into_granitehybrid;
     NemotronH => encode_nemotron_h, into_nemotron_h;
+    NemoChonk => encode_nemochonk, into_nemochonk;
     Lfm2Moe => encode_lfm2, into_lfm2;
     Gemma4 => encode_gemma4, into_gemma4;
     Mixtral => encode_mixtral, into_mixtral;

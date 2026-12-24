@@ -23,6 +23,7 @@ use crate::lfm2::Lfm2Moe;
 use crate::mixtral::Mixtral;
 use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
+use crate::nemochonk::NemoChonk;
 use crate::nemotron_h::NemotronH;
 use crate::qwen2moe::Qwen2Moe;
 use crate::qwen3moe::Qwen3Moe;
@@ -52,6 +53,7 @@ const KIND_GRANITEHYBRID: u8 = 11;
 const KIND_NEMOTRONH: u8 = 12;
 const KIND_LFM2: u8 = 13;
 const KIND_GEMMA4: u8 = 14;
+const KIND_NEMOCHONK: u8 = 15;
 
 /// Why a session file cannot be used.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -612,6 +614,12 @@ impl Slot {
         Self::encode_seq(model_id, KIND_NEMOTRONH, ids, st, logits)
     }
 
+    /// Encodes a `nemochonk` session (S26): recurrent layers and attention caches with their indexer keys.
+    #[must_use]
+    pub fn encode_nemochonk(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
+        Self::encode_seq(model_id, KIND_NEMOCHONK, ids, st, logits)
+    }
+
     /// Encodes an `lfm2moe` session (S17-R012): convolution windows and attention caches.
     #[must_use]
     pub fn encode_lfm2(model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8> {
@@ -1029,6 +1037,56 @@ impl Slot {
             if !fits {
                 return Err(SlotError::Mismatch(format!(
                     "layer {i} has the wrong kind or size"
+                )));
+            }
+        }
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok(SeqState { pos, layers })
+    }
+
+    /// Binds the state to a `nemochonk` model, checking every block against the model's shape (S26).
+    ///
+    /// # Errors
+    /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
+    pub fn into_nemochonk(self, m: &NemoChonk) -> Result<SeqState, SlotError> {
+        if self.kind != KIND_NEMOCHONK {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let width = m.hp.kv_row_width();
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        let layers = layers_from(&mut r, width.max(1))?;
+        let fresh = m.new_state();
+        if layers.len() != fresh.layers.len() {
+            return Err(SlotError::Mismatch(format!(
+                "{} layers, the model has {}",
+                layers.len(),
+                fresh.layers.len()
+            )));
+        }
+        for (i, (got, want)) in layers.iter().zip(&fresh.layers).enumerate() {
+            let fits = match (got, want) {
+                (LayerState::Linear(a), LayerState::Linear(b)) => {
+                    a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
+                }
+                (LayerState::Attn(a), LayerState::Attn(_)) => {
+                    // one key row, one value row and one raw indexer key per position
+                    a.k.len() == pos as usize * width
+                        && a.v.len() == a.k.len()
+                        && (pos == 0 || a.index.dim == m.hp.idx_dim)
+                        && a.index.raw.len() == pos as usize * m.hp.idx_dim
+                }
+                _ => false,
+            };
+            if !fits {
+                return Err(SlotError::Mismatch(format!(
+                    "block {i} has the wrong kind or size"
                 )));
             }
         }

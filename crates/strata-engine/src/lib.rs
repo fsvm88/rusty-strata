@@ -27,6 +27,7 @@ pub(crate) mod model_support;
 pub mod moe;
 mod moe_lm;
 pub mod mtp;
+pub mod nemochonk;
 pub mod nemotron_h;
 pub mod offload;
 pub mod ops;

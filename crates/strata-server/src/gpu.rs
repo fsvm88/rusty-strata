@@ -695,6 +695,7 @@ impl GpuBackedEngine {
             Arch::Bailingmoe3
             | Arch::Granitehybrid
             | Arch::NemotronHMoe
+            | Arch::Nemochonk
             | Arch::Lfm2Moe
             | Arch::Gemma4
             | Arch::GptOss

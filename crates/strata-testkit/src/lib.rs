@@ -2694,6 +2694,176 @@ fn tiny_nemotron_h_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8>
     write_gguf(&meta, &ts, 32)
 }
 
+/// A tiny random `nemochonk` model (ADR 0057, spec S26): six blocks (GDP + dense FFN, GDP alone, sparse attention + MoE, GDP + MoE,
+/// sparse attention + MoE, GDP + dense FFN), width 64, three residual streams, two GDP heads (state 128, value 64, three Householder
+/// steps, as llama.cpp's loader requires), two attention heads of 16 with one KV head and an indexer of two heads, width 8 and
+/// `top_k` 4 (so a prompt of five tokens already selects), 8 experts with 3 used (latent 24, width 32, sigmoid gating with a
+/// selection bias in `score` space, weights normalised and scaled by 3.16), a 32-wide shared expert, vocabulary [`N_VOCAB`].
+/// `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `nemochonk.` prefix).
+pub fn tiny_nemochonk_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    let kv = |k: &str, v: Value| (k.to_owned(), v);
+    let p = |s: &str| format!("nemochonk.{s}");
+    let (e, nl, ng, dk, dv, hr) = (64u64, 6usize, 2u64, 128u64, 64u64, 3u64);
+    let d_inner = ng * dv;
+    let cd = ng * (dk + hr * (dk + dv));
+    let (nx, nxu, lat, ffe, ffs) = (8u64, 3u32, 24u64, 32u64, 32u64);
+    let (nh, hd, ih, idim) = (2u64, 16u64, 2u64, 8u64);
+    let kvh = [0u32, 0, 1, 0, 1, 0];
+    let ff = [48u32, 0, 0, 0, 0, 48];
+    let fe = [0u32, 0, 32, 32, 32, 0];
+    let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
+    let mut meta = vec![
+        kv("general.architecture", Value::Str("nemochonk".into())),
+        kv(&p("block_count"), Value::U32(nl as u32)),
+        kv(&p("context_length"), Value::U32(256)),
+        kv(&p("embedding_length"), Value::U32(e as u32)),
+        kv(&p("feed_forward_length"), u32s(&ff)),
+        kv(&p("attention.head_count"), Value::U32(nh as u32)),
+        kv(&p("attention.head_count_kv"), u32s(&kvh)),
+        kv(&p("attention.key_length"), Value::U32(hd as u32)),
+        kv(&p("attention.value_length"), Value::U32(hd as u32)),
+        kv(&p("rope.freq_base"), Value::F32(10000.0)),
+        kv(&p("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
+        kv(&p("attention.layer_norm_epsilon"), Value::F32(1e-6)),
+        kv(&p("attention.indexer.head_count"), Value::U32(ih as u32)),
+        kv(&p("attention.indexer.key_length"), Value::U32(idim as u32)),
+        kv(&p("attention.indexer.top_k"), Value::U32(4)),
+        kv(&p("expert_count"), Value::U32(nx as u32)),
+        kv(&p("expert_used_count"), Value::U32(nxu)),
+        kv(&p("expert_shared_count"), Value::U32(1)),
+        kv(&p("expert_feed_forward_length"), u32s(&fe)),
+        kv(&p("expert_weights_norm"), Value::Bool(true)),
+        kv(&p("expert_weights_scale"), Value::F32(3.16)),
+        kv(&p("expert_gating_func"), Value::U32(2)),
+        kv(&p("moe_latent_size"), Value::U32(lat as u32)),
+        kv(&p("router_bias_space"), Value::Str("score".into())),
+        kv(&p("hyper_connection.count"), Value::U32(3)),
+        kv(&p("vocab_size"), Value::U32(N_VOCAB as u32)),
+        kv(&p("ssm.conv_kernel"), Value::U32(4)),
+        kv(&p("ssm.state_size"), Value::U32(dk as u32)),
+        kv(&p("ssm.group_count"), Value::U32(ng as u32)),
+        kv(&p("ssm.inner_size"), Value::U32(d_inner as u32)),
+        kv(&p("ssm.time_step_rank"), Value::U32(ng as u32)),
+    ];
+    for (k, v) in extra {
+        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
+            (*k).to_owned()
+        } else {
+            p(k)
+        };
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ts: Vec<TensorSpec> = Vec::new();
+    let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        ts.push(TensorSpec {
+            name,
+            dims: dims.to_vec(),
+            ty: GgmlType::F32,
+            data: f32_bytes(r, n, scale, offset),
+        });
+    };
+    add(
+        "token_embd.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.5,
+        0.0,
+    );
+    add("output_norm.weight".into(), &[e], &mut r, 0.1, 1.0);
+    add("hc_head_read.weight".into(), &[3], &mut r, 0.2, 0.4);
+    add(
+        "output.weight".into(),
+        &[e, N_VOCAB as u64],
+        &mut r,
+        0.3,
+        0.0,
+    );
+    for il in 0..nl {
+        let t = |s: &str| format!("blk.{il}.{s}");
+        add(t("attn_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        add(t("hc_attn_read.weight"), &[3], &mut r, 0.2, 0.4);
+        add(t("hc_attn_write.weight"), &[3], &mut r, 0.3, 0.8);
+        add(t("hc_attn_mix.weight"), &[3, 3], &mut r, 0.2, 0.3);
+        if kvh[il] == 0 {
+            add(t("attn_q.weight"), &[e, ng * dk], &mut r, 0.25, 0.0);
+            add(t("attn_k.weight"), &[e, ng * dk * hr], &mut r, 0.25, 0.0);
+            add(t("attn_v.weight"), &[e, d_inner * hr], &mut r, 0.25, 0.0);
+            add(t("attn_output.weight"), &[d_inner, e], &mut r, 0.25, 0.0);
+            add(t("attn_gate.weight"), &[e, d_inner], &mut r, 0.25, 0.0);
+            add(t("ssm_conv1d.weight"), &[4, cd], &mut r, 0.5, 0.0);
+            add(t("ssm_alpha.weight"), &[e, ng], &mut r, 0.25, 0.0);
+            add(t("ssm_beta.weight"), &[e, ng * hr], &mut r, 0.25, 0.0);
+            add(t("ssm_a.weight"), &[ng], &mut r, 0.5, -1.0);
+            add(t("ssm_dt.bias"), &[ng], &mut r, 0.5, 0.0);
+            add(t("ssm_norm.weight"), &[d_inner], &mut r, 0.1, 1.0);
+        } else {
+            add(t("attn_q.weight"), &[e, nh * hd], &mut r, 0.25, 0.0);
+            add(t("attn_k.weight"), &[e, hd], &mut r, 0.25, 0.0);
+            add(t("attn_v.weight"), &[e, hd], &mut r, 0.25, 0.0);
+            add(t("attn_output.weight"), &[nh * hd, e], &mut r, 0.25, 0.0);
+            add(t("indexer.q_norm.weight"), &[e], &mut r, 0.1, 1.0);
+            add(t("indexer.q_norm.bias"), &[e], &mut r, 0.1, 0.0);
+            add(t("indexer.k_norm.weight"), &[idim], &mut r, 0.1, 1.0);
+            add(t("indexer.k_norm.bias"), &[idim], &mut r, 0.1, 0.0);
+            add(
+                t("indexer.attn_q_b.weight"),
+                &[e, idim * ih],
+                &mut r,
+                0.4,
+                0.0,
+            );
+            add(t("indexer.attn_k.weight"), &[e, idim], &mut r, 0.4, 0.0);
+            add(t("indexer.proj.weight"), &[e, ih], &mut r, 0.6, 0.0);
+        }
+        if ff[il] == 0 && fe[il] == 0 {
+            continue;
+        }
+        add(t("ffn_norm.weight"), &[e], &mut r, 0.1, 1.0);
+        add(t("hc_ffn_read.weight"), &[3], &mut r, 0.2, 0.4);
+        add(t("hc_ffn_write.weight"), &[3], &mut r, 0.3, 0.8);
+        add(t("hc_ffn_mix.weight"), &[3, 3], &mut r, 0.2, 0.3);
+        if fe[il] == 0 {
+            add(
+                t("ffn_up.weight"),
+                &[e, u64::from(ff[il])],
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(
+                t("ffn_down.weight"),
+                &[u64::from(ff[il]), e],
+                &mut r,
+                0.25,
+                0.0,
+            );
+        } else {
+            add(t("hc_moe_read.weight"), &[3], &mut r, 0.2, 0.4);
+            add(t("ffn_pre_exp_norm.weight"), &[e], &mut r, 0.1, 1.0);
+            add(t("ffn_gate_inp.weight"), &[e, nx], &mut r, 0.6, 0.0);
+            add(t("exp_probs_b.bias"), &[nx], &mut r, 0.2, 0.0);
+            add(t("ffn_latent_down.weight"), &[e, lat], &mut r, 0.25, 0.0);
+            add(t("ffn_latent_up.weight"), &[lat, e], &mut r, 0.25, 0.0);
+            add(t("ffn_routed_norm.weight"), &[lat], &mut r, 0.1, 1.0);
+            add(t("ffn_up_exps.weight"), &[lat, ffe, nx], &mut r, 0.25, 0.0);
+            add(
+                t("ffn_down_exps.weight"),
+                &[ffe, lat, nx],
+                &mut r,
+                0.25,
+                0.0,
+            );
+            add(t("ffn_up_shexp.weight"), &[e, ffs], &mut r, 0.25, 0.0);
+            add(t("ffn_down_shexp.weight"), &[ffs, e], &mut r, 0.25, 0.0);
+        }
+    }
+    write_gguf(&meta, &ts, 32)
+}
+
 /// A tiny random `lfm2moe` model (spec S17-R012): four layers (short convolution, short convolution, attention, short
 /// convolution), width 64, convolution width 3, attention with 4 heads and 2 key/value heads of width 16 (per-head QK norm,
 /// NEOX rope), one dense leading layer (width 96), 8 experts with 2 used (width 32, sigmoid gating with a selection bias),

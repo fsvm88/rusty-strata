@@ -21,6 +21,7 @@ use strata_engine::model4::{Qwen4Exp, SeqState4};
 use strata_engine::mtp::{
     MtpDrafter, MtpOptions, MtpStats, MtpSubsetHead, MtpTuning, draft_head_report,
 };
+use strata_engine::nemochonk::NemoChonk;
 use strata_engine::nemotron_h::NemotronH;
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
@@ -356,6 +357,7 @@ impl Loaded {
             Arch::Gemma4 => AnyModel::Seq(Box::new(Gemma4::load(static_set)?)),
             Arch::Lfm2Moe => AnyModel::Seq(Box::new(Lfm2Moe::load(static_set)?)),
             Arch::NemotronHMoe => AnyModel::Seq(Box::new(NemotronH::load(static_set)?)),
+            Arch::Nemochonk => AnyModel::Seq(Box::new(NemoChonk::load(static_set)?)),
             Arch::Granitehybrid => AnyModel::Seq(Box::new(GraniteHybrid::load(static_set)?)),
             Arch::Bailingmoe3 => AnyModel::Seq(Box::new(BailingMoe3::load(static_set)?)),
             Arch::Qwen3Moe | Arch::Qwen3 => AnyModel::Seq(Box::new(Qwen3Moe::load(static_set)?)),
