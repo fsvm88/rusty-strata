@@ -100,6 +100,29 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> Option<f32> {
     }
 }
 
+/// `y += x * k` with AVX2, one rounded multiply then one rounded add per element as the scalar loop does (no FMA), or `false`
+/// when the kernel is off or the lengths differ.
+#[must_use]
+pub(crate) fn axpy_f32(y: &mut [f32], x: &[f32], k: f32) -> bool {
+    if y.len() != x.len() {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !enabled() {
+            return false;
+        }
+        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2, the only feature `x86::axpy_f32` requires.
+        unsafe { x86::axpy_f32(y, x, k) };
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = k;
+        false
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -117,6 +140,26 @@ mod x86 {
     };
 
     /// Entry point: only called after `enabled()` confirmed AVX2, which every kernel below is compiled for.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn axpy_f32(y: &mut [f32], x: &[f32], k: f32) {
+        let kv = _mm256_set1_ps(k);
+        let (ys, yt) = y.as_chunks_mut::<8>();
+        let (xs, xt) = x.as_chunks::<8>();
+        for (y8, x8) in ys.iter_mut().zip(xs) {
+            // SAFETY: both chunks are exactly eight `f32`s; the unaligned load and store take any address.
+            unsafe {
+                let v = _mm256_add_ps(
+                    _mm256_loadu_ps(y8.as_ptr()),
+                    _mm256_mul_ps(_mm256_loadu_ps(x8.as_ptr()), kv),
+                );
+                _mm256_storeu_ps(y8.as_mut_ptr(), v);
+            }
+        }
+        for (y, &x) in yt.iter_mut().zip(xt) {
+            *y += x * k;
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) fn dispatch(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<f32> {
         // The closures inherit `avx2` from this function, so the kernels they call need no `unsafe`.

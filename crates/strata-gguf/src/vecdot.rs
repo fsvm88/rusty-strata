@@ -209,6 +209,15 @@ pub(crate) fn unpack_scales_mins(s: &[u8]) -> ([u8; 8], [u8; 8]) {
     (scales, mins)
 }
 
+/// `y[i] += x[i] * k` over the shorter of the two, AVX2 when active; the same bits either way.
+pub fn axpy_f32(y: &mut [f32], x: &[f32], k: f32) {
+    if !simd::axpy_f32(y, x, k) {
+        for (y, &x) in y.iter_mut().zip(x) {
+            *y += x * k;
+        }
+    }
+}
+
 /// Eight-lane f32 dot with a fixed combination order: `a` and `b` must have the same length. AVX2 when active; the
 /// result is bit-identical to [`dot_f32_scalar`] either way, so it does not depend on the SIMD width or the thread count.
 #[must_use]

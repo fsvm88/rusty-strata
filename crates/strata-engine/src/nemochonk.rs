@@ -25,7 +25,7 @@ use crate::model::{
 };
 use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, top_k};
-use crate::ops::{dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
+use crate::ops::{axpy, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
 use crate::prof::{self, Phase};
 use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
@@ -750,31 +750,32 @@ impl<'a> NemoChonk<'a> {
         // the delta rule, `r` updates per token: the decay on the first, the read on the last
         let scale = 1.0 / (dk as f32).sqrt();
         let mut out = vec![0f32; h * dv];
-        for head in 0..h {
-            let s = &mut st.s[head * dv * dk..(head + 1) * dv * dk];
-            for step in 0..r {
-                if step == 0 {
-                    for x in s.iter_mut() {
-                        *x *= decay[head];
+        // the heads share nothing, so they run on the pool; each does its own updates in order
+        st.s.chunks_mut(dv * dk)
+            .zip(out.chunks_mut(dv))
+            .enumerate()
+            .for_each(|(head, (s, out))| {
+                for step in 0..r {
+                    if step == 0 {
+                        for x in s.iter_mut() {
+                            *x *= decay[head];
+                        }
+                    }
+                    let kk = &k[(step * h + head) * dk..(step * h + head + 1) * dk];
+                    let vv = &v[(step * h + head) * dv..(step * h + head + 1) * dv];
+                    let b = beta[step * h + head];
+                    for j in 0..dv {
+                        let row = &mut s[j * dk..(j + 1) * dk];
+                        let sk = dot(row, kk);
+                        let d = (vv[j] - sk) * b;
+                        axpy(row, kk, d);
+                        if step == r - 1 {
+                            let qh = &q[head * dk..(head + 1) * dk];
+                            out[j] = dot(row, qh) * scale;
+                        }
                     }
                 }
-                let kk = &k[(step * h + head) * dk..(step * h + head + 1) * dk];
-                let vv = &v[(step * h + head) * dv..(step * h + head + 1) * dv];
-                let b = beta[step * h + head];
-                for j in 0..dv {
-                    let row = &mut s[j * dk..(j + 1) * dk];
-                    let sk = dot(row, kk);
-                    let d = (vv[j] - sk) * b;
-                    for (sv, &kv) in row.iter_mut().zip(kk) {
-                        *sv += kv * d;
-                    }
-                    if step == r - 1 {
-                        let qh = &q[head * dk..(head + 1) * dk];
-                        out[head * dv + j] = dot(row, qh) * scale;
-                    }
-                }
-            }
-        }
+            });
         // output gate, per-head RMS norm, scale, projection
         for (o, &gt) in out.iter_mut().zip(&gate) {
             *o *= silu(gt);

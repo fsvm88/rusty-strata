@@ -7,6 +7,11 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     strata_gguf::vecdot::dot_f32(a, b)
 }
 
+/// `y[i] += x[i] * k` (`strata_gguf::vecdot::axpy_f32`: AVX2 or scalar, the same bits).
+pub fn axpy(y: &mut [f32], x: &[f32], k: f32) {
+    strata_gguf::vecdot::axpy_f32(y, x, k);
+}
+
 /// `x / (1 + e^-x)`
 #[must_use]
 pub fn silu(x: f32) -> f32 {
