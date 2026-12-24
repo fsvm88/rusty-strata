@@ -341,6 +341,58 @@ fn relu_ffn(f: &ReluFfn<'_>, x: &[f32]) -> Vec<f32> {
     out
 }
 
+/// One expert on one latent vector.
+fn expert_one(m: &MoeFfn<'_>, ex: usize, x: &[f32]) -> Vec<f32> {
+    let (up, down) = (m.up.get(ex), m.down.get(ex));
+    let mut h = vec![0f32; up.rows];
+    up.matvec(x, &mut h);
+    relu_sq_clamped(&mut h);
+    let mut o = vec![0f32; down.rows];
+    down.matvec(&h, &mut o);
+    o
+}
+
+/// The experts of several tokens: one task per chosen expert, which reads its weights once for all the tokens that chose it.
+fn expert_runs_chunk(
+    m: &MoeFfn<'_>,
+    picks: &[(Vec<usize>, Vec<f32>)],
+    lats: &[&[f32]],
+) -> Vec<(usize, usize, Vec<f32>)> {
+    // (expert, token, slot), grouped by expert
+    let mut work: Vec<(usize, usize, usize)> = picks
+        .iter()
+        .enumerate()
+        .flat_map(|(t, (sel, _))| sel.iter().enumerate().map(move |(slot, &ex)| (ex, t, slot)))
+        .collect();
+    work.sort_unstable();
+    let groups: Vec<&[(usize, usize, usize)]> = work.chunk_by(|a, b| a.0 == b.0).collect();
+    groups
+        .par_iter()
+        .flat_map_iter(|group| {
+            let (ex, t, slot) = group[0];
+            if group.len() == 1 {
+                return vec![(t, slot, expert_one(m, ex, lats[t]))];
+            }
+            let (up, down) = (m.up.get(ex), m.down.get(ex));
+            let k = group.len();
+            let mut x = Vec::new();
+            for &(_, t, _) in *group {
+                x.extend_from_slice(lats[t]);
+            }
+            let mut h = vec![0f32; k * up.rows];
+            up.matmul(&x, k, &mut h);
+            relu_sq_clamped(&mut h);
+            let mut o = vec![0f32; k * down.rows];
+            down.matmul(&h, k, &mut o);
+            group
+                .iter()
+                .zip(o.chunks(down.rows))
+                .map(|(&(_, t, slot), o)| (t, slot, o.to_vec()))
+                .collect()
+        })
+        .collect()
+}
+
 /// LayerNorm with weight and bias (`LLM_NORM`): `(x - mean) / sqrt(var + eps) * w + b`.
 fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len() as f32;
@@ -994,6 +1046,16 @@ impl<'a> NemoChonk<'a> {
     /// space). It reads only `routed`, which no mixer changes. An expert chosen by several tokens is run for all of them by one
     /// task, so its weights are read from memory once.
     fn moe_experts(&self, m: &MoeFfn<'_>, routed: &[f32]) -> Vec<Routed> {
+        if routed.len() == self.hp.n_embd {
+            self.moe_experts_token(m, routed)
+        } else {
+            self.moe_experts_chunk(m, routed)
+        }
+    }
+
+    /// [`Self::moe_experts`] for one token: the decode step. Kept apart from the chunk form: sharing one body, however it was
+    /// split, cost 1 to 2 ms of expert time per token on the real file (more idle scheduling in the pool, same kernel time).
+    fn moe_experts_token(&self, m: &MoeFfn<'_>, routed: &[f32]) -> Vec<Routed> {
         let hp = &self.hp;
         let mut picks = Vec::new();
         let mut lats = Vec::new();
@@ -1040,6 +1102,47 @@ impl<'a> NemoChonk<'a> {
             .zip(lats)
             .map(|(((sel, weights), runs), lat)| {
                 let mut out = vec![0f32; lat.len()];
+                for (slot, run) in runs.iter().take(sel.len()).enumerate() {
+                    for (o, &t) in out.iter_mut().zip(run) {
+                        if slot == 0 {
+                            *o = t * weights[slot];
+                        } else {
+                            *o += t * weights[slot];
+                        }
+                    }
+                }
+                Routed {
+                    latent: out,
+                    ids: sel.iter().map(|&e| e as i32).collect(),
+                    weights,
+                }
+            })
+            .collect()
+    }
+
+    /// [`Self::moe_experts`] for several tokens.
+    fn moe_experts_chunk(&self, m: &MoeFfn<'_>, routed: &[f32]) -> Vec<Routed> {
+        let hp = &self.hp;
+        let n = routed.len() / hp.n_embd;
+        let (ne, nl) = (hp.n_expert, m.latent_down.rows);
+        let mut logits = vec![0f32; n * ne];
+        let mut lat = vec![0f32; n * nl];
+        m.router.matmul(routed, n, &mut logits);
+        m.latent_down.matmul(routed, n, &mut lat);
+        let picks: Vec<_> = logits.chunks(ne).map(|l| self.route(m, l)).collect();
+        let lats: Vec<&[f32]> = lat.chunks(nl).collect();
+        let t_experts = prof::span(Phase::Experts);
+        let done = expert_runs_chunk(m, &picks, &lats);
+        drop(t_experts);
+        let mut runs: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; picks.len()];
+        for (t, slot, o) in done {
+            runs[t][slot] = o;
+        }
+        picks
+            .into_iter()
+            .zip(runs)
+            .map(|((sel, weights), runs)| {
+                let mut out = vec![0f32; nl];
                 for (slot, run) in runs.iter().take(sel.len()).enumerate() {
                     for (o, &t) in out.iter_mut().zip(run) {
                         if slot == 0 {

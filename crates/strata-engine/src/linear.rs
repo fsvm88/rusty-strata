@@ -276,6 +276,13 @@ impl<'a> Matrix<'a> {
                 return;
             }
         }
+        // no device: each weight row is read once for all the activations
+        if !crate::offload::active() {
+            for (m, out) in jobs.iter_mut() {
+                m.matmul(xs, n, out);
+            }
+            return;
+        }
         for (t, x) in xs.chunks(cols).enumerate() {
             let mut row: Vec<(&Matrix<'_>, &mut [f32])> = jobs
                 .iter_mut()
@@ -380,6 +387,7 @@ impl<'a> Matrix<'a> {
     /// Each weight row is read once for all `t` activations (integer-kernel types: one row decode per output row;
     /// scalar types: one dequantisation per row). Each result is bit-identical to what [`Self::matvec`] gives for that
     /// activation alone (same quantisation, same dot).
+    #[inline(never)]
     pub fn matmul(&self, x: &[f32], t: usize, out: &mut [f32]) {
         if let Some(tx) = self.pre {
             let xt: Vec<f32> = x.chunks(self.cols).flat_map(|r| tx.apply(r)).collect();
@@ -423,15 +431,26 @@ impl<'a> Matrix<'a> {
         }
         let q = ActQuant::for_type(self.ty);
         let xs: Vec<Vec<f32>> = x.chunks(self.cols).map(|row| q.apply(row)).collect();
+        // as `matvec`: `F32` rows are read where they are mapped
+        let mapped = (self.ty == GgmlType::F32)
+            .then(|| strata_gguf::vecdot::f32_view(self.data))
+            .flatten();
         // computed row-major (row, token) so each worker owns whole rows, then transposed into token-major order
         let mut tmp = vec![0f32; self.rows * t];
         tmp.par_chunks_mut(t * 8).enumerate().for_each_init(
             || vec![0f32; self.cols],
             |scratch, (ci, chunk)| {
                 for (k, res) in chunk.chunks_mut(t).enumerate() {
-                    self.row_plain(ci * 8 + k, scratch);
+                    let r = ci * 8 + k;
+                    let row = match mapped {
+                        Some(w) => &w[r * self.cols..(r + 1) * self.cols],
+                        None => {
+                            self.row_plain(r, scratch);
+                            &scratch[..]
+                        }
+                    };
                     for (o, xt) in res.iter_mut().zip(&xs) {
-                        *o = dot(scratch, xt);
+                        *o = dot(row, xt);
                     }
                 }
             },
