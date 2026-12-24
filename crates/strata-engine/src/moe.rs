@@ -57,6 +57,17 @@ impl<'a> ExpertSet<'a> {
         })
     }
 
+    /// The whole stack as a device takes it; `None` for a row view.
+    pub(crate) fn stack(&self) -> Option<crate::offload::Stack<'a>> {
+        (self.row_offset == 0 && self.rows == self.stored_rows).then_some(crate::offload::Stack {
+            data: self.data,
+            ty: self.ty,
+            rows: self.rows,
+            cols: self.cols,
+            n: self.n_expert,
+        })
+    }
+
     /// The rows `start..start + count` of every expert, without copying: a fused gate+up tensor with `2n` rows per
     /// expert (gate in rows `0..n`, up in `n..2n`) gives both as `rows_view(0, n)` and `rows_view(n, n)`.
     ///

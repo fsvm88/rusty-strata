@@ -301,11 +301,22 @@ about 20 on Vulkan (from 15.5) and 16.5-20 on HIP; shallow decode 23.5 on Vulkan
 (cause unknown; start of the pass: 14.7 and 9.5). A sampled CPU profile of a prompt puts about 70% of the time in the expert kernels;
 decode's experts read about 935 MB a token at about 43 GB/s, near this machine's DRAM ceiling.
 
-**Expert cache on top of I1: worth building (emulated, 2026-12-24).** A first emulation ran the device's share before the CPU experts and
-showed no gain; that was the emulation's fault. With 5 of the 10 experts on the CPU and, beside them, one extra shared-FFN submission per
-MoE block (26 MB of weights against about 17 MB for five experts), three interleaved rounds give HIP 20.3 -> 22.6 tok/s (+11%, slow
-state) and Vulkan 23.5 -> 26.8 (+14%), against ceilings of +15% and +19% with nothing added. Delta-rule heads on the side pool add nothing
-on top. Built first on HIP as S27-R018 (static, first come).
+**Expert cache on top of I1: built on HIP (S27-R018, 2026-12-24).** A first emulation ran the device's share before the CPU experts and
+showed no gain; that was the emulation's fault. 28 MoE layers of 512 experts at 3.34 MB each are 44.6 GiB, so the card holds a
+fraction: about 1,880 experts at 6,000 MiB. Routing is local enough for that: over a 7,119-token trace, plain LRU hits 65% at 1,800
+slots but replaces 99 experts a token; the frequency-gated form hits 56% and replaces 5 (simulated), and the built store measured
+63-88% on the real file. Real file, HIP (slow state), 6,000 MiB against off, same reply hashes:
+
+| | off | 6,000 MiB |
+|---|---|---|
+| Shallow decode, 128 tokens | 20-23 tok/s | 29.5 |
+| Prompt, 2,624 / 7,024 tokens | 57.8 / 54.3 | 80.3 / 75.6 |
+| Decode after those prompts, 96 tokens | 18.1 / 15.5 | 23.7 / 22.3 |
+
+Decode alone (store filled by decode only) gave +0.4-3 tok/s shallow and nothing at depth; most of the gain came with the prompt
+chunks using the store, which also leaves it warm for the reply. A second HIP stream for the experts was tried and rejected (the
+mixer's device time rose from 32 to 38 ms a token and prompts slowed). Delta-rule heads on the side pool added nothing on top.
+The `off` figures are single runs or three-run arms of one sitting; this machine's HIP speed has two states.
 
 ## Expected result (an estimate, to be replaced by measurement)
 

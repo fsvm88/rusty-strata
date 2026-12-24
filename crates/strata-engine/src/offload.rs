@@ -44,8 +44,51 @@ pub struct Stored<'a> {
     pub cols: usize,
 }
 
+/// A fused stack of routed experts: `n` matrices of `rows x cols`, one after the other.
+#[derive(Clone, Copy)]
+pub struct Stack<'a> {
+    /// The stored bytes of all of them.
+    pub data: &'a [u8],
+    /// Their type.
+    pub ty: GgmlType,
+    /// Rows of one.
+    pub rows: usize,
+    /// Row length.
+    pub cols: usize,
+    /// How many.
+    pub n: usize,
+}
+
+/// What a device did with routed experts: which items it held, and `down.rows` values for every one of `ids` in
+/// their order (filled for the held ones). `None` outputs mean it failed and the caller computes the held ones too.
+pub type ExpertRuns = (Vec<bool>, Option<Vec<f32>>);
+
+/// Routed experts of one or more tokens, `down(relu_sq(up x))` each.
+pub struct Experts<'a> {
+    /// The `up` stack.
+    pub up: Stack<'a>,
+    /// The `down` stack.
+    pub down: Stack<'a>,
+    /// The chosen experts, one item each.
+    pub ids: &'a [usize],
+    /// The token of each item.
+    pub token: &'a [usize],
+    /// The tokens' inputs, `up.cols` values each.
+    pub x: &'a [f32],
+    /// The activation is `max(tanh(v * inv) * clamp, 0)^2`.
+    pub inv: f32,
+    /// See `inv`.
+    pub clamp: f32,
+}
+
 /// A device holding some weight matrices.
 pub trait MatvecOffload: Send + Sync {
+    /// Runs the experts of `job` this device holds (S27-R018) while `rest`, given which those are, computes the others on the
+    /// caller's thread. `None` (and `rest` not called) when it holds no experts at all.
+    fn experts(&self, _job: &Experts<'_>, _rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
+        None
+    }
+
     /// Computes `out = W * x` for the matrix whose stored bytes are `data` (`rows` rows of `cols` values of `ty`) and returns `true`,
     /// or returns `false` (leaving `out` untouched) when this offload does not hold exactly that matrix.
     fn matvec(
@@ -115,6 +158,19 @@ impl Drop for Registration {
 #[inline]
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire) != 0
+}
+
+/// The first registered offload that keeps experts runs its share of `job`; see [`MatvecOffload::experts`].
+pub(crate) fn try_experts(job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
+    if !active() {
+        return None;
+    }
+    // not under the registry's lock: `rest` multiplies matrices, which reads the registry again
+    let list: Vec<Arc<dyn MatvecOffload>> = {
+        let reg = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+        reg.iter().map(|(_, o)| o.clone()).collect()
+    };
+    list.iter().find_map(|o| o.experts(job, rest))
 }
 
 /// Asks the registered offloads for [`MatvecOffload::ffn`]; `true` when one did it.

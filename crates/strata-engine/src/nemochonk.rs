@@ -379,12 +379,16 @@ fn expert_runs_chunk(
     m: &MoeFfn<'_>,
     picks: &[(Vec<usize>, Vec<f32>)],
     lats: &[&[f32]],
+    skip: &[bool],
 ) -> Vec<(usize, usize, Vec<f32>)> {
-    // (expert, token, slot), grouped by expert
+    // (expert, token, slot), grouped by expert; `skip` names the items (in token, slot order) the device runs
     let mut work: Vec<(usize, usize, usize)> = picks
         .iter()
         .enumerate()
         .flat_map(|(t, (sel, _))| sel.iter().enumerate().map(move |(slot, &ex)| (ex, t, slot)))
+        .enumerate()
+        .filter(|&(item, _)| skip.get(item) != Some(&true))
+        .map(|(_, w)| w)
         .collect();
     work.sort_unstable();
     let groups: Vec<&[(usize, usize, usize)]> = work.chunk_by(|a, b| a.0 == b.0).collect();
@@ -413,6 +417,55 @@ fn expert_runs_chunk(
                 .collect()
         })
         .collect()
+}
+
+/// Runs every chosen expert of `picks`, `lat` holding the tokens' inputs one after the other: a registered device takes the
+/// ones it holds (S27-R018) while `cpu(skip)` computes the items `skip` does not name.
+fn with_experts_device(
+    m: &MoeFfn<'_>,
+    picks: &[(Vec<usize>, Vec<f32>)],
+    lat: &[f32],
+    cpu: impl Fn(&[bool]) -> Vec<(usize, usize, Vec<f32>)>,
+) -> Vec<(usize, usize, Vec<f32>)> {
+    let (Some(up), Some(down), true) = (m.up.stack(), m.down.stack(), crate::offload::active())
+    else {
+        return cpu(&[]);
+    };
+    let at: Vec<(usize, usize)> = picks
+        .iter()
+        .enumerate()
+        .flat_map(|(t, (sel, _))| (0..sel.len()).map(move |slot| (t, slot)))
+        .collect();
+    let ids: Vec<usize> = picks.iter().flat_map(|(sel, _)| sel.clone()).collect();
+    let token: Vec<usize> = at.iter().map(|&(t, _)| t).collect();
+    let job = crate::offload::Experts {
+        up,
+        down,
+        ids: &ids,
+        token: &token,
+        x: lat,
+        inv: 1.0 / RELU_CLAMP,
+        clamp: RELU_CLAMP,
+    };
+    let mut done = Vec::new();
+    match crate::offload::try_experts(&job, &mut |held| done = cpu(held)) {
+        None => done = cpu(&[]),
+        Some((held, Some(out))) => {
+            for ((&(t, slot), o), _) in at
+                .iter()
+                .zip(out.chunks(down.rows))
+                .zip(&held)
+                .filter(|(_, h)| **h)
+            {
+                done.push((t, slot, o.to_vec()));
+            }
+        }
+        Some((held, None)) => {
+            let others: Vec<bool> = held.iter().map(|h| !h).collect();
+            done.extend(cpu(&others));
+        }
+    }
+    done
 }
 
 /// LayerNorm with weight and bias (`LLM_NORM`): `(x - mean) / sqrt(var + eps) * w + b`.
@@ -1205,21 +1258,31 @@ impl<'a> NemoChonk<'a> {
         work.sort_unstable();
         let groups: Vec<&[(usize, usize, usize)]> = work.chunk_by(|a, b| a.0 == b.0).collect();
         let t_experts = prof::span(Phase::Experts);
-        let done: Vec<(usize, usize, Vec<f32>)> = groups
-            .par_iter()
-            .flat_map_iter(|group| {
-                let (up, down) = (m.up.get(group[0].0), m.down.get(group[0].0));
-                let lats = &lats;
-                group.iter().map(move |&(_, t, slot)| {
-                    let mut h = vec![0f32; up.rows];
-                    up.matvec(&lats[t], &mut h);
-                    relu_sq_clamped(&mut h);
-                    let mut o = vec![0f32; down.rows];
-                    down.matvec(&h, &mut o);
-                    (t, slot, o)
+        // one item a group for one token; `skip` names the slots the device runs
+        let cpu = |skip: &[bool]| -> Vec<(usize, usize, Vec<f32>)> {
+            groups
+                .par_iter()
+                .flat_map_iter(|group| {
+                    let (up, down) = (m.up.get(group[0].0), m.down.get(group[0].0));
+                    let lats = &lats;
+                    group
+                        .iter()
+                        .filter(|&&(_, t, slot)| {
+                            skip.get(t * hp.n_expert_used + slot) != Some(&true)
+                        })
+                        .map(move |&(_, t, slot)| {
+                            let mut h = vec![0f32; up.rows];
+                            up.matvec(&lats[t], &mut h);
+                            relu_sq_clamped(&mut h);
+                            let mut o = vec![0f32; down.rows];
+                            down.matvec(&h, &mut o);
+                            (t, slot, o)
+                        })
                 })
-            })
-            .collect();
+                .collect()
+        };
+        // `lats` holds one vector here: the single-token path
+        let done = with_experts_device(m, &picks, lats.first().map_or(&[], Vec::as_slice), cpu);
         drop(t_experts);
         let mut runs: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; picks.len()];
         for (t, slot, o) in done {
@@ -1261,7 +1324,9 @@ impl<'a> NemoChonk<'a> {
         let picks: Vec<_> = logits.chunks(ne).map(|l| self.route(m, l)).collect();
         let lats: Vec<&[f32]> = lat.chunks(nl).collect();
         let t_experts = prof::span(Phase::Experts);
-        let done = expert_runs_chunk(m, &picks, &lats);
+        let done = with_experts_device(m, &picks, &lat, |skip| {
+            expert_runs_chunk(m, &picks, &lats, skip)
+        });
         drop(t_experts);
         let mut runs: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; picks.len()];
         for (t, slot, o) in done {

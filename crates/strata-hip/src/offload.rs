@@ -14,9 +14,13 @@ use strata_engine::arch::Arch;
 use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::model::{ModelError, SeqState};
-use strata_engine::offload::{BATCH_MAX, Job, MatvecOffload, Registration, Stored, register};
+use strata_engine::offload::{
+    BATCH_MAX, ExpertRuns, Experts, Job, MatvecOffload, Registration, Stack, Stored, register,
+};
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::batch::{RowSel, RowsAct};
+use crate::expert_store::Residency;
 use crate::mat::{Mat, exact_kind, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer};
@@ -50,6 +54,160 @@ struct Scratch {
 /// Jobs a grouped product takes at most.
 const GROUP_MAX: usize = 8;
 
+/// The most items (expert and token) the store runs together: a full prompt chunk at 16 experts a token.
+const EXPERTS_MAX: usize = BATCH_MAX * 16;
+
+struct Store {
+    budget: u64,
+    slots: Option<Slots>,
+    /// The device could not take the slots; do not ask again.
+    failed: bool,
+}
+
+/// The slot store, sized for the first stack shape seen (every layer of the model has the same one).
+struct Slots {
+    shape: (GgmlType, GgmlType, usize, usize),
+    residency: Residency,
+    stacks: std::collections::HashSet<usize>,
+    per_up: usize,
+    per_down: usize,
+    up: Buffer,
+    down: Buffer,
+    ids: Buffer,
+    x: Buffer,
+    q8d: Buffer,
+    q8s: Buffer,
+    h: Buffer,
+    y: Buffer,
+    pinned: Buffer,
+    /// Marks the end of one token's experts in the shared stream.
+    done: crate::HipEvent,
+}
+
+impl Slots {
+    fn new(hip: &Hip, job: &Experts<'_>, budget: u64) -> Result<Self, HipError> {
+        let (up, down) = (job.up, job.down);
+        let per_up = up.data.len() / up.n.max(1);
+        let per_down = down.data.len() / down.n.max(1);
+        let n = (budget / (per_up + per_down).max(1) as u64).min(1 << 20) as usize;
+        let h = up.rows * EXPERTS_MAX;
+        let blocks = (up.cols * EXPERTS_MAX).max(h).div_ceil(32);
+        Ok(Self {
+            shape: (up.ty, down.ty, up.rows, up.cols),
+            residency: Residency::new(n),
+            stacks: std::collections::HashSet::new(),
+            per_up,
+            per_down,
+            up: hip.alloc((n * per_up).max(1))?,
+            down: hip.alloc((n * per_down).max(1))?,
+            ids: hip.alloc(EXPERTS_MAX * 4)?,
+            x: f32_buffer(hip, up.cols * EXPERTS_MAX)?,
+            q8d: hip.alloc(blocks * 2)?,
+            q8s: hip.alloc(blocks * 32)?,
+            h: f32_buffer(hip, h)?,
+            y: f32_buffer(hip, down.rows * EXPERTS_MAX)?,
+            pinned: hip.buffer_host_uninit(down.rows * EXPERTS_MAX * 4)?,
+            done: hip.event()?,
+        })
+    }
+
+    /// Chooses the residents among `job.ids`, uploading the new ones: their slots, and which were held.
+    fn admit(&mut self, hip: &Hip, job: &Experts<'_>) -> Result<(Vec<i32>, Vec<bool>), HipError> {
+        let stack = job.up.data.as_ptr() as usize;
+        self.stacks.insert(stack);
+        let tokens = job.x.len() / job.up.cols.max(1);
+        self.residency.tick(self.stacks.len(), tokens);
+        self.residency.begin();
+        let mut slots = Vec::with_capacity(job.ids.len());
+        let mut held = Vec::with_capacity(job.ids.len());
+        for &e in job.ids {
+            let at = self.residency.choose((stack, e));
+            held.push(at.is_some());
+            let Some((slot, fresh)) = at else { continue };
+            if fresh {
+                let up = &job.up.data[e * self.per_up..(e + 1) * self.per_up];
+                let down = &job.down.data[e * self.per_down..(e + 1) * self.per_down];
+                hip.upload_at(&self.up, slot * self.per_up, up)?;
+                hip.upload_at(&self.down, slot * self.per_down, down)?;
+            }
+            slots.push(slot as i32);
+        }
+        Ok((slots, held))
+    }
+
+    /// Launches `up`, the activation and `down` for the experts in `slots`, whose tokens are `tokens`.
+    fn launch(
+        &self,
+        hip: &Hip,
+        job: &Experts<'_>,
+        slots: &[i32],
+        tokens: &[usize],
+    ) -> Result<(), HipError> {
+        let k = slots.len();
+        let (up, down) = (job.up, job.down);
+        let bytes: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
+        hip.upload(&self.ids, &bytes)?;
+        // one token: every row reads the same input (strides 0); several: each row its own token's
+        let shared = job.x.len() == up.cols;
+        let (x_stride, xd_stride) = if shared {
+            (0, 0)
+        } else {
+            (up.cols, up.cols / 32)
+        };
+        let values = if shared { up.cols } else { k * up.cols };
+        if shared {
+            hip.upload_f32(&self.x, job.x)?;
+        } else {
+            let rows: Vec<f32> = tokens
+                .iter()
+                .flat_map(|&t| job.x[t * up.cols..(t + 1) * up.cols].iter().copied())
+                .collect();
+            hip.upload_f32(&self.x, &rows)?;
+        }
+        if up.ty == GgmlType::F32 {
+            let sel =
+                RowSel::rows(k, x_stride, 0, up.rows).with_experts(&self.ids, 0, 1, self.per_up);
+            let act = RowsAct::F32(&self.x);
+            hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
+        } else {
+            hip.quantize_q8_0(&self.x, &self.q8d, &self.q8s, values)?;
+            let sel = RowSel::rows(k, x_stride, xd_stride, up.rows).with_experts(
+                &self.ids,
+                0,
+                1,
+                self.per_up,
+            );
+            let act = RowsAct::Q8_0(&self.q8d, &self.q8s);
+            hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
+        }
+        hip.relu_sq_clamped(&self.h, k * up.rows, job.inv, job.clamp)?;
+        if down.ty == GgmlType::F32 {
+            let sel = RowSel::rows(k, down.cols, 0, down.rows).with_experts(
+                &self.ids,
+                0,
+                1,
+                self.per_down,
+            );
+            let act = RowsAct::F32(&self.h);
+            hip.matvec_rows(
+                down.ty, &self.down, 0, act, &self.y, down.cols, down.rows, &sel,
+            )
+        } else {
+            hip.quantize_q8_0(&self.h, &self.q8d, &self.q8s, k * up.rows)?;
+            let sel = RowSel::rows(k, down.cols, down.cols / 32, down.rows).with_experts(
+                &self.ids,
+                0,
+                1,
+                self.per_down,
+            );
+            let act = RowsAct::Q8_0(&self.q8d, &self.q8s);
+            hip.matvec_rows(
+                down.ty, &self.down, 0, act, &self.y, down.cols, down.rows, &sel,
+            )
+        }
+    }
+}
+
 /// The weight matrices of the first layers of a CPU engine, on the device.
 pub struct HipOffload {
     hip: Hip,
@@ -61,6 +219,9 @@ pub struct HipOffload {
     groups_run: AtomicU64,
     batches_run: AtomicU64,
     ffns_run: AtomicU64,
+    experts: Option<Mutex<Store>>,
+    expert_products: AtomicU64,
+    experts_held: AtomicU64,
     /// Products the device could not compute and the CPU took over (a lost device, an OOM).
     failed: AtomicU64,
 }
@@ -270,6 +431,9 @@ impl HipOffload {
             groups_run: AtomicU64::new(0),
             batches_run: AtomicU64::new(0),
             ffns_run: AtomicU64::new(0),
+            experts: None,
+            expert_products: AtomicU64::new(0),
+            experts_held: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         })
     }
@@ -314,6 +478,33 @@ impl HipOffload {
     #[must_use]
     pub fn batches_run(&self) -> u64 {
         self.batches_run.load(Ordering::Relaxed)
+    }
+
+    /// Keeps up to `budget` bytes of routed experts on the device (S27-R018). The slots are allocated at the first token.
+    ///
+    /// # Errors
+    /// A device allocation error.
+    pub fn with_expert_store(mut self, budget: u64) -> Result<Self, HipError> {
+        if budget > 0 {
+            self.experts = Some(Mutex::new(Store {
+                budget,
+                slots: None,
+                failed: false,
+            }));
+        }
+        Ok(self)
+    }
+
+    /// Routed experts resident on the device.
+    #[must_use]
+    pub fn experts_held_count(&self) -> usize {
+        self.experts_held.load(Ordering::Relaxed) as usize
+    }
+
+    /// Routed experts the device has computed.
+    #[must_use]
+    pub fn expert_products(&self) -> u64 {
+        self.expert_products.load(Ordering::Relaxed)
     }
 
     /// Products the device could not compute (they ran on the CPU instead).
@@ -432,7 +623,107 @@ impl HipOffload {
     }
 }
 
+impl HipOffload {
+    fn run_experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
+        // never wait: the caller holds this across CPU work that shares the rayon pool with other requests
+        let mut store = self.experts.as_ref()?.try_lock().ok()?;
+        let Store {
+            budget,
+            slots,
+            failed,
+        } = &mut *store;
+        // a quantised product reads its activation in blocks of 32 values
+        let fits = |s: &Stack<'_>| {
+            s.n > 0
+                && s.data.len().is_multiple_of(s.n)
+                && (s.ty == GgmlType::F32 || s.cols.is_multiple_of(32))
+        };
+        // the kinds `launch` has a row-batched kernel form for
+        let kind = |t: GgmlType| {
+            matches!(
+                t,
+                GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Mxfp4
+            )
+        };
+        let (up, down) = (&job.up, &job.down);
+        if *failed
+            || !(fits(up) && fits(down) && kind(up.ty) && kind(down.ty))
+            || up.rows != down.cols
+            || job.ids.len() > EXPERTS_MAX
+            || job.ids.iter().any(|&e| e >= up.n.min(down.n))
+            || job.token.len() != job.ids.len()
+            || !job.x.len().is_multiple_of(up.cols)
+            || job.token.iter().any(|&t| t >= job.x.len() / up.cols)
+        {
+            return None;
+        }
+        if slots.is_none() {
+            match Slots::new(&self.hip, job, *budget) {
+                Ok(s) => *slots = Some(s),
+                Err(_) => {
+                    *failed = true;
+                    return None;
+                }
+            }
+        }
+        let s = slots.as_mut()?;
+        if s.shape != (up.ty, down.ty, up.rows, up.cols) {
+            return None;
+        }
+        let Ok((ids, held)) = s.admit(&self.hip, job) else {
+            // a slot may have half its bytes: forget them all
+            s.residency.clear();
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        self.experts_held
+            .store(s.residency.len() as u64, Ordering::Relaxed);
+        let tokens: Vec<usize> = job
+            .token
+            .iter()
+            .zip(&held)
+            .filter_map(|(&t, &h)| h.then_some(t))
+            .collect();
+        let launched = if ids.is_empty() {
+            Ok(())
+        } else {
+            // the read-back is queued now: what the other threads queue on the stream meanwhile is not waited for
+            s.launch(&self.hip, job, &ids, &tokens).and_then(|()| {
+                let n = ids.len() * down.rows;
+                self.hip.queue_download_pinned(&s.y, n, &s.pinned, &s.done)
+            })
+        };
+        rest(&held);
+        let n = ids.len() * down.rows;
+        let out = launched.and_then(|()| {
+            let mut out = vec![0f32; job.ids.len() * down.rows];
+            if n > 0 {
+                let rows = self.hip.wait_download(&s.pinned, n, &s.done)?;
+                let into = out.chunks_mut(down.rows).zip(&held).filter(|(_, h)| **h);
+                for ((o, _), r) in into.zip(rows.chunks(down.rows)) {
+                    o.copy_from_slice(r);
+                }
+            }
+            Ok(out)
+        });
+        match &out {
+            Ok(_) => {
+                self.expert_products
+                    .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Some((held, out.ok()))
+    }
+}
+
 impl MatvecOffload for HipOffload {
+    fn experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
+        self.run_experts(job, rest)
+    }
+
     fn ffn(
         &self,
         up: Stored<'_>,

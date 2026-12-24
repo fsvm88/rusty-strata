@@ -89,11 +89,15 @@ the device in one submission (`matvec_group`); HIP launches them one at a time.
   (`strata-hip/tests/relu_sq_exact.rs`, exhaustive with `--ignored`; glibc 2.44's `tanhf` is matched by the double `tanh` rounded to
   float, so a C library change needs that run again). Vulkan has no double-precision `tanh` and keeps two submissions.
 
-- **S27-R018 Expert cache (HIP, decode).** With `device.expert_cache_mib` set (off when unset: nothing yet shrinks it for other
-  programs), the HIP device keeps routed experts in a slot store of at most that many MiB, never more than the free memory less
-  `device.vram_reserve_mib`. An expert takes a slot at its first use until the store is full; there is no eviction. A decode token's held
-  experts run on the device while the others run on the CPU pool, and the outputs are combined in the CPU engine's slot order: logits and
-  replies are bit-identical with the store off, partly filled or holding everything. Prompts taken in chunks do not use it yet.
+- **S27-R018 Expert cache (HIP).** With `device.expert_cache_mib` set (off when unset: nothing yet shrinks it for other programs),
+  the HIP device keeps routed experts in a slot store of at most that many MiB, never more than the free memory less
+  `device.vram_reserve_mib`. The slots are allocated at the first token. Replacement is least-recently-used with a frequency gate
+  (`strata-hip/src/expert_store.rs`): once full, a newcomer takes the oldest slot only when it has been chosen clearly more often;
+  an expert is never evicted by the launch that uses it. Held experts run on the device, for a decode token and for a prompt chunk
+  (one launch of up to 512 expert-token pairs), while the others run on the CPU pool; outputs are combined in the CPU engine's slot
+  order, so logits and replies are bit-identical with the store off, partly filled or holding everything. The read-back is queued
+  with the launch and waited for by event, so it does not wait for what other threads queue on the stream meanwhile. A request that
+  finds the store busy runs its experts on the CPU. Vulkan has no store (the option is refused there).
 
 ## Later steps (no requirements yet)
 

@@ -20,6 +20,7 @@ pub use cpu_pool::{PoolCounts, PoolStats};
 pub mod deepseek2;
 pub mod expert_place;
 mod expert_stage;
+mod expert_store;
 pub use expert_stage::StageCounts;
 mod gemm;
 pub mod gptoss;
@@ -1861,6 +1862,47 @@ impl Hip {
         n: usize,
         staging: &Buffer,
     ) -> Result<Vec<f32>, HipError> {
+        self.queue_copy_pinned(src, n, staging)?;
+        self.sync()?;
+        // SAFETY: the copy was checked to fit and the stream was synchronised after it was queued; the staging allocation
+        // is 4-byte aligned pinned host memory holding `n` f32 values.
+        let values = unsafe { std::slice::from_raw_parts(staging.ptr.cast::<f32>(), n) };
+        Ok(values.to_vec())
+    }
+
+    /// [`Self::download_f32_pinned`] in two steps, so that only the work queued so far is waited for: this queues the copy and
+    /// records `done` after it; [`Self::wait_download`] reads the values.
+    pub(crate) fn queue_download_pinned(
+        &self,
+        src: &Buffer,
+        n: usize,
+        staging: &Buffer,
+        done: &HipEvent,
+    ) -> Result<(), HipError> {
+        self.queue_copy_pinned(src, n, staging)?;
+        self.record(done, None)
+    }
+
+    /// The `n` values of the copy [`Self::queue_download_pinned`] queued with `done`.
+    pub(crate) fn wait_download(
+        &self,
+        staging: &Buffer,
+        n: usize,
+        done: &HipEvent,
+    ) -> Result<Vec<f32>, HipError> {
+        if !staging.host || n > staging.bytes / 4 {
+            return Err(HipError::Invalid(format!(
+                "{n} values from a {}-byte staging buffer",
+                staging.bytes
+            )));
+        }
+        self.event_sync(done)?;
+        // SAFETY: the copy queued before `done` has completed, and the checked range is inside the pinned allocation.
+        let values = unsafe { std::slice::from_raw_parts(staging.ptr.cast::<f32>(), n) };
+        Ok(values.to_vec())
+    }
+
+    fn queue_copy_pinned(&self, src: &Buffer, n: usize, staging: &Buffer) -> Result<(), HipError> {
         let len = n
             .checked_mul(4)
             .ok_or_else(|| HipError::Invalid("download size overflows".into()))?;
@@ -1877,12 +1919,7 @@ impl Hip {
         // between the head matvec and the copy in the decode trace
         check("copy_at (pinned)", unsafe {
             ffi::strata_hip_copy_at(src.ptr.cast(), staging.ptr.cast(), 0, n as i32, self.stream)
-        })?;
-        self.sync()?;
-        // SAFETY: the copy above completed (the stream was synchronised); the staging allocation is 4-byte aligned pinned
-        // host memory holding `n` f32 values.
-        let values = unsafe { std::slice::from_raw_parts(staging.ptr.cast::<f32>(), n) };
-        Ok(values.to_vec())
+        })
     }
 
     /// Diagnostic for the split engines (ADR 0042): with `STRATA_HIP_CHECK` set, reads `buf` back and reports the first

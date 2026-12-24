@@ -2701,23 +2701,36 @@ fn tiny_nemotron_h_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8>
 /// selection bias in `score` space, weights normalised and scaled by 3.16), a 32-wide shared expert, vocabulary [`N_VOCAB`].
 /// `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `nemochonk.` prefix).
 pub fn tiny_nemochonk_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, extra, false)
+    tiny_nemochonk_bytes(seed, extra, false, false)
 }
 
 /// [`tiny_nemochonk_with`] with the matrices the real file stores as `Q8_0` (every 2D product matrix with a whole number of 32-blocks
 /// per row, except the router and the indexer's head weights) stored as random `Q8_0` blocks (spec S27-R006..R008).
 pub fn tiny_nemochonk_q8(seed: u64) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true)
+    tiny_nemochonk_bytes(seed, &[], true, false)
 }
 
-fn tiny_nemochonk_bytes(seed: u64, extra: &[(&str, Value)], quantised: bool) -> Vec<u8> {
+/// [`tiny_nemochonk_q8`] with the expert stacks in MXFP4 and a latent width of 32.
+#[must_use]
+pub fn tiny_nemochonk_mxfp4(seed: u64) -> Vec<u8> {
+    tiny_nemochonk_bytes(seed, &[], true, true)
+}
+
+fn tiny_nemochonk_bytes(
+    seed: u64,
+    extra: &[(&str, Value)],
+    quantised: bool,
+    mxfp4_experts: bool,
+) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let p = |s: &str| format!("nemochonk.{s}");
     let (e, nl, ng, dk, dv, hr) = (64u64, 6usize, 2u64, 128u64, 64u64, 3u64);
     let d_inner = ng * dv;
     let cd = ng * (dk + hr * (dk + dv));
-    let (nx, nxu, lat, ffe, ffs) = (8u64, 3u32, 24u64, 32u64, 32u64);
+    // MXFP4 blocks hold 32 values: the latent width is one block then
+    let lat = if mxfp4_experts { 32u64 } else { 24u64 };
+    let (nx, nxu, ffe, ffs) = (8u64, 3u32, 32u64, 32u64);
     let (nh, hd, ih, idim) = (2u64, 16u64, 2u64, 8u64);
     let kvh = [0u32, 0, 1, 0, 1, 0];
     let ff = [48u32, 0, 0, 0, 0, 48];
@@ -2886,6 +2899,15 @@ fn tiny_nemochonk_bytes(seed: u64, extra: &[(&str, Value)], quantised: bool) -> 
             );
             add(t("ffn_up_shexp.weight"), &[e, ffs], &mut r, 0.25, 0.0);
             add(t("ffn_down_shexp.weight"), &[ffs, e], &mut r, 0.25, 0.0);
+        }
+    }
+    if mxfp4_experts {
+        // the expert stacks as the real file stores them
+        let mut r = Rng(seed.wrapping_add(17) | 1);
+        for t in ts.iter_mut().filter(|t| t.name.ends_with("_exps.weight")) {
+            let n: u64 = t.dims.iter().product();
+            t.ty = GgmlType::Mxfp4;
+            t.data = mxfp4_bytes(&mut r, n as usize);
         }
     }
     write_gguf(&meta, &ts, 32)

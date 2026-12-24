@@ -41,7 +41,11 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
     }
     for (set, key) in [
         (req.expert_profile.is_some(), "device.expert_profile"),
-        (req.expert_cache_mib.is_some(), "device.expert_cache_mib"),
+        (
+            // the HIP device keeps experts (S27-R018); Vulkan has no such store
+            req.expert_cache_mib.is_some() && req.kind != DeviceKind::Hip,
+            "device.expert_cache_mib",
+        ),
         (req.vram_governor == Some(true), "device.vram_governor"),
         (req.kv_resident.is_some(), "device.kv_resident"),
         (
@@ -58,14 +62,19 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
     }
     let cap = req.vram_budget_mib.map(|m| m.saturating_mul(1 << 20));
     let offload = match req.kind {
-        DeviceKind::Hip => hip(req.vram_reserve_mib.saturating_mul(1 << 20), cap)?,
+        DeviceKind::Hip => hip(
+            req.vram_reserve_mib.saturating_mul(1 << 20),
+            cap,
+            req.expert_cache_mib
+                .map_or(0, |m| m.saturating_mul(1 << 20)),
+        )?,
         _ => vulkan(cap)?,
     };
     Ok(Some(offload))
 }
 
 #[cfg(feature = "hip")]
-fn hip(reserve: u64, cap: Option<u64>) -> Result<Offload, Refusal> {
+fn hip(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal> {
     let factory: OffloadFactory = Arc::new(move |set| {
         let hip = strata_hip::Hip::open().map_err(|e| format!("HIP: {e}"))?;
         let info = hip.info();
@@ -73,7 +82,26 @@ fn hip(reserve: u64, cap: Option<u64>) -> Result<Offload, Refusal> {
         let budget = free.saturating_sub(reserve).min(cap.unwrap_or(u64::MAX));
         let off = strata_hip::offload::HipOffload::load_tensors(hip, set, &tensors(set), budget)
             .map_err(|e| format!("HIP: {e}"))?;
-        let summary = summary("HIP", off.matrices(), off.bytes());
+        // never more than what is free beside the reserve once the matrices are up, nor past the budget cap
+        let room = strata_hip::Hip::open()
+            .map_err(|e| format!("HIP: {e}"))?
+            .info()
+            .free_bytes as u64;
+        let store = experts
+            .min(room.saturating_sub(reserve))
+            .min(cap.unwrap_or(u64::MAX).saturating_sub(off.bytes()));
+        let off = off
+            .with_expert_store(store)
+            .map_err(|e| format!("HIP: {e}"))?;
+        let mut summary = summary("HIP", off.matrices(), off.bytes());
+        if store > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                summary,
+                "; up to {} MiB of routed experts on the card",
+                store >> 20
+            );
+        }
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
     });
     Ok(Offload {
@@ -83,7 +111,7 @@ fn hip(reserve: u64, cap: Option<u64>) -> Result<Offload, Refusal> {
 }
 
 #[cfg(not(feature = "hip"))]
-fn hip(_reserve: u64, _cap: Option<u64>) -> Result<Offload, Refusal> {
+fn hip(_reserve: u64, _cap: Option<u64>, _experts: u64) -> Result<Offload, Refusal> {
     Err(Refusal::NotBuiltHip)
 }
 
