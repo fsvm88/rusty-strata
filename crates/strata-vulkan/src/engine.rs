@@ -468,12 +468,9 @@ fn ptq1_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, 
     let bytes = set
         .tensor_data(name)
         .map_err(|e| err(format!("{name}: {e}")))?;
-    if bytes.len() != n * k / 128 * 28 {
-        return Err(err(format!(
-            "{name}: {} bytes, want {}",
-            bytes.len(),
-            n * k / 128 * 28
-        )));
+    let want = n.saturating_mul(k / 128).saturating_mul(28);
+    if bytes.len() != want {
+        return Err(err(format!("{name}: {} bytes, want {want}", bytes.len())));
     }
     let out = bytes.to_vec();
     release_mapped(set, name);

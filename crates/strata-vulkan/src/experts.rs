@@ -173,7 +173,10 @@ impl Store {
         let whole = |s: &strata_engine::offload::Stack<'_>| {
             EXPERT_KINDS.contains(&s.ty)
                 && s.n > 0
-                && Some(s.data.len()) == (s.rows * s.cols / 32 * BLOCK).checked_mul(s.n)
+                && Some(s.data.len())
+                    == (s.rows.saturating_mul(s.cols) / 32)
+                        .saturating_mul(BLOCK)
+                        .checked_mul(s.n)
         };
         if self.failed
             || !(whole(up) && whole(down))

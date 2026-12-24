@@ -3330,7 +3330,7 @@ fn window_experts_seq(
     // one row of a chunk buffer as its own buffer: the kernels take the row in place, with no copy launches
     let row = |b: &Buffer, at: usize, len: usize| -> std::mem::ManuallyDrop<Buffer> {
         assert!(
-            4 * (at + len) <= b.bytes,
+            crate::f32_fits(at, len, b.bytes),
             "a window row lies inside its buffer"
         );
         // SAFETY: the view lies inside `b` (asserted above) and is dropped before the next launch of the window; it frees nothing.

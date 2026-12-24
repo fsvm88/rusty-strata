@@ -54,9 +54,21 @@ pub(crate) fn fits(offset: usize, need: usize, bytes: usize) -> bool {
     offset.checked_add(need).is_some_and(|end| end <= bytes)
 }
 
-/// `at + n` f32 values fit in `bytes` (the element form of [`fits`]).
+/// The product of a shape's sizes, `usize::MAX` when it overflows: no buffer holds that, so a range guard refuses it.
+pub(crate) fn product(sizes: &[usize]) -> usize {
+    sizes.iter().fold(1, |n, &s| n.saturating_mul(s))
+}
+
+/// `at + n` cells of `cell` bytes each fit in `bytes`, without wrapping; `at` counts cells.
+pub(crate) fn cells_fit(at: usize, n: usize, cell: usize, bytes: usize) -> bool {
+    at.checked_add(n)
+        .and_then(|end| end.checked_mul(cell))
+        .is_some_and(|end| end <= bytes)
+}
+
+/// `at + n` f32 values fit in `bytes`; `at` counts values, not bytes.
 pub(crate) fn f32_fits(at: usize, n: usize, bytes: usize) -> bool {
-    n.checked_mul(4).is_some_and(|need| fits(at, need, bytes))
+    cells_fit(at, n, 4, bytes)
 }
 
 /// The format flags of a triple quantisation of `n` values (bit 0 Q8_0, bit 1 Q8_1, bit 2 Q8_K) after checking that `n` is
@@ -1839,7 +1851,7 @@ impl Hip {
     /// # Errors
     /// As [`Self::download`].
     pub fn download_f32(&self, src: &Buffer, n: usize) -> Result<Vec<f32>, HipError> {
-        let bytes = self.download(src, n * 4)?;
+        let bytes = self.download(src, product(&[n, 4]))?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -1958,7 +1970,7 @@ impl Hip {
     /// # Errors
     /// As [`Self::download`].
     pub fn download_i32(&self, src: &Buffer, n: usize) -> Result<Vec<i32>, HipError> {
-        let bytes = self.download(src, n * 4)?;
+        let bytes = self.download(src, product(&[n, 4]))?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -2029,6 +2041,10 @@ impl Hip {
     /// The scratch size [`Self::mmvq_f32`] needs.
     #[must_use]
     pub fn q8_1_bytes(n_in: usize, ncols: usize) -> usize {
+        // the kernel library answers 0 for a shape past `i32`, which every buffer would hold
+        if i32::try_from(product(&[n_in, ncols])).is_err() {
+            return usize::MAX;
+        }
         // SAFETY: a pure size computation.
         unsafe { ffi::strata_hip_q8_1_bytes(n_in as i32, ncols as i32) }
     }
@@ -2254,7 +2270,10 @@ impl Hip {
                 "bf16 matvec + silu: {n_out} x {n_in} x {rows} is not a shape this kernel takes"
             )));
         }
-        if w.bytes < n_in * n_out * 2 || x.bytes < rows * n_in * 4 || y.bytes < rows * n_out * 4 {
+        if w.bytes < product(&[n_in, n_out, 2])
+            || x.bytes < product(&[rows, n_in, 4])
+            || y.bytes < product(&[rows, n_out, 4])
+        {
             return Err(HipError::Invalid(
                 "bf16 matvec + silu: a buffer is smaller than its shape".into(),
             ));
@@ -2549,7 +2568,10 @@ impl Hip {
         n: usize,
         scale: f32,
     ) -> Result<(), HipError> {
-        if !f32_fits(offset, n, x.bytes) {
+        if !n
+            .checked_mul(4)
+            .is_some_and(|need| fits(offset, need, x.bytes))
+        {
             return Err(HipError::Invalid(
                 "gdn_scale range outside the buffer".into(),
             ));
@@ -2585,8 +2607,11 @@ impl Hip {
         n_k: usize,
         hd: usize,
     ) -> Result<(), HipError> {
-        let key = n_k * hd * 4;
-        if q_off + key > qkv.bytes || k_off + key > qkv.bytes || v_off + n_v * hd * 4 > qkv.bytes {
+        let key = product(&[n_k, hd, 4]);
+        if !fits(q_off, key, qkv.bytes)
+            || !fits(k_off, key, qkv.bytes)
+            || !fits(v_off, product(&[n_v, hd, 4]), qkv.bytes)
+        {
             return Err(HipError::Invalid(
                 "gdn_delta views outside the QKV buffer".into(),
             ));
@@ -2678,7 +2703,7 @@ impl Hip {
         pos: usize,
         dim: usize,
     ) -> Result<(), HipError> {
-        if (pos + 1) * dim * 4 > raw.bytes {
+        if !cells_fit(pos, 1, product(&[dim, 4]), raw.bytes) {
             return Err(HipError::Invalid(
                 "indexer key slot outside the store".into(),
             ));
@@ -2758,9 +2783,14 @@ impl Hip {
         if ratio == 0 || n == 0 {
             return Ok(0);
         }
+        let Some(end) = pos0.checked_add(n).filter(|&e| e <= i32::MAX as usize) else {
+            return Err(HipError::Invalid(format!(
+                "indexer chunk of {n} cells from {pos0}"
+            )));
+        };
         // the cell counts that complete a block: multiples of `ratio` in `pos0 + 1 ..= pos0 + n`
         let first_end = (pos0 + 1).next_multiple_of(ratio);
-        let last_end = (pos0 + n) / ratio * ratio;
+        let last_end = end / ratio * ratio;
         if first_end > last_end {
             return Ok(0);
         }
@@ -2774,7 +2804,6 @@ impl Hip {
             || last_end.saturating_mul(row_bytes) > raw.bytes
             || (b0 + nb).saturating_mul(row_bytes) > pooled.bytes
             || row_bytes > k_norm.bytes
-            || last_end > i32::MAX as usize
         {
             return Err(HipError::Invalid(
                 "indexer chunk pool outside the buffers".into(),
@@ -2889,7 +2918,7 @@ impl Hip {
                 "QSA budget reaches past the blocks".into(),
             ));
         }
-        if n_blocks * 4 > scores.bytes || width * 4 > cells.bytes {
+        if !f32_fits(0, n_blocks, scores.bytes) || !f32_fits(0, width, cells.bytes) {
             return Err(HipError::Invalid("QSA buffers too small".into()));
         }
         // SAFETY: the checked buffers hold `n_blocks` scores and `width` cells; the kernel reads only those scores and
@@ -3097,7 +3126,7 @@ impl Hip {
             || !rank.is_multiple_of(32)
             || !rows.is_multiple_of(8)
             || w.bytes < rows.saturating_mul(rank / 32).saturating_mul(34)
-            || q81.bytes < rank / 32 * 36
+            || q81.bytes < product(&[rank / 32, 36])
             || !f32_fits(0, rows, xn.bytes)
             || !f32_fits(0, e, out.bytes)
             || inj_w.bytes < inj_rows.saturating_mul(rows).saturating_mul(2)
@@ -3138,7 +3167,11 @@ impl Hip {
         scale: f32,
         q81: &Buffer,
     ) -> Result<(), HipError> {
-        if n == 0 || !n.is_multiple_of(32) || x.bytes < n * 4 || q81.bytes < n / 32 * 36 {
+        if n == 0
+            || !n.is_multiple_of(32)
+            || !f32_fits(0, n, x.bytes)
+            || q81.bytes < product(&[n / 32, 36])
+        {
             return Err(HipError::Invalid(format!(
                 "silu_scale_q81({n}): not whole 32-blocks or a buffer is too small"
             )));
@@ -3292,8 +3325,8 @@ impl Hip {
         hd: usize,
         pos: usize,
     ) -> Result<(), HipError> {
-        if (pos + 1) * kc.cell_bytes(nkv, hd) > kc.bytes
-            || (pos + 1) * vc.cell_bytes(nkv, hd) > vc.bytes
+        if !cells_fit(pos, 1, kc.cell_bytes(nkv, hd), kc.bytes)
+            || !cells_fit(pos, 1, vc.cell_bytes(nkv, hd), vc.bytes)
         {
             return Err(HipError::Invalid(format!(
                 "kv cache too small for position {pos} ({nkv} kv heads of {hd})"
@@ -3348,7 +3381,7 @@ impl Hip {
             && hd.is_multiple_of(4)
             && (4..=256).contains(&hd)
             && n_eff >= min_cells
-            && n_max.div_ceil(chunk_cells) * (hd + 2) <= stride
+            && product(&[n_max.div_ceil(chunk_cells), hd + 2]) <= stride
     }
 
     /// Cells swept per workgroup of the matrix-core prompt attention, in units of 256: 8 in Bonsai mode ([`Self::set_attn_matrix_core_rows`]
@@ -3579,7 +3612,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when a buffer holds fewer than `n` values; [`HipError::Hip`] on a launch failure.
     pub fn up_mask(&self, gate: &Buffer, up: &Buffer, n: usize, tau: f32) -> Result<(), HipError> {
-        if n == 0 || gate.bytes < n * 4 || up.bytes < n * 4 {
+        if n == 0 || !f32_fits(0, n, gate.bytes) || !f32_fits(0, n, up.bytes) {
             return Err(HipError::Invalid(format!(
                 "up_mask({n}): a buffer is too small or n is 0"
             )));
@@ -3787,7 +3820,7 @@ impl Hip {
             || l2_heads == 0
             || !l2_heads.is_multiple_of(2)
             || l2_nscale > l2_heads
-            || l2_heads * 128 > channels
+            || product(&[l2_heads, 128]) > channels
             || state.bytes < (kernel - 1).saturating_mul(channels).saturating_mul(4)
             || cw.bytes < channels.saturating_mul(kernel).saturating_mul(4)
             || qkv.bytes < channels.saturating_mul(4)
@@ -3866,7 +3899,7 @@ impl Hip {
         (n_v, n_k): (usize, usize),
     ) -> Result<(), HipError> {
         let head = 128usize;
-        if q81.is_some_and(|q| q.bytes < n_v * head / 32 * 36) {
+        if q81.is_some_and(|q| q.bytes < product(&[n_v, head / 32, 36])) {
             return Err(HipError::Invalid(
                 "gdn delta+norm-gate: the Q8_1 row is smaller than its shape".into(),
             ));
@@ -3874,14 +3907,15 @@ impl Hip {
         if n_v == 0
             || n_k == 0
             || !n_v.is_multiple_of(n_k)
-            || state.bytes < n_v * head * head * 4
-            || [q_off + n_k * head, k_off + n_k * head, v_off + n_v * head]
+            || state.bytes < product(&[n_v, head, head, 4])
+            || [(q_off, n_k), (k_off, n_k), (v_off, n_v)]
                 .iter()
-                .any(|&end| end > stride || conv.bytes < end * 4)
-            || [g, beta].iter().any(|b| b.bytes < n_v * 4)
-            || z.bytes < n_v * head * 4
+                .map(|&(at, n)| (at, product(&[n, head])))
+                .any(|(at, n)| !fits(at, n, stride) || !f32_fits(at, n, conv.bytes))
+            || [g, beta].iter().any(|b| !f32_fits(0, n_v, b.bytes))
+            || z.bytes < product(&[n_v, head, 4])
             || normw.bytes < head * 4
-            || out.bytes < n_v * head * 4
+            || out.bytes < product(&[n_v, head, 4])
         {
             return Err(HipError::Invalid(
                 "gdn delta+norm-gate: a buffer is smaller than its shape".into(),
@@ -3941,7 +3975,7 @@ impl Hip {
             ("dt_bias", dt, nv),
             ("a", a, nv),
         ] {
-            if buf.bytes < need * 4 {
+            if !f32_fits(0, need, buf.bytes) {
                 return Err(HipError::Invalid(format!(
                     "gdn gates: {what} holds {} bytes, {need} values needed",
                     buf.bytes
@@ -4019,7 +4053,10 @@ impl Hip {
                 weights.bytes
             )));
         }
-        if !crate::f32_fits(x_off, x_vals, x.bytes) {
+        if !x_vals
+            .checked_mul(4)
+            .is_some_and(|need| fits(x_off, need, x.bytes))
+        {
             return Err(HipError::Invalid(format!(
                 "mmvq input at {x_off} for {x_vals} values in a {}-byte activation buffer, {ncols} columns",
                 x.bytes
@@ -4062,7 +4099,7 @@ impl Hip {
         n_in: usize,
     ) -> Result<(), HipError> {
         if !n_in.is_multiple_of(32)
-            || x.bytes < n_in * 4
+            || !f32_fits(0, n_in, x.bytes)
             || scratch.bytes < Self::q8_1_bytes(n_in, 1)
         {
             return Err(HipError::Invalid(format!(
@@ -4094,8 +4131,8 @@ impl Hip {
         n_in: usize,
     ) -> Result<(), HipError> {
         if !n_in.is_multiple_of(32)
-            || gate.bytes < n_in * 4
-            || up.bytes < n_in * 4
+            || !f32_fits(0, n_in, gate.bytes)
+            || !f32_fits(0, n_in, up.bytes)
             || scratch.bytes < Self::q8_1_bytes(n_in, 1)
         {
             return Err(HipError::Invalid(format!(
@@ -4306,7 +4343,7 @@ impl Hip {
         if !(1..=8).contains(&ncols)
             || !crate::fits(0, w_need, weights.bytes)
             || xq.bytes < Self::q8_1_rows_bytes(n_in, ncols)
-            || !crate::f32_fits(0, n_out * ncols, y.bytes)
+            || !crate::f32_fits(0, product(&[n_out, ncols]), y.bytes)
         {
             return Err(HipError::Invalid(format!(
                 "mmvq_pre_cols: a buffer is too small for {ncols} x {n_out} rows of {n_in} values"
@@ -4401,7 +4438,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when `cell` is too small or not host memory; [`HipError::Hip`] on a launch failure.
     pub fn cpu_join(&self, a: &Buffer, cell: &Buffer, want: u32, n: usize) -> Result<(), HipError> {
-        if !cell.host || cell.bytes < (n + 2) * 4 || a.bytes < n * 4 {
+        if !cell.host || !f32_fits(n, 2, cell.bytes) || !f32_fits(0, n, a.bytes) {
             return Err(HipError::Invalid("cpu_join: buffers too small".into()));
         }
         let y = cell.ptr.cast::<f32>();
@@ -4514,13 +4551,16 @@ impl Hip {
         (base, rows): (usize, usize),
         theta_scale: f32,
     ) -> Result<(), HipError> {
-        if kc.bytes < (base + rows) * kc.cell_bytes(1, kl + rp) || kv.bytes < rows * (kl + rp) * 4 {
+        let raw = kl.saturating_add(rp);
+        if !cells_fit(base, rows, kc.cell_bytes(1, raw), kc.bytes)
+            || kv.bytes < product(&[rows, raw, 4])
+        {
             return Err(HipError::Invalid(
                 "the MLA cache write needs a cache that holds the cells".into(),
             ));
         }
         let rc = self.rope_cfg(rp, base, rows, theta_scale)?;
-        let w = kl + rp;
+        let w = kl.saturating_add(rp);
         let mut stage = self
             .mla_stage
             .lock()
@@ -4571,7 +4611,9 @@ impl Hip {
         pos0: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        if !kc.packed || src.bytes < rows * w * 4 || kc.bytes < (pos0 + rows) * kc.cell_bytes(1, w)
+        if !kc.packed
+            || src.bytes < product(&[rows, w, 4])
+            || !cells_fit(pos0, rows, kc.cell_bytes(1, w), kc.bytes)
         {
             return Err(HipError::Invalid(
                 "kv_pack_rows needs a packed cache that holds the cells".into(),
@@ -4614,10 +4656,10 @@ impl Hip {
     ) -> Result<(), HipError> {
         if n0 == 0
             || rows == 0
-            || kl + rp > 1088
-            || part.bytes < Self::mla_part_floats(n0 + rows - 1, rows, n_head, kl) * 4
-            || lat.bytes < rows * n_head * kl * 4
-            || kc.bytes < (n0 + rows - 1) * kc.cell_bytes(1, kl + rp)
+            || kl.saturating_add(rp) > 1088
+            || !cells_fit(n0, rows - 1, kc.cell_bytes(1, kl + rp), kc.bytes)
+            || part.bytes < product(&[Self::mla_part_floats(n0 + rows - 1, rows, n_head, kl), 4])
+            || lat.bytes < product(&[rows, n_head, kl, 4])
         {
             return Err(HipError::Invalid(
                 "the MLA attention needs an f32 cache and big enough scratch".into(),
@@ -4690,10 +4732,10 @@ impl Hip {
         if n == 0
             || k == 0
             || k > n
-            || scores.bytes < n * 4
-            || cells.bytes < k * 4
-            || ik.bytes < n * hd * 4
-            || iq.bytes < n_head * hd * 4
+            || !f32_fits(0, n, scores.bytes)
+            || !f32_fits(0, k, cells.bytes)
+            || ik.bytes < product(&[n, hd, 4])
+            || iq.bytes < product(&[n_head, hd, 4])
         {
             return Err(HipError::Invalid("idx_select sizes".into()));
         }
@@ -4718,7 +4760,7 @@ impl Hip {
     /// The scratch values [`Self::mla_attention_split`] needs for `rows` rows whose longest attends to `n_max` cells.
     #[must_use]
     pub fn mla_part_floats(n_max: usize, rows: usize, n_head: usize, kl: usize) -> usize {
-        rows * n_head * n_max.div_ceil(128) * (kl + 2)
+        product(&[rows, n_head, n_max.div_ceil(128), kl.saturating_add(2)])
     }
 
     /// The MLA attention of `rows` token rows over the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only: row `r` attends to the
@@ -4742,11 +4784,11 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         if kc.packed
-            || kl + rp > 1088
+            || kl.saturating_add(rp) > 1088
+            || !cells_fit(n_pos0, rows.saturating_sub(1), (kl + rp) * 4, kc.bytes)
             || score_stride < n_pos0 + rows.saturating_sub(1)
-            || scores.bytes < rows * n_head * score_stride * 4
-            || lat.bytes < rows * n_head * kl * 4
-            || kc.bytes < (n_pos0 + rows.saturating_sub(1)) * (kl + rp) * 4
+            || scores.bytes < product(&[rows, n_head, score_stride, 4])
+            || lat.bytes < product(&[rows, n_head, kl, 4])
         {
             return Err(HipError::Invalid(
                 "the MLA attention needs an f32 cache and big enough scratch".into(),
@@ -4789,7 +4831,7 @@ impl Hip {
     /// The bytes of the tile table [`Self::group_build`] writes for `max_tiles` tiles (3 i32 each).
     #[must_use]
     pub fn group_tile_bytes(max_tiles: usize) -> usize {
-        max_tiles * 12
+        product(&[max_tiles, 12])
     }
 
     /// Sorts the `n_pairs` pair ids by expert (`ids[pair]` is the pair's expert; an id outside `0..experts` is skipped) into `perm` (i32,
@@ -4808,7 +4850,7 @@ impl Hip {
         n_tiles: &Buffer,
     ) -> Result<(), HipError> {
         let max = Self::group_max_tiles(n_pairs, experts);
-        if perm.bytes < n_pairs * 4
+        if !f32_fits(0, n_pairs, perm.bytes)
             || tiles.bytes < Self::group_tile_bytes(max)
             || n_tiles.bytes < 4
         {
@@ -4831,7 +4873,7 @@ impl Hip {
     /// Bytes of the Q8_1 rows of `ncols` rows of `n_in` values (any row count; `n_in` a multiple of 32).
     #[must_use]
     pub fn q8_1_rows_bytes(n_in: usize, ncols: usize) -> usize {
-        Self::q8_1_bytes(n_in * ncols, 1)
+        Self::q8_1_bytes(product(&[n_in, ncols]), 1)
     }
 
     /// Quantises `ncols` rows of `n_in` f32 values to Q8_1 into `scratch` ([`Self::q8_1_rows_bytes`]).
@@ -4845,7 +4887,9 @@ impl Hip {
         n_in: usize,
         ncols: usize,
     ) -> Result<(), HipError> {
-        if scratch.bytes < Self::q8_1_rows_bytes(n_in, ncols) || x.bytes < n_in * ncols * 4 {
+        if scratch.bytes < Self::q8_1_rows_bytes(n_in, ncols)
+            || x.bytes < product(&[n_in, ncols, 4])
+        {
             return Err(HipError::Invalid("quantize_q8_1 scratch too small".into()));
         }
         // SAFETY: the sizes are checked above.
@@ -4928,12 +4972,12 @@ impl Hip {
         bound: f32,
         eps: f32,
     ) -> Result<(), HipError> {
-        let di = n_head * dk;
+        let di = product(&[n_head, dk]);
         if dk == 0
             || dk > 256
-            || conv_out.bytes < 3 * di * 4
-            || state.bytes < n_head * dk * dk * 4
-            || out.bytes < di * 4
+            || conv_out.bytes < product(&[3, di, 4])
+            || state.bytes < product(&[n_head, dk, dk, 4])
+            || !f32_fits(0, di, out.bytes)
         {
             return Err(HipError::Invalid(
                 "the KDA step needs a head width up to 256 and big enough buffers".into(),
@@ -5030,10 +5074,10 @@ impl Hip {
         kernel: usize,
     ) -> Result<(), HipError> {
         if kernel < 2
-            || zxbcdt.bytes < (di + cd) * 4
-            || conv_w.bytes < cd * kernel * 4
-            || state.bytes < (kernel - 1) * cd * 4
-            || conv_out.bytes < cd * 4
+            || !f32_fits(di, cd, zxbcdt.bytes)
+            || conv_w.bytes < product(&[cd, kernel, 4])
+            || state.bytes < product(&[kernel - 1, cd, 4])
+            || !f32_fits(0, cd, conv_out.bytes)
         {
             return Err(HipError::Invalid("mamba2 conv scratch too small".into()));
         }
@@ -5238,10 +5282,10 @@ impl Hip {
         l: usize,
     ) -> Result<(), HipError> {
         if l < 2
-            || bcx.bytes < 3 * e * 4
-            || conv_w.bytes < e * l * 4
-            || state.bytes < (l - 1) * e * 4
-            || y.bytes < e * 4
+            || bcx.bytes < product(&[3, e, 4])
+            || conv_w.bytes < product(&[e, l, 4])
+            || state.bytes < product(&[l - 1, e, 4])
+            || !f32_fits(0, e, y.bytes)
         {
             return Err(HipError::Invalid("lfm2 conv scratch too small".into()));
         }
@@ -5418,7 +5462,10 @@ impl Hip {
             .and_then(|n| n.checked_mul(hd))
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| HipError::Invalid("the sink attention output size overflows".into()))?;
-        if score_stride < n_pos0 + rows - 1 || scores.bytes < score_cells || out.bytes < out_bytes {
+        if !fits(n_pos0, rows - 1, score_stride)
+            || scores.bytes < score_cells
+            || out.bytes < out_bytes
+        {
             return Err(HipError::Invalid("attention scratch too small".into()));
         }
         let n_eff = if n_swa > 0 {
@@ -5983,7 +6030,7 @@ impl Hip {
                 )));
             }
         };
-        let need = n_out * (n_in / 256) * block_bytes;
+        let need = product(&[n_out, n_in / 256, block_bytes]);
         if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "K-quant matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
@@ -6047,7 +6094,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = n_out * (n_in / 32) * 34;
+        let need = product(&[n_out, n_in / 32, 34]);
         if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "q8_0 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
@@ -6107,7 +6154,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = n_out * n_in * 4;
+        let need = product(&[n_out, n_in, 4]);
         if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "f32 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
@@ -6141,7 +6188,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = n_out * n_in * 2;
+        let need = product(&[n_out, n_in, 2]);
         if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "f16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
@@ -6175,7 +6222,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = n_out * n_in * 2;
+        let need = product(&[n_out, n_in, 2]);
         if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "bf16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
@@ -6940,7 +6987,7 @@ impl PinnedFetch {
     /// # Errors
     /// [`HipError::Invalid`] when `n` values do not fit or the kernel has not published after ten seconds.
     pub(crate) fn finish_i32(&self, n: usize) -> Result<Vec<i32>, HipError> {
-        if n * 4 > self.data_bytes {
+        if !f32_fits(0, n, self.data_bytes) {
             return Err(HipError::Invalid(format!(
                 "{n} values from a {}-byte landing buffer",
                 self.data_bytes
@@ -8118,6 +8165,43 @@ mod tests {
                 hip.download(&yb, n_out * 4).expect("yb"),
                 "{}",
                 kind.name()
+            );
+        }
+    }
+
+    // covers S11-R011: the input's offset counts bytes and the output's counts values
+    #[test]
+    fn a_native_matvec_takes_its_last_offsets_and_refuses_the_next() {
+        let Some(hip) = hip() else { return };
+        let (kind, n_in, n_out) = (GgmlType::Q8_0, 256usize, 64usize);
+        let row: Vec<u8> = (0..n_in / 32)
+            .flat_map(|b| {
+                let q = (0..32).map(move |j| (b * 7 + j * 3) as u8);
+                0x2E66u16.to_le_bytes().into_iter().chain(q)
+            })
+            .collect();
+        let w = hip.buffer(&row.repeat(n_out)).expect("w");
+        let x = f32_buffer_of(&hip, &rand_floats(5, 2 * n_in, 2.0)).expect("x");
+        let y = f32_buffer(&hip, 2 * n_out).expect("y");
+        let scratch = hip.alloc(Hip::q8_1_bytes(n_in, 8)).expect("scratch");
+        let run = |x_off: usize, y_off: usize| {
+            hip.mmvq_at(kind, &w, 0, &x, x_off, &scratch, &y, y_off, n_in, n_out, 1)
+        };
+        hip.fill_zero(&y, 2 * n_out).expect("zeros");
+        run(n_in * 4, n_out).expect("the last offsets that fit");
+        let got = hip.download_f32(&y, 2 * n_out).expect("y");
+        assert!(got[..n_out].iter().all(|v| *v == 0.0), "written too early");
+        assert!(got[n_out..].iter().all(|v| *v != 0.0), "not written");
+        for y_off in [n_out + 1, 2 * n_out, 4 * n_out, usize::MAX] {
+            assert!(
+                matches!(run(0, y_off), Err(HipError::Invalid(_))),
+                "{y_off}"
+            );
+        }
+        for x_off in [n_in * 4 + 4, n_in * 8, usize::MAX - 3] {
+            assert!(
+                matches!(run(x_off, 0), Err(HipError::Invalid(_))),
+                "{x_off}"
             );
         }
     }

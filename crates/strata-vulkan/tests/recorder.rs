@@ -111,3 +111,22 @@ fn a_recorded_command_buffer_can_be_resubmitted_with_new_host_input() {
     vk.free_buffer(bx);
     vk.free_buffer(by);
 }
+
+// covers S27-R021: the offload writes its inputs and reads its outputs through these
+#[test]
+fn a_host_buffer_refuses_ranges_outside_it() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device with cooperative matrices");
+        return;
+    };
+    let mut b = vk.host_buffer_mapped(64).expect("host buffer");
+    b.write(56, &[7; 8]).expect("the last bytes");
+    assert_eq!(b.read(56, 8).expect("the last bytes"), [7; 8]);
+    b.write(64, &[]).expect("nothing at the end");
+    for offset in [57, 64, usize::MAX - 7, usize::MAX] {
+        assert!(b.write(offset, &[1; 8]).is_err(), "write at {offset}");
+        assert!(b.read(offset, 8).is_err(), "read at {offset}");
+    }
+    assert!(b.read(8, usize::MAX - 7).is_err());
+    vk.free_host_buffer(b);
+}

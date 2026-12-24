@@ -18,7 +18,7 @@ pub enum KvSide {
 
 fn row_bytes(code: i32, hd: usize) -> usize {
     match code {
-        1 => 2 * hd,
+        1 => hd.saturating_mul(2),
         2 => hd,
         _ => hd.div_ceil(2),
     }
@@ -49,9 +49,9 @@ impl Buffer {
     /// Bytes one cell of `nkv` heads of `hd` occupies in this buffer.
     pub(crate) fn cell_bytes(&self, nkv: usize, hd: usize) -> usize {
         if self.packed {
-            nkv * row_bytes(self.pack_code, hd)
+            crate::product(&[nkv, row_bytes(self.pack_code, hd)])
         } else {
-            nkv * hd * 4
+            crate::product(&[nkv, hd, 4])
         }
     }
 }
@@ -132,13 +132,13 @@ impl Hip {
         let (k, v) = self.kv_format_codes();
         let code = if side == KvSide::Keys { k } else { v };
         if code == 0 {
-            return self.alloc(cells * nkv * hd * 4);
+            return self.alloc(crate::product(&[cells, nkv, hd, 4]));
         }
-        let mut buf = self.alloc(cells * nkv * row_bytes(code, hd))?;
+        let mut buf = self.alloc(crate::product(&[cells, nkv, row_bytes(code, hd)]))?;
         buf.packed = true;
         buf.pack_code = code;
         if code >= 2 {
-            buf.aux = Some(Box::new(self.alloc(cells * nkv * 4)?));
+            buf.aux = Some(Box::new(self.alloc(crate::product(&[cells, nkv, 4]))?));
         }
         Ok(buf)
     }
@@ -165,7 +165,7 @@ impl Hip {
         hd: usize,
     ) -> Result<Vec<f32>, HipError> {
         if !buf.packed {
-            return self.download_f32(buf, cells * nkv * hd);
+            return self.download_f32(buf, crate::product(&[cells, nkv, hd]));
         }
         let store = self.kv_read_store(buf, cells, nkv, hd)?;
         let mut out = vec![0f32; cells * nkv * hd];
@@ -189,10 +189,11 @@ impl Hip {
         hd: usize,
     ) -> Result<KvStore, HipError> {
         if !buf.packed {
-            return Ok(KvStore::F32(self.download_f32(buf, cells * nkv * hd)?));
+            let values = crate::product(&[cells, nkv, hd]);
+            return Ok(KvStore::F32(self.download_f32(buf, values)?));
         }
-        let rows = cells * nkv;
-        let bytes = self.download(buf, rows * row_bytes(buf.pack_code, hd))?;
+        let rows = crate::product(&[cells, nkv]);
+        let bytes = self.download(buf, crate::product(&[rows, row_bytes(buf.pack_code, hd)]))?;
         let scales = match &buf.aux {
             Some(a) if rows > 0 => self.download_f32(a, rows)?,
             _ => Vec::new(),

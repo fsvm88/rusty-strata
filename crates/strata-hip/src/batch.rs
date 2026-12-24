@@ -106,6 +106,13 @@ fn weight_row_bytes(kind: GgmlType, n_in: usize) -> Option<usize> {
     }
 }
 
+/// Complete blocks of `ratio` cells the last of `rows` rows sees, the first seeing `cells0`; `usize::MAX` when the count wraps.
+fn widest_row_blocks(cells0: usize, rows: usize, ratio: usize) -> usize {
+    cells0
+        .checked_add(rows)
+        .map_or(usize::MAX, |n| n.saturating_sub(1) / ratio.max(1))
+}
+
 /// The kind id the exact Q8_K kernels switch on (GGML's ids, except IQ4_XS is 30 and IQ1_M 29).
 fn exact_q8k_id(kind: GgmlType) -> i32 {
     match kind {
@@ -384,7 +391,7 @@ impl Hip {
             .ok_or_else(|| HipError::Invalid("mmq weight size overflows".into()))?;
         if weights.bytes < w_need
             || xq.bytes < Self::q8_1_rows_bytes(n_in, ntok)
-            || !crate::f32_fits(0, n_out * ntok, y.bytes)
+            || !crate::f32_fits(0, crate::product(&[n_out, ntok]), y.bytes)
         {
             return Err(HipError::Invalid("mmq: a buffer is too small".into()));
         }
@@ -426,11 +433,11 @@ impl Hip {
                 "hadamard quantise: block {block}, width {width}, rows {rows}"
             )));
         }
-        let vals = rows * width;
+        let vals = crate::product(&[rows, width]);
         // an entry's length: `n` values (a per-column gain), or one value per row element when `n` is 0
         if ins
             .iter()
-            .any(|(b, n)| b.bytes < (if *n == 0 { vals } else { *n }) * 4)
+            .any(|(b, n)| !crate::f32_fits(0, if *n == 0 { vals } else { *n }, b.bytes))
             || y.bytes < Self::q8_1_rows_bytes(width, rows)
         {
             return Err(HipError::Invalid(
@@ -513,7 +520,7 @@ impl Hip {
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(x, 0)], y)?;
         let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
-        if perm.is_some() && hd * nk * rep != width {
+        if perm.is_some() && crate::product(&[hd, nk, rep]) != width {
             return Err(HipError::Invalid("had_q8: reorder shape".into()));
         }
         // SAFETY: the buffers hold the shapes checked above.
@@ -593,11 +600,12 @@ impl Hip {
                 "hadamard: block {block}, width {width}, rows {rows}"
             )));
         }
-        if x.bytes < rows * width * 4 || out.bytes < rows * width * 4 {
+        let need = crate::product(&[rows, width, 4]);
+        if x.bytes < need || out.bytes < need {
             return Err(HipError::Invalid("hadamard: buffer too small".into()));
         }
         let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
-        if perm.is_some() && (x.ptr == out.ptr || hd * nk * rep != width) {
+        if perm.is_some() && (x.ptr == out.ptr || crate::product(&[hd, nk, rep]) != width) {
             return Err(HipError::Invalid(
                 "hadamard: a reorder needs a separate output and hd*nk*rep == width".into(),
             ));
@@ -711,12 +719,11 @@ impl Hip {
         pos0: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        if (pos0 + rows) * kc.cell_bytes(nkv, hd) > kc.bytes
-            || (pos0 + rows) * vc.cell_bytes(nkv, hd) > vc.bytes
+        if !crate::cells_fit(pos0, rows, kc.cell_bytes(nkv, hd), kc.bytes)
+            || !crate::cells_fit(pos0, rows, vc.cell_bytes(nkv, hd), vc.bytes)
         {
             return Err(HipError::Invalid(format!(
-                "kv cache too small for cells {pos0}..{} ({nkv} kv heads of {hd})",
-                pos0 + rows
+                "kv cache too small for {rows} cells from {pos0} ({nkv} kv heads of {hd})"
             )));
         }
         // SAFETY: the checked range is inside both caches.
@@ -792,15 +799,15 @@ impl Hip {
         scores: &Buffer,
         stride: usize,
     ) -> Result<(), HipError> {
-        let max_blocks = (cells0 + rows).saturating_sub(1) / ratio.max(1);
+        let max_blocks = widest_row_blocks(cells0, rows, ratio);
         if ratio == 0 || rows == 0 || max_blocks > stride {
             return Err(HipError::Invalid(format!(
                 "indexer rows: ratio {ratio}, rows {rows}, {max_blocks} blocks over stride {stride}"
             )));
         }
-        if qn.bytes < rows * n_head * dim * 4
-            || pooled.bytes < max_blocks * dim * 4
-            || scores.bytes < rows * stride * 4
+        if qn.bytes < crate::product(&[rows, n_head, dim, 4])
+            || pooled.bytes < crate::product(&[max_blocks, dim, 4])
+            || scores.bytes < crate::product(&[rows, stride, 4])
         {
             return Err(HipError::Invalid("indexer rows: buffers too small".into()));
         }
@@ -835,13 +842,15 @@ impl Hip {
         (cells0, ratio, width, rows): (usize, usize, usize, usize),
         stride: usize,
     ) -> Result<(), HipError> {
-        let max_blocks = (cells0 + rows).saturating_sub(1) / ratio.max(1);
+        let max_blocks = widest_row_blocks(cells0, rows, ratio);
         if ratio == 0 || rows == 0 || cells0 <= width || max_blocks > stride {
             return Err(HipError::Invalid(format!(
                 "QSA rows: ratio {ratio}, rows {rows}, cells {cells0}, width {width}, stride {stride}"
             )));
         }
-        if scores.bytes < rows * stride * 4 || cells.bytes < rows * width * 4 {
+        if scores.bytes < crate::product(&[rows, stride, 4])
+            || cells.bytes < crate::product(&[rows, width, 4])
+        {
             return Err(HipError::Invalid("QSA rows: buffers too small".into()));
         }
         // SAFETY: the buffers hold the checked sizes; the kernels index `stride` per row and `width` cells per row.
@@ -888,10 +897,11 @@ impl Hip {
         if hd > 256 {
             return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
         }
-        if scores.bytes < rows * n_head * width * 4
-            || out.bytes < rows * n_head * hd * 4
-            || q.bytes < rows * n_head * hd * 4
-            || cells.bytes < rows * width * 4
+        let heads = crate::product(&[rows, n_head, hd, 4]);
+        if scores.bytes < crate::product(&[rows, n_head, width, 4])
+            || out.bytes < heads
+            || q.bytes < heads
+            || cells.bytes < crate::product(&[rows, width, 4])
         {
             return Err(HipError::Invalid(
                 "attention cell rows: buffers too small".into(),
@@ -1040,6 +1050,11 @@ impl Hip {
                 scores.bytes, out.bytes
             )));
         }
+        let Some(widest) = n_pos0.checked_add(rows - 1) else {
+            return Err(HipError::Invalid(format!(
+                "attention of {rows} rows from {n_pos0} cells"
+            )));
+        };
         // A packed cache takes the split kernel on the single-row (decode) form only: the tiled prompt kernels below
         // read f32 caches (a packed prompt chunk keeps the generic row kernel).
         // Bonsai mode (`set_attn_matrix_core_rows(1)`): decode, windows and packed prompt chunks take the matrix-core kernel, which reads
@@ -1060,8 +1075,8 @@ impl Hip {
         if win.is_none()
             && (packed_ok || (!kc.packed && !vc.packed))
             && self.attn_split_ok_chunks(
-                n_pos0 + rows - 1,
-                n_pos0 + rows - 1,
+                widest,
+                widest,
                 hd,
                 score_stride,
                 min_cells,
@@ -1084,10 +1099,7 @@ impl Hip {
             );
         }
         // the generic row kernel keeps one score per cell, so it needs the whole row in the stride (the split forms need only their records)
-        if score_stride
-            .checked_add(1)
-            .is_none_or(|s| s < n_pos0 + rows)
-        {
+        if score_stride < widest {
             return Err(HipError::Invalid(format!(
                 "score stride {score_stride} for {rows} rows from {n_pos0} cells"
             )));
@@ -1147,11 +1159,11 @@ impl Hip {
         rows: usize,
         ring: usize,
     ) -> Result<(), HipError> {
-        let cell = nkv * hd * 4;
-        if (pos0 + rows) * cell > host.0.bytes
-            || (pos0 + rows) * cell > host.1.bytes
-            || ring * cell > ring_kv.0.bytes
-            || ring * cell > ring_kv.1.bytes
+        let cell = crate::product(&[nkv, hd, 4]);
+        if !crate::cells_fit(pos0, rows, cell, host.0.bytes)
+            || !crate::cells_fit(pos0, rows, cell, host.1.bytes)
+            || !crate::cells_fit(0, ring, cell, ring_kv.0.bytes)
+            || !crate::cells_fit(0, ring, cell, ring_kv.1.bytes)
             || ring == 0
         {
             return Err(HipError::Invalid("windowed kv cache too small".into()));
@@ -1432,7 +1444,7 @@ impl Hip {
             return Err(HipError::Invalid("empty combine".into()));
         }
         if !cell.host
-            || cell.bytes < (e + 2) * 4
+            || !crate::f32_fits(e, 2, cell.bytes)
             || !crate::f32_fits(0, e, out.bytes)
             || !crate::f32_fits(0, e.saturating_mul(used), tmp.bytes)
             || !crate::f32_fits(0, used, wts.bytes)
@@ -1608,9 +1620,9 @@ impl Hip {
     ) -> Result<(), HipError> {
         if e == 0
             || rows == 0
-            || !crate::f32_fits(0, e * rows, a.bytes)
-            || !crate::f32_fits(0, e * rows, b.bytes)
-            || !crate::f32_fits(0, 2 * e * rows, out.bytes)
+            || !crate::f32_fits(0, crate::product(&[e, rows]), a.bytes)
+            || !crate::f32_fits(0, crate::product(&[e, rows]), b.bytes)
+            || !crate::f32_fits(0, crate::product(&[2, e, rows]), out.bytes)
         {
             return Err(HipError::Invalid(
                 "concat_rows: a buffer is too small".into(),
@@ -1970,7 +1982,7 @@ impl Hip {
         (n_v, n_k): (usize, usize),
         rows: usize,
     ) -> Result<(), HipError> {
-        if state.bytes < n_v * 128 * 128 * 4 {
+        if state.bytes < crate::product(&[n_v, 128, 128, 4]) {
             return Err(HipError::Invalid("gdn delta buffer too small".into()));
         }
         // SAFETY: the caller sized the buffers for `rows` token rows as for the plain launch; the state was checked above.
@@ -2010,8 +2022,8 @@ impl Hip {
         rows: usize,
         snap: Option<&Buffer>,
     ) -> Result<(), HipError> {
-        if snap.is_some_and(|s| s.bytes < rows * n_v * 128 * 128 * 4)
-            || state.bytes < n_v * 128 * 128 * 4
+        if snap.is_some_and(|s| s.bytes < crate::product(&[rows, n_v, 128, 128, 4]))
+            || state.bytes < crate::product(&[n_v, 128, 128, 4])
         {
             return Err(HipError::Invalid("gdn delta buffer too small".into()));
         }
@@ -2052,7 +2064,9 @@ impl Hip {
         rows: usize,
         snap: &Buffer,
     ) -> Result<(), HipError> {
-        if snap.bytes < rows * n_v * 128 * 128 * 4 || state.bytes < n_v * 128 * 128 * 4 {
+        if snap.bytes < crate::product(&[rows, n_v, 128, 128, 4])
+            || state.bytes < crate::product(&[n_v, 128, 128, 4])
+        {
             return Err(HipError::Invalid(
                 "gdn delta snapshot buffer too small".into(),
             ));

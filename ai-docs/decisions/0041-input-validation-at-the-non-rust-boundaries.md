@@ -60,7 +60,18 @@ An argument that reaches a launch without one of the checks above (add the case 
 indexes a buffer with device data and has no guard; a new `extern "C"` entry point without a guard (the
 `STRATA_REQUIRE` pattern is one line); a tool that writes or deletes outside its own tree from an unvalidated argument.
 
+## Addendum, 2026-12-24: the arithmetic of the Rust-side guards
+The Rust wrappers' own range checks added and multiplied caller-given values unchecked, so an extreme value could wrap and pass.
+Every such guard in `strata-hip` and `strata-vulkan` now uses checked or saturating arithmetic (`fits`, `f32_fits`, `cells_fit`,
+`product`). Real holes among them: `f32_fits` took an offset in values for one in bytes, so six functions accepted a range past the
+end of a buffer (no caller passed one); the position sums of `indexer_pool_chunk`, `attention_rows`, `indexer_scores_rows` and
+`qsa_select_rows` could wrap. Checked: old and new build give the same greedy replies on HIP for Bonsai and Qwen4-35B (two prompts
+each, 160 tokens) and NemoChonk (`651008b22b23`), whose decode speed is unchanged (three alternated pairs). Most converted guards
+have no wrap test of their own.
+
 ## Not done / not measured
+- Vulkan `copy_range` and the bind offsets of `dispatch` have no range check; shapes past `i32` are cut by `as i32` in some HIP calls;
+  `rope_cfg` wraps on an extreme position (wrong angles, no bad access).
 - Weight **values** are not checked at load; a NaN weight is caught when the logits (or a residual) become non-finite,
   not at upload time.
 - Device-produced indices that are bounded by construction (router ids from a scan of `n` logits, cell lists from the

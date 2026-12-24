@@ -522,7 +522,11 @@ fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
         GgmlType::Mxfp4,
     ] {
         assert!(Hip::mmvq_ids_supported(kind), "{}", kind.name());
-        let data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
+        let mut data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
+        if kind == GgmlType::Mxfp4 {
+            // some blocks have a NaN scale and must add nothing (ADR 0042), as they do in the single-pair launch
+            data.iter_mut().step_by(17 * 29).for_each(|b| *b = 0xFF);
+        }
         let per = data.len() / ne;
         let w_all = hip.buffer(&data).unwrap();
         let ids_host: Vec<i32> = vec![4, 0, 5, 2];
@@ -628,7 +632,11 @@ fn the_grouped_expert_launch_equals_the_per_pair_native_launch() {
         GgmlType::Q8_0,
     ] {
         assert!(Hip::grouped_supported(kind), "{}", kind.name());
-        let data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
+        let mut data = kquant_rows(&mut rng, kind, rows * ne, cols, 0.05);
+        if kind == GgmlType::Mxfp4 {
+            // some blocks have a NaN scale and must add nothing (ADR 0042), as they do in the single-pair launch
+            data.iter_mut().step_by(17 * 29).for_each(|b| *b = 0xFF);
+        }
         let per = data.len() / ne;
         let w_all = hip.buffer(&data).unwrap();
         for x_div in [used, 1] {

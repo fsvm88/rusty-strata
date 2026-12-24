@@ -223,3 +223,84 @@ fn route_counts_refuse_a_layer_outside_the_counters() {
     assert!(refused(counts.note(&hip, 0, &ids, 1, 65)));
     counts.note(&hip, 1, &ids, 1, 4).expect("in range");
 }
+
+// covers S11-R011: an offset counted in values is a range of four times as many bytes
+#[test]
+fn a_range_of_values_just_outside_a_buffer_is_refused() {
+    let Some(hip) = hip_or_skip() else { return };
+    // the read first: it is the only one of these that harms nothing when it is let through
+    let h = hip.buffer_host_coherent(64 * 4).unwrap();
+    assert_eq!(hip.host_read_f32(&h, 60, 4).unwrap(), [0.0; 4]);
+    for at in [61, 64, 200] {
+        assert!(
+            matches!(hip.host_read_f32(&h, at, 4), Err(HipError::Invalid(_))),
+            "a read of 4 values at {at} of 64"
+        );
+    }
+    hip.host_write_f32(&h, 60, &[1.0; 4]).unwrap();
+    let (a, b) = (hip.alloc(64 * 4).unwrap(), hip.alloc(64 * 4).unwrap());
+    for at in [61, 64, 200] {
+        assert!(refused(hip.host_write_f32(&h, at, &[1.0; 4])), "{at}");
+        assert!(refused(hip.silu_mul_at(&a, &b, at, 4)), "{at}");
+        assert!(refused(hip.copy_range(&a, at, &b, 4)), "{at}");
+        assert!(refused(hip.copy_span(&a, at, &b, 0, 4)), "{at}");
+        assert!(refused(hip.copy_span(&a, 0, &b, at, 4)), "{at}");
+    }
+}
+
+// covers S11-R011
+#[test]
+fn a_position_or_view_that_wraps_is_refused() {
+    let Some(hip) = hip_or_skip() else { return };
+    let b = || hip.alloc(64 * 4).unwrap();
+    let (x, y, z, w) = (b(), b(), b(), b());
+    for pos in [8, usize::MAX / 32, usize::MAX - 1, usize::MAX] {
+        assert!(refused(hip.indexer_append(&x, &y, pos, 8)), "{pos}");
+        assert!(refused(hip.kv_append(&x, &y, &z, &w, 2, 4, pos)), "{pos}");
+    }
+    for off in [62 * 4, usize::MAX - 3] {
+        for (q, k, v) in [(off, 0, 0), (0, off, 0), (0, 0, off)] {
+            let r = hip.gdn_delta_at(&x, &y, q, k, v, &z, &z, &w, 1, 1, 4);
+            assert!(refused(r), "views at {q}, {k}, {v}");
+        }
+    }
+}
+
+// covers S11-R011
+#[test]
+fn a_first_cell_that_wraps_is_refused_by_the_indexer_chunk() {
+    let Some(hip) = hip_or_skip() else { return };
+    let b = || hip.alloc(1024 * 4).unwrap();
+    let (raw, pooled, norm) = (b(), b(), b());
+    for pos in [usize::MAX, usize::MAX - 1, usize::MAX - 64, 1 << 40] {
+        let r = hip.indexer_pool_chunk(&raw, &pooled, pos, 65, 64, 8, &norm, 0, 1e-6, 1.0);
+        assert!(refused(r.map(|_| ())), "{pos}");
+    }
+}
+
+// covers S11-R011
+#[test]
+fn a_first_cell_that_wraps_is_refused_by_the_attention_of_several_rows() {
+    let Some(hip) = hip_or_skip() else { return };
+    let b = || hip.alloc(1024 * 4).unwrap();
+    let (q, kc, vc, scores, out) = (b(), b(), b(), b(), b());
+    for (cells, rows) in [(usize::MAX, 2), (usize::MAX, 1), (usize::MAX - 2, 4)] {
+        let r = hip.attention_rows(&q, &kc, &vc, cells, 1, 1, 8, &scores, 8, &out, rows);
+        assert!(refused(r), "{cells} cells, {rows} rows");
+    }
+}
+
+// covers S11-R011
+#[test]
+fn a_first_cell_that_wraps_is_refused_by_the_scores_and_the_selection_of_several_rows() {
+    let Some(hip) = hip_or_skip() else { return };
+    let b = || hip.alloc(1024 * 4).unwrap();
+    let (qn, pooled, scores, cells) = (b(), b(), b(), b());
+    for (first, rows) in [(usize::MAX, 2), (usize::MAX, 1), (usize::MAX - 2, 4)] {
+        let at = (first, 4, rows);
+        let r = hip.indexer_scores_rows(&qn, &pooled, at, (1, 8), &scores, 8);
+        assert!(refused(r), "scores of {rows} rows from {first}");
+        let r = hip.qsa_select_rows(&scores, &cells, (first, 4, 8, rows), 8);
+        assert!(refused(r), "selection of {rows} rows from {first}");
+    }
+}

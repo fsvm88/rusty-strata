@@ -483,11 +483,11 @@ fn routed_geometry(set: &GgufSet, name: &str, n_expert: usize) -> Result<MatGeom
             kind.block_elems()
         )));
     }
-    let per_expert = rows * (cols / kind.block_elems()) * kind.block_bytes();
+    let per_expert = crate::product(&[rows, cols / kind.block_elems(), kind.block_bytes()]);
     let data = set
         .tensor_data(name)
         .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-    if data.len() != per_expert * n_expert {
+    if data.len() != crate::product(&[per_expert, n_expert]) {
         return Err(HipError::Invalid(format!(
             "{name}: {} bytes, expected {per_expert} x {n_expert}",
             data.len()

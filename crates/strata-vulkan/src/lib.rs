@@ -240,7 +240,10 @@ impl HostBuffer {
     /// # Errors
     /// [`VkError`] when the write would leave the buffer.
     pub fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), VkError> {
-        if offset + data.len() > self.buf.size as usize {
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > self.buf.size as usize)
+        {
             return Err(VkError(format!(
                 "{} bytes at {offset} into a host buffer of {}",
                 data.len(),
@@ -277,7 +280,10 @@ impl HostBuffer {
     /// # Errors
     /// [`VkError`] when the read would leave the buffer.
     pub fn read(&self, offset: usize, len: usize) -> Result<Vec<u8>, VkError> {
-        if offset + len > self.buf.size as usize {
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > self.buf.size as usize)
+        {
             return Err(VkError(format!(
                 "{len} bytes at {offset} from a host buffer of {}",
                 self.buf.size

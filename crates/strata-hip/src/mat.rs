@@ -334,7 +334,7 @@ impl Mat {
             .tensor_data(merged)
             .map_err(|e| HipError::Invalid(format!("{merged}: {e}")))?;
         check_finite_values(merged, kind, data)?;
-        if data.len() != bytes_a + bytes_b {
+        if data.len() != bytes_a.saturating_add(bytes_b) {
             return Err(HipError::Invalid(format!(
                 "{merged}: {} bytes, expected {bytes_a} + {bytes_b}",
                 data.len()
@@ -403,7 +403,7 @@ impl Mat {
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
         check_finite_values(name, kind, data)?;
         let rb = Self::row_bytes_checked(kind, cols)?;
-        if data.len() != rows * rb {
+        if data.len() != crate::product(&[rows, rb]) {
             return Err(HipError::Invalid(format!(
                 "{name}: {} bytes, expected {rows} x {rb}",
                 data.len()
@@ -649,7 +649,8 @@ impl Mat {
         // one-row tensors are stored as a plain vector in the GGUF (for example the shared-expert gate)
         let vector_ok = experts == 1 && rows == 1 && info.dims == [cols as u64];
         // a grouped tensor may be stored flat, `[cols, rows * groups]` (DeepSeek V4's `wo_a`): the same bytes
-        let flat_ok = experts > 1 && info.dims == [cols as u64, (rows * experts) as u64];
+        let flat_ok =
+            experts > 1 && info.dims == [cols as u64, crate::product(&[rows, experts]) as u64];
         // some converters pad a matrix to four dimensions with ones (`nemochonk`): the same bytes
         let padded_ok = info.dims.len() > want.len()
             && info.dims.starts_with(&want)
@@ -673,7 +674,7 @@ impl Mat {
             .tensor_data(name)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
         check_finite_values(name, kind, data)?;
-        if data.len() != per_expert * experts {
+        if data.len() != crate::product(&[per_expert, experts]) {
             return Err(HipError::Invalid(format!(
                 "{name}: {} bytes, expected {per_expert} x {experts}",
                 data.len()
@@ -746,15 +747,15 @@ impl Mat {
         name: &str,
         (nope, vd, kl, nh): (usize, usize, usize, usize),
     ) -> Result<(Self, Self), HipError> {
-        let per = nope + vd;
+        let per = nope.saturating_add(vd);
+        let rows = crate::product(&[nh, per]);
         let info = set
             .tensor_info(name)
             .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
-        if info.dims != [kl as u64, (nh * per) as u64] {
+        if info.dims != [kl as u64, rows as u64] {
             return Err(HipError::Invalid(format!(
-                "{name}: dims {:?}, expected [{kl}, {}]",
-                info.dims,
-                nh * per
+                "{name}: dims {:?}, expected [{kl}, {rows}]",
+                info.dims
             )));
         }
         let kind = info.ty;
@@ -769,7 +770,7 @@ impl Mat {
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
         check_finite_values(name, kind, data)?;
         let rb = Self::row_bytes_checked(kind, kl)?;
-        if data.len() != nh * per * rb {
+        if data.len() != crate::product(&[rows, rb]) {
             return Err(HipError::Invalid(format!("{name}: {} bytes", data.len())));
         }
         let mut vbytes = Vec::with_capacity(nh * vd * rb);
@@ -2402,8 +2403,8 @@ fn requantize_rows_q8_0(
     cols: usize,
     rows: usize,
 ) -> Result<Vec<u8>, String> {
-    let rb = cols * 2;
-    if !cols.is_multiple_of(32) || data.len() != rows * rb {
+    let rb = crate::product(&[cols, 2]);
+    if !cols.is_multiple_of(32) || data.len() != crate::product(&[rows, rb]) {
         return Err(format!(
             "{} bytes is not {rows} rows of {cols} 16-bit values in whole 32-blocks",
             data.len()

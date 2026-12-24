@@ -180,8 +180,8 @@ impl Hip {
             .checked_mul(n_out)
             .ok_or_else(|| HipError::Invalid("mmq weight size overflows".into()))?;
         if weights.bytes < w_need
-            || xq.bytes < ntok * (n_in / 128) * 144
-            || !crate::f32_fits(0, n_out * ntok, y.bytes)
+            || xq.bytes < crate::product(&[ntok, n_in / 128, 144])
+            || !crate::f32_fits(0, crate::product(&[n_out, ntok]), y.bytes)
         {
             return Err(HipError::Invalid("mmq128: a buffer is too small".into()));
         }
@@ -283,11 +283,12 @@ impl Hip {
             && Self::mmq128_enabled()
         {
             // a prompt chunk: one activation scale per 128 values, one scaling per accumulator per step
-            let need = ntok * (n_in / 128) * 144;
+            let need = crate::product(&[ntok, n_in / 128, 144]);
             Inner::ensure(&mut g.q, self, need)?;
             let q = g.q.as_ref().expect("scratch just ensured");
-            if y.bytes < n_out * ntok * 4
-                || weights.bytes < crate::mat::Mat::row_bytes_checked(kind, n_in)? * n_out
+            let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
+            if y.bytes < crate::product(&[n_out, ntok, 4])
+                || weights.bytes < crate::product(&[row, n_out])
             {
                 return Err(HipError::Invalid("mmq128: a buffer is too small".into()));
             }
