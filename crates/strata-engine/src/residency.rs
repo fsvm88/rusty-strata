@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::expert_plan::Profile;
 use crate::offload::{Experts, NoStore, StoreState};
 
 /// What a device's expert store took when it was allocated.
@@ -105,6 +106,87 @@ pub fn store_slots(
 
 /// A layer's expert: the address of its stack and its index.
 pub type Key = (usize, usize);
+
+/// Stable model blocks and their live counts, before translation to address-based residency keys.
+#[derive(Clone, Debug, Default)]
+pub struct ProfileLog {
+    stacks: HashMap<usize, usize>,
+    counts: Option<(u32, u32, Vec<u64>)>,
+}
+
+impl ProfileLog {
+    /// Maps GGUF block indices to their `up` stack addresses and optionally attaches a `STRC` live-count sidecar.
+    ///
+    /// # Errors
+    /// A block or stack address listed twice.
+    pub fn new(
+        stacks: &[(usize, usize)],
+        counts: Option<(u32, u32, Vec<u64>)>,
+    ) -> Result<Self, String> {
+        let mut by_block = HashMap::new();
+        let mut addresses = HashSet::new();
+        for &(block, stack) in stacks {
+            if by_block.insert(block, stack).is_some() {
+                return Err(format!("profile block {block} is listed twice"));
+            }
+            if !addresses.insert(stack) {
+                return Err(format!("profile stack address {stack} is listed twice"));
+            }
+        }
+        Ok(Self {
+            stacks: by_block,
+            counts,
+        })
+    }
+}
+
+/// Translates a validated `STRP` ranking into address-based keys and their optional live counts, in ranking order.
+///
+/// # Errors
+/// A sidecar whose dimensions or length disagree with the profile, an entry outside the profile, or a block with no stack.
+pub fn plan_profile(log: &ProfileLog, profile: &Profile) -> Result<Vec<(Key, u32)>, String> {
+    if let Some((n_layers, n_expert, counts)) = &log.counts
+        && (n_layers != &profile.n_layers
+            || n_expert != &profile.n_expert
+            || counts.len() as u64 != u64::from(profile.n_layers) * u64::from(profile.n_expert))
+    {
+        return Err(format!(
+            "profile counts are {} x {} with {} entries, but the ranking is {} x {}",
+            n_layers,
+            n_expert,
+            counts.len(),
+            profile.n_layers,
+            profile.n_expert
+        ));
+    }
+    profile
+        .ranked
+        .iter()
+        .map(|&(block, expert)| {
+            if u32::from(block) >= profile.n_layers || u32::from(expert) >= profile.n_expert {
+                return Err(format!(
+                    "profile entry ({block}, {expert}) is outside the model"
+                ));
+            }
+            let stack = log
+                .stacks
+                .get(&(usize::from(block)))
+                .ok_or_else(|| format!("profile block {block} has no expert stack"))?;
+            let count = log.counts.as_ref().map_or(0, |(_, n_expert, counts)| {
+                let at = u64::from(block) * u64::from(*n_expert) + u64::from(expert);
+                usize::try_from(at)
+                    .ok()
+                    .and_then(|at| counts.get(at))
+                    .copied()
+                    .unwrap_or(0)
+            });
+            Ok((
+                (*stack, usize::from(expert)),
+                u32::try_from(count).unwrap_or(u32::MAX),
+            ))
+        })
+        .collect()
+}
 
 /// How much more often than the oldest resident a newcomer must have been chosen.
 const MARGIN: u32 = 2;
@@ -283,7 +365,8 @@ impl ExpertStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARGIN, Residency, store_slots};
+    use super::{MARGIN, ProfileLog, Residency, plan_profile, store_slots};
+    use crate::expert_plan::Profile;
 
     const MIB: u64 = 1 << 20;
 
@@ -423,5 +506,73 @@ mod tests {
     fn no_slots_holds_nothing() {
         let mut r = Residency::new(0);
         assert_eq!(r.choose((1, 0)), None);
+    }
+
+    fn ranked() -> Profile {
+        Profile {
+            n_layers: 4,
+            n_expert: 2,
+            slots: 2,
+            ranked: vec![(3, 1), (1, 0), (3, 0)],
+        }
+    }
+
+    // covers S27-R027
+    #[test]
+    fn a_profile_plan_maps_stable_blocks_and_counts_in_ranking_order() {
+        let counts = vec![0, 1, 2, 3, 4, 5, 6, u64::MAX];
+        let log = ProfileLog::new(&[(1, 101), (3, 303)], Some((4, 2, counts))).unwrap();
+        assert_eq!(
+            plan_profile(&log, &ranked()).unwrap(),
+            [((303, 1), u32::MAX), ((101, 0), 2), ((303, 0), 6)]
+        );
+        let without_counts = ProfileLog::new(&[(1, 101), (3, 303)], None).unwrap();
+        assert_eq!(
+            plan_profile(&without_counts, &ranked()).unwrap(),
+            [((303, 1), 0), ((101, 0), 0), ((303, 0), 0)]
+        );
+    }
+
+    // covers S27-R027
+    #[test]
+    fn a_profile_plan_refuses_foreign_or_incomplete_inputs_by_name() {
+        let log = ProfileLog::new(&[(1, 101)], None).unwrap();
+        assert!(
+            plan_profile(&log, &ranked())
+                .unwrap_err()
+                .contains("block 3")
+        );
+        let wrong_counts =
+            ProfileLog::new(&[(1, 101), (3, 303)], Some((3, 2, vec![0; 6]))).unwrap();
+        assert!(
+            plan_profile(&wrong_counts, &ranked())
+                .unwrap_err()
+                .contains("counts")
+        );
+        let outside = Profile {
+            ranked: vec![(4, 0)],
+            ..ranked()
+        };
+        let log = ProfileLog::new(&[(1, 101), (3, 303)], None).unwrap();
+        assert!(
+            plan_profile(&log, &outside)
+                .unwrap_err()
+                .contains("outside the model")
+        );
+    }
+
+    // covers S27-R027
+    #[test]
+    fn a_profile_log_refuses_duplicate_blocks_and_addresses() {
+        assert!(
+            ProfileLog::new(&[(1, 101), (1, 102)], None)
+                .unwrap_err()
+                .contains("block 1")
+        );
+        assert!(
+            ProfileLog::new(&[(1, 101), (2, 101)], None)
+                .unwrap_err()
+                .contains("address 101")
+        );
     }
 }

@@ -349,6 +349,34 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   - *`scripts/ci.sh`* sets it, unless the caller has (also to nothing): `hip` when it finds `hipcc` and `/dev/kfd`, `vulkan` when it finds
     `glslc`, a Vulkan driver and a render node. It prints the value.
 
+## Q4 - warm expert profile and store policy (opt-in until measured)
+
+- **S27-R027 Warm profile and measured policy.** The `nemochonk` matvec-offload store may learn a stable `(block, expert)`
+  routing profile, using the existing Qwen4-compatible `STRP` version-1 ranking and `STRC` version-1 live-count sidecar.
+  Block numbers are the GGUF block indices (including non-MoE blocks in the dimensions), not mapping addresses or process-local
+  slot numbers. The profile is written from counts of actual routed uses, including prompt and decode uses, and is admitted in
+  descending count order, with deterministic block/expert tie breaking, at load or on first use until the allocated store or its
+  byte limit is full. Stable keys are translated to the store's address-based keys without changing the computed expert order or
+  any valid-output bits. A profile is only a warm start: the store still persists between requests and adapts thereafter.
+  - *Loading and validation.* `device.expert_profile` names a file that is read and checked before device allocation. Bad magic,
+    version, length, rank table, dimensions, duplicate/out-of-range entries, and dimensions foreign to the loaded model are
+    refused with the option and path in the error, never a panic or a silent fallback. A missing/unreadable file is likewise
+    named. `device.expert_profile_save` writes the ranking and its live-count sidecar atomically on unload/drop;
+    `device.expert_profile_save_every` is minutes between periodic saves, with zero disabling periodic saves and requiring the
+    save path. These three options must either take effect or be refused by name; none may be silently ignored. The existing
+    explicit-device refusal behavior and `auto` per-backend skip/CPU-fallback behavior are preserved, including validation of a
+    bad profile before a backend is tried.
+  - *Held-out acceptance.* Build a profile on one prompt set, then measure the first request after a fresh load on disjoint
+    prompts against both an empty store and today's policy, with at least three alternated pairs on each of HIP and Vulkan.
+    Record total and first-token seconds, prompt/decode throughput, admissions per token, hit/miss counters, reply hashes, and
+    other CPU/GPU load for every pair. A profile that does not beat today's policy beyond the measured noise is a negative
+    result and must not become a default. No default changes without this evidence.
+  - *Policy sweep.* Replay the existing `route-curve` built policy on the named real traces for halving periods 64/128/256 and
+    margins 0/2/6 (using environment overrides or a scratch build, not an unmeasured source-default change), then compare the two
+    best candidates with today in at least three alternated real-file pairs on both backends for prompt/decode throughput and
+    admissions. Change a constant only for a gain beyond noise on both backends; otherwise retain 64 and 2 and record the
+    negative result. Every timing pair includes a same-binary base run because HIP has fast and slow states.
+
 ## Later steps (no requirements yet)
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and
