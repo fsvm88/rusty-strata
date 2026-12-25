@@ -428,7 +428,7 @@ Real file, store 6,000 MiB, reserve 2,048 MiB, one run a backend; the card's mem
 |---|---|---|
 | With the store, before / after another process took 2,913 / 1,877 MiB | 11,891 / 14,848 MiB | 12,927 / 14,804 MiB |
 | After the drop (at the next 2 s tick) | 8,852 MiB | 8,809 MiB |
-| From the drop to the state "on" (the other process had left meanwhile) | 32 s | 32 s |
+| From the drop to the state "on" (the 30 s began at the drop, with the other process still there) | 32 s | 32 s |
 | After the next reply | 12,680 MiB, 1,596 experts | 12,930 MiB, 1,878 experts |
 
 The reply was the same with the store, without it and with it again, and no device call failed. The guard costs nothing measurable:
