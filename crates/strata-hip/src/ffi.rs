@@ -692,6 +692,8 @@ unsafe extern "C" {
         n_out: c_int,
         groups: *const i32,
         n_groups: c_int,
+        acts: c_int,
+        x_stride: c_int,
         stream: HipStream,
     ) -> c_int;
     pub(crate) fn strata_hip_matvec_q8_0_rows(
@@ -2013,7 +2015,13 @@ mod tests {
             return;
         }
         // three blocks a row, five rows: 255 bytes an expert
-        let call = |null: Option<usize>, per_expert: usize, n_in: c_int, n_out: c_int, n: c_int| {
+        type Form = (c_int, c_int);
+        let form = |(acts, x_stride): Form,
+                    null: Option<usize>,
+                    per_expert: usize,
+                    n_in: c_int,
+                    n_out: c_int,
+                    n: c_int| {
             let at = |i: usize| {
                 if null == Some(i) {
                     std::ptr::null_mut()
@@ -2033,10 +2041,23 @@ mod tests {
                     n_out,
                     at(4) as *const i32,
                     n,
+                    acts,
+                    x_stride,
                     std::ptr::null_mut(),
                 )
             }
         };
+        for acts in [0, 2, 3, 5, -1, c_int::MIN] {
+            let r = form((acts, 96), None, 255, 96, 5, 1);
+            assert_eq!(r, code::RANGE, "groups of {acts}");
+        }
+        // one activation for all of them is for groups of one alone
+        for (acts, x_stride) in [(4, 0), (4, 95), (1, 95), (1, 192), (1, -96)] {
+            let r = form((acts, x_stride), None, 255, 96, 5, 1);
+            assert_eq!(r, code::STRIDE, "groups of {acts}, stride {x_stride}");
+        }
+        let call =
+            |null, per_expert, n_in, n_out, n| form((4, n_in), null, per_expert, n_in, n_out, n);
         for i in 0..5 {
             assert_eq!(call(Some(i), 255, 96, 5, 1), code::NULL, "pointer {i}");
         }

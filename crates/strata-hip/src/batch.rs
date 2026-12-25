@@ -105,8 +105,8 @@ impl RowSel {
     }
 }
 
-/// Activations of one expert that a grouped launch takes from one read of it (`kGroupActs` in `kernels.hip`).
-const GROUP_ACTS: usize = 4;
+/// Activations of one expert that a grouped launch takes at most from one read of it (`kGroupActs` in `kernels.hip`).
+pub(crate) const GROUP_ACTS: usize = 4;
 /// Bytes of a group in the table: its expert, its first row and their number, `i32` each.
 pub(crate) const GROUP_BYTES: usize = 12;
 
@@ -116,6 +116,8 @@ pub(crate) struct ExpertGroups<'a> {
     table: &'a Buffer,
     groups: usize,
     rows: usize,
+    /// The most rows a group has: 1 or [`GROUP_ACTS`]. The kernel has a form for each.
+    acts: usize,
     /// One more than the largest expert in the table.
     experts: usize,
 }
@@ -415,15 +417,20 @@ impl Hip {
     }
 
     /// Groups the rows of a launch by the expert they read, `experts[r]` for row `r`: neighbours that read the same one go
-    /// together, up to four, so the rows should come sorted. The table is uploaded into `table`, 12 bytes a row at most.
+    /// together, up to `acts` ([`GROUP_ACTS`], or 1 for a group a row), so the rows should come sorted. The table is uploaded into
+    /// `table`, 12 bytes a row at most.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for no rows or a short `table`; [`HipError::Hip`] on a failed upload.
+    /// [`HipError::Invalid`] for no rows, another `acts` or a short `table`; [`HipError::Hip`] on a failed upload.
     pub(crate) fn expert_groups<'a>(
         &self,
         experts: &[usize],
+        acts: usize,
         table: &'a Buffer,
     ) -> Result<ExpertGroups<'a>, HipError> {
+        if acts != 1 && acts != GROUP_ACTS {
+            return Err(HipError::Invalid(format!("groups of {acts} rows")));
+        }
         let wide = |v: usize| i32::try_from(v).map_err(|e| HipError::Invalid(e.to_string()));
         let Some(&last) = experts.iter().max() else {
             return Err(HipError::Invalid("no rows to group".into()));
@@ -431,7 +438,7 @@ impl Hip {
         let mut bytes = Vec::with_capacity(experts.len() * GROUP_BYTES);
         let mut at = 0;
         for run in experts.chunk_by(|a, b| a == b) {
-            for part in run.chunks(GROUP_ACTS) {
+            for part in run.chunks(acts) {
                 for v in [part[0], at, part.len()] {
                     bytes.extend(wide(v)?.to_le_bytes());
                 }
@@ -443,16 +450,18 @@ impl Hip {
             table,
             groups: bytes.len() / GROUP_BYTES,
             rows: experts.len(),
+            acts,
             experts: last + 1,
         })
     }
 
     /// [`Self::matvec_rows`] on `MXFP4` experts `per_expert` bytes apart, reading an expert once for all the rows of a group
-    /// (S27-R018): `y[r] = W(expert of row r) * x[r]` for the rows of `groups`, with the same bits.
+    /// (S27-R018): `y[r] = W(expert of row r) * x[r]` for the rows of `groups`, with the same bits. The activations are `x_stride`
+    /// = `n_in` values apart, or 0 when every row reads the one there is, which takes groups of one row.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a width that is not whole blocks or a buffer that is too short; [`HipError::Hip`] on a launch
-    /// failure.
+    /// [`HipError::Invalid`] for a width that is not whole blocks, another stride or a buffer that is too short; [`HipError::Hip`]
+    /// on a launch failure.
     pub(crate) fn matvec_mxfp4_groups(
         &self,
         (w, per_expert): (&Buffer, usize),
@@ -460,11 +469,14 @@ impl Hip {
         y: &Buffer,
         (n_in, n_out): (usize, usize),
         groups: &ExpertGroups<'_>,
+        x_stride: usize,
     ) -> Result<(), HipError> {
         let expert =
             weight_row_bytes(GgmlType::Mxfp4, n_in).map(|row| crate::product(&[row, n_out]));
-        let values = crate::product(&[groups.rows, n_in]);
-        if expert.is_none_or(|bytes| bytes > per_expert)
+        let one = x_stride == 0 && groups.acts == 1;
+        let values = crate::product(&[if one { 1 } else { groups.rows }, n_in]);
+        if !(one || x_stride == n_in)
+            || expert.is_none_or(|bytes| bytes > per_expert)
             || crate::product(&[groups.experts, per_expert]) > w.bytes
             || values > xq.bytes
             || !crate::cells_fit(0, values / 32, 2, xd.bytes)
@@ -475,8 +487,9 @@ impl Hip {
                 groups.rows
             )));
         }
-        // SAFETY: the buffers hold what was checked above. `expert_groups` wrote the table with experts below `groups.experts` and
-        // rows below `groups.rows`, and its only caller, the launch of the expert store, uploads nothing else to it before the products.
+        // SAFETY: the buffers hold what was checked above. `expert_groups` wrote the table with experts below `groups.experts`,
+        // rows below `groups.rows` and at most `groups.acts` rows a group, and its only caller, the launch of the expert store,
+        // uploads nothing else to it before the products.
         check("matvec_mxfp4_group", unsafe {
             ffi::strata_hip_matvec_mxfp4_group(
                 w.ptr.cast(),
@@ -488,6 +501,8 @@ impl Hip {
                 n_out as i32,
                 groups.table.ptr.cast(),
                 groups.groups as i32,
+                groups.acts as i32,
+                x_stride as i32,
                 self.stream,
             )
         })

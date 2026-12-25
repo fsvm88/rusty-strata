@@ -1,6 +1,6 @@
-//! The expert store on the launches of a prompt chunk, against the scalar CPU kernel (S27-R016, S27-R018, S27-R019): a kernel
-//! that computes several tokens of one expert together has a rest for most numbers of them, and has to put every value back at
-//! the place of its item.
+//! The expert store on the launches of a prompt chunk and of a token alone, against the scalar CPU kernel (S27-R016, S27-R018,
+//! S27-R019): a kernel that computes several tokens of one expert together has a rest for most numbers of them, and has to put
+//! every value back at the place of its item; the experts of a token alone all read one activation.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -61,10 +61,16 @@ fn spread(first: usize, counts: impl Iterator<Item = usize>) -> Items {
     items
 }
 
+/// Starts the name of a launch whose job has the activation of token 0 and no other, as in decode: every expert reads that one.
+const ALONE: &str = "a token alone";
+
 /// The launches, in turn on one store: later ones find what earlier ones left in the slots and buffers.
 fn launches() -> Vec<(&'static str, Items)> {
     let token = |k: usize| (0..k).map(|e| ((e * 9 + 4) % N, 0)).collect::<Items>();
     vec![
+        ("a token alone, 10 experts", token(10)),
+        ("a token alone, one expert", token(1)),
+        ("a token alone, 16 experts", token(16)),
         ("groups of 1 to 16", spread(0, 1..=16)),
         ("groups of 17 to 28", spread(20, 17..=28)),
         ("groups of 29 to 32", spread(2, 29..=32)),
@@ -77,6 +83,7 @@ fn launches() -> Vec<(&'static str, Items)> {
             spread(3, [32; 16].into_iter()),
         ),
         ("groups of 1 to 16 again", spread(0, 1..=16)),
+        ("a token alone after a chunk, 7 experts", token(7)),
     ]
 }
 
@@ -133,12 +140,17 @@ pub fn check(make: &dyn Fn(u64) -> Subject) {
                     cols,
                     n: N,
                 };
+                let tokens = if what.starts_with(ALONE) {
+                    1
+                } else {
+                    BATCH_MAX
+                };
                 let job = Experts {
                     up: mk(&ups, hidden, latent),
                     down: mk(&downs, latent, hidden),
                     ids: &ids,
                     token: &token,
-                    x: &x,
+                    x: &x[..tokens * latent],
                     inv: 1.0 / RELU_CLAMP,
                     clamp: RELU_CLAMP,
                 };

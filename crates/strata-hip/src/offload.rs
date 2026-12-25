@@ -26,7 +26,7 @@ use strata_engine::residency::{
 };
 use strata_gguf::{GgmlType, GgufSet};
 
-use crate::batch::{GROUP_BYTES, RowSel, RowsAct};
+use crate::batch::{GROUP_ACTS, GROUP_BYTES, RowSel, RowsAct};
 use crate::mat::{Mat, exact_kind, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer};
@@ -224,19 +224,22 @@ impl Slots {
     }
 
     /// Launches `up`, the activation and `down` for `rows`, each the slot of an expert and the item of `job` it is for. With
-    /// `grouped`, for `MXFP4` stacks only, neighbours in one slot read the expert once.
+    /// `mxfp4`, both stacks being of that kind, neighbours in one slot read the expert once.
     fn launch(
         &self,
         hip: &Hip,
         job: &Experts<'_>,
         rows: &[(usize, usize)],
-        grouped: bool,
+        mxfp4: bool,
     ) -> Result<(), HipError> {
         let k = rows.len();
         let (up, down) = (job.up, job.down);
-        let groups = if grouped {
+        // one token: every row reads the same input (strides 0); several: each row its own token's
+        let shared = job.x.len() == up.cols;
+        let groups = if mxfp4 {
             let slots: Vec<usize> = rows.iter().map(|&(slot, _)| slot).collect();
-            Some(hip.expert_groups(&slots, &self.ids)?)
+            let acts = if shared { 1 } else { GROUP_ACTS };
+            Some(hip.expert_groups(&slots, acts, &self.ids)?)
         } else {
             let bytes: Vec<u8> = rows
                 .iter()
@@ -245,8 +248,6 @@ impl Slots {
             hip.upload(&self.ids, &bytes)?;
             None
         };
-        // one token: every row reads the same input (strides 0); several: each row its own token's
-        let shared = job.x.len() == up.cols;
         let (x_stride, xd_stride) = if shared {
             (0, 0)
         } else {
@@ -271,7 +272,7 @@ impl Slots {
         } else if let Some(groups) = &groups {
             hip.quantize_q8_0(&self.x, &self.q8d, &self.q8s, values)?;
             let (w, act) = ((&self.up, self.per_up), (&self.q8d, &self.q8s));
-            hip.matvec_mxfp4_groups(w, act, &self.h, (up.cols, up.rows), groups)?;
+            hip.matvec_mxfp4_groups(w, act, &self.h, (up.cols, up.rows), groups, x_stride)?;
         } else {
             hip.quantize_q8_0(&self.x, &self.q8d, &self.q8s, values)?;
             let sel = RowSel::rows(k, x_stride, xd_stride, up.rows).with_experts(
@@ -300,7 +301,8 @@ impl Slots {
         } else if let Some(groups) = &groups {
             hip.quantize_q8_0(&self.h, &self.q8d, &self.q8s, k * up.rows)?;
             let (w, act) = ((&self.down, self.per_down), (&self.q8d, &self.q8s));
-            hip.matvec_mxfp4_groups(w, act, &self.y, (down.cols, down.rows), groups)
+            // a row's hidden values are its own, for one token too
+            hip.matvec_mxfp4_groups(w, act, &self.y, (down.cols, down.rows), groups, down.cols)
         } else {
             hip.quantize_q8_0(&self.h, &self.q8d, &self.q8s, k * up.rows)?;
             let sel = RowSel::rows(k, down.cols, down.cols / 32, down.rows).with_experts(
@@ -903,9 +905,8 @@ impl HipOffload {
         let items = (0..held.len()).filter(|&i| held[i]);
         let mut rows: Vec<(usize, usize)> = ids.into_iter().zip(items).collect();
         let mxfp4 = (up.ty, down.ty) == (GgmlType::Mxfp4, GgmlType::Mxfp4);
-        // the tokens of a chunk share experts; a token alone has none twice and keeps its launch
-        let grouped = mxfp4 && job.x.len() > up.cols;
-        if grouped {
+        // the tokens of a chunk share experts: neighbours in one slot are read together
+        if mxfp4 && job.x.len() > up.cols {
             rows.sort_unstable();
         }
         let n = rows.len() * down.rows;
@@ -913,7 +914,7 @@ impl HipOffload {
             Ok(())
         } else {
             // the read-back is queued now: what the other threads queue on the stream meanwhile is not waited for
-            s.launch(&self.hip, job, &rows, grouped)
+            s.launch(&self.hip, job, &rows, mxfp4)
                 .and_then(|()| self.hip.queue_download_pinned(&s.y, n, &s.pinned, &s.done))
         };
         rest(&held);

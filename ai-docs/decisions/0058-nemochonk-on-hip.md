@@ -614,7 +614,8 @@ lost nothing in its own pairs, which HIP ran in the slow state (below):
 - **q, Vulkan (S27-R021):** the inputs are quantised with AVX2 straight into the mapped buffer. One CPU thread did it before, through
   vectors, at 3.56 ns a value against 0.30.
 - **r, both (S27-R016):** the choice of a chunk's experts is shared out over the CPU pool, one task a token. It is
-  the CPU engine's code, so `--device cpu` takes its prompts that way too; its speed there was not timed.
+  the CPU engine's code, so `--device cpu` takes its prompts that way too: 20.7, 20.7, 20.8 -> 21.0, 21.0, 21.0 tok/s on a prompt of about 620
+  tokens (three pairs, 2026-12-25, later), decode unchanged.
 - **k, HIP (S27-R018):** the `MXFP4` expert kernel for several tokens reads words instead of bytes, and an expert once for up to four tokens
   (151 VGPRs, no spills, no scratch).
 
@@ -647,14 +648,15 @@ set of pairs, by the tester of this change, again with HIP's base slow (mean and
 | Vulkan, short context, three pairs | - | +4.1 ± 2.5% |
 
 So no loss in decode was found; the -1.3% of the two HIP pairs at 7,024 tokens in the first table did not come back. In HIP's fast state
-the built set was not measured, neither prompt nor decode. The prototype was, on the prompt of 2,624 tokens: base 110.3, 110.7, 110.3, with
-r, k and one change that is not built (a, below) 126.9, 129.3, 128.0 (+16%), decode 28.5, 28.9, 28.4 / 28.8, 29.7, 28.5; k alone 108.1,
-117.0, 118.8, decode 28.0, 27.9, 28.4.
+the built set was measured later the same day (as `aa5e415c`, which has the Q4 changes too; no profile set), three pairs: prompt of 2,624
+tokens +15.0 ± 0.4% (114.5 -> 131.7 tok/s), decode after it +1.5 ± 0.8%, short decode -0.2 ± 0.6%. The prototype, before that, on the same
+prompt: base 110.3, 110.7, 110.3, with r, k and one change that is not built (a, below) 126.9, 129.3, 128.0 (+16%), decode 28.5, 28.9,
+28.4 / 28.8, 29.7, 28.5; k alone 108.1, 117.0, 118.8, decode 28.0, 27.9, 28.4.
 
 **HIP's slow state** is not the video player's doing, or not only: on an idle card without one the base gave 87-90 tok/s, went to 110-115
 between two server starts and was back at 90 later the same day. In the slow state the wait for the store is 2.07 ms a token against 0.56,
-and most of the loss is there: the old expert kernel. With the new one the prototype loses about 5% in it instead of 18%. Decode still uses
-the old kernel. The cause is not known.
+and most of the loss is there: the old expert kernel. With the new one the prototype loses about 5% in it instead of 18%. Decode still used
+the old kernel then; it has a form of the new one since ("The expert kernel for a token alone" below). The cause is not known.
 
 Not built, all measured in the prototype on the 2,624-token prompt:
 
@@ -854,7 +856,110 @@ The two best alternatives by built hit rate were 64/0 and 128/0. They were compa
 
 **Final gates (code at `aa5e415c`, with only documentation changes after them):** `scripts/ci.sh` exit 0 in 395 s, 2,366 default and 920 device-feature tests passed, spec coverage 767/789 and S27 26/27. `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` also passed: short / 2,624 / 7,024-token replies were equal on CPU, HIP and Vulkan (`651008b22b23`, `bdfbeb6fc90b`, `e92f6bccf1aa`), and slot save, restore, saved-again and rewind state were identical on both devices. The first CI attempt stopped on the test-only `err_expect` lint; the result-handling-only fix is `aa5e415c`, and the complete gate was rerun afterwards.
 
+**Later the same day the count of a preloaded expert was capped** ("What the profile's counts did" below). Every profile timing above is from before that.
+
 Local raw evidence (not committed): `~/src/scratch-strata-oracle/nc-dev/profile-heldout-2434fdbe/training-result.json`, `eval-{hip,vulkan}-{short,long}-main/` (identity, pair and per-arm records), `policy-sweep/summary.json` and `policy-eval-{hip,vulkan}-{short,long}/`. The scratch source and binary are under `/tmp/`; no scratch override is in the main source.
+
+## The expert kernel for a token alone, and the profile's counts (2026-12-25)
+
+Real file, store 6,000 MiB, context 8,192, `--device hip` unless said, no game; base is the code of `aa5e415c`. Before each run the CPU was
+at least 97.6% idle and the card at most 12% busy, or 16% with the video decoder. "Decoder" is a player decoding a 1080p60 video on the
+card, without a window. HIP's state is told by a marker, the prompt speed of an older build: 106-115 tok/s without the decoder (fast),
+87-88 with it (slow), but 81 at the end of the series of the first row below, in which the user also started a browser. The slow state
+came without a decoder too (second row, and see "HIP's slow state" above), told there by the time of a launch: 263 us before and after
+for 7 experts with the old kernel, against 143-147 when fast.
+
+**Built: a form of `k_matvec_mxfp4_group` for a token alone (HIP, S27-R018).** Decode still read the experts byte by byte. One launch
+(`up`, activation, `down` and read-back of the experts of one token, cold weights), fast state, median us, by threads a row / blocks ahead:
+
+| | Before | 1/4 | `up` 8/1, `down` 1/4 | `up` 8/1, `down` 32/4 |
+|---|---|---|---|---|
+| 7 experts | 143 | **125: built** | 119 | 118 |
+| 10 experts | 175 | **155: built** | 135 | 137 |
+
+The shape that is best for a chunk, 1/8, is no faster than the old kernel here (149 against 145 for 7 experts; that series was noted, its
+raw output not kept). The forms with several threads a row are faster still for the launch alone but need shared memory and a barrier, and
+were not better end to end. As integrated, in the slow state, 7 / 10 / 16 experts took 263 -> 205, 323 -> 233 and 455 -> 302 us (median
+of three runs), with the same bits.
+
+| Decode, new against base | Short context | First reply after 2,624 tokens |
+|---|---|---|
+| Built shape, prototype, slow (decoder), four pairs | **+5.6 ± 0.7%** (31.0 -> 32.8 tok/s) | not measured |
+| As integrated, slow (no decoder), two pairs | +5.2%, +5.6% (31.4, 31.7 -> 33.1, 33.5) | +3.8%, 0.0% (26.0, 26.6 -> 27.0, 26.6) |
+| **As integrated, slow (decoder), three pairs** | **+6.0 ± 0.4%** (31.1 -> 33.0) | +1.0 ± 1.3% (26.3 -> 26.5); prompt +1.2 ± 1.4% |
+| **As integrated, fast, three pairs** | +1.4 ± 1.4% (36.7 -> 37.2) | -0.3 ± 1.3% (28.35 -> 28.26); prompt -0.5 ± 0.6% |
+| Another shape (8/1, 32/4), slow (decoder), four pairs | +4.2 ± 1.6% | -0.1 ± 0.9% |
+| Another shape (8/1, 32/4), fast, four pairs | +0.3 ± 0.4% (37.1 -> 37.2) | +0.6 ± 1.1% |
+
+So the gain is one of the slow state and of short context. In the fast state no loss was found, but three pairs do not exclude one of 1% at
+depth. The wait for the store is 0.8% of a decode token at depth in the
+fast state and 1.9-3.3% in the slow one; the gain can be larger because the dense products share the stream. Prompts keep eight blocks
+ahead.
+
+The kernel relies on two things that AMD's RDNA4 ISA document states: `V_DOT4_I32_IU8` takes each input as signed where its `NEG` bit is
+set, and loads of any alignment work when `SH_MEM_CONFIG.alignment_mode` is unaligned (section 9.5). In the DWORD mode the two low address
+bits are dropped, which would give wrong bits on the 17-byte blocks; the tests against the scalar kernel would show it.
+
+**What the profile's counts did (S27-R027).** The Q4 measurements had more misses with a profile than with an empty store. Two causes were
+suspected, and both were tested offline with a copy of `Residency` at 1,878 slots: each of the 33 conversations of `nc-route/run1` as
+the first text after a load, against the Q4 profile, which was trained on two prompts of another kind. Hits in % / admissions a token:
+
+| | Tokens 0-64 | 0-256 | 0-1,000 |
+|---|---|---|---|
+| Empty store | 55.0 / 35.6 | 60.3 / 13.8 | 62.5 / 8.5 |
+| Profile, counts as in the file: before | 32.3 / 0.0 | 38.1 / 1.4 | 50.7 / 3.2 |
+| The same, least popular uploaded first | 32.3 / 0.0 | 38.0 / 1.4 | 50.7 / 3.2 |
+| Counts capped at 16 | 35.1 / 0.9 | 48.8 / 4.2 | 57.3 / 4.4 |
+| At 4 | 43.6 / 5.7 | 56.3 / 6.4 | 60.7 / 5.3 |
+| **At 1: built** | 50.2 / 12.5 | 59.3 / 8.0 | 62.1 / 6.0 |
+| At 0 | 53.3 / 16.8 | 60.2 / 8.9 | 62.4 / 6.4 |
+
+- *The counts: real.* The residents' median count was 88, and a newcomer needs the oldest resident's count and more than two, while counts
+  halve only every 64 tokens. `Residency::preload` now takes a count as one choice at most, on both backends. One and zero are nearly
+  the same here; one admits less.
+- *The order of the uploads: refuted.* Uploading the most popular last changes nothing (0.1 at most), so it stays.
+
+On the real file, first request after a load, HIP in its fast state, three rounds, each with every arm on a fresh server; the profile is
+Q4's. First the old build against the new one, both with the profile (time to 256 tokens):
+
+| Text | Old build | New build | Saved | Misses / admissions |
+|---|---|---|---|---|
+| Code | 9.73, 9.69, 9.64 s | 9.07, 8.85, 8.95 s | 6.8, 8.8, 7.2% | 53,036 / 696 -> 31,292 / 2,429 |
+| Prose | 9.79, 9.44, 9.37 s | 8.75, 8.83, 8.85 s | 10.5, 6.5, 5.5% | 48,878 / 633 -> 27,796 / 2,220 |
+| The training's kind | 7.92, 8.07, 8.01 s | 8.06, 8.09, 8.04 s | -1.8, -0.2, -0.4% | 28,097 / 228 -> 20,989 / 1,699 |
+
+The new build has the kernel above as well, which measured +1.4 ± 1.4% of short decode in this state: the cap's own part may be that much
+less in every row, on the training's kind too. The cap is kept: about 6% gained on other texts
+against 1-2% that it may cost on the training's kind.
+
+Then the profile against an empty store, both with the new build, saved in % (rounds 1, 2, 3):
+
+| | First 256 tokens | With the load | 1,000 tokens | With the load |
+|---|---|---|---|---|
+| HIP, code | 17.3, 5.4, 6.9 | 7.8, -3.8, -2.3 | 9.4, -1.3, 4.5 | 6.4, -4.1, 1.7 |
+| HIP, prose | 17.1, 0.0, 13.5 | 7.2, -9.2, 3.7 | 8.4, -2.2, 5.3 | 5.2, -5.2, 2.2 |
+| HIP, the training's kind | 13.4, 10.2, 8.2 | 3.2, 0.0, -2.2 | not run | |
+| Vulkan, code | 5.4, 2.5, 2.0 | -0.3, -5.6, -5.1 | 2.6, 0.1, -1.1 | 0.9, -2.4, -3.3 |
+
+For code and prose the empty store ran first in rounds 1 and 3. The gain is smallest or near it in round 2, where the profile ran first, so
+the first server of a pair may be the slower one and the means would flatter the profile. Its upload adds 0.9-1.0 s to a load of about
+0.95 s on HIP and 0.5-0.9 s to 2.3-2.9 s on Vulkan. **So the profile shortens a first request, but with the load counted it gains about
+nothing on HIP and loses on Vulkan: it stays opt-in.** Not measured: prose on Vulkan, the slow state, 1,000 tokens with the old build.
+
+**Not built: skipping `tanh` for negative inputs in `relu_sq_clamped`.** `x > 0` as the test gives the same bits for all 2^32 inputs, but
+the branch costs 5.5 ns a value against 4.4 with half of the inputs negative, and gains only from about 70% on (3.8; 1.4 at 90%). The share
+of negative inputs on the real file was not measured. By arithmetic, if the activation were free: at most 1.9% of a decode token on the
+devices, about 2% of a prompt token, 1.5% of a token with `--device cpu`. All are under the 3% set beforehand.
+
+Local raw evidence (not committed): `~/src/scratch-strata-oracle/nc-dev/trio/p4-tester/` (`numbers.txt`, `prototype.diff`, `sim/`) and
+`trio/p4-developer/`.
+
+**HIP against Vulkan today** (HIP in its fast state, three pairs, tok/s): prompt of 2,624 tokens 128.7, 132.0, 127.6 / 129.9, 126.5, 127.7
+(+1.1 ± 1.6% for HIP), short decode 36.5, 36.7, 36.0 / 35.1, 34.7, 35.0 (+4.2 ± 0.8%), decode after the prompt 28.8, 28.0, 28.6 / 27.0,
+25.7, 27.2 (+6.9 ± 1.1%), load 0.9-1.0 / 2.3-2.9 s. In the slow state (video decoder, three pairs) HIP
+against Vulkan: prompt -0.2 ± 0.8%, short decode -3.0 ± 0.4% (33.0 / 34.0), decode after the prompt +2.9 ± 0.9% (26.5 / 25.8). Runs without
+a store, the default, were not compared. What that means for `auto`
+is in S27-R011.
 
 ## Alternatives considered
 

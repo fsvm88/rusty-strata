@@ -193,7 +193,7 @@ pub fn plan_profile(log: &ProfileLog, profile: &Profile) -> Result<Vec<(Key, u32
 pub struct ProfileUpload<'a> {
     /// Address-based residency key.
     pub key: Key,
-    /// Live count used by the replacement policy after the warm start.
+    /// Live count of the profile, for [`Residency::preload`].
     pub count: u32,
     /// The expert's `up` matrix.
     pub up: Stack<'a>,
@@ -337,6 +337,9 @@ pub fn profile_uploads<'a>(
 const MARGIN: u32 = 2;
 /// The counts are halved every this many tokens, so the store follows the text.
 const AGE_TOKENS: u64 = 64;
+/// The most a preloaded expert counts for. The counts of a long training would keep the experts of another kind of text out until
+/// the halving has worn them down (S27-R027).
+const PRELOAD_COUNT: u32 = 1;
 
 /// The replacement policy.
 pub struct Residency {
@@ -434,9 +437,11 @@ impl Residency {
     }
 
     /// Warms one key without routing it. An existing key keeps its slot and recency; a new key takes the next free slot.
-    /// A full store returns `None` without evicting anything. The supplied count raises, but never lowers, the learned count.
+    /// A full store returns `None` without evicting anything. The supplied count, taken as one choice at most, raises,
+    /// but never lowers, the learned count.
     #[must_use]
     pub fn preload(&mut self, key: Key, count: u32) -> Option<(usize, bool)> {
+        let count = count.min(PRELOAD_COUNT);
         self.chosen
             .entry(key)
             .and_modify(|c| *c = (*c).max(count))
@@ -723,6 +728,57 @@ mod tests {
             admitted.fresh.is_empty(),
             "preloaded bytes are not uploaded again"
         );
+    }
+
+    /// Tokens of a new text after which an expert it chooses in every token has a slot of a full profile: as many as against
+    /// residents that the text itself has chosen once.
+    const TOKENS_TO_GET_IN: usize = MARGIN as usize + 2;
+
+    /// A store of `slots` filled from a profile, the most popular first, with the counts of a long training.
+    fn trained(slots: usize) -> Residency {
+        let mut r = Residency::new(slots);
+        for e in 0..slots {
+            let count = 640 - (e * 590 / slots) as u32;
+            assert_eq!(r.preload((1, e), count), Some((e, true)));
+        }
+        r
+    }
+
+    // covers S27-R027
+    #[test]
+    fn a_new_texts_experts_get_in_within_a_few_tokens_of_a_profile() {
+        let mut r = trained(64);
+        for token in 1..=TOKENS_TO_GET_IN {
+            r.tick(1, 1);
+            r.begin();
+            let held = (100..110).filter(|&e| r.choose((1, e)).is_some()).count();
+            assert!(token > 1 || held == 0, "{held} let in at the first token");
+            assert!(
+                token < TOKENS_TO_GET_IN || held == 10,
+                "token {token}: {held} of 10 are held"
+            );
+        }
+        assert_eq!(r.len(), 64);
+    }
+
+    // covers S27-R027
+    #[test]
+    fn a_profile_keeps_what_the_text_uses_and_gives_up_the_rest() {
+        let mut r = trained(64);
+        // the least and the most popular of the profile beside five it did not have
+        let text: Vec<usize> = [0, 1, 31, 62, 63].into_iter().chain(100..105).collect();
+        for token in 1..=40 {
+            r.tick(1, 1);
+            r.begin();
+            for &e in &text {
+                let at = r.choose((1, e));
+                if e < 64 {
+                    assert_eq!(at, Some((e, false)), "token {token}: {e} was given up");
+                } else if token > TOKENS_TO_GET_IN {
+                    assert!(matches!(at, Some((_, false))), "token {token}: {e}: {at:?}");
+                }
+            }
+        }
     }
 
     // covers S27-R027

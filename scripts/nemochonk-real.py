@@ -115,10 +115,25 @@ class Server:
             except OSError:
                 pass
             time.sleep(1)
-        self.__exit__()
+        self.stop()
         raise SystemExit(f"not loaded: {self.log.name}")
 
-    def __exit__(self, *_):
+    def device_did_the_work(self):
+        """A failed device call is made good by the CPU with the same reply, so the replies alone do not show it."""
+        with urllib.request.urlopen(URL + "/metrics?format=prometheus", timeout=10) as answer:
+            lines = [l.split() for l in answer.read().decode().splitlines() if l.startswith("strata:offload_")]
+        count = {l[0].split("{")[0]: float(l[-1]) for l in lines}
+        same("failed device calls", count.get("strata:offload_failed_calls_total"), 0.0)
+        same("the device made products", count.get("strata:offload_products_total", 0.0) > 0, True)
+
+    def __exit__(self, kind=None, *_):
+        try:
+            if kind is None and DEVICE != "cpu" and self.child.poll() is None:
+                self.device_did_the_work()
+        finally:
+            self.stop()
+
+    def stop(self):
         self.child.terminate()
         self.child.wait()
         self.log.close()

@@ -90,11 +90,14 @@ Bonsai-only scope, on the same request.
     `strata:offload_*` (S23-R017), read at the scrape, from zero again after a reload.
 - **S27-R011 `auto`** (user, 2026-12-24) puts `nemochonk` on the first backend that loads it, else on the CPU. An explicit
   `--device hip|vulkan` keeps refusing (R009).
-  - *Order.* Vulkan, then HIP. With 6,000 MiB of experts on the card Vulkan was faster on the real file for prompts (94-100 against 82-84
-    tok/s) and in short-context decode (32.7-34.3 against 31.4-32.3), and 0.5-1 tok/s slower in decode at depth
-    (`research/nemochonk-freshbench-2026-12-24.md`). Without a store, the default, no difference was seen in short-context decode (23.3-24.1
-    tok/s on both, two alternated pairs, the GPU 15-22% busy with other programs: not a ranking); prompts were not compared that way. The
-    other models keep the order of S19-R117. wgpu has no path for this model and is not tried.
+  - *Order.* Vulkan, then HIP. The reason was that with 6,000 MiB of experts on the card Vulkan was faster on the real file for prompts
+    (94-100 against 82-84 tok/s) and in short-context decode (32.7-34.3 against 31.4-32.3), and only 0.5-1 tok/s slower in decode at
+    depth (`research/nemochonk-freshbench-2026-12-24.md`). **That no longer holds when HIP is in its fast state** (2026-12-25, three
+    pairs, Vulkan first in each figure): prompts 128.0 against 129.4 tok/s, short decode 34.9 against 36.4, decode after 2,624 tokens 26.7
+    against 28.5, load 2.3-2.9 s against 0.9-1.0. In HIP's slow state (a video decoding on the card) short decode is 34.0 against 33.0, prompts are equal, and decode after 2,624 tokens is 25.8 against 26.5. The order stays until the user or
+    the director decides (ADR 0058, "HIP against Vulkan today"). Without a store, the default, no difference was seen in short-context
+    decode (23.3-24.1 tok/s on both, two alternated pairs, the GPU 15-22% busy with other programs: not a ranking); prompts were not
+    compared that way. The other models keep the order of S19-R117. wgpu has no path for this model and is not tried.
   - *When.* At each load of the model, from the first backend on, after one run of `lifecycle.before_load`. A model that is unloaded
     and loaded again can so end on another backend.
   - *Ruled out before the load.* A backend that is not in the build, and an option that the offload does not have
@@ -151,6 +154,9 @@ Bonsai-only scope, on the same request.
   else may use it beside them (one lock in the test file, and the filter in `.config/nextest.toml` for the other binaries). The real
   file was served through a drop and a return once on each backend (ADR 0058). Untested: a driver without a free-memory figure, other
   than by the decision's own test.
+- The CPU makes a failed device call good with the same bits, so a reply hash does not show that the device worked. Since 2026-12-25
+  `scripts/real-files.sh nemochonk hip|vulkan` also fails when `offload_failed_calls_total` is not 0 or `offload_products_total` is 0 at the
+  end of a server; the runs before that date compared replies and slot files only.
 - **A green run is proof that a device ran only under `STRATA_REQUIRE_DEVICE`** (S27-R026), and only for the tests listed there. The other
   device tests of the repo still print `SKIP` and pass; `STRATA_TEST_HIP=0` and `STRATA_TEST_GPU=0` force some of them to skip and do
   nothing here.
@@ -224,10 +230,11 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   through `Hip::upload_at`; a stage filled by the CPU pool, as on Vulkan, was measured and not kept (ADR 0058).
   A launch for several tokens (a prompt's chunk, a verify window of prompt lookup) reads an `MXFP4` expert once for up to four of its
   tokens: its pairs are sorted by slot, and `k_matvec_mxfp4_group` takes the row of an expert as words, eight blocks ahead, with an
-  accumulator for each token. A token alone (decode), and stacks of another kind, keep the kernel that reads the expert for every
-  pair. The bits are the scalar CPU kernel's for experts of 1 to 32 tokens and rows of 1, 3, 8, 24, 27 and 128 blocks
-  (`strata-testkit/src/expert_chunks.rs`). Vulkan reads an expert again for each of its tokens: the same grouping gave under 3% there
-  (ADR 0058).
+  accumulator for each token. A token alone (decode) takes a second form of the same kernel, with one accumulator and four blocks ahead:
+  all its experts read the one activation in `up`, each its own hidden values in `down`, and each pair is a group of one. Stacks of
+  another kind keep the kernel that reads the expert for every pair. The bits are the scalar CPU kernel's for experts of 1 to 32 tokens,
+  for 1, 7, 10 and 16 experts of a token alone, and rows of 1, 3, 8, 24, 27 and 128 blocks (`strata-testkit/src/expert_chunks.rs`).
+  Vulkan reads an expert again for each of its tokens: the same grouping gave under 3% there (ADR 0058).
   The store takes `F32`, `Q8_0`, `Q4_0` and `MXFP4` stacks (`EXPERT_KINDS`), with the same kinds in every block, because its slots have
   one shape. For any other file no store is made: one warning at the load names the file's kinds and the supported ones, or says that
   the file has no routed experts, the load line says "no expert store", and the expert counters stay 0.
@@ -358,6 +365,10 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   descending count order, with deterministic block/expert tie breaking, at load or on first use until the allocated store or its
   byte limit is full. Stable keys are translated to the store's address-based keys without changing the computed expert order or
   any valid-output bits. A profile is only a warm start: the store still persists between requests and adapts thereafter.
+  - *What a preloaded expert counts for.* The profile's counts order the uploads; in the replacement policy a preloaded expert counts as
+    chosen once at most, however large its count. An expert that a new text chooses in every token so can have a slot of a full store
+    from the fourth token on: it gets one when the oldest resident is then one that the text has not chosen. The counts in the files
+    are not changed by this.
   - *Loading and validation.* `device.expert_profile` names a file that is read and checked before device allocation. Bad magic,
     version, length, rank table, dimensions, duplicate/out-of-range entries, and dimensions foreign to the loaded model are
     refused with the option and path in the error, never a panic or a silent fallback. A missing/unreadable file is likewise
@@ -377,7 +388,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
     admissions. Change a constant only for a gain beyond noise on both backends; otherwise retain 64 and 2 and record the
     negative result. Every timing pair includes a same-binary base run because HIP has fast and slow states.
 
-**State (2026-12-25): implemented and measured, opt-in only.** Both backends preload validated STRP/STRC profiles and save live counts atomically; explicit and `auto` option errors are named, and corrupt/foreign inputs and upload failures have synthetic and device tests. Three held-out pairs per backend and shape beat a cold empty first request by 6.17-12.34% mean total time, but did not beat the adaptive warm baseline beyond noise and did not clear 3% after load-time upload was included. The nine-policy replay and real-file A/B were negative for the two alternatives; **period 64 and margin 2 are retained**. Reply hashes stayed `aff82d32f73c` (short) and `219e14068cb3` (long). Conditions, all tables and local evidence paths are in ADR 0058 "Q4 warm profile and residency policy"; no default profile or policy change is shipped. Final `scripts/ci.sh` passed at `aa5e415c` (395 s; 2,366 default + 920 device tests), and the real-file reply and slot round-trip gate passed on both backends.
+**State (2026-12-25): implemented and measured, opt-in only.** Both backends preload validated STRP/STRC profiles and save live counts atomically; explicit and `auto` option errors are named, and corrupt/foreign inputs and upload failures have synthetic and device tests. Three held-out pairs per backend and shape beat a cold empty first request by 6.17-12.34% mean total time, but did not beat the adaptive warm baseline beyond noise and did not clear 3% after load-time upload was included. The nine-policy replay and real-file A/B were negative for the two alternatives; **period 64 and margin 2 are retained**. Reply hashes stayed `aff82d32f73c` (short) and `219e14068cb3` (long). These timings are from before the cap on a preloaded expert's count. With it, and on texts of another kind than the training, the profile saves 0-17% of the first 256 tokens on HIP and 2-5% on Vulkan (code only), but with the load counted about nothing on HIP and it loses 0-6% on Vulkan (ADR 0058, "The expert kernel for a token alone, and the profile's counts"). Conditions, all tables and local evidence paths are in ADR 0058 "Q4 warm profile and residency policy"; no default profile or policy change is shipped. Final `scripts/ci.sh` passed at `aa5e415c` (395 s; 2,366 default + 920 device tests), and the real-file reply and slot round-trip gate passed on both backends.
 
 ## Later steps (no requirements yet)
 
