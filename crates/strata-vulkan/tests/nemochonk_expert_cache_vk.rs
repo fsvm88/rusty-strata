@@ -132,6 +132,24 @@ fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
     }
 }
 
+// covers S27-R016, S27-R019: every number of tokens an expert can have in a chunk's launch
+#[test]
+fn experts_of_several_tokens_have_the_scalar_kernels_bits() {
+    if no_store_here() {
+        return;
+    }
+    with_bytes(&common::dense_chunks::file(), |set| {
+        let tensors = common::dense_chunks::tensors();
+        common::expert_chunks::check(&|budget| {
+            let vk = Vulkan::new().unwrap();
+            let mut off = VkOffload::load_on(vk, set, &tensors, 1 << 30).unwrap();
+            off.add_expert_store(budget, 0).unwrap();
+            let off = Arc::new(off);
+            (off.clone(), Box::new(move || off.expert_store_size()))
+        });
+    });
+}
+
 // covers S27-R019: the store is refused, and the offload goes on with its matrices
 #[test]
 fn a_device_without_double_precision_refuses_the_store_and_keeps_the_matrices() {

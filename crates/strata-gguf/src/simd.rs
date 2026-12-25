@@ -187,6 +187,26 @@ pub(crate) fn expf_ggml_f32(x: &mut [f32], shift: f32) -> bool {
     }
 }
 
+/// [`crate::vecdot::quantize_q8_0`], or `false` (nothing written) when the kernel is off. The caller has checked the lengths.
+#[must_use]
+pub(crate) fn quantize_q8_0(x: &[f32], d: &mut [f32], qs: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !enabled() {
+            return false;
+        }
+        // SAFETY: `enabled()` returned true, so the running CPU supports AVX2 and F16C, the features `x86::quantize_q8_0`
+        // requires; it goes through its slices block by block, so lengths that do not fit cannot take it out of them.
+        unsafe { x86::quantize_q8_0(x, d, qs) };
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (x, d, qs);
+        false
+    }
+}
+
 /// `bytes` as little-endian `f32`s without copying, or `None` when the address or length does not allow it.
 #[must_use]
 pub(crate) fn f32_view(bytes: &[u8]) -> Option<&[f32]> {
@@ -240,6 +260,53 @@ mod x86 {
                 ));
                 *o += (d[i] * half) * sum as f32;
             }
+        }
+    }
+
+    /// `vecdot::quantize_q8_0_scalar`, eight values at a time.
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) fn quantize_q8_0(x: &[f32], d: &mut [f32], qs: &mut [u8]) {
+        let magnitude = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+        let sign = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+        // the float before 0.5: added to a value just under a half, 0.5 itself would round the sum up to one
+        let half = _mm256_set1_ps(0.5f32.next_down());
+        let top = _mm256_set1_ps(127.0);
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let blocks = x.as_chunks::<32>().0.iter();
+        for ((x, d), qs) in blocks.zip(d).zip(qs.as_chunks_mut::<32>().0) {
+            // SAFETY: the four loads read the block's 32 values; they take any address.
+            let v = [0, 8, 16, 24].map(|at| unsafe { _mm256_loadu_ps(x.as_ptr().add(at)) });
+            let mut most = _mm256_setzero_ps();
+            for v in v {
+                // of a NaN and a number `max` gives its second operand, so a NaN is never the largest, as with `f32::max`
+                most = _mm256_max_ps(_mm256_and_ps(v, magnitude), most);
+            }
+            let m = _mm_max_ps(
+                _mm256_castps256_ps128(most),
+                _mm256_extractf128_ps::<1>(most),
+            );
+            let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            let scale = _mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m))) / 127.0;
+            let inverse = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+            let stored = _mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set_ss(scale));
+            *d = _mm_cvtss_f32(_mm_cvtph_ps(stored));
+            let inverse = _mm256_set1_ps(inverse);
+            let q = v.map(|v| {
+                let s = _mm256_mul_ps(v, inverse);
+                // what `as i8` does with a NaN (0) and with a value above the range; the packs below saturate at -128
+                let s = _mm256_and_ps(s, _mm256_cmp_ps::<_CMP_ORD_Q>(s, s));
+                let s = _mm256_min_ps(s, top);
+                // half away from zero, as `f32::round`
+                let away = _mm256_or_ps(_mm256_and_ps(s, sign), half);
+                _mm256_cvttps_epi32(_mm256_add_ps(s, away))
+            });
+            let packed = _mm256_packs_epi16(
+                _mm256_packs_epi32(q[0], q[1]),
+                _mm256_packs_epi32(q[2], q[3]),
+            );
+            let packed = _mm256_permutevar8x32_epi32(packed, order);
+            // SAFETY: the store writes the block's 32 bytes and takes any address.
+            unsafe { _mm256_storeu_si256(qs.as_mut_ptr().cast(), packed) };
         }
     }
 

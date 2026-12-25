@@ -113,6 +113,26 @@ fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
     }
 }
 
+// covers S27-R016, S27-R018: every number of tokens an expert can have in a chunk's launch
+#[test]
+fn experts_of_several_tokens_have_the_scalar_kernels_bits() {
+    if Hip::open().is_err() {
+        common::require::missing("hip", "no HIP device");
+        return;
+    }
+    with_bytes(&common::dense_chunks::file(), |set| {
+        let tensors = common::dense_chunks::tensors();
+        common::expert_chunks::check(&|budget| {
+            let off = HipOffload::load_tensors(Hip::open().unwrap(), set, &tensors, 1 << 30)
+                .unwrap()
+                .with_expert_store(budget, 0)
+                .unwrap();
+            let off = Arc::new(off);
+            (off.clone(), Box::new(move || off.expert_store_size()))
+        });
+    });
+}
+
 // covers S27-R018
 #[test]
 fn a_reserve_larger_than_the_free_memory_keeps_the_experts_on_the_cpu() {

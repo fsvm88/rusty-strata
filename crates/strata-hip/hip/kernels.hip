@@ -6834,6 +6834,11 @@ __global__ void k_combine_pairs(float* out, const float* tmp, const float* wts, 
     out[i] = acc;
 }
 
+// Half the scale an MXFP4 block's E8M0 byte stands for. 255 is NaN: a corrupt scale contributes 0 instead of overflowing the dot to inf.
+__device__ __forceinline__ float mxfp4_scale(unsigned e) {
+    return e == 0xFFu ? 0.0f : __uint_as_float(e < 2 ? (0x00200000u << e) : ((e - 1u) << 23));
+}
+
 // IQ4_NL (32 values per 18-byte block) and Q2_0 (64 values per 18-byte block) against Q8_0 activations, in the CPU's
 // `q8_0_dot_with` / `q2_0_dot_with` arithmetic: one thread per (row, block) computes the block's term, the block-0 thread
 // adds the terms to the row sum in block order. One float of shared memory per thread; `blockDim.x >= nb`.
@@ -6911,11 +6916,7 @@ __global__ void k_matvec_q80act_exact(int ty, const uint8_t* w_all, const uint16
                 s1 += int(q8[j]) * int(kv[blk[1 + j] & 0xF]);
                 s2 += int(q8[j + 16]) * int(kv[blk[1 + j] >> 4]);
             }
-            const unsigned e = blk[0];
-            // E8M0's 255 is NaN: a corrupt scale contributes 0 instead of overflowing the dot to inf
-            const float eh = e == 0xFFu ? 0.0f
-                                        : __uint_as_float(e < 2 ? (0x00200000u << e) : ((e - 1u) << 23));
-            t = fmul(fmul(f16_to_f32(xd[b]), eh), float(s1 + s2));
+            t = fmul(fmul(f16_to_f32(xd[b]), mxfp4_scale(blk[0])), float(s1 + s2));
         } else if (ty == 40) {
             const int8_t* q8 = xq + b * 32;
             int sum = 0;
@@ -6957,6 +6958,91 @@ __device__ __forceinline__ float q8x_half(const void* p) {
     _Float16 h;
     __builtin_memcpy(&h, p, 2);
     return float(h);
+}
+
+// The four int8 values of the MXFP4 nibbles in the bytes of `n`: sign and magnitude, the magnitudes 0 1 2 3 4 6 8 12.
+__device__ __forceinline__ int mxfp4_values(uint32_t n) {
+    const uint32_t m = n & 0x07070707u;
+    const uint32_t mag =
+        m + (m & (((m >> 2) & 0x01010101u) * 3u)) + (((m + 0x01010101u) >> 3) & 0x01010101u) * 2u;
+    const uint32_t neg = ((n >> 3) & 0x01010101u) & (((mag + 0x7F7F7F7Fu) >> 7) & 0x01010101u);
+    return int((mag ^ (neg * 0xFFu)) + neg);
+}
+
+// Activations of one expert that `k_matvec_mxfp4_group` takes from one read of its rows (`GROUP_ACTS` in batch.rs).
+constexpr int kGroupActs = 4;
+
+// The MXFP4 blocks `b .. b + kAhead` of a row against the `count` activations, added to `acc` block after block as the CPU does.
+template <int kAhead>
+__device__ __forceinline__ void mxfp4_group_blocks(const uint8_t* row, const uint16_t* xd, const int8_t* xq, int nb, int b, int count,
+                                                   float (&acc)[kGroupActs]) {
+    float scale[kAhead];
+    int v[kAhead][8];
+    #pragma unroll
+    for (int k = 0; k < kAhead; ++k) {
+        const uint8_t* blk = row + size_t(b + k) * 17u;
+        scale[k] = mxfp4_scale(blk[0]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t word = uint32_t(ld32(blk + 1 + 4 * i));
+            v[k][i] = mxfp4_values(word & 0x0F0F0F0Fu);
+            v[k][4 + i] = mxfp4_values((word >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < kGroupActs; ++t) {
+        if (t < count) {
+            const uint16_t* d = xd + size_t(t) * size_t(nb) + b;
+            const int8_t* q = xq + (size_t(t) * size_t(nb) + b) * 32u;
+            float term[kAhead];
+            #pragma unroll
+            for (int k = 0; k < kAhead; ++k) {
+                int s = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s = dot4s(v[k][i], ld32(q + k * 32 + 4 * i), s);
+                }
+                term[k] = fmul(fmul(q8x_half(d + k), scale[k]), float(s));
+            }
+            #pragma unroll
+            for (int k = 0; k < kAhead; ++k) {
+                acc[t] = fadd(acc[t], term[k]);
+            }
+        }
+    }
+}
+
+// Rows of MXFP4 experts, one thread a row, each row read once for all the activations of its group (S27-R018). `blockIdx.y` is the
+// group: `groups[3 * g]` is its expert, `[3 * g + 1]` its first activation, which is also its first output row, and `[3 * g + 2]` their
+// number, 1 to `kGroupActs`. The bits are `k_matvec_q80act_exact`'s, which reads the expert again for each activation.
+__global__ void k_matvec_mxfp4_group(const uint8_t* w, size_t per_expert, const uint16_t* xd_all, const int8_t* xq_all, float* y_all,
+                                     int n_in, int n_out, const int32_t* groups) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_out) {
+        return;
+    }
+    const int32_t* g = groups + size_t(blockIdx.y) * 3u;
+    const int count = g[2];
+    const int nb = n_in / 32;
+    const uint16_t* xd = xd_all + size_t(g[1]) * size_t(nb);
+    const int8_t* xq = xq_all + size_t(g[1]) * size_t(n_in);
+    const uint8_t* row = w + size_t(g[0]) * per_expert + size_t(r) * size_t(nb) * 17u;
+    float acc[kGroupActs] = {};
+    constexpr int kAhead = 8;
+    int b = 0;
+    for (; b + kAhead <= nb; b += kAhead) {
+        mxfp4_group_blocks<kAhead>(row, xd, xq, nb, b, count, acc);
+    }
+    for (; b < nb; ++b) {
+        mxfp4_group_blocks<1>(row, xd, xq, nb, b, count, acc);
+    }
+    float* y = y_all + size_t(g[1]) * size_t(n_out) + r;
+    #pragma unroll
+    for (int t = 0; t < kGroupActs; ++t) {
+        if (t < count) {
+            y[size_t(t) * size_t(n_out)] = acc[t];
+        }
+    }
 }
 
 // Eight threads per row, one per accumulator lane of the CPU's Q8_0 dot (`q8_0_dot_llama`): lane `l` walks the blocks in order with
@@ -11915,6 +12001,18 @@ int strata_hip_matvec_q80act_rows(int ty, const uint8_t* w, const uint16_t* xd, 
     STRATA_REQUIRE(sel->rows >= 1, val::kPositive);
     STRATA_REQUIRE(sel->y_stride >= 1, val::kStride);
     return launch_q80act(ty, w, xd, xq, y, n_in, n_out, *sel, stream);
+}
+
+// `groups` holds `n_groups` triples in device memory: the caller answers for what is in them (see `k_matvec_mxfp4_group`).
+int strata_hip_matvec_mxfp4_group(const uint8_t* w, size_t per_expert, const uint16_t* xd, const int8_t* xq, float* y, int n_in,
+                                  int n_out, const int32_t* groups, int n_groups, void* stream) {
+    STRATA_REQUIRE(w != nullptr && xd != nullptr && xq != nullptr && y != nullptr && groups != nullptr, val::kNull);
+    STRATA_REQUIRE(val::positive(n_in) && val::positive(n_out) && val::positive(n_groups), val::kPositive);
+    STRATA_REQUIRE(n_in % 32 == 0, val::kAlignment);
+    STRATA_REQUIRE(per_expert >= size_t(n_in / 32) * 17u * size_t(n_out), val::kStride);
+    const dim3 grid((n_out + 63) / 64, n_groups);
+    k_matvec_mxfp4_group<<<grid, 64, 0, reinterpret_cast<hipStream_t>(stream)>>>(w, per_expert, xd, xq, y, n_in, n_out, groups);
+    return int(hipGetLastError());
 }
 
 int strata_hip_matvec_q8_0_rows(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y, int n_in, int n_out,

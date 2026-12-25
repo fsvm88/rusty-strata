@@ -15,6 +15,7 @@
 
 pub mod dense_chunks;
 pub mod device;
+pub mod expert_chunks;
 pub mod experts;
 pub mod faults;
 pub mod moe_engine;

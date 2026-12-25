@@ -11,7 +11,7 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
 
 ## Goal (user, 2026-12-25): keep improving `nemochonk` on Vulkan and HIP, autonomously, with trios
-- Order now: q7, p1, q3 done; p2 running (rest of a prompt token), then c1 (correctness: HIP stub lacks 26 symbols so `--features hip` does not link without hipcc; Vulkan copy/dispatch bounds; `HipOffload::load` counts plain sizes), q4, q5, q6, q8. Briefs in `nc-dev/trio/`. A video player (mpv) slows HIP: check before timing. Real-file gate now: `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` (6 min).
+- Order now: q7, p1, q3, p2 done (p2: prompts +11% Vulkan, +34% HIP in its slow state; saved binary `nc-dev/strata-p2`); next c1 (correctness: HIP stub lacks 26 symbols so `--features hip` does not link without hipcc; Vulkan copy/dispatch bounds; `HipOffload::load` counts plain sizes), q4, q5, q6, q8. Briefs in `nc-dev/trio/`. HIP has a slow and a fast state (base prompt ~88 / ~110 tok/s), also without a video player: pair every timing with a base run. Owed: the p2 set in HIP's fast state (prompt, decode), `--device cpu` prompts with p2, S27-R011's reason for Vulkan first (prompts are now about equal), the new expert kernel's form for a token alone on HIP (goes into q5). Real-file gate now: `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` (6 min).
 - The machine rebooted on 2026-12-25 01:38: amdgpu display bug (phantom plane, NULL pointer). Nothing lost. `sync` before GPU series.
 
 ## Queue (user, 2026-12-24 evening): second review, then `auto`, then the HIP experiment

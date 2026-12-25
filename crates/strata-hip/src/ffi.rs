@@ -682,6 +682,18 @@ unsafe extern "C" {
         sel: *const RowSel,
         stream: HipStream,
     ) -> c_int;
+    pub(crate) fn strata_hip_matvec_mxfp4_group(
+        w: *const u8,
+        per_expert: usize,
+        xd: *const u16,
+        xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        groups: *const i32,
+        n_groups: c_int,
+        stream: HipStream,
+    ) -> c_int;
     pub(crate) fn strata_hip_matvec_q8_0_rows(
         w: *const u8,
         xd: *const u16,
@@ -1816,6 +1828,7 @@ mod validation_codes {
     pub(super) const RANGE: i32 = 2004;
     pub(super) const ALIGNMENT: i32 = 2008;
     pub(super) const KIND: i32 = 2007;
+    pub(super) const STRIDE: i32 = 2006;
 }
 
 /// The C ABI is a public boundary: every entry point refuses a null pointer, a negative or zero count where one is
@@ -1983,6 +1996,57 @@ mod tests {
                 code::RANGE
             );
         }
+    }
+
+    // covers S27-R018, S11-R011: the grouped MXFP4 launch; `null` is the pointer argument left out, by its place among them
+    #[test]
+    fn a_grouped_mxfp4_launch_checks_its_arguments() {
+        if !real_backend() {
+            return;
+        }
+        // three blocks a row, five rows: 255 bytes an expert
+        let call = |null: Option<usize>, per_expert: usize, n_in: c_int, n_out: c_int, n: c_int| {
+            let at = |i: usize| {
+                if null == Some(i) {
+                    std::ptr::null_mut()
+                } else {
+                    PM
+                }
+            };
+            // SAFETY: as above: each call below is refused on the host, before the pointers are read.
+            unsafe {
+                strata_hip_matvec_mxfp4_group(
+                    at(0) as *const u8,
+                    per_expert,
+                    at(1) as *const u16,
+                    at(2) as *const i8,
+                    at(3),
+                    n_in,
+                    n_out,
+                    at(4) as *const i32,
+                    n,
+                    std::ptr::null_mut(),
+                )
+            }
+        };
+        for i in 0..5 {
+            assert_eq!(call(Some(i), 255, 96, 5, 1), code::NULL, "pointer {i}");
+        }
+        for v in [0, -1, c_int::MIN] {
+            assert_eq!(call(None, 255, v, 5, 1), code::POSITIVE, "{v} inputs");
+            assert_eq!(call(None, 255, 96, v, 1), code::POSITIVE, "{v} rows");
+            assert_eq!(call(None, 255, 96, 5, v), code::POSITIVE, "{v} groups");
+        }
+        for n_in in [1, 31, 33, 95] {
+            assert_eq!(call(None, 255, n_in, 5, 1), code::ALIGNMENT, "{n_in}");
+        }
+        assert_eq!(call(None, 254, 96, 5, 1), code::STRIDE);
+        assert_eq!(call(None, 0, 96, 5, 1), code::STRIDE);
+        // more than 32 bits hold
+        assert_eq!(
+            call(None, u32::MAX as usize, 1 << 20, 1 << 20, 1),
+            code::STRIDE
+        );
     }
 }
 

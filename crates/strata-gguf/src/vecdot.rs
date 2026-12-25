@@ -203,6 +203,44 @@ pub fn vec_dot_scalar(ty: GgmlType, row: &[u8], d: &[f32], qs: &[i8]) -> Option<
     })
 }
 
+/// ggml's `quantize_row_q8_0` into flat arrays: the scale of block `i`, widened again from the f16 it is stored as, goes into
+/// `d[i]`, its 32 int8 quants, as bytes, into `qs[i * 32 ..]`. Each `qs` block is written once and never read, so it may be
+/// write-combined memory. AVX2 when active; the bits are [`quantize_q8_0_scalar`]'s either way (S11-R001).
+///
+/// # Panics
+/// When `x` is not whole blocks of 32, or `d` or `qs` is not as long as they need.
+pub fn quantize_q8_0(x: &[f32], d: &mut [f32], qs: &mut [u8]) {
+    check_q8_0_lengths(x, d, qs);
+    if !simd::quantize_q8_0(x, d, qs) {
+        quantize_q8_0_scalar(x, d, qs);
+    }
+}
+
+/// The scalar form of [`quantize_q8_0`], never the AVX2 one; same contract.
+///
+/// # Panics
+/// As [`quantize_q8_0`].
+pub fn quantize_q8_0_scalar(x: &[f32], d: &mut [f32], qs: &mut [u8]) {
+    check_q8_0_lengths(x, d, qs);
+    let blocks = x.as_chunks::<32>().0.iter();
+    for ((x, d), qs) in blocks.zip(d).zip(qs.as_chunks_mut::<32>().0) {
+        let scale = x.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+        let inverse = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+        *d = f16_to_f32(f32_to_f16(scale));
+        *qs = x.map(|v| ((v * inverse).round() as i8).to_le_bytes()[0]);
+    }
+}
+
+fn check_q8_0_lengths(x: &[f32], d: &[f32], qs: &[u8]) {
+    assert!(
+        x.len().is_multiple_of(32) && d.len() == x.len() / 32 && qs.len() == x.len(),
+        "{} values into {} scales and {} quants",
+        x.len(),
+        d.len(),
+        qs.len()
+    );
+}
+
 /// Is the AVX2 kernel in use for [`vec_dot`]? False when the CPU lacks AVX2 or `STRATA_NO_SIMD` is set (see
 /// `simd.rs`). Both paths give bit-identical results.
 #[must_use]

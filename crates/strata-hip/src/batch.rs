@@ -80,6 +80,21 @@ impl RowSel {
     }
 }
 
+/// Activations of one expert that a grouped launch takes from one read of it (`kGroupActs` in `kernels.hip`).
+const GROUP_ACTS: usize = 4;
+/// Bytes of a group in the table: its expert, its first row and their number, `i32` each.
+pub(crate) const GROUP_BYTES: usize = 12;
+
+/// The rows of a launch grouped by expert, uploaded by [`Hip::expert_groups`]. Nothing may write to the table while this is in use:
+/// the kernel takes its indices from there.
+pub(crate) struct ExpertGroups<'a> {
+    table: &'a Buffer,
+    groups: usize,
+    rows: usize,
+    /// One more than the largest expert in the table.
+    experts: usize,
+}
+
 /// A token-batched activation for a matvec: f32 values (F32/F16/BF16 weights) or a quantised copy.
 #[derive(Clone, Copy, Debug)]
 pub enum RowsAct<'a> {
@@ -353,6 +368,85 @@ impl Hip {
             ) => Err(bad("a Q8_0 activation")),
             _ => Err(bad("a Q8_K activation (or has no exact kernel)")),
         }
+    }
+
+    /// Groups the rows of a launch by the expert they read, `experts[r]` for row `r`: neighbours that read the same one go
+    /// together, up to four, so the rows should come sorted. The table is uploaded into `table`, 12 bytes a row at most.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for no rows or a short `table`; [`HipError::Hip`] on a failed upload.
+    pub(crate) fn expert_groups<'a>(
+        &self,
+        experts: &[usize],
+        table: &'a Buffer,
+    ) -> Result<ExpertGroups<'a>, HipError> {
+        let wide = |v: usize| i32::try_from(v).map_err(|e| HipError::Invalid(e.to_string()));
+        let Some(&last) = experts.iter().max() else {
+            return Err(HipError::Invalid("no rows to group".into()));
+        };
+        let mut bytes = Vec::with_capacity(experts.len() * GROUP_BYTES);
+        let mut at = 0;
+        for run in experts.chunk_by(|a, b| a == b) {
+            for part in run.chunks(GROUP_ACTS) {
+                for v in [part[0], at, part.len()] {
+                    bytes.extend(wide(v)?.to_le_bytes());
+                }
+                at += part.len();
+            }
+        }
+        self.upload(table, &bytes)?;
+        Ok(ExpertGroups {
+            table,
+            groups: bytes.len() / GROUP_BYTES,
+            rows: experts.len(),
+            experts: last + 1,
+        })
+    }
+
+    /// [`Self::matvec_rows`] on `MXFP4` experts `per_expert` bytes apart, reading an expert once for all the rows of a group
+    /// (S27-R018): `y[r] = W(expert of row r) * x[r]` for the rows of `groups`, with the same bits.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a width that is not whole blocks or a buffer that is too short; [`HipError::Hip`] on a launch
+    /// failure.
+    pub(crate) fn matvec_mxfp4_groups(
+        &self,
+        (w, per_expert): (&Buffer, usize),
+        (xd, xq): (&Buffer, &Buffer),
+        y: &Buffer,
+        (n_in, n_out): (usize, usize),
+        groups: &ExpertGroups<'_>,
+    ) -> Result<(), HipError> {
+        let expert =
+            weight_row_bytes(GgmlType::Mxfp4, n_in).map(|row| crate::product(&[row, n_out]));
+        let values = crate::product(&[groups.rows, n_in]);
+        if expert.is_none_or(|bytes| bytes > per_expert)
+            || crate::product(&[groups.experts, per_expert]) > w.bytes
+            || values > xq.bytes
+            || !crate::cells_fit(0, values / 32, 2, xd.bytes)
+            || !crate::f32_fits(0, crate::product(&[groups.rows, n_out]), y.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "a grouped matvec of {} rows, {n_out} x {n_in}, does not fit its buffers",
+                groups.rows
+            )));
+        }
+        // SAFETY: the buffers hold what was checked above. `expert_groups` wrote the table with experts below `groups.experts` and
+        // rows below `groups.rows`, and its only caller, the launch of the expert store, uploads nothing else to it before the products.
+        check("matvec_mxfp4_group", unsafe {
+            ffi::strata_hip_matvec_mxfp4_group(
+                w.ptr.cast(),
+                per_expert,
+                xd.ptr.cast(),
+                xq.ptr.cast(),
+                y.ptr.cast(),
+                n_in as i32,
+                n_out as i32,
+                groups.table.ptr.cast(),
+                groups.groups as i32,
+                self.stream,
+            )
+        })
     }
 
     /// The prompt-chunk product on Ternary Bonsai weights with the int8 matrix cores: `y[t * n_out + r]` for the `ntok` Q8_1 rows

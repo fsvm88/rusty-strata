@@ -534,7 +534,7 @@ not measured, and the one cause not found, are said. The shares overlap and do n
 | Products on the card | HIP: S27-R023; Vulkan: one lane per invocation, slower; no spills on this path | the memory clock was at its maximum. For one token no further variant is known that was not tried; a prompt's chunk read the weights once for every token, which was found and changed on 2026-12-25 (next section). The share of the card's bandwidth in use was not measured |
 | Gathering a chunk's inputs (HIP) | 0.1 ms of a prompt token's ~11 | too small |
 | CPU steps of attention | vector softmax built; heads per task and packed selection keys swept | what remains is the row above ("GDP state and attention") |
-| HIP's speed varying between hours (prompt 83-106) | same binary in three alternated pairs: equal | a video player on the desktop goes with the slow state (2026-12-25, next section); seen once, not tested on purpose |
+| HIP's speed varying between hours (prompt 83-106) | same binary in three alternated pairs: equal. The slow state also comes and goes on an idle card without a video player | cause not known. Most of it was waiting for the old `MXFP4` expert kernel, which prompts no longer use (2026-12-25, "The rest of a prompt token") |
 
 **Prompts: one read of the weights for several activations (2026-12-25).** A chunk's dense products ran one activation at a time on the
 card, each reading the whole matrix again: 3.24 GiB of weights a prompt token (the head, which only the last token needs, not counted).
@@ -551,8 +551,9 @@ run before each prompt series, second pair in reversed order, base (`4037e4d8`) 
 | Short context, mean of three replies a server start (three pairs, no discarded start) | 32.9, 33.3, 33.9 / 34.2, 33.8, 32.7 | 37.2, 36.4, 37.0 / 37.6, 37.0, 36.8 |
 
 Two earlier series are not counted. With a video player open (the card about 7% busy before each run), prompt of 2,624: Vulkan 103.1,
-102.7, 102.6 / 108.4, 109.9, 107.8, HIP 84.2, 84.5, 84.1 / 89.3, 89.2, 90.1. They show what the player goes with: the same HIP binary
-gave 84 beside it and 102-104 after it was closed, Vulkan 101-104 both times. And the first series at 7,024 tokens, without a discarded
+102.7, 102.6 / 108.4, 109.9, 107.8, HIP 84.2, 84.5, 84.1 / 89.3, 89.2, 90.1. The same HIP binary gave 84 beside the player and 102-104
+after it was closed, Vulkan 101-104 both times; this was first read as the player's doing, but HIP was later seen in the same slow state,
+and leaving it, without a player (section after this one). And the first series at 7,024 tokens, without a discarded
 run, the player closing in the middle of the Vulkan half: Vulkan 91.8, 97.8 / 101.8, 102.0, HIP 90.1, 101.8 / 108.0, 108.7.
 
 What was tried, 32 activations on cold weights, median microseconds a call (Vulkan: random weights, submission to fence; HIP: real
@@ -590,6 +591,94 @@ families, `gpt-oss`, `deepseek2`, `gemma4` and the hybrids. It is tested for 1 t
 checked, and their speed was not measured with this kernel. Two real files gave the same greedy replies on HIP with both binaries
 (Qwen4-35B-A3B UD-Q5_K_XL and Ternary Bonsai 27B, prompts of 36-1,129 tokens, 160 tokens each; whether they reach this launch with eight
 rows was not looked at).
+
+**The rest of a prompt token (2026-12-25).** After the change above, a prototype with timers gave where a prompt token's time goes, in ms a
+token over full chunks of 32 (prompt of 2,624, one run each, HIP in its slow state; the experts chain and the mixer overlap):
+
+| | Vulkan | HIP |
+|---|---|---|
+| All blocks | 8.51 | 10.45 |
+| Experts chain | 6.51 | 8.51 |
+| - router product / `latent_down` product (CPU) | 0.41 / 0.75 | 0.39 / 0.80 |
+| - choice of the experts, on one thread | 0.68 | 0.71 |
+| - CPU experts | 3.65 | 3.23 |
+| - store: admissions / launch / wait for it | 0.44 / 0.12 / 0.36 | 0.65 / 0.37 / 2.17 |
+| Mixer and shared FFN of the MoE blocks / mixer of the others / `latent_up` | 5.77 / 1.13 / 0.35 | 6.67 / 1.09 / 0.27 |
+| Inputs of the dense device calls | 1.52 | 0.14 |
+
+An expert the store holds is asked for by 4.8 (Vulkan) and 4.5 (HIP) tokens of a chunk, and both backends read it again for each.
+Three changes passed the limit set beforehand (more than 3% of prompt speed, no decode loss above 1%), and are built. For k alone the
+prototype showed -1.7% in decode, in HIP's fast state; it was accepted because a token alone keeps its launch and because the set as built
+lost nothing in its own pairs, which HIP ran in the slow state (below):
+
+- **q, Vulkan (S27-R021):** the inputs are quantised with AVX2 straight into the mapped buffer. One CPU thread did it before, through
+  vectors, at 3.56 ns a value against 0.30.
+- **r, both (S27-R016):** the choice of a chunk's experts is shared out over the CPU pool, one task a token. It is
+  the CPU engine's code, so `--device cpu` takes its prompts that way too; its speed there was not timed.
+- **k, HIP (S27-R018):** the `MXFP4` expert kernel for several tokens reads words instead of bytes, and an expert once for up to four tokens
+  (151 VGPRs, no spills, no scratch).
+
+Real file, store 6,000 MiB, context 8,192, no video player or game, a browser open; before each run the CPU was at least 91% idle and the
+card at most 20% busy (samples of a second). Rounds of the first series 1, 2 (reversed), 3 after one discarded run; the others in pairs,
+the second reversed, without a discarded run. tok/s; base is `83575ac2`; every reply has the known hash. **HIP's base was in its slow state
+in every run here** (87-92; 102-110 when fast), so its gains are those of the slow state.
+
+| | Base | q (Vulkan) | q, r | q, r, k: built |
+|---|---|---|---|---|
+| Vulkan, prompt of 2,624 | 106.8, 109.0, 108.1 | 111.5, 110.4, 114.7 (+4%) | 118.5, 120.0, 121.9 (**+11%**) | k is not on this path |
+| Vulkan, decode after it | 27.1, 25.9, 25.8 | 26.5, 26.8, 28.7 | 26.9, 26.2, 26.8 | |
+| HIP, prompt of 2,624 | 88.6, 86.7, 87.6 | - | 91.7, 91.6, 92.9 (+5%, from r) | 116.8, 115.3, 114.5 (**+32%**) |
+| HIP, decode after it | 26.8, 26.8, 27.0 | - | 26.6, 26.6, 27.7 | 26.4, 26.9, 27.6 |
+| Vulkan, prompt of 7,024 / decode after it | 95.5, 98.8 / 21.1, 24.4 | - | - | 115.5, 112.8 (+18%; +14% in the second pair) / 26.6, 26.0 |
+| HIP, prompt of 7,024 / decode after it | 90.1, 89.8 / 26.0, 26.4 | - | - | 112.5, 110.2 (+24%) / 26.2, 25.6 |
+| Vulkan, short context, mean of three replies a start | 32.6, 34.6, 32.8 | - | - | 33.8, 34.6, 34.7 |
+| HIP, short context, two series of three pairs | 31.9, 32.1, 32.4; 31.4, 31.4, 31.7 | - | - | 32.5, 32.2, 32.2; 31.1, 31.5, 31.7 |
+
+The first base run at 7,024 on Vulkan is slow in decode too (21.1), so the second pair is the better figure there. A second
+set of pairs, by the tester of this change, again with HIP's base slow (mean and standard error of the pairs):
+
+| The set as built against the base | Prompt | Decode |
+|---|---|---|
+| HIP, 2,624 tokens, four pairs | +33.7 ± 0.7% | +1.1 ± 1.3% |
+| HIP, 7,024 tokens, three pairs | +24.5 ± 0.8% | +0.5 ± 1.0% |
+| HIP, short context, five pairs | - | 0.0 ± 0.4% |
+| Vulkan, 2,624 tokens, three pairs | +11.4 ± 0.4% | +5.4 ± 2.0% |
+| Vulkan, 7,024 tokens, one pair | +13.6% | 23.9 / 25.3 tok/s |
+| Vulkan, short context, three pairs | - | +4.1 ± 2.5% |
+
+So no loss in decode was found; the -1.3% of the two HIP pairs at 7,024 tokens in the first table did not come back. In HIP's fast state
+the built set was not measured, neither prompt nor decode. The prototype was, on the prompt of 2,624 tokens: base 110.3, 110.7, 110.3, with
+r, k and one change that is not built (a, below) 126.9, 129.3, 128.0 (+16%), decode 28.5, 28.9, 28.4 / 28.8, 29.7, 28.5; k alone 108.1,
+117.0, 118.8, decode 28.0, 27.9, 28.4.
+
+**HIP's slow state** is not the video player's doing, or not only: on an idle card without one the base gave 87-90 tok/s, went to 110-115
+between two server starts and was back at 90 later the same day. In the slow state the wait for the store is 2.07 ms a token against 0.56,
+and most of the loss is there: the old expert kernel. With the new one the prototype loses about 5% in it instead of 18%. Decode still uses
+the old kernel. The cause is not known.
+
+Not built, all measured in the prototype on the 2,624-token prompt:
+
+| Variant | Result | Verdict |
+|---|---|---|
+| a: the CPU engine's own `Q8_0` activations by the same AVX2 quantiser | Vulkan +2.1%, HIP +2.0% | under 3%; it would also change the CPU path of every architecture |
+| m: a `Q8_0` row against four activations on the CPU (`latent_down`) | HIP +2.0% (six pairs, -1.8 to +5.1), Vulkan +2.3% on top of q, r, a | under 3% |
+| k on Vulkan | +2.0% on top of q, r, a (five pairs), +2.7% alone; the launch itself 6.3 -> 1.4 ms | under 3%: the experts chain rarely waits for the store there |
+| s: the items only sorted by slot | a launch 6.3 -> 3.7 ms on Vulkan, no change on HIP | not measured end to end; k contains it |
+| l: the store's inputs on Vulkan by AVX2 | -0.3% | nothing |
+| e: HIP's dense read-back waited for by an event of its own | nothing on top of r, k, a | nothing |
+| 2: a second HIP stream for the dense products | +0.2% on top of r, k, a | nothing |
+| Router and `latent_down` on the card | **not measured** | with a and m, router, `latent_down` and choice together would still cost 0.88 ms a token, 9-10% of the block time, if the card did them for nothing; the `F32` router has no exact kernel on Vulkan |
+
+The store's launch alone, for every form of the grouped kernel that was tried (84 experts, 408 pairs of expert and token, median ms of a
+call, two series; tokens a read / blocks ahead):
+
+| | Before | 1/4 | 2/4 | 4/2 | 4/4 | 4/8 | 8/4 | 8/8 | 16/4 |
+|---|---|---|---|---|---|---|---|---|---|
+| HIP | 5.4 | 2.7 | 2.3 | 2.7 | 2.2 | **2.0-2.1: built** | 2.2 | - | 2.0-2.1 |
+| Vulkan (not built) | 6.2-6.4 | 3.0 | 2.1 | - | 1.6 | 1.6 | 1.4 | 1.4 | 1.4 |
+| Vulkan, rows on the second axis (not built) | - | 3.0 | 2.1 | - | 1.6 | - | 1.5 | - | 1.5 |
+
+What the grouped launch gives verify windows of prompt lookup was not timed.
 
 ## Device state: ceiling
 

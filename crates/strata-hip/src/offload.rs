@@ -24,7 +24,7 @@ use strata_engine::offload::{
 use strata_engine::residency::{Admitted, ExpertStore, StoreSize};
 use strata_gguf::{GgmlType, GgufSet};
 
-use crate::batch::{RowSel, RowsAct};
+use crate::batch::{GROUP_BYTES, RowSel, RowsAct};
 use crate::mat::{Mat, exact_kind, model_error};
 use crate::shared_impl::{install_slot_state_fn, kv_usage_fn};
 use crate::{Buffer, Hip, HipError, f32_buffer};
@@ -160,7 +160,8 @@ impl Slots {
         let per_up = up.data.len() / up.n.max(1);
         let per_down = down.data.len() / down.n.max(1);
         let blocks = (up.cols.max(up.rows) * EXPERTS_MAX).div_ceil(32);
-        let (ids, q8d, q8s) = (EXPERTS_MAX * 4, blocks * 2, blocks * 32);
+        // a group for every item at worst; an id alone takes less
+        let (ids, q8d, q8s) = (EXPERTS_MAX * GROUP_BYTES, blocks * 2, blocks * 32);
         let [x, h, y] = [up.cols, up.rows, down.rows].map(|n| n * EXPERTS_MAX * 4);
         let size = StoreSize::fit(
             budget,
@@ -212,21 +213,28 @@ impl Slots {
         Ok(())
     }
 
-    /// Launches `up`, the activation and `down` for the experts in `slots`, whose tokens are `tokens`.
+    /// Launches `up`, the activation and `down` for `rows`, each the slot of an expert and the item of `job` it is for. With
+    /// `grouped`, for `MXFP4` stacks only, neighbours in one slot read the expert once.
     fn launch(
         &self,
         hip: &Hip,
         job: &Experts<'_>,
-        slots: &[usize],
-        tokens: &[usize],
+        rows: &[(usize, usize)],
+        grouped: bool,
     ) -> Result<(), HipError> {
-        let k = slots.len();
+        let k = rows.len();
         let (up, down) = (job.up, job.down);
-        let bytes: Vec<u8> = slots
-            .iter()
-            .flat_map(|&s| (s as i32).to_le_bytes())
-            .collect();
-        hip.upload(&self.ids, &bytes)?;
+        let groups = if grouped {
+            let slots: Vec<usize> = rows.iter().map(|&(slot, _)| slot).collect();
+            Some(hip.expert_groups(&slots, &self.ids)?)
+        } else {
+            let bytes: Vec<u8> = rows
+                .iter()
+                .flat_map(|&(slot, _)| (slot as i32).to_le_bytes())
+                .collect();
+            hip.upload(&self.ids, &bytes)?;
+            None
+        };
         // one token: every row reads the same input (strides 0); several: each row its own token's
         let shared = job.x.len() == up.cols;
         let (x_stride, xd_stride) = if shared {
@@ -238,17 +246,22 @@ impl Slots {
         if shared {
             hip.upload_f32(&self.x, job.x)?;
         } else {
-            let rows: Vec<f32> = tokens
+            let inputs: Vec<f32> = rows
                 .iter()
-                .flat_map(|&t| job.x[t * up.cols..(t + 1) * up.cols].iter().copied())
+                .map(|&(_, item)| job.token[item])
+                .flat_map(|t| job.x[t * up.cols..(t + 1) * up.cols].iter().copied())
                 .collect();
-            hip.upload_f32(&self.x, &rows)?;
+            hip.upload_f32(&self.x, &inputs)?;
         }
         if up.ty == GgmlType::F32 {
             let sel =
                 RowSel::rows(k, x_stride, 0, up.rows).with_experts(&self.ids, 0, 1, self.per_up);
             let act = RowsAct::F32(&self.x);
             hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
+        } else if let Some(groups) = &groups {
+            hip.quantize_q8_0(&self.x, &self.q8d, &self.q8s, values)?;
+            let (w, act) = ((&self.up, self.per_up), (&self.q8d, &self.q8s));
+            hip.matvec_mxfp4_groups(w, act, &self.h, (up.cols, up.rows), groups)?;
         } else {
             hip.quantize_q8_0(&self.x, &self.q8d, &self.q8s, values)?;
             let sel = RowSel::rows(k, x_stride, xd_stride, up.rows).with_experts(
@@ -274,6 +287,10 @@ impl Slots {
             hip.matvec_rows(
                 down.ty, &self.down, 0, act, &self.y, down.cols, down.rows, &sel,
             )
+        } else if let Some(groups) = &groups {
+            hip.quantize_q8_0(&self.h, &self.q8d, &self.q8s, k * up.rows)?;
+            let (w, act) = ((&self.down, self.per_down), (&self.q8d, &self.q8s));
+            hip.matvec_mxfp4_groups(w, act, &self.y, (down.cols, down.rows), groups)
         } else {
             hip.quantize_q8_0(&self.h, &self.q8d, &self.q8s, k * up.rows)?;
             let sel = RowSel::rows(k, down.cols, down.cols / 32, down.rows).with_experts(
@@ -802,32 +819,31 @@ impl HipOffload {
         }
         self.counters.admitted(fresh.len(), s.size.per_expert);
         self.counters.resident(s.store.len());
-        let tokens: Vec<usize> = job
-            .token
-            .iter()
-            .zip(&held)
-            .filter_map(|(&t, &h)| h.then_some(t))
-            .collect();
-        let launched = if ids.is_empty() {
+        let items = (0..held.len()).filter(|&i| held[i]);
+        let mut rows: Vec<(usize, usize)> = ids.into_iter().zip(items).collect();
+        let mxfp4 = (up.ty, down.ty) == (GgmlType::Mxfp4, GgmlType::Mxfp4);
+        // the tokens of a chunk share experts; a token alone has none twice and keeps its launch
+        let grouped = mxfp4 && job.x.len() > up.cols;
+        if grouped {
+            rows.sort_unstable();
+        }
+        let n = rows.len() * down.rows;
+        let launched = if rows.is_empty() {
             Ok(())
         } else {
             // the read-back is queued now: what the other threads queue on the stream meanwhile is not waited for
-            s.launch(&self.hip, job, &ids, &tokens).and_then(|()| {
-                let n = ids.len() * down.rows;
-                self.hip.queue_download_pinned(&s.y, n, &s.pinned, &s.done)
-            })
+            s.launch(&self.hip, job, &rows, grouped)
+                .and_then(|()| self.hip.queue_download_pinned(&s.y, n, &s.pinned, &s.done))
         };
         rest(&held);
-        let n = ids.len() * down.rows;
         let out = launched.and_then(|()| {
             let mut out = vec![0f32; job.ids.len() * down.rows];
             if n > 0 {
                 #[cfg(test)]
                 fault(Fault::ExpertReadback)?;
-                let rows = self.hip.wait_download(&s.pinned, n, &s.done)?;
-                let into = out.chunks_mut(down.rows).zip(&held).filter(|(_, h)| **h);
-                for ((o, _), r) in into.zip(rows.chunks(down.rows)) {
-                    o.copy_from_slice(r);
+                let results = self.hip.wait_download(&s.pinned, n, &s.done)?;
+                for (&(_, item), r) in rows.iter().zip(results.chunks(down.rows)) {
+                    out[item * down.rows..][..down.rows].copy_from_slice(r);
                 }
             }
             Ok(out)

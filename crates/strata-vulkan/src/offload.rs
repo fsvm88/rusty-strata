@@ -10,8 +10,8 @@ use strata_engine::offload::{
     BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreState, Stored,
 };
 use strata_engine::prof::{self, Phase};
-use strata_engine::quant::quantize_q8_0;
 use strata_engine::residency::StoreSize;
+use strata_gguf::vecdot::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
 use crate::experts::Store;
@@ -534,17 +534,10 @@ impl Device {
 
     /// Quantises `x` as the CPU does and puts it where the command buffers read it.
     fn set_input(&mut self, x: &[f32]) -> Result<(), VkError> {
-        let blocks = quantize_q8_0(x);
-        let qs: Vec<u8> = blocks
-            .iter()
-            .flat_map(|b| b.qs.iter().map(|&q| q.to_le_bytes()[0]))
-            .collect();
-        let ds: Vec<u8> = blocks
-            .iter()
-            .flat_map(|b| f16_to_f32(b.d).to_le_bytes())
-            .collect();
-        self.x_dev.write(0, &qs)?;
-        self.d_dev.write(0, &ds)
+        let mut scales = vec![0f32; x.len() / 32];
+        quantize_q8_0(x, &mut scales, self.x_dev.part_mut(0, x.len())?);
+        let scales: Vec<u8> = scales.iter().flat_map(|d| d.to_le_bytes()).collect();
+        self.d_dev.write(0, &scales)
     }
 
     /// The output of matrix `i` of the last submission, written at byte `at`.

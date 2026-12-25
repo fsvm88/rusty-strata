@@ -1409,7 +1409,7 @@ impl<'a> NemoChonk<'a> {
         let mut lat = vec![0f32; n * nl];
         m.router.matmul(routed, n, &mut logits);
         m.latent_down.matmul(routed, n, &mut lat);
-        let picks: Vec<_> = logits.chunks(ne).map(|l| self.route(m, l)).collect();
+        let picks: Vec<_> = logits.par_chunks(ne).map(|l| self.route(m, l)).collect();
         let lats: Vec<&[f32]> = lat.chunks(nl).collect();
         let t_experts = prof::span(Phase::Experts);
         let done = with_experts_device(m, &picks, &lat, |skip| {

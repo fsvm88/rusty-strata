@@ -168,8 +168,9 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   config) says otherwise, `serve` and `bench` leave the process unpinned with three quarters of the physical cores as workers. Under
   `auto` that is so when there is a backend to try, whatever serves in the end (S27-R011).
 
-- **S27-R016 Chunked prompts.** A prompt is taken through a block 32 tokens at a time: the recurrence, the K/V cache and the expert choice
-  advance token by token; what does not depend on that order (matrix products, the routed experts) is taken together. The logits, the
+- **S27-R016 Chunked prompts.** A prompt is taken through a block 32 tokens at a time: the recurrence and the K/V cache advance
+  token by token; what does not depend on that order (matrix products, the choice of the experts, the routed experts) is taken together,
+  the choice as one task a token on the CPU pool. The logits, the
   state and the replies are bit-identical to one token at a time (`strata-engine/tests/nemochonk_batch.rs`, and the real-file reply
   hash). A prompt token that is not the last gets no output head and so no logit finite check; block outputs are still checked. With
   the router trace on, tokens go one at a time.
@@ -219,6 +220,12 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   with the launch and waited for by event, so it does not wait for what other threads queue on the stream meanwhile. A request that
   finds the store busy runs its experts on the CPU. Newcomers are uploaded one matrix after the other
   through `Hip::upload_at`; a stage filled by the CPU pool, as on Vulkan, was measured and not kept (ADR 0058).
+  A launch for several tokens (a prompt's chunk, a verify window of prompt lookup) reads an `MXFP4` expert once for up to four of its
+  tokens: its pairs are sorted by slot, and `k_matvec_mxfp4_group` takes the row of an expert as words, eight blocks ahead, with an
+  accumulator for each token. A token alone (decode), and stacks of another kind, keep the kernel that reads the expert for every
+  pair. The bits are the scalar CPU kernel's for experts of 1 to 32 tokens and rows of 1, 3, 8, 24, 27 and 128 blocks
+  (`strata-testkit/src/expert_chunks.rs`). Vulkan reads an expert again for each of its tokens: the same grouping gave under 3% there
+  (ADR 0058).
   The store takes `F32`, `Q8_0`, `Q4_0` and `MXFP4` stacks (`EXPERT_KINDS`), with the same kinds in every block, because its slots have
   one shape. For any other file no store is made: one warning at the load names the file's kinds and the supported ones, or says that
   the file has no routed experts, the load line says "no expert store", and the expert counters stay 0.
@@ -272,10 +279,10 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
 - **S27-R020 Fused FFN (Vulkan).** As S27-R017 on `--device vulkan`, with the activation and quantisation of S27-R019, on the
   offload's own Vulkan device; without `shaderFloat64`, or for a matrix the set does not hold, the two products stay separate
   submissions, with the same bits (`strata-vulkan/tests/nemochonk_offload.rs`, on a device opened with the feature and without).
-- **S27-R021 No staging copies, completion by event (Vulkan offload).** The CPU writes the quantised activations into the card's
-  memory (resizable BAR; host memory without it), the last shader writes its output into host memory, and the command buffer ends by
-  setting a Vulkan event that the host polls for up to 2 ms before it sleeps on the fence. A submission's fence is waited for before
-  the next submission and before any buffer is dropped.
+- **S27-R021 No staging copies, completion by event (Vulkan offload).** The CPU quantises the activations straight into the card's
+  memory (resizable BAR; host memory without it), on the calling thread, with the AVX2 quantiser of S11-R001; the last shader writes
+  its output into host memory, and the command buffer ends by setting a Vulkan event that the host polls for up to 2 ms before it
+  sleeps on the fence. A submission's fence is waited for before the next submission and before any buffer is dropped.
 - **S27-R022 CPU side of the mixers.** The softmax's `expf` runs on AVX2 and FMA with the one-lane reference's bits on every `f32`
   (`strata-reference/tests/expf_simd.rs`), the attention adds four values per pass (`strata-gguf/tests/simd_parity.rs`), the GDP
   convolution runs lag by lag, and a token alone shares out its convolution channels and delta-rule heads on the side pool (S27-R024).

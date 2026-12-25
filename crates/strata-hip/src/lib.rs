@@ -7198,6 +7198,9 @@ mod decode_probe_tests;
 mod offload_fault_tests;
 
 #[cfg(test)]
+mod mxfp4_group_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
