@@ -7,6 +7,7 @@ use strata_engine::offload::register;
 use strata_gguf::GgufSet;
 use strata_testkit::faults::{self, ALL, Fault, Subject};
 use strata_testkit::moe_engine::with_bytes;
+use strata_testkit::require;
 use strata_testkit::tiny_nemochonk_mxfp4;
 
 use crate::{VkOffload, Vulkan, device_bytes, shader};
@@ -53,9 +54,18 @@ fn no_device() -> bool {
     // the store needs double precision (S27-R019)
     let able = Vulkan::new().is_ok_and(|vk| vk.float64()) && shader("expert_mxfp4").is_some();
     if !able {
-        eprintln!("SKIP: no Vulkan device with double precision or no shaders");
+        require::missing(
+            "vulkan",
+            "no Vulkan device with double precision or no shaders",
+        );
     }
     !able
+}
+
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    require::check_hidden_card("offload_fault_tests::", &["vulkan"]);
 }
 
 fn survives(kind: Fault) {

@@ -64,11 +64,17 @@ fn check_bits(m: &NemoChonk<'_>, off: &Arc<HipOffload>, want: &[Vec<u32>], at: &
     assert_eq!(off.failed_calls(), 0, "{at}");
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    common::require::check_hidden_card("", &["hip"]);
+}
+
 // covers S27-R018
 #[test]
 fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
     if Hip::open().is_err() {
-        eprintln!("SKIP: no HIP device");
+        common::require::missing("hip", "no HIP device");
         return;
     }
     // MXFP4 experts as the real file has them, and the F32 ones of the other fixture
@@ -111,7 +117,7 @@ fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
 #[test]
 fn a_reserve_larger_than_the_free_memory_keeps_the_experts_on_the_cpu() {
     let Ok(hip) = Hip::open() else {
-        eprintln!("SKIP: no HIP device");
+        common::require::missing("hip", "no HIP device");
         return;
     };
     let total = hip.info().total_bytes as u64;
@@ -151,7 +157,7 @@ fn store_under(set: &GgufSet, reserve: u64, pressure: u64) -> (StoreSize, u64) {
 #[test]
 fn memory_taken_after_the_load_shrinks_the_store() {
     let Ok(hip) = Hip::open() else {
-        eprintln!("SKIP: no HIP device");
+        common::require::missing("hip", "no HIP device");
         return;
     };
     let free = hip.free_bytes_now().unwrap() as u64;

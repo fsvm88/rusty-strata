@@ -833,26 +833,62 @@ fn choose_on_a_machine_without_a_card_is_the_cpu() {
 mod device {
     use super::*;
     use strata_server::offload_device::for_request;
+    use strata_testkit::require;
     use strata_testkit::vram::{
         Holder, hold_when_asked, own_drm, own_hip, sysfs_free, wait_for_free,
     };
 
     /// The backends that load `path` on this machine, asked for by name, in the order of `auto`.
     fn able(path: &Path) -> Vec<&'static str> {
-        let able: Vec<_> = ORDER
+        ORDER
             .into_iter()
             .filter(|(_, _, built)| *built)
-            .filter(|(_, kind, _)| {
-                let offload = for_request(&asks(*kind, path)).unwrap().unwrap();
-                let e = CpuEngine::open_lazy(path, "m", 256).unwrap();
-                e.with_offload(offload).load().is_ok()
+            .filter(|(name, kind, _)| {
+                let loaded = load(&asks(*kind, path));
+                if let Err(e) = &loaded {
+                    require::not_loaded(name, e);
+                }
+                loaded.is_ok()
             })
             .map(|(name, ..)| name)
-            .collect();
-        if able.is_empty() {
-            eprintln!("SKIP: no backend of this build loads the model here");
+            .collect()
+    }
+
+    fn load(req: &DeviceRequest<'_>) -> Result<(), String> {
+        let offload = for_request(req).unwrap().unwrap();
+        let e = CpuEngine::open_lazy(req.path, "m", 256).unwrap();
+        e.with_offload(offload).load().map_err(|e| e.to_string())
+    }
+
+    // covers S27-R026: a card that is only full is not a missing one, by the backends' own refusals
+    #[test]
+    fn a_full_card_is_not_a_missing_one() {
+        let _alone = ALONE.blocking_lock();
+        let file = fixture("full");
+        for (name, kind, _) in ORDER.into_iter().filter(|(_, _, built)| *built) {
+            // the reserve is more than any card has, so nothing is left for the matrices
+            let e = load(&DeviceRequest {
+                vram_reserve_mib: 1 << 20,
+                ..asks(kind, &file.0)
+            })
+            .expect_err("no room");
+            if !e.contains("MiB are available") {
+                require::not_loaded(name, &e);
+                continue;
+            }
+            let said = require::load_verdict(Some(name), name, &e);
+            assert!(said.as_ref().is_ok_and(|l| l.contains(&e)), "{said:?}");
+            // another refusal is one, and has its reason
+            let other = require::load_verdict(Some(name), name, "no such card");
+            assert!(other.is_err_and(|e| e.contains("no such card")), "{name}");
         }
-        able
+    }
+
+    // covers S27-R026
+    #[test]
+    fn a_hidden_card_fails_these_tests_when_it_is_required() {
+        let built: Vec<_> = ORDER.iter().filter(|b| b.2).map(|b| b.0).collect();
+        require::check_hidden_card("device::", &built);
     }
 
     fn auto_engine(req: &DeviceRequest<'_>) -> CpuEngine {
@@ -960,7 +996,7 @@ mod device {
     fn a_hip_load_refused_after_the_open_leaves_only_the_runtimes_memory() {
         let _alone = ALONE.blocking_lock();
         if strata_hip::Hip::open().is_err() {
-            eprintln!("SKIP: no HIP device");
+            require::missing("hip", "no HIP device");
             return;
         }
         let file = fixture("refused");

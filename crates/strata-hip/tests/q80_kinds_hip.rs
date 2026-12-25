@@ -154,12 +154,18 @@ fn an_mxfp4_block_with_a_nan_scale_adds_nothing_on_either_side() {
     assert!(on_the_cpu, "the CPU");
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_the_nemochonk_test_when_it_is_required() {
+    strata_testkit::require::check_hidden_card("the_quantiser_matches", &["hip"]);
+}
+
 // covers S27-R018
 /// The quantiser at the ends of the range of `f32`: see [`strata_testkit::q8_extremes`].
 #[test]
 fn the_quantiser_matches_the_cpu_on_extreme_blocks() {
     if !Hip::is_available() {
-        eprintln!("SKIP: no HIP device");
+        strata_testkit::require::missing("hip", "no HIP device");
         return;
     }
     let hip = Hip::open().unwrap();

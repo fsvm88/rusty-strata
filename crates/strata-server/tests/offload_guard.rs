@@ -417,6 +417,7 @@ mod device {
     use strata_server::device::{DeviceKind, DeviceRequest};
     use strata_server::offload_device::for_request;
     use strata_server::vram_governor::StoreAction;
+    use strata_testkit::require;
     use strata_testkit::vram::{
         Holder, hold_when_asked, own_drm, own_hip, sysfs_free, wait_for_free,
     };
@@ -518,6 +519,17 @@ mod device {
             let vk = strata_vulkan::Vulkan::new().unwrap();
             (vk.buffer(bytes).unwrap(), vk)
         });
+    }
+
+    // covers S27-R026
+    #[test]
+    fn a_hidden_card_fails_these_tests_when_it_is_required() {
+        let built = [
+            ("hip", cfg!(feature = "hip")),
+            ("vulkan", cfg!(feature = "vulkan")),
+        ];
+        let built: Vec<_> = built.iter().filter(|b| b.1).map(|b| b.0).collect();
+        require::check_hidden_card("device::", &built);
     }
 
     /// Another process that takes `mib` MiB of the card through HIP or Vulkan.
@@ -735,11 +747,11 @@ mod device {
     fn hip() -> Option<strata_hip::Hip> {
         for _ in 0..4 {
             if strata_hip::Hip::open().is_err() {
-                eprintln!("SKIP: no HIP device");
+                require::missing("hip", "no HIP device");
                 return None;
             }
         }
-        strata_hip::Hip::open().ok()
+        Some(strata_hip::Hip::open().unwrap())
     }
 
     /// A Vulkan device to ask, on a machine that can run the store.
@@ -751,8 +763,9 @@ mod device {
                 && strata_vulkan::shader("expert_mxfp4").is_some()
         });
         if vk.is_none() {
-            eprintln!(
-                "SKIP: no Vulkan device with double precision and a memory budget, or no shaders"
+            require::missing(
+                "vulkan",
+                "no Vulkan device with double precision and a memory budget, or no shaders",
             );
         }
         vk

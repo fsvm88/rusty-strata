@@ -423,7 +423,19 @@ mod tests {
     use strata_engine::attention::KvFormat;
     use strata_engine::nemochonk::NemoChonk;
     use strata_testkit as common;
-    use strata_testkit::vram::{Holder, MIB, hold_when_asked, wait_for_free};
+    use strata_testkit::require;
+    use strata_testkit::vram::{Holder, MIB, hold_when_asked, holders, wait_for_free};
+
+    // covers S27-R026
+    #[test]
+    fn a_hidden_card_fails_these_tests_when_it_is_required() {
+        let built = [
+            ("hip", cfg!(feature = "hip")),
+            ("vulkan", cfg!(feature = "vulkan")),
+        ];
+        let built: Vec<_> = built.iter().filter(|b| b.1).map(|b| b.0).collect();
+        require::check_hidden_card("offload_device::tests::", &built);
+    }
 
     fn request(kind: DeviceKind, path: &std::path::Path, reserve_mib: u64) -> DeviceRequest<'_> {
         DeviceRequest {
@@ -650,7 +662,8 @@ mod tests {
         let m = NemoChonk::load(set).unwrap();
         let want = logits(&m);
         Sink::process().take();
-        let (off, summary) = (offload(&path).factory)(set).unwrap();
+        let (off, summary) =
+            (offload(&path).factory)(set).unwrap_or_else(|e| panic!("{e}; {}", holders()));
         let reg = strata_engine::offload::register(off.clone());
         let got = logits(&m);
         drop(reg);
@@ -659,7 +672,7 @@ mod tests {
         log.retain(|l| l.contains("WARN") && l.contains("strata::device"));
         let stats = off.stats();
         assert!(stats.products > 0, "no matrix on the device: {summary}");
-        assert_eq!(stats.failed_calls, 0);
+        assert_eq!(stats.failed_calls, 0, "{summary}: {}", holders());
         (summary, log, stats)
     }
 
@@ -717,7 +730,7 @@ mod tests {
     fn the_hip_store_is_off_for_expert_kinds_it_does_not_take() {
         use strata_gguf::GgmlType::{F16, F32, Mxfp4, Q4_0, Q8_0};
         if strata_hip::Hip::open().is_err() {
-            eprintln!("SKIP: no HIP device");
+            require::missing("hip", "no HIP device");
             return;
         }
         let taken = |n: &str| if n.contains("down") { Q8_0 } else { Mxfp4 };
@@ -780,7 +793,10 @@ mod tests {
         let able = strata_vulkan::Vulkan::new().is_ok_and(|vk| vk.float64())
             && strata_vulkan::shader("expert_mxfp4").is_some();
         if !able {
-            eprintln!("SKIP: no Vulkan device with double precision or no shaders");
+            require::missing(
+                "vulkan",
+                "no Vulkan device with double precision or no shaders",
+            );
         }
         able
     }
@@ -791,7 +807,7 @@ mod tests {
     fn a_vulkan_device_without_double_precision_serves_without_the_store() {
         let open = strata_vulkan::Vulkan::new_without_float64;
         if open().is_err() || strata_vulkan::shader("matvec_q8_0_exact").is_none() {
-            eprintln!("SKIP: no Vulkan device or no shaders");
+            require::missing("vulkan", "no Vulkan device or no shaders");
             return;
         }
         let bytes = common::tiny_nemochonk_mxfp4(5);
@@ -829,11 +845,11 @@ mod tests {
     fn warm_hip() -> Option<strata_hip::Hip> {
         for _ in 0..4 {
             if strata_hip::Hip::open().is_err() {
-                eprintln!("SKIP: no HIP device");
+                require::missing("hip", "no HIP device");
                 return None;
             }
         }
-        strata_hip::Hip::open().ok()
+        Some(strata_hip::Hip::open().unwrap())
     }
 
     // covers S27-R018
@@ -856,7 +872,7 @@ mod tests {
         let vk = strata_vulkan::Vulkan::new().unwrap();
         let free = || vk.free_bytes_now();
         if free().is_none() && !vk.name().contains("RADV") {
-            eprintln!("SKIP: the driver has no memory budget");
+            require::missing("vulkan", "the driver has no memory budget");
             return;
         }
         check(DeviceKind::Vulkan, || {
@@ -882,19 +898,33 @@ mod tests {
         let bytes = common::tiny_nemochonk_mxfp4(5);
         let reserve = before / MIB - 384;
         for experts in [0, 64 * MIB] {
+            let start = holders();
             let (summary, log, _) = serve(&bytes, |_| pressed(reserve * MIB, experts));
             let left = free() / MIB;
+            // a failure of this test was seen once and not explained: every message has the whole picture, taken while the other
+            // process still holds its memory
+            let card = format!(
+                "experts {experts}, {} MiB free at first, {left} left, reserve {reserve}: {summary}\nbefore: {start}\nafter: {}",
+                before / MIB,
+                holders()
+            );
             assert!(DURING.lock().unwrap().take().is_some(), "no pressure");
-            assert!(left < reserve, "{left} MiB left of {reserve}: {summary}");
+            assert!(left < reserve, "the reserve is kept: {card}");
             let figure = format!("reserve {reserve} MiB");
             let named = log
                 .iter()
                 .any(|l| l.contains(&figure) && l.contains(" MiB free"));
-            assert!(named, "{left} MiB left, {figure}: {log:?}");
-            assert!(log.len() <= 2, "{log:?}");
+            assert!(named, "{log:?}: {card}");
+            assert!(log.len() <= 2, "{log:?}: {card}");
             wait_for_free(&free, before - 64 * MIB);
-            let (_, log, _) = serve(&bytes, |_| alone(reserve * MIB, experts));
-            assert_eq!(log, [""; 0]);
+            let start = holders();
+            let (summary, log, _) = serve(&bytes, |_| alone(reserve * MIB, experts));
+            assert!(
+                log.is_empty(),
+                "alone, {} MiB free, reserve {reserve}: {summary}: {log:?}\nbefore: {start}\nafter: {}",
+                free() / MIB,
+                holders()
+            );
             wait_for_free(&free, before - 64 * MIB);
         }
     }
@@ -928,7 +958,7 @@ mod tests {
         }
         let vk = strata_vulkan::Vulkan::new().unwrap();
         if vk.free_bytes_now().is_none() {
-            eprintln!("SKIP: the driver has no memory budget");
+            require::missing("vulkan", "the driver has no memory budget");
             return;
         }
         // the first device is asked for the free memory, the second takes the matrices

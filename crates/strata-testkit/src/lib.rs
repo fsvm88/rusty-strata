@@ -21,6 +21,7 @@ pub mod moe_engine;
 pub mod moe_trio;
 pub mod oracle;
 pub mod q8_extremes;
+pub mod require;
 pub mod vram;
 
 use std::path::PathBuf;

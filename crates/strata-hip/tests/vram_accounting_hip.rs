@@ -6,8 +6,9 @@ use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::offload::HipOffload;
 use strata_testkit::moe_engine::with_bytes;
+use strata_testkit::require;
 use strata_testkit::vram::{
-    Holder, MIB, hold_when_asked, own_hip, q8_matrices, sysfs_free, wait_for_free,
+    Holder, MIB, hold_when_asked, holders, own_hip, q8_matrices, sysfs_free, wait_for_free,
 };
 
 /// What the desktop may take or give back while a test runs, and what the device takes besides the buffers.
@@ -26,11 +27,17 @@ fn hold_memory_for_another_process() {
     });
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    require::check_hidden_card("", &["hip"]);
+}
+
 // covers S27-R018: memory held by another process counts, also when this one holds some too
 #[test]
 fn the_free_memory_follows_what_another_process_holds() {
     let Ok(hip) = Hip::open() else {
-        eprintln!("SKIP: no HIP device");
+        require::missing("hip", "no HIP device");
         return;
     };
     // 2.5 GiB are taken in all, and 1.5 GiB stay for the desktop
@@ -47,6 +54,14 @@ fn the_free_memory_follows_what_another_process_holds() {
         let other = Holder::start("hold_memory_for_another_process", 2048 * MIB);
         let held = free(&hip);
         let sysfs = sysfs_free();
+        // what a failed check of the card's memory prints names the other process and what it holds
+        let who = format!("[{}] HIP ", other.pid());
+        let text = holders();
+        let named = text.split_once(&who).and_then(|(_, t)| {
+            let mib = t.split_whitespace().next()?;
+            mib.parse::<u64>().ok()
+        });
+        assert!(named.is_some_and(|m| m >= 2048), "{who}: {text}");
         drop(other);
         drop(mine);
         eprintln!(
@@ -75,8 +90,12 @@ fn load(set: &GgufSet, tensors: &[(String, usize, usize)]) -> (u64, u64) {
 // covers S27-R018: the driver rounds an allocation up, which counts: the reserve and `device.vram_budget_mib` rest on this number
 #[test]
 fn a_load_takes_no_more_of_the_card_than_it_says() {
-    if Hip::open().is_err() || own_hip().is_none() {
-        eprintln!("SKIP: no HIP device, or no counter of this process's memory");
+    if Hip::open().is_err() {
+        require::missing("hip", "no HIP device");
+        return;
+    }
+    if own_hip().is_none() {
+        eprintln!("SKIP: no counter of this process's memory");
         return;
     }
     // a little over 2 MiB each: the driver gives out 4

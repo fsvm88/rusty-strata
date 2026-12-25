@@ -58,7 +58,7 @@ fn header_check(bytes: &[u8]) -> Fixture {
     fx
 }
 
-// covers S26 (graph: GDP, sparse attention with the indexer past top_k, latent MoE, streams)
+// covers S26-R004, S26-R005, S26-R006, S26-R007 (the indexer past `top_k` too)
 #[test]
 fn nemochonk_matches_the_llama_cpp_oracle() {
     let bytes = bytes();

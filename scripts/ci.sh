@@ -18,6 +18,21 @@ step() {
     echo "ci: ${name}: $(($(date +%s) - s))s"
 }
 
+# The nemochonk device tests fail, instead of skipping, for the backends listed here (S27-R026): those whose compiler (found
+# as the build scripts find it) and driver are on this machine. A value from the caller stays, also an empty one.
+if [ -z "${STRATA_REQUIRE_DEVICE+set}" ]; then
+    STRATA_REQUIRE_DEVICE=
+    if [ -x "${ROCM_PATH:-${HIP_PATH:-/opt/rocm}}/bin/hipcc" ] && [ -e /dev/kfd ]; then
+        STRATA_REQUIRE_DEVICE=hip
+    fi
+    if { [ -n "${GLSLC:-}" ] || command -v glslc >/dev/null; } && ls /dev/dri/renderD* >/dev/null 2>&1 &&
+        [ -n "$(ls /usr/share/vulkan/icd.d/*.json /usr/local/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2>/dev/null)" ]; then
+        STRATA_REQUIRE_DEVICE="${STRATA_REQUIRE_DEVICE:+$STRATA_REQUIRE_DEVICE,}vulkan"
+    fi
+fi
+export STRATA_REQUIRE_DEVICE
+echo "ci: STRATA_REQUIRE_DEVICE=$STRATA_REQUIRE_DEVICE"
+
 step fmt cargo fmt --all -- --check
 # Panic policy (ADR 0040): the panic-family lints are warn in the workspace table; tests and integration-test helpers
 # may use them, production code (lib + bin targets, all features) may not.

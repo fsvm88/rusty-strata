@@ -6,6 +6,7 @@ use std::sync::Arc;
 use strata_testkit as common;
 
 use common::moe_engine::with_bytes;
+use common::require::{check_hidden_card, missing};
 use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::{self, NemoChonk, RELU_CLAMP, relu_sq_clamped};
 use strata_engine::offload::{BATCH_MAX, MatvecOffload, register};
@@ -53,9 +54,18 @@ fn offload(set: &GgufSet, budget: u64, reserve: u64) -> Arc<VkOffload> {
 fn no_store_here() -> bool {
     let able = Vulkan::new().is_ok_and(|vk| vk.float64()) && shader("expert_mxfp4").is_some();
     if !able {
-        eprintln!("SKIP: no Vulkan device with double precision or no shaders");
+        missing(
+            "vulkan",
+            "no Vulkan device with double precision or no shaders",
+        );
     }
     !able
+}
+
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    check_hidden_card("", &["vulkan"]);
 }
 
 /// The tokens one by one, then as one chunk (the experts of several tokens in one launch), against the CPU's bits.
@@ -129,7 +139,7 @@ fn a_device_without_double_precision_refuses_the_store_and_keeps_the_matrices() 
         Vulkan::new_without_float64(),
         shader("matvec_q8_0_exact").and(shader("expert_mxfp4")),
     ) else {
-        eprintln!("SKIP: no Vulkan device or no shaders");
+        missing("vulkan", "no Vulkan device or no shaders");
         return;
     };
     with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
@@ -166,7 +176,7 @@ fn free_memory() -> Option<u64> {
 #[test]
 fn a_reserve_larger_than_the_free_memory_keeps_the_experts_on_the_cpu() {
     if free_memory().is_none() {
-        eprintln!("SKIP: no Vulkan device, no shaders or no memory budget");
+        missing("vulkan", "no Vulkan device, no shaders or no memory budget");
         return;
     }
     with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
@@ -213,7 +223,7 @@ fn store_under(set: &GgufSet, reserve: u64, pressure: u64) -> (StoreSize, u64) {
 #[test]
 fn memory_taken_after_the_load_shrinks_the_store() {
     let Some(free) = free_memory() else {
-        eprintln!("SKIP: no Vulkan device, no shaders or no memory budget");
+        missing("vulkan", "no Vulkan device, no shaders or no memory budget");
         return;
     };
     // at most 768 MiB are taken in all, and 1.5 GiB stay for the desktop
@@ -274,7 +284,7 @@ fn differing(first: u32, stride: u32) -> Vec<u32> {
 #[test]
 fn the_device_activation_matches_on_a_spread_of_inputs() {
     if relu_sq_on_device(&[0], 1.0, 1.0).is_err() {
-        eprintln!("SKIP: no Vulkan device with double precision");
+        missing("vulkan", "no Vulkan device with double precision");
         return;
     }
     let bad = differing(0, 1021);
@@ -306,7 +316,7 @@ fn the_device_activation_matches_on_every_input() {
 #[test]
 fn the_device_quantisation_matches_the_cpu_on_extreme_blocks() {
     if relu_sq_on_device(&[0], 1.0, 1.0).is_err() {
-        eprintln!("SKIP: no Vulkan device with double precision");
+        missing("vulkan", "no Vulkan device with double precision");
         return;
     }
     let mut seen = (0, 0);
@@ -327,7 +337,7 @@ fn the_device_quantisation_matches_the_cpu_on_extreme_blocks() {
 #[test]
 fn the_device_quantisation_matches_the_cpu_on_many_blocks() {
     if relu_sq_on_device(&[0], 1.0, 1.0).is_err() {
-        eprintln!("SKIP: no Vulkan device with double precision");
+        missing("vulkan", "no Vulkan device with double precision");
         return;
     }
     const BLOCKS: usize = 1 << 20;

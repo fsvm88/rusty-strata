@@ -13,7 +13,7 @@ const CORPUS: &str = concat!(
     "/../../testdata/tokenizer/nemochonk_corpus.json"
 );
 
-// covers ADR 0057 (tokenizer)
+// covers S26-R008, when the file is given
 #[test]
 fn ids_match_llama_cpp_on_the_nemochonk_vocabulary() {
     let Some(path) = std::env::var_os("STRATA_TEST_NEMOCHONK_GGUF") else {

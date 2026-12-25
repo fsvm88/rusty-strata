@@ -77,6 +77,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | gpt-oss | `gpt-oss` | yes | HIP |
 | Gemma 4, Nemotron-H | `gemma4`, `nemotron_h_moe` | yes | HIP, fast mode only |
 | Ling 3, Granite 4.0-H, LFM2.5 | `bailingmoe3`, `granitehybrid`, `lfm2moe` | yes | HIP, fast mode only, whole model on the card |
+| Mistral 5 Nano | `nemochonk` | yes | HIP, Vulkan: the matrices, and part of the experts when `device.expert_cache_mib` is set |
 
 (1) `--device auto` therefore keeps these models on the CPU.
 
@@ -98,7 +99,7 @@ Rust 1.98 (pinned in `rust-toolchain.toml`).
 cargo build --release -p strata-cli                      # CPU engine only
 cargo build --release -p strata-cli --features hip       # CPU + HIP (needs ROCm and hipcc)
 cargo build --release -p strata-cli --features gpu,hip   # CPU + HIP + wgpu
-cargo build --release -p strata-cli --features vulkan    # CPU + Vulkan (Bonsai)
+cargo build --release -p strata-cli --features vulkan    # CPU + Vulkan (Bonsai, Mistral 5 Nano)
 ```
 
 Without `hipcc`, the `hip` feature builds a placeholder and `--device hip` refuses to start. `scripts/package.sh` makes

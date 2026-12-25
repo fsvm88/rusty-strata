@@ -150,14 +150,12 @@ Bonsai-only scope, on the same request.
   else may use it beside them (one lock in the test file, and the filter in `.config/nextest.toml` for the other binaries). The real
   file was served through a drop and a return once on each backend (ADR 0058). Untested: a driver without a free-memory figure, other
   than by the decision's own test.
-- **A green run is not proof that a device ran.** These print `SKIP` and pass without a device, its compiler or the real file, and there
-  is no switch that makes them fail instead (`STRATA_TEST_HIP=0` and `STRATA_TEST_GPU=0` only force other tests to skip): `strata-hip`
-  `nemochonk_offload_hip`, `nemochonk_expert_cache`, `vram_accounting_hip`, `relu_sq_exact` and `offload_fault_tests`; `strata-vulkan`
-  `nemochonk_offload`, `nemochonk_expert_cache_vk`, `vram_accounting` and `offload_fault_tests`; the device tests in `strata-server/src/offload_device.rs`
-  and those of `strata-server/tests/offload_guard.rs`; `strata-engine`
-  `nemochonk_real_oracle`; `strata-tok` `nemochonk_real`. Look for `SKIP` with `-- --nocapture`.
+- **A green run is proof that a device ran only under `STRATA_REQUIRE_DEVICE`** (S27-R026), and only for the tests listed there. The other
+  device tests of the repo still print `SKIP` and pass; `STRATA_TEST_HIP=0` and `STRATA_TEST_GPU=0` force some of them to skip and do
+  nothing here.
 
-On Vulkan the projections that share an activation go to the device in one submission (`matvec_group`); HIP launches them one at a time.
+The projections that share an activation go to the device in one submission on both backends (`matvec_group`). On HIP that is one upload
+and one quantisation of the activation, a kernel launch for each matrix (two when R023 splits the chunk), and one wait for all the results.
 
 ## I1 performance (user goal 2026-12-24: improve the HIP and Vulkan paths)
 
@@ -325,6 +323,21 @@ On Vulkan the projections that share an activation go to the device in one submi
     guard never acts. RADV keeps the memory of the store's command buffers (1.8 MiB at most). `POST /v1/vram` does not work for this model.
   - The decision is `vram_governor::StoreGuard`, pure. It has the hysteresis and the dwell of ADR 0056 G3 and that sampler's thread, but
     not its `Governor`: that one resizes in steps, and its dwell also runs while there is too little room for a useful store.
+- **S27-R026 A required device.** `STRATA_REQUIRE_DEVICE` lists the backends (`hip`, `vulkan`, `gpu`, separated by commas) whose device tests
+  must run: without the device, or without what they need of it (the shaders, double precision, the memory budget), they fail and say
+  why, where they otherwise print `SKIP` and pass. Unset or empty requires nothing. A name that is none of the three fails every such
+  test that finds something missing. A backend whose cargo feature is off is never missing; one built as a stub, without its compiler,
+  is. One helper, `strata-testkit/src/require.rs`.
+  - *Who uses it:* the tests of this model only. `strata-hip`: `nemochonk_offload_hip`, `nemochonk_expert_cache`, `vram_accounting_hip`,
+    `relu_sq_exact`, `offload_fault_tests`; `strata-vulkan`: `nemochonk_offload`, `nemochonk_expert_cache_vk`, `vram_accounting`,
+    `offload_fault_tests`; `strata-server`: `offload_device`, `offload_guard`, `offload_auto`; `strata-cli`: `offload_auto`; and in files
+    shared with other models the tests of R018, R021 and R023: one in `strata-hip`'s `q80_kinds_hip`, two in its `rows_hip`, one in
+    `strata-vulkan`'s `recorder`. None of them uses wgpu, so `gpu` is accepted and changes nothing today. Each file runs these tests
+    again with the card hidden to check the switch.
+  - *What still prints `SKIP`:* a card with too little free memory for the test (a load refused because the matrices do not fit
+    included; any other failed load counts as a missing device), and a machine without the amdgpu counters. `nemochonk_real_oracle` and `strata-tok`'s `nemochonk_real` skip without their files, whatever the switch says.
+  - *`scripts/ci.sh`* sets it, unless the caller has (also to nothing): `hip` when it finds `hipcc` and `/dev/kfd`, `vulkan` when it finds
+    `glslc`, a Vulkan driver and a render node. It prints the value.
 
 ## Later steps (no requirements yet)
 

@@ -112,11 +112,17 @@ fn a_recorded_command_buffer_can_be_resubmitted_with_new_host_input() {
     vk.free_buffer(by);
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_the_nemochonk_test_when_it_is_required() {
+    strata_testkit::require::check_hidden_card("a_host_buffer_refuses", &["vulkan"]);
+}
+
 // covers S27-R021: the offload writes its inputs and reads its outputs through these
 #[test]
 fn a_host_buffer_refuses_ranges_outside_it() {
     let Ok(vk) = Vulkan::new() else {
-        eprintln!("SKIP: no Vulkan device with cooperative matrices");
+        strata_testkit::require::missing("vulkan", "no Vulkan device");
         return;
     };
     let mut b = vk.host_buffer_mapped(64).expect("host buffer");

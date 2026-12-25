@@ -26,8 +26,11 @@ pub fn sysfs_free() -> Option<u64> {
 
 /// What this process holds of the card through HIP, which goes through the compute driver (KFD).
 pub fn own_hip() -> Option<u64> {
-    let dir = format!("/sys/class/kfd/kfd/proc/{}", std::process::id());
-    std::fs::read_dir(dir)
+    hip_of(std::process::id())
+}
+
+fn hip_of(pid: u32) -> Option<u64> {
+    std::fs::read_dir(format!("/sys/class/kfd/kfd/proc/{pid}"))
         .ok()?
         .flatten()
         .filter(|f| f.file_name().to_string_lossy().starts_with("vram_"))
@@ -37,8 +40,15 @@ pub fn own_hip() -> Option<u64> {
 
 /// What this process holds of the card through the graphics driver (Vulkan), by its DRM clients.
 pub fn own_drm() -> Option<u64> {
+    drm_of(std::process::id())
+}
+
+fn drm_of(pid: u32) -> Option<u64> {
     let mut clients = std::collections::BTreeMap::new();
-    for f in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
+    for f in std::fs::read_dir(format!("/proc/{pid}/fdinfo"))
+        .ok()?
+        .flatten()
+    {
         let text = std::fs::read_to_string(f.path()).unwrap_or_default();
         let field = |key: &str| {
             let line = text.lines().find_map(|l| l.strip_prefix(key))?;
@@ -49,6 +59,24 @@ pub fn own_drm() -> Option<u64> {
         }
     }
     (!clients.is_empty()).then(|| clients.values().sum())
+}
+
+/// Who holds the card now, for the message of a failed check: the kernel's free memory, and what each process holds that this
+/// user may look at.
+pub fn holders() -> String {
+    let mib = |b: Option<u64>| b.map_or("-".to_owned(), |b| (b / MIB).to_string());
+    let mut out = format!("sysfs: {} MiB free; held in MiB:", mib(sysfs_free()));
+    let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    for pid in processes.filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok()) {
+        let (hip, drm) = (hip_of(pid), drm_of(pid));
+        if hip.is_none() && drm.is_none() {
+            continue;
+        }
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let (hip, drm) = (mib(hip), mib(drm));
+        out += &format!(" {} [{pid}] HIP {hip} graphics {drm};", name.trim());
+    }
+    out
 }
 
 const ASKED: &str = "STRATA_TEST_HOLD_BYTES";
@@ -91,8 +119,12 @@ impl Holder {
             .map_while(Result::ok)
             .any(|l| l.contains(HOLDING));
         let holder = Self { child, stdin, out };
-        assert!(holds, "{name} did not take {bytes} bytes");
+        assert!(holds, "{name} did not take {bytes} bytes; {}", holders());
         holder
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 }
 
@@ -111,9 +143,10 @@ pub fn wait_for_free(free: impl Fn() -> u64, bytes: u64) {
     while free() < bytes {
         assert!(
             start.elapsed().as_secs() < 10,
-            "{} MiB free, {} expected",
+            "{} MiB free, {} expected; {}",
             free() / MIB,
-            bytes / MIB
+            bytes / MIB,
+            holders()
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

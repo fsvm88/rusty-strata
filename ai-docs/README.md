@@ -150,7 +150,7 @@ Outside `ai-docs/` but part of the evidence chain:
 - [../tools/](../tools/): table and corpus generators (`gen_tables.py`, `gen_unicode_tables.py`)
 - [../scripts/ci.sh](../scripts/ci.sh): the single CI entry point (fmt, clippy `-D warnings`, tests, spec coverage)
 - [../scripts/membw.c](../scripts/membw.c): a read-only AVX2 DRAM bandwidth probe with thread pinning (`gcc -O3 -mavx2 -pthread scripts/membw.c`, then `./a.out <cpu list>`); measured: 42 GB/s for one thread, about 50 GB/s ceiling reached by two
-- [../scripts/real-files.sh](../scripts/real-files.sh): the ignored real-file suite (llama.cpp oracles, CPU-vs-device bit identity, slot round trips) with the model variables; `list` prints the groups, `REAL_FILES_STRICT=1` fails on a skip
+- [../scripts/real-files.sh](../scripts/real-files.sh): the ignored real-file suite (llama.cpp oracles, CPU-vs-device bit identity, slot round trips) with the model variables; `list` prints the groups, `REAL_FILES_STRICT=1` fails on a skip; `real-files.sh nemochonk [hip|vulkan|cpu]...` runs the known replies and the slot round trip on the real NemoChonk file (`scripts/nemochonk-real.py`)
 
 ## Testdata (`../testdata/`)
 
@@ -201,8 +201,8 @@ prompt-lookup and MTP speculation (opt-in; MTP is not faster on the real packs, 
 web app (S21); logs and Prometheus metrics (S23); `strata doctor|bench|tune|monitor|connect|models|launch|update`.
 
 **Quality**: `scripts/ci.sh` (fmt, clippy with the panic policy of ADR 0040, tests, spec coverage) is the gate; spec
-coverage is 750 of 786 requirements with tests (`cargo run -q -p xtask -- spec-coverage`, 2026-12-24; S26 counts as 0 of 9 because its
-tests name the spec, not the requirement). Eleven hardening passes,
+coverage is 762 of 788 requirements with tests (`cargo run -q -p xtask -- spec-coverage`, 2026-12-25). `ci.sh` fails instead of skipping
+when a card it finds does not run the `nemochonk` device tests (S27-R026); the other device tests still skip. Eleven hardening passes,
 the NaN hardening (ADR 0042) and the C-ABI and boundary validation (ADR 0041) are recorded in
 [history.md](history.md); the instrumented suite covered about 90% of lines at the last coverage run. The cargo-fuzz
 targets (`fuzz/`: `gguf_parse`, `tokenizer_vocab`, `quant_blocks`) run locally, not in CI.

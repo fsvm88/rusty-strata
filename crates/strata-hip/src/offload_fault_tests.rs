@@ -6,6 +6,7 @@ use strata_engine::nemochonk;
 use strata_gguf::GgufSet;
 use strata_testkit::faults::{self, ALL, Fault, Subject};
 use strata_testkit::moe_engine::with_bytes;
+use strata_testkit::require;
 use strata_testkit::{tiny_nemochonk_mxfp4, tiny_nemochonk_q8};
 
 use crate::offload::HipOffload;
@@ -53,9 +54,15 @@ fn five(set: &GgufSet) -> u64 {
 fn no_device() -> bool {
     let none = !Hip::is_available();
     if none {
-        eprintln!("SKIP: no HIP device");
+        require::missing("hip", "no HIP device");
     }
     none
+}
+
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    require::check_hidden_card("offload_fault_tests::", &["hip"]);
 }
 
 fn survives(kind: Fault) {

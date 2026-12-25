@@ -228,8 +228,8 @@ request. N1-N7 are unchanged.
   (157 to 1,208 tokens). `spiral_labels` stopped normally at 2,758 tokens on Vulkan.
 - **What limits it:** about 100 us per device submission on this queue (measured; polling the fence and pre-recording command buffers did not
   change it). Grouping the products that share an activation halves the submissions; only Vulkan groups (HIP's `matvec_group` is the default,
-  one launch at a time). Parallelising the shader across blocks was tried and was slower.
-- Not covered: prefill is token by token (no batched path); the `output.weight` product is on the card, the embedding lookup is not.
+  one launch at a time; since 2026-12-24 HIP groups them too, S27). Parallelising the shader across blocks was tried and was slower.
+- Not covered at that date: prefill was token by token (chunks since 2026-12-24, S27-R016); the `output.weight` product is on the card, the embedding lookup is not.
 
 **Benchmark snapshot (Vulkan, 2026-12-24, partial):** freshbench 7/7. freshbench2 reached 3 of 25 (all passed) before the 60-minute cap
 stopped the run: the fourth problem (`odd_pal_parts`) was still generating after about 50 minutes, against 17-133 s for the ten before it.

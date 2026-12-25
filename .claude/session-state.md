@@ -11,7 +11,7 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
 
 ## Goal (user, 2026-12-25): keep improving `nemochonk` on Vulkan and HIP, autonomously, with trios
-- Order now: q7, p1 done (prompts +7% on both backends: one read of the weights for 4/8 tokens; CPU kernel and larger chunks rejected); q3 running (test gaps), then p2 (rest of a prompt token, brief has numbers), q4, q5, q6, q8. Briefs in `nc-dev/trio/`. A video player (mpv) slows HIP: check before timing.
+- Order now: q7, p1, q3 done; p2 running (rest of a prompt token), then c1 (correctness: HIP stub lacks 26 symbols so `--features hip` does not link without hipcc; Vulkan copy/dispatch bounds; `HipOffload::load` counts plain sizes), q4, q5, q6, q8. Briefs in `nc-dev/trio/`. A video player (mpv) slows HIP: check before timing. Real-file gate now: `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` (6 min).
 - The machine rebooted on 2026-12-25 01:38: amdgpu display bug (phantom plane, NULL pointer). Nothing lost. `sync` before GPU series.
 
 ## Queue (user, 2026-12-24 evening): second review, then `auto`, then the HIP experiment

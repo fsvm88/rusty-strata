@@ -137,7 +137,12 @@ pub struct Skipped {
 
 impl std::fmt::Display for Skipped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.backend, self.reason)
+        // a backend's own message may start with its name too
+        let reason = self.reason.to_string();
+        let named = reason
+            .strip_prefix(self.backend)
+            .and_then(|r| r.strip_prefix(": "));
+        write!(f, "{}: {}", self.backend, named.unwrap_or(&reason))
     }
 }
 

@@ -56,7 +56,8 @@ pub enum Arch {
     /// optional two-level indexer selection and an optional n-gram embedding (spec S17i). CPU engine only.
     Deepseek41,
     /// `nemochonk` (Mistral 5 Nano): three wide residual streams, gated-delta-product and sparse multi-query attention
-    /// blocks, dense and latent-MoE feed-forward blocks (ADR 0057, spec S26). CPU engine only.
+    /// blocks, dense and latent-MoE feed-forward blocks (ADR 0057, spec S26). CPU engine, with an optional matvec
+    /// offload to HIP or Vulkan (spec S27).
     Nemochonk,
 }
 

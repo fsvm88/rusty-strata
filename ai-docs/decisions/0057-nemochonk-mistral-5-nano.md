@@ -1,8 +1,9 @@
 # ADR 0057: Mistral 5 Nano (`nemochonk`) as a CPU-first architecture, Q4 first, Nano only
 
 Status: **accepted; steps 1-5 done (2026-12-24)**, the Q4 file runs on this machine: CPU engine, real-file check against llama.cpp
-within the model's own float-order noise, 7.0 tok/s decode. Spec and evidence: [S26](../specs/S26-nemochonk.md). Prefill is still
-token by token (7 tok/s), the indexer's top-2048 selection has not run on the real file, and there is no device path, MTP or Q2 run.
+within the model's own float-order noise, 7.0 tok/s decode. Spec and evidence: [S26](../specs/S26-nemochonk.md). Since then prompts are
+taken in chunks (20 tok/s on the CPU), the indexer's top-2048 selection agrees with llama.cpp on the real file by top-1, and HIP and
+Vulkan take the matrices and part of the experts ([ADR 0058](0058-nemochonk-on-hip.md), ahead of step 6). No MTP and no Q2 run.
 The feasibility numbers below were estimates when written; the measured ones are in S26. The sections that follow are the original
 design text and keep their "proposed" wording where they describe what was then unbuilt.
 

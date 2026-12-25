@@ -25,11 +25,17 @@ fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
         .collect()
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    common::require::check_hidden_card("", &["hip"]);
+}
+
 // covers S27-R016: the head's product for a full chunk, with the real vocabulary's number of rows
 #[test]
 fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
     let Ok(hip) = Hip::open() else {
-        eprintln!("SKIP: no HIP device");
+        common::require::missing("hip", "no HIP device");
         return;
     };
     with_bytes(&common::large_head(), |set| {
@@ -43,7 +49,7 @@ fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
 #[test]
 fn every_number_of_activations_has_the_scalar_kernels_bits() {
     let Ok(hip) = Hip::open() else {
-        eprintln!("SKIP: no HIP device");
+        common::require::missing("hip", "no HIP device");
         return;
     };
     with_bytes(&common::dense_chunks::file(), |set| {
@@ -57,7 +63,7 @@ fn every_number_of_activations_has_the_scalar_kernels_bits() {
 #[test]
 fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
     let (Ok(small), Ok(hip)) = (Hip::open(), Hip::open()) else {
-        eprintln!("SKIP: no HIP device");
+        common::require::missing("hip", "no HIP device");
         return;
     };
     with_bytes(&common::tiny_nemochonk_q8(7), |set| {

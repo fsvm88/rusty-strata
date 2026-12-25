@@ -280,7 +280,7 @@ fn engine_greedy(path: &std::path::Path, n: usize) -> Vec<u32> {
     )
 }
 
-// covers S10-R004: the server's slot save and restore for `nemochonk`
+// covers S10-R004, S26-R001, S26-R009: `nemochonk` on the CPU engine, and the server's slot save and restore for it
 #[test]
 fn a_session_saves_and_restores_through_the_cpu_engine() {
     let path = fixture("slot");

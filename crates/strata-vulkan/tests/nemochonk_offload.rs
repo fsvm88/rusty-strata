@@ -23,11 +23,17 @@ fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
         .collect()
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    common::require::check_hidden_card("", &["vulkan"]);
+}
+
 // covers S27-R016: the head's product for a full chunk, with the real vocabulary's number of rows
 #[test]
 fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
     if Vulkan::new().is_err() || shader("matvec_q8_0_exact").is_none() {
-        eprintln!("SKIP: no Vulkan device or no shaders");
+        common::require::missing("vulkan", "no Vulkan device or no shaders");
         return;
     }
     with_bytes(&common::large_head(), |set| {
@@ -41,11 +47,11 @@ fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
 #[test]
 fn every_number_of_activations_has_the_scalar_kernels_bits() {
     let Ok(vk) = Vulkan::new() else {
-        eprintln!("SKIP: no Vulkan device");
+        common::require::missing("vulkan", "no Vulkan device");
         return;
     };
     if shader("matvec_q8_0_exact").is_none() {
-        eprintln!("SKIP: no shaders");
+        common::require::missing("vulkan", "no shaders");
         return;
     }
     let fused = vk.float64();
@@ -72,7 +78,7 @@ fn a_device_without_double_precision_gives_the_same_bits() {
 
 fn check(open: fn() -> Result<Vulkan, VkError>) {
     let (Ok(vk), Some(_)) = (open(), shader("matvec_q8_0_exact")) else {
-        eprintln!("SKIP: no Vulkan device or no shaders");
+        common::require::missing("vulkan", "no Vulkan device or no shaders");
         return;
     };
     let fused = vk.float64();

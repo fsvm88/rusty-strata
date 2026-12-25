@@ -50,7 +50,7 @@ fn the_reported_kv_bytes_count_the_indexer_keys() {
     });
 }
 
-// covers S10-R004
+// covers S10-R004, S26-R009
 #[test]
 fn a_restored_session_continues_with_the_bits_of_one_never_saved() {
     let tokens: Vec<u32> = (0..75).map(|i| (i * 7 + 3) % 90).collect();

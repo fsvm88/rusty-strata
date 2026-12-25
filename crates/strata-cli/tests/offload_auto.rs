@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use strata_testkit::require;
 
 /// The backends of `auto` in their order, and whether this build has them.
 const ORDER: [(&str, bool); 2] = [
@@ -124,8 +125,8 @@ impl Server {
     }
 }
 
-/// `strata bench` with a few tokens: its JSON report, or `None` when it fails.
-fn bench(home: &Path, model: &Path, args: &[&str]) -> Option<Value> {
+/// `strata bench` with a few tokens: its JSON report, or its error.
+fn bench(home: &Path, model: &Path, args: &[&str]) -> Result<Value, String> {
     let model = model.to_str().unwrap();
     let fixed = [
         "bench",
@@ -144,22 +145,80 @@ fn bench(home: &Path, model: &Path, args: &[&str]) -> Option<Value> {
     let v: Value = serde_json::from_str(&run.stdout)
         .unwrap_or_else(|e| panic!("{args:?}: {e}: {}{}", run.stdout, run.stderr));
     assert_eq!(v["ok"], run.code == 0, "{v}");
-    (run.code == 0).then_some(v)
+    match v["error"].as_str() {
+        Some(e) => Err(e.to_owned()),
+        None => Ok(v),
+    }
 }
 
 /// What serves `model` under `auto` here: the first backend that `--device` can use by its name.
 fn expected(home: &Path, model: &Path) -> &'static str {
-    let able = ORDER.into_iter().find(|(name, built)| {
-        *built
-            && bench(home, model, &["--device", name]).is_some_and(|v| {
-                assert_eq!(v["engine"], *name);
-                true
-            })
-    });
-    if able.is_none() {
-        eprintln!("SKIP: no backend of this build loads the model here: the CPU is expected");
+    for (name, _) in ORDER.into_iter().filter(|(_, built)| *built) {
+        match bench(home, model, &["--device", name]) {
+            Ok(v) => {
+                assert_eq!(v["engine"], name);
+                return name;
+            }
+            Err(e) => require::not_loaded(name, &e),
+        }
     }
-    able.map_or("cpu", |(name, _)| name)
+    "cpu"
+}
+
+// covers S27-R026: in a build without a backend no device is missing
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    let built: Vec<_> = ORDER.iter().filter(|b| b.1).map(|b| b.0).collect();
+    require::check_hidden_card("", &built);
+}
+
+// covers S27-R011: the reason of a skipped backend follows its name, which is not said again; a device asked for by its name
+// still says which one failed
+#[cfg(feature = "vulkan")]
+#[test]
+fn a_skipped_vulkan_is_named_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
+    let hidden = [
+        ("HIP_VISIBLE_DEVICES", "-1"),
+        ("VK_DRIVER_FILES", "/nonexistent.json"),
+    ];
+    let s = Server::start_with(dir.path(), &model, &["--device", "auto"], &hidden);
+    s.assert_on_the_cpu();
+    let line = s.lines(&["skipped vulkan: "]).remove(0);
+    let (_, why) = line.split_once("skipped vulkan: ").unwrap();
+    assert!(!why.is_empty() && !why.starts_with("vulkan"), "{line}");
+
+    let model = model.to_str().unwrap();
+    let args = ["serve", "--model", model, "--device", "vulkan"];
+    let run = support::strata_with(dir.path(), &args, &hidden);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(run.stderr.contains(why), "{why}: {}", run.stderr);
+    assert!(run.stderr.contains("vulkan: "), "{}", run.stderr);
+}
+
+// covers S19-R068, S27-R009: the config's key takes every name of `--device`
+#[test]
+fn the_config_takes_vulkan_as_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "f32.gguf", false);
+    let model = model.to_str().unwrap();
+    let said = |device: &[&str]| {
+        let args = [&["serve", "--model", model][..], device].concat();
+        let run = support::strata_in(dir.path(), &args);
+        assert_eq!(run.code, 1, "{device:?}: {}", run.stderr);
+        run.stderr
+    };
+    // no backend takes a matrix of this file, so both ways end with the refusal of the same backend
+    let part = if cfg!(feature = "vulkan") {
+        "Q8_0"
+    } else {
+        "--features vulkan"
+    };
+    for device in [["--device", "vulkan"], ["--set", "device.kind=vulkan"]] {
+        let text = said(&device);
+        assert!(text.contains(part), "{device:?}: {part}: {text}");
+    }
 }
 
 // covers S27-R011: no backend takes a matrix of this file, on any machine and in any build
@@ -315,8 +374,8 @@ fn hip_is_opened_only_when_the_matrices_may_fit() {
 fn hip_serves_when_vulkan_is_not_there() {
     let dir = tempfile::tempdir().unwrap();
     let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
-    if bench(dir.path(), &model, &["--device", "hip"]).is_none() {
-        eprintln!("SKIP: HIP does not load the model here");
+    if let Err(e) = bench(dir.path(), &model, &["--device", "hip"]) {
+        require::not_loaded("hip", &e);
         return;
     }
     let env = [("VK_DRIVER_FILES", "/nonexistent.json")];

@@ -1,6 +1,7 @@
 # S26 - `nemochonk` (Mistral 5 Nano) on the CPU engine
 
-Status: **built and checked on the real `UD-Q4_K_XL` file for short prompts; slow prefill, no device path, long context unchecked.**
+Status: **built and checked on the real `UD-Q4_K_XL` file against llama.cpp: logits on short prompts, the top choice up to 7,193 tokens.**
+Prompts go in chunks of 32 tokens (S27-R016), and HIP or Vulkan can take the matrices and part of the experts ([S27](S27-nemochonk-hip.md)).
 Design and feasibility: [ADR 0057](../decisions/0057-nemochonk-mistral-5-nano.md). Oracle: llama.cpp master at
 `5c9cd370bbf6c9fa4aaf4a73fd28c89df47d6098` (the `nemochonk` arch, `src/models/nemochonk.cpp`), CPU, one thread, F32 K/V, no flash attention.
 Nothing was ported from llama.cpp, upstream Strata or Mistral's vLLM fork: the graph was read, then written against a synthetic
@@ -9,14 +10,15 @@ oracle (the repo's clean-room habit for new arches).
 ## Requirements
 
 - **S26-R001 Registry.** `Arch::Nemochonk` (`general.architecture = nemochonk`) loads through `NemoChonk::load` on the CPU engine
-  (`strata-server/src/cpu.rs`). `--device gpu|hip|vulkan` refuse it by name (no device path exists, ADR 0057 out of scope).
+  (`strata-server/src/cpu.rs`). `--device hip|vulkan|auto` run that engine with a matvec offload (S27-R009, R011); `--device gpu` has no
+  path for it and refuses it by name (no test asks for this).
 - **S26-R002 Hparams.** From `nemochonk.*`: `block_count` (minus `nextn_predict_layers` when set), `embedding_length`,
   `attention.{head_count,key_length,value_length,layer_norm_rms_epsilon,layer_norm_epsilon}`, per-block arrays
   `attention.head_count_kv` (at most 1), `feed_forward_length` and `expert_feed_forward_length`, `attention.indexer.{head_count,
   key_length,top_k}`, `ssm.{group_count,time_step_rank,inner_size,state_size,conv_kernel}` (rank must equal the group count),
   `hyper_connection.count`, `moe_latent_size`, `expert_{count,used_count,weights_norm,weights_scale}`, `router_bias_space`
   (`score` or `logit`; `score` for Nano), `expert_gating_func` = 2 (sigmoid only), exactly one shared expert, optional
-  `ssm.decay_min`. `NemoChonkHparams::validate` and `load` refuse inconsistent geometry naming the key.
+  `ssm.decay_min`. `NemoChonkHparams::validate` and `load` refuse inconsistent geometry naming the key. No test covers the refusals.
 - **S26-R003 Tensor shapes.** The real file pads its matrices to `[cols, rows, 1, 1]`; `matrix` and `experts` compare dims with
   trailing 1s dropped (`model::dims_match`, unit-tested; every other arch inherits the relaxation, which cannot change layout).
 - **S26-R004 Residual streams.** `n_stream` (3) streams. Block read `RMSNorm(sum_s w[s] * stream[s]) * norm`; write
@@ -41,7 +43,7 @@ oracle (the repo's clean-room habit for new arches).
 - **S26-R009 Slots.** `KIND_NEMOCHONK = 15` in the slot file (`encode_nemochonk` / `into_nemochonk`). A saved and restored
   session continues with the bits of one never saved (`strata-engine/tests/nemochonk_slots.rs`: five KV formats, eight cuts around the
   32-token chunk, recurrent state and raw indexer keys), and through the server's slots (`strata-server/tests/offload_reporting.rs`).
-  Synthetic models only.
+  Those are synthetic models; the real file is in the table below.
 
 ## Evidence
 
@@ -52,7 +54,9 @@ oracle (the repo's clean-room habit for new arches).
 | Real `UD-Q4_K_XL`, 6 tokens | top-1 6/6, worst logit difference 0.850, noise floor 0.633 | `tests/nemochonk_real_oracle.rs` (ignored, by hand) |
 | Real `UD-Q4_K_XL`, 62 tokens | top-1 61/62 (the miss: llama.cpp's margin was 0.40), worst logit difference 1.855, noise floor 1.413 | same |
 | Machine, CLI `strata generate`, 8 threads | "The capital of France is" -> " Paris. It is the largest city in France and one of the most visited cities in the world." Chat mode renders the template and the model opens a `[THINK]` block | by hand |
-| Machine, `strata bench`, 128-token prompt + 32 generated | **decode 7.01 tok/s, prefill 7.01 tok/s** (token by token), TTFT 18.3 s, load 0.43 s | by hand, page cache warm |
+| Machine, `strata bench`, 128-token prompt + 32 generated, first version (2026-12-24) | **decode 7.01 tok/s, prefill 7.01 tok/s** (token by token), TTFT 18.3 s, load 0.43 s | by hand, page cache warm |
+| Machine, CPU engine with chunked prompts (2026-12-24), prompts of 2,624 / 7,024 tokens | prefill 20.3 / 20.1 tok/s, decode after them 7.4 / 7.2 (one run each) | by hand, [research note](../research/nemochonk-freshbench-2026-12-24.md) |
+| Real file, a slot through the server on Vulkan and on HIP (2026-12-25): prompt of 2,624 tokens, `F32` K/V, experts at 6,000 MiB, greedy | restored in a new process (86.5 MB), the prompt, a follow-up and, after another follow-up, a rewind to the slot give the replies and the saved state and logits (sha256 of the slot files) of an uninterrupted or a cold run; the same files on both devices. One prompt; not run on the CPU engine | `scripts/real-files.sh nemochonk` |
 | `strata serve`, OpenAI chat, 21-token prompt, 60 tokens, temperature 0 | answered, template applied | by hand |
 
 The noise floor is the model's own sensitivity: every embedding element scaled by `1 + 1e-6 u` (`u` in [-1, 1), fixed xorshift) moves
@@ -66,12 +70,14 @@ prompts, one seed, one eps. The weights are Q4_K_XL's MXFP4/Q8_0/F32 only; activ
 - ~~The indexer's top-2048 selection has not run on the real file~~ **Checked 2026-12-24:** a 5,148-token sequence (148 prompt, 5,000 reply,
   generated with the Vulkan matvec offload of ADR 0058 I1) fed to llama.cpp gives the same top-1 next token at 98.0-99.8% of positions in
   every 500-token band, before and after 2,048; no miss has a logit gap above 2. One sequence, hand-run, top-1 only (no logit distances).
-- **Prefill is the decode path**, one token at a time: 7 tok/s. A batched prefill (as `nemotron_h` has) is not built; a long
-  prompt takes minutes. The CPU decode ceiling estimated in ADR 0057 was about 9 tok/s; 7.0 is measured with 8 threads and a warm
-  cache, not tuned (`strata tune` not run).
+  **2026-12-24, 7,024 tokens:** given that prompt and our 169-token reply, llama.cpp has our token as its top choice at 168 of the 169
+  positions; the miss is a near tie (0.009). Again one sequence, hand-run, top-1 only.
+- **A long prompt takes minutes on the CPU alone:** 20 tok/s, 350 s for 7,024 tokens. The CPU decode ceiling estimated in ADR 0057 was
+  about 9 tok/s; 7.0-7.4 is measured with 8 threads and a warm cache, not tuned (`strata tune` not run).
 - Memory: a 24-token `generate` peaked at 13.2 GB resident (mapped pages touched, not a steady state); the working set over a long
   chat, and coexistence with `strata.service` (Qwen4-35B-A3B on the same RAM), are unmeasured.
-- Not built: MTP head, vision, Flash, any device path, context past what was run, `--kv` formats other than F32 on the real file (only
-  their slot round trip is tested, on synthetic models), Q2_K_XL (its IQ2/IQ3 kernels exist in the repo; not run on this file).
+- Not built: MTP head, vision, Flash, the recurrent state and the attention on a device (S27).
+- Not run: more than 7,193 tokens against llama.cpp, `--kv` formats other than F32 on the real file (only their slot round trip is
+  tested, on synthetic models), Q2_K_XL (its IQ2/IQ3 kernels exist in the repo; not run on this file).
 - ADR open question 1 (vLLM clamp in dense and shared FFNs), 2 (`dsa.sharing`), 4 (top-k tie order on the real file) remain open;
   llama.cpp, the oracle used, clamps everywhere and uses the indexer on all eight attention blocks.

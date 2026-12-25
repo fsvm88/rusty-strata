@@ -28,7 +28,7 @@ fn argmax(x: &[f32]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-// covers S26
+// covers S26-R003, S26-R004, S26-R005, S26-R007: the prompts run so far are too short for the indexer's selection (S26-R006)
 #[test]
 #[ignore = "real file + llama.cpp oracle: set STRATA_REAL_NEMOCHONK, STRATA_LLAMA_LOGITS and STRATA_LLAMA_TOKENS; run by hand, release"]
 fn real_nemochonk_logits_match_llama_cpp() {

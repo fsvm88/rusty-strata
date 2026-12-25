@@ -4,8 +4,9 @@
 
 use strata_gguf::GgufSet;
 use strata_testkit::moe_engine::with_bytes;
+use strata_testkit::require;
 use strata_testkit::vram::{
-    Holder, MIB, hold_when_asked, own_drm, q8_matrices, sysfs_free, wait_for_free,
+    Holder, MIB, hold_when_asked, holders, own_drm, q8_matrices, sysfs_free, wait_for_free,
 };
 use strata_vulkan::{VkOffload, Vulkan, shader};
 
@@ -20,6 +21,12 @@ fn hold_memory_for_another_process() {
     });
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    require::check_hidden_card("", &["vulkan"]);
+}
+
 // covers S27-R019: memory held by another process counts, also when this one holds some too
 #[test]
 fn the_free_memory_follows_what_another_process_holds() {
@@ -27,7 +34,7 @@ fn the_free_memory_follows_what_another_process_holds() {
         .ok()
         .and_then(|vk| vk.free_bytes_now().map(|f| (vk, f)))
     else {
-        eprintln!("SKIP: no Vulkan device or no memory budget");
+        require::missing("vulkan", "no Vulkan device or no memory budget");
         return;
     };
     // 2.5 GiB are taken in all, and 1.5 GiB stay for the desktop
@@ -44,6 +51,14 @@ fn the_free_memory_follows_what_another_process_holds() {
         let other = Holder::start("hold_memory_for_another_process", 2048 * MIB);
         let held = free();
         let sysfs = sysfs_free();
+        // what a failed check of the card's memory prints names the other process and what it holds
+        let who = format!("[{}] HIP - graphics ", other.pid());
+        let text = holders();
+        let named = text.split_once(&who).and_then(|(_, t)| {
+            let mib = t.split(';').next()?;
+            mib.parse::<u64>().ok()
+        });
+        assert!(named.is_some_and(|m| m >= 2048), "{who}: {text}");
         drop(other);
         drop(mine);
         eprintln!(
@@ -69,7 +84,7 @@ fn load(set: &GgufSet, tensors: &[(String, usize, usize)]) -> (u64, u64) {
 
 fn check(n: usize, rows: usize, cols: usize) {
     if Vulkan::new().is_err() || shader("matvec_q8_0_exact").is_none() {
-        eprintln!("SKIP: no Vulkan device or no shaders");
+        require::missing("vulkan", "no Vulkan device or no shaders");
         return;
     }
     let (bytes, list) = q8_matrices(n, rows, cols);

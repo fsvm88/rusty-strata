@@ -331,8 +331,8 @@ pub struct ReasoningCfg {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceCfg {
-    /// `cpu` (default, never probes the GPU), `gpu` (the device engine or a refusal to start) or `auto` (the device
-    /// engine when it can run the model, else the CPU engine with a reason; spec S19-R069).
+    /// `cpu` (default, never probes the GPU), `gpu`, `hip` or `vulkan` (that backend or a refusal) or `auto` (a device
+    /// when one can run the model, else the CPU engine with a reason; spec S19-R069, R117).
     pub kind: Option<String>,
     /// Free device memory kept free by the device engine, in MiB (default 1,024 since ADR 0056, 700 before; spec S19-R071).
     pub vram_reserve_mib: Option<u64>,

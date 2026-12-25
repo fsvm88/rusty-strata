@@ -7,6 +7,7 @@ mod common;
 use common::{Rng, f32_bytes, hip_or_skip, kquant_rows};
 use strata_gguf::GgmlType;
 use strata_hip::{Buffer, Hip, RowSel, RowsAct};
+use strata_testkit::require;
 
 fn i32_bytes(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
@@ -14,6 +15,21 @@ fn i32_bytes(v: &[i32]) -> Vec<u8> {
 
 fn dl(hip: &Hip, b: &Buffer, n: usize) -> Vec<u8> {
     hip.download(b, n * 4).unwrap()
+}
+
+/// [`hip_or_skip`] for the kernels of `nemochonk`, whose tests fail without a device that is required (S27-R026).
+fn required_hip() -> Option<Hip> {
+    if !Hip::is_available() {
+        require::missing("hip", "no HIP device");
+        return None;
+    }
+    hip_or_skip()
+}
+
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_the_nemochonk_tests_when_it_is_required() {
+    require::check_hidden_card("_q8_0_mat", &["hip"]);
 }
 
 // covers S11-R013
@@ -130,7 +146,7 @@ fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
 // covers S27-R023: rows of one matrix, with gaps between their activations and outputs or one activation for all of them
 #[test]
 fn rows_of_one_q8_0_matrix_equal_one_token_launches() {
-    let Some(hip) = hip_or_skip() else { return };
+    let Some(hip) = required_hip() else { return };
     let mut rng = Rng::new(0x0E16);
     let (n_in, n_out, nb, most) = (224usize, 41usize, 7usize, 19usize);
     let w = kquant_rows(&mut rng, GgmlType::Q8_0, n_out, n_in, 0.05);
@@ -520,7 +536,7 @@ fn the_tiled_q4_k_q5_k_matvec_equals_one_row_launches() {
 // covers S27-R023: the hardware's half conversion and packed dot product against the CPU's dot, for every finite block scale
 #[test]
 fn a_q8_0_matvec_equals_the_cpu_for_every_half_precision_scale() {
-    let Some(hip) = hip_or_skip() else { return };
+    let Some(hip) = required_hip() else { return };
     let scales: Vec<u16> = (0..=u16::MAX).filter(|h| h >> 10 & 0x1F != 0x1F).collect();
     let mut rng = Rng::new(0x5CA1E);
     let n_in = 32;

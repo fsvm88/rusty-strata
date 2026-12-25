@@ -1275,6 +1275,7 @@ pub(crate) fn kv_bytes(layers: &[LayerState]) -> usize {
 mod dims_tests {
     use super::dims_match;
 
+    // covers S26-R003
     #[test]
     fn trailing_ones_are_padding() {
         assert!(dims_match(&[3072, 262_144], &[3072, 262_144]));

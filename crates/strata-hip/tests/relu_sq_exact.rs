@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 use strata_engine::nemochonk::{RELU_CLAMP, relu_sq_clamped};
 use strata_hip::Hip;
+use strata_testkit::require;
 
 /// Inputs per launch.
 const BATCH: usize = 1 << 22;
@@ -28,11 +29,17 @@ fn differing(hip: &Hip, first: u32, stride: u32) -> Vec<u32> {
         .collect()
 }
 
+// covers S27-R026
+#[test]
+fn a_hidden_card_fails_these_tests_when_it_is_required() {
+    require::check_hidden_card("", &["hip"]);
+}
+
 // covers S27-R017
 #[test]
 fn the_device_activation_matches_on_a_spread_of_inputs() {
     let Ok(hip) = Hip::open() else {
-        eprintln!("SKIP: no HIP device");
+        require::missing("hip", "no HIP device");
         return;
     };
     // every exponent and sign, a different mantissa at each step
