@@ -172,11 +172,11 @@ impl fmt::Display for HipError {
 
 impl std::error::Error for HipError {}
 
-/// The card's free memory as `rocm-smi` and the kernel driver see it, in bytes: the total minus `mem_info_vram_used` of the
-/// DRM device whose `mem_info_vram_total` equals `total` (the first match when two cards are identical). `None` without such
-/// a device (not Linux, no amdgpu sysfs).
-fn sysfs_card_free(total: usize) -> Option<usize> {
-    for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+/// The cards of the amdgpu driver: `mem_info_vram_total` and, where it can be read, that minus `mem_info_vram_used`, in bytes.
+/// Nothing without amdgpu sysfs.
+fn sysfs_cards() -> impl Iterator<Item = (usize, Option<usize>)> {
+    let entries = std::fs::read_dir("/sys/class/drm").into_iter().flatten();
+    entries.flatten().filter_map(|entry| {
         let dir = entry.path().join("device");
         let read = |name: &str| -> Option<usize> {
             std::fs::read_to_string(dir.join(name))
@@ -185,11 +185,23 @@ fn sysfs_card_free(total: usize) -> Option<usize> {
                 .parse()
                 .ok()
         };
-        if read("mem_info_vram_total") == Some(total) {
-            return read("mem_info_vram_used").map(|used| total.saturating_sub(used));
-        }
-    }
-    None
+        let total = read("mem_info_vram_total")?;
+        let free = read("mem_info_vram_used").map(|used| total.saturating_sub(used));
+        Some((total, free))
+    })
+}
+
+/// The card's free memory as `rocm-smi` and the kernel driver see it, in bytes: that of the DRM device whose total equals
+/// `total` (the first match when two cards are identical). `None` without such a device (not Linux, no amdgpu sysfs).
+fn sysfs_card_free(total: usize) -> Option<usize> {
+    sysfs_cards().find(|(t, _)| *t == total)?.1
+}
+
+/// The free memory of the amdgpu card that has the most, in bytes, by the kernel's counters and without opening HIP: no
+/// [`Hip::free_bytes_now`] that reads these counters gives more. `None` without them.
+#[must_use]
+pub fn most_card_free() -> Option<usize> {
+    sysfs_cards().filter_map(|(_, free)| free).max()
 }
 
 /// The free memory every size decision uses: the smaller of what `hipMemGetInfo` reports and what the driver's own counter

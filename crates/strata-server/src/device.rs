@@ -118,6 +118,9 @@ pub enum Refusal {
     /// Anything else the file or the device reported.
     #[error("device: {0}")]
     Failed(String),
+    /// The matvec offload did not load (S27-R011): the backend's own message, which names it.
+    #[error("{0}")]
+    Offload(String),
     /// `auto` leaves this backend out on purpose for this file (S19-R117); the message says why.
     #[error("{0}")]
     Policy(String),
@@ -126,7 +129,7 @@ pub enum Refusal {
 /// A backend `--device auto` tried and skipped, with its reason (S19-R117).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
-    /// The backend: `"hip"` or `"gpu"` (the wgpu engine).
+    /// The backend: `"hip"`, `"vulkan"` or `"gpu"` (the wgpu engine).
     pub backend: &'static str,
     /// Why it was not used.
     pub reason: Refusal,
@@ -245,30 +248,64 @@ pub enum Choice {
 
 /// Chooses the engine (spec S19-R069, S19-R117). `cpu` never probes. `gpu` returns the wgpu engine or the refusal, and
 /// `hip` the HIP engine or the refusal. `auto` tries the HIP engine, then the wgpu engine, and returns the first that
-/// builds, or the CPU choice with the refusals as its reasons.
+/// builds, or the CPU choice with the refusals as its reasons. For a model that the matvec offload serves, `auto` tries that
+/// on Vulkan, then on HIP (S27-R011).
 ///
 /// # Errors
 /// Only for `gpu` and `hip`: the [`Refusal`] that keeps the device engine from starting.
 pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> {
-    // an architecture served by the matvec offload (S27-R009); callers with their own CPU engine settings ask
-    // `offload_device::for_request` first
+    // an architecture served by the matvec offload (S27-R009, S27-R011); callers with their own CPU engine settings ask
+    // `offload_device::for_request` and `for_auto` first
+    let cpu = || {
+        crate::cpu::CpuEngine::open_lazy(req.path, req.name, req.context)
+            .map(|e| {
+                e.with_before_load(req.before_load.to_vec())
+                    .with_kv(req.kv)
+                    .with_speculation(req.lookup_draft)
+                    .with_rope_scaling(req.rope_args)
+                    .with_gumbel(req.gumbel)
+            })
+            .map_err(|e| Refusal::Failed(e.to_string()))
+    };
+    let on = |device: &str| {
+        format!("the CPU engine with its dense matrices on {device} (matvec offload)")
+    };
     if let Some(offload) = crate::offload_device::for_request(req)? {
         let device = offload.device;
-        let engine = crate::cpu::CpuEngine::open_lazy(req.path, req.name, req.context)
-            .map_err(|e| Refusal::Failed(e.to_string()))?
-            .with_before_load(req.before_load.to_vec())
-            .with_kv(req.kv)
-            .with_speculation(req.lookup_draft)
-            .with_rope_scaling(req.rope_args)
-            .with_gumbel(req.gumbel)
-            .with_offload(offload);
+        let engine = cpu()?.with_offload(offload);
         if !req.lazy {
             Engine::load(&engine).map_err(|e| Refusal::Failed(e.to_string()))?;
         }
         return Ok(Choice::Device {
             engine: Arc::new(engine),
-            summary: format!("the CPU engine with its dense matrices on {device} (matvec offload)"),
+            summary: on(device),
             skipped: Vec::new(),
+        });
+    }
+    if let Some(mut auto) = crate::offload_device::for_auto(req) {
+        if probe == Probe::Absent {
+            auto.rule_out(&Refusal::NoAdapter);
+        }
+        if auto.backends.is_empty() {
+            return Ok(on_the_cpu(auto.skipped));
+        }
+        let engine = cpu()?.with_auto_offload(auto);
+        if req.lazy {
+            return Ok(Choice::Device {
+                engine: Arc::new(engine),
+                summary: on("the first device that takes them at the load"),
+                skipped: Vec::new(),
+            });
+        }
+        Engine::load(&engine).map_err(|e| Refusal::Failed(e.to_string()))?;
+        let skipped = engine.skipped_devices();
+        return Ok(match engine.load_info() {
+            Some(info) if info.device != "cpu" => Choice::Device {
+                engine: Arc::new(engine),
+                summary: on(info.device),
+                skipped,
+            },
+            _ => on_the_cpu(skipped),
         });
     }
     match req.kind {
@@ -357,6 +394,14 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
                 }
             }
         }
+    }
+}
+
+/// `auto` ended on the CPU engine: the reason is the last backend's.
+fn on_the_cpu(skipped: Vec<Skipped>) -> Choice {
+    Choice::Cpu {
+        reason: skipped.last().map(|s| s.reason.clone()),
+        skipped,
     }
 }
 

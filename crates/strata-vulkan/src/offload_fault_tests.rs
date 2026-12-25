@@ -274,3 +274,37 @@ fn a_failed_recording_frees_its_command_buffer() {
         );
     });
 }
+
+// covers S27-R011: `auto` tries the next backend after a load that failed halfway, so that load must leave nothing on the card
+#[test]
+fn a_failed_load_gives_its_memory_back() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let _one = faults::lock();
+        let dense: Vec<_> = nemochonk::dense_tensors(set)
+            .into_iter()
+            .map(|d| (d.name, d.rows, d.cols))
+            .collect();
+        let load = || VkOffload::load(set, &dense, 1 << 30).map(|off| off.matrices());
+        // buffers only: command buffers go with the device's pool, which nothing counts
+        let held = || device_bytes().0;
+        let before = held();
+        let n = dense.len();
+        // the matrices, the buffers after them, then the command buffer of each matrix
+        for (fault, skip) in [0, 1, n - 1, n]
+            .map(|s| (Fault::LoadAlloc, s))
+            .into_iter()
+            .chain([0, 1, n - 1].map(|s| (Fault::Record, s)))
+        {
+            faults::arm(fault, skip, 1);
+            let failed = load();
+            assert_eq!(faults::disarm(), 1, "{fault:?} after {skip}");
+            assert!(failed.is_err(), "{fault:?} after {skip}");
+            assert_eq!(held(), before, "{fault:?} after {skip}");
+        }
+        assert_eq!(load().unwrap(), n);
+        assert_eq!(held(), before);
+    });
+}

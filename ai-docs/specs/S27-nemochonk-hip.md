@@ -63,9 +63,9 @@ Bonsai-only scope, on the same request.
   (eight lane accumulators per row, one fused multiply-add per block, the fixed horizontal sum).
 - **S27-R009 Selection.** `--device hip|vulkan` on a `nemochonk` file serves the CPU engine with the offload attached: slots, prompt
   cache and lifecycle are the CPU path's; unloading frees the device memory. A device that cannot load refuses the request; it does not
-  silently serve on the CPU. Nor does a file without one `Q8_0` matrix of R006: the refusal names the kinds it has. (A file with only
-  some in `Q8_0` is served with those; the load log gives their number.) The load log names the device, "matvec offload", the matrices
-  and the bound of the expert store, or "no expert store" when one was asked for and there is none.
+  silently serve on the CPU (`auto` does, and says so: R011). Nor does a file without one `Q8_0` matrix of R006: the refusal names the
+  kinds it has. (A file with only some in `Q8_0` is served with those; the load log gives their number.) The load
+  log names the device, "matvec offload", the matrices and the bound of the expert store, or "no expert store" when one was asked for and there is none.
   `/health` has `device` (`cpu`, `hip`, ...; null while unloaded) and `offload` (`"matvec"`; null while unloaded and without one), and
   `strata:model_info` ends with `mode="matvec"` when there is an offload. `deepseek4`/`deepseek41` on HIP (S24) run a matvec offload
   inside the device engine and do not report it as one.
@@ -84,15 +84,43 @@ Bonsai-only scope, on the same request.
     no room beside the reserve can come back with the guard of S27-R025.
   - `MatvecOffload::stats` reads relaxed counters and never waits for a running call. `/metrics` has them as
     `strata:offload_*` (S23-R017), read at the scrape, from zero again after a reload.
-- **S27-R011 `auto`** keeps the CPU engine for `nemochonk`. The measurements now favour the card on both backends (freshbench report of
-  2026-12-24), but `auto` promises a working fallback and this path has none: the offload is made when the model loads, and a factory
-  that fails (a full card, say) refuses the request instead of running it on the CPU (R009). Changing the default needs that fallback
-  first, and is the user's choice.
+- **S27-R011 `auto`** (user, 2026-12-24) puts `nemochonk` on the first backend that loads it, else on the CPU. An explicit
+  `--device hip|vulkan` keeps refusing (R009).
+  - *Order.* Vulkan, then HIP. With 6,000 MiB of experts on the card Vulkan was faster on the real file for prompts (94-100 against 82-84
+    tok/s) and in short-context decode (32.7-34.3 against 31.4-32.3), and 0.5-1 tok/s slower in decode at depth
+    (`research/nemochonk-freshbench-2026-12-24.md`). Without a store, the default, no difference was seen in short-context decode (23.3-24.1
+    tok/s on both, two alternated pairs, the GPU 15-22% busy with other programs: not a ranking); prompts were not compared that way. The
+    other models keep the order of S19-R117. wgpu has no path for this model and is not tried.
+  - *When.* At each load of the model, from the first backend on, after one run of `lifecycle.before_load`. A model that is unloaded
+    and loaded again can so end on another backend.
+  - *Ruled out before the load.* A backend that is not in the build, and an option that the offload does not have
+    (`device.expert_profile`, `device.kv_resident`, `device.expert_adapt_every`, `--mtp`, or `device.vram_governor = true` without
+    `device.expert_cache_mib`): `auto` does not refuse the launch for it, the backends are skipped with that reason. (`--mtp` then
+    fails on the CPU engine, as on every device: it is for `qwen4exp`.)
+  - *Log.* One info line for each skipped backend, `device auto: skipped NAME: REASON`, in order, at every load; when none loads, one
+    warning that the CPU engine serves. Only a device that cannot load is skipped: a broken file or a failing `before_load` fails the load.
+  - *The CPU fallback lasts* until the model is loaded again; nothing looks at the card meanwhile. *A device failure after the load* does
+    not change the backend either: those products are the CPU's, with the same bits (R010).
+  - *What is reported* is what serves: `device`, `offload` and `expert_store` in `/health`, `strata:model_info`, the `model loaded` line,
+    `engine` in `strata bench` and in each candidate of `strata tune`. The guard of R025 is that of the backend that serves; on the CPU
+    there is none, but the sampler thread runs when a backend could bring one.
+  - *What a failed attempt leaves on the card.* All buffers are freed. The HIP runtime, once opened, keeps memory until the process ends,
+    also with every device closed: 198 MiB after the first open, 286 from the fourth on (RX 9070 XT, HIP 10.2). HIP is therefore not opened
+    when the matrices are over `device.vram_budget_mib`, nor under `auto` when they are over the free memory less the reserve by the
+    kernel's counters (the amdgpu card with the most free memory). A HIP load that fails after that leaves the runtime's memory, and so
+    does one without those counters. `--device hip` does not ask them before it opens HIP: where HIP offers more than they show (an APU),
+    a load that works must not be refused; under `auto` it would be skipped.
+  - *Threads* are fixed before the load, so before it is known what serves: with a backend to try they are those of R015, also when the
+    CPU ends up serving; with none left they are the CPU engine's. A CPU fallback was not slower for it on the 16-core machine: 12 unpinned
+    workers against the CPU engine's 8 pinned ones gave prompts of 256 tokens at 24.2-25.2 against 19.8-20.4 tok/s and decode at 7.4-7.8
+    against 7.2-7.4 (real file, `strata bench --device cpu`, three alternated pairs, two video players running). Other machines: not measured.
+  - `strata bench --device auto` that ends on the CPU loads the model twice (the attempt, then the engine it times); `load_s` has both
+    (0.5 s for one CPU load of the real file from the page cache).
 
 - **S27-R012 Reasoning split.** This model writes its reasoning as `[THINK]...[/THINK]` (its chat template). A reply that starts with
   `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text.
 
-**State (2026-12-24):** built. Tests cover R006 to R010 and R012, on synthetic models. **R011 has no test** (by code reading only).
+**State (2026-12-25):** built. Tests cover R006 to R012, on synthetic models.
 - R009: `strata-server/tests/offload_reporting.rs`, with a mock offload: `/health`, `/metrics`, unloading drops the offload, a factory
   that fails refuses the request. That dropping a real offload gives the card's memory back was not checked through the server. Both
   backends were served by hand on the real file on 2026-12-24, before `/health` and `/metrics` had the new fields.
@@ -103,6 +131,15 @@ Bonsai-only scope, on the same request.
   bit-identical during and after them. `strata-engine/tests/nemochonk_offload_faults.rs` does the same to the engine with a mock.
   Checked by reading only: that Vulkan waits for the queue after a failed read-back. Never seen: a real failure (a lost device, an
   allocation that fails for lack of memory), on either backend or on the real file.
+- R011: `strata-server/tests/offload_auto.rs` with mock backends (order, skips, fallback, reload, guard, `before_load`, log lines) on
+  every build; with a card, both backends there: the first one serves, matrices that do not fit, a load that fails with everything on the
+  card, and another process that holds the memory and gives it back. `strata-cli/tests/offload_auto.rs` runs `serve`, `bench` and
+  `tune`. A load that fails halfway leaves no buffer: by injection in each backend's `offload_fault_tests.rs`. Real file (2026-12-25,
+  `expert_cache_mib = 6000`): card free (one run), Vulkan serves; with 10 GiB held by another process (two runs) both backends are
+  skipped with what they need and what is available, the CPU serves at 7.65 and 7.79 tok/s, and the card's use did not change with the
+  load (looked at in one of the two); with Vulkan hidden from the process, HIP serves (one run). Same reply hash in all of them.
+  When HIP is opened and when not, by name and under `auto`, is tested through the binary with the card hidden from HIP.
+  Untested: a machine without the amdgpu counters, and an APU.
 - R025: the decision in `strata-server/src/vram_governor.rs` (`store_guard_tests`, with a clock and a card made up); ticks, requests,
   `/health` and `/metrics` in `strata-server/tests/offload_guard.rs` with a mock offload, and there with a real card too: another
   process takes its memory, the kernel's counters show the store's 256 MiB come back, the text stays the CPU's. The backends'
@@ -127,7 +164,8 @@ On Vulkan the projections that share an activation go to the device in one submi
   Off by default; it changes nothing else. Every speed step is measured with it and listed in ADR 0058, kept or rejected.
 
 - **S27-R015 Threads with an offload.** When a device offloads part of the model and neither `--threads` nor `--cpu-set` (nor the
-  config) says otherwise, `serve` and `bench` leave the process unpinned with three quarters of the physical cores as workers.
+  config) says otherwise, `serve` and `bench` leave the process unpinned with three quarters of the physical cores as workers. Under
+  `auto` that is so when there is a backend to try, whatever serves in the end (S27-R011).
 
 - **S27-R016 Chunked prompts.** A prompt is taken through a block 32 tokens at a time: the recurrence, the K/V cache and the expert choice
   advance token by token; what does not depend on that order (matrix products, the routed experts) is taken together. The logits, the

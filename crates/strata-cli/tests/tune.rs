@@ -103,6 +103,7 @@ fn the_child_output_is_read_and_its_refusal_is_kept() {
 fn the_best_candidate_has_the_highest_decode_rate_and_ties_go_to_fewer_threads() {
     let mk = |t: usize, p: &str, d: Option<f64>| Outcome {
         candidate: cand(t, p),
+        engine: None,
         decode_tok_s: d,
         prefill_tok_s: Some(1.0),
         error: None,
@@ -118,6 +119,7 @@ fn the_best_candidate_has_the_highest_decode_rate_and_ties_go_to_fewer_threads()
     // a failed candidate never wins, and nothing to recommend is None
     let failed = vec![Outcome {
         candidate: cand(1, "auto"),
+        engine: None,
         decode_tok_s: None,
         prefill_tok_s: None,
         error: Some("boom".into()),
@@ -160,6 +162,7 @@ fn the_printed_config_lines_are_accepted_by_the_config_parser() {
     // a numeric prefill is printed bare: the field table refuses a quoted number
     let outcomes = vec![Outcome {
         candidate: cand(2, "256"),
+        engine: None,
         decode_tok_s: Some(9.0),
         prefill_tok_s: Some(1.0),
         error: None,
@@ -597,4 +600,33 @@ fn physical_cores_is_unknown_or_within_the_logical_count() {
     if let Some(p) = physical_cores() {
         assert!((1..=logical).contains(&p), "{p} of {logical}");
     }
+}
+
+// covers S14-R024, S27-R011: `auto` is what was asked for and what is recommended; what ran is said beside it
+#[test]
+fn a_candidate_on_auto_shows_the_engine_that_ran() {
+    let cands = [
+        dev(8, "auto", None),
+        dev(4, "auto", None),
+        dev(2, "auto", None),
+    ];
+    let outcomes = sweep(&cands, &mut |c| match c.threads {
+        8 => Ok(bench_json(9.0, 1.0).replacen('{', "{\"engine\": \"vulkan\", ", 1)),
+        4 => Ok(bench_json(5.0, 1.0).replacen('{', "{\"engine\": \"cpu\", ", 1)),
+        _ => Err("child exited 1".into()),
+    });
+    let v = tune::to_json("m.gguf", &outcomes, None);
+    for (i, engine) in [Some("vulkan"), Some("cpu"), None].into_iter().enumerate() {
+        let c = &v["candidates"][i];
+        assert_eq!(c["device"], "auto", "{c}");
+        assert_eq!(c.get("engine"), Some(&serde_json::json!(engine)), "{c}");
+    }
+    assert_eq!(v["recommended"]["device"], "auto");
+    let text = tune::render_human("m.gguf", &outcomes, None, ALL);
+    let rows: Vec<&str> = text.lines().filter(|l| l.contains(" auto ")).collect();
+    assert!(rows[0].contains("vulkan"), "{text}");
+    assert!(rows[1].contains("cpu"), "{text}");
+    assert!(text.contains("--device auto"), "{text}");
+    let edits = config_edits(&best(&outcomes).unwrap().candidate, ALL);
+    assert!(edits.contains(&Edit::Str("device.kind", "auto".into())));
 }

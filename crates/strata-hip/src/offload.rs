@@ -81,6 +81,43 @@ fn allocated(bytes: u64) -> u64 {
     }
 }
 
+/// A matrix to load: its tensor, rows, columns, kind and bytes.
+type Found<'a> = (&'a str, usize, usize, GgmlType, &'a [u8]);
+
+/// The matrices `(tensor, rows, cols)` in the file and the card's memory they take with the scratch buffers; an error when that
+/// is more than `budget`.
+fn find<'a>(
+    set: &'a GgufSet,
+    tensors: &'a [(String, usize, usize)],
+    budget: u64,
+) -> Result<(u64, Vec<Found<'a>>), HipError> {
+    if tensors.is_empty() {
+        return Err(HipError::Invalid("no matrices to offload".into()));
+    }
+    // the scratch buffers, on top of the matrices
+    let mut need = 64u64 << 20;
+    let mut found = Vec::with_capacity(tensors.len());
+    for (name, rows, cols) in tensors {
+        let info = set
+            .tensor_info(name)
+            .filter(|i| exact_kind(i.ty))
+            .ok_or_else(|| HipError::Invalid(format!("{name}: no tensor with an exact kernel")))?;
+        let data = set
+            .tensor_data(name)
+            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+        need = need.saturating_add(allocated(data.len() as u64));
+        found.push((name.as_str(), *rows, *cols, info.ty, data));
+    }
+    if need > budget {
+        return Err(HipError::Unsupported(format!(
+            "the dense matrices need {} MiB of device memory and {} MiB are available",
+            need.div_ceil(1 << 20),
+            budget >> 20
+        )));
+    }
+    Ok((need, found))
+}
+
 /// An error where a unit test asked for one.
 #[cfg(test)]
 fn fault(kind: Fault) -> Result<(), HipError> {
@@ -393,6 +430,18 @@ impl HipOffload {
         Self::finish(hip, held, used, layers, max_cols, max_rows)
     }
 
+    /// Whether [`Self::load_tensors`] would take these matrices with `budget` bytes, without a device.
+    ///
+    /// # Errors
+    /// As [`Self::load_tensors`], device errors aside.
+    pub fn check_fit(
+        set: &GgufSet,
+        tensors: &[(String, usize, usize)],
+        budget: u64,
+    ) -> Result<(), HipError> {
+        find(set, tensors, budget).map(|_| ())
+    }
+
     /// Loads exactly the named single-copy matrices `(tensor, rows, cols)`, all of them or none (S27-R007: `nemochonk`'s dense set).
     ///
     /// # Errors
@@ -404,33 +453,12 @@ impl HipOffload {
         tensors: &[(String, usize, usize)],
         budget: u64,
     ) -> Result<Self, HipError> {
-        if tensors.is_empty() {
-            return Err(HipError::Invalid("no matrices to offload".into()));
-        }
-        // the scratch buffers, on top of the matrices
-        let mut need = 64u64 << 20;
-        let mut found = Vec::with_capacity(tensors.len());
-        for (name, rows, cols) in tensors {
-            let info = set
-                .tensor_info(name)
-                .filter(|i| exact_kind(i.ty))
-                .ok_or_else(|| {
-                    HipError::Invalid(format!("{name}: no tensor with an exact kernel"))
-                })?;
-            let data = set
-                .tensor_data(name)
-                .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-            need = need.saturating_add(allocated(data.len() as u64));
-            found.push((name, *rows, *cols, info.ty, data));
-        }
-        if need > budget {
-            return Err(HipError::Unsupported(format!(
-                "the dense matrices need {need} bytes of device memory and {budget} are available"
-            )));
-        }
+        let (need, found) = find(set, tensors, budget)?;
         let mut held = Vec::with_capacity(found.len());
         let (mut max_cols, mut max_rows) = (1usize, 1usize);
         for (name, rows, cols, ty, data) in found {
+            #[cfg(test)]
+            fault(Fault::LoadAlloc)?;
             let mat = Mat::load(&hip, set, name, cols, rows, 1)?;
             held.push(Held {
                 start: data.as_ptr() as usize,
@@ -444,6 +472,8 @@ impl HipOffload {
             max_cols = max_cols.max(cols);
             max_rows = max_rows.max(rows);
         }
+        #[cfg(test)]
+        fault(Fault::LoadAlloc)?;
         Self::finish(hip, held, need, 0, max_cols, max_rows)
     }
 

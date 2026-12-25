@@ -179,7 +179,9 @@ impl VkOffload {
         }
         if need > budget {
             return Err(VkError(format!(
-                "the dense matrices need {need} bytes of device memory and {budget} are available"
+                "the dense matrices need {} MiB of device memory and {} MiB are available",
+                need.div_ceil(1 << 20),
+                budget >> 20
             )));
         }
         let code = shader("matvec_q8_0_exact")
@@ -196,6 +198,8 @@ impl VkOffload {
         let mut max_cols = 32;
         let mut held = Vec::with_capacity(found.len());
         for (tensor, rows, cols, data) in found {
+            #[cfg(test)]
+            fault(Fault::LoadAlloc)?;
             let packed = repack(data);
             let weights = vk.buffer(packed.len() as u64)?;
             vk.upload(&weights, &packed)
@@ -210,6 +214,8 @@ impl VkOffload {
             });
             max_cols = max_cols.max(cols);
         }
+        #[cfg(test)]
+        fault(Fault::LoadAlloc)?;
         held.sort_by_key(|h| h.start);
         let matrices = held.len();
         let x_bytes = (max_cols * BATCH_MAX) as u64;

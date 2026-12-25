@@ -8,30 +8,48 @@ use std::path::PathBuf;
 
 use strata_gguf::Value;
 
-/// Writes the tiny model (Q8_0 weights, a GPT-2 style tokenizer with 96 tokens) into `dir` as `name`.
-pub fn tiny_model(dir: &std::path::Path, name: &str, seed: u64) -> PathBuf {
+/// A GPT-2 style tokenizer with 96 tokens and a chat template.
+fn tokenizer() -> Vec<(&'static str, Value)> {
     // the 96 printable ASCII bytes, in the byte-level mapping the tokenizer uses, so ASCII text encodes
     let tokens = (32..32 + engine_fixture::N_VOCAB as u8)
         .map(|b| Value::Str(strata_tok::byte_to_char(b).to_string()))
         .collect();
-    let bytes = engine_fixture::tiny_model_with(
-        seed,
-        &[
-            ("context_length", Value::U32(256)),
-            (
-                "rope.dimension_sections",
-                Value::Array([1, 1, 1, 1].iter().map(|&s| Value::I32(s)).collect()),
-            ),
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("qwen2".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            ("tokenizer.ggml.merges", Value::Array(Vec::new())),
-            (
-                "tokenizer.chat_template",
-                Value::Str(strata_server::engine::MOCK_TEMPLATE.into()),
-            ),
-        ],
-    );
+    vec![
+        ("tokenizer.ggml.model", Value::Str("gpt2".into())),
+        ("tokenizer.ggml.pre", Value::Str("qwen2".into())),
+        ("tokenizer.ggml.tokens", Value::Array(tokens)),
+        ("tokenizer.ggml.merges", Value::Array(Vec::new())),
+        (
+            "tokenizer.chat_template",
+            Value::Str(strata_server::engine::MOCK_TEMPLATE.into()),
+        ),
+    ]
+}
+
+/// Writes a tiny `nemochonk` into `dir` as `name`: with matrices in `Q8_0`, which the matvec offloads take, or all in `F32`,
+/// which they refuse before they open a device (S27-R009).
+pub fn tiny_nemochonk(dir: &std::path::Path, name: &str, quantised: bool) -> PathBuf {
+    let bytes = if quantised {
+        engine_fixture::tiny_nemochonk_mxfp4_with(5, &tokenizer())
+    } else {
+        engine_fixture::tiny_nemochonk_with(5, &tokenizer())
+    };
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// Writes the tiny model (Q8_0 weights, a GPT-2 style tokenizer with 96 tokens) into `dir` as `name`.
+pub fn tiny_model(dir: &std::path::Path, name: &str, seed: u64) -> PathBuf {
+    let mut meta = vec![
+        ("context_length", Value::U32(256)),
+        (
+            "rope.dimension_sections",
+            Value::Array([1, 1, 1, 1].iter().map(|&s| Value::I32(s)).collect()),
+        ),
+    ];
+    meta.extend(tokenizer());
+    let bytes = engine_fixture::tiny_model_with(seed, &meta);
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();
     p
@@ -49,6 +67,11 @@ pub struct Run {
 /// that is still running after 60 s is killed and the test fails. `LLVM_PROFILE_FILE` and the rest of the environment
 /// are inherited unchanged.
 pub fn strata_in(home: &std::path::Path, args: &[&str]) -> Run {
+    strata_with(home, args, &[])
+}
+
+/// [`strata_in`] with the environment variables `env` besides.
+pub fn strata_with(home: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> Run {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_strata"));
@@ -57,6 +80,7 @@ pub fn strata_in(home: &std::path::Path, args: &[&str]) -> Run {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("cfg"))
         .env("XDG_RUNTIME_DIR", home.join("run"))
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

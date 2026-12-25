@@ -181,31 +181,6 @@ pub(crate) fn serve(
             p.display()
         )));
     }
-    // the worker threads: the flag, else the config, else one per logical CPU (spec S13-R010). Set before any parallel
-    // work, because rayon fixes its global pool at first use.
-    let threads = threads.or_else(|| cfg.and_then(|c| c.model.threads).map(|n| n as usize));
-    let cpu_set = cpu_set
-        .map(str::to_owned)
-        .or_else(|| cfg.and_then(|c| c.model.cpu_set.clone()));
-    // with a matvec offload the default leaves cores for the thread driving the device (S27-R015)
-    let offloaded = device
-        .or_else(|| cfg.and_then(|c| c.device.kind.as_deref()))
-        .and_then(|d| strata_server::device::DeviceKind::parse(d).ok())
-        .is_some_and(|k| strata_server::offload_device::offloads(k, path));
-    let (cpu_set, threads) = if offloaded {
-        strata_cli::cpuset::offload_defaults(
-            &strata_cli::cpuset::detect(),
-            cpu_set.as_deref(),
-            threads,
-        )
-    } else {
-        (cpu_set, threads)
-    };
-    let threads =
-        strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
-    if let Some(n) = threads {
-        strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
-    }
     // the draft length: the flag, else the config, else 3 with an MTP file and 0 (off) without one
     let draft_len = lookup_draft
         .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
@@ -331,15 +306,39 @@ pub(crate) fn serve(
     let refused = |r: strata_server::device::Refusal| {
         CliError::Engine(format!("--device {}: {r}", kind.name()))
     };
-    // a matvec offload runs under the CPU engine, with all its settings (S27-R009)
+    // a matvec offload runs under the CPU engine, with all its settings (S27-R009, S27-R011)
     let offload = strata_server::offload_device::for_request(&request).map_err(refused)?;
-    let choice = match offload {
-        Some(_) => strata_server::device::Choice::Cpu {
+    let auto = strata_server::offload_device::for_auto(&request);
+    // the worker threads: the flag, else the config, else one per logical CPU (spec S13-R010). Set before any parallel
+    // work, because rayon fixes its global pool at first use.
+    let threads = threads.or_else(|| cfg.and_then(|c| c.model.threads).map(|n| n as usize));
+    let cpu_set = cpu_set
+        .map(str::to_owned)
+        .or_else(|| cfg.and_then(|c| c.model.cpu_set.clone()));
+    // with a matvec offload the default leaves cores for the thread driving the device (S27-R015)
+    let offloaded = offload.is_some() || auto.as_ref().is_some_and(|a| !a.backends.is_empty());
+    let (cpu_set, threads) = if offloaded {
+        strata_cli::cpuset::offload_defaults(
+            &strata_cli::cpuset::detect(),
+            cpu_set.as_deref(),
+            threads,
+        )
+    } else {
+        (cpu_set, threads)
+    };
+    let threads =
+        strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
+    if let Some(n) = threads {
+        strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
+    }
+    let choice = if offload.is_some() || auto.is_some() {
+        strata_server::device::Choice::Cpu {
             reason: None,
             skipped: Vec::new(),
-        },
-        None => strata_server::device::choose(&request, strata_server::device::Probe::Real)
-            .map_err(refused)?,
+        }
+    } else {
+        strata_server::device::choose(&request, strata_server::device::Probe::Real)
+            .map_err(refused)?
     };
     let engine: std::sync::Arc<dyn strata_server::engine::Engine> = match choice {
         strata_server::device::Choice::Device {
@@ -388,6 +387,9 @@ pub(crate) fn serve(
             engine = engine.with_mtp_tuning(mtp_tuning);
             if let Some(o) = offload {
                 engine = engine.with_offload(o);
+            }
+            if let Some(a) = auto {
+                engine = engine.with_auto_offload(a);
             }
             if !lazy {
                 strata_server::engine::Engine::load(&engine)

@@ -257,6 +257,8 @@ pub fn bench_args(
 pub struct Outcome {
     /// The candidate.
     pub candidate: Candidate,
+    /// The engine that ran, by the child's report (S14-R023): with `--device auto` the one it chose. `None` when it failed.
+    pub engine: Option<String>,
     /// Median decode tok/s (the score), `None` when it failed or produced no decode rate.
     pub decode_tok_s: Option<f64>,
     /// Median prefill tok/s, `None` when unknown.
@@ -287,6 +289,12 @@ pub fn parse_child(stdout: &str) -> Result<(Option<f64>, Option<f64>), String> {
     Ok((median("decode_tok_s"), median("prefill_tok_s")))
 }
 
+/// The engine that a child's report names.
+fn child_engine(stdout: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+    v.get("engine")?.as_str().map(str::to_owned)
+}
+
 /// Measures each candidate with `run_one` (the child process in the command, a fake in tests). A failure of one
 /// candidate is recorded and the sweep goes on.
 pub fn sweep(
@@ -295,20 +303,24 @@ pub fn sweep(
 ) -> Vec<Outcome> {
     cands
         .iter()
-        .map(|c| match run_one(c).and_then(|out| parse_child(&out)) {
-            Ok((decode, prefill)) => Outcome {
-                candidate: c.clone(),
-                decode_tok_s: decode,
-                prefill_tok_s: prefill,
-                error: None,
+        .map(
+            |c| match run_one(c).and_then(|out| Ok((parse_child(&out)?, child_engine(&out)))) {
+                Ok(((decode, prefill), engine)) => Outcome {
+                    candidate: c.clone(),
+                    engine,
+                    decode_tok_s: decode,
+                    prefill_tok_s: prefill,
+                    error: None,
+                },
+                Err(e) => Outcome {
+                    candidate: c.clone(),
+                    engine: None,
+                    decode_tok_s: None,
+                    prefill_tok_s: None,
+                    error: Some(e),
+                },
             },
-            Err(e) => Outcome {
-                candidate: c.clone(),
-                decode_tok_s: None,
-                prefill_tok_s: None,
-                error: Some(e),
-            },
-        })
+        )
         .collect()
 }
 
@@ -558,6 +570,7 @@ pub fn to_json(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> 
             "cpu_set": o.candidate.cpu_set,
             "prefill": o.candidate.prefill,
             "device": o.candidate.device,
+            "engine": o.engine,
             "kv_resident": o.candidate.kv_resident,
             "decode_tok_s": o.decode_tok_s,
             "prefill_tok_s": o.prefill_tok_s,
@@ -589,7 +602,7 @@ pub fn render_human(
     let _ = writeln!(out, "strata tune: {model}");
     let _ = writeln!(
         out,
-        "threads  cpu-set  prefill   device  window     decode tok/s  prefill tok/s  note"
+        "threads  cpu-set  prefill   device  engine  window     decode tok/s  prefill tok/s  note"
     );
     for o in outcomes {
         let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |x| format!("{x:.2}"));
@@ -600,11 +613,12 @@ pub fn render_human(
             .map_or("full".to_owned(), |n| n.to_string());
         let _ = writeln!(
             out,
-            "{:<8} {:<8} {:<9} {:<7} {:<10} {:>12}  {:>13}  {note}",
+            "{:<8} {:<8} {:<9} {:<7} {:<7} {:<10} {:>12}  {:>13}  {note}",
             o.candidate.threads,
             o.candidate.cpu_set.as_deref().unwrap_or("-"),
             o.candidate.prefill,
             o.candidate.device,
+            o.engine.as_deref().unwrap_or("-"),
             window,
             fmt(o.decode_tok_s),
             fmt(o.prefill_tok_s),

@@ -38,7 +38,8 @@ use strata_gguf::{GgufError, GgufSet};
 use strata_template::{ChatTemplate, TemplateError};
 use strata_tok::{SpecialTokens, TokError, Tokenizer};
 
-use crate::offload_device::Offload;
+use crate::device::{Refusal, Skipped};
+use crate::offload_device::{AutoOffload, Offload};
 use crate::prompt_cache::Schedule;
 use crate::vram_governor::{StoreAction, StoreGuard};
 
@@ -447,6 +448,13 @@ impl Loaded {
     }
 }
 
+/// The device that serves a load, its offload and the guard of its expert store.
+type Serving = (
+    &'static str,
+    Option<Weak<dyn MatvecOffload>>,
+    Option<StoreGuard>,
+);
+
 /// Reference CPU engine (`qwen35moe`, `qwen4exp`, `qwen3moe` and `qwen2moe`). The tokenizer and template stay resident; the weights can be
 /// unloaded and are loaded again on demand (spec S13-R005).
 pub struct CpuEngine {
@@ -502,11 +510,16 @@ pub struct CpuEngine {
     pub last_reused: std::sync::atomic::AtomicUsize,
     /// Architecture and load time of the loaded model (S23-R017).
     load_info: Mutex<Option<LoadInfo>>,
-    /// The device that computes the dense matrices, run at every load (S27-R009); `None` for a plain CPU engine.
-    offload: Option<Offload>,
+    /// The devices that may compute the dense matrices, tried in order at every load, or why one is ruled out (S27-R009,
+    /// S27-R011); empty for a plain CPU engine.
+    offloads: Vec<Result<Offload, Skipped>>,
+    /// `auto`: a device that cannot load is skipped, and the CPU serves when none is left. Else its error refuses the load.
+    auto: bool,
+    /// The devices that the latest load skipped.
+    skipped: Mutex<Vec<Skipped>>,
     /// The offload of the loaded weights: the registration in [`Loaded`] is what keeps it. Changed under the `model` lock.
     attached: Mutex<Option<Weak<dyn MatvecOffload>>>,
-    /// Keeps the card's reserve between requests (S27-R025), and the origin of its time.
+    /// Keeps the card's reserve between requests (S27-R025): that of the device which serves; and the origin of its time.
     guard: Mutex<Option<StoreGuard>>,
     guard_clock: std::time::Instant,
 }
@@ -573,7 +586,9 @@ impl CpuEngine {
             prompt_cache_bytes: DEFAULT_PROMPT_CACHE_MIB << 20,
             last_reused: std::sync::atomic::AtomicUsize::new(0),
             load_info: Mutex::new(None),
-            offload: None,
+            offloads: Vec::new(),
+            auto: false,
+            skipped: Mutex::new(Vec::new()),
             attached: Mutex::new(None),
             guard: Mutex::new(None),
             guard_clock: std::time::Instant::now(),
@@ -596,10 +611,28 @@ impl CpuEngine {
 
     /// Serves with the dense matrices on a device (spec S27-R009); the device is opened at each load of the weights.
     #[must_use]
-    pub fn with_offload(mut self, mut offload: Offload) -> Self {
-        self.guard = Mutex::new(offload.guard.take());
-        self.offload = Some(offload);
+    pub fn with_offload(mut self, offload: Offload) -> Self {
+        self.offloads = vec![Ok(offload)];
+        self.auto = false;
         self
+    }
+
+    /// Serves with the first backend of `auto` that loads, tried in order at each load of the weights, else on the CPU
+    /// (S27-R011).
+    #[must_use]
+    pub fn with_auto_offload(mut self, auto: AutoOffload) -> Self {
+        self.offloads = auto.into_order();
+        self.auto = true;
+        self
+    }
+
+    /// The devices that the latest load skipped under `auto`, in order, with their reasons (S27-R011).
+    #[must_use]
+    pub fn skipped_devices(&self) -> Vec<Skipped> {
+        self.skipped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Sets the KV cache precision for new sessions (default full precision; `Int8` needs a quarter of the memory).
@@ -821,6 +854,41 @@ impl CpuEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Puts the matrices on the first device that takes them: its name (`cpu` without one), its offload and its guard. A device
+    /// asked for by its name that cannot take them fails the load: no silent serving on the CPU (S27-R009, S27-R011).
+    fn attach_first(&self, loaded: &mut Loaded) -> Result<Serving, EngineError> {
+        let mut skipped = Vec::new();
+        let mut serving = ("cpu", None, None);
+        for offload in &self.offloads {
+            let why = match offload {
+                Err(ruled_out) => ruled_out.clone(),
+                Ok(o) => match loaded.attach(o) {
+                    Ok((attached, summary)) => {
+                        tracing::info!(target: "strata::device", "{summary}");
+                        serving = (o.device, Some(attached), o.guard.clone());
+                        break;
+                    }
+                    Err(e) if !self.auto => return Err(EngineError::Failed(e)),
+                    Err(e) => Skipped {
+                        backend: o.device,
+                        reason: Refusal::Offload(e),
+                    },
+                },
+            };
+            tracing::info!(target: "strata::device", "device auto: skipped {why}");
+            skipped.push(why);
+        }
+        if self.auto && serving.1.is_none() {
+            tracing::warn!(target: "strata::device",
+                "device auto: no device took the model; the CPU engine serves it until it is loaded again");
+        }
+        *self
+            .skipped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = skipped;
+        Ok(serving)
+    }
+
     fn weights(&self) -> Result<Arc<Loaded>, EngineError> {
         let mut slot = self.slot();
         if let Some(m) = slot.as_ref() {
@@ -845,15 +913,8 @@ impl CpuEngine {
             self.prompt_cache_bytes,
         )
         .map_err(|e| EngineError::Failed(e.to_string()))?;
-        // a device that cannot take the matrices fails the load: no silent serving on the CPU (S27-R009)
-        let (device, attached) = match &self.offload {
-            Some(o) => {
-                let (attached, summary) = loaded.attach(o).map_err(EngineError::Failed)?;
-                tracing::info!(target: "strata::device", "{summary}");
-                (o.device, Some(attached))
-            }
-            None => ("cpu", None),
-        };
+        let (device, attached, guard) = self.attach_first(&mut loaded)?;
+        *self.guard() = guard;
         let m = Arc::new(loaded);
         let arch = Arch::from_gguf(&m.set).ok();
         let threads = strata_engine::threads::workers();
@@ -908,8 +969,9 @@ impl Engine for CpuEngine {
     fn store_state(&self) -> Option<StoreState> {
         Some(self.attached()?.store_state())
     }
+    /// Asked once, when the server starts: a later load may bring the guard (S27-R011).
     fn governs_vram(&self) -> bool {
-        self.guard().is_some()
+        self.offloads.iter().flatten().any(|o| o.guard.is_some())
     }
     /// S27-R025: gives the expert store's memory back when the card is short of its reserve, or lets the store take memory
     /// again.

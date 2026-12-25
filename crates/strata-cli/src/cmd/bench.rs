@@ -77,6 +77,7 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     use strata_server::cpu::{CpuEngine, parse_prefill};
     use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe};
     use strata_server::engine::Engine;
+    use strata_server::offload_device::{for_auto, for_request};
     let json = wants_json(&a.output)?;
     let Some(model_path) = a.model.as_deref() else {
         return match a.url.as_deref() {
@@ -135,21 +136,6 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         parse_prefill(&prefill_text).map_err(|e| CliError::Usage(format!("--prefill: {e}")))?;
     let kv_text = a.kv.clone().unwrap_or_else(|| "f32".into());
     let kv = KvFormat::parse(&kv_text).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
-    // with a matvec offload the default leaves cores for the thread driving the device (S27-R015)
-    let (cpu_set, threads) = if strata_server::offload_device::offloads(device, model_path) {
-        strata_cli::cpuset::offload_defaults(
-            &strata_cli::cpuset::detect(),
-            a.cpu_set.as_deref(),
-            a.threads,
-        )
-    } else {
-        (a.cpu_set.clone(), a.threads)
-    };
-    let threads =
-        strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
-    if let Some(n) = threads {
-        strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
-    }
     let draft_len = a
         .lookup_draft
         .unwrap_or(if a.mtp.is_some() || a.dspark.is_some() {
@@ -163,39 +149,56 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             device.name()
         )));
     }
+    let req = DeviceRequest {
+        kind: device,
+        path: model_path,
+        name: "bench",
+        context: ctx,
+        vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB,
+        vram_budget_mib: a.vram_budget_mib,
+        lookup_draft: draft_len,
+        mtp_path: a.mtp.as_deref(),
+        kv,
+        rope_scaling: false,
+        rope_args: Default::default(),
+        gumbel: false,
+        expert_cache_mib: None,
+        kv_resident: a.kv_resident,
+        expert_adapt_every: None,
+        expert_adapt_max_swaps: None,
+        expert_profile_save: None,
+        expert_profile_save_every: None,
+        expert_profile: None,
+        expert_segment_mib: None,
+        vram_governor: None,
+        mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
+        spec_adaptive: false,
+        mtp_tuning: Default::default(),
+        before_load: &[],
+        lazy: false,
+    };
+    // with a matvec offload the default leaves cores for the thread driving the device (S27-R015)
+    let offloaded = for_request(&req).is_ok_and(|o| o.is_some())
+        || for_auto(&req).is_some_and(|o| !o.backends.is_empty());
+    let (cpu_set, threads) = if offloaded {
+        strata_cli::cpuset::offload_defaults(
+            &strata_cli::cpuset::detect(),
+            a.cpu_set.as_deref(),
+            a.threads,
+        )
+    } else {
+        (a.cpu_set.clone(), a.threads)
+    };
+    let threads =
+        strata_cli::cpuset::apply(cpu_set.as_deref(), threads).map_err(CliError::Usage)?;
+    if let Some(n) = threads {
+        strata_engine::threads::init_global_pool(n).map_err(CliError::Usage)?;
+    }
     let started = Instant::now();
     // the device engine first when one was asked for (S19-R068/R069, as `serve`); its load is part of load_s
     let choice = if device == DeviceKind::Cpu {
         None
     } else {
-        let req = DeviceRequest {
-            kind: device,
-            path: model_path,
-            name: "bench",
-            context: ctx,
-            vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB,
-            vram_budget_mib: a.vram_budget_mib,
-            lookup_draft: draft_len,
-            mtp_path: a.mtp.as_deref(),
-            kv,
-            rope_scaling: false,
-            rope_args: Default::default(),
-            gumbel: false,
-            expert_cache_mib: None,
-            kv_resident: a.kv_resident,
-            expert_adapt_every: None,
-            expert_adapt_max_swaps: None,
-            expert_profile_save: None,
-            expert_profile_save_every: None,
-            expert_profile: None,
-            expert_segment_mib: None,
-            vram_governor: None,
-            mtp_draft_vocab: a.mtp_draft_vocab.as_deref(),
-            spec_adaptive: false,
-            mtp_tuning: Default::default(),
-            before_load: &[],
-            lazy: false,
-        };
         Some(
             strata_server::device::choose(&req, Probe::Real)
                 .map_err(|r| CliError::Engine(format!("--device {}: {r}", device.name())))?,
@@ -212,8 +215,12 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         Some(Choice::Device {
             engine, summary, ..
         }) => (
-            engine,
-            device.name().to_owned(),
+            engine.clone(),
+            // what was loaded: `auto` is no engine
+            engine
+                .load_info()
+                .map_or(device.name(), |i| i.device)
+                .to_owned(),
             a.kv_resident,
             Some(
                 [

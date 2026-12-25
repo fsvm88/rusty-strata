@@ -228,3 +228,29 @@ fn a_failed_allocation_turns_the_store_off_and_gives_the_memory_back() {
         });
     });
 }
+
+// covers S27-R011: `auto` tries the next backend after a load that failed halfway, so that load must leave nothing on the card
+#[test]
+fn a_failed_load_gives_its_memory_back() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let _one = faults::lock();
+        let dense: Vec<_> = nemochonk::dense_tensors(set)
+            .into_iter()
+            .map(|d| (d.name, d.rows, d.cols))
+            .collect();
+        let load = |hip| HipOffload::load_tensors(hip, set, &dense, 1 << 30).map(|off| off.bytes());
+        let before = live_device_bytes();
+        for skip in [0, 1, dense.len() - 1, dense.len()] {
+            faults::arm(Fault::LoadAlloc, skip, 1);
+            let failed = load(Hip::open().unwrap());
+            assert_eq!(faults::disarm(), 1, "after {skip} matrices");
+            assert!(failed.is_err(), "after {skip} matrices");
+            assert_eq!(live_device_bytes(), before, "after {skip} matrices");
+        }
+        assert!(load(Hip::open().unwrap()).unwrap() > 0);
+        assert_eq!(live_device_bytes(), before);
+    });
+}

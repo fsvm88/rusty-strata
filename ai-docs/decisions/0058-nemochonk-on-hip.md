@@ -151,7 +151,9 @@ and the existing config keys (`device.vram_budget_mib` for the dense part, `devi
 `device.vram_governor`, `device.expert_adapt_every`, `device.expert_profile[_save]`); no new keys unless a step needs one and records it.
 `--device hip` accepts `nemochonk` once N3 passes. **`--device auto` takes the HIP engine for this arch only if it measures at least 1.5x the
 CPU engine's decode on the same file and box** (the rule that left `deepseek4` on the CPU because its HIP offload was slower, S24-R010);
-until then `auto` keeps the CPU engine and logs why. `wgpu` and `vulkan` keep refusing the arch by name (ADR 0047: Bonsai only). The CPU
+until then `auto` keeps the CPU engine and logs why. (Since 2026-12-25 `auto` uses the offload of I1, which passes that rule at about three
+times the CPU's decode without an expert store and four with 6,000 MiB of it, Vulkan before HIP and the CPU when neither loads:
+S27-R011.) `wgpu` and `vulkan` keep refusing the arch by name (ADR 0047: Bonsai only). The CPU
 engine stays as the fallback and as the oracle.
 
 **D11. Plan (each step a small commit, spec first, tests first, measured; real-file runs one at a time, serial, under the 13.5 GB cap).**
@@ -510,7 +512,7 @@ the code and closed by a tester, a developer and a reviewer.
 | 5. The CPU miss path quantises repeatedly; the side pool ignores the thread setting | both true; the first costs nothing measurable | sharing rejected (synthetic), S27-R024 built (`e18e3319`) |
 | 6. Health, metrics and failure behaviour | yes | S27-R009/R010, `c2099d30`. Also found: on HIP a failed upload could leave an expert with bad bytes resident |
 | 7. Capability limits, tests without FP64, all-logits head | yes; the KV accounting already counted the indexer keys | `94e22ac3` |
-| `--device auto`, Q2 | the results it asked to wait for now exist (freshbench2 23/25 on both backends, the same answers, 28-29 tok/s against ~7 on the CPU) | default not changed: S27-R011 names what is missing. No Q2 file was run on the card; its limits are reported (point 7) |
+| `--device auto`, Q2 | the results it asked to wait for now exist (freshbench2 23/25 on both backends, the same answers, 28-29 tok/s against ~7 on the CPU) | changed on 2026-12-25, with a fallback to the CPU engine (S27-R011). No Q2 file was run on the card; its limits are reported (point 7) |
 | Parity on the real file around 2,048 and 7,024 tokens (its order of work, 1) | yes | **closed, by top-1.** After 2,624 and 7,024 tokens the CPU engine, HIP and Vulkan give the same 96-token greedy reply, but all three share the CPU's GDP, attention and indexer, so that does not test those. Against llama.cpp (teacher-forced, top-1) 5,148 tokens are covered, which passes 2,048, and after the 7,024-token prompt llama.cpp has our token as its top choice at 168 of the 169 reply positions (Vulkan reply; the miss has a logit gap of 0.009). No logit distances; one text each |
 | Its note on the then uncommitted HIP edits | out of date | `42e2b6f9`: all-scales test, waits after errors |
 

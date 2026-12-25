@@ -1,0 +1,330 @@
+//! S27-R011 through the real binary: `serve`, `bench` and `tune` with `--device auto` on a tiny `nemochonk` file.
+#![allow(missing_docs)]
+
+mod support;
+
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// The backends of `auto` in their order, and whether this build has them.
+const ORDER: [(&str, bool); 2] = [
+    ("vulkan", cfg!(feature = "vulkan")),
+    ("hip", cfg!(feature = "hip")),
+];
+
+/// `strata serve` with its model loaded; killed at the end of the test, also of one that fails.
+struct Server {
+    child: Child,
+    log: Arc<Mutex<Vec<String>>>,
+    health: Value,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    fn start(home: &Path, model: &Path, args: &[&str]) -> Self {
+        Self::start_with(home, model, args, &[])
+    }
+
+    fn start_with(home: &Path, model: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_strata"));
+        cmd.args(["serve", "--context", "128", "--port", &port.to_string()])
+            .arg("--model")
+            .arg(model)
+            .args(args)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("cfg"))
+            .env("NO_COLOR", "1")
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("STRATA_")) {
+            cmd.env_remove(k);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (sink, stderr) = (log.clone(), child.stderr.take().unwrap());
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                sink.lock().unwrap().push(line);
+            }
+        });
+        let mut server = Self {
+            child,
+            log,
+            health: Value::Null,
+        };
+        let start = Instant::now();
+        loop {
+            // it listens once the model is loaded
+            let answer = ureq::get(format!("http://127.0.0.1:{port}/health")).call();
+            if let Ok(mut answer) = answer {
+                let text = answer.body_mut().read_to_string().unwrap();
+                server.health = serde_json::from_str(&text).unwrap();
+                assert_eq!(server.health["loaded"], true, "{text}");
+                return server;
+            }
+            let ended = server.child.try_wait().unwrap();
+            assert!(
+                ended.is_none() && start.elapsed().as_secs() < 30,
+                "{args:?}: {ended:?}: {:#?}",
+                server.log.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn lines(&self, parts: &[&str]) -> Vec<String> {
+        let log = self.log.lock().unwrap();
+        log.iter()
+            .filter(|l| parts.iter().all(|p| l.contains(p)))
+            .cloned()
+            .collect()
+    }
+
+    /// The worker threads by the line of the load.
+    fn threads(&self) -> usize {
+        let lines = self.lines(&["model loaded"]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let word = lines[0]
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("threads="));
+        word.expect("no threads").parse().unwrap()
+    }
+
+    fn assert_on_the_cpu(&self) {
+        let h = &self.health;
+        assert_eq!(h["device"], "cpu", "{h}");
+        assert!(h["offload"].is_null() && h["expert_store"].is_null(), "{h}");
+        let skipped = self.lines(&["strata::device", "INFO", "skipped"]);
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        for (line, (name, _)) in skipped.iter().zip(ORDER) {
+            assert!(line.contains(&format!("{name}: ")), "{name}: {skipped:?}");
+        }
+        let warned = self.lines(&["strata::device", "WARN"]);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("CPU"), "{warned:?}");
+    }
+}
+
+/// `strata bench` with a few tokens: its JSON report, or `None` when it fails.
+fn bench(home: &Path, model: &Path, args: &[&str]) -> Option<Value> {
+    let model = model.to_str().unwrap();
+    let fixed = [
+        "bench",
+        "--model",
+        model,
+        "--prompt-tokens",
+        "8",
+        "--gen",
+        "4",
+        "--reps",
+        "1",
+        "--output",
+        "json",
+    ];
+    let run = support::strata_in(home, &[&fixed[..], args].concat());
+    let v: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("{args:?}: {e}: {}{}", run.stdout, run.stderr));
+    assert_eq!(v["ok"], run.code == 0, "{v}");
+    (run.code == 0).then_some(v)
+}
+
+/// What serves `model` under `auto` here: the first backend that `--device` can use by its name.
+fn expected(home: &Path, model: &Path) -> &'static str {
+    let able = ORDER.into_iter().find(|(name, built)| {
+        *built
+            && bench(home, model, &["--device", name]).is_some_and(|v| {
+                assert_eq!(v["engine"], *name);
+                true
+            })
+    });
+    if able.is_none() {
+        eprintln!("SKIP: no backend of this build loads the model here: the CPU is expected");
+    }
+    able.map_or("cpu", |(name, _)| name)
+}
+
+// covers S27-R011: no backend takes a matrix of this file, on any machine and in any build
+#[test]
+fn serve_auto_falls_back_to_the_cpu_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "f32.gguf", false);
+    let s = Server::start(dir.path(), &model, &["--device", "auto"]);
+    s.assert_on_the_cpu();
+    // the config's key goes the same way
+    let s = Server::start(dir.path(), &model, &["--set", "device.kind=auto"]);
+    s.assert_on_the_cpu();
+}
+
+// covers S27-R011, S27-R015: a launch with an option of another device path works as before, with the CPU engine's own threads
+#[test]
+fn serve_auto_with_an_option_the_offload_refuses_is_the_cpu_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
+    let cpu = Server::start(dir.path(), &model, &["--device", "cpu"]).threads();
+    let cache = "device.expert_cache_mib=64";
+    let profile = format!("device.expert_profile={}", model.display());
+    for (key, sets) in [
+        ("device.expert_profile", &[cache, &profile][..]),
+        ("device.kv_resident", &["device.kv_resident=64"]),
+        (
+            "device.expert_adapt_every",
+            &[cache, "device.expert_adapt_every=8"],
+        ),
+        ("device.vram_governor", &["device.vram_governor=true"]),
+    ] {
+        let mut args = vec!["--device", "auto"];
+        args.extend(sets.iter().flat_map(|s| ["--set", *s]));
+        let s = Server::start(dir.path(), &model, &args);
+        s.assert_on_the_cpu();
+        for (name, _) in ORDER.into_iter().filter(|(_, built)| *built) {
+            let why = s.lines(&["skipped", &format!("{name}: "), key]);
+            assert_eq!(why.len(), 1, "{name}: {key}");
+        }
+        assert_eq!(s.threads(), cpu, "{key}");
+    }
+}
+
+// covers S27-R011: with a backend to try, `serve` says which one serves; its threads are those of an offload (S27-R015),
+// because they are fixed before the load
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[test]
+fn serve_auto_names_what_serves_and_has_the_threads_of_an_offload() {
+    use strata_cli::cpuset::{detect, offload_defaults};
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
+    let want = expected(dir.path(), &model);
+    let s = Server::start(dir.path(), &model, &["--device", "auto"]);
+    assert_eq!(s.health["device"], want, "{}", s.health);
+    assert_eq!(s.health["offload"].is_null(), want == "cpu");
+    if let Some(n) = offload_defaults(&detect(), None, None).1 {
+        assert_eq!(s.threads(), n);
+    }
+}
+
+// covers S27-R011, S14-R023
+#[test]
+fn bench_auto_names_the_engine_that_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
+    let want = expected(dir.path(), &model);
+    let v = bench(dir.path(), &model, &["--device", "auto"]).expect("auto refuses nothing");
+    assert_eq!(v["engine"], want, "{v}");
+}
+
+// covers S27-R011, S14-R019: the fallback is in the notes, with each backend's reason
+#[test]
+fn bench_auto_on_the_cpu_says_what_it_tried() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "f32.gguf", false);
+    for args in [
+        &["--device", "auto"][..],
+        &["--device", "auto", "--kv-resident", "64"],
+    ] {
+        let v = bench(dir.path(), &model, args).expect("auto refuses nothing");
+        assert_eq!(v["engine"], "cpu", "{v}");
+        let notes = v["notes"].to_string();
+        for (name, _) in ORDER {
+            assert!(notes.contains(&format!("{name}: ")), "{name}: {notes}");
+        }
+        let window = notes.contains("window was not applied");
+        assert_eq!(window, args.len() > 2, "{notes}");
+    }
+}
+
+// covers S27-R011, S14-R024
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[test]
+fn tune_auto_names_the_engine_that_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
+    let want = expected(dir.path(), &model);
+    let args = "--device auto --threads 2 --prompt-tokens 8 --gen 4 --reps 1 --output json";
+    let mut all = vec!["tune", "--model", model.to_str().unwrap()];
+    all.extend(args.split(' '));
+    let run = support::strata_in(dir.path(), &all);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let v: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(v["candidates"][0]["device"], "auto", "{v}");
+    assert_eq!(v["candidates"][0]["engine"], want, "{v}");
+}
+
+// covers S27-R011: a HIP runtime that was opened keeps memory of the card until the process ends. So it stays closed when the
+// matrices cannot fit: by the budget always, by the kernel's counters under `auto` alone, because HIP can offer more than they
+// show (an APU) and a load by name is not to be refused for it. The card is hidden from HIP here, so an open has its own error
+#[cfg(feature = "hip")]
+#[test]
+fn hip_is_opened_only_when_the_matrices_may_fit() {
+    const OPENED: &str = "no AMD GPU visible";
+    const TOO_BIG: &str = "the dense matrices need";
+    let hidden = [("HIP_VISIBLE_DEVICES", "-1")];
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
+    let budget = "device.vram_budget_mib=1";
+    // more than any card has
+    let reserve = "device.vram_reserve_mib=1048576";
+    let counters = strata_testkit::vram::sysfs_free().is_some();
+    if !counters {
+        eprintln!("SKIP: no amdgpu counters: the reserve is not checked before the open");
+    }
+    let by_counters = if counters { TOO_BIG } else { OPENED };
+    for (sets, by_auto, by_name) in [
+        (&["device.vram_reserve_mib=0"][..], OPENED, OPENED),
+        (&[budget], TOO_BIG, TOO_BIG),
+        (&[reserve], by_counters, OPENED),
+    ] {
+        let sets: Vec<&str> = sets.iter().flat_map(|s| ["--set", *s]).collect();
+        let args = [&["--device", "auto"][..], &sets].concat();
+        // Vulkan is hidden too, or it would serve first
+        let env = [hidden[0], ("VK_DRIVER_FILES", "/nonexistent.json")];
+        let s = Server::start_with(dir.path(), &model, &args, &env);
+        s.assert_on_the_cpu();
+        let why = s.lines(&["skipped hip: "]);
+        assert!(why[0].contains(by_auto), "auto, {sets:?}: {why:?}");
+
+        let model = model.to_str().unwrap();
+        let args = [&["serve", "--model", model, "--device", "hip"][..], &sets].concat();
+        let run = support::strata_with(dir.path(), &args, &hidden);
+        assert_eq!(run.code, 1, "{}", run.stderr);
+        let said = run.stderr.contains(by_name);
+        assert!(said, "by name, {sets:?}: {by_name}: {}", run.stderr);
+    }
+}
+
+// covers S27-R011: a machine whose Vulkan does not open the card
+#[cfg(all(feature = "hip", feature = "vulkan"))]
+#[test]
+fn hip_serves_when_vulkan_is_not_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
+    if bench(dir.path(), &model, &["--device", "hip"]).is_none() {
+        eprintln!("SKIP: HIP does not load the model here");
+        return;
+    }
+    let env = [("VK_DRIVER_FILES", "/nonexistent.json")];
+    let s = Server::start_with(dir.path(), &model, &["--device", "auto"], &env);
+    assert_eq!(s.health["device"], "hip", "{}", s.health);
+    assert_eq!(s.health["offload"], "matvec", "{}", s.health);
+    let skipped = s.lines(&["INFO", "skipped"]);
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("vulkan: "), "{skipped:?}");
+    assert_eq!(s.lines(&["strata::device", "WARN"]), [""; 0]);
+}

@@ -38,9 +38,11 @@ pub enum Fault {
     Record,
     /// Vulkan: waiting for the submitted copies of some newcomers, after the wait.
     ExpertCopy,
+    /// While the dense matrices are loaded: before each matrix, and once after the last, before the scratch buffers.
+    LoadAlloc,
 }
 
-const KINDS: usize = 8;
+const KINDS: usize = 9;
 /// Calls of each kind still to let through, and then to fail.
 static ARMED: Mutex<[(usize, usize); KINDS]> = Mutex::new([(0, 0); KINDS]);
 static FIRED: AtomicUsize = AtomicUsize::new(0);

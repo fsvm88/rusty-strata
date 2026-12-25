@@ -8,7 +8,7 @@ use strata_engine::offload::MatvecOffload;
 use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 
-use crate::device::{DeviceKind, DeviceRequest, Refusal};
+use crate::device::{DeviceKind, DeviceRequest, Refusal, Skipped};
 use crate::vram_governor::{Policy, StoreGuard};
 
 /// Puts a loaded model's matrices on the device: the offload to register and the one-line report.
@@ -25,25 +25,27 @@ pub struct Offload {
     pub guard: Option<StoreGuard>,
 }
 
-/// Would `--device kind` serve the file at `path` as the CPU engine with a matvec offload? An unreadable file is left to the
-/// normal path, which reports it.
-#[must_use]
-pub fn offloads(kind: DeviceKind, path: &std::path::Path) -> bool {
-    matches!(kind, DeviceKind::Hip | DeviceKind::Vulkan)
-        && GgufSet::open(path).is_ok_and(|s| {
-            s.get_str("general.architecture") == Some(strata_engine::nemochonk::ARCH)
-        })
+/// Is the file at `path` of the architecture that the matvec offload serves? An unreadable file is left to the normal path,
+/// which reports it.
+fn takes(path: &std::path::Path) -> bool {
+    GgufSet::open(path)
+        .is_ok_and(|s| s.get_str("general.architecture") == Some(strata_engine::nemochonk::ARCH))
 }
 
-/// `Some` when `req` asks for a device that serves its architecture through the matvec offload; `None` for every other request,
-/// which [`crate::device::choose`] handles as before.
+/// `Some` when `req` names a device that serves its architecture through the matvec offload; `None` for every other request:
+/// [`for_auto`] has those of `auto`, [`crate::device::choose`] the rest.
 ///
 /// # Errors
 /// An option the offload path does not have, or a build without that device.
 pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> {
-    if !offloads(req.kind, req.path) {
+    if !matches!(req.kind, DeviceKind::Hip | DeviceKind::Vulkan) || !takes(req.path) {
         return Ok(None);
     }
+    backend(req).map(Some)
+}
+
+/// The offload on the device that `req` names.
+fn backend(req: &DeviceRequest<'_>) -> Result<Offload, Refusal> {
     for (set, key) in [
         (req.expert_profile.is_some(), "device.expert_profile"),
         (req.kv_resident.is_some(), "device.kv_resident"),
@@ -72,11 +74,74 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
     }
     let guard = (experts > 0 && req.vram_governor != Some(false))
         .then(|| StoreGuard::new(Policy::default(), reserve, experts));
-    let offload = match req.kind {
-        DeviceKind::Hip => hip(reserve, cap, experts, guard)?,
-        _ => vulkan(reserve, cap, experts, guard)?,
+    match req.kind {
+        DeviceKind::Hip => hip(reserve, cap, experts, guard),
+        _ => vulkan(reserve, cap, experts, guard),
+    }
+}
+
+/// The backends of `auto` in the order they are tried: the faster one on the real file first (S27-R011).
+const AUTO: [DeviceKind; 2] = [DeviceKind::Vulkan, DeviceKind::Hip];
+
+/// What `--device auto` tries at each load of a model that a matvec offload can serve (S27-R011).
+pub struct AutoOffload {
+    /// The backends to try, in order; the first that loads serves.
+    pub backends: Vec<Offload>,
+    /// The backends that are ruled out before any load, with their reasons, in the same order.
+    pub skipped: Vec<Skipped>,
+}
+
+/// The place of a backend in the order of `auto`.
+fn place(backend: &str) -> Option<usize> {
+    AUTO.iter().position(|k| k.name() == backend)
+}
+
+impl AutoOffload {
+    /// Both lists as one, in the order of `auto`.
+    pub(crate) fn into_order(self) -> Vec<Result<Offload, Skipped>> {
+        let ruled_out = self.skipped.into_iter().map(Err);
+        let mut all: Vec<_> = self.backends.into_iter().map(Ok).chain(ruled_out).collect();
+        all.sort_by_key(|b| place(b.as_ref().map_or_else(|s| s.backend, |o| o.device)));
+        all
+    }
+
+    /// Leaves no backend to try, for one more `reason`.
+    pub(crate) fn rule_out(&mut self, reason: &Refusal) {
+        self.skipped
+            .extend(self.backends.drain(..).map(|b| Skipped {
+                backend: b.device,
+                reason: reason.clone(),
+            }));
+        self.skipped.sort_by_key(|s| place(s.backend));
+    }
+}
+
+/// `Some` when `req` asks for `auto` and its file is of an architecture served by the matvec offload (S27-R011). What rules a
+/// backend out is in `skipped`: `auto` refuses nothing.
+#[must_use]
+pub fn for_auto(req: &DeviceRequest<'_>) -> Option<AutoOffload> {
+    if req.kind != DeviceKind::Auto || !takes(req.path) {
+        return None;
+    }
+    let mut auto = AutoOffload {
+        backends: Vec::new(),
+        skipped: Vec::new(),
     };
-    Ok(Some(offload))
+    for kind in AUTO {
+        match backend(&DeviceRequest { kind, ..*req }) {
+            #[cfg(feature = "hip")]
+            Ok(offload) if kind == DeviceKind::Hip => {
+                let reserve = req.vram_reserve_mib.saturating_mul(1 << 20);
+                auto.backends.push(hip_if_room(offload, reserve));
+            }
+            Ok(offload) => auto.backends.push(offload),
+            Err(reason) => auto.skipped.push(Skipped {
+                backend: kind.name(),
+                reason,
+            }),
+        }
+    }
+    Some(auto)
 }
 
 /// What the store is allocated by: the memory it leaves free, and the free memory that bounds it already at the load. With a
@@ -172,6 +237,23 @@ fn hip(
     hip_with(open_hip, reserve, cap, experts, guard)
 }
 
+/// `offload`, on HIP, for `auto`: not tried when by the kernel's counters no card has room for the matrices beside the reserve.
+/// The runtime keeps 200 to 300 MiB from its first open to the end of the process, also when nothing is loaded (S27-R011). Not
+/// for a device asked for by its name: HIP can offer more memory than the counters show (an APU).
+#[cfg(feature = "hip")]
+fn hip_if_room(offload: Offload, reserve: u64) -> Offload {
+    let load = offload.factory;
+    let factory: OffloadFactory = Arc::new(move |set| {
+        if let Some(free) = strata_hip::most_card_free() {
+            let budget = (free as u64).saturating_sub(reserve);
+            strata_hip::offload::HipOffload::check_fit(set, &tensors(set)?, budget)
+                .map_err(|e| e.to_string())?;
+        }
+        load(set)
+    });
+    Offload { factory, ..offload }
+}
+
 /// The HIP device and the free memory of the card.
 #[cfg(feature = "hip")]
 fn open_hip() -> Result<(strata_hip::Hip, u64), strata_hip::HipError> {
@@ -192,14 +274,15 @@ fn hip_with(
     let guarded = guard.clone();
     let factory: OffloadFactory = Arc::new(move |set| {
         let tensors = tensors(set)?;
-        let (hip, free) = open().map_err(|e| format!("HIP: {e}"))?;
-        let budget = free.saturating_sub(reserve).min(cap.unwrap_or(u64::MAX));
+        let cap_bytes = cap.unwrap_or(u64::MAX);
+        // before the open, which takes memory of its own (`hip_if_room`)
+        strata_hip::offload::HipOffload::check_fit(set, &tensors, cap_bytes)
+            .map_err(|e| e.to_string())?;
+        let (hip, free) = open().map_err(|e| e.to_string())?;
+        let budget = free.saturating_sub(reserve).min(cap_bytes);
         let off = strata_hip::offload::HipOffload::load_tensors(hip, set, &tensors, budget)
-            .map_err(|e| format!("HIP: {e}"))?;
-        let free = off
-            .hip()
-            .free_bytes_now()
-            .map_err(|e| format!("HIP: {e}"))?;
+            .map_err(|e| e.to_string())?;
+        let free = off.hip().free_bytes_now().map_err(|e| e.to_string())?;
         let free = Some(free as u64);
         warn_below_reserve("HIP", free, reserve);
         let store = store_for_kinds("HIP", experts, set, &strata_hip::offload::EXPERT_KINDS);
@@ -207,7 +290,7 @@ fn hip_with(
         let store = store_bound("HIP", store, free, reserve, cap, off.bytes());
         let off = off
             .with_expert_store(store, leave)
-            .map_err(|e| format!("HIP: {e}"))?;
+            .map_err(|e| e.to_string())?;
         let summary = summary("HIP", off.matrices(), off.bytes(), experts, store);
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
     });
@@ -250,7 +333,7 @@ fn vulkan_with(
     let guarded = guard.clone();
     let factory: OffloadFactory = Arc::new(move |set| {
         let tensors = tensors(set)?;
-        let card = open().map_err(|e| format!("Vulkan: {e}"))?;
+        let card = open().map_err(|e| e.to_string())?;
         let free = card.free_bytes_now();
         if free.is_none() {
             tracing::warn!(target: "strata::device",
@@ -263,7 +346,7 @@ fn vulkan_with(
             .min(cap.unwrap_or(u64::MAX));
         let mut off = open()
             .and_then(|vk| strata_vulkan::VkOffload::load_on(vk, set, &tensors, budget))
-            .map_err(|e| format!("Vulkan: {e}"))?;
+            .map_err(|e| e.to_string())?;
         let free = card.free_bytes_now();
         warn_below_reserve("Vulkan", free, reserve);
         let store = store_for_kinds("Vulkan", experts, set, &strata_vulkan::EXPERT_KINDS);

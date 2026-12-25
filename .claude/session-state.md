@@ -10,9 +10,13 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 - After the crash: `git fsck` clean, all commits and doc edits intact. A second review, `mistral5_report2.txt` (user's, untracked), has not been worked on.
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
 
+## Goal (user, 2026-12-25): keep improving `nemochonk` on Vulkan and HIP, autonomously, with trios
+- Order now: q7 done; p1 running (prompt speed: weights read once for several tokens, card and CPU; then chunk size), q3, q4, q5, q6, p2, q8. Briefs in `nc-dev/trio/`.
+- The machine rebooted on 2026-12-25 01:38: amdgpu display bug (phantom plane, NULL pointer). Nothing lost. `sync` before GPU series.
+
 ## Queue (user, 2026-12-24 evening): second review, then `auto`, then the HIP experiment
 - **Progress (2026-12-24 23:05):** q1 done (a112cd8d, 45fd0938; Bonsai, Qwen4-35B and NemoChonk replies equal old/new). Running: q2a (what the
-  free-memory number means, what the load takes, post-load warning). q2a done too. Running: q2b (guard while serving, also idle; health state), q7 (`auto`), q3, q4, q5, q6,
+  free-memory number means, what the load takes, post-load warning). q2a done too. q2b done (guard while serving, also idle; health state). Running: q7 (`auto`). Then, q3, q4, q5, q6,
   q8 (HIP experiment, last). Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. This order replaces the one below. Not queued, found by q1:
   Vulkan `copy_range`/`dispatch` offsets unchecked, `as i32` cuts (ADR 0041, not done).
 Same method as the first report (one developer/reviewer/tester trio per point, turns by touchfile mtime; files in `~/src/scratch-strata-oracle/nc-dev/trio/`). Sources: `mistral5_report2.txt`, `mistral5_writeout.txt` (user's, untracked). Commit per point, no push.
