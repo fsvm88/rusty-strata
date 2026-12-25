@@ -21,7 +21,9 @@ use strata_engine::offload::{
     BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, NoStore, OffloadStats,
     Registration, Stack, StoreState, Stored, register,
 };
-use strata_engine::residency::{Admitted, ExpertStore, ProfileUpload, StoreSize};
+use strata_engine::residency::{
+    Admitted, ExpertStore, ProfileUpload, StoreSize, validate_profile_uploads,
+};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::batch::{GROUP_BYTES, RowSel, RowsAct};
@@ -603,6 +605,7 @@ impl HipOffload {
     /// # Errors
     /// No configured store, a second profile load, an allocation/upload failure, or mismatched stack geometry.
     pub fn with_expert_profile(mut self, uploads: &[ProfileUpload<'_>]) -> Result<Self, HipError> {
+        validate_profile_uploads(uploads).map_err(HipError::Invalid)?;
         let hip = &self.hip;
         let counters = &self.counters;
         let Some(store) = self.experts.as_mut() else {

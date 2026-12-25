@@ -201,6 +201,80 @@ pub struct ProfileUpload<'a> {
     pub down: Stack<'a>,
 }
 
+/// The byte length of a whole stack, or a named geometry error.
+fn stack_bytes(stack: Stack<'_>) -> Result<usize, String> {
+    let elems = stack.ty.block_elems();
+    if stack.n == 0 || stack.rows == 0 || stack.cols == 0 || elems == 0 {
+        return Err("an expert stack has zero dimensions".into());
+    }
+    if !stack.cols.is_multiple_of(elems) {
+        return Err(format!(
+            "an expert stack's {} columns are not a whole {} block",
+            stack.cols,
+            stack.ty.name()
+        ));
+    }
+    let per = stack
+        .rows
+        .checked_mul(stack.cols / elems)
+        .and_then(|n| n.checked_mul(stack.ty.block_bytes()))
+        .ok_or_else(|| "an expert stack's byte size overflows".to_owned())?;
+    let total = per
+        .checked_mul(stack.n)
+        .ok_or_else(|| "an expert stack's byte size overflows".to_owned())?;
+    if total != stack.data.len() {
+        return Err(format!(
+            "an expert stack has {} bytes, its geometry requires {total}",
+            stack.data.len()
+        ));
+    }
+    Ok(total)
+}
+
+/// Checks the geometry and key of every upload before a backend slices or allocates from it.
+///
+/// # Errors
+/// A zero or inconsistent shape, a byte-length mismatch, a different shape between blocks, or an expert/key outside its stack.
+pub fn validate_profile_uploads(uploads: &[ProfileUpload<'_>]) -> Result<(), String> {
+    let mut shape = None;
+    for (at, upload) in uploads.iter().enumerate() {
+        let (up, down) = (upload.up, upload.down);
+        stack_bytes(up).map_err(|e| format!("profile upload {at} up: {e}"))?;
+        stack_bytes(down).map_err(|e| format!("profile upload {at} down: {e}"))?;
+        if up.rows != down.cols || up.cols != down.rows || up.n != down.n {
+            return Err(format!("profile upload {at} has mismatched up/down shapes"));
+        }
+        if upload.key.0 != up.data.as_ptr() as usize {
+            return Err(format!("profile upload {at} has a foreign stack key"));
+        }
+        if upload.key.1 >= up.n {
+            return Err(format!(
+                "profile upload {at} expert {} is outside the stack's {} experts",
+                upload.key.1, up.n
+            ));
+        }
+        let current = (
+            up.ty,
+            down.ty,
+            up.rows,
+            up.cols,
+            up.n,
+            down.rows,
+            down.cols,
+            down.n,
+            up.data.len(),
+            down.data.len(),
+        );
+        if let Some(expected) = shape
+            && current != expected
+        {
+            return Err(format!("profile upload {at} has a different stack shape"));
+        }
+        shape = Some(current);
+    }
+    Ok(())
+}
+
 /// Builds the upload list for a profile, preserving ranking order and attaching the actual stack bytes.
 ///
 /// # Errors
@@ -222,7 +296,7 @@ pub fn profile_uploads<'a>(
         }
         shape = Some(current);
     }
-    plan_profile(log, profile)?
+    let uploads = plan_profile(log, profile)?
         .into_iter()
         .map(|(key, count)| {
             let Some((block, up, down)) = stacks
@@ -236,6 +310,12 @@ pub fn profile_uploads<'a>(
                     "profile block {block} has mismatched up/down shapes"
                 ));
             }
+            if key.1 >= up.n {
+                return Err(format!(
+                    "profile block {block} expert {} is outside the stack's {} experts",
+                    key.1, up.n
+                ));
+            }
             Ok(ProfileUpload {
                 key,
                 count,
@@ -243,7 +323,9 @@ pub fn profile_uploads<'a>(
                 down: *down,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    validate_profile_uploads(&uploads)?;
+    Ok(uploads)
 }
 
 /// How much more often than the oldest resident a newcomer must have been chosen.
@@ -714,6 +796,43 @@ mod tests {
                 .err()
                 .expect("different block shapes must be refused")
                 .contains("block 3")
+        );
+    }
+
+    // covers S27-R027
+    #[test]
+    fn an_upload_plan_refuses_an_expert_outside_the_actual_stack() {
+        let (up, down) = ([0u8; 8], [0u8; 8]);
+        let stacks = vec![(1, stack(&up), stack(&down))];
+        let log = ProfileLog::new(&[(1, up.as_ptr() as usize)], None).unwrap();
+        let profile = Profile {
+            n_expert: 3,
+            ranked: vec![(1, 2)],
+            ..ranked()
+        };
+        assert!(
+            profile_uploads(&log, &profile, &stacks)
+                .err()
+                .expect("a foreign expert must be refused")
+                .contains("outside")
+        );
+    }
+
+    // covers S27-R027
+    #[test]
+    fn an_upload_plan_refuses_a_stack_with_the_wrong_byte_length() {
+        let (up, down) = ([0u8; 7], [0u8; 8]);
+        let stacks = vec![(1, stack(&up), stack(&down))];
+        let log = ProfileLog::new(&[(1, up.as_ptr() as usize)], None).unwrap();
+        let profile = Profile {
+            ranked: vec![(1, 0)],
+            ..ranked()
+        };
+        assert!(
+            profile_uploads(&log, &profile, &stacks)
+                .err()
+                .expect("a short stack must be refused")
+                .contains("bytes")
         );
     }
 

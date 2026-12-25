@@ -6,9 +6,11 @@
 use std::collections::HashMap;
 
 use rayon::prelude::*;
-use strata_engine::offload::{BATCH_MAX, Counters, ExpertRuns, Experts, NoStore, StoreState};
+use strata_engine::offload::{
+    BATCH_MAX, Counters, ExpertRuns, Experts, NoStore, Stack, StoreState,
+};
 use strata_engine::quant::quantize_q8_0;
-use strata_engine::residency::{ExpertStore, StoreSize};
+use strata_engine::residency::{ExpertStore, ProfileUpload, StoreSize, validate_profile_uploads};
 use strata_gguf::{GgmlType, f16_to_f32};
 #[cfg(test)]
 use strata_testkit::faults::Fault;
@@ -46,6 +48,8 @@ pub(crate) struct Store {
     budget: u64,
     reserve: u64,
     vk: Vulkan,
+    /// A profile is a one-time warm start; a guard rebuild starts empty, as S27-R025 specifies.
+    profile_done: bool,
 }
 
 // SAFETY: as for the offload's device: the handles are only reached through the `Mutex` around this struct.
@@ -137,11 +141,93 @@ impl Store {
             budget,
             reserve,
             vk,
+            profile_done: false,
         })
     }
 
     pub(crate) fn size(&self) -> Option<StoreSize> {
         self.slots.as_ref().map(|s| s.size)
+    }
+
+    /// Allocates the slots now and warms them from `uploads`, once, in ranking order until full.
+    /// The copies are waited for before success: unlike a launch, there is no later queue user that could report a failed copy.
+    pub(crate) fn preload(
+        &mut self,
+        uploads: &[ProfileUpload<'_>],
+        counters: &Counters,
+    ) -> Result<(), VkError> {
+        validate_profile_uploads(uploads).map_err(VkError)?;
+        if self.profile_done || self.slots.is_some() {
+            return Err(VkError("an expert profile is already loaded".into()));
+        }
+        if uploads.is_empty() {
+            self.profile_done = true;
+            return Ok(());
+        }
+        if uploads.iter().any(|u| {
+            !EXPERT_KINDS.contains(&u.up.ty)
+                || !EXPERT_KINDS.contains(&u.down.ty)
+                || u.up.data.len() != u.down.data.len()
+        }) {
+            return Err(VkError(
+                "the Vulkan expert profile needs equal MXFP4 up/down stacks".into(),
+            ));
+        }
+        let first = &uploads[0];
+        let shape = Shape {
+            lat: first.up.cols,
+            ffe: first.up.rows,
+            inv: (1.0 / strata_engine::nemochonk::RELU_CLAMP).to_bits(),
+            clamp: strata_engine::nemochonk::RELU_CLAMP.to_bits(),
+        };
+        if shape.lat == 0
+            || shape.ffe == 0
+            || !shape.lat.is_multiple_of(32)
+            || !shape.ffe.is_multiple_of(32)
+        {
+            return Err(VkError(
+                "the expert profile has an unsupported shape".into(),
+            ));
+        }
+        self.slots = Some(self.allocate(shape).map_err(|e| VkError(e.why))?);
+        let result = (|| {
+            let slots = self
+                .slots
+                .as_mut()
+                .ok_or_else(|| VkError("the expert store lost its allocation".into()))?;
+            let mut admitted = 0;
+            for upload in uploads {
+                let Some((slot, fresh)) = slots.store.preload(upload.key, upload.count) else {
+                    break;
+                };
+                if fresh {
+                    let per = upload.up.data.len() / upload.up.n;
+                    let packed = per / BLOCK * PACKED;
+                    copy_newcomers(
+                        &self.vk,
+                        slots,
+                        upload.up,
+                        upload.down,
+                        &[(slot, upload.key.1)],
+                        (per, packed),
+                    )?;
+                    admitted += 1;
+                }
+            }
+            for copy in &mut slots.copies {
+                retire(&self.vk, copy)?;
+            }
+            counters.admitted(admitted, slots.size.per_expert);
+            counters.resident(slots.store.len());
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.failure(&e, counters);
+            self.release();
+            return Err(e);
+        }
+        self.profile_done = true;
+        Ok(())
     }
 
     /// Gives the slots back to the card, residents and all, once nothing submitted uses them (S27-R025).
@@ -228,7 +314,14 @@ impl Store {
         let per = lat / 32 * ffe * BLOCK;
         let packed = per / BLOCK * PACKED;
         let admitted = slots.store.admit(job);
-        if let Err(e) = copy_newcomers(&self.vk, slots, job, &admitted.fresh, (per, packed)) {
+        if let Err(e) = copy_newcomers(
+            &self.vk,
+            slots,
+            job.up,
+            job.down,
+            &admitted.fresh,
+            (per, packed),
+        ) {
             self.failure(&e, counters);
             return None;
         }
@@ -384,7 +477,8 @@ impl Store {
 fn copy_newcomers(
     vk: &Vulkan,
     slots: &mut Slots,
-    job: &Experts<'_>,
+    up_stack: Stack<'_>,
+    down_stack: Stack<'_>,
     fresh: &[(usize, usize)],
     (per, packed): (usize, usize),
 ) -> Result<(), VkError> {
@@ -395,7 +489,9 @@ fn copy_newcomers(
         let base = half * STAGED * 2 * packed;
         let from: Vec<&[u8]> = batch
             .iter()
-            .flat_map(|&(_, e)| [job.up.data, job.down.data].map(|d| &d[e * per..(e + 1) * per]))
+            .flat_map(|&(_, e)| {
+                [up_stack.data, down_stack.data].map(|d| &d[e * per..(e + 1) * per])
+            })
             .collect();
         let stage = slots.stage.part_mut(base, from.len() * packed)?;
         stage

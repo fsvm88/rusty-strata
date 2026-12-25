@@ -10,7 +10,7 @@ use strata_engine::offload::{
     BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreState, Stored,
 };
 use strata_engine::prof::{self, Phase};
-use strata_engine::residency::StoreSize;
+use strata_engine::residency::{ProfileUpload, StoreSize};
 use strata_gguf::vecdot::quantize_q8_0;
 use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
 
@@ -283,6 +283,24 @@ impl VkOffload {
         self.experts = Some(Mutex::new(Store::new(budget, reserve)?));
         self.counters.set_store(StoreState::On);
         Ok(())
+    }
+
+    /// Allocates the store now and warms it from `uploads`, once, in ranking order until the store is full.
+    /// A later guard rebuild starts empty, as S27-R025 specifies; no GGUF references are retained by the store.
+    ///
+    /// # Errors
+    /// No configured store, a second profile load, an allocation/upload failure, or mismatched stack geometry.
+    pub fn with_expert_profile(&mut self, uploads: &[ProfileUpload<'_>]) -> Result<(), VkError> {
+        let counters = &self.counters;
+        let Some(store) = self.experts.as_mut() else {
+            return Err(VkError(
+                "an expert profile needs device.expert_cache_mib".into(),
+            ));
+        };
+        store
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .preload(uploads, counters)
     }
 
     /// What the expert store took of the device; `None` while it holds no memory.

@@ -50,6 +50,23 @@ fn offload(set: &GgufSet, budget: u64, reserve: u64) -> Arc<VkOffload> {
     Arc::new(off)
 }
 
+fn profile_counts() -> Vec<u64> {
+    let mut counts = vec![0; 6 * 8];
+    counts[2 * 8 + 4] = 40;
+    counts[4 * 8 + 3] = 30;
+    counts[3 * 8 + 2] = 20;
+    counts[2 * 8 + 1] = 10;
+    counts
+}
+
+fn profiled(set: &GgufSet, budget: u64, counts: Vec<u64>) -> Arc<VkOffload> {
+    let uploads = common::tiny_nemochonk_uploads(set, counts);
+    let mut off = matrices(Vulkan::new().unwrap(), set);
+    off.add_expert_store(budget, 0).unwrap();
+    off.with_expert_profile(&uploads).unwrap();
+    Arc::new(off)
+}
+
 /// Whether this machine can run the store: a device with double precision, and the shaders.
 fn no_store_here() -> bool {
     let able = Vulkan::new().is_ok_and(|vk| vk.float64()) && shader("expert_mxfp4").is_some();
@@ -130,6 +147,90 @@ fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
             }
         });
     }
+}
+
+// covers S27-R027
+#[test]
+fn a_profile_preloads_and_stops_at_the_store_limit() {
+    if no_store_here() {
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        let counts = profile_counts();
+        let full = profiled(set, 1 << 24, counts.clone());
+        assert_eq!(full.experts_held_count(), 4);
+        assert_eq!(full.stats().admissions, 4);
+        check_bits(&m, &full, &want, "full profile");
+        let size = full.expert_store_size().unwrap();
+
+        let limited = profiled(set, size.scratch + 2 * size.per_expert, counts);
+        assert_eq!(limited.expert_store_size().unwrap().slots, 2);
+        assert_eq!(limited.experts_held_count(), 2);
+        assert_eq!(limited.stats().admissions, 2);
+        check_bits(&m, &limited, &want, "limited profile");
+    });
+}
+
+// covers S27-R027
+#[test]
+fn an_empty_profile_keeps_the_store_lazy() {
+    if no_store_here() {
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        let off = profiled(set, 1 << 24, vec![0; 6 * 8]);
+        assert_eq!(off.expert_store_size(), None);
+        assert_eq!(off.experts_held_count(), 0);
+        check_bits(&m, &off, &want, "empty profile");
+    });
+}
+
+// covers S27-R027
+#[test]
+fn a_profile_requires_a_configured_store() {
+    if no_store_here() {
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let uploads = common::tiny_nemochonk_uploads(set, profile_counts());
+        let mut off = matrices(Vulkan::new().unwrap(), set);
+        let error = off
+            .with_expert_profile(&uploads)
+            .err()
+            .expect("a profile without a store must be refused")
+            .to_string();
+        assert!(error.contains("expert_cache_mib"), "{error}");
+    });
+}
+
+// covers S27-R027, S27-R025
+#[test]
+fn a_guard_rebuild_does_not_replay_the_profile() {
+    if no_store_here() {
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        let off = profiled(set, 1 << 24, profile_counts());
+        assert_eq!(off.experts_held_count(), 4);
+        assert!(off.drop_store());
+        assert_eq!(off.expert_store_size(), None);
+        assert_eq!(off.experts_held_count(), 0);
+        assert!(off.rebuild_store());
+        assert_eq!(off.expert_store_size(), None);
+        assert_eq!(off.experts_held_count(), 0);
+        assert_eq!(
+            off.stats().admissions,
+            4,
+            "the profile is not uploaded again"
+        );
+        check_bits(&m, &off, &want, "guard rebuild");
+    });
 }
 
 // covers S27-R016, S27-R019: every number of tokens an expert can have in a chunk's launch
