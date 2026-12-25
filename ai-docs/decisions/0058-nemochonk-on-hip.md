@@ -319,7 +319,9 @@ were not sampled), so clock management under the `auto` power level is a guess, 
 | FFN activation over a chunk on the side pool | 61.7 -> 60.7 | rejected |
 | HIP: a dense or shared FFN as one submission with an exact device activation (S27-R017) | decode ~19.8 -> ~20.4 (four interleaved pairs, slow HIP state); 32 fewer submissions per token | kept |
 
-The HIP figures of the first chunk sweep above (46.2, 47.3, 43.9 against 47.6) mix the two HIP speeds and do not compare.
+The HIP figures of the first chunk sweep above (46.2, 47.3, 43.9 against 47.6) mix the two HIP speeds and do not compare. The rows for
+chunks of 96 and 128 in both sweeps may have run as 64: the server hands the engine 64 prompt tokens at a time unless `--prefill` says
+otherwise, and whether it was given was not written down. The sweep of 2026-12-25 below gave it.
 
 **Where the round ended** (2,624-token prompt): prefill **about 61 tok/s on Vulkan and 55 on HIP** (from 18.6-21.9); decode at that depth
 about 20 on Vulkan (from 15.5) and 16.5-20 on HIP; shallow decode 23.5 on Vulkan and on HIP about 20 in its slow state, 23 in the fast one
@@ -529,10 +531,65 @@ not measured, and the one cause not found, are said. The shares overlap and do n
 | Admissions to the store | free admissions would save at most 3.5-3.7% (HIP) and 6.4% (Vulkan, before its change) of decode after 7,024 | Vulkan's change is built; HIP's gave nothing outside the noise |
 | Device round trips (~150 submissions a token) | polling the fence, the second Vulkan queue, a second HIP stream: none, none, slower | fewer trips need the state on the card, the next row |
 | GDP state and attention on the CPU | ceiling: 18-21% at depth if the experts chain does not get longer, about nothing if it does | proposed to the user, not built ("Device state: ceiling") |
-| Products on the card | HIP: S27-R023; Vulkan: one lane per invocation, slower; no spills on this path | the memory clock was at its maximum; no further variant is known that was not tried. The share of the card's bandwidth in use was not measured |
+| Products on the card | HIP: S27-R023; Vulkan: one lane per invocation, slower; no spills on this path | the memory clock was at its maximum. For one token no further variant is known that was not tried; a prompt's chunk read the weights once for every token, which was found and changed on 2026-12-25 (next section). The share of the card's bandwidth in use was not measured |
 | Gathering a chunk's inputs (HIP) | 0.1 ms of a prompt token's ~11 | too small |
 | CPU steps of attention | vector softmax built; heads per task and packed selection keys swept | what remains is the row above ("GDP state and attention") |
-| HIP's speed varying between hours (prompt 83-106) | same binary in three alternated pairs: equal | cause unknown |
+| HIP's speed varying between hours (prompt 83-106) | same binary in three alternated pairs: equal | a video player on the desktop goes with the slow state (2026-12-25, next section); seen once, not tested on purpose |
+
+**Prompts: one read of the weights for several activations (2026-12-25).** A chunk's dense products ran one activation at a time on the
+card, each reading the whole matrix again: 3.24 GiB of weights a prompt token (the head, which only the last token needs, not counted).
+Now Vulkan takes four activations an invocation (S27-R008) and HIP eight a thread (S27-R023), with accumulators of their own, so the
+bits stay. Decode's own path is as before. Real file, store 6,000 MiB, context 8,192, card idle (0-1% busy before each run), one discarded
+run before each prompt series, second pair in reversed order, base (`4037e4d8`) / new, tok/s; all replies have the known hashes:
+
+| | Vulkan | HIP |
+|---|---|---|
+| Prompt of 2,624 tokens | 101.0, 102.1, 104.3 / 109.4, 110.3, 109.5 (+7%) | 101.9, 102.5, 103.9 / 109.2, 108.6, 110.7 (+7%) |
+| Decode after it | 26.6, 26.8, 27.4 / 26.7, 26.3, 26.8 | 29.5, 28.2, 28.2 / 28.2, 27.9, 28.3 |
+| Prompt of 7,024 tokens, two pairs | 95.3, 95.3 / 102.1, 103.9 (+8%) | 101.4, 101.5 / 108.0, 109.0 (+7%) |
+| Decode after it | 25.5, 25.4 / 26.7, 25.5 | 28.2, 27.7 / 28.0, 26.7 |
+| Short context, mean of three replies a server start (three pairs, no discarded start) | 32.9, 33.3, 33.9 / 34.2, 33.8, 32.7 | 37.2, 36.4, 37.0 / 37.6, 37.0, 36.8 |
+
+Two earlier series are not counted. With a video player open (the card about 7% busy before each run), prompt of 2,624: Vulkan 103.1,
+102.7, 102.6 / 108.4, 109.9, 107.8, HIP 84.2, 84.5, 84.1 / 89.3, 89.2, 90.1. They show what the player goes with: the same HIP binary
+gave 84 beside it and 102-104 after it was closed, Vulkan 101-104 both times. And the first series at 7,024 tokens, without a discarded
+run, the player closing in the middle of the Vulkan half: Vulkan 91.8, 97.8 / 101.8, 102.0, HIP 90.1, 101.8 / 108.0, 108.7.
+
+What was tried, 32 activations on cold weights, median microseconds a call (Vulkan: random weights, submission to fence; HIP: real
+weights, the whole call), `gdp_in` / `gdp_o` / shared `up` / shared `down` / `latent_up`. These are the prototype's figures on the idle
+card; none of the variants spills or uses scratch.
+
+| Variant (activations at once, blocks fetched ahead) | Vulkan | HIP |
+|---|---|---|
+| 1, 8: before | 958 / 122 / 222 / 216 / 92 | 1,183 / 142 / 280 / 270 / 105 |
+| 1, 8, the rows on the second axis of the dispatch | 640 / 115 / 210 / 198 / 87 | - |
+| 1, 8, the new kernel's form | - | 1,282 / 153 / 324 / 285 / 110: rejected, so the rest runs in the old kernel |
+| 2, 8 | 517 / 94 / 137 / 139 / 77 | 758 / 123 / 205 / 205 / 95 |
+| 4, 8 | 324 / 90 / 129 / 134 / 75 | 600 / 116 / 178 / 178 / 92 |
+| 4, 4 | 358 / 86 / 123 / 123 / 73 | 621 / 116 / 178 / 177 / 93 |
+| 4, 4, the rows on the second axis | **260 / 82 / 117 / 117 / 70: built** (96 VGPRs) | - |
+| 8, 8 | 265 / 94 / 135 / 147 / 77 | 767 / 127 / 209 / 212 / 97 |
+| 8, 4 | 267 / 93 / 133 / 147 / 77 | **585 / 116 / 174 / 174 / 92: built** (87 VGPRs) |
+| 16, 4 | 304 / 107 / 158 / 182 / 84 | - |
+
+The two rows below were measured with the player open.
+
+| Also tried in the prototype | Result | Verdict |
+|---|---|---|
+| CPU experts: a new `MXFP4` kernel for four and eight tokens at once | one expert from RAM 1.04x at 2 tokens, 1.19x at 3, 1.35x at 4, 1.33x at 8; prompt of 2,624 +0.7% on Vulkan, -0.3% on HIP | not built: under the 3% set beforehand. After the store took its share, 61-65% of the CPU experts' time is experts that one token chose, 4-5% those of four and more |
+| Chunk of 64, 128, 256 with the new products (`--prefill` 128 and 256 for the last two) | Vulkan 106.5 and 104.9 (beside other load), 104.2 and 104.4, 83.0 and 85.0 against 109.0 and 110.3 at 32; HIP 84.2 and 84.3 (other load), 82.3 against 89.3, 256 not run | 32 kept: the experts get cheaper (3.7 -> 2.5 ms a token at 256), but the router, `latent_down`, the store and the read-back cost more |
+
+The rest of a chunk that is not a multiple of four (Vulkan) or eight (HIP) goes through the kernel for one activation. The unit tests
+cover it, for every number of activations from 1 to 32. So do the timed prompts and their known hashes: the server cuts a prompt at its last
+turn, so 2,624 tokens arrive as 40 times 64, 51 and 13, and 7,024 as 109 times 64, 35 and 13, which leaves chunks of 19, 13 and 3. What
+a rest costs on its own was not timed. Verify windows of prompt lookup are such small batches.
+
+The same HIP launch serves every architecture that sends several rows through one `Q8_0` matrix: `qwen4exp` first, the other Qwen
+families, `gpt-oss`, `deepseek2`, `gemma4` and the hybrids. It is tested for 1 to 19 rows, padded strides and one activation for all rows
+(`rows_hip`), and the synthetic suites of these architectures pass. Which of them reach eight rows of a `Q8_0` matrix in practice was not
+checked, and their speed was not measured with this kernel. Two real files gave the same greedy replies on HIP with both binaries
+(Qwen4-35B-A3B UD-Q5_K_XL and Ternary Bonsai 27B, prompts of 36-1,129 tokens, 160 tokens each; whether they reach this launch with eight
+rows was not looked at).
 
 ## Device state: ceiling
 

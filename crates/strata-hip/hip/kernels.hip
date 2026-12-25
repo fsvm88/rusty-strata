@@ -7010,6 +7010,81 @@ __global__ void k_matvec_q8_0_exact(const uint8_t* w_all, const uint16_t* xd_all
     }
 }
 
+// `k_matvec_q8_0_exact` for eight activations a thread, from one read of the row (S27-R023): every activation has an accumulator of
+// its own, in the same order and with the same operations. `blockIdx.y` counts the activations in eights; one matrix for all rows.
+__global__ void k_matvec_q8_0_exact8(const uint8_t* w, const uint16_t* xd_all, const int8_t* xq_all, float* y_all, int n_in,
+                                     int n_out, RowSel sel) {
+    constexpr int kActs = 8;
+    constexpr int kAhead = 4;
+    const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = gid >> 3;
+    const int l = gid & 7;
+    const bool live = r < n_out;
+    const size_t t0 = size_t(blockIdx.y) * kActs;
+    const size_t xd_stride = size_t(sel.xd_stride), x_stride = size_t(sel.x_stride), y_stride = size_t(sel.y_stride);
+    const uint16_t* xd = xd_all + t0 * xd_stride;
+    const int8_t* xq = xq_all + t0 * x_stride;
+    float* y = y_all + t0 * y_stride;
+    const int nb = n_in / 32;
+    float acc[kActs];
+    #pragma unroll
+    for (int t = 0; t < kActs; ++t) {
+        acc[t] = 0.0f;
+    }
+    if (live) {
+        const uint8_t* row = w + size_t(r) * size_t(nb) * 34u;
+        int b = 0;
+        for (; b + kAhead <= nb; b += kAhead) {
+            float dw[kAhead];
+            int ww[kAhead];
+            #pragma unroll
+            for (int k = 0; k < kAhead; ++k) {
+                const uint8_t* blk = row + size_t(b + k) * 34u;
+                dw[k] = q8x_half(blk);
+                ww[k] = ld32(blk + 2 + 4 * l);
+            }
+            // all loads of the turn before the first sum, as in the kernel for one activation
+            float dall[kActs][kAhead];
+            int s[kActs][kAhead];
+            #pragma unroll
+            for (int t = 0; t < kActs; ++t) {
+                #pragma unroll
+                for (int k = 0; k < kAhead; ++k) {
+                    dall[t][k] = fmul(dw[k], q8x_half(xd + size_t(t) * xd_stride + b + k));
+                    s[t][k] = dot4s(ww[k], ld32(xq + size_t(t) * x_stride + (b + k) * 32 + 4 * l), 0);
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < kActs; ++t) {
+                #pragma unroll
+                for (int k = 0; k < kAhead; ++k) {
+                    acc[t] = fmaf(dall[t][k], float(s[t][k]), acc[t]);
+                }
+            }
+        }
+        for (; b < nb; ++b) {
+            const uint8_t* blk = row + size_t(b) * 34u;
+            const float dw = q8x_half(blk);
+            const int ww = ld32(blk + 2 + 4 * l);
+            #pragma unroll
+            for (int t = 0; t < kActs; ++t) {
+                const float dall = fmul(dw, q8x_half(xd + size_t(t) * xd_stride + b));
+                const int s = dot4s(ww, ld32(xq + size_t(t) * x_stride + b * 32 + 4 * l), 0);
+                acc[t] = fmaf(dall, float(s), acc[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < kActs; ++t) {
+        const float v = acc[t];
+        const float a0 = __shfl(v, 0, 8), a1 = __shfl(v, 1, 8), a2 = __shfl(v, 2, 8), a3 = __shfl(v, 3, 8);
+        const float a4 = __shfl(v, 4, 8), a5 = __shfl(v, 5, 8), a6 = __shfl(v, 6, 8), a7 = __shfl(v, 7, 8);
+        if (live && l == 0) {
+            y[size_t(t) * y_stride + r] = fadd(fadd(fadd(a0, a4), fadd(a2, a6)), fadd(fadd(a1, a5), fadd(a3, a7)));
+        }
+    }
+}
+
 // F32 weights: exact dot order, one row per thread.
 __global__ void k_matvec_f32_exact(const float* w, const float* x, float* y, int n_in, int n_out, RowSel sel) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -11703,8 +11778,22 @@ int launch_q8_0(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y
     if (sel.eids != nullptr && sel.eid_stride < 1) {
         return val::kStride;
     }
-    k_matvec_q8_0_exact<<<dim3((n_out * 8 + 127) / 128, sel.rows), 128, 0, reinterpret_cast<hipStream_t>(stream)>>>(
-        w, xd, xq, y, n_in, n_out, sel);
+    const int blocks = (n_out * 8 + 127) / 128;
+    const auto queue = reinterpret_cast<hipStream_t>(stream);
+    // rows that read the same matrix are taken eight at a time, the rest one at a time
+    const int eights = sel.eids == nullptr ? sel.rows / 8 : 0;
+    if (eights > 0) {
+        k_matvec_q8_0_exact8<<<dim3(blocks, eights), 128, 0, queue>>>(w, xd, xq, y, n_in, n_out, sel);
+        const int e = int(hipGetLastError());
+        if (e != 0 || sel.rows % 8 == 0) {
+            return e;
+        }
+    }
+    const size_t done = size_t(eights) * 8;
+    RowSel rest = sel;
+    rest.rows = sel.rows - eights * 8;
+    k_matvec_q8_0_exact<<<dim3(blocks, rest.rows), 128, 0, queue>>>(
+        w, xd + done * size_t(sel.xd_stride), xq + done * size_t(sel.x_stride), y + done * size_t(sel.y_stride), n_in, n_out, rest);
     return int(hipGetLastError());
 }
 

@@ -672,8 +672,8 @@ impl HipOffload {
         self.hip.read_pinned(&s.out, n)
     }
 
-    /// The `n` activations in `x` through every matrix, one launch each, straight into host memory: the result is each
-    /// matrix's `n` rows, one matrix after the other.
+    /// The `n` activations in `x` through every matrix, straight into host memory: the result is each matrix's `n` rows, one
+    /// matrix after the other.
     fn run_group(
         &self,
         s: &mut Scratch,

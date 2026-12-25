@@ -13,6 +13,7 @@
     clippy::unreachable
 )]
 
+pub mod dense_chunks;
 pub mod device;
 pub mod experts;
 pub mod faults;

@@ -21,7 +21,8 @@ fn dl(hip: &Hip, b: &Buffer, n: usize) -> Vec<u8> {
 fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
     let Some(hip) = hip_or_skip() else { return };
     let mut rng = Rng::new(0xBA7C);
-    let (experts, rows) = (4usize, 6usize);
+    // more than two eights: rows with experts of their own must not share a read of the weights (S27-R023)
+    let (experts, rows) = (4usize, 19usize);
     let cases: [(GgmlType, usize, usize); 9] = [
         (GgmlType::F32, 96, 40),
         (GgmlType::F16, 96, 40),
@@ -122,6 +123,65 @@ fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
                 &dl(&hip, &yr, n_out)[..],
                 "{ty:?} row {r} (expert {e})"
             );
+        }
+    }
+}
+
+// covers S27-R023: rows of one matrix, with gaps between their activations and outputs or one activation for all of them
+#[test]
+fn rows_of_one_q8_0_matrix_equal_one_token_launches() {
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(0x0E16);
+    let (n_in, n_out, nb, most) = (224usize, 41usize, 7usize, 19usize);
+    let w = kquant_rows(&mut rng, GgmlType::Q8_0, n_out, n_in, 0.05);
+    let wbuf = hip.buffer(&w).unwrap();
+    let blank = 0x7Fu8;
+    // the gaps between rows, in blocks of the activation and in output values; `None`: every row reads the first activation
+    for gaps in [Some((0usize, 0usize)), Some((2, 5)), None] {
+        let (act_gap, y_gap) = gaps.unwrap_or((0, 3));
+        let blocks = nb + act_gap;
+        let y_stride = n_out + y_gap;
+        let x: Vec<f32> = (0..most * blocks * 32).map(|_| rng.unit() * 2.0).collect();
+        let xbuf = hip.buffer(&f32_bytes(&x)).unwrap();
+        let d = hip.alloc(most * blocks * 2).unwrap();
+        let q = hip.alloc(most * blocks * 32).unwrap();
+        hip.quantize_q8_0(&xbuf, &d, &q, x.len()).unwrap();
+        let want: Vec<Vec<u8>> = (0..most)
+            .map(|r| {
+                let at = if gaps.is_some() { r * blocks * 32 } else { 0 };
+                let xr = hip.buffer(&f32_bytes(&x[at..at + n_in])).unwrap();
+                let (d, q) = (hip.alloc(nb * 2).unwrap(), hip.alloc(n_in).unwrap());
+                let y = hip.alloc(n_out * 4).unwrap();
+                hip.quantize_q8_0(&xr, &d, &q, n_in).unwrap();
+                hip.matvec_q8_0_at(&wbuf, 0, &d, &q, &y, n_in, n_out)
+                    .unwrap();
+                dl(&hip, &y, n_out)
+            })
+            .collect();
+        let (x_stride, xd_stride) = if gaps.is_some() {
+            (blocks * 32, blocks)
+        } else {
+            (0, 0)
+        };
+        for rows in 1..=most {
+            let y = hip.buffer(&vec![blank; most * y_stride * 4]).unwrap();
+            let sel = RowSel::rows(rows, x_stride, xd_stride, y_stride);
+            let act = RowsAct::Q8_0(&d, &q);
+            hip.matvec_rows(GgmlType::Q8_0, &wbuf, 0, act, &y, n_in, n_out, &sel)
+                .unwrap();
+            let got = dl(&hip, &y, most * y_stride);
+            for (r, got) in got.chunks_exact(y_stride * 4).enumerate() {
+                let written = if r < rows { n_out * 4 } else { 0 };
+                assert_eq!(
+                    &got[..written],
+                    &want[r][..written],
+                    "row {r} of {rows}, gaps {gaps:?}"
+                );
+                assert!(
+                    got[written..].iter().all(|&b| b == blank),
+                    "written past row {r} of {rows}, gaps {gaps:?}"
+                );
+            }
         }
     }
 }

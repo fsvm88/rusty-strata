@@ -28,8 +28,10 @@ use crate::{
 const BLOCK: usize = 34;
 /// Words of a repacked block: the scale as f32 bits and the 32 int8 values.
 const PACKED_WORDS: usize = 9;
-/// Rows per workgroup of `matvec_q8_0_exact`.
+/// Rows per workgroup of `matvec_q8_0_exact` and `matvec_q8_0_exact4`.
 const LOCAL: usize = 64;
+/// Activations one invocation of `matvec_q8_0_exact4` takes.
+const TOGETHER: usize = 4;
 /// Matrices one grouped submission takes.
 const GROUP_MAX: usize = 8;
 /// The card's memory one command buffer takes, about (measured on RADV).
@@ -49,6 +51,8 @@ struct Held {
 /// The per-product buffers. Field order: every buffer goes before the device.
 struct Device {
     pipeline: Pipeline,
+    /// The product of [`TOGETHER`] activations from one read of the weights.
+    together: Pipeline,
     /// The activation and quantisation between the two matrices of an FFN; `None` without double precision in shaders.
     act: Option<Pipeline>,
     /// Command buffers of the FFNs seen with one activation, by their matrices' indices and the activation's two constants.
@@ -188,6 +192,9 @@ impl VkOffload {
             .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
         let name = vk.name();
         let pipeline = vk.pipeline(code, 4, 8, None)?;
+        let code = shader("matvec_q8_0_exact4")
+            .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+        let together = vk.pipeline(code, 4, 12, None)?;
         let act = if vk.float64() {
             let code = shader("expert_act_q8")
                 .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
@@ -226,6 +233,7 @@ impl VkOffload {
             y_dev: vk.buffer(y_bytes)?,
             y_host: vk.host_readback_mapped(y_bytes)?,
             pipeline,
+            together,
             act,
             ffns: HashMap::new(),
             held,
@@ -348,32 +356,56 @@ impl VkOffload {
     }
 }
 
+/// `v` as a shader's constant or a dispatch's size.
+fn count(v: usize) -> Result<u32, VkError> {
+    u32::try_from(v).map_err(|e| VkError(e.to_string()))
+}
+
 impl Device {
+    /// Records the product of matrix `h` with the `n` activations in the input buffers, into `y` from byte `at` on.
+    ///
+    /// The first `n % TOGETHER` activations, and so a token alone, go through the pipeline for one: it starts at the first.
+    /// The two dispatches write different outputs and need no barrier between them.
+    fn product(
+        &self,
+        rec: &mut Recorder,
+        h: &Held,
+        n: usize,
+        y: &Buffer,
+        at: u64,
+    ) -> Result<(), VkError> {
+        let binds = [
+            Bind::all(&h.weights),
+            Bind::all(self.x_dev.buffer()),
+            Bind::all(self.d_dev.buffer()),
+            Bind::range(y, at, (n * h.rows * 4) as u64),
+        ];
+        let first = count(n % TOGETHER)?;
+        let mut push = [0u8; 12];
+        push[..4].copy_from_slice(&count(h.rows)?.to_le_bytes());
+        push[4..8].copy_from_slice(&count(h.cols / 32)?.to_le_bytes());
+        push[8..].copy_from_slice(&first.to_le_bytes());
+        let groups = count(h.rows.div_ceil(LOCAL))?;
+        if first > 0 {
+            let grid = [groups, first, 1];
+            self.vk
+                .dispatch(rec, &self.pipeline, &binds, &push[..8], grid)?;
+        }
+        if n >= TOGETHER {
+            let grid = [count(n / TOGETHER)?, groups, 1];
+            self.vk.dispatch(rec, &self.together, &binds, &push, grid)?;
+        }
+        Ok(())
+    }
+
     /// The command buffer computing the matrices `group`, which share one input length, one after the other in the output
     /// buffer (each at [`Self::offsets`]): every shape and binding is fixed, only the host buffer's bytes change per call.
     fn record(&self, group: &[usize], n: usize) -> Result<Recorder, VkError> {
         let vk = &self.vk;
         let (offsets, _) = self.offsets(group, n);
-        let count = u32::try_from(n).map_err(|e| VkError(e.to_string()))?;
         vk.recorded(|rec| {
             for (&i, &at) in group.iter().zip(&offsets) {
-                let h = &self.held[i];
-                let mut push = [0u8; 8];
-                push[..4].copy_from_slice(&u32::try_from(h.rows).unwrap_or(0).to_le_bytes());
-                push[4..].copy_from_slice(&u32::try_from(h.cols / 32).unwrap_or(0).to_le_bytes());
-                let groups = u32::try_from(h.rows.div_ceil(LOCAL)).unwrap_or(0);
-                vk.dispatch(
-                    rec,
-                    &self.pipeline,
-                    &[
-                        Bind::all(&h.weights),
-                        Bind::all(self.x_dev.buffer()),
-                        Bind::all(self.d_dev.buffer()),
-                        Bind::range(self.y_host.buffer(), at, (n * h.rows * 4) as u64),
-                    ],
-                    &push,
-                    [groups, count, 1],
-                )?;
+                self.product(rec, &self.held[i], n, self.y_host.buffer(), at)?;
             }
             vk.signal(rec, &self.done);
             Ok(())
@@ -390,33 +422,14 @@ impl Device {
     ) -> Result<Recorder, VkError> {
         let vk = &self.vk;
         let (u, d) = (&self.held[up], &self.held[down]);
-        let count = |v: usize| u32::try_from(v).map_err(|e| VkError(e.to_string()));
         let h_bytes = (n * u.rows * 4) as u64;
-        let y_bytes = (n * d.rows * 4) as u64;
-        let product = |rec: &mut Recorder, h: &Held, y: &Buffer, bytes: u64| {
-            let mut push = [0u8; 8];
-            push[..4].copy_from_slice(&count(h.rows)?.to_le_bytes());
-            push[4..].copy_from_slice(&count(h.cols / 32)?.to_le_bytes());
-            vk.dispatch(
-                rec,
-                &self.pipeline,
-                &[
-                    Bind::all(&h.weights),
-                    Bind::all(self.x_dev.buffer()),
-                    Bind::all(self.d_dev.buffer()),
-                    Bind::range(y, 0, bytes),
-                ],
-                &push,
-                [count(h.rows.div_ceil(LOCAL))?, count(n)?, 1],
-            )
-        };
         let blocks = n * u.rows / 32;
         let mut push = [0u8; 12];
         push[..4].copy_from_slice(&count(blocks)?.to_le_bytes());
         push[4..8].copy_from_slice(&inv.to_le_bytes());
         push[8..].copy_from_slice(&clamp.to_le_bytes());
         vk.recorded(|rec| {
-            product(rec, u, &self.y_dev, h_bytes)?;
+            self.product(rec, u, n, &self.y_dev, 0)?;
             vk.barrier(rec);
             vk.dispatch(
                 rec,
@@ -430,7 +443,7 @@ impl Device {
                 [count(blocks.div_ceil(LOCAL))?, 1, 1],
             )?;
             vk.barrier(rec);
-            product(rec, d, self.y_host.buffer(), y_bytes)?;
+            self.product(rec, d, n, self.y_host.buffer(), 0)?;
             vk.signal(rec, &self.done);
             Ok(())
         })

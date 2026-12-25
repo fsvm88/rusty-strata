@@ -60,7 +60,10 @@ Bonsai-only scope, on the same request.
   bits: logits with the offload registered equal logits without it at every position (synthetic Q8_0 model with the indexer path, and
   the real file). The test also asserts the device ran (`calls > 0`, `failed_calls == 0`).
 - **S27-R008 Vulkan.** `VkOffload` with the same set and the same bit-exactness requirement as R007: the shader keeps the CPU's order
-  (eight lane accumulators per row, one fused multiply-add per block, the fixed horizontal sum).
+  (eight lane accumulators per row, one fused multiply-add per block, the fixed horizontal sum). Several activations are taken four
+  at a time, each with accumulators of its own, from one read of the weights (`matvec_q8_0_exact4`); the first `n % 4` of them, and a
+  token alone, go through the shader for one activation (`matvec_q8_0_exact`). Both backends are checked against the scalar CPU kernel
+  for 1 to 32 activations, in groups and in FFNs (`strata-testkit/src/dense_chunks.rs`).
 - **S27-R009 Selection.** `--device hip|vulkan` on a `nemochonk` file serves the CPU engine with the offload attached: slots, prompt
   cache and lifecycle are the CPU path's; unloading frees the device memory. A device that cannot load refuses the request; it does not
   silently serve on the CPU (`auto` does, and says so: R011). Nor does a file without one `Q8_0` matrix of R006: the refusal names the
@@ -281,7 +284,10 @@ On Vulkan the projections that share an activation go to the device in one submi
 - **S27-R023 Exact `Q8_0` product on HIP.** The kernel reads its blocks as words, multiplies with the packed dot product and converts
   the block scales in hardware; the bits are the CPU's for every finite half-precision scale (`strata-hip/tests/rows_hip.rs`). The
   offload quantises from pinned host memory and its last kernels write into pinned host memory; a failed call waits for what it
-  queued before the buffers are used again.
+  queued before the buffers are used again. Several activations of one matrix are taken eight at a time from one read of the weights
+  (`k_matvec_q8_0_exact8`), the last `n % 8` in a second launch of the kernel for one activation; so are the `Q8_0` products of the
+  other architectures that run several tokens in one launch. Rows that each choose their expert on the device keep the kernel for one.
+  Both are tested with up to 19 rows, the first also with padded strides and one activation for all rows (`rows_hip.rs`).
 - **S27-R024 The side pool follows the thread setting.** The second pool of the mixers has half as many threads as there are
   workers (`--threads`, `model.threads` or the default), at most six, and does not exist with one worker, where its work runs on the
   calling thread. It comes on top of the workers. The defaults keep the size they had: 6 beside the 12 workers of an offload

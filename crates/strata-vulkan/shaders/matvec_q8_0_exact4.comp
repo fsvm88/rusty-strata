@@ -1,0 +1,62 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// `matvec_q8_0_exact` for four activations an invocation, from one read of the row (S27-R008): every activation has its own eight
+// accumulators, in the same order and with the same operations.
+// Dispatched [n / 4, rows / 64, 1]: workgroup column g reads the activations `first + 4 * g` and the three after it. The rows are
+// on the second axis because that measured faster (ADR 0058).
+layout(local_size_x = 64) in;
+const uint K = 4u;
+const uint AHEAD = 4u;
+layout(push_constant) uniform Pc { uint rows; uint nb; uint first; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+void main() {
+    const uint r = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    if (r >= pc.rows) { return; }
+    const uint t0 = pc.first + gl_WorkGroupID.x * K;
+    precise float a[K * 8u];
+    [[unroll]] for (uint l = 0u; l < K * 8u; ++l) { a[l] = 0.0; }
+    uint b = 0u;
+    for (; b + AHEAD <= pc.nb; b += AHEAD) {
+        int words[AHEAD * 9u];
+        const uint from = (r * pc.nb + b) * 9u;
+        [[unroll]] for (uint j = 0u; j < AHEAD * 9u; ++j) { words[j] = w[from + j]; }
+        [[unroll]] for (uint t = 0u; t < K; ++t) {
+            const uint at = (t0 + t) * pc.nb + b;
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                precise float d = intBitsToFloat(words[k * 9u]) * xd[at + k];
+                [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+                    const int s = dotPacked4x8EXT(words[k * 9u + 1u + l], xq[(at + k) * 8u + l]);
+                    a[t * 8u + l] = fma(d, float(s), a[t * 8u + l]);
+                }
+            }
+        }
+    }
+    for (; b < pc.nb; ++b) {
+        int words[9];
+        const uint from = (r * pc.nb + b) * 9u;
+        [[unroll]] for (uint j = 0u; j < 9u; ++j) { words[j] = w[from + j]; }
+        [[unroll]] for (uint t = 0u; t < K; ++t) {
+            const uint at = (t0 + t) * pc.nb + b;
+            precise float d = intBitsToFloat(words[0]) * xd[at];
+            [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+                const int s = dotPacked4x8EXT(words[1u + l], xq[at * 8u + l]);
+                a[t * 8u + l] = fma(d, float(s), a[t * 8u + l]);
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < K; ++t) {
+        const uint o = t * 8u;
+        precise float s04 = a[o] + a[o + 4u];
+        precise float s26 = a[o + 2u] + a[o + 6u];
+        precise float s15 = a[o + 1u] + a[o + 5u];
+        precise float s37 = a[o + 3u] + a[o + 7u];
+        precise float even = s04 + s26;
+        precise float odd = s15 + s37;
+        precise float sum = even + odd;
+        y[(t0 + t) * pc.rows + r] = sum;
+    }
+}

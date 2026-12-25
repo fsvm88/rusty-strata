@@ -37,6 +37,24 @@ fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
     });
 }
 
+// covers S27-R008, S27-R016: every number of activations, so every rest a kernel for several of them leaves
+#[test]
+fn every_number_of_activations_has_the_scalar_kernels_bits() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    if shader("matvec_q8_0_exact").is_none() {
+        eprintln!("SKIP: no shaders");
+        return;
+    }
+    let fused = vk.float64();
+    with_bytes(&common::dense_chunks::file(), |set| {
+        let off = VkOffload::load_on(vk, set, &common::dense_chunks::tensors(), 1 << 30).unwrap();
+        common::dense_chunks::check(set, &off, fused);
+    });
+}
+
 // covers S27-R008
 #[test]
 fn offloaded_logits_equal_the_cpu_engine_bit_for_bit() {
