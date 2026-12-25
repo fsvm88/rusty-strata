@@ -778,8 +778,8 @@ mod tests {
         };
         assert!(
             profile_uploads(&log, &profile, &stacks)
-                .err()
-                .expect("mismatched stacks must be refused")
+                .map(|_| ())
+                .expect_err("mismatched stacks must be refused")
                 .contains("block 1")
         );
     }
@@ -798,8 +798,8 @@ mod tests {
         .unwrap();
         assert!(
             profile_uploads(&log, &ranked(), &stacks)
-                .err()
-                .expect("different block shapes must be refused")
+                .map(|_| ())
+                .expect_err("different block shapes must be refused")
                 .contains("block 3")
         );
     }
@@ -817,8 +817,8 @@ mod tests {
         };
         assert!(
             profile_uploads(&log, &profile, &stacks)
-                .err()
-                .expect("a foreign expert must be refused")
+                .map(|_| ())
+                .expect_err("a foreign expert must be refused")
                 .contains("outside")
         );
     }
@@ -835,8 +835,8 @@ mod tests {
         };
         assert!(
             profile_uploads(&log, &profile, &stacks)
-                .err()
-                .expect("a short stack must be refused")
+                .map(|_| ())
+                .expect_err("a short stack must be refused")
                 .contains("bytes")
         );
     }

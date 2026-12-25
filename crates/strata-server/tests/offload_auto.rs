@@ -767,8 +767,8 @@ fn a_bad_profile_is_refused_before_an_explicit_backend() {
         ..asks(DeviceKind::Hip, &file.0)
     };
     let error = for_request(&req)
-        .err()
-        .expect("the bad profile must refuse");
+        .map(|_| ())
+        .expect_err("the bad profile must refuse");
     let text = error.to_string();
     assert!(text.contains("device.expert_profile"), "{text}");
     assert!(text.contains(profile.to_str().unwrap()), "{text}");
@@ -807,7 +807,9 @@ fn profile_save_interval_errors_name_the_option() {
         expert_profile_save_every: Some(0.0),
         ..asks(DeviceKind::Hip, &file.0)
     };
-    let error = for_request(&req).err().expect("a path is required");
+    let error = for_request(&req)
+        .map(|_| ())
+        .expect_err("a path is required");
     assert!(
         error
             .to_string()
@@ -818,7 +820,9 @@ fn profile_save_interval_errors_name_the_option() {
         expert_profile_save_every: Some(f64::NAN),
         ..req
     };
-    let error = for_request(&req).err().expect("NaN is not a duration");
+    let error = for_request(&req)
+        .map(|_| ())
+        .expect_err("NaN is not a duration");
     assert!(
         error
             .to_string()

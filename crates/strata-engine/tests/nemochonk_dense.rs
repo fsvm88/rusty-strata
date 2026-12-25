@@ -107,8 +107,8 @@ fn expert_stacks_refuses_a_metadata_tensor_shape_mismatch_by_name() {
         common::tiny_nemochonk_mxfp4_with(3, &[("moe_latent_size", strata_gguf::Value::U32(16))]);
     with_bytes(&bytes, |set| {
         let error = nemochonk::expert_stacks(set)
-            .err()
-            .expect("the mismatched metadata must be refused")
+            .map(|_| ())
+            .expect_err("the mismatched metadata must be refused")
             .to_string();
         assert!(error.contains("ffn_up_exps.weight"), "{error}");
     });
@@ -121,8 +121,8 @@ fn expert_stacks_refuses_routed_blocks_with_zero_experts() {
         common::tiny_nemochonk_mxfp4_with(3, &[("expert_count", strata_gguf::Value::U32(0))]);
     with_bytes(&bytes, |set| {
         let error = nemochonk::expert_stacks(set)
-            .err()
-            .expect("zero experts with routed blocks must be refused")
+            .map(|_| ())
+            .expect_err("zero experts with routed blocks must be refused")
             .to_string();
         assert!(error.contains("expert_count"), "{error}");
     });

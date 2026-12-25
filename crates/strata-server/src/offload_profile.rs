@@ -520,8 +520,8 @@ mod tests {
             assert_eq!(prepare(set, &options).unwrap().uploads.len(), 1);
             std::fs::write(&path, b"broken after selection").unwrap();
             let error = prepare(set, &options)
-                .err()
-                .expect("the replacement is bad");
+                .map(|_| ())
+                .expect_err("the replacement is bad");
             assert!(error.contains("magic"), "{error}");
             assert!(error.contains(path.to_str().unwrap()), "{error}");
         });
@@ -538,8 +538,8 @@ mod tests {
         let options = load_options(&path);
         with_bytes(&strata_testkit::tiny_nemochonk_mxfp4(5), |set| {
             let error = prepare_for_backend(set, &options, &[GgmlType::F32])
-                .err()
-                .expect("MXFP4 is not F32");
+                .map(|_| ())
+                .expect_err("MXFP4 is not F32");
             assert!(error.contains("backend supports F32"), "{error}");
             assert!(error.contains(path.to_str().unwrap()), "{error}");
         });
@@ -554,12 +554,16 @@ mod tests {
         std::fs::write(&path, Profile::from_counts(5, 8, 0, &counts).to_bytes()).unwrap();
         with_bytes(&strata_testkit::tiny_nemochonk_mxfp4(5), |set| {
             let options = load_options(&path);
-            let error = prepare(set, &options).err().expect("foreign dimensions");
+            let error = prepare(set, &options)
+                .map(|_| ())
+                .expect_err("foreign dimensions");
             assert!(error.contains("dimensions"), "{error}");
             assert!(error.contains(path.to_str().unwrap()), "{error}");
 
             std::fs::write(counts_path(&path), b"not an STRC file").unwrap();
-            let error = prepare(set, &options).err().expect("a bad sidecar");
+            let error = prepare(set, &options)
+                .map(|_| ())
+                .expect_err("a bad sidecar");
             assert!(error.contains(".counts"), "{error}");
             assert!(error.contains("device.expert_profile"), "{error}");
         });

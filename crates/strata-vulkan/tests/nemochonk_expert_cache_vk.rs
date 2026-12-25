@@ -200,8 +200,8 @@ fn a_profile_requires_a_configured_store() {
         let mut off = matrices(Vulkan::new().unwrap(), set);
         let error = off
             .with_expert_profile(&uploads)
-            .err()
-            .expect("a profile without a store must be refused")
+            .map(|_| ())
+            .expect_err("a profile without a store must be refused")
             .to_string();
         assert!(error.contains("expert_cache_mib"), "{error}");
     });
