@@ -204,7 +204,12 @@ pub struct ProfileUpload<'a> {
 /// The byte length of a whole stack, or a named geometry error.
 fn stack_bytes(stack: Stack<'_>) -> Result<usize, String> {
     let elems = stack.ty.block_elems();
-    if stack.n == 0 || stack.rows == 0 || stack.cols == 0 || elems == 0 {
+    if stack.n == 0
+        || stack.rows == 0
+        || stack.cols == 0
+        || elems == 0
+        || stack.ty.block_bytes() == 0
+    {
         return Err("an expert stack has zero dimensions".into());
     }
     if !stack.cols.is_multiple_of(elems) {

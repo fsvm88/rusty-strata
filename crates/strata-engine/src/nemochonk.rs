@@ -305,6 +305,25 @@ pub fn expert_kinds(set: &GgufSet) -> Vec<(GgmlType, GgmlType)> {
     kinds
 }
 
+/// The stable profile dimensions: all run blocks (including dense and attention-only ones) and the routed expert count.
+///
+/// # Errors
+/// Missing or invalid block/expert metadata, or a dimension that does not fit the profile format.
+pub fn profile_dimensions(set: &GgufSet) -> Result<(u32, u32), ModelError> {
+    let blocks = run_blocks(set)?;
+    let experts = opt_u(set, &format!("{ARCH}.expert_count"))?.unwrap_or(0);
+    if blocks > usize::from(u16::MAX) || experts > usize::from(u16::MAX) {
+        return Err(ModelError::Hparam(
+            "block_count/expert_count exceeds the STRP dimension limit".into(),
+        ));
+    }
+    let blocks = u32::try_from(blocks)
+        .map_err(|_| ModelError::Hparam("block_count does not fit a profile".into()))?;
+    let experts = u32::try_from(experts)
+        .map_err(|_| ModelError::Hparam("expert_count does not fit a profile".into()))?;
+    Ok((blocks, experts))
+}
+
 /// Every routed expert stack in GGUF block order, with its stable block index and validated geometry.
 ///
 /// # Errors

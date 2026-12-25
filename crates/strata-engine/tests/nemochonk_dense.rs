@@ -70,6 +70,7 @@ fn the_expert_kinds_are_the_distinct_pairs_of_the_moe_blocks() {
 #[test]
 fn expert_stacks_keep_gguf_block_indices_and_validated_shapes() {
     with_bytes(&common::tiny_nemochonk_mxfp4(3), |set| {
+        assert_eq!(nemochonk::profile_dimensions(set).unwrap(), (6, 8));
         let stacks = nemochonk::expert_stacks(set).unwrap();
         assert_eq!(
             stacks

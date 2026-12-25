@@ -276,6 +276,9 @@ pub trait MatvecOffload: Send + Sync {
         OffloadStats::default()
     }
 
+    /// Runs due opt-in profile maintenance at a request boundary. The default has no profile state.
+    fn profile_tick(&self) {}
+
     /// Runs the experts of `job` this device holds (S27-R018) while `rest`, given which those are, computes the others on the
     /// caller's thread. `None` (and `rest` not called) when it holds no experts at all.
     fn experts(&self, _job: &Experts<'_>, _rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {

@@ -606,6 +606,13 @@ impl HipOffload {
     /// No configured store, a second profile load, an allocation/upload failure, or mismatched stack geometry.
     pub fn with_expert_profile(mut self, uploads: &[ProfileUpload<'_>]) -> Result<Self, HipError> {
         validate_profile_uploads(uploads).map_err(HipError::Invalid)?;
+        if uploads.iter().any(|upload| {
+            !EXPERT_KINDS.contains(&upload.up.ty) || !EXPERT_KINDS.contains(&upload.down.ty)
+        }) {
+            return Err(HipError::Unsupported(
+                "the expert profile has a stack kind this HIP store cannot execute".into(),
+            ));
+        }
         let hip = &self.hip;
         let counters = &self.counters;
         let Some(store) = self.experts.as_mut() else {
