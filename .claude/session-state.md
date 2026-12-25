@@ -1,6 +1,10 @@
 # Session state (resume log)
 
-## Resume here (2026-12-25, 17:10): q4 closed; next q5
+## Resume here (2026-12-25, 17:35): q4 closed; p4 running (HIP decode, leftovers of p2 and q4), then q5, q6, q8
+
+- opencode (the user's window) did c1 and q4 while Claude was at its usage limit; the user chose that Claude continues from here. One director at a time: check for foreign edits or a server on port 8099 first.
+- Device tests run 4 at a time (were 8): at 8 the graphics driver logs MES TLB failures in every run, at 4 in none (`.config/nextest.toml`, `c3cf766b`).
+- Baseline binary for A/B: `nc-dev/strata-q4` (code of `aa5e415c`). Director's doubts about the q4 profile (count scale, recency order): `nc-dev/director-review-q4.md`, being tested in p4.
 
 Branch `nemochonk`, no push (the user pushes later and rewrites history and times). No shutdown is requested any more.
 - All seven points closed, each by a developer/reviewer/tester trio; verdict table in ADR 0058, "The external review of 2026-12-24, point by point"; what is left of a token and why: the table after it.
