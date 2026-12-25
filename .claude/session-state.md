@@ -1,17 +1,17 @@
 # Session state (resume log)
 
-## Resume here (2026-12-24, 21:45): `mistral5_report.txt` is worked through
+## Resume here (2026-12-25, 15:25): c1 closed; next q4
 
 Branch `nemochonk`, no push (the user pushes later and rewrites history and times). No shutdown is requested any more.
 - All seven points closed, each by a developer/reviewer/tester trio; verdict table in ADR 0058, "The external review of 2026-12-24, point by point"; what is left of a token and why: the table after it.
 - Full `scripts/ci.sh` exit 0 at `82ebb813` (412 s; 2,204 + 840 tests). freshbench 7/7 and freshbench2 23/25 on HIP and Vulkan with that build, all answers equal: `ai-docs/research/nemochonk-freshbench-2026-12-24.md`.
-- Waiting for the user: (1) the cheap HIP experiment of ADR 0058 "Device state: ceiling", before any port of GDP/attention to the card; (2) `--device auto` for this model, which first needs a CPU fallback (S27-R011).
+- Waiting for the user: the cheap HIP experiment of ADR 0058 "Device state: ceiling", before any port of GDP/attention to the card. `--device auto` with a CPU fallback is done (S27-R011).
 - llama.cpp at 7,024 tokens: done (168 of 169 top-1). Tool: `nc-dev/argmax_nc2` (no repacked weights: `use_extra_bufts = false`, 207 s, 52 GB stayed available). The crash at about 21:56 came during a run of the older `argmax_nc`; cause not proven.
-- After the crash: `git fsck` clean, all commits and doc edits intact. A second review, `mistral5_report2.txt` (user's, untracked), has not been worked on.
+- After the crash: `git fsck` clean, all commits and doc edits intact. The second review, `mistral5_report2.txt` (user's, untracked), is being worked through in the queue below.
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
 
 ## Goal (user, 2026-12-25): keep improving `nemochonk` on Vulkan and HIP, autonomously, with trios
-- Order now: q7, p1, q3, p2 done (p2: prompts +11% Vulkan, +34% HIP in its slow state; saved binary `nc-dev/strata-p2`); next c1 (correctness: HIP stub lacks 26 symbols so `--features hip` does not link without hipcc; Vulkan copy/dispatch bounds; `HipOffload::load` counts plain sizes), q4, q5, q6, q8. Briefs in `nc-dev/trio/`. HIP has a slow and a fast state (base prompt ~88 / ~110 tok/s), also without a video player: pair every timing with a base run. Owed: the p2 set in HIP's fast state (prompt, decode), `--device cpu` prompts with p2, S27-R011's reason for Vulkan first (prompts are now about equal), the new expert kernel's form for a token alone on HIP (goes into q5). Real-file gate now: `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` (6 min).
+- Order now: q7, p1, q3, p2 done (p2: prompts +11% Vulkan, +34% HIP in its slow state; saved binary `nc-dev/strata-p2`); c1 closed (reviewer OK + tester PASS on `cd49e65f5557`; director residual C-int fix and test-module layout), full `scripts/ci.sh` exit 0 (418 s; 2,335 default + 910 device-feature tests; spec 766/788, S27 25/26); next q4, then q5, q6, q8. Briefs in `nc-dev/trio/`. HIP has a slow and a fast state (base prompt ~88 / ~110 tok/s), also without a video player: pair every timing with a base run. Owed: the p2 set in HIP's fast state (prompt, decode), `--device cpu` prompts with p2, S27-R011's reason for Vulkan first (prompts are now about equal), the new expert kernel's form for a token alone on HIP (goes into q5). Real-file gate now: `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` (6 min).
 - The machine rebooted on 2026-12-25 01:38: amdgpu display bug (phantom plane, NULL pointer). Nothing lost. `sync` before GPU series.
 
 ## Queue (user, 2026-12-24 evening): second review, then `auto`, then the HIP experiment

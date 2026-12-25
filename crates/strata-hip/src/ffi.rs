@@ -1839,17 +1839,25 @@ mod tests {
     use super::{validation_codes as code, *};
     use std::ffi::CStr;
 
-    /// True when the real kernels (`kernels.hip`) are linked: the stub's `strata_hip_error_string` knows no validation
-    /// code. This is a property of the build, not of the machine: no device is needed.
+    /// True when the real kernels (`kernels.hip`) are linked: the stub (`stub.c`) names itself in the text of its own code.
+    /// This is a property of the build, not of the machine: no device is needed.
     fn real_backend() -> bool {
         // SAFETY: the C wrapper returns a NUL-terminated static string for any code.
-        let p = unsafe { strata_hip_error_string(code::NULL) };
+        let p = unsafe { strata_hip_error_string(crate::MISSING) };
         if p.is_null() {
-            return false;
+            return true;
         }
         // SAFETY: non-null and NUL-terminated per the C ABI.
         let text = unsafe { CStr::from_ptr(p) };
-        text.to_string_lossy().contains("null")
+        !text.to_string_lossy().contains("backend not built")
+    }
+
+    // covers S11-R013: what `check` maps to `HipError::Missing` is what every call of the stub returns, and nothing the kernels do
+    #[test]
+    fn a_call_of_the_stub_says_that_the_backend_is_missing() {
+        // SAFETY: a null stream and a zero size: the kernels refuse the null pointer, the stub reads nothing.
+        let code = unsafe { strata_hip_malloc(std::ptr::null_mut(), 0) };
+        assert_eq!(code == crate::MISSING, !real_backend(), "{code}");
     }
 
     // Non-null dangling pointers: every call below is refused on the host before any dereference.

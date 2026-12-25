@@ -406,7 +406,9 @@ impl HipOffload {
         let mut held = Vec::new();
         let (mut max_cols, mut max_rows) = (1usize, 1usize);
         for tensors in &per_layer {
-            let need: u64 = tensors.iter().map(|t| t.5).sum();
+            let need: u64 = tensors
+                .iter()
+                .fold(0, |n, t| n.saturating_add(allocated(t.5)));
             if need == 0 {
                 // a layer with nothing to offload ends the device prefix; counting it would over-report the layers
                 break;
@@ -435,7 +437,7 @@ impl HipOffload {
                 });
                 max_cols = max_cols.max(*cols);
                 max_rows = max_rows.max(*rows);
-                used += bytes;
+                used = used.saturating_add(allocated(*bytes));
             }
             layers += 1;
         }
@@ -539,8 +541,7 @@ impl HipOffload {
         self.held.len()
     }
 
-    /// Device bytes the load counts: the weights ([`Self::load_tensors`]: as the driver allocates them) and a fixed allowance for
-    /// the scratch buffers.
+    /// Device bytes the load counts: every weight tensor as the driver allocates it, and a fixed allowance for the scratch buffers.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes

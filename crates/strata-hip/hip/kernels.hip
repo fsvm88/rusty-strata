@@ -10752,8 +10752,8 @@ int strata_hip_indexer_scores_rows(const float* qn, const float* pooled, int cel
                                    int dim, float* scores, int stride, void* stream) {
     STRATA_REQUIRE(qn != nullptr && pooled != nullptr && scores != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(ratio) && val::positive(rows) && val::positive(n_head) && val::positive(dim), val::kPositive);
-    STRATA_REQUIRE(val::non_negative(cells0) && val::sum_fits(cells0, rows), val::kOverflow);
-    const int max_blocks = (cells0 + rows - 1) / ratio;
+    STRATA_REQUIRE(val::non_negative(cells0) && val::fits_int(size_t(cells0) + size_t(rows - 1)), val::kOverflow);
+    const int max_blocks = (cells0 + (rows - 1)) / ratio;
     if (max_blocks > stride) {
         return val::kStride;
     }
@@ -10769,12 +10769,12 @@ int strata_hip_qsa_select_rows(const float* scores, int* cells, int cells0, int 
                                void* stream) {
     STRATA_REQUIRE(scores != nullptr && cells != nullptr, val::kNull);
     STRATA_REQUIRE(val::positive(ratio) && val::positive(rows) && val::positive(width), val::kPositive);
-    STRATA_REQUIRE(val::non_negative(cells0) && val::sum_fits(cells0, rows), val::kOverflow);
+    STRATA_REQUIRE(val::non_negative(cells0) && val::fits_int(size_t(cells0) + size_t(rows - 1)), val::kOverflow);
     // every row must have more cells than the width, and its budget must end inside the blocks (as `qsa_select` requires)
     if (cells0 <= width) {
         return val::kRange;
     }
-    const int max_blocks = (cells0 + rows - 1) / ratio;
+    const int max_blocks = (cells0 + (rows - 1)) / ratio;
     if (max_blocks > stride) {
         return val::kStride;
     }

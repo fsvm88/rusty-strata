@@ -69,9 +69,24 @@ end of a buffer (no caller passed one); the position sums of `indexer_pool_chunk
 each, 160 tokens) and NemoChonk (`651008b22b23`), whose decode speed is unchanged (three alternated pairs). Most converted guards
 have no wrap test of their own.
 
+## Addendum, 2026-12-25: the remaining safe-edge guards
+The HIP wrappers check every previously unbounded argument before offset arithmetic or its C `int` conversion, through one shared helper;
+`RowSel` keeps an overflow representable as a negative sentinel and the matvec launch refuses it. `rope_cfg_step` checks the last row's
+position with checked arithmetic before the foreign-theta early return; zero and one row ignore the step. Vulkan validates every dispatch
+binding and its storage-offset alignment before recording anything. `copy_range` keeps the first invalid range in the recorder, records no
+such copy, and `finish`/`start` return the error. The `deepseek4`/`deepseek41` leading-layer load now uses the same actual-allocation
+accounting as the NemoChonk load and gates each whole layer on it.
+
+Evidence: the serial HIP argument/rope and edge tests and the Vulkan recorder tests pass on the RX 9070 XT; the HIP VRAM file has five passes
+and one real-file test ignored; `xtask` has 20 passes, including the complete stub ABI check. An isolated `ROCM_PATH=/nonexistent` CLI build
+links, its stub FFI test passes, and both the normal and NemoChonk `--device hip` paths refuse with `NotBuiltHip`, with option validation
+keeping its established priority. On the real NemoChonk UD-Q4_K_XL file with `expert_cache_mib = 6000`, the 2,624-token prompt plus 96-token
+decode gave `bdfbeb6fc90b` for saved base `strata-p2` and the new binary on both HIP and Vulkan (one run per binary and backend; no timing
+comparison). Full `scripts/ci.sh` exit 0 (418 s; 2,335 default + 910 device-feature tests; spec coverage 766/788, S27 25/26). The director also
+moved the crate-internal argument tests under `tests/modules/` so the production registry scan stays test-only, and the direct-C
+accepted-boundary and overflow probe passed.
+
 ## Not done / not measured
-- Vulkan `copy_range` and the bind offsets of `dispatch` have no range check; shapes past `i32` are cut by `as i32` in some HIP calls;
-  `rope_cfg` wraps on an extreme position (wrong angles, no bad access).
 - Weight **values** are not checked at load; a NaN weight is caught when the logits (or a residual) become non-finite,
   not at upload time.
 - Device-produced indices that are bounded by construction (router ids from a scan of `n` logits, cell lists from the

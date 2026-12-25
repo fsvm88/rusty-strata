@@ -71,6 +71,44 @@ pub(crate) fn f32_fits(at: usize, n: usize, bytes: usize) -> bool {
     cells_fit(at, n, 4, bytes)
 }
 
+/// One unsigned host argument of a C kernel whose parameter is `int`, without a truncating `as i32`.
+fn int<N>(n: N) -> Result<i32, HipError>
+where
+    N: TryInto<i32> + Copy + fmt::Display,
+{
+    let invalid = || {
+        HipError::Invalid(format!(
+            "HIP kernel argument {n} is outside 0..={}",
+            i32::MAX
+        ))
+    };
+    match n.try_into() {
+        Ok(v) if v >= 0 => Ok(v),
+        _ => Err(invalid()),
+    }
+}
+
+/// Checks every argument before a wrapper computes offsets or casts any of them for the C ABI.
+pub(crate) fn int_args<N>(values: &[N]) -> Result<(), HipError>
+where
+    N: TryInto<i32> + Copy + fmt::Display,
+{
+    for &n in values {
+        int(n)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod int_test {
+    // covers S11-R011: the last value the C `int` takes, and the first it does not
+    #[test]
+    fn the_i32_boundary_is_checked_without_truncation() {
+        assert_eq!(super::int(i32::MAX as usize).ok(), Some(i32::MAX));
+        assert!(super::int(i32::MAX as usize + 1).is_err());
+    }
+}
+
 /// The format flags of a triple quantisation of `n` values (bit 0 Q8_0, bit 1 Q8_1, bit 2 Q8_K) after checking that `n` is
 /// whole 256-blocks, at least one format is asked for, and every destination holds what the kernel writes.
 fn triple_flags(
@@ -550,6 +588,12 @@ impl fmt::Debug for Hip {
 }
 
 impl Hip {
+    /// Whether the real kernels were built, as opposed to the no-`hipcc` stub. This says nothing about a visible GPU.
+    #[must_use]
+    pub fn is_built() -> bool {
+        cfg!(hip_backend)
+    }
+
     /// Whether an AMD GPU and the built kernels are available.
     #[must_use]
     pub fn is_available() -> bool {
@@ -884,8 +928,10 @@ impl Hip {
     /// values to binary16 for its products (f32 accumulation), so a model whose decode is held to the CPU engine's arithmetic keeps
     /// the default.
     pub fn set_attn_matrix_core_rows(&self, rows: usize) {
-        self.attn_wmma_rows
-            .store(rows.max(1), std::sync::atomic::Ordering::Relaxed);
+        self.attn_wmma_rows.store(
+            rows.clamp(1, i32::MAX as usize),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// The setting of [`Self::set_attn_matrix_core_rows`].
@@ -1044,8 +1090,20 @@ impl Hip {
         step: usize,
         theta_scale: f32,
     ) -> Result<RopeCfg, HipError> {
+        int_args(&[n_rot, rows])?;
         // one row has one position whatever the step: one table serves both
         let step = if rows <= 1 { 1 } else { step };
+        if rows > 0 {
+            let last = rows
+                .checked_sub(1)
+                .and_then(|r| r.checked_mul(step))
+                .and_then(|d| pos0.checked_add(d));
+            if last.is_none_or(|p| p > i32::MAX as usize) {
+                return Err(HipError::Invalid(format!(
+                    "rope position of the last of {rows} rows from {pos0} with step {step} is past i32::MAX"
+                )));
+            }
+        }
         let scaling = *self
             .rope
             .lock()
@@ -2112,6 +2170,7 @@ impl Hip {
         eps: f32,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n])?;
         if self.fast_matvec() {
             return self.rms_norm_fast(x, w, n, eps, out, 1);
         }
@@ -2141,6 +2200,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n, rows])?;
         // SAFETY: the caller's buffers hold `rows * n` values.
         check("rms_norm_fast", unsafe {
             ffi::strata_hip_rms_norm_fast_rows(
@@ -2399,6 +2459,7 @@ impl Hip {
         wts: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n, k, rows])?;
         // SAFETY: the caller's buffers hold `rows` rows of `n`/`k` entries.
         check("router_fast", unsafe {
             ffi::strata_hip_router_fast_rows(
@@ -2433,6 +2494,8 @@ impl Hip {
         sections: Option<&Buffer>,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, hd, n_rot])?;
+        int(pos)?;
         if hd > 256 {
             return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
         }
@@ -2472,6 +2535,8 @@ impl Hip {
         interleaved: bool,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, hd, n_rot])?;
+        int(pos)?;
         if hd > 256 {
             return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
         }
@@ -2662,6 +2727,7 @@ impl Hip {
         sigmoid_gate: bool,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n_v, hd])?;
         if hd > 128 {
             return Err(HipError::Invalid(format!(
                 "GDN head dimension {hd} over 128"
@@ -2914,6 +2980,7 @@ impl Hip {
         ratio: usize,
         width: usize,
     ) -> Result<usize, HipError> {
+        int_args(&[n_cells, ratio, width])?;
         if ratio == 0 || n_cells <= width {
             return Err(HipError::Invalid(
                 "QSA selection needs a ratio and more cells than the width".into(),
@@ -2965,6 +3032,7 @@ impl Hip {
         scale: f32,
         gates: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[e, h])?;
         // SAFETY: key/query hold `h * e` values and gates `h`.
         check("ple_gates", unsafe {
             ffi::strata_hip_ple_gates(
@@ -2991,6 +3059,7 @@ impl Hip {
         h: usize,
         gated: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[e, h])?;
         // SAFETY: value holds `e`, gates `h`, gated `h * e`.
         check("ple_gated", unsafe {
             ffi::strata_hip_ple_gated(
@@ -3058,6 +3127,7 @@ impl Hip {
         conv: &Buffer,
         dh: usize,
     ) -> Result<(), HipError> {
+        int_args(&[dh])?;
         // SAFETY: all three buffers hold `dh` values.
         check("ple_add", unsafe {
             ffi::strata_hip_ple_add(
@@ -3075,6 +3145,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn repeat(&self, x: &Buffer, n: usize, times: usize, out: &Buffer) -> Result<(), HipError> {
+        int_args(&[n, times])?;
         // SAFETY: `out` has `n * times` values and `x` has `n`.
         check("repeat", unsafe {
             ffi::strata_hip_repeat(
@@ -3100,6 +3171,7 @@ impl Hip {
         eps: f32,
         xn: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[e, h])?;
         // SAFETY: the caller's buffers hold `h * e` values.
         check("hc_norm", unsafe {
             ffi::strata_hip_hc_norm(
@@ -3241,6 +3313,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn silu_scale(&self, x: &Buffer, n: usize, scale: f32) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: `x` holds `n` values.
         check("silu_scale", unsafe {
             ffi::strata_hip_silu_scale(x.ptr.cast(), n as i32, scale, self.stream)
@@ -3259,6 +3332,7 @@ impl Hip {
         h: usize,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[e, h])?;
         // SAFETY: the inputs hold `h * e` values and `out` `e`.
         check("hc_sum", unsafe {
             ffi::strata_hip_hc_sum(
@@ -3284,6 +3358,7 @@ impl Hip {
         e: usize,
         h: usize,
     ) -> Result<(), HipError> {
+        int_args(&[e, h])?;
         // SAFETY: `res` holds `h * e`, `block_out` `e` and `inject` `h` values.
         check("hc_combine", unsafe {
             ffi::strata_hip_hc_combine(
@@ -3309,6 +3384,7 @@ impl Hip {
         n_head: usize,
         hd: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, hd])?;
         // SAFETY: the caller sized `qfull` for `n_head * 2 * hd` and both outputs for `n_head * hd`.
         check("split_qgate", unsafe {
             ffi::strata_hip_split_qgate(
@@ -3421,6 +3497,7 @@ impl Hip {
         out: &Buffer,
         attn_scale: f32,
     ) -> Result<(), HipError> {
+        int_args(&[n_pos0, n_swa, rows, n_head, nkv, hd, stride])?;
         // SAFETY: the caller sized the buffers for the shapes and checked `attn_split_ok`.
         check("attention_split", unsafe {
             ffi::strata_hip_attention_split(
@@ -3552,6 +3629,7 @@ impl Hip {
         ids: &Buffer,
         wts: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n, k])?;
         if !(1..=64).contains(&k) {
             return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
         }
@@ -3585,6 +3663,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn silu_mul(&self, gate: &Buffer, up: &Buffer, n: usize) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: both buffers hold `n` values.
         check("silu_mul", unsafe {
             ffi::strata_hip_silu_mul(gate.ptr.cast(), up.ptr.cast(), n as i32, self.stream)
@@ -4015,6 +4094,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn fill_zero(&self, a: &Buffer, n: usize) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: `a` holds `n` values.
         check("fill_zero", unsafe {
             ffi::strata_hip_fill_zero(a.ptr.cast(), n as i32, self.stream)
@@ -4473,6 +4553,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn add_inplace(&self, a: &Buffer, b: &Buffer, n: usize) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: both buffers hold `n` values.
         check("add_inplace", unsafe {
             ffi::strata_hip_add_inplace(a.ptr.cast(), b.ptr.cast(), n as i32, self.stream)
@@ -4496,6 +4577,7 @@ impl Hip {
         used: usize,
         e: usize,
     ) -> Result<(), HipError> {
+        int_args(&[used, e])?;
         // SAFETY: the buffers hold the sizes documented above; `ids_wts` holds `2 * used` 4-byte values.
         check("moe_combine", unsafe {
             ffi::strata_hip_moe_combine(
@@ -4530,6 +4612,7 @@ impl Hip {
         (pos, rows): (usize, usize),
         theta_scale: f32,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, nope, rp, pos, rows])?;
         let rc = self.rope_cfg(rp, pos, rows, theta_scale)?;
         // SAFETY: `q` holds `rows * n_head * (nope + rp)` values, `qn` `rows * n_head * nope`, `qpe` `rows * n_head * rp`.
         check("mla_q", unsafe {
@@ -4712,6 +4795,7 @@ impl Hip {
         eps: f32,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: all four buffers hold `n` values.
         check("layer_norm_bias", unsafe {
             ffi::strata_hip_layer_norm_bias(
@@ -4836,8 +4920,14 @@ impl Hip {
     /// The most tiles [`Self::group_build`] can make for `n_pairs` pairs over `experts` experts (the grid height of the grouped launch).
     #[must_use]
     pub fn group_max_tiles(n_pairs: usize, experts: usize) -> usize {
-        // SAFETY: a pure arithmetic query.
-        unsafe { ffi::strata_hip_group_max_tiles(n_pairs as i32, experts as i32) as usize }
+        let Ok(n_pairs) = i32::try_from(n_pairs) else {
+            return 0;
+        };
+        let Ok(experts) = i32::try_from(experts) else {
+            return 0;
+        };
+        // SAFETY: a pure arithmetic query with both arguments representable by the C ABI.
+        unsafe { ffi::strata_hip_group_max_tiles(n_pairs, experts) as usize }
     }
 
     /// The bytes of the tile table [`Self::group_build`] writes for `max_tiles` tiles (3 i32 each).
@@ -4861,6 +4951,7 @@ impl Hip {
         tiles: &Buffer,
         n_tiles: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n_pairs, experts])?;
         let max = Self::group_max_tiles(n_pairs, experts);
         if !f32_fits(0, n_pairs, perm.bytes)
             || tiles.bytes < Self::group_tile_bytes(max)
@@ -4936,6 +5027,7 @@ impl Hip {
         max_tiles: usize,
         table: Option<&Buffer>,
     ) -> Result<(), HipError> {
+        int_args(&[x_div, n_in, n_out, max_tiles])?;
         if !Self::grouped_supported(kind) {
             return Err(HipError::Invalid(format!(
                 "{} has no grouped expert kernel",
@@ -5028,6 +5120,7 @@ impl Hip {
         (n_head, dk): (usize, usize),
         eps: f32,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, dk])?;
         // SAFETY: the buffers hold `n_head * dk` values (`o_norm` `dk`).
         check("kda_out", unsafe {
             ffi::strata_hip_kda_out(
@@ -5055,6 +5148,7 @@ impl Hip {
         (n_head, vd): (usize, usize),
         rows: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, vd, rows])?;
         // SAFETY: `att` holds `rows * n_head * vd` values, `gl` `rows * n_head`.
         check("head_sigmoid_gate", unsafe {
             ffi::strata_hip_head_sigmoid_gate(
@@ -5125,6 +5219,7 @@ impl Hip {
         (di, cd, ds): (usize, usize, usize),
         (nh, ng): (usize, usize),
     ) -> Result<(), HipError> {
+        int_args(&[di, cd, ds, nh, ng])?;
         if nh == 0 || ng == 0 || !di.is_multiple_of(nh) || !nh.is_multiple_of(ng) {
             return Err(HipError::Invalid("mamba2 head and group counts".into()));
         }
@@ -5161,6 +5256,7 @@ impl Hip {
         ng: usize,
         eps: f32,
     ) -> Result<(), HipError> {
+        int_args(&[gw, ng])?;
         // SAFETY: the buffers hold `gw * ng` values.
         check("group_rms_norm", unsafe {
             ffi::strata_hip_group_rms_norm(
@@ -5180,6 +5276,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn gelu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: both buffers hold `n` values.
         check("gelu_mul", unsafe {
             ffi::strata_hip_gelu_mul(g.ptr.cast(), u.ptr.cast(), n as i32, self.stream)
@@ -5197,6 +5294,7 @@ impl Hip {
         ff: usize,
         used: usize,
     ) -> Result<(), HipError> {
+        int_args(&[ff, used])?;
         // SAFETY: `gu` holds `used * 2 * ff` values, `out` `used * ff`.
         check("gelu_mul_fused", unsafe {
             ffi::strata_hip_gelu_mul_fused(
@@ -5220,6 +5318,7 @@ impl Hip {
         (n_head, hd, n_rot): (usize, usize, usize),
         tab: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, hd, n_rot])?;
         // SAFETY: `x` and `out` hold `n_head * hd` values, `tab` `n_rot`.
         check("rope_neox_tab", unsafe {
             ffi::strata_hip_rope_neox_tab(
@@ -5245,6 +5344,7 @@ impl Hip {
         scale: &Buffer,
         used: usize,
     ) -> Result<(), HipError> {
+        int_args(&[used])?;
         // SAFETY: `wts` and `ids` hold `used` values, `scale` one per expert.
         check("scale_wts", unsafe {
             ffi::strata_hip_scale_wts(
@@ -5262,6 +5362,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn scale_all(&self, x: &Buffer, scale: f32, n: usize) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: `x` holds `n` values.
         check("scale_all", unsafe {
             ffi::strata_hip_scale_all(x.ptr.cast(), scale, n as i32, self.stream)
@@ -5273,6 +5374,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn relu_sq(&self, x: &Buffer, n: usize) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: `x` holds `n` values.
         check("relu_sq", unsafe {
             ffi::strata_hip_relu_sq(x.ptr.cast(), n as i32, self.stream)
@@ -5337,6 +5439,7 @@ impl Hip {
         wts: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n, k, groups, group_used, rows])?;
         if n == 0 || n > 512 || k == 0 || k > n || groups > 64 {
             return Err(HipError::Invalid(format!(
                 "router of {n} experts, top-{k}, {groups} groups out of range"
@@ -5379,6 +5482,7 @@ impl Hip {
         nff: usize,
         act: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n_pairs, nff])?;
         // SAFETY: the buffers hold `n_pairs * nff` values (the biases `n_expert * nff`, `ids` `n_pairs`).
         check("swiglu_oai_pairs", unsafe {
             ffi::strata_hip_swiglu_oai_pairs(
@@ -5413,6 +5517,7 @@ impl Hip {
         e: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        int_args(&[used, e, rows])?;
         // SAFETY: the buffers hold `rows * used * e` (`dn`), `rows * used` (`ids`, `wts`) and `rows * e` (`mixed`, `out`) values.
         check("moe_combine_rows", unsafe {
             ffi::strata_hip_moe_combine_rows(
@@ -5455,6 +5560,7 @@ impl Hip {
         n_swa: usize,
         attn_scale: f32,
     ) -> Result<(), HipError> {
+        int_args(&[n_pos0, n_head, nkv, hd, score_stride, rows, n_swa])?;
         if rows == 0 {
             return Ok(());
         }
@@ -5542,6 +5648,7 @@ impl Hip {
         nff: usize,
         act: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[used, nff])?;
         // SAFETY: `gu` holds `2 * used * nff` values, the biases `n_expert * nff`, `ids` `used` expert ids, `act` `used * nff`.
         check("swiglu_oai_ids", unsafe {
             ffi::strata_hip_swiglu_oai_ids(
@@ -5568,6 +5675,7 @@ impl Hip {
         w: f32,
         n: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: all three buffers hold `n` values.
         check("axpy_weight", unsafe {
             ffi::strata_hip_axpy_weight(out.ptr.cast(), tmp.ptr.cast(), w, n as i32, self.stream)
@@ -5579,6 +5687,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Hip`] on a launch failure.
     pub fn argmax(&self, x: &Buffer, n: usize, out: &Buffer) -> Result<(), HipError> {
+        int_args(&[n])?;
         // SAFETY: `x` holds `n` values and `out` at least one i32.
         check("argmax", unsafe {
             ffi::strata_hip_argmax(x.ptr.cast(), n as i32, out.ptr.cast(), self.stream)
@@ -5963,6 +6072,7 @@ impl Hip {
         used: usize,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[k, used])?;
         if used == 0
             || used > 16
             || ids.bytes() < used * 4
@@ -6077,6 +6187,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n_in, n_out])?;
         // SAFETY: the caller's buffers have the shape this launch reads and writes.
         check("matvec_q8_0", unsafe {
             ffi::strata_hip_matvec_q8_0(
@@ -6139,6 +6250,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n_in, n_out])?;
         // SAFETY: the caller's buffers have the shape this launch reads and writes.
         check("matvec_f32", unsafe {
             ffi::strata_hip_matvec_f32(
@@ -7199,6 +7311,10 @@ mod offload_fault_tests;
 
 #[cfg(test)]
 mod mxfp4_group_tests;
+
+#[cfg(test)]
+#[path = "../tests/modules/int_args_tests.rs"]
+mod int_args_tests;
 
 #[cfg(test)]
 mod tests {

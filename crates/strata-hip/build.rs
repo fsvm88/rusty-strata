@@ -52,6 +52,8 @@ fn arch() -> String {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(hip_backend)");
+    println!("cargo:rustc-check-cfg=cfg(hip_backend_missing)");
     println!("cargo:rerun-if-changed=hip");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=STRATA_HIP_ARCH");

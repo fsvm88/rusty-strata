@@ -321,6 +321,8 @@ impl Drop for Signal {
 pub struct Recorder {
     cb: vk::CommandBuffer,
     dispatches: u32,
+    /// The first invalid copy, kept until `finish`/`start` so a caller cannot submit a partial recording.
+    error: Option<String>,
     /// Per-dispatch timestamps ([`Vulkan::record_profiled`]): the query pool and each dispatch's label.
     prof: Option<(vk::QueryPool, Vec<String>)>,
 }
@@ -1146,6 +1148,7 @@ impl Vulkan {
         let rec = Recorder {
             cb,
             dispatches: 0,
+            error: None,
             prof: None,
         };
         let bi = vk::CommandBufferBeginInfo::default();
@@ -1228,10 +1231,44 @@ impl Vulkan {
             .collect())
     }
 
+    /// The end of a binding's range, after checking it against its buffer and, for a storage binding, the offset alignment.
+    fn checked_bind(&self, b: Bind<'_>, storage: bool) -> Result<u64, VkError> {
+        let invalid = || {
+            VkError(format!(
+                "binding at {} with size {:?} outside a {}-byte buffer",
+                b.offset, b.size, b.buffer.size
+            ))
+        };
+        if b.offset >= b.buffer.size {
+            return Err(invalid());
+        }
+        if storage {
+            let alignment = self.props.limits.min_storage_buffer_offset_alignment;
+            if alignment != 0 && !b.offset.is_multiple_of(alignment) {
+                return Err(VkError(format!(
+                    "storage binding offset {} is not a multiple of {alignment}",
+                    b.offset
+                )));
+            }
+        }
+        let available = b.buffer.size - b.offset;
+        let size = b.size.unwrap_or(available);
+        if size == 0 {
+            return Err(VkError(format!(
+                "zero-length range at {} in a {}-byte buffer",
+                b.offset, b.buffer.size
+            )));
+        }
+        if size > available {
+            return Err(invalid());
+        }
+        Ok(b.offset + size)
+    }
+
     /// Records one dispatch of `pipeline` over the bound ranges with push constants `push`.
     ///
     /// # Errors
-    /// [`VkError`] for a wrong number of buffers.
+    /// [`VkError`] for a wrong number of buffers or a binding outside its buffer or offset alignment.
     pub fn dispatch(
         &self,
         rec: &mut Recorder,
@@ -1250,12 +1287,13 @@ impl Vulkan {
         let infos: Vec<_> = binds
             .iter()
             .map(|b| {
-                [vk::DescriptorBufferInfo::default()
+                self.checked_bind(*b, true)?;
+                Ok([vk::DescriptorBufferInfo::default()
                     .buffer(b.buffer.raw)
                     .offset(b.offset)
-                    .range(b.size.unwrap_or(vk::WHOLE_SIZE))]
+                    .range(b.size.unwrap_or(vk::WHOLE_SIZE))])
             })
-            .collect();
+            .collect::<Result<_, VkError>>()?;
         let writes: Vec<_> = infos
             .iter()
             .enumerate()
@@ -1343,13 +1381,43 @@ impl Vulkan {
         };
     }
 
-    /// Records a copy of `bytes` bytes between two buffers.
+    /// Records a copy of `bytes` bytes between two buffers. An invalid range is kept in the recorder and returned by
+    /// [`Vulkan::finish`], since this recording API cannot return an error itself.
     pub fn copy_range(&self, rec: &mut Recorder, src: Bind<'_>, dst: Bind<'_>, bytes: u64) {
+        let checked = (|| {
+            if bytes == 0 {
+                return Err(VkError("zero-byte buffer copy".into()));
+            }
+            if !src.offset.is_multiple_of(4)
+                || !dst.offset.is_multiple_of(4)
+                || !bytes.is_multiple_of(4)
+            {
+                return Err(VkError(format!(
+                    "copy source offset {}, destination offset {} and size {bytes} must be multiples of 4",
+                    src.offset, dst.offset
+                )));
+            }
+            let src_end = self.checked_bind(src, false)?;
+            let dst_end = self.checked_bind(dst, false)?;
+            if bytes > src_end - src.offset || bytes > dst_end - dst.offset {
+                return Err(VkError(format!(
+                    "copy of {bytes} bytes from {} with size {:?} to {} with size {:?}",
+                    src.offset, src.size, dst.offset, dst.size
+                )));
+            }
+            Ok(())
+        })();
+        if let Err(e) = checked {
+            if rec.error.is_none() {
+                rec.error = Some(e.0);
+            }
+            return;
+        }
         let region = [vk::BufferCopy::default()
             .src_offset(src.offset)
             .dst_offset(dst.offset)
             .size(bytes)];
-        // SAFETY: the command buffer is in the recording state; the ranges are the caller's to keep inside the buffers.
+        // SAFETY: the command buffer is in the recording state and both ranges were checked above.
         unsafe {
             self.device
                 .cmd_copy_buffer(rec.cb, src.buffer.raw, dst.buffer.raw, &region)
@@ -1371,6 +1439,9 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when the submission fails.
     pub fn start(&self, rec: &Recorder) -> Result<Pending, VkError> {
+        if let Some(e) = &rec.error {
+            return Err(VkError(e.clone()));
+        }
         let cbs = [rec.cb];
         let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
         // SAFETY: the command buffer is complete and the queue belongs to this device; `wait` ends the use of the fence.
@@ -1486,6 +1557,9 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when ending fails.
     pub fn finish(&self, rec: &Recorder) -> Result<(), VkError> {
+        if let Some(e) = &rec.error {
+            return Err(VkError(e.clone()));
+        }
         #[cfg(test)]
         fault(strata_testkit::faults::Fault::Record)?;
         // SAFETY: the command buffer is in the recording state.

@@ -1,4 +1,4 @@
-//! An opt-in wall-clock split of a decode step (`STRATA_PHASE_PROFILE=1`, S27-R013): where a token's time goes. Off, a probe is one
+//! An opt-in wall-clock split of a decode step (`STRATA_PHASE_PROFILE=1`, S27-R014): where a token's time goes. Off, a probe is one
 //! relaxed load. Phases may run at the same time on different threads, so their sum can exceed the token time.
 
 use std::sync::OnceLock;

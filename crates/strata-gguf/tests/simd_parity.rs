@@ -374,7 +374,7 @@ fn f32_dot_matches_scalar_bit_for_bit() {
     }
 }
 
-// covers S11-R010: four rows at once give the bits of four rows one after the other
+// covers S11-R010, S27-R022: four rows at once give the bits of four rows one after the other
 #[test]
 fn four_axpys_in_one_pass_equal_four_in_turn() {
     use strata_gguf::vecdot::{axpy_f32, axpy4_f32};

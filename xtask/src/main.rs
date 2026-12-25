@@ -126,6 +126,7 @@ fn spec_coverage() -> ExitCode {
     let mut unknown = BTreeSet::new();
     let mut srcs = Vec::new();
     walk(&root.join("crates"), "rs", &mut srcs);
+    walk(&root.join("xtask"), "rs", &mut srcs);
     for f in &srcs {
         let text = fs::read_to_string(f).unwrap_or_default();
         for line in text.lines().filter(|l| l.contains("covers ")) {
@@ -375,6 +376,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // covers S27-R003: a trace of the shape `nemochonk` writes, 40 layers of 512 experts
+    #[test]
+    fn trace_counts_writes_a_counts_file_from_a_trace_of_40_by_512() {
+        let dir = std::env::temp_dir().join(format!("xtask-trace-40-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut want = vec![0u64; 40 * 512];
+        {
+            let mut w = strata_engine::routetrace::TraceWriter::open(&dir, 40, 2, 512, 1 << 20)
+                .expect("open");
+            w.begin_rows(0, &[7, 8, 9]);
+            for layer in 0..40 {
+                // the last expert for every token, another one for each
+                let ids = [511, layer as i32, 511, 100, 511, 100];
+                w.layer_rows(layer, 0, &ids, &[0.5; 6]);
+                for e in ids {
+                    want[layer * 512 + e as usize] += 1;
+                }
+            }
+            w.flush();
+        }
+        let out = dir.join("OUT.counts");
+        let args = [&dir, &out].map(|p| p.display().to_string());
+        assert_eq!(trace_counts(&args), ExitCode::SUCCESS);
+        let bytes = fs::read(&out).expect("the counts file");
+        let read = strata_engine::expert_plan::counts_from_bytes(&bytes).expect("a counts file");
+        assert_eq!(read, (40, 512, want));
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
     #[test]
     fn requirement_ids_are_found_exactly_at_their_boundaries() {
         assert_eq!(id_at(b"S01-R001", 0).as_deref(), Some("S01-R001"));
@@ -393,7 +423,7 @@ mod tests {
     #[test]
     fn every_id_in_a_line_is_collected_in_order() {
         assert_eq!(
-            all_ids("covers S04-R010 and S04-R011, see S12a-R003"),
+            all_ids("the ids S04-R010 and S04-R011, see S12a-R003"),
             ["S04-R010", "S04-R011", "S12a-R003"]
         );
         assert!(all_ids("no ids here S01R001").is_empty());

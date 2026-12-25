@@ -118,6 +118,228 @@ fn a_hidden_card_fails_the_nemochonk_test_when_it_is_required() {
     strata_testkit::require::check_hidden_card("a_host_buffer_refuses", &["vulkan"]);
 }
 
+/// Ranges of a buffer of 1024 bytes: `(offset, size, whether it is inside)`. No device asks for offsets in steps above 256.
+const RANGES: [(u64, Option<u64>, bool); 11] = [
+    (0, None, true),
+    (0, Some(1024), true),
+    (768, Some(256), true),
+    (768, None, true),
+    (0, Some(1025), false),
+    (768, Some(257), false),
+    (1024, None, false),
+    (1024, Some(4), false),
+    (1 << 40, Some(4), false),
+    // the end wraps to 0 and to 256
+    (u64::MAX - 255, Some(256), false),
+    (u64::MAX - 255, Some(512), false),
+];
+
+fn bind(buffer: &strata_vulkan::Buffer, offset: u64, size: Option<u64>) -> Bind<'_> {
+    Bind {
+        buffer,
+        offset,
+        size,
+    }
+}
+
+/// Finish and then try to submit, turning both results into comparable text. A successful start is always waited for.
+fn finish_and_start(
+    vk: &Vulkan,
+    rec: &strata_vulkan::Recorder,
+) -> (Result<(), String>, Result<(), String>) {
+    let finish = vk.finish(rec).map_err(|e| e.to_string());
+    let start = match vk.start(rec) {
+        Ok(pending) => vk.wait(pending).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    (finish, start)
+}
+
+// covers S11-R011: ADR 0041; nothing refused here is submitted
+#[test]
+fn a_dispatch_refuses_a_range_outside_its_buffer() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let Some(spv) = shader("add") else {
+        eprintln!("SKIP: no glslc at build time");
+        return;
+    };
+    let pipe = vk.pipeline(spv, 3, 4, None).expect("pipeline");
+    let (a, b) = (vk.buffer(1024).expect("a"), vk.buffer(1024).expect("b"));
+    let mut wrong = Vec::new();
+    let mut inside = 0;
+    let mut rec = vk.record().expect("record");
+    // an offset no storage buffer may have, whatever the device
+    let odd = (1, Some(4), false);
+    for (offset, size, ok) in RANGES.into_iter().chain([odd]) {
+        for first in [true, false] {
+            let (range, whole) = (bind(&a, offset, size), Bind::all(&b));
+            let binds = if first {
+                [range, whole, whole]
+            } else {
+                [whole, whole, range]
+            };
+            let r = vk.dispatch(&mut rec, &pipe, &binds, &1u32.to_le_bytes(), [1, 1, 1]);
+            inside += u32::from(ok);
+            if r.is_ok() != ok {
+                wrong.push(format!("{size:?} bytes at {offset}: {r:?}"));
+            }
+        }
+    }
+    let recorded = rec.dispatches();
+    vk.free_recorder(rec);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(recorded, inside, "a refused dispatch is not recorded");
+}
+
+// covers S11-R011: ADR 0041; the recorder keeps the refusal until `finish` returns it, so it cannot be submitted
+#[test]
+fn a_copy_outside_its_buffers_fails_the_recording() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let (a, b) = (vk.buffer(1024).expect("a"), vk.buffer(1024).expect("b"));
+    let mut wrong = Vec::new();
+    let mut check = |src: Bind<'_>, dst: Bind<'_>, bytes: u64, ok: bool| {
+        let mut rec = vk.record().expect("record");
+        vk.copy_range(&mut rec, src, dst, bytes);
+        // a good copy after it does not hide it
+        vk.copy_range(&mut rec, Bind::all(&a), Bind::all(&b), 4);
+        let r = vk.finish(&rec);
+        vk.free_recorder(rec);
+        if r.is_ok() != ok {
+            let (from, to) = ((src.offset, src.size), (dst.offset, dst.size));
+            wrong.push(format!("{bytes} bytes from {from:?} to {to:?}: {r:?}"));
+        }
+    };
+    for (offset, size, ok) in RANGES {
+        // to the end of the buffer, or as many as fit the other one
+        let bytes = size.unwrap_or(1024u64.saturating_sub(offset).max(4));
+        let range = bind(&a, offset, size);
+        check(range, Bind::all(&b), bytes, ok);
+        check(Bind::all(&b), range, bytes, ok);
+        // the copy's own length counts, not only what was bound
+        let open = bind(&a, offset, None);
+        check(open, Bind::all(&b), bytes, ok);
+        check(Bind::all(&b), open, bytes, ok);
+    }
+    // more than one of the ranges holds
+    let (eight, all) = (Bind::range(&a, 0, 8), Bind::all(&b));
+    check(eight, all, 8, true);
+    check(eight, all, 12, false);
+    check(all, eight, 12, false);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// covers S11-R011: a descriptor range of zero bytes is refused before the dispatch is recorded
+#[test]
+fn a_zero_descriptor_range_is_refused_before_recording() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let Some(spv) = shader("add") else {
+        eprintln!("SKIP: no glslc at build time");
+        return;
+    };
+    let pipe = vk.pipeline(spv, 3, 4, None).expect("pipeline");
+    let (a, b) = (vk.buffer(1024).expect("a"), vk.buffer(1024).expect("b"));
+    let mut rec = vk.record().expect("record");
+    let r = vk.dispatch(
+        &mut rec,
+        &pipe,
+        &[Bind::range(&a, 0, 0), Bind::all(&b), Bind::all(&b)],
+        &1u32.to_le_bytes(),
+        [1, 1, 1],
+    );
+    let recorded = rec.dispatches();
+    vk.free_recorder(rec);
+    vk.free_pipeline(pipe);
+    vk.free_buffer(a);
+    vk.free_buffer(b);
+    assert!(r.is_err(), "a zero descriptor range was accepted: {r:?}");
+    assert_eq!(recorded, 0, "a refused dispatch was recorded");
+}
+
+// covers S11-R011: zero-byte and non-four-byte-aligned copies are refused before submission
+#[test]
+fn zero_and_unaligned_copies_fail_finish_and_start() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let (a, b) = (vk.buffer(1024).expect("a"), vk.buffer(1024).expect("b"));
+    let run = |src: Bind<'_>, dst: Bind<'_>, bytes: u64| {
+        let mut rec = vk.record().expect("record");
+        vk.copy_range(&mut rec, src, dst, bytes);
+        // A later valid copy must not hide the first refusal.
+        vk.copy_range(&mut rec, Bind::all(&a), Bind::all(&b), 4);
+        let result = finish_and_start(&vk, &rec);
+        vk.free_recorder(rec);
+        result
+    };
+    let cases = [
+        ("zero bytes", Bind::all(&a), Bind::all(&b), 0),
+        ("source offset", Bind::range(&a, 1, 4), Bind::all(&b), 4),
+        (
+            "destination offset",
+            Bind::all(&a),
+            Bind::range(&b, 1, 4),
+            4,
+        ),
+        ("copy size", Bind::all(&a), Bind::all(&b), 1),
+    ];
+    let mut wrong = Vec::new();
+    for (name, src, dst, bytes) in cases {
+        match run(src, dst, bytes) {
+            (Err(finish), Err(start)) if finish == start => {}
+            (finish, start) => wrong.push(format!("{name}: finish={finish:?}, start={start:?}")),
+        }
+    }
+    vk.free_buffer(a);
+    vk.free_buffer(b);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// covers S11-R011: a second bad copy cannot replace the first refusal retained by the recorder
+#[test]
+fn the_first_copy_refusal_survives_finish_and_start() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let (a, b) = (vk.buffer(1024).expect("a"), vk.buffer(1024).expect("b"));
+    let run = |first: bool, second: bool| {
+        let mut rec = vk.record().expect("record");
+        if first {
+            vk.copy_range(&mut rec, Bind::all(&a), Bind::all(&b), 0);
+        }
+        if second {
+            vk.copy_range(&mut rec, Bind::range(&a, 1, 4), Bind::all(&b), 4);
+        }
+        let result = finish_and_start(&vk, &rec);
+        vk.free_recorder(rec);
+        result
+    };
+    let error = |result: (Result<(), String>, Result<(), String>)| {
+        let (finish, start) = result;
+        let finish = finish.expect_err("the invalid copy was accepted by finish");
+        let start = start.expect_err("the invalid copy was accepted by start");
+        assert_eq!(finish, start, "finish and start changed the refusal");
+        finish
+    };
+    let first = error(run(true, false));
+    let second = error(run(false, true));
+    let both = error(run(true, true));
+    vk.free_buffer(a);
+    vk.free_buffer(b);
+    assert_eq!(both, first, "the second refusal replaced the first");
+    assert_ne!(first, second, "the two cases need distinct refusals");
+}
+
 // covers S27-R021: the offload writes its inputs and reads its outputs through these
 #[test]
 fn a_host_buffer_refuses_ranges_outside_it() {

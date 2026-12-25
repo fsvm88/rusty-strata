@@ -198,7 +198,7 @@ fn child(count: &str) -> (usize, usize, Vec<String>) {
     )
 }
 
-// covers S27-R024
+// covers S27-R024, S27-R022: a token alone, with and without a side pool for its convolution and heads
 #[test]
 fn the_side_pool_follows_the_worker_count_and_changes_no_bit() {
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);

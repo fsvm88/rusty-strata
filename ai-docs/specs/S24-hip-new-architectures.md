@@ -53,6 +53,7 @@ llama.cpp in S17e-S17i).
   `Matrix::matvec` / `matvec_seq` consult first; `matmul`, so the batched prefill, stays on the CPU) and `strata_hip::offload::HipOffload` (the
   exact-kernel matrices of the leading layers that fit the budget, recognised by the address of their weight bytes in the mapped file; a
   fused stack or the grouped `wo_a` by copy; a view that is not exactly one copy, and tensors of a kind with no exact kernel, stay on the CPU).
+  Its leading-layer load counts each tensor as the HIP driver allocates it (S27-R018's helper) and admits only a whole layer that fits.
   `HipDeepseek4x` runs the unchanged CPU engine with the offload registered. Bit-identical to the CPU engine on the synthetic V4 and V4.1
   fixtures over 150 tokens (100 by batched prefill, 50 single tokens through the device), with thousands of products computed on the device
   (`deepseek4x_hip.rs`).

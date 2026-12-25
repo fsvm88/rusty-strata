@@ -59,6 +59,18 @@ impl DeviceKind {
     }
 }
 
+/// The two HIP build failures share a typed refusal, but need different advice.
+fn not_built_hip_message() -> &'static str {
+    #[cfg(feature = "hip")]
+    {
+        "this build has no HIP backend (hipcc was not found; install ROCm and rebuild)"
+    }
+    #[cfg(not(feature = "hip"))]
+    {
+        "this build has no HIP support (rebuild strata-cli with --features hip)"
+    }
+}
+
 /// Why the device engine is not used (spec S19-R069..R073). Each variant is one reason; its message is the one the
 /// user sees.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -79,8 +91,8 @@ pub enum Refusal {
     /// This binary was built without the `gpu` feature (S19-R069).
     #[error("this build has no GPU support (rebuild strata-cli with --features gpu)")]
     NotBuilt,
-    /// This binary was built without the `hip` feature.
-    #[error("this build has no HIP support (rebuild strata-cli with --features hip)")]
+    /// This binary was built without the `hip` feature or without the `hipcc` backend.
+    #[error("{}", not_built_hip_message())]
     NotBuiltHip,
     /// This binary was built without the `vulkan` feature.
     #[error("this build has no Vulkan support (rebuild strata-cli with --features vulkan)")]
@@ -741,6 +753,10 @@ fn hip_attempt(
         cold_start: false,
         vram_governor: governor,
     };
+    // Option and profile validation keeps its established priority over a missing backend.
+    if !strata_hip::Hip::is_built() {
+        return Err(Refusal::NotBuiltHip);
+    }
     // `Absent` stands for a machine with no device, as it does for the wgpu engine (S19-R117)
     if probe == Probe::Absent {
         return Err(Refusal::NoHipDevice);

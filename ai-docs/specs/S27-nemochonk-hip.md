@@ -44,7 +44,8 @@ can answer that now, with no device code.
   curve covers generated tokens alone (the gate is about decode). The count must equal the number of sequences, else the tool refuses.
 - **S27-R005 What the numbers can and cannot say.** The curve is over the corpora named in the ADR's status (ordered by when they are
   run); it measures the model's routing on that text, not the user's traffic, and it is computed with equal-size experts (every expert is
-  3,342,336 bytes in this file). It does not include the host tier, the CPU pool's cost, or PCIe.
+  3,342,336 bytes in this file). It does not include the host tier, the CPU pool's cost, or PCIe. This rule has no automated test: it
+  constrains how the measured numbers are interpreted, not executable behaviour.
 
 ## I1 - dense matrices on the device (matvec offload, HIP and Vulkan)
 
@@ -204,7 +205,8 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   and 64 MiB for the scratch buffers. Real file, 2026-12-24, one run: 365 matrices, 4,134 MiB, counted as 4,538; the load took 4,476
   (the sum of the file's sizes, as before, was 278 too low). Opening the device takes 199 MiB more, already gone from the
   free memory that is read. After the load that memory is read again: when less than the reserve is left, one warning says so and the
-  model is served. That is tested with another process that takes memory during the load.
+  model is served. That is tested with another process that takes memory during the load. The `deepseek4`/`deepseek41` leading-layer
+  load uses the same per-tensor allocation accounting and admits only a whole layer that fits (S24-R008).
   The free memory is the smaller of `hipMemGetInfo` and the kernel's counters (`mem_info_vram_total` less `_used`). Raw
   `hipMemGetInfo` follows other HIP processes but not Vulkan ones (measured with 2 GiB held by each) and gives 3.5 GiB more than the
   counters with nothing but the desktop beside it; only the counters see everything. Without the amdgpu counters the reserve is
@@ -286,6 +288,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
 - **S27-R022 CPU side of the mixers.** The softmax's `expf` runs on AVX2 and FMA with the one-lane reference's bits on every `f32`
   (`strata-reference/tests/expf_simd.rs`), the attention adds four values per pass (`strata-gguf/tests/simd_parity.rs`), the GDP
   convolution runs lag by lag, and a token alone shares out its convolution channels and delta-rule heads on the side pool (S27-R024).
+  Untested: splitting one convolution over several side-pool tasks needs more than 2,048 channels; the synthetic model has fewer.
 - **S27-R023 Exact `Q8_0` product on HIP.** The kernel reads its blocks as words, multiplies with the packed dot product and converts
   the block scales in hardware; the bits are the CPU's for every finite half-precision scale (`strata-hip/tests/rows_hip.rs`). The
   offload quantises from pinned host memory and its last kernels write into pinned host memory; a failed call waits for what it

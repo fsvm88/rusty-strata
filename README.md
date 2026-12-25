@@ -102,7 +102,8 @@ cargo build --release -p strata-cli --features gpu,hip   # CPU + HIP + wgpu
 cargo build --release -p strata-cli --features vulkan    # CPU + Vulkan (Bonsai, Mistral 5 Nano)
 ```
 
-Without `hipcc`, the `hip` feature builds a placeholder and `--device hip` refuses to start. `scripts/package.sh` makes
+Without `hipcc`, the `hip` feature builds a linkable stub of the whole HIP ABI and `--device hip` refuses with `NotBuiltHip`.
+`cargo test -p xtask --test hip_abi` checks the stub's names and parameter lists without hardware. `scripts/package.sh` makes
 a release tarball, and `scripts/install.sh [PREFIX]` installs it (default `/usr/local`).
 
 ## Run

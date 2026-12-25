@@ -16,7 +16,7 @@ fn differing(bits: impl Iterator<Item = u32>) -> Option<(f32, f32, f32)> {
     })
 }
 
-// covers S11-R010
+// covers S11-R010, S27-R022
 #[test]
 fn vector_expf_equals_the_reference_on_a_spread_of_inputs() {
     assert_eq!(differing((0..1u32 << 21).map(|i| i * 2048 + 77)), None);

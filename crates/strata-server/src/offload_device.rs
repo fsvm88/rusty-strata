@@ -234,6 +234,9 @@ fn hip(
     experts: u64,
     guard: Option<StoreGuard>,
 ) -> Result<Offload, Refusal> {
+    if !strata_hip::Hip::is_built() {
+        return Err(Refusal::NotBuiltHip);
+    }
     hip_with(open_hip, reserve, cap, experts, guard)
 }
 

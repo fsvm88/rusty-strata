@@ -37,15 +37,40 @@ const _: () = assert!(std::mem::size_of::<RowSel>() == 48);
 const _: () = assert!(std::mem::offset_of!(RowSel, eptrs) == 40);
 
 impl RowSel {
+    /// An overflow stays representable in the C layout and is refused by the launch, whose API returns `Result`.
+    fn int(n: usize) -> i32 {
+        i32::try_from(n).unwrap_or(-1)
+    }
+
+    fn check(&self) -> Result<(), HipError> {
+        if [
+            self.rows,
+            self.x_stride,
+            self.xd_stride,
+            self.y_stride,
+            self.eslot,
+            self.eid_stride,
+        ]
+        .into_iter()
+        .all(|n| n >= 0)
+        {
+            Ok(())
+        } else {
+            Err(HipError::Invalid(
+                "a row selection argument is past i32::MAX".into(),
+            ))
+        }
+    }
+
     /// `rows` tokens whose activations are `x_stride` values apart (and `xd_stride` quantisation scales apart) and whose
     /// outputs are `y_stride` values apart. The weights are the same for every row.
     #[must_use]
     pub fn rows(rows: usize, x_stride: usize, xd_stride: usize, y_stride: usize) -> Self {
         Self {
-            rows: rows as i32,
-            x_stride: x_stride as i32,
-            xd_stride: xd_stride as i32,
-            y_stride: y_stride as i32,
+            rows: Self::int(rows),
+            x_stride: Self::int(x_stride),
+            xd_stride: Self::int(xd_stride),
+            y_stride: Self::int(y_stride),
             eids: std::ptr::null(),
             eslot: 0,
             eid_stride: 0,
@@ -64,8 +89,8 @@ impl RowSel {
         per_expert: usize,
     ) -> Self {
         self.eids = ids.ptr.cast();
-        self.eslot = slot as i32;
-        self.eid_stride = id_stride as i32;
+        self.eslot = Self::int(slot);
+        self.eid_stride = Self::int(id_stride);
         self.per_expert = per_expert;
         self
     }
@@ -128,6 +153,20 @@ fn widest_row_blocks(cells0: usize, rows: usize, ratio: usize) -> usize {
         .map_or(usize::MAX, |n| n.saturating_sub(1) / ratio.max(1))
 }
 
+/// The last row's cell index reaches C as part of the row geometry, so it must fit even when each argument does.
+fn check_last_row(cells0: usize, rows: usize) -> Result<(), HipError> {
+    if rows > 0
+        && cells0
+            .checked_add(rows - 1)
+            .is_none_or(|last| last > i32::MAX as usize)
+    {
+        return Err(HipError::Invalid(format!(
+            "the last of {rows} rows from {cells0} cells is past i32::MAX"
+        )));
+    }
+    Ok(())
+}
+
 /// The kind id the exact Q8_K kernels switch on (GGML's ids, except IQ4_XS is 30 and IQ1_M 29).
 fn exact_q8k_id(kind: GgmlType) -> i32 {
     match kind {
@@ -165,6 +204,9 @@ impl Hip {
         n_out: usize,
         (sel1, sel2): (&RowSel, &RowSel),
     ) -> Result<(), HipError> {
+        sel1.check()?;
+        sel2.check()?;
+        crate::int_args(&[n_in, n_out])?;
         let ty = exact_q8k_id(kind);
         let row = weight_row_bytes(kind, n_in).ok_or_else(|| {
             HipError::Invalid(format!(
@@ -218,6 +260,8 @@ impl Hip {
         n_out: usize,
         sel: &RowSel,
     ) -> Result<(), HipError> {
+        sel.check()?;
+        crate::int_args(&[n_in, n_out])?;
         // The single-row `_at` wrappers check the whole range; this row-batched one only checked the offset, so a
         // caller could launch a read past the buffer (a safe API must not do that).
         let row = weight_row_bytes(kind, n_in).ok_or_else(|| {
@@ -736,6 +780,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n, rows])?;
         if self.fast_matvec() {
             return self.rms_norm_fast(x, w, n, eps, out, rows);
         }
@@ -772,6 +817,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n_head, hd, n_rot, pos0, rows])?;
         if hd > 256 {
             return Err(HipError::Invalid(format!("head length {hd} over 256")));
         }
@@ -893,6 +939,8 @@ impl Hip {
         scores: &Buffer,
         stride: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[cells0, ratio, rows, n_head, dim, stride])?;
+        check_last_row(cells0, rows)?;
         let max_blocks = widest_row_blocks(cells0, rows, ratio);
         if ratio == 0 || rows == 0 || max_blocks > stride {
             return Err(HipError::Invalid(format!(
@@ -936,6 +984,8 @@ impl Hip {
         (cells0, ratio, width, rows): (usize, usize, usize, usize),
         stride: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[cells0, ratio, width, rows, stride])?;
+        check_last_row(cells0, rows)?;
         let max_blocks = widest_row_blocks(cells0, rows, ratio);
         if ratio == 0 || rows == 0 || cells0 <= width || max_blocks > stride {
             return Err(HipError::Invalid(format!(
@@ -1120,6 +1170,10 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n_pos0, n_head, nkv, hd, score_stride, rows])?;
+        if let Some((_, _, ring, win_start)) = win {
+            crate::int_args(&[ring, win_start])?;
+        }
         if nkv == 0 || !n_head.is_multiple_of(nkv) {
             return Err(HipError::Invalid(format!(
                 "{n_head} heads over {nkv} kv heads"
@@ -1354,6 +1408,7 @@ impl Hip {
         wts: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n, k, rows])?;
         if !(1..=64).contains(&k) {
             return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
         }
@@ -1398,6 +1453,7 @@ impl Hip {
         n: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[slot, wts_stride, n, rows])?;
         // SAFETY: the caller's buffers hold `rows * n` values and the weight array.
         check("axpy_weight_dev", unsafe {
             ffi::strata_hip_axpy_weight_dev(
@@ -1478,6 +1534,7 @@ impl Hip {
         tiles: &ExpertTiles,
         table: Option<&Buffer>,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n_in, n_out, pair_div, np])?;
         let ty = match kind {
             GgmlType::Q4K => 12,
             GgmlType::Q5K => 13,
@@ -1630,6 +1687,7 @@ impl Hip {
         e: usize,
         n: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[used, e, n])?;
         if used == 0 || e == 0 || n == 0 {
             return Err(HipError::Invalid("empty combine".into()));
         }
@@ -1782,6 +1840,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n_head, hd, n_rot, pos0, rows])?;
         let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
         // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
         check("rope_rows", unsafe {
@@ -1812,6 +1871,7 @@ impl Hip {
         n: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n, rows])?;
         // SAFETY: `a` holds `rows * n` values and `b` holds `n`.
         check("add_bias_rows", unsafe {
             ffi::strata_hip_add_bias_rows(
@@ -1837,6 +1897,7 @@ impl Hip {
         n: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n, rows])?;
         // SAFETY: the buffers hold `rows * n` values and `rows` scalars.
         check("axpy_silu_gate", unsafe {
             ffi::strata_hip_axpy_silu_gate(
@@ -2039,6 +2100,7 @@ impl Hip {
         hd: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[offs.0, offs.1, offs.2, stride, n_v, n_k, hd, rows])?;
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("gdn_delta_rows", unsafe {
             ffi::strata_hip_gdn_delta_rows(
@@ -2076,6 +2138,7 @@ impl Hip {
         (n_v, n_k): (usize, usize),
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[offs.0, offs.1, offs.2, stride, n_v, n_k, rows])?;
         if state.bytes < crate::product(&[n_v, 128, 128, 4]) {
             return Err(HipError::Invalid("gdn delta buffer too small".into()));
         }
@@ -2116,6 +2179,7 @@ impl Hip {
         rows: usize,
         snap: Option<&Buffer>,
     ) -> Result<(), HipError> {
+        crate::int_args(&[offs.0, offs.1, offs.2, stride, n_v, n_k, rows])?;
         if snap.is_some_and(|s| s.bytes < crate::product(&[rows, n_v, 128, 128, 4]))
             || state.bytes < crate::product(&[n_v, 128, 128, 4])
         {
@@ -2158,6 +2222,7 @@ impl Hip {
         rows: usize,
         snap: &Buffer,
     ) -> Result<(), HipError> {
+        crate::int_args(&[offs.0, offs.1, offs.2, stride, n_v, n_k, rows])?;
         if snap.bytes < crate::product(&[rows, n_v, 128, 128, 4])
             || state.bytes < crate::product(&[n_v, 128, 128, 4])
         {
@@ -2203,6 +2268,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n_v, hd, rows])?;
         // SAFETY: the buffers hold `rows * n_v * hd` values.
         check("gdn_norm_gate_rows", unsafe {
             ffi::strata_hip_gdn_norm_gate_rows(
@@ -2233,6 +2299,7 @@ impl Hip {
         hd: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n_head, hd, rows])?;
         // SAFETY: the buffers hold `rows` rows of the widths above.
         check("split_qgate_rows", unsafe {
             ffi::strata_hip_split_qgate_rows(
@@ -2260,6 +2327,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[n, times, rows])?;
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("repeat_rows", unsafe {
             ffi::strata_hip_repeat_rows(
@@ -2288,6 +2356,7 @@ impl Hip {
         xn: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[e, h, rows])?;
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("hc_norm_rows", unsafe {
             ffi::strata_hip_hc_norm_rows(
@@ -2362,6 +2431,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[e, h, rows])?;
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("hc_sum_rows", unsafe {
             ffi::strata_hip_hc_sum_rows(
@@ -2517,6 +2587,7 @@ impl Hip {
         h: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[e, h, rows])?;
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("hc_combine_rows", unsafe {
             ffi::strata_hip_hc_combine_rows(
@@ -2546,6 +2617,7 @@ impl Hip {
         gates: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[e, h, rows])?;
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("ple_gates_rows", unsafe {
             ffi::strata_hip_ple_gates_rows(
@@ -2575,6 +2647,7 @@ impl Hip {
         gated: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[e, h, rows])?;
         // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
         check("ple_gated_rows", unsafe {
             ffi::strata_hip_ple_gated_rows(

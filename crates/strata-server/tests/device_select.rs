@@ -12,6 +12,28 @@ use strata_gguf::Value;
 use strata_gguf::writer::write_gguf;
 use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, Skipped, choose};
 
+#[cfg(feature = "hip")]
+fn hip_backend_built() -> bool {
+    strata_hip::Hip::is_built()
+}
+
+#[cfg(not(feature = "hip"))]
+fn hip_backend_built() -> bool {
+    false
+}
+
+fn assert_not_built_hip(r: &Refusal) {
+    assert!(matches!(r, Refusal::NotBuiltHip), "{r:?}");
+}
+
+#[cfg(feature = "hip")]
+fn assert_missing_hipcc(r: &Refusal) {
+    assert_not_built_hip(r);
+    let text = r.to_string();
+    assert!(text.contains("hipcc"), "{text}");
+    assert!(!text.contains("--features hip"), "{text}");
+}
+
 /// A GGUF with only the architecture key: enough for the architecture check, which is the first one (S19-R070).
 fn header_only(dir: &Path, arch: &str) -> PathBuf {
     let bytes = write_gguf(
@@ -118,7 +140,24 @@ fn hip_without_the_feature_refuses_by_name() {
     let hook: Vec<String> = Vec::new();
     let r = reason(choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::NotBuiltHip), "{r:?}");
-    assert!(r.to_string().contains("--features hip"), "{r}");
+    let text = r.to_string();
+    assert!(text.contains("--features hip"), "{text}");
+    assert!(!text.contains("hipcc"), "{text}");
+}
+
+// covers S11-R013: the Cargo feature and the hipcc backend are different missing pieces
+#[cfg(feature = "hip")]
+#[test]
+fn hip_without_hipcc_names_the_backend_instead_of_asking_for_the_feature() {
+    if hip_backend_built() {
+        eprintln!("SKIP: the real HIP backend is built");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen3moe");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real));
+    assert_missing_hipcc(&r);
 }
 
 // covers S19-R068
@@ -381,10 +420,14 @@ fn a_kv_window_reaches_the_hip_engine() {
     let mut spec = request(DeviceKind::Hip, &p, &hook);
     spec.kv_resident = Some(64);
     let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        !r.to_string().contains("KV residency window"),
-        "the window is not refused up front: {r}"
-    );
+    if !hip_backend_built() {
+        assert_not_built_hip(&r);
+    } else {
+        assert!(
+            !r.to_string().contains("KV residency window"),
+            "the window is not refused up front: {r}"
+        );
+    }
 }
 
 // covers S08-R013
@@ -413,7 +456,11 @@ fn the_hip_engine_refuses_the_adaptive_pass_without_a_budget_and_a_profile_witho
     spec.expert_adapt_every = Some(8);
     spec.expert_cache_mib = Some(64);
     let r = reason(choose(&spec, Probe::Real));
-    assert!(!r.to_string().contains("device.expert_adapt_every"), "{r}");
+    if !hip_backend_built() {
+        assert_not_built_hip(&r);
+    } else {
+        assert!(!r.to_string().contains("device.expert_adapt_every"), "{r}");
+    }
     // the profile needs the expert budget: without it every expert is already on the card
     let mut spec = request(DeviceKind::Hip, &p, &hook);
     spec.expert_profile_save = Some(d.path());
@@ -441,10 +488,14 @@ fn the_hip_engine_takes_the_profile_keys_with_a_budget_and_needs_a_path_for_the_
     let prof = d.path().join("p.strp");
     spec.expert_profile_save = Some(prof.as_path());
     let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        !r.to_string().contains("device.expert_"),
-        "the keys are accepted: {r}"
-    );
+    if !hip_backend_built() {
+        assert_not_built_hip(&r);
+    } else {
+        assert!(
+            !r.to_string().contains("device.expert_"),
+            "the keys are accepted: {r}"
+        );
+    }
 }
 
 // covers ADR 0021 (device.expert_profile): the wgpu engine refuses the key rather than ignoring it, on every build
@@ -553,7 +604,7 @@ fn auto_names_every_backend_it_skipped_in_order() {
     };
     assert_eq!(names, want);
     assert_eq!(skipped[skipped.len() - 1].reason, reason);
-    let hip = if cfg!(feature = "hip") {
+    let hip = if hip_backend_built() {
         Refusal::NoHipDevice
     } else {
         Refusal::NotBuiltHip
@@ -593,10 +644,22 @@ fn gpu_and_hip_name_one_backend_and_never_fall_through() {
     let gpu = choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent);
     assert!(matches!(gpu, Err(Refusal::NoAdapter | Refusal::NotBuilt)));
     let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Absent);
-    assert!(matches!(
-        hip,
-        Err(Refusal::NoHipDevice | Refusal::NotBuiltHip)
-    ));
+    if hip_backend_built() {
+        assert!(
+            matches!(&hip, Err(Refusal::NoHipDevice)),
+            "unexpected HIP choice"
+        );
+    } else if cfg!(feature = "hip") {
+        match &hip {
+            Err(r) => assert_not_built_hip(r),
+            Ok(_) => panic!("HIP must refuse"),
+        }
+    } else {
+        assert!(
+            matches!(&hip, Err(Refusal::NotBuiltHip)),
+            "unexpected HIP choice"
+        );
+    }
     // `cpu` carries no list
     assert!(matches!(
         choose(&request(DeviceKind::Cpu, &p, &hook), Probe::Real),
@@ -666,11 +729,15 @@ fn the_vram_governor_needs_a_per_expert_placement_and_stands_in_for_the_budget()
     // with the adaptive pass and no `device.expert_cache_mib`: the budget refusal no longer applies
     spec.expert_adapt_every = Some(8);
     let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        !r.to_string().contains("needs device.expert_cache_mib"),
-        "{r}"
-    );
-    assert!(!r.to_string().contains("device.vram_governor needs"), "{r}");
+    if !hip_backend_built() {
+        assert_not_built_hip(&r);
+    } else {
+        assert!(
+            !r.to_string().contains("needs device.expert_cache_mib"),
+            "{r}"
+        );
+        assert!(!r.to_string().contains("device.vram_governor needs"), "{r}");
+    }
 }
 
 // covers S19-R149
@@ -700,14 +767,22 @@ fn the_vram_governor_is_on_by_default_with_a_per_expert_placement() {
     let mut spec = request(DeviceKind::Hip, &p, &hook);
     spec.expert_adapt_every = Some(8);
     let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        !r.to_string().contains("needs device.expert_cache_mib"),
-        "{r}"
-    );
+    if !hip_backend_built() {
+        assert_not_built_hip(&r);
+    } else {
+        assert!(
+            !r.to_string().contains("needs device.expert_cache_mib"),
+            "{r}"
+        );
+    }
     // unset without a placement: off, and nothing is refused for it
     let spec = request(DeviceKind::Hip, &p, &hook);
     let r = reason(choose(&spec, Probe::Real));
-    assert!(!r.to_string().contains("device.vram_governor"), "{r}");
+    if !hip_backend_built() {
+        assert_not_built_hip(&r);
+    } else {
+        assert!(!r.to_string().contains("device.vram_governor"), "{r}");
+    }
     // the wgpu engine refuses only an explicit `true`
     let spec = request(DeviceKind::Gpu, &p, &hook);
     let r = reason(choose(&spec, Probe::Real));

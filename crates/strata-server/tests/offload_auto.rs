@@ -30,11 +30,28 @@ use strata_server::{ServerConfig, router};
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-/// The backends of `auto` in their order, and whether this build has them.
-const ORDER: [(&str, DeviceKind, bool); 2] = [
-    ("vulkan", DeviceKind::Vulkan, cfg!(feature = "vulkan")),
-    ("hip", DeviceKind::Hip, cfg!(feature = "hip")),
-];
+#[cfg(feature = "hip")]
+fn hip_backend_built() -> bool {
+    strata_hip::Hip::is_built()
+}
+
+#[cfg(not(feature = "hip"))]
+fn hip_backend_built() -> bool {
+    false
+}
+
+/// The backends of `auto` in their order, and whether this build has their actual backend.
+fn order() -> [(&'static str, DeviceKind, bool); 2] {
+    [
+        ("vulkan", DeviceKind::Vulkan, cfg!(feature = "vulkan")),
+        ("hip", DeviceKind::Hip, hip_backend_built()),
+    ]
+}
+
+fn assert_missing_hipcc(text: &str) {
+    assert!(text.contains("hipcc"), "{text}");
+    assert!(!text.contains("--features hip"), "{text}");
+}
 
 /// Held by every test that loads a model: the registry of offloads is the process's, so another test's products would reach this
 /// one's mock.
@@ -638,7 +655,7 @@ fn auto_tries_the_backends_that_are_built_vulkan_first() {
     let file = fixture("order");
     let auto = for_auto(&asks(DeviceKind::Auto, &file.0)).expect("a nemochonk file");
     let built = |want: bool| {
-        ORDER
+        order()
             .into_iter()
             .filter(move |(_, _, built)| *built == want)
             .map(|(name, ..)| name)
@@ -647,8 +664,13 @@ fn auto_tries_the_backends_that_are_built_vulkan_first() {
     let skipped: Vec<_> = auto.skipped.iter().map(|s| s.backend).collect();
     assert_eq!(skipped, built(false).collect::<Vec<_>>());
     for s in &auto.skipped {
-        let feature = format!("--features {}", s.backend);
-        assert!(s.to_string().contains(&feature), "{s}");
+        let text = s.to_string();
+        if s.backend == "hip" && cfg!(feature = "hip") && !hip_backend_built() {
+            assert_missing_hipcc(&text);
+        } else {
+            let feature = format!("--features {}", s.backend);
+            assert!(text.contains(&feature), "{text}");
+        }
     }
 }
 
@@ -725,8 +747,8 @@ fn an_option_the_offload_does_not_have_skips_the_backends() {
         assert_eq!(names(&auto), [""; 0], "{key}");
         let skipped: Vec<_> = auto.skipped.iter().map(|s| s.backend).collect();
         assert_eq!(skipped, ["vulkan", "hip"], "{key}");
-        for (s, (name, _, built)) in auto.skipped.iter().zip(ORDER) {
-            assert!(!built || s.to_string().contains(key), "{name}: {key}: {s}");
+        for (s, (name, _, _)) in auto.skipped.iter().zip(order()) {
+            assert!(s.to_string().contains(key), "{name}: {key}: {s}");
         }
     }
 }
@@ -748,7 +770,7 @@ fn each_backend_brings_the_guard_of_the_request() {
             ..asks(DeviceKind::Auto, &file.0)
         };
         let auto = for_auto(&req).expect("a nemochonk file");
-        let built = ORDER.into_iter().filter(|(_, _, built)| *built).count();
+        let built = order().into_iter().filter(|(_, _, built)| *built).count();
         assert_eq!(auto.backends.len(), built, "{cache:?} {governor:?}");
         for b in &auto.backends {
             let name = b.device;
@@ -806,13 +828,18 @@ fn choose_falls_back_to_the_cpu_and_names_the_backends_it_tried() {
     let tried: Vec<_> = skipped.iter().map(|s| s.backend).collect();
     assert_eq!(tried, ["vulkan", "hip"]);
     assert_eq!(skipped[1].reason, reason);
-    for (s, (name, _, built)) in skipped.iter().zip(ORDER) {
+    for (s, (name, _, built)) in skipped.iter().zip(order()) {
+        let text = s.to_string();
+        if !built && name == "hip" && cfg!(feature = "hip") {
+            assert_missing_hipcc(&text);
+            continue;
+        }
         let part = if built {
             "Q8_0".to_owned()
         } else {
             format!("--features {name}")
         };
-        assert!(s.to_string().contains(&part), "{part}: {s}");
+        assert!(text.contains(&part), "{part}: {text}");
     }
 }
 
@@ -840,7 +867,7 @@ mod device {
 
     /// The backends that load `path` on this machine, asked for by name, in the order of `auto`.
     fn able(path: &Path) -> Vec<&'static str> {
-        ORDER
+        order()
             .into_iter()
             .filter(|(_, _, built)| *built)
             .filter(|(name, kind, _)| {
@@ -865,7 +892,7 @@ mod device {
     fn a_full_card_is_not_a_missing_one() {
         let _alone = ALONE.blocking_lock();
         let file = fixture("full");
-        for (name, kind, _) in ORDER.into_iter().filter(|(_, _, built)| *built) {
+        for (name, kind, _) in order().into_iter().filter(|(_, _, built)| *built) {
             // the reserve is more than any card has, so nothing is left for the matrices
             let e = load(&DeviceRequest {
                 vram_reserve_mib: 1 << 20,
@@ -887,7 +914,7 @@ mod device {
     // covers S27-R026
     #[test]
     fn a_hidden_card_fails_these_tests_when_it_is_required() {
-        let built: Vec<_> = ORDER.iter().filter(|b| b.2).map(|b| b.0).collect();
+        let built: Vec<_> = order().iter().filter(|b| b.2).map(|b| b.0).collect();
         require::check_hidden_card("device::", &built);
     }
 
@@ -995,6 +1022,10 @@ mod device {
     #[test]
     fn a_hip_load_refused_after_the_open_leaves_only_the_runtimes_memory() {
         let _alone = ALONE.blocking_lock();
+        if !strata_hip::Hip::is_built() {
+            eprintln!("SKIP: the HIP backend is not built");
+            return;
+        }
         if strata_hip::Hip::open().is_err() {
             require::missing("hip", "no HIP device");
             return;
@@ -1060,6 +1091,10 @@ mod device {
     #[cfg(feature = "hip")]
     #[test]
     fn hold_hip_memory_for_another_process() {
+        if !strata_hip::Hip::is_built() {
+            eprintln!("SKIP: the HIP backend is not built");
+            return;
+        }
         hold_when_asked(|bytes| {
             let hip = strata_hip::Hip::open().unwrap();
             (hip.alloc(usize::try_from(bytes).unwrap()).unwrap(), hip)
