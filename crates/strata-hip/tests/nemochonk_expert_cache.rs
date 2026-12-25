@@ -8,7 +8,7 @@ use strata_testkit as common;
 use common::moe_engine::with_bytes;
 use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::{self, NemoChonk};
-use strata_engine::offload::register;
+use strata_engine::offload::{MatvecOffload, register};
 use strata_engine::residency::StoreSize;
 use strata_gguf::GgufSet;
 use strata_hip::Hip;
@@ -18,6 +18,15 @@ const TOKENS: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 7, 11, 13];
 const MIB: u64 = 1 << 20;
 /// What the desktop and other programs may take or give back while a test runs.
 const DRIFT: u64 = 128 * MIB;
+
+fn profile_counts() -> Vec<u64> {
+    let mut counts = vec![0; 6 * 8];
+    counts[2 * 8 + 4] = 40;
+    counts[4 * 8 + 3] = 30;
+    counts[3 * 8 + 2] = 20;
+    counts[2 * 8 + 1] = 10;
+    counts
+}
 
 fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
     let mut st = m.new_state_with(KvFormat::F32);
@@ -41,6 +50,21 @@ fn offload(set: &GgufSet, budget: u64, reserve: u64) -> Arc<HipOffload> {
     let off = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
         .unwrap()
         .with_expert_store(budget, reserve)
+        .unwrap();
+    Arc::new(off)
+}
+
+fn profiled(set: &GgufSet, budget: u64, counts: Vec<u64>) -> Arc<HipOffload> {
+    let uploads = common::tiny_nemochonk_uploads(set, counts);
+    let dense: Vec<_> = nemochonk::dense_tensors(set)
+        .into_iter()
+        .map(|d| (d.name, d.rows, d.cols))
+        .collect();
+    let off = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
+        .unwrap()
+        .with_expert_store(budget, 0)
+        .unwrap()
+        .with_expert_profile(&uploads)
         .unwrap();
     Arc::new(off)
 }
@@ -111,6 +135,99 @@ fn held_experts_give_the_cpu_engine_bits_at_every_store_size() {
             }
         });
     }
+}
+
+// covers S27-R027
+#[test]
+fn a_profile_preloads_and_stops_at_the_store_limit() {
+    if Hip::open().is_err() {
+        common::require::missing("hip", "no HIP device");
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        let counts = profile_counts();
+        let full = profiled(set, 1 << 24, counts.clone());
+        assert_eq!(full.experts_held_count(), 4);
+        assert_eq!(full.stats().admissions, 4);
+        check_bits(&m, &full, &want, "full profile");
+        let size = full.expert_store_size().unwrap();
+
+        let limited = profiled(set, size.scratch + 2 * size.per_expert, counts);
+        assert_eq!(limited.expert_store_size().unwrap().slots, 2);
+        assert_eq!(limited.experts_held_count(), 2);
+        assert_eq!(limited.stats().admissions, 2);
+        check_bits(&m, &limited, &want, "limited profile");
+    });
+}
+
+// covers S27-R027
+#[test]
+fn an_empty_profile_keeps_the_store_lazy() {
+    if Hip::open().is_err() {
+        common::require::missing("hip", "no HIP device");
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        let off = profiled(set, 1 << 24, vec![0; 6 * 8]);
+        assert_eq!(off.expert_store_size(), None);
+        assert_eq!(off.experts_held_count(), 0);
+        check_bits(&m, &off, &want, "empty profile");
+    });
+}
+
+// covers S27-R027
+#[test]
+fn a_profile_requires_a_configured_store() {
+    if Hip::open().is_err() {
+        common::require::missing("hip", "no HIP device");
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let uploads = common::tiny_nemochonk_uploads(set, profile_counts());
+        let dense: Vec<_> = nemochonk::dense_tensors(set)
+            .into_iter()
+            .map(|d| (d.name, d.rows, d.cols))
+            .collect();
+        let result = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
+            .unwrap()
+            .with_expert_profile(&uploads);
+        let error = result
+            .err()
+            .expect("a profile without a store must be refused")
+            .to_string();
+        assert!(error.contains("expert_cache_mib"), "{error}");
+    });
+}
+
+// covers S27-R027, S27-R025
+#[test]
+fn a_guard_rebuild_does_not_replay_the_profile() {
+    if Hip::open().is_err() {
+        common::require::missing("hip", "no HIP device");
+        return;
+    }
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let want = run(&m);
+        let off = profiled(set, 1 << 24, profile_counts());
+        assert_eq!(off.experts_held_count(), 4);
+        assert!(off.drop_store());
+        assert_eq!(off.expert_store_size(), None);
+        assert_eq!(off.experts_held_count(), 0);
+        assert!(off.rebuild_store());
+        assert_eq!(off.expert_store_size(), None);
+        assert_eq!(off.experts_held_count(), 0);
+        assert_eq!(
+            off.stats().admissions,
+            4,
+            "the profile is not uploaded again"
+        );
+        check_bits(&m, &off, &want, "guard rebuild");
+    });
 }
 
 // covers S27-R016, S27-R018: every number of tokens an expert can have in a chunk's launch

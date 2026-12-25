@@ -21,7 +21,7 @@ use strata_engine::offload::{
     BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, NoStore, OffloadStats,
     Registration, Stack, StoreState, Stored, register,
 };
-use strata_engine::residency::{Admitted, ExpertStore, StoreSize};
+use strata_engine::residency::{Admitted, ExpertStore, ProfileUpload, StoreSize};
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::batch::{GROUP_BYTES, RowSel, RowsAct};
@@ -131,6 +131,8 @@ struct Store {
     budget: u64,
     reserve: u64,
     slots: Option<Slots>,
+    /// A profile is a one-time warm start; a guard rebuild starts empty, as S27-R025 specifies.
+    profile_done: bool,
 }
 
 /// The slot store, sized for the first stack shape seen (every layer of the model has the same one).
@@ -155,8 +157,13 @@ struct Slots {
 
 impl Slots {
     /// At most `budget` bytes, leaving `reserve` of what is free now.
-    fn new(hip: &Hip, job: &Experts<'_>, budget: u64, reserve: u64) -> Result<Self, NoStore> {
-        let (up, down) = (job.up, job.down);
+    fn new(
+        hip: &Hip,
+        up: Stack<'_>,
+        down: Stack<'_>,
+        budget: u64,
+        reserve: u64,
+    ) -> Result<Self, NoStore> {
         let per_up = up.data.len() / up.n.max(1);
         let per_down = down.data.len() / down.n.max(1);
         let blocks = (up.cols.max(up.rows) * EXPERTS_MAX).div_ceil(32);
@@ -198,16 +205,17 @@ impl Slots {
     fn copy_newcomers(
         &self,
         hip: &Hip,
-        job: &Experts<'_>,
+        up_stack: Stack<'_>,
+        down_stack: Stack<'_>,
         fresh: &[(usize, usize)],
     ) -> Result<(), HipError> {
         let (per_up, per_down) = (self.per_up, self.per_down);
         for &(slot, e) in fresh {
-            let up = &job.up.data[e * per_up..(e + 1) * per_up];
+            let up = &up_stack.data[e * per_up..(e + 1) * per_up];
             hip.upload_at(&self.up, slot * per_up, up)?;
             #[cfg(test)]
             fault(Fault::ExpertUpload)?;
-            let down = &job.down.data[e * per_down..(e + 1) * per_down];
+            let down = &down_stack.data[e * per_down..(e + 1) * per_down];
             hip.upload_at(&self.down, slot * per_down, down)?;
         }
         Ok(())
@@ -582,9 +590,70 @@ impl HipOffload {
                 budget,
                 reserve,
                 slots: None,
+                profile_done: false,
             }));
             self.counters.set_store(StoreState::On);
         }
+        Ok(self)
+    }
+
+    /// Allocates the store now and warms it from `uploads`, once, in ranking order until the store is full.
+    /// A later guard rebuild starts empty, as S27-R025 specifies; no GGUF references are retained by the store.
+    ///
+    /// # Errors
+    /// No configured store, a second profile load, an allocation/upload failure, or mismatched stack geometry.
+    pub fn with_expert_profile(mut self, uploads: &[ProfileUpload<'_>]) -> Result<Self, HipError> {
+        let hip = &self.hip;
+        let counters = &self.counters;
+        let Some(store) = self.experts.as_mut() else {
+            return Err(HipError::Unsupported(
+                "an expert profile needs device.expert_cache_mib".into(),
+            ));
+        };
+        let store = store.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if store.profile_done || store.slots.is_some() {
+            return Err(HipError::Invalid(
+                "an expert profile is already loaded".into(),
+            ));
+        }
+        let Some(first) = uploads.first() else {
+            store.profile_done = true;
+            return Ok(self);
+        };
+        let (budget, reserve) = (store.budget, store.reserve);
+        store.slots = Some(
+            Slots::new(hip, first.up, first.down, budget, reserve)
+                .map_err(|e| HipError::Unsupported(e.why))?,
+        );
+        let result = (|| {
+            let Some(s) = store.slots.as_mut() else {
+                return Err(HipError::Invalid(
+                    "the expert store lost its allocation".into(),
+                ));
+            };
+            for upload in uploads {
+                let Some((slot, fresh)) = s.store.preload(upload.key, upload.count) else {
+                    break;
+                };
+                if fresh {
+                    s.copy_newcomers(hip, upload.up, upload.down, &[(slot, upload.key.1)])?;
+                    counters.admitted(1, s.size.per_expert);
+                }
+            }
+            counters.resident(s.store.len());
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = hip.sync();
+            if let Some(s) = store.slots.as_mut() {
+                s.store.clear();
+            }
+            counters.resident(0);
+            counters.failed("a launch of routed experts", &e);
+            store.slots = None;
+            return Err(e);
+        }
+        store.profile_done = true;
         Ok(self)
     }
 
@@ -770,6 +839,7 @@ impl HipOffload {
             budget,
             reserve,
             slots,
+            ..
         } = store;
         // a quantised product reads its activation in blocks of 32 values
         let fits = |s: &Stack<'_>| {
@@ -791,7 +861,7 @@ impl HipOffload {
             return None;
         }
         if slots.is_none() {
-            match Slots::new(&self.hip, job, *budget, *reserve) {
+            match Slots::new(&self.hip, job.up, job.down, *budget, *reserve) {
                 Ok(s) => {
                     tracing::info!(target: "strata::device", "HIP: {}", s.size);
                     *slots = Some(s);
@@ -814,7 +884,7 @@ impl HipOffload {
             held,
             fresh,
         } = s.store.admit(job);
-        if let Err(e) = s.copy_newcomers(&self.hip, job, &fresh) {
+        if let Err(e) = s.copy_newcomers(&self.hip, job.up, job.down, &fresh) {
             self.expert_failure(&mut s.store, &e);
             return None;
         }

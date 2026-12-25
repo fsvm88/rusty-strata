@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::expert_plan::Profile;
-use crate::offload::{Experts, NoStore, StoreState};
+use crate::offload::{Experts, NoStore, Stack, StoreState};
 
 /// What a device's expert store took when it was allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +184,64 @@ pub fn plan_profile(log: &ProfileLog, profile: &Profile) -> Result<Vec<(Key, u32
                 (*stack, usize::from(expert)),
                 u32::try_from(count).unwrap_or(u32::MAX),
             ))
+        })
+        .collect()
+}
+
+/// One expert to upload for a warm profile: its residency key and count, and the validated stacks to copy from.
+#[derive(Clone, Copy)]
+pub struct ProfileUpload<'a> {
+    /// Address-based residency key.
+    pub key: Key,
+    /// Live count used by the replacement policy after the warm start.
+    pub count: u32,
+    /// The expert's `up` matrix.
+    pub up: Stack<'a>,
+    /// The expert's `down` matrix.
+    pub down: Stack<'a>,
+}
+
+/// Builds the upload list for a profile, preserving ranking order and attaching the actual stack bytes.
+///
+/// # Errors
+/// The profile planning errors, a missing stack, or mismatched `up`/`down` geometry.
+pub fn profile_uploads<'a>(
+    log: &ProfileLog,
+    profile: &Profile,
+    stacks: &[(usize, Stack<'a>, Stack<'a>)],
+) -> Result<Vec<ProfileUpload<'a>>, String> {
+    let mut shape = None;
+    for (block, up, down) in stacks {
+        let current = (
+            up.ty, down.ty, up.rows, up.cols, up.n, down.rows, down.cols, down.n,
+        );
+        if let Some(expected) = shape
+            && current != expected
+        {
+            return Err(format!("profile block {block} has a different stack shape"));
+        }
+        shape = Some(current);
+    }
+    plan_profile(log, profile)?
+        .into_iter()
+        .map(|(key, count)| {
+            let Some((block, up, down)) = stacks
+                .iter()
+                .find(|(_, up, _)| up.data.as_ptr() as usize == key.0)
+            else {
+                return Err(format!("profile stack {0} has no upload bytes", key.0));
+            };
+            if up.rows != down.cols || up.cols != down.rows || up.n != down.n {
+                return Err(format!(
+                    "profile block {block} has mismatched up/down shapes"
+                ));
+            }
+            Ok(ProfileUpload {
+                key,
+                count,
+                up: *up,
+                down: *down,
+            })
         })
         .collect()
 }
@@ -393,7 +451,9 @@ impl ExpertStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpertStore, MARGIN, ProfileLog, Residency, plan_profile, store_slots};
+    use super::{
+        ExpertStore, MARGIN, ProfileLog, Residency, plan_profile, profile_uploads, store_slots,
+    };
     use crate::expert_plan::Profile;
     use crate::offload::{Experts, Stack};
     use strata_gguf::GgmlType;
@@ -584,6 +644,77 @@ mod tests {
         let mut store = ExpertStore::new(0);
         assert_eq!(store.preload((1, 0), 1), None);
         assert!(store.is_empty());
+    }
+
+    fn stack(data: &[u8]) -> Stack<'_> {
+        Stack {
+            data,
+            ty: GgmlType::F32,
+            rows: 1,
+            cols: 1,
+            n: 2,
+        }
+    }
+
+    // covers S27-R027
+    #[test]
+    fn an_upload_plan_attaches_the_ranked_stack_bytes() {
+        let (up1, down1, up2, down2) = ([0u8; 8], [0u8; 8], [0u8; 8], [0u8; 8]);
+        let stacks = vec![
+            (1, stack(&up1), stack(&down1)),
+            (3, stack(&up2), stack(&down2)),
+        ];
+        let (address1, address2) = (up1.as_ptr() as usize, up2.as_ptr() as usize);
+        let log = ProfileLog::new(&[(1, address1), (3, address2)], None).unwrap();
+        let uploads = profile_uploads(&log, &ranked(), &stacks).unwrap();
+        assert_eq!(uploads.len(), 3);
+        assert_eq!(uploads[0].key, (address2, 1));
+        assert_eq!(uploads[0].up.data.as_ptr(), up2.as_ptr());
+        assert_eq!(uploads[0].down.data.as_ptr(), down2.as_ptr());
+        assert_eq!(uploads[1].key, (address1, 0));
+        assert_eq!(uploads[1].up.data.as_ptr(), up1.as_ptr());
+        assert_eq!(uploads[2].key, (address2, 0));
+    }
+
+    // covers S27-R027
+    #[test]
+    fn an_upload_plan_refuses_mismatched_stack_geometry() {
+        let (up, down) = ([0u8; 8], [0u8; 16]);
+        let mut mismatched = stack(&down);
+        mismatched.rows = 2;
+        let stacks = vec![(1, stack(&up), mismatched)];
+        let address = up.as_ptr() as usize;
+        let log = ProfileLog::new(&[(1, address)], None).unwrap();
+        let profile = Profile {
+            ranked: vec![(1, 0)],
+            ..ranked()
+        };
+        assert!(
+            profile_uploads(&log, &profile, &stacks)
+                .err()
+                .expect("mismatched stacks must be refused")
+                .contains("block 1")
+        );
+    }
+
+    // covers S27-R027
+    #[test]
+    fn an_upload_plan_refuses_different_shapes_across_blocks() {
+        let (up1, down1, up2, down2) = ([0u8; 8], [0u8; 8], [0u8; 16], [0u8; 16]);
+        let mut other = stack(&up2);
+        other.rows = 2;
+        let stacks = vec![(1, stack(&up1), stack(&down1)), (3, other, stack(&down2))];
+        let log = ProfileLog::new(
+            &[(1, up1.as_ptr() as usize), (3, up2.as_ptr() as usize)],
+            None,
+        )
+        .unwrap();
+        assert!(
+            profile_uploads(&log, &ranked(), &stacks)
+                .err()
+                .expect("different block shapes must be refused")
+                .contains("block 3")
+        );
     }
 
     fn ranked() -> Profile {

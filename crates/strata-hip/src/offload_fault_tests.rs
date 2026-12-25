@@ -87,6 +87,39 @@ fn a_failed_expert_upload_leaves_the_logits() {
     survives(Fault::ExpertUpload);
 }
 
+// covers S27-R027, S27-R010
+#[test]
+fn a_failed_profile_upload_frees_the_whole_store() {
+    if no_device() {
+        return;
+    }
+    let _guard = faults::lock();
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let mut counts = vec![0; 6 * 8];
+        counts[2 * 8 + 4] = 40;
+        counts[4 * 8 + 3] = 30;
+        let uploads = strata_testkit::tiny_nemochonk_uploads(set, counts);
+        let dense: Vec<_> = nemochonk::dense_tensors(set)
+            .into_iter()
+            .map(|d| (d.name, d.rows, d.cols))
+            .collect();
+        let off = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
+            .unwrap()
+            .with_expert_store(1 << 24, 0)
+            .unwrap();
+        let before = live_device_bytes();
+        faults::arm(Fault::ExpertUpload, 0, 1);
+        let result = off.with_expert_profile(&uploads);
+        faults::disarm();
+        assert!(result.is_err(), "the injected upload must fail");
+        let after = live_device_bytes();
+        assert!(
+            after <= before,
+            "profile allocations leaked: {before} bytes before, {after} after"
+        );
+    });
+}
+
 // covers S27-R010
 #[test]
 fn a_failed_expert_launch_leaves_the_logits() {

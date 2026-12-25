@@ -2734,6 +2734,26 @@ pub fn tiny_nemochonk_experts(seed: u64, kind_of: &dyn Fn(&str) -> GgmlType) -> 
     tiny_nemochonk_bytes(seed, &[], true, Some(kind_of))
 }
 
+/// Ranked profile uploads for the six-block, eight-expert tiny NemoChonk fixture. `counts` is layer-major and has 48 entries.
+///
+/// # Panics
+/// If `counts` has another length or the fixture's validated stacks cannot make the plan (a fixture bug).
+pub fn tiny_nemochonk_uploads(
+    set: &strata_gguf::GgufSet,
+    counts: Vec<u64>,
+) -> Vec<strata_engine::residency::ProfileUpload<'_>> {
+    assert_eq!(counts.len(), 6 * 8, "one count per fixture expert");
+    let stacks = strata_engine::nemochonk::expert_stacks(set).expect("fixture expert stacks");
+    let profile = strata_engine::expert_plan::Profile::from_counts(6, 8, 24, &counts);
+    let mapping: Vec<_> = stacks
+        .iter()
+        .map(|(block, up, _)| (*block, up.data.as_ptr() as usize))
+        .collect();
+    let log = strata_engine::residency::ProfileLog::new(&mapping, Some((6, 8, counts)))
+        .expect("fixture profile log");
+    strata_engine::residency::profile_uploads(&log, &profile, &stacks).expect("fixture uploads")
+}
+
 fn tiny_nemochonk_bytes(
     seed: u64,
     extra: &[(&str, Value)],
