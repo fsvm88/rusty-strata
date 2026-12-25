@@ -25,6 +25,7 @@ use crate::model::{
 };
 use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, top_k};
+use crate::offload::Stack;
 use crate::ops::{axpy, axpy4, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
 use crate::prof::{self, Phase};
 use crate::qwen3moe::opt_u;
@@ -302,6 +303,43 @@ pub fn expert_kinds(set: &GgufSet) -> Vec<(GgmlType, GgmlType)> {
         }
     }
     kinds
+}
+
+/// Every routed expert stack in GGUF block order, with its stable block index and validated geometry.
+///
+/// # Errors
+/// Missing metadata or tensors, inconsistent shapes, or a row view where a whole stack is required.
+pub fn expert_stacks<'a>(
+    set: &'a GgufSet,
+) -> Result<Vec<(usize, Stack<'a>, Stack<'a>)>, ModelError> {
+    let blocks = run_blocks(set)?;
+    let n_expert = opt_u(set, &format!("{ARCH}.expert_count"))?.unwrap_or(0);
+    let latent = opt_u(set, &format!("{ARCH}.moe_latent_size"))?.unwrap_or(0);
+    let widths = per_block(set, &format!("{ARCH}.expert_feed_forward_length"), blocks)?;
+    if widths.iter().any(|&width| width > 0) {
+        reject_zero(&[("expert_count", n_expert), ("moe_latent_size", latent)])?;
+    }
+    let mut out = Vec::new();
+    for (il, &width) in widths.iter().enumerate() {
+        if width == 0 {
+            continue;
+        }
+        let name = |side: &str| format!("blk.{il}.ffn_{side}_exps.weight");
+        let up = experts(set, &name("up"), latent, width, n_expert)?;
+        let down = experts(set, &name("down"), width, latent, n_expert)?;
+        let up = up.stack().ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "blk.{il} up experts are a row view, not a whole stack"
+            ))
+        })?;
+        let down = down.stack().ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "blk.{il} down experts are a row view, not a whole stack"
+            ))
+        })?;
+        out.push((il, up, down));
+    }
+    Ok(out)
 }
 
 /// The blocks the engine runs: all but the draft layers at the end.

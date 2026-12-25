@@ -65,3 +65,64 @@ fn the_expert_kinds_are_the_distinct_pairs_of_the_moe_blocks() {
     let bytes = common::tiny_nemochonk_experts(3, &last);
     assert_eq!(kinds(&bytes), [(Mxfp4, Mxfp4), (F32, F32)]);
 }
+
+// covers S27-R027
+#[test]
+fn expert_stacks_keep_gguf_block_indices_and_validated_shapes() {
+    with_bytes(&common::tiny_nemochonk_mxfp4(3), |set| {
+        let stacks = nemochonk::expert_stacks(set).unwrap();
+        assert_eq!(
+            stacks
+                .iter()
+                .map(|(block, _, _)| *block)
+                .collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        for (block, up, down) in stacks {
+            assert_eq!((up.rows, up.cols, up.n), (32, 32, 8));
+            assert_eq!((down.rows, down.cols, down.n), (32, 32, 8));
+            assert_eq!(up.ty, strata_gguf::GgmlType::Mxfp4);
+            assert_eq!(down.ty, strata_gguf::GgmlType::Mxfp4);
+            assert_eq!(
+                up.data.as_ptr(),
+                set.tensor_data(&format!("blk.{block}.ffn_up_exps.weight"))
+                    .unwrap()
+                    .as_ptr()
+            );
+            assert_eq!(
+                down.data.as_ptr(),
+                set.tensor_data(&format!("blk.{block}.ffn_down_exps.weight"))
+                    .unwrap()
+                    .as_ptr()
+            );
+        }
+    });
+}
+
+// covers S27-R027
+#[test]
+fn expert_stacks_refuses_a_metadata_tensor_shape_mismatch_by_name() {
+    let bytes =
+        common::tiny_nemochonk_mxfp4_with(3, &[("moe_latent_size", strata_gguf::Value::U32(16))]);
+    with_bytes(&bytes, |set| {
+        let error = nemochonk::expert_stacks(set)
+            .err()
+            .expect("the mismatched metadata must be refused")
+            .to_string();
+        assert!(error.contains("ffn_up_exps.weight"), "{error}");
+    });
+}
+
+// covers S27-R027
+#[test]
+fn expert_stacks_refuses_routed_blocks_with_zero_experts() {
+    let bytes =
+        common::tiny_nemochonk_mxfp4_with(3, &[("expert_count", strata_gguf::Value::U32(0))]);
+    with_bytes(&bytes, |set| {
+        let error = nemochonk::expert_stacks(set)
+            .err()
+            .expect("zero experts with routed blocks must be refused")
+            .to_string();
+        assert!(error.contains("expert_count"), "{error}");
+    });
+}

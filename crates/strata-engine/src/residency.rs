@@ -288,6 +288,27 @@ impl Residency {
         Some((slot, true))
     }
 
+    /// Warms one key without routing it. An existing key keeps its slot and recency; a new key takes the next free slot.
+    /// A full store returns `None` without evicting anything. The supplied count raises, but never lowers, the learned count.
+    #[must_use]
+    pub fn preload(&mut self, key: Key, count: u32) -> Option<(usize, bool)> {
+        self.chosen
+            .entry(key)
+            .and_modify(|c| *c = (*c).max(count))
+            .or_insert(count);
+        if let Some(&(slot, _)) = self.held.get(&key) {
+            return Some((slot, false));
+        }
+        if self.held.len() >= self.slots {
+            return None;
+        }
+        let slot = self.held.len();
+        self.clock += 1;
+        self.held.insert(key, (slot, self.clock));
+        self.order.insert(self.clock, key);
+        Some((slot, true))
+    }
+
     /// Forgets every resident; the slots are filled again from the first one.
     pub fn clear(&mut self) {
         self.held.clear();
@@ -338,6 +359,13 @@ impl ExpertStore {
         self.residency.clear();
     }
 
+    /// Warms one address-based key and records its stack. The return value has the same meaning as [`Residency::preload`].
+    #[must_use]
+    pub fn preload(&mut self, key: Key, count: u32) -> Option<(usize, bool)> {
+        self.stacks.insert(key.0);
+        self.residency.preload(key, count)
+    }
+
     /// Chooses the residents among the items of one launch. The caller puts the bytes of [`Admitted::fresh`] in their slots
     /// before anything reads those, and calls [`Self::clear`] when it cannot.
     #[must_use]
@@ -365,8 +393,10 @@ impl ExpertStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARGIN, ProfileLog, Residency, plan_profile, store_slots};
+    use super::{ExpertStore, MARGIN, ProfileLog, Residency, plan_profile, store_slots};
     use crate::expert_plan::Profile;
+    use crate::offload::{Experts, Stack};
+    use strata_gguf::GgmlType;
 
     const MIB: u64 = 1 << 20;
 
@@ -506,6 +536,54 @@ mod tests {
     fn no_slots_holds_nothing() {
         let mut r = Residency::new(0);
         assert_eq!(r.choose((1, 0)), None);
+    }
+
+    // covers S27-R027
+    #[test]
+    fn a_preload_is_idempotent_and_never_evicts_a_full_store() {
+        let data = [0u8; 8];
+        let key = |expert| (data.as_ptr() as usize, expert);
+        let mut store = ExpertStore::new(2);
+        assert_eq!(store.preload(key(0), 5), Some((0, true)));
+        assert_eq!(store.preload(key(0), 3), Some((0, false)));
+        assert_eq!(store.preload(key(1), 1), Some((1, true)));
+        assert_eq!(store.preload(key(2), 9), None);
+        assert_eq!(store.len(), 2);
+
+        let ids = [0, 1];
+        let token = [0, 0];
+        let x = [0.0];
+        let stack = Stack {
+            data: &data,
+            ty: GgmlType::F32,
+            rows: 1,
+            cols: 1,
+            n: 2,
+        };
+        let job = Experts {
+            up: stack,
+            down: stack,
+            ids: &ids,
+            token: &token,
+            x: &x,
+            inv: 1.0,
+            clamp: 1.0,
+        };
+        let admitted = store.admit(&job);
+        assert_eq!(admitted.held, [true, true]);
+        assert_eq!(admitted.slots, [0, 1]);
+        assert!(
+            admitted.fresh.is_empty(),
+            "preloaded bytes are not uploaded again"
+        );
+    }
+
+    // covers S27-R027
+    #[test]
+    fn a_zero_slot_store_preloads_nothing() {
+        let mut store = ExpertStore::new(0);
+        assert_eq!(store.preload((1, 0), 1), None);
+        assert!(store.is_empty());
     }
 
     fn ranked() -> Profile {
