@@ -9,6 +9,7 @@ use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 
 use crate::device::{DeviceKind, DeviceRequest, Refusal, Skipped};
+use crate::offload_profile::{PreparedProfile, ProfileFile, ProfileOptions, SaveProfile, prepare};
 use crate::vram_governor::{Policy, StoreGuard};
 
 /// Puts a loaded model's matrices on the device: the offload to register and the one-line report.
@@ -36,18 +37,147 @@ fn takes(path: &std::path::Path) -> bool {
 /// [`for_auto`] has those of `auto`, [`crate::device::choose`] the rest.
 ///
 /// # Errors
-/// An option the offload path does not have, or a build without that device.
+/// An option the offload path does not have, a bad profile, or a build without that device.
 pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> {
-    if !matches!(req.kind, DeviceKind::Hip | DeviceKind::Vulkan) || !takes(req.path) {
+    if !matches!(req.kind, DeviceKind::Hip | DeviceKind::Vulkan) {
+        // Preserve the old no-probe path for CPU/GPU/auto unless a profile key needs a named refusal.
+        if req.kind != DeviceKind::Auto && profile_requested(req) && takes(req.path) {
+            return Err(Refusal::Option(
+                "device.expert_profile, device.expert_profile_save and device.expert_profile_save_every need --device hip or --device vulkan for nemochonk"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    }
+    if !takes(req.path) {
         return Ok(None);
     }
     backend(req).map(Some)
 }
 
+/// Whether any of the three profile keys was supplied.
+fn profile_requested(req: &DeviceRequest<'_>) -> bool {
+    req.expert_profile.is_some()
+        || req.expert_profile_save.is_some()
+        || req.expert_profile_save_every.is_some()
+}
+
+/// Reads and validates the profile options before a backend is constructed.
+fn profile_options(req: &DeviceRequest<'_>, experts: u64) -> Result<ProfileOptions, Refusal> {
+    if !profile_requested(req) {
+        return Ok(ProfileOptions::default());
+    }
+    if req.expert_profile_save_every.is_some() && req.expert_profile_save.is_none() {
+        return Err(Refusal::Option(
+            "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the profile file that key names"
+                .into(),
+        ));
+    }
+    let every = match req.expert_profile_save_every {
+        None => None,
+        Some(minutes) => Some(
+            std::time::Duration::try_from_secs_f64(minutes * 60.0).map_err(|_| {
+                Refusal::Option(format!(
+                    "device.expert_profile_save_every must be a finite, non-negative number of minutes, got {minutes}"
+                ))
+            })?,
+        ),
+    };
+    if experts == 0 {
+        let key = if req.expert_profile.is_some() {
+            "device.expert_profile"
+        } else {
+            "device.expert_profile_save"
+        };
+        return Err(Refusal::Option(format!(
+            "{key} for nemochonk needs device.expert_cache_mib: the profile ranks the experts of a device store"
+        )));
+    }
+    let load = req
+        .expert_profile
+        .map(|path| {
+            let bytes = std::fs::read(path).map_err(|e| {
+                Refusal::Failed(format!("device.expert_profile {}: {e}", path.display()))
+            })?;
+            strata_engine::expert_plan::Profile::from_bytes(&bytes).map_err(|e| {
+                Refusal::Option(format!("device.expert_profile {}: {e}", path.display()))
+            })?;
+            Ok(ProfileFile {
+                path: path.to_owned(),
+            })
+        })
+        .transpose()?;
+    let save = req.expert_profile_save.map(|path| SaveProfile {
+        path: path.to_owned(),
+        every,
+    });
+    Ok(ProfileOptions { load, save })
+}
+
+/// Prepares a profile with the stack kinds of the selected backend, when that backend is in the build.
+fn prepare_request<'a>(
+    set: &'a GgufSet,
+    kind: DeviceKind,
+    options: &ProfileOptions,
+) -> Result<PreparedProfile<'a>, String> {
+    match kind {
+        DeviceKind::Hip => prepare_hip(set, options),
+        DeviceKind::Vulkan => prepare_vulkan(set, options),
+        _ => prepare(set, options),
+    }
+}
+
+#[cfg(feature = "hip")]
+fn prepare_hip<'a>(
+    set: &'a GgufSet,
+    options: &ProfileOptions,
+) -> Result<PreparedProfile<'a>, String> {
+    crate::offload_profile::prepare_for_backend(set, options, &strata_hip::offload::EXPERT_KINDS)
+}
+
+#[cfg(not(feature = "hip"))]
+fn prepare_hip<'a>(
+    set: &'a GgufSet,
+    options: &ProfileOptions,
+) -> Result<PreparedProfile<'a>, String> {
+    prepare(set, options)
+}
+
+#[cfg(feature = "vulkan")]
+fn prepare_vulkan<'a>(
+    set: &'a GgufSet,
+    options: &ProfileOptions,
+) -> Result<PreparedProfile<'a>, String> {
+    crate::offload_profile::prepare_for_backend(set, options, &strata_vulkan::EXPERT_KINDS)
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn prepare_vulkan<'a>(
+    set: &'a GgufSet,
+    options: &ProfileOptions,
+) -> Result<PreparedProfile<'a>, String> {
+    prepare(set, options)
+}
+
+/// Checks the profile against the file before any device is opened or allocated.
+fn validate_profile(req: &DeviceRequest<'_>, options: &ProfileOptions) -> Result<(), Refusal> {
+    if !options.active() {
+        return Ok(());
+    }
+    let set = GgufSet::open(req.path).map_err(|e| {
+        Refusal::Failed(format!("device.expert_profile {}: {e}", req.path.display()))
+    })?;
+    set.check_complete().map_err(|e| {
+        Refusal::Failed(format!("device.expert_profile {}: {e}", req.path.display()))
+    })?;
+    prepare_request(&set, req.kind, options)
+        .map(|_| ())
+        .map_err(Refusal::Option)
+}
+
 /// The offload on the device that `req` names.
 fn backend(req: &DeviceRequest<'_>) -> Result<Offload, Refusal> {
     for (set, key) in [
-        (req.expert_profile.is_some(), "device.expert_profile"),
         (req.kv_resident.is_some(), "device.kv_resident"),
         (
             req.expert_adapt_every.is_some(),
@@ -72,11 +202,13 @@ fn backend(req: &DeviceRequest<'_>) -> Result<Offload, Refusal> {
                 .into(),
         ));
     }
+    let profile = profile_options(req, experts)?;
+    validate_profile(req, &profile)?;
     let guard = (experts > 0 && req.vram_governor != Some(false))
         .then(|| StoreGuard::new(Policy::default(), reserve, experts));
     match req.kind {
-        DeviceKind::Hip => hip(reserve, cap, experts, guard),
-        _ => vulkan(reserve, cap, experts, guard),
+        DeviceKind::Hip => hip(reserve, cap, experts, guard, profile),
+        _ => vulkan(reserve, cap, experts, guard, profile),
     }
 }
 
@@ -233,11 +365,12 @@ fn hip(
     cap: Option<u64>,
     experts: u64,
     guard: Option<StoreGuard>,
+    profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
     if !strata_hip::Hip::is_built() {
         return Err(Refusal::NotBuiltHip);
     }
-    hip_with(open_hip, reserve, cap, experts, guard)
+    hip_with(open_hip, reserve, cap, experts, guard, profile)
 }
 
 /// `offload`, on HIP, for `auto`: not tried when by the kernel's counters no card has room for the matrices beside the reserve.
@@ -273,9 +406,13 @@ fn hip_with(
     cap: Option<u64>,
     experts: u64,
     guard: Option<StoreGuard>,
+    profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
     let guarded = guard.clone();
     let factory: OffloadFactory = Arc::new(move |set| {
+        // Profile parsing, dimensions and stack geometry are checked before the open/allocation.
+        let prepared = prepare_request(set, DeviceKind::Hip, &profile)?;
+        let warming = profile.load.is_some();
         let tensors = tensors(set)?;
         let cap_bytes = cap.unwrap_or(u64::MAX);
         // before the open, which takes memory of its own (`hip_if_room`)
@@ -291,11 +428,27 @@ fn hip_with(
         let store = store_for_kinds("HIP", experts, set, &strata_hip::offload::EXPERT_KINDS);
         let (leave, free) = store_room(guarded.as_ref(), reserve, free);
         let store = store_bound("HIP", store, free, reserve, cap, off.bytes());
+        if warming && store == 0 {
+            return Err(
+                "device.expert_profile: no expert store could be allocated for the warm start"
+                    .into(),
+            );
+        }
         let off = off
             .with_expert_store(store, leave)
             .map_err(|e| e.to_string())?;
+        let off = if warming {
+            off.with_expert_profile(&prepared.uploads)
+                .map_err(|e| format!("device.expert_profile: {e}"))?
+        } else {
+            off
+        };
         let summary = summary("HIP", off.matrices(), off.bytes(), experts, store);
-        Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
+        let device = crate::offload_profile::wrap(
+            Arc::new(off) as Arc<dyn MatvecOffload>,
+            prepared.recorder,
+        );
+        Ok((device, summary))
     });
     Ok(Offload {
         device: "hip",
@@ -310,6 +463,7 @@ fn hip(
     _cap: Option<u64>,
     _experts: u64,
     _guard: Option<StoreGuard>,
+    _profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
     Err(Refusal::NotBuiltHip)
 }
@@ -320,8 +474,16 @@ fn vulkan(
     cap: Option<u64>,
     experts: u64,
     guard: Option<StoreGuard>,
+    profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
-    vulkan_with(strata_vulkan::Vulkan::new, reserve, cap, experts, guard)
+    vulkan_with(
+        strata_vulkan::Vulkan::new,
+        reserve,
+        cap,
+        experts,
+        guard,
+        profile,
+    )
 }
 
 /// [`vulkan`] on the devices `open` gives: one to ask for the free memory, one for the matrices.
@@ -332,9 +494,13 @@ fn vulkan_with(
     cap: Option<u64>,
     experts: u64,
     guard: Option<StoreGuard>,
+    profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
     let guarded = guard.clone();
     let factory: OffloadFactory = Arc::new(move |set| {
+        // Profile parsing, dimensions and stack geometry are checked before the open/allocation.
+        let prepared = prepare_request(set, DeviceKind::Vulkan, &profile)?;
+        let warming = profile.load.is_some();
         let tensors = tensors(set)?;
         let card = open().map_err(|e| e.to_string())?;
         let free = card.free_bytes_now();
@@ -357,13 +523,30 @@ fn vulkan_with(
         let mut store = store_bound("Vulkan", store, free, reserve, cap, off.bytes());
         // the matrices are what the request asked for; the store only makes it faster (S27-R019)
         if let Err(e) = off.add_expert_store(store, leave) {
+            if warming {
+                return Err(format!("device.expert_profile: {e}"));
+            }
             tracing::warn!(target: "strata::device",
                 "Vulkan: no expert store on the card ({e}); the CPU computes the routed experts");
             store = 0;
         }
+        if warming && store == 0 {
+            return Err(
+                "device.expert_profile: no expert store could be allocated for the warm start"
+                    .into(),
+            );
+        }
+        if warming {
+            off.with_expert_profile(&prepared.uploads)
+                .map_err(|e| format!("device.expert_profile: {e}"))?;
+        }
         let device = format!("Vulkan ({})", off.device_name());
         let summary = summary(&device, off.matrices(), off.bytes(), experts, store);
-        Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
+        let device = crate::offload_profile::wrap(
+            Arc::new(off) as Arc<dyn MatvecOffload>,
+            prepared.recorder,
+        );
+        Ok((device, summary))
     });
     Ok(Offload {
         device: "vulkan",
@@ -378,6 +561,7 @@ fn vulkan(
     _cap: Option<u64>,
     _experts: u64,
     _guard: Option<StoreGuard>,
+    _profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
     Err(Refusal::NotBuiltVulkan)
 }
@@ -790,6 +974,63 @@ mod tests {
         );
     }
 
+    fn check_profile_options(kind: DeviceKind) {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_path = dir.path().join("warm.strp");
+        let save_path = dir.path().join("learned.strp");
+        let mut counts = vec![0; 6 * 8];
+        counts[2 * 8 + 4] = 40;
+        counts[4 * 8 + 3] = 30;
+        counts[3 * 8 + 2] = 20;
+        counts[2 * 8 + 1] = 10;
+        let profile = strata_engine::expert_plan::Profile::from_counts(6, 8, 24, &counts);
+        std::fs::write(&profile_path, profile.to_bytes()).unwrap();
+        std::fs::write(
+            dir.path().join("warm.strp.counts"),
+            strata_engine::expert_plan::counts_to_bytes(6, 8, &counts),
+        )
+        .unwrap();
+        let (summary, log, stats) = serve(&common::tiny_nemochonk_mxfp4(5), |model| {
+            let mut req = request(kind, model, 0);
+            req.expert_cache_mib = Some(64);
+            req.expert_profile = Some(&profile_path);
+            req.expert_profile_save = Some(&save_path);
+            for_request(&req).unwrap().unwrap()
+        });
+        assert!(!summary.contains("no expert store"), "{summary}");
+        assert!(log.is_empty(), "{log:?}");
+        assert!(stats.admissions >= 4, "{stats:?}");
+        assert_eq!(stats.failed_calls, 0, "{stats:?}");
+        let learned = strata_engine::expert_plan::Profile::from_bytes(
+            &std::fs::read(&save_path).expect("the final profile save"),
+        )
+        .unwrap();
+        assert!(!learned.ranked.is_empty());
+        assert!(
+            std::fs::metadata(dir.path().join("learned.strp.counts")).is_ok_and(|m| m.len() > 16)
+        );
+    }
+
+    // covers S27-R027
+    #[cfg(feature = "hip")]
+    #[test]
+    fn hip_profile_options_preload_and_save() {
+        if warm_hip().is_none() {
+            return;
+        }
+        check_profile_options(DeviceKind::Hip);
+    }
+
+    // covers S27-R027
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_profile_options_preload_and_save() {
+        if !vulkan_store_here() {
+            return;
+        }
+        check_profile_options(DeviceKind::Vulkan);
+    }
+
     /// Whether this machine can run the Vulkan store: a device with double precision, and the shaders.
     #[cfg(feature = "vulkan")]
     fn vulkan_store_here() -> bool {
@@ -814,7 +1055,8 @@ mod tests {
             return;
         }
         let bytes = common::tiny_nemochonk_mxfp4(5);
-        let with = |experts| vulkan_with(open, 0, None, experts, None).unwrap();
+        let with =
+            |experts| vulkan_with(open, 0, None, experts, None, ProfileOptions::default()).unwrap();
         assert_store_off(serve(&bytes, |_| with(64 * MIB)), &["double precision"]);
         let (_, log, _) = serve(&bytes, |_| with(0));
         assert_eq!(log, [""; 0]);
@@ -946,8 +1188,20 @@ mod tests {
         };
         check_after_load(
             || hip.free_bytes_now().unwrap() as u64,
-            |reserve, experts| hip_with(open, reserve, None, experts, None).unwrap(),
-            |reserve, experts| super::hip(reserve, None, experts, None).unwrap(),
+            |reserve, experts| {
+                hip_with(
+                    open,
+                    reserve,
+                    None,
+                    experts,
+                    None,
+                    ProfileOptions::default(),
+                )
+                .unwrap()
+            },
+            |reserve, experts| {
+                super::hip(reserve, None, experts, None, ProfileOptions::default()).unwrap()
+            },
         );
     }
 
@@ -973,8 +1227,20 @@ mod tests {
         };
         check_after_load(
             || vk.free_bytes_now().unwrap(),
-            |reserve, experts| vulkan_with(open, reserve, None, experts, None).unwrap(),
-            |reserve, experts| super::vulkan(reserve, None, experts, None).unwrap(),
+            |reserve, experts| {
+                vulkan_with(
+                    open,
+                    reserve,
+                    None,
+                    experts,
+                    None,
+                    ProfileOptions::default(),
+                )
+                .unwrap()
+            },
+            |reserve, experts| {
+                super::vulkan(reserve, None, experts, None, ProfileOptions::default()).unwrap()
+            },
         );
     }
 }

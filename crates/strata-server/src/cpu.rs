@@ -455,6 +455,17 @@ type Serving = (
     Option<StoreGuard>,
 );
 
+/// Runs opt-in profile maintenance when a request returns, including early returns and errors.
+struct ProfileRequestEnd<'a>(&'a CpuEngine);
+
+impl Drop for ProfileRequestEnd<'_> {
+    fn drop(&mut self) {
+        if let Some(offload) = self.0.attached() {
+            offload.profile_tick();
+        }
+    }
+}
+
 /// Reference CPU engine (`qwen35moe`, `qwen4exp`, `qwen3moe` and `qwen2moe`). The tokenizer and template stay resident; the weights can be
 /// unloaded and are loaded again on demand (spec S13-R005).
 pub struct CpuEngine {
@@ -1115,6 +1126,11 @@ impl Engine for CpuEngine {
         // requests one after the other leave the sampler no gap (S27-R025)
         self.governor_tick();
         let weights = self.weights()?;
+        // Periodic profile writes happen only at this boundary, never beside a token or device call.
+        let _profile_end = ProfileRequestEnd(self);
+        if let Some(offload) = self.attached() {
+            offload.profile_tick();
+        }
         let model = &weights.model;
         let cancelled = || GenStats {
             completion_tokens: 0,

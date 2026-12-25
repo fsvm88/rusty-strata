@@ -23,7 +23,7 @@ use strata_gguf::GgmlType;
 use strata_server::cpu::CpuEngine;
 use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, Skipped, choose};
 use strata_server::engine::{Engine, GenRequest};
-use strata_server::offload_device::{AutoOffload, Offload, for_auto};
+use strata_server::offload_device::{AutoOffload, Offload, for_auto, for_request};
 use strata_server::vram_governor::{Policy, StoreGuard};
 use strata_server::{ServerConfig, router};
 
@@ -751,6 +751,79 @@ fn an_option_the_offload_does_not_have_skips_the_backends() {
             assert!(s.to_string().contains(key), "{name}: {key}: {s}");
         }
     }
+}
+
+// covers S27-R027: a bad profile is named before an explicit backend can be opened
+#[test]
+fn a_bad_profile_is_refused_before_an_explicit_backend() {
+    let file = fixture("bad-profile");
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("broken.strp");
+    std::fs::write(&profile, b"not an STRP profile").unwrap();
+    let req = DeviceRequest {
+        kind: DeviceKind::Hip,
+        expert_cache_mib: Some(64),
+        expert_profile: Some(&profile),
+        ..asks(DeviceKind::Hip, &file.0)
+    };
+    let error = for_request(&req)
+        .err()
+        .expect("the bad profile must refuse");
+    let text = error.to_string();
+    assert!(text.contains("device.expert_profile"), "{text}");
+    assert!(text.contains(profile.to_str().unwrap()), "{text}");
+    assert!(text.contains("magic"), "{text}");
+}
+
+// covers S27-R027: auto reports the same preflight failure for each backend and falls back
+#[test]
+fn a_bad_profile_skips_auto_backends_before_a_load() {
+    let file = fixture("bad-profile-auto");
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("missing.strp");
+    let req = DeviceRequest {
+        kind: DeviceKind::Auto,
+        expert_cache_mib: Some(64),
+        expert_profile: Some(&profile),
+        ..asks(DeviceKind::Auto, &file.0)
+    };
+    let auto = for_auto(&req).expect("a nemochonk file");
+    assert!(auto.backends.is_empty());
+    assert_eq!(auto.skipped.len(), 2);
+    for skipped in &auto.skipped {
+        let text = skipped.to_string();
+        assert!(text.contains("device.expert_profile"), "{text}");
+        assert!(text.contains(profile.to_str().unwrap()), "{text}");
+    }
+}
+
+// covers S27-R027: periodic save options are never silently ignored
+#[test]
+fn profile_save_interval_errors_name_the_option() {
+    let file = fixture("profile-interval");
+    let req = DeviceRequest {
+        kind: DeviceKind::Hip,
+        expert_cache_mib: Some(64),
+        expert_profile_save_every: Some(0.0),
+        ..asks(DeviceKind::Hip, &file.0)
+    };
+    let error = for_request(&req).err().expect("a path is required");
+    assert!(
+        error
+            .to_string()
+            .contains("device.expert_profile_save_every")
+    );
+    let req = DeviceRequest {
+        expert_profile_save: Some(&file.0),
+        expert_profile_save_every: Some(f64::NAN),
+        ..req
+    };
+    let error = for_request(&req).err().expect("NaN is not a duration");
+    assert!(
+        error
+            .to_string()
+            .contains("device.expert_profile_save_every")
+    );
 }
 
 // covers S27-R011, S27-R025: with a store each backend has the guard of the request, switched off with it
