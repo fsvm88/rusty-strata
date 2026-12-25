@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use strata_engine::offload::OffloadStats;
+use strata_engine::offload::{OffloadStats, StoreState};
 
 use crate::engine::{LoadInfo, Phase, Prefill, StepStats};
 use crate::request_log::{Record as RequestRecord, RequestLog};
@@ -181,6 +181,7 @@ struct Strata {
     load: Option<LoadInfo>,
     /// Read from the engine at the scrape.
     offload: Option<OffloadStats>,
+    store: Option<StoreState>,
     /// Highest cumulative load-time OOM retry count any `LoadInfo` reported; survives an unload.
     oom_loads: Option<u64>,
 }
@@ -216,6 +217,7 @@ impl Default for Strata {
             reused_now: 0,
             load: None,
             offload: None,
+            store: None,
         }
     }
 }
@@ -995,6 +997,21 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             family(out, lab, name, help, kind, &one(Some(v as f64)));
         }
     }
+    if let Some(now) = m.store {
+        family(
+            out,
+            lab,
+            "offload_expert_store",
+            "What became of the expert store (1 = its present state).",
+            "gauge",
+            &StoreState::ALL.map(|s| {
+                (
+                    format!(",state=\"{}\"", s.name()),
+                    f64::from(u8::from(s == now)),
+                )
+            }),
+        );
+    }
     let gpus = hardware["gpus"].as_array().map_or(&[][..], Vec::as_slice);
     let vram = |f: &dyn Fn(f64, f64) -> f64| -> Vec<(String, f64)> {
         gpus.iter()
@@ -1722,9 +1739,12 @@ impl Metrics {
         i.strata.load = info;
     }
 
-    /// The counters of the loaded model's offload, as `Engine::offload_stats` reports them (S27-R010).
-    pub fn set_offload(&self, stats: Option<OffloadStats>) {
-        self.lock().strata.offload = stats;
+    /// The counters of the loaded model's offload and the state of its expert store, as `Engine::offload_stats` (S27-R010)
+    /// and `Engine::store_state` (S27-R025) report them.
+    pub fn set_offload(&self, stats: Option<OffloadStats>, store: Option<StoreState>) {
+        let mut i = self.lock();
+        i.strata.offload = stats;
+        i.strata.store = store;
     }
 
     /// Time since the last request arrived or finished (since start if none).

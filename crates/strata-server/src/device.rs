@@ -204,7 +204,8 @@ pub struct DeviceRequest<'a> {
     /// `device.vram_governor` (ADR 0056, S19-R149): size the HIP expert cache from the reserve and settle it after each
     /// load, `expert_cache_mib` as the ceiling. `None` (the default) is on whenever the HIP engine places the experts one
     /// by one (`expert_profile` or `expert_adapt_every`) and off otherwise; `Some(true)` asks for it (refused without a
-    /// per-expert placement, and on the wgpu and Vulkan engines); `Some(false)` opts out.
+    /// per-expert placement, and on the wgpu and Vulkan engines); `Some(false)` opts out. For `nemochonk` it is the guard of
+    /// S27-R025 instead, on by default with `expert_cache_mib`.
     pub vram_governor: Option<bool>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,

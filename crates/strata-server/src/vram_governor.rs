@@ -2,6 +2,8 @@
 //! of free card memory kept for other programs, instead of a fixed size. Pure functions, so the policy is tested without a
 //! device; the HIP engine (`hip.rs`) measures the card and applies the decisions with the in-place resize (ADR 0021 D10).
 
+use strata_engine::offload::StoreState;
+
 /// The smallest grow worth a resize pass after a load (S19-R150): below it the settle holds.
 pub const MIN_GROW_BYTES: u64 = 64 << 20;
 
@@ -213,6 +215,331 @@ impl Governor {
     /// One of our resizes ran at `now`: samples are ignored for the freeze.
     pub fn resized(&mut self, now: f64) {
         self.frozen_until = now + self.policy.freeze_secs;
+    }
+}
+
+/// What one tick does with the expert store of a matvec offload (S27-R025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreAction {
+    /// Give its memory back.
+    Drop,
+    /// Let it take memory again.
+    Rebuild,
+    /// Nothing this tick.
+    Hold,
+}
+
+/// The room worth building a dropped store again for, when it may be larger (chosen, not measured).
+const USEFUL_STORE: u64 = 1 << 30;
+
+/// Keeps the reserve while a matvec offload serves (S27-R025). Its store is one allocation: all of it goes or none.
+#[derive(Debug, Clone)]
+pub struct StoreGuard {
+    reserve: u64,
+    /// See [`Self::store_reserve`].
+    leave: u64,
+    /// The free memory that a dropped store waits for, and for how long.
+    back: u64,
+    dwell_secs: f64,
+    /// Since when that much has been free.
+    above_since: Option<f64>,
+}
+
+impl StoreGuard {
+    /// A guard of `reserve` free bytes for a store of at most `budget` bytes, with the hysteresis and the dwell of `policy`.
+    #[must_use]
+    pub fn new(policy: Policy, reserve: u64, budget: u64) -> Self {
+        let leave = reserve.saturating_add(policy.hysteresis);
+        Self {
+            reserve,
+            leave,
+            back: leave.saturating_add(USEFUL_STORE.min(budget)),
+            dwell_secs: policy.dwell_secs,
+            above_since: None,
+        }
+    }
+
+    /// What a store has to leave free when it is allocated: more than the reserve, or the first page another program takes
+    /// would drop it again.
+    #[must_use]
+    pub fn store_reserve(&self) -> u64 {
+        self.leave
+    }
+
+    /// One sample at `now` (seconds from any origin): the card's `free` bytes (`None`: unknown) and the store's state.
+    pub fn observe(&mut self, now: f64, free: Option<u64>, state: StoreState) -> StoreAction {
+        if state == StoreState::Dropped && free.is_some_and(|f| f >= self.back) {
+            let since = *self.above_since.get_or_insert(now);
+            return if now - since < self.dwell_secs {
+                StoreAction::Hold
+            } else {
+                StoreAction::Rebuild
+            };
+        }
+        self.above_since = None;
+        if state == StoreState::On && free.is_some_and(|f| f < self.reserve) {
+            StoreAction::Drop
+        } else {
+            StoreAction::Hold
+        }
+    }
+}
+
+#[cfg(test)]
+mod store_guard_tests {
+    use strata_engine::residency::store_slots;
+
+    use super::StoreAction::{Drop, Hold, Rebuild};
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    const RESERVE: u64 = 1_024 * MIB;
+    const BUDGET: u64 = 6_000 * MIB;
+
+    fn guard(budget: u64) -> StoreGuard {
+        StoreGuard::new(Policy::default(), RESERVE, budget)
+    }
+
+    /// The first second at which a dropped store is rebuilt with `free` bytes free all the time, ticking every second.
+    fn rebuilt_at(budget: u64, free: u64) -> Option<u32> {
+        let mut g = guard(budget);
+        (0..600).find(|&t| g.observe(f64::from(t), Some(free), StoreState::Dropped) == Rebuild)
+    }
+
+    // covers S27-R025
+    #[test]
+    fn below_the_reserve_the_store_is_dropped_at_once() {
+        let mut g = guard(BUDGET);
+        assert_eq!(g.observe(0.0, Some(RESERVE), StoreState::On), Hold);
+        assert_eq!(g.observe(0.1, Some(RESERVE - 1), StoreState::On), Drop);
+        // it could not be dropped (a call ran): asked again
+        assert_eq!(g.observe(0.2, Some(0), StoreState::On), Drop);
+        // it could: nothing more to give, and what was freed may show late
+        assert_eq!(g.observe(0.3, Some(0), StoreState::Dropped), Hold);
+    }
+
+    // covers S27-R025
+    #[test]
+    fn a_dropped_store_comes_back_after_the_dwell_when_it_is_worth_it() {
+        let p = Policy::default();
+        let dwell = Some(p.dwell_secs as u32);
+        let margin = RESERVE + p.hysteresis;
+        assert_eq!(rebuilt_at(BUDGET, margin + BUDGET), dwell);
+        // room for less than was asked for, but for a useful store
+        assert_eq!(rebuilt_at(BUDGET, margin + 1_024 * MIB), dwell);
+        // for a sliver of it, for none, and below the reserve
+        for free in [margin + 64 * MIB, margin, RESERVE + 1, RESERVE - 1, 0] {
+            assert_eq!(rebuilt_at(BUDGET, free), None, "{} MiB free", free / MIB);
+        }
+        // a small store is all that was asked for
+        assert_eq!(rebuilt_at(100 * MIB, margin + 100 * MIB), dwell);
+        assert_eq!(rebuilt_at(100 * MIB, margin + 50 * MIB), None);
+    }
+
+    // covers S27-R025
+    #[test]
+    fn a_dip_starts_the_dwell_again() {
+        let mut g = guard(BUDGET);
+        let mut at = Vec::new();
+        for t in 0..100 {
+            let free = if t == 20 { RESERVE + MIB } else { 9_000 * MIB };
+            let a = g.observe(f64::from(t), Some(free), StoreState::Dropped);
+            assert_ne!(a, Drop, "t {t}: there is nothing to drop");
+            if a == Rebuild {
+                at.push(t);
+                break;
+            }
+        }
+        assert_eq!(at, [51]);
+    }
+
+    // covers S27-R025
+    #[test]
+    fn the_dwell_of_an_earlier_drop_does_not_count() {
+        let mut g = guard(BUDGET);
+        let dropped = |g: &mut StoreGuard, from: u32| {
+            (from..from + 100)
+                .find(|&t| {
+                    g.observe(f64::from(t), Some(9_000 * MIB), StoreState::Dropped) == Rebuild
+                })
+                .map(|t| t - from)
+        };
+        assert_eq!(dropped(&mut g, 0), Some(30));
+        // an hour later the same happens: the room has to last anew
+        for t in 31..3_600 {
+            assert_eq!(
+                g.observe(f64::from(t), Some(3_000 * MIB), StoreState::On),
+                Hold
+            );
+        }
+        assert_eq!(g.observe(3_600.0, Some(0), StoreState::On), Drop);
+        assert_eq!(dropped(&mut g, 3_601), Some(30));
+    }
+
+    // covers S27-R025: without the driver's figure, without a store and after a failed allocation there is nothing to do
+    #[test]
+    fn it_holds_when_there_is_nothing_to_go_by_or_to_act_on() {
+        let mut g = guard(BUDGET);
+        for t in 0..200 {
+            for state in [
+                StoreState::Off,
+                StoreState::On,
+                StoreState::Dropped,
+                StoreState::Failed,
+            ] {
+                assert_eq!(g.observe(f64::from(t), None, state), Hold, "{state:?}");
+            }
+        }
+        for state in [StoreState::Off, StoreState::Failed] {
+            for t in 200..400 {
+                let free = if t < 300 { 0 } else { 9_000 * MIB };
+                assert_eq!(
+                    g.observe(f64::from(t), Some(free), state),
+                    Hold,
+                    "{state:?}"
+                );
+            }
+        }
+        // and the same guard still acts
+        assert_eq!(g.observe(400.0, Some(0), StoreState::On), Drop);
+    }
+
+    // covers S27-R025
+    #[test]
+    fn the_ends_of_the_range_do_not_wrap() {
+        let mut g = StoreGuard::new(Policy::default(), u64::MAX, u64::MAX);
+        assert_eq!(g.store_reserve(), u64::MAX);
+        assert_eq!(g.observe(0.0, Some(u64::MAX - 1), StoreState::On), Drop);
+        for t in 1..100 {
+            let a = g.observe(f64::from(t), Some(u64::MAX - 1), StoreState::Dropped);
+            assert_eq!(a, Hold);
+        }
+        // no reserve at all: never short, and a store of any size has room on an empty card
+        let mut g = StoreGuard::new(Policy::default(), 0, u64::MAX);
+        assert_eq!(g.observe(0.0, Some(0), StoreState::On), Hold);
+        let back = (1..100)
+            .any(|t| g.observe(f64::from(t), Some(u64::MAX), StoreState::Dropped) == Rebuild);
+        assert!(back);
+    }
+
+    /// The card over an evening, a tick every two seconds and a request after each: what happened to the store.
+    struct Evening {
+        guard: StoreGuard,
+        total: u64,
+        store: u64,
+        state: StoreState,
+        drops: u32,
+        rebuilds: u32,
+        /// The longest run of ticks after which less than the reserve was free.
+        short: u32,
+    }
+
+    impl Evening {
+        fn new(total: u64) -> Self {
+            Self {
+                guard: guard(BUDGET),
+                total,
+                store: 0,
+                state: StoreState::On,
+                drops: 0,
+                rebuilds: 0,
+                short: 0,
+            }
+        }
+
+        fn free(&self, others: u64) -> u64 {
+            self.total.saturating_sub(others + self.store)
+        }
+
+        /// Ticks `ticks`, with what the other programs hold then.
+        fn run(&mut self, ticks: std::ops::Range<u32>, others: impl Fn(u32) -> u64) {
+            let mut short = 0;
+            for t in ticks {
+                let others = others(t);
+                match self
+                    .guard
+                    .observe(f64::from(t) * 2.0, Some(self.free(others)), self.state)
+                {
+                    Drop => {
+                        assert_eq!(self.state, StoreState::On, "tick {t}");
+                        self.drops += 1;
+                        self.store = 0;
+                        self.state = StoreState::Dropped;
+                    }
+                    Rebuild => {
+                        assert_eq!(self.state, StoreState::Dropped, "tick {t}");
+                        self.rebuilds += 1;
+                        self.state = StoreState::On;
+                    }
+                    Hold => {}
+                }
+                // the first expert call of a request allocates
+                if self.state == StoreState::On && self.store == 0 {
+                    let expert = 3 * MIB;
+                    self.store = expert
+                        * store_slots(
+                            BUDGET,
+                            Some(self.free(others)),
+                            self.guard.store_reserve(),
+                            13 * MIB,
+                            expert,
+                            u64::MAX,
+                        );
+                    assert!(self.store > 0, "tick {t}: no room for a store");
+                }
+                let below = self.state == StoreState::On && self.free(others) < RESERVE;
+                short = if below { short + 1 } else { 0 };
+                self.short = self.short.max(short);
+            }
+        }
+    }
+
+    /// What a desktop that does nothing in particular adds to its share: up to 96 MiB.
+    fn jitter(t: u32) -> u64 {
+        u64::from(t.wrapping_mul(2_654_435_761) >> 16) % 97 * MIB
+    }
+
+    // covers S27-R025: a store sized by the free memory leaves just what it was told to, so its own size must not drop it
+    #[test]
+    fn a_store_that_fills_the_card_is_not_dropped_by_a_quiet_desktop() {
+        // 5 GiB for the store beside the reserve: less than the budget
+        let mut e = Evening::new(8_192 * MIB);
+        // an hour, over which the desktop also grows by 130 MiB (seen on the real card, S27-R019)
+        e.run(0..1_800, |t| {
+            2_000 * MIB + jitter(t) + u64::from(t) * 130 * MIB / 1_800
+        });
+        assert_eq!((e.drops, e.rebuilds), (0, 0));
+        // and it was not made small to get there
+        assert!(e.store >= 4_096 * MIB, "{} MiB", e.store / MIB);
+        // now a program takes half of the store's room and stays
+        e.run(1_800..3_600, |t| 4_600 * MIB + jitter(t));
+        assert_eq!((e.drops, e.rebuilds), (1, 1), "a flap");
+        assert!(e.store >= 1_024 * MIB, "{} MiB", e.store / MIB);
+        assert!(e.short <= 1, "{} ticks below the reserve", e.short);
+    }
+
+    // covers S27-R025
+    #[test]
+    fn a_program_that_takes_the_card_drops_the_store_once_until_it_ends() {
+        let mut e = Evening::new(16_304 * MIB);
+        e.run(0..100, |t| 6_000 * MIB + jitter(t));
+        assert_eq!((e.drops, e.store / MIB), (0, 5_985));
+        e.run(100..1_900, |t| 14_500 * MIB + jitter(t));
+        assert_eq!((e.drops, e.rebuilds, e.store), (1, 0, 0));
+        e.run(1_900..2_000, |t| 6_000 * MIB + jitter(t));
+        assert_eq!((e.drops, e.rebuilds, e.store / MIB), (1, 1, 5_985));
+        assert!(e.short <= 1, "{} ticks below the reserve", e.short);
+    }
+
+    // covers S27-R025: a game that loads and frees by turns
+    #[test]
+    fn a_swing_shorter_than_the_dwell_does_not_bring_the_store_back() {
+        let mut e = Evening::new(16_304 * MIB);
+        e.run(0..300, |t| {
+            let game = u64::from(t % 10 >= 5) * 8_500;
+            (6_000 + game) * MIB + jitter(t)
+        });
+        assert_eq!((e.drops, e.rebuilds, e.store), (1, 0, 0));
     }
 }
 

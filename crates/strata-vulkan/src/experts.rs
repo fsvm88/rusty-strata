@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use rayon::prelude::*;
-use strata_engine::offload::{BATCH_MAX, Counters, ExpertRuns, Experts};
+use strata_engine::offload::{BATCH_MAX, Counters, ExpertRuns, Experts, NoStore, StoreState};
 use strata_engine::quant::quantize_q8_0;
 use strata_engine::residency::{ExpertStore, StoreSize};
 use strata_gguf::{GgmlType, f16_to_f32};
@@ -45,8 +45,6 @@ pub(crate) struct Store {
     act: Pipeline,
     budget: u64,
     reserve: u64,
-    /// The device could not take the slots; do not ask again.
-    failed: bool,
     vk: Vulkan,
 }
 
@@ -138,13 +136,26 @@ impl Store {
             act,
             budget,
             reserve,
-            failed: false,
             vk,
         })
     }
 
     pub(crate) fn size(&self) -> Option<StoreSize> {
         self.slots.as_ref().map(|s| s.size)
+    }
+
+    /// Gives the slots back to the card, residents and all, once nothing submitted uses them (S27-R025).
+    pub(crate) fn release(&mut self) {
+        let Some(mut s) = self.slots.take() else {
+            return;
+        };
+        self.vk.settle();
+        for copy in &mut s.copies {
+            let _ = retire(&self.vk, copy);
+        }
+        for rec in s.recorded.drain().map(|(_, rec)| rec).chain(s.once.take()) {
+            self.vk.free_recorder(rec);
+        }
     }
 
     /// Counts a failed call and leaves the store fit for the next one: nothing it submitted is still running, and nothing is
@@ -178,7 +189,7 @@ impl Store {
                         .saturating_mul(BLOCK)
                         .checked_mul(s.n)
         };
-        if self.failed
+        if counters.store() != StoreState::On
             || !(whole(up) && whole(down))
             || (down.cols, down.rows) != (ffe, lat)
             || !lat.is_multiple_of(32)
@@ -205,9 +216,7 @@ impl Store {
                     self.slots = Some(s);
                 }
                 Err(e) => {
-                    self.failed = true;
-                    tracing::warn!(target: "strata::device",
-                        "no expert store on the card ({e}); the CPU computes the routed experts");
+                    counters.no_store(&e);
                     return None;
                 }
             }
@@ -262,7 +271,7 @@ impl Store {
         Some((admitted.held, out.ok()))
     }
 
-    fn allocate(&self, shape: Shape) -> Result<Slots, VkError> {
+    fn allocate(&self, shape: Shape) -> Result<Slots, NoStore> {
         let Shape { lat, ffe, .. } = shape;
         // `up` and `down` have the same number of blocks
         let per = (lat / 32 * ffe * PACKED) as u64;
@@ -286,8 +295,7 @@ impl Store {
             scratch,
             2 * per,
             BUFFER_MAX.checked_div(per).unwrap_or(0),
-        )
-        .map_err(VkError)?;
+        )?;
         let n = size.slots;
         let up = vk.buffer(n * per)?;
         #[cfg(test)]

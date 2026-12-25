@@ -32,7 +32,8 @@ pub(crate) async fn metrics_endpoint(
             .as_ref()
             .map_or(Value::Null, hardware::Sampler::latest);
         s.metrics.set_load_info(s.engine.load_info());
-        s.metrics.set_offload(s.engine.offload_stats());
+        s.metrics
+            .set_offload(s.engine.offload_stats(), s.engine.store_state());
         return Ok((
             [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
             s.metrics.prometheus_with(&hardware),

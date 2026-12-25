@@ -9,6 +9,7 @@ use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 
 use crate::device::{DeviceKind, DeviceRequest, Refusal};
+use crate::vram_governor::{Policy, StoreGuard};
 
 /// Puts a loaded model's matrices on the device: the offload to register and the one-line report.
 pub type OffloadFactory =
@@ -20,6 +21,8 @@ pub struct Offload {
     pub device: &'static str,
     /// Run at every load of the model.
     pub factory: OffloadFactory,
+    /// Keeps the card's reserve between requests (S27-R025); `None` without a store and with `device.vram_governor = false`.
+    pub guard: Option<StoreGuard>,
 }
 
 /// Would `--device kind` serve the file at `path` as the CPU engine with a matvec offload? An unreadable file is left to the
@@ -43,7 +46,6 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
     }
     for (set, key) in [
         (req.expert_profile.is_some(), "device.expert_profile"),
-        (req.vram_governor == Some(true), "device.vram_governor"),
         (req.kv_resident.is_some(), "device.kv_resident"),
         (
             req.expert_adapt_every.is_some(),
@@ -62,14 +64,29 @@ pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> 
         .expert_cache_mib
         .map_or(0, |m| m.saturating_mul(1 << 20));
     let reserve = req.vram_reserve_mib.saturating_mul(1 << 20);
+    if req.vram_governor == Some(true) && experts == 0 {
+        return Err(Refusal::Option(
+            "device.vram_governor for nemochonk without device.expert_cache_mib (it gives the expert store's memory back, S27-R025)"
+                .into(),
+        ));
+    }
+    let guard = (experts > 0 && req.vram_governor != Some(false))
+        .then(|| StoreGuard::new(Policy::default(), reserve, experts));
     let offload = match req.kind {
-        DeviceKind::Hip => hip(reserve, cap, experts)?,
-        _ => vulkan(reserve, cap, experts)?,
+        DeviceKind::Hip => hip(reserve, cap, experts, guard)?,
+        _ => vulkan(reserve, cap, experts, guard)?,
     };
     Ok(Some(offload))
 }
 
-/// The bound of the expert store at the load: `experts` bytes at most, what is `free` now (`None`: unknown) beside the reserve,
+/// What the store is allocated by: the memory it leaves free, and the free memory that bounds it already at the load. With a
+/// guard that is none: the load may come at a time of pressure, and the store outlives it.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+fn store_room(guard: Option<&StoreGuard>, reserve: u64, free: Option<u64>) -> (u64, Option<u64>) {
+    guard.map_or((reserve, free), |g| (g.store_reserve(), None))
+}
+
+/// The bound of the expert store at the load: `experts` bytes at most, what is `free` now (`None`: no bound) beside the reserve,
 /// and what the budget `cap` leaves after the matrices. The store looks at the free memory again when it allocates.
 #[cfg(any(feature = "hip", feature = "vulkan"))]
 fn store_bound(
@@ -84,11 +101,19 @@ fn store_bound(
     let left = cap.map_or(u64::MAX, |c| c.saturating_sub(matrices));
     let store = experts.min(room).min(left);
     if store == 0 && experts > 0 {
-        let mib = |v: Option<u64>| v.map_or("unknown".into(), |v| format!("{} MiB", v >> 20));
+        // without a figure the free memory was no bound
+        let free = free.map_or(String::new(), |f| {
+            format!(
+                "{} MiB free with the matrices on the card, reserve {} MiB, ",
+                f >> 20,
+                reserve >> 20
+            )
+        });
+        let cap = cap.map_or("unset".into(), |c| format!("{} MiB", c >> 20));
         tracing::warn!(target: "strata::device",
-            "{device}: no room for device.expert_cache_mib = {}: {} free with the matrices on the card, reserve {} MiB, \
-             budget {} (matrices {} MiB); the CPU computes the routed experts",
-            experts >> 20, mib(free), reserve >> 20, cap.map_or("unset".into(), |c| mib(Some(c))), matrices >> 20);
+            "{device}: no room for device.expert_cache_mib = {}: {free}budget {cap} (matrices {} MiB); the CPU computes the \
+             routed experts",
+            experts >> 20, matrices >> 20);
     }
     store
 }
@@ -138,8 +163,13 @@ fn store_for_kinds(device: &str, experts: u64, set: &GgufSet, takes: &[GgmlType]
 }
 
 #[cfg(feature = "hip")]
-fn hip(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal> {
-    hip_with(open_hip, reserve, cap, experts)
+fn hip(
+    reserve: u64,
+    cap: Option<u64>,
+    experts: u64,
+    guard: Option<StoreGuard>,
+) -> Result<Offload, Refusal> {
+    hip_with(open_hip, reserve, cap, experts, guard)
 }
 
 /// The HIP device and the free memory of the card.
@@ -157,7 +187,9 @@ fn hip_with(
     reserve: u64,
     cap: Option<u64>,
     experts: u64,
+    guard: Option<StoreGuard>,
 ) -> Result<Offload, Refusal> {
+    let guarded = guard.clone();
     let factory: OffloadFactory = Arc::new(move |set| {
         let tensors = tensors(set)?;
         let (hip, free) = open().map_err(|e| format!("HIP: {e}"))?;
@@ -171,9 +203,10 @@ fn hip_with(
         let free = Some(free as u64);
         warn_below_reserve("HIP", free, reserve);
         let store = store_for_kinds("HIP", experts, set, &strata_hip::offload::EXPERT_KINDS);
+        let (leave, free) = store_room(guarded.as_ref(), reserve, free);
         let store = store_bound("HIP", store, free, reserve, cap, off.bytes());
         let off = off
-            .with_expert_store(store, reserve)
+            .with_expert_store(store, leave)
             .map_err(|e| format!("HIP: {e}"))?;
         let summary = summary("HIP", off.matrices(), off.bytes(), experts, store);
         Ok((Arc::new(off) as Arc<dyn MatvecOffload>, summary))
@@ -181,17 +214,28 @@ fn hip_with(
     Ok(Offload {
         device: "hip",
         factory,
+        guard,
     })
 }
 
 #[cfg(not(feature = "hip"))]
-fn hip(_reserve: u64, _cap: Option<u64>, _experts: u64) -> Result<Offload, Refusal> {
+fn hip(
+    _reserve: u64,
+    _cap: Option<u64>,
+    _experts: u64,
+    _guard: Option<StoreGuard>,
+) -> Result<Offload, Refusal> {
     Err(Refusal::NotBuiltHip)
 }
 
 #[cfg(feature = "vulkan")]
-fn vulkan(reserve: u64, cap: Option<u64>, experts: u64) -> Result<Offload, Refusal> {
-    vulkan_with(strata_vulkan::Vulkan::new, reserve, cap, experts)
+fn vulkan(
+    reserve: u64,
+    cap: Option<u64>,
+    experts: u64,
+    guard: Option<StoreGuard>,
+) -> Result<Offload, Refusal> {
+    vulkan_with(strata_vulkan::Vulkan::new, reserve, cap, experts, guard)
 }
 
 /// [`vulkan`] on the devices `open` gives: one to ask for the free memory, one for the matrices.
@@ -201,7 +245,9 @@ fn vulkan_with(
     reserve: u64,
     cap: Option<u64>,
     experts: u64,
+    guard: Option<StoreGuard>,
 ) -> Result<Offload, Refusal> {
+    let guarded = guard.clone();
     let factory: OffloadFactory = Arc::new(move |set| {
         let tensors = tensors(set)?;
         let card = open().map_err(|e| format!("Vulkan: {e}"))?;
@@ -221,9 +267,10 @@ fn vulkan_with(
         let free = card.free_bytes_now();
         warn_below_reserve("Vulkan", free, reserve);
         let store = store_for_kinds("Vulkan", experts, set, &strata_vulkan::EXPERT_KINDS);
+        let (leave, free) = store_room(guarded.as_ref(), reserve, free);
         let mut store = store_bound("Vulkan", store, free, reserve, cap, off.bytes());
         // the matrices are what the request asked for; the store only makes it faster (S27-R019)
-        if let Err(e) = off.add_expert_store(store, reserve) {
+        if let Err(e) = off.add_expert_store(store, leave) {
             tracing::warn!(target: "strata::device",
                 "Vulkan: no expert store on the card ({e}); the CPU computes the routed experts");
             store = 0;
@@ -235,11 +282,17 @@ fn vulkan_with(
     Ok(Offload {
         device: "vulkan",
         factory,
+        guard,
     })
 }
 
 #[cfg(not(feature = "vulkan"))]
-fn vulkan(_reserve: u64, _cap: Option<u64>, _experts: u64) -> Result<Offload, Refusal> {
+fn vulkan(
+    _reserve: u64,
+    _cap: Option<u64>,
+    _experts: u64,
+    _guard: Option<StoreGuard>,
+) -> Result<Offload, Refusal> {
     Err(Refusal::NotBuiltVulkan)
 }
 
@@ -313,7 +366,8 @@ mod tests {
             expert_profile_save_every: None,
             expert_profile: None,
             expert_segment_mib: None,
-            vram_governor: None,
+            // the store as it is without the guard of S27-R025, whose tests are in `tests/offload_guard.rs`
+            vram_governor: Some(false),
             mtp_tuning: Default::default(),
             before_load: &[],
             lazy: false,
@@ -658,7 +712,7 @@ mod tests {
             return;
         }
         let bytes = common::tiny_nemochonk_mxfp4(5);
-        let with = |experts| vulkan_with(open, 0, None, experts).unwrap();
+        let with = |experts| vulkan_with(open, 0, None, experts, None).unwrap();
         assert_store_off(serve(&bytes, |_| with(64 * MIB)), &["double precision"]);
         let (_, log, _) = serve(&bytes, |_| with(0));
         assert_eq!(log, [""; 0]);
@@ -776,8 +830,8 @@ mod tests {
         };
         check_after_load(
             || hip.free_bytes_now().unwrap() as u64,
-            |reserve, experts| hip_with(open, reserve, None, experts).unwrap(),
-            |reserve, experts| super::hip(reserve, None, experts).unwrap(),
+            |reserve, experts| hip_with(open, reserve, None, experts, None).unwrap(),
+            |reserve, experts| super::hip(reserve, None, experts, None).unwrap(),
         );
     }
 
@@ -803,8 +857,8 @@ mod tests {
         };
         check_after_load(
             || vk.free_bytes_now().unwrap(),
-            |reserve, experts| vulkan_with(open, reserve, None, experts).unwrap(),
-            |reserve, experts| super::vulkan(reserve, None, experts).unwrap(),
+            |reserve, experts| vulkan_with(open, reserve, None, experts, None).unwrap(),
+            |reserve, experts| super::vulkan(reserve, None, experts, None).unwrap(),
         );
     }
 }

@@ -18,8 +18,8 @@ use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::model::{ModelError, SeqState};
 use strata_engine::offload::{
-    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, Registration,
-    Stack, Stored, register,
+    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, NoStore, OffloadStats,
+    Registration, Stack, StoreState, Stored, register,
 };
 use strata_engine::residency::{Admitted, ExpertStore, StoreSize};
 use strata_gguf::{GgmlType, GgufSet};
@@ -94,8 +94,6 @@ struct Store {
     budget: u64,
     reserve: u64,
     slots: Option<Slots>,
-    /// The device could not take the slots; do not ask again.
-    failed: bool,
 }
 
 /// The slot store, sized for the first stack shape seen (every layer of the model has the same one).
@@ -120,7 +118,7 @@ struct Slots {
 
 impl Slots {
     /// At most `budget` bytes, leaving `reserve` of what is free now.
-    fn new(hip: &Hip, job: &Experts<'_>, budget: u64, reserve: u64) -> Result<Self, HipError> {
+    fn new(hip: &Hip, job: &Experts<'_>, budget: u64, reserve: u64) -> Result<Self, NoStore> {
         let (up, down) = (job.up, job.down);
         let per_up = up.data.len() / up.n.max(1);
         let per_down = down.data.len() / down.n.max(1);
@@ -134,8 +132,7 @@ impl Slots {
             (ids + x + q8d + q8s + h + y) as u64,
             (per_up + per_down) as u64,
             1 << 20,
-        )
-        .map_err(HipError::Unsupported)?;
+        )?;
         let n = size.slots as usize;
         let up_slots = hip.alloc(n * per_up)?;
         #[cfg(test)]
@@ -537,13 +534,13 @@ impl HipOffload {
                 budget,
                 reserve,
                 slots: None,
-                failed: false,
             }));
+            self.counters.set_store(StoreState::On);
         }
         Ok(self)
     }
 
-    /// What the expert store took of the device; `None` before the first token and when there is no store.
+    /// What the expert store took of the device; `None` while it holds no memory.
     #[must_use]
     pub fn expert_store_size(&self) -> Option<StoreSize> {
         let store = self
@@ -725,7 +722,6 @@ impl HipOffload {
             budget,
             reserve,
             slots,
-            failed,
         } = store;
         // a quantised product reads its activation in blocks of 32 values
         let fits = |s: &Stack<'_>| {
@@ -735,7 +731,7 @@ impl HipOffload {
         };
         let kind = |t: GgmlType| EXPERT_KINDS.contains(&t);
         let (up, down) = (&job.up, &job.down);
-        if *failed
+        if self.counters.store() != StoreState::On
             || !(fits(up) && fits(down) && kind(up.ty) && kind(down.ty))
             || up.rows != down.cols
             || job.ids.len() > EXPERTS_MAX
@@ -753,9 +749,7 @@ impl HipOffload {
                     *slots = Some(s);
                 }
                 Err(e) => {
-                    *failed = true;
-                    tracing::warn!(target: "strata::device",
-                        "no expert store on the card ({e}); the CPU computes the routed experts");
+                    self.counters.no_store(&e);
                     return None;
                 }
             }
@@ -828,6 +822,39 @@ impl HipOffload {
 impl MatvecOffload for HipOffload {
     fn stats(&self) -> OffloadStats {
         self.counters.stats()
+    }
+
+    fn store_state(&self) -> StoreState {
+        self.counters.store()
+    }
+
+    fn card_free(&self) -> Option<u64> {
+        self.hip.free_bytes_now().ok().map(|free| free as u64)
+    }
+
+    fn drop_store(&self) -> bool {
+        let Some(Ok(mut store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+            return false;
+        };
+        let dropped = self
+            .counters
+            .turn_store(StoreState::On, StoreState::Dropped);
+        if dropped {
+            // the uploads are only queued: nothing may still write to the slots when they are freed
+            let _ = self.hip.sync();
+            store.slots = None;
+            self.counters.resident(0);
+        }
+        dropped
+    }
+
+    fn rebuild_store(&self) -> bool {
+        // the lock keeps the state still
+        let Some(Ok(_store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+            return false;
+        };
+        self.counters
+            .turn_store(StoreState::Dropped, StoreState::On)
     }
 
     fn experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 
 use strata_engine::arch::{Arch, ArchError};
 use strata_engine::attention::KvFormat;
@@ -23,7 +23,7 @@ use strata_engine::mtp::{
 };
 use strata_engine::nemochonk::NemoChonk;
 use strata_engine::nemotron_h::NemotronH;
-use strata_engine::offload::{MatvecOffload, OffloadStats};
+use strata_engine::offload::{MatvecOffload, OffloadStats, StoreState};
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -40,6 +40,7 @@ use strata_tok::{SpecialTokens, TokError, Tokenizer};
 
 use crate::offload_device::Offload;
 use crate::prompt_cache::Schedule;
+use crate::vram_governor::{StoreAction, StoreGuard};
 
 use crate::engine::{
     Engine, EngineError, Finish, GenRequest, GenStats, LoadInfo, Phase, SlotFail, SlotInfo,
@@ -437,7 +438,7 @@ impl Loaded {
     fn attach(&mut self, offload: &Offload) -> Result<(Weak<dyn MatvecOffload>, String), String> {
         // SAFETY: as in `open`: `set` is heap-allocated and owned by `self`, and the registration (which keeps the offload) is the
         // first field, so it drops before `set`. A `/metrics` scrape may hold the offload a moment longer (`offload_stats`): it
-        // reads counters only, and the offloads keep addresses of the mapping to compare, never references to read.
+        // reads counters and the store's state only, and the offloads keep addresses of the mapping to compare, never references to read.
         let set: &'static GgufSet = unsafe { &*std::ptr::from_ref::<GgufSet>(&*self.set) };
         let (device, summary) = (offload.factory)(set)?;
         let attached = Arc::downgrade(&device);
@@ -503,8 +504,11 @@ pub struct CpuEngine {
     load_info: Mutex<Option<LoadInfo>>,
     /// The device that computes the dense matrices, run at every load (S27-R009); `None` for a plain CPU engine.
     offload: Option<Offload>,
-    /// The offload of the loaded weights, for its counters only: the registration in [`Loaded`] is what keeps it.
+    /// The offload of the loaded weights: the registration in [`Loaded`] is what keeps it. Changed under the `model` lock.
     attached: Mutex<Option<Weak<dyn MatvecOffload>>>,
+    /// Keeps the card's reserve between requests (S27-R025), and the origin of its time.
+    guard: Mutex<Option<StoreGuard>>,
+    guard_clock: std::time::Instant,
 }
 
 impl CpuEngine {
@@ -571,6 +575,8 @@ impl CpuEngine {
             load_info: Mutex::new(None),
             offload: None,
             attached: Mutex::new(None),
+            guard: Mutex::new(None),
+            guard_clock: std::time::Instant::now(),
         })
     }
 
@@ -590,7 +596,8 @@ impl CpuEngine {
 
     /// Serves with the dense matrices on a device (spec S27-R009); the device is opened at each load of the weights.
     #[must_use]
-    pub fn with_offload(mut self, offload: Offload) -> Self {
+    pub fn with_offload(mut self, mut offload: Offload) -> Self {
+        self.guard = Mutex::new(offload.guard.take());
         self.offload = Some(offload);
         self
     }
@@ -799,6 +806,21 @@ impl CpuEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The offload of the loaded weights. Never waits for a load or a generation.
+    fn attached(&self) -> Option<Arc<dyn MatvecOffload>> {
+        self.attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .upgrade()
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, Option<StoreGuard>> {
+        self.guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn weights(&self) -> Result<Arc<Loaded>, EngineError> {
         let mut slot = self.slot();
         if let Some(m) = slot.as_ref() {
@@ -881,11 +903,49 @@ impl Engine for CpuEngine {
             .clone()
     }
     fn offload_stats(&self) -> Option<OffloadStats> {
-        let attached = self
-            .attached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(attached.as_ref()?.upgrade()?.stats())
+        Some(self.attached()?.stats())
+    }
+    fn store_state(&self) -> Option<StoreState> {
+        Some(self.attached()?.store_state())
+    }
+    fn governs_vram(&self) -> bool {
+        self.guard().is_some()
+    }
+    /// S27-R025: gives the expert store's memory back when the card is short of its reserve, or lets the store take memory
+    /// again.
+    fn governor_tick(&self) {
+        let mut guard = self.guard();
+        let Some(guard) = guard.as_mut() else {
+            return;
+        };
+        // held to the end, so that no request starts meanwhile
+        let slot = match self.model.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        // a request holds its own `Arc` of the weights
+        if slot.as_ref().is_none_or(|w| Arc::strong_count(w) > 1) {
+            return;
+        }
+        let Some(offload) = self.attached() else {
+            return;
+        };
+        let free = offload.card_free();
+        let now = self.guard_clock.elapsed().as_secs_f64();
+        let mib = free.unwrap_or_default() >> 20;
+        match guard.observe(now, free, offload.store_state()) {
+            StoreAction::Drop if offload.drop_store() => {
+                tracing::warn!(target: "strata::device",
+                    "only {mib} MiB free on the card, less than device.vram_reserve_mib: the expert store is off and holds no \
+                     memory; the CPU computes the routed experts until there is room again");
+            }
+            StoreAction::Rebuild if offload.rebuild_store() => {
+                tracing::info!(target: "strata::device",
+                    "{mib} MiB free on the card: the next request may allocate the expert store again");
+            }
+            _ => {}
+        }
     }
     fn load(&self) -> Result<(), EngineError> {
         self.weights().map(|_| ())
@@ -964,7 +1024,9 @@ impl Engine for CpuEngine {
     }
     fn unload(&self) -> bool {
         // a running generation keeps its own Arc, so the memory goes when that one ends
-        let freed = self.slot().take().is_some();
+        // held to the end: a load beside this one must not lose its `attached`
+        let mut slot = self.slot();
+        let freed = slot.take().is_some();
         *self
             .load_info
             .lock()
@@ -988,6 +1050,8 @@ impl Engine for CpuEngine {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<GenStats, EngineError> {
         let fail = |e: ModelError| EngineError::Failed(e.to_string());
+        // requests one after the other leave the sampler no gap (S27-R025)
+        self.governor_tick();
         let weights = self.weights()?;
         let model = &weights.model;
         let cancelled = || GenStats {

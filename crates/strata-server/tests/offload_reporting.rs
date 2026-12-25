@@ -80,6 +80,7 @@ fn engine(
                 *seen.lock().unwrap() = Arc::downgrade(&mock);
                 Ok((mock as Arc<dyn MatvecOffload>, "a mock".into()))
             }),
+            guard: None,
         });
     (Arc::new(e), latest)
 }
@@ -125,7 +126,7 @@ fn assert_old_keys(h: &Value, loaded: bool) {
     ] {
         assert_eq!(h[k], v, "{k}: {h}");
     }
-    // anyone may read it: nothing beside the two new keys
+    // anyone may read it: nothing beside the three new keys (the store's is tested in `offload_guard.rs`)
     for k in h.as_object().unwrap().keys() {
         let known = [
             "status",
@@ -137,6 +138,7 @@ fn assert_old_keys(h: &Value, loaded: bool) {
             "service",
             "device",
             "offload",
+            "expert_store",
         ];
         assert!(known.contains(&k.as_str()), "{k}: {h}");
     }
@@ -249,6 +251,7 @@ async fn a_device_that_cannot_load_refuses_the_request() {
         .with_offload(Offload {
             device: "hip",
             factory: Arc::new(|_: &'static GgufSet| Err("HIP: no room on the card".into())),
+            guard: None,
         });
     let e = Arc::new(e);
     let a = router(e.clone(), ServerConfig::default());

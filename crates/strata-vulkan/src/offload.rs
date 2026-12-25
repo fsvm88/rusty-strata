@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use strata_engine::offload::{
-    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, Stored,
+    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreState, Stored,
 };
 use strata_engine::prof::{self, Phase};
 use strata_engine::quant::quantize_q8_0;
@@ -267,10 +267,11 @@ impl VkOffload {
             ));
         }
         self.experts = Some(Mutex::new(Store::new(budget, reserve)?));
+        self.counters.set_store(StoreState::On);
         Ok(())
     }
 
-    /// What the expert store took of the device; `None` before the first token and when there is no store.
+    /// What the expert store took of the device; `None` while it holds no memory.
     #[must_use]
     pub fn expert_store_size(&self) -> Option<StoreSize> {
         self.experts
@@ -585,6 +586,38 @@ impl Device {
 impl MatvecOffload for VkOffload {
     fn stats(&self) -> OffloadStats {
         self.counters.stats()
+    }
+
+    fn store_state(&self) -> StoreState {
+        self.counters.store()
+    }
+
+    fn card_free(&self) -> Option<u64> {
+        let device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
+        device.vk.free_bytes_now()
+    }
+
+    fn drop_store(&self) -> bool {
+        let Some(Ok(mut store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+            return false;
+        };
+        let dropped = self
+            .counters
+            .turn_store(StoreState::On, StoreState::Dropped);
+        if dropped {
+            store.release();
+            self.counters.resident(0);
+        }
+        dropped
+    }
+
+    fn rebuild_store(&self) -> bool {
+        // the lock keeps the state still
+        let Some(Ok(_store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+            return false;
+        };
+        self.counters
+            .turn_store(StoreState::Dropped, StoreState::On)
     }
 
     fn experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {

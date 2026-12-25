@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use strata_engine::attention::KvFormat;
 use strata_engine::linear::Matrix;
 use strata_engine::nemochonk::{NemoChonk, RELU_CLAMP, relu_sq_clamped};
-use strata_engine::offload::{ExpertRuns, Experts, MatvecOffload, OffloadStats, Stack, register};
+use strata_engine::offload::{
+    ExpertRuns, Experts, MatvecOffload, OffloadStats, Stack, StoreState, register,
+};
 use strata_gguf::{GgmlType, GgufSet};
 
 /// Where a device call fails.
@@ -680,6 +682,7 @@ pub fn a_failed_allocation_turns_the_store_off(
 ) {
     let _one = lock();
     let s = make(ALL);
+    assert_eq!(s.off.store_state(), StoreState::On, "before the first call");
     let bytes = device_bytes();
     warnings();
     disarm();
@@ -695,6 +698,153 @@ pub fn a_failed_allocation_turns_the_store_off(
         assert_eq!((s.per_expert)(), None, "a size of a store that is off");
         assert_eq!(device_bytes(), bytes, "memory kept");
         assert_eq!(warnings().len(), usize::from(n == 1), "call {n}");
+        // failed for good: the guard of the reserve (S27-R025) has nothing to drop or to build again
+        assert_eq!(s.off.store_state(), StoreState::Failed, "call {n}");
+        assert!(!s.off.drop_store() && !s.off.rebuild_store(), "call {n}");
+        assert_eq!(s.off.store_state(), StoreState::Failed, "call {n}");
     }
     assert_eq!(disarm(), 1, "asked for the memory again");
+}
+
+/// S27-R025, the store alone: dropped straight after admissions, its memory (`device_bytes`) and command buffers go back at
+/// once and calls do not take them again; built again, no slot answers for what it held before. `settled` tells whether the
+/// device was waited for before the first buffer was freed, since it was last asked.
+pub fn a_dropped_store_gives_all_back_and_comes_back_empty(
+    make: &dyn Fn(u64) -> Subject,
+    device_bytes: &dyn Fn() -> u64,
+    settled: &dyn Fn() -> bool,
+) {
+    let _one = lock();
+    let large = Large::new();
+    let want: Vec<Vec<u32>> = (0..Large::N).map(|e| on_the_cpu(&large, e)).collect();
+    // no store at all: nothing to drop, nothing to build
+    let none = make(0);
+    assert_eq!(none.off.store_state(), StoreState::Off);
+    assert!(!none.off.drop_store() && !none.off.rebuild_store());
+    assert_eq!(none.off.store_state(), StoreState::Off);
+    drop(none);
+
+    let s = make(4 * ALL);
+    assert_eq!(s.off.store_state(), StoreState::On, "before the first call");
+    assert!(!s.off.rebuild_store(), "it is not dropped");
+    let (bytes, recorded) = (device_bytes(), recorders());
+    // each round admits in another order, so an expert's slot of one round is another's in the next
+    let orders: [Vec<usize>; 4] = [
+        (0..40).collect(),
+        (0..Large::N).rev().collect(),
+        (0..Large::N).map(|i| (i * 5 + 3) % Large::N).collect(),
+        (0..40).collect(),
+    ];
+    let mut before = OffloadStats::default();
+    for (round, ids) in orders.iter().enumerate() {
+        let at = format!("round {round}");
+        // the first launch of a round is all newcomers; the second is a decode token's, whose command buffer Vulkan keeps
+        for ids in [&ids[..], &ids[..3]] {
+            let mut beside = || {
+                assert_eq!(s.off.store_state(), StoreState::On, "{at}: beside a call");
+                assert!(!s.off.drop_store(), "{at}: dropped beside a call");
+            };
+            let got = large.run(&*s.off, ids, &mut beside);
+            let got = got.unwrap_or_else(|| panic!("{at}: not run"));
+            for (&e, g) in ids.iter().zip(&got) {
+                let g = g.as_ref().unwrap_or_else(|| panic!("{at}: {e} not held"));
+                assert!(*g == want[e], "{at}: other values for expert {e}");
+            }
+        }
+        let st = s.off.stats();
+        let new = ids.len() as u64;
+        assert_eq!(st.experts_resident, new, "{at}: {st:?}");
+        // every one was copied again: none was taken for resident
+        assert_eq!(st.admissions, before.admissions + new, "{at}: {st:?}");
+        assert!(device_bytes() > bytes, "{at}");
+
+        settled();
+        assert!(s.off.drop_store(), "{at}: not dropped");
+        assert!(settled(), "{at}: freed before the device was waited for");
+        assert_eq!(device_bytes(), bytes, "{at}: device memory kept");
+        assert_eq!(recorders(), recorded, "{at}: command buffers kept");
+        assert_eq!((s.per_expert)(), None, "{at}: the size of a dropped store");
+        for calls in 1..=2 {
+            assert_eq!(s.off.store_state(), StoreState::Dropped, "{at}");
+            let st = s.off.stats();
+            assert_eq!(st.experts_resident, 0, "{at}: {st:?}");
+            // the CPU computes them all, and no call takes the memory back
+            assert!(large.run(&*s.off, ids, &mut || {}).is_none(), "{at}");
+            let misses = s.off.stats().expert_misses - st.expert_misses;
+            assert_eq!(misses, new, "{at}: call {calls} while dropped");
+            assert_eq!(device_bytes(), bytes, "{at}: call {calls} took memory");
+        }
+        assert!(!s.off.drop_store(), "{at}: dropped twice");
+        assert!(s.off.rebuild_store(), "{at}: not built again");
+        assert_eq!(s.off.store_state(), StoreState::On, "{at}");
+        before = s.off.stats();
+        assert_eq!(before.experts_resident, 0, "{at}: {before:?}");
+    }
+    assert_eq!(before.failed_calls, 0);
+}
+
+/// S27-R025, the whole model: a sequence whose store is dropped between two tokens, right after admissions, and built again
+/// later has the CPU engine's logits throughout, and the store does its share before and after.
+pub fn a_dropped_store_leaves_the_logits(
+    set: &GgufSet,
+    make: &dyn Fn(u64) -> Subject,
+    budgets: &[u64],
+) {
+    let _one = lock();
+    let m = NemoChonk::load(set).unwrap();
+    // one token at a time but for a chunk in the middle, `between` before each step
+    let run = |between: &mut dyn FnMut(usize)| -> Vec<Vec<u32>> {
+        let mut st = m.new_state_with(KvFormat::F32);
+        let steps: Vec<&[u32]> = TOKENS[..4]
+            .chunks(1)
+            .chain([&TOKENS[4..9]])
+            .chain(TOKENS[9..].chunks(1))
+            .collect();
+        let step = |(i, tokens): (usize, &[u32])| {
+            between(i);
+            bits(&m.forward_batch_all(&mut st, tokens).unwrap())
+        };
+        steps.into_iter().enumerate().map(step).collect()
+    };
+    let want = run(&mut |_| {});
+    for &budget in budgets {
+        // step 4 is the chunk: before it, over it, right at it and after it
+        for (down, up) in [(1, 3), (1, 1), (3, 5), (5, 6), (4, 4)] {
+            let at = format!("budget {budget}: dropped before step {down}, rebuilt before {up}");
+            let s = make(budget);
+            let reg = register(s.off.clone());
+            let mut hits = 0;
+            let got = run(&mut |step| {
+                if step == down {
+                    let st = s.off.stats();
+                    assert!(st.experts_resident > 0, "{at}: {st:?}");
+                    assert!(s.off.drop_store(), "{at}: not dropped");
+                    hits = st.expert_hits;
+                }
+                if step == up {
+                    assert_eq!(s.off.stats().expert_hits, hits, "{at}: while dropped");
+                    assert!(s.off.rebuild_store(), "{at}: not built again");
+                }
+            });
+            drop(reg);
+            assert!(got == want, "{at}: other logits");
+            let st = s.off.stats();
+            assert!(st.expert_hits > hits, "{at}: {st:?}");
+            assert_eq!(st.failed_calls, 0, "{at}");
+        }
+    }
+}
+
+/// S27-R025: a card without room beside the reserve (`full`) is not a failure, since the room may come back. A budget that no
+/// free memory can help (`tiny`: less than one expert) is one, or it would be asked for again for ever.
+pub fn a_store_without_room_can_come_back(set: &GgufSet, full: &Subject, tiny: &Subject) {
+    let _one = lock();
+    for (s, state) in [(full, StoreState::Dropped), (tiny, StoreState::Failed)] {
+        assert_eq!(s.off.store_state(), StoreState::On, "before the first call");
+        let (got, _) = call(&*s.off, set, &[0, 1, 2], 1);
+        assert!(got.is_none());
+        assert_eq!(s.off.store_state(), state);
+        assert_eq!(s.off.rebuild_store(), state == StoreState::Dropped);
+        assert_eq!(s.off.stats().failed_calls, 0);
+    }
 }

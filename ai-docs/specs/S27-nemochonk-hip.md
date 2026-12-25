@@ -80,7 +80,8 @@ Bonsai-only scope, on the same request.
     are then dropped (misses, not a second failed call). A dense failure that shows after that check is caught only at the next expert
     call. Whether ROCm reports a failed copy this way is not known; this is the safe reading. Vulkan's store has its own device and
     waits for its uploads, so a dense failure leaves it alone.
-  - A store that cannot be allocated is one warning and no failed call; it stays off until the model is loaded again.
+  - A store that cannot be allocated is one warning and no failed call; it stays off until the model is loaded again. One that only finds
+    no room beside the reserve can come back with the guard of S27-R025.
   - `MatvecOffload::stats` reads relaxed counters and never waits for a running call. `/metrics` has them as
     `strata:offload_*` (S23-R017), read at the scrape, from zero again after a reload.
 - **S27-R011 `auto`** keeps the CPU engine for `nemochonk`. The measurements now favour the card on both backends (freshbench report of
@@ -102,10 +103,18 @@ Bonsai-only scope, on the same request.
   bit-identical during and after them. `strata-engine/tests/nemochonk_offload_faults.rs` does the same to the engine with a mock.
   Checked by reading only: that Vulkan waits for the queue after a failed read-back. Never seen: a real failure (a lost device, an
   allocation that fails for lack of memory), on either backend or on the real file.
+- R025: the decision in `strata-server/src/vram_governor.rs` (`store_guard_tests`, with a clock and a card made up); ticks, requests,
+  `/health` and `/metrics` in `strata-server/tests/offload_guard.rs` with a mock offload, and there with a real card too: another
+  process takes its memory, the kernel's counters show the store's 256 MiB come back, the text stays the CPU's. The backends'
+  `offload_fault_tests.rs` drop and rebuild the store; the order (wait, then free) is tested on HIP, on Vulkan by reading only. The `_under_pressure_` tests look at the whole card's memory, so nothing
+  else may use it beside them (one lock in the test file, and the filter in `.config/nextest.toml` for the other binaries). The real
+  file was served through a drop and a return once on each backend (ADR 0058). Untested: a driver without a free-memory figure, other
+  than by the decision's own test.
 - **A green run is not proof that a device ran.** These print `SKIP` and pass without a device, its compiler or the real file, and there
   is no switch that makes them fail instead (`STRATA_TEST_HIP=0` and `STRATA_TEST_GPU=0` only force other tests to skip): `strata-hip`
   `nemochonk_offload_hip`, `nemochonk_expert_cache`, `vram_accounting_hip`, `relu_sq_exact` and `offload_fault_tests`; `strata-vulkan`
-  `nemochonk_offload`, `nemochonk_expert_cache_vk`, `vram_accounting` and `offload_fault_tests`; the device tests in `strata-server/src/offload_device.rs`; `strata-engine`
+  `nemochonk_offload`, `nemochonk_expert_cache_vk`, `vram_accounting` and `offload_fault_tests`; the device tests in `strata-server/src/offload_device.rs`
+  and those of `strata-server/tests/offload_guard.rs`; `strata-engine`
   `nemochonk_real_oracle`; `strata-tok` `nemochonk_real`. Look for `SKIP` with `-- --nocapture`.
 
 On Vulkan the projections that share an activation go to the device in one submission (`matvec_group`); HIP launches them one at a time.
@@ -140,14 +149,15 @@ On Vulkan the projections that share an activation go to the device in one submi
   float, so a C library change needs that run again). Last exhaustive run: 2026-12-24 at `13eb156d`, all 2^32 inputs, none differ,
   25 s (glibc 2.44, HIP runtime 10.2). Vulkan does it its own way (S27-R020).
 
-- **S27-R018 Expert cache (HIP).** With `device.expert_cache_mib` set (off when unset: nothing yet shrinks it for other programs),
+- **S27-R018 Expert cache (HIP).** With `device.expert_cache_mib` set (off when unset),
   the HIP device keeps routed experts in a slot store of at most that many MiB, its device scratch buffers included, never more than
-  the free memory less `device.vram_reserve_mib`. The free memory is read at the load (the bound in the load log) and again at the
+  the free memory less `device.vram_reserve_mib`. This paragraph is the store with `device.vram_governor = false`; S27-R025 says what
+  its guard, on by default, changes. The free memory is read at the load (the bound in the load log) and again at the
   first token, just before the slots are allocated; the log then says once how many experts and MiB were allocated and how much was
   free. If not one expert fits, at either point, or the allocation fails (what it had allocated is freed), one warning gives the
   reason and the CPU computes the experts, with the same bits, until the model is loaded again. The size is fixed after that: what
-  another program takes later, or between the query and the allocation, can still eat into the reserve, and nothing shrinks the
-  store (no governor, ADR 0058). The sizing is `strata_engine::residency::store_slots`, shared with Vulkan; in the server's tests
+  another program takes later, or between the query and the allocation, can still eat into the reserve, and without the guard nothing
+  gives the store back. The sizing is `strata_engine::residency::store_slots`, shared with Vulkan; in the server's tests
   another process takes memory between the load and the first token, on the synthetic model.
   What the matrices take is counted before the load, against the free memory less the reserve and against `device.vram_budget_mib`:
   each matrix as the driver allocates it (above 1 MiB in whole steps of 2 MiB; measured on the RX 9070 XT, not documented by ROCm)
@@ -241,6 +251,36 @@ On Vulkan the projections that share an activation go to the device in one submi
   log line gives `threads`, and for this model `side_threads` (0 is none); `strata bench` and `strata tune` print the workers only.
   Logits do not depend on either (synthetic models, 1 to 32 workers against the default, `strata-engine/tests/expert_threads.rs`;
   `strata-server/tests/load_log_threads.rs`). The speed at other counts than the defaults was not measured with this rule.
+- **S27-R025 The reserve while serving (HIP and Vulkan).** When another program takes the card's memory after the store was
+  allocated, the server gives the store back between two requests, computes the routed experts on the CPU with the same bits, and lets
+  the store come back when the memory is free again.
+  - *Switch.* `device.vram_governor` unset or `true`: on whenever `device.expert_cache_mib` asks for a store. `true` without that is
+    refused, since there would be nothing to give back; the message names both keys. `false`: no guard, and the store is sized and kept
+    as before this requirement.
+  - *When.* A tick every 2 s while no request runs or waits (the sampler thread of S19-R158, so also on an idle server), and one at the
+    start of each request, because requests one after the other leave the sampler no gap. A tick does nothing while a request holds the
+    model, while the model loads and while none is loaded; a request that arrives during a tick waits for it. Nothing is added per token.
+  - *Dropping.* Less than `device.vram_reserve_mib` free: at once. The store is one allocation, so all of it goes. The device is waited
+    for (uploads in flight included), every residency is forgotten, then the memory is freed. The matrices stay on the card.
+  - *Coming back.* When the reserve, 512 MiB (ADR 0056's hysteresis) and a useful store have been free for 30 s (its dwell). Useful is
+    1 GiB, or `device.expert_cache_mib` when that is less: chosen, not measured. The store is then only allowed to take memory: it
+    does so at the next expert call, as after a load, sized by what is free then, and starts empty. Until then "on" holds no memory.
+    The 30 s are those between ticks that saw the room: a dip during a long request, when nothing looks, does not start them again.
+  - *Sizing.* With the guard a store leaves the reserve and those 512 MiB free. Otherwise one that fills the card up to the reserve
+    would be dropped by the first few MiB the desktop takes. So where the free memory is the limit, and not the option, the store is
+    512 MiB smaller than with `false`. The load does not limit it by the memory free then (that would outlast the pressure), so the
+    load line shows the option less what `device.vram_budget_mib` cuts off; the line of the allocation has the real size.
+  - *No room* beside the reserve when the store is to be allocated is the state "dropped". With the guard it can come back; with
+    `vram_governor = false` nothing brings it back, and "dropped" stays until the model is loaded again. An allocation that
+    fails, or an option too small for one expert, is "failed": off until the model is loaded again (S27-R010).
+  - *Visible.* `/health` has `expert_store`: `off` (none asked for, or none possible for this file or device), `on`, `dropped` or
+    `failed`; null while unloaded and without an offload. `/metrics` has `strata:offload_expert_store{state="..."}`, one series for each
+    of the four, 1 for the present one. The log has one warning for a drop and one line when the store may come back.
+  - *Limits.* Nothing happens inside a request: a 25,000-token reply can keep the card's memory for over ten minutes while a game wants
+    it. A store that came back small does not grow until it is dropped again or the model is reloaded. Without a free-memory figure (Vulkan without `VK_EXT_memory_budget`) the
+    guard never acts. RADV keeps the memory of the store's command buffers (1.8 MiB at most). `POST /v1/vram` does not work for this model.
+  - The decision is `vram_governor::StoreGuard`, pure. It has the hysteresis and the dwell of ADR 0056 G3 and that sampler's thread, but
+    not its `Governor`: that one resizes in steps, and its dwell also runs while there is too little room for a useful store.
 
 ## Later steps (no requirements yet)
 

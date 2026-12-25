@@ -8,7 +8,7 @@ device = { max-threads = 8 }
 filter = 'package(strata-gpu) | package(strata-hip) | package(strata-vulkan) | binary(hip_expert_tier) | binary(hip_backed) | binary(device_select) | binary(gpu_expert_counts) | binary(gpu_backed) | binary(gpu_expert_tier)'
 test-group = 'device'
 
-# These compare the card's free memory before and after (S27-R018, S27-R019): nothing else may run beside them.
+# These compare the card's free memory before and after (S27-R018, S27-R019, S27-R025): nothing else may run beside them.
 [[profile.default.overrides]]
-filter = '(package(strata-server) & test(/^offload_device::tests::(the_reserve_reaches_|a_(hip|vulkan)_load_that_ends_below_)/)) | ((package(strata-hip) | package(strata-vulkan)) & (test(=memory_taken_after_the_load_shrinks_the_store) | test(=the_free_memory_follows_what_another_process_holds)))'
+filter = '(package(strata-server) & test(/^offload_device::tests::(the_reserve_reaches_|a_(hip|vulkan)_load_that_ends_below_)/)) | (package(strata-server) & binary(offload_guard) & test(/_under_pressure_/)) | ((package(strata-hip) | package(strata-vulkan)) & (test(=memory_taken_after_the_load_shrinks_the_store) | test(=the_free_memory_follows_what_another_process_holds)))'
 threads-required = 'num-test-threads'

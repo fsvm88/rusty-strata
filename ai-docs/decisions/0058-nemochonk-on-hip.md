@@ -416,6 +416,37 @@ Why HIP gains so little was not measured. The store shares its stream with the m
 launch for 15-17% of the time of the first prompt (3% on Vulkan, which has a queue of its own): what the host saves may only lengthen
 that wait. A stream of the store's own was not tried.
 
+**The reserve while serving (S27-R025, 2026-12-25).** The store took its memory for as long as the model was loaded, so a game started
+later found the card full. Now a guard drops the store between two requests while less than `device.vram_reserve_mib` is free, and lets
+it come back after 30 s with room. The whole store goes, because it is one allocation; giving it back in parts, or during a reply, was
+not tried. The `Governor` of ADR 0056 was tried as the policy and does not fit: its dwell also runs while there is too little room, so
+a game that loads and frees by turns brought the store back on every swing (15 drops instead of 1 in the test).
+
+Real file, store 6,000 MiB, reserve 2,048 MiB, one run a backend; the card's memory in use as the kernel counts it:
+
+| | Vulkan | HIP |
+|---|---|---|
+| With the store, before / after another process took 2,913 / 1,877 MiB | 11,891 / 14,848 MiB | 12,927 / 14,804 MiB |
+| After the drop (at the next 2 s tick) | 8,852 MiB | 8,809 MiB |
+| From the drop to the state "on" (the other process had left meanwhile) | 32 s | 32 s |
+| After the next reply | 12,680 MiB, 1,596 experts | 12,930 MiB, 1,878 experts |
+
+The reply was the same with the store, without it and with it again, and no device call failed. The guard costs nothing measurable:
+saved binaries before / after, reserve 1,024 MiB, equal room for the store and equal reply hashes in every pair, tok/s, every run (CPU
+96-98% idle and the desktop on the card at 14-20% before each arm):
+
+| | HIP | Vulkan |
+|---|---|---|
+| Decode at short context, order before, after, after, before | 30.5, 24.4, 28.1, 30.7, 30.8, 31.2 / 30.0, 30.7, 30.9, 30.3, 30.2, 30.5 | 31.4, 31.5, 32.0, 32.1, 30.4, 30.8 / 31.0, 31.8, 31.9, 30.5, 31.1, 32.3 |
+| Prompt of 2,624 tokens (HIP: a second pair in reversed order) | 76.5, 83.7 / 81.8, 82.7 | 94.2 / 98.8 |
+| Decode after it | 21.5, 25.7 / 24.4, 25.1 | 23.6 / 24.8 |
+| Prompt of 7,024 tokens, one run | 82.0 / 84.0 | 90.6 / 92.0 |
+| Decode after it | 23.1 / 24.5 | 21.8 / 23.3 |
+
+In the single long-prompt runs the new binary came second and was ahead every time; in the one pair run the other way round it was
+not, so the lead is the order or noise. The other long-prompt pairs were not reversed. Not measured: a real game, the
+speed while the store is dropped, and the guard over a long session.
+
 **CPU misses: repeated quantisation and the nested region (2026-12-24, synthetic only).** Random `MXFP4` weights of the real expert
 shape (768 -> 4,096 -> 768, a 128-expert stack read from DRAM), 12 workers, three runs, median µs, with a game on about four or five
 cores and the GPU. For that reason there is no A/B on the real file, neither tok/s nor the phase profile; none of the variants is built.

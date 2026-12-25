@@ -8,7 +8,7 @@
 //! `matmul` (the batched prefill) is not offloaded: it reads each weight once for many rows on the CPU. With nothing registered
 //! the cost is one relaxed atomic load per product.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use strata_gguf::GgmlType;
@@ -92,8 +92,8 @@ pub struct OffloadStats {
     pub experts_resident: u64,
     /// Expert items (expert and token) the device computed.
     pub expert_hits: u64,
-    /// Expert items the CPU computed although the offload was given a store: not resident, a failed call, or a store that could
-    /// not be allocated.
+    /// Expert items the CPU computed although the offload was given a store: not resident, a failed call, or a store that was
+    /// dropped or could not be allocated.
     pub expert_misses: u64,
     /// Experts copied to the device.
     pub admissions: u64,
@@ -111,9 +111,38 @@ pub struct Counters {
     expert_misses: AtomicU64,
     admissions: AtomicU64,
     admission_bytes: AtomicU64,
+    /// A [`StoreState`], written under the store's lock and read without it.
+    store: AtomicU8,
 }
 
 impl Counters {
+    /// The expert store's state.
+    #[must_use]
+    pub fn store(&self) -> StoreState {
+        let at = usize::from(self.store.load(Ordering::Relaxed));
+        StoreState::ALL.get(at).copied().unwrap_or_default()
+    }
+
+    /// The expert store is in `state` now.
+    pub fn set_store(&self, state: StoreState) {
+        self.store.store(state as u8, Ordering::Relaxed);
+    }
+
+    /// The expert store goes from `from` to `to`; `false`, and nothing changed, when it was in another state.
+    #[must_use]
+    pub fn turn_store(&self, from: StoreState, to: StoreState) -> bool {
+        self.store
+            .compare_exchange(from as u8, to as u8, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// The expert store was not allocated.
+    pub fn no_store(&self, e: &NoStore) {
+        self.set_store(e.state);
+        tracing::warn!(target: "strata::device",
+            "no expert store on the card ({}); the CPU computes the routed experts", e.why);
+    }
+
     /// The device computed `n` dense products.
     pub fn products(&self, n: u64) {
         self.products.fetch_add(n, Ordering::Relaxed);
@@ -168,8 +197,80 @@ impl Counters {
     }
 }
 
+/// What became of an offload's expert store (S27-R025).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoreState {
+    /// There is none: it was not asked for, or cannot be made for this file or device.
+    #[default]
+    Off,
+    /// It holds experts, or will from the next expert call on.
+    On,
+    /// It gave its memory back, or never took any, because the card's reserve was short.
+    Dropped,
+    /// Its allocation failed: it stays off until the model is loaded again.
+    Failed,
+}
+
+impl StoreState {
+    /// Every state, in declaration order.
+    pub const ALL: [Self; 4] = [Self::Off, Self::On, Self::Dropped, Self::Failed];
+
+    /// Its name in `/health` and `/metrics`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Dropped => "dropped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Why an expert store was not allocated.
+#[derive(Debug)]
+pub struct NoStore {
+    /// What the store is then: [`StoreState::Dropped`] when more free memory would help, else [`StoreState::Failed`].
+    pub state: StoreState,
+    /// The reason.
+    pub why: String,
+}
+
+/// An error of the device.
+impl<E: std::error::Error> From<E> for NoStore {
+    fn from(e: E) -> Self {
+        Self {
+            state: StoreState::Failed,
+            why: e.to_string(),
+        }
+    }
+}
+
 /// A device holding some weight matrices.
 pub trait MatvecOffload: Send + Sync {
+    /// The expert store's state. Never waits for a running call.
+    fn store_state(&self) -> StoreState {
+        StoreState::Off
+    }
+
+    /// The card's free memory now, whoever holds the rest; `None` when the driver does not say.
+    fn card_free(&self) -> Option<u64> {
+        None
+    }
+
+    /// Between requests: waits for the uploads in flight, forgets every resident and gives the store's memory back to the card.
+    /// The CPU computes the experts until [`Self::rebuild_store`]. `false`, and nothing done, without a store or beside a
+    /// running call.
+    fn drop_store(&self) -> bool {
+        false
+    }
+
+    /// Lets a dropped store hold experts again, sized from the memory free then. `false`, and nothing done, when it is not
+    /// dropped or beside a running call.
+    fn rebuild_store(&self) -> bool {
+        false
+    }
+
     /// The counters, for `/metrics`: never waits for a running product.
     fn stats(&self) -> OffloadStats {
         OffloadStats::default()

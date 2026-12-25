@@ -343,6 +343,8 @@ pub struct DeviceCfg {
     /// (the card's free memory minus the reserve and the non-expert bytes) and settled to the reserve after each load,
     /// with `expert_cache_mib` as a ceiling when set. Unset (the default) is on whenever `expert_profile`
     /// or `expert_adapt_every` gives a per-expert placement, off otherwise; `true` requires one; `false` opts out.
+    /// For `nemochonk` (HIP and Vulkan, S27-R025): between requests, give the expert store's memory back while less than
+    /// `vram_reserve_mib` is free. On by default with `expert_cache_mib`, which `true` requires; `false` opts out.
     pub vram_governor: Option<bool>,
     /// Bytes of hot experts the **last device layer** keeps on the card, in MiB (ADR 0018 slice 4, S08-R011). Unset
     /// holds every expert of every device layer (the default); set, that layer keeps the planner's prefix and the rest are

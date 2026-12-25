@@ -2719,6 +2719,12 @@ pub fn tiny_nemochonk_mxfp4(seed: u64) -> Vec<u8> {
     tiny_nemochonk_experts(seed, &|_| GgmlType::Mxfp4)
 }
 
+/// [`tiny_nemochonk_mxfp4`] with the metadata `extra`, as [`tiny_nemochonk_with`] takes it.
+#[must_use]
+pub fn tiny_nemochonk_mxfp4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
+    tiny_nemochonk_bytes(seed, extra, true, Some(&|_| GgmlType::Mxfp4))
+}
+
 /// [`tiny_nemochonk_mxfp4`] with the kind `kind_of` gives for each expert stack's name: `F32`, `F16`, `Q8_0` or `MXFP4`.
 #[must_use]
 pub fn tiny_nemochonk_experts(seed: u64, kind_of: &dyn Fn(&str) -> GgmlType) -> Vec<u8> {

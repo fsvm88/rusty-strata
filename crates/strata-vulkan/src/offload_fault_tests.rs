@@ -12,17 +12,25 @@ use strata_testkit::tiny_nemochonk_mxfp4;
 use crate::{VkOffload, Vulkan, device_bytes, shader};
 
 fn offload(set: &GgufSet, budget: u64) -> Arc<VkOffload> {
+    offload_beside(set, budget, 0)
+}
+
+/// [`offload`] whose store leaves `reserve` bytes of the card free.
+fn offload_beside(set: &GgufSet, budget: u64, reserve: u64) -> Arc<VkOffload> {
     let dense: Vec<_> = nemochonk::dense_tensors(set)
         .into_iter()
         .map(|d| (d.name, d.rows, d.cols))
         .collect();
     let mut off = VkOffload::load(set, &dense, 1 << 30).unwrap();
-    off.add_expert_store(budget, 0).unwrap();
+    off.add_expert_store(budget, reserve).unwrap();
     Arc::new(off)
 }
 
 fn subject(set: &GgufSet, budget: u64) -> Subject {
-    let off = offload(set, budget);
+    subject_of(offload(set, budget))
+}
+
+fn subject_of(off: Arc<VkOffload>) -> Subject {
     Subject {
         off: off.clone(),
         per_expert: Box::new(move || off.expert_store_size().map(|s| s.per_expert)),
@@ -137,6 +145,46 @@ fn many_newcomers_keep_the_bits() {
         let copy = [0, 1, 7, 8, 9].map(|skip| (Fault::ExpertCopy, skip));
         let fail = [&upload[..], &copy[..]].concat();
         faults::many_admissions_keep_the_bits(&|b| subject(set, b), &fail, &|| true);
+    });
+}
+
+// covers S27-R025
+#[test]
+fn a_dropped_store_gives_all_back_and_comes_back_empty() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        // whether the queue was waited for cannot be seen from here
+        faults::a_dropped_store_gives_all_back_and_comes_back_empty(
+            &|b| subject(set, b),
+            &|| device_bytes().0,
+            &|| true,
+        );
+    });
+}
+
+// covers S27-R025
+#[test]
+fn a_dropped_store_leaves_the_logits() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let budgets = [ALL, five(set)];
+        faults::a_dropped_store_leaves_the_logits(set, &|b| subject(set, b), &budgets);
+    });
+}
+
+// covers S27-R025
+#[test]
+fn a_store_without_room_can_come_back() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let full = subject_of(offload_beside(set, ALL, u64::MAX));
+        faults::a_store_without_room_can_come_back(set, &full, &subject(set, 1));
     });
 }
 

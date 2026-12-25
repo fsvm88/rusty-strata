@@ -397,7 +397,8 @@ pub trait Engine: Send + Sync + 'static {
         false
     }
 
-    /// One tick of the VRAM governor (ADR 0056 G3, S19-R158), called between requests only. The default does nothing.
+    /// One tick of the VRAM governor (ADR 0056 G3, S19-R158) or of the expert store's guard (S27-R025), called between
+    /// requests only. The default does nothing.
     fn governor_tick(&self) {}
 
     /// Resizes the expert cache to leave `reserve_mib` free on the card (S08-R016, `POST /v1/vram`). The default engine
@@ -420,6 +421,10 @@ pub trait Engine: Send + Sync + 'static {
     /// The counters of the matvec offload the loaded model runs with (S27-R009, S27-R010); `None` without one. Never waits
     /// for a load or a generation.
     fn offload_stats(&self) -> Option<strata_engine::offload::OffloadStats> {
+        None
+    }
+    /// What became of that offload's expert store (S27-R025); `None` without an offload. Never waits either.
+    fn store_state(&self) -> Option<strata_engine::offload::StoreState> {
         None
     }
     /// Whether the weights are in memory.
