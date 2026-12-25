@@ -1,6 +1,6 @@
 # ADR 0058: `nemochonk` (Mistral 5 Nano) on the HIP engine: dense parts on the device, routed experts behind a governed cache
 
-Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); interim stage I1 (matvec offload, HIP and Vulkan) built; N1-N7 not started** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
+Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); interim stage I1 (matvec offload, HIP and Vulkan) built; Q4/S27-R027 warm profiles built opt-in and measured (see "Q4 warm profile and residency policy"); N1-N7 not started** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
 while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
 governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Of N1-N7 nothing is built. The figures of the
 design sections (D1-D11, "Expected result") are **estimates** derived from tensor sizes and earlier measurements; the sections from "N0 result" to
@@ -796,6 +796,65 @@ routing** because the dense part dominates, which is why N2 (no expert cache at 
 numbers: launch overheads (Qwen4's token was 2,500+ launches and 16% launch gaps at 56 ms), the 28-per-token read-back stalls, a new GDP
 kernel's real speed and PCIe contention are all outside the model. Qwen4's own history is the caution: ADR 0043's twenty items took IQ3_S from about 17.3 to about 26 tok/s (+51%) on a path that already ran
 on the device, so a first device version of this engine should be expected to land below the paper figure.
+
+## Q4 warm profile and residency policy (measured 2026-12-25)
+
+**Built, opt-in only.** S27-R027 is implemented on both matvec offloads (`25815b4d`, `a95b5e09`, `b0725553`, `4e043da9`): stable GGUF `(block, expert)` keys, STRP v1 ranking and STRC v1 counts, deterministic count/tie order, ranked preload up to the allocated store, named preflight errors before device allocation, and atomic profile/counts saves at request boundaries and on unload/drop. `device.expert_profile`, `device.expert_profile_save` and `device.expert_profile_save_every` are wired through explicit HIP/Vulkan and `auto`; a bad file is refused or skips each `auto` backend by name. Upload failure clears residency and frees the profile allocation. Guard rebuilds start empty rather than replaying the profile. Synthetic and real-device tests cover bit identity, full/empty stores, foreign dimensions and kinds, corrupt sidecars, lazy replacement of a profile file, and failure cleanup. No profile asset or default-on setting is shipped.
+
+**Held-out method.** Main HEAD `1c93eead`, release binary SHA-256 `4f5b7841aded0b9f2107bf43144901f8aae695ca005a45245d4853c1cf22b0a2`, the real UD-Q4_K_XL file and a 6,000 MiB store. One HIP training run read two training-only prompts (short and approximately 624 tokens), 256 generated tokens each, and saved STRP SHA-256 `3796dd5f94a0a32d7a8bb487adee04c454ebb283ac3a5d21a67f8dd30837f8dd` (40 x 512, 10,400 ranked) and STRC SHA-256 `508fc41176d592faa5f93c794434102d4430ecb2343ebdeb47e666caea768a0e`. Evaluation used the disjoint short/long prompts, 256 tokens, no prompt checkpoints, and three rotated pairs on each backend and shape. The adaptive arm received the same two training requests through today's empty-start policy before its target; profile and empty targets were the first request after a fresh load. Every pair used the same binary and has load samples before, during and after it. Across the 72 evaluation arms, other CPU busy peaked at 1.16%, idle-sample GPU busy was 0-11%, Civ6 was absent, minimum MemAvailable was 54,996 MiB, no target reused a prompt, and no device call failed. `strata.service` remained unloaded. Full per-pair times, prefill/decode rates, hit/miss/admission counters, hashes and load samples are in the local evidence paths listed below.
+
+Times below are seconds, with sample SD over three pairs. Saving is `(base - profile) / base`, so positive is faster. **Request-only saving clears the q4 threshold against a cold empty store in every case (every mean minus SD is above 3%), but load-inclusive saving does not (no mean minus SD above 3%).** Load is process start to readiness and is not included in the HTTP target time.
+
+| Case | Empty total | Profile total | Request saving | TTFT empty -> profile | Load empty -> profile | Load + target empty -> profile (saving) |
+|---|---:|---:|---:|---:|---:|---:|
+| HIP short | 8.988 +/- 0.086 | 7.879 +/- 0.079 | **12.34 +/- 0.74%** | 1.240 -> 0.385 | 1.002 -> 2.003 | 9.990 -> 9.882 (1.08 +/- 0.71%) |
+| HIP 624-token prompt | 14.326 +/- 0.085 | 12.827 +/- 0.176 | **10.45 +/- 1.66%** | 6.342 -> 4.881 | 1.002 -> 2.003 | 15.327 -> 14.830 (3.24 +/- 1.59%) |
+| Vulkan short | 8.940 +/- 0.110 | 8.309 +/- 0.096 | **7.05 +/- 0.51%** | 0.787 -> 0.399 | 2.337 -> 2.921 | 11.277 -> 11.231 (0.35 +/- 2.31%) |
+| Vulkan 624-token prompt | 14.195 +/- 0.175 | 13.318 +/- 0.041 | **6.17 +/- 1.15%** | 5.729 -> 4.993 | 2.003 -> 2.754 | 16.199 -> 16.072 (0.77 +/- 1.06%) |
+
+The profile therefore helps a cold first request, but its ranked upload moves about 0.75-1.00 s into load; it is not an end-to-end default win. It helps only the first request after a load because the store persists thereafter. The win is **fewer uploads, not more hits**:
+
+| Case | Profile vs adaptive target saving | Admissions / 256 tokens: empty / profile / adaptive | Hits / misses: empty -> profile |
+|---|---:|---:|---:|
+| HIP short | 0.69 +/- 1.42% | 3,744 / 228 / 1,407 | 57,296 / 20,544 -> 49,743 / 28,097 |
+| HIP 624-token prompt | 2.16 +/- 0.73% | 5,512 / 1,950 / 3,152 | 182,016 / 64,104 -> 179,032 / 67,088 |
+| Vulkan short | -0.77 +/- 2.13% | 3,446 / 221 / 1,348 | 54,815 / 23,025 -> 46,349 / 31,491 |
+| Vulkan 624-token prompt | 2.68 +/- 0.68% | 5,033 / 1,797 / 2,942 | 172,499 / 73,621 -> 169,872 / 76,248 |
+
+No profile-versus-adaptive case has mean minus SD above 3%. The adaptive target is already the third request and its two warm-ups are not hidden: load + warm-ups + target averaged 31.268 s (HIP short), 36.422 s (HIP long), 32.902 s (Vulkan short) and 38.662 s (Vulkan long). Those figures are reported to prevent a warm-baseline comparison from being read as a first-request comparison; they are not a claim that adaptive learning always costs that much on later requests. All arms produced the same reply hashes: `aff82d32f73c` (short) and `219e14068cb3` (long), with full SHA-256 values in the evidence.
+
+**Policy replay.** A detached scratch worktree (`/tmp/rusty-strata-q4-policy`) added environment-only overrides; the main tree kept period 64 and margin 2. The instrumented `xtask` replayed the 33 real decode sequences in `~/src/scratch-strata-oracle/nc-route/run1` (10,527 tokens, 2,947,560 reads), at Vulkan's measured 1,596 slots and HIP's 1,878. Entries are built hit % at 1,596 / 1,878 and admissions per decode token at the same sizes.
+
+| Period / margin | Built hits | Admissions / token |
+|---|---:|---:|
+| 64 / 0 | 57.5 / 61.4% | 10.2 / 11.1 |
+| **64 / 2 (today)** | **54.4 / 58.0%** | **6.1 / 6.6** |
+| 64 / 6 | 49.4 / 52.7% | 3.5 / 3.6 |
+| 128 / 0 | 52.6 / 56.6% | 6.2 / 6.8 |
+| 128 / 2 | 50.4 / 54.3% | 4.4 / 4.7 |
+| 128 / 6 | 47.0 / 50.7% | 3.0 / 3.1 |
+| 256 / 0 | 48.3 / 52.4% | 3.7 / 4.1 |
+| 256 / 2 | 46.9 / 50.9% | 2.9 / 3.1 |
+| 256 / 6 | 44.8 / 48.7% | 2.1 / 2.2 |
+
+The two best alternatives by built hit rate were 64/0 and 128/0. They were compared with 64/2 in three rotated cold-first-request pairs per backend and shape, all on scratch binary SHA-256 `68b1c05409f03103ca813e4e33d565ad0c366cddef49974bf9dfe81ebcb86605` (cached environment lookups, so the base arm has the same instrumentation). Saving is again positive when the candidate is faster; prefill/decode are mean tok/s, and admissions are per 256 generated tokens.
+
+| Case | Candidate | Total saving | Admissions: base -> candidate | Prefill / decode: base -> candidate |
+|---|---|---:|---:|---:|
+| HIP short | 64 / 0 | -2.46 +/- 0.60% | 3,744 -> 5,238 | 18.86 / 33.33 -> 17.47 / 32.81 |
+| HIP short | 128 / 0 | -2.82 +/- 1.86% | 3,744 -> 4,622 | 18.86 / 33.33 -> 17.46 / 32.68 |
+| HIP 624-token prompt | 64 / 0 | -7.21 +/- 1.13% | 5,512 -> 8,787 | 99.32 / 31.99 -> 88.55 / 30.97 |
+| HIP 624-token prompt | 128 / 0 | -2.63 +/- 0.67% | 5,512 -> 6,469 | 99.32 / 31.99 -> 95.13 / 31.61 |
+| Vulkan short | 64 / 0 | -1.71 +/- 1.41% | 3,446 -> 4,781 | 29.51 / 32.19 -> 27.62 / 31.81 |
+| Vulkan short | 128 / 0 | -1.08 +/- 1.30% | 3,446 -> 4,238 | 29.51 / 32.19 -> 27.84 / 32.00 |
+| Vulkan 624-token prompt | 64 / 0 | -3.32 +/- 0.78% | 5,033 -> 7,484 | 110.03 / 30.66 -> 102.75 / 30.44 |
+| Vulkan 624-token prompt | 128 / 0 | -1.28 +/- 0.47% | 5,033 -> 5,738 | 110.03 / 30.66 -> 105.54 / 30.89 |
+
+**Decision:** retain **period 64 and margin 2**. Neither alternative gained beyond noise on both backends; both were slower in every case. The warm profile remains an opt-in cold-start tool, not a default: it beats an empty first request, has no measured win over the adaptive warm baseline beyond noise, and does not clear the threshold after its load-time upload is included. Reply hashes were unchanged throughout.
+
+**Final gates (code at `aa5e415c`, with only documentation changes after them):** `scripts/ci.sh` exit 0 in 395 s, 2,366 default and 920 device-feature tests passed, spec coverage 767/789 and S27 26/27. `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` also passed: short / 2,624 / 7,024-token replies were equal on CPU, HIP and Vulkan (`651008b22b23`, `bdfbeb6fc90b`, `e92f6bccf1aa`), and slot save, restore, saved-again and rewind state were identical on both devices. The first CI attempt stopped on the test-only `err_expect` lint; the result-handling-only fix is `aa5e415c`, and the complete gate was rerun afterwards.
+
+Local raw evidence (not committed): `~/src/scratch-strata-oracle/nc-dev/profile-heldout-2434fdbe/training-result.json`, `eval-{hip,vulkan}-{short,long}-main/` (identity, pair and per-arm records), `policy-sweep/summary.json` and `policy-eval-{hip,vulkan}-{short,long}/`. The scratch source and binary are under `/tmp/`; no scratch override is in the main source.
 
 ## Alternatives considered
 

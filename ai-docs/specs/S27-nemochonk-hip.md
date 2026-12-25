@@ -349,7 +349,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   - *`scripts/ci.sh`* sets it, unless the caller has (also to nothing): `hip` when it finds `hipcc` and `/dev/kfd`, `vulkan` when it finds
     `glslc`, a Vulkan driver and a render node. It prints the value.
 
-## Q4 - warm expert profile and store policy (opt-in until measured)
+## Q4 - warm expert profile and store policy (opt-in; measured 2026-12-25)
 
 - **S27-R027 Warm profile and measured policy.** The `nemochonk` matvec-offload store may learn a stable `(block, expert)`
   routing profile, using the existing Qwen4-compatible `STRP` version-1 ranking and `STRC` version-1 live-count sidecar.
@@ -376,6 +376,8 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
     best candidates with today in at least three alternated real-file pairs on both backends for prompt/decode throughput and
     admissions. Change a constant only for a gain beyond noise on both backends; otherwise retain 64 and 2 and record the
     negative result. Every timing pair includes a same-binary base run because HIP has fast and slow states.
+
+**State (2026-12-25): implemented and measured, opt-in only.** Both backends preload validated STRP/STRC profiles and save live counts atomically; explicit and `auto` option errors are named, and corrupt/foreign inputs and upload failures have synthetic and device tests. Three held-out pairs per backend and shape beat a cold empty first request by 6.17-12.34% mean total time, but did not beat the adaptive warm baseline beyond noise and did not clear 3% after load-time upload was included. The nine-policy replay and real-file A/B were negative for the two alternatives; **period 64 and margin 2 are retained**. Reply hashes stayed `aff82d32f73c` (short) and `219e14068cb3` (long). Conditions, all tables and local evidence paths are in ADR 0058 "Q4 warm profile and residency policy"; no default profile or policy change is shipped. Final `scripts/ci.sh` passed at `aa5e415c` (395 s; 2,366 default + 920 device tests), and the real-file reply and slot round-trip gate passed on both backends.
 
 ## Later steps (no requirements yet)
 
