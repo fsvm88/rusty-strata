@@ -202,7 +202,7 @@ prompt-lookup and MTP speculation (opt-in; MTP is not faster on the real packs, 
 web app (S21); logs and Prometheus metrics (S23); `strata doctor|bench|tune|monitor|connect|models|launch|update`.
 
 **Quality**: `scripts/ci.sh` (fmt, clippy with the panic policy of ADR 0040, tests, spec coverage) is the gate; spec
-coverage is 767 of 789 requirements with tests (`cargo run -q -p xtask -- spec-coverage`, 2026-12-25; it walks `crates/` and `xtask/`). The tree of 2026-12-26 (`a833ad0a`, `nemochonk`'s third review worked through) passed `scripts/ci.sh` in 537 s (2,421 default + 950 device tests) and the real-file NemoChonk reply/slot gate on HIP and Vulkan. `ci.sh` fails instead of skipping
+coverage is 769 of 790 requirements with tests (`cargo run -q -p xtask -- spec-coverage`, 2026-12-26; it walks `crates/` and `xtask/`). The tree of 2026-12-26 (`a833ad0a`, `nemochonk`'s third review worked through) passed `scripts/ci.sh` in 537 s (2,421 default + 950 device tests) and the real-file NemoChonk reply/slot gate on HIP and Vulkan. `ci.sh` fails instead of skipping
 when a card it finds does not run the `nemochonk` device tests (S27-R026); the other device tests still skip. Eleven hardening passes,
 the NaN hardening (ADR 0042) and the C-ABI and boundary validation (ADR 0041) are recorded in
 [history.md](history.md); the instrumented suite covered about 90% of lines at the last coverage run. The cargo-fuzz
