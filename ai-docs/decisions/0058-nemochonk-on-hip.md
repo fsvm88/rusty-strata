@@ -591,7 +591,7 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 | Point | Holds? | Outcome |
 |---|---|---|
 | F1. A prompt snapshot is copied before the cache refuses it | yes, `cpu.rs` clones the state and `PrefixCache::store` then compares it with the budget; every architecture on the CPU path | **built** (`7ede182d`), with its second half, the cached logits copied on a partial hit (1 MiB here) |
-| (found while checking F1) Past the budget nothing is kept | with `f32` KV a snapshot costs 20 KiB a token, so the default 1,024 MiB holds none beyond about 50,000 tokens | measured: a second turn at 65,000 tokens starts after 203 s, with a budget of 4,096 MiB after 3.4 s. The size of the budget is the user's decision |
+| (found while checking F1) Past the budget nothing is kept | with `f32` KV a snapshot costs 20 KiB a token, so the default 1,024 MiB holds none beyond about 50,000 tokens | measured: a second turn at 65,000 tokens starts after 203 s, with a budget of 4,096 MiB after 3.4 s. The default is now 4,096 (the user's decision) |
 | F2. A block without `ffn_norm` runs without its FFN; a draft-layer count of the whole model or more is ignored; draft blocks go to the card | yes, all three; llama.cpp decides by the metadata widths and refuses more than one draft layer. The file in use is not affected | **built** (`c2dd3e1d`); the expert scale and norm keys are now required, as in llama.cpp |
 | F3. Expert geometry is not checked by the stores | mostly not: both backends compare kind, sizes, ids and batch on every call and leave a job that does not fit to the CPU, and the loader checks the stacks against the metadata. Missing is only a word at the load when blocks differ in shape | lowered from its P0 and not built: no file with blocks of different expert shapes is known |
 | F4. A long run of digits costs quadratic time | yes, `match_tekken` counts the rest of the run for every three digits; request bodies go up to 16 MiB | **built** (`31d95ec4`); 21 kinds of long runs over all 12 pre-tokenizers show no other such case |
@@ -603,22 +603,23 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 | Its remarks on the MTP runs: one rejection pattern in all rounds, fixed store | yes: the ± there is timing only | more patterns with 10 |
 | F10. Several queries in one walk over the indexer keys | yes, prompts only | built, measured, taken out: no gain at 65,024 tokens |
 | F11. Profile and counts saved apart; trace files of one second overwrite each other; the header may pass the cap; `/props` names fixed sampling values | yes, all small. Versioned generations are more than the profile needs: both files describe the same model and the counts only rank | **built** (`536ddf51`): the profile is not saved without its counts, traces never share a file, the cap counts the header, `/props` gives what a request gets |
-| F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | **not queued: the user's decision**; 6 is measured, and a larger budget does the same for one chat |
-| F13. The file's sampling values as defaults, with a switch | the same open decision as item 1 | **the user's decision.** Its proposal (off by default, on for this model's configuration) is a good form of it |
+| F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | queued at the user's word in a smaller form, 15 |
+| F13. The file's sampling values as defaults, with a switch | the same open decision as item 1 | the user decided: defaults for every model, no switch; a temperature of 0 is greedy (S13-R009) |
 | F14. A failed wait is taken for a finished one | yes: `sync` and `device_wait_idle` results are dropped before memory is freed. Never seen outside injected faults | **built** (`6a7e9d1e`) for the expert store on both backends, with injected failures; dense products only fall back to the CPU, as before |
 | Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | done in the evening's series (they stop at a failed step or another text and refuse a port that is taken). The production policy (no store size, governor on), `a833ad0a`, 7,024 tokens, one run each: HIP 7,360 MiB of experts, prompt 116.5, decode 27.0 tok/s; Vulkan 7,620 MiB, 117.3 and 25.6; the known reply on both, at most 14,769 MiB of the card in use, the desktop's 2,729 included |
 
 **Open work** (1-5 queued 2026-12-26 at the user's word, 6-13 the same day from the third review):
 
-1. *Looping replies: measured, see "Sampling and the two looping replies".* Open is the user's decision: S13-R009 names the file's
-   `general.sampling.*` as defaults, and no code reads them.
+1. *Looping replies: measured, see "Sampling and the two looping replies".* The user's decision (2026-12-26): the file's `general.sampling.*` are the
+   defaults (S13-R009), for every model.
 2. *Long context: measured up to 65,024 tokens, see "Long context".* 128k and 256k are not run (about 35 and 90 minutes a prompt by
    extrapolation).
 3. *The injected-work experiment on HIP: done, see "Device state: the experiment".* At 7,024 tokens the port sits on the 15% threshold.
-   Recommendation: no port now. A port needs the user's yes.
-4. *MTP, an estimate: done, see "MTP: an estimate".* Recommendation: not now. The download and the subsystem need the user's yes.
+   The recommendation was no port; **the user decided for it** (2026-12-26: 14-17% "is still huge. queue it"). Queued as 14.
+4. *MTP, an estimate: done, see "MTP: an estimate".* **Left for later at the user's word** (2026-12-26). Nothing is downloaded. When it comes up
+   again: the rewind it needs is built (10), so what decides is the acceptance rate and the head's own time on the card.
 5. *Round trips and the small Vulkan sweeps: done, see the section of that name.* The packed-key selection is built, with 9.
-6. *Ask the prompt cache before copying* (F1): **built**; the second turn is timed, see "A second turn at 65,000 tokens". The budget is open, the user's decision.
+6. *Ask the prompt cache before copying* (F1): **built**; the second turn is timed, see "A second turn at 65,000 tokens". The default budget is 4,096 MiB, the user's decision (S10-R005).
 7. *Digit runs in linear time* (F4): **built**.
 8. *Loader, reasoning tag and slot file checks* (F2, F5): **built**.
 9. *Read only the chosen rows of a compressed KV cache* (F8): **built**, see "Attention on the CPU".
@@ -626,6 +627,19 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 11. *Several queries in one walk over the indexer keys* (F10): measured, no gain, not kept.
 12. *Small ones*: F11 and F7's buffer **built**; F3's notice and F7's third device not, for the reasons in the table.
 13. *Failed device waits* (F14): **built**.
+14. *GDP state and attention on the card* (queued by the user, 2026-12-26; not started). HIP first, where the 14-17% was estimated; Vulkan has no
+    estimate. Same replies, bit for bit, or the CPU keeps the step. In this order, each a commit that can stay alone:
+    a. Measure the ceiling again: the CPU's attention has become cheaper since (packed selection, 21.8 -> 18.1 ms a token at 65,024), so the
+       saving at depth is a different one now. Find why the launch behind the borrowed kernels waits for the stream; a port has to avoid it.
+    b. The GDP blocks (32 of 40): convolution, delta rule and state on the card, exact against the CPU's order. The experts' chain hardly notices them.
+    c. The attention blocks (8): K, V and indexer keys on the card, then `LayerNorm`, scores and the selection of 2,048. The hard part.
+    d. What the state on the card has to keep working: checkpoints, rewind (S26-R010), prompt-cache snapshots, slot files, the CPU fallback after a
+       device error, and its memory in the store's budget and the reserve.
+15. *Prompt snapshots that share memory* (F12; the user: "Queue it if it makes sense"; not started, after 14, whose state on the card decides what a
+    snapshot is). It does, in a smaller form than the review's segmented storage: the checkpoints of one chat are prefixes of its newest snapshot,
+    and K, V and indexer keys only grow, so a checkpoint can hold lengths into that snapshot plus its own recurrent state, as
+    `LayerCheckpoint` does for a rollback. No new KV storage. First measure what a turn at 64k copies and how much of the budget the
+    checkpoints of one chat take. It matters beyond about 100,000 tokens, where 4,096 MiB hold two `f32` snapshots at most.
 
 A speed change stays only if it gives 3% or more on one of these loads, beyond the noise of paired runs, with the same replies.
 
@@ -742,7 +756,7 @@ question. Same reply; one run each:
 | 4,096 | 65,028 | **3.4 s** | 49.4 GB |
 
 A snapshot takes 20 KiB a token with `f32` KV, so the default holds none beyond about 50,000 tokens and every turn of a longer chat computes the
-rest again. Not changed: the budget is the user's decision. For this model at this length 4,096 is the setting to take; `f16` KV halves
+rest again. **The default is 4,096 since the same day** (the user's decision; S10-R005 says why not 8,192); `f16` KV halves
 a snapshot's K and V, not the indexer keys.
 
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,

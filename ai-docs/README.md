@@ -212,9 +212,8 @@ targets (`fuzz/`: `gguf_parse`, `tokenizer_vocab`, `quant_blocks`) run locally, 
 
 - A cache shrink during long prompts only, to fund 8,192-row prompt chunks (`research/betelgeuse.md`, candidate 1):
   estimated ~4% TTFT at 8K, not built.
-- `nemochonk` (ADR 0058, "Open work"): everything queued is measured or built. Left are decisions of the user: the file's own sampling values as
-  defaults (S13-R009; they solve both looping benchmark replies), a larger prompt cache for chats beyond about 50,000 tokens, a port of GDP and
-  attention state, the MTP head, segmented snapshots. Not run: prompts beyond 65,024 tokens.
+- `nemochonk` (ADR 0058, "Open work"): queued by the user on 2026-12-26 and not started are the port of GDP and attention state to the card (14)
+  and prompt snapshots that share memory (15). The MTP head is left for later. Not run: prompts beyond 65,024 tokens.
 - DSpark (ADR 0027) is exact but slower on this disk-bound machine; the device paths for DeepSeek V4/V4.1 likewise.
 - The upstream `STRATA_*` switches beyond the ones honoured (`strata env --upstream` lists every name and its class).
 - The per-spec open items: the spec table above and each spec's status line.

@@ -152,8 +152,8 @@ pub type PrefillProbe = Arc<dyn Fn(usize, &[u32]) -> Result<(), OutOfMemory> + S
 
 /// Memory the prompt snapshots may use when nothing says otherwise (spec S10-R005, upstream
 /// `--conversation-cache-mib`: the "parked conversations" of a different chat live in the same snapshot cache, so its
-/// byte budget is the parking budget).
-pub const DEFAULT_PROMPT_CACHE_MIB: usize = 1024;
+/// byte budget is the parking budget). Enough for a `nemochonk` chat of 65,000 tokens and its checkpoints (1.3 GiB a snapshot).
+pub const DEFAULT_PROMPT_CACHE_MIB: usize = 4096;
 /// How many prompt snapshots are kept when nothing says otherwise (spec S10-R005; the upstream `--prompt-cache` slot
 /// count). 0 turns the cache off.
 pub const DEFAULT_PROMPT_CACHE: usize = 6;

@@ -22,9 +22,10 @@ Everything is in ADR 0058 ("Open work" 1-13, "The third review", and the section
 - Measured and not kept: one walk over the indexer keys for several tokens, four products in one call (patch: `trio/r9/with-dot4.patch`).
 - 64k `f32`, committed code against `strata-p5b`: prompt 84.0 -> 88.3, decode 19.6 -> 20.4. Default policy checked on both backends (known reply).
 - `scripts/ci.sh` exit 0 at `a833ad0a` (537 s; 2,421 + 950 tests); `scripts/real-files.sh nemochonk hip vulkan` all equal.
-- **Waiting for the user:** S13-R009 (GGUF sampling values as defaults or behind a switch); `model.prompt_cache_mib` for long chats (second turn at
-  65,000 tokens: 203 s with 1,024, 3.4 s with 4,096); the device-state port and the MTP download (recommendation: neither now); segmented
-  snapshots (F12).
+- **The user's answers (2026-12-26, late):** the model files' sampling values are the defaults for every model (S13-R009, built); the prompt cache defaults to
+  4,096 MiB (S10-R005, built); the device-state port is queued (ADR 0058, "Open work" 14); MTP later, nothing downloaded; snapshots that share
+  memory queued in a smaller form (15). **Next: 14a**, the ceiling measured again. A 14-17% saving counts as large to the user.
+- Every CI step passed on these changes (2,423 + 952 tests), run in two lanes at once: test suites, and lints with the single-feature builds. 247 s.
 - Scratch: `nc-dev/trio/r9/` (`run.py`, `lookup.py`, `turn2.py`, `out/`); baseline binary for A/B now `nc-dev/strata-r3` (code of `a833ad0a`).
 
 The queue as it was:
