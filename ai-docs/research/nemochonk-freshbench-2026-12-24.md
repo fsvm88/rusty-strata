@@ -43,7 +43,7 @@ short decode up to 37.6 with one binary); the cause is unknown.
 
 The CPU engine of the same build: prompts 20.3 / 20.1 tok/s and decode 7.4 / 7.2 tok/s at 2,624 / 7,024 tokens (one run each). Its
 96-token greedy replies at both depths are the ones HIP and Vulkan give (same hashes). llama.cpp, given the
-7,024-token prompt and our 169-token reply to it, has our token as its top choice at 168 positions; the one miss is a near tie (0.009). The expert cache is opt-in; its default (off) was not measured on this build.
+7,024-token prompt and our 169-token reply to it, has our token as its top choice at 168 positions; the one miss is a near tie (0.009). The expert cache was opt-in then, and off was not measured on this build; since 2026-12-26 it is on by default and sizes itself (ADR 0058, "On by default": speeds with it).
 
 Result files (local-setup, not committed there): `results/nemochonk-q4-{hip,vulkan}-final-2026-12-24.{json,log}`.
 
@@ -54,3 +54,6 @@ Result files (local-setup, not committed there): `results/nemochonk-q4-{hip,vulk
 - `--device auto` kept the CPU engine for this model at the time of these runs; since 2026-12-25 it tries Vulkan, then HIP (S27-R011) (HIP first since 2026-12-26). No
   Q2 file was run on the card.
 - HIP's change of speed between hours is unexplained.
+- The two failures with sampling. By reading, these runs were greedy: the harness sends no temperature unless told to, the server's default
+  is 0, and it does not read the file's own values (temperature 1.0, `min_p` 0.005). The settings were not recorded with the results.
+  Queued (ADR 0058, "Open work").

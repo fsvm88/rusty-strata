@@ -1,6 +1,6 @@
 # ADR 0058: `nemochonk` (Mistral 5 Nano) on the HIP engine: dense parts on the device, routed experts behind a governed cache
 
-Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); interim stage I1 (matvec offload, HIP and Vulkan) built; Q4/S27-R027 warm profiles built opt-in and measured (see "Q4 warm profile and residency policy"); N1-N7 not started** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
+Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); interim stage I1 (matvec offload, HIP and Vulkan) built; Q4/S27-R027 warm profiles built opt-in and measured (see "Q4 warm profile and residency policy"); the expert store on by default since 2026-12-26 (see "On by default"); what is open is under "Open work"; N1-N7 not started** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
 while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
 governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Of N1-N7 nothing is built. The figures of the
 design sections (D1-D11, "Expected result") are **estimates** derived from tensor sizes and earlier measurements; the sections from "N0 result" to
@@ -566,6 +566,36 @@ the code and closed by a tester, a developer and a reviewer.
 | Parity on the real file around 2,048 and 7,024 tokens (its order of work, 1) | yes | **closed, by top-1.** After 2,624 and 7,024 tokens the CPU engine, HIP and Vulkan give the same 96-token greedy reply, but all three share the CPU's GDP, attention and indexer, so that does not test those. Against llama.cpp (teacher-forced, top-1) 5,148 tokens are covered, which passes 2,048, and after the 7,024-token prompt llama.cpp has our token as its top choice at 168 of the 169 reply positions (Vulkan reply; the miss has a logit gap of 0.009). No logit distances; one text each |
 | Its note on the then uncommitted HIP edits | out of date | `42e2b6f9`: all-scales test, waits after errors |
 
+**The second review and the write-out (2026-12-24), point by point.** Both were checked against the code; state of 2026-12-26.
+
+| Point | Holds? | Outcome |
+|---|---|---|
+| `VK_EXT_memory_budget` used without enabling it ("high") | no: the query is physical-device-level, which the Vulkan specification allows without enabling the extension | nothing to fix; what the figure means is in S27-R019, tested with another process |
+| The reserve is best effort: fixed allowance, no check after the load, nothing while serving | yes | the load counts what the card gives out and warns below the reserve (`41050107`); the guard drops the store between requests (`aa93ce0f`, S27-R025) and inside one (`215978cb`), and `/health` and `/metrics` have the store's state. A program that takes the whole reserve at once can still run out |
+| `MXFP4` scale byte 255 differs between CPU and card | yes, corrupt files only | adds 0 everywhere (`a112cd8d`) |
+| Vulkan `div_exact` near zero | yes, by reading | quotients under three steps from 0 give 0; both backends checked at the ends of `f32` (`a112cd8d`, S27-R019) |
+| Unchecked buffer offsets | yes | `45fd0938`, `cb9628a2` (ADR 0041) |
+| Queue parallelism is assumed; a transfer queue for admissions | the store on a second queue made no difference | a dedicated transfer queue was not tried and is not planned |
+| Device tests that skip and pass; no real-file script; slots on the real file; llama.cpp at 7,024 tokens; stale headers | yes | S27-R026 (`nemochonk`'s device tests only), `scripts/real-files.sh nemochonk`, 168 of 169 top-1 (`0a354e17`, `b9236841`). Device tests of other models can still skip; a real device fault was never seen |
+| Warm profiles, decay 64 against 128, policy by token time | worth measuring | built opt-in; 64 and margin 2 stay ("Q4 warm profile and residency policy") |
+| `--device auto` | yes | S27-R011, HIP first since 2026-12-26 |
+| Fewer round trips; staging depth, command buffers, head buffer, packed layouts, allocations of the CPU misses | not measured | open, 5 below |
+| Longer contexts, up to 256K | not measured | open, 2 below |
+| MTP with two drafts | not measured | open, 4 below |
+| Looping replies: sampling before anything else | not measured | open, 1 below |
+| The device-state experiment before any port | agreed | open, 3 below |
+
+**Open work** (queued 2026-12-26 in this order at the user's word, nothing started):
+
+1. *Looping replies.* `clock_sixty` and `odd_pal_parts` run into the reply cap. The file asks for temperature 1.0, `top_p` 1.0 and `min_p` 0.005
+   (`general.sampling.*`); no code reads those keys, so a request without a temperature is greedy unless the config says otherwise. By reading,
+   the benchmark sent none: the settings of its runs were not recorded. To do: three seeds each with the file's values. Whether the server should
+   take a file's values as its defaults is the user's decision, after that.
+2. *Long context.* The longest prompt timed has 7,024 tokens. Next 16k, 32k and 64k, with the share of the CPU's indexer scores and top-2,048 selection.
+3. *The injected-work experiment on HIP* ("Device state: ceiling"). The user said yes to the experiment on 2026-12-24; a port needs another yes.
+4. *MTP, an estimate:* what verifying three tokens at once costs. The head is a separate 3.5 GB file that is not on this machine.
+5. *Round trips and the small Vulkan sweeps* named in the table. Little is expected: the router and `latent_down` run on the CPU.
+
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
 13 ms. Moving attention and KV to the card, or the routed chain's remaining parts (ADR 0058 N1-N7), is not built.
@@ -822,7 +852,7 @@ The 12 GDP blocks without experts do not depend on point 1: they alone are 6.3-7
 
 An indexer score that is off by one bit can change which cells are read, so the score, the `LayerNorm` before it and the tie rule have to be exact together.
 
-**First and cheapest experiment, before any port** (not run). It tests point 1 on HIP, the tighter backend, in a scratch copy: during a
+**First and cheapest experiment, before any port** (not run; the user agreed to it on 2026-12-24, "Open work" 3). It tests point 1 on HIP, the tighter backend, in a scratch copy: during a
 real decode at depth, queue the borrowed kernels as extra work on the mixer's stream and throw their results away. They have to go in at the
 start of the block, in one piece with the first projections, or the store's launch slips between them as it does today. The CPU still
 computes every value, so the reply hash must not change. Do it on every other token, then in a second run on the other half, and compare

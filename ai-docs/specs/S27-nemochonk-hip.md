@@ -134,7 +134,7 @@ Bonsai-only scope, on the same request.
 - **S27-R012 Reasoning split.** This model writes its reasoning as `[THINK]...[/THINK]` (its chat template). A reply that starts with
   `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text.
 
-**State (2026-12-25):** built. Tests cover R006 to R012, on synthetic models.
+**State (2026-12-26):** built; the store is on by default (R018, R025). What is open is in ADR 0058, "Open work". Tests cover R006 to R012, on synthetic models.
 - R009: `strata-server/tests/offload_reporting.rs`, with a mock offload: `/health`, `/metrics`, unloading drops the offload, a factory
   that fails refuses the request. That dropping a real offload gives the card's memory back was not checked through the server. Both
   backends were served by hand on the real file on 2026-12-24, before `/health` and `/metrics` had the new fields.

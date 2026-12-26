@@ -15,7 +15,7 @@
 
 ## Queue (user, 2026-12-26: "Queue all of the actionable ones"), NOTHING STARTED
 What is left of the Mistral reports, after checking both reports and the write-out against the code and ADR 0058. This order replaces the
-older queue below. Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. One commit per point, no push.
+older queue below and is also in ADR 0058, "Open work". Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. One commit per point, no push.
 1. **q6 looping replies.** The file asks for temperature 1.0 / min_p 0.005, no code reads `general.sampling.*`, a request without a temperature
    is greedy. Three seeds each of `clock_sixty` and `odd_pal_parts` with the file's values, cap 10,000 tokens (36 min at most). Taking the
    file's values as defaults is the user's decision, after the result.
@@ -42,7 +42,7 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 - Full `scripts/ci.sh` exit 0 at `82ebb813` (412 s; 2,204 + 840 tests). freshbench 7/7 and freshbench2 23/25 on HIP and Vulkan with that build, all answers equal: `ai-docs/research/nemochonk-freshbench-2026-12-24.md`.
 - The cheap HIP experiment of ADR 0058 "Device state: ceiling" is q8 in the queue above. `--device auto` with a CPU fallback is done (S27-R011).
 - llama.cpp at 7,024 tokens: done (168 of 169 top-1). Tool: `nc-dev/argmax_nc2` (no repacked weights: `use_extra_bufts = false`, 207 s, 52 GB stayed available). The crash at about 21:56 came during a run of the older `argmax_nc`; cause not proven.
-- After the crash: `git fsck` clean, all commits and doc edits intact. The second review, `mistral5_report2.txt` (user's, untracked), is being worked through in the queue below.
+- After the crash: `git fsck` clean, all commits and doc edits intact. The second review, `mistral5_report2.txt` (user's, untracked), is worked through; outcomes and what is open: ADR 0058, "The second review and the write-out" and "Open work".
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
 
 ## Goal (user, 2026-12-25): keep improving `nemochonk` on Vulkan and HIP, autonomously, with trios
