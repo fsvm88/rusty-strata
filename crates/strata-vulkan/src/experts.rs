@@ -250,11 +250,14 @@ impl Store {
 
     /// Gives the slots back to the card, residents and all, once nothing submitted uses them (S27-R025).
     pub(crate) fn release(&mut self, counters: &Counters) {
+        if let Err(e) = self.vk.settle() {
+            counters.unsettled(&e);
+            return;
+        }
         counters.freed();
         let Some(mut s) = self.slots.take() else {
             return;
         };
-        self.vk.settle();
         for copy in &mut s.copies {
             let _ = retire(&self.vk, copy);
         }
@@ -266,7 +269,11 @@ impl Store {
     /// Counts a failed call and leaves the store fit for the next one: nothing it submitted is still running, and nothing is
     /// resident, because a slot may hold half an expert, or none of it.
     fn failure(&mut self, e: &VkError, counters: &Counters) {
-        self.vk.settle();
+        counters.failed("a launch of routed experts", e);
+        if let Err(e) = self.vk.settle() {
+            counters.unsettled(&e);
+            return;
+        }
         if let Some(s) = &mut self.slots {
             for copy in &mut s.copies {
                 let _ = retire(&self.vk, copy);
@@ -274,7 +281,6 @@ impl Store {
             s.store.clear();
         }
         counters.resident(0);
-        counters.failed("a launch of routed experts", e);
     }
 
     /// See [`strata_engine::offload::MatvecOffload::experts`]; the caller counts the items.
@@ -557,7 +563,10 @@ fn retire(vk: &Vulkan, copy: &mut Option<(Pending, Recorder)>) -> Result<(), VkE
         return Ok(());
     };
     let r = vk.wait(pending);
-    vk.free_recorder(rec);
+    // after a failed wait only a device known to be idle is done with the command buffer
+    if r.is_ok() || vk.settle().is_ok() {
+        vk.free_recorder(rec);
+    }
     #[cfg(test)]
     fault(Fault::ExpertCopy)?;
     r

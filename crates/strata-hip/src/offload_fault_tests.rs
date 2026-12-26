@@ -364,3 +364,14 @@ fn a_failed_load_gives_its_memory_back() {
         assert_eq!(live_device_bytes(), before);
     });
 }
+
+// covers S27-R010
+#[test]
+fn a_store_that_cannot_settle_is_given_up() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_store_that_cannot_settle_is_given_up(set, &|b| subject(set, b));
+    });
+}

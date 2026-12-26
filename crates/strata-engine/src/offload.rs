@@ -212,6 +212,16 @@ impl Counters {
         self.products.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// After a failed call the device could not be waited for (`why`): what it still reads or writes is not known, so the store's
+    /// memory is neither used nor freed while the model is loaded.
+    pub fn unsettled(&self, why: &dyn std::fmt::Display) {
+        self.set_store(StoreState::Failed);
+        self.resident(0);
+        tracing::warn!(target: "strata::device",
+            "the expert store is not used again until the model is loaded anew: waiting for the device failed ({why}); the CPU \
+             computes the routed experts");
+    }
+
     /// A device call for `what` failed; the first one is logged.
     pub fn failed(&self, what: &str, e: &dyn std::fmt::Display) {
         if self.failed_calls.fetch_add(1, Ordering::Relaxed) == 0 {

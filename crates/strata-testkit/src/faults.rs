@@ -42,9 +42,11 @@ pub enum Fault {
     LoadAlloc,
     /// As `ExpertAlloc`, but the error is the driver's for a card that has no memory left.
     ExpertNoMemory,
+    /// Waiting for the device to be idle after an error: what it still runs is not known then.
+    Settle,
 }
 
-const KINDS: usize = 10;
+const KINDS: usize = 11;
 /// Calls of each kind still to let through, and then to fail.
 static ARMED: Mutex<[(usize, usize); KINDS]> = Mutex::new([(0, 0); KINDS]);
 static FIRED: AtomicUsize = AtomicUsize::new(0);
@@ -218,6 +220,46 @@ pub fn model_survives(set: &GgufSet, make: &dyn Fn(u64) -> Subject, budgets: &[u
             }
             assert!(last.products > seen.products, "{at}: {last:?}");
         }
+    }
+}
+
+/// An expert call fails and so does the wait for what it left on the device: the store is not used again, the CPU computes the
+/// experts with the same logits, and the state says so.
+pub fn a_store_that_cannot_settle_is_given_up(set: &GgufSet, make: &dyn Fn(u64) -> Subject) {
+    let _one = lock();
+    let m = NemoChonk::load(set).unwrap();
+    let want = pass(&m);
+    for kind in [Fault::ExpertUpload, Fault::ExpertReadback] {
+        let s = make(ALL);
+        let reg = register(s.off.clone());
+        assert!(pass(&m) == want, "{kind:?}: before");
+        // an upload needs a newcomer, and the store has seen every expert by now
+        assert!(s.off.drop_store() && s.off.rebuild_store());
+        warnings();
+        arm(Fault::Settle, 0, 1);
+        arm(kind, 0, 1);
+        let during = pass(&m);
+        assert_eq!(disarm(), 2, "{kind:?}: not both failed");
+        assert_eq!(s.off.store_state(), StoreState::Failed, "{kind:?}");
+        let seen = s.off.stats();
+        assert!(during == want && pass(&m) == want, "{kind:?}: other logits");
+        let last = s.off.stats();
+        assert_eq!(last.expert_hits, seen.expert_hits, "{kind:?}: used again");
+        assert_eq!(
+            (last.failed_calls, last.experts_resident),
+            (1, 0),
+            "{kind:?}"
+        );
+        assert!(last.products > seen.products, "{kind:?}: the matrices stay");
+        // nor does the guard bring it back, or count on its memory
+        assert!(!s.off.drop_store() && !s.off.rebuild_store(), "{kind:?}");
+        assert_eq!(s.off.store_state(), StoreState::Failed, "{kind:?}");
+        let warned = warnings();
+        assert!(
+            warned.iter().any(|l| l.contains("not used again")),
+            "{warned:#?}"
+        );
+        drop(reg);
     }
 }
 

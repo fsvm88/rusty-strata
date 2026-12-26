@@ -73,7 +73,7 @@ struct Device {
     groups: HashMap<Vec<usize>, Recorder>,
     /// The last command buffer that is not kept; freed once the next one has been submitted.
     once: Option<Recorder>,
-    /// Bytes of the output buffers.
+    /// Bytes of the output buffer.
     y_bytes: u64,
     /// Set at the end of every command buffer here; the submission that set it last.
     done: Signal,
@@ -178,7 +178,10 @@ impl VkOffload {
             .take(GROUP_MAX)
             .map(|&b| (b * BATCH_MAX as u64).next_multiple_of(256))
             .sum();
-        need += y_bytes;
+        // an FFN's hidden values are the input of its second matrix
+        let max_cols = found.iter().map(|f| f.2).max().unwrap_or(32);
+        let hidden_bytes = (max_cols * 4 * BATCH_MAX) as u64;
+        need += hidden_bytes;
         if vk.host_buffers_on_card().1 {
             need += y_bytes;
         }
@@ -203,7 +206,6 @@ impl VkOffload {
         } else {
             None
         };
-        let mut max_cols = 32;
         let mut held = Vec::with_capacity(found.len());
         for (tensor, rows, cols, data) in found {
             #[cfg(test)]
@@ -220,7 +222,6 @@ impl VkOffload {
                 weights,
                 rec: None,
             });
-            max_cols = max_cols.max(cols);
         }
         #[cfg(test)]
         fault(Fault::LoadAlloc)?;
@@ -231,7 +232,7 @@ impl VkOffload {
         let mut device = Device {
             x_dev: vk.device_buffer_mapped(x_bytes)?,
             d_dev: vk.device_buffer_mapped(d_bytes)?,
-            y_dev: vk.buffer(y_bytes)?,
+            y_dev: vk.buffer(hidden_bytes)?,
             y_host: vk.host_readback_mapped(y_bytes)?,
             pipeline,
             together,
@@ -349,7 +350,8 @@ impl VkOffload {
         self.matrices
     }
 
-    /// Device bytes the load counts: the weights, the output buffer, a command buffer a matrix and a fixed allowance for the rest.
+    /// Device bytes the load counts: the weights, an FFN's hidden values (and the outputs, where host buffers are
+    /// the card's memory), a command buffer a matrix and a fixed allowance for the rest.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
@@ -674,7 +676,8 @@ impl MatvecOffload for VkOffload {
         if dropped {
             store.release(&self.counters);
         }
-        dropped
+        // not when the device could not be waited for: the memory is still taken then
+        dropped && self.counters.store() == StoreState::Dropped
     }
 
     fn rebuild_store(&self) -> bool {
@@ -755,9 +758,9 @@ impl MatvecOffload for VkOffload {
         ) else {
             return false;
         };
-        // the hidden quants go through the input buffers, which hold a batch of the widest input
+        // the hidden values and their quants have room for a batch of the widest input
         let widest = device.held.iter().map(|h| h.cols).max().unwrap_or(0);
-        if device.act.is_none() || down.cols > widest || (n * up.rows * 4) as u64 > device.y_bytes {
+        if device.act.is_none() || down.cols > widest {
             return false;
         }
         let span = prof::span(Phase::Device);
@@ -817,5 +820,41 @@ impl MatvecOffload for VkOffload {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_testkit::moe_engine::with_bytes;
+    use strata_testkit::require;
+    use strata_testkit::vram::{MIB, q8_matrices};
+
+    use super::*;
+    use crate::shader;
+
+    // covers S27-R019: an FFN's hidden values are no wider than the widest input, so wide outputs take no room for them
+    #[test]
+    fn wide_outputs_are_not_counted_as_hidden_values() {
+        let Some(vk) = Vulkan::new()
+            .ok()
+            .filter(|_| shader("matvec_q8_0_exact").is_some())
+        else {
+            require::missing("vulkan", "no Vulkan device or no shaders");
+            return;
+        };
+        let (n, rows, cols) = (8, 131_072, 32);
+        let outputs = (n * rows * 4 * BATCH_MAX) as u64;
+        let on_card = if vk.host_buffers_on_card().1 {
+            outputs
+        } else {
+            0
+        };
+        let weights = (n * rows * cols / 32 * PACKED_WORDS * 4) as u64;
+        let (bytes, list) = q8_matrices(n, rows, cols);
+        with_bytes(&bytes, |set| {
+            let off = VkOffload::load_on(vk, set, &list, u64::MAX).unwrap();
+            let rest = off.bytes() - weights - on_card;
+            assert!(rest < 72 * MIB, "{} MiB beside the weights", rest / MIB);
+        });
     }
 }

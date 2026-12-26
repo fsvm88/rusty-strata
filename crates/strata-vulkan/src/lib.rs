@@ -1498,19 +1498,26 @@ impl Vulkan {
         // SAFETY: the fence was created by `start` on this device and is waited for exactly once (`Pending` is consumed).
         unsafe {
             let r = self.device.wait_for_fences(&[pending.0], true, u64::MAX);
-            if r.is_err() {
-                self.settle();
+            if r.is_ok() || self.settle().is_ok() {
+                self.device.destroy_fence(pending.0, None);
             }
-            self.device.destroy_fence(pending.0, None);
             r.map_err(|e| vk_err("wait_for_fences", e))
         }
     }
 
     /// Waits until nothing submitted is running, after a wait that failed: the caller goes on to use, or to free, what the
-    /// submission used. A lost device runs nothing more, so its error is not one here.
-    pub(crate) fn settle(&self) {
+    /// submission used. A lost device runs nothing more, so its error is not one here; after any other it is not known what
+    /// still runs, and nothing the submission used may be written or freed.
+    pub(crate) fn settle(&self) -> Result<(), VkError> {
+        #[cfg(test)]
+        if strata_testkit::faults::hit(strata_testkit::faults::Fault::Settle) {
+            return Err(VkError::new("injected failure".into()));
+        }
         // SAFETY: a live device whose one queue is used by the calling thread only (as for `submit`).
-        let _ = unsafe { self.device.device_wait_idle() };
+        match unsafe { self.device.device_wait_idle() } {
+            Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => Ok(()),
+            Err(e) => Err(vk_err("device_wait_idle", e)),
+        }
     }
 
     /// A new, unset signal.

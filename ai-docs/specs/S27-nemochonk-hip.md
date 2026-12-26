@@ -79,6 +79,9 @@ Bonsai-only scope, on the same request.
   - After a failed call the device is waited for before a buffer is used again. A failed expert call also empties the store: on HIP the
     uploads are only queued, so a copy that failed can show at any later step, and no slot is trusted after an error. The next calls
     fill it again, so a card on which every launch fails also uploads on every call (its cost is not measured).
+  - When that wait fails too, it is not known what the device still reads or writes (a lost Vulkan device runs nothing more and counts as
+    waited for). The store is then neither used nor freed until the model is loaded again: state `failed`, one warning, the experts on the
+    CPU. The guard does not count its memory as given back. Seen only with injected errors.
   - On HIP the dense products share the stream with the experts, so the error of an expert's upload may be reported to a dense call. A
     dense failure therefore empties the store too: before the next expert call, or at the end of the one it ran beside, whose values
     are then dropped (misses, not a second failed call). A dense failure that shows after that check is caught only at the next expert
@@ -294,7 +297,8 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   the `VkPhysicalDevice` supports the device extension [...]" (<https://raw.githubusercontent.com/KhronosGroup/Vulkan-Docs/main/chapters/extensions.adoc>,
   for instance and device versions from 1.1; the instance asks for 1.3).
   The matrices too are refused at the load when they do not fit beside the reserve, as on HIP. Counted are the repacked weights, the
-  output buffer (the eight widest matrices for 32 tokens), 96 KiB for each matrix's command buffer and 64 MiB for the rest. Real
+  output buffer (the eight widest matrices for 32 tokens; one of them, since 2026-12-26: an FFN's hidden values, which had a second one, take
+  3 MiB), 96 KiB for each matrix's command buffer and 64 MiB for the rest. Real
   file, 2026-12-24, one run: 4,377 + 41 + 34 + 64 = 4,517 MiB counted, 4,455 taken (with the 64 MiB alone, as before, 14 too low). The
   warning after the load is that of S27-R018. Without the
   extension only the configured caps bound the matrices and a store of a given size, and a warning at the load says that the reserve cannot be

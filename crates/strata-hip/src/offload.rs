@@ -879,14 +879,26 @@ impl HipOffload {
     /// Leaves the store fit for the next call after an error on the stream: nothing queued is still running, and nothing is
     /// resident, because the uploads are only queued and one that failed may show at any later step.
     fn empty_store(&self, store: &mut ExpertStore) {
-        let _ = self.hip.sync();
         store.clear();
-        self.counters.resident(0);
+        match self.idle() {
+            Ok(()) => self.counters.resident(0),
+            Err(e) => self.counters.unsettled(&e),
+        }
+    }
+
+    /// Waits for everything queued.
+    fn idle(&self) -> Result<(), HipError> {
+        #[cfg(test)]
+        fault(Fault::Settle)?;
+        self.hip.sync()
     }
 
     /// Gives the slots back to the card. The uploads are only queued: nothing may still write to the slots when they are freed.
     fn release(&self, store: &mut Store) {
-        let _ = self.hip.sync();
+        if let Err(e) = self.idle() {
+            self.counters.unsettled(&e);
+            return;
+        }
         store.slots = None;
         self.counters.freed();
     }
@@ -1050,7 +1062,8 @@ impl MatvecOffload for HipOffload {
         if dropped {
             self.release(&mut store);
         }
-        dropped
+        // not when the device could not be waited for: the memory is still taken then
+        dropped && self.counters.store() == StoreState::Dropped
     }
 
     fn rebuild_store(&self) -> bool {
