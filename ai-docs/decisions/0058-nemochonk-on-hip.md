@@ -582,19 +582,33 @@ the code and closed by a tester, a developer and a reviewer.
 | Fewer round trips; staging depth, command buffers, head buffer, packed layouts, allocations of the CPU misses | not measured | open, 5 below |
 | Longer contexts, up to 256K | not measured | open, 2 below |
 | MTP with two drafts | not measured | open, 4 below |
-| Looping replies: sampling before anything else | not measured | open, 1 below |
+| Looping replies: sampling before anything else | yes | with the file's sampling values both problems were solved with each of three seeds ("Sampling and the two looping replies") |
 | The device-state experiment before any port | agreed | open, 3 below |
 
-**Open work** (queued 2026-12-26 in this order at the user's word, nothing started):
+**Open work** (queued 2026-12-26 in this order at the user's word):
 
-1. *Looping replies.* `clock_sixty` and `odd_pal_parts` run into the reply cap. The file asks for temperature 1.0, `top_p` 1.0 and `min_p` 0.005
-   (`general.sampling.*`); no code reads those keys, so a request without a temperature is greedy unless the config says otherwise. By reading,
-   the benchmark sent none: the settings of its runs were not recorded. To do: three seeds each with the file's values. Whether the server should
-   take a file's values as its defaults is the user's decision, after that.
+1. *Looping replies: measured, see "Sampling and the two looping replies".* Open is the user's decision: S13-R009 names the file's
+   `general.sampling.*` as defaults, and no code reads them.
 2. *Long context.* The longest prompt timed has 7,024 tokens. Next 16k, 32k and 64k, with the share of the CPU's indexer scores and top-2,048 selection.
 3. *The injected-work experiment on HIP* ("Device state: ceiling"). The user said yes to the experiment on 2026-12-24; a port needs another yes.
 4. *MTP, an estimate:* what verifying three tokens at once costs. The head is a separate 3.5 GB file that is not on this machine.
 5. *Round trips and the small Vulkan sweeps* named in the table. Little is expected: the router and `latent_down` run on the CPU.
+
+**Sampling and the two looping replies (2026-12-26).** `strata-p5b` (the code of `215978cb`), HIP, store 6,000 MiB, context 32,768, `f32` KV.
+"The file's values" are temperature 1.0, `top_p` 1.0 and `min_p` 0.005; the file names no `top_k`, so the server's 20 applied. One run each:
+
+| | Greedy | The file's values, seeds 1 / 2 / 3 (cap 10,000) |
+|---|---|---|
+| `clock_sixty` | capped at 25,000, no answer | right, right, right (8,466 / 3,626 / 4,729 tokens) |
+| `odd_pal_parts` | capped at 25,000, no answer (benchmark runs) | 11 of 11 tests each (6,410 / 8,588 / 7,610 tokens) |
+
+- The greedy `clock_sixty` was run again with its reasoning kept: from about token 3,100 on it writes `-?` until the cap. It is a loop.
+- The benchmark's runs were greedy: a request without a seed is seeded from the clock, yet three separate runs have the same token count on all
+  32 problems.
+- The other way round, the 30 problems that greedy solves, seed 1, cap 25,000: **29 of 30.** `dice_total_twelve` ran into the cap (greedy:
+  18,305 tokens). That reply does not loop: it has the right total and is still checking it when the budget ends. The other 29 are right.
+  One seed a problem, so this shows that sampling does no broad harm here, not that the two settings score the same.
+- `clock_sixty` was not compared with llama.cpp. Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q6/out/`.
 
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about

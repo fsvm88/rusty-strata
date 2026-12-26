@@ -76,9 +76,10 @@ prompts, one seed, one eps. The weights are Q4_K_XL's MXFP4/Q8_0/F32 only; activ
   about 9 tok/s; 7.0-7.4 is measured with 8 threads and a warm cache, not tuned (`strata tune` not run).
 - Memory: a 24-token `generate` peaked at 13.2 GB resident (mapped pages touched, not a steady state); the working set over a long
   chat, and coexistence with `strata.service` (Qwen4-35B-A3B on the same RAM), are unmeasured.
-- **The file's sampling values are not used.** It has `general.sampling.temp` 1.0, `top_p` 1.0 and `min_p` 0.005; no code reads such keys, so a
-  request without a temperature is greedy unless `sampling.temperature` is set. Whether the two benchmark replies that loop end with
-  the file's values is not measured (ADR 0058, "Open work").
+- **The file's sampling values are not used** (temperature 1.0, `top_p` 1.0, `min_p` 0.005; S13-R009): a request without a temperature is
+  greedy unless `sampling.temperature` is set. The two benchmark replies that loop when greedy end, and are right, with the file's values
+  (three seeds each, 2026-12-26); of the 30 problems that greedy solves 29 are solved, one seed each (ADR 0058, "Sampling and the two looping
+  replies"). To use them: `[sampling] temperature = 1.0, top_p = 1.0, min_p = 0.005`.
 - Not built: MTP head, vision, Flash, the recurrent state and the attention on a device (S27).
 - Not run: more than 7,193 tokens against llama.cpp, `--kv` formats other than F32 on the real file (only their slot round trip is
   tested, on synthetic models), Q2_K_XL (its IQ2/IQ3 kernels exist in the repo; not run on this file).

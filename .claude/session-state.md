@@ -1,8 +1,7 @@
 # Session state (resume log)
 
 ## CLOSED, 2026-12-26: p5a and p5b done; work on `nemochonk` stopped at the user's word
-- **User, 2026-12-26: "After this is done, update all docs and stop progress."** Done. Start nothing of the queue without a new word from
-  the user. Not pushed, not deployed to `strata.service`.
+- **User, 2026-12-26: "After this is done, update all docs and stop progress."** Done. Reopened by the user the same day, see the queue. Not pushed, not deployed to `strata.service`.
 - p5b: the expert store is on by default, sized to the free memory less the reserve and 512 MiB, 0 turns it off; its memory goes back inside
   a request too (S27-R018, R025; numbers in ADR 0058, "On by default"). The tester's second turn was run by the director with the
   tester's scripts, no new agents.
@@ -13,7 +12,13 @@
   our own tests from the desktop; `nc-dev/director-vram/sample.py` is not running), a real game, a long session, a partial give-back.
 - User's decisions (2026-12-25): `auto` tries HIP first for nemochonk (p5a); the store's default as above (p5b).
 
-## Queue (user, 2026-12-26: "Queue all of the actionable ones"), NOTHING STARTED
+## Queue (user, 2026-12-26: "Queue all of the actionable ones"), REOPENED 2026-12-26 ("Resume working")
+- **q6 done** (ADR 0058, "Sampling and the two looping replies"): both looping problems solved with the file's sampling values, three seeds each;
+  29 of the 30 others (`dice_total_twelve` capped, still working). User's decision pending: build S13-R009's GGUF step or not. Two more
+  seeds of the dice problem run after the series: `trio/q6/out/dice.jsonl`.
+- **Running since 15:21: `trio/chain.sh`** (log `trio/chain.log`), serial on port 8099: q10 ladder (`q10/out/all.log`), q8 (`q8/out/all.log`, then
+  `q8/analyse.py STEP main1-0 main1-1` etc.), q9 (`q9/out/{hip,vulkan}.txt`), q5 staging sweep and perf (`q5/out/`). Scratch binaries only, no repo code
+  changed. No builds or tests while it runs. q5's round trips by arithmetic: `latent_up` at the end of the experts chain saves at most 1.5-2.7%.
 What is left of the Mistral reports, after checking both reports and the write-out against the code and ADR 0058. This order replaces the
 older queue below and is also in ADR 0058, "Open work". Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. One commit per point, no push.
 1. **q6 looping replies.** The file asks for temperature 1.0 / min_p 0.005, no code reads `general.sampling.*`, a request without a temperature
