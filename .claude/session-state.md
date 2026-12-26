@@ -16,6 +16,8 @@
 - **q6 done** (ADR 0058, "Sampling and the two looping replies"): both looping problems solved with the file's sampling values, three seeds each;
   29 of the 30 others (`dice_total_twelve` capped, still working). User's decision pending: build S13-R009's GGUF step or not. Two more
   seeds of the dice problem run after the series: `trio/q6/out/dice.jsonl`.
+- **q10 measured** (ADR 0058, "Long context"): 16k/32k/64k usable on both backends (19 tok/s after 65,024). The selection is 9% of a token at 64k,
+  above the 3% threshold: an exact packed-key form is drafted in `trio/q10/sel/` (microbenchmark, not run yet); build it after the series.
 - **Running since 15:21: `trio/chain.sh`** (log `trio/chain.log`), serial on port 8099: q10 ladder (`q10/out/all.log`), q8 (`q8/out/all.log`, then
   `q8/analyse.py STEP main1-0 main1-1` etc.), q9 (`q9/out/{hip,vulkan}.txt`), q5 staging sweep and perf (`q5/out/`). Scratch binaries only, no repo code
   changed. No builds or tests while it runs. q5's round trips by arithmetic: `latent_up` at the end of the experts chain saves at most 1.5-2.7%.

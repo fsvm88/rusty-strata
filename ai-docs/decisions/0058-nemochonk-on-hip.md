@@ -580,7 +580,7 @@ the code and closed by a tester, a developer and a reviewer.
 | Warm profiles, decay 64 against 128, policy by token time | worth measuring | built opt-in; 64 and margin 2 stay ("Q4 warm profile and residency policy") |
 | `--device auto` | yes | S27-R011, HIP first since 2026-12-26 |
 | Fewer round trips; staging depth, command buffers, head buffer, packed layouts, allocations of the CPU misses | not measured | open, 5 below |
-| Longer contexts, up to 256K | not measured | open, 2 below |
+| Longer contexts, up to 256K | up to 64k | usable: 19 tok/s after 65,024 tokens ("Long context") |
 | MTP with two drafts | not measured | open, 4 below |
 | Looping replies: sampling before anything else | yes | with the file's sampling values both problems were solved with each of three seeds ("Sampling and the two looping replies") |
 | The device-state experiment before any port | agreed | open, 3 below |
@@ -589,7 +589,8 @@ the code and closed by a tester, a developer and a reviewer.
 
 1. *Looping replies: measured, see "Sampling and the two looping replies".* Open is the user's decision: S13-R009 names the file's
    `general.sampling.*` as defaults, and no code reads them.
-2. *Long context.* The longest prompt timed has 7,024 tokens. Next 16k, 32k and 64k, with the share of the CPU's indexer scores and top-2,048 selection.
+2. *Long context: measured up to 65,024 tokens, see "Long context".* 128k and 256k are not run (about 35 and 90 minutes a prompt by
+   extrapolation).
 3. *The injected-work experiment on HIP* ("Device state: ceiling"). The user said yes to the experiment on 2026-12-24; a port needs another yes.
 4. *MTP, an estimate:* what verifying three tokens at once costs. The head is a separate 3.5 GB file that is not on this machine.
 5. *Round trips and the small Vulkan sweeps* named in the table. Little is expected: the router and `latent_down` run on the CPU.
@@ -609,6 +610,28 @@ the code and closed by a tester, a developer and a reviewer.
   18,305 tokens). That reply does not loop: it has the right total and is still checking it when the budget ends. The other 29 are right.
   One seed a problem, so this shows that sampling does no broad harm here, not that the two settings score the same.
 - `clock_sixty` was not compared with llama.cpp. Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q6/out/`.
+
+**Long context (2026-12-26).** Code of `cf823167` plus three timers (scores, selection, heads), store 6,000 MiB, `f32` KV, context 66,560 (8,192 for
+the first row), a fresh server and one run a row; the reply is the same on both backends at every length, and the 7,024-token control gives the
+known hash with and without the timers at equal speed. The text is the repeated list of the earlier depth runs, which is kind to the store. The
+desktop held 2.0-2.1 GB of the card, 3.3 and 4.0 GB in the two 64k rows.
+
+| Prompt | Prompt tok/s, HIP / Vulkan | Decode tok/s | Hit rate, decode | Scores, ms (share of a token) | Selection |
+|---|---|---|---|---|---|
+| 7,024 | 112.7 / 114.4 | 26.1 / 27.0 | 60 / 56% | 1.6 / 1.7 (4-5%) | 0.8 / 0.7 (2%) |
+| 16,184 | 104.0 / 106.1 | 24.9 / 25.4 | 59 / 55% | 3.1 / 3.5 (8-9%) | 1.3 / 1.2 (3%) |
+| 32,574 | 94.6 / 91.1 | 22.5 / 21.6 | 59 / 55% | 5.6 / 6.1 (13%) | 2.5 / 2.5 (5-6%) |
+| 65,024 | 79.3 / 79.3 | 19.2 / 19.3 | 57 / 53% | 9.6 / 10.2 (19-20%) | 4.7 / 4.6 (9%) |
+
+- What grows is the CPU's scan of the indexer keys. GDP, the device calls, the head and the 2,048 chosen cells' attention stay as they are;
+  the experts chain is 15-20 ms.
+- At 64k a prompt takes 13.7 minutes. A prompt token costs 10.1 ms at a depth of 8k and 14.6 at 57k, of which attention is 3.0 and 7.4.
+- Host memory: 3.8 GB of private memory at 64k, at least 48 GB stayed available.
+- **The selection passes the 3% set beforehand, from 16k on.** The scores are the larger share and are bound by reading 512 bytes a cell and
+  block; the keys are not to be quantised (that changes which cells are read). In a prompt chunk each token walks all keys on its own: taking
+  several tokens a walk would read them once. Not built, not measured.
+- This changes the picture for "Device state: ceiling": its 18-21% holds at 7,024 tokens only.
+- Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q10/out/`.
 
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about
