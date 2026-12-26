@@ -117,9 +117,19 @@ impl TraceWriter {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let start = now;
-        let path = self.dir.join(format!("route-{start}-{}.bin", self.file_no));
-        self.file_no += 1;
-        let mut f = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        if self.total + HEADER_LEN as u64 > self.cap_bytes {
+            return Err(std::io::Error::other("size cap reached"));
+        }
+        // another trace that began in the same second has the same names: take the next free one, never its file
+        let file = loop {
+            let path = self.dir.join(format!("route-{start}-{}.bin", self.file_no));
+            self.file_no += 1;
+            match File::create_new(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                file => break file?,
+            }
+        };
+        let mut f = BufWriter::with_capacity(1 << 20, file);
         let mut h = Vec::with_capacity(HEADER_LEN);
         h.extend_from_slice(MAGIC);
         h.extend_from_slice(&self.n_layer.to_le_bytes());
@@ -366,6 +376,29 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    // covers S27-R001
+    #[test]
+    fn traces_of_the_same_second_do_not_overwrite_each_other() {
+        let d = tmp("same-second");
+        // more than one second's worth of tries, so that some share theirs
+        let open: Vec<_> = (0..5)
+            .map(|_| TraceWriter::open(&d, 3, 2, 512, 1 << 20).unwrap())
+            .collect();
+        drop(open);
+        assert_eq!(files(&d).len(), 5);
+    }
+
+    // covers S27-R001
+    #[test]
+    fn the_header_counts_towards_the_cap() {
+        let d = tmp("header-cap");
+        let header = HEADER_LEN as u64;
+        assert!(TraceWriter::open(&d, 3, 2, 512, header - 1).is_err());
+        assert!(files(&d).is_empty());
+        assert!(TraceWriter::open(&d, 3, 2, 512, header).is_ok());
+        assert_eq!(files(&d).len(), 1);
     }
 
     #[test]

@@ -282,7 +282,8 @@ impl RouteRecorder {
         let sidecar = counts_path(&self.save.path);
         if let Err(e) = write_atomic(&sidecar, &counts) {
             tracing::warn!(target: "strata::engine", path = %sidecar.display(), why,
-                "device.expert_profile_save counts not saved: {e}");
+                "device.expert_profile_save counts not saved, so the profile is not either: {e}");
+            return; // the pair on disk stays one of the same moment
         }
         match write_atomic(&self.save.path, &profile) {
             Ok(()) => {
@@ -509,6 +510,35 @@ mod tests {
             let offload = wrap(Arc::new(Mock), prepared.recorder);
             assert_eq!(offload.store_memory(), Some(MEMORY));
             assert_eq!(offload.store_failures(), 3);
+        });
+    }
+
+    // covers S27-R027: a new ranking beside older counts would be a pair that never was
+    #[test]
+    fn a_profile_is_not_saved_without_its_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("learned.strp");
+        with_bytes(&strata_testkit::tiny_nemochonk_mxfp4(5), |set| {
+            let options = save_options(&path, Some(Duration::ZERO));
+            let prepared = prepare(set, &options).unwrap();
+            // a directory in the place of the counts file, which the save cannot replace
+            std::fs::create_dir(counts_path(&path)).unwrap();
+            let offload = wrap(Arc::new(Mock), prepared.recorder);
+            let stacks = nemochonk::expert_stacks(set).unwrap();
+            let (_, up, down) = stacks[0];
+            let x = vec![0.0; up.cols];
+            let job = Experts {
+                up,
+                down,
+                ids: &[0],
+                token: &[0],
+                x: &x,
+                inv: 1.0,
+                clamp: 1.0,
+            };
+            offload.experts(&job, &mut |_held: &[bool]| {});
+            drop(offload);
+            assert!(!path.exists());
         });
     }
 

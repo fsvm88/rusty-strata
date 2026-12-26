@@ -77,6 +77,33 @@ async fn without_config_the_request_stays_greedy() {
     assert_eq!(e.seen.lock().unwrap()[0].sampling.temperature, 0.0);
 }
 
+// covers S15-R020: `/props` names what a request without sampling values gets, with and without a configuration
+#[tokio::test(flavor = "multi_thread")]
+async fn props_name_the_sampling_a_request_gets() {
+    let params = async |cfg: ServerConfig| {
+        let e = Arc::new(MockEngine::new(&["ok"]));
+        let a = router(e.clone(), cfg);
+        let get = Request::get("/props").body(Body::empty()).unwrap();
+        let (st, body) = send(&a, get).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let hi = json!({"messages": [{"role": "user", "content": "hi"}]});
+        post(&a, "/v1/chat/completions", &hi).await;
+        let used = e.seen.lock().unwrap()[0].sampling;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        (body["default_generation_settings"]["params"].clone(), used)
+    };
+    let want = |temperature: f64, top_p: f64, top_k: i32, min_p: f64, seed: i64| {
+        json!({"temperature": temperature, "top_p": top_p, "top_k": top_k, "min_p": min_p, "seed": seed,
+            "repeat_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repeat_last_n": 0})
+    };
+    let (said, used) = params(cfg()).await;
+    assert_eq!(said, want(0.7, 0.9, 10, 0.05, 42));
+    assert_eq!((used.top_p, used.top_k, used.seed), (0.9, 10, 42));
+    let (said, used) = params(ServerConfig::default()).await;
+    assert_eq!(said, want(0.0, 0.95, 20, 0.0, -1));
+    assert_eq!((used.temperature, used.top_p, used.top_k), (0.0, 0.95, 20));
+}
+
 // covers S13-R001
 #[tokio::test(flavor = "multi_thread")]
 async fn aliases_are_listed_and_deduplicated() {

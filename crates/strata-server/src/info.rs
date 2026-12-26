@@ -85,8 +85,7 @@ pub(crate) async fn props(
         });
     }
     let mut p = json!({
-        "default_generation_settings": {"n_ctx": s.engine.max_context(), "params": {"temperature": 0.0, "top_p": 1.0, "top_k": 20, "min_p": 0.0, "seed": -1,
-            "repeat_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repeat_last_n": 0}, "n_predict": -1},
+        "default_generation_settings": {"n_ctx": s.engine.max_context(), "params": default_sampling(&s), "n_predict": -1},
         "total_slots": 1, "model_alias": s.engine.model_name(), "chat_template": s.engine.chat_template().source(),
         "chat_template_caps": s.caps, "modalities": {"vision": false}, "models_autoload": false, "is_sleeping": false,
         "build_info": format!("Strata (Rust) {}", env!("CARGO_PKG_VERSION")),
@@ -96,6 +95,20 @@ pub(crate) async fn props(
         p["model_path"] = json!(path);
     }
     Ok(axum::Json(p).into_response())
+}
+
+/// What a chat request that names no sampling value is sampled with: the web app's shared settings, then the configuration, then
+/// the built-in values (S13-R009). A seed of -1 is a new one for every request.
+fn default_sampling(s: &crate::state::AppState) -> Value {
+    let mut body = json!({});
+    s.fill_defaults(&mut body, crate::state::ApiKind::OpenAi);
+    // a configuration no request can use is refused where the requests are
+    let p = crate::openai::parse_sampling(&body).unwrap_or_default();
+    // the shortest decimal of the `f32`, so 0.95 is not shown as 0.949999988079071
+    let short = |v: f32| v.to_string().parse::<f64>().unwrap_or(0.0);
+    json!({"temperature": short(p.temperature), "top_p": short(p.top_p), "top_k": p.top_k, "min_p": short(p.min_p),
+        "seed": body.get("seed").cloned().unwrap_or(json!(-1)), "repeat_penalty": short(p.penalty_repeat),
+        "presence_penalty": short(p.penalty_present), "frequency_penalty": short(p.penalty_freq), "repeat_last_n": p.penalty_last_n})
 }
 
 /// Which features the chat template renders, probed like llama.cpp's capability check (spec S12-R010).
