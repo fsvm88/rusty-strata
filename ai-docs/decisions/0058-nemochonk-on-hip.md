@@ -599,7 +599,7 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 | F6. The packed-key selection: say what a NaN does, test the edges, measure | yes | part of 5 |
 | F7. Vulkan: hidden-values buffer; a third logical device while loading | the first is in the working tree; the second holds and costs only the load | the buffer is **built** (`6a7e9d1e`); the third device is left: it lives only for the load, and the test of a card that fills up during a load relies on it |
 | F8. A compressed KV cache is converted whole for every token | yes: `as_f32` converts all rows in each of the 8 attention blocks although at most 2,048 are read, 1 GiB of output a token at 64k | **built**: `int8` decode at 32,574 tokens 3.5 -> 22.1 tok/s ("Attention on the CPU") |
-| F9. Rewind a verify window instead of feeding it again | yes, the interface exists and this engine does not use it. "MTP: an estimate" already counts it (the kept states). It would also serve `--lookup-draft`, which exists today | queued, 10, as a prototype |
+| F9. Rewind a verify window instead of feeding it again | yes, the interface exists and this engine does not use it. "MTP: an estimate" already counts it (the kept states). It would also serve `--lookup-draft`, which exists today | **built**, see "Rewinding a rejected window" |
 | Its remarks on the MTP runs: one rejection pattern in all rounds, fixed store | yes: the ± there is timing only | more patterns with 10 |
 | F10. Several queries in one walk over the indexer keys | yes, prompts only | built, measured, taken out: no gain at 65,024 tokens |
 | F11. Profile and counts saved apart; trace files of one second overwrite each other; the header may pass the cap; `/props` names fixed sampling values | yes, all small. Versioned generations are more than the profile needs: both files describe the same model and the counts only rank | **built** (`536ddf51`): the profile is not saved without its counts, traces never share a file, the cap counts the header, `/props` gives what a request gets |
@@ -618,11 +618,11 @@ each claim checked by reading the code. "Queued" names the item in the list belo
    Recommendation: no port now. A port needs the user's yes.
 4. *MTP, an estimate: done, see "MTP: an estimate".* Recommendation: not now. The download and the subsystem need the user's yes.
 5. *Round trips and the small Vulkan sweeps: done, see the section of that name.* The packed-key selection is built, with 9.
-6. *Ask the prompt cache before copying* (F1), then time a second turn at 64k.
+6. *Ask the prompt cache before copying* (F1): **built**; the second turn is timed, see "A second turn at 65,000 tokens". The budget is open, the user's decision.
 7. *Digit runs in linear time* (F4): **built**.
 8. *Loader, reasoning tag and slot file checks* (F2, F5): **built**.
 9. *Read only the chosen rows of a compressed KV cache* (F8): **built**, see "Attention on the CPU".
-10. *Rewind a verify window* (F9): scratch prototype first, with several rejection patterns; built if `--lookup-draft` gains from it.
+10. *Rewind a verify window* (F9): **built**, see "Rewinding a rejected window".
 11. *Several queries in one walk over the indexer keys* (F10): measured, no gain, not kept.
 12. *Small ones*: F11 and F7's buffer **built**; F3's notice and F7's third device not, for the reasons in the table.
 13. *Failed device waits* (F14): **built**.
@@ -713,6 +713,34 @@ The rows above the last were taken with a build that also had the shared walk be
   read 18.8 and 21.2; the experts on the CPU took 27.0 and 19.3 ms, attention 17.9 and 18.1. Cause not known. The 64k rows of the table are from
   another series, in which they repeat within 1%.
 - Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/r9/out/`.
+
+**Rewinding a rejected window (2026-12-26, S26-R010).** `--lookup-draft` checks its drafts in one pass; when one was wrong, the state went back
+to a copy and the kept tokens were fed again. Now the window keeps what the delta rule needs, and only that rule runs again. Same text in every
+run. HIP, store 6,000 MiB, governor off, greedy, decode tok/s:
+
+| Reply | Plain | 3 drafts, before -> after | 7 drafts, before -> after | Rejected windows |
+|---|---|---|---|---|
+| A code edit in full, 3,038 tokens | 28.9, 29.6 / 29.3, 29.2 | 30.6, 30.7 -> **34.3, 34.2** | 32.3 -> **35.8, 35.4** | 252 (218 with 7): 11.0 -> 0.6 s of about 99 |
+| The same, its first 400 tokens | 29.6, 30.4 / 30.8, 30.7 | 28.8, 28.9 -> 31.5, 31.3 | - | 25: 1.1 -> 0.06 s |
+| A code review, 400 tokens | 29.2, 29.7 / 29.2, 29.1 | 28.3, 28.9 -> 30.4, 31.1 | - | 30: 1.5 -> 0.07 s |
+| JSON, 400 tokens | 29.6, 31.1 / 31.0, 31.1 | 29.4, 29.6 -> 30.5, 31.5 | - | 20: 0.8 -> 0.05 s |
+| Prose, 400 tokens | 29.7, 31.2 / 31.1, 32.0 | 28.9, 28.9 -> 28.9, 30.2 | - | 18: 0.65 -> 0.04 s |
+
+("Plain" is the older / the newer build.) So drafts save 15% (three) or 18% (seven) of the time on an edit, are about even on a review and JSON and still
+cost a little on prose. The option stays off by default; one edit prompt is all that was measured. An MTP head would use the same path; its
+estimate above counted a rewind already. Vulkan runs the same code and was not timed.
+
+**A second turn at 65,000 tokens, by prompt-cache budget (2026-12-26).** HIP, `f32` KV, first turn 65,028 tokens (736 s), then a short
+question. Same reply; one run each:
+
+| `model.prompt_cache_mib` | Taken from the cache | First token after | Least memory available |
+|---|---|---|---|
+| 1,024 (default) | 49,152 tokens, an earlier checkpoint | **203 s** | 52.2 GB |
+| 4,096 | 65,028 | **3.4 s** | 49.4 GB |
+
+A snapshot takes 20 KiB a token with `f32` KV, so the default holds none beyond about 50,000 tokens and every turn of a longer chat computes the
+rest again. Not changed: the budget is the user's decision. For this model at this length 4,096 is the setting to take; `f16` KV halves
+a snapshot's K and V, not the indexer keys.
 
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about

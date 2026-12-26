@@ -265,8 +265,8 @@ impl LayerState {
 /// A point of a sequence to roll back to (spec S06-R004). Cheap: no KV cells are copied.
 #[derive(Clone)]
 pub struct Checkpoint {
-    pos: u32,
-    layers: Vec<LayerCheckpoint>,
+    pub(crate) pos: u32,
+    pub(crate) layers: Vec<LayerCheckpoint>,
 }
 
 impl SeqState {

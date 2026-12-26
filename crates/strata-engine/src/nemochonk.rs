@@ -21,8 +21,8 @@ use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deltanet::LinearState;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, check_layer_count, ensure_finite, experts, f32_tensor, key_f,
-    key_u, matrix,
+    Checkpoint, LayerCheckpoint, LayerState, ModelError, SeqState, check_layer_count,
+    ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
 };
 use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, top_k};
@@ -485,6 +485,22 @@ struct GdpStep {
     v: Vec<f32>,
     beta: Vec<f32>,
     decay: Vec<f32>,
+}
+
+/// What a GDP block keeps of a verify window: the convolution's inputs, with the history before the window in front, and every
+/// token's step.
+struct GdpWindow {
+    raw: Vec<f32>,
+    steps: Vec<GdpStep>,
+}
+
+/// What [`NemoChonk::rewind`] needs of a window of tokens (S26-R010).
+pub struct Window {
+    /// The position of its first token, and how many it has.
+    from: u32,
+    tokens: usize,
+    /// One for each GDP block, in order.
+    blocks: Vec<GdpWindow>,
 }
 
 /// What the routed half of a MoE FFN hands to the closing half.
@@ -1055,8 +1071,14 @@ impl<'a> NemoChonk<'a> {
     }
 
     /// The gated delta-rule mixer on `n` tokens (`cur`: `n` rows of `n_embd`): the projections and the output projection are
-    /// taken together, the recurrence token by token in order.
-    fn gdp_mix(&self, g: &Gdp<'_>, st: &mut LinearState, cur: &[f32]) -> Vec<f32> {
+    /// taken together, the recurrence token by token in order. `keep` takes what a rewind needs.
+    fn gdp_mix(
+        &self,
+        g: &Gdp<'_>,
+        st: &mut LinearState,
+        cur: &[f32],
+        keep: Option<&mut Vec<GdpWindow>>,
+    ) -> Vec<f32> {
         let _t = prof::span(Phase::Gdp);
         let hp = &self.hp;
         let (h, dk, dv, r) = (hp.gdp_heads, hp.gdp_dk, hp.gdp_dv, HOUSEHOLDER);
@@ -1142,6 +1164,9 @@ impl<'a> NemoChonk<'a> {
                     }
                 }
             }
+        }
+        if let Some(keep) = keep {
+            keep.push(GdpWindow { raw, steps });
         }
         // output gate, per-head RMS norm, scale
         let mut normed = vec![0f32; n * h * dv];
@@ -1622,7 +1647,15 @@ impl<'a> NemoChonk<'a> {
     ///
     /// In a MoE block the routed experts read the streams as they were *before* the mixer, so they run at the same time as the mixer
     /// and the shared FFN: the experts on the pool (CPU), the rest on this thread (mostly the device when an offload is attached).
-    fn block_run(&self, il: usize, pos: usize, st: &mut LayerState, streams: &mut [f32]) {
+    /// `keep` is [`Self::gdp_mix`]'s.
+    fn block_run(
+        &self,
+        il: usize,
+        pos: usize,
+        st: &mut LayerState,
+        streams: &mut [f32],
+        keep: Option<&mut Vec<GdpWindow>>,
+    ) {
         let b = &self.blocks[il];
         let width = self.hp.n_stream * self.hp.n_embd;
         let read_all = |streams: &[f32], w: &[f32], norm: &[f32]| -> Vec<f32> {
@@ -1643,7 +1676,7 @@ impl<'a> NemoChonk<'a> {
         let cur = read_all(streams, &b.hc_attn.read, &b.hc_attn.norm);
         let mix = |streams: &mut [f32]| {
             let out = match (&b.mixer, st) {
-                (Mixer::Gdp(g), LayerState::Linear(s)) => self.gdp_mix(g, s, &cur),
+                (Mixer::Gdp(g), LayerState::Linear(s)) => self.gdp_mix(g, s, &cur, keep),
                 (Mixer::Attn(a), LayerState::Attn(c)) => self.attn_mix(a, c, &cur),
                 _ => unreachable!("the state kind always matches the block kind"),
             };
@@ -1688,11 +1721,17 @@ impl<'a> NemoChonk<'a> {
         }
     }
 
-    /// Runs the embedded tokens `xs` (`n` rows) through every block and returns their streams. `st.pos` is advanced.
+    /// Runs the embedded tokens `xs` (`n` rows) through every block and returns their streams. `st.pos` is advanced. `keep` is
+    /// [`Self::gdp_mix`]'s.
     ///
     /// # Errors
     /// [`ModelError::NonFinite`].
-    fn run_streams(&self, st: &mut SeqState, xs: &[f32]) -> Result<Vec<f32>, ModelError> {
+    fn run_streams(
+        &self,
+        st: &mut SeqState,
+        xs: &[f32],
+        mut keep: Option<&mut Vec<GdpWindow>>,
+    ) -> Result<Vec<f32>, ModelError> {
         let e = self.hp.n_embd;
         let mut streams = Vec::with_capacity(xs.len() * self.hp.n_stream);
         for x in xs.chunks(e) {
@@ -1701,7 +1740,8 @@ impl<'a> NemoChonk<'a> {
             }
         }
         for il in 0..self.hp.n_layer {
-            self.block_run(il, st.pos as usize, &mut st.layers[il], &mut streams);
+            let (pos, layer) = (st.pos as usize, &mut st.layers[il]);
+            self.block_run(il, pos, layer, &mut streams, keep.as_deref_mut());
             ensure_finite(&streams, il, "block output")?;
         }
         st.pos += u32::try_from(xs.len() / e).unwrap_or(u32::MAX);
@@ -1764,7 +1804,7 @@ impl<'a> NemoChonk<'a> {
         st: &mut SeqState,
         x: Vec<f32>,
     ) -> Result<Vec<f32>, ModelError> {
-        let streams = self.run_streams(st, &x)?;
+        let streams = self.run_streams(st, &x, None)?;
         self.head(&streams)
     }
 
@@ -1813,7 +1853,7 @@ impl<'a> NemoChonk<'a> {
                 w.begin_rows(st.pos as usize, part);
             }
             let _t = prof::tokens(part.len());
-            each(&self.run_streams(st, &xs)?)?;
+            each(&self.run_streams(st, &xs, None)?)?;
         }
         Ok(())
     }
@@ -1852,6 +1892,91 @@ impl<'a> NemoChonk<'a> {
         let mut out = Vec::with_capacity(tokens.len() * self.hp.n_vocab);
         self.run_chunks(st, tokens, |streams| self.head_rows(streams, &mut out))?;
         Ok(out)
+    }
+
+    /// As [`Self::forward_batch_all`] for a window of draft tokens, with what [`Self::rewind`] needs. Without it for one token, for
+    /// more than a chunk and under a route trace (which takes the tokens one by one).
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`].
+    pub fn forward_window(
+        &self,
+        st: &mut SeqState,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Option<Window>), ModelError> {
+        let traced = self
+            .trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if traced || !(2..=CHUNK).contains(&tokens.len()) {
+            return Ok((self.forward_batch_all(st, tokens)?, None));
+        }
+        self.check_tokens(tokens)?;
+        let mut xs = Vec::with_capacity(tokens.len() * self.hp.n_embd);
+        for &t in tokens {
+            xs.extend(self.embed(t)?);
+        }
+        let _t = prof::tokens(tokens.len());
+        let mut window = Window {
+            from: st.pos,
+            tokens: tokens.len(),
+            blocks: Vec::new(),
+        };
+        let streams = self.run_streams(st, &xs, Some(&mut window.blocks))?;
+        let mut rows = Vec::with_capacity(tokens.len() * self.hp.n_vocab);
+        self.head_rows(&streams, &mut rows)?;
+        Ok((rows, Some(window)))
+    }
+
+    /// Puts `st`, just fed `window` on top of `ck`, at the state after the window's first `kept` tokens: the bits of restoring
+    /// `ck` and feeding those tokens (S26-R010). `false`, and `st` untouched, when the three do not belong together.
+    #[must_use]
+    pub fn rewind(&self, st: &mut SeqState, ck: &Checkpoint, window: &Window, kept: usize) -> bool {
+        let end = u64::from(window.from) + window.tokens as u64;
+        let fits = ck.pos == window.from
+            && u64::from(st.pos) == end
+            && (1..=window.tokens).contains(&kept)
+            && ck.layers.len() == st.layers.len();
+        if !fits {
+            return false;
+        }
+        let (hd, cd) = (self.hp.kv_row_width(), self.hp.conv_dim());
+        let width = self.hp.gdp_dv * self.hp.gdp_dk;
+        // the heads of all GDP blocks, which wait for nothing
+        let mut heads = Vec::new();
+        let mut blocks = window.blocks.iter();
+        for (layer, ck) in st.layers.iter_mut().zip(&ck.layers) {
+            match (layer, ck) {
+                (LayerState::Attn(c), LayerCheckpoint::Attn(values, cells)) => {
+                    c.truncate(values + kept * hd, cells + kept);
+                }
+                (LayerState::Linear(s), LayerCheckpoint::Linear(old)) => {
+                    let Some(w) = blocks.next() else {
+                        unreachable!("a window has a record for every GDP block");
+                    };
+                    let history = s.conv.len();
+                    s.conv
+                        .copy_from_slice(&w.raw[kept * cd..kept * cd + history]);
+                    let states = s.s.chunks_mut(width).zip(old.s.chunks(width));
+                    heads.extend(states.enumerate().map(|(h, (s, old))| (h, s, old, w)));
+                }
+                _ => unreachable!("a checkpoint belongs to the state it was taken from"),
+            }
+        }
+        let head = |(head, s, old, w): (usize, &mut [f32], &[f32], &GdpWindow)| {
+            s.copy_from_slice(old);
+            let mut read = vec![0f32; self.hp.gdp_dv];
+            for step in &w.steps[..kept] {
+                self.delta_rule(head, step, s, &mut read);
+            }
+        };
+        match crate::threads::side_pool() {
+            Some(pool) => pool.install(|| heads.into_par_iter().for_each(head)),
+            None => heads.into_iter().for_each(head),
+        }
+        st.pos = ck.pos + kept as u32;
+        true
     }
 }
 

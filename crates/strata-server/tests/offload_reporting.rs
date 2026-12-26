@@ -288,3 +288,37 @@ fn a_session_saves_and_restores_through_the_cpu_engine() {
     saves_and_restores_through_the_cpu_engine("strata-offrep", &path, engine_greedy);
     serve_generates_engine_greedy(&fixture("greedy"), engine_greedy);
 }
+
+// covers S26-R010, S06-R001: wrong drafts leave the reply of the CPU engine as it is
+#[test]
+fn rejected_drafts_leave_the_reply() {
+    let path = fixture("drafts");
+    let plain = CpuEngine::open_lazy(&path, "m", 1024).unwrap();
+    let drafting = CpuEngine::open_lazy(&path, "m", 1024)
+        .unwrap()
+        .with_speculation(4);
+    let mut windows = 0;
+    for pair in [[5u32, 17], [3, 9], [41, 2], [60, 8]] {
+        // every token once behind the pair the prompt ends with, so whichever comes first has a draft: what stood behind it there
+        let mut ids: Vec<u32> = (0..90)
+            .flat_map(|t| [pair[0], pair[1], t, (t * 7 + 1) % 90, (t * 5 + 2) % 90])
+            .collect();
+        ids.extend(pair);
+        let run = |e: &CpuEngine| {
+            let mut out = Vec::new();
+            let stats = e
+                .generate(
+                    &common::generation::greedy(16, ids.clone()),
+                    &std::sync::atomic::AtomicBool::new(false),
+                    &mut |t| out.push(t),
+                )
+                .unwrap();
+            (out, stats)
+        };
+        let ((want, _), (got, stats)) = (run(&plain), run(&drafting));
+        assert_eq!(got, want, "pair {pair:?}");
+        windows += stats.steps.spec_rounds.unwrap_or(0);
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(windows >= 3, "{windows} windows");
+}

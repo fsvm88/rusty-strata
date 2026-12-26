@@ -18,8 +18,8 @@ use crate::gptoss::GptOss;
 use crate::granitehybrid::GraniteHybrid;
 use crate::lfm2::Lfm2Moe;
 use crate::mixtral::Mixtral;
-use crate::model::{ModelError, Qwen35Moe, SeqState};
-use crate::nemochonk::NemoChonk;
+use crate::model::{Checkpoint, ModelError, Qwen35Moe, SeqState};
+use crate::nemochonk::{NemoChonk, Window};
 use crate::nemotron_h::NemotronH;
 use crate::qwen2moe::Qwen2Moe;
 use crate::qwen3moe::Qwen3Moe;
@@ -53,6 +53,26 @@ pub trait SeqLm: Send + Sync {
     /// # Errors
     /// As [`Self::forward_batch`].
     fn forward_batch_all(&self, st: &mut SeqState, tokens: &[u32]) -> Result<Vec<f32>, ModelError>;
+
+    /// As [`Self::forward_batch_all`] for a window of draft tokens, with the record [`Self::rewind`] needs when the model can rewind
+    /// (`nemochonk`, S26-R010). The default has none.
+    ///
+    /// # Errors
+    /// As [`Self::forward_batch`].
+    fn forward_window(
+        &self,
+        st: &mut SeqState,
+        tokens: &[u32],
+    ) -> Result<(Vec<f32>, Option<Window>), ModelError> {
+        Ok((self.forward_batch_all(st, tokens)?, None))
+    }
+
+    /// Puts `st`, just fed the window of `record` on top of `ck`, at the state after the window's first `kept` tokens. `false`:
+    /// not possible, `st` is untouched and the caller restores `ck` and feeds those tokens again.
+    fn rewind(&self, st: &mut SeqState, ck: &Checkpoint, record: &Window, kept: usize) -> bool {
+        let _ = (st, ck, record, kept);
+        false
+    }
 
     /// Encodes the sequence `st` (token ids `ids`, last logits `logits`) as a session slot for `model_id`.
     fn slot_encode(&self, model_id: &str, ids: &[u32], st: &SeqState, logits: &[f32]) -> Vec<u8>;
@@ -128,7 +148,19 @@ seq_lm! {
     BailingMoe3 => encode_bailingmoe3, into_bailingmoe3;
     GraniteHybrid => encode_granitehybrid, into_granitehybrid;
     NemotronH => encode_nemotron_h, into_nemotron_h;
-    NemoChonk => encode_nemochonk, into_nemochonk;
+    NemoChonk => encode_nemochonk, into_nemochonk {
+        fn forward_window(
+            &self,
+            st: &mut SeqState,
+            tokens: &[u32],
+        ) -> Result<(Vec<f32>, Option<Window>), ModelError> {
+            NemoChonk::forward_window(self, st, tokens)
+        }
+
+        fn rewind(&self, st: &mut SeqState, ck: &Checkpoint, record: &Window, kept: usize) -> bool {
+            NemoChonk::rewind(self, st, ck, record, kept)
+        }
+    };
     Lfm2Moe => encode_lfm2, into_lfm2;
     Gemma4 => encode_gemma4, into_gemma4;
     Mixtral => encode_mixtral, into_mixtral;

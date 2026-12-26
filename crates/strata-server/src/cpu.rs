@@ -1427,23 +1427,46 @@ impl Engine for CpuEngine {
             /// The target layers whose taps the DSpark drafter reads, when it is the draft source.
             taps: Option<&'a [usize]>,
             store: &'a mut StoreWatch<'a>,
+            /// What the last pass, a window of drafts, left for a rewind.
+            window: Option<strata_engine::nemochonk::Window>,
         }
         impl Decoder for Run<'_> {
             type Checkpoint = AnyCheckpoint;
             fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
                 self.store.before_pass();
+                self.window = None;
                 self.model.feed(self.st, t)
             }
             fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
                 self.store.before_pass();
-                self.model.feed_all(self.st, t)
+                self.window = None;
+                match (self.model, &mut *self.st) {
+                    (AnyModel::Seq(m), AnyState::Seq(st)) => {
+                        let (rows, window) = m.forward_window(st, t)?;
+                        self.window = window;
+                        Ok(rows)
+                    }
+                    (_, st) => self.model.feed_all(st, t),
+                }
+            }
+            fn rewind_window(&mut self, ck: &AnyCheckpoint, kept: usize, _row: &[f32]) -> bool {
+                match (self.model, &mut *self.st, ck, self.window.take()) {
+                    (AnyModel::Seq(m), AnyState::Seq(st), AnyCheckpoint::Seq(ck), Some(w)) => {
+                        m.rewind(st, ck, &w, kept)
+                    }
+                    _ => false,
+                }
             }
             fn feed_traced(
                 &mut self,
                 t: &[u32],
                 all_rows: bool,
             ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+                if all_rows && self.taps.is_none() && matches!(self.model, AnyModel::Seq(_)) {
+                    return Ok((self.feed_all(t)?, None));
+                }
                 self.store.before_pass();
+                self.window = None;
                 match self.taps {
                     Some(layers) => self.model.feed_taps(self.st, t, layers, all_rows),
                     None => self.model.feed_traced(self.st, t, all_rows),
@@ -1486,6 +1509,7 @@ impl Engine for CpuEngine {
             st: &mut st,
             taps: tap_layers.as_deref(),
             store: &mut store,
+            window: None,
         };
         let (produced, ending) = decode(
             &mut Timed::new(&mut run, &mut steps),

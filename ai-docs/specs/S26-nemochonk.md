@@ -47,6 +47,10 @@ oracle (the repo's clean-room habit for new arches).
   session continues with the bits of one never saved (`strata-engine/tests/nemochonk_slots.rs`: five KV formats, eight cuts around the
   32-token chunk, recurrent state and raw indexer keys), and through the server's slots (`strata-server/tests/offload_reporting.rs`).
   Those are synthetic models; the real file is in the table below.
+- **S26-R010 Rewinding a verify window.** After a window of draft tokens of which only the first `kept` hold, the state goes back without running
+  those again: the recurrent states come from the checkpoint and take the delta rule's steps of the kept tokens, whose inputs the window
+  computed; the convolution's history comes from the window's projections; the caches and the indexer keys lose the cells behind. The bits are those
+  of restoring and feeding the kept tokens. A window of one token, of more than one chunk (32) or under a route trace has no record and is fed again.
 
 ## Evidence
 
