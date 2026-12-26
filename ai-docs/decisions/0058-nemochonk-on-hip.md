@@ -585,7 +585,30 @@ the code and closed by a tester, a developer and a reviewer.
 | Looping replies: sampling before anything else | yes | with the file's sampling values both problems were solved with each of three seeds ("Sampling and the two looping replies") |
 | The device-state experiment before any port | agreed | done on HIP: a saving of 14-17% at 7,024 tokens ("Device state: the experiment") |
 
-**Open work** (queued 2026-12-26 in this order at the user's word):
+**The third review (2026-12-26), point by point.** A read-only review of the working tree at `a19c0f9d` (`astra6.3_report1.txt`, the user's, untracked),
+each claim checked by reading the code. "Queued" names the item in the list below; nothing of it was built when this was written.
+
+| Point | Holds? | Outcome |
+|---|---|---|
+| F1. A prompt snapshot is copied before the cache refuses it | yes, `cpu.rs` clones the state and `PrefixCache::store` then compares it with the budget; every architecture on the CPU path | queued, 6. Its second half, cached logits copied on a partial hit, is 1 MiB here and goes along |
+| (found while checking F1) Past the budget nothing is kept | with `f32` KV a snapshot costs 20 KiB a token, so the default 1,024 MiB holds none beyond about 50,000 tokens | queued with 6: measure a second turn at 64k. The size of the budget is the user's decision |
+| F2. A block without `ffn_norm` runs without its FFN; a draft-layer count of the whole model or more is ignored; draft blocks go to the card | yes, all three; llama.cpp decides by the metadata widths and refuses more than one draft layer. The file in use is not affected | queued, 8 |
+| F3. Expert geometry is not checked by the stores | mostly not: both backends compare kind, sizes, ids and batch on every call and leave a job that does not fit to the CPU, and the loader checks the stacks against the metadata. Missing is only a word at the load when blocks differ in shape | lowered from its P0; the notice is queued with 12 |
+| F4. A long run of digits costs quadratic time | yes, `match_tekken` counts the rest of the run for every three digits; request bodies go up to 16 MiB | queued, 7 |
+| F5. `[THINK]` in an answer opens reasoning again; slot files with a wrong indexer ratio or pooled keys are accepted | yes, both; the first breaks S27-R012 ("the tag anywhere else is plain text") | queued, 8 |
+| F6. The packed-key selection: say what a NaN does, test the edges, measure | yes | part of 5 |
+| F7. Vulkan: hidden-values buffer; a third logical device while loading | the first is in the working tree; the second holds and costs only the load | part of 5; queued, 12 |
+| F8. A compressed KV cache is converted whole for every token | yes: `as_f32` converts all rows in each of the 8 attention blocks although at most 2,048 are read, 1 GiB of output a token at 64k | queued, 9 |
+| F9. Rewind a verify window instead of feeding it again | yes, the interface exists and this engine does not use it. "MTP: an estimate" already counts it (the kept states). It would also serve `--lookup-draft`, which exists today | queued, 10, as a prototype |
+| Its remarks on the MTP runs: one rejection pattern in all rounds, fixed store | yes: the ± there is timing only | more patterns with 10 |
+| F10. Several queries in one walk over the indexer keys | yes, prompts only | queued, 11, after the selection |
+| F11. Profile and counts saved apart; trace files of one second overwrite each other; the header may pass the cap; `/props` names fixed sampling values | yes, all small. Versioned generations are more than the profile needs: both files describe the same model and the counts only rank | queued, 12: stop after a failed counts file, exclusive file creation, true values in `/props` |
+| F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | **not queued: the user's decision**, after 6 is measured |
+| F13. The file's sampling values as defaults, with a switch | the same open decision as item 1 | **the user's decision.** Its proposal (off by default, on for this model's configuration) is a good form of it |
+| F14. A failed wait is taken for a finished one | yes: `sync` and `device_wait_idle` results are dropped before memory is freed. Never seen outside injected faults | queued, 13 |
+| Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | from the next series on |
+
+**Open work** (1-5 queued 2026-12-26 at the user's word, 6-13 the same day from the third review):
 
 1. *Looping replies: measured, see "Sampling and the two looping replies".* Open is the user's decision: S13-R009 names the file's
    `general.sampling.*` as defaults, and no code reads them.
@@ -595,6 +618,17 @@ the code and closed by a tester, a developer and a reviewer.
    Recommendation: no port now. A port needs the user's yes.
 4. *MTP, an estimate: done, see "MTP: an estimate".* Recommendation: not now. The download and the subsystem need the user's yes.
 5. *Round trips and the small Vulkan sweeps* named in the table. Little is expected: the router and `latent_down` run on the CPU.
+   With it: the packed-key selection and the smaller hidden-values buffer, both written and not yet compiled.
+6. *Ask the prompt cache before copying* (F1), then time a second turn at 64k.
+7. *Digit runs in linear time* (F4).
+8. *Loader, reasoning tag and slot file checks* (F2, F5).
+9. *Read only the chosen rows of a compressed KV cache* (F8), exact for every format.
+10. *Rewind a verify window* (F9): scratch prototype first, with several rejection patterns; built if `--lookup-draft` gains from it.
+11. *Several queries in one walk over the indexer keys* (F10), prompts from 16k.
+12. *Small ones* (F3's notice, F7's third device, F11).
+13. *Failed device waits* (F14).
+
+A speed change stays only if it gives 3% or more on one of these loads, beyond the noise of paired runs, with the same replies.
 
 **Sampling and the two looping replies (2026-12-26).** `strata-p5b` (the code of `215978cb`), HIP, store 6,000 MiB, context 32,768, `f32` KV.
 "The file's values" are temperature 1.0, `top_p` 1.0 and `min_p` 0.005; the file names no `top_k`, so the server's 20 applied. One run each:
@@ -945,7 +979,8 @@ not run: it is a separate 3.5 GB file that is not on this machine.
 
 *Measured.* Ordinary text (code, prose, a reasoning task, and a request behind 260 list items), 256 tokens each, greedy, 8,192 context, store
 6,000 MiB, guard off, four alternated rounds a backend. In a scratch build the known reply is the draft, each of the two tokens right with a
-given chance. The drafts cost nothing, and all 34 runs gave the same text. Mean of the rounds and their standard deviation:
+given chance. The drafts cost nothing, and all 34 runs gave the same text. Mean of the rounds and their standard deviation (of timing only: the drafts fail
+at the same places in every round). Figures are speed; 15% less time a token, the threshold used for the device state, is +17.6% here:
 
 | Chance that a draft is right | HIP against plain (33.6 ms a token) | Vulkan against plain (32.8 ms) | Window, HIP / Vulkan | Tokens a round |
 |---|---|---|---|---|

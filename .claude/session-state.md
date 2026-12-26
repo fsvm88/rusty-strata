@@ -25,6 +25,11 @@
 - **Running since 15:21: `trio/chain.sh`** (log `trio/chain.log`), serial on port 8099: q10 ladder (`q10/out/all.log`), q8 (`q8/out/all.log`, then
   `q8/analyse.py STEP main1-0 main1-1` etc.), q9 (`q9/out/{hip,vulkan}.txt`), q5 staging sweep and perf (`q5/out/`). Scratch binaries only, no repo code
   changed. No builds or tests while it runs. q5's round trips by arithmetic: `latent_up` at the end of the experts chain saves at most 1.5-2.7%.
+- **Third review queued** (user, 2026-12-26: "evaluate everything in that file and queue it as appropriate"): `astra6.3_report1.txt` (user's, untracked).
+  Verdicts and the queue are in ADR 0058, "The third review" and "Open work" 6-13, in that order: 6 cache admission before the copy (and a second
+  turn at 64k), 7 digit runs, 8 loader / `[THINK]` / slot checks, 9 chosen rows of compressed KV, 10 window rewind prototype, 11 several queries a walk,
+  12 small ones, 13 failed waits. Nothing built yet. User's decisions, not queued: segmented snapshots (F12), sampling defaults (F13), cache budget.
+- Do not edit `nemochonk.rs` while q5 runs: its second prompt is read from that file.
 What is left of the Mistral reports, after checking both reports and the write-out against the code and ADR 0058. This order replaces the
 older queue below and is also in ADR 0058, "Open work". Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. One commit per point, no push.
 1. **q6 looping replies.** The file asks for temperature 1.0 / min_p 0.005, no code reads `general.sampling.*`, a request without a temperature
