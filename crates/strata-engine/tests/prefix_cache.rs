@@ -207,7 +207,7 @@ fn the_upstream_retention_policy_keeps_the_root_and_rotates_the_leaves() {
 fn the_cache_keeps_the_root_and_the_pin_and_sheds_the_stale_tail_first() {
     // the root outlives arbitrarily many newer snapshots (upstream scenario 2 through the cache)
     let mut c = Cache::new(1 << 20, 3);
-    c.insert_with(vec![1, 2], vec![1], None, 8, Role::ROOT);
+    c.insert_with(&[1, 2], &vec![1], None, 8, Role::ROOT);
     for i in 0..5u32 {
         c.insert(vec![1, 2, 3, 4, 5, 6 + i], vec![9], None, 8);
     }
@@ -220,7 +220,7 @@ fn the_cache_keeps_the_root_and_the_pin_and_sheds_the_stale_tail_first() {
     // a stale tail checkpoint leaves before the oldest plain one
     let mut c = Cache::new(1 << 20, 3);
     c.insert(vec![1, 2], vec![0], None, 8);
-    c.insert_with(vec![1, 2, 3, 4], vec![1], None, 8, Role::TAIL);
+    c.insert_with(&[1, 2, 3, 4], &vec![1], None, 8, Role::TAIL);
     c.insert(vec![1, 2, 3, 4, 5, 6], vec![2], None, 8);
     c.insert(vec![7, 7, 7], vec![3], None, 8); // over the cap: the tail must go, not the oldest
     assert_eq!(
@@ -257,7 +257,7 @@ fn the_cache_keeps_the_root_and_the_pin_and_sheds_the_stale_tail_first() {
     assert_eq!(c.lookup(&[1, 2, 3]).map(|h| h.len), Some(3));
     // a one-slot cache has no pin at all: the new snapshot replaces everything, root or not
     let mut c = Cache::new(1 << 20, 1);
-    c.insert_with(vec![1, 2], vec![0], None, 8, Role::ROOT);
+    c.insert_with(&[1, 2], &vec![0], None, 8, Role::ROOT);
     c.insert(vec![3, 4], vec![1], None, 8);
     assert_eq!(
         c.lookup(&[1, 2, 3]).map(|h| h.len),
@@ -265,4 +265,55 @@ fn the_cache_keeps_the_root_and_the_pin_and_sheds_the_stale_tail_first() {
         "one slot keeps only the newest"
     );
     assert_eq!(c.lookup(&[3, 4, 5]).map(|h| h.len), Some(2));
+}
+
+/// A state that counts how often it is copied.
+struct Counted(std::rc::Rc<std::cell::Cell<u32>>);
+
+impl Clone for Counted {
+    fn clone(&self) -> Self {
+        self.0.set(self.0.get() + 1);
+        Self(self.0.clone())
+    }
+}
+
+// covers S10-R005: a state can be gigabytes, so a snapshot the cache will not keep is not copied either
+#[test]
+fn a_refused_snapshot_is_not_copied() {
+    let copies = std::rc::Rc::new(std::cell::Cell::new(0));
+    let state = Counted(copies.clone());
+    let mut c = PrefixCache::new(100, 4);
+    c.insert_with(&[1, 2], &state, None, 101, Role::ROOT);
+    c.insert_checkpoint(&[1, 2], &state, Some(&[0.5]), 101, Role::PLAIN);
+    c.insert_with(&[], &state, None, 1, Role::PLAIN);
+    let mut off = PrefixCache::new(100, 0);
+    off.insert_with(&[1, 2], &state, Some(&[0.5]), 1, Role::PLAIN);
+    assert_eq!((copies.get(), c.len(), off.len()), (0, 0, 0));
+    // one that just fits is kept, for one copy
+    c.insert_with(&[1, 2], &state, None, 100, Role::ROOT);
+    assert_eq!((copies.get(), c.len(), c.bytes()), (1, 1, 100));
+}
+
+// covers S10-R010: a refused snapshot takes no role from those in the cache and moves none of them
+#[test]
+fn a_refused_snapshot_leaves_the_others_as_they_were() {
+    let mut c = Cache::new(24, 8);
+    c.insert_with(&[1], &vec![1], None, 8, Role::ROOT);
+    c.insert_with(&[2], &vec![2], None, 8, Role::PLAIN);
+    c.insert_with(&[3], &vec![3], None, 8, Role::PLAIN);
+    c.insert_with(&[4], &vec![4], None, 25, Role::ROOT);
+    assert_eq!((c.len(), c.bytes()), (3, 24));
+    // the root is still the first one, and the next to go is the oldest of the rest
+    c.insert_with(&[5], &vec![5], None, 8, Role::PLAIN);
+    assert!(c.lookup(&[1, 0]).is_some() && c.lookup(&[2, 0]).is_none());
+    assert!(c.lookup(&[3, 0]).is_some() && c.lookup(&[5, 0]).is_some());
+}
+
+// covers S10-R003: the logits are for a prompt that ends where the snapshot does
+#[test]
+fn a_longer_prompt_gets_no_logits() {
+    let mut c = Cache::new(1 << 20, 8);
+    put(&mut c, &[1, 2], true);
+    assert!(c.lookup(&[1, 2, 3]).unwrap().logits.is_none());
+    assert_eq!(c.lookup(&[1, 2]).unwrap().logits, Some(vec![1.0]));
 }

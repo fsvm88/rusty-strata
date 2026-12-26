@@ -136,7 +136,7 @@ pub struct Hit<S> {
     pub len: usize,
     /// The state after those tokens.
     pub state: S,
-    /// Logits after the last of them, if they were stored (needed only when the whole prompt matched).
+    /// Logits after the last of them, when they are the whole prompt (a longer one computes its own).
     pub logits: Option<Vec<f32>>,
     /// The snapshot is a schedule checkpoint (stored with [`PrefixCache::insert_checkpoint`]), not the end of a prompt
     /// (S23-R014).
@@ -224,7 +224,9 @@ impl<S: Clone> PrefixCache<S> {
         Some(Hit {
             len: best.ids.len(),
             state: best.state.clone(),
-            logits: best.logits.clone(),
+            logits: (best.ids.len() == ids.len())
+                .then(|| best.logits.clone())
+                .flatten(),
             checkpoint: best.checkpoint,
         })
     }
@@ -232,18 +234,18 @@ impl<S: Clone> PrefixCache<S> {
     /// Stores a plain snapshot (replacing one with the same ids), evicting per the retention policy to fit. A snapshot
     /// larger than the whole budget is not stored.
     pub fn insert(&mut self, ids: Vec<u32>, state: S, logits: Option<Vec<f32>>, bytes: usize) {
-        self.insert_with(ids, state, logits, bytes, Role::PLAIN);
+        self.insert_with(&ids, &state, logits.as_deref(), bytes, Role::PLAIN);
     }
 
     /// Stores a snapshot with a [`Role`] (S10-R010): the root and the pins are exclusive ("at most one pinned prefix
     /// at a time", upstream `pin=N`; one chain has one root), the tail checkpoint is the newest one to carry the flag.
     ///
-    /// A snapshot larger than the whole budget is not stored.
+    /// A snapshot larger than the whole budget is not stored, and not copied.
     pub fn insert_with(
         &mut self,
-        ids: Vec<u32>,
-        state: S,
-        logits: Option<Vec<f32>>,
+        ids: &[u32],
+        state: &S,
+        logits: Option<&[f32]>,
         bytes: usize,
         role: Role,
     ) {
@@ -254,9 +256,9 @@ impl<S: Clone> PrefixCache<S> {
     /// [`PrefixCache::insert_with`], and a lookup that mounts it reports [`Hit::checkpoint`] (S23-R014).
     pub fn insert_checkpoint(
         &mut self,
-        ids: Vec<u32>,
-        state: S,
-        logits: Option<Vec<f32>>,
+        ids: &[u32],
+        state: &S,
+        logits: Option<&[f32]>,
         bytes: usize,
         role: Role,
     ) {
@@ -265,14 +267,14 @@ impl<S: Clone> PrefixCache<S> {
 
     fn store(
         &mut self,
-        ids: Vec<u32>,
-        state: S,
-        logits: Option<Vec<f32>>,
+        ids: &[u32],
+        state: &S,
+        logits: Option<&[f32]>,
         bytes: usize,
         mut role: Role,
         checkpoint: bool,
     ) {
-        if bytes > self.budget || ids.is_empty() {
+        if bytes > self.budget || self.max_entries == 0 || ids.is_empty() {
             return;
         }
         if role.root {
@@ -303,9 +305,9 @@ impl<S: Clone> PrefixCache<S> {
         }
         self.clock += 1;
         self.entries.push(Entry {
-            ids,
-            state,
-            logits,
+            ids: ids.to_vec(),
+            state: state.clone(),
+            logits: logits.map(<[f32]>::to_vec),
             bytes,
             tick: self.clock,
             role,

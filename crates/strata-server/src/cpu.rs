@@ -1289,28 +1289,25 @@ impl Engine for CpuEngine {
         tracing::debug!(target: "strata::cache", reused_tokens = start, prompt_tokens = req.ids.len(),
             mtp = mtp.is_some(), "prefix lookup");
         req.prefill.start(req.ids.len(), start);
-        let snapshot = |st: &AnyState,
-                        upto: usize,
-                        logits: Option<Vec<f32>>,
-                        role: Role,
-                        checkpoint: bool| {
-            if !req.checkpoint {
-                return; // `strata_checkpoint: false`: this request leaves no checkpoint behind (spec S10-R011)
-            }
-            let mut c = cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // the budget must include what the entry retains besides the state: the ids and the prompt-end logits
-            let retained = st
-                .bytes()
-                .saturating_add(upto.saturating_mul(4))
-                .saturating_add(logits.as_ref().map_or(0, |l| l.len() * 4));
-            if checkpoint {
-                c.insert_checkpoint(req.ids[..upto].to_vec(), st.clone(), logits, retained, role);
-            } else {
-                c.insert_with(req.ids[..upto].to_vec(), st.clone(), logits, retained, role);
-            }
-        };
+        let snapshot =
+            |st: &AnyState, upto: usize, logits: Option<&[f32]>, role: Role, checkpoint: bool| {
+                if !req.checkpoint {
+                    return; // `strata_checkpoint: false`: this request leaves no checkpoint behind (spec S10-R011)
+                }
+                let mut c = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // the budget must include what the entry retains besides the state: the ids and the prompt-end logits
+                let retained = st
+                    .bytes()
+                    .saturating_add(upto.saturating_mul(4))
+                    .saturating_add(logits.map_or(0, |l| l.len() * 4));
+                if checkpoint {
+                    c.insert_checkpoint(&req.ids[..upto], st, logits, retained, role);
+                } else {
+                    c.insert_with(&req.ids[..upto], st, logits, retained, role);
+                }
+            };
         // The checkpoint schedule (spec S10-R011): the root before the system prompt ends, the periodic points, the
         // opt-in message boundary and tail, and the last turn boundary - a snapshot before that one survives the next
         // request re-rendering the reply; the prompt's own end serves an identical or extended prompt.
@@ -1417,7 +1414,7 @@ impl Engine for CpuEngine {
             }
             match role {
                 Some(role) => snapshot(&st, end, None, role, true),
-                None => snapshot(&st, end, Some(logits.clone()), Role::PLAIN, false),
+                None => snapshot(&st, end, Some(&logits), Role::PLAIN, false),
             }
         }
         drop(prefill_span);
