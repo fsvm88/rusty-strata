@@ -202,7 +202,7 @@ prompt-lookup and MTP speculation (opt-in; MTP is not faster on the real packs, 
 web app (S21); logs and Prometheus metrics (S23); `strata doctor|bench|tune|monitor|connect|models|launch|update`.
 
 **Quality**: `scripts/ci.sh` (fmt, clippy with the panic policy of ADR 0040, tests, spec coverage) is the gate; spec
-coverage is 767 of 789 requirements with tests (`cargo run -q -p xtask -- spec-coverage`, 2026-12-25; it walks `crates/` and `xtask/`). The tree of 2026-12-26 (`nemochonk`'s store on by default) passed `scripts/ci.sh` in 456 s (2,393 default + 946 device tests) and the real-file NemoChonk reply/slot gate on HIP and Vulkan. `ci.sh` fails instead of skipping
+coverage is 767 of 789 requirements with tests (`cargo run -q -p xtask -- spec-coverage`, 2026-12-25; it walks `crates/` and `xtask/`). The tree of 2026-12-26 (`a833ad0a`, `nemochonk`'s third review worked through) passed `scripts/ci.sh` in 537 s (2,421 default + 950 device tests) and the real-file NemoChonk reply/slot gate on HIP and Vulkan. `ci.sh` fails instead of skipping
 when a card it finds does not run the `nemochonk` device tests (S27-R026); the other device tests still skip. Eleven hardening passes,
 the NaN hardening (ADR 0042) and the C-ABI and boundary validation (ADR 0041) are recorded in
 [history.md](history.md); the instrumented suite covered about 90% of lines at the last coverage run. The cargo-fuzz
@@ -212,9 +212,9 @@ targets (`fuzz/`: `gguf_parse`, `tokenizer_vocab`, `quant_blocks`) run locally, 
 
 - A cache shrink during long prompts only, to fund 8,192-row prompt chunks (`research/betelgeuse.md`, candidate 1):
   estimated ~4% TTFT at 8K, not built.
-- `nemochonk`, queued and not started (ADR 0058, "Open work"): the two looping benchmark replies with the file's own sampling values, which
-  the server does not read; prompts above 7,024 tokens; the HIP experiment before any port of GDP and attention state; an MTP estimate;
-  round trips and small Vulkan sweeps.
+- `nemochonk` (ADR 0058, "Open work"): everything queued is measured or built. Left are decisions of the user: the file's own sampling values as
+  defaults (S13-R009; they solve both looping benchmark replies), a larger prompt cache for chats beyond about 50,000 tokens, a port of GDP and
+  attention state, the MTP head, segmented snapshots. Not run: prompts beyond 65,024 tokens.
 - DSpark (ADR 0027) is exact but slower on this disk-bound machine; the device paths for DeepSeek V4/V4.1 likewise.
 - The upstream `STRATA_*` switches beyond the ones honoured (`strata env --upstream` lists every name and its class).
 - The per-spec open items: the spec table above and each spec's status line.

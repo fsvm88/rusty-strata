@@ -586,27 +586,27 @@ the code and closed by a tester, a developer and a reviewer.
 | The device-state experiment before any port | agreed | done on HIP: a saving of 14-17% at 7,024 tokens ("Device state: the experiment") |
 
 **The third review (2026-12-26), point by point.** A read-only review of the working tree at `a19c0f9d` (`astra6.3_report1.txt`, the user's, untracked),
-each claim checked by reading the code. "Queued" names the item in the list below; nothing of it was built when this was written.
+each claim checked by reading the code. "Queued" names the item in the list below; the outcomes were filled in on the evening of the same day.
 
 | Point | Holds? | Outcome |
 |---|---|---|
 | F1. A prompt snapshot is copied before the cache refuses it | yes, `cpu.rs` clones the state and `PrefixCache::store` then compares it with the budget; every architecture on the CPU path | **built** (`7ede182d`), with its second half, the cached logits copied on a partial hit (1 MiB here) |
-| (found while checking F1) Past the budget nothing is kept | with `f32` KV a snapshot costs 20 KiB a token, so the default 1,024 MiB holds none beyond about 50,000 tokens | queued with 6: measure a second turn at 64k. The size of the budget is the user's decision |
+| (found while checking F1) Past the budget nothing is kept | with `f32` KV a snapshot costs 20 KiB a token, so the default 1,024 MiB holds none beyond about 50,000 tokens | measured: a second turn at 65,000 tokens starts after 203 s, with a budget of 4,096 MiB after 3.4 s. The size of the budget is the user's decision |
 | F2. A block without `ffn_norm` runs without its FFN; a draft-layer count of the whole model or more is ignored; draft blocks go to the card | yes, all three; llama.cpp decides by the metadata widths and refuses more than one draft layer. The file in use is not affected | **built** (`c2dd3e1d`); the expert scale and norm keys are now required, as in llama.cpp |
 | F3. Expert geometry is not checked by the stores | mostly not: both backends compare kind, sizes, ids and batch on every call and leave a job that does not fit to the CPU, and the loader checks the stacks against the metadata. Missing is only a word at the load when blocks differ in shape | lowered from its P0 and not built: no file with blocks of different expert shapes is known |
 | F4. A long run of digits costs quadratic time | yes, `match_tekken` counts the rest of the run for every three digits; request bodies go up to 16 MiB | **built** (`31d95ec4`); 21 kinds of long runs over all 12 pre-tokenizers show no other such case |
 | F5. `[THINK]` in an answer opens reasoning again; slot files with a wrong indexer ratio or pooled keys are accepted | yes, both; the first breaks S27-R012 ("the tag anywhere else is plain text") | **built** (`c2dd3e1d`) |
-| F6. The packed-key selection: say what a NaN does, test the edges, measure | yes | part of 5 |
+| F6. The packed-key selection: say what a NaN does, test the edges, measure | yes | **built** (`b48a03d9`): a NaN loses to every number; `tests/nemochonk_best_cells.rs` |
 | F7. Vulkan: hidden-values buffer; a third logical device while loading | the first is in the working tree; the second holds and costs only the load | the buffer is **built** (`6a7e9d1e`); the third device is left: it lives only for the load, and the test of a card that fills up during a load relies on it |
 | F8. A compressed KV cache is converted whole for every token | yes: `as_f32` converts all rows in each of the 8 attention blocks although at most 2,048 are read, 1 GiB of output a token at 64k | **built**: `int8` decode at 32,574 tokens 3.5 -> 22.1 tok/s ("Attention on the CPU") |
 | F9. Rewind a verify window instead of feeding it again | yes, the interface exists and this engine does not use it. "MTP: an estimate" already counts it (the kept states). It would also serve `--lookup-draft`, which exists today | **built**, see "Rewinding a rejected window" |
 | Its remarks on the MTP runs: one rejection pattern in all rounds, fixed store | yes: the ± there is timing only | more patterns with 10 |
 | F10. Several queries in one walk over the indexer keys | yes, prompts only | built, measured, taken out: no gain at 65,024 tokens |
 | F11. Profile and counts saved apart; trace files of one second overwrite each other; the header may pass the cap; `/props` names fixed sampling values | yes, all small. Versioned generations are more than the profile needs: both files describe the same model and the counts only rank | **built** (`536ddf51`): the profile is not saved without its counts, traces never share a file, the cap counts the header, `/props` gives what a request gets |
-| F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | **not queued: the user's decision**, after 6 is measured |
+| F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | **not queued: the user's decision**; 6 is measured, and a larger budget does the same for one chat |
 | F13. The file's sampling values as defaults, with a switch | the same open decision as item 1 | **the user's decision.** Its proposal (off by default, on for this model's configuration) is a good form of it |
 | F14. A failed wait is taken for a finished one | yes: `sync` and `device_wait_idle` results are dropped before memory is freed. Never seen outside injected faults | **built** (`6a7e9d1e`) for the expert store on both backends, with injected failures; dense products only fall back to the CPU, as before |
-| Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | from the next series on |
+| Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | done in the evening's series (they stop at a failed step or another text and refuse a port that is taken); a run under the production policy is not done |
 
 **Open work** (1-5 queued 2026-12-26 at the user's word, 6-13 the same day from the third review):
 

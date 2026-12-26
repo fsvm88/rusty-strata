@@ -12,23 +12,21 @@
   our own tests from the desktop; `nc-dev/director-vram/sample.py` is not running), a real game, a long session, a partial give-back.
 - User's decisions (2026-12-25): `auto` tries HIP first for nemochonk (p5a); the store's default as above (p5b).
 
-## Queue (user, 2026-12-26: "Queue all of the actionable ones"), REOPENED 2026-12-26 ("Resume working")
-- **q6 done** (ADR 0058, "Sampling and the two looping replies"): both looping problems solved with the file's sampling values, three seeds each;
-  29 of the 30 others (`dice_total_twelve` capped, still working; of its seeds 2 and 3 one capped, one right). User's decision pending: build
-  S13-R009's GGUF step or not.
-- **q10 measured** (ADR 0058, "Long context"): 16k/32k/64k usable on both backends (19 tok/s after 65,024). The selection is 9% of a token at 64k,
-  above the 3% threshold: an exact packed-key form is drafted in `trio/q10/sel/` (microbenchmark, not run yet); build it after the series.
-- **q8 done** (ADR 0058, "Device state: the experiment"): the port is on the 15% threshold at 7,024 tokens; recommendation: not now. User's decision.
-- **q9 done** (ADR 0058, "MTP: an estimate"): a 3-token window costs 1.84-1.91 plain tokens; recommendation: not now. User's decision.
-- **q5 done** (ADR 0058, "Round trips and the small Vulkan sweeps"): nothing worth 3%.
-- **Third review** (user, 2026-12-26: "evaluate everything in that file and queue it as appropriate"): `astra6.3_report1.txt` (user's, untracked).
-  Verdicts and queue in ADR 0058, "The third review" and "Open work" 6-13. Committed: 6 (`7ede182d`), 7 (`31d95ec4`), 8 (`c2dd3e1d`), 12
-  (`536ddf51`), 13 and the Vulkan buffer (`6a7e9d1e`). **In the working tree, tested, being measured:** the packed-key selection, 9 (chosen rows of a
-  compressed cache) and 11 (one walk over the keys for a task's tokens), all in `nemochonk.rs`; logits equal to HEAD's in 18 combinations.
-  Open: 10 (`lookup.py` measures first what rejected windows cost `--lookup-draft`), a second turn at 64k, full CI, real files.
-  User's decisions, not queued: segmented snapshots (F12), sampling defaults (F13), cache budget.
-- **Running since 17:43: `trio/r9/all.sh`** (`out/all.log`, stops at the first failure): `strata-p5b` against `strata-r1` (HEAD and the working tree), HIP, then one
-  Vulkan pair, then `lookup.py`. No builds or tests while it runs.
+## Queue (user, 2026-12-26: "Queue all of the actionable ones"), WORKED OFF 2026-12-26 evening
+Everything is in ADR 0058 ("Open work" 1-13, "The third review", and the sections named there). Not pushed, not deployed.
+- q5 nothing worth 3%; q6 both looping replies solved with the file's sampling values; q8 device-state port on the threshold; q9 MTP estimate; q10
+  up to 65,024 tokens.
+- Third review (`astra6.3_report1.txt`, user's, untracked): `7ede182d` cache asks before copying, `31d95ec4` digit runs, `c2dd3e1d` loader / `[THINK]` / slots,
+  `536ddf51` `/props` and traces, `6a7e9d1e` failed waits and a Vulkan buffer, `b48a03d9` chosen rows of a compressed KV cache and packed selection,
+  `a833ad0a` rewinding a rejected window of drafts.
+- Measured and not kept: one walk over the indexer keys for several tokens, four products in one call (patch: `trio/r9/with-dot4.patch`).
+- `scripts/ci.sh` exit 0 at `a833ad0a` (537 s; 2,421 + 950 tests); `scripts/real-files.sh nemochonk hip vulkan` all equal.
+- **Waiting for the user:** S13-R009 (GGUF sampling values as defaults or behind a switch); `model.prompt_cache_mib` for long chats (second turn at
+  65,000 tokens: 203 s with 1,024, 3.4 s with 4,096); the device-state port and the MTP download (recommendation: neither now); segmented
+  snapshots (F12).
+- Scratch: `nc-dev/trio/r9/` (`run.py`, `lookup.py`, `turn2.py`, `out/`); baseline binary for A/B now `nc-dev/strata-r3` (code of `a833ad0a`).
+
+The queue as it was:
 What is left of the Mistral reports, after checking both reports and the write-out against the code and ADR 0058. This order replaces the
 older queue below and is also in ADR 0058, "Open work". Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. One commit per point, no push.
 1. **q6 looping replies.** The file asks for temperature 1.0 / min_p 0.005, no code reads `general.sampling.*`, a request without a temperature
