@@ -19,6 +19,9 @@
 - **q10 measured** (ADR 0058, "Long context"): 16k/32k/64k usable on both backends (19 tok/s after 65,024). The selection is 9% of a token at 64k,
   above the 3% threshold: an exact packed-key form is drafted in `trio/q10/sel/` (microbenchmark, not run yet); build it after the series.
 - **q8 done** (ADR 0058, "Device state: the experiment"): the port is on the 15% threshold at 7,024 tokens; recommendation: not now. User's decision.
+- **q9 done** (ADR 0058, "MTP: an estimate"): a 3-token window costs 1.84-1.91 plain tokens; recommendation: not now. User's decision.
+- **In the working tree, not compiled yet** (timings were running): `best_cells` (`nemochonk.rs`, test `nemochonk_best_cells.rs`) and the smaller
+  hidden-values buffer (`strata-vulkan/src/offload.rs`, inner test). After the q5 series and the dice seeds: tests, clippy, CI, real files.
 - **Running since 15:21: `trio/chain.sh`** (log `trio/chain.log`), serial on port 8099: q10 ladder (`q10/out/all.log`), q8 (`q8/out/all.log`, then
   `q8/analyse.py STEP main1-0 main1-1` etc.), q9 (`q9/out/{hip,vulkan}.txt`), q5 staging sweep and perf (`q5/out/`). Scratch binaries only, no repo code
   changed. No builds or tests while it runs. q5's round trips by arithmetic: `latent_up` at the end of the experts chain saves at most 1.5-2.7%.

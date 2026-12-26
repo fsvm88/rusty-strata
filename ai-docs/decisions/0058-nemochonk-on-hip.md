@@ -581,7 +581,7 @@ the code and closed by a tester, a developer and a reviewer.
 | `--device auto` | yes | S27-R011, HIP first since 2026-12-26 |
 | Fewer round trips; staging depth, command buffers, head buffer, packed layouts, allocations of the CPU misses | not measured | open, 5 below |
 | Longer contexts, up to 256K | up to 64k | usable: 19 tok/s after 65,024 tokens ("Long context") |
-| MTP with two drafts | not measured | open, 4 below |
+| MTP with two drafts | not measured | estimated: 15% only with every assumption at its good end ("MTP: an estimate") |
 | Looping replies: sampling before anything else | yes | with the file's sampling values both problems were solved with each of three seeds ("Sampling and the two looping replies") |
 | The device-state experiment before any port | agreed | done on HIP: a saving of 14-17% at 7,024 tokens ("Device state: the experiment") |
 
@@ -593,7 +593,7 @@ the code and closed by a tester, a developer and a reviewer.
    extrapolation).
 3. *The injected-work experiment on HIP: done, see "Device state: the experiment".* At 7,024 tokens the port sits on the 15% threshold.
    Recommendation: no port now. A port needs the user's yes.
-4. *MTP, an estimate:* what verifying three tokens at once costs. The head is a separate 3.5 GB file that is not on this machine.
+4. *MTP, an estimate: done, see "MTP: an estimate".* Recommendation: not now. The download and the subsystem need the user's yes.
 5. *Round trips and the small Vulkan sweeps* named in the table. Little is expected: the router and `latent_down` run on the CPU.
 
 **Sampling and the two looping replies (2026-12-26).** `strata-p5b` (the code of `215978cb`), HIP, store 6,000 MiB, context 32,768, `f32` KV.
@@ -911,7 +911,7 @@ the chains as they are today), and 14.0-14.9% at short context. That is on the 1
 Method as laid down above, in a scratch copy of `cf823167` with timers: during decode the borrowed kernels run as extra work on the offload's stream,
 right behind the block's first projections and in one piece with them (a lock keeps the store's launch out), results thrown away. Every other
 token carries it, a second run the other half, and each token and block is compared with itself. Store 6,000 MiB, guard off, 91 tokens at
-depth and 123 short a pair; all 13 runs gave the known replies. The desktop held 3.8-3.9 GB of the card and used 12-18% of it. Change of the
+depth and 123 short a pair; all 12 runs gave the known replies. The desktop held 3.8-3.9 GB of the card and used 12-18% of it. Change of the
 experts chain, us a block, mean and standard error (drift between two runs cancels in the mean of the halves):
 
 | Extra work, at 7,024 tokens | Attention blocks (8) | GDP blocks (20) | All 28 | Estimated saving (c) |
@@ -936,6 +936,41 @@ At short context no arm changes the mean of the 28 chains by more than 1.5 us.
   and selection kernels are the hard part of a port (table above). Cheaper steps on the CPU come first: a faster selection, and in prompts one walk
   over the keys for several tokens.
 - Vulkan was not tried. Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q8/` (`out/`, `analyse.py`, `saving.py`).
+
+## MTP: an estimate (2026-12-26)
+
+**Result: verifying three tokens at once costs 1.84-1.91 plain tokens. With the head's own time and its room on the card counted, two drafts a
+round come out between about -17% and +29%; 15% needs a high acceptance and a cheap head together. Recommendation: not now.** The head was
+not run: it is a separate 3.5 GB file that is not on this machine.
+
+*Measured.* Ordinary text (code, prose, a reasoning task, and a request behind 260 list items), 256 tokens each, greedy, 8,192 context, store
+6,000 MiB, guard off, four alternated rounds a backend. In a scratch build the known reply is the draft, each of the two tokens right with a
+given chance. The drafts cost nothing, and all 34 runs gave the same text. Mean of the rounds and their standard deviation:
+
+| Chance that a draft is right | HIP against plain (33.6 ms a token) | Vulkan against plain (32.8 ms) | Window, HIP / Vulkan | Tokens a round |
+|---|---|---|---|---|
+| 1.00 | +57.7 ± 1.1% | +58.8 ± 1.9% | 62.1 / 60.2 ms | 3.00 |
+| 0.83 | +10.4 ± 2.9% | +10.7 ± 0.9% | 63.5 / 61.7 ms | 2.58 |
+| 0.66 | -25.3 ± 1.9% | -24.5 ± 0.7% | 64.2 / 61.8 ms | 2.04 |
+
+A rejection costs 41-43 ms on top: the GDP state cannot be cut back, so the engine restores it and feeds the accepted tokens again. As built,
+no acceptance in upstream's range reaches 15%, even with free drafts.
+
+*Estimated from there.* Keeping the state after each row of the window would replace the second feed (not built; 3 ms a round assumed, about what the
+restore takes today). Assumed too: 3-10 ms a round for two passes of the head (an attention and experts block plus the output matrix each),
+and 0-10% of speed for the 3.5 GB it takes from the store. For the last, the experiment above saw 2-5% at 7,024 tokens and about 1% at short
+context for 1.3 GB less. Upstream gives 66-83% acceptance; whether that is the chance of each draft or the accepted share of all drafts
+was not established, so both are shown (HIP; Vulkan is within 1-2 points):
+
+| Head, loss from the smaller store | Chance of each draft: 0.66 / 0.75 / 0.83 | Accepted share: 0.66 / 0.75 / 0.83 |
+|---|---|---|
+| 3 ms, 0% | +1 / +11 / +21% | +11 / +20 / +28% |
+| 6 ms, 4% | -7 / +2 / +11% | +3 / +11 / +18% |
+| 10 ms, 10% | -17 / -8 / 0% | -8 / -1 / +6% |
+
+- It would need the head's graph, its own indexer and K/V, the kept states and a drafter: a subsystem, for a middle case of about +2 to +11%.
+- What would change this: a measured acceptance on this file near 0.83 a draft, or a head that runs from the host without slowing the CPU's experts.
+- Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q9/` (`run.py`, `estimate.py`, `out/`).
 
 ## Expected result (an estimate, to be replaced by measurement)
 
