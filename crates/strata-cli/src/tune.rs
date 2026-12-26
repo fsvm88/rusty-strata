@@ -263,6 +263,8 @@ pub struct Outcome {
     pub decode_tok_s: Option<f64>,
     /// Median prefill tok/s, `None` when unknown.
     pub prefill_tok_s: Option<f64>,
+    /// The child's `expert_store` (S14-R023); `None` when it failed or its engine has none.
+    pub expert_store: Option<Value>,
     /// The child's error, when it failed.
     pub error: Option<String>,
 }
@@ -289,10 +291,14 @@ pub fn parse_child(stdout: &str) -> Result<(Option<f64>, Option<f64>), String> {
     Ok((median("decode_tok_s"), median("prefill_tok_s")))
 }
 
-/// The engine that a child's report names.
-fn child_engine(stdout: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(stdout.trim()).ok()?;
-    v.get("engine")?.as_str().map(str::to_owned)
+/// The engine that a child's report names, and its expert store.
+fn child_engine(stdout: &str) -> (Option<String>, Option<Value>) {
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    let engine = v["engine"].as_str().map(str::to_owned);
+    (
+        engine,
+        v.get("expert_store").filter(|s| !s.is_null()).cloned(),
+    )
 }
 
 /// Measures each candidate with `run_one` (the child process in the command, a fake in tests). A failure of one
@@ -305,11 +311,12 @@ pub fn sweep(
         .iter()
         .map(
             |c| match run_one(c).and_then(|out| Ok((parse_child(&out)?, child_engine(&out)))) {
-                Ok(((decode, prefill), engine)) => Outcome {
+                Ok(((decode, prefill), (engine, expert_store))) => Outcome {
                     candidate: c.clone(),
                     engine,
                     decode_tok_s: decode,
                     prefill_tok_s: prefill,
+                    expert_store,
                     error: None,
                 },
                 Err(e) => Outcome {
@@ -317,6 +324,7 @@ pub fn sweep(
                     engine: None,
                     decode_tok_s: None,
                     prefill_tok_s: None,
+                    expert_store: None,
                     error: Some(e),
                 },
             },
@@ -574,6 +582,7 @@ pub fn to_json(model: &str, outcomes: &[Outcome], written: Option<&Written>) -> 
             "kv_resident": o.candidate.kv_resident,
             "decode_tok_s": o.decode_tok_s,
             "prefill_tok_s": o.prefill_tok_s,
+            "expert_store": o.expert_store,
             "error": o.error,
         })).collect::<Vec<_>>(),
         "recommended": rec.map(|o| json!({
@@ -606,7 +615,14 @@ pub fn render_human(
     );
     for o in outcomes {
         let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |x| format!("{x:.2}"));
-        let note = o.error.as_deref().unwrap_or("");
+        // a candidate that lost its store is not to be compared with one that had it
+        let lost = match o.expert_store.as_ref().map(|s| &s["state"]) {
+            Some(s) if s == "dropped" || s == "failed" => {
+                "without the expert store (part of the time)"
+            }
+            _ => "",
+        };
+        let note = o.error.as_deref().unwrap_or(lost);
         let window = o
             .candidate
             .kv_resident

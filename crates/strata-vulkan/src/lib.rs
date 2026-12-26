@@ -27,11 +27,32 @@ pub fn shader(name: &str) -> Option<&'static [u8]> {
 
 /// An error of the Vulkan layer, with what was being done.
 #[derive(Debug)]
-pub struct VkError(pub String);
+pub struct VkError {
+    /// What was being done, and what went wrong.
+    pub what: String,
+    no_memory: bool,
+}
+
+impl VkError {
+    /// An error that is not a lack of memory.
+    #[must_use]
+    pub fn new(what: String) -> Self {
+        Self {
+            what,
+            no_memory: false,
+        }
+    }
+
+    /// Whether the driver found no device memory for an allocation.
+    #[must_use]
+    pub fn out_of_memory(&self) -> bool {
+        self.no_memory
+    }
+}
 
 impl std::fmt::Display for VkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "vulkan: {}", self.0)
+        write!(f, "vulkan: {}", self.what)
     }
 }
 
@@ -41,13 +62,19 @@ impl std::error::Error for VkError {}
 #[cfg(test)]
 pub(crate) fn fault(kind: strata_testkit::faults::Fault) -> Result<(), VkError> {
     if strata_testkit::faults::hit(kind) {
-        return Err(VkError(format!("injected: {kind:?}")));
+        if kind == strata_testkit::faults::Fault::ExpertNoMemory {
+            return Err(vk_err("injected", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+        }
+        return Err(VkError::new(format!("injected: {kind:?}")));
     }
     Ok(())
 }
 
 fn vk_err(what: &str, e: vk::Result) -> VkError {
-    VkError(format!("{what}: {e:?}"))
+    VkError {
+        what: format!("{what}: {e:?}"),
+        no_memory: e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    }
 }
 
 /// One cooperative-matrix configuration the device supports (`VkCooperativeMatrixPropertiesKHR`).
@@ -244,7 +271,7 @@ impl HostBuffer {
             .checked_add(data.len())
             .is_none_or(|end| end > self.buf.size as usize)
         {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "{} bytes at {offset} into a host buffer of {}",
                 data.len(),
                 self.buf.size
@@ -265,7 +292,7 @@ impl HostBuffer {
             .checked_add(len)
             .is_none_or(|end| end > self.buf.size as usize)
         {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "{len} bytes at {offset} of a host buffer of {}",
                 self.buf.size
             )));
@@ -284,7 +311,7 @@ impl HostBuffer {
             .checked_add(len)
             .is_none_or(|end| end > self.buf.size as usize)
         {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "{len} bytes at {offset} from a host buffer of {}",
                 self.buf.size
             )));
@@ -349,8 +376,8 @@ impl Vulkan {
     /// [`Self::new`]; the device has double precision in shaders where the card has it and `want_float64` asks for it.
     fn open(want_float64: bool) -> Result<Self, VkError> {
         // SAFETY: loading the system Vulkan loader; the entry outlives everything created from it (it is stored in the struct).
-        let entry =
-            unsafe { ash::Entry::load() }.map_err(|e| VkError(format!("no Vulkan loader: {e}")))?;
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|e| VkError::new(format!("no Vulkan loader: {e}")))?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"strata")
             .api_version(vk::make_api_version(0, 1, 3, 0));
@@ -401,7 +428,7 @@ impl Vulkan {
         let Some((pdev, fam, _, memory_budget)) = pick else {
             // SAFETY: nothing was created from the instance.
             unsafe { instance.destroy_instance(None) };
-            return Err(VkError(
+            return Err(VkError::new(
                 "no device with a compute queue and VK_KHR_cooperative_matrix".into(),
             ));
         };
@@ -612,7 +639,7 @@ impl Vulkan {
         else {
             // SAFETY: the buffer is unused.
             unsafe { self.device.destroy_buffer(raw, None) };
-            return Err(VkError("no device-local memory type".into()));
+            return Err(VkError::new("no device-local memory type".into()));
         };
         let ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
@@ -654,7 +681,7 @@ impl Vulkan {
     /// [`VkError`] when `data` is larger than the buffer or an API call fails.
     pub fn upload(&self, dst: &Buffer, data: &[u8]) -> Result<(), VkError> {
         if data.len() as u64 > dst.size {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "{} bytes into a buffer of {}",
                 data.len(),
                 dst.size
@@ -681,7 +708,7 @@ impl Vulkan {
     /// [`VkError`] when `size` is larger than the buffer or an API call fails.
     pub fn download(&self, src: &Buffer, size: u64) -> Result<Vec<u8>, VkError> {
         if size > src.size {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "{size} bytes from a buffer of {}",
                 src.size
             )));
@@ -714,7 +741,10 @@ impl Vulkan {
     pub fn download_many(&self, parts: &[(&Buffer, u64)]) -> Result<Vec<Vec<u8>>, VkError> {
         for (b, n) in parts {
             if *n > b.size {
-                return Err(VkError(format!("{n} bytes from a buffer of {}", b.size)));
+                return Err(VkError::new(format!(
+                    "{n} bytes from a buffer of {}",
+                    b.size
+                )));
             }
         }
         // (part, source offset, length, offset in the output) pieces of at most the staging size
@@ -748,7 +778,7 @@ impl Vulkan {
                 *cache = Some(self.host_readback_mapped(size)?);
             }
             let Some(stage) = cache.as_ref() else {
-                return Err(VkError("no staging buffer".into()));
+                return Err(VkError::new("no staging buffer".into()));
             };
             let mut rec = self.record()?;
             let mut off = 0u64;
@@ -793,7 +823,7 @@ impl Vulkan {
         let Some(ty) = self.host_type(req.memory_type_bits, prefer) else {
             // SAFETY: the buffer is unused.
             unsafe { self.device.destroy_buffer(raw, None) };
-            return Err(VkError("no host-visible memory type".into()));
+            return Err(VkError::new("no host-visible memory type".into()));
         };
         let ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
@@ -868,7 +898,7 @@ impl Vulkan {
         subgroup: Option<u32>,
     ) -> Result<Pipeline, VkError> {
         if !spirv.len().is_multiple_of(4) {
-            return Err(VkError("SPIR-V is not a whole number of words".into()));
+            return Err(VkError::new("SPIR-V is not a whole number of words".into()));
         }
         let words: Vec<u32> = spirv
             .as_chunks::<4>()
@@ -954,7 +984,7 @@ impl Vulkan {
         fill: Option<u32>,
     ) -> Result<f64, VkError> {
         if buffers.len() as u32 != pipeline.n_buffers {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "{} buffers for a pipeline of {}",
                 buffers.len(),
                 pipeline.n_buffers
@@ -1205,7 +1235,7 @@ impl Vulkan {
     /// [`VkError`] when the recorder is not a profiled one or the results cannot be read.
     pub fn profile(&self, rec: &Recorder) -> Result<Vec<(String, f64)>, VkError> {
         let Some((qp, labels)) = &rec.prof else {
-            return Err(VkError("not a profiled recorder".into()));
+            return Err(VkError::new("not a profiled recorder".into()));
         };
         let mut ts = vec![0u64; 2 * labels.len()];
         // SAFETY: the pool holds the timestamps written by the finished submission.
@@ -1234,7 +1264,7 @@ impl Vulkan {
     /// The end of a binding's range, after checking it against its buffer and, for a storage binding, the offset alignment.
     fn checked_bind(&self, b: Bind<'_>, storage: bool) -> Result<u64, VkError> {
         let invalid = || {
-            VkError(format!(
+            VkError::new(format!(
                 "binding at {} with size {:?} outside a {}-byte buffer",
                 b.offset, b.size, b.buffer.size
             ))
@@ -1245,7 +1275,7 @@ impl Vulkan {
         if storage {
             let alignment = self.props.limits.min_storage_buffer_offset_alignment;
             if alignment != 0 && !b.offset.is_multiple_of(alignment) {
-                return Err(VkError(format!(
+                return Err(VkError::new(format!(
                     "storage binding offset {} is not a multiple of {alignment}",
                     b.offset
                 )));
@@ -1254,7 +1284,7 @@ impl Vulkan {
         let available = b.buffer.size - b.offset;
         let size = b.size.unwrap_or(available);
         if size == 0 {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "zero-length range at {} in a {}-byte buffer",
                 b.offset, b.buffer.size
             )));
@@ -1278,7 +1308,7 @@ impl Vulkan {
         groups: [u32; 3],
     ) -> Result<(), VkError> {
         if binds.len() as u32 != pipeline.n_buffers {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "{} buffers for a pipeline of {}",
                 binds.len(),
                 pipeline.n_buffers
@@ -1386,13 +1416,13 @@ impl Vulkan {
     pub fn copy_range(&self, rec: &mut Recorder, src: Bind<'_>, dst: Bind<'_>, bytes: u64) {
         let checked = (|| {
             if bytes == 0 {
-                return Err(VkError("zero-byte buffer copy".into()));
+                return Err(VkError::new("zero-byte buffer copy".into()));
             }
             if !src.offset.is_multiple_of(4)
                 || !dst.offset.is_multiple_of(4)
                 || !bytes.is_multiple_of(4)
             {
-                return Err(VkError(format!(
+                return Err(VkError::new(format!(
                     "copy source offset {}, destination offset {} and size {bytes} must be multiples of 4",
                     src.offset, dst.offset
                 )));
@@ -1400,7 +1430,7 @@ impl Vulkan {
             let src_end = self.checked_bind(src, false)?;
             let dst_end = self.checked_bind(dst, false)?;
             if bytes > src_end - src.offset || bytes > dst_end - dst.offset {
-                return Err(VkError(format!(
+                return Err(VkError::new(format!(
                     "copy of {bytes} bytes from {} with size {:?} to {} with size {:?}",
                     src.offset, src.size, dst.offset, dst.size
                 )));
@@ -1409,7 +1439,7 @@ impl Vulkan {
         })();
         if let Err(e) = checked {
             if rec.error.is_none() {
-                rec.error = Some(e.0);
+                rec.error = Some(e.what);
             }
             return;
         }
@@ -1440,7 +1470,7 @@ impl Vulkan {
     /// [`VkError`] when the submission fails.
     pub fn start(&self, rec: &Recorder) -> Result<Pending, VkError> {
         if let Some(e) = &rec.error {
-            return Err(VkError(e.clone()));
+            return Err(VkError::new(e.clone()));
         }
         let cbs = [rec.cb];
         let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
@@ -1558,7 +1588,7 @@ impl Vulkan {
     /// [`VkError`] when ending fails.
     pub fn finish(&self, rec: &Recorder) -> Result<(), VkError> {
         if let Some(e) = &rec.error {
-            return Err(VkError(e.clone()));
+            return Err(VkError::new(e.clone()));
         }
         #[cfg(test)]
         fault(strata_testkit::faults::Fault::Record)?;

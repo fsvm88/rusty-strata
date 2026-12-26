@@ -23,7 +23,7 @@ use strata_engine::mtp::{
 };
 use strata_engine::nemochonk::NemoChonk;
 use strata_engine::nemotron_h::NemotronH;
-use strata_engine::offload::{MatvecOffload, OffloadStats, StoreState};
+use strata_engine::offload::{MatvecOffload, OffloadStats, StoreMemory, StoreState};
 use strata_engine::prefix_cache::{PrefixCache, Role};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -317,6 +317,8 @@ impl AnyModel {
 struct Loaded {
     /// The device offload of this model's matrices (S27-R009); declared first so it is gone before the mapping is.
     offload: Option<strata_engine::offload::Registration>,
+    /// That offload and the guard of its expert store, for the requests that run on these weights (S27-R025).
+    guarded: Option<(Weak<dyn MatvecOffload>, StoreGuard)>,
     /// Fingerprint session files are bound to (spec S16-R002).
     model_id: String,
     /// Snapshots of processed prompts (spec S10); dies with the weights.
@@ -423,6 +425,7 @@ impl Loaded {
         let mtp_embedded = draft_head_report(static_set, None).embedded;
         Ok(Self {
             offload: None,
+            guarded: None,
             model_id,
             cache: Mutex::new(PrefixCache::new(cache_bytes, cache_entries)),
             model,
@@ -454,6 +457,61 @@ type Serving = (
     Option<Weak<dyn MatvecOffload>>,
     Option<StoreGuard>,
 );
+
+/// How often a running request asks for the card's free memory (S27-R025).
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn warn_dropped(free_mib: u64) {
+    tracing::warn!(target: "strata::device",
+        "only {free_mib} MiB free on the card, less than device.vram_reserve_mib: the expert store is off and holds no \
+         memory; the CPU computes the routed experts until there is room again");
+}
+
+/// Gives the expert store's memory back inside a request (S27-R025): that of the request's own weights, also when others were
+/// loaded meanwhile. It takes none of the engine's locks, and never lets a store come back.
+struct StoreWatch<'a> {
+    guarded: Option<&'a (Weak<dyn MatvecOffload>, StoreGuard)>,
+    looked: Option<std::time::Instant>,
+    /// The MiB that were free when the card was found short, while another request keeps the store from being dropped.
+    short: Option<u64>,
+}
+
+impl<'a> StoreWatch<'a> {
+    fn new(weights: &'a Loaded) -> Self {
+        Self {
+            guarded: weights.guarded.as_ref(),
+            looked: None,
+            short: None,
+        }
+    }
+
+    /// Before each pass of the request, when it does not use the device itself.
+    fn before_pass(&mut self) {
+        let Some((offload, guard)) = self.guarded else {
+            return;
+        };
+        let Some(offload) = offload.upgrade() else {
+            return;
+        };
+        if offload.store_state() != StoreState::On {
+            self.short = None;
+            return;
+        }
+        if self.short.is_none() && self.looked.is_none_or(|t| t.elapsed() >= LOOK_EVERY) {
+            self.looked = Some(std::time::Instant::now());
+            self.short = offload
+                .card_free()
+                .filter(|&free| guard.short(Some(free)))
+                .map(|free| free >> 20);
+        }
+        if let Some(mib) = self.short
+            && offload.drop_store()
+        {
+            self.short = None;
+            warn_dropped(mib);
+        }
+    }
+}
 
 /// Runs opt-in profile maintenance when a request returns, including early returns and errors.
 struct ProfileRequestEnd<'a>(&'a CpuEngine);
@@ -876,6 +934,7 @@ impl CpuEngine {
                 Ok(o) => match loaded.attach(o) {
                     Ok((attached, summary)) => {
                         tracing::info!(target: "strata::device", "{summary}");
+                        loaded.guarded = o.guard.clone().map(|guard| (attached.clone(), guard));
                         serving = (o.device, Some(attached), o.guard.clone());
                         break;
                     }
@@ -980,6 +1039,9 @@ impl Engine for CpuEngine {
     fn store_state(&self) -> Option<StoreState> {
         Some(self.attached()?.store_state())
     }
+    fn store_memory(&self) -> Option<StoreMemory> {
+        self.attached()?.store_memory()
+    }
     /// Asked once, when the server starts: a later load may bring the guard (S27-R011).
     fn governs_vram(&self) -> bool {
         self.offloads.iter().flatten().any(|o| o.guard.is_some())
@@ -1007,12 +1069,9 @@ impl Engine for CpuEngine {
         let free = offload.card_free();
         let now = self.guard_clock.elapsed().as_secs_f64();
         let mib = free.unwrap_or_default() >> 20;
+        guard.retries(offload.store_failures());
         match guard.observe(now, free, offload.store_state()) {
-            StoreAction::Drop if offload.drop_store() => {
-                tracing::warn!(target: "strata::device",
-                    "only {mib} MiB free on the card, less than device.vram_reserve_mib: the expert store is off and holds no \
-                     memory; the CPU computes the routed experts until there is room again");
-            }
+            StoreAction::Drop if offload.drop_store() => warn_dropped(mib),
             StoreAction::Rebuild if offload.rebuild_store() => {
                 tracing::info!(target: "strata::device",
                     "{mib} MiB free on the card: the next request may allocate the expert store again");
@@ -1283,12 +1342,18 @@ impl Engine for CpuEngine {
                     "strata_prefix pin: the cache holds no checkpoint at that length");
             }
         }
+        let mut store = StoreWatch::new(&weights);
+        // a longer pass would keep the card's memory from another program for longer than the watch looks at it (S27-R025)
+        let chunk = match weights.guarded {
+            Some(_) => self.prefill_chunk.min(DEFAULT_PREFILL_CHUNK),
+            None => self.prefill_chunk,
+        };
         let cuts = self.prompt_cache.cuts(
             &req.ids,
             start,
             self.turn,
             turn_at,
-            self.prefill_chunk,
+            chunk,
             pin.filter(|&p| p > start),
         );
         let mut steps = StepStats {
@@ -1297,7 +1362,7 @@ impl Engine for CpuEngine {
         };
         let mut at = start;
         // the chunk size in effect; a pass that runs out of memory halves it for the rest of the prompt (S09-R006)
-        let mut size = self.prefill_chunk;
+        let mut size = chunk;
         let pieces = cuts
             .into_iter()
             .map(|(end, role)| (end, Some(role)))
@@ -1320,6 +1385,7 @@ impl Engine for CpuEngine {
                         "out of memory while reading the prompt, even one token per pass".into(),
                     ));
                 }
+                store.before_pass();
                 let chunk_start = std::time::Instant::now();
                 logits = match (mtp.as_mut(), dspark.as_mut(), tap_layers.as_deref()) {
                     (Some(d), _, _) => {
@@ -1363,13 +1429,16 @@ impl Engine for CpuEngine {
             st: &'a mut AnyState,
             /// The target layers whose taps the DSpark drafter reads, when it is the draft source.
             taps: Option<&'a [usize]>,
+            store: &'a mut StoreWatch<'a>,
         }
         impl Decoder for Run<'_> {
             type Checkpoint = AnyCheckpoint;
             fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+                self.store.before_pass();
                 self.model.feed(self.st, t)
             }
             fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+                self.store.before_pass();
                 self.model.feed_all(self.st, t)
             }
             fn feed_traced(
@@ -1377,6 +1446,7 @@ impl Engine for CpuEngine {
                 t: &[u32],
                 all_rows: bool,
             ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+                self.store.before_pass();
                 match self.taps {
                     Some(layers) => self.model.feed_taps(self.st, t, layers, all_rows),
                     None => self.model.feed_traced(self.st, t, all_rows),
@@ -1418,6 +1488,7 @@ impl Engine for CpuEngine {
             model,
             st: &mut st,
             taps: tap_layers.as_deref(),
+            store: &mut store,
         };
         let (produced, ending) = decode(
             &mut Timed::new(&mut run, &mut steps),

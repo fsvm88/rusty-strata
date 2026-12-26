@@ -232,6 +232,12 @@ pub enum StoreAction {
 /// The room worth building a dropped store again for, when it may be larger (chosen, not measured).
 const USEFUL_STORE: u64 = 1 << 30;
 
+/// What a store leaves free above the reserve when it is allocated (chosen, not measured).
+const STORE_MARGIN: u64 = 512 << 20;
+
+/// The longest wait of a dropped store, however many allocations failed.
+const WAIT_MAX_SECS: f64 = 600.0;
+
 /// Keeps the reserve while a matvec offload serves (S27-R025). Its store is one allocation: all of it goes or none.
 #[derive(Debug, Clone)]
 pub struct StoreGuard {
@@ -240,20 +246,23 @@ pub struct StoreGuard {
     leave: u64,
     /// The free memory that a dropped store waits for, and for how long.
     back: u64,
+    wait_secs: f64,
+    /// [`Self::wait_secs`] when the last allocation worked.
     dwell_secs: f64,
     /// Since when that much has been free.
     above_since: Option<f64>,
 }
 
 impl StoreGuard {
-    /// A guard of `reserve` free bytes for a store of at most `budget` bytes, with the hysteresis and the dwell of `policy`.
+    /// A guard of `reserve` free bytes for a store of at most `budget` bytes, with the dwell of `policy`.
     #[must_use]
     pub fn new(policy: Policy, reserve: u64, budget: u64) -> Self {
-        let leave = reserve.saturating_add(policy.hysteresis);
+        let leave = reserve.saturating_add(STORE_MARGIN);
         Self {
             reserve,
             leave,
             back: leave.saturating_add(USEFUL_STORE.min(budget)),
+            wait_secs: policy.dwell_secs,
             dwell_secs: policy.dwell_secs,
             above_since: None,
         }
@@ -266,18 +275,32 @@ impl StoreGuard {
         self.leave
     }
 
+    /// Whether a store that is on has to go, with `free` bytes free: the check inside a request, which changes nothing here.
+    #[must_use]
+    pub fn short(&self, free: Option<u64>) -> bool {
+        free.is_some_and(|f| f < self.reserve)
+    }
+
+    /// `failures` allocations in a row have failed for lack of memory: each doubles the wait of a dropped store.
+    pub fn retries(&mut self, failures: u32) {
+        // 2^10 dwells are far above the longest wait
+        let doubled = f64::from(1u32 << failures.min(10));
+        self.wait_secs = (self.dwell_secs * doubled).min(WAIT_MAX_SECS);
+    }
+
     /// One sample at `now` (seconds from any origin): the card's `free` bytes (`None`: unknown) and the store's state.
     pub fn observe(&mut self, now: f64, free: Option<u64>, state: StoreState) -> StoreAction {
         if state == StoreState::Dropped && free.is_some_and(|f| f >= self.back) {
             let since = *self.above_since.get_or_insert(now);
-            return if now - since < self.dwell_secs {
-                StoreAction::Hold
-            } else {
-                StoreAction::Rebuild
-            };
+            if now - since < self.wait_secs {
+                return StoreAction::Hold;
+            }
+            // the request may drop the store again before the next sample: that one has to wait like any other
+            self.above_since = None;
+            return StoreAction::Rebuild;
         }
         self.above_since = None;
-        if state == StoreState::On && free.is_some_and(|f| f < self.reserve) {
+        if state == StoreState::On && self.short(free) {
             StoreAction::Drop
         } else {
             StoreAction::Hold
@@ -374,6 +397,60 @@ mod store_guard_tests {
         }
         assert_eq!(g.observe(3_600.0, Some(0), StoreState::On), Drop);
         assert_eq!(dropped(&mut g, 3_601), Some(30));
+    }
+
+    // covers S27-R025: the check inside a request goes by the reserve alone, as the tick does
+    #[test]
+    fn a_request_is_short_below_the_reserve_only() {
+        let g = guard(BUDGET);
+        for (free, short) in [
+            (Some(0), true),
+            (Some(RESERVE - 1), true),
+            (Some(RESERVE), false),
+            (Some(9_000 * MIB), false),
+            (None, false),
+        ] {
+            assert_eq!(g.short(free), short, "{free:?}");
+        }
+        let none = StoreGuard::new(Policy::default(), 0, u64::MAX);
+        assert!(!none.short(Some(0)), "no reserve at all");
+    }
+
+    // covers S27-R025: a request drops the store that its own first tick let come back. No tick saw the store on meanwhile, and
+    // the room of before that drop is no reason to build it again
+    #[test]
+    fn a_drop_inside_the_request_that_rebuilt_it_waits_the_whole_dwell_again() {
+        let mut g = guard(BUDGET);
+        let mut tick = |t: u32| g.observe(f64::from(t), Some(9_000 * MIB), StoreState::Dropped);
+        assert_eq!((0..=30).find(|&t| tick(t) == Rebuild), Some(30));
+        // the request ran from 30 to 40 and gave the store back in between
+        assert_eq!((41..200).find(|&t| tick(t) == Rebuild), Some(71));
+    }
+
+    // covers S27-R025: an allocation that finds no memory where the figure showed room is tried less and less often
+    #[test]
+    fn failed_allocations_double_the_wait_up_to_ten_minutes() {
+        let mut g = guard(BUDGET);
+        let mut from = 0u32;
+        let mut wait = |failures: u32| {
+            let at = (from..from + 2_000)
+                .find(|&t| {
+                    g.retries(failures);
+                    let a = g.observe(f64::from(t), Some(9_000 * MIB), StoreState::Dropped);
+                    a == Rebuild
+                })
+                .expect("never tried again");
+            let waited = at - from;
+            // the attempt, during which a tick may see the store on: that is no allocation yet
+            g.retries(failures);
+            g.observe(f64::from(at + 1), Some(9_000 * MIB), StoreState::On);
+            from = at + 2;
+            waited
+        };
+        let waits: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 40, u32::MAX].map(&mut wait).to_vec();
+        assert_eq!(waits, [30, 60, 120, 240, 480, 600, 600, 600, 600]);
+        // one that worked
+        assert_eq!(wait(0), 30);
     }
 
     // covers S27-R025: without the driver's figure, without a store and after a failed allocation there is nothing to do

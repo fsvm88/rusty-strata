@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use strata_engine::offload::{
-    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreState, Stored,
+    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreMemory,
+    StoreState, Stored,
 };
 use strata_engine::prof::{self, Phase};
 use strata_engine::residency::{ProfileUpload, StoreSize};
@@ -143,7 +144,7 @@ impl VkOffload {
         budget: u64,
     ) -> Result<Self, VkError> {
         if tensors.is_empty() {
-            return Err(VkError("no matrices to offload".into()));
+            return Err(VkError::new("no matrices to offload".into()));
         }
         let mut found = Vec::with_capacity(tensors.len());
         // the input buffers, the pipelines and the device itself, on top of what is counted below
@@ -151,7 +152,7 @@ impl VkOffload {
         for (name, rows, cols) in tensors {
             let data = set
                 .tensor_data(name)
-                .map_err(|e| VkError(format!("{name}: {e}")))?;
+                .map_err(|e| VkError::new(format!("{name}: {e}")))?;
             let q8 = set
                 .tensor_info(name)
                 .is_some_and(|i| i.ty == GgmlType::Q8_0);
@@ -162,7 +163,7 @@ impl VkOffload {
                 || cols % 32 != 0
                 || blocks.and_then(|b| b.checked_mul(BLOCK)) != Some(data.len())
             {
-                return Err(VkError(format!(
+                return Err(VkError::new(format!(
                     "{name}: not a {rows} x {cols} Q8_0 matrix"
                 )));
             }
@@ -182,22 +183,22 @@ impl VkOffload {
             need += y_bytes;
         }
         if need > budget {
-            return Err(VkError(format!(
+            return Err(VkError::new(format!(
                 "the dense matrices need {} MiB of device memory and {} MiB are available",
                 need.div_ceil(1 << 20),
                 budget >> 20
             )));
         }
         let code = shader("matvec_q8_0_exact")
-            .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+            .ok_or_else(|| VkError::new("built without shaders (no glslc)".into()))?;
         let name = vk.name();
         let pipeline = vk.pipeline(code, 4, 8, None)?;
         let code = shader("matvec_q8_0_exact4")
-            .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+            .ok_or_else(|| VkError::new("built without shaders (no glslc)".into()))?;
         let together = vk.pipeline(code, 4, 12, None)?;
         let act = if vk.float64() {
             let code = shader("expert_act_q8")
-                .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+                .ok_or_else(|| VkError::new("built without shaders (no glslc)".into()))?;
             Some(vk.pipeline(code, 3, 12, None)?)
         } else {
             None
@@ -210,7 +211,7 @@ impl VkOffload {
             let packed = repack(data);
             let weights = vk.buffer(packed.len() as u64)?;
             vk.upload(&weights, &packed)
-                .map_err(|e| VkError(format!("{tensor}: {e}")))?;
+                .map_err(|e| VkError::new(format!("{tensor}: {e}")))?;
             held.push(Held {
                 start: data.as_ptr() as usize,
                 len: data.len(),
@@ -276,13 +277,24 @@ impl VkOffload {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         if !device.vk.float64() {
-            return Err(VkError(
+            return Err(VkError::new(
                 "the expert store needs double precision in shaders".into(),
             ));
         }
         self.experts = Some(Mutex::new(Store::new(budget, reserve)?));
         self.counters.set_store(StoreState::On);
         Ok(())
+    }
+
+    /// The store holds `experts` at most, all that the file has. `auto`: its size was not asked for, so an allocation that finds
+    /// no memory is one to try again ([`StoreState::Dropped`]).
+    pub fn limit_expert_store(&mut self, experts: u64, auto: bool) {
+        if let Some(store) = self.experts.as_mut() {
+            store.get_mut().unwrap_or_else(PoisonError::into_inner).most = experts;
+        }
+        if auto {
+            self.counters.set_store_auto();
+        }
     }
 
     /// Allocates the store now and warms it from `uploads`, once, in ranking order until the store is full.
@@ -293,7 +305,7 @@ impl VkOffload {
     pub fn with_expert_profile(&mut self, uploads: &[ProfileUpload<'_>]) -> Result<(), VkError> {
         let counters = &self.counters;
         let Some(store) = self.experts.as_mut() else {
-            return Err(VkError(
+            return Err(VkError::new(
                 "an expert profile needs device.expert_cache_mib".into(),
             ));
         };
@@ -376,7 +388,7 @@ impl VkOffload {
 
 /// `v` as a shader's constant or a dispatch's size.
 fn count(v: usize) -> Result<u32, VkError> {
-    u32::try_from(v).map_err(|e| VkError(e.to_string()))
+    u32::try_from(v).map_err(|e| VkError::new(e.to_string()))
 }
 
 impl Device {
@@ -501,7 +513,7 @@ impl Device {
         let (up, down, inv, clamp) = key;
         let record = |device: &Self| {
             let Some(act) = device.act.as_ref() else {
-                return Err(VkError("no double precision in shaders".into()));
+                return Err(VkError::new("no double precision in shaders".into()));
             };
             let constants = (f32::from_bits(inv), f32::from_bits(clamp));
             device.record_ffn(act, (up, down, n), constants)
@@ -560,7 +572,7 @@ impl Device {
 
     /// The output of matrix `i` of the last submission, written at byte `at`.
     fn read_output(&self, at: u64, out: &mut [f32]) -> Result<(), VkError> {
-        let at = usize::try_from(at).map_err(|e| VkError(e.to_string()))?;
+        let at = usize::try_from(at).map_err(|e| VkError::new(e.to_string()))?;
         let raw = self.y_host.read(at, out.len() * 4)?;
         for (o, b) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
             *o = f32::from_le_bytes(*b);
@@ -613,6 +625,23 @@ impl Device {
     }
 }
 
+impl VkOffload {
+    /// The store, when no call is running. One whose last call panicked is emptied first: what that call left is not known.
+    fn idle_store(&self) -> Option<MutexGuard<'_, Store>> {
+        let lock = self.experts.as_ref()?;
+        match lock.try_lock() {
+            Ok(store) => Some(store),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(e)) => {
+                let mut store = e.into_inner();
+                store.release(&self.counters);
+                lock.clear_poison();
+                Some(store)
+            }
+        }
+    }
+}
+
 impl MatvecOffload for VkOffload {
     fn stats(&self) -> OffloadStats {
         self.counters.stats()
@@ -627,23 +656,30 @@ impl MatvecOffload for VkOffload {
         device.vk.free_bytes_now()
     }
 
+    fn store_memory(&self) -> Option<StoreMemory> {
+        self.counters.store_memory()
+    }
+
+    fn store_failures(&self) -> u32 {
+        self.counters.store_failures()
+    }
+
     fn drop_store(&self) -> bool {
-        let Some(Ok(mut store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+        let Some(mut store) = self.idle_store() else {
             return false;
         };
         let dropped = self
             .counters
             .turn_store(StoreState::On, StoreState::Dropped);
         if dropped {
-            store.release();
-            self.counters.resident(0);
+            store.release(&self.counters);
         }
         dropped
     }
 
     fn rebuild_store(&self) -> bool {
         // the lock keeps the state still
-        let Some(Ok(_store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+        let Some(_store) = self.idle_store() else {
             return false;
         };
         self.counters

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use strata_engine::expert_plan::{Profile, counts_from_bytes, counts_to_bytes, write_atomic};
 use strata_engine::nemochonk;
 use strata_engine::offload::{
-    ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreState, Stored,
+    ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreMemory, StoreState, Stored,
 };
 use strata_engine::residency::{ProfileLog, ProfileUpload, profile_uploads};
 use strata_gguf::{GgmlType, GgufSet};
@@ -332,6 +332,14 @@ impl MatvecOffload for ProfileOffload {
         self.inner.store_state()
     }
 
+    fn store_memory(&self) -> Option<StoreMemory> {
+        self.inner.store_memory()
+    }
+
+    fn store_failures(&self) -> u32 {
+        self.inner.store_failures()
+    }
+
     fn card_free(&self) -> Option<u64> {
         self.inner.card_free()
     }
@@ -405,7 +413,21 @@ mod tests {
 
     struct Mock;
 
+    const MEMORY: strata_engine::offload::StoreMemory = strata_engine::offload::StoreMemory {
+        experts: 7,
+        bytes: 9,
+        auto: true,
+    };
+
     impl MatvecOffload for Mock {
+        fn store_memory(&self) -> Option<strata_engine::offload::StoreMemory> {
+            Some(MEMORY)
+        }
+
+        fn store_failures(&self) -> u32 {
+            3
+        }
+
         fn matvec(
             &self,
             _data: &[u8],
@@ -474,6 +496,19 @@ mod tests {
             assert_eq!(counts[2 * 8 + 4], 2);
             assert_eq!(counts[2 * 8 + 1], 1);
             assert_eq!(counts.iter().sum::<u64>(), 3);
+        });
+    }
+
+    // covers S27-R025, S27-R027: a method with a default body is easily forgotten in a wrapper
+    #[test]
+    fn the_recorder_hides_nothing_of_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("learned.strp");
+        with_bytes(&strata_testkit::tiny_nemochonk_mxfp4(5), |set| {
+            let prepared = prepare(set, &save_options(&path, None)).unwrap();
+            let offload = wrap(Arc::new(Mock), prepared.recorder);
+            assert_eq!(offload.store_memory(), Some(MEMORY));
+            assert_eq!(offload.store_failures(), 3);
         });
     }
 

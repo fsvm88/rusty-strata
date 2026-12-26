@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use strata_engine::nemochonk::expert_total;
 use strata_engine::offload::MatvecOffload;
 #[cfg(any(feature = "hip", feature = "vulkan"))]
 use strata_gguf::GgmlType;
@@ -62,8 +63,50 @@ fn profile_requested(req: &DeviceRequest<'_>) -> bool {
         || req.expert_profile_save_every.is_some()
 }
 
+/// The expert store that `device.expert_cache_mib` and `device.vram_governor` ask for (S27-R018).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreAsk {
+    /// None.
+    Off,
+    /// As much as the free memory allows: the size is not set.
+    Auto,
+    /// At most this many bytes, more than 0.
+    AtMost(u64),
+}
+
+/// The bytes asked for; 0 is none.
+impl From<u64> for StoreAsk {
+    fn from(bytes: u64) -> Self {
+        if bytes == 0 {
+            Self::Off
+        } else {
+            Self::AtMost(bytes)
+        }
+    }
+}
+
+impl StoreAsk {
+    fn of(req: &DeviceRequest<'_>) -> Self {
+        match req.expert_cache_mib {
+            Some(mib) => mib.saturating_mul(1 << 20).into(),
+            // nothing would give the memory back
+            None if req.vram_governor == Some(false) => Self::Off,
+            None => Self::Auto,
+        }
+    }
+
+    /// The most bytes it may take.
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Off => 0,
+            Self::Auto => u64::MAX,
+            Self::AtMost(bytes) => bytes,
+        }
+    }
+}
+
 /// Reads and validates the profile options before a backend is constructed.
-fn profile_options(req: &DeviceRequest<'_>, experts: u64) -> Result<ProfileOptions, Refusal> {
+fn profile_options(req: &DeviceRequest<'_>, ask: StoreAsk) -> Result<ProfileOptions, Refusal> {
     if !profile_requested(req) {
         return Ok(ProfileOptions::default());
     }
@@ -83,14 +126,19 @@ fn profile_options(req: &DeviceRequest<'_>, experts: u64) -> Result<ProfileOptio
             })?,
         ),
     };
-    if experts == 0 {
+    if ask == StoreAsk::Off {
         let key = if req.expert_profile.is_some() {
             "device.expert_profile"
         } else {
             "device.expert_profile_save"
         };
+        let why = if req.expert_cache_mib.is_some() {
+            "device.expert_cache_mib = 0 turns it off"
+        } else {
+            "with device.vram_governor = false there is one only for a device.expert_cache_mib"
+        };
         return Err(Refusal::Option(format!(
-            "{key} for nemochonk needs device.expert_cache_mib: the profile ranks the experts of a device store"
+            "{key} for nemochonk needs the expert store, whose experts the profile ranks: {why}"
         )));
     }
     let load = req
@@ -159,10 +207,15 @@ fn prepare_vulkan<'a>(
     prepare(set, options)
 }
 
-/// Checks the profile against the file before any device is opened or allocated.
-fn validate_profile(req: &DeviceRequest<'_>, options: &ProfileOptions) -> Result<(), Refusal> {
+/// Checks the profile against the file before any device is opened or allocated. A store that nobody asked for and that does not
+/// take the file's experts is no error: what is left of the options is then without the warm start.
+fn validate_profile(
+    req: &DeviceRequest<'_>,
+    options: ProfileOptions,
+    ask: StoreAsk,
+) -> Result<ProfileOptions, Refusal> {
     if !options.active() {
-        return Ok(());
+        return Ok(options);
     }
     let set = GgufSet::open(req.path).map_err(|e| {
         Refusal::Failed(format!("device.expert_profile {}: {e}", req.path.display()))
@@ -170,9 +223,42 @@ fn validate_profile(req: &DeviceRequest<'_>, options: &ProfileOptions) -> Result
     set.check_complete().map_err(|e| {
         Refusal::Failed(format!("device.expert_profile {}: {e}", req.path.display()))
     })?;
-    prepare_request(&set, req.kind, options)
-        .map(|_| ())
-        .map_err(Refusal::Option)
+    let Err(e) = prepare_request(&set, req.kind, &options) else {
+        return Ok(options);
+    };
+    // `prepare` checks the same but for the kinds that the backend takes
+    if ask == StoreAsk::Auto && prepare(&set, &options).is_ok() {
+        no_warm_start(req.kind.name(), &e);
+        return Ok(ProfileOptions {
+            load: None,
+            ..options
+        });
+    }
+    Err(Refusal::Option(e))
+}
+
+/// The option was set, so it is worth a warning; `why` names it.
+fn no_warm_start(device: &str, why: &str) {
+    tracing::warn!(target: "strata::device", "{device}: {why}; the model loads without the warm start");
+}
+
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+const NO_STORE: &str = "no expert store could be allocated for the warm start";
+
+/// The warm start of a load failed for `why`: an error when the size of the store was asked for.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+fn cold_start(device: &str, ask: StoreAsk, why: impl std::fmt::Display) -> Result<(), String> {
+    let why = format!("device.expert_profile: {why}");
+    if ask != StoreAsk::Auto {
+        return Err(why);
+    }
+    no_warm_start(device, &why);
+    Ok(())
+}
+
+/// The stored bytes of all experts of the file: a dropped store waits for no more room than that.
+fn expert_bytes(path: &std::path::Path) -> u64 {
+    GgufSet::open(path).map_or(u64::MAX, |set| expert_total(&set).1)
 }
 
 /// The offload on the device that `req` names.
@@ -187,28 +273,28 @@ fn backend(req: &DeviceRequest<'_>) -> Result<Offload, Refusal> {
     ] {
         if set {
             return Err(Refusal::Option(format!(
-                "{key} for nemochonk on a device (only the dense matrices and the experts of device.expert_cache_mib go on it, ADR 0058 I1)"
+                "{key} for nemochonk on a device (only the dense matrices and an expert store go on it, ADR 0058 I1)"
             )));
         }
     }
     let cap = req.vram_budget_mib.map(|m| m.saturating_mul(1 << 20));
-    let experts = req
-        .expert_cache_mib
-        .map_or(0, |m| m.saturating_mul(1 << 20));
+    let ask = StoreAsk::of(req);
     let reserve = req.vram_reserve_mib.saturating_mul(1 << 20);
-    if req.vram_governor == Some(true) && experts == 0 {
+    if req.vram_governor == Some(true) && ask == StoreAsk::Off {
         return Err(Refusal::Option(
-            "device.vram_governor for nemochonk without device.expert_cache_mib (it gives the expert store's memory back, S27-R025)"
+            "device.vram_governor = true for nemochonk with device.expert_cache_mib = 0 (it gives the expert store's memory back, \
+             S27-R025)"
                 .into(),
         ));
     }
-    let profile = profile_options(req, experts)?;
-    validate_profile(req, &profile)?;
-    let guard = (experts > 0 && req.vram_governor != Some(false))
-        .then(|| StoreGuard::new(Policy::default(), reserve, experts));
+    let profile = validate_profile(req, profile_options(req, ask)?, ask)?;
+    let guard = (ask != StoreAsk::Off && req.vram_governor != Some(false)).then(|| {
+        let most = ask.bytes().min(expert_bytes(req.path));
+        StoreGuard::new(Policy::default(), reserve, most)
+    });
     match req.kind {
-        DeviceKind::Hip => hip(reserve, cap, experts, guard, profile),
-        _ => vulkan(reserve, cap, experts, guard, profile),
+        DeviceKind::Hip => hip(reserve, cap, ask, guard, profile),
+        _ => vulkan(reserve, cap, ask, guard, profile),
     }
 }
 
@@ -283,12 +369,44 @@ fn store_room(guard: Option<&StoreGuard>, reserve: u64, free: Option<u64>) -> (u
     guard.map_or((reserve, free), |g| (g.store_reserve(), None))
 }
 
-/// The bound of the expert store at the load: `experts` bytes at most, what is `free` now (`None`: no bound) beside the reserve,
+/// `ask`, but no store when its size is to come from the free memory and nothing says what the other programs hold (`seen`: the
+/// free memory by a figure that counts them).
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+fn store_by_figure(ask: StoreAsk, seen: Option<u64>) -> StoreAsk {
+    if ask == StoreAsk::Auto && seen.is_none() {
+        StoreAsk::Off
+    } else {
+        ask
+    }
+}
+
+/// The store that `ask` comes to for this file on this card, and one line when it is none for a reason of theirs.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+fn store_here(
+    device: &str,
+    ask: StoreAsk,
+    seen: Option<u64>,
+    set: &GgufSet,
+    takes: &[GgmlType],
+) -> StoreAsk {
+    let here = store_by_figure(ask, seen);
+    if here != ask {
+        tracing::info!(target: "strata::device",
+            "{device}: no expert store on the card: the driver does not say what other programs hold of it, so only \
+             device.expert_cache_mib can give the size");
+    }
+    if store_for_kinds(device, here, set, takes) == 0 {
+        return StoreAsk::Off;
+    }
+    here
+}
+
+/// The bound of the expert store at the load: what `ask` says at most, what is `free` now (`None`: no bound) beside the reserve,
 /// and what the budget `cap` leaves after the matrices. The store looks at the free memory again when it allocates.
 #[cfg(any(feature = "hip", feature = "vulkan"))]
 fn store_bound(
     device: &str,
-    experts: u64,
+    ask: StoreAsk,
     free: Option<u64>,
     reserve: u64,
     cap: Option<u64>,
@@ -296,8 +414,8 @@ fn store_bound(
 ) -> u64 {
     let room = free.map_or(u64::MAX, |f| f.saturating_sub(reserve));
     let left = cap.map_or(u64::MAX, |c| c.saturating_sub(matrices));
-    let store = experts.min(room).min(left);
-    if store == 0 && experts > 0 {
+    let store = ask.bytes().min(room).min(left);
+    if store == 0 && ask != StoreAsk::Off {
         // without a figure the free memory was no bound
         let free = free.map_or(String::new(), |f| {
             format!(
@@ -307,10 +425,16 @@ fn store_bound(
             )
         });
         let cap = cap.map_or("unset".into(), |c| format!("{} MiB", c >> 20));
-        tracing::warn!(target: "strata::device",
-            "{device}: no room for device.expert_cache_mib = {}: {free}budget {cap} (matrices {} MiB); the CPU computes the \
-             routed experts",
-            experts >> 20, matrices >> 20);
+        let why = format!(
+            "{free}budget {cap} (matrices {} MiB); the CPU computes the routed experts",
+            matrices >> 20
+        );
+        match ask {
+            StoreAsk::AtMost(bytes) => tracing::warn!(target: "strata::device",
+                "{device}: no room for device.expert_cache_mib = {}: {why}", bytes >> 20),
+            _ => tracing::info!(target: "strata::device",
+                "{device}: no room for an expert store: {why}"),
+        }
     }
     store
 }
@@ -326,11 +450,11 @@ fn warn_below_reserve(device: &str, free: Option<u64>, reserve: u64) {
     }
 }
 
-/// `experts`, the bytes asked for the store, when it can take the file's expert stacks: they have one kind in all blocks (a
-/// store's slots have one shape) and `takes` has it. Else 0, and one warning when a store was asked for.
+/// The most bytes `ask` allows, when a store can take the file's expert stacks: they have one kind in all blocks (a
+/// store's slots have one shape) and `takes` has it. Else 0, and one line in the log: a warning when a size was asked for.
 #[cfg(any(feature = "hip", feature = "vulkan"))]
-fn store_for_kinds(device: &str, experts: u64, set: &GgufSet, takes: &[GgmlType]) -> u64 {
-    if experts == 0 {
+fn store_for_kinds(device: &str, ask: StoreAsk, set: &GgufSet, takes: &[GgmlType]) -> u64 {
+    if ask == StoreAsk::Off {
         return 0;
     }
     let kinds = strata_engine::nemochonk::expert_kinds(set);
@@ -338,7 +462,7 @@ fn store_for_kinds(device: &str, experts: u64, set: &GgufSet, takes: &[GgmlType]
         && takes.contains(&up)
         && takes.contains(&down)
     {
-        return experts;
+        return ask.bytes();
     }
     let why = if kinds.is_empty() {
         "the file has no routed experts".into()
@@ -354,8 +478,13 @@ fn store_for_kinds(device: &str, experts: u64, set: &GgufSet, takes: &[GgmlType]
             takes.join(", ")
         )
     };
-    tracing::warn!(target: "strata::device",
-        "{device}: no expert store on the card for device.expert_cache_mib = {}: {why}", experts >> 20);
+    match ask {
+        StoreAsk::AtMost(bytes) => tracing::warn!(target: "strata::device",
+            "{device}: no expert store on the card for device.expert_cache_mib = {}: {why}", bytes >> 20),
+        _ => {
+            tracing::info!(target: "strata::device", "{device}: no expert store on the card: {why}")
+        }
+    }
     0
 }
 
@@ -363,27 +492,42 @@ fn store_for_kinds(device: &str, experts: u64, set: &GgufSet, takes: &[GgmlType]
 fn hip(
     reserve: u64,
     cap: Option<u64>,
-    experts: u64,
+    ask: StoreAsk,
     guard: Option<StoreGuard>,
     profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
     if !strata_hip::Hip::is_built() {
         return Err(Refusal::NotBuiltHip);
     }
-    hip_with(open_hip, reserve, cap, experts, guard, profile)
+    hip_with(open_hip, reserve, cap, ask, guard, profile)
 }
 
-/// `offload`, on HIP, for `auto`: not tried when by the kernel's counters no card has room for the matrices beside the reserve.
-/// The runtime keeps 200 to 300 MiB from its first open to the end of the process, also when nothing is loaded (S27-R011). Not
+/// What the HIP runtime takes of the card at a process's first open and keeps to its end (198 MiB measured, S27-R011).
+#[cfg(feature = "hip")]
+const HIP_RUNTIME: u64 = 200 << 20;
+
+/// `offload`, on HIP, for `auto`: not tried when by the kernel's counters no card has room for the matrices beside the reserve
+/// and, before this process's first open, [`HIP_RUNTIME`]: the runtime would keep that also when nothing is loaded. Not
 /// for a device asked for by its name: HIP can offer more memory than the counters show (an APU).
 #[cfg(feature = "hip")]
 fn hip_if_room(offload: Offload, reserve: u64) -> Offload {
     let load = offload.factory;
     let factory: OffloadFactory = Arc::new(move |set| {
         if let Some(free) = strata_hip::most_card_free() {
-            let budget = (free as u64).saturating_sub(reserve);
-            strata_hip::offload::HipOffload::check_fit(set, &tensors(set)?, budget)
-                .map_err(|e| e.to_string())?;
+            let runtime = if strata_hip::runtime_opened() {
+                0
+            } else {
+                HIP_RUNTIME
+            };
+            let budget = (free as u64)
+                .saturating_sub(reserve)
+                .saturating_sub(runtime);
+            strata_hip::offload::HipOffload::check_fit(set, &tensors(set)?, budget).map_err(
+                |e| match runtime {
+                    0 => e.to_string(),
+                    _ => format!("{e} beside the {} MiB of HIP's runtime", runtime >> 20),
+                },
+            )?;
         }
         load(set)
     });
@@ -404,7 +548,7 @@ fn hip_with(
     open: fn() -> Result<(strata_hip::Hip, u64), strata_hip::HipError>,
     reserve: u64,
     cap: Option<u64>,
-    experts: u64,
+    ask: StoreAsk,
     guard: Option<StoreGuard>,
     profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
@@ -422,28 +566,29 @@ fn hip_with(
         let budget = free.saturating_sub(reserve).min(cap_bytes);
         let off = strata_hip::offload::HipOffload::load_tensors(hip, set, &tensors, budget)
             .map_err(|e| e.to_string())?;
-        let free = off.hip().free_bytes_now().map_err(|e| e.to_string())?;
-        let free = Some(free as u64);
-        warn_below_reserve("HIP", free, reserve);
-        let store = store_for_kinds("HIP", experts, set, &strata_hip::offload::EXPERT_KINDS);
-        let (leave, free) = store_room(guarded.as_ref(), reserve, free);
-        let store = store_bound("HIP", store, free, reserve, cap, off.bytes());
-        if warming && store == 0 {
-            return Err(
-                "device.expert_profile: no expert store could be allocated for the warm start"
-                    .into(),
-            );
-        }
-        let off = off
-            .with_expert_store(store, leave)
-            .map_err(|e| e.to_string())?;
-        let off = if warming {
-            off.with_expert_profile(&prepared.uploads)
-                .map_err(|e| format!("device.expert_profile: {e}"))?
-        } else {
-            off
+        // the matrices are on the card: without the figure only the store is at stake
+        let free = match off.hip().free_bytes_now() {
+            Ok(free) => Some(free as u64),
+            Err(e) => {
+                tracing::warn!(target: "strata::device", "HIP: the free memory of the card is not known: {e}");
+                None
+            }
         };
-        let summary = summary("HIP", off.matrices(), off.bytes(), experts, store);
+        warn_below_reserve("HIP", free, reserve);
+        let seen = free.filter(|_| off.hip().sees_other_programs());
+        let here = store_here("HIP", ask, seen, set, &strata_hip::offload::EXPERT_KINDS);
+        let (leave, free) = store_room(guarded.as_ref(), reserve, free);
+        let store = store_bound("HIP", here, free, reserve, cap, off.bytes());
+        let mut off = off
+            .with_expert_store(store, leave)
+            .map_err(|e| e.to_string())?
+            .with_expert_limit(expert_total(set).0, here == StoreAsk::Auto);
+        if warming && store == 0 {
+            cold_start("HIP", ask, NO_STORE)?;
+        } else if warming && let Err(e) = off.load_expert_profile(&prepared.uploads) {
+            cold_start("HIP", ask, e)?;
+        }
+        let summary = summary("HIP", off.matrices(), off.bytes(), ask, store);
         let device = crate::offload_profile::wrap(
             Arc::new(off) as Arc<dyn MatvecOffload>,
             prepared.recorder,
@@ -461,7 +606,7 @@ fn hip_with(
 fn hip(
     _reserve: u64,
     _cap: Option<u64>,
-    _experts: u64,
+    _ask: StoreAsk,
     _guard: Option<StoreGuard>,
     _profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
@@ -472,7 +617,7 @@ fn hip(
 fn vulkan(
     reserve: u64,
     cap: Option<u64>,
-    experts: u64,
+    ask: StoreAsk,
     guard: Option<StoreGuard>,
     profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
@@ -480,7 +625,7 @@ fn vulkan(
         strata_vulkan::Vulkan::new,
         reserve,
         cap,
-        experts,
+        ask,
         guard,
         profile,
     )
@@ -492,7 +637,7 @@ fn vulkan_with(
     open: fn() -> Result<strata_vulkan::Vulkan, strata_vulkan::VkError>,
     reserve: u64,
     cap: Option<u64>,
-    experts: u64,
+    ask: StoreAsk,
     guard: Option<StoreGuard>,
     profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
@@ -518,30 +663,37 @@ fn vulkan_with(
             .map_err(|e| e.to_string())?;
         let free = card.free_bytes_now();
         warn_below_reserve("Vulkan", free, reserve);
-        let store = store_for_kinds("Vulkan", experts, set, &strata_vulkan::EXPERT_KINDS);
+        let here = store_here("Vulkan", ask, free, set, &strata_vulkan::EXPERT_KINDS);
         let (leave, free) = store_room(guarded.as_ref(), reserve, free);
-        let mut store = store_bound("Vulkan", store, free, reserve, cap, off.bytes());
+        let mut store = store_bound("Vulkan", here, free, reserve, cap, off.bytes());
         // the matrices are what the request asked for; the store only makes it faster (S27-R019)
-        if let Err(e) = off.add_expert_store(store, leave) {
-            if warming {
-                return Err(format!("device.expert_profile: {e}"));
-            }
-            tracing::warn!(target: "strata::device",
-                "Vulkan: no expert store on the card ({e}); the CPU computes the routed experts");
+        let added = off.add_expert_store(store, leave);
+        if let Err(e) = &added {
             store = 0;
-        }
-        if warming && store == 0 {
-            return Err(
-                "device.expert_profile: no expert store could be allocated for the warm start"
-                    .into(),
+            let why = format!(
+                "Vulkan: no expert store on the card ({e}); the CPU computes the routed experts"
             );
+            if ask == StoreAsk::Auto && (e.out_of_memory() || !card.float64()) {
+                tracing::info!(target: "strata::device", "{why}");
+            } else {
+                tracing::warn!(target: "strata::device", "{why}");
+            }
         }
+        off.limit_expert_store(expert_total(set).0, here == StoreAsk::Auto);
         if warming {
-            off.with_expert_profile(&prepared.uploads)
-                .map_err(|e| format!("device.expert_profile: {e}"))?;
+            let warm = match added {
+                Err(e) => Err(e.to_string()),
+                Ok(()) if store == 0 => Err(NO_STORE.into()),
+                Ok(()) => off
+                    .with_expert_profile(&prepared.uploads)
+                    .map_err(|e| e.to_string()),
+            };
+            if let Err(e) = warm {
+                cold_start("Vulkan", ask, e)?;
+            }
         }
         let device = format!("Vulkan ({})", off.device_name());
-        let summary = summary(&device, off.matrices(), off.bytes(), experts, store);
+        let summary = summary(&device, off.matrices(), off.bytes(), ask, store);
         let device = crate::offload_profile::wrap(
             Arc::new(off) as Arc<dyn MatvecOffload>,
             prepared.recorder,
@@ -559,7 +711,7 @@ fn vulkan_with(
 fn vulkan(
     _reserve: u64,
     _cap: Option<u64>,
-    _experts: u64,
+    _ask: StoreAsk,
     _guard: Option<StoreGuard>,
     _profile: ProfileOptions,
 ) -> Result<Offload, Refusal> {
@@ -584,17 +736,22 @@ fn tensors(set: &GgufSet) -> Result<Vec<(String, usize, usize)>, String> {
 
 /// The load's line; `store` is the bound of the expert store, 0 without one, and `asked` what was asked for.
 #[cfg(any(feature = "hip", feature = "vulkan"))]
-fn summary(device: &str, matrices: usize, bytes: u64, asked: u64, store: u64) -> String {
-    let (store, experts) = if store > 0 {
-        let store = format!(
-            " and up to {} MiB of routed experts on the card",
-            store >> 20
-        );
-        (store, "the other experts")
-    } else if asked > 0 {
-        (" and no expert store".into(), "experts")
-    } else {
-        (String::new(), "experts")
+fn summary(device: &str, matrices: usize, bytes: u64, asked: StoreAsk, store: u64) -> String {
+    let (store, experts) = match asked {
+        StoreAsk::Off => (String::new(), "experts"),
+        _ if store == 0 => (" and no expert store".into(), "experts"),
+        // the size itself is in the line of the allocation, at the first token
+        StoreAsk::Auto => (
+            " and routed experts on the card (automatic size)".into(),
+            "the other experts",
+        ),
+        StoreAsk::AtMost(_) => (
+            format!(
+                " and up to {} MiB of routed experts on the card",
+                store >> 20
+            ),
+            "the other experts",
+        ),
     };
     format!(
         "nemochonk on {device}: matvec offload of {matrices} dense matrices ({} MiB){store}; {experts}, KV, recurrent state and \
@@ -696,13 +853,27 @@ mod tests {
         }
     }
 
+    // covers S27-R018, S27-R019
+    #[test]
+    fn a_size_nobody_gave_needs_a_figure_that_counts_the_other_programs() {
+        let asked = StoreAsk::AtMost(MIB);
+        for (ask, seen, want) in [
+            (StoreAsk::Auto, Some(0), StoreAsk::Auto),
+            (StoreAsk::Auto, None, StoreAsk::Off),
+            (asked, None, asked),
+            (StoreAsk::Off, Some(MIB), StoreAsk::Off),
+        ] {
+            assert_eq!(store_by_figure(ask, seen), want, "{ask:?} {seen:?}");
+        }
+    }
+
     // covers S27-R018, S27-R019: the bound at the load, and its one warning
     #[test]
     fn the_load_bound_keeps_the_reserve_and_the_budget_cap() {
-        let bound = |experts, free, reserve, cap, matrices| {
+        let bound = |experts: u64, free, reserve, cap, matrices| {
             let log = Sink::default();
             let got = tracing::subscriber::with_default(log.subscriber(), || {
-                store_bound("X", experts, free, reserve, cap, matrices)
+                store_bound("X", experts.into(), free, reserve, cap, matrices)
             });
             (got, log.take())
         };
@@ -755,6 +926,12 @@ mod tests {
     /// each of the backends built.
     fn check(kind: DeviceKind, free: impl Fn() -> u64) {
         let before = free();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nemochonk.gguf");
+        // more than there is room for: the file's experts bound the store too
+        let experts = (700 * MIB).div_ceil(3 * common::LARGE_EXPERT);
+        let bytes = common::tiny_nemochonk_many_experts(5, &[], experts);
+        std::fs::write(&path, bytes).unwrap();
         for (by, built) in [
             (DeviceKind::Hip, cfg!(feature = "hip")),
             (DeviceKind::Vulkan, cfg!(feature = "vulkan")),
@@ -764,27 +941,28 @@ mod tests {
             }
             for room in [512, 192] {
                 wait_for_free(&free, before - 64 * MIB);
-                check_room(kind, room, &free, &|| other_process(by, 384));
+                check_room(kind, &path, room, &free, &|| other_process(by, 384));
             }
         }
     }
 
     /// The request path with a reserve of all but `room` MiB of the `free` ones: the bound found at the load, then, after
     /// `press` took 384 MiB more, what the first token left free and what the log said over three tokens.
-    fn check_room<T>(kind: DeviceKind, room: u64, free: &impl Fn() -> u64, press: &impl Fn() -> T) {
+    fn check_room<T>(
+        kind: DeviceKind,
+        path: &std::path::Path,
+        room: u64,
+        free: &impl Fn() -> u64,
+        press: &impl Fn() -> T,
+    ) {
         // 1.5 GiB stay for the desktop
         if free() < 2560 * MIB {
             eprintln!("SKIP: only {} MiB free", free() >> 20);
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nemochonk.gguf");
-        std::fs::write(&path, common::tiny_nemochonk_mxfp4(5)).unwrap();
         let reserve = free() / MIB - room;
-        let offload = for_request(&request(kind, &path, reserve))
-            .unwrap()
-            .unwrap();
-        let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(&path).unwrap()));
+        let offload = for_request(&request(kind, path, reserve)).unwrap().unwrap();
+        let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(path).unwrap()));
         let (off, summary) = (offload.factory)(set).unwrap();
         let bound: u64 = summary
             .split_once("up to ")
@@ -836,6 +1014,14 @@ mod tests {
             .to_vec()
     }
 
+    /// Whether the latest [`serve`] logged something about `device.expert_profile`, at any level.
+    static WARM_START_NAMED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn warm_start_named() -> bool {
+        WARM_START_NAMED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Loads `bytes` with the factory of `offload`, runs three tokens with the CPU's bits, and gives the load's line, the
     /// warnings of the load and the tokens, and the counters.
     fn serve(
@@ -856,6 +1042,8 @@ mod tests {
         drop(reg);
         assert!(got == want, "other bits: {summary}");
         let mut log = Sink::process().take();
+        let named = log.iter().any(|l| l.contains("device.expert_profile"));
+        WARM_START_NAMED.store(named, std::sync::atomic::Ordering::Relaxed);
         log.retain(|l| l.contains("WARN") && l.contains("strata::device"));
         let stats = off.stats();
         assert!(stats.products > 0, "no matrix on the device: {summary}");
@@ -879,10 +1067,10 @@ mod tests {
         assert_eq!((counted, stats.experts_resident), ((0, 0, 0), 0));
     }
 
-    /// The offload of a request with 64 MiB for the experts, or without the option.
+    /// The offload of a request with 64 MiB for the experts, or without a store.
     fn small(kind: DeviceKind, path: &std::path::Path, store: bool) -> Offload {
         let mut req = request(kind, path, 0);
-        req.expert_cache_mib = store.then_some(64);
+        req.expert_cache_mib = Some(if store { 64 } else { 0 });
         for_request(&req).unwrap().unwrap()
     }
 
@@ -894,7 +1082,7 @@ mod tests {
         for g in good {
             let bytes = common::tiny_nemochonk_experts(5, g);
             let (summary, log, stats) = serve(&bytes, |p| small(kind, p, true));
-            assert!(summary.contains("up to 64 MiB"), "{summary}");
+            assert!(summary.contains("routed experts on the card"), "{summary}");
             assert!(!summary.contains("no expert store"), "{summary}");
             assert_eq!(log, [""; 0]);
             assert!(stats.expert_hits > 0, "{summary}: {stats:?}");
@@ -909,6 +1097,101 @@ mod tests {
         let (summary, log, _) = serve(&bytes, |p| small(kind, p, false));
         assert_eq!(log, [""; 0]);
         assert!(!summary.contains("no expert store"), "{summary}");
+        // unset it is not asked for either, and no reason to warn
+        let (_, log, stats) = serve(&bytes, |p| for_request(&unset(kind, p)).unwrap().unwrap());
+        assert_eq!(log, [""; 0]);
+        assert_eq!((stats.expert_hits, stats.admissions), (0, 0));
+    }
+
+    /// A request with the option unset and the guard, which on no account takes much of the card.
+    fn unset(kind: DeviceKind, path: &std::path::Path) -> DeviceRequest<'_> {
+        DeviceRequest {
+            expert_cache_mib: None,
+            vram_governor: None,
+            vram_budget_mib: Some(256),
+            ..request(kind, path, 0)
+        }
+    }
+
+    /// The matrices take all of the budget (S27-R018, S27-R019, S27-R027): a store that nobody asked for is not there, and not
+    /// worth a warning about an option that is not set; a warm start is left out, which the log says. The same where the store does
+    /// not take the file's experts (`bad`). With a size that was asked for, a warm start that cannot be is an error, as it was.
+    fn check_no_room(kind: DeviceKind, bad: KindOf) {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("warm.strp");
+        // the blocks with experts: a profile that ranks others is not of this file, which stays an error
+        let mut counts = vec![0; 6 * 8];
+        counts[2 * 8..5 * 8].fill(1);
+        let ranked = strata_engine::expert_plan::Profile::from_counts(6, 8, 24, &counts);
+        std::fs::write(&profile, ranked.to_bytes()).unwrap();
+        std::fs::write(
+            dir.path().join("warm.strp.counts"),
+            strata_engine::expert_plan::counts_to_bytes(6, 8, &counts),
+        )
+        .unwrap();
+        // the scratch buffers of these experts take more than the MiB that a budget of whole ones may leave
+        let large = common::tiny_nemochonk_many_experts(5, &[], 8);
+        let (summary, _, _) = serve(&large, |p| small(kind, p, false));
+        let matrices: u64 = summary
+            .split_once("dense matrices (")
+            .and_then(|(_, s)| s.split_once(" MiB)"))
+            .map(|(n, _)| n.parse().unwrap())
+            .unwrap_or_else(|| panic!("no size: {summary}"));
+        let refused = common::tiny_nemochonk_experts(5, bad);
+        for (bytes, budget) in [(&large, matrices + 1), (&refused, 256)] {
+            for profile in [None, Some(profile.as_path())] {
+                let at = format!("budget {budget} MiB, {profile:?}");
+                let (_, log, stats) = serve(bytes, |p| {
+                    let mut req = unset(kind, p);
+                    req.vram_budget_mib = Some(budget);
+                    req.expert_profile = profile;
+                    for_request(&req)
+                        .unwrap_or_else(|e| panic!("{at}: {e}"))
+                        .unwrap()
+                });
+                assert_eq!((stats.expert_hits, stats.admissions), (0, 0), "{at}");
+                // one line for the warm start, if it is a warning; none for the store
+                let store: Vec<_> = log
+                    .iter()
+                    .filter(|l| !l.contains("expert_profile"))
+                    .collect();
+                assert_eq!(store, [""; 0], "{at}");
+                assert_eq!(profile.is_some(), warm_start_named(), "{at}");
+            }
+            let path = dir.path().join("asked.gguf");
+            std::fs::write(&path, bytes).unwrap();
+            let req = DeviceRequest {
+                expert_cache_mib: Some(64),
+                vram_budget_mib: Some(budget),
+                expert_profile: Some(&profile),
+                ..unset(kind, &path)
+            };
+            let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(&path).unwrap()));
+            let e = match for_request(&req) {
+                Ok(offload) => (offload.unwrap().factory)(set).err(),
+                Err(e) => Some(e.to_string()),
+            };
+            let e = e.expect("a warm start without a store");
+            assert!(e.contains("device.expert_profile"), "{e}");
+        }
+    }
+
+    // covers S27-R018, S27-R027
+    #[cfg(feature = "hip")]
+    #[test]
+    fn hip_without_room_for_a_store_nobody_asked_for_loads() {
+        if warm_hip().is_some() {
+            check_no_room(DeviceKind::Hip, &|_| GgmlType::F16);
+        }
+    }
+
+    // covers S27-R019, S27-R027
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_without_room_for_a_store_nobody_asked_for_loads() {
+        if vulkan_store_here() {
+            check_no_room(DeviceKind::Vulkan, &|_| GgmlType::Q8_0);
+        }
     }
 
     // covers S27-R018
@@ -949,7 +1232,7 @@ mod tests {
         let set = GgufSet::open(&path).unwrap();
         let log = Sink::default();
         let store = tracing::subscriber::with_default(log.subscriber(), || {
-            store_for_kinds("X", MIB, &set, &[GgmlType::Mxfp4])
+            store_for_kinds("X", MIB.into(), &set, &[GgmlType::Mxfp4])
         });
         let log = log.take();
         assert_eq!((store, log.len()), (0, 1), "{log:?}");
@@ -990,6 +1273,14 @@ mod tests {
             strata_engine::expert_plan::counts_to_bytes(6, 8, &counts),
         )
         .unwrap();
+        // the same with the size left to the server
+        let (_, log, stats) = serve(&common::tiny_nemochonk_mxfp4(5), |model| {
+            let mut req = unset(kind, model);
+            req.expert_profile = Some(&profile_path);
+            for_request(&req).unwrap().unwrap()
+        });
+        assert!(log.is_empty(), "{log:?}");
+        assert!(stats.admissions >= 4, "{stats:?}");
         let (summary, log, stats) = serve(&common::tiny_nemochonk_mxfp4(5), |model| {
             let mut req = request(kind, model, 0);
             req.expert_cache_mib = Some(64);
@@ -1055,8 +1346,17 @@ mod tests {
             return;
         }
         let bytes = common::tiny_nemochonk_mxfp4(5);
-        let with =
-            |experts| vulkan_with(open, 0, None, experts, None, ProfileOptions::default()).unwrap();
+        let with = |experts: u64| {
+            vulkan_with(
+                open,
+                0,
+                None,
+                experts.into(),
+                None,
+                ProfileOptions::default(),
+            )
+            .unwrap()
+        };
         assert_store_off(serve(&bytes, |_| with(64 * MIB)), &["double precision"]);
         let (_, log, _) = serve(&bytes, |_| with(0));
         assert_eq!(log, [""; 0]);
@@ -1193,14 +1493,21 @@ mod tests {
                     open,
                     reserve,
                     None,
-                    experts,
+                    experts.into(),
                     None,
                     ProfileOptions::default(),
                 )
                 .unwrap()
             },
             |reserve, experts| {
-                super::hip(reserve, None, experts, None, ProfileOptions::default()).unwrap()
+                super::hip(
+                    reserve,
+                    None,
+                    experts.into(),
+                    None,
+                    ProfileOptions::default(),
+                )
+                .unwrap()
             },
         );
     }
@@ -1232,14 +1539,21 @@ mod tests {
                     open,
                     reserve,
                     None,
-                    experts,
+                    experts.into(),
                     None,
                     ProfileOptions::default(),
                 )
                 .unwrap()
             },
             |reserve, experts| {
-                super::vulkan(reserve, None, experts, None, ProfileOptions::default()).unwrap()
+                super::vulkan(
+                    reserve,
+                    None,
+                    experts.into(),
+                    None,
+                    ProfileOptions::default(),
+                )
+                .unwrap()
             },
         );
     }

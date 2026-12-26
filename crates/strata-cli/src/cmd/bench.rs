@@ -49,6 +49,10 @@ pub(crate) struct BenchArgs {
     /// engine plans up to the free VRAM minus a 1,024 MiB reserve, which leaves a desktop session little room.
     #[arg(long, value_name = "MIB")]
     vram_budget_mib: Option<u64>,
+    /// Expert cache in MiB (as config `device.expert_cache_mib`): device engines only. For `nemochonk` the most its expert
+    /// store may take: 0 is none, and without the option it takes what is free, as in `serve` (spec S27-R018).
+    #[arg(long, value_name = "MIB")]
+    expert_cache_mib: Option<u64>,
     /// Engine to time: cpu (default), gpu, hip, vulkan or auto (the device engine when it can run the model, else the CPU
     /// engine with the reason in the report), as `serve --device`. Needs a build with the matching feature.
     #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
@@ -108,6 +112,13 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
                 .into(),
         ));
     }
+    if a.expert_cache_mib.is_some() && device == DeviceKind::Cpu {
+        return Err(CliError::Usage(
+            "--expert-cache-mib: experts on the card; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or \
+             auto"
+                .into(),
+        ));
+    }
     if a.kv_resident.is_some() && device == DeviceKind::Cpu {
         return Err(CliError::Usage(
             "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, \
@@ -162,7 +173,7 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         rope_scaling: false,
         rope_args: Default::default(),
         gumbel: false,
-        expert_cache_mib: None,
+        expert_cache_mib: a.expert_cache_mib,
         kv_resident: a.kv_resident,
         expert_adapt_every: None,
         expert_adapt_max_swaps: None,
@@ -310,6 +321,7 @@ fn bench_url_cmd(a: &BenchArgs, url: &str, json: bool) -> Result<(), CliError> {
         ("--prefill", a.prefill.is_some()),
         ("--kv", a.kv.is_some()),
         ("--kv-resident", a.kv_resident.is_some()),
+        ("--expert-cache-mib", a.expert_cache_mib.is_some()),
         ("--device", a.device.is_some()),
         ("--lookup-draft", a.lookup_draft.is_some()),
         ("--mtp", a.mtp.is_some()),

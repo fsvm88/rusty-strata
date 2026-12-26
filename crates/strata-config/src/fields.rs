@@ -192,7 +192,8 @@ pub(crate) static FIELDS: &[Field] = &[
     f("device.vram_reserve_mib", Kind::Int(0, Some(1 << 20))),
     f("device.vram_budget_mib", Kind::Int(1, Some(1 << 20))),
     f("device.vram_governor", Kind::Bool),
-    f("device.expert_cache_mib", Kind::Int(1, Some(1 << 20))),
+    // 0 is for nemochonk only; the other engines refuse it when they are chosen (S27-R018)
+    f("device.expert_cache_mib", Kind::Int(0, Some(1 << 20))),
     f("device.kv_resident", Kind::Int(1, Some(1 << 20))),
     f("device.expert_adapt_every", Kind::Int(1, Some(1 << 40))),
     f("device.expert_adapt_max_swaps", Kind::Int(1, Some(1 << 20))),

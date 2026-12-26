@@ -1,13 +1,24 @@
 # Session state (resume log)
 
-## Resume here (2026-12-26, 01:05): p4 closed; p5a running, then p5b, q5, q6, q8
-- User's decisions (2026-12-25): `auto` tries HIP first for nemochonk (p5a); the expert store is on by default, sized to free memory less the reserve, 0 turns it off (p5b, with the memory given back inside a request too). Briefs `nc-dev/trio/p5a`, `p5b`; the same three agents do both.
+## CLOSED, 2026-12-26: p5a and p5b done; work on `nemochonk` stopped at the user's word
+- **User, 2026-12-26: "After this is done, update all docs and stop progress."** Done. Start nothing of the queue without a new word from
+  the user. Not pushed, not deployed to `strata.service`.
+- p5b: the expert store is on by default, sized to the free memory less the reserve and 512 MiB, 0 turns it off; its memory goes back inside
+  a request too (S27-R018, R025; numbers in ADR 0058, "On by default"). The tester's second turn was run by the director with the
+  tester's scripts, no new agents.
+- `scripts/ci.sh` exit 0 (456 s; 2,393 + 946 tests, no driver messages), covering p5a and p5b.
+  `scripts/real-files.sh nemochonk hip vulkan` all equal, with a start at the automatic size; `xmodel.py` (Bonsai, Qwen4-35B on HIP) EQUAL
+  between `strata-p5a` and `strata-p5b`.
+- **Open, not started:** q5 (fewer round trips), q6 (`clock_sixty`, sampling, the MTP estimate), q8 (the HIP experiment); briefs in
+  `nc-dev/trio/`. From p5b: the 512 MiB margin is chosen, not measured (the 24 h recording was stopped after 64 minutes and cannot
+  tell our own tests from the desktop; `nc-dev/director-vram/sample.py` is not running), a real game, a long session, a partial give-back.
+- User's decisions (2026-12-25): `auto` tries HIP first for nemochonk (p5a); the store's default as above (p5b).
 
 - opencode (the user's window) did c1 and q4 while Claude was at its usage limit; the user chose that Claude continues from here. One director at a time: check for foreign edits or a server on port 8099 first.
 - Device tests run 4 at a time (were 8): at 8 the graphics driver logs MES TLB failures in every run, at 4 in none (`.config/nextest.toml`, `c3cf766b`).
 - Baseline binary for A/B: `nc-dev/strata-q4` (code of `aa5e415c`). Director's doubts about the q4 profile (count scale, recency order): `nc-dev/director-review-q4.md`, tested in p4: the counts were real (capped at 1), the order was not.
 - p4: HIP decode +6% short in the slow state (video decoding produces it), nothing in the fast one; baseline binary now `nc-dev/strata-p4`. `scripts/ci.sh` exit 0 (386 s; 2,368 + 920 tests, no driver messages) and `real-files.sh nemochonk hip vulkan` all equal on this tree, now with a check of the failed-call counter.
-- For the user: `auto` order (HIP first recommended; figures in ADR 0058 "HIP against Vulkan today").
+- Baseline binary for A/B now `nc-dev/strata-p5b`.
 
 Branch `nemochonk`, no push (the user pushes later and rewrites history and times). No shutdown is requested any more.
 - All seven points closed, each by a developer/reviewer/tester trio; verdict table in ADR 0058, "The external review of 2026-12-24, point by point"; what is left of a token and why: the table after it.

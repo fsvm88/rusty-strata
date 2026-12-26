@@ -188,7 +188,7 @@ fn run_before_load(argv: &[String]) -> Result<(), String> {
 }
 
 fn refusal(e: VkError) -> Refusal {
-    if e.0.contains("no Vulkan") || e.0.contains("no device") {
+    if e.what.contains("no Vulkan") || e.what.contains("no device") {
         return Refusal::NoAdapter;
     }
     Refusal::Failed(e.to_string())
@@ -351,12 +351,14 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn unsupported(msg: &str) -> VkError {
-        VkError(msg.to_owned())
+        VkError::new(msg.to_owned())
     }
 
     fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         if self.live.failed {
-            return Err(VkError("an earlier step failed; reset the sequence".into()));
+            return Err(VkError::new(
+                "an earlier step failed; reset the sequence".into(),
+            ));
         }
         match self.live.eng.forward(token) {
             Ok(l) => {
@@ -373,7 +375,9 @@ impl DeviceSeq for VkSeq<'_> {
     /// Chunks of up to `CHUNK` tokens go through the matrix-core GEMM path.
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
         if self.live.failed {
-            return Err(VkError("an earlier step failed; reset the sequence".into()));
+            return Err(VkError::new(
+                "an earlier step failed; reset the sequence".into(),
+            ));
         }
         if tokens.is_empty() {
             return Ok(());
@@ -398,7 +402,9 @@ impl DeviceSeq for VkSeq<'_> {
     /// `WINDOW_MAX` tokens.
     fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         if self.live.failed {
-            return Err(VkError("an earlier step failed; reset the sequence".into()));
+            return Err(VkError::new(
+                "an earlier step failed; reset the sequence".into(),
+            ));
         }
         let mut rows = Vec::with_capacity(tokens.len() * self.live.eng.vocab());
         for piece in tokens.chunks(strata_vulkan::WINDOW_MAX) {

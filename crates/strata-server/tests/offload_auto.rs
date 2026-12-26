@@ -614,6 +614,7 @@ fn a_tick_beside_the_attempts_does_nothing() {
     }
 }
 
+/// Without an expert store: unset, the option means as large a one as there is room for.
 fn asks(kind: DeviceKind, path: &Path) -> DeviceRequest<'_> {
     DeviceRequest {
         kind,
@@ -628,7 +629,7 @@ fn asks(kind: DeviceKind, path: &Path) -> DeviceRequest<'_> {
         rope_scaling: false,
         rope_args: Default::default(),
         gumbel: false,
-        expert_cache_mib: None,
+        expert_cache_mib: Some(0),
         kv_resident: None,
         mtp_draft_vocab: None,
         spec_adaptive: false,
@@ -735,8 +736,16 @@ fn an_option_the_offload_does_not_have_skips_the_backends() {
                 ..base
             },
         ),
+        // the guard gives the store's memory back: there has to be one
         (
             "device.vram_governor",
+            DeviceRequest {
+                vram_governor: Some(true),
+                ..base
+            },
+        ),
+        (
+            "device.expert_cache_mib",
             DeviceRequest {
                 vram_governor: Some(true),
                 ..base
@@ -797,6 +806,40 @@ fn a_bad_profile_skips_auto_backends_before_a_load() {
     }
 }
 
+// covers S27-R027: a profile is of a device store. The store of the unset option will do; without one both ways to have none are named
+#[test]
+fn a_profile_needs_a_store_but_not_its_size() {
+    let file = fixture("profile-store");
+    let dir = tempfile::tempdir().unwrap();
+    let save = dir.path().join("learned.strp");
+    let built = order().into_iter().filter(|(_, _, built)| *built).count();
+    for (cache, governor, why) in [
+        (None, None, None),
+        (None, Some(true), None),
+        (Some(64), Some(false), None),
+        (Some(0), None, Some("device.expert_cache_mib")),
+        (None, Some(false), Some("device.vram_governor")),
+    ] {
+        let req = DeviceRequest {
+            expert_cache_mib: cache,
+            vram_governor: governor,
+            expert_profile_save: Some(&save),
+            ..asks(DeviceKind::Auto, &file.0)
+        };
+        let auto = for_auto(&req).expect("a nemochonk file");
+        let Some(why) = why else {
+            assert_eq!(auto.backends.len(), built, "{cache:?} {governor:?}");
+            continue;
+        };
+        assert_eq!(auto.skipped.len(), 2, "{cache:?} {governor:?}");
+        for s in &auto.skipped {
+            let text = s.to_string();
+            assert!(text.contains("device.expert_profile_save"), "{text}");
+            assert!(text.contains(why), "{why}: {text}");
+        }
+    }
+}
+
 // covers S27-R027: periodic save options are never silently ignored
 #[test]
 fn profile_save_interval_errors_name_the_option() {
@@ -838,8 +881,12 @@ fn each_backend_brings_the_guard_of_the_request() {
         (Some(64), None, true),
         (Some(64), Some(true), true),
         (Some(64), Some(false), false),
-        (None, None, false),
+        // unset is a store too, which the guard makes possible
+        (None, None, true),
+        (None, Some(true), true),
         (None, Some(false), false),
+        (Some(0), None, false),
+        (Some(0), Some(false), false),
     ] {
         let req = DeviceRequest {
             expert_cache_mib: cache,
@@ -1059,6 +1106,60 @@ mod device {
         assert_eq!(engine.load_info().unwrap().device, first);
     }
 
+    // covers S27-R018, S27-R019, S27-R025: the option unset is a store that holds what the file has, and `/health` tells its size,
+    // also through the wrapper that records a profile. 0, and no guard to take back what nobody asked for, are no store
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_whose_size_nobody_gave_is_there_and_reported() {
+        let _alone = ALONE.lock().await;
+        let file = fixture("unset");
+        let want = cpu_text(&file.0);
+        let able = able(&file.0);
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("learned.strp");
+        // the three blocks with experts have 8 each
+        let size = |auto: bool| Some((24, auto));
+        for (name, kind, _) in order().into_iter().filter(|o| able.contains(&o.0)) {
+            for (cache, governor, save, size) in [
+                (None, None, None, size(true)),
+                (None, None, Some(save.as_path()), size(true)),
+                (Some(64), None, None, size(false)),
+                (Some(64), Some(false), None, size(false)),
+                (Some(0), None, None, None),
+                (None, Some(false), None, None),
+            ] {
+                let at = format!("{name}: {cache:?}, {governor:?}, {save:?}");
+                let req = DeviceRequest {
+                    expert_cache_mib: cache,
+                    vram_governor: governor,
+                    expert_profile_save: save,
+                    // whatever goes wrong here, it does not fill the card
+                    vram_budget_mib: Some(256),
+                    ..asks(kind, &file.0)
+                };
+                let e = CpuEngine::open_lazy(&file.0, "m", 256)
+                    .unwrap()
+                    .with_offload(for_request(&req).unwrap().unwrap());
+                let e = Arc::new(e);
+                let a = router(e.clone(), ServerConfig::default());
+                assert_eq!(reply(&e), want, "{at}");
+                let h = health(&a).await;
+                let stats = e.offload_stats().unwrap();
+                assert_eq!(stats.failed_calls, 0, "{at}");
+                assert_eq!(stats.expert_hits > 0, size.is_some(), "{at}: {stats:?}");
+                let state = if size.is_some() { "on" } else { "off" };
+                assert_eq!(h["expert_store"], json!(state), "{at}: {h}");
+                let told = &h["expert_store_size"];
+                let Some((experts, auto)) = size else {
+                    assert!(told.is_null(), "{at}: {h}");
+                    continue;
+                };
+                assert_eq!(told["experts"], json!(experts), "{at}: {h}");
+                assert_eq!(told["automatic"], json!(auto), "{at}: {h}");
+                assert!(told["mib"].as_u64().is_some_and(|m| m < 64), "{at}: {h}");
+            }
+        }
+    }
+
     // covers S27-R011: the usual reason for a fallback (S27-R018), in figures that can be read
     #[test]
     fn matrices_that_do_not_fit_leave_the_cpu_serving_and_the_card_as_it_was() {
@@ -1145,6 +1246,44 @@ mod device {
             strata_hip::Hip::open().unwrap();
         }
         true
+    }
+
+    // covers S27-R011: the check before the open counts what the HIP runtime takes of the card, once a process: here it has it already,
+    // so a model that was unloaded comes back to a card with room for little more than its matrices
+    #[cfg(all(feature = "hip", feature = "vulkan"))]
+    #[test]
+    fn hip_under_pressure_is_not_charged_twice_for_its_runtime() {
+        let _alone = ALONE.blocking_lock();
+        let file = fixture("twice");
+        if !both_after_the_first_opens(&file.0) || sysfs_free().is_none() {
+            return;
+        }
+        let said = load(&DeviceRequest {
+            vram_reserve_mib: 1 << 20,
+            ..asks(DeviceKind::Hip, &file.0)
+        });
+        let said = said.expect_err("no room");
+        let need: u64 = said
+            .split_once("the dense matrices need ")
+            .and_then(|(_, s)| s.split_once(" MiB"))
+            .map(|(n, _)| n.parse().unwrap())
+            .unwrap_or_else(|| panic!("no size: {said}"));
+        let mut said = Vec::new();
+        for _ in 0..5 {
+            let free = sysfs_free().unwrap() / MIB;
+            let e = auto_engine(&DeviceRequest {
+                vram_reserve_mib: free - need - 100,
+                ..asks(DeviceKind::Auto, &file.0)
+            });
+            let (loaded, log) = logged(|| e.load());
+            loaded.unwrap();
+            if serves(&e) == "hip" {
+                return;
+            }
+            // the desktop may have taken the difference meanwhile
+            said.push(skips(&log)[0].clone());
+        }
+        panic!("never on HIP: {said:#?}");
     }
 
     // covers S27-R011: a load that fails late, with everything on the card, before the next backend's

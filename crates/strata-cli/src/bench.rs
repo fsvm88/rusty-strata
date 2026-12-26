@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use strata_engine::offload::{StoreMemory, StoreState};
 use strata_engine::sampler::SamplerParams;
 use strata_server::engine::{Engine, Finish, GenRequest, GenStats, Phase};
 
@@ -257,6 +258,10 @@ pub struct Report {
     pub plan: Plan,
     /// Each repetition.
     pub reps: Vec<Rep>,
+    /// The expert store after the last repetition and what it holds of the card (S27-R018); `None` for an engine without one.
+    pub store: Option<(StoreState, Option<StoreMemory>)>,
+    /// A repetition ended with that store dropped or failed; it may have come back for a later one.
+    pub store_lost: Option<StoreState>,
 }
 
 impl Report {
@@ -391,6 +396,12 @@ impl Report {
                 notes.push(format!("KV window: none (the {engine} engine keeps its full cache)"));
             }
         }
+        if let Some(state) = self.store_lost {
+            notes.push(format!(
+                "expert store: {} during the runs, so some or all of these rates are without it",
+                state.name()
+            ));
+        }
         if let Some(n) = &self.settings.note {
             notes.push(n.clone());
         }
@@ -404,6 +415,21 @@ impl Report {
             Some(n) if self.settings.engine != "cpu" => json!({"cells": n}),
             _ => Value::Null,
         }
+    }
+
+    /// The expert store as the JSON `expert_store` field (S14-R023): its state after the repetitions and what it held then;
+    /// `null` for an engine without one.
+    #[must_use]
+    pub fn expert_store_json(&self) -> Value {
+        let Some((state, memory)) = self.store else {
+            return Value::Null;
+        };
+        json!({
+            "state": state.name(),
+            "experts": memory.map(|m| m.experts),
+            "mib": memory.map(|m| m.bytes >> 20),
+            "automatic": memory.map(|m| m.auto),
+        })
     }
 
     /// The JSON object of S14-R023.
@@ -442,6 +468,7 @@ impl Report {
                 "spec_rounds": windows,
             },
             "kv_window": self.kv_window_json(),
+            "expert_store": self.expert_store_json(),
             "phases": phases,
             "cached_tokens": self.cached_tokens(),
             "notes": self.notes(),
@@ -511,6 +538,21 @@ impl Report {
                 .collect();
             let _ = writeln!(out, "phases   {}", parts.join(", "));
         }
+        match self.store {
+            Some((_, Some(m))) => {
+                let _ = writeln!(
+                    out,
+                    "experts  {} on the card in {} MiB{}",
+                    m.experts,
+                    m.bytes >> 20,
+                    if m.auto { " (automatic size)" } else { "" }
+                );
+            }
+            Some((state, None)) => {
+                let _ = writeln!(out, "experts  no store on the card ({})", state.name());
+            }
+            None => {}
+        }
         for note in self.notes() {
             let _ = writeln!(out, "note     {note}");
         }
@@ -536,6 +578,7 @@ pub fn finish_name(f: Finish) -> &'static str {
 pub fn run(engine: &dyn Engine, plan: &Plan, settings: Settings) -> Result<Report, String> {
     plan.validate()?;
     let mut reps = Vec::with_capacity(plan.reps);
+    let mut store_lost = None;
     for rep in 0..plan.reps {
         let ids = prompt_ids(engine, rep, plan.prompt_tokens)?;
         let req = GenRequest {
@@ -566,10 +609,15 @@ pub fn run(engine: &dyn Engine, plan: &Plan, settings: Settings) -> Result<Repor
             stats,
             token_times,
         });
+        let lost = |s: &StoreState| matches!(s, StoreState::Dropped | StoreState::Failed);
+        store_lost = store_lost.or(engine.store_state().filter(lost));
     }
     Ok(Report {
+        store_lost,
         settings,
         plan: plan.clone(),
         reps,
+        // its memory is taken at the first token, so the size is known only now
+        store: engine.store_state().map(|s| (s, engine.store_memory())),
     })
 }

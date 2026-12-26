@@ -103,13 +103,13 @@ fn a_failed_profile_upload_frees_the_whole_store() {
             .into_iter()
             .map(|d| (d.name, d.rows, d.cols))
             .collect();
-        let off = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
+        let mut off = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
             .unwrap()
             .with_expert_store(1 << 24, 0)
             .unwrap();
         let before = live_device_bytes();
         faults::arm(Fault::ExpertUpload, 0, 1);
-        let result = off.with_expert_profile(&uploads);
+        let result = off.load_expert_profile(&uploads);
         faults::disarm();
         assert!(result.is_err(), "the injected upload must fail");
         let after = live_device_bytes();
@@ -117,6 +117,7 @@ fn a_failed_profile_upload_frees_the_whole_store() {
             after <= before,
             "profile allocations leaked: {before} bytes before, {after} after"
         );
+        faults::a_store_serves_after_a_failed_warm_start(set, Arc::new(off));
     });
 }
 
@@ -220,6 +221,75 @@ fn a_store_without_room_can_come_back() {
     with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
         let (full, tiny) = (subject_beside(set, ALL, u64::MAX), subject(set, 1));
         faults::a_store_without_room_can_come_back(set, &full, &tiny);
+    });
+}
+
+/// A store of at most `experts`, whose size was asked for or not.
+fn limited(set: &GgufSet, budget: u64, experts: u64, auto: bool) -> Subject {
+    let dense: Vec<_> = nemochonk::dense_tensors(set)
+        .into_iter()
+        .map(|d| (d.name, d.rows, d.cols))
+        .collect();
+    let off = HipOffload::load_tensors(Hip::open().unwrap(), set, &dense, 1 << 30)
+        .unwrap()
+        .with_expert_store(budget, 0)
+        .unwrap()
+        .with_expert_limit(experts, auto);
+    let off = Arc::new(off);
+    Subject {
+        off: off.clone(),
+        per_expert: Box::new(move || off.expert_store_size().map(|s| s.per_expert)),
+    }
+}
+
+// covers S27-R025: inside a request
+#[test]
+fn a_store_dropped_between_two_blocks_leaves_the_logits() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_store_dropped_between_two_blocks_leaves_the_logits(set, &|b| subject(set, b));
+    });
+}
+
+// covers S27-R025
+#[test]
+fn a_store_whose_caller_panicked_can_be_dropped() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_store_whose_caller_panicked_can_be_dropped(
+            &|b| subject(set, b),
+            &live_device_bytes,
+        );
+    });
+}
+
+// covers S27-R025, S27-R018
+#[test]
+fn an_allocation_without_memory_is_tried_again_only_by_an_automatic_store() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let (auto, asked) = (limited(set, ALL, 24, true), limited(set, ALL, 24, false));
+        faults::an_allocation_without_memory(set, &auto, &asked, &live_device_bytes);
+    });
+}
+
+// covers S27-R018
+#[test]
+fn a_store_is_no_larger_than_the_file() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        for (most, auto) in [(24, true), (24, false), (7, false)] {
+            let s = limited(set, 256 << 20, most, auto);
+            faults::a_store_is_no_larger_than_the_file(set, &s, most, auto);
+        }
     });
 }
 

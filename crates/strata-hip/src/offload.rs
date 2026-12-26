@@ -8,7 +8,7 @@
 //! registered, so those matrices stay on the CPU.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 #[cfg(test)]
 use strata_testkit::faults::Fault;
@@ -18,8 +18,8 @@ use strata_engine::deepseek4::Deepseek4;
 use strata_engine::deepseek41::Deepseek41;
 use strata_engine::model::{ModelError, SeqState};
 use strata_engine::offload::{
-    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, NoStore, OffloadStats,
-    Registration, Stack, StoreState, Stored, register,
+    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, NoStore, NoStoreCause,
+    OffloadStats, Registration, Stack, StoreMemory, StoreState, Stored, register,
 };
 use strata_engine::residency::{
     Admitted, ExpertStore, ProfileUpload, StoreSize, validate_profile_uploads,
@@ -124,14 +124,39 @@ fn find<'a>(
 #[cfg(test)]
 fn fault(kind: Fault) -> Result<(), HipError> {
     if strata_testkit::faults::hit(kind) {
+        if kind == Fault::ExpertNoMemory {
+            return Err(HipError::Hip {
+                op: "injected",
+                code: 2,
+                message: "out of memory".into(),
+            });
+        }
         return Err(HipError::Invalid(format!("injected: {kind:?}")));
     }
     Ok(())
 }
 
+/// The most slots a store has.
+const SLOTS_MAX: u64 = 1 << 20;
+
+impl From<HipError> for NoStore {
+    fn from(e: HipError) -> Self {
+        Self {
+            cause: if e.out_of_memory() {
+                NoStoreCause::NoMemory
+            } else {
+                NoStoreCause::Device
+            },
+            why: e.to_string(),
+        }
+    }
+}
+
 struct Store {
     budget: u64,
     reserve: u64,
+    /// The most experts it takes.
+    most: u64,
     slots: Option<Slots>,
     /// A profile is a one-time warm start; a guard rebuild starts empty, as S27-R025 specifies.
     profile_done: bool,
@@ -158,13 +183,14 @@ struct Slots {
 }
 
 impl Slots {
-    /// At most `budget` bytes, leaving `reserve` of what is free now.
+    /// At most `budget` bytes and `most` experts, leaving `reserve` of what is free now.
     fn new(
         hip: &Hip,
         up: Stack<'_>,
         down: Stack<'_>,
         budget: u64,
         reserve: u64,
+        most: u64,
     ) -> Result<Self, NoStore> {
         let per_up = up.data.len() / up.n.max(1);
         let per_down = down.data.len() / down.n.max(1);
@@ -178,12 +204,14 @@ impl Slots {
             reserve,
             (ids + x + q8d + q8s + h + y) as u64,
             (per_up + per_down) as u64,
-            1 << 20,
+            most,
         )?;
         let n = size.slots as usize;
         let up_slots = hip.alloc(n * per_up)?;
         #[cfg(test)]
         fault(Fault::ExpertAlloc)?;
+        #[cfg(test)]
+        fault(Fault::ExpertNoMemory)?;
         Ok(Self {
             shape: (up.ty, down.ty, up.rows, up.cols),
             store: ExpertStore::new(n),
@@ -593,6 +621,7 @@ impl HipOffload {
             self.experts = Some(Mutex::new(Store {
                 budget,
                 reserve,
+                most: SLOTS_MAX,
                 slots: None,
                 profile_done: false,
             }));
@@ -601,12 +630,35 @@ impl HipOffload {
         Ok(self)
     }
 
+    /// The store holds `experts` at most, all that the file has. `auto`: its size was not asked for, so an allocation that finds
+    /// no memory is one to try again ([`StoreState::Dropped`]).
+    #[must_use]
+    pub fn with_expert_limit(mut self, experts: u64, auto: bool) -> Self {
+        if let Some(store) = self.experts.as_mut() {
+            store.get_mut().unwrap_or_else(PoisonError::into_inner).most = experts.min(SLOTS_MAX);
+        }
+        if auto {
+            self.counters.set_store_auto();
+        }
+        self
+    }
+
     /// Allocates the store now and warms it from `uploads`, once, in ranking order until the store is full.
     /// A later guard rebuild starts empty, as S27-R025 specifies; no GGUF references are retained by the store.
     ///
     /// # Errors
     /// No configured store, a second profile load, an allocation/upload failure, or mismatched stack geometry.
     pub fn with_expert_profile(mut self, uploads: &[ProfileUpload<'_>]) -> Result<Self, HipError> {
+        self.load_expert_profile(uploads)?;
+        Ok(self)
+    }
+
+    /// [`Self::with_expert_profile`] for a caller that goes on after an error: the store is then as before the call, and
+    /// starts cold.
+    ///
+    /// # Errors
+    /// As [`Self::with_expert_profile`].
+    pub fn load_expert_profile(&mut self, uploads: &[ProfileUpload<'_>]) -> Result<(), HipError> {
         validate_profile_uploads(uploads).map_err(HipError::Invalid)?;
         if uploads.iter().any(|upload| {
             !EXPERT_KINDS.contains(&upload.up.ty) || !EXPERT_KINDS.contains(&upload.down.ty)
@@ -630,13 +682,13 @@ impl HipOffload {
         }
         let Some(first) = uploads.first() else {
             store.profile_done = true;
-            return Ok(self);
+            return Ok(());
         };
-        let (budget, reserve) = (store.budget, store.reserve);
-        store.slots = Some(
-            Slots::new(hip, first.up, first.down, budget, reserve)
-                .map_err(|e| HipError::Unsupported(e.why))?,
-        );
+        let (budget, reserve, most) = (store.budget, store.reserve, store.most);
+        let slots = Slots::new(hip, first.up, first.down, budget, reserve, most)
+            .map_err(|e| HipError::Unsupported(e.why))?;
+        counters.allocated("HIP", &slots.size);
+        store.slots = Some(slots);
         let result = (|| {
             let Some(s) = store.slots.as_mut() else {
                 return Err(HipError::Invalid(
@@ -657,16 +709,13 @@ impl HipOffload {
         })();
         if let Err(e) = result {
             let _ = hip.sync();
-            if let Some(s) = store.slots.as_mut() {
-                s.store.clear();
-            }
-            counters.resident(0);
-            counters.failed("a launch of routed experts", &e);
             store.slots = None;
+            counters.freed();
+            counters.failed("a launch of routed experts", &e);
             return Err(e);
         }
         store.profile_done = true;
-        Ok(self)
+        Ok(())
     }
 
     /// What the expert store took of the device; `None` while it holds no memory.
@@ -835,6 +884,28 @@ impl HipOffload {
         self.counters.resident(0);
     }
 
+    /// Gives the slots back to the card. The uploads are only queued: nothing may still write to the slots when they are freed.
+    fn release(&self, store: &mut Store) {
+        let _ = self.hip.sync();
+        store.slots = None;
+        self.counters.freed();
+    }
+
+    /// The store, when no call is running. One whose last call panicked is emptied first: what that call left is not known.
+    fn idle_store(&self) -> Option<MutexGuard<'_, Store>> {
+        let lock = self.experts.as_ref()?;
+        match lock.try_lock() {
+            Ok(store) => Some(store),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(e)) => {
+                let mut store = e.into_inner();
+                self.release(&mut store);
+                lock.clear_poison();
+                Some(store)
+            }
+        }
+    }
+
     /// [`Self::empty_store`] for a failed call of the store itself, which is counted.
     fn expert_failure(&self, store: &mut ExpertStore, e: &HipError) {
         self.empty_store(store);
@@ -850,6 +921,7 @@ impl HipOffload {
         let Store {
             budget,
             reserve,
+            most,
             slots,
             ..
         } = store;
@@ -873,9 +945,9 @@ impl HipOffload {
             return None;
         }
         if slots.is_none() {
-            match Slots::new(&self.hip, job.up, job.down, *budget, *reserve) {
+            match Slots::new(&self.hip, job.up, job.down, *budget, *reserve, *most) {
                 Ok(s) => {
-                    tracing::info!(target: "strata::device", "HIP: {}", s.size);
+                    self.counters.allocated("HIP", &s.size);
                     *slots = Some(s);
                 }
                 Err(e) => {
@@ -960,25 +1032,30 @@ impl MatvecOffload for HipOffload {
         self.hip.free_bytes_now().ok().map(|free| free as u64)
     }
 
+    fn store_memory(&self) -> Option<StoreMemory> {
+        self.counters.store_memory()
+    }
+
+    fn store_failures(&self) -> u32 {
+        self.counters.store_failures()
+    }
+
     fn drop_store(&self) -> bool {
-        let Some(Ok(mut store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+        let Some(mut store) = self.idle_store() else {
             return false;
         };
         let dropped = self
             .counters
             .turn_store(StoreState::On, StoreState::Dropped);
         if dropped {
-            // the uploads are only queued: nothing may still write to the slots when they are freed
-            let _ = self.hip.sync();
-            store.slots = None;
-            self.counters.resident(0);
+            self.release(&mut store);
         }
         dropped
     }
 
     fn rebuild_store(&self) -> bool {
         // the lock keeps the state still
-        let Some(Ok(_store)) = self.experts.as_ref().map(Mutex::try_lock) else {
+        let Some(_store) = self.idle_store() else {
             return false;
         };
         self.counters

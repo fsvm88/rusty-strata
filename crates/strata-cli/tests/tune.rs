@@ -106,6 +106,7 @@ fn the_best_candidate_has_the_highest_decode_rate_and_ties_go_to_fewer_threads()
         engine: None,
         decode_tok_s: d,
         prefill_tok_s: Some(1.0),
+        expert_store: None,
         error: None,
     };
     let outcomes = vec![
@@ -122,6 +123,7 @@ fn the_best_candidate_has_the_highest_decode_rate_and_ties_go_to_fewer_threads()
         engine: None,
         decode_tok_s: None,
         prefill_tok_s: None,
+        expert_store: None,
         error: Some("boom".into()),
     }];
     assert!(best(&failed).is_none());
@@ -165,6 +167,7 @@ fn the_printed_config_lines_are_accepted_by_the_config_parser() {
         engine: None,
         decode_tok_s: Some(9.0),
         prefill_tok_s: Some(1.0),
+        expert_store: None,
         error: None,
     }];
     let text = tune::render_human("m.gguf", &outcomes, None, Asked::default());

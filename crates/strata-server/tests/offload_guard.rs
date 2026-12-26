@@ -4,7 +4,7 @@
 
 mod common;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use common::arch::{tokenizer_meta, write_fixture};
 use common::generation::{PROMPT, request_greedy};
 use common::http::send;
 use serde_json::{Value, json};
-use strata_engine::offload::{MatvecOffload, StoreState};
+use strata_engine::offload::{MatvecOffload, StoreMemory, StoreState};
 use strata_gguf::GgmlType;
 use strata_server::cpu::CpuEngine;
 use strata_server::engine::{Engine, GenRequest};
@@ -36,6 +36,13 @@ struct Mock {
     card: Arc<Mutex<Option<u64>>>,
     state: Mutex<StoreState>,
     log: Mutex<Vec<&'static str>>,
+    /// Another request is in an expert call: the store cannot be dropped now.
+    busy: AtomicBool,
+    /// How often the free memory was asked for, and how often the store was to be dropped.
+    looks: AtomicUsize,
+    tries: AtomicUsize,
+    memory: Mutex<Option<StoreMemory>>,
+    failures: AtomicU32,
 }
 
 impl Mock {
@@ -56,6 +63,14 @@ impl Mock {
         turned
     }
 
+    fn looks(&self) -> usize {
+        self.looks.load(Ordering::Relaxed)
+    }
+
+    fn tries(&self) -> usize {
+        self.tries.load(Ordering::Relaxed)
+    }
+
     fn take_log(&self) -> Vec<&'static str> {
         std::mem::take(&mut self.log.lock().unwrap())
     }
@@ -66,12 +81,22 @@ impl MatvecOffload for Mock {
         *self.state.lock().unwrap()
     }
 
+    fn store_memory(&self) -> Option<StoreMemory> {
+        *self.memory.lock().unwrap()
+    }
+
+    fn store_failures(&self) -> u32 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
     fn card_free(&self) -> Option<u64> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
         *self.card.lock().unwrap()
     }
 
     fn drop_store(&self) -> bool {
-        self.turn(StoreState::On, StoreState::Dropped, "drop")
+        self.tries.fetch_add(1, Ordering::Relaxed);
+        !self.busy.load(Ordering::Relaxed) && self.turn(StoreState::On, StoreState::Dropped, "drop")
     }
 
     fn rebuild_store(&self) -> bool {
@@ -110,22 +135,33 @@ impl Drop for Fixture {
 }
 
 fn fixture(tag: &str) -> Fixture {
+    fixture_of(tag, &|extra| {
+        strata_testkit::tiny_nemochonk_mxfp4_with(5, extra)
+    })
+}
+
+/// Makes the bytes of a model file from its metadata.
+type MakeFile<'a> = dyn Fn(&[(&str, strata_gguf::Value)]) -> Vec<u8> + 'a;
+
+fn fixture_of(tag: &str, bytes: &MakeFile<'_>) -> Fixture {
     let meta = tokenizer_meta();
     let extra: Vec<(&str, strata_gguf::Value)> =
         meta.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     Fixture(write_fixture(
         &format!("strata-guard-{tag}"),
-        &strata_testkit::tiny_nemochonk_mxfp4_with(5, &extra),
+        &bytes(&extra),
     ))
 }
 
+/// The free memory of the mock card.
+type Card = Arc<Mutex<Option<u64>>>;
 type BesideLoad = Box<dyn FnOnce() + Send>;
 
 /// An unloaded engine on a mock card, with or without the guard.
 struct Rig {
     engine: Arc<CpuEngine>,
     /// The card's free memory.
-    card: Arc<Mutex<Option<u64>>>,
+    card: Card,
     /// The offload of the latest load.
     latest: Arc<Mutex<Weak<Mock>>>,
     /// Run once by the next load, when its offload is there.
@@ -135,6 +171,16 @@ struct Rig {
 
 impl Rig {
     fn new(tag: &str, guard: bool) -> Self {
+        let guard = guard.then(|| StoreGuard::new(at_once(), RESERVE, 6000 * MIB));
+        Self::with(tag, guard, |e, _| e)
+    }
+
+    /// With the engine as `tune` makes it.
+    fn with(
+        tag: &str,
+        guard: Option<StoreGuard>,
+        tune: impl FnOnce(CpuEngine, &Card) -> CpuEngine,
+    ) -> Self {
         let file = fixture(tag);
         let card = Arc::new(Mutex::new(Some(PLENTY)));
         let latest = Arc::new(Mutex::new(Weak::new()));
@@ -150,6 +196,11 @@ impl Rig {
                         card: free.clone(),
                         state: Mutex::new(StoreState::On),
                         log: Mutex::default(),
+                        busy: AtomicBool::new(false),
+                        looks: AtomicUsize::new(0),
+                        tries: AtomicUsize::new(0),
+                        memory: Mutex::default(),
+                        failures: AtomicU32::new(0),
                     });
                     *seen.lock().unwrap() = Arc::downgrade(&mock);
                     let beside = beside.lock().unwrap().take();
@@ -158,10 +209,10 @@ impl Rig {
                     }
                     Ok((mock as Arc<dyn MatvecOffload>, "a mock".into()))
                 }),
-                guard: guard.then(|| StoreGuard::new(at_once(), RESERVE, 6000 * MIB)),
+                guard,
             });
         Self {
-            engine: Arc::new(engine),
+            engine: Arc::new(tune(engine, &card)),
             card,
             latest,
             beside_load,
@@ -254,7 +305,7 @@ fn a_request_looks_at_the_reserve_before_its_first_product() {
 
 // covers S27-R025: a tick that comes while a request runs (the server's check for one is only a snapshot) does nothing
 #[test]
-fn nothing_happens_to_the_store_inside_a_request() {
+fn a_tick_does_nothing_to_the_store_inside_a_request() {
     let _alone = ALONE.blocking_lock();
     let rig = Rig::new("inside", true);
     let e = &rig.engine;
@@ -278,6 +329,290 @@ fn nothing_happens_to_the_store_inside_a_request() {
     }
 }
 
+/// Longer than a request goes without looking at the card's memory.
+fn past_the_clock() {
+    std::thread::sleep(Duration::from_millis(2_100));
+}
+
+fn guard() -> Option<StoreGuard> {
+    Some(StoreGuard::new(at_once(), RESERVE, 6000 * MIB))
+}
+
+// covers S27-R025: another program takes memory while a reply runs. The store goes before the next token's first product, also when
+// drafts are verified in one pass, and the text is the same. Room that comes back is not used before the request ends
+#[test]
+fn a_reply_gives_the_store_back_between_two_tokens_and_only_that() {
+    let _alone = ALONE.blocking_lock();
+    for drafts in [0, 4] {
+        let rig = Rig::with(&format!("reply-{drafts}"), guard(), |e, _| {
+            e.with_speculation(drafts)
+        });
+        let e = &rig.engine;
+        let want = reply(e, &mut || {});
+        rig.mock().take_log();
+        let mut n = 0;
+        let got = reply(e, &mut || {
+            n += 1;
+            match n {
+                1 => {
+                    rig.mock().take_log();
+                    rig.free(Some(RESERVE - MIB));
+                    past_the_clock();
+                }
+                // a pass has run since then, with drafts perhaps only one
+                4 => {
+                    assert_eq!(
+                        rig.mock().take_log(),
+                        ["drop", "product"],
+                        "{drafts} drafts"
+                    );
+                    rig.free(Some(PLENTY));
+                    past_the_clock();
+                }
+                _ => {}
+            }
+        });
+        assert!(got == want, "{drafts} drafts: other text");
+        assert_eq!(rig.mock().store_state(), StoreState::Dropped);
+        assert!(
+            !rig.mock().take_log().contains(&"rebuild"),
+            "{drafts} drafts"
+        );
+        e.governor_tick();
+        assert_eq!(rig.mock().take_log(), ["rebuild"], "after the reply");
+    }
+}
+
+// covers S27-R025: the same while the prompt is read
+#[test]
+fn a_prompt_gives_the_store_back_between_two_passes() {
+    let _alone = ALONE.blocking_lock();
+    let passes = Arc::new(AtomicUsize::new(0));
+    let seen = passes.clone();
+    let rig = Rig::with("prompt", guard(), |e, card| {
+        let card = card.clone();
+        e.with_prefill(2).with_prefill_probe(Arc::new(move |_, _| {
+            if seen.fetch_add(1, Ordering::Relaxed) == 1 {
+                *card.lock().unwrap() = Some(0);
+                past_the_clock();
+            }
+            Ok(())
+        }))
+    });
+    let mut first = None;
+    reply(&rig.engine, &mut || {
+        first.get_or_insert_with(|| rig.mock().take_log());
+    });
+    assert_eq!(passes.load(Ordering::Relaxed), 3);
+    assert_eq!(first.unwrap(), ["product", "drop", "product"]);
+}
+
+// covers S27-R025: the store is in use by another request when this one finds the card short. It asks again before each token, not
+// after the clock's two seconds and without another look at the card, until the store is dropped, by whom ever
+#[test]
+fn a_busy_store_is_asked_for_again_before_the_next_token() {
+    let _alone = ALONE.blocking_lock();
+    let rig = Rig::new("busy", true);
+    let e = &rig.engine;
+    for other_drops in [false, true] {
+        rig.free(Some(PLENTY));
+        e.load().unwrap();
+        let (mut n, mut at) = (0, Vec::new());
+        let mut since = Instant::now();
+        reply(e, &mut || {
+            n += 1;
+            let mock = rig.mock();
+            if n == 1 {
+                mock.busy.store(true, Ordering::Relaxed);
+                rig.free(Some(0));
+                past_the_clock();
+                since = Instant::now();
+            }
+            if n == 3 {
+                assert_eq!(mock.store_state(), StoreState::On);
+                if other_drops {
+                    *mock.state.lock().unwrap() = StoreState::Dropped;
+                } else {
+                    mock.busy.store(false, Ordering::Relaxed);
+                }
+            }
+            at.push((mock.tries(), mock.looks()));
+        });
+        assert!(since.elapsed().as_millis() < 1_900, "too slow a machine");
+        let tries: Vec<_> = at.iter().map(|t| t.0 - at[0].0).collect();
+        // before tokens 2 and 3 in vain; the third try works, or there is nothing left to drop
+        let last = if other_drops { 2 } else { 3 };
+        assert_eq!(tries, [0, 1, 2, last, last, last]);
+        assert!(at.iter().all(|t| t.1 <= at[0].1 + 1), "looks: {at:?}");
+        assert_eq!(rig.mock().store_state(), StoreState::Dropped);
+        assert!(e.unload());
+    }
+}
+
+// covers S27-R025: asking the driver costs time, so a reply does it every two seconds, however many tokens it makes
+#[test]
+fn a_reply_does_not_ask_for_the_free_memory_at_every_token() {
+    let _alone = ALONE.blocking_lock();
+    let rig = Rig::new("clock", true);
+    let e = &rig.engine;
+    e.load().unwrap();
+    let request = GenRequest {
+        checkpoint: false,
+        ..request_greedy(PROMPT.to_vec(), 60)
+    };
+    let (mut n, mut looks, mut since) = (0, Vec::new(), Instant::now());
+    e.generate(&request, &AtomicBool::new(false), &mut |_| {
+        n += 1;
+        looks.push(rig.mock().looks());
+        if n == 30 {
+            assert!(since.elapsed().as_millis() < 1_900, "too slow a machine");
+            // the driver does not tell any more: no reason to drop
+            rig.free(None);
+            past_the_clock();
+            since = Instant::now();
+        }
+    })
+    .unwrap();
+    assert!(since.elapsed().as_millis() < 1_900, "too slow a machine");
+    assert_eq!(n, 60);
+    // the request's first tick, and perhaps its first pass
+    assert!(looks[29] <= 2, "{looks:?}");
+    assert_eq!(looks[59], looks[29] + 1, "{looks:?}");
+    assert_eq!(
+        (rig.mock().tries(), rig.mock().store_state()),
+        (0, StoreState::On)
+    );
+}
+
+// covers S27-R025: the model is unloaded and loaded again beside a reply. The reply looks after the store it uses, not after the new
+// one, and does not keep it once it has ended
+#[test]
+fn a_reply_beside_a_reload_gives_its_own_store_back() {
+    let _alone = ALONE.blocking_lock();
+    let rig = Rig::new("reloaded", true);
+    let e = &rig.engine;
+    e.load().unwrap();
+    let old = Arc::downgrade(&rig.mock());
+    let mut n = 0;
+    reply(e, &mut || {
+        n += 1;
+        match n {
+            1 => {
+                assert!(e.unload());
+                e.load().unwrap();
+                rig.free(Some(0));
+                past_the_clock();
+            }
+            3 => {
+                let old = old.upgrade().expect("the reply's own store is gone");
+                assert_eq!(old.store_state(), StoreState::Dropped, "the reply's store");
+                assert_eq!(rig.mock().store_state(), StoreState::On, "the new store");
+            }
+            _ => {}
+        }
+    });
+    assert!(old.upgrade().is_none(), "the old store is kept alive");
+}
+
+// covers S27-R025
+#[test]
+fn a_reply_cancelled_after_the_drop_leaves_the_server_as_it_was() {
+    let _alone = ALONE.blocking_lock();
+    let rig = Rig::new("cancelled", true);
+    let e = &rig.engine;
+    let want = reply(e, &mut || {});
+    let cancel = AtomicBool::new(false);
+    let mut n = 0;
+    e.generate(&request(), &cancel, &mut |_| {
+        n += 1;
+        if n == 1 {
+            rig.free(Some(0));
+            past_the_clock();
+        }
+        cancel.store(n == 2, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(rig.mock().store_state(), StoreState::Dropped);
+    assert!(reply(e, &mut || {}) == want);
+    assert_eq!(rig.mock().store_state(), StoreState::Dropped);
+    rig.free(Some(PLENTY));
+    assert!(reply(e, &mut || {}) == want);
+    assert_eq!(rig.mock().store_state(), StoreState::On);
+}
+
+// covers S27-R025: a pass over a long chunk would keep a request from looking at the card for seconds, so with the guard no pass
+// reads more than 64 tokens
+#[test]
+fn the_guard_keeps_the_prompt_passes_short() {
+    let _alone = ALONE.blocking_lock();
+    let prompt: Vec<u32> = PROMPT.iter().copied().cycle().take(200).collect();
+    for (guarded, chunk, longest) in [(true, 256, 64), (true, 16, 16), (false, 256, 200)] {
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        let guard = guard().filter(|_| guarded);
+        let rig = Rig::with(&format!("cap-{guarded}-{chunk}"), guard, |e, _| {
+            e.with_prefill(chunk)
+                .with_prefill_probe(Arc::new(move |_, ids| {
+                    seen.lock().unwrap().push(ids.len());
+                    Ok(())
+                }))
+        });
+        let request = GenRequest {
+            checkpoint: false,
+            ..request_greedy(prompt.clone(), 1)
+        };
+        rig.engine
+            .generate(&request, &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
+        let sizes = sizes.lock().unwrap();
+        assert_eq!(sizes.iter().sum::<usize>(), 200, "{sizes:?}");
+        assert_eq!(
+            sizes.iter().max(),
+            Some(&longest),
+            "guard: {guarded}, {sizes:?}"
+        );
+    }
+}
+
+// covers S27-R025: the server tells its guard how many allocations have failed, and waits longer for the next
+#[test]
+fn a_store_that_found_no_memory_waits_longer_for_the_next_try() {
+    let _alone = ALONE.blocking_lock();
+    let policy = Policy {
+        dwell_secs: 0.2,
+        ..Policy::default()
+    };
+    let guard = StoreGuard::new(policy, RESERVE, 6000 * MIB);
+    let rig = Rig::with("failures", Some(guard), |e, _| e);
+    let e = &rig.engine;
+    e.load().unwrap();
+    let mock = rig.mock();
+    let back_after = |failures: u32| {
+        *mock.state.lock().unwrap() = StoreState::Dropped;
+        mock.failures.store(failures, Ordering::Relaxed);
+        let start = Instant::now();
+        while mock.store_state() == StoreState::Dropped {
+            assert!(start.elapsed().as_secs() < 10, "never tried again");
+            e.governor_tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // the store is used, and the server sees it
+        e.governor_tick();
+        start.elapsed().as_secs_f64()
+    };
+    assert!(back_after(0) < 1.0);
+    let waited = back_after(3);
+    assert!(
+        (1.6..4.0).contains(&waited),
+        "{waited} s after three failures"
+    );
+    assert!(
+        back_after(0) < 1.0,
+        "one that worked did not end the longer wait"
+    );
+}
+
 // covers S27-R025: `device.vram_governor = false`, and any model without a store
 #[test]
 fn without_the_guard_nothing_watches_the_reserve() {
@@ -288,7 +623,14 @@ fn without_the_guard_nothing_watches_the_reserve() {
     e.load().unwrap();
     rig.free(Some(0));
     e.governor_tick();
-    reply(e, &mut || {});
+    let mut n = 0;
+    reply(e, &mut || {
+        n += 1;
+        if n == 1 {
+            past_the_clock();
+        }
+    });
+    assert_eq!((rig.mock().looks(), rig.mock().tries()), (0, 0));
     assert_eq!(rig.mock().take_log(), ["product"]);
     assert_eq!(rig.mock().store_state(), StoreState::On);
     // with it the router starts the sampler, also when the model loads later
@@ -362,6 +704,8 @@ async fn health_and_metrics_tell_the_state_of_the_store() {
     let has_null = |h: &Value| h.get("expert_store") == Some(&Value::Null);
     let h = health(&a).await;
     assert!(has_null(&h), "unloaded: {h}");
+    let no_size = |h: &Value| h.get("expert_store_size") == Some(&Value::Null);
+    assert!(no_size(&h), "unloaded: {h}");
     let series = "strata:offload_expert_store{";
     let prom = || get(&a, "/metrics?format=prometheus");
     assert!(!prom().await.contains(series), "unloaded");
@@ -376,6 +720,7 @@ async fn health_and_metrics_tell_the_state_of_the_store() {
         *rig.mock().state.lock().unwrap() = state;
         let h = health(&a).await;
         assert_eq!(h["expert_store"], json!(name), "{h}");
+        assert!(no_size(&h), "it holds nothing: {h}");
         // one series a state, the present one 1
         let text = prom().await;
         let mut got: Vec<&str> = text.lines().filter(|l| l.starts_with(series)).collect();
@@ -393,15 +738,27 @@ async fn health_and_metrics_tell_the_state_of_the_store() {
                 .any(|l| l == "# TYPE strata:offload_expert_store gauge")
         );
     }
+    for auto in [true, false] {
+        *rig.mock().memory.lock().unwrap() = Some(StoreMemory {
+            experts: 1_234,
+            bytes: 4_000 * MIB + 5,
+            auto,
+        });
+        let h = health(&a).await;
+        let size = json!({"experts": 1_234, "mib": 4_000, "automatic": auto});
+        assert_eq!(h["expert_store_size"], size, "{h}");
+    }
     assert!(rig.engine.unload());
     let h = health(&a).await;
     assert!(has_null(&h), "after the unload: {h}");
+    assert!(no_size(&h), "after the unload: {h}");
     assert!(!prom().await.contains(series), "after the unload");
     // the plain CPU engine
     let e = CpuEngine::load(&rig.file.0, "m", 256).unwrap();
     let a = router(Arc::new(e), ServerConfig::default());
     let h = health(&a).await;
     assert!(has_null(&h), "no offload: {h}");
+    assert!(no_size(&h), "no offload: {h}");
     assert!(!get(&a, "/metrics?format=prometheus").await.contains(series));
 }
 
@@ -481,8 +838,11 @@ mod device {
             let guard = |cache, governor| {
                 for_request(&asks(kind, path, 700, cache, governor)).map(|o| o.unwrap().guard)
             };
-            for governor in [None, Some(true)] {
-                let mut g = guard(Some(6000), governor).unwrap().expect("no guard");
+            // a store whose size nobody gave is there too
+            let on = [None, Some(true)].map(|g| [(None, g), (Some(6000), g)]);
+            for (cache, governor) in on.into_iter().flatten() {
+                let g = guard(cache, governor).unwrap();
+                let mut g = g.unwrap_or_else(|| panic!("no guard: {cache:?}, {governor:?}"));
                 // of the reserve that was asked for
                 let on = StoreState::On;
                 assert_eq!(g.observe(0.0, Some(700 * MIB), on), StoreAction::Hold);
@@ -490,9 +850,11 @@ mod device {
             }
             assert!(guard(Some(6000), Some(false)).unwrap().is_none());
             // no store: nothing to guard, and `true` cannot be done
-            assert!(guard(None, None).unwrap().is_none());
+            assert!(guard(Some(0), None).unwrap().is_none());
+            assert!(guard(Some(0), Some(false)).unwrap().is_none());
+            // without the guard nothing would take a store back that nobody asked for: there is none
             assert!(guard(None, Some(false)).unwrap().is_none());
-            let Err(e) = guard(None, Some(true)) else {
+            let Err(e) = guard(Some(0), Some(true)) else {
                 panic!("a guard of nothing");
             };
             let e = e.to_string();
@@ -530,6 +892,14 @@ mod device {
         ];
         let built: Vec<_> = built.iter().filter(|b| b.1).map(|b| b.0).collect();
         require::check_hidden_card("device::", &built);
+    }
+
+    /// A model whose experts take at least `mib` MiB, for a store does not get larger than that.
+    fn large(tag: &str, mib: u64) -> Fixture {
+        let experts = (mib * MIB).div_ceil(3 * strata_testkit::LARGE_EXPERT);
+        fixture_of(tag, &|extra| {
+            strata_testkit::tiny_nemochonk_many_experts(5, extra, experts)
+        })
     }
 
     /// Another process that takes `mib` MiB of the card through HIP or Vulkan.
@@ -645,7 +1015,7 @@ mod device {
         if enough(free).is_none() {
             return;
         }
-        let file = fixture(&format!("pressure-{kind:?}"));
+        let file = large(&format!("pressure-{kind:?}"), STORE / MIB + 32);
         let path = &file.0;
         let want = reply(&CpuEngine::load(path, "m", 256).unwrap(), &mut || {});
         let sysfs = || sysfs_free().unwrap();
@@ -714,12 +1084,102 @@ mod device {
         }
     }
 
+    /// Another process takes memory in the middle of a reply (`drafts`: with lookup drafts; `two`: with a second reply beside it).
+    /// The store's memory is back on the card before the reply ends, and the text is the CPU engine's.
+    fn check_pressure_inside(kind: DeviceKind, free: &dyn Fn() -> u64) {
+        const STORE: u64 = 256 * MIB;
+        const TOKENS: usize = 60;
+        let file = large(&format!("inside-{kind:?}"), STORE / MIB + 32);
+        let path = &file.0;
+        let request = || GenRequest {
+            checkpoint: false,
+            ..request_greedy(PROMPT.to_vec(), TOKENS)
+        };
+        let run = |e: &CpuEngine, on_token: &mut dyn FnMut(usize)| {
+            let mut out = Vec::new();
+            e.generate(&request(), &AtomicBool::new(false), &mut |t| {
+                out.push(t);
+                on_token(out.len());
+            })
+            .unwrap();
+            out
+        };
+        let want = run(&CpuEngine::load(path, "m", 256).unwrap(), &mut |_| {});
+        assert_eq!(want.len(), TOKENS);
+        for (drafts, two) in [(0, false), (4, false), (0, true)] {
+            let at = format!("{drafts} drafts, two replies: {two}");
+            let Some(before) = enough(free) else { return };
+            let reserve = (before / MIB - BELOW_MIB) * MIB;
+            let e = engine(kind, path, reserve, STORE / MIB).with_speculation(drafts);
+            e.load().unwrap();
+            let bare = own(kind);
+            assert!(run(&e, &mut |_| {}) == want, "{at}: other text");
+            wait_for_own(kind, bare + STORE, &at);
+            let hits = stats(&e).expert_hits;
+            let mut other = None;
+            // the second reply is in its middle; the first one has started the other process
+            let (waits, go_on) = (AtomicBool::new(!two), AtomicBool::new(false));
+            let until = |flag: &AtomicBool| {
+                let start = Instant::now();
+                while !flag.load(Ordering::Relaxed) {
+                    assert!(start.elapsed().as_secs() < 60, "the other reply is stuck");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            let second = || {
+                run(&e, &mut |n| {
+                    if n == 5 {
+                        waits.store(true, Ordering::Relaxed);
+                        until(&go_on);
+                    }
+                })
+            };
+            let mut first = || {
+                run(&e, &mut |n| {
+                    if n == 5 {
+                        until(&waits);
+                        assert!(stats(&e).expert_hits > hits, "{at}: not served before");
+                        assert_eq!(e.store_state(), Some(StoreState::On), "{at}");
+                        other = Some(other_process(kind, OTHER_MIB));
+                        let left = sysfs_free().unwrap();
+                        assert!(left < reserve, "no pressure: {} MiB free", left / MIB);
+                        past_the_clock();
+                        go_on.store(true, Ordering::Relaxed);
+                    }
+                    // several passes later, also with drafts and when the second reply was in the store's way
+                    if n == TOKENS - 5 {
+                        assert_eq!(e.store_state(), Some(StoreState::Dropped), "{at}");
+                        wait_for_own(kind, bare, &at);
+                    }
+                })
+            };
+            let texts = std::thread::scope(|s| {
+                let second = two.then(|| s.spawn(second));
+                let first = first();
+                [Some(first), second.map(|t| t.join().unwrap())]
+            });
+            for text in texts.into_iter().flatten() {
+                assert!(text == want, "{at}: other text across the drop");
+            }
+            assert_eq!(stats(&e).failed_calls, 0, "{at}");
+            let hits = stats(&e).expert_hits;
+            assert!(run(&e, &mut |_| {}) == want, "{at}: other text after it");
+            assert_eq!(stats(&e).expert_hits, hits, "{at}: still dropped");
+            drop(other);
+            tick_until(&e, StoreState::On);
+            assert!(run(&e, &mut |_| {}) == want, "{at}: other text at last");
+            assert!(stats(&e).expert_hits > hits, "{at}: not built again");
+        }
+    }
+
     /// The reserve, not the option, bounds the store, which then fills the card up to it: ticks do not take that for another
     /// program's doing.
     fn check_full(kind: DeviceKind, free: &dyn Fn() -> u64) {
-        let Some(before) = enough(free) else { return };
-        let file = fixture(&format!("full-{kind:?}"));
+        // more than there is room for
+        const FILE_MIB: u64 = 800;
+        let file = large(&format!("full-{kind:?}"), FILE_MIB);
         let path = &file.0;
+        let Some(before) = enough(free) else { return };
         let reserve = (before / MIB - BELOW_MIB) * MIB;
         let e = engine(kind, path, reserve, 6000);
         e.load().unwrap();
@@ -727,7 +1187,10 @@ mod device {
         for round in 0..3 {
             reply(&e, &mut || {});
             let (left, took) = (free(), (own(kind) - bare) / MIB);
-            assert!(took >= 400, "round {round}: a store of {took} MiB");
+            assert!(
+                (400..FILE_MIB).contains(&took),
+                "round {round}: a store of {took} MiB"
+            );
             assert!(
                 left >= reserve,
                 "round {round}: {took} MiB of {BELOW_MIB} taken"
@@ -788,6 +1251,26 @@ mod device {
         let _alone = ALONE.blocking_lock();
         if let Some(vk) = vulkan() {
             check_pressure(DeviceKind::Vulkan, &|| vk.free_bytes_now().unwrap());
+        }
+    }
+
+    // covers S27-R025: the same inside a request
+    #[cfg(feature = "hip")]
+    #[test]
+    fn hip_under_pressure_gives_the_store_back_inside_a_reply() {
+        let _alone = ALONE.blocking_lock();
+        if let Some(hip) = hip() {
+            check_pressure_inside(DeviceKind::Hip, &|| hip.free_bytes_now().unwrap() as u64);
+        }
+    }
+
+    // covers S27-R025: the same inside a request
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_under_pressure_gives_the_store_back_inside_a_reply() {
+        let _alone = ALONE.blocking_lock();
+        if let Some(vk) = vulkan() {
+            check_pressure_inside(DeviceKind::Vulkan, &|| vk.free_bytes_now().unwrap());
         }
     }
 

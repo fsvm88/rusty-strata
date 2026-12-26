@@ -1295,6 +1295,22 @@ fn every_kv_spelling_the_cli_takes_is_accepted_in_the_config() {
     assert!(Config::from_toml("[model]\nkv = \"bogus\"\n").is_err());
 }
 
+// covers S27-R018
+#[test]
+fn device_expert_cache_mib_takes_zero_for_no_store() {
+    // unset is not 0: a nemochonk store is then as large as there is room for (S27-R018)
+    let mib = |toml: &str| Config::from_toml(toml).unwrap().device.expert_cache_mib;
+    assert_eq!(mib(""), None);
+    assert_eq!(mib("[device]\nexpert_cache_mib = 0\n"), Some(0));
+    assert_eq!(mib("[device]\nexpert_cache_mib = 6000\n"), Some(6000));
+    for bad in ["-1", "1048577", "true"] {
+        let e = Config::from_toml(&format!("[device]\nexpert_cache_mib = {bad}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("expert_cache_mib"), "{e}");
+    }
+}
+
 // covers S19-R149
 #[test]
 fn device_vram_governor_is_an_optional_bool() {

@@ -128,7 +128,7 @@ fn quant_i8(x: &[f32], row: usize) -> (Vec<u8>, Vec<f32>) {
 }
 
 fn err(s: impl Into<String>) -> VkError {
-    VkError(s.into())
+    VkError::new(s.into())
 }
 
 fn pc(words: &[u32]) -> Vec<u8> {

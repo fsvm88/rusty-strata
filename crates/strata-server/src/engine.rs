@@ -427,6 +427,10 @@ pub trait Engine: Send + Sync + 'static {
     fn store_state(&self) -> Option<strata_engine::offload::StoreState> {
         None
     }
+    /// What that store holds of the card now; `None` while it holds nothing. Never waits either.
+    fn store_memory(&self) -> Option<strata_engine::offload::StoreMemory> {
+        None
+    }
     /// Whether the weights are in memory.
     fn is_loaded(&self) -> bool {
         true

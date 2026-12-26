@@ -422,8 +422,8 @@ that wait. A stream of the store's own was not tried.
 
 **The reserve while serving (S27-R025, 2026-12-25).** The store took its memory for as long as the model was loaded, so a game started
 later found the card full. Now a guard drops the store between two requests while less than `device.vram_reserve_mib` is free, and lets
-it come back after 30 s with room. The whole store goes, because it is one allocation; giving it back in parts, or during a reply, was
-not tried. The `Governor` of ADR 0056 was tried as the policy and does not fit: its dwell also runs while there is too little room, so
+it come back after 30 s with room. The whole store goes, because it is one allocation; giving it back in parts was not tried (during a
+reply: below). The `Governor` of ADR 0056 was tried as the policy and does not fit: its dwell also runs while there is too little room, so
 a game that loads and frees by turns brought the store back on every swing (15 drops instead of 1 in the test).
 
 Real file, store 6,000 MiB, reserve 2,048 MiB, one run a backend; the card's memory in use as the kernel counts it:
@@ -450,6 +450,54 @@ saved binaries before / after, reserve 1,024 MiB, equal room for the store and e
 In the single long-prompt runs the new binary came second and was ahead every time; in the one pair run the other way round it was
 not, so the lead is the order or noise. The other long-prompt pairs were not reversed. Not measured: a real game, the
 speed while the store is dropped, and the guard over a long session.
+
+**On by default, and given back inside a request too (S27-R018, S27-R025, 2026-12-26).** The user's decision: "When the setting is absent,
+use the free card memory minus the existing reserve (1,024 MiB by default), and give memory back when other programs need it. An explicit
+value is still the upper limit, and 0 turns it off." The choices that follow from it:
+
+- *The guard's 512 MiB also stay free*, so 1,536 MiB by default and not 1,024: a store that fills the card up to the reserve is dropped
+  by the first few MiB the desktop takes. The 512 are chosen, not measured. A 24-hour recording of the card's use was to test them; it
+  was stopped after 64 minutes, during which our own device tests also ran; it cannot tell those from the desktop, so it answers nothing.
+  What there is: in one of the eight runs with the automatic size below, something else took about 450 MiB for a moment (1,087 MiB free at the
+  least), and the store stayed; the desktop held 2.2 GB just after a boot and 3.7 the night before.
+- *Only with the guard and a free-memory figure that counts other programs.* Without either nothing would keep the store from taking what
+  they need. A given size works as before.
+- *A look before each pass, every 2 s at most*, instead of a thread: between two passes the request itself does not use the device, so
+  the store can go without waiting for a call of its own. One query took 0.05 ms on HIP and 0.004 on Vulkan (medians of 60, 50 ms apart,
+  one 0.6 on Vulkan; RX 9070 XT; three more series of 60 gave the same medians, one query of 1.1 on Vulkan), which every 2 s is under 0.01% of the time. The decode speed with and without it was not compared.
+- *Prompt passes of 64 tokens at most* with the guard: a longer one could keep the memory for more than the 2 s. 128 was slower on both
+  backends anyway, and 256 on Vulkan ("Chunk of 64, 128, 256" below).
+- *Not a growing store*: a store that came back small stays so, as before.
+
+Real file, 2026-12-26, no size set against 6,000 MiB, three alternated pairs per backend after one discarded run, reserve 1,024 MiB, about
+14,000 MiB of the card free before each load, tok/s (HIP's state was not established):
+
+| | HIP, unset (7,781-7,806 MiB, about 2,440 experts) | HIP, 6,000 (1,878) | Gain | Vulkan, unset (8,021-8,029 MiB, about 2,137) | Vulkan, 6,000 (1,596) | Gain |
+|---|---|---|---|---|---|---|
+| Prompt of 2,624 tokens | 134.3, 133.2, 136.5 | 127.4, 125.9, 129.3 | +5.6 ± 0.1% | 128.9, 129.9, 129.1 | 125.3, 127.4, 126.3 | +2.4 ± 0.3% |
+| Short decode (mean of three replies) | 34.7, 35.4, 35.1 | 33.8, 34.5, 34.8 | +2.0 ± 0.6% | 36.4, 36.5, 36.8 | 36.0, 36.4, 36.7 | +0.6 ± 0.3% |
+| Decode after the prompt | 27.6, 28.1, 28.2 | 27.1, 25.8, 27.2 | +4.7 ± 2.1% | 27.5, 26.2, 28.0 | 27.8, 27.7, 27.4 | -1.5 ± 2.2% |
+| Decode of the first request | 31.9, 31.1, 31.8 | 29.1, 30.5, 30.1 | +5.7 ± 2.0% | 33.1, 32.1, 32.2 | 30.9, 31.5, 31.1 | +4.2 ± 1.6% |
+
+All replies had the same hashes, 6,000 MiB or not, HIP or Vulkan. The larger store costs about 0.1 s at the first token of the first request
+(1.26 against 1.14 s on HIP, 0.89 against 0.80 on Vulkan) and 0.5 s of Vulkan's load (2.7 against 2.2); the server's own memory is the same
+(39,822 to 39,932 MiB resident). On a fuller card (12,629 MiB free) HIP took 6,416 MiB, too close to 6,000 to tell the two apart.
+
+One drop and one return on the real file, one run per backend: another process takes 600 MiB at the 60th token of a 256-token reply.
+
+| | HIP | Vulkan |
+|---|---|---|
+| Least free / free after the drop | 935 / 8,745 MiB | 841 / 8,886 MiB |
+| Store gone after the other process began / after the counters showed less than the reserve | 0.32 / 0.20 s | 0.23 / 0.10 s |
+| Decode before the drop, after it in the same reply, in the next reply | 33.6, 25.1, 25.2 tok/s | 33.8, 24.4, 25.1 |
+| Longest pause between two tokens | 0.04 s | 0.12 s |
+| Allowed again after the release (the guard's 30 s of room ran partly before it) | 21.3 s | 21.7 s |
+| First and second reply after the return (undisturbed: 32.7 / 34.3) | 31.2, 34.7 tok/s | 32.8, 36.6 |
+
+The replies kept their text. The 0.1 to 0.3 s are luck in part: a request looks every 2 s. A drop so costs a quarter of the decode speed until the
+store is back, and a reply that began before it does not get it back. *A partial give-back* (not built) could save part of that quarter when
+another program needs little. The tests with synthetic models cover the rest. Not measured: a real game, a long session, how often the
+desktop alone causes a drop. Raw (local, not in the repository): `nc-dev/trio/p5-tester/runs-r2-*.txt`, `qtime.txt`.
 
 **CPU misses: repeated quantisation and the nested region (2026-12-24, synthetic only).** Random `MXFP4` weights of the real expert
 shape (768 -> 4,096 -> 768, a 128-expert stack read from DRAM), 12 workers, three runs, median µs, with a game on about four or five
@@ -959,7 +1007,7 @@ Local raw evidence (not committed): `~/src/scratch-strata-oracle/nc-dev/trio/p4-
 25.7, 27.2 (+6.9 ± 1.1%), load 0.9-1.0 / 2.3-2.9 s. In the slow state (video decoder, three pairs) HIP
 against Vulkan: prompt -0.2 ± 0.8%, short decode -3.0 ± 0.4% (33.0 / 34.0), decode after the prompt +2.9 ± 0.9% (26.5 / 25.8).
 
-Without a store (the build of `0e056d7f`, 2026-12-25, three alternated pairs, no video, machine idle, tok/s, HIP / Vulkan):
+Without a store (then the default, now `device.expert_cache_mib = 0`; the build of `0e056d7f`, 2026-12-25, three alternated pairs, no video, machine idle, tok/s, HIP / Vulkan):
 
 | | HIP | Vulkan | HIP against Vulkan |
 |---|---|---|---|

@@ -85,7 +85,8 @@ pub struct ModelCfg {
     pub mtp: Option<String>,
     /// DSpark drafter file (`deepseek4` models, CPU engine; spec S25): the draft source instead of prompt lookup. Never changes the text.
     pub dspark: Option<String>,
-    /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text.
+    /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text. For `nemochonk` on a
+    /// device more than 64 counts as 64 while `device.vram_governor` guards the card's memory (S27-R025).
     pub prefill: Option<PrefillCfg>,
     /// Prompt-cache snapshots kept (spec S10-R005, upstream `--prompt-cache`); 0 turns the cache off. Never changes
     /// the text.
@@ -343,12 +344,15 @@ pub struct DeviceCfg {
     /// (the card's free memory minus the reserve and the non-expert bytes) and settled to the reserve after each load,
     /// with `expert_cache_mib` as a ceiling when set. Unset (the default) is on whenever `expert_profile`
     /// or `expert_adapt_every` gives a per-expert placement, off otherwise; `true` requires one; `false` opts out.
-    /// For `nemochonk` (HIP and Vulkan, S27-R025): between requests, give the expert store's memory back while less than
-    /// `vram_reserve_mib` is free. On by default with `expert_cache_mib`, which `true` requires; `false` opts out.
+    /// For `nemochonk` (HIP and Vulkan, S27-R025): between requests and inside one, give the expert store's memory back while
+    /// less than `vram_reserve_mib` is free. On by default; `true` is refused with `expert_cache_mib = 0`. `false` opts out,
+    /// and is then no expert store unless `expert_cache_mib` gives its size.
     pub vram_governor: Option<bool>,
     /// Bytes of hot experts the **last device layer** keeps on the card, in MiB (ADR 0018 slice 4, S08-R011). Unset
     /// holds every expert of every device layer (the default); set, that layer keeps the planner's prefix and the rest are
     /// completed on the CPU, which costs readbacks per token.
+    /// For `nemochonk` (HIP and Vulkan, S27-R018): the most its expert store may take. Unset (the default) it takes what is
+    /// free beside `vram_reserve_mib` and a margin of 512 MiB; 0 is no store. The other models refuse 0 on a device.
     pub expert_cache_mib: Option<u64>,
     /// The KV residency window in cells (S07-R005): the device keeps only the newest N cells of each layer and the older
     /// cells in host-visible memory. Unset (the default) is the full cache.
@@ -371,6 +375,7 @@ pub struct DeviceCfg {
     /// A learned routing profile file (`expert_profile`, ADR 0021 stage 2) that places the experts of a HIP model one by
     /// one: the planner keeps the ranking's prefix that fits `expert_cache_mib`, and the rest stay in pinned host memory.
     /// HIP only, and it needs `expert_cache_mib`. Unset (the default) keeps the per-tensor placement.
+    /// For `nemochonk` (HIP and Vulkan, S27-R027) it warms the expert store, and needs one: not `expert_cache_mib = 0`.
     pub expert_profile: Option<String>,
     /// The device segment size of the per-expert placement, in MiB (`expert_segment_mib`, S08-R016, ADR 0021 D5): each
     /// segment holds the whole experts that fit in it. Unset is 512. At least 64 (the spec's minimum). Needs

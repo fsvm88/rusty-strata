@@ -77,7 +77,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | gpt-oss | `gpt-oss` | yes | HIP |
 | Gemma 4, Nemotron-H | `gemma4`, `nemotron_h_moe` | yes | HIP, fast mode only |
 | Ling 3, Granite 4.0-H, LFM2.5 | `bailingmoe3`, `granitehybrid`, `lfm2moe` | yes | HIP, fast mode only, whole model on the card |
-| Mistral 5 Nano | `nemochonk` | yes | HIP, Vulkan: the matrices, and part of the experts when `device.expert_cache_mib` is set |
+| Mistral 5 Nano | `nemochonk` | yes | HIP, Vulkan: the matrices, and as many experts as the free card memory allows (`device.expert_cache_mib` limits them, 0 is none) |
 
 (1) `--device auto` therefore keeps these models on the CPU.
 

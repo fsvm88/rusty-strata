@@ -202,7 +202,9 @@ pub struct DeviceRequest<'a> {
     pub rope_args: strata_engine::rope::RopeScalingArgs,
     /// Sampled tokens by Gumbel-max (the CPU engine's `gumbel`, passed to the device engine too).
     pub gumbel: bool,
-    /// `device.expert_cache_mib`: expert bytes the last device layer keeps resident (ADR 0018 slice 4), else `None`.
+    /// `device.expert_cache_mib`: expert bytes the last device layer keeps resident (ADR 0018 slice 4), else `None`. For
+    /// `nemochonk` the most its expert store may take (S27-R018): `None` is what the free memory allows, 0 no store. The
+    /// other engines refuse 0.
     pub expert_cache_mib: Option<u64>,
     /// `device.kv_resident`: the KV residency window in cells (S07-R005), else `None` for the full cache.
     pub kv_resident: Option<usize>,
@@ -225,7 +227,7 @@ pub struct DeviceRequest<'a> {
     /// load, `expert_cache_mib` as the ceiling. `None` (the default) is on whenever the HIP engine places the experts one
     /// by one (`expert_profile` or `expert_adapt_every`) and off otherwise; `Some(true)` asks for it (refused without a
     /// per-expert placement, and on the wgpu and Vulkan engines); `Some(false)` opts out. For `nemochonk` it is the guard of
-    /// S27-R025 instead, on by default with `expert_cache_mib`.
+    /// S27-R025 instead, on by default; `Some(false)` without an `expert_cache_mib` is then also no expert store.
     pub vram_governor: Option<bool>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
@@ -438,8 +440,20 @@ fn auto_hip(
     hip_attempt(req, probe, hook_ran)
 }
 
+/// 0 is a `nemochonk` expert store switched off (S27-R018). The engines here have none: with it they would run with a cache of
+/// nothing.
+fn refuse_no_cache(req: &DeviceRequest<'_>) -> Result<(), Refusal> {
+    if req.expert_cache_mib == Some(0) {
+        return Err(Refusal::Option(
+            "device.expert_cache_mib = 0 (only the expert store of nemochonk can be switched off, S27-R018)".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The checks of S19-R069 in order. Refusals come before any device buffer exists.
 fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    refuse_no_cache(req)?;
     if req.kv != KvFormat::F32 {
         return Err(Refusal::Option(format!(
             "a KV format other than f32 ({:?})",
@@ -569,6 +583,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
 
 /// The Vulkan choice (ADR 0047): the checks that need no device, then the engine.
 fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    refuse_no_cache(req)?;
     if !matches!(
         req.kv,
         KvFormat::F32 | KvFormat::F16 | KvFormat::Int8 | KvFormat::Q4 | KvFormat::K8V4
@@ -648,6 +663,7 @@ fn hip_attempt(
     probe: Probe,
     hook_ran: &std::cell::Cell<bool>,
 ) -> Result<(Arc<dyn Engine>, String), Refusal> {
+    refuse_no_cache(req)?;
     // S08-R013 / ADR 0021 stage 4: the adaptive pass swaps the experts of the expert budget, so it needs the budget. Its
     // own refusal, named by key, before any device buffer exists (the engine checks it again at open).
     // ADR 0056: the governor sizes the expert budget from the reserve, so it stands in for `device.expert_cache_mib`

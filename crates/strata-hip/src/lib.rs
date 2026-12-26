@@ -210,6 +210,21 @@ impl fmt::Display for HipError {
 
 impl std::error::Error for HipError {}
 
+impl HipError {
+    /// Whether the runtime found no memory for an allocation (`hipErrorOutOfMemory`).
+    pub(crate) fn out_of_memory(&self) -> bool {
+        matches!(self, Self::Hip { code: 2, .. })
+    }
+}
+
+static RUNTIME_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process has opened HIP, also when that failed: the runtime keeps memory of the card from then on (S27-R011).
+#[must_use]
+pub fn runtime_opened() -> bool {
+    RUNTIME_OPENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The cards of the amdgpu driver: `mem_info_vram_total` and, where it can be read, that minus `mem_info_vram_used`, in bytes.
 /// Nothing without amdgpu sysfs.
 fn sysfs_cards() -> impl Iterator<Item = (usize, Option<usize>)> {
@@ -610,6 +625,8 @@ impl Hip {
         if unsafe { ffi::strata_hip_device_count() } <= 0 {
             return Err(HipError::Missing);
         }
+        // also when the open then fails: what the runtime keeps in that case is not known
+        RUNTIME_OPENED.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut name = [0 as c_char; 256];
         let (mut total, mut free_bytes) = (0usize, 0usize);
         // SAFETY: the buffer is 256 bytes and the out-pointers are valid.
@@ -882,6 +899,12 @@ impl Hip {
             ffi::strata_hip_device_info(0, name.as_mut_ptr(), 256, &mut total, &mut free_bytes)
         })?;
         Ok(card_free(total, free_bytes))
+    }
+
+    /// Whether [`Self::free_bytes_now`] counts what graphics programs hold: only the kernel's counters show it.
+    #[must_use]
+    pub fn sees_other_programs(&self) -> bool {
+        sysfs_card_free(self.info.total_bytes).is_some()
     }
 
     /// Limits the routed-expert weights loaded from now on to `bytes` of video memory: experts are placed in load order

@@ -120,6 +120,7 @@ fn a_failed_profile_upload_frees_the_whole_store() {
             after <= before,
             "profile allocations leaked: {before} bytes before, {after} after"
         );
+        faults::a_store_serves_after_a_failed_warm_start(set, Arc::new(off));
     });
 }
 
@@ -228,6 +229,68 @@ fn a_store_without_room_can_come_back() {
     with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
         let full = subject_of(offload_beside(set, ALL, u64::MAX));
         faults::a_store_without_room_can_come_back(set, &full, &subject(set, 1));
+    });
+}
+
+/// A store of at most `experts`, whose size was asked for or not.
+fn limited(set: &GgufSet, budget: u64, experts: u64, auto: bool) -> Subject {
+    let dense: Vec<_> = nemochonk::dense_tensors(set)
+        .into_iter()
+        .map(|d| (d.name, d.rows, d.cols))
+        .collect();
+    let mut off = VkOffload::load(set, &dense, 1 << 30).unwrap();
+    off.add_expert_store(budget, 0).unwrap();
+    off.limit_expert_store(experts, auto);
+    subject_of(Arc::new(off))
+}
+
+// covers S27-R025: inside a request
+#[test]
+fn a_store_dropped_between_two_blocks_leaves_the_logits() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_store_dropped_between_two_blocks_leaves_the_logits(set, &|b| subject(set, b));
+    });
+}
+
+// covers S27-R025
+#[test]
+fn a_store_whose_caller_panicked_can_be_dropped() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        faults::a_store_whose_caller_panicked_can_be_dropped(&|b| subject(set, b), &|| {
+            device_bytes().0
+        });
+    });
+}
+
+// covers S27-R025, S27-R019
+#[test]
+fn an_allocation_without_memory_is_tried_again_only_by_an_automatic_store() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        let (auto, asked) = (limited(set, ALL, 24, true), limited(set, ALL, 24, false));
+        faults::an_allocation_without_memory(set, &auto, &asked, &|| device_bytes().0);
+    });
+}
+
+// covers S27-R019
+#[test]
+fn a_store_is_no_larger_than_the_file() {
+    if no_device() {
+        return;
+    }
+    with_bytes(&tiny_nemochonk_mxfp4(5), |set| {
+        for (most, auto) in [(24, true), (24, false), (7, false)] {
+            let s = limited(set, 256 << 20, most, auto);
+            faults::a_store_is_no_larger_than_the_file(set, &s, most, auto);
+        }
     });
 }
 

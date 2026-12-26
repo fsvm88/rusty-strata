@@ -119,6 +119,34 @@ fn vulkan_refuses_other_architectures_by_name() {
     assert!(r.to_string().contains("Vulkan"), "{r}");
 }
 
+// covers S27-R018: 0 is a nemochonk store switched off. The other engines have no such setting: they refuse it by name, before any
+// other check of the model, instead of running with a cache of nothing
+#[test]
+fn an_expert_cache_of_zero_is_refused_by_the_other_engines() {
+    let d = tempfile::tempdir().unwrap();
+    let hook: Vec<String> = Vec::new();
+    for (kind, built, path) in [
+        (DeviceKind::Gpu, cfg!(feature = "gpu"), qwen3moe(d.path())),
+        (DeviceKind::Hip, hip_backend_built(), qwen3moe(d.path())),
+        (
+            DeviceKind::Vulkan,
+            cfg!(feature = "vulkan"),
+            header_only(d.path(), "qwen35"),
+        ),
+    ] {
+        if !built {
+            continue;
+        }
+        let mut req = request(kind, &path, &hook);
+        req.expert_cache_mib = Some(0);
+        let r = reason(choose(&req, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{kind:?}: {r:?}");
+        let text = r.to_string();
+        assert!(text.contains("device.expert_cache_mib"), "{kind:?}: {text}");
+        assert!(text.contains('0'), "{kind:?}: which value: {text}");
+    }
+}
+
 // ADR 0047
 #[cfg(not(feature = "vulkan"))]
 #[test]

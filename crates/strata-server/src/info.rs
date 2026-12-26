@@ -13,9 +13,12 @@ pub(crate) async fn health(State(s): State<Shared>) -> Response {
     axum::Json(json!({
         "status": "ok", "max_context": s.engine.max_context(), "model": s.engine.model_name(),
         "images": false, "api_key": s.config.api_key.is_some(), "loaded": s.engine.is_loaded(), "service": "strata",
-        // null while unloaded; the last two also null without an offload (S27-R009, S27-R025)
+        // null while unloaded; the rest also null without an offload (S27-R009, S27-R025)
         "device": s.engine.load_info().map(|i| i.device), "offload": s.engine.offload_stats().map(|_| OFFLOAD_MODE),
-        "expert_store": s.engine.store_state().map(|x| x.name())
+        "expert_store": s.engine.store_state().map(|x| x.name()),
+        // null while the store holds no memory
+        "expert_store_size": s.engine.store_memory()
+            .map(|m| json!({"experts": m.experts, "mib": m.bytes >> 20, "automatic": m.auto}))
     }))
     .into_response()
 }

@@ -305,6 +305,24 @@ pub fn expert_kinds(set: &GgufSet) -> Vec<(GgmlType, GgmlType)> {
     kinds
 }
 
+/// How many routed experts the file has over all blocks, and their stored bytes: what a store can hold at most.
+#[must_use]
+pub fn expert_total(set: &GgufSet) -> (u64, u64) {
+    let mut total = (0u64, 0u64);
+    for il in 0..run_blocks(set).unwrap_or(0) {
+        let side = |side: &str| {
+            let name = format!("blk.{il}.ffn_{side}_exps.weight");
+            let n = set.tensor_info(&name)?.dims.get(2).copied()?;
+            Some((n, set.tensor_data(&name).ok()?.len() as u64))
+        };
+        if let (Some((n, up)), Some((_, down))) = (side("up"), side("down")) {
+            total.0 = total.0.saturating_add(n);
+            total.1 = total.1.saturating_add(up).saturating_add(down);
+        }
+    }
+    total
+}
+
 /// The stable profile dimensions: all run blocks (including dense and attention-only ones) and the routed expert count.
 ///
 /// # Errors

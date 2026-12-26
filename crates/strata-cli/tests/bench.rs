@@ -5,12 +5,13 @@
 mod support;
 
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use strata_cli::bench::{
     self, Plan, Settings, WINDOW_TOKENS, decode_tok_s, prefill_tok_s, summarize, window_rates,
     window_summary,
 };
+use strata_engine::offload::StoreState;
 use strata_server::engine::{
     Engine, EngineError, GenRequest, GenStats, MockEngine, Phase, StepStats,
 };
@@ -556,4 +557,57 @@ fn a_run_reports_pooled_decode_windows_in_both_outputs() {
     assert!(rep.windows().is_none());
     assert!(rep.to_json()["decode_windows"].is_null());
     assert!(rep.render_human().contains("windows  n/a"));
+}
+
+/// An engine whose expert store is in the next of `states` after each repetition.
+struct Storing(Scripted, Vec<StoreState>, AtomicUsize);
+
+impl Engine for Storing {
+    fn model_name(&self) -> &str {
+        self.0.model_name()
+    }
+    fn max_context(&self) -> usize {
+        self.0.max_context()
+    }
+    fn tokenizer(&self) -> &Tokenizer {
+        self.0.tokenizer()
+    }
+    fn chat_template(&self) -> &ChatTemplate {
+        self.0.chat_template()
+    }
+    fn generate(
+        &self,
+        req: &GenRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<GenStats, EngineError> {
+        self.2.fetch_add(1, Ordering::Relaxed);
+        self.0.generate(req, cancel, on_token)
+    }
+    fn store_state(&self) -> Option<StoreState> {
+        let done = self.2.load(Ordering::Relaxed);
+        self.1.get(done.checked_sub(1)?).copied()
+    }
+}
+
+// covers S14-R023: the rates are mixed also when the store has come back by the end
+#[test]
+fn a_store_lost_in_any_repetition_is_a_note() {
+    use StoreState::{Dropped, On};
+    let plan = Plan {
+        prompt_tokens: 8,
+        gen_tokens: 4,
+        reps: 3,
+    };
+    for (states, lost) in [([On, Dropped, On], true), ([On, On, On], false)] {
+        let engine = Storing(scripted(0, 0, None), states.to_vec(), AtomicUsize::new(0));
+        let rep = bench::run(&engine, &plan, settings(0)).unwrap();
+        let v = rep.to_json();
+        assert_eq!(v["expert_store"]["state"], "on", "{v}");
+        let said = rep
+            .notes()
+            .iter()
+            .any(|n| n.starts_with("expert store: dropped"));
+        assert_eq!(said, lost, "{states:?}: {:?}", rep.notes());
+    }
 }

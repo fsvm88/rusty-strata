@@ -14,7 +14,7 @@ use strata_engine::attention::KvFormat;
 use strata_engine::linear::Matrix;
 use strata_engine::nemochonk::{NemoChonk, RELU_CLAMP, relu_sq_clamped};
 use strata_engine::offload::{
-    ExpertRuns, Experts, MatvecOffload, OffloadStats, Stack, StoreState, register,
+    ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, Stack, StoreState, Stored, register,
 };
 use strata_gguf::{GgmlType, GgufSet};
 
@@ -40,9 +40,11 @@ pub enum Fault {
     ExpertCopy,
     /// While the dense matrices are loaded: before each matrix, and once after the last, before the scratch buffers.
     LoadAlloc,
+    /// As `ExpertAlloc`, but the error is the driver's for a card that has no memory left.
+    ExpertNoMemory,
 }
 
-const KINDS: usize = 9;
+const KINDS: usize = 10;
 /// Calls of each kind still to let through, and then to fail.
 static ARMED: Mutex<[(usize, usize); KINDS]> = Mutex::new([(0, 0); KINDS]);
 static FIRED: AtomicUsize = AtomicUsize::new(0);
@@ -835,6 +837,189 @@ pub fn a_dropped_store_leaves_the_logits(
             assert_eq!(st.failed_calls, 0, "{at}");
         }
     }
+}
+
+/// Forwards to an offload, and has another thread drop its store right before the experts' call number `at`.
+struct DropsBefore {
+    inner: Arc<dyn MatvecOffload>,
+    at: usize,
+    calls: AtomicUsize,
+}
+
+impl MatvecOffload for DropsBefore {
+    fn experts(&self, job: &Experts<'_>, rest: &mut dyn FnMut(&[bool])) -> Option<ExpertRuns> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == self.at {
+            let dropped = std::thread::scope(|s| s.spawn(|| self.inner.drop_store()).join());
+            assert!(dropped.unwrap(), "not dropped between two calls");
+        }
+        self.inner.experts(job, rest)
+    }
+
+    fn matvec(
+        &self,
+        data: &[u8],
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> bool {
+        self.inner.matvec(data, ty, rows, cols, x, out)
+    }
+
+    fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
+        self.inner.matvec_group(jobs, x)
+    }
+
+    fn ffn(
+        &self,
+        up: Stored<'_>,
+        down: Stored<'_>,
+        x: &[f32],
+        inv: f32,
+        clamp: f32,
+        out: &mut [f32],
+    ) -> bool {
+        self.inner.ffn(up, down, x, inv, clamp, out)
+    }
+}
+
+/// S27-R025, inside a request: another request drops the store while this one is in the middle of a token or of a prompt chunk,
+/// before each of its three blocks with experts. The logits are the CPU engine's, and the store did its share until then.
+pub fn a_store_dropped_between_two_blocks_leaves_the_logits(
+    set: &GgufSet,
+    make: &dyn Fn(u64) -> Subject,
+) {
+    let _one = lock();
+    let m = NemoChonk::load(set).unwrap();
+    let want = pass(&m);
+    // the calls of `pass`: three a token, then three for the chunk
+    let chunk = 3 * TOKENS.len();
+    for at in [3, 4, 5, 13, 14, chunk, chunk + 1, chunk + 2] {
+        let s = make(ALL);
+        let off = Arc::new(DropsBefore {
+            inner: s.off.clone(),
+            at,
+            calls: AtomicUsize::new(0),
+        });
+        let reg = register(off.clone());
+        let got = pass(&m);
+        drop(reg);
+        assert_eq!(off.calls.load(Ordering::Relaxed), chunk + 3, "before {at}");
+        assert!(got == want, "dropped before call {at}: other logits");
+        let st = s.off.stats();
+        assert!(st.expert_hits > 0, "before {at}: {st:?}");
+        assert_eq!((st.experts_resident, st.failed_calls), (0, 0), "{at}");
+        assert_eq!(s.off.store_state(), StoreState::Dropped, "before {at}");
+    }
+}
+
+/// S27-R025: the CPU's share of a call panics (a request's panic is caught, and the server goes on). The store can still be dropped,
+/// gives back all it had (`device_bytes`), and serves after it was built again.
+pub fn a_store_whose_caller_panicked_can_be_dropped(
+    make: &dyn Fn(u64) -> Subject,
+    device_bytes: &dyn Fn() -> u64,
+) {
+    let _one = lock();
+    let large = Large::new();
+    let s = make(4 * ALL);
+    let bytes = device_bytes();
+    let ids = [4, 9, 2];
+    let run = |beside: &mut dyn FnMut()| large.run(&*s.off, &ids, beside);
+    assert!(run(&mut || {}).is_some());
+    assert!(device_bytes() > bytes);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(&mut || panic!("the CPU's share (expected in this test's output)"))
+    }));
+    assert!(panicked.is_err());
+    assert!(s.off.drop_store(), "the memory cannot be had back");
+    assert_eq!(s.off.store_state(), StoreState::Dropped);
+    assert_eq!(device_bytes(), bytes, "device memory kept");
+    assert!(run(&mut || {}).is_none(), "dropped");
+    assert!(s.off.rebuild_store(), "not built again");
+    let got = run(&mut || {}).expect("the store does not serve any more");
+    for (&e, g) in ids.iter().zip(&got) {
+        let same = g.as_ref().is_some_and(|g| *g == on_the_cpu(&large, e));
+        assert!(same, "other values for expert {e}");
+    }
+    assert_eq!(s.off.stats().failed_calls, 0);
+}
+
+/// S27-R025: the card shows room and the allocation still finds none. A store nobody asked a size for (`auto`) is dropped, to be
+/// tried again, and counts these failures in a row; one of the size that was asked for (`asked`) is off for good.
+pub fn an_allocation_without_memory(
+    set: &GgufSet,
+    auto: &Subject,
+    asked: &Subject,
+    device_bytes: &dyn Fn() -> u64,
+) {
+    let _one = lock();
+    let bytes = device_bytes();
+    let ask = |s: &Subject| call(&*s.off, set, &[0, 1, 2], 1).0.is_some();
+    let refused = |s: &Subject| {
+        arm(Fault::ExpertNoMemory, 0, 1);
+        assert!(!ask(s));
+        assert_eq!(disarm(), 1, "no allocation was tried");
+        assert_eq!(device_bytes(), bytes, "memory kept");
+        assert_eq!(s.off.store_memory(), None);
+        assert_eq!(s.off.stats().failed_calls, 0);
+    };
+    refused(asked);
+    assert_eq!(asked.off.store_state(), StoreState::Failed);
+    assert!(!asked.off.rebuild_store());
+
+    assert_eq!(auto.off.store_failures(), 0);
+    for n in 1..=3 {
+        refused(auto);
+        assert_eq!(auto.off.store_state(), StoreState::Dropped, "failure {n}");
+        assert_eq!(auto.off.store_failures(), n);
+        assert!(!ask(auto), "tried again at the next call");
+        assert!(auto.off.rebuild_store());
+        // to be allowed to allocate is not to have allocated
+        assert_eq!(auto.off.store_failures(), n, "on again");
+    }
+    assert!(ask(auto), "room at last");
+    assert_eq!(auto.off.store_failures(), 0);
+    assert_eq!(auto.off.store_state(), StoreState::On);
+    // another error is no lack of memory, also here
+    assert!(auto.off.drop_store() && auto.off.rebuild_store());
+    arm(Fault::ExpertAlloc, 0, 1);
+    assert!(!ask(auto));
+    assert_eq!(disarm(), 1);
+    assert_eq!(auto.off.store_state(), StoreState::Failed);
+}
+
+/// S27-R018, R019: a store holds no more than the `most` experts it was made for, however much it may take, and says what it holds:
+/// nothing before its allocation and after a drop. `s` was made with `auto`.
+pub fn a_store_is_no_larger_than_the_file(set: &GgufSet, s: &Subject, most: u64, auto: bool) {
+    let _one = lock();
+    for round in 0..2 {
+        assert_eq!(s.off.store_memory(), None, "round {round}: before a call");
+        assert!(call(&*s.off, set, &[0, 1, 2], 1).0.is_some());
+        let m = s.off.store_memory().expect("no size");
+        assert_eq!((m.experts, m.auto), (most, auto), "round {round}");
+        let per = (s.per_expert)().unwrap();
+        assert!(m.bytes > most * per, "{m:?}: scratch is counted too");
+        assert!(m.bytes < most * per + (64 << 20), "{m:?}");
+        assert!(s.off.drop_store());
+        assert_eq!(s.off.store_memory(), None, "round {round}: dropped");
+        assert!(s.off.rebuild_store());
+    }
+}
+
+/// S27-R027: a store whose warm start has just failed serves on, empty at first. Hold [`lock`].
+pub fn a_store_serves_after_a_failed_warm_start(set: &GgufSet, off: Arc<dyn MatvecOffload>) {
+    let m = NemoChonk::load(set).unwrap();
+    let want = pass(&m);
+    assert_eq!(off.store_state(), StoreState::On);
+    assert_eq!(off.stats().experts_resident, 0);
+    let failures = off.stats().failed_calls;
+    let reg = register(off.clone());
+    assert!(pass(&m) == want, "other logits after a failed warm start");
+    drop(reg);
+    let st = off.stats();
+    assert!(st.expert_hits > 0, "{st:?}");
+    assert_eq!(st.failed_calls, failures);
 }
 
 /// S27-R025: a card without room beside the reserve (`full`) is not a failure, since the room may come back. A budget that no

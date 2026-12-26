@@ -126,7 +126,7 @@ fn assert_old_keys(h: &Value, loaded: bool) {
     ] {
         assert_eq!(h[k], v, "{k}: {h}");
     }
-    // anyone may read it: nothing beside the three new keys (the store's is tested in `offload_guard.rs`)
+    // anyone may read it: nothing beside the four new keys (the store's two are tested in `offload_guard.rs`)
     for k in h.as_object().unwrap().keys() {
         let known = [
             "status",
@@ -139,6 +139,7 @@ fn assert_old_keys(h: &Value, loaded: bool) {
             "device",
             "offload",
             "expert_store",
+            "expert_store_size",
         ];
         assert!(known.contains(&k.as_str()), "{k}: {h}");
     }

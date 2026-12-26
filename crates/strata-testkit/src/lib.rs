@@ -2707,13 +2707,13 @@ fn tiny_nemotron_h_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8>
 /// selection bias in `score` space, weights normalised and scaled by 3.16), a 32-wide shared expert, vocabulary [`N_VOCAB`].
 /// `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `nemochonk.` prefix).
 pub fn tiny_nemochonk_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, extra, false, None)
+    tiny_nemochonk_bytes(seed, extra, false, None, (8, 32))
 }
 
 /// [`tiny_nemochonk_with`] with the matrices the real file stores as `Q8_0` (every 2D product matrix with a whole number of 32-blocks
 /// per row, except the router and the indexer's head weights) stored as random `Q8_0` blocks (spec S27-R006..R008).
 pub fn tiny_nemochonk_q8(seed: u64) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true, None)
+    tiny_nemochonk_bytes(seed, &[], true, None, (8, 32))
 }
 
 /// [`tiny_nemochonk_q8`] with the expert stacks in MXFP4 and a latent width of 32.
@@ -2725,13 +2725,24 @@ pub fn tiny_nemochonk_mxfp4(seed: u64) -> Vec<u8> {
 /// [`tiny_nemochonk_mxfp4`] with the metadata `extra`, as [`tiny_nemochonk_with`] takes it.
 #[must_use]
 pub fn tiny_nemochonk_mxfp4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, extra, true, Some(&|_| GgmlType::Mxfp4))
+    tiny_nemochonk_bytes(seed, extra, true, Some(&|_| GgmlType::Mxfp4), (8, 32))
 }
+
+/// [`tiny_nemochonk_mxfp4_with`] with `experts` in each of its three blocks that have some, of [`LARGE_EXPERT`] bytes each: a file
+/// whose experts fill a store of a size that shows on the card. Every eighth expert has the same weights.
+#[must_use]
+pub fn tiny_nemochonk_many_experts(seed: u64, extra: &[(&str, Value)], experts: u64) -> Vec<u8> {
+    let kind = |_: &str| GgmlType::Mxfp4;
+    tiny_nemochonk_bytes(seed, extra, true, Some(&kind), (experts, 4096))
+}
+
+/// Both matrices of an expert of [`tiny_nemochonk_many_experts`].
+pub const LARGE_EXPERT: u64 = 2 * 32 * 4096 / 32 * 17;
 
 /// [`tiny_nemochonk_mxfp4`] with the kind `kind_of` gives for each expert stack's name: `F32`, `F16`, `Q8_0` or `MXFP4`.
 #[must_use]
 pub fn tiny_nemochonk_experts(seed: u64, kind_of: &dyn Fn(&str) -> GgmlType) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true, Some(kind_of))
+    tiny_nemochonk_bytes(seed, &[], true, Some(kind_of), (8, 32))
 }
 
 /// Ranked profile uploads for the six-block, eight-expert tiny NemoChonk fixture. `counts` is layer-major and has 48 entries.
@@ -2759,6 +2770,7 @@ fn tiny_nemochonk_bytes(
     extra: &[(&str, Value)],
     quantised: bool,
     experts: Option<&dyn Fn(&str) -> GgmlType>,
+    (nx, ffe): (u64, u64),
 ) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
@@ -2768,11 +2780,11 @@ fn tiny_nemochonk_bytes(
     let cd = ng * (dk + hr * (dk + dv));
     // MXFP4 blocks hold 32 values: the latent width is one block then
     let lat = if experts.is_some() { 32u64 } else { 24u64 };
-    let (nx, nxu, ffe, ffs) = (8u64, 3u32, 32u64, 32u64);
+    let (nxu, ffs) = (3u32, ffe);
     let (nh, hd, ih, idim) = (2u64, 16u64, 2u64, 8u64);
     let kvh = [0u32, 0, 1, 0, 1, 0];
     let ff = [48u32, 0, 0, 0, 0, 48];
-    let fe = [0u32, 0, 32, 32, 32, 0];
+    let fe = [0, 0, ffe as u32, ffe as u32, ffe as u32, 0];
     let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
     let mut meta = vec![
         kv("general.architecture", Value::Str("nemochonk".into())),
@@ -2829,6 +2841,9 @@ fn tiny_nemochonk_bytes(
             && !name.ends_with("ssm_conv1d.weight");
         let (ty, data) = if q8 {
             (GgmlType::Q8_0, q8_bytes(r, n))
+        } else if nx > 8 && name.ends_with("_exps.weight") {
+            // gigabytes as F32, and replaced below
+            (GgmlType::F32, Vec::new())
         } else {
             (GgmlType::F32, f32_bytes(r, n, scale, offset))
         };
@@ -2958,6 +2973,11 @@ fn tiny_nemochonk_bytes(
                         block
                     })
                     .collect(),
+                GgmlType::Mxfp4 if nx > 8 => {
+                    let eight = mxfp4_bytes(&mut r, n / nx as usize * 8);
+                    let all = eight.iter().copied().cycle();
+                    all.take(n / 32 * 17).collect()
+                }
                 GgmlType::Mxfp4 => mxfp4_bytes(&mut r, n),
                 other => panic!("no {} expert stacks here", other.name()),
             };

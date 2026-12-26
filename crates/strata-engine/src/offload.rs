@@ -8,10 +8,12 @@
 //! `matmul` (the batched prefill) is not offloaded: it reads each weight once for many rows on the CPU. With nothing registered
 //! the cost is one relaxed atomic load per product.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use strata_gguf::GgmlType;
+
+use crate::residency::StoreSize;
 
 /// One product of a group: the matrix as [`MatvecOffload::matvec`] takes it, and where its result goes.
 pub struct Job<'a> {
@@ -113,6 +115,10 @@ pub struct Counters {
     admission_bytes: AtomicU64,
     /// A [`StoreState`], written under the store's lock and read without it.
     store: AtomicU8,
+    /// What the store holds, for readers that must not wait for the store's lock: never held over a device call.
+    store_memory: Mutex<Option<StoreMemory>>,
+    store_auto: AtomicBool,
+    store_failures: AtomicU32,
 }
 
 impl Counters {
@@ -136,11 +142,69 @@ impl Counters {
             .is_ok()
     }
 
-    /// The expert store was not allocated.
+    /// The size of the expert store was not asked for: it comes from the free memory.
+    pub fn set_store_auto(&self) {
+        self.store_auto.store(true, Ordering::Relaxed);
+    }
+
+    /// The expert store took `size` of the card named `device`.
+    pub fn allocated(&self, device: &str, size: &StoreSize) {
+        let auto = self.store_auto.load(Ordering::Relaxed);
+        *self.held() = Some(StoreMemory {
+            experts: size.slots,
+            bytes: size.bytes(),
+            auto,
+        });
+        self.store_failures.store(0, Ordering::Relaxed);
+        let sized = if auto { "; automatic size" } else { "" };
+        tracing::info!(target: "strata::device", "{device}: {size}{sized}");
+    }
+
+    /// The expert store gave its memory back.
+    pub fn freed(&self) {
+        *self.held() = None;
+        self.resident(0);
+    }
+
+    fn held(&self) -> MutexGuard<'_, Option<StoreMemory>> {
+        self.store_memory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`MatvecOffload::store_memory`].
+    #[must_use]
+    pub fn store_memory(&self) -> Option<StoreMemory> {
+        *self.held()
+    }
+
+    /// See [`MatvecOffload::store_failures`].
+    #[must_use]
+    pub fn store_failures(&self) -> u32 {
+        self.store_failures.load(Ordering::Relaxed)
+    }
+
+    /// The expert store was not allocated: what it is now, and one line in the log. A size that nobody asked for is not worth a
+    /// warning, and one that found no memory is tried again (S27-R025).
     pub fn no_store(&self, e: &NoStore) {
-        self.set_store(e.state);
-        tracing::warn!(target: "strata::device",
-            "no expert store on the card ({}); the CPU computes the routed experts", e.why);
+        let auto = self.store_auto.load(Ordering::Relaxed);
+        self.set_store(match e.cause {
+            NoStoreCause::NoRoom => StoreState::Dropped,
+            NoStoreCause::NoMemory if auto => {
+                self.store_failures.fetch_add(1, Ordering::Relaxed);
+                StoreState::Dropped
+            }
+            NoStoreCause::TooSmall if auto => StoreState::Off,
+            _ => StoreState::Failed,
+        });
+        let why = &e.why;
+        if auto && e.cause != NoStoreCause::Device {
+            tracing::info!(target: "strata::device",
+                "no expert store on the card ({why}); the CPU computes the routed experts");
+        } else {
+            tracing::warn!(target: "strata::device",
+                "no expert store on the card ({why}); the CPU computes the routed experts");
+        }
     }
 
     /// The device computed `n` dense products.
@@ -227,23 +291,37 @@ impl StoreState {
     }
 }
 
-/// Why an expert store was not allocated.
+/// Why an expert store was not allocated; [`Counters::no_store`] says what the store is then.
 #[derive(Debug)]
 pub struct NoStore {
-    /// What the store is then: [`StoreState::Dropped`] when more free memory would help, else [`StoreState::Failed`].
-    pub state: StoreState,
+    /// The kind of reason.
+    pub cause: NoStoreCause,
     /// The reason.
     pub why: String,
 }
 
-/// An error of the device.
-impl<E: std::error::Error> From<E> for NoStore {
-    fn from(e: E) -> Self {
-        Self {
-            state: StoreState::Failed,
-            why: e.to_string(),
-        }
-    }
+/// See [`NoStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoStoreCause {
+    /// Not one expert fits in the memory that is free now.
+    NoRoom,
+    /// Not one expert fits in the configured size, however much is free.
+    TooSmall,
+    /// The device found no memory for an allocation.
+    NoMemory,
+    /// Another error of the device.
+    Device,
+}
+
+/// What an expert store holds of the card's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreMemory {
+    /// Experts it has room for.
+    pub experts: u64,
+    /// Its device bytes, scratch included.
+    pub bytes: u64,
+    /// The size came from the free memory, not from `device.expert_cache_mib`.
+    pub auto: bool,
 }
 
 /// A device holding some weight matrices.
@@ -253,14 +331,24 @@ pub trait MatvecOffload: Send + Sync {
         StoreState::Off
     }
 
+    /// What the expert store holds of the card now; `None` while it holds nothing. Never waits for a running call.
+    fn store_memory(&self) -> Option<StoreMemory> {
+        None
+    }
+
+    /// Allocations of an automatic expert store that failed for lack of memory since the last one that worked. Never waits.
+    fn store_failures(&self) -> u32 {
+        0
+    }
+
     /// The card's free memory now, whoever holds the rest; `None` when the driver does not say.
     fn card_free(&self) -> Option<u64> {
         None
     }
 
-    /// Between requests: waits for the uploads in flight, forgets every resident and gives the store's memory back to the card.
+    /// Between two passes: waits for the uploads in flight, forgets every resident and gives the store's memory back to the card.
     /// The CPU computes the experts until [`Self::rebuild_store`]. `false`, and nothing done, without a store or beside a
-    /// running call.
+    /// running call. A store whose last call panicked is dropped like any other.
     fn drop_store(&self) -> bool {
         false
     }

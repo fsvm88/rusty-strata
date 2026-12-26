@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 use strata_engine::offload::{
-    BATCH_MAX, Counters, ExpertRuns, Experts, NoStore, Stack, StoreState,
+    BATCH_MAX, Counters, ExpertRuns, Experts, NoStore, NoStoreCause, Stack, StoreState,
 };
 use strata_engine::quant::quantize_q8_0;
 use strata_engine::residency::{ExpertStore, ProfileUpload, StoreSize, validate_profile_uploads};
@@ -40,6 +40,19 @@ const KEPT: usize = ITEMS_MAX / BATCH_MAX;
 /// The card's memory the command buffers take after the slots are sized: the kept ones, one larger launch and two copies.
 const RECORDERS: u64 = (KEPT as u64 + 3) * RECORDER;
 
+impl From<VkError> for NoStore {
+    fn from(e: VkError) -> Self {
+        Self {
+            cause: if e.no_memory {
+                NoStoreCause::NoMemory
+            } else {
+                NoStoreCause::Device
+            },
+            why: e.to_string(),
+        }
+    }
+}
+
 /// The store: its device and, from the first token on, its slots. Field order: buffers go before the device.
 pub(crate) struct Store {
     slots: Option<Slots>,
@@ -47,6 +60,8 @@ pub(crate) struct Store {
     act: Pipeline,
     budget: u64,
     reserve: u64,
+    /// The most experts it takes.
+    pub(crate) most: u64,
     vk: Vulkan,
     /// A profile is a one-time warm start; a guard rebuild starts empty, as S27-R025 specifies.
     profile_done: bool,
@@ -123,14 +138,14 @@ fn words<const N: usize>(v: [u32; N]) -> Vec<u8> {
 }
 
 fn count(n: usize) -> Result<u32, VkError> {
-    u32::try_from(n).map_err(|e| VkError(e.to_string()))
+    u32::try_from(n).map_err(|e| VkError::new(e.to_string()))
 }
 
 impl Store {
     pub(crate) fn new(budget: u64, reserve: u64) -> Result<Self, VkError> {
         let vk = Vulkan::new()?;
         let code = |name: &str| {
-            shader(name).ok_or_else(|| VkError("built without shaders (no glslc)".into()))
+            shader(name).ok_or_else(|| VkError::new("built without shaders (no glslc)".into()))
         };
         let mxfp4 = vk.pipeline(code("expert_mxfp4")?, 5, 16, None)?;
         let act = vk.pipeline(code("expert_act_q8")?, 3, 12, None)?;
@@ -140,6 +155,7 @@ impl Store {
             act,
             budget,
             reserve,
+            most: u64::MAX,
             vk,
             profile_done: false,
         })
@@ -156,9 +172,9 @@ impl Store {
         uploads: &[ProfileUpload<'_>],
         counters: &Counters,
     ) -> Result<(), VkError> {
-        validate_profile_uploads(uploads).map_err(VkError)?;
+        validate_profile_uploads(uploads).map_err(VkError::new)?;
         if self.profile_done || self.slots.is_some() {
-            return Err(VkError("an expert profile is already loaded".into()));
+            return Err(VkError::new("an expert profile is already loaded".into()));
         }
         if uploads.is_empty() {
             self.profile_done = true;
@@ -169,7 +185,7 @@ impl Store {
                 || !EXPERT_KINDS.contains(&u.down.ty)
                 || u.up.data.len() != u.down.data.len()
         }) {
-            return Err(VkError(
+            return Err(VkError::new(
                 "the Vulkan expert profile needs equal MXFP4 up/down stacks".into(),
             ));
         }
@@ -185,16 +201,18 @@ impl Store {
             || !shape.lat.is_multiple_of(32)
             || !shape.ffe.is_multiple_of(32)
         {
-            return Err(VkError(
+            return Err(VkError::new(
                 "the expert profile has an unsupported shape".into(),
             ));
         }
-        self.slots = Some(self.allocate(shape).map_err(|e| VkError(e.why))?);
+        let slots = self.allocate(shape).map_err(|e| VkError::new(e.why))?;
+        counters.allocated("Vulkan", &slots.size);
+        self.slots = Some(slots);
         let result = (|| {
             let slots = self
                 .slots
                 .as_mut()
-                .ok_or_else(|| VkError("the expert store lost its allocation".into()))?;
+                .ok_or_else(|| VkError::new("the expert store lost its allocation".into()))?;
             let mut admitted = 0;
             for upload in uploads {
                 let Some((slot, fresh)) = slots.store.preload(upload.key, upload.count) else {
@@ -223,7 +241,7 @@ impl Store {
         })();
         if let Err(e) = result {
             self.failure(&e, counters);
-            self.release();
+            self.release(counters);
             return Err(e);
         }
         self.profile_done = true;
@@ -231,7 +249,8 @@ impl Store {
     }
 
     /// Gives the slots back to the card, residents and all, once nothing submitted uses them (S27-R025).
-    pub(crate) fn release(&mut self) {
+    pub(crate) fn release(&mut self, counters: &Counters) {
+        counters.freed();
         let Some(mut s) = self.slots.take() else {
             return;
         };
@@ -298,7 +317,7 @@ impl Store {
         if self.slots.is_none() {
             match self.allocate(shape) {
                 Ok(s) => {
-                    tracing::info!(target: "strata::device", "Vulkan: {}", s.size);
+                    counters.allocated("Vulkan", &s.size);
                     self.slots = Some(s);
                 }
                 Err(e) => {
@@ -343,7 +362,7 @@ impl Store {
                 let slots = self
                     .slots
                     .as_mut()
-                    .ok_or_else(|| VkError("no slots".into()))?;
+                    .ok_or_else(|| VkError::new("no slots".into()))?;
                 // over already: the launch came after them on the queue
                 for copy in &mut slots.copies {
                     retire(&self.vk, copy)?;
@@ -387,15 +406,17 @@ impl Store {
             self.reserve,
             scratch,
             2 * per,
-            BUFFER_MAX.checked_div(per).unwrap_or(0),
+            BUFFER_MAX.checked_div(per).unwrap_or(0).min(self.most),
         )?;
         let n = size.slots;
         let up = vk.buffer(n * per)?;
         #[cfg(test)]
         fault(Fault::ExpertAlloc)?;
+        #[cfg(test)]
+        fault(Fault::ExpertNoMemory)?;
         Ok(Slots {
             shape,
-            store: ExpertStore::new(usize::try_from(n).map_err(|e| VkError(e.to_string()))?),
+            store: ExpertStore::new(usize::try_from(n).map_err(|e| VkError::new(e.to_string()))?),
             size,
             recorded: HashMap::new(),
             once: None,
@@ -424,7 +445,7 @@ impl Store {
     ) -> Result<crate::Pending, VkError> {
         let k = slot_of.len();
         let Some(slots) = self.slots.as_mut() else {
-            return Err(VkError("no slots".into()));
+            return Err(VkError::new("no slots".into()));
         };
         let Shape { lat, .. } = slots.shape;
         let (x_bytes, d_bytes, _) = input_bytes(lat);
@@ -446,7 +467,7 @@ impl Store {
         for (&slot, token) in slot_of.iter().zip(tokens) {
             items.extend(words([count(slot)?, count(token)?]));
         }
-        let at = |v: u64| usize::try_from(v).map_err(|e| VkError(e.to_string()));
+        let at = |v: u64| usize::try_from(v).map_err(|e| VkError::new(e.to_string()));
         slots.host_in.write(0, &qs)?;
         slots.host_in.write(at(x_bytes)?, &ds)?;
         slots.host_in.write(at(x_bytes + d_bytes)?, &items)?;
@@ -638,10 +659,10 @@ fn record(
 pub fn relu_sq_on_device(values: &[u32], inv: f32, clamp: f32) -> Result<Vec<u32>, VkError> {
     let vk = Vulkan::new()?;
     if !vk.float64() {
-        return Err(VkError("no double precision in shaders".into()));
+        return Err(VkError::new("no double precision in shaders".into()));
     }
     let code = shader("relu_sq_exact")
-        .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+        .ok_or_else(|| VkError::new("built without shaders (no glslc)".into()))?;
     let pipeline = vk.pipeline(code, 1, 12, None)?;
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let buf = vk.buffer(bytes.len() as u64)?;
@@ -679,10 +700,10 @@ pub fn act_q8_on_device(
 ) -> Result<(Vec<u32>, Vec<u32>), VkError> {
     let vk = Vulkan::new()?;
     if !vk.float64() {
-        return Err(VkError("no double precision in shaders".into()));
+        return Err(VkError::new("no double precision in shaders".into()));
     }
     let code = shader("expert_act_q8")
-        .ok_or_else(|| VkError("built without shaders (no glslc)".into()))?;
+        .ok_or_else(|| VkError::new("built without shaders (no glslc)".into()))?;
     let pipeline = vk.pipeline(code, 3, 12, None)?;
     let blocks = values.len() / 32;
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();

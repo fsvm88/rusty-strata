@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::expert_plan::Profile;
-use crate::offload::{Experts, NoStore, Stack, StoreState};
+use crate::offload::{Experts, NoStore, NoStoreCause, Stack};
 
 /// What a device's expert store took when it was allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,10 +40,10 @@ impl StoreSize {
             let ever = store_slots(budget, None, 0, scratch, per_expert, max_slots) > 0;
             let free = free.map_or("unknown".into(), |f| format!("{f} bytes"));
             return Err(NoStore {
-                state: if ever {
-                    StoreState::Dropped
+                cause: if ever {
+                    NoStoreCause::NoRoom
                 } else {
-                    StoreState::Failed
+                    NoStoreCause::TooSmall
                 },
                 why: format!(
                     "no room for one expert of {per_expert} bytes beside {scratch} of scratch: budget {budget} bytes, free \

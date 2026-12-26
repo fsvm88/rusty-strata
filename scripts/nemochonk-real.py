@@ -1,9 +1,10 @@
 """Two checks of the server on the real NemoChonk file; scripts/real-files.sh nemochonk runs both.
 
 usage: nemochonk-real.py replies|slots STRATA_BINARY MODEL cpu|hip|vulkan WORKDIR
-(port 8099, 13.5 GB of the card or less, at least 6 GiB free; WORKDIR gets the logs, and 520 MB for the time of `slots`)
+(port 8099, 13.5 GB of the card or less, at least 6 GiB free, 7 for `replies`; WORKDIR gets the logs, and 520 MB for the time of `slots`)
 
-replies: the greedy replies to a short prompt and to prompts of 2,624 and 7,024 tokens are the known ones, on every device.
+replies: the greedy replies to a short prompt and to prompts of 2,624 and 7,024 tokens are the known ones, on every device; on a card
+the experts have 6,000 MiB of it. There the short one again from a second server, which sizes that store itself (S27-R018).
 slots: slot save, restore in a new process, and rewind (S26-R009, S10-R004), against uninterrupted and cold runs: three servers
 one after the other. The prompt has 2,624 tokens, past the indexer's top_k of 2,048. Equality is judged on the reply and on the
 sha256 of the slot file saved after each prompt, which holds the whole state and the logits: a wrong state can still give the
@@ -19,6 +20,10 @@ CONFIG = os.path.join(OUT, "slots.toml")
 with open(CONFIG, "w") as f:
     cache = "" if DEVICE == "cpu" else "[device]\nexpert_cache_mib = 6000\n"
     f.write(f'{cache}[server]\nslot_save_path = "{SLOTS}"\n')
+AUTOMATIC = os.path.join(OUT, "automatic.toml")
+with open(AUTOMATIC, "w") as f:
+    # the matrices and the store: with HIP's own memory (0.3 GiB) still under 13.5 GB
+    f.write("[device]\nvram_budget_mib = 12288\n")
 
 
 def items(n):
@@ -76,18 +81,19 @@ def card_free():
     return max(cards)[1] if cards else None
 
 
-def check_card():
-    """The matrices (4.5 GiB), the reserve (1 GiB) and HIP's own memory must fit. An ended server gives its memory back a little later."""
+def check_card(need):
+    """The matrices (4.5 GiB), the reserve (1 GiB) and HIP's own memory must fit; a store of automatic size leaves 0.5 GiB more free.
+    An ended server gives its memory back a little later."""
     for _ in range(10):
         free = card_free()
-        if free is None or free >= 6144:
+        if free is None or free >= need:
             return
         time.sleep(1)
-    raise SystemExit(f"only {free} MiB of the card are free, 6144 are needed: scripts/unload.sh frees what strata.service holds")
+    raise SystemExit(f"only {free} MiB of the card are free, {need} are needed: scripts/unload.sh frees what strata.service holds")
 
 
 class Server:
-    def __init__(self, name):
+    def __init__(self, name, config=CONFIG):
         with open("/proc/meminfo") as f:
             free = int(next(l for l in f if l.startswith("MemAvailable")).split()[1]) >> 10
         if free < 8192:
@@ -96,9 +102,9 @@ class Server:
             if s.connect_ex(("127.0.0.1", 8099)) == 0:
                 raise SystemExit("another server listens on port 8099: its replies would be taken for this binary's")
         if DEVICE != "cpu":
-            check_card()
+            check_card(7168 if config == AUTOMATIC else 6144)
         self.log = open(os.path.join(OUT, f"{DEVICE}-{name}.log"), "w")
-        args = ["serve", "--model", MODEL, "--port", "8099", "--context", "8192", "--device", DEVICE, "--config", CONFIG]
+        args = ["serve", "--model", MODEL, "--port", "8099", "--context", "8192", "--device", DEVICE, "--config", config]
         self.child = subprocess.Popen([BIN, *args], stdout=self.log, stderr=subprocess.STDOUT)
 
     def __enter__(self):
@@ -145,6 +151,15 @@ def replies():
         same("short prompt", ask("short", SHORT, 128)[0], "651008b22b23")
         same("2,624 tokens", ask("260 items", P, 96)[0], P_REPLY)
         same("7,024 tokens", ask("700 items", items(700), 96)[0], "e92f6bccf1aa")
+    if DEVICE == "cpu":
+        return
+    with Server("automatic", AUTOMATIC):
+        same("short prompt, automatic size", ask("short", SHORT, 128)[0], "651008b22b23")
+        with urllib.request.urlopen(URL + "/health", timeout=10) as answer:
+            health = json.loads(answer.read())
+        # "dropped" fails here too: another program needed the memory meanwhile, so run it again
+        print(f"  the store is {health['expert_store']}: {health['expert_store_size']}", flush=True)
+        same("a store of automatic size", (health["expert_store_size"] or {}).get("automatic"), True)
 
 
 def slots():
