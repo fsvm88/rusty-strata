@@ -54,7 +54,7 @@ interim stage before N1-N7 (ADR 0058 "Interim stage I1"): the CPU engine runs un
 matrices through `strata_engine::offload::MatvecOffload` (ADR 0025). It also brings `nemochonk` to Vulkan, against ADR 0047's
 Bonsai-only scope, on the same request.
 
-- **S27-R006 Tensor set.** `nemochonk::dense_tensors` lists every `Q8_0` matrix the engine multiplies by (all blocks, plus
+- **S27-R006 Tensor set.** `nemochonk::dense_tensors` lists every `Q8_0` matrix the engine multiplies by (all blocks that run, plus
   `output.weight`): no expert stack (`*_exps`), no `token_embd.weight`, no vector or `F32` tensor, and not `ffn_latent_down` (it
   belongs to the experts' task, which runs beside the mixer's device work).
 - **S27-R007 HIP.** `HipOffload` holds the whole set (or refuses with the bytes needed against the budget) and its products are the CPU's
@@ -132,7 +132,7 @@ Bonsai-only scope, on the same request.
     (0.5 s for one CPU load of the real file from the page cache).
 
 - **S27-R012 Reasoning split.** This model writes its reasoning as `[THINK]...[/THINK]` (its chat template). A reply that starts with
-  `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text.
+  `[THINK]` is split into `reasoning_content` and `content` on that pair; the tag anywhere else is plain text, also in the answer behind `[/THINK]`.
 
 **State (2026-12-26):** built; the store is on by default (R018, R025). What is open is in ADR 0058, "Open work". Tests cover R006 to R012, on synthetic models.
 - R009: `strata-server/tests/offload_reporting.rs`, with a mock offload: `/health`, `/metrics`, unloading drops the offload, a factory

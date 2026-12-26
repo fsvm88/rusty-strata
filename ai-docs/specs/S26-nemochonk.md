@@ -12,13 +12,15 @@ oracle (the repo's clean-room habit for new arches).
 - **S26-R001 Registry.** `Arch::Nemochonk` (`general.architecture = nemochonk`) loads through `NemoChonk::load` on the CPU engine
   (`strata-server/src/cpu.rs`). `--device hip|vulkan|auto` run that engine with a matvec offload (S27-R009, R011); `--device gpu` has no
   path for it and refuses it by name (no test asks for this).
-- **S26-R002 Hparams.** From `nemochonk.*`: `block_count` (minus `nextn_predict_layers` when set), `embedding_length`,
+- **S26-R002 Hparams.** From `nemochonk.*`: `block_count` (minus `nextn_predict_layers`, 0 or 1), `embedding_length`,
   `attention.{head_count,key_length,value_length,layer_norm_rms_epsilon,layer_norm_epsilon}`, per-block arrays
   `attention.head_count_kv` (at most 1), `feed_forward_length` and `expert_feed_forward_length`, `attention.indexer.{head_count,
   key_length,top_k}`, `ssm.{group_count,time_step_rank,inner_size,state_size,conv_kernel}` (rank must equal the group count),
   `hyper_connection.count`, `moe_latent_size`, `expert_{count,used_count,weights_norm,weights_scale}`, `router_bias_space`
   (`score` or `logit`; `score` for Nano), `expert_gating_func` = 2 (sigmoid only), exactly one shared expert, optional
-  `ssm.decay_min`. `NemoChonkHparams::validate` and `load` refuse inconsistent geometry naming the key. No test covers the refusals.
+  `ssm.decay_min`. `NemoChonkHparams::validate` and `load` refuse inconsistent geometry naming the key. As in llama.cpp, the two FFN
+  widths decide whether a block has an FFN: one that lacks its tensors is refused by the tensor's name, and so is an `ffn_norm` the widths do
+  not call for (`tests/nemochonk_load.rs`).
 - **S26-R003 Tensor shapes.** The real file pads its matrices to `[cols, rows, 1, 1]`; `matrix` and `experts` compare dims with
   trailing 1s dropped (`model::dims_match`, unit-tested; every other arch inherits the relaxation, which cannot change layout).
 - **S26-R004 Residual streams.** `n_stream` (3) streams. Block read `RMSNorm(sum_s w[s] * stream[s]) * norm`; write

@@ -23,8 +23,8 @@ pub struct ThinkSplitter {
     lead: bool,
     /// Nothing but blanks or a partial `[THINK]` has arrived yet.
     start: bool,
-    open: &'static str,
-    close: &'static str,
+    /// The reply began with `[THINK]`: `[/THINK]` ends its one reasoning part.
+    bracket: bool,
 }
 
 impl ThinkSplitter {
@@ -36,8 +36,7 @@ impl ThinkSplitter {
             buf: String::new(),
             lead: false,
             start: !thinking,
-            open: OPEN,
-            close: CLOSE,
+            bracket: false,
         }
     }
 
@@ -62,25 +61,26 @@ impl ThinkSplitter {
             let head = self.buf.trim_start();
             if let Some(rest) = head.strip_prefix(BRACKET_OPEN) {
                 self.buf = rest.to_owned();
-                (self.open, self.close) = (BRACKET_OPEN, BRACKET_CLOSE);
+                self.bracket = true;
                 self.reasoning = true;
             } else if BRACKET_OPEN.starts_with(head) {
                 return out;
             }
             self.start = false;
         }
+        let close = if self.bracket { BRACKET_CLOSE } else { CLOSE };
         loop {
             if self.reasoning {
-                if let Some(i) = self.buf.find(self.close) {
+                if let Some(i) = self.buf.find(close) {
                     if i > 0 {
                         out.push((Kind::Reasoning, self.buf[..i].to_owned()));
                     }
-                    self.buf.drain(..i + self.close.len());
+                    self.buf.drain(..i + close.len());
                     self.reasoning = false;
                     self.lead = true;
                     continue;
                 }
-                let keep = Self::holdback(&self.buf, self.close);
+                let keep = Self::holdback(&self.buf, close);
                 let emit = self.buf.len() - keep;
                 if emit > 0 {
                     out.push((Kind::Reasoning, self.buf[..emit].to_owned()));
@@ -96,16 +96,22 @@ impl ThinkSplitter {
                     self.buf = trimmed.to_owned();
                     self.lead = false;
                 }
-                if let Some(i) = self.buf.find(self.open) {
-                    // a model re-opening <think> after answering: treat the rest as reasoning again
+                // a model re-opening <think> after answering: treat the rest as reasoning again. `[THINK]` opens it at the
+                // start of a reply only: from here on that tag is a quotation
+                let again = (!self.bracket).then(|| self.buf.find(OPEN)).flatten();
+                if let Some(i) = again {
                     if i > 0 {
                         out.push((Kind::Content, self.buf[..i].to_owned()));
                     }
-                    self.buf.drain(..i + self.open.len());
+                    self.buf.drain(..i + OPEN.len());
                     self.reasoning = true;
                     continue;
                 }
-                let keep = Self::holdback(&self.buf, self.open);
+                let keep = if self.bracket {
+                    0
+                } else {
+                    Self::holdback(&self.buf, OPEN)
+                };
                 let emit = self.buf.len() - keep;
                 if emit > 0 {
                     out.push((Kind::Content, self.buf[..emit].to_owned()));
@@ -164,6 +170,32 @@ mod tests {
         assert!(got.iter().all(|(k, _)| *k == Kind::Content));
         let text: String = got.iter().map(|(_, s)| s.as_str()).collect();
         assert_eq!(text, "[x] then [THINK] quoted");
+    }
+
+    // covers S27-R012
+    #[test]
+    fn a_bracket_tag_quoted_in_the_answer_does_not_open_reasoning_again() {
+        for cut in 0..=1 {
+            let mut t = ThinkSplitter::new(false);
+            let mut got = Vec::new();
+            let text = "[THINK]why[/THINK]\n\nThe tag [THINK] opens it, [/THINK] ends it";
+            let chunks: Vec<String> = match cut {
+                0 => vec![text.into()],
+                _ => text.chars().map(String::from).collect(),
+            };
+            for chunk in &chunks {
+                got.extend(t.push(chunk));
+            }
+            assert!(!t.in_reasoning());
+            got.extend(t.finish());
+            let join = |k: Kind| -> String {
+                let of = got.iter().filter(|(x, _)| *x == k);
+                of.map(|(_, s)| s.as_str()).collect()
+            };
+            assert_eq!(join(Kind::Reasoning), "why");
+            let answer = "The tag [THINK] opens it, [/THINK] ends it";
+            assert_eq!(join(Kind::Content), answer);
+        }
     }
 
     #[test]

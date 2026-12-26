@@ -1076,10 +1076,12 @@ impl Slot {
                     a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
                 }
                 (LayerState::Attn(a), LayerState::Attn(_)) => {
-                    // one key row, one value row and one raw indexer key per position
+                    // one key row, one value row and one raw indexer key per position, and no pooled ones
+                    let ratio = crate::nemochonk::RAW_ONLY_RATIO;
                     a.k.len() == pos as usize * width
                         && a.v.len() == a.k.len()
-                        && (pos == 0 || a.index.dim == m.hp.idx_dim)
+                        && (pos == 0 || (a.index.dim, a.index.ratio) == (m.hp.idx_dim, ratio))
+                        && a.index.pooled.is_empty()
                         && a.index.raw.len() == pos as usize * m.hp.idx_dim
                 }
                 _ => false,

@@ -106,3 +106,36 @@ fn a_restored_session_continues_with_the_bits_of_one_never_saved() {
         });
     }
 }
+
+// covers S26-R009: a file that pools the indexer's keys is another model's, whatever its name says
+#[test]
+fn a_slot_with_pooled_indexer_keys_is_refused() {
+    with_bytes(&common::tiny_nemochonk_with(3, &[]), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let id = set.model_id().to_string();
+        let ids: Vec<u32> = (0..9).collect();
+        let mut st = m.new_state();
+        let logits = m.forward_batch(&mut st, &ids).unwrap();
+        let bind = |st: &SeqState, ids: &[u32]| {
+            let file = Slot::encode_nemochonk(&id, ids, st, &logits);
+            Slot::decode(&file, &id).and_then(|slot| slot.into_nemochonk(&m))
+        };
+        assert!(bind(&st, &ids).is_ok());
+        // nothing read yet: no ratio, no keys
+        assert!(bind(&m.new_state(), &[]).is_ok());
+        for (ratio, pooled) in [(1, true), (4, true), (1000, false)] {
+            let mut other = st.clone();
+            for layer in &mut other.layers {
+                if let LayerState::Attn(a) = layer {
+                    let index = &mut a.index;
+                    index.ratio = ratio;
+                    if pooled {
+                        let n = index.raw.len() / index.dim / ratio * index.dim;
+                        index.pooled = index.raw[..n].to_vec();
+                    }
+                }
+            }
+            assert!(bind(&other, &ids).is_err(), "ratio {ratio}");
+        }
+    });
+}

@@ -45,7 +45,7 @@ const GDP_L2_EPS: f32 = 1e-6;
 /// Smallest weight sum the routed-expert weights are divided by (llama.cpp clamps to the smallest F16 normal).
 /// The indexer's key cache holds raw keys only; this ratio marks "no pooled blocks" for the shared [`IndexCache`](crate::qsa::IndexCache)
 /// (its consistency rule needs `pooled.len() == raw.len() / dim / ratio * dim`, which is 0 for a ratio no context reaches).
-const RAW_ONLY_RATIO: usize = 1 << 30;
+pub(crate) const RAW_ONLY_RATIO: usize = 1 << 30;
 const WEIGHT_SUM_FLOOR: f32 = 6.103_515_6e-5;
 
 /// Hyperparameters of a `nemochonk` model.
@@ -148,6 +148,14 @@ impl NemoChonkHparams {
             check_expert_used(self.n_expert_used, self.n_expert)?;
         }
         check_positive(self.eps, self.ln_eps)?;
+        for (name, v) in [
+            ("expert_weights_scale", self.weights_scale),
+            ("ssm.decay_min", self.decay_min),
+        ] {
+            if !v.is_finite() {
+                return Err(ModelError::Hparam(format!("{name} is {v}")));
+            }
+        }
         if self.gdp_dv > self.gdp_dk {
             return Err(ModelError::Unsupported(
                 "ssm value width above the key width is not implemented".into(),
@@ -245,8 +253,15 @@ pub struct DenseTensor {
 
 /// The matrices a device could hold if it took their kind, with that kind.
 fn dense_matrices(set: &GgufSet) -> impl Iterator<Item = (GgmlType, DenseTensor)> {
+    let blocks = run_blocks(set).unwrap_or(0);
+    let runs = move |n: &str| {
+        let block = n.strip_prefix("blk.").and_then(|n| n.split_once('.'));
+        block.map_or(n == "output.weight", |(il, _)| {
+            il.parse().is_ok_and(|il: usize| il < blocks)
+        })
+    };
     set.tensor_names()
-        .filter(|n| (n.starts_with("blk.") || *n == "output.weight") && !n.contains("_exps"))
+        .filter(move |n| runs(n) && !n.contains("_exps"))
         // the latent projection runs on the experts' task, which overlaps the mixer: on the device it would wait for the
         // mixer's submission (measured: 22.4 -> 23.5 tok/s with it on the CPU)
         .filter(|n| !n.ends_with("ffn_latent_down.weight"))
@@ -379,16 +394,17 @@ pub fn expert_stacks<'a>(
     Ok(out)
 }
 
-/// The blocks the engine runs: all but the draft layers at the end.
+/// The blocks the engine runs: all but the draft layer some files have at the end (one at most, as in llama.cpp).
 fn run_blocks(set: &GgufSet) -> Result<usize, ModelError> {
     let n_all = key_u(set, &format!("{ARCH}.block_count"))?;
     check_layer_count(n_all)?;
     let nextn = opt_u(set, &format!("{ARCH}.nextn_predict_layers"))?.unwrap_or(0);
-    Ok(if nextn > 0 && nextn < n_all {
-        n_all - nextn
-    } else {
-        n_all
-    })
+    if nextn > 1 || nextn >= n_all {
+        return Err(ModelError::Hparam(format!(
+            "nextn_predict_layers is {nextn} of {n_all} blocks; at most one, behind at least one other, is expected"
+        )));
+    }
+    Ok(n_all - nextn)
 }
 
 /// A loaded `nemochonk` model borrowing the GGUF mapping.
@@ -685,12 +701,11 @@ impl<'a> NemoChonk<'a> {
             n_expert: opt_u(set, &p("expert_count"))?.unwrap_or(0),
             n_expert_used: opt_u(set, &p("expert_used_count"))?.unwrap_or(0),
             moe_latent: opt_u(set, &p("moe_latent_size"))?.unwrap_or(0),
-            weights_norm: matches!(set.get(&p("expert_weights_norm")), Some(Value::Bool(true))),
-            weights_scale: if set.get(&p("expert_weights_scale")).is_some() {
-                key_f(set, &p("expert_weights_scale"))?
-            } else {
-                0.0
+            weights_norm: match set.get(&p("expert_weights_norm")) {
+                Some(Value::Bool(norm)) => *norm,
+                _ => return Err(ModelError::Key(p("expert_weights_norm"))),
             },
+            weights_scale: key_f(set, &p("expert_weights_scale"))?,
             bias_on_logits: bias_space == "logit",
             idx_heads: key_u(set, &p("attention.indexer.head_count"))?,
             idx_dim: key_u(set, &p("attention.indexer.key_length"))?,
@@ -764,7 +779,14 @@ impl<'a> NemoChonk<'a> {
                     },
                 }))
             };
-            let has_ffn = set.tensor_info(&t("ffn_norm.weight")).is_some();
+            // the widths say whether a block has an FFN; going by the tensors would run a damaged file without it
+            let has_ffn = n_ff[il] > 0 || n_ff_exp[il] > 0;
+            if !has_ffn && set.tensor_info(&t("ffn_norm.weight")).is_some() {
+                return Err(ModelError::Hparam(format!(
+                    "{} is there, but the block's FFN widths are 0",
+                    t("ffn_norm.weight")
+                )));
+            }
             let (hc_ffn, ffn) = if !has_ffn {
                 (None, Ffn::None)
             } else {
