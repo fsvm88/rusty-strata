@@ -606,7 +606,7 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 | F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | **not queued: the user's decision**; 6 is measured, and a larger budget does the same for one chat |
 | F13. The file's sampling values as defaults, with a switch | the same open decision as item 1 | **the user's decision.** Its proposal (off by default, on for this model's configuration) is a good form of it |
 | F14. A failed wait is taken for a finished one | yes: `sync` and `device_wait_idle` results are dropped before memory is freed. Never seen outside injected faults | **built** (`6a7e9d1e`) for the expert store on both backends, with injected failures; dense products only fall back to the CPU, as before |
-| Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | done in the evening's series (they stop at a failed step or another text and refuse a port that is taken); a run under the production policy is not done |
+| Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | done in the evening's series (they stop at a failed step or another text and refuse a port that is taken). The production policy (no store size, governor on), `a833ad0a`, 7,024 tokens, one run each: HIP 7,360 MiB of experts, prompt 116.5, decode 27.0 tok/s; Vulkan 7,620 MiB, 117.3 and 25.6; the known reply on both, at most 14,769 MiB of the card in use, the desktop's 2,729 included |
 
 **Open work** (1-5 queued 2026-12-26 at the user's word, 6-13 the same day from the third review):
 
@@ -700,9 +700,12 @@ HIP, store 6,000 MiB, a fresh server a row, before (`strata-p5b`, the code of `2
 | 7,024, `f32` | 1 | 115.6 -> 111.2 | 26.4 -> 26.5 | not compared |
 | 32,574, `f32` | 2, order swapped | 94.9, 94.2 -> 96.5, 96.4 (+2%) | 22.6, 22.7 -> 23.6, 23.5 (+3.9%) | 16.2 -> 14.7 |
 | 32,574, `f32`, Vulkan | 1 | 95.3 -> 97.9 | 22.1 -> 23.9 | not compared |
-| 65,024, `f32` | 1 -> 2 | 84.8 -> 90.3, 90.1 (**+6%**) | 19.8 -> 21.2, 21.3 (**+8%**) | 21.8 -> 18.1 (another pair) |
+| 65,024, `f32`, the committed code | 1 | 84.0 -> 88.3 (**+5%**) | 19.6 -> 20.4 (**+5%**) | not compared |
+| the same, with the shared walk | 1 | 83.9 -> 86.7 (+3%) | 19.9 -> 21.2 (+6%) | 21.8 -> 18.1 |
+| the same, the walk's source set to one token a walk | 1 -> 2 | 84.8 -> 90.3, 90.1 (+6%) | 19.8 -> 21.2, 21.3 (+8%) | not compared |
 
-The rows above the last were taken with a build that also had the shared walk below, which one token does not use.
+So at 65,024 tokens prompts gain 3-6% and decode 5-8%, one run of the old code a series. The commit message of `b48a03d9` names the last row
+only. All rows but the committed one were taken before the shared walk (below) was taken out: decode does not use it, the prompt columns did.
 
 - A compressed cache no longer costs speed that matters: decode at 7,024 within 7% (`f16`) and 16% (`int8`) of `f32`, `int8` within 6% at 32,574.
 - **Tried and not kept: one walk over the indexer keys for several tokens (F10).** In a prompt the tokens of a task scored 256 keys at a time
@@ -710,8 +713,8 @@ The rows above the last were taken with a build that also had the shared walk be
 - **Tried and not kept: the products of four queries with one key in one call** (bit-exact, 12-17% less time a product, bound by two loads
   a cycle). Prompts +1.8% at 32,574 (two pairs) and +2.4% at 65,024 (one), decode +1.3%: below 3%.
 - **One decode row at 64k is good to about 10% only.** Two runs with the same store work to the last count (hits, misses, admissions)
-  read 18.8 and 21.2; the experts on the CPU took 27.0 and 19.3 ms, attention 17.9 and 18.1. Cause not known. The 64k rows of the table are from
-  another series, in which they repeat within 1%.
+  read 18.8 and 21.2; the experts on the CPU took 27.0 and 19.3 ms, attention 17.9 and 18.1. Cause not known. Within one series two runs of
+  a build repeated within 1%.
 - Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/r9/out/`.
 
 **Rewinding a rejected window (2026-12-26, S26-R010).** `--lookup-draft` checks its drafts in one pass; when one was wrong, the state went back

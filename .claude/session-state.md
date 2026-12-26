@@ -20,6 +20,7 @@ Everything is in ADR 0058 ("Open work" 1-13, "The third review", and the section
   `536ddf51` `/props` and traces, `6a7e9d1e` failed waits and a Vulkan buffer, `b48a03d9` chosen rows of a compressed KV cache and packed selection,
   `a833ad0a` rewinding a rejected window of drafts.
 - Measured and not kept: one walk over the indexer keys for several tokens, four products in one call (patch: `trio/r9/with-dot4.patch`).
+- 64k `f32`, committed code against `strata-p5b`: prompt 84.0 -> 88.3, decode 19.6 -> 20.4. Default policy checked on both backends (known reply).
 - `scripts/ci.sh` exit 0 at `a833ad0a` (537 s; 2,421 + 950 tests); `scripts/real-files.sh nemochonk hip vulkan` all equal.
 - **Waiting for the user:** S13-R009 (GGUF sampling values as defaults or behind a switch); `model.prompt_cache_mib` for long chats (second turn at
   65,000 tokens: 203 s with 1,024, 3.4 s with 4,096); the device-state port and the MTP download (recommendation: neither now); segmented
