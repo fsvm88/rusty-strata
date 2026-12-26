@@ -14,22 +14,21 @@
 
 ## Queue (user, 2026-12-26: "Queue all of the actionable ones"), REOPENED 2026-12-26 ("Resume working")
 - **q6 done** (ADR 0058, "Sampling and the two looping replies"): both looping problems solved with the file's sampling values, three seeds each;
-  29 of the 30 others (`dice_total_twelve` capped, still working). User's decision pending: build S13-R009's GGUF step or not. Two more
-  seeds of the dice problem run after the series: `trio/q6/out/dice.jsonl`.
+  29 of the 30 others (`dice_total_twelve` capped, still working; of its seeds 2 and 3 one capped, one right). User's decision pending: build
+  S13-R009's GGUF step or not.
 - **q10 measured** (ADR 0058, "Long context"): 16k/32k/64k usable on both backends (19 tok/s after 65,024). The selection is 9% of a token at 64k,
   above the 3% threshold: an exact packed-key form is drafted in `trio/q10/sel/` (microbenchmark, not run yet); build it after the series.
 - **q8 done** (ADR 0058, "Device state: the experiment"): the port is on the 15% threshold at 7,024 tokens; recommendation: not now. User's decision.
 - **q9 done** (ADR 0058, "MTP: an estimate"): a 3-token window costs 1.84-1.91 plain tokens; recommendation: not now. User's decision.
-- **In the working tree, not compiled yet** (timings were running): `best_cells` (`nemochonk.rs`, test `nemochonk_best_cells.rs`) and the smaller
-  hidden-values buffer (`strata-vulkan/src/offload.rs`, inner test). After the q5 series and the dice seeds: tests, clippy, CI, real files.
-- **Running since 15:21: `trio/chain.sh`** (log `trio/chain.log`), serial on port 8099: q10 ladder (`q10/out/all.log`), q8 (`q8/out/all.log`, then
-  `q8/analyse.py STEP main1-0 main1-1` etc.), q9 (`q9/out/{hip,vulkan}.txt`), q5 staging sweep and perf (`q5/out/`). Scratch binaries only, no repo code
-  changed. No builds or tests while it runs. q5's round trips by arithmetic: `latent_up` at the end of the experts chain saves at most 1.5-2.7%.
-- **Third review queued** (user, 2026-12-26: "evaluate everything in that file and queue it as appropriate"): `astra6.3_report1.txt` (user's, untracked).
-  Verdicts and the queue are in ADR 0058, "The third review" and "Open work" 6-13, in that order: 6 cache admission before the copy (and a second
-  turn at 64k), 7 digit runs, 8 loader / `[THINK]` / slot checks, 9 chosen rows of compressed KV, 10 window rewind prototype, 11 several queries a walk,
-  12 small ones, 13 failed waits. Nothing built yet. User's decisions, not queued: segmented snapshots (F12), sampling defaults (F13), cache budget.
-- Do not edit `nemochonk.rs` while q5 runs: its second prompt is read from that file.
+- **q5 done** (ADR 0058, "Round trips and the small Vulkan sweeps"): nothing worth 3%.
+- **Third review** (user, 2026-12-26: "evaluate everything in that file and queue it as appropriate"): `astra6.3_report1.txt` (user's, untracked).
+  Verdicts and queue in ADR 0058, "The third review" and "Open work" 6-13. Committed: 6 (`7ede182d`), 7 (`31d95ec4`), 8 (`c2dd3e1d`), 12
+  (`536ddf51`), 13 and the Vulkan buffer (`6a7e9d1e`). **In the working tree, tested, being measured:** the packed-key selection, 9 (chosen rows of a
+  compressed cache) and 11 (one walk over the keys for a task's tokens), all in `nemochonk.rs`; logits equal to HEAD's in 18 combinations.
+  Open: 10 (`lookup.py` measures first what rejected windows cost `--lookup-draft`), a second turn at 64k, full CI, real files.
+  User's decisions, not queued: segmented snapshots (F12), sampling defaults (F13), cache budget.
+- **Running since 17:43: `trio/r9/all.sh`** (`out/all.log`, stops at the first failure): `strata-p5b` against `strata-r1` (HEAD and the working tree), HIP, then one
+  Vulkan pair, then `lookup.py`. No builds or tests while it runs.
 What is left of the Mistral reports, after checking both reports and the write-out against the code and ADR 0058. This order replaces the
 older queue below and is also in ADR 0058, "Open work". Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. One commit per point, no push.
 1. **q6 looping replies.** The file asks for temperature 1.0 / min_p 0.005, no code reads `general.sampling.*`, a request without a temperature

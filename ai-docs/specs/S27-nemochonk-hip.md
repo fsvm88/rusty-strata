@@ -297,8 +297,8 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   the `VkPhysicalDevice` supports the device extension [...]" (<https://raw.githubusercontent.com/KhronosGroup/Vulkan-Docs/main/chapters/extensions.adoc>,
   for instance and device versions from 1.1; the instance asks for 1.3).
   The matrices too are refused at the load when they do not fit beside the reserve, as on HIP. Counted are the repacked weights, the
-  output buffer (the eight widest matrices for 32 tokens; one of them, since 2026-12-26: an FFN's hidden values, which had a second one, take
-  3 MiB), 96 KiB for each matrix's command buffer and 64 MiB for the rest. Real
+  output buffer (the eight widest matrices for 32 tokens), an FFN's hidden values (3 MiB; until 2026-12-26 a second buffer of the
+  outputs' size), 96 KiB for each matrix's command buffer and 64 MiB for the rest. Real
   file, 2026-12-24, one run: 4,377 + 41 + 34 + 64 = 4,517 MiB counted, 4,455 taken (with the 64 MiB alone, as before, 14 too low). The
   warning after the load is that of S27-R018. Without the
   extension only the configured caps bound the matrices and a store of a given size, and a warning at the load says that the reserve cannot be

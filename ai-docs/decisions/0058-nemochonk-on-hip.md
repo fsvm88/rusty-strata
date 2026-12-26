@@ -579,7 +579,7 @@ the code and closed by a tester, a developer and a reviewer.
 | Device tests that skip and pass; no real-file script; slots on the real file; llama.cpp at 7,024 tokens; stale headers | yes | S27-R026 (`nemochonk`'s device tests only), `scripts/real-files.sh nemochonk`, 168 of 169 top-1 (`0a354e17`, `b9236841`). Device tests of other models can still skip; a real device fault was never seen |
 | Warm profiles, decay 64 against 128, policy by token time | worth measuring | built opt-in; 64 and margin 2 stay ("Q4 warm profile and residency policy") |
 | `--device auto` | yes | S27-R011, HIP first since 2026-12-26 |
-| Fewer round trips; staging depth, command buffers, head buffer, packed layouts, allocations of the CPU misses | not measured | open, 5 below |
+| Fewer round trips; staging depth, command buffers, head buffer, packed layouts, allocations of the CPU misses | not measured | nothing worth 3%; the head buffer was made smaller ("Round trips and the small Vulkan sweeps") |
 | Longer contexts, up to 256K | up to 64k | usable: 19 tok/s after 65,024 tokens ("Long context") |
 | MTP with two drafts | not measured | estimated: 15% only with every assumption at its good end ("MTP: an estimate") |
 | Looping replies: sampling before anything else | yes | with the file's sampling values both problems were solved with each of three seeds ("Sampling and the two looping replies") |
@@ -590,22 +590,22 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 
 | Point | Holds? | Outcome |
 |---|---|---|
-| F1. A prompt snapshot is copied before the cache refuses it | yes, `cpu.rs` clones the state and `PrefixCache::store` then compares it with the budget; every architecture on the CPU path | queued, 6. Its second half, cached logits copied on a partial hit, is 1 MiB here and goes along |
+| F1. A prompt snapshot is copied before the cache refuses it | yes, `cpu.rs` clones the state and `PrefixCache::store` then compares it with the budget; every architecture on the CPU path | **built** (`7ede182d`), with its second half, the cached logits copied on a partial hit (1 MiB here) |
 | (found while checking F1) Past the budget nothing is kept | with `f32` KV a snapshot costs 20 KiB a token, so the default 1,024 MiB holds none beyond about 50,000 tokens | queued with 6: measure a second turn at 64k. The size of the budget is the user's decision |
-| F2. A block without `ffn_norm` runs without its FFN; a draft-layer count of the whole model or more is ignored; draft blocks go to the card | yes, all three; llama.cpp decides by the metadata widths and refuses more than one draft layer. The file in use is not affected | queued, 8 |
-| F3. Expert geometry is not checked by the stores | mostly not: both backends compare kind, sizes, ids and batch on every call and leave a job that does not fit to the CPU, and the loader checks the stacks against the metadata. Missing is only a word at the load when blocks differ in shape | lowered from its P0; the notice is queued with 12 |
-| F4. A long run of digits costs quadratic time | yes, `match_tekken` counts the rest of the run for every three digits; request bodies go up to 16 MiB | queued, 7 |
-| F5. `[THINK]` in an answer opens reasoning again; slot files with a wrong indexer ratio or pooled keys are accepted | yes, both; the first breaks S27-R012 ("the tag anywhere else is plain text") | queued, 8 |
+| F2. A block without `ffn_norm` runs without its FFN; a draft-layer count of the whole model or more is ignored; draft blocks go to the card | yes, all three; llama.cpp decides by the metadata widths and refuses more than one draft layer. The file in use is not affected | **built** (`c2dd3e1d`); the expert scale and norm keys are now required, as in llama.cpp |
+| F3. Expert geometry is not checked by the stores | mostly not: both backends compare kind, sizes, ids and batch on every call and leave a job that does not fit to the CPU, and the loader checks the stacks against the metadata. Missing is only a word at the load when blocks differ in shape | lowered from its P0 and not built: no file with blocks of different expert shapes is known |
+| F4. A long run of digits costs quadratic time | yes, `match_tekken` counts the rest of the run for every three digits; request bodies go up to 16 MiB | **built** (`31d95ec4`); 21 kinds of long runs over all 12 pre-tokenizers show no other such case |
+| F5. `[THINK]` in an answer opens reasoning again; slot files with a wrong indexer ratio or pooled keys are accepted | yes, both; the first breaks S27-R012 ("the tag anywhere else is plain text") | **built** (`c2dd3e1d`) |
 | F6. The packed-key selection: say what a NaN does, test the edges, measure | yes | part of 5 |
-| F7. Vulkan: hidden-values buffer; a third logical device while loading | the first is in the working tree; the second holds and costs only the load | part of 5; queued, 12 |
+| F7. Vulkan: hidden-values buffer; a third logical device while loading | the first is in the working tree; the second holds and costs only the load | the buffer is **built** (`6a7e9d1e`); the third device is left: it lives only for the load, and the test of a card that fills up during a load relies on it |
 | F8. A compressed KV cache is converted whole for every token | yes: `as_f32` converts all rows in each of the 8 attention blocks although at most 2,048 are read, 1 GiB of output a token at 64k | queued, 9 |
 | F9. Rewind a verify window instead of feeding it again | yes, the interface exists and this engine does not use it. "MTP: an estimate" already counts it (the kept states). It would also serve `--lookup-draft`, which exists today | queued, 10, as a prototype |
 | Its remarks on the MTP runs: one rejection pattern in all rounds, fixed store | yes: the ± there is timing only | more patterns with 10 |
 | F10. Several queries in one walk over the indexer keys | yes, prompts only | queued, 11, after the selection |
-| F11. Profile and counts saved apart; trace files of one second overwrite each other; the header may pass the cap; `/props` names fixed sampling values | yes, all small. Versioned generations are more than the profile needs: both files describe the same model and the counts only rank | queued, 12: stop after a failed counts file, exclusive file creation, true values in `/props` |
+| F11. Profile and counts saved apart; trace files of one second overwrite each other; the header may pass the cap; `/props` names fixed sampling values | yes, all small. Versioned generations are more than the profile needs: both files describe the same model and the counts only rank | **built** (`536ddf51`): the profile is not saved without its counts, traces never share a file, the cap counts the header, `/props` gives what a request gets |
 | F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | **not queued: the user's decision**, after 6 is measured |
 | F13. The file's sampling values as defaults, with a switch | the same open decision as item 1 | **the user's decision.** Its proposal (off by default, on for this model's configuration) is a good form of it |
-| F14. A failed wait is taken for a finished one | yes: `sync` and `device_wait_idle` results are dropped before memory is freed. Never seen outside injected faults | queued, 13 |
+| F14. A failed wait is taken for a finished one | yes: `sync` and `device_wait_idle` results are dropped before memory is freed. Never seen outside injected faults | **built** (`6a7e9d1e`) for the expert store on both backends, with injected failures; dense products only fall back to the CPU, as before |
 | Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | from the next series on |
 
 **Open work** (1-5 queued 2026-12-26 at the user's word, 6-13 the same day from the third review):
@@ -617,8 +617,7 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 3. *The injected-work experiment on HIP: done, see "Device state: the experiment".* At 7,024 tokens the port sits on the 15% threshold.
    Recommendation: no port now. A port needs the user's yes.
 4. *MTP, an estimate: done, see "MTP: an estimate".* Recommendation: not now. The download and the subsystem need the user's yes.
-5. *Round trips and the small Vulkan sweeps* named in the table. Little is expected: the router and `latent_down` run on the CPU.
-   With it: the packed-key selection and the smaller hidden-values buffer, both written and not yet compiled.
+5. *Round trips and the small Vulkan sweeps: done, see the section of that name.* The packed-key selection is measured with 9 and 11.
 6. *Ask the prompt cache before copying* (F1), then time a second turn at 64k.
 7. *Digit runs in linear time* (F4).
 8. *Loader, reasoning tag and slot file checks* (F2, F5).
@@ -629,6 +628,19 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 13. *Failed device waits* (F14).
 
 A speed change stays only if it gives 3% or more on one of these loads, beyond the noise of paired runs, with the same replies.
+
+**Round trips and the small Vulkan sweeps (2026-12-26).** Nothing here reaches 3% of a token or a prompt. Vulkan, store 6,000 MiB:
+
+| Question | How it was looked at | Result |
+|---|---|---|
+| Staging depth of the admissions: 2, 4 (today), 8 | three alternated rounds, replies equal; prompts of 2,624 and 3,080 tokens | prompts 116.5 ± 1.9, 118.1 ± 2.3, 119.7 ± 0.6 and 94.7 ± 1.7, 96.5 ± 3.1, 96.1 ± 0.7 tok/s; decode 26.7-26.9 and 25.3-25.8. 4 stays |
+| `latent_up` at the end of the experts' submission instead of one of its own | arithmetic on the phase logs | at most 1.5-2.7% of a token; not built |
+| The indexer's query with the attention projections | the same | about 0.4%; not built |
+| Kept command buffers | counted | 393 of about 96 KiB: 37 MiB, room for about 11 experts; kept |
+| `Q8_0` packed to 34 bytes a block (36 on the card) | arithmetic | 4.34 against 4.10 GiB of weights, at most about 1.1% of a token; not built |
+| `MXFP4` packed as in the file, 17.6% more experts in the same room | the store sweep above is flat from 4,000 MiB up | not built |
+| Buffer for the outputs of the eight widest matrices, held twice | counted | one of the two only ever held an FFN's hidden values: 41 -> 3 MiB (`6a7e9d1e`) |
+| Allocations of the CPU's experts | `perf` over a decode | no allocator, page-fault or copy symbol in the list, which ends at 0.8% of the samples; `Q8_0` products 30%, `f32` products 21%; not built |
 
 **Sampling and the two looping replies (2026-12-26).** `strata-p5b` (the code of `215978cb`), HIP, store 6,000 MiB, context 32,768, `f32` KV.
 "The file's values" are temperature 1.0, `top_p` 1.0 and `min_p` 0.005; the file names no `top_k`, so the server's 20 applied. One run each:
@@ -644,6 +656,7 @@ A speed change stays only if it gives 3% or more on one of these loads, beyond t
 - The other way round, the 30 problems that greedy solves, seed 1, cap 25,000: **29 of 30.** `dice_total_twelve` ran into the cap (greedy:
   18,305 tokens). That reply does not loop: it has the right total and is still checking it when the budget ends. The other 29 are right.
   One seed a problem, so this shows that sampling does no broad harm here, not that the two settings score the same.
+  Seeds 2 and 3 of it: capped again, and right after 15,755 tokens. So one of three within the cap, where greedy has it at 18,305.
 - `clock_sixty` was not compared with llama.cpp. Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q6/out/`.
 
 **Long context (2026-12-26).** Code of `cf823167` plus three timers (scores, selection, heads), store 6,000 MiB, `f32` KV, context 66,560 (8,192 for
