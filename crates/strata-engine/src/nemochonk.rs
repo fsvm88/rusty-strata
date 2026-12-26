@@ -10,13 +10,14 @@
     reason = "block kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
 )]
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Mutex;
 
 use rayon::prelude::*;
 use strata_gguf::{GgmlType, GgufSet, Value};
 
-use crate::attention::{KvCache, KvFormat};
+use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deltanet::LinearState;
 use crate::linear::Matrix;
 use crate::model::{
@@ -616,6 +617,83 @@ fn with_experts_device(
         }
     }
     done
+}
+
+/// The cells of the `k` best `scores` in ascending order, all of them when there are no more: the set `top_k` gives, ties to the
+/// lower cell. A NaN is worse than every number. Cells are counted in 32 bits, as positions are.
+///
+/// Only the set matters, so this selects instead of sorting, on integers that hold the score and the cell: comparing cells by a
+/// look into `scores` cost 9% of a token at 64k (ADR 0058, "Long context").
+#[must_use]
+pub fn best_cells(scores: &[f32], k: usize) -> Vec<usize> {
+    if scores.len() <= k {
+        return (0..scores.len()).collect();
+    }
+    let Some(last) = k.checked_sub(1) else {
+        return Vec::new();
+    };
+    // smaller is better: the score's bits in descending order of value, then the cell
+    let key = |(cell, &score): (usize, &f32)| {
+        // `+ 0.0` turns -0.0 into the 0.0 it is equal to
+        let bits = (score + 0.0).to_bits();
+        let descending = if score.is_nan() {
+            u32::MAX
+        } else if bits >> 31 == 1 {
+            bits
+        } else {
+            !(bits | 1 << 31)
+        };
+        (u64::from(descending) << 32) | cell as u64
+    };
+    let mut keys: Vec<u64> = scores.iter().enumerate().map(key).collect();
+    keys.select_nth_unstable(last);
+    let mut cells: Vec<usize> = keys[..k].iter().map(|&key| key as u32 as usize).collect();
+    cells.sort_unstable();
+    cells
+}
+
+/// The cells below `cells` that any list in `chosen` names, ascending; the lists then name places in that list instead.
+fn only_used_rows(chosen: &mut [Vec<usize>], cells: usize) -> Vec<usize> {
+    let mut place = vec![usize::MAX; cells];
+    for &cell in chosen.iter().flatten() {
+        place[cell] = 0;
+    }
+    let mut rows = Vec::new();
+    for (cell, place) in place.iter_mut().enumerate() {
+        if *place == 0 {
+            *place = rows.len();
+            rows.push(cell);
+        }
+    }
+    for cell in chosen.iter_mut().flatten() {
+        *cell = place[*cell];
+    }
+    rows
+}
+
+/// The rows `rows` of `store`, `width` values each, one behind the other.
+fn read_rows(
+    store: &KvStore,
+    rows: &[usize],
+    width: usize,
+    pool: Option<&rayon::ThreadPool>,
+) -> Vec<f32> {
+    const TASK: usize = 128;
+    let mut out = vec![0f32; rows.len() * width];
+    let read = |(rows, out): (&[usize], &mut [f32])| {
+        for (&row, out) in rows.iter().zip(out.chunks_mut(width)) {
+            store.read(row * width, out, width);
+        }
+    };
+    match pool {
+        Some(pool) if rows.len() > TASK => pool.install(|| {
+            rows.par_chunks(TASK)
+                .zip(out.par_chunks_mut(TASK * width))
+                .for_each(read);
+        }),
+        _ => read((rows, &mut out)),
+    }
+    out
 }
 
 /// LayerNorm with weight and bias (`LLM_NORM`): `(x - mean) / sqrt(var + eps) * w + b`.
@@ -1232,50 +1310,48 @@ impl<'a> NemoChonk<'a> {
             c.k.push(&kv_[t * hd..(t + 1) * hd], hd);
             c.v.push(&vv[t * hd..(t + 1) * hd], hd);
         }
-        // an `F32` cache is read where it is; other formats are dequantised into a copy
-        let (kbuf, vbuf) = (c.k.as_f32(), c.v.as_f32());
         let raw = &c.index.raw;
+        let cells = |t: usize, pool: Option<&rayon::ThreadPool>| {
+            // a run that `top_k` cells hold has no queries
+            let part = |v: &[f32], each: usize| match v.is_empty() {
+                true => 0..0,
+                false => t * each..(t + 1) * each,
+            };
+            let (q, w) = (&iq[part(&iq, ih * id)], &iw[part(&iw, ih)]);
+            self.attn_cells(raw, first + t, q, w, pool)
+        };
+        // several tokens share nothing but what they read, so each runs on its own; one alone has its cells and heads handed out
+        let side = crate::threads::side_pool();
+        let mut chosen: Vec<Vec<usize>> = match side {
+            Some(pool) if n > 1 => {
+                pool.install(|| (0..n).into_par_iter().map(|t| cells(t, None)).collect())
+            }
+            _ => (0..n).map(|t| cells(t, side)).collect(),
+        };
+        // an `F32` cache is read where it is; of another format the rows some token reads are converted, and no others
+        let (kbuf, vbuf) = if let (KvStore::F32(k), KvStore::F32(v)) = (&c.k, &c.v) {
+            (Cow::Borrowed(&k[..]), Cow::Borrowed(&v[..]))
+        } else {
+            let rows = only_used_rows(&mut chosen, first + n - 1);
+            let get = |store| Cow::Owned(read_rows(store, &rows, hd, side));
+            (get(&c.k), get(&c.v))
+        };
         let mut att = vec![0f32; n * nh * hd];
         let read = |(t, att): (usize, &mut [f32]), pool: Option<&rayon::ThreadPool>| {
-            let cells = first + t;
-            let query = |v: &[f32], each: usize| -> std::ops::Range<usize> {
-                if v.is_empty() {
-                    0..0
-                } else {
-                    t * each..(t + 1) * each
-                }
-            };
-            let chosen = self.attn_cells(
-                raw,
-                cells,
-                &iq[query(&iq, ih * id)],
-                &iw[query(&iw, ih)],
-                pool,
-            );
-            self.attn_heads(
-                &q[t * nh * hd..(t + 1) * nh * hd],
-                &kbuf,
-                &vbuf,
-                &chosen,
-                att,
-                pool,
-            );
+            let q = &q[t * nh * hd..(t + 1) * nh * hd];
+            self.attn_heads(q, &kbuf, &vbuf, &chosen[t], att, pool);
         };
-        let side = crate::threads::side_pool();
         match side {
-            // several tokens: they share nothing but what they read, so each runs on its own
             Some(pool) if n > 1 => pool.install(|| {
                 att.par_chunks_mut(nh * hd)
                     .enumerate()
                     .for_each(|token| read(token, None));
             }),
-            // one token: its own cells and heads are handed out instead
             _ => att
                 .chunks_mut(nh * hd)
                 .enumerate()
                 .for_each(|token| read(token, side)),
         }
-        drop((kbuf, vbuf));
         let mut res = vec![0f32; n * hp.n_embd];
         Matrix::matvec_batch(&mut [(&m.o, &mut res)], &att);
         res
@@ -1315,18 +1391,7 @@ impl<'a> NemoChonk<'a> {
             }),
             None => (0..cells).map(score).collect(),
         };
-        // only the set matters (it is put back in position order), so a selection replaces a full sort; the order of
-        // comparison is `top_k`'s, so the set is the same
-        let mut sel: Vec<usize> = (0..cells).collect();
-        sel.select_nth_unstable_by(hp.idx_top_k - 1, |&a, &b| {
-            scores[b]
-                .partial_cmp(&scores[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(&b))
-        });
-        sel.truncate(hp.idx_top_k);
-        sel.sort_unstable();
-        sel
+        best_cells(&scores, hp.idx_top_k)
     }
 
     /// One token's heads over the chosen cells, into `att`.
@@ -1787,5 +1852,55 @@ impl<'a> NemoChonk<'a> {
         let mut out = Vec::with_capacity(tokens.len() * self.hp.n_vocab);
         self.run_chunks(st, tokens, |streams| self.head_rows(streams, &mut out))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // covers S26-R006: a compressed cache is read by row, and only where some token reads it
+    #[test]
+    fn the_rows_tokens_read_are_those_of_the_whole_cache() {
+        const WIDTH: usize = 7; // an odd width: a packed row of 4-bit values ends in half a byte
+        let cells = 900;
+        let values: Vec<f32> = (0..cells * WIDTH)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.03)
+            .collect();
+        // three tokens that share some cells: enough rows for several tasks, not in order of first use
+        let lists: Vec<Vec<usize>> = vec![
+            (300..cells).step_by(2).collect(),
+            (0..cells).step_by(3).collect(),
+            vec![1, 2, cells - 1],
+        ];
+        let mut places = lists.clone();
+        let rows = only_used_rows(&mut places, cells);
+        let mut used: Vec<usize> = lists.concat();
+        used.sort_unstable();
+        used.dedup();
+        assert!(rows == used && rows.len() < cells);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        for format in [
+            KvFormat::F32,
+            KvFormat::F16,
+            KvFormat::Int8,
+            KvFormat::Q4,
+            KvFormat::K8V4,
+        ] {
+            let store = KvStore::from_f32(format, &values, WIDTH);
+            let whole = store.to_f32();
+            for pool in [None, Some(&pool)] {
+                let got = read_rows(&store, &rows, WIDTH, pool);
+                for (list, places) in lists.iter().zip(&places) {
+                    for (&cell, &place) in list.iter().zip(places) {
+                        let (a, b) = (place * WIDTH, cell * WIDTH);
+                        assert_eq!(got[a..a + WIDTH], whole[b..b + WIDTH], "{format:?} {cell}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -598,10 +598,10 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 | F5. `[THINK]` in an answer opens reasoning again; slot files with a wrong indexer ratio or pooled keys are accepted | yes, both; the first breaks S27-R012 ("the tag anywhere else is plain text") | **built** (`c2dd3e1d`) |
 | F6. The packed-key selection: say what a NaN does, test the edges, measure | yes | part of 5 |
 | F7. Vulkan: hidden-values buffer; a third logical device while loading | the first is in the working tree; the second holds and costs only the load | the buffer is **built** (`6a7e9d1e`); the third device is left: it lives only for the load, and the test of a card that fills up during a load relies on it |
-| F8. A compressed KV cache is converted whole for every token | yes: `as_f32` converts all rows in each of the 8 attention blocks although at most 2,048 are read, 1 GiB of output a token at 64k | queued, 9 |
+| F8. A compressed KV cache is converted whole for every token | yes: `as_f32` converts all rows in each of the 8 attention blocks although at most 2,048 are read, 1 GiB of output a token at 64k | **built**: `int8` decode at 32,574 tokens 3.5 -> 22.1 tok/s ("Attention on the CPU") |
 | F9. Rewind a verify window instead of feeding it again | yes, the interface exists and this engine does not use it. "MTP: an estimate" already counts it (the kept states). It would also serve `--lookup-draft`, which exists today | queued, 10, as a prototype |
 | Its remarks on the MTP runs: one rejection pattern in all rounds, fixed store | yes: the ± there is timing only | more patterns with 10 |
-| F10. Several queries in one walk over the indexer keys | yes, prompts only | queued, 11, after the selection |
+| F10. Several queries in one walk over the indexer keys | yes, prompts only | built, measured, taken out: no gain at 65,024 tokens |
 | F11. Profile and counts saved apart; trace files of one second overwrite each other; the header may pass the cap; `/props` names fixed sampling values | yes, all small. Versioned generations are more than the profile needs: both files describe the same model and the counts only rank | **built** (`536ddf51`): the profile is not saved without its counts, traces never share a file, the cap counts the header, `/props` gives what a request gets |
 | F12. Shared, segmented snapshots | would work; a new KV storage for every engine on the CPU path | **not queued: the user's decision**, after 6 is measured |
 | F13. The file's sampling values as defaults, with a switch | the same open decision as item 1 | **the user's decision.** Its proposal (off by default, on for this model's configuration) is a good form of it |
@@ -617,15 +617,15 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 3. *The injected-work experiment on HIP: done, see "Device state: the experiment".* At 7,024 tokens the port sits on the 15% threshold.
    Recommendation: no port now. A port needs the user's yes.
 4. *MTP, an estimate: done, see "MTP: an estimate".* Recommendation: not now. The download and the subsystem need the user's yes.
-5. *Round trips and the small Vulkan sweeps: done, see the section of that name.* The packed-key selection is measured with 9 and 11.
+5. *Round trips and the small Vulkan sweeps: done, see the section of that name.* The packed-key selection is built, with 9.
 6. *Ask the prompt cache before copying* (F1), then time a second turn at 64k.
-7. *Digit runs in linear time* (F4).
-8. *Loader, reasoning tag and slot file checks* (F2, F5).
-9. *Read only the chosen rows of a compressed KV cache* (F8), exact for every format.
+7. *Digit runs in linear time* (F4): **built**.
+8. *Loader, reasoning tag and slot file checks* (F2, F5): **built**.
+9. *Read only the chosen rows of a compressed KV cache* (F8): **built**, see "Attention on the CPU".
 10. *Rewind a verify window* (F9): scratch prototype first, with several rejection patterns; built if `--lookup-draft` gains from it.
-11. *Several queries in one walk over the indexer keys* (F10), prompts from 16k.
-12. *Small ones* (F3's notice, F7's third device, F11).
-13. *Failed device waits* (F14).
+11. *Several queries in one walk over the indexer keys* (F10): measured, no gain, not kept.
+12. *Small ones*: F11 and F7's buffer **built**; F3's notice and F7's third device not, for the reasons in the table.
+13. *Failed device waits* (F14): **built**.
 
 A speed change stays only if it gives 3% or more on one of these loads, beyond the noise of paired runs, with the same replies.
 
@@ -676,10 +676,43 @@ desktop held 2.0-2.1 GB of the card, 3.3 and 4.0 GB in the two 64k rows.
 - At 64k a prompt takes 13.7 minutes. A prompt token costs 10.1 ms at a depth of 8k and 14.6 at 57k, of which attention is 3.0 and 7.4.
 - Host memory: 3.8 GB of private memory at 64k, at least 48 GB stayed available.
 - **The selection passes the 3% set beforehand, from 16k on.** The scores are the larger share and are bound by reading 512 bytes a cell and
-  block; the keys are not to be quantised (that changes which cells are read). In a prompt chunk each token walks all keys on its own: taking
-  several tokens a walk would read them once. Not built, not measured.
+  block; the keys are not to be quantised (that changes which cells are read). In a prompt chunk each token walks all keys on its own;
+  one walk for several gave nothing (next section).
 - This changes the picture for "Device state: ceiling": its 18-21% holds at 7,024 tokens only.
 - Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q10/out/`.
+
+**Attention on the CPU: the rows that are read, packed selection (2026-12-26).** Two changes in `nemochonk.rs`, from "Long context" and the third
+review (F8). The logits are those of the code before in 18 combinations of KV format, `top_k` and chunk (1,100 tokens, synthetic), and every pair
+below has the same reply.
+
+- *Packed selection:* the 2,048 best cells are selected on 64-bit integers (score, then cell) instead of by comparing cells through a look
+  into the scores. One core: 364 -> 62 us at 32,574 cells, 631 -> 88 us at 65,000. A NaN score loses to every number; before, the order was not defined.
+- *Chosen rows:* of a KV cache that is not `f32` only the rows some token of the run reads are converted; before, the whole cache, for every run
+  and block.
+
+HIP, store 6,000 MiB, a fresh server a row, before (`strata-p5b`, the code of `215978cb`) -> after, tok/s:
+
+| Prompt, KV | Runs a side | Prompt | Decode | Attention, ms a decode token |
+|---|---|---|---|---|
+| 7,024, `int8` | 1 | 103.0 -> 108.5 | 12.3 -> **22.3** | 52.6 -> 17.3 |
+| 7,024, `f16` | 1 | 104.5 -> 106.9 | 15.6 -> **24.8** | 36.3 -> 13.0 |
+| 32,574, `int8` | 1 | 74.1 -> **92.3** | 3.5 -> **22.1** | 151.2 -> 12.6 |
+| 7,024, `f32` | 1 | 115.6 -> 111.2 | 26.4 -> 26.5 | not compared |
+| 32,574, `f32` | 2, order swapped | 94.9, 94.2 -> 96.5, 96.4 (+2%) | 22.6, 22.7 -> 23.6, 23.5 (+3.9%) | 16.2 -> 14.7 |
+| 32,574, `f32`, Vulkan | 1 | 95.3 -> 97.9 | 22.1 -> 23.9 | not compared |
+| 65,024, `f32` | 1 -> 2 | 84.8 -> 90.3, 90.1 (**+6%**) | 19.8 -> 21.2, 21.3 (**+8%**) | 21.8 -> 18.1 (another pair) |
+
+The rows above the last were taken with a build that also had the shared walk below, which one token does not use.
+
+- A compressed cache no longer costs speed that matters: decode at 7,024 within 7% (`f16`) and 16% (`int8`) of `f32`, `int8` within 6% at 32,574.
+- **Tried and not kept: one walk over the indexer keys for several tokens (F10).** In a prompt the tokens of a task scored 256 keys at a time
+  together, so that the keys come from memory once a task. 65,024 tokens, order swapped, without / with: 90.3, 90.1 / 89.4, 89.8. Nothing.
+- **Tried and not kept: the products of four queries with one key in one call** (bit-exact, 12-17% less time a product, bound by two loads
+  a cycle). Prompts +1.8% at 32,574 (two pairs) and +2.4% at 65,024 (one), decode +1.3%: below 3%.
+- **One decode row at 64k is good to about 10% only.** Two runs with the same store work to the last count (hits, misses, admissions)
+  read 18.8 and 21.2; the experts on the CPU took 27.0 and 19.3 ms, attention 17.9 and 18.1. Cause not known. The 64k rows of the table are from
+  another series, in which they repeat within 1%.
+- Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/r9/out/`.
 
 **Open costs at depth, second pass** (7,024 tokens, per token, not additive because they overlap): the GDP delta-rule blocks about 19-22 ms,
 the CPU experts that miss the cache 17-21 ms, device round trips about 21-24 ms in 149 submissions, attention on the CPU about

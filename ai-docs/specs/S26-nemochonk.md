@@ -33,7 +33,8 @@ oracle (the repo's clean-room habit for new arches).
   `* ssm_norm`, `wo`. State `[head][dv][dk]` plus the conv tail, in `LayerState::Linear`.
 - **S26-R006 Sparse MQA block.** 16 query heads, 1 KV head, head dim 256, no rope, scale `1/sqrt(256)`. Lightning indexer: 4 heads of
   128, LayerNorm with bias (eps 1e-6), score `sum_h relu(q_h . k) * w_h`, `w = proj x / sqrt(128 * 4)`; when the context exceeds
-  `top_k` (2048) the `top_k` best are kept, sorted ascending, then a softmax over them. The indexer's keys live in
+  `top_k` (2048) the `top_k` best are kept, sorted ascending, then a softmax over them. A NaN score loses to every number. Of a KV cache that is not
+  `f32` only the rows some token of the run reads are converted. The indexer's keys live in
   `KvCache.index.raw` with `ratio = RAW_ONLY_RATIO` so the shared slot-file consistency rule holds.
 - **S26-R007 Latent MoE.** 512 experts, top 10, sigmoid gate, selection bias in score space (never added to the weights), weights
   normalised over the selected ten (sum floor 6.1035156e-5) and scaled 3.16; `ffn_routed_norm` RMS on the 768-wide latent, expert
