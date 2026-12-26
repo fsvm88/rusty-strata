@@ -9,11 +9,28 @@
 - `scripts/ci.sh` exit 0 (456 s; 2,393 + 946 tests, no driver messages), covering p5a and p5b.
   `scripts/real-files.sh nemochonk hip vulkan` all equal, with a start at the automatic size; `xmodel.py` (Bonsai, Qwen4-35B on HIP) EQUAL
   between `strata-p5a` and `strata-p5b`.
-- **Open, not started:** q5 (fewer round trips), q6 (`clock_sixty`, sampling, the MTP estimate), q8 (the HIP experiment); briefs in
-  `nc-dev/trio/`. From p5b: the 512 MiB margin is chosen, not measured (the 24 h recording was stopped after 64 minutes and cannot
-  tell our own tests from the desktop; `nc-dev/director-vram/sample.py` is not running), a real game, a long session, a partial give-back.
+- Open from p5b, not queued: the 512 MiB margin is chosen, not measured (the 24 h recording was stopped after 64 minutes and cannot tell
+  our own tests from the desktop; `nc-dev/director-vram/sample.py` is not running), a real game, a long session, a partial give-back.
 - User's decisions (2026-12-25): `auto` tries HIP first for nemochonk (p5a); the store's default as above (p5b).
 
+## Queue (user, 2026-12-26: "Queue all of the actionable ones"), NOTHING STARTED
+What is left of the Mistral reports, after checking both reports and the write-out against the code and ADR 0058. This order replaces the
+older queue below. Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. One commit per point, no push.
+1. **q6 looping replies.** The file asks for temperature 1.0 / min_p 0.005, no code reads `general.sampling.*`, a request without a temperature
+   is greedy. Three seeds each of `clock_sixty` and `odd_pal_parts` with the file's values, cap 10,000 tokens (36 min at most). Taking the
+   file's values as defaults is the user's decision, after the result.
+2. **q10 long context.** Longest prompt timed so far: 7,024 tokens. 16k, 32k, 64k on both backends, with the share of the CPU's indexer
+   scores and top-2,048 selection. Before q8, whose estimate holds for 7,024 only.
+3. **q8 injected-work experiment on HIP** (ADR 0058, "Device state: ceiling"; user said yes on 2026-12-24). A port needs the user's OK.
+4. **q9 MTP estimate** (was part of q6): the cost of a 3-token verify window. Download (3.5 GB) and subsystem are the user's decision.
+5. **q5 round trips and small Vulkan sweeps**: staging depth, retained command buffers, lazy head buffer, packed layouts, allocations of the
+   CPU misses. Little expected.
+
+Not queued, with the reason: a dedicated Vulkan transfer queue (a second queue made no difference), Q2 on the card (after Q4, user's
+decision), real device faults (injected only), other models' device tests that skip and pass. `VK_EXT_memory_budget` "not enabled" is not
+an error (physical-device-level query, checked in q2).
+
+## Notes from the days before
 - opencode (the user's window) did c1 and q4 while Claude was at its usage limit; the user chose that Claude continues from here. One director at a time: check for foreign edits or a server on port 8099 first.
 - Device tests run 4 at a time (were 8): at 8 the graphics driver logs MES TLB failures in every run, at 4 in none (`.config/nextest.toml`, `c3cf766b`).
 - Baseline binary for A/B: `nc-dev/strata-q4` (code of `aa5e415c`). Director's doubts about the q4 profile (count scale, recency order): `nc-dev/director-review-q4.md`, tested in p4: the counts were real (capped at 1), the order was not.
@@ -23,7 +40,7 @@
 Branch `nemochonk`, no push (the user pushes later and rewrites history and times). No shutdown is requested any more.
 - All seven points closed, each by a developer/reviewer/tester trio; verdict table in ADR 0058, "The external review of 2026-12-24, point by point"; what is left of a token and why: the table after it.
 - Full `scripts/ci.sh` exit 0 at `82ebb813` (412 s; 2,204 + 840 tests). freshbench 7/7 and freshbench2 23/25 on HIP and Vulkan with that build, all answers equal: `ai-docs/research/nemochonk-freshbench-2026-12-24.md`.
-- Waiting for the user: the cheap HIP experiment of ADR 0058 "Device state: ceiling", before any port of GDP/attention to the card. `--device auto` with a CPU fallback is done (S27-R011).
+- The cheap HIP experiment of ADR 0058 "Device state: ceiling" is q8 in the queue above. `--device auto` with a CPU fallback is done (S27-R011).
 - llama.cpp at 7,024 tokens: done (168 of 169 top-1). Tool: `nc-dev/argmax_nc2` (no repacked weights: `use_extra_bufts = false`, 207 s, 52 GB stayed available). The crash at about 21:56 came during a run of the older `argmax_nc`; cause not proven.
 - After the crash: `git fsck` clean, all commits and doc edits intact. The second review, `mistral5_report2.txt` (user's, untracked), is being worked through in the queue below.
 - Scratch: `~/src/scratch-strata-oracle/nc-dev/` (`p2-tester` and `p3-tester` hold instrumented source copies).
@@ -32,7 +49,7 @@ Branch `nemochonk`, no push (the user pushes later and rewrites history and time
 - Order now: q7, p1, q3, p2 done (p2: prompts +11% Vulkan, +34% HIP in its slow state; saved binary `nc-dev/strata-p2`); c1 closed (reviewer OK + tester PASS on `cd49e65f5557`; director residual C-int fix and test-module layout), full `scripts/ci.sh` exit 0 at `cb9628a2` (418 s; 2,335 default + 910 device-feature tests; spec 766/788, S27 25/26); q4 code complete at `abef7528`, `b96c9e52`, `25815b4d`, `a95b5e09`, `b0725553`, `4e043da9` and `aa5e415c`; scoped synthetic/device tests and all held-out/policy measurements pass, documented in ADR 0058 "Q4 warm profile and residency policy" (opt-in profile only; period 64 / margin 2 retained; hashes unchanged). Final `scripts/ci.sh` exit 0 at `aa5e415c` (395 s; 2,366 default + 920 device tests; spec 767/789, S27 26/27), and `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` passed all replies and slot round trips. Docs close-out committed at `655a450a`; next q5, then q6, q8. Evidence: `~/src/scratch-strata-oracle/nc-dev/profile-heldout-2434fdbe/`; instrumented scratch worktree `/tmp/rusty-strata-q4-policy` (not main). Briefs in `nc-dev/trio/`. HIP has a slow and a fast state (base prompt ~88 / ~110 tok/s), also without a video player: pair every timing with a base run. Owed: the p2 set in HIP's fast state (prompt, decode), `--device cpu` prompts with p2, S27-R011's reason for Vulkan first (prompts are now about equal), the new expert kernel's form for a token alone on HIP (goes into q5). Real-file gate for later changes: `scripts/unload.sh; scripts/real-files.sh nemochonk hip vulkan` (about 6 min).
 - The machine rebooted on 2026-12-25 01:38: amdgpu display bug (phantom plane, NULL pointer). Nothing lost. `sync` before GPU series.
 
-## Queue (user, 2026-12-24 evening): second review, then `auto`, then the HIP experiment
+## Queue (user, 2026-12-24 evening): second review, then `auto`, then the HIP experiment (replaced 2026-12-26, kept for q1-q4 and q7)
 - **Progress (2026-12-24 23:05):** q1 done (a112cd8d, 45fd0938; Bonsai, Qwen4-35B and NemoChonk replies equal old/new). Running: q2a (what the
   free-memory number means, what the load takes, post-load warning). q2a done too. q2b done (guard while serving, also idle; health state). Running: q7 (`auto`). Then, q3, q4, q5, q6,
   q8 (HIP experiment, last). Briefs: `~/src/scratch-strata-oracle/nc-dev/trio/qN/BRIEF.md`. This order replaces the one below. Not queued, found by q1:
