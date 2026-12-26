@@ -15,8 +15,8 @@ use strata_testkit::require;
 
 /// The backends of `auto` in their order, and whether this build has them.
 const ORDER: [(&str, bool); 2] = [
-    ("vulkan", cfg!(feature = "vulkan")),
     ("hip", cfg!(feature = "hip")),
+    ("vulkan", cfg!(feature = "vulkan")),
 ];
 
 /// `strata serve` with its model loaded; killed at the end of the test, also of one that fails.
@@ -352,7 +352,7 @@ fn hip_is_opened_only_when_the_matrices_may_fit() {
     ] {
         let sets: Vec<&str> = sets.iter().flat_map(|s| ["--set", *s]).collect();
         let args = [&["--device", "auto"][..], &sets].concat();
-        // Vulkan is hidden too, or it would serve first
+        // Vulkan is hidden too, or it would serve in place of HIP
         let env = [hidden[0], ("VK_DRIVER_FILES", "/nonexistent.json")];
         let s = Server::start_with(dir.path(), &model, &args, &env);
         s.assert_on_the_cpu();
@@ -368,22 +368,22 @@ fn hip_is_opened_only_when_the_matrices_may_fit() {
     }
 }
 
-// covers S27-R011: a machine whose Vulkan does not open the card
+// covers S27-R011: a machine whose HIP does not open the card
 #[cfg(all(feature = "hip", feature = "vulkan"))]
 #[test]
-fn hip_serves_when_vulkan_is_not_there() {
+fn vulkan_serves_when_hip_is_not_there() {
     let dir = tempfile::tempdir().unwrap();
     let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
-    if let Err(e) = bench(dir.path(), &model, &["--device", "hip"]) {
-        require::not_loaded("hip", &e);
+    if let Err(e) = bench(dir.path(), &model, &["--device", "vulkan"]) {
+        require::not_loaded("vulkan", &e);
         return;
     }
-    let env = [("VK_DRIVER_FILES", "/nonexistent.json")];
+    let env = [("HIP_VISIBLE_DEVICES", "-1")];
     let s = Server::start_with(dir.path(), &model, &["--device", "auto"], &env);
-    assert_eq!(s.health["device"], "hip", "{}", s.health);
+    assert_eq!(s.health["device"], "vulkan", "{}", s.health);
     assert_eq!(s.health["offload"], "matvec", "{}", s.health);
     let skipped = s.lines(&["INFO", "skipped"]);
     assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert!(skipped[0].contains("vulkan: "), "{skipped:?}");
+    assert!(skipped[0].contains("hip: "), "{skipped:?}");
     assert_eq!(s.lines(&["strata::device", "WARN"]), [""; 0]);
 }

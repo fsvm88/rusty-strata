@@ -51,6 +51,6 @@ Result files (local-setup, not committed there): `results/nemochonk-q4-{hip,vulk
 
 - GDP state and attention stay on the CPU. Moving both to the card is estimated to save 18-21% of a token at depth if the experts chain
   does not get longer, and about nothing if it does (ADR 0058, "Device state: ceiling"): proposed, not built.
-- `--device auto` kept the CPU engine for this model at the time of these runs; since 2026-12-25 it tries Vulkan, then HIP (S27-R011). No
+- `--device auto` kept the CPU engine for this model at the time of these runs; since 2026-12-25 it tries Vulkan, then HIP (S27-R011) (HIP first since 2026-12-26). No
   Q2 file was run on the card.
 - HIP's change of speed between hours is unexplained.

@@ -212,8 +212,8 @@ fn backend(req: &DeviceRequest<'_>) -> Result<Offload, Refusal> {
     }
 }
 
-/// The backends of `auto` in the order they are tried: the faster one on the real file first (S27-R011).
-const AUTO: [DeviceKind; 2] = [DeviceKind::Vulkan, DeviceKind::Hip];
+/// The backends of `auto` in the order they are tried (the user's decision, S27-R011).
+const AUTO: [DeviceKind; 2] = [DeviceKind::Hip, DeviceKind::Vulkan];
 
 /// What `--device auto` tries at each load of a model that a matvec offload can serve (S27-R011).
 pub struct AutoOffload {

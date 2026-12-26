@@ -266,7 +266,7 @@ pub enum Choice {
 /// Chooses the engine (spec S19-R069, S19-R117). `cpu` never probes. `gpu` returns the wgpu engine or the refusal, and
 /// `hip` the HIP engine or the refusal. `auto` tries the HIP engine, then the wgpu engine, and returns the first that
 /// builds, or the CPU choice with the refusals as its reasons. For a model that the matvec offload serves, `auto` tries that
-/// on Vulkan, then on HIP (S27-R011).
+/// on HIP, then on Vulkan (S27-R011).
 ///
 /// # Errors
 /// Only for `gpu` and `hip`: the [`Refusal`] that keeps the device engine from starting.

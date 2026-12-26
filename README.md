@@ -61,7 +61,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
   keeps the reserved video memory free, and lets the CPU compute the experts that are not on the GPU at the same time.
 - **wgpu engine** (`--device gpu`) and a **Vulkan engine** (`--device vulkan`: Ternary Bonsai 27B, and the matrices of
   `nemochonk` under the CPU engine). `--device auto` tries HIP, Vulkan, wgpu and the CPU in that order, for `nemochonk`
-  Vulkan, HIP and the CPU, and logs why it skipped each one.
+  HIP, Vulkan and the CPU, and logs why it skipped each one.
 
 **Model architectures** (how well each is tested: [State of things](#state-of-things))
 

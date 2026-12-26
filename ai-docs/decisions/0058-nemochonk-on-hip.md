@@ -152,7 +152,7 @@ and the existing config keys (`device.vram_budget_mib` for the dense part, `devi
 `--device hip` accepts `nemochonk` once N3 passes. **`--device auto` takes the HIP engine for this arch only if it measures at least 1.5x the
 CPU engine's decode on the same file and box** (the rule that left `deepseek4` on the CPU because its HIP offload was slower, S24-R010);
 until then `auto` keeps the CPU engine and logs why. (Since 2026-12-25 `auto` uses the offload of I1, which passes that rule at about three
-times the CPU's decode without an expert store and four with 6,000 MiB of it, Vulkan before HIP and the CPU when neither loads:
+times the CPU's decode without an expert store and four with 6,000 MiB of it, HIP before Vulkan (since 2026-12-26) and the CPU when neither loads:
 S27-R011.) `wgpu` and `vulkan` keep refusing the arch by name (ADR 0047: Bonsai only). The CPU
 engine stays as the fallback and as the oracle.
 
@@ -957,9 +957,20 @@ Local raw evidence (not committed): `~/src/scratch-strata-oracle/nc-dev/trio/p4-
 **HIP against Vulkan today** (HIP in its fast state, three pairs, tok/s): prompt of 2,624 tokens 128.7, 132.0, 127.6 / 129.9, 126.5, 127.7
 (+1.1 ± 1.6% for HIP), short decode 36.5, 36.7, 36.0 / 35.1, 34.7, 35.0 (+4.2 ± 0.8%), decode after the prompt 28.8, 28.0, 28.6 / 27.0,
 25.7, 27.2 (+6.9 ± 1.1%), load 0.9-1.0 / 2.3-2.9 s. In the slow state (video decoder, three pairs) HIP
-against Vulkan: prompt -0.2 ± 0.8%, short decode -3.0 ± 0.4% (33.0 / 34.0), decode after the prompt +2.9 ± 0.9% (26.5 / 25.8). Runs without
-a store, the default, were not compared. What that means for `auto`
-is in S27-R011.
+against Vulkan: prompt -0.2 ± 0.8%, short decode -3.0 ± 0.4% (33.0 / 34.0), decode after the prompt +2.9 ± 0.9% (26.5 / 25.8).
+
+Without a store (the build of `0e056d7f`, 2026-12-25, three alternated pairs, no video, machine idle, tok/s, HIP / Vulkan):
+
+| | HIP | Vulkan | HIP against Vulkan |
+|---|---|---|---|
+| Prompt of 2,624 tokens | 72.7, 73.6, 72.7 | 73.1, 73.1, 73.5 | -0.3 ± 0.5% |
+| Short decode (mean of four replies) | 25.8, 25.6, 25.6 | 25.2, 25.5, 25.4 | +1.2 ± 0.5% |
+| Decode after the prompt | 24.0, 23.9, 24.0 | 23.0, 23.1, 23.3 | +3.8 ± 0.4% |
+
+HIP's state was not established in these runs. The marker, an older build's prompt speed on HIP, read 51.1 tok/s before them and 69.3
+after, and it has no known value without a store. Loads took 0.58, 0.59, 0.59 s on HIP and 2.48, 2.13, 1.98 s on Vulkan. Raw (local, not
+committed): `~/src/scratch-strata-oracle/nc-dev/director-nostore/` (`nostore.txt`, `log/`). `auto` tries HIP first (the user's decision,
+S27-R011).
 
 ## Alternatives considered
 

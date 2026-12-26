@@ -121,7 +121,7 @@ enum Cmd {
         /// (the device engine when it can run the model, else the CPU engine, with the reason on stderr). Also config
         /// device.kind (spec S19-R068). Needs a build with the gpu feature for gpu and auto, the hip feature for hip and the vulkan feature for vulkan
         /// (the dense Ternary Bonsai family on the native Vulkan engine, ADR 0047). `nemochonk` runs on hip and vulkan; auto tries
-        /// vulkan, then hip, at every load of the model (spec S27-R011).
+        /// hip, then vulkan, at every load of the model (spec S27-R011).
         #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
         device: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the

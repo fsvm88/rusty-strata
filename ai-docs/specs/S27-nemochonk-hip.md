@@ -90,14 +90,12 @@ Bonsai-only scope, on the same request.
     `strata:offload_*` (S23-R017), read at the scrape, from zero again after a reload.
 - **S27-R011 `auto`** (user, 2026-12-24) puts `nemochonk` on the first backend that loads it, else on the CPU. An explicit
   `--device hip|vulkan` keeps refusing (R009).
-  - *Order.* Vulkan, then HIP. The reason was that with 6,000 MiB of experts on the card Vulkan was faster on the real file for prompts
-    (94-100 against 82-84 tok/s) and in short-context decode (32.7-34.3 against 31.4-32.3), and only 0.5-1 tok/s slower in decode at
-    depth (`research/nemochonk-freshbench-2026-12-24.md`). **That no longer holds when HIP is in its fast state** (2026-12-25, three
-    pairs, Vulkan first in each figure): prompts 128.0 against 129.4 tok/s, short decode 34.9 against 36.4, decode after 2,624 tokens 26.7
-    against 28.5, load 2.3-2.9 s against 0.9-1.0. In HIP's slow state (a video decoding on the card) short decode is 34.0 against 33.0, prompts are equal, and decode after 2,624 tokens is 25.8 against 26.5. The order stays until the user or
-    the director decides (ADR 0058, "HIP against Vulkan today"). Without a store, the default, no difference was seen in short-context
-    decode (23.3-24.1 tok/s on both, two alternated pairs, the GPU 15-22% busy with other programs: not a ranking); prompts were not
-    compared that way. The other models keep the order of S19-R117. wgpu has no path for this model and is not tried.
+  - *Order.* HIP, then Vulkan (the user's decision, 2026-12-25; Vulkan was first before). The reason: with 6,000 MiB of experts on the card
+    prompts are equal on the real file, and HIP in its fast state decodes faster than Vulkan (4% in short context, 7% after 2,624 tokens)
+    and loads in 0.9-1.0 s against 2.3-2.9. In its slow state (a video decoding on the card) it is 3% slower in short context and 3%
+    faster after 2,624 tokens. Without a store prompts are equal and HIP decodes 1% and 4% faster, its state not known. Figures: ADR 0058,
+    "HIP against Vulkan today"; the older ones that had put Vulkan first: `research/nemochonk-freshbench-2026-12-24.md`. The other models
+    keep the order of S19-R117. wgpu has no path for this model and is not tried.
   - *When.* At each load of the model, from the first backend on, after one run of `lifecycle.before_load`. A model that is unloaded
     and loaded again can so end on another backend.
   - *Ruled out before the load.* A backend that is not in the build, and an option that the offload does not have
@@ -116,7 +114,12 @@ Bonsai-only scope, on the same request.
     when the matrices are over `device.vram_budget_mib`, nor under `auto` when they are over the free memory less the reserve by the
     kernel's counters (the amdgpu card with the most free memory). A HIP load that fails after that leaves the runtime's memory, and so
     does one without those counters. `--device hip` does not ask them before it opens HIP: where HIP offers more than they show (an APU),
-    a load that works must not be refused; under `auto` it would be skipped.
+    a load that works must not be refused; under `auto` it would be skipped. Vulkan comes after HIP, so it has that much less room when
+    HIP failed after its open: it reads the free memory at its own attempt, for the matrices and again for the store (a driver without
+    `VK_EXT_memory_budget` gives no figure: the reserve is then not checked, and only `device.vram_budget_mib` and
+    `device.expert_cache_mib` bound what goes on the card). So when the free memory is above the matrices and the reserve
+    by less than the runtime takes, HIP is opened and refused, Vulkan may be refused too, and the CPU serves where Vulkan alone would
+    have fitted (seen on the real file, *State*). A server that HIP served keeps the runtime's memory after the model is unloaded.
   - *Threads* are fixed before the load, so before it is known what serves: with a backend to try they are those of R015, also when the
     CPU ends up serving; with none left they are the CPU engine's. A CPU fallback was not slower for it on the 16-core machine: 12 unpinned
     workers against the CPU engine's 8 pinned ones gave prompts of 256 tokens at 24.2-25.2 against 19.8-20.4 tok/s and decode at 7.4-7.8
@@ -140,11 +143,15 @@ Bonsai-only scope, on the same request.
   allocation that fails for lack of memory), on either backend or on the real file.
 - R011: `strata-server/tests/offload_auto.rs` with mock backends (order, skips, fallback, reload, guard, `before_load`, log lines) on
   every build; with a card, both backends there: the first one serves, matrices that do not fit, a load that fails with everything on the
-  card, and another process that holds the memory and gives it back. `strata-cli/tests/offload_auto.rs` runs `serve`, `bench` and
-  `tune`. A load that fails halfway leaves no buffer: by injection in each backend's `offload_fault_tests.rs`. Real file (2026-12-25,
-  `expert_cache_mib = 6000`): card free (one run), Vulkan serves; with 10 GiB held by another process (two runs) both backends are
-  skipped with what they need and what is available, the CPU serves at 7.65 and 7.79 tok/s, and the card's use did not change with the
-  load (looked at in one of the two); with Vulkan hidden from the process, HIP serves (one run). Same reply hash in all of them.
+  card, a failed HIP attempt that keeps memory which Vulkan's check then counts (1,400 MiB held by the test, not the runtime's own
+  198-286), and another process that holds the memory and gives it back. `strata-cli/tests/offload_auto.rs` runs `serve`, `bench` and
+  `tune`. A load that fails halfway leaves no buffer: by injection in each backend's `offload_fault_tests.rs`. Real file, 2026-12-26,
+  `expert_cache_mib = 6000`, reserve 1,024 MiB, one run each: card free, HIP serves; with HIP hidden from the process, Vulkan serves; with
+  10 GiB held by another process both are skipped with what they need (4,538 and 4,517 MiB) and what is available (2,035), the CPU serves
+  and the card's use stays the same. Same reply hash in all three, and in the runs of 2026-12-25 with the old order, Vulkan first. Loads
+  only, no store, three times: with 4,638 MiB free beside the reserve HIP is opened, keeps 198 MiB and is refused with 4,439 available,
+  Vulkan is refused with the same, and the CPU serves; `--device vulkan` and the old order's `auto` load on Vulkan there. With 5,138 MiB
+  HIP serves.
   When HIP is opened and when not, by name and under `auto`, is tested through the binary with the card hidden from HIP.
   Untested: a machine without the amdgpu counters, and an APU.
 - R025: the decision in `strata-server/src/vram_governor.rs` (`store_guard_tests`, with a clock and a card made up); ticks, requests,

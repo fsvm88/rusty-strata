@@ -43,8 +43,8 @@ fn hip_backend_built() -> bool {
 /// The backends of `auto` in their order, and whether this build has their actual backend.
 fn order() -> [(&'static str, DeviceKind, bool); 2] {
     [
-        ("vulkan", DeviceKind::Vulkan, cfg!(feature = "vulkan")),
         ("hip", DeviceKind::Hip, hip_backend_built()),
+        ("vulkan", DeviceKind::Vulkan, cfg!(feature = "vulkan")),
     ]
 }
 
@@ -145,7 +145,7 @@ fn fixture_f32(tag: &str) -> Fixture {
 
 type BesideLoad = Box<dyn FnMut() + Send>;
 
-/// An unloaded engine under `auto` with the mock backends `vulkan` and `hip`, in this order.
+/// An unloaded engine under `auto` with the mock backends `hip` and `vulkan`, in this order.
 struct Rig {
     engine: Arc<CpuEngine>,
     /// Whether each of them can load.
@@ -182,7 +182,7 @@ impl Rig {
         let latest = Arc::new(Mutex::new(Weak::new()));
         let card = Arc::new(Mutex::new(9 * GIB));
         let beside = Arc::new(Mutex::new(None::<BesideLoad>));
-        let backends = ["vulkan", "hip"]
+        let backends = ["hip", "vulkan"]
             .into_iter()
             .zip(guards)
             .zip(up.clone())
@@ -228,10 +228,10 @@ impl Rig {
         }
     }
 
-    /// Whether Vulkan and HIP can load from now on.
-    fn up(&self, vulkan: bool, hip: bool) {
-        self.up[0].store(vulkan, Ordering::Relaxed);
-        self.up[1].store(hip, Ordering::Relaxed);
+    /// Whether HIP and Vulkan can load from now on.
+    fn up(&self, hip: bool, vulkan: bool) {
+        self.up[0].store(hip, Ordering::Relaxed);
+        self.up[1].store(vulkan, Ordering::Relaxed);
     }
 
     fn tries(&self) -> Vec<&'static str> {
@@ -351,11 +351,11 @@ fn the_first_backend_that_loads_serves_and_the_next_is_not_opened() {
     let rig = Rig::new("first");
     let (loaded, log) = logged(|| rig.engine.load());
     loaded.unwrap();
-    assert_eq!(rig.tries(), ["vulkan"]);
-    assert_eq!(rig.serves(), "vulkan");
+    assert_eq!(rig.tries(), ["hip"]);
+    assert_eq!(rig.serves(), "hip");
     assert_eq!(skips(&log), [""; 0]);
     assert_eq!(warnings(&log), [""; 0]);
-    assert_load_line(&log, "vulkan");
+    assert_load_line(&log, "hip");
     assert_eq!(reply(&rig.engine), rig.cpu_text());
 }
 
@@ -367,13 +367,13 @@ fn a_backend_that_cannot_load_is_skipped_and_the_next_one_serves() {
     rig.up(false, true);
     let (loaded, log) = logged(|| rig.engine.load());
     loaded.unwrap();
-    assert_eq!(rig.tries(), ["vulkan", "hip"]);
-    assert_eq!(rig.serves(), "hip");
+    assert_eq!(rig.tries(), ["hip", "vulkan"]);
+    assert_eq!(rig.serves(), "vulkan");
     let skipped = skips(&log);
     assert_eq!(skipped.len(), 1, "{log:?}");
-    assert!(skipped[0].contains(&reason("vulkan")), "{skipped:?}");
+    assert!(skipped[0].contains(&reason("hip")), "{skipped:?}");
     assert_eq!(warnings(&log), [""; 0]);
-    assert_load_line(&log, "hip");
+    assert_load_line(&log, "vulkan");
     assert_eq!(reply(&rig.engine), rig.cpu_text());
     assert!(rig.engine.offload_stats().unwrap().products > 0);
 }
@@ -387,11 +387,11 @@ fn the_cpu_serves_when_no_backend_loads() {
     // by the request, as on a server that loads lazily
     let (text, log) = logged(|| reply(&rig.engine));
     assert_eq!(text, rig.cpu_text());
-    assert_eq!(rig.tries(), ["vulkan", "hip"]);
+    assert_eq!(rig.tries(), ["hip", "vulkan"]);
     assert_eq!(rig.serves(), "cpu");
     let skipped = skips(&log);
     assert_eq!(skipped.len(), 2, "{log:?}");
-    for (line, device) in skipped.iter().zip(["vulkan", "hip"]) {
+    for (line, device) in skipped.iter().zip(["hip", "vulkan"]) {
         assert!(line.contains(&reason(device)), "{skipped:?}");
     }
     let warned = warnings(&log);
@@ -415,8 +415,8 @@ fn a_cpu_fallback_lasts_until_the_model_is_loaded_again() {
     assert_eq!((skips(&log).len(), warnings(&log).len()), (0, 0), "{log:?}");
     assert!(rig.engine.unload());
     reply(&rig.engine);
-    assert_eq!(rig.tries(), ["vulkan"]);
-    assert_eq!(rig.serves(), "vulkan");
+    assert_eq!(rig.tries(), ["hip"]);
+    assert_eq!(rig.serves(), "hip");
 }
 
 // covers S27-R011, S27-R009: every load starts at the first backend; what is reported follows, and nothing stays of the last load
@@ -425,15 +425,15 @@ async fn every_load_tries_again_from_the_first_backend_and_is_reported() {
     let _alone = ALONE.lock().await;
     let rig = Rig::new("again");
     let a = router(rig.engine.clone(), ServerConfig::default());
-    let both = &["vulkan", "hip"][..];
-    for (vulkan, hip, tries, device) in [
-        (true, true, &["vulkan"][..], "vulkan"),
-        (false, true, both, "hip"),
+    let both = &["hip", "vulkan"][..];
+    for (hip, vulkan, tries, device) in [
+        (true, true, &["hip"][..], "hip"),
+        (false, true, both, "vulkan"),
         (false, false, both, "cpu"),
-        (false, true, both, "hip"),
-        (true, false, &["vulkan"], "vulkan"),
+        (false, true, both, "vulkan"),
+        (true, false, &["hip"], "hip"),
     ] {
-        rig.up(vulkan, hip);
+        rig.up(hip, vulkan);
         rig.engine.load().unwrap();
         assert_eq!(rig.tries(), tries);
         assert_reported(&a, device).await;
@@ -457,8 +457,8 @@ fn a_device_that_fails_after_its_load_is_not_replaced() {
     rig.up(false, true);
     assert_eq!(reply(&rig.engine), want);
     assert!(rig.engine.offload_stats().unwrap().failed_calls > 0);
-    assert_eq!(rig.tries(), ["vulkan"]);
-    assert_eq!(rig.serves(), "vulkan");
+    assert_eq!(rig.tries(), ["hip"]);
+    assert_eq!(rig.serves(), "hip");
 }
 
 // covers S27-R011, S13-R006: the program runs once a load, not once a backend
@@ -513,12 +513,12 @@ fn the_guard_belongs_to_the_backend_that_serves() {
     // told apart by their reserves
     let rig = Rig::with("guard", [guard(GIB), guard(3 * GIB)], |e| e);
     let e = &rig.engine;
-    for (vulkan, device, state) in [
-        (false, "hip", StoreState::Dropped),
-        (true, "vulkan", StoreState::On),
-        (false, "hip", StoreState::Dropped),
+    for (hip, device, state) in [
+        (false, "vulkan", StoreState::Dropped),
+        (true, "hip", StoreState::On),
+        (false, "vulkan", StoreState::Dropped),
     ] {
-        rig.up(vulkan, true);
+        rig.up(hip, true);
         rig.free(9 * GIB);
         e.load().unwrap();
         assert_eq!(rig.serves(), device);
@@ -569,7 +569,7 @@ async fn a_server_that_started_on_the_cpu_still_watches_the_card_later() {
     rig.up(false, true);
     assert!(rig.engine.unload());
     rig.engine.load().unwrap();
-    assert_reported(&a, "hip").await;
+    assert_reported(&a, "vulkan").await;
     rig.free(GIB - MIB);
     let start = Instant::now();
     loop {
@@ -603,7 +603,7 @@ fn a_tick_beside_the_attempts_does_nothing() {
     }));
     for load in ["first", "second"] {
         rig.engine.load().unwrap();
-        assert_eq!(rig.tries(), ["vulkan", "hip"], "{load}");
+        assert_eq!(rig.tries(), ["hip", "vulkan"], "{load}");
         assert_eq!(*returned.lock().unwrap(), [true, true], "{load}: it waited");
         returned.lock().unwrap().clear();
         assert_eq!(rig.engine.store_state(), Some(StoreState::On), "{load}");
@@ -649,9 +649,9 @@ fn names(auto: &AutoOffload) -> Vec<&'static str> {
     auto.backends.iter().map(|b| b.device).collect()
 }
 
-// covers S27-R011: Vulkan before HIP, those that are built; the others are skipped by name
+// covers S27-R011: HIP before Vulkan, those that are built; the others are skipped by name
 #[test]
-fn auto_tries_the_backends_that_are_built_vulkan_first() {
+fn auto_tries_the_backends_that_are_built_hip_first() {
     let file = fixture("order");
     let auto = for_auto(&asks(DeviceKind::Auto, &file.0)).expect("a nemochonk file");
     let built = |want: bool| {
@@ -746,7 +746,7 @@ fn an_option_the_offload_does_not_have_skips_the_backends() {
         let auto = for_auto(&req).unwrap_or_else(|| panic!("{key}: not for auto"));
         assert_eq!(names(&auto), [""; 0], "{key}");
         let skipped: Vec<_> = auto.skipped.iter().map(|s| s.backend).collect();
-        assert_eq!(skipped, ["vulkan", "hip"], "{key}");
+        assert_eq!(skipped, ["hip", "vulkan"], "{key}");
         for (s, (name, _, _)) in auto.skipped.iter().zip(order()) {
             assert!(s.to_string().contains(key), "{name}: {key}: {s}");
         }
@@ -861,7 +861,7 @@ fn each_backend_brings_the_guard_of_the_request() {
 fn a_model_with_every_backend_ruled_out_is_served_by_the_cpu() {
     let _alone = ALONE.blocking_lock();
     let file = fixture("ruledout");
-    let skipped = ["vulkan", "hip"].map(|backend| Skipped {
+    let skipped = ["hip", "vulkan"].map(|backend| Skipped {
         backend,
         reason: Refusal::Policy(reason(backend)),
     });
@@ -876,7 +876,7 @@ fn a_model_with_every_backend_ruled_out_is_served_by_the_cpu() {
     assert_eq!(serves(&e), "cpu");
     let skipped = skips(&log);
     assert_eq!(skipped.len(), 2, "{log:?}");
-    for (line, device) in skipped.iter().zip(["vulkan", "hip"]) {
+    for (line, device) in skipped.iter().zip(["hip", "vulkan"]) {
         assert!(line.contains(&reason(device)), "{skipped:?}");
     }
     assert_eq!(warnings(&log).len(), 1, "{log:?}");
@@ -903,7 +903,7 @@ fn choose_falls_back_to_the_cpu_and_names_the_backends_it_tried() {
         Err(e) => panic!("auto refused: {e}"),
     };
     let tried: Vec<_> = skipped.iter().map(|s| s.backend).collect();
-    assert_eq!(tried, ["vulkan", "hip"]);
+    assert_eq!(tried, ["hip", "vulkan"]);
     assert_eq!(skipped[1].reason, reason);
     for (s, (name, _, built)) in skipped.iter().zip(order()) {
         let text = s.to_string();
@@ -1132,37 +1132,104 @@ mod device {
         wait_for_own(before, "four more loads");
     }
 
+    /// Both backends serve `path` on this machine, and the HIP runtime has all it keeps of the card: it grows with the first four
+    /// opens of a process.
+    #[cfg(all(feature = "hip", feature = "vulkan"))]
+    fn both_after_the_first_opens(path: &Path) -> bool {
+        let able = able(path);
+        if able != ["hip", "vulkan"] {
+            eprintln!("SKIP: only {able:?}");
+            return false;
+        }
+        for _ in 0..4 {
+            strata_hip::Hip::open().unwrap();
+        }
+        true
+    }
+
     // covers S27-R011: a load that fails late, with everything on the card, before the next backend's
+    #[cfg(all(feature = "hip", feature = "vulkan"))]
     #[test]
     fn a_load_that_fails_late_makes_room_for_the_next_backend() {
         let _alone = ALONE.blocking_lock();
         let file = fixture("late");
-        let able = able(&file.0);
-        if able.len() < 2 {
-            eprintln!("SKIP: {} backends", able.len());
+        if !both_after_the_first_opens(&file.0) {
             return;
         }
         let before = own();
         let mut auto = for_auto(&asks(DeviceKind::Auto, &file.0)).unwrap();
-        let (real, held) = (
-            auto.backends[0].factory.clone(),
-            Arc::new(AtomicU64::new(0)),
-        );
-        let seen = held.clone();
+        assert_eq!(names(&auto), ["hip", "vulkan"]);
+        let real = auto.backends[0].factory.clone();
+        let loads = Arc::new(AtomicU64::new(0));
+        let loaded = loads.clone();
         auto.backends[0].factory = Arc::new(move |set| {
-            let loaded = real(set)?;
-            seen.store(own()[0], Ordering::Relaxed);
-            drop(loaded);
+            drop(real(set)?);
+            loaded.fetch_add(1, Ordering::Relaxed);
             Err("too late".into())
         });
         let e = CpuEngine::open_lazy(&file.0, "m", 256)
             .unwrap()
             .with_auto_offload(auto);
         assert_eq!(reply(&e), cpu_text(&file.0));
-        assert_eq!(serves(&e), able[1]);
+        assert_eq!(serves(&e), "vulkan");
         assert_eq!(e.offload_stats().unwrap().failed_calls, 0);
-        assert!(held.load(Ordering::Relaxed) > before[0], "nothing loaded");
-        wait_for_own([before[0], u64::MAX / 2], "the first backend");
+        assert_eq!(loads.load(Ordering::Relaxed), 1, "HIP did not load");
+        wait_for_own([u64::MAX / 2, before[1]], "HIP after its failed load");
+    }
+
+    // covers S27-R011: Vulkan's fit check counts what a failed HIP attempt keeps of the card in the same process. The runtime's 198
+    // to 286 MiB are as small as the desktop's own changes, so the attempt here keeps more
+    #[cfg(all(feature = "hip", feature = "vulkan"))]
+    #[test]
+    fn vulkan_under_pressure_of_a_failed_hip_attempt_counts_what_it_keeps() {
+        const KEPT_MIB: u64 = 1400;
+        const BELOW_MIB: u64 = 1000;
+        let _alone = ALONE.blocking_lock();
+        let file = fixture("kept");
+        if !both_after_the_first_opens(&file.0) {
+            return;
+        }
+        let Some(before) = sysfs_free().filter(|&f| f >= 3 * GIB) else {
+            eprintln!("SKIP: no amdgpu counters or less than 3 GiB free");
+            return;
+        };
+        let mut auto = for_auto(&DeviceRequest {
+            vram_reserve_mib: before / MIB - BELOW_MIB,
+            ..asks(DeviceKind::Auto, &file.0)
+        })
+        .unwrap();
+        assert_eq!(names(&auto), ["hip", "vulkan"]);
+        let keeps = Arc::new(AtomicBool::new(false));
+        let kept = Arc::new(Mutex::new(None));
+        let (keep, slot) = (keeps.clone(), kept.clone());
+        auto.backends[0].factory = Arc::new(move |_| {
+            if keep.load(Ordering::Relaxed) {
+                let hip = strata_hip::Hip::open().unwrap();
+                let buffer = hip.alloc((KEPT_MIB * MIB) as usize).unwrap();
+                *slot.lock().unwrap() = Some((buffer, hip));
+            }
+            Err("failed after the open".into())
+        });
+        let e = CpuEngine::open_lazy(&file.0, "m", 256)
+            .unwrap()
+            .with_auto_offload(auto);
+        let want = cpu_text(&file.0);
+        for (keep, device) in [(false, "vulkan"), (true, "cpu"), (false, "vulkan")] {
+            keeps.store(keep, Ordering::Relaxed);
+            let (text, log) = logged(|| reply(&e));
+            assert_eq!(text, want);
+            assert_eq!(serves(&e), device, "HIP keeps memory: {keep}: {log:?}");
+            let skipped = skips(&log);
+            assert!(skipped[0].contains("failed after the open"), "{skipped:?}");
+            if keep {
+                assert_eq!(skipped.len(), 2, "{log:?}");
+                assert!(skipped[1].contains("vulkan: "), "{skipped:?}");
+                assert!(skipped[1].contains("MiB are available"), "{skipped:?}");
+            }
+            assert!(e.unload());
+            drop(kept.lock().unwrap().take());
+            wait_for_free(|| sysfs_free().unwrap(), before - 300 * MIB);
+        }
     }
 
     #[cfg(feature = "hip")]

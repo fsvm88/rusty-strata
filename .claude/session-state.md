@@ -1,6 +1,7 @@
 # Session state (resume log)
 
-## Resume here (2026-12-25, 19:55): p4 closed; next the `auto` order without a store (then ask the user), q5, q6, q8
+## Resume here (2026-12-26, 01:05): p4 closed; p5a running, then p5b, q5, q6, q8
+- User's decisions (2026-12-25): `auto` tries HIP first for nemochonk (p5a); the expert store is on by default, sized to free memory less the reserve, 0 turns it off (p5b, with the memory given back inside a request too). Briefs `nc-dev/trio/p5a`, `p5b`; the same three agents do both.
 
 - opencode (the user's window) did c1 and q4 while Claude was at its usage limit; the user chose that Claude continues from here. One director at a time: check for foreign edits or a server on port 8099 first.
 - Device tests run 4 at a time (were 8): at 8 the graphics driver logs MES TLB failures in every run, at 4 in none (`.config/nextest.toml`, `c3cf766b`).
