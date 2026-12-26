@@ -583,7 +583,7 @@ the code and closed by a tester, a developer and a reviewer.
 | Longer contexts, up to 256K | up to 64k | usable: 19 tok/s after 65,024 tokens ("Long context") |
 | MTP with two drafts | not measured | open, 4 below |
 | Looping replies: sampling before anything else | yes | with the file's sampling values both problems were solved with each of three seeds ("Sampling and the two looping replies") |
-| The device-state experiment before any port | agreed | open, 3 below |
+| The device-state experiment before any port | agreed | done on HIP: a saving of 14-17% at 7,024 tokens ("Device state: the experiment") |
 
 **Open work** (queued 2026-12-26 in this order at the user's word):
 
@@ -591,7 +591,8 @@ the code and closed by a tester, a developer and a reviewer.
    `general.sampling.*` as defaults, and no code reads them.
 2. *Long context: measured up to 65,024 tokens, see "Long context".* 128k and 256k are not run (about 35 and 90 minutes a prompt by
    extrapolation).
-3. *The injected-work experiment on HIP* ("Device state: ceiling"). The user said yes to the experiment on 2026-12-24; a port needs another yes.
+3. *The injected-work experiment on HIP: done, see "Device state: the experiment".* At 7,024 tokens the port sits on the 15% threshold.
+   Recommendation: no port now. A port needs the user's yes.
 4. *MTP, an estimate:* what verifying three tokens at once costs. The head is a separate 3.5 GB file that is not on this machine.
 5. *Round trips and the small Vulkan sweeps* named in the table. Little is expected: the router and `latent_down` run on the CPU.
 
@@ -889,7 +890,7 @@ The 12 GDP blocks without experts do not depend on point 1: they alone are 6.3-7
 
 An indexer score that is off by one bit can change which cells are read, so the score, the `LayerNorm` before it and the tie rule have to be exact together.
 
-**First and cheapest experiment, before any port** (not run; the user agreed to it on 2026-12-24, "Open work" 3). It tests point 1 on HIP, the tighter backend, in a scratch copy: during a
+**First and cheapest experiment, before any port** (run on 2026-12-26, result in the next section). It tests point 1 on HIP, the tighter backend, in a scratch copy: during a
 real decode at depth, queue the borrowed kernels as extra work on the mixer's stream and throw their results away. They have to go in at the
 start of the block, in one piece with the first projections, or the store's launch slips between them as it does today. The CPU still
 computes every value, so the reply hash must not change. Do it on every other token, then in a second run on the other half, and compare
@@ -901,6 +902,40 @@ CPU mixer still runs beside the chain (too strict), and the products after the f
 If the user declines, or the experiment fails, two things would reopen this: a shorter experts chain (a higher hit rate or faster misses),
 which makes the mixer the longer side in the 20 GDP blocks too, or typical use at depths well past 7,024 tokens, where the CPU's scan of
 the indexer keys keeps growing.
+
+## Device state: the experiment (2026-12-26)
+
+**Result: on HIP the port of GDP state and attention would save an estimated 14.2-16.8% of a decoded token at 7,024 tokens (17.6-19.1% with
+the chains as they are today), and 14.0-14.9% at short context. That is on the 15% threshold, not above it. Recommendation: do not port now.**
+
+Method as laid down above, in a scratch copy of `cf823167` with timers: during decode the borrowed kernels run as extra work on the offload's stream,
+right behind the block's first projections and in one piece with them (a lock keeps the store's launch out), results thrown away. Every other
+token carries it, a second run the other half, and each token and block is compared with itself. Store 6,000 MiB, guard off, 91 tokens at
+depth and 123 short a pair; all 13 runs gave the known replies. The desktop held 3.8-3.9 GB of the card and used 12-18% of it. Change of the
+experts chain, us a block, mean and standard error (drift between two runs cancels in the mean of the halves):
+
+| Extra work, at 7,024 tokens | Attention blocks (8) | GDP blocks (20) | All 28 | Estimated saving (c) |
+|---|---|---|---|---|
+| New kernels only, pair 1 | +134 ± 4 | +11 ± 2 | +46 ± 2 | 14.2% |
+| New kernels only, pair 2 | +147 ± 4 | +7 ± 2 | +47 ± 2 | 15.7% |
+| The whole mixer in front, its later products too | +47 ± 6 | +8 ± 2 | +19 ± 2 | 16.8% |
+| New kernels, store 190 MiB smaller | +138 ± 4 | +12 ± 2 | +48 ± 2 | 15.1% |
+| New kernels, store 1,310 MiB smaller | +133 ± 5 | +4 ± 2 | +41 ± 2 | 15.1%, of a token that is itself 2 ms longer |
+
+At short context no arm changes the mean of the 28 chains by more than 1.5 us.
+
+- **The GDP blocks hardly notice the extra work; the attention blocks do, and mostly not because the card is busy.** With the new kernels the call that
+  launches the store's experts blocks on the host until the stream has drained (+150 us, the whole growth). With still more work queued it does not
+  block. Why the runtime waits in one case and not in the other was not found. A port would have to launch without that wait.
+- The saving is the estimate (c) of the section above with each chain as measured with the extra work, not a measured speed. Mixer times and `close`
+  are still the probe's. The two limits named there stay: the CPU mixer runs beside the chain, and the later products are queued apart (not in
+  the third row).
+- The store's size: 1,310 MiB less (`f32` KV and keys at 65,536 cells) made the token 40.5 ms against 38.4-39.0; single runs.
+- **Deeper it looks different.** At 65,024 tokens attention is 21.7 ms of a 51.7 ms token ("Long context") against 10.4 of 38, almost all of the
+  difference in the indexer's scan. How long that scan takes on the card at that depth is not measured, and exact score, `LayerNorm`
+  and selection kernels are the hard part of a port (table above). Cheaper steps on the CPU come first: a faster selection, and in prompts one walk
+  over the keys for several tokens.
+- Vulkan was not tried. Raw (local, not committed): `~/src/scratch-strata-oracle/nc-dev/trio/q8/` (`out/`, `analyse.py`, `saving.py`).
 
 ## Expected result (an estimate, to be replaced by measurement)
 
