@@ -459,3 +459,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
 
 N1 exact device kernels, N2 whole-model device forward with experts on the CPU pool, N3 per-expert VRAM cache, N4 overlap, N5 host tiers and
 the governor, N6 prefill, adaptive tier and speed pass, N7 selection and docs: see ADR 0058 D11.
+
+Next in the queue (ADR 0058, "Open work" 14, 2026-12-26): prompts on the card, in passes far longer than today's 64 tokens, then decode on the same
+state. Its requirements are written here after the measurements of step 14a. They have to replace the limit of 64 tokens a pass under
+S27-R025 with something that still gives the memory back within about 2 s.

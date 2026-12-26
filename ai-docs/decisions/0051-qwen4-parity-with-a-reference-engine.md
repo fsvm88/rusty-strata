@@ -100,3 +100,6 @@ Reach the same measured numbers (targets below) on this machine by implementing 
   first request's lazy GEMM scratch and kernel code loading moved into the load: on `cfgP7` its TTFT was 4.70 s against
   4.77 / 4.67 for the next two (5.75 s on the same machine an hour earlier without the warm-up). One run each, page cache
   state not controlled; the load is ~2.3 s longer.
+- (2026-12-26) The parity above is with version 1.5.2. The reference is at 1.9.0 since, and publishes 91.8 tok/s decode and 2,494 tok/s prefill at 4K
+  for the smaller UD-Q4_K_XL on this card, without MTP. Not run here, so parity with it is not claimed. Its user documentation, pull-request
+  texts and issues were read for these numbers, no source and no diff (`research/rx-9070-engine-comparison.md`). Point 2 of the decision stays as it is.

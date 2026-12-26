@@ -1,5 +1,8 @@
 # Why our decode speed differs from upstream's
 
+(Upstream here is its engine 0.1.40.2 of October. What newer versions publish for this card is in
+[rx-9070-engine-comparison.md](rx-9070-engine-comparison.md).)
+
 Question (user): upstream Strata claims 40-50 tok/s on IQ3_S and 52 on IQ2_XS for an RX 9070 XT class machine;
 we measure about 30. All numbers below are one machine (RX 9070 XT 16 GB, Ryzen 9 5950X, AVX2 only, 62 GB RAM),
 Swift 1.5 GSQ-RCO packs, 256-token greedy answers to two fixed prompts (Roman-Empire essay, Rust LRU cache) through the

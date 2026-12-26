@@ -23,8 +23,14 @@ Everything is in ADR 0058 ("Open work" 1-13, "The third review", and the section
 - 64k `f32`, committed code against `strata-p5b`: prompt 84.0 -> 88.3, decode 19.6 -> 20.4. Default policy checked on both backends (known reply).
 - `scripts/ci.sh` exit 0 at `a833ad0a` (537 s; 2,421 + 950 tests); `scripts/real-files.sh nemochonk hip vulkan` all equal.
 - **The user's answers (2026-12-26, late):** the model files' sampling values are the defaults for every model (S13-R009, built); the prompt cache defaults to
-  4,096 MiB (S10-R005, built); the device-state port is queued (ADR 0058, "Open work" 14); MTP later, nothing downloaded; snapshots that share
-  memory queued in a smaller form (15). **Next: 14a**, the ceiling measured again. A 14-17% saving counts as large to the user.
+  4,096 MiB (S10-R005, built; `9a7b1a6e`, `26ae7550`); the device-state port is queued (ADR 0058, "Open work" 14); MTP later, nothing downloaded;
+  snapshots that share memory queued in a smaller form (15). A 14-17% saving counts as large to the user.
+- **Reordered the same evening, agreed by the user:** 14 is prompts on the card first, then decode on the same state. Published figures for this
+  card (`ai-docs/research/rx-9070-engine-comparison.md`) put our decode in range and our prompts 30-50 times behind. **Next: 14a**, measurements only: sending all
+  experts once (pinned, page cache), card memory by pass length, host memory with the experts pinned, and why a launch waits for the
+  stream. No code of it exists. Waiting for the user's go to start. An opt-in path that is not bit-exact would be the user's decision, later.
+- The new defaults were checked on the real file over HIP (`trio/r9/defaults.py`, binary `nc-dev/strata-r4`). Not run after them: the slot part of
+  `scripts/real-files.sh`, and the 65,000-token chat at the new default.
 - Every CI step passed on these changes (2,423 + 952 tests), run in two lanes at once: test suites, and lints with the single-feature builds. 247 s.
 - Scratch: `nc-dev/trio/r9/` (`run.py`, `lookup.py`, `turn2.py`, `out/`); baseline binary for A/B now `nc-dev/strata-r3` (code of `a833ad0a`).
 

@@ -135,6 +135,8 @@ step with on-device selection, and grouped expert chunks (every expert is read o
 A 256-token chunk touches most of a block's 512 experts, so a chunk streams most of the 44.6 GiB expert set through the host tier: prefill is
 **host-tier-bound, not GPU-bound**, and the cache hit rate matters little for it. Estimates (unmeasured): the stream alone is about 1-2 s per
 chunk at 25-50 GB/s, i.e. on the order of 100-250 tok/s against the CPU engine's 6.5-8.8. The chunk size is a tunable that N6 measures.
+(Addition, 2026-12-26: since the stream costs the same whatever the length, the chunk is the first lever: at the measured 28.7 GB/s the bound is
+153 tok/s for 256 tokens and 4,900 for 8,192. `research/rx-9070-engine-comparison.md`; "Open work" 14.)
 
 **D9. Decode speed pass (reuses ADR 0043's list, in the order it paid off).** The method is the one the user set for Qwen4: sub-noise
 changes judged as a stack with a single-server paired A/B (16-20 cycles, rotated order). Ported, each checked bit-identical: skipping Q8_0
@@ -608,14 +610,15 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 | F14. A failed wait is taken for a finished one | yes: `sync` and `device_wait_idle` results are dropped before memory is freed. Never seen outside injected faults | **built** (`6a7e9d1e`) for the expert store on both backends, with injected failures; dense products only fall back to the CPU, as before |
 | Benchmark habits: stop at the first failed step, assert equal text, freeze prompts, a run under the production policy | yes. The q5 prompt comes from a source file, which did not change during that series | done in the evening's series (they stop at a failed step or another text and refuse a port that is taken). The production policy (no store size, governor on), `a833ad0a`, 7,024 tokens, one run each: HIP 7,360 MiB of experts, prompt 116.5, decode 27.0 tok/s; Vulkan 7,620 MiB, 117.3 and 25.6; the known reply on both, at most 14,769 MiB of the card in use, the desktop's 2,729 included |
 
-**Open work** (1-5 queued 2026-12-26 at the user's word, 6-13 the same day from the third review):
+**Open work** (1-5 queued 2026-12-26 at the user's word, 6-13 the same day from the third review, 14 and 15 that evening by the user; 1-13 are worked off,
+**14a is next**):
 
 1. *Looping replies: measured, see "Sampling and the two looping replies".* The user's decision (2026-12-26): the file's `general.sampling.*` are the
    defaults (S13-R009), for every model.
 2. *Long context: measured up to 65,024 tokens, see "Long context".* 128k and 256k are not run (about 35 and 90 minutes a prompt by
    extrapolation).
 3. *The injected-work experiment on HIP: done, see "Device state: the experiment".* At 7,024 tokens the port sits on the 15% threshold.
-   The recommendation was no port; **the user decided for it** (2026-12-26: 14-17% "is still huge. queue it"). Queued as 14.
+   The recommendation was no port; **the user decided for it** (2026-12-26: 14-17% "is still huge. queue it"). Queued as 14, there behind the prompts since the same evening.
 4. *MTP, an estimate: done, see "MTP: an estimate".* **Left for later at the user's word** (2026-12-26). Nothing is downloaded. When it comes up
    again: the rewind it needs is built (10), so what decides is the acceptance rate and the head's own time on the card.
 5. *Round trips and the small Vulkan sweeps: done, see the section of that name.* The packed-key selection is built, with 9.
@@ -627,14 +630,26 @@ each claim checked by reading the code. "Queued" names the item in the list belo
 11. *Several queries in one walk over the indexer keys* (F10): measured, no gain, not kept.
 12. *Small ones*: F11 and F7's buffer **built**; F3's notice and F7's third device not, for the reasons in the table.
 13. *Failed device waits* (F14): **built**.
-14. *GDP state and attention on the card* (queued by the user, 2026-12-26; not started). HIP first, where the 14-17% was estimated; Vulkan has no
-    estimate. Same replies, bit for bit, or the CPU keeps the step. In this order, each a commit that can stay alone:
-    a. Measure the ceiling again: the CPU's attention has become cheaper since (packed selection, 21.8 -> 18.1 ms a token at 65,024), so the
-       saving at depth is a different one now. Find why the launch behind the borrowed kernels waits for the stream; a port has to avoid it.
-    b. The GDP blocks (32 of 40): convolution, delta rule and state on the card, exact against the CPU's order. The experts' chain hardly notices them.
-    c. The attention blocks (8): K, V and indexer keys on the card, then `LayerNorm`, scores and the selection of 2,048. The hard part.
-    d. What the state on the card has to keep working: checkpoints, rewind (S26-R010), prompt-cache snapshots, slot files, the CPU fallback after a
-       device error, and its memory in the store's budget and the reserve.
+14. *Prompts on the card first, then decode* (GDP state and attention on the card; queued by the user on 2026-12-26 for decode's 14-17%, put in
+    this order at the user's word the same evening; not started). The reason is `research/rx-9070-engine-comparison.md`: decode is in the
+    range of the other engines on this card, prompts are 30-50 times slower than the fastest published figure (112.7 tok/s at 7,024 tokens,
+    13.7 minutes at 65,024). Both need the same blocks on the card. HIP first. This is D8 with longer passes; D8's 100-250 tok/s assumed 256
+    tokens a pass. In this order, each a commit that can stay alone:
+    a. Measure first, build nothing: the time to send all routed experts once (47.9 GB, at least 1.67 s at the 28.7 GB/s measured from pinned
+       memory), from pinned memory and from the page cache; the card memory a pass of 1,024 to 8,192 tokens needs beside the dense matrices; the
+       host memory left with 44.6 GiB pinned (stop below 8 GB available). Find why the launch behind the borrowed kernels waits for the stream; a
+       port has to avoid it. This decides the length of a pass and whether the rest is worth it.
+    b. The GDP blocks (32 of 40) for a pass: convolution, delta rule and state on the card, exact against the CPU's order.
+    c. The attention blocks (8) for a pass: K, V and indexer keys on the card, then `LayerNorm`, scores and the selection of 2,048. The hard part.
+    d. The routed experts of a pass on the card, each sent once a pass, with the store's room lent to the pass. The guard's limit of 64 tokens a
+       pass (S27-R025, so that memory goes back within 2 s) has to be solved another way first.
+    e. Decode on the same state: measure the 14-17% again before building it (the CPU's attention has become cheaper since, 21.8 -> 18.1 ms a
+       token at 65,024).
+    f. What the state on the card has to keep working, with b and c, not after them: checkpoints, rewind (S26-R010), prompt-cache snapshots, slot files,
+       the CPU fallback after a device error, and its memory in the store's budget and the reserve.
+    **Exactness is an open decision of the user.** The rule so far is the same reply, bit for bit, or the CPU keeps the step (D3), and b to d start
+    with it. The published fast mode gives that up ("can alter token choices"). If the exact kernels turn out to be what limits a prompt, the choice
+    between them and an opt-in fast mode goes to the user with both speeds measured.
 15. *Prompt snapshots that share memory* (F12; the user: "Queue it if it makes sense"; not started, after 14, whose state on the card decides what a
     snapshot is). It does, in a smaller form than the review's segmented storage: the checkpoints of one chat are prefixes of its newest snapshot,
     and K, V and indexer keys only grow, so a checkpoint can hold lengths into that snapshot plus its own recurrent state, as
@@ -752,7 +767,7 @@ question. Same reply; one run each:
 
 | `model.prompt_cache_mib` | Taken from the cache | First token after | Least memory available |
 |---|---|---|---|
-| 1,024 (default) | 49,152 tokens, an earlier checkpoint | **203 s** | 52.2 GB |
+| 1,024 (the default then) | 49,152 tokens, an earlier checkpoint | **203 s** | 52.2 GB |
 | 4,096 | 65,028 | **3.4 s** | 49.4 GB |
 
 A snapshot takes 20 KiB a token with `f32` KV, so the default holds none beyond about 50,000 tokens and every turn of a longer chat computes the
