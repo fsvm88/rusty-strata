@@ -130,6 +130,12 @@ pub(crate) fn split(v: Variant, text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < text.len() {
+        if v.tekken {
+            pos += tekken_digits(&text[pos..], &mut out);
+            if pos == text.len() {
+                break;
+            }
+        }
         let len = match_at(v, &text[pos..]).max(1);
         out.push(&text[pos..pos + len]);
         pos += len;
@@ -335,19 +341,33 @@ fn tekken_lower(c: char) -> bool {
         || is_mark(c)
 }
 
+/// Cuts the digit run at the start of `s` into `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`: groups of three from its right end, so only
+/// the first can be shorter. Returns the run's bytes. The run is taken whole: finding its end again for every group makes a
+/// long one quadratic.
+fn tekken_digits<'a>(s: &'a str, out: &mut Vec<&'a str>) -> usize {
+    let digits = s.chars().take_while(|&x| is_number(x)).count();
+    let mut group = if digits % 3 == 0 { 3 } else { digits % 3 };
+    let (mut from, mut at) = (0, 0);
+    for c in s.chars().take(digits) {
+        at += c.len_utf8();
+        group -= 1;
+        if group == 0 {
+            out.push(&s[from..at]);
+            from = at;
+            group = 3;
+        }
+    }
+    at
+}
+
 /// `tekken-num3` (ADR 0057): llama.cpp's `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3`, the o200k word alternation without contractions,
-/// then `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` (a digit run is cut into groups of three from its right end), punctuation
-/// runs with a trailing `[\r\n/]*`, and whitespace.
+/// then digits ([`tekken_digits`], which [`split`] has taken before it comes here), punctuation runs with a trailing `[\r\n/]*`,
+/// and whitespace.
 pub(crate) fn match_tekken(s: &str) -> usize {
     let Some(c) = s.chars().next() else { return 0 };
     let word = word_cased(s, tekken_upper, tekken_lower, false);
     if word > 0 {
         return word;
-    }
-    if is_number(c) {
-        let run = s.chars().take_while(|&x| is_number(x)).count();
-        let first = if run % 3 == 0 { 3 } else { run % 3 };
-        return s.chars().take(first).map(char::len_utf8).sum();
     }
     {
         let lead = usize::from(c == ' ');

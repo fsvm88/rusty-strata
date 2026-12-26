@@ -156,3 +156,55 @@ fn the_copying_registry_entries_keep_llama_cpps_flags() {
     assert!(!s.clean_spaces);
     assert!(!s.add_bos);
 }
+
+/// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` on a run of digits, read off the pattern: the first group is what is left over by threes.
+fn by_threes(run: &str) -> Vec<String> {
+    let c: Vec<char> = run.chars().collect();
+    let (first, rest) = c.split_at((c.len() + 2) % 3 + 1);
+    let first = [first.iter().collect()];
+    let rest = rest.chunks(3).map(|g| g.iter().collect());
+    first.into_iter().chain(rest).collect()
+}
+
+// covers S26-R008
+#[test]
+fn tekken_cuts_digits_from_the_right_whatever_is_around_them() {
+    // ASCII, Arabic-Indic and full-width digits, a Roman numeral and a superscript: one to four bytes each
+    let digits: Vec<char> = "0٣9９Ⅷ²𝟗1".chars().collect();
+    for n in 1..=20 {
+        let run: String = digits.iter().cycle().take(n).collect();
+        for (before, after) in [
+            ("", ""),
+            ("ab", "cd"),
+            (" ", " "),
+            ("-", "."),
+            ("\n", "\n"),
+            ("é", "\u{301}"),
+        ] {
+            let text = format!("{before}{run}{after}");
+            let got = pretokenize_as("tekken-num3", &text).unwrap();
+            assert_eq!(got.concat(), text);
+            let from = usize::from(!before.is_empty());
+            let want = by_threes(&run);
+            assert_eq!(got[from..from + want.len()], want, "{text:?}");
+        }
+    }
+}
+
+// covers S26-R008: with a cost that grows with the square of the run these would take minutes
+#[test]
+fn a_long_run_of_one_kind_is_cut_in_linear_time() {
+    for (unit, what) in [
+        ("7", "digits"),
+        ("٣", "wide digits"),
+        ("7 ", "digits and spaces"),
+    ] {
+        let text = unit.repeat(1 << 20);
+        let got = pretokenize_as("tekken-num3", &text).unwrap();
+        assert_eq!(
+            got.iter().map(|p| p.len()).sum::<usize>(),
+            text.len(),
+            "{what}"
+        );
+    }
+}
