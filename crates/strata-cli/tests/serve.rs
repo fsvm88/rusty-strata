@@ -44,8 +44,13 @@ fn vocab() -> Vec<(String, i32, f32)> {
 /// Writes the tiny Mixtral with the SPM tokenizer and a template that renders the user's text, so `ab` encodes to
 /// exactly BOS + `▁a` + `b` (all ids inside the model's 96 embedding rows).
 fn fixture(dir: &Path) -> std::path::PathBuf {
+    fixture_with(dir, Vec::new())
+}
+
+/// [`fixture`] with more metadata.
+fn fixture_with(dir: &Path, more: Vec<(String, GgufValue)>) -> std::path::PathBuf {
     let v = vocab();
-    let meta = vec![
+    let mut meta = vec![
         (
             "tokenizer.ggml.model".into(),
             GgufValue::Str("llama".into()),
@@ -73,6 +78,7 @@ fn fixture(dir: &Path) -> std::path::PathBuf {
             GgufValue::Str("{{ messages[0].content }}".into()),
         ),
     ];
+    meta.extend(more);
     let bytes = common::tiny_mixtral_opts(
         11,
         &common::MixtralOpts {
@@ -284,6 +290,50 @@ fn serve_starts_from_overrides_and_answers_an_authenticated_request() {
     assert!(
         answer["usage"]["prompt_tokens"].as_u64().unwrap_or(0) >= 1,
         "{answer}"
+    );
+}
+
+// covers S13-R009: the served model file's own sampling values are the defaults, below the configuration
+#[test]
+fn serve_takes_the_sampling_values_of_the_model_file() {
+    let root = tempfile::tempdir().unwrap();
+    let model = fixture_with(
+        &root.path().join("models"),
+        vec![
+            ("general.sampling.temp".into(), GgufValue::F32(1.0)),
+            ("general.sampling.min_p".into(), GgufValue::F32(0.005)),
+            ("general.sampling.top_k".into(), GgufValue::I32(0)),
+        ],
+    );
+    let params = |server: &Server| -> Value {
+        let (code, body) = get_auth(&server.url("/props"), "secret").unwrap();
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["default_generation_settings"]["params"].clone()
+    };
+    let p = params(&Server::start(&root, &model));
+    // the file's top_k is none a request could ask for: the built-in one stays, and requests are answered
+    assert_eq!(
+        (&p["temperature"], &p["min_p"], &p["top_k"]),
+        (&json!(1.0), &json!(0.005), &json!(20)),
+        "{p}"
+    );
+
+    let port = free_port();
+    let config = root.path().join("greedy.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[model]\npath = {:?}\ncontext = 192\nname = \"cfg\"\n\n[server]\nport = {port}\napi_key = \"secret\"\n\n[sampling]\ntemperature = 0.0\n",
+            model.display().to_string()
+        ),
+    )
+    .unwrap();
+    let p = params(&Server::start_from_config(&root, &config, port));
+    assert_eq!(
+        (&p["temperature"], &p["min_p"]),
+        (&json!(0.0), &json!(0.005)),
+        "{p}"
     );
 }
 

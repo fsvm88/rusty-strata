@@ -1101,7 +1101,10 @@ fn moe_fixture(shape: &MoeShape, seed: u64, o: &MoeOpts) -> Vec<u8> {
         ));
     }
     for (k, v) in &o.meta {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("prism.") {
+        let key = if k.starts_with("tokenizer.")
+            || k.starts_with("prism.")
+            || k.starts_with("general.")
+        {
             k.clone()
         } else {
             p(k)

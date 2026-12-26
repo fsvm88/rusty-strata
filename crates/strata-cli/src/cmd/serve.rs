@@ -422,6 +422,26 @@ pub(crate) fn serve(
             frequency_penalty: s.frequency_penalty,
             seed: s.seed,
         };
+    }
+    // below the configuration: what the model file recommends (S13-R009)
+    match strata_gguf::GgufSet::open(path) {
+        Ok(set) => {
+            let (file, refused) = strata_server::SamplingDefaults::of_model(|key| set.get(key));
+            for line in refused {
+                tracing::warn!(target: "strata::load", "the model file's {line}; left out");
+            }
+            if file != strata_server::SamplingDefaults::default() {
+                tracing::info!(target: "strata::load", temperature = ?file.temperature, top_p = ?file.top_p,
+                    top_k = ?file.top_k, min_p = ?file.min_p,
+                    "the model file's sampling values, used where neither the request nor the configuration has one");
+            }
+            server_cfg.sampling = std::mem::take(&mut server_cfg.sampling).or(file);
+        }
+        Err(e) => {
+            tracing::warn!(target: "strata::load", "the model file's sampling values were not read: {e}");
+        }
+    }
+    if let Some(c) = cfg {
         server_cfg.aliases.clone_from(&c.model.aliases);
         server_cfg.fit_max_tokens = c.reasoning.fit_max_tokens;
         server_cfg.allowed_hosts =

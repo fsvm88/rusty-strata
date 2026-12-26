@@ -49,8 +49,8 @@ pub struct ServerConfig {
     pub mcp: Option<Arc<mcp::Hub>>,
 }
 
-/// Config-level sampling defaults; `None` = leave the built-in default.
-#[derive(Clone, Debug, Default)]
+/// Sampling defaults of the configuration and, below it, of the model file; `None` = leave the built-in default.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SamplingDefaults {
     /// Temperature.
     pub temperature: Option<f64>,
@@ -69,6 +69,59 @@ pub struct SamplingDefaults {
 }
 
 impl SamplingDefaults {
+    /// What a model file recommends (`general.sampling.*`, spec S13-R009), read through `get`, and a line for every value that is
+    /// left out because a request could not ask for it: as a default it would refuse every request.
+    #[must_use]
+    pub fn of_model<'v>(
+        get: impl Fn(&str) -> Option<&'v strata_gguf::Value>,
+    ) -> (Self, Vec<String>) {
+        use strata_gguf::Value as V;
+        let mut refused = Vec::new();
+        let mut take = |name: &str, allowed: &str, fits: fn(f64) -> bool| -> Option<f64> {
+            let key = format!("general.sampling.{name}");
+            let value = get(&key)?;
+            let number = match value {
+                // the shortest decimal of the `f32`: a file that says 0.005 means that, not 0.004999999888241291
+                V::F32(v) => v.to_string().parse().ok(),
+                V::F64(v) => Some(*v),
+                V::I32(v) => Some(f64::from(*v)),
+                V::U32(v) => Some(f64::from(*v)),
+                _ => None,
+            };
+            let number = number.filter(|&n| fits(n));
+            if number.is_none() {
+                refused.push(format!("{key} = {value:?}: expected {allowed}"));
+            }
+            number
+        };
+        // the limits are those of `openai::parse_sampling`
+        let file = Self {
+            temperature: take("temp", "a number >= 0", |t| t >= 0.0 && t.is_finite()),
+            top_p: take("top_p", "0 < top_p <= 1", |p| p > 0.0 && p <= 1.0),
+            top_k: take("top_k", "an integer 1..64", |k| {
+                k.fract() == 0.0 && (1.0..=64.0).contains(&k)
+            })
+            .map(|k| k as i64),
+            min_p: take("min_p", "0 <= min_p <= 1", |p| (0.0..=1.0).contains(&p)),
+            ..Self::default()
+        };
+        (file, refused)
+    }
+
+    /// These values, and `below`'s where there is none.
+    #[must_use]
+    pub fn or(self, below: Self) -> Self {
+        Self {
+            temperature: self.temperature.or(below.temperature),
+            top_p: self.top_p.or(below.top_p),
+            top_k: self.top_k.or(below.top_k),
+            min_p: self.min_p.or(below.min_p),
+            presence_penalty: self.presence_penalty.or(below.presence_penalty),
+            frequency_penalty: self.frequency_penalty.or(below.frequency_penalty),
+            seed: self.seed.or(below.seed),
+        }
+    }
+
     /// Inserts each default the request body does not set.
     pub(crate) fn fill(&self, body: &mut Value) {
         let Some(o) = body.as_object_mut() else {

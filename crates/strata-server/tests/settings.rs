@@ -77,6 +77,61 @@ async fn without_config_the_request_stays_greedy() {
     assert_eq!(e.seen.lock().unwrap()[0].sampling.temperature, 0.0);
 }
 
+// covers S13-R009: what a model file recommends stands below the configuration, value by value, and nothing a request could not
+// ask for is taken
+#[test]
+fn the_model_files_values_fill_what_the_configuration_leaves_out() {
+    use strata_gguf::Value as V;
+    let recommended = |pairs: &[(&str, V)]| {
+        SamplingDefaults::of_model(|key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v))
+    };
+    // as the real files write them: `f32`, and the shortest decimal is meant
+    let (file, refused) = recommended(&[
+        ("general.sampling.temp", V::F32(1.0)),
+        ("general.sampling.top_p", V::F32(0.95)),
+        ("general.sampling.top_k", V::I32(40)),
+        ("general.sampling.min_p", V::F32(0.005)),
+        ("general.sampling.mirostat", V::I32(2)),
+    ]);
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(
+        (file.temperature, file.top_p, file.top_k, file.min_p),
+        (Some(1.0), Some(0.95), Some(40), Some(0.005))
+    );
+    let config = SamplingDefaults {
+        temperature: Some(0.0),
+        top_k: Some(10),
+        ..SamplingDefaults::default()
+    };
+    let both = config.or(file);
+    assert_eq!(
+        (both.temperature, both.top_p, both.top_k, both.min_p),
+        (Some(0.0), Some(0.95), Some(10), Some(0.005))
+    );
+    // each of these in a request is a 400, so as a default it would refuse every request
+    for (key, value) in [
+        ("general.sampling.temp", V::F32(-1.0)),
+        ("general.sampling.temp", V::F32(f32::NAN)),
+        ("general.sampling.temp", V::Str("1.0".into())),
+        ("general.sampling.top_p", V::F32(0.0)),
+        ("general.sampling.top_p", V::F32(1.5)),
+        ("general.sampling.top_k", V::I32(0)),
+        ("general.sampling.top_k", V::U32(100)),
+        ("general.sampling.min_p", V::F32(-0.1)),
+    ] {
+        let (got, refused) = recommended(&[(key, value.clone())]);
+        assert_eq!(refused.len(), 1, "{key} {value:?}");
+        assert!(refused[0].contains(key), "{refused:?}");
+        assert_eq!(
+            (got.temperature, got.top_p, got.top_k, got.min_p),
+            (None, None, None, None),
+            "{key} {value:?}"
+        );
+    }
+    let (none, refused) = recommended(&[]);
+    assert!(none.temperature.is_none() && refused.is_empty());
+}
+
 // covers S15-R020: `/props` names what a request without sampling values gets, with and without a configuration
 #[tokio::test(flavor = "multi_thread")]
 async fn props_name_the_sampling_a_request_gets() {
