@@ -369,6 +369,31 @@ impl Recorder {
     }
 }
 
+/// Where a buffer's memory comes from: device-local (counted by [`device_bytes`]), or uncounted host-visible coherent, preferring `prefer`.
+#[derive(Clone, Copy)]
+enum MemoryPolicy {
+    DeviceLocal,
+    HostVisible { prefer: vk::MemoryPropertyFlags },
+}
+
+/// The first allowed memory type that fits `policy`; host memories fall back from `prefer` to plain host-visible coherent.
+fn select_memory_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    policy: MemoryPolicy,
+) -> Option<u32> {
+    let first = |want: vk::MemoryPropertyFlags| {
+        (0..mem.memory_type_count).find(|&i| {
+            bits & (1 << i) != 0 && mem.memory_types[i as usize].property_flags.contains(want)
+        })
+    };
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    match policy {
+        MemoryPolicy::DeviceLocal => first(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+        MemoryPolicy::HostVisible { prefer } => first(host | prefer).or_else(|| first(host)),
+    }
+}
+
 impl Vulkan {
     /// Opens the first physical device that has a compute queue and `VK_KHR_cooperative_matrix` (a discrete GPU first), creating the
     /// device with the features of the kernels: 16-bit and 8-bit storage, 16-bit float and 8-bit integer arithmetic, the Vulkan memory model
@@ -550,7 +575,7 @@ impl Vulkan {
             return None;
         }
         // the heap [`Self::buffer`] allocates from
-        let ty = self.memory_type(u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let ty = select_memory_type(&self.mem, u32::MAX, MemoryPolicy::DeviceLocal)?;
         let heap = self.mem.memory_types[ty as usize].heap_index as usize;
         let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
@@ -591,31 +616,15 @@ impl Vulkan {
             .collect())
     }
 
-    fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
-        (0..self.mem.memory_type_count).find(|&i| {
-            bits & (1 << i) != 0
-                && self.mem.memory_types[i as usize]
-                    .property_flags
-                    .contains(want)
-        })
-    }
-
-    /// The memory type of a host buffer: with `prefer` when there is one (read-back buffers want cached memory:
-    /// uncached/write-combined host memory reads at a fraction of a GB/s).
-    fn host_type(&self, bits: u32, prefer: vk::MemoryPropertyFlags) -> Option<u32> {
-        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        self.memory_type(bits, want | prefer)
-            .or_else(|| self.memory_type(bits, want))
-    }
-
     /// Whether [`Self::host_buffer_mapped`] and [`Self::host_readback_mapped`] take the card's own memory on this driver.
     pub(crate) fn host_buffers_on_card(&self) -> (bool, bool) {
         let on_card = |prefer| {
-            self.host_type(u32::MAX, prefer).is_some_and(|i| {
-                self.mem.memory_types[i as usize]
-                    .property_flags
-                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
+            select_memory_type(&self.mem, u32::MAX, MemoryPolicy::HostVisible { prefer })
+                .is_some_and(|i| {
+                    self.mem.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
         };
         (
             on_card(vk::MemoryPropertyFlags::empty()),
@@ -623,11 +632,8 @@ impl Vulkan {
         )
     }
 
-    /// A device-local storage buffer of `size` bytes (also a transfer source and destination).
-    ///
-    /// # Errors
-    /// [`VkError`] when the buffer or its memory cannot be created.
-    pub fn buffer(&self, size: u64) -> Result<Buffer, VkError> {
+    /// A buffer of `size` bytes with memory chosen by `policy`. A failure frees whatever the call created before returning.
+    fn allocate(&self, size: u64, policy: MemoryPolicy) -> Result<Buffer, VkError> {
         let bci = vk::BufferCreateInfo::default()
             .size(size.max(4))
             .usage(
@@ -641,12 +647,14 @@ impl Vulkan {
             .map_err(|e| vk_err("create_buffer", e))?;
         // SAFETY: `raw` was just created on this device.
         let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
-        let Some(ty) =
-            self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        else {
+        let Some(ty) = select_memory_type(&self.mem, req.memory_type_bits, policy) else {
             // SAFETY: the buffer is unused.
             unsafe { self.device.destroy_buffer(raw, None) };
-            return Err(VkError::new("no device-local memory type".into()));
+            let kind = match policy {
+                MemoryPolicy::DeviceLocal => "device-local",
+                MemoryPolicy::HostVisible { .. } => "host-visible",
+            };
+            return Err(VkError::new(format!("no {kind} memory type")));
         };
         let ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
@@ -660,18 +668,29 @@ impl Vulkan {
                 return Err(vk_err("allocate_memory", e));
             }
         };
-        {
+        let alloc = if matches!(policy, MemoryPolicy::DeviceLocal) {
             use std::sync::atomic::Ordering::Relaxed;
             let live = LIVE_BYTES.fetch_add(req.size, Relaxed) + req.size;
             PEAK_BYTES.fetch_max(live, Relaxed);
-        }
+            req.size
+        } else {
+            0
+        };
         self.bound(Buffer {
             raw,
             mem,
             size: size.max(4),
-            alloc: req.size,
+            alloc,
             dev: self.device.clone(),
         })
+    }
+
+    /// A device-local storage buffer of `size` bytes (also a transfer source and destination).
+    ///
+    /// # Errors
+    /// [`VkError`] when the buffer or its memory cannot be created.
+    pub fn buffer(&self, size: u64) -> Result<Buffer, VkError> {
+        self.allocate(size, MemoryPolicy::DeviceLocal)
     }
 
     /// `b` with its memory bound; a failure frees both.
@@ -795,45 +814,9 @@ impl Vulkan {
         Ok(out)
     }
 
-    /// A host-visible, host-coherent buffer (the staging side of [`Vulkan::upload`] and [`Vulkan::download`]).
+    /// A host-visible, host-coherent buffer for staging transfers (preferring `prefer` when available); not counted by [`device_bytes`].
     fn host_buffer(&self, size: u64, prefer: vk::MemoryPropertyFlags) -> Result<Buffer, VkError> {
-        let bci = vk::BufferCreateInfo::default()
-            .size(size.max(4))
-            .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: a live device and a valid create info.
-        let raw = unsafe { self.device.create_buffer(&bci, None) }
-            .map_err(|e| vk_err("create_buffer", e))?;
-        // SAFETY: `raw` was just created on this device.
-        let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
-        let Some(ty) = self.host_type(req.memory_type_bits, prefer) else {
-            // SAFETY: the buffer is unused.
-            unsafe { self.device.destroy_buffer(raw, None) };
-            return Err(VkError::new("no host-visible memory type".into()));
-        };
-        let ai = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(ty);
-        // SAFETY: a live device and a valid allocate info.
-        let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: the buffer is unused.
-                unsafe { self.device.destroy_buffer(raw, None) };
-                return Err(vk_err("allocate_memory", e));
-            }
-        };
-        self.bound(Buffer {
-            raw,
-            mem,
-            size: size.max(4),
-            alloc: 0, // host-visible staging: not counted by `device_bytes`
-            dev: self.device.clone(),
-        })
+        self.allocate(size, MemoryPolicy::HostVisible { prefer })
     }
 
     /// Copies `size` bytes between two buffers and waits.
@@ -1643,5 +1626,35 @@ impl Drop for Vulkan {
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemoryPolicy, select_memory_type};
+    use ash::vk::{MemoryPropertyFlags as F, PhysicalDeviceMemoryProperties as Props};
+
+    #[test]
+    fn memory_types_follow_the_policy_without_a_card() {
+        let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let dev_host = F::DEVICE_LOCAL | host | F::HOST_CACHED;
+        let types = [F::HOST_VISIBLE, host, F::DEVICE_LOCAL, dev_host];
+        let mut m = Props {
+            memory_type_count: 4,
+            ..Default::default()
+        };
+        for (t, f) in m.memory_types.iter_mut().zip(types) {
+            t.property_flags = f;
+        }
+        let h = |bits, prefer| select_memory_type(&m, bits, MemoryPolicy::HostVisible { prefer });
+        let d = |bits| select_memory_type(&m, bits, MemoryPolicy::DeviceLocal);
+        let all = u32::MAX;
+        assert_eq!((d(all), d(8), d(3), d(1)), (Some(2), Some(3), None, None));
+        assert_eq!(h(all, F::empty()), Some(1));
+        assert_eq!(h(all, F::HOST_CACHED), Some(3));
+        assert_eq!(h(all, F::DEVICE_LOCAL), Some(3));
+        assert_eq!(h(!8, F::DEVICE_LOCAL), Some(1));
+        assert_eq!(h(2, F::HOST_CACHED), Some(1));
+        assert_eq!(h(1, F::HOST_CACHED), None);
     }
 }

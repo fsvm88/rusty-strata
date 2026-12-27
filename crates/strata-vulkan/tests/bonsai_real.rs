@@ -724,12 +724,10 @@ fn an_int8_cache_follows_the_f32_cache() {
     assert!(rel(&restored, &again) < 1e-2);
 }
 
-#[test]
-#[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
-fn the_mtp_head_works_on_an_int8_cache() {
-    use strata_vulkan::KvKind;
+/// 24 MTP rounds on the file with `kind` as the main cache; a working head is right at least one `every`th draft.
+fn check_mtp_drafts(kind: strata_vulkan::KvKind, name: &str, every: usize) {
     let Some(set) = open() else { return };
-    let mut eng = VkBonsai::load_kv(&set, 512, KvKind::Int8).expect("vulkan load");
+    let mut eng = VkBonsai::load_kv(&set, 512, kind).expect("vulkan load");
     eng.arm_mtp(&set, 3).expect("arm");
     let text = "the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown";
     let tok = strata_tok::Tokenizer::from_gguf(&set).expect("tokenizer");
@@ -756,8 +754,14 @@ fn the_mtp_head_works_on_an_int8_cache() {
             logits = eng.forward(t).expect("forward");
         }
     }
-    eprintln!("MTP drafts on int8: {accepted} of {proposed} accepted");
-    assert!(proposed > 0 && accepted * 2 >= proposed);
+    eprintln!("MTP drafts on {name}: {accepted} of {proposed} accepted");
+    assert!(proposed > 0 && accepted * every >= proposed);
+}
+
+#[test]
+#[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
+fn the_mtp_head_works_on_an_int8_cache() {
+    check_mtp_drafts(strata_vulkan::KvKind::Int8, "int8", 2);
 }
 
 #[test]
@@ -833,37 +837,7 @@ fn a_q4_cache_follows_the_f32_cache() {
 #[test]
 #[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
 fn the_mtp_head_works_on_a_q4_cache() {
-    use strata_vulkan::KvKind;
-    let Some(set) = open() else { return };
-    let mut eng = VkBonsai::load_kv(&set, 512, KvKind::Q4).expect("vulkan load");
-    eng.arm_mtp(&set, 3).expect("arm");
-    let text = "the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown";
-    let tok = strata_tok::Tokenizer::from_gguf(&set).expect("tokenizer");
-    let prompt = tok.encode(text, false).expect("encode");
-    let mut logits = eng.prefill(&prompt).expect("prefill");
-    let (mut proposed, mut accepted) = (0usize, 0usize);
-    for _ in 0..24 {
-        let next = argmax(&logits) as u32;
-        let drafts = eng.mtp_propose(next, 3).expect("propose");
-        let mut want = Vec::new();
-        eng.mark().expect("mark");
-        let mut l = eng.forward(next).expect("forward");
-        for _ in 0..drafts.len() {
-            let t = argmax(&l) as u32;
-            want.push(t);
-            l = eng.forward(t).expect("forward");
-        }
-        proposed += drafts.len();
-        let ok = drafts.iter().zip(&want).take_while(|(a, b)| a == b).count();
-        accepted += ok;
-        eng.rollback().expect("rollback");
-        logits = eng.forward(next).expect("forward");
-        for &t in &want[..ok] {
-            logits = eng.forward(t).expect("forward");
-        }
-    }
-    eprintln!("MTP drafts on q4: {accepted} of {proposed} accepted");
-    assert!(proposed > 0 && accepted * 3 >= proposed);
+    check_mtp_drafts(strata_vulkan::KvKind::Q4, "q4", 3);
 }
 
 #[test]
@@ -940,37 +914,7 @@ fn a_k8v4_cache_follows_the_f32_cache() {
 #[test]
 #[ignore = "real Bonsai file with an MTP head + a Vulkan device; hand-run"]
 fn the_mtp_head_works_on_a_k8v4_cache() {
-    use strata_vulkan::KvKind;
-    let Some(set) = open() else { return };
-    let mut eng = VkBonsai::load_kv(&set, 512, KvKind::K8V4).expect("vulkan load");
-    eng.arm_mtp(&set, 3).expect("arm");
-    let text = "the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown";
-    let tok = strata_tok::Tokenizer::from_gguf(&set).expect("tokenizer");
-    let prompt = tok.encode(text, false).expect("encode");
-    let mut logits = eng.prefill(&prompt).expect("prefill");
-    let (mut proposed, mut accepted) = (0usize, 0usize);
-    for _ in 0..24 {
-        let next = argmax(&logits) as u32;
-        let drafts = eng.mtp_propose(next, 3).expect("propose");
-        let mut want = Vec::new();
-        eng.mark().expect("mark");
-        let mut l = eng.forward(next).expect("forward");
-        for _ in 0..drafts.len() {
-            let t = argmax(&l) as u32;
-            want.push(t);
-            l = eng.forward(t).expect("forward");
-        }
-        proposed += drafts.len();
-        let ok = drafts.iter().zip(&want).take_while(|(a, b)| a == b).count();
-        accepted += ok;
-        eng.rollback().expect("rollback");
-        logits = eng.forward(next).expect("forward");
-        for &t in &want[..ok] {
-            logits = eng.forward(t).expect("forward");
-        }
-    }
-    eprintln!("MTP drafts on k8v4: {accepted} of {proposed} accepted");
-    assert!(proposed > 0 && accepted * 3 >= proposed);
+    check_mtp_drafts(strata_vulkan::KvKind::K8V4, "k8v4", 3);
 }
 
 #[test]

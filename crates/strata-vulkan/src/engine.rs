@@ -763,7 +763,7 @@ impl<'a> VkBonsai<'a> {
             hp.linear.n_v_heads,
         );
         let (qdim, kvdim) = (hp.n_head * hp.head_dim, hp.n_head_kv * hp.head_dim);
-        let rpad = (CHUNK * (hp.n_head / hp.n_head_kv.max(1))).div_ceil(128) * 128;
+        let (_, rpad) = plan::coop_rows(CHUNK, hp.n_head / hp.n_head_kv.max(1));
         let wide = e.max(ffn_w).max(cd).max(qdim * 2);
         let b_scratch = crate::device_bytes().0;
         let sc = Scratch {
@@ -2190,7 +2190,7 @@ impl<'a> VkBonsai<'a> {
                     // single step the text would otherwise have taken (drafts must never change the output)
                     if t > SMALL_ROWS && hdim == 256 && nh % nkv == 0 {
                         let g = nh / nkv;
-                        let (r, rpad) = (t * g, (t * g).div_ceil(128) * 128);
+                        let (r, rpad) = plan::coop_rows(t, g);
                         let pk = pc(&[nh as u32, nkv as u32, hdim as u32, t as u32, rpad as u32]);
                         self.d(
                             rec,

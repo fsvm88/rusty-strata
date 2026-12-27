@@ -31,6 +31,13 @@ pub(crate) fn coop_splits(groups: usize, cells: usize, most: usize) -> (usize, u
     (splits, cells.div_ceil(splits).next_multiple_of(32))
 }
 
+/// The query rows of a cooperative attention (`rows` tokens of `groups` query heads per KV head) and those rows rounded up to the
+/// 128-row kernel tile.
+pub(crate) fn coop_rows(rows: usize, groups: usize) -> (usize, usize) {
+    let r = rows * groups;
+    (r, r.div_ceil(128) * 128)
+}
+
 /// A part of a buffer that is read back: (buffer, offset, length).
 pub(crate) type Piece = (usize, u64, u64);
 
@@ -119,11 +126,22 @@ pub(crate) fn check_state(
 
 #[cfg(test)]
 mod tests {
-    use super::{StateShape, check_state, coop_splits, readbacks, rewind_to, snap_rows};
+    use super::{StateShape, check_state, coop_rows, coop_splits, readbacks, rewind_to, snap_rows};
     use crate::engine::SNAP_ROWS;
     use strata_engine::attention::{KvCache, KvFormat};
     use strata_engine::deltanet::LinearState;
     use strata_engine::model::{LayerState, SeqState};
+
+    #[test]
+    fn cooperative_rows_round_to_the_128_row_tile() {
+        assert_eq!(coop_rows(127, 1), (127, 128));
+        assert_eq!(coop_rows(128, 1), (128, 128));
+        assert_eq!(coop_rows(129, 1), (129, 256));
+        assert_eq!(coop_rows(0, 6), (0, 0));
+        assert_eq!(coop_rows(21, 6), (126, 128));
+        assert_eq!(coop_rows(22, 6), (132, 256));
+        assert_eq!(coop_rows(256, 6), (1536, 1536));
+    }
 
     #[test]
     fn a_window_leaves_a_point_after_each_row_but_the_last() {
