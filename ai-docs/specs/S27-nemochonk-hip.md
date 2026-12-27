@@ -71,8 +71,7 @@ Bonsai-only scope, on the same request.
   kinds it has. (A file with only some in `Q8_0` is served with those; the load log gives their number.) The load
   log names the device, "matvec offload", the matrices and the bound of the expert store, or "no expert store" when one was asked for and there is none.
   `/health` has `device` (`cpu`, `hip`, ...; null while unloaded) and `offload` (`"matvec"`; null while unloaded and without one), and
-  `strata:model_info` ends with `mode="matvec"` when there is an offload. `deepseek4`/`deepseek41` on HIP (S24) run a matvec offload
-  inside the device engine and do not report it as one.
+  `strata:model_info` ends with `mode="matvec"` when there is an offload.
 - **S27-R010 Visibility and failures.** The same policy on both backends:
   - A device call that fails (upload, recording, launch, read-back; dense or expert) is computed by the CPU with the same bits and
     counted once, whatever it carried. The first one since the load is logged, the later ones are only counted.
@@ -254,8 +253,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   and 64 MiB for the scratch buffers. Real file, 2026-12-24, one run: 365 matrices, 4,134 MiB, counted as 4,538; the load took 4,476
   (the sum of the file's sizes, as before, was 278 too low). Opening the device takes 199 MiB more, already gone from the
   free memory that is read. After the load that memory is read again: when less than the reserve is left, one warning says so and the
-  model is served. That is tested with another process that takes memory during the load. The `deepseek4`/`deepseek41` leading-layer
-  load uses the same per-tensor allocation accounting and admits only a whole layer that fits (S24-R008).
+  model is served. That is tested with another process that takes memory during the load.
   The free memory is the smaller of `hipMemGetInfo` and the kernel's counters (`mem_info_vram_total` less `_used`). Raw
   `hipMemGetInfo` follows other HIP processes but not Vulkan ones (measured with 2 GiB held by each) and gives 3.5 GiB more than the
   counters with nothing but the desktop beside it; only the counters see everything. Without the amdgpu counters the reserve is

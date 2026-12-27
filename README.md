@@ -42,7 +42,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | Qwen3.8 "Swift", Qwen3-30B-A3B, Ternary Bonsai 27B | Well tested: Swift including running from the SSD; Qwen3-30B on the CPU and the GPU; Bonsai on Vulkan and HIP. |
 | Mistral 5 Nano (NemoChonk) | Well tested with one file (UD-Q4_K_XL): checked against llama.cpp on the CPU engine, and HIP and Vulkan give the same replies as the CPU. Decode about 26 tokens/s after a 7K-token prompt and 19 after 65K. **Long prompts are slow**, 113 down to 79 tokens/s: a 65K-token prompt takes about 14 minutes. Moving that work to the GPU is next. |
 | Qwen3.5 / Qwen3.6 MoE | Checked against llama.cpp on the CPU engine; not run on the GPU with a real file. |
-| DeepSeek V2 to V4.1 | **Implemented, barely tested.** V2-Lite checked on a real file; V3 never run; V3.2 partly, on a 4-layer file; V4-Flash on five tokens; V4.1 up to 1,100 tokens against llama.cpp. On the GPU, V4 and V4.1 are slower than on the CPU. |
+| DeepSeek V2 to V4.1 | **Implemented, barely tested.** V2-Lite checked on a real file; V3 never run; V3.2 partly, on a 4-layer file; V4-Flash on five tokens; V4.1 up to 1,100 tokens against llama.cpp. V4 and V4.1 run on the CPU only. |
 | gpt-oss, Qwen1.5/2 MoE, Mixtral | Barely tested: one real file each (gpt-oss 20B; small 2-bit Qwen and Mixtral files). |
 | Ling 3, Granite 4.0-H, Nemotron-H, LFM2.5, Gemma 4 | Barely tested: one real file each, with a short check on the CPU. Their GPU engines exist only in fast mode, tested on small synthetic models and one short real run each. |
 
@@ -74,13 +74,11 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | Qwen1.5/2 MoE, Mixtral | `qwen2moe`, `mixtral` | yes | HIP, wgpu |
 | Qwen3 / Qwen3.5 dense, Ternary Bonsai | `qwen3`, `qwen35` | yes | HIP, wgpu, Vulkan (Bonsai) |
 | DeepSeek V2/V3, GLM-4.7-Flash, DeepSeek V3.2 | `deepseek2`, `deepseek32` | yes | HIP |
-| DeepSeek V4 / V4.1 Flash | `deepseek4`, `deepseek41` | yes | HIP, slower than the CPU (1) |
+| DeepSeek V4 / V4.1 Flash | `deepseek4`, `deepseek41` | yes | no |
 | gpt-oss | `gpt-oss` | yes | HIP |
 | Gemma 4, Nemotron-H | `gemma4`, `nemotron_h_moe` | yes | HIP, fast mode only |
 | Ling 3, Granite 4.0-H, LFM2.5 | `bailingmoe3`, `granitehybrid`, `lfm2moe` | yes | HIP, fast mode only, whole model on the card |
 | Mistral 5 Nano | `nemochonk` | yes | HIP, Vulkan: the matrices, and as many experts as the free card memory allows (`device.expert_cache_mib` limits them, 0 is none) |
-
-(1) `--device auto` therefore keeps these models on the CPU.
 
 **Server and tools**
 

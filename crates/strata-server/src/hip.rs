@@ -29,7 +29,6 @@ use strata_hip::model4::HipQwen4;
 use strata_hip::model35::HipQwen35;
 use strata_hip::moe::{HipMoe, MoeFamily};
 use strata_hip::nemotron::HipNemotron;
-use strata_hip::offload::HipDeepseek4x;
 use strata_hip::{ExpertStats, Hip};
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
@@ -74,8 +73,6 @@ enum LoadedModel {
     Deepseek2(HipDeepseek2<'static>),
     /// `gpt-oss` (matrices on the device, attention core, routing and activation on the host, ADR 0025).
     GptOss(HipGptOss<'static>),
-    /// `deepseek4` or `deepseek41`: the CPU engine with the leading layers' matrices on the device (matvec offload, ADR 0025).
-    Dsv4x(HipDeepseek4x<'static>),
     /// `lfm2moe`: the whole model on the device, fast mode only (ADR 0035).
     Lfm2(HipLfm2<'static>),
     /// `granitehybrid`: the whole model on the device, fast mode only (ADR 0035).
@@ -88,6 +85,31 @@ enum LoadedModel {
     Gemma4(HipGemma4<'static>),
 }
 
+/// Whether the HIP engine runs this architecture; the error names those it does run.
+pub(crate) fn check_arch(arch: Arch) -> Result<(), String> {
+    if !matches!(
+        arch,
+        Arch::Qwen35Moe
+            | Arch::Qwen35
+            | Arch::Qwen4Exp
+            | Arch::Deepseek2
+            | Arch::Deepseek32
+            | Arch::GptOss
+            | Arch::Lfm2Moe
+            | Arch::Granitehybrid
+            | Arch::Bailingmoe3
+            | Arch::NemotronHMoe
+            | Arch::Gemma4
+    ) && MoeFamily::from_arch(arch).is_none()
+    {
+        return Err(format!(
+            "the HIP engine runs qwen3moe, qwen3, qwen2moe, mixtral, qwen35moe, qwen35, qwen4exp, deepseek2, deepseek32, gpt-oss, lfm2moe, granitehybrid, bailingmoe3, nemotron_h_moe and gemma4, not {}",
+            arch.name()
+        ));
+    }
+    Ok(())
+}
+
 /// Runs one expression on whichever model is loaded (every variant has the method). The match has no wildcard arm, so
 /// a new variant is a compile error here.
 macro_rules! each_model {
@@ -98,7 +120,6 @@ macro_rules! each_model {
             LoadedModel::Qwen4($m) => $body,
             LoadedModel::Deepseek2($m) => $body,
             LoadedModel::GptOss($m) => $body,
-            LoadedModel::Dsv4x($m) => $body,
             LoadedModel::Lfm2($m) => $body,
             LoadedModel::Granite($m) => $body,
             LoadedModel::Bailing($m) => $body,
@@ -154,10 +175,6 @@ impl LoadedModel {
                 m.reset();
                 Ok(())
             }
-            LoadedModel::Dsv4x(m) => {
-                m.reset();
-                Ok(())
-            }
             LoadedModel::Lfm2(m) => {
                 m.reset();
                 Ok(())
@@ -197,7 +214,6 @@ impl LoadedModel {
             Self::Qwen4(m) => Some(m.take_phase_secs()),
             Self::Deepseek2(_)
             | Self::GptOss(_)
-            | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
             | Self::Bailing(_)
@@ -213,7 +229,6 @@ impl LoadedModel {
             Self::Qwen4(m) => m.take_expert_stats(),
             Self::Deepseek2(_)
             | Self::GptOss(_)
-            | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
             | Self::Bailing(_)
@@ -324,11 +339,6 @@ impl LoadedModel {
             Self::Qwen4(m) => defer(at, m.slot_state()?, Slot::encode_qwen4),
             Self::Deepseek2(m) => defer(at, m.slot_state()?, Slot::encode_deepseek2),
             Self::GptOss(m) => defer(at, m.slot_state()?, Slot::encode_gptoss),
-            // the encoding depends on the model (V4 or V4.1), so it runs here
-            Self::Dsv4x(m) => {
-                let bytes = m.encode_slot(id, ids, &m.slot_state()?, logits);
-                Box::new(move || bytes)
-            }
             Self::Lfm2(m) => defer(at, m.slot_state()?, Slot::encode_lfm2),
             Self::Nemotron(m) => defer(at, m.slot_state()?, Slot::encode_nemotron_h),
             Self::Gemma4(m) => defer(at, m.slot_state()?, Slot::encode_gemma4),
@@ -391,10 +401,6 @@ impl LoadedModel {
                     .map_err(|e| Unsupported(e.to_string()))?;
                 m.install_slot_state(st)?;
             }
-            Self::Dsv4x(m) => {
-                let st = m.decode_slot(slot)?;
-                m.install_slot_state(st)?;
-            }
             Self::Lfm2(m) => {
                 let st = slot
                     .into_lfm2(m.cpu())
@@ -436,7 +442,6 @@ impl LoadedModel {
             Self::Qwen4(m) => m.take_route_counts(),
             Self::Deepseek2(_)
             | Self::GptOss(_)
-            | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
             | Self::Bailing(_)
@@ -458,7 +463,6 @@ impl LoadedModel {
             Self::Qwen4(m) => m.expert_swap_pass(counts, max_swaps).map(|r| r.swaps.len()),
             Self::Deepseek2(_)
             | Self::GptOss(_)
-            | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
             | Self::Bailing(_)
@@ -488,7 +492,6 @@ impl LoadedModel {
             (
                 Self::Deepseek2(_)
                 | Self::GptOss(_)
-                | Self::Dsv4x(_)
                 | Self::Lfm2(_)
                 | Self::Granite(_)
                 | Self::Bailing(_)
@@ -510,7 +513,6 @@ impl LoadedModel {
             Self::Qwen4(m) => m.expert_slots(),
             Self::Deepseek2(_)
             | Self::GptOss(_)
-            | Self::Dsv4x(_)
             | Self::Lfm2(_)
             | Self::Granite(_)
             | Self::Bailing(_)
@@ -529,13 +531,6 @@ impl LoadedModel {
             Self::Bailing(_) => "bailingmoe3",
             Self::Nemotron(_) => "nemotron_h_moe",
             Self::Gemma4(_) => "gemma4",
-            Self::Dsv4x(m) => {
-                if m.is_v41() {
-                    "deepseek41"
-                } else {
-                    "deepseek4"
-                }
-            }
             Self::Deepseek2(m) => {
                 if m.cpu().hp.indexer.is_some() {
                     "deepseek32"
@@ -1054,32 +1049,10 @@ impl Loaded {
     /// The checks that need only the file's header: a known architecture the HIP engine runs.
     fn check_supported(set: &GgufSet) -> Result<Arch, HipLoadError> {
         let arch = Arch::from_gguf(set).map_err(|e| HipLoadError::Architecture(e.to_string()))?;
-        let family = MoeFamily::from_arch(arch);
         // Hadamard-folded weights (Ternary Bonsai) read a transformed activation: the dense `qwen35` device engine applies
         // it (S17-R009 device path); `Arch::from_gguf` already refuses a folded file of any other family
         debug_assert!(!strata_engine::hadamard::is_folded(set) || arch == Arch::Qwen35);
-        if !matches!(
-            arch,
-            Arch::Qwen35Moe
-                | Arch::Qwen35
-                | Arch::Qwen4Exp
-                | Arch::Deepseek2
-                | Arch::Deepseek32
-                | Arch::GptOss
-                | Arch::Deepseek4
-                | Arch::Deepseek41
-                | Arch::Lfm2Moe
-                | Arch::Granitehybrid
-                | Arch::Bailingmoe3
-                | Arch::NemotronHMoe
-                | Arch::Gemma4
-        ) && family.is_none()
-        {
-            return Err(HipLoadError::Architecture(format!(
-                "the HIP engine runs qwen3moe, qwen3, qwen2moe, mixtral, qwen35moe, qwen35, qwen4exp, deepseek2, deepseek32, gpt-oss, deepseek4, deepseek41, lfm2moe, granitehybrid, bailingmoe3, nemotron_h_moe and gemma4, not {}",
-                arch.name()
-            )));
-        }
+        check_arch(arch).map_err(HipLoadError::Architecture)?;
         Ok(arch)
     }
 
@@ -1204,9 +1177,6 @@ impl Loaded {
                     HipDeepseek2::load_split(hip, static_set, context, split).map_err(map)?,
                 )
             }
-            Arch::Deepseek4 | Arch::Deepseek41 => LoadedModel::Dsv4x(
-                HipDeepseek4x::load(hip, static_set, context, budget).map_err(map)?,
-            ),
             Arch::Gemma4 => {
                 let mask = strata_hip::gemma4::plan_layers(&set, context, budget).map_err(map)?;
                 LoadedModel::Gemma4(

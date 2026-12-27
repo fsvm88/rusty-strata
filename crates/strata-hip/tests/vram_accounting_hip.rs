@@ -112,65 +112,6 @@ fn a_load_takes_no_more_of_the_card_than_it_says() {
     });
 }
 
-/// `layers` layers of `per_layer` matrices of `copies` times 1984 x 1024, all zero, as `Q8_0`.
-fn layered(layers: usize, per_layer: usize, copies: usize) -> Vec<u8> {
-    let (rows, cols) = (1984, 1024);
-    let mut dims = vec![cols as u64, rows as u64];
-    if copies > 1 {
-        dims.push(copies as u64);
-    }
-    let tensors: Vec<_> = (0..layers * per_layer)
-        .map(|i| strata_gguf::writer::TensorSpec {
-            name: format!("blk.{}.m{}.weight", i / per_layer, i % per_layer),
-            dims: dims.clone(),
-            ty: strata_gguf::GgmlType::Q8_0,
-            data: vec![0; copies * rows * cols / 32 * 34],
-        })
-        .collect();
-    strata_gguf::writer::write_gguf(&[], &tensors, 32)
-}
-
-// covers S27-R018, S24-R008: the load of `deepseek4` and `deepseek41`, which takes the leading layers that fit
-#[test]
-fn a_load_of_leading_layers_takes_no_more_of_the_card_than_it_says() {
-    if Hip::open().is_err() {
-        require::missing("hip", "no HIP device");
-        return;
-    }
-    if own_hip().is_none() {
-        eprintln!("SKIP: no counter of this process's memory");
-        return;
-    }
-    // one matrix takes 4 MiB for a little over 2, a stack of three 8 for a little over 6
-    for (layers, per_layer, copies) in [(25, 4, 1), (20, 2, 3)] {
-        with_bytes(&layered(layers, per_layer, copies), |set| {
-            let load = |budget| {
-                let hip = Hip::open().unwrap();
-                HipOffload::load(hip, set, budget, layers, &|_| None)
-            };
-            let before = {
-                let _hip = Hip::open().unwrap();
-                own_hip().unwrap()
-            };
-            let all = load(u64::MAX).unwrap();
-            let (took, says) = (own_hip().unwrap() - before, all.bytes());
-            assert_eq!(all.layers(), layers);
-            drop(all);
-            eprintln!("{} MiB taken, {} said", took / MIB, says / MIB);
-            assert!(took <= says, "{took} bytes taken, {says} said");
-            assert!(says <= took + 2 * DRIFT, "{took} bytes taken, {says} said");
-            // what it says is also what it asks for: a byte less is a layer less, down to the first one
-            assert_eq!(load(says).unwrap().layers(), layers);
-            let fewer = load(says - 1).unwrap();
-            assert_eq!(fewer.layers(), layers - 1);
-            let one = says - (says - fewer.bytes()) * (layers as u64 - 1);
-            drop(fewer);
-            assert_eq!(load(one).unwrap().layers(), 1);
-            assert!(load(one - 1).is_err());
-        });
-    }
-}
-
 /// The steps of a load of the file at `STRATA_REAL_NEMOCHONK`: run by hand.
 // covers S27-R018
 #[test]

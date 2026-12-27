@@ -133,9 +133,6 @@ pub enum Refusal {
     /// The matvec offload did not load (S27-R011): the backend's own message, which names it.
     #[error("{0}")]
     Offload(String),
-    /// `auto` leaves this backend out on purpose for this file (S19-R117); the message says why.
-    #[error("{0}")]
-    Policy(String),
 }
 
 /// A backend `--device auto` tried and skipped, with its reason (S19-R117).
@@ -361,7 +358,7 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
             // the `lifecycle.before_load` program runs once per start: when the HIP step ran it and then failed, the wgpu step does not
             // run it again
             let hook_ran = std::cell::Cell::new(false);
-            match auto_hip(req, probe, &hook_ran) {
+            match hip_attempt(req, probe, &hook_ran) {
                 Ok((engine, summary)) => {
                     return Ok(Choice::Device {
                         engine,
@@ -422,22 +419,6 @@ fn on_the_cpu(skipped: Vec<Skipped>) -> Choice {
         reason: skipped.last().map(|s| s.reason.clone()),
         skipped,
     }
-}
-
-/// The HIP step of `auto` (S19-R117): the HIP engine, except for the two architectures whose HIP path is slower than the
-/// CPU engine (S24-R010), which `auto` leaves to the CPU engine.
-fn auto_hip(
-    req: &DeviceRequest<'_>,
-    probe: Probe,
-    hook_ran: &std::cell::Cell<bool>,
-) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    if let Ok(arch @ (Arch::Deepseek4 | Arch::Deepseek41)) = architecture(req.path) {
-        return Err(Refusal::Policy(format!(
-            "{} on the HIP engine is slower than the CPU engine (matvec offload, S24-R010); `--device hip` still runs it",
-            arch.name()
-        )));
-    }
-    hip_attempt(req, probe, hook_ran)
 }
 
 /// 0 is a `nemochonk` expert store switched off (S27-R018). The engines here have none: with it they would run with a cache of
@@ -776,6 +757,11 @@ fn hip_attempt(
     // `Absent` stands for a machine with no device, as it does for the wgpu engine (S19-R117)
     if probe == Probe::Absent {
         return Err(Refusal::NoHipDevice);
+    }
+    // a family with no HIP engine is refused from the header, before the configured program runs; a header that cannot be
+    // read is reported by the load below
+    if let Ok(arch) = architecture(req.path) {
+        crate::hip::check_arch(arch).map_err(Refusal::Architecture)?;
     }
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() && !req.lazy {

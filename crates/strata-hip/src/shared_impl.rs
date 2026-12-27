@@ -1,7 +1,7 @@
 //! Method blocks shared by the device model types.
 //!
-//! The model types (`HipMoe`, `HipQwen35`, `HipQwen4`, `HipDeepseek2`, `HipGptOss`,
-//! `HipDeepseek4x`) are distinct structs whose fields share names, so one generic helper cannot reach
+//! The model types (`HipMoe`, `HipQwen35`, `HipQwen4`, `HipDeepseek2`, `HipGptOss`)
+//! are distinct structs whose fields share names, so one generic helper cannot reach
 //! them. Each block is a `macro_rules!` expanded inside the `impl` of every type that carries it: the
 //! expansion is the same inherent method, with the same name, visibility, signature and doc comment.
 //! A doc comment that differs between the copies is passed at the call site instead of being picked from one.
@@ -152,49 +152,6 @@ macro_rules! expert_slots_fn {
     };
 }
 pub(crate) use expert_slots_fn;
-
-// Host slot state install and usage (HipDeepseek2, HipGptOss, HipDeepseek4x).
-macro_rules! install_slot_state_fn {
-    () => {
-        /// Installs a state from [`Self::slot_state`] or a decoded slot.
-        ///
-        /// # Errors
-        /// [`HipError::Invalid`] for a state longer than the context.
-        pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-            let pos = state.pos as usize;
-            if pos > self.context {
-                return Err(HipError::Invalid(format!(
-                    "a state of {pos} positions does not fit the context {}",
-                    self.context
-                )));
-            }
-            if state.layers.len() != self.state.layers.len() {
-                return Err(HipError::Invalid(format!(
-                    "the slot has {} layers, the model {}",
-                    state.layers.len(),
-                    self.state.layers.len()
-                )));
-            }
-            self.state = state;
-            self.pos = pos;
-            Ok(())
-        }
-    };
-}
-pub(crate) use install_slot_state_fn;
-
-macro_rules! kv_usage_fn {
-    ($(#[$meta:meta])*) => {
-        $(#[$meta])*
-        pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
-            strata_engine::attention::KvUsage {
-                device: None,
-                host: Some(self.state.bytes() as u64),
-            }
-        }
-    };
-}
-pub(crate) use kv_usage_fn;
 
 // Forward and prefill (HipMoe, HipQwen35).
 macro_rules! forward_fn {

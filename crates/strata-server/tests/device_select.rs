@@ -700,19 +700,26 @@ fn gpu_and_hip_name_one_backend_and_never_fall_through() {
 
 // covers S19-R117
 #[test]
-fn auto_leaves_the_deepseek4_family_to_the_cpu_engine() {
-    // the HIP matvec offload is slower than the CPU engine on the real V4-Flash file (S24-R010)
+fn the_hip_step_refuses_the_deepseek4_family_before_the_configured_program_runs() {
     let d = tempfile::tempdir().unwrap();
-    let hook: Vec<String> = Vec::new();
+    let mark = d.path().join("hook-ran");
+    let hook = vec!["touch".to_owned(), mark.display().to_string()];
     for name in ["deepseek4", "deepseek41"] {
         let p = header_only(d.path(), name);
+        let named = |r: &Refusal| {
+            if hip_backend_built() {
+                matches!(r, Refusal::Architecture(m) if m.contains(&format!("not {name}")))
+            } else {
+                matches!(r, Refusal::NotBuiltHip)
+            }
+        };
+        let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real);
+        assert!(hip.as_ref().is_err_and(&named), "{name}: {:?}", hip.err());
+        // `auto` ends on the CPU engine, with the same reason first in its list
         let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
         assert_eq!(skipped[0].backend, "hip");
-        assert!(
-            matches!(&skipped[0].reason, Refusal::Policy(m) if m.contains("S24-R010") && m.contains(name)),
-            "{name}: {:?}",
-            skipped[0]
-        );
+        assert!(named(&skipped[0].reason), "{name}: {:?}", skipped[0]);
+        assert!(!mark.exists(), "{name}: before_load ran for a refused file");
     }
 }
 

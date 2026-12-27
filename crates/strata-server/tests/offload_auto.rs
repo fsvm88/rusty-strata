@@ -910,7 +910,7 @@ fn a_model_with_every_backend_ruled_out_is_served_by_the_cpu() {
     let file = fixture("ruledout");
     let skipped = ["hip", "vulkan"].map(|backend| Skipped {
         backend,
-        reason: Refusal::Policy(reason(backend)),
+        reason: Refusal::Failed(reason(backend)),
     });
     let e = CpuEngine::open_lazy(&file.0, "m", 256)
         .unwrap()

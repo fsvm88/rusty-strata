@@ -1,6 +1,6 @@
 # S24 HIP device paths for gpt-oss and the DeepSeek architectures (ADR 0025)
 
-Status: **built for all five architectures, with chunked prefill for deepseek2/32 and gpt-oss** (deepseek2, deepseek32, gpt-oss with matrices on the device and the stateful core on the host; deepseek4 and deepseek41 through a matvec offload that does not speed them up). Open items are listed at the end. Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
+Status: **built for deepseek2, deepseek32 and gpt-oss, with chunked prefill** (matrices on the device and the stateful core on the host); the matvec offload of deepseek4 and deepseek41 did not speed them up and was removed on 2026-12-27. Open items are listed at the end. Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
 
 HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architectures by name. **Plan accounting:** every `plan_fit`/`plan_split` counts the device caches and prompt-chunk scratch before a load: the three whole-model plans (`granitehybrid`, `lfm2moe`, `bailingmoe3`) add the batched 16-row score block and the recurrent state and expose `plan_fit_bytes` (tests load a 1M-context model and compare it with `live_device_bytes`); `deepseek2` and `gptoss` take the context and count the latent/KV cache and chunk scratch (a 1M context that used to pass on weights alone is refused); `nemotron_h` counts its Mamba2 state, and `qwen35moe`/`moe` their chunk score blocks. Evidence bar: HIP logits equal the CPU engine
 bit for bit on every synthetic variant fixture and on real-file tokens (ADR 0025). The CPU engine is the oracle (it is checked against
@@ -49,27 +49,13 @@ llama.cpp in S17e-S17i).
   `rocprofv3` before the change: 12.5 ms of kernels in a 36 ms step, the rest launch and copy latency. The activation (`swiglu_oai`) stays on
   the host on purpose: the device `expf` was checked against the host's on 60 million inputs and one differed, so a device activation would not be
   bit-identical.
-- **S24-R008 deepseek4 / deepseek41 on the device (matvec offload, synthetic):** `strata_engine::offload` (a registry of `MatvecOffload`s that
-  `Matrix::matvec` / `matvec_seq` consult first; `matmul`, so the batched prefill, stays on the CPU) and `strata_hip::offload::HipOffload` (the
-  exact-kernel matrices of the leading layers that fit the budget, recognised by the address of their weight bytes in the mapped file; a
-  fused stack or the grouped `wo_a` by copy; a view that is not exactly one copy, and tensors of a kind with no exact kernel, stay on the CPU).
-  Its leading-layer load counts each tensor as the HIP driver allocates it (S27-R018's helper) and admits only a whole layer that fits.
-  `HipDeepseek4x` runs the unchanged CPU engine with the offload registered. Bit-identical to the CPU engine on the synthetic V4 and V4.1
-  fixtures over 150 tokens (100 by batched prefill, 50 single tokens through the device), with thousands of products computed on the device
-  (`deepseek4x_hip.rs`).
-- **S24-R009 real files:** V4-Flash 0731 UD-Q4_K_XL (155 GB): the first 3 of 43 layers (50 matrices, 10.3 GiB, 11000 MiB budget) on the device,
-  and the V4.1 UD-IQ1_S pack (233 GB): the exact-kernel matrices of the first 26 of 40 layers (317 matrices, 10.7 GiB; its IQ1_S routed experts
-  have no kernel and stay on the CPU) on the device: five tokens each, every logit bit-identical to the CPU engine's, 570 and 2626 products
-  computed on the device (`deepseek4x_real_hip.rs`, hand-run, one file at a time).
-- **S24-R010 deepseek4 / deepseek41 in the server:** `HipEngine` serves both through `HipDeepseek4x` (greedy text equal to the CPU engine's, session
-  reuse by snapshot, slot files) on the synthetic files: `crates/strata-server/tests/hip_deepseek4x.rs`. Only `--device hip` selects it;
-  `--device auto` tries the HIP engine first since ADR 0026 stage 4 (S19-R117) except for these two architectures, which keep the CPU engine under `auto`.
-- **Measured, and not a gain (`strata bench`, real V4-Flash UD-Q4_K_XL, 32-token prompt, 8 generated, 1 rep, warm page cache, alternating,
-  repeated twice with identical numbers):** CPU engine 3.44 tok/s decode and 5.97 prefill; with the offload (3 of 43 layers on the device)
-  2.89 decode and 5.64 prefill, i.e. **about 16% slower for decode**. The file is disk and memory-bandwidth bound (155 GB in 62 GB of RAM);
-  the offload moves 3 layers' weights into video memory but adds a host round trip per product (about 114 per token). The V4.1 pack was
-  not benchmarked. The offload exists so that the architectures are on the device as asked and checked bit for bit; it is not a speed
-  feature, and a model small enough to sit mostly in video memory (none is on this machine) would be the case to measure.
+- **deepseek4 / deepseek41 (S24-R008 to R010), removed on 2026-12-27** (the user's cleanup; last in `25b1a013`). `HipDeepseek4x` ran the unchanged CPU
+  engine with the matrices of the leading layers on the device: bit-identical on the synthetic files and on five tokens of V4-Flash 0731 UD-Q4_K_XL
+  (3 of 43 layers) and V4.1 UD-IQ1_S (26 of 40), and slower. Measured with `strata bench` on V4-Flash (32-token prompt, 8 generated, 1 rep, warm page
+  cache, alternating, repeated twice with identical numbers): CPU engine 3.44 tok/s decode and 5.97 prefill, with the offload 2.89 and 5.64. The file is
+  disk and memory-bandwidth bound (155 GB in 62 GB of RAM), and the offload adds a host round trip per product (about 114 a token). V4.1 was not
+  benchmarked. The HIP engine now refuses both by name from the file header, before `lifecycle.before_load` runs (S19-R117). What was general in it, the
+  `MatvecOffload` registry and `HipOffload`, serves `nemochonk` (S27).
 - **S24-R011 gpt-oss chunked prefill:** `HipGptOss::prefill` runs the tokens in chunks of up to 16: every dense product of a chunk is one launch
   (`matvec_rows`, the routed experts through per-row expert ids), the attention core, routing and activation stay per token on the host; nine
   transfers a layer for any chunk size. The state it leaves, and the logits of the tokens after it, are bit-identical to feeding the tokens one at a
@@ -94,7 +80,7 @@ The remaining gpt-oss fusion and the large-pack device runs are recorded as not 
 1. `deepseek2` and `deepseek32`: built (R002-R004). Open: token-batched prefill on the device, a real V3.2 file (only synthetic and the 16 GB
    4-layer Q8_0 file exist locally; the 4-layer file has not been run on the device), moving the head to the device.
 3. `gpt-oss`: built (R005-R007). Open: fewer host round trips per layer, token-batched prefill.
-4. `deepseek4` / `deepseek41`: built as a matvec offload (R008-R010) rather than a hand-split engine: the CPU code is unchanged, so there is no host/device seam to keep in step.
+4. `deepseek4` / `deepseek41`: built as a matvec offload (R008-R010), slower than the CPU engine, removed.
 - **S24-R012 gpt-oss fast-mode device routing** (ADR 0031): in fast mode the decode path of `HipGptOss` adds the router bias, routes (`router_rows`) and applies `swiglu_oai` with the expert biases on the device (`k_swiglu_oai_ids`), leaving one readback per layer (the attention inputs). Tolerance, not bit-identity (`the_fast_mode_routes_and_activates_on_the_device_within_tolerance_of_the_cpu_engine`: worst 4e-6 of scale on the synthetic model); `STRATA_HIP_EXACT=1` keeps the R005 path. **Evidence (one run each, gpt-oss-20b MXFP4, 12288 MiB cap):** decode 62.6 to 76.8 tok/s at 64 context, 38 to 44 at 544. **Not done:** device attention, device prefill routing.
 - **S24-R013 gpt-oss device attention** (ADR 0032): in fast mode with R012 on, an f32 unwindowed device KV cache and a head size dividing 256, the device layers run biases, rope, KV append and the sink-softmax attention (`k_attention_sink`, sliding window as a range start) on the device for decode and chunked prefill; slot state, `truncate_to`, `reset` and `kv_usage` go through `dense_seq`. Tolerance, not bit-identity (synthetic worst 3e-6; `the_device_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engine`). **Evidence (one run each, gpt-oss-20b MXFP4, 12288 MiB cap):** decode 124/119/96 tok/s at 64/512/2048 prompt tokens, prefill 215-231 tok/s. **Not done:** packed KV formats and the KV window (host core), device prefill routing, the VRAM planner does not count the cache.
 - **S24-R014 deepseek2 fast-mode device routing, experts and MLA attention** (ADR 0033): in fast mode `HipDeepseek2` routes on the device (`k_route_ds2`: softmax or sigmoid gating, selection bias, expert groups, normalisation, scale), runs the selected experts as expert-indexed launches with `combine_pairs`, and, for the split `attn_k_b`/`attn_v_b` layout without an indexer, runs the MLA attention on the device (latent cache per layer, `k_mla_q`, per-head absorption and expansion through the indexed launch, a split-cells attention kernel with a merge); slot state, `truncate_to`, `kv_usage` through the device cache. Tolerance, not bit-identity (`the_fast_mode_routes_and_runs_the_experts_on_the_device_within_tolerance_of_the_cpu_engine`: 1e-6 to 3e-3 of scale over seven synthetic variants, including the new `wide_mla` ones; `the_device_mla_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engine`). **Evidence (one run each, GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap):** decode 62/60/50 tok/s at 64/512/2048 prompt tokens, prefill 112-133 tok/s. **Not done:** V3.2 indexer, packed KV formats and window (legacy `attn_kv_b` since R022).
