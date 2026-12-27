@@ -137,7 +137,7 @@ The five open items of the third pass, in order, each gated before the next:
 
 Net of this pass: the workspace line coverage is 90.52% (70,276/77,637) including the 4,748 testkit lines at 93.34%, or 90.33% without it — level with the 90.32% before the pass while the new code landed covered. `scripts/ci.sh` exit 0 (241 s). Commits: `9790d50`, `b95326d`, `8407188`, `a5fbfb3`, `2be5f98`, `9352357` (plus the first round's `ad541f9`..`d3cabbc`).
 
-## 11. Fourth survey, 2026-12-27 (user: "we need to shrink a lot"; survey only, nothing changed)
+## 11. Fourth survey, 2026-12-27 (user: "we need to shrink a lot")
 
 Method: fresh `codebase-memory-mcp` index; clone scan over 229,076 normalised lines (Rust, HIP/`.cu`, WGSL, GLSL, C, Python, shell, JS; `ggml/` and generated tables left out); name-count scans for unreferenced code and for what each removal would orphan. The crates, `xtask`, `fuzz`, `tools` and `scripts` hold about 339k lines, tests and fixtures in those directories included.
 
@@ -156,3 +156,34 @@ Removal candidates (all are the user's decision; none taken):
 Deduplication candidates (savings are *estimates*, already discounted): HIP wrapper boilerplate in `strata-hip/src/lib.rs` (270 functions in 7.3k non-test lines; the ADR 0041 checks must stay) 600-1,000; a generic driver for the five small HIP engines (4.6k lines, a design change) 800-1,200; the per-architecture HIP tests 350-450; Vulkan KV and fault tests about 400; `tools/oracle/oracle_trace*.c` about 400; server tests about 400; `nemotron_h`/`lfm2`/`granitehybrid` on the CPU about 300.
 
 Checked and rejected: identical pairs inside `iq_kernels.cu` in the graph (one function indexed twice); testdata with no literal reference (names not checked against the loaders); the `*_host` runners (the kernel test harness); removing every bit-identical switch (many "0" arms are the reference side of a test).
+
+### What was done with it (2026-12-27; user: "Keep wgpu for now, leave it there. Lets do the rest of cleaning and dead code")
+
+Measured with `git show --shortstat` (docs included). In all 116 files, +2,853 / -9,469: **6,616 lines fewer**. `strata-gpu` was not touched, its own dead code included.
+
+| Commit | Step | Lines |
+|---|---|---|
+| `7ef912b4` | functions without a caller, two unused dependencies | +32 / -53 (this section included) |
+| `d00e30b0` | `STRATA_GDN_CHUNK`, `STRATA_HOST_EXPERT_PREFETCH` (measured, lost) | +15 / -431 |
+| `25b1a013` | DSpark (ADR 0027) | +50 / -1,991 |
+| `7d4a8e60` | HIP path of `deepseek4`/`deepseek41`; both stay on the CPU engine | +111 / -864 |
+| `d7aa25f5` | tests of the five whole-model HIP engines | +313 / -861 |
+| `3535e8d4` | Vulkan kernel tests | +184 / -487 |
+| `b93de658` | HIP and Vulkan offload tests | +619 / -1,136 |
+| `b3a81193` | CPU engine: a token is a chunk of one; one routing, expert sum and loader part for eight families | +1,038 / -2,622 |
+| `9036d567` | HIP hybrid engines: planning, guards, slots, token passes; two planners only tests called | +503 / -1,036 |
+
+Evidence for `b3a81193`: logits and state hashes of 142 configurations equal before and after. Not measured: speed on real files of the families it touches (no such file on this machine).
+
+Left, on purpose:
+- GPU kernel sources (`kernels.hip`, `iq_kernels.cu`, `native_mmvq.cu`; about 1,080 redundant lines): merging can change the generated code, so bits and speed would have to be measured again for each kernel.
+- `tools/oracle/oracle_trace*.c` (about 400): no llama.cpp build here to check a rewrite against.
+- One driver for the five small HIP engines, and the wrapper boilerplate in `strata-hip/src/lib.rs`: design changes, the user's decision.
+- The activation-analysis tools (1.7k) and DeepSeek V4/V4.1 on the CPU: features, the user's decision.
+- The rest of the scan is small pairs (most under 50 lines).
+
+**Gate on `9036d567`**: every step of `scripts/ci.sh`, in two parallel lanes (425 s with a fresh lint build). All passed except one test of the device step, which then passed 3 full runs in a row
+(`strata-cli` `mcp_server a_running_tool_call_does_not_block_ping`, timing under load, known; 10 of 10 alone). 2,405 default and 948 device tests. The first of those 3 runs failed another one,
+`the_reserve_reaches_the_hip_expert_store` (370 MiB less free than the reserve, 128 allowed); the next two runs passed whole, and alone it passed 25 of 25 on the code before the clean-up and 25 of 25 after,
+in turns. Its cause is not proven: the idle desktop alone moved the card's memory by 206 MiB within 20 s. `memory_taken_after_the_load_shrinks_the_store` (`strata-vulkan`) failed once the same way during the work,
+and once in 25 runs on the old code. **Not run**: real model files (`scripts/real-files.sh`).

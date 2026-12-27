@@ -1,5 +1,10 @@
 # Session state (resume log)
 
+## Clean-up, 2026-12-27 (user: "Keep wgpu for now, leave it there. Lets do the rest of cleaning and dead code"): DONE, not pushed
+- `7ef912b4`..`9036d567` on `nemochonk`, 9 commits, 6,616 lines fewer. Table, gate results and what was left out: `ai-docs/research/refactor-survey.md`, section 11.
+- Not run: real files (`scripts/real-files.sh nemochonk hip vulkan`, Bonsai, Qwen4-35B) on this code; not deployed to `strata.service`.
+- The user's to decide: one driver for the five small HIP engines, the `strata-hip/src/lib.rs` wrappers, the activation-analysis tools, DeepSeek V4/V4.1 on the CPU, trimming this file (206 KB).
+
 ## CLOSED, 2026-12-26: p5a and p5b done; work on `nemochonk` stopped at the user's word
 - **User, 2026-12-26: "After this is done, update all docs and stop progress."** Done. Reopened by the user the same day, see the queue. Not pushed, not deployed to `strata.service`.
 - p5b: the expert store is on by default, sized to the free memory less the reserve and 512 MiB, 0 turns it off; its memory goes back inside
