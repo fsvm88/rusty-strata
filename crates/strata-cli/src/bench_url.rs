@@ -156,6 +156,13 @@ impl UrlReport {
         )
     }
 
+    /// The median prompt length the server counted, over the attributed repetitions: the others have no record and hold a 0.
+    fn median_counted(&self) -> Option<usize> {
+        let mut counted: Vec<usize> = self.attributed().map(|r| r.prompt_tokens).collect();
+        counted.sort_unstable();
+        counted.get(counted.len() / 2).copied()
+    }
+
     /// The number of repetitions whose record was attributed to them.
     #[must_use]
     pub fn attributed_count(&self) -> usize {
@@ -166,9 +173,7 @@ impl UrlReport {
     #[must_use]
     pub fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
-        let mut counted: Vec<usize> = self.reps.iter().map(|r| r.prompt_tokens).collect();
-        counted.sort_unstable();
-        if let Some(&mid) = counted.get(counted.len() / 2) {
+        if let Some(mid) = self.median_counted() {
             notes.push(format!(
                 "prompt length is approximate over HTTP: built to about {} tokens, the server counted a median of {mid}",
                 self.plan.prompt_tokens
@@ -672,6 +677,33 @@ mod tests {
                 && !deltas_cover(101, 100)
                 && deltas_cover(0, 0)
         );
+    }
+
+    // covers S14-R026
+    #[test]
+    fn the_counted_prompt_length_leaves_out_repetitions_without_a_record() {
+        let report = |reps| UrlReport {
+            url: "http://x".into(),
+            model: "m".into(),
+            plan: Plan {
+                prompt_tokens: 100,
+                gen_tokens: 8,
+                reps: 3,
+            },
+            reps,
+        };
+        let ours = |n| rep(Attribution::Ours, n, 0, 8, 0.1, 0.1);
+        let lost = || rep(Attribution::Contended, 0, 0, 0, 0.0, 0.0);
+        let r = report(vec![lost(), ours(98), lost()]);
+        assert_eq!(r.median_counted(), Some(98));
+        assert!(r.notes()[0].ends_with("a median of 98"), "{:?}", r.notes());
+        assert_eq!(
+            report(vec![ours(98), ours(90), ours(99)]).median_counted(),
+            Some(98)
+        );
+        let none = report(vec![lost()]);
+        assert_eq!(none.median_counted(), None);
+        assert!(!none.notes().iter().any(|n| n.contains("median")));
     }
 
     #[test]

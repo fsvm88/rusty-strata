@@ -400,3 +400,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | Item | What changed |
 |---|---|
 | A12 | `bench --url` refuses `--cpu-set` and `--vram-budget-mib` too. The list names every field of `BenchArgs`, so a new option does not compile until it is sorted |
+| A15 | The URL bench takes the median prompt length over the repetitions that have a record; without any, no note |
