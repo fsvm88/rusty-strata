@@ -414,3 +414,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S07 | One `origin_listed` for `cors_origins` and `trusted_origins`: an entry with a trailing `/` or blanks counts everywhere (it passed one of three checks) |
 | A1 | An own call beside an MCP call ends the MCP loop: the MCP call is closed as skipped, no second generation (S12g-R017). `round_step` holds the rule; own calls count in `totals.tool_calls` |
 | A2 | `run_request` keeps `last` at the end of the history on every way out: a request cancelled inside its prompt, or failed, leaves no logits instead of those of the request before |
+| S05 | `slots::check_save`, `check_restored` and `vocab_rows` for all four engines: no save after a failed or cancelled request, no restore of a short logits row (only the CPU engine checked) |

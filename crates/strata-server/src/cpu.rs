@@ -40,6 +40,7 @@ use strata_tok::{SpecialTokens, TokError, Tokenizer};
 use crate::device::{Refusal, Skipped};
 use crate::offload_device::{AutoOffload, Offload};
 use crate::prompt_cache::Schedule;
+use crate::slots::vocab_rows;
 use crate::vram_governor::{StoreAction, StoreGuard};
 
 use crate::engine::{
@@ -751,13 +752,7 @@ impl CpuEngine {
             .map_err(|e| LoadError::Other(format!("{}: {e}", path.display())))?;
         let set = GgufSet::open(&self.file)?;
         // the bound is the model's vocabulary (the embedding rows), which a test tokenizer may under-report
-        let n_vocab = match set
-            .tensor_info("token_embd.weight")
-            .and_then(|t| t.dims.get(1).copied())
-        {
-            Some(v) => v as usize,
-            None => Tokenizer::from_gguf(&set).map_or(0, |t| t.vocab_size()),
-        };
+        let n_vocab = vocab_rows(&set, self.tok.vocab_size());
         vocab
             .check(n_vocab)
             .map_err(|e| LoadError::Other(format!("{}: {e}", path.display())))?;
@@ -1017,19 +1012,8 @@ impl Engine for CpuEngine {
             Slot::decode(&bytes, &w.model_id).map_err(|e| SlotFail::Refused(e.to_string()))?;
         // a session file with a short logits row would be parked as a full prompt-end snapshot: a later hit would
         // sample from a truncated distribution (or fail with EmptyVocab) instead of restoring
-        // the model's vocabulary is the embedding's row count (a test tokenizer may report a smaller one)
-        let vocab = w
-            .set
-            .tensor_info("token_embd.weight")
-            .and_then(|t| t.dims.get(1).copied())
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or_else(|| self.tok.vocab_size());
-        if slot.logits.len() != vocab {
-            return Err(SlotFail::Refused(format!(
-                "the saved session has {} logits, the model has {vocab}",
-                slot.logits.len()
-            )));
-        }
+        let vocab = vocab_rows(&w.set, self.tok.vocab_size());
+        crate::slots::check_restored(slot.logits.len(), vocab)?;
         let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
         let state = match &w.model {
             AnyModel::Seq(m) => m.slot_decode(slot).map(AnyState::Seq),

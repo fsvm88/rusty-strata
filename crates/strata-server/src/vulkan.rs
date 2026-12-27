@@ -20,6 +20,7 @@ use crate::device_seq::{
     DeviceSeq, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
+use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
 
 /// How the Vulkan engine is built.
@@ -231,10 +232,9 @@ impl Engine for VulkanBackedEngine {
                 "there is no session to save: the model is not loaded".into(),
             ));
         };
-        if l.history.is_empty() {
-            return Err(SlotFail::Refused("there is no session to save yet".into()));
-        }
         let logits = lock(&self.session).clone().unwrap_or_default();
+        let vocab = vocab_rows(self.set, self.tok.vocab_size());
+        crate::slots::check_save(l.history.len(), l.failed, logits.len(), vocab)?;
         let bytes = l
             .eng
             .slot_bytes(&l.history, &logits)
@@ -259,6 +259,12 @@ impl Engine for VulkanBackedEngine {
             .eng
             .load_slot(&bytes)
             .map_err(|e| SlotFail::Refused(e.to_string()))?;
+        let vocab = vocab_rows(self.set, self.tok.vocab_size());
+        if let Err(e) = crate::slots::check_restored(logits.len(), vocab) {
+            // the file's state is in already: the next request starts over
+            l.failed = true;
+            return Err(e);
+        }
         l.history.clone_from(&ids);
         l.failed = false;
         *lock(&self.session) = Some(logits);

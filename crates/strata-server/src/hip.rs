@@ -38,6 +38,7 @@ use crate::device_seq::{
     snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
+use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
 
 /// Errors opening the HIP engine.
@@ -1892,11 +1893,7 @@ impl HipEngine {
                 .map_err(|e| EngineError::Failed(format!("{}: {e}", path.display())))?;
             let v = strata_tok::DraftVocab::from_bytes(&bytes)
                 .map_err(|e| EngineError::Failed(format!("{}: {e}", path.display())))?;
-            let n_vocab = loaded
-                .view
-                .tensor_info("token_embd.weight")
-                .and_then(|t| t.dims.get(1).copied())
-                .unwrap_or(self.tok.vocab_size() as u64) as usize;
+            let n_vocab = vocab_rows(loaded.view, self.tok.vocab_size());
             v.check(n_vocab)
                 .map_err(|e| EngineError::Failed(format!("{}: {e}", path.display())))?;
             *g = Some(v.ids().to_vec());
@@ -2751,9 +2748,8 @@ impl Engine for HipEngine {
             ));
         };
         let seq = loaded.seq.lock().unwrap_or_else(PoisonError::into_inner);
-        if seq.history.is_empty() || seq.failed {
-            return Err(SlotFail::Refused("there is no session to save yet".into()));
-        }
+        let vocab = vocab_rows(loaded.view, self.tok.vocab_size());
+        crate::slots::check_save(seq.history.len(), seq.failed, seq.last.len(), vocab)?;
         let bytes = seq
             .model
             .slot_bytes(&seq.model_id, &seq.history, &seq.last)
@@ -2779,6 +2775,12 @@ impl Engine for HipEngine {
         let id = seq.model_id.clone();
         match seq.model.load_slot(&id, &bytes) {
             Ok((ids, logits)) => {
+                let vocab = vocab_rows(loaded.view, self.tok.vocab_size());
+                if let Err(e) = crate::slots::check_restored(logits.len(), vocab) {
+                    // the file's state is in already: the next request starts over
+                    seq.failed = true;
+                    return Err(e);
+                }
                 let tokens = ids.len();
                 seq.history = ids;
                 seq.last = logits;

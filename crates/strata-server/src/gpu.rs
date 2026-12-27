@@ -23,6 +23,7 @@ use crate::device_seq::{
     DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
+use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
 
 /// How the device engine is built (S19-R071).
@@ -350,10 +351,7 @@ impl GpuBackedEngine {
                 let v = strata_tok::DraftVocab::from_bytes(&bytes)
                     .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
                 // the model's vocabulary (the embedding rows), not the tokenizer's, bounds the ids
-                let n_vocab = set
-                    .tensor_info("token_embd.weight")
-                    .and_then(|t| t.dims.get(1).copied())
-                    .unwrap_or(tok.vocab_size() as u64) as usize;
+                let n_vocab = vocab_rows(set, tok.vocab_size());
                 v.check(n_vocab)
                     .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
                 Some(v.ids().to_vec())
@@ -826,29 +824,15 @@ impl Engine for GpuBackedEngine {
             ));
         };
         let logits = self.session_logits().unwrap_or_default();
-        let (tokens, bytes) = match h {
-            Live::Dense(d) => {
-                if d.history().is_empty() {
-                    return Err(SlotFail::Refused("there is no session to save yet".into()));
-                }
-                (
-                    d.history().len(),
-                    d.slot_bytes(self.gpu.get(), &logits).map_err(slot_fail)?,
-                )
-            }
-            Live::Qwen4(d) => {
-                if d.history().is_empty() {
-                    return Err(SlotFail::Refused("there is no session to save yet".into()));
-                }
-                (d.history().len(), d.slot_bytes(&logits).map_err(slot_fail)?)
-            }
-            Live::Qwen35(d) => {
-                if d.history().is_empty() {
-                    return Err(SlotFail::Refused("there is no session to save yet".into()));
-                }
-                (d.history().len(), d.slot_bytes(&logits).map_err(slot_fail)?)
-            }
-        };
+        let tokens = h.history().len();
+        let vocab = vocab_rows(self.set, self.tok.vocab_size());
+        crate::slots::check_save(tokens, false, logits.len(), vocab)?;
+        let bytes = match h {
+            Live::Dense(d) => d.slot_bytes(self.gpu.get(), &logits),
+            Live::Qwen4(d) => d.slot_bytes(&logits),
+            Live::Qwen35(d) => d.slot_bytes(&logits),
+        }
+        .map_err(slot_fail)?;
         crate::slots::write_atomic(path, &bytes)
             .map_err(|e| SlotFail::Failed(format!("{}: {e}", path.display())))?;
         Ok(SlotInfo {
@@ -873,6 +857,13 @@ impl Engine for GpuBackedEngine {
             Live::Qwen4(d) => d.load_slot(&bytes).map_err(slot_fail)?,
             Live::Qwen35(d) => d.load_slot(&bytes).map_err(slot_fail)?,
         };
+        let vocab = vocab_rows(self.set, self.tok.vocab_size());
+        if let Err(e) = crate::slots::check_restored(logits.len(), vocab) {
+            // the file's state is in already: start over instead of keeping half a session
+            h.reset();
+            self.set_session(None);
+            return Err(e);
+        }
         self.set_session(Some(logits));
         // the restored session is a saved session too (S19-R105): an immediate repeat or follow-up reuses it
         if h.is_recurrent() {

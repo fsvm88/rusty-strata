@@ -7,8 +7,9 @@ mod common;
 use std::sync::atomic::AtomicBool;
 
 use strata_engine::attention::KvFormat;
+use strata_engine::slotfile::Slot;
 use strata_gguf::Value;
-use strata_server::engine::{Engine, GenRequest};
+use strata_server::engine::{Engine, GenRequest, SlotFail};
 use strata_server::hip::{HipEngine, HipOptions};
 
 use strata_testkit::device;
@@ -297,6 +298,25 @@ fn a_slot_round_trips_through_a_fresh_engine() {
             "{family:?}: the restored prefix is served"
         );
         assert_eq!(got, want, "{family:?}: restored session changed the text");
+        // a file with a short logits row is refused, and the engine starts over
+        if family == Family::Qwen3Moe {
+            let set = strata_gguf::GgufSet::open(&path).unwrap();
+            let cpu = strata_engine::qwen3moe::Qwen3Moe::load(&set).unwrap();
+            let id = set.model_id().to_string();
+            let whole = Slot::decode(&std::fs::read(&slot).unwrap(), &id).unwrap();
+            let (ids, row) = (whole.ids.clone(), whole.logits.clone());
+            let state = whole.into_qwen3(&cpu).unwrap();
+            let short = Slot::encode_qwen3(&id, &ids, &state, &row[1..]);
+            let file = dir.path().join("short.slot");
+            std::fs::write(&file, short).unwrap();
+            let e = b.slot_restore(&file).unwrap_err();
+            assert!(
+                matches!(&e, SlotFail::Refused(m) if m.contains("logits")),
+                "{e:?}"
+            );
+            assert!(b.slot_save(&file).is_err());
+            assert_eq!(gen_stats(&b, &follow).0, want);
+        }
         // a file of another model is refused, and nothing is saved before a request
         let empty = fresh(&path, HipOptions::default());
         assert!(empty.slot_save(&dir.path().join("none.slot")).is_err());
