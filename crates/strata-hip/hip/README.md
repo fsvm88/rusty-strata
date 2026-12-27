@@ -64,3 +64,9 @@ Two diagnostics exist for pointer hunting (both slow, both in the `STRATA_*` reg
 `STRATA_HIP_CHECK=1` reads back the gpt-oss prefill buffers and reports the first non-finite value with its index and
 the largest magnitude seen; `STRATA_HIP_POISON=1` fills every fresh device allocation with 0xFF (NaN), so a kernel that
 reads memory nobody wrote produces a visible value instead of the allocator's leftovers.
+
+## Known leftovers (survey of 2026-12-27, nothing removed yet)
+
+- About 2,550 lines have no caller on the Rust side: most of the vendored grouped-expert path in `iq_kernels.cu`, the packed Q6_K/Q8_0 and interleaved forms in `native_mmvq.cu`, and some helpers in
+  `kernels.hip`. Evidence and limits: `ai-docs/research/refactor-survey.md`, section 12.
+- The kernels read 24 `STRATA_*` switches that the `strata-config` registry does not list, because its test scans `.rs` files only (S13-R007).

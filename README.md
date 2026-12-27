@@ -31,7 +31,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 - **Built to share the machine.** The engine keeps a set amount of video memory free for the desktop and shrinks or
   grows its expert cache to match. Rarely used experts can stay in the model file on the SSD, so models larger than the
   RAM run (68-84 GB files on 62 GB). Once the model is on the GPU, its file is released from memory.
-- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 769 of the 790
+- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 758 of the 778
   requirements have a test.
 
 ## State of things
@@ -41,7 +41,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | **Qwen4-35B-A3B** on the AMD GPU | **The most tested.** It is the model in daily use (the UD-Q5_K_XL quantisation, 64K context). Decode about 83-86 tokens/s and prompt processing about 2,000 tokens/s with an 8K-token prompt and 7 GB of the card for experts. It has its own speed harness and quality checks, and most of the kernel work went into it. |
 | Qwen3.8 "Swift", Qwen3-30B-A3B, Ternary Bonsai 27B | Well tested: Swift including running from the SSD; Qwen3-30B on the CPU and the GPU; Bonsai on Vulkan and HIP. |
 | Mistral 5 Nano (NemoChonk) | Well tested with one file (UD-Q4_K_XL): checked against llama.cpp on the CPU engine, and HIP and Vulkan give the same replies as the CPU. Decode about 26 tokens/s after a 7K-token prompt and 19 after 65K. **Long prompts are slow**, 113 down to 79 tokens/s: a 65K-token prompt takes about 14 minutes. Moving that work to the GPU is next. |
-| Qwen3.5 / Qwen3.6 MoE | Checked against llama.cpp on the CPU engine; not run on the GPU with a real file. |
+| Qwen3.5 / Qwen3.6 MoE | Checked against llama.cpp on the CPU engine. One real file (Qwen3.6-35B-A3B, 2-bit) also ran on HIP, with the CPU engine's logits bit for bit in the exact mode. |
 | DeepSeek V2 to V4.1 | **Implemented, barely tested.** V2-Lite checked on a real file; V3 never run; V3.2 partly, on a 4-layer file; V4-Flash on five tokens; V4.1 up to 1,100 tokens against llama.cpp. V4 and V4.1 run on the CPU only. |
 | gpt-oss, Qwen1.5/2 MoE, Mixtral | Barely tested: one real file each (gpt-oss 20B; small 2-bit Qwen and Mixtral files). |
 | Ling 3, Granite 4.0-H, Nemotron-H, LFM2.5, Gemma 4 | Barely tested: one real file each, with a short check on the CPU. Their GPU engines exist only in fast mode, tested on small synthetic models and one short real run each. |

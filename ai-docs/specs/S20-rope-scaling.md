@@ -16,7 +16,7 @@ Teach the engine llama.cpp's opt-in context extension: rescale the rope rotation
 the trained context stay usable, with llama.cpp's three types and flag names. Upstream's docs call it
 "experimental, off unless you pick it": **without the flags an unscaled run computes exactly what it computed
 before, bit for bit** (S20-R005). Upstream's measured loss improvement (yarn factor 2 at 293K tokens) is quoted in
-[`rope-docs.md`](../../.claude/delegate/upstream/rope-docs.md); we have not reproduced it.
+upstream's `rope-docs.md` (a local copy, not in this repository); we have not reproduced it.
 
 ## Sources studied
 - `.claude/delegate/upstream/rope_scaling.hpp`: the struct, `freq_scale`, `mscale`, `corr_dims`, the ramp and

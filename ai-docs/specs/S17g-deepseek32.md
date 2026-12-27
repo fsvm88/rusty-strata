@@ -4,8 +4,8 @@ Re-run (after the batched prefill of S17f-U2): the same 4-layer file with a new 
 
 Update (night): a real `deepseek32` file with the indexer tensors was run: `sszymczyk/DeepSeek-V3.2-4Layers-GGUF` `DeepSeek-V3.2-4Layers-Q8_0.gguf` (16 GB, the first four layers of V3.2 at Q8_0: width 7168, 128 heads, 256 experts with 8 used in 8 groups with 4 kept, sigmoid gating, indexer 64 heads x 128 keeping 2048). A 2100-token prompt of random token ids (the model has four layers, so its text is not meaningful) was decoded by llama.cpp (the vendored fork, `oracle_rows`) and by the engine (`moe_real_oracle.rs`, `STRATA_LLAMA_TOKENS` / `STRATA_LLAMA_POSITIONS`): top-1 identical at all 7 listed positions, including 2047, 2048, 2060 and 2099 where the indexer starts to select (`top_k` 2048), worst relative logit error 4.7e-2 of the row maximum = 0.15x the model's own float-order sensitivity (3.2e-1; loose). This is the first real-file run of the indexer, the expert-group routing and sigmoid gating. Not checked: the other 57 layers, and a context far past `top_k`.
 
-Note: the unsloth V3.2 pack tried first (`unsloth/DeepSeek-V3.2-GGUF` `UD-TQ1_0`, 161 GB) is stored as `general.architecture = deepseek2` without indexer tensors, so it runs the V3 path (S17f U4), not this one; no real file with the indexer has been run.
-Status: **built for the CPU engine; oracle-tested on synthetic files only; no real file has been run**. Same module as V2/V3,
+Note: the unsloth V3.2 pack tried first (`unsloth/DeepSeek-V3.2-GGUF` `UD-TQ1_0`, 161 GB) is stored as `general.architecture = deepseek2` without indexer tensors, so it runs the V3 path (S17f U4), not this one.
+Status: **built for the CPU engine; oracle-tested on synthetic files and on one real 4-layer file (above); the full model has not been run**. Same module as V2/V3,
 `strata_engine::deepseek2` (the `indexer` field of the hyperparameters selects the sparse path).
 Parent: [S17](S17-multi-architecture.md). Base: [S17f](S17f-deepseek2.md), whose MLA attention, routing, YaRN set-up, FFN and layer/head rules
 all apply unchanged. Decision record: [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only,
@@ -54,7 +54,7 @@ MIT, the llama.cpp fork vendored by upstream Strata): `src/models/deepseek32.cpp
 - **S17g-R006 Session files:** as S17f-R012; the key row is `kv_lora + rope + indexer_dim` wide, so a V3 file cannot be bound to a V3.2 model.
 
 ## Unknowns and limits (honest state)
-- **U1 No real file.** The synthetic model is width 64 with an indexer of 2 heads of 64 keeping 3 positions; the real V3.2's shapes are **[UNVERIFIED,
+- **U1 No full real file** (only the 4-layer one at the top). The synthetic model is width 64 with an indexer of 2 heads of 64 keeping 3 positions; the real V3.2's shapes are **[UNVERIFIED,
   recalled, not in this repository]** (the llama.cpp loader's `switch` names 61 layers for it; the expert, head and indexer sizes are not in the
   source read) and it is not on this machine and has not been run.
 - **U2 Speed.** The indexer scores every cached position against every indexer head for every token and layer, token by token, with no

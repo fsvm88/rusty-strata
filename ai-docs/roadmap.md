@@ -13,7 +13,7 @@ Produce and review S01..S17 in [specs/README.md](specs/README.md). Suggested ord
 4. S12 server API, S13 config, S15 observability, S14 CLI, S16 packs/catalog, S17 multi-arch
 Exit: all non-deferred specs `accepted`; oracle capture tooling designed (what to record, how, provenance).
 
-*Status:* all specs S01-S17d exist (plus the S12a-S12h sub-specs). None is formally `accepted`; most are `drafted`. The spec-coverage check reports 319 of 327 requirement IDs with tests. Oracle capture tooling exists (`tools/oracle/`, see its README). Exit criterion not met: no spec has been reviewed and accepted.
+*Status:* all specs S01-S17d exist (plus the S12a-S12h sub-specs). None is formally `accepted`; most are `drafted`. The spec-coverage check reported 319 of 327 requirement IDs with tests then (current figure in [README.md](README.md#current-state)). Oracle capture tooling exists (`tools/oracle/`, see its README). Exit criterion not met: no spec has been reviewed and accepted.
 
 ## Stage B: Tests
 Cargo workspace skeleton; `scripts/ci.sh`; `xtask spec-coverage` (`cargo run -q -p xtask -- spec-coverage`); `testdata/` with oracle-captured vectors; failing tests per requirement.

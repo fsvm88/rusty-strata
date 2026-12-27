@@ -1,6 +1,6 @@
 # Refactor survey: duplication, modularity, and the safety net
 
-Status: **survey and plan only; no code has been changed for it.** Numbers below are measured on HEAD `e675320` unless marked *estimate*.
+Status: sections 1-6 are the first survey and its plan (measured on `e675320` unless marked *estimate*); sections 7-11 record what was done with it; section 12 is the latest survey, with nothing removed for it yet.
 Goal (user): shed as much code as possible, modularise, and only change code that a test suite covers and that was validated before and after.
 
 ## 1. Baseline (the safety net as it is)
