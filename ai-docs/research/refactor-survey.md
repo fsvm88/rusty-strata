@@ -505,3 +505,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | R19 | `strata-config/src/mcp_entry.rs`: the fields of an MCP server entry are typed once for the import and for `--mcp-config`; each keeps its policy (both transports given: a warning there, an error here) |
 | R12, R22 | `strata-vulkan/src/plan.rs`: rewind points, the splits of a prompt attention, the batches of a readback, and a check of a whole saved state before its first upload (a bad last layer used to leave the first ones overwritten). The memory need of the offload is right as it is: its base covers the input buffers |
 | H18 (segments) | `expert_place::{seg_infos, detach_order}`: the bookkeeping of a shrink; a matrix with more segments than the gate is refused as well |
+| R15 | `experts::{takes, expert_bytes}` in `strata-vulkan`: which expert jobs the shaders run; stacks without a width are refused instead of dividing by zero |

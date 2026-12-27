@@ -133,6 +133,41 @@ fn input_bytes(lat: usize) -> (u64, u64, u64) {
     )
 }
 
+/// The bytes of one of an expert's two matrices of `lat` by `ffe` values: as the file stores them, and packed for the shaders.
+fn expert_bytes(lat: usize, ffe: usize) -> (usize, usize) {
+    let blocks = lat / 32 * ffe;
+    (blocks * BLOCK, blocks * PACKED)
+}
+
+/// Whether the shaders can run `job`: two whole stacks of the same experts in whole blocks, and items that name an expert and a token that
+/// are there.
+fn takes(job: &Experts<'_>) -> bool {
+    let (up, down) = (&job.up, &job.down);
+    let (lat, ffe) = (up.cols, up.rows);
+    let whole = |s: &Stack<'_>| {
+        let blocks = s.rows.saturating_mul(s.cols) / 32;
+        EXPERT_KINDS.contains(&s.ty)
+            && s.n > 0
+            && blocks.saturating_mul(BLOCK).checked_mul(s.n) == Some(s.data.len())
+    };
+    if lat == 0
+        || ffe == 0
+        || !lat.is_multiple_of(32)
+        || !ffe.is_multiple_of(32)
+        || (down.cols, down.rows) != (ffe, lat)
+        || !(whole(up) && whole(down))
+        || !job.x.len().is_multiple_of(lat)
+    {
+        return false;
+    }
+    let tokens = job.x.len() / lat;
+    tokens <= BATCH_MAX
+        && job.ids.len() <= ITEMS_MAX
+        && job.token.len() == job.ids.len()
+        && job.ids.iter().all(|&e| e < up.n.min(down.n))
+        && job.token.iter().all(|&t| t < tokens)
+}
+
 fn words<const N: usize>(v: [u32; N]) -> Vec<u8> {
     v.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -219,8 +254,7 @@ impl Store {
                     break;
                 };
                 if fresh {
-                    let per = upload.up.data.len() / upload.up.n;
-                    let packed = per / BLOCK * PACKED;
+                    let (per, packed) = expert_bytes(upload.up.cols, upload.up.rows);
                     copy_newcomers(
                         &self.vk,
                         slots,
@@ -290,28 +324,8 @@ impl Store {
         rest: &mut dyn FnMut(&[bool]),
         counters: &Counters,
     ) -> Option<ExpertRuns> {
-        let (up, down) = (&job.up, &job.down);
-        let (lat, ffe) = (up.cols, up.rows);
-        let whole = |s: &strata_engine::offload::Stack<'_>| {
-            EXPERT_KINDS.contains(&s.ty)
-                && s.n > 0
-                && Some(s.data.len())
-                    == (s.rows.saturating_mul(s.cols) / 32)
-                        .saturating_mul(BLOCK)
-                        .checked_mul(s.n)
-        };
-        if counters.store() != StoreState::On
-            || !(whole(up) && whole(down))
-            || (down.cols, down.rows) != (ffe, lat)
-            || !lat.is_multiple_of(32)
-            || !ffe.is_multiple_of(32)
-            || job.ids.len() > ITEMS_MAX
-            || job.ids.iter().any(|&e| e >= up.n.min(down.n))
-            || job.token.len() != job.ids.len()
-            || !job.x.len().is_multiple_of(lat)
-            || job.x.len() / lat > BATCH_MAX
-            || job.token.iter().any(|&t| t >= job.x.len() / lat)
-        {
+        let (lat, ffe) = (job.up.cols, job.up.rows);
+        if counters.store() != StoreState::On || !takes(job) {
             return None;
         }
         let shape = Shape {
@@ -336,8 +350,7 @@ impl Store {
         if slots.shape != shape {
             return None;
         }
-        let per = lat / 32 * ffe * BLOCK;
-        let packed = per / BLOCK * PACKED;
+        let (per, packed) = expert_bytes(lat, ffe);
         let admitted = slots.store.admit(job);
         if let Err(e) = copy_newcomers(
             &self.vk,
@@ -392,7 +405,7 @@ impl Store {
     fn allocate(&self, shape: Shape) -> Result<Slots, NoStore> {
         let Shape { lat, ffe, .. } = shape;
         // `up` and `down` have the same number of blocks
-        let per = (lat / 32 * ffe * PACKED) as u64;
+        let per = expert_bytes(lat, ffe).1 as u64;
         let vk = &self.vk;
         let (x, d, items) = input_bytes(lat);
         let out = (ITEMS_MAX * lat * 4) as u64;
@@ -745,4 +758,74 @@ pub fn act_q8_on_device(
         words_of(vk.download(&q, (blocks * 32) as u64)?),
         words_of(vk.download(&d, (blocks * 4) as u64)?),
     ))
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::{BATCH_MAX, EXPERT_KINDS, Experts, ITEMS_MAX, Stack, expert_bytes, takes};
+
+    #[test]
+    fn a_job_names_experts_and_tokens_that_are_there() {
+        let (lat, ffe, n) = (32, 64, 3);
+        assert_eq!(expert_bytes(lat, ffe), (64 * 17, 64 * 20));
+        let data = vec![0u8; n * expert_bytes(lat, ffe).0];
+        let stack = |rows, cols, n, len: usize| Stack {
+            data: &data[..len],
+            ty: EXPERT_KINDS[0],
+            rows,
+            cols,
+            n,
+        };
+        let (up, down) = (
+            stack(ffe, lat, n, data.len()),
+            stack(lat, ffe, n, data.len()),
+        );
+        let x = vec![0f32; (BATCH_MAX + 1) * lat];
+        let job = |ids, token, x| Experts {
+            up,
+            down,
+            ids,
+            token,
+            x,
+            inv: 1.0,
+            clamp: 1.0,
+        };
+        let two = &x[..2 * lat];
+        assert!(takes(&job(&[0, 2], &[0, 1], two)));
+        assert!(takes(&job(&[], &[], &[])));
+        assert!(
+            !takes(&job(&[0, 3], &[0, 1], two)),
+            "an expert past the stack"
+        );
+        assert!(
+            !takes(&job(&[0, 2], &[0, 2], two)),
+            "a token past the inputs"
+        );
+        assert!(!takes(&job(&[0, 2], &[0], two)), "an item without a token");
+        assert!(
+            !takes(&job(&[0], &[0], &x[..lat + 1])),
+            "a part of an input"
+        );
+        assert!(!takes(&job(&[0], &[0], &x)), "too many tokens");
+        let many = vec![0; ITEMS_MAX + 1];
+        assert!(!takes(&job(&many, &many, two)), "too many items");
+
+        // stacks without a width used to divide by zero
+        let none = stack(0, 0, n, 0);
+        for (up, down) in [
+            (none, none),
+            (stack(ffe, 0, n, 0), stack(0, ffe, n, 0)),
+            (up, up),
+            (up, stack(lat, ffe, 0, 0)),
+            (stack(ffe, lat, n, data.len() - 17), down),
+            (stack(ffe, lat, usize::MAX, data.len()), down),
+        ] {
+            let job = Experts {
+                up,
+                down,
+                ..job(&[], &[], &[])
+            };
+            assert!(!takes(&job));
+        }
+    }
 }
