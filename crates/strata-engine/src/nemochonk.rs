@@ -22,8 +22,8 @@ use crate::deltanet::LinearState;
 use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
-    Checkpoint, LayerCheckpoint, LayerState, ModelError, SeqState, check_layer_count,
-    ensure_finite, experts, f32_tensor, matrix,
+    Checkpoint, LayerCheckpoint, LayerState, ModelError, SeqState, check_layer_count, dim_add,
+    dim_mul, ensure_finite, experts, f32_tensor, matrix,
 };
 use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, top_k};
@@ -259,6 +259,35 @@ impl NemoChonkHparams {
                 "ssm value width above the key width is not implemented".into(),
             ));
         }
+        // every width that `load` and the states multiply from these values (ADR 0040)
+        let (h, dk, dv) = (self.gdp_heads, self.gdp_dk, self.gdp_dv);
+        let kv = dim_add("ssm.state_size + the value width", dk, dv)?;
+        let rows = dim_mul("the reflection rows of a head", kv, HOUSEHOLDER)?;
+        let head = dim_add("the convolution width of a head", rows, dk)?;
+        let conv = dim_mul("the convolution width", h, head)?;
+        dim_mul("the convolution window", conv, self.conv_kernel)?;
+        let values = dim_mul("ssm.group_count * the value width", h, dv)?;
+        dim_mul("the recurrent state", values, dk)?;
+        dim_mul(
+            "attention.head_count * key_length",
+            self.n_head,
+            self.head_dim,
+        )?;
+        dim_mul(
+            "attention.indexer head_count * key_length",
+            self.idx_heads,
+            self.idx_dim,
+        )?;
+        dim_mul(
+            "hyper_connection.count squared",
+            self.n_stream,
+            self.n_stream,
+        )?;
+        dim_mul(
+            "hyper_connection.count * embedding_length",
+            self.n_stream,
+            self.n_embd,
+        )?;
         Ok(())
     }
 }

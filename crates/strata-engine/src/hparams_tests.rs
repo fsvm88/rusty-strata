@@ -559,6 +559,17 @@ fn nemochonk_describes_each_block_it_runs() {
         ),
         ("expert_gating_func", u(1), "only sigmoid expert gating"),
         ("expert_shared_count", u(2), "exactly one shared expert"),
+        // sizes whose products do not fit: a named error, not a panic or a wrapped width (ADR 0040)
+        ("ssm.state_size", Value::U64(1 << 62), "overflows"),
+        ("ssm.state_size", Value::U64(1 << 61), "overflows"),
+        ("ssm.conv_kernel", Value::U64(1 << 60), "overflows"),
+        ("hyper_connection.count", Value::U64(1 << 33), "overflows"),
+        ("attention.head_count", Value::U64(1 << 62), "overflows"),
+        (
+            "attention.indexer.head_count",
+            Value::U64(1 << 62),
+            "overflows",
+        ),
     ] {
         let e = read("nemochonk", &with(&base, &[(key, Some(v))]), &[], H::read).unwrap_err();
         assert!(e.contains(says), "{key}: {e}");
