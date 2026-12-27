@@ -217,6 +217,11 @@ fn shown(v: &Value) -> String {
     v.to_string()
 }
 
+/// A model's name without the white space around it, when it has 1 to 128 bytes.
+fn model_name(name: &str) -> Option<&str> {
+    Some(name.trim()).filter(|n| (1..=128).contains(&n.len()))
+}
+
 /// Checks `v` against the field's kind; returns the normalised value (names become a list).
 pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigError> {
     let bad =
@@ -271,31 +276,16 @@ pub(crate) fn check(key: &str, kind: Kind, v: &Value) -> Result<Value, ConfigErr
             },
         },
         Kind::Names => {
-            let list: Vec<Value> = match v {
-                Value::String(s) => {
-                    let names: Vec<&str> = s
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|x| !x.is_empty())
-                        .collect();
-                    if names.iter().any(|x| x.len() > 128) {
-                        return Err(bad("a list of model names of at most 128 bytes each".into()));
-                    }
-                    names.into_iter().map(Value::from).collect()
-                }
-                Value::Array(a)
-                    if a.iter().all(|x| {
-                        x.as_str()
-                            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 128)
-                    }) =>
-                {
-                    a.clone()
-                }
-                _ => {
-                    return Err(bad("a list of model names of at most 128 bytes each".into()));
-                }
+            // the comma form may have empty parts ("a, b,"), a list may not
+            let names: Option<Vec<&str>> = match v {
+                Value::String(s) => Some(s.split(',').filter(|x| !x.trim().is_empty()).collect()),
+                Value::Array(a) => a.iter().map(Value::as_str).collect(),
+                _ => None,
             };
-            Ok(Value::Array(list))
+            names
+                .and_then(|n| n.into_iter().map(model_name).collect::<Option<Vec<_>>>())
+                .map(|n| Value::Array(n.into_iter().map(Value::from).collect()))
+                .ok_or_else(|| bad("a list of model names of at most 128 bytes each".into()))
         }
         Kind::Text => v
             .is_string()
@@ -378,5 +368,37 @@ pub(crate) fn same(a: &Value, b: &Value) -> bool {
     match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) if a.is_number() && b.is_number() => x == y,
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, check};
+    use serde_json::json;
+
+    // covers S13-R004
+    #[test]
+    fn names_are_trimmed_in_both_forms() {
+        let names = |v| check("model.aliases", Kind::Names, &v).ok();
+        assert_eq!(names(json!(" a , b,, ")), Some(json!(["a", "b"])));
+        assert_eq!(names(json!([" a ", "b"])), Some(json!(["a", "b"])));
+        assert_eq!(
+            (names(json!("")), names(json!([]))),
+            (Some(json!([])), Some(json!([])))
+        );
+        // the limit is on the name, not on the white space around it
+        let long = "x".repeat(128);
+        for v in [json!(format!(" {long} ")), json!([format!(" {long} ")])] {
+            assert_eq!(names(v), Some(json!([long])));
+        }
+        for v in [
+            json!(format!("{long}x")),
+            json!([format!("{long}x")]),
+            json!([" "]),
+            json!([1]),
+            json!(1),
+        ] {
+            assert_eq!(names(v.clone()), None, "{v}");
+        }
     }
 }
