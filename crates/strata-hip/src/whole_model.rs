@@ -1,6 +1,8 @@
 //! What the fast-mode engines of the recurrent and small MoE families (`granite`, `lfm2`, `bailing`, `nemotron`, `gemma4`) share, and the
 //! file-size sums every planner makes: planning, the guards of a load, the prompt checks and the copies between a device KV cache and a slot.
 
+use std::ops::Range;
+
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::model::LayerState;
 use strata_gguf::{GgufSet, TensorInfo};
@@ -289,6 +291,53 @@ pub(crate) fn check_state(
 
 pub(crate) fn wrong_kind(il: usize) -> HipError {
     HipError::Invalid(format!("layer {il} of the slot is of another kind"))
+}
+
+/// Neighbouring layers on one side of a split model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LayerRun {
+    /// Its layers in the model.
+    pub(crate) layers: Range<usize>,
+    /// Their places among the device layers; `None` for host layers.
+    pub(crate) device: Option<Range<usize>>,
+}
+
+/// The runs of device layers (`true` in `mask`) and of host layers, in model order.
+pub(crate) fn layer_runs(mask: &[bool]) -> Vec<LayerRun> {
+    let (mut il, mut on_device) = (0, 0);
+    let runs = mask.chunk_by(|a, b| a == b).map(|run| {
+        let layers = il..il + run.len();
+        il = layers.end;
+        let device = run[0].then(|| {
+            let at = on_device;
+            on_device += run.len();
+            at..on_device
+        });
+        LayerRun { layers, device }
+    });
+    runs.collect()
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::{LayerRun, layer_runs};
+
+    #[test]
+    fn the_runs_cover_the_model_in_order() {
+        let run = |layers, device| LayerRun { layers, device };
+        assert_eq!(layer_runs(&[]), []);
+        assert_eq!(layer_runs(&[true; 3]), [run(0..3, Some(0..3))]);
+        assert_eq!(layer_runs(&[false; 2]), [run(0..2, None)]);
+        assert_eq!(
+            layer_runs(&[false, true, true, false, true]),
+            [
+                run(0..1, None),
+                run(1..3, Some(0..2)),
+                run(3..4, None),
+                run(4..5, Some(2..3)),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

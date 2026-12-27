@@ -593,32 +593,24 @@ macro_rules! split_step_fns {
             // runs of device layers and of host layers, in model order; the hidden vector crosses the bus where they change
             let mut host_x: Vec<f32> = Vec::new();
             let mut on_device = true;
-            let (mut il, mut j) = (0usize, 0usize);
-            while il < n_layer {
-                let dev = self.mask[il];
-                let mut run = 1;
-                while il + run < n_layer && self.mask[il + run] == dev {
-                    run += 1;
-                }
-                if dev {
+            for run in crate::whole_model::layer_runs(&self.mask) {
+                if let Some(device) = run.device {
                     if !on_device {
                         self.hip.upload_f32(&self.work.x, &host_x)?;
                         on_device = true;
                     }
-                    self.layers_step(pos, j..j + run)?;
-                    j += run;
+                    self.layers_step(pos, device)?;
                 } else {
                     if on_device {
                         host_x = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
-                        crate::check_device_residual(&host_x, il)?;
+                        crate::check_device_residual(&host_x, run.layers.start)?;
                         on_device = false;
                     }
                     host_x = self
                         .cpu
-                        .forward_layers(&mut self.state, host_x, il..il + run, pos as u32)
+                        .forward_layers(&mut self.state, host_x, run.layers, pos as u32)
                         .map_err(model_error)?;
                 }
-                il += run;
             }
             self.pos += 1;
             let hp = &self.cpu.hp;
@@ -649,36 +641,28 @@ macro_rules! split_step_fns {
         /// `chunk` prompt tokens through all layers, run by run: a run of device layers takes the tokens one at a time (their state and KV advance in
         /// order), a run of host layers takes all of them through the CPU engine's batched forward. Same values as feeding the tokens one at a time.
         fn prefill_chunk(&mut self, chunk: &[u32]) -> Result<(), HipError> {
-            let (e, n_layer, t) = (self.cpu.hp.n_embd, self.cpu.hp.n_layer, chunk.len());
+            let (e, t) = (self.cpu.hp.n_embd, chunk.len());
             $prepare(self)?;
             let mut xs: Vec<f32> = Vec::with_capacity(t * e);
             for &tok in chunk {
                 xs.extend(self.cpu.embed(tok).map_err(model_error)?);
             }
             let pos0 = self.pos;
-            let (mut il, mut j) = (0usize, 0usize);
-            while il < n_layer {
-                let dev = self.mask[il];
-                let mut run = 1;
-                while il + run < n_layer && self.mask[il + run] == dev {
-                    run += 1;
-                }
-                if dev {
+            for run in crate::whole_model::layer_runs(&self.mask) {
+                if let Some(device) = run.device {
                     for i in 0..t {
                         self.hip.upload_f32(&self.work.x, &xs[i * e..(i + 1) * e])?;
-                        self.layers_step(pos0 + i, j..j + run)?;
+                        self.layers_step(pos0 + i, device.clone())?;
                         let x = self.hip.download_f32(&self.work.x, e)?;
-                        crate::check_device_residual(&x, il + run)?;
+                        crate::check_device_residual(&x, run.layers.end)?;
                         xs[i * e..(i + 1) * e].copy_from_slice(&x);
                     }
-                    j += run;
                 } else {
                     xs = self
                         .cpu
-                        .forward_layers_batch(&mut self.state, xs, il..il + run, pos0 as u32)
+                        .forward_layers_batch(&mut self.state, xs, run.layers, pos0 as u32)
                         .map_err(model_error)?;
                 }
-                il += run;
             }
             self.pos += t;
             self.state.pos = self.pos as u32;
