@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
 use strata_engine::hadamard::Hadamard;
+use strata_engine::le_bytes;
 use strata_engine::model::{LayerState, Qwen35Moe, SeqState};
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
@@ -41,50 +42,14 @@ const COOP_SPLITS_MAX: usize = 8;
 /// Rows the int8 activation scratch holds: the small-row matvec's 8 and the draft head's block (64; a 16-row scratch under a 64-row head block overflowed).
 const QUANT_ROWS: usize = 64;
 
-/// `x` as little-endian f32 bytes: in parallel above a few MB (a restored session's KV is gigabytes at depth; an element-wise
-/// `flat_map().collect()` ran at about 1 GB/s).
+/// `x` as little-endian f32 bytes.
 fn f32_le_bytes(x: &[f32]) -> Vec<u8> {
-    const CHUNK: usize = 1 << 18;
-    let mut out = vec![0u8; 4 * x.len()];
-    let fill = |d: &mut [u8], s: &[f32]| {
-        for (b, v) in d.as_chunks_mut::<4>().0.iter_mut().zip(s) {
-            *b = v.to_le_bytes();
-        }
-    };
-    if x.len() < 2 * CHUNK {
-        fill(&mut out, x);
-    } else {
-        out.par_chunks_mut(4 * CHUNK)
-            .zip(x.par_chunks(CHUNK))
-            .for_each(|(d, s)| fill(d, s));
-    }
-    out
+    le_bytes::to_vec(x, f32::to_le_bytes)
 }
 
-/// `x` as little-endian f16 bytes (round to nearest even, as the CPU engine's f16 cache), parallel like [`f32_le_bytes`].
+/// `x` as little-endian f16 bytes (round to nearest even, as the CPU engine's f16 cache).
 fn f16_le_bytes(x: &[f32]) -> Vec<u8> {
-    const CHUNK: usize = 1 << 18;
-    let mut out = vec![0u8; 2 * x.len()];
-    let fill = |d: &mut [u8], s: &[f32]| {
-        for (b, v) in d.as_chunks_mut::<2>().0.iter_mut().zip(s) {
-            *b = strata_gguf::f32_to_f16(*v).to_le_bytes();
-        }
-    };
-    if x.len() < 2 * CHUNK {
-        fill(&mut out, x);
-    } else {
-        out.par_chunks_mut(2 * CHUNK)
-            .zip(x.par_chunks(CHUNK))
-            .for_each(|(d, s)| fill(d, s));
-    }
-    out
-}
-
-/// Little-endian f16 bit patterns from bytes (parallel above a few MB).
-fn f16_bits(b: &[u8]) -> Vec<u16> {
-    b.par_chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect()
+    le_bytes::to_vec(x, |v| strata_gguf::f32_to_f16(v).to_le_bytes())
 }
 
 /// f32 rows to 4-bit cells and per-row scales: the reference engine's `KvStore::Q4` rule (scale = max|x| / 7, q + 8 stored two to a byte, element
@@ -981,12 +946,7 @@ impl<'a> VkBonsai<'a> {
             }
         }
         let mut raw = self.vk.download_many(&parts)?.into_iter();
-        let f32s = |b: Vec<u8>| -> Vec<f32> {
-            use rayon::prelude::*;
-            b.par_chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
-        };
+        let f32s = |b: Vec<u8>| le_bytes::read(&b, f32::from_le_bytes);
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             layers.push(match &l.mixer {
@@ -1020,7 +980,7 @@ impl<'a> VkBonsai<'a> {
                                 }
                             }
                         } else {
-                            KvStore::F16(f16_bits(&cells))
+                            KvStore::F16(le_bytes::read(&cells, u16::from_le_bytes))
                         }
                     };
                     let (k, v) = if self.kv == KvKind::F32 {
@@ -1110,15 +1070,7 @@ impl<'a> VkBonsai<'a> {
         match (self.kv, s) {
             (KvKind::F32, KvStore::F32(v)) => Some((Cow::Owned(f32_le_bytes(v)), None)),
             (KvKind::F16, KvStore::F16(v)) => {
-                let mut out = vec![0u8; 2 * v.len()];
-                out.par_chunks_mut(2 << 18)
-                    .zip(v.par_chunks(1 << 18))
-                    .for_each(|(d, s)| {
-                        for (b, x) in d.as_chunks_mut::<2>().0.iter_mut().zip(s) {
-                            *b = x.to_le_bytes();
-                        }
-                    });
-                Some((Cow::Owned(out), None))
+                Some((Cow::Owned(le_bytes::to_vec(v, u16::to_le_bytes)), None))
             }
             (k, KvStore::Int8 { q, scales }) if k.scaled() && !k.nibbles(v_side) => {
                 Some((q.iter().map(|&b| b as u8).collect(), Some(scales)))

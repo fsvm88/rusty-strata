@@ -19,6 +19,7 @@ use crate::deltanet::LinearState;
 use crate::gemma4::Gemma4;
 use crate::gptoss::GptOss;
 use crate::granitehybrid::GraniteHybrid;
+use crate::le_bytes;
 use crate::lfm2::Lfm2Moe;
 use crate::mixtral::Mixtral;
 use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
@@ -97,49 +98,24 @@ impl W {
         self.u32(v.len() as u32);
         self.0.extend_from_slice(v);
     }
-    /// A length-prefixed array of u16 (f16 bit patterns), little-endian; parallel like [`W::f32s`].
-    fn u16s(&mut self, v: &[u16]) {
-        use rayon::prelude::*;
-        const CHUNK: usize = 1 << 19;
+    /// A length-prefixed array of values of `N` bytes each.
+    fn values<T: Copy + Sync, const N: usize>(
+        &mut self,
+        v: &[T],
+        bytes: impl Fn(T) -> [u8; N] + Sync,
+    ) {
         self.u32(v.len() as u32);
         let at = self.0.len();
-        self.0.resize(at + 2 * v.len(), 0);
-        let dst = &mut self.0[at..];
-        let fill = |d: &mut [u8], s: &[u16]| {
-            for (b, x) in d.as_chunks_mut::<2>().0.iter_mut().zip(s) {
-                *b = x.to_le_bytes();
-            }
-        };
-        if v.len() < 2 * CHUNK {
-            fill(dst, v);
-        } else {
-            dst.par_chunks_mut(2 * CHUNK)
-                .zip(v.par_chunks(CHUNK))
-                .for_each(|(d, s)| fill(d, s));
-        }
+        self.0.resize(at + N * v.len(), 0);
+        le_bytes::write(v, &mut self.0[at..], bytes);
     }
-    /// A length-prefixed f32 array. A session's KV cache is gigabytes at depth, so large arrays convert in parallel into space
-    /// reserved once (an element-by-element `extend` ran at about 1 GB/s).
+    /// A length-prefixed array of u16 (f16 bit patterns).
+    fn u16s(&mut self, v: &[u16]) {
+        self.values(v, u16::to_le_bytes);
+    }
+    /// A length-prefixed f32 array.
     fn f32s(&mut self, v: &[f32]) {
-        use rayon::prelude::*;
-        /// Elements per parallel task.
-        const CHUNK: usize = 1 << 18;
-        self.u32(v.len() as u32);
-        let at = self.0.len();
-        self.0.resize(at + 4 * v.len(), 0);
-        let dst = &mut self.0[at..];
-        let fill = |d: &mut [u8], s: &[f32]| {
-            for (b, x) in d.as_chunks_mut::<4>().0.iter_mut().zip(s) {
-                *b = x.to_le_bytes();
-            }
-        };
-        if v.len() < 2 * CHUNK {
-            fill(dst, v);
-        } else {
-            dst.par_chunks_mut(4 * CHUNK)
-                .zip(v.par_chunks(CHUNK))
-                .for_each(|(d, s)| fill(d, s));
-        }
+        self.values(v, f32::to_le_bytes);
     }
 }
 
@@ -168,53 +144,22 @@ impl R<'_> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())
     }
-    fn u16s(&mut self) -> Result<Vec<u16>, SlotError> {
-        use rayon::prelude::*;
-        const CHUNK: usize = 1 << 19;
+    /// What [`W::values`] wrote.
+    fn values<T: Copy + Default + Send, const N: usize>(
+        &mut self,
+        value: impl Fn([u8; N]) -> T + Sync,
+    ) -> Result<Vec<T>, SlotError> {
         let n = self.u32()? as usize;
-        let raw = self.take(
-            n.checked_mul(2)
-                .ok_or_else(|| SlotError::Damaged("length".into()))?,
-        )?;
-        let mut out = vec![0u16; n];
-        let fill = |d: &mut [u16], s: &[u8]| {
-            for (o, c) in d.iter_mut().zip(s.as_chunks::<2>().0) {
-                *o = u16::from_le_bytes(*c);
-            }
-        };
-        if n < 2 * CHUNK {
-            fill(&mut out, raw);
-        } else {
-            out.par_chunks_mut(CHUNK)
-                .zip(raw.par_chunks(2 * CHUNK))
-                .for_each(|(d, s)| fill(d, s));
-        }
-        Ok(out)
+        let len = n
+            .checked_mul(N)
+            .ok_or_else(|| SlotError::Damaged("length".into()))?;
+        Ok(le_bytes::read(self.take(len)?, value))
+    }
+    fn u16s(&mut self) -> Result<Vec<u16>, SlotError> {
+        self.values(u16::from_le_bytes)
     }
     fn f32s(&mut self) -> Result<Vec<f32>, SlotError> {
-        use rayon::prelude::*;
-        /// Elements per parallel task.
-        const CHUNK: usize = 1 << 18;
-        let n = self.u32()? as usize;
-        let raw = self.take(
-            n.checked_mul(4)
-                .ok_or_else(|| SlotError::Damaged("length".into()))?,
-        )?;
-        // a restored session's KV is gigabytes at depth: convert in parallel, into zeroed pages that the worker threads touch
-        let mut out = vec![0f32; n];
-        let fill = |d: &mut [f32], s: &[u8]| {
-            for (o, c) in d.iter_mut().zip(s.as_chunks::<4>().0) {
-                *o = f32::from_le_bytes(*c);
-            }
-        };
-        if n < 2 * CHUNK {
-            fill(&mut out, raw);
-        } else {
-            out.par_chunks_mut(CHUNK)
-                .zip(raw.par_chunks(4 * CHUNK))
-                .for_each(|(d, s)| fill(d, s));
-        }
-        Ok(out)
+        self.values(f32::from_le_bytes)
     }
 }
 

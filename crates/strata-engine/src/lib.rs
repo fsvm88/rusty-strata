@@ -22,6 +22,7 @@ pub mod hadamard;
 mod hparams_tests;
 mod keys;
 pub mod layer_plan;
+pub mod le_bytes;
 pub mod lfm2;
 pub mod linear;
 pub mod mamba2;
