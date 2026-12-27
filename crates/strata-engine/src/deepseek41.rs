@@ -43,6 +43,7 @@ use crate::deepseek4::{
     Hc, embed_streams, hc_post_streams, hc_sinkhorn, hc_tensors, layer_rope_scaling, out_proj,
     rotate_rope_tail,
 };
+use crate::indexer;
 use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
@@ -1283,58 +1284,22 @@ impl<'a> Deepseek41<'a> {
                         false,
                     );
                 }
-                let wscale = 1.0 / ((hp.idx_dim * hp.idx_heads) as f32).sqrt();
+                let wscale = indexer::weight_scale(hp.idx_dim, hp.idx_heads);
                 w.iter_mut().for_each(|v| *v *= wscale);
                 let mut scores: Vec<f32> = rows_all[..n_visible]
                     .iter()
-                    .map(|row| {
-                        let k = &row[d..];
-                        let mut sum = 0f32;
-                        for (h, &wt) in w.iter().enumerate() {
-                            sum += dot(&iq[h * hp.idx_dim..(h + 1) * hp.idx_dim], k).max(0.0) * wt;
-                        }
-                        sum
-                    })
+                    .map(|row| indexer::score(&iq, &w, &row[d..]))
                     .collect();
                 if let Some(c) = hp.cand {
                     if c.src == il {
-                        // level one: keep the groups holding the best rows, and always the group of the newest visible row
-                        *cand_sel = if n_visible > 0 {
-                            let n_blk = n_visible.div_ceil(c.block_size);
-                            let mut bmax: Vec<f32> = (0..n_blk)
-                                .map(|b| {
-                                    scores
-                                        [b * c.block_size..((b + 1) * c.block_size).min(n_visible)]
-                                        .iter()
-                                        .copied()
-                                        .fold(f32::NEG_INFINITY, f32::max)
-                                })
-                                .collect();
-                            bmax[(n_visible - 1) / c.block_size] += 1e30;
-                            let k = c.top_k_blocks.min(n_blk);
-                            Some(crate::deepseek2::partial_sort_top_k(&bmax, k))
-                        } else {
-                            None
-                        };
+                        *cand_sel = indexer::best_groups(&scores, c.block_size, c.top_k_blocks);
                     } else if c.src < il
-                        && let Some(sel) = cand_sel.as_ref()
+                        && let Some(kept) = cand_sel.as_ref()
                     {
-                        // level two: only the rows inside the kept groups compete
-                        for (j, s) in scores.iter_mut().enumerate() {
-                            if !sel.contains(&(j / c.block_size)) {
-                                *s = f32::NEG_INFINITY;
-                            }
-                        }
+                        indexer::drop_other_groups(&mut scores, c.block_size, kept);
                     }
                 }
-                let best = if n_visible > hp.top_k {
-                    let mut best = crate::deepseek2::partial_sort_top_k(&scores, hp.top_k);
-                    best.sort_unstable();
-                    best
-                } else {
-                    (0..n_visible).collect()
-                };
-                topk_of[il] = Some(best);
+                topk_of[il] = Some(indexer::best(n_visible, hp.top_k, |j| scores[j]));
             }
             let from = hp.topk_src[il] as usize;
             topk_of[from].clone().unwrap_or_default()

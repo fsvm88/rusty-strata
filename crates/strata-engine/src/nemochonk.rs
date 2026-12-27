@@ -19,6 +19,7 @@ use strata_gguf::{GgmlType, GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deltanet::LinearState;
+use crate::indexer;
 use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
@@ -1338,7 +1339,7 @@ impl<'a> NemoChonk<'a> {
             Matrix::matvec_batch(&mut [(&m.idx.q_b, &mut iq)], &qn);
             iw = vec![0f32; n * ih];
             Matrix::matvec_batch(&mut [(&m.idx.proj, &mut iw)], cur);
-            let ws = 1.0 / ((id * ih) as f32).sqrt();
+            let ws = indexer::weight_scale(id, ih);
             iw.iter_mut().for_each(|v| *v *= ws);
         }
         // every key, value and indexer key of the run joins the cache; a token then reads its own prefix of it
@@ -1419,14 +1420,7 @@ impl<'a> NemoChonk<'a> {
             return (0..cells).collect();
         }
         let id = hp.idx_dim;
-        let score = |p: usize| {
-            let key = &raw[p * id..(p + 1) * id];
-            let mut sum = 0f32;
-            for (hh, qh) in iq.chunks(id).enumerate() {
-                sum += dot(qh, key).max(0.0) * w[hh];
-            }
-            sum
-        };
+        let score = |p: usize| indexer::score(iq, w, &raw[p * id..(p + 1) * id]);
         // one score per cell, independent of the others
         let scores: Vec<f32> = match pool {
             Some(pool) => pool.install(|| {

@@ -40,6 +40,7 @@ use rayon::prelude::*;
 use strata_gguf::{Dims, GgufSet};
 
 use crate::attention::{KvCache, KvFormat};
+use crate::indexer;
 use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
@@ -806,7 +807,7 @@ impl<'a> Deepseek2<'a> {
             idx_k = layer_norm(&idx_k_raw, &ixl.k_norm, &ixl.k_norm_b, INDEXER_NORM_EPS);
             rope_text_scaling(&mut idx_k, ixh.head_dim, rp, pos, &self.rope_scaling);
             idx_wts = std::mem::take(&mut idx_wts_in);
-            let scale = 1.0 / ((ixh.head_dim * ixh.n_head) as f32).sqrt();
+            let scale = indexer::weight_scale(ixh.head_dim, ixh.n_head);
             idx_wts.iter_mut().for_each(|v| *v *= scale);
         }
         // the query per head: absorb the nope part into the latent space, rotate the rope part
@@ -831,23 +832,10 @@ impl<'a> Deepseek2<'a> {
         cache.k.read(0, &mut kbuf, w);
         // the positions the attention reads: all of them, or the indexer's best `top_k` (in position order)
         let sel: Vec<usize> = match ix {
-            Some(ixh) if n > ixh.top_k => {
-                let scores: Vec<f32> = (0..n)
-                    .map(|j| {
-                        let kj = &kbuf[j * w + kl + rp..(j + 1) * w];
-                        let mut sum = 0f32;
-                        for (h, &wt) in idx_wts.iter().enumerate() {
-                            let d = dot(&idx_q[h * ixh.head_dim..(h + 1) * ixh.head_dim], kj);
-                            sum += d.max(0.0) * wt;
-                        }
-                        sum
-                    })
-                    .collect();
-                let mut best = partial_sort_top_k(&scores, ixh.top_k);
-                best.sort_unstable();
-                best
-            }
-            _ => (0..n).collect(),
+            Some(ixh) => indexer::best(n, ixh.top_k, |j| {
+                indexer::score(&idx_q, &idx_wts, &kbuf[j * w + kl + rp..(j + 1) * w])
+            }),
+            None => (0..n).collect(),
         };
         let m = sel.len();
         // the values are the latent half of the key rows, transposed once so each dimension is one contiguous run

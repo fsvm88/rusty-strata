@@ -20,6 +20,7 @@ pub mod granitehybrid;
 pub mod hadamard;
 #[cfg(test)]
 mod hparams_tests;
+mod indexer;
 mod keys;
 pub mod layer_plan;
 pub mod le_bytes;

@@ -36,6 +36,7 @@ use rayon::prelude::*;
 
 use strata_gguf::{Dims, GgmlType, GgufSet};
 
+use crate::indexer;
 use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
@@ -1061,26 +1062,11 @@ impl<'a> Deepseek4<'a> {
                 }
                 let mut w = vec![0f32; ix.n_head];
                 lid.proj.matvec(cur, &mut w);
-                let wscale = 1.0 / ((ix.head_dim * ix.n_head) as f32).sqrt();
+                let wscale = indexer::weight_scale(ix.head_dim, ix.n_head);
                 w.iter_mut().for_each(|v| *v *= wscale);
-                if n_visible > ix.top_k {
-                    let scores: Vec<f32> = ls.lid.blocks[..n_visible]
-                        .iter()
-                        .map(|k| {
-                            let mut sum = 0f32;
-                            for (h, &wt) in w.iter().enumerate() {
-                                let dd = dot(&iq[h * ix.head_dim..(h + 1) * ix.head_dim], k);
-                                sum += dd.max(0.0) * wt;
-                            }
-                            sum
-                        })
-                        .collect();
-                    let mut best = crate::deepseek2::partial_sort_top_k(&scores, ix.top_k);
-                    best.sort_unstable();
-                    best
-                } else {
-                    (0..n_visible).collect()
-                }
+                indexer::best(n_visible, ix.top_k, |j| {
+                    indexer::score(&iq, &w, &ls.lid.blocks[j])
+                })
             }
             None => (0..n_visible).collect(),
         };
