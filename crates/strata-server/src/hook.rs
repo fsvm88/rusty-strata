@@ -10,6 +10,24 @@ use std::time::{Duration, Instant};
 /// process does).
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// How long the program may take before it is stopped and the load refused.
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs the `lifecycle.before_load` program (S13-R006) and logs what it prints; an empty `argv` is no program.
+///
+/// # Errors
+/// As [`run`].
+pub fn before_load(argv: &[String]) -> Result<(), String> {
+    if argv.is_empty() {
+        return Ok(());
+    }
+    let out = run(argv, TIMEOUT)?;
+    if !out.trim().is_empty() {
+        tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
+    }
+    Ok(())
+}
+
 /// Runs `argv`, returning its combined output on exit status 0.
 ///
 /// # Errors

@@ -765,8 +765,7 @@ fn hip_attempt(
     }
     // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
     if !req.before_load.is_empty() && !req.lazy {
-        crate::hook::run(req.before_load, std::time::Duration::from_secs(120))
-            .map_err(|e| Refusal::Failed(format!("before_load: {e}")))?;
+        crate::hook::before_load(req.before_load).map_err(Refusal::Failed)?;
         hook_ran.set(true);
     }
     let open = if req.lazy {

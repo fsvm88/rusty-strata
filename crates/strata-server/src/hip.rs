@@ -2654,13 +2654,7 @@ impl Engine for HipEngine {
         if self.is_loaded() {
             return Ok(());
         }
-        if !self.before_load.is_empty() {
-            let out = crate::hook::run(&self.before_load, std::time::Duration::from_secs(120))
-                .map_err(EngineError::Failed)?;
-            if !out.trim().is_empty() {
-                tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
-            }
-        }
+        crate::hook::before_load(&self.before_load).map_err(EngineError::Failed)?;
         let _load =
             tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
         let began = std::time::Instant::now();

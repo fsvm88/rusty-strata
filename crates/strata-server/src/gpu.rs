@@ -5,7 +5,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvUsage;
@@ -309,7 +308,7 @@ impl GpuBackedEngine {
             ));
         }
         if !lazy {
-            Self::run_before_load(before_load).map_err(Refusal::Failed)?;
+            crate::hook::before_load(before_load).map_err(Refusal::Failed)?;
         }
         let gpu = Gpu::new(false)
             .map_err(|e| Refusal::Failed(e.to_string()))?
@@ -409,17 +408,6 @@ impl GpuBackedEngine {
         engine.bind_draft_head(&live)?;
         *engine.slot() = Some(live);
         Ok(engine)
-    }
-
-    /// Runs the `lifecycle.before_load` program (S13-R006), logging what it prints.
-    fn run_before_load(argv: &[String]) -> Result<(), String> {
-        if !argv.is_empty() {
-            let out = crate::hook::run(argv, Duration::from_secs(120))?;
-            if !out.trim().is_empty() {
-                tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
-            }
-        }
-        Ok(())
     }
 
     /// Binds the MTP draft head once, so a wrong file is a load refusal and not a mid-request failure (as the CPU
@@ -789,7 +777,7 @@ impl Engine for GpuBackedEngine {
     fn load(&self) -> Result<(), EngineError> {
         let mut g = self.slot();
         if g.is_none() {
-            Self::run_before_load(&self.before_load).map_err(EngineError::Failed)?;
+            crate::hook::before_load(&self.before_load).map_err(EngineError::Failed)?;
             let _load =
                 tracing::info_span!(target: "strata::load", "load", model = %self.name).entered();
             let began = std::time::Instant::now();

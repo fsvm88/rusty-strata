@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use strata_server::hook::run;
+use strata_server::hook::{before_load, run};
 
 fn argv(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| (*s).to_owned()).collect()
@@ -14,6 +14,15 @@ fn argv(a: &[&str]) -> Vec<String> {
 fn success_returns_the_output() {
     let out = run(&argv(&["echo", "freed 3 GiB"]), Duration::from_secs(5)).unwrap();
     assert_eq!(out.trim(), "freed 3 GiB");
+}
+
+// covers S13-R006
+#[test]
+fn no_configured_program_is_no_error() {
+    assert_eq!(before_load(&[]), Ok(()));
+    assert_eq!(before_load(&argv(&["true"])), Ok(()));
+    let e = before_load(&argv(&["false"])).unwrap_err();
+    assert!(e.starts_with("before_load: false ended with"), "{e}");
 }
 
 // covers S13-R006

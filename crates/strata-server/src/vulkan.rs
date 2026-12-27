@@ -87,7 +87,7 @@ impl VulkanBackedEngine {
         before_load: &[String],
     ) -> Result<Self, Refusal> {
         let began = std::time::Instant::now();
-        run_before_load(before_load).map_err(Refusal::Failed)?;
+        crate::hook::before_load(before_load).map_err(Refusal::Failed)?;
         let file_err =
             |e: &dyn std::fmt::Display| Refusal::Failed(format!("{}: {e}", path.display()));
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
@@ -176,17 +176,6 @@ impl VulkanBackedEngine {
     }
 }
 
-/// Runs the `lifecycle.before_load` program (S13-R006), logging what it prints.
-fn run_before_load(argv: &[String]) -> Result<(), String> {
-    if !argv.is_empty() {
-        let out = crate::hook::run(argv, std::time::Duration::from_secs(120))?;
-        if !out.trim().is_empty() {
-            tracing::info!(target: "strata::load", "before_load hook output: {}", out.trim());
-        }
-    }
-    Ok(())
-}
-
 fn refusal(e: VkError) -> Refusal {
     if e.what.contains("no Vulkan") || e.what.contains("no device") {
         return Refusal::NoAdapter;
@@ -213,7 +202,7 @@ impl Engine for VulkanBackedEngine {
     fn load(&self) -> Result<(), EngineError> {
         let mut g = lock(&self.live);
         if g.is_none() {
-            run_before_load(&self.before_load).map_err(EngineError::Failed)?;
+            crate::hook::before_load(&self.before_load).map_err(EngineError::Failed)?;
             let began = std::time::Instant::now();
             let live = self
                 .build()

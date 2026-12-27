@@ -4,6 +4,9 @@
 
 // the tiny random qwen3moe fixture from the shared test crate (`strata-testkit`)
 use strata_testkit as common;
+#[cfg(feature = "hip")]
+#[path = "common/logs.rs"]
+mod logs;
 
 use std::path::{Path, PathBuf};
 
@@ -742,6 +745,39 @@ fn auto_runs_the_before_load_program_once_when_the_hip_step_fails_after_it() {
         .lines()
         .count();
     assert_eq!(runs, 1, "the hook ran {runs} times");
+}
+
+// covers S13-R006
+#[cfg(feature = "hip")]
+#[test]
+fn the_before_load_program_of_a_hip_start_is_logged_and_its_error_named_once() {
+    if !hip_backend_built() {
+        eprintln!("SKIP: the HIP backend is not built");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35moe");
+    let run = |script: &str| {
+        let hook = ["sh", "-c", script].map(str::to_owned);
+        let sink = logs::Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        let r = tracing::subscriber::with_default(subscriber, || {
+            reason(choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real)).to_string()
+        });
+        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (r, log)
+    };
+    let (_, log) = run("echo freed 3 GiB");
+    assert!(
+        log.contains("before_load hook output: freed 3 GiB"),
+        "{log}"
+    );
+    let (error, _) = run("echo no room >&2; exit 3");
+    assert!(error.contains("no room"), "{error}");
+    assert_eq!(error.matches("before_load").count(), 1, "{error}");
 }
 
 // covers S19-R149
