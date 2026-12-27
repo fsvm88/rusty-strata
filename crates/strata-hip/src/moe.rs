@@ -287,25 +287,11 @@ pub fn plan_split(
         + 64 * 1024 * 1024
         // the batched prompt path's 16-row score block over the cached cells
         + 16 * (hp.n_head * context) as u64 * 4;
-    let mut used = base;
-    for il in 0..hp.n_layer {
-        let prefix = format!("blk.{il}.");
-        let mut layer = kv_bytes;
-        for name in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
-            layer += bytes(name);
-        }
-        if used + layer > budget {
-            if il == 0 {
-                return Err(HipError::Unsupported(format!(
-                    "one {} layer needs {layer} bytes and the HIP budget is {budget}",
-                    family.name()
-                )));
-            }
-            return Ok(il);
-        }
-        used += layer;
-    }
-    Ok(hp.n_layer)
+    let layers: Vec<u64> = (0..hp.n_layer)
+        .map(|il| whole_model::layer_bytes(set, il) + kv_bytes)
+        .collect();
+    // the head is part of `base`: the embedding table is on the card whatever the split
+    whole_model::plan_prefix(family.name(), base, 0, &layers, budget)
 }
 
 /// The shared expert of one `qwen2moe` layer.

@@ -75,6 +75,38 @@ pub struct Hp35 {
 }
 
 impl Hp35 {
+    /// From the CPU engine's hyperparameters; a dense model is one expert of its dense width.
+    fn of(hp: &strata_engine::model::Hparams) -> Self {
+        Self {
+            n_layer: hp.n_layer,
+            n_embd: hp.n_embd,
+            n_head: hp.n_head,
+            n_head_kv: hp.n_head_kv,
+            head_dim: hp.head_dim,
+            n_rot: hp.n_rot,
+            n_expert: if hp.n_expert == 0 { 1 } else { hp.n_expert },
+            n_expert_used: if hp.n_expert == 0 {
+                1
+            } else {
+                hp.n_expert_used
+            },
+            n_ff_exp: if hp.n_expert == 0 {
+                hp.n_ff
+            } else {
+                hp.n_ff_exp
+            },
+            n_ff_shexp: hp.n_ff_shexp,
+            dense: hp.n_expert == 0,
+            n_vocab: hp.n_vocab,
+            eps: hp.eps,
+            conv_kernel: hp.linear.conv_kernel,
+            ssm_head_dim: hp.linear.head_dim,
+            n_k_heads: hp.linear.n_k_heads,
+            n_v_heads: hp.linear.n_v_heads,
+            interval: hp.full_attention_interval,
+        }
+    }
+
     /// `2 * key_dim + value_dim`.
     #[must_use]
     pub fn conv_dim(&self) -> usize {
@@ -278,59 +310,21 @@ pub fn plan_split(
         + 64 * 1024 * 1024
         // the batched prompt path's 16-row score block over the cached cells
         + 16 * (hp.n_head * context) as u64 * 4;
-    let h = Hp35 {
-        n_layer: hp.n_layer,
-        n_embd: hp.n_embd,
-        n_head: hp.n_head,
-        n_head_kv: hp.n_head_kv,
-        head_dim: hp.head_dim,
-        n_rot: hp.n_rot,
-        n_expert: if hp.n_expert == 0 { 1 } else { hp.n_expert },
-        n_expert_used: if hp.n_expert == 0 {
-            1
-        } else {
-            hp.n_expert_used
-        },
-        n_ff_exp: if hp.n_expert == 0 {
-            hp.n_ff
-        } else {
-            hp.n_ff_exp
-        },
-        n_ff_shexp: hp.n_ff_shexp,
-        dense: hp.n_expert == 0,
-        n_vocab: hp.n_vocab,
-        eps: hp.eps,
-        conv_kernel: hp.linear.conv_kernel,
-        ssm_head_dim: hp.linear.head_dim,
-        n_k_heads: hp.linear.n_k_heads,
-        n_v_heads: hp.linear.n_v_heads,
-        interval: hp.full_attention_interval,
-    };
-    let mut used = base;
-    for il in 0..h.n_layer {
-        let prefix = format!("blk.{il}.");
-        let mut layer = 0u64;
-        for name in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
-            layer += bytes(name);
-        }
-        if h.is_attention(il) {
+    let h = Hp35::of(hp);
+    let layers: Vec<u64> = (0..h.n_layer)
+        .map(|il| {
             // the device cache is `kv_cache_buffer`'s: both sides in the configured format (this engine takes no window)
-            layer += context as u64 * cell_bytes(kv, h.n_head_kv, h.head_dim);
-        } else {
-            layer += ((h.conv_kernel - 1) * h.conv_dim() * 4
-                + h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim * 4) as u64;
-        }
-        if used + layer > budget {
-            if il == 0 {
-                return Err(HipError::Unsupported(format!(
-                    "one qwen35moe layer needs {layer} bytes and the HIP budget is {budget}"
-                )));
-            }
-            return Ok(il);
-        }
-        used += layer;
-    }
-    Ok(h.n_layer)
+            let state = if h.is_attention(il) {
+                context as u64 * cell_bytes(kv, h.n_head_kv, h.head_dim)
+            } else {
+                ((h.conv_kernel - 1) * h.conv_dim() * 4
+                    + h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim * 4) as u64
+            };
+            whole_model::layer_bytes(set, il) + state
+        })
+        .collect();
+    // the head is part of `base`: the embedding table is on the card whatever the split
+    whole_model::plan_prefix("qwen35moe", base, 0, &layers, budget)
 }
 
 impl<'a> HipQwen35<'a> {
@@ -375,34 +369,7 @@ impl<'a> HipQwen35<'a> {
                 hp.linear.head_dim
             )));
         }
-        let h = Hp35 {
-            n_layer: hp.n_layer,
-            n_embd: hp.n_embd,
-            n_head: hp.n_head,
-            n_head_kv: hp.n_head_kv,
-            head_dim: hp.head_dim,
-            n_rot: hp.n_rot,
-            n_expert: if hp.n_expert == 0 { 1 } else { hp.n_expert },
-            n_expert_used: if hp.n_expert == 0 {
-                1
-            } else {
-                hp.n_expert_used
-            },
-            n_ff_exp: if hp.n_expert == 0 {
-                hp.n_ff
-            } else {
-                hp.n_ff_exp
-            },
-            n_ff_shexp: hp.n_ff_shexp,
-            dense: hp.n_expert == 0,
-            n_vocab: hp.n_vocab,
-            eps: hp.eps,
-            conv_kernel: hp.linear.conv_kernel,
-            ssm_head_dim: hp.linear.head_dim,
-            n_k_heads: hp.linear.n_k_heads,
-            n_v_heads: hp.linear.n_v_heads,
-            interval: hp.full_attention_interval,
-        };
+        let h = Hp35::of(hp);
         let sections = cpu.rope_sections().map(|s| {
             let mut bytes = Vec::with_capacity(16);
             for v in s {

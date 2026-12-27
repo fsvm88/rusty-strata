@@ -196,6 +196,26 @@ macro_rules! layer_split_tests {
                 let plan = |budget| strata_hip::$module::plan_layers(set, 64, budget);
                 assert_eq!(plan(1 << 30).unwrap(), vec![true; n]);
                 assert!(plan(1 << 20).is_err());
+                // all layers without room for the head, which a whole model brings along, is not the whole model
+                let size = |name: &str| -> u64 {
+                    set.tensor_info(name).map_or(0, |i| {
+                        i.n_elements() / i.ty.block_elems() as u64 * i.ty.block_bytes() as u64
+                    })
+                };
+                let blocks: u64 = set
+                    .tensor_names()
+                    .filter(|n| n.starts_with("blk."))
+                    .map(size)
+                    .sum();
+                let head = size("output_norm.weight")
+                    + size("output.weight").max(if size("output.weight") == 0 {
+                        size("token_embd.weight")
+                    } else {
+                        0
+                    });
+                let short = (128 << 20) + blocks + head - 1;
+                let mask = strata_hip::$module::plan_layers(set, 1, short).unwrap();
+                assert!(mask.contains(&false), "{} at {short}: {mask:?}", $tag);
                 eprintln!(
                     "{} plan_layers with a tight budget: {:?}",
                     $tag,

@@ -179,46 +179,17 @@ pub fn plan_split(
     } else {
         0
     };
-    let bytes = |name: &str| whole_model::tensor_bytes(set, name);
-    let head = bytes("output.weight") + bytes("output_norm.weight");
-    let mut used = (64u64 << 20)
+    let base = (64u64 << 20)
         + if attn {
             16 * (cpu.hp.n_head * context) as u64 * 4
         } else {
             0
         };
-    for il in 0..cpu.hp.n_layer {
-        let mut layer = 0u64;
-        for s in [
-            "attn_norm.weight",
-            "post_attention_norm.weight",
-            "attn_q.weight",
-            "attn_k.weight",
-            "attn_v.weight",
-            "attn_output.weight",
-            "attn_output.bias",
-            "ffn_gate_inp.weight",
-            "ffn_gate_exps.weight",
-            "ffn_up_exps.weight",
-            "ffn_down_exps.weight",
-            // the down biases are uploaded for the device-side expert sum (`k_moe_combine`)
-            "ffn_down_exps.bias",
-        ] {
-            layer += bytes(&format!("blk.{il}.{s}"));
-        }
-        layer += per_layer;
-        let last = il + 1 == cpu.hp.n_layer;
-        if used + layer + if last { head } else { 0 } > budget {
-            if il == 0 {
-                return Err(HipError::Unsupported(format!(
-                    "one gpt-oss layer needs {layer} bytes and the HIP budget is {budget}"
-                )));
-            }
-            return Ok(il);
-        }
-        used += layer;
-    }
-    Ok(cpu.hp.n_layer)
+    let layers: Vec<u64> = (0..cpu.hp.n_layer)
+        .map(|il| whole_model::layer_bytes(set, il) + per_layer)
+        .collect();
+    let head = whole_model::head_bytes(set);
+    whole_model::plan_prefix("gpt-oss", base, head, &layers, budget)
 }
 
 /// Whether the device attention runs for `context` (ADR 0032): fast mode with the device routing (the expert weight

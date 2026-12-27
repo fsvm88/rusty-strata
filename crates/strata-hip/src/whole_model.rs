@@ -22,6 +22,80 @@ pub(crate) fn all_tensor_bytes(set: &GgufSet) -> u64 {
     set.tensor_names().map(|n| tensor_bytes(set, n)).sum()
 }
 
+/// The bytes of every tensor of layer `il`. A planner counts them all, whatever their names: a list of names forgets the one
+/// that a later loader adds.
+pub(crate) fn layer_bytes(set: &GgufSet, il: usize) -> u64 {
+    let prefix = format!("blk.{il}.");
+    set.tensor_names()
+        .filter(|n| n.starts_with(&prefix))
+        .map(|n| tensor_bytes(set, n))
+        .sum()
+}
+
+/// How many leading layers fit `budget` bytes on top of `base`; the last one brings `head` along (what only a whole model puts on
+/// the card).
+///
+/// # Errors
+/// The bytes of the first layer when not even it fits.
+pub(crate) fn fit_prefix(base: u64, head: u64, layers: &[u64], budget: u64) -> Result<usize, u64> {
+    let mut used = base;
+    for (il, &layer) in layers.iter().enumerate() {
+        let head = if il + 1 == layers.len() { head } else { 0 };
+        used = used.saturating_add(layer);
+        if used.saturating_add(head) > budget {
+            return if il == 0 { Err(layer) } else { Ok(il) };
+        }
+    }
+    Ok(layers.len())
+}
+
+/// [`fit_prefix`] with the error every planner of leading layers gives.
+pub(crate) fn plan_prefix(
+    arch: &str,
+    base: u64,
+    head: u64,
+    layers: &[u64],
+    budget: u64,
+) -> Result<usize, HipError> {
+    fit_prefix(base, head, layers, budget).map_err(|layer| {
+        HipError::Unsupported(format!(
+            "one {arch} layer needs {layer} bytes and the HIP budget is {budget}"
+        ))
+    })
+}
+
+/// Which layers to take for `budget` bytes on top of `base`, given each layer's (bytes on the card, bytes read per token): all of
+/// them when the `head` fits as well, which only a whole model puts there, else those with the most bytes read per byte on
+/// the card until the budget is spent, at least one fewer than all. `None` when not one fits.
+fn pick_layers(cost: &[(u64, u64)], base: u64, head: u64, budget: u64) -> Option<Vec<bool>> {
+    if base + head + cost.iter().map(|c| c.0).sum::<u64>() <= budget {
+        return Some(vec![true; cost.len()]);
+    }
+    let mut order: Vec<usize> = (0..cost.len()).collect();
+    // read / bytes, largest first (compared without division); ties by position
+    order.sort_by(|&a, &b| {
+        let (ca, cb) = (cost[a], cost[b]);
+        (u128::from(cb.1) * u128::from(ca.0))
+            .cmp(&(u128::from(ca.1) * u128::from(cb.0)))
+            .then(a.cmp(&b))
+    });
+    let mut mask = vec![false; cost.len()];
+    let mut used = base;
+    let mut last = None;
+    for il in order {
+        if used + cost[il].0 <= budget {
+            mask[il] = true;
+            used += cost[il].0;
+            last = Some(il);
+        }
+    }
+    if !mask.contains(&false) {
+        // every layer without the head: a whole model would bring it, so the least useful layer stays on the host
+        mask[last?] = false;
+    }
+    mask.contains(&true).then_some(mask)
+}
+
 /// The head's tensor: `output.weight`, or the embedding table when the file ties them.
 pub(crate) fn output_name(set: &GgufSet) -> &'static str {
     if set.tensor_info("output.weight").is_some() {
@@ -65,32 +139,12 @@ pub(crate) fn plan_layers(
         }
         cost.push((total + cache(il), active));
     }
-    if base + head_bytes(set) + cost.iter().map(|c| c.0).sum::<u64>() <= budget {
-        return Ok(vec![true; n_layer]);
-    }
-    let mut order: Vec<usize> = (0..n_layer).collect();
-    // active / total, largest first (compared without division); ties by position
-    order.sort_by(|&a, &b| {
-        let (ca, cb) = (cost[a], cost[b]);
-        (u128::from(cb.1) * u128::from(ca.0))
-            .cmp(&(u128::from(ca.1) * u128::from(cb.0)))
-            .then(a.cmp(&b))
-    });
-    let mut mask = vec![false; n_layer];
-    let mut used = base;
-    for il in order {
-        if used + cost[il].0 <= budget {
-            mask[il] = true;
-            used += cost[il].0;
-        }
-    }
-    if !mask.contains(&true) {
-        return Err(HipError::Unsupported(format!(
+    pick_layers(&cost, base, head_bytes(set), budget).ok_or_else(|| {
+        HipError::Unsupported(format!(
             "not one {arch} layer fits the {} MiB of video memory available",
             budget >> 20
-        )));
-    }
-    Ok(mask)
+        ))
+    })
 }
 
 /// Refuses what these engines do not run: a zero context, exact mode, a KV window and a KV format other than f32.
@@ -198,4 +252,54 @@ pub(crate) fn check_slot(
         )));
     }
     Ok(pos)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn the_leading_layers_are_counted_to_the_byte() {
+        let layers = [10, 20, 30];
+        for (budget, want) in [
+            (104, Err(10)),
+            (105, Ok(1)),
+            (124, Ok(1)),
+            (125, Ok(2)),
+            // the last layer brings the head
+            (171, Ok(2)),
+            (172, Ok(3)),
+        ] {
+            assert_eq!(fit_prefix(95, 17, &layers, budget), want, "{budget}");
+        }
+        assert_eq!(
+            fit_prefix(5, 5, &[10], 19),
+            Err(10),
+            "one layer and its head"
+        );
+        assert_eq!(
+            fit_prefix(0, 0, &[u64::MAX, 1], u64::MAX - 1),
+            Err(u64::MAX)
+        );
+        assert_eq!(fit_prefix(0, 7, &[], 0), Ok(0));
+    }
+
+    #[test]
+    fn a_whole_model_is_taken_only_with_its_head() {
+        // (bytes on the card, bytes read per token)
+        let cost = [(100, 100), (100, 10), (50, 50)];
+        let pick = |budget| pick_layers(&cost, 5, 40, budget);
+        assert_eq!(pick(295), Some(vec![true; 3]));
+        // the layers fit and the head does not: one stays behind, the one that reads the least per byte
+        for budget in [255, 294] {
+            assert_eq!(pick(budget), Some(vec![true, false, true]), "{budget}");
+        }
+        assert_eq!(pick(254), Some(vec![true, false, true]));
+        assert_eq!(pick(154), Some(vec![true, false, false]));
+        // the best layer does not fit, a smaller one does
+        assert_eq!(pick(60), Some(vec![false, false, true]));
+        assert_eq!(pick(54), None);
+        // one layer that fits without its head is no split
+        assert_eq!(pick_layers(&[(10, 1)], 0, 5, 12), None);
+    }
 }

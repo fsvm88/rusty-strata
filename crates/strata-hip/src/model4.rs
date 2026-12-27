@@ -348,6 +348,32 @@ pub struct Hp4 {
 }
 
 impl Hp4 {
+    /// From the CPU engine's hyperparameters.
+    fn of(hp: &strata_engine::model4::Hp4) -> Self {
+        Self {
+            n_layer: hp.n_layer,
+            n_embd: hp.n_embd,
+            hc: hp.hc,
+            rank: hp.hc_rank,
+            n_head: hp.n_head,
+            n_head_kv: hp.n_head_kv,
+            head_dim: hp.head_dim,
+            n_rot: hp.n_rot,
+            n_expert: hp.n_expert,
+            n_used: hp.n_expert_used,
+            n_ff: hp.n_ff_exp,
+            n_sh: hp.n_ff_shexp,
+            n_vocab: hp.n_vocab,
+            eps: hp.eps,
+            ssm_head: hp.linear.head_dim,
+            n_k: hp.linear.n_k_heads,
+            n_v: hp.linear.n_v_heads,
+            conv_kernel: hp.linear.conv_kernel,
+            ple_layer: hp.ple.as_ref().map(|p| p.layer),
+            dense_limit: hp.dense_limit,
+        }
+    }
+
     fn conv_dim(&self) -> usize {
         2 * self.n_k * self.ssm_head + self.n_v * self.ssm_head
     }
@@ -371,28 +397,7 @@ pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<boo
         return Err(HipError::Invalid("a zero context".into()));
     }
     let bytes = |name: &str| whole_model::tensor_bytes(set, name);
-    let h = Hp4 {
-        n_layer: hp.n_layer,
-        n_embd: hp.n_embd,
-        hc: hp.hc,
-        rank: hp.hc_rank,
-        n_head: hp.n_head,
-        n_head_kv: hp.n_head_kv,
-        head_dim: hp.head_dim,
-        n_rot: hp.n_rot,
-        n_expert: hp.n_expert,
-        n_used: hp.n_expert_used,
-        n_ff: hp.n_ff_exp,
-        n_sh: hp.n_ff_shexp,
-        n_vocab: hp.n_vocab,
-        eps: hp.eps,
-        ssm_head: hp.linear.head_dim,
-        n_k: hp.linear.n_k_heads,
-        n_v: hp.linear.n_v_heads,
-        conv_kernel: hp.linear.conv_kernel,
-        ple_layer: hp.ple.as_ref().map(|p| p.layer),
-        dense_limit: hp.dense_limit,
-    };
+    let h = Hp4::of(hp);
     let kv = if std::env::var_os("STRATA_PLAN_KV_EXCLUDED").is_some() {
         0
     } else {
@@ -404,19 +409,11 @@ pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<boo
         + bytes("output_hc_down.weight")
         + bytes("output_hc_up.weight")
         + bytes("output_norm.weight")
-        + if bytes("output.weight") > 0 {
-            bytes("output.weight")
-        } else {
-            bytes("token_embd.weight")
-        };
+        + bytes(whole_model::output_name(set));
     let mut used = head + 64 * 1024 * 1024;
     let mut mask = vec![false; h.n_layer];
     for (il, slot) in mask.iter_mut().enumerate() {
-        let prefix = format!("blk.{il}.");
-        let mut layer = 0u64;
-        for name in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
-            layer += bytes(name);
-        }
+        let mut layer = whole_model::layer_bytes(set, il);
         layer += if hp.recurrent[il] { linear_state } else { kv };
         if let Some((_, dim, _)) = hp.index {
             let r = hp.ratios.get(il).copied().unwrap_or(0);
@@ -464,28 +461,7 @@ impl<'a> HipQwen4<'a> {
                 hp.linear.head_dim
             )));
         }
-        let h = Hp4 {
-            n_layer: hp.n_layer,
-            n_embd: hp.n_embd,
-            hc: hp.hc,
-            rank: hp.hc_rank,
-            n_head: hp.n_head,
-            n_head_kv: hp.n_head_kv,
-            head_dim: hp.head_dim,
-            n_rot: hp.n_rot,
-            n_expert: hp.n_expert,
-            n_used: hp.n_expert_used,
-            n_ff: hp.n_ff_exp,
-            n_sh: hp.n_ff_shexp,
-            n_vocab: hp.n_vocab,
-            eps: hp.eps,
-            ssm_head: hp.linear.head_dim,
-            n_k: hp.linear.n_k_heads,
-            n_v: hp.linear.n_v_heads,
-            conv_kernel: hp.linear.conv_kernel,
-            ple_layer: hp.ple.as_ref().map(|p| p.layer),
-            dense_limit: hp.dense_limit,
-        };
+        let h = Hp4::of(hp);
         let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / h.n_rot as f32);
         let sections = cpu.rope_sections().map(|s| {
             let mut bytes = Vec::with_capacity(16);

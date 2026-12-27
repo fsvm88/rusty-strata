@@ -42,6 +42,39 @@ fn the_split_plan_counts_the_latent_cache() {
 
 // covers S24-R002
 #[test]
+fn the_split_plan_counts_every_tensor_of_a_layer() {
+    // no device needed. The per-head attention matrices go to the card when the attention runs there
+    for legacy_kv_b in [false, true] {
+        let opts = Deepseek2Opts {
+            legacy_kv_b,
+            ..Deepseek2Opts::default()
+        };
+        with_set(
+            "deepseek2-exact",
+            &common::tiny_deepseek2_opts(22, &opts),
+            |set| {
+                let hp = Deepseek2::load(set).unwrap().hp.clone();
+                let size = |name: &str| -> u64 {
+                    let i = set.tensor_info(name).unwrap();
+                    i.n_elements() / i.ty.block_elems() as u64 * i.ty.block_bytes() as u64
+                };
+                let on_card = |n: &&str| n.starts_with("blk.") || n.starts_with("output");
+                let tensors: u64 = set.tensor_names().filter(on_card).map(size).sum();
+                let cache = (hp.n_layer * 64 * (hp.kv_lora + hp.rope) * 4) as u64;
+                let scores = Hip::mla_part_floats(64, 16, hp.n_head, hp.kv_lora) as u64 * 4;
+                let total = (64 << 20) + tensors + cache + scores;
+                let plan = |budget| {
+                    strata_hip::deepseek2::plan_split(set, 64, budget, KvFormat::F32).unwrap()
+                };
+                assert_eq!(plan(total), hp.n_layer);
+                assert_eq!(plan(total - 1), hp.n_layer - 1);
+            },
+        );
+    }
+}
+
+// covers S24-R002
+#[test]
 fn the_device_engine_is_the_cpu_engine_bit_for_bit_on_every_variant_and_split() {
     if std::env::var("STRATA_TEST_HIP").is_ok_and(|v| v == "0") || !Hip::is_available() {
         eprintln!("SKIP: no HIP device");

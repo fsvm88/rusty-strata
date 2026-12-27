@@ -147,7 +147,8 @@ fn split_kv_or_legacy(set: &GgufSet) -> bool {
 }
 
 /// The number of leading layers whose device weights fit `budget` bytes (a 64 MiB scratch allowance included, the head counted when the
-/// whole stack fits; the embedding and the host-side absorbed attention tensors are not counted, they stay with the CPU engine). `n_layer` when the whole
+/// whole stack fits; the embedding stays with the CPU engine). Every tensor of a layer counts, the per-head attention matrices too: they go
+/// to the card when the attention runs there. `n_layer` when the whole
 /// stack fits.
 ///
 /// # Errors
@@ -168,50 +169,18 @@ pub fn plan_split(
     let indexer = cpu.hp.indexer.map_or(0, |ix| ix.head_dim);
     let (k_code, _) = format_codes(kv);
     let cache = context as u64 * (cell_side_bytes(k_code, 1, width) + indexer as u64 * 4);
-    let bytes = |name: &str| whole_model::tensor_bytes(set, name);
-    let head = whole_model::head_bytes(set);
     // the batched MLA attention keeps a score block over the cached cells for a chunk of rows
     let scratch = Hip::mla_part_floats(context, 16, cpu.hp.n_head, cpu.hp.kv_lora) as u64 * 4;
-    let mut used = (64u64 << 20) + scratch;
-    for il in 0..cpu.hp.n_layer {
-        let mut layer = 0u64;
-        for s in [
-            "attn_norm.weight",
-            "attn_q.weight",
-            "attn_q_a.weight",
-            "attn_q_b.weight",
-            "attn_kv_a_mqa.weight",
-            "attn_output.weight",
-            "ffn_norm.weight",
-            "ffn_gate.weight",
-            "ffn_up.weight",
-            "ffn_down.weight",
-            "ffn_gate_inp.weight",
-            "ffn_gate_exps.weight",
-            "ffn_up_exps.weight",
-            "ffn_down_exps.weight",
-            "ffn_gate_shexp.weight",
-            "ffn_up_shexp.weight",
-            "ffn_down_shexp.weight",
-            "indexer.attn_q_b.weight",
-            "indexer.attn_k.weight",
-            "indexer.proj.weight",
-        ] {
-            layer += bytes(&format!("blk.{il}.{s}"));
-        }
-        layer += cache;
-        let last = il + 1 == cpu.hp.n_layer;
-        if used + layer + if last { head } else { 0 } > budget {
-            if il == 0 {
-                return Err(HipError::Unsupported(format!(
-                    "one deepseek2 layer needs {layer} bytes and the HIP budget is {budget}"
-                )));
-            }
-            return Ok(il);
-        }
-        used += layer;
-    }
-    Ok(cpu.hp.n_layer)
+    let layers: Vec<u64> = (0..cpu.hp.n_layer)
+        .map(|il| whole_model::layer_bytes(set, il) + cache)
+        .collect();
+    whole_model::plan_prefix(
+        "deepseek2",
+        (64 << 20) + scratch,
+        whole_model::head_bytes(set),
+        &layers,
+        budget,
+    )
 }
 
 /// Buffers of the chunked prefill: up to [`CHUNK`] token rows at once.

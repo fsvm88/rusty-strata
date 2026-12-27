@@ -307,24 +307,14 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
         let mut total =
             (64u64 << 20) + chunk_scores + size("output.weight") + size("output_norm.weight");
         for il in 0..n_layer {
-            for s in [
-                "attn_norm.weight",
-                "post_attention_norm.weight",
-                "attn_q.weight",
-                "attn_k.weight",
-                "attn_v.weight",
-                "attn_output.weight",
-                "attn_output.bias",
-                "ffn_gate_inp.weight",
-                "ffn_gate_exps.weight",
-                "ffn_up_exps.weight",
-                "ffn_down_exps.weight",
-                "ffn_down_exps.bias",
-            ] {
-                let b = size(&format!("blk.{il}.{s}"));
-                assert!(b > 0, "blk.{il}.{s} is missing from the fixture");
-                total += b;
-            }
+            // fast mode uploads every tensor of a layer, the gate, up and down biases of the experts too
+            let prefix = format!("blk.{il}.");
+            total += set
+                .tensor_names()
+                .filter(|n| n.starts_with(&prefix))
+                .map(size)
+                .sum::<u64>();
+            assert!(size(&format!("blk.{il}.ffn_up_exps.bias")) > 0);
             total += attn_per_layer;
         }
         assert_eq!(
@@ -334,7 +324,7 @@ fn the_split_plan_counts_every_uploaded_byte_of_a_layer_including_the_down_biase
         assert_eq!(
             strata_hip::gptoss::plan_split(set, 64, total - 1, KvPlan::default(), true).unwrap(),
             n_layer - 1,
-            "one byte under the exact total must leave the last layer out: the down biases are part of it"
+            "one byte under the exact total must leave the last layer out"
         );
     });
 }
@@ -355,26 +345,13 @@ fn the_split_plan_counts_the_device_kv_cache_only_when_the_device_attention_runs
                 (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
             })
         };
-        // exactly the tensors and the head the plan charges
+        // every tensor of the layers, and the head
         let mut weights = size("output.weight") + size("output_norm.weight");
-        for il in 0..n_layer {
-            for s in [
-                "attn_norm.weight",
-                "post_attention_norm.weight",
-                "attn_q.weight",
-                "attn_k.weight",
-                "attn_v.weight",
-                "attn_output.weight",
-                "attn_output.bias",
-                "ffn_gate_inp.weight",
-                "ffn_gate_exps.weight",
-                "ffn_up_exps.weight",
-                "ffn_down_exps.weight",
-                "ffn_down_exps.bias",
-            ] {
-                weights += size(&format!("blk.{il}.{s}"));
-            }
-        }
+        weights += set
+            .tensor_names()
+            .filter(|n| n.starts_with("blk."))
+            .map(size)
+            .sum::<u64>();
         let plan = |ctx, budget, kv| strata_hip::gptoss::plan_split(set, ctx, budget, kv, true);
         let f32_plan = KvPlan {
             format: KvFormat::F32,
