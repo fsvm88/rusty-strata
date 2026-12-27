@@ -17,10 +17,12 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
 - **Score scale** `mscale^2 / sqrt(nope + rope)` with llama.cpp's YaRN pre-scaling: `attn_factor_org = attn_factor * (1 + 0.1 ln(1/freq_scale))`,
   `mscale = attn_factor_org * (1 + 0.1 * yarn_log_mul * ln(1/freq_scale))`, where `yarn_log_mul` is the key `rope.scaling.yarn_log_multiplier`
   divided by 0.1 (the converter writes `mscale_all_dim * 0.1`). With no scaling this is `1 / sqrt(nope + rope)`.
-- **YaRN attention factor for the RoPE** (llama-context.cpp): with `ext_factor != 0` and `f = 1/freq_scale`, the factor handed to RoPE is
-  `get_mscale(f, m) / get_mscale(f, log_mul) / (1 + 0.1 ln f)` (`m = 1`, or `log_mul` when that differs from 1 and is non-zero; plain
-  `get_mscale(f, 1) / (1 + 0.1 ln f)` when `log_mul` is 0), times `rope.scaling.attn_factor` when present; `get_mscale(s, m)` is 1 for `s <= 1`
-  and `0.1 m ln s + 1` otherwise.
+- **YaRN attention factor for the RoPE** (llama.cpp `get_yarn_attn_factor`, `llama-model.cpp` and `models/deepseek2.cpp`): with
+  `ext_factor != 0` and `f = 1/freq_scale`, the factor handed to RoPE is `a / (1 + 0.1 ln f)`, times `rope.scaling.attn_factor` when present.
+  `a` is `get_mscale(f, 1)` when `log_mul` is 0, else 1 for `deepseek2` (its `mscale` and `mscale_all_dim` are equal and cancel) and
+  `get_mscale(f, 1) / get_mscale(f, log_mul)` for `deepseek32`; `get_mscale(s, m)` is 1 for `s <= 1` and `0.1 m ln s + 1` otherwise. The two
+  agree at a `log_mul` of 1, the only value the llama.cpp oracle cases use: a `deepseek32` file with another one is checked against
+  llama.cpp's source only (read 2026-12-27), not against its output.
 - **FFN:** the first `leading_dense_block_count` layers are a dense SwiGLU of `feed_forward_length`; the others are a routed MoE plus a shared
   expert (`expert_shared_count * expert_feed_forward_length` wide), outputs added.
 - **Router:** logits `ffn_gate_inp . x`; probabilities by `expert_gating_func` (absent or 1: softmax, 2: sigmoid); a selection bias

@@ -453,6 +453,20 @@ pub struct Deepseek2<'a> {
     prefill_rows: usize,
 }
 
+/// The attention factor YaRN hands to the RoPE for a context extended `factor` times (llama.cpp `get_yarn_attn_factor`, then the
+/// cancelling of the `1 + 0.1 ln factor` ggml applies itself). A `deepseek2` file with a log multiplier other than 0 or 1 has equal
+/// `mscale` and `mscale_all_dim`, which cancel; `deepseek32` (`dsa`) keeps the general rule with an `mscale` of 1.
+fn yarn_attn_factor(dsa: bool, factor: f32, log_mul: f32) -> f32 {
+    let a = if log_mul == 0.0 {
+        get_mscale(factor, 1.0)
+    } else if dsa {
+        get_mscale(factor, 1.0) / get_mscale(factor, log_mul)
+    } else {
+        1.0
+    };
+    a * (1.0 / (1.0 + 0.1 * factor.ln()))
+}
+
 /// llama.cpp's `get_mscale` (llama-context.cpp).
 fn get_mscale(scale: f32, mscale: f32) -> f32 {
     if scale <= 1.0 {
@@ -540,18 +554,7 @@ impl<'a> Deepseek2<'a> {
         // llama-context.cpp: the YaRN attention factor the graph's RoPE sees
         if rope_scaling.ext_factor != 0.0 {
             let factor = (1.0 / rope_scaling.freq_scale()) as f32;
-            let mut a = if hp.yarn_log_mul != 0.0 {
-                // DeepSeek V2 special case: `mscale = mscale_all_dim` unless that is 1
-                let mscale = if hp.yarn_log_mul != 1.0 {
-                    hp.yarn_log_mul
-                } else {
-                    1.0
-                };
-                get_mscale(factor, mscale) / get_mscale(factor, hp.yarn_log_mul)
-            } else {
-                get_mscale(factor, 1.0)
-            };
-            a *= 1.0 / (1.0 + 0.1 * factor.ln());
+            let a = yarn_attn_factor(k.arch == ARCH_DSA, factor, hp.yarn_log_mul);
             rope_scaling.attn_factor = f64::from(a);
         }
         if k.get("rope.scaling.attn_factor").is_some() {
@@ -1250,4 +1253,24 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
         .enumerate()
         .map(|(i, &v)| ((v - mean as f32) * scale) * w[i] + b[i])
         .collect()
+}
+
+#[cfg(test)]
+mod yarn_tests {
+    use super::yarn_attn_factor;
+
+    // covers S17f-R001
+    #[test]
+    fn only_deepseek2_cancels_the_attention_factor() {
+        let ln = 0.1 * 4f32.ln();
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-6, "{a} {b}");
+        for dsa in [false, true] {
+            // no multiplier: the plain factor, which ggml applies itself; the converter's 0.1 (a multiplier of 1): cancelled
+            close(yarn_attn_factor(dsa, 4.0, 0.0), 1.0);
+            close(yarn_attn_factor(dsa, 4.0, 1.0), 1.0 / (1.0 + ln));
+        }
+        close(yarn_attn_factor(false, 4.0, 0.5), 1.0 / (1.0 + ln));
+        close(yarn_attn_factor(true, 4.0, 0.5), 1.0 / (1.0 + 0.5 * ln));
+        close(yarn_attn_factor(true, 1.0, 0.5), 1.0);
+    }
 }
