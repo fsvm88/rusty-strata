@@ -37,7 +37,7 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::{Dims, GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
 use crate::linear::Matrix;
@@ -405,18 +405,8 @@ fn legacy_kv_b<'a>(
     nh: usize,
 ) -> Result<(KeyB<'a>, ExpertSet<'a>), ModelError> {
     let per = nope + vd;
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
-    let expected = vec![kl as u64, (nh * per) as u64];
-    if info.dims != expected {
-        return Err(ModelError::Shape {
-            name: name.to_owned(),
-            expected,
-            found: info.dims.clone(),
-        });
-    }
-    let all = ExpertSet::new(set.tensor_data(name)?, info.ty, per, kl, nh)?;
+    let t = set.view(name, &[kl, nh * per], Dims::Exact)?;
+    let all = ExpertSet::new(t.data, t.ty, per, kl, nh)?;
     let mut w = vec![0f32; nh * nope * kl];
     for h in 0..nh {
         let m = all.rows_view(0, nope).get(h);

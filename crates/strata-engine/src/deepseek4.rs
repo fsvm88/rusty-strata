@@ -34,12 +34,12 @@ use std::collections::VecDeque;
 
 use rayon::prelude::*;
 
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::{Dims, GgmlType, GgufSet, Value};
 
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, key_f,
-    key_u, matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor,
+    grouped, key_f, key_u, matrix,
 };
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
@@ -764,29 +764,18 @@ impl<'a> Deepseek4<'a> {
             };
             let select = if il < hp.hash_layers {
                 let name = t("ffn_gate_tid2eid.weight");
-                let info = set
-                    .tensor_info(&name)
-                    .ok_or_else(|| ModelError::Tensor(name.clone()))?;
-                if info.dims != [hp.n_expert_used as u64, hp.n_vocab as u64]
-                    || info.ty != strata_gguf::GgmlType::I32
-                {
-                    return Err(ModelError::Shape {
-                        name,
-                        expected: vec![hp.n_expert_used as u64, hp.n_vocab as u64],
-                        found: info.dims.clone(),
-                    });
+                let ids = set.view(&name, &[hp.n_expert_used, hp.n_vocab], Dims::Exact)?;
+                if ids.ty != GgmlType::I32 {
+                    return Err(ModelError::Unsupported(format!(
+                        "{name} has type {}; expert ids are I32",
+                        ids.ty.name()
+                    )));
                 }
-                let table: Vec<i32> = set
-                    .tensor_data(&t("ffn_gate_tid2eid.weight"))?
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| i32::from_le_bytes(*b))
-                    .collect();
+                let (ids, _) = ids.data.as_chunks::<4>();
+                let table: Vec<i32> = ids.iter().map(|b| i32::from_le_bytes(*b)).collect();
                 if let Some(bad) = table.iter().find(|&&x| x < 0 || x as usize >= hp.n_expert) {
                     return Err(ModelError::Hparam(format!(
-                        "{}: expert id {bad} outside 0..{}",
-                        t("ffn_gate_tid2eid.weight"),
+                        "{name}: expert id {bad} outside 0..{}",
                         hp.n_expert
                     )));
                 }
@@ -797,20 +786,7 @@ impl<'a> Deepseek4<'a> {
             let (ne, nff) = (hp.n_expert, hp.n_ff_exp);
             let shared = nff * hp.n_expert_shared;
             // the file stores wo_a as [o_group_dim, o_lora * o_groups]; the reference reads it as [o_group_dim, o_lora, o_groups]
-            let wo_a_name = t("attn_output_a.weight");
-            let info = set
-                .tensor_info(&wo_a_name)
-                .ok_or_else(|| ModelError::Tensor(wo_a_name.clone()))?;
-            let ok = info.dims == [o_group_dim as u64, (ol * og) as u64]
-                || info.dims == [o_group_dim as u64, ol as u64, og as u64];
-            if !ok {
-                return Err(ModelError::Shape {
-                    name: wo_a_name,
-                    expected: vec![o_group_dim as u64, ol as u64, og as u64],
-                    found: info.dims.clone(),
-                });
-            }
-            let wo_a = ExpertSet::new(set.tensor_data(&wo_a_name)?, info.ty, ol, o_group_dim, og)?;
+            let wo_a = grouped(set, &t("attn_output_a.weight"), o_group_dim, ol, og)?;
             layers.push(Layer {
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
                 sinks: f32_tensor(set, &t("attn_sinks.weight"), nh)?,

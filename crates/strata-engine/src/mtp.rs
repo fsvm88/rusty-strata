@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 
-use strata_gguf::{GgufSet, dequantize_row};
+use strata_gguf::{Dims, GgufSet};
 
 use crate::attention::{AttnShape, KvCache, KvFormat, attend};
 use crate::blocks::QkNormRope;
@@ -78,27 +78,14 @@ impl Default for MtpOptions {
 }
 
 /// Reads a tensor with exactly the dims `dims` as f32 (any stored type the weight dequantiser supports).
-fn tensor_f32(set: &GgufSet, name: &str, dims: &[u64]) -> Result<Vec<f32>, ModelError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
-    if info.dims != dims {
-        return Err(ModelError::Shape {
-            name: name.to_owned(),
-            expected: dims.to_vec(),
-            found: info.dims.clone(),
-        });
-    }
-    let n: usize = dims.iter().product::<u64>() as usize;
-    let mut out = vec![0f32; n];
-    dequantize_row(info.ty, set.tensor_data(name)?, &mut out)?;
-    Ok(out)
+fn tensor_f32(set: &GgufSet, name: &str, dims: &[usize]) -> Result<Vec<f32>, ModelError> {
+    Ok(set.view(name, dims, Dims::Exact)?.to_f32()?)
 }
 
 /// An RMS gamma of the draft file. The file stores the gamma without the `+1` that the main model's converter folds in,
 /// so the effective gamma is `1 + stored` (S06-R011).
 fn gain(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
-    let mut g = tensor_f32(set, name, &[len as u64])?;
+    let mut g = tensor_f32(set, name, &[len])?;
     g.iter_mut().for_each(|v| *v += 1.0);
     Ok(g)
 }
@@ -228,7 +215,7 @@ impl<'a> MtpWeights<'a> {
                 sh_gate_inp: tensor_f32(
                     set,
                     &format!("{l}.mlp.shared_expert_gate.weight"),
-                    &[e as u64, 1],
+                    &[e, 1],
                 )?,
             },
         })
@@ -246,7 +233,7 @@ impl<'a> MtpWeights<'a> {
         let (ne, ff, ffs) = (hp.n_expert, hp.n_ff_exp, hp.n_ff_shexp);
         let il = hp.n_layer;
         let t = |s: &str| format!("blk.{il}.{s}");
-        let plain = |name: &str, len: usize| tensor_f32(set, name, &[len as u64]);
+        let plain = |name: &str, len: usize| tensor_f32(set, name, &[len]);
         Ok(Self {
             fc: Fc::Joint(matrix(set, &t("nextn.eh_proj.weight"), 2 * e, e)?),
             per_stream_hnorm: true,

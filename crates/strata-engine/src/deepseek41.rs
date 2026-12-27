@@ -45,8 +45,8 @@ use crate::deepseek4::{
 };
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, key_f,
-    key_u, matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor,
+    grouped, key_f, key_u, matrix,
 };
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
@@ -919,20 +919,7 @@ impl<'a> Deepseek41<'a> {
                 }
                 _ => None,
             };
-            let wo_a_name = t("attn_output_a.weight");
-            let info = set
-                .tensor_info(&wo_a_name)
-                .ok_or_else(|| ModelError::Tensor(wo_a_name.clone()))?;
-            let ok = info.dims == [o_group_dim as u64, (ol * og) as u64]
-                || info.dims == [o_group_dim as u64, ol as u64, og as u64];
-            if !ok {
-                return Err(ModelError::Shape {
-                    name: wo_a_name,
-                    expected: vec![o_group_dim as u64, ol as u64, og as u64],
-                    found: info.dims.clone(),
-                });
-            }
-            let wo_a = ExpertSet::new(set.tensor_data(&wo_a_name)?, info.ty, ol, o_group_dim, og)?;
+            let wo_a = grouped(set, &t("attn_output_a.weight"), o_group_dim, ol, og)?;
             layers.push(Layer {
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
                 sinks: f32_tensor(set, &t("attn_sinks.weight"), nh)?,

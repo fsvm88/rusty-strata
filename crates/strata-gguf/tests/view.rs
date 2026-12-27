@@ -34,12 +34,12 @@ const TYPES: [GgmlType; 27] = [
     GgmlType::Ptq1_0,
 ];
 
-// covers S01-R035
+// covers S01-R035, S26-R003
 #[test]
 fn each_rule_accepts_its_dims_and_no_others() {
     use Dims::{Count, Exact, Padded, PaddedOrFlat};
     // stored, wanted, and which of Exact, Padded, PaddedOrFlat, Count take it
-    let cases: [(&[u64], &[u64], [bool; 4]); 13] = [
+    let cases: [(&[u64], &[u64], [bool; 4]); 15] = [
         (&[64, 32], &[64, 32], [true, true, true, true]),
         (&[64, 32, 1, 1], &[64, 32], [false, true, true, true]),
         (&[64], &[64, 1], [false, true, true, true]),
@@ -51,6 +51,8 @@ fn each_rule_accepts_its_dims_and_no_others() {
         (&[64, 256], &[64, 32, 8], [false, false, true, true]),
         (&[128, 128], &[64, 32, 8], [false, false, false, true]),
         (&[4, 1, 128], &[512], [false, false, false, true]),
+        (&[64, 32, 8, 1], &[64, 32, 8], [false, true, true, true]),
+        (&[64, 32], &[64, 32, 8], [false, false, false, false]),
         // a one in the middle is not padding
         (&[64, 1, 32], &[64, 32], [false, false, false, true]),
         // a product that overflows matches nothing by count, not even itself

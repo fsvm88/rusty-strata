@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use strata_gguf::{GgufSet, TensorAdvice, Value};
+use strata_gguf::{Dims, GgufSet, TensorAdvice, Value};
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
@@ -696,34 +696,19 @@ fn matrix_pair<'a>(
     rows_a: usize,
     rows_b: usize,
 ) -> Result<(Matrix<'a>, Matrix<'a>), ModelError> {
-    let Some(info) = set.tensor_info(merged) else {
+    if set.tensor_info(merged).is_none() {
         return Ok((matrix(set, a, cols, rows_a)?, matrix(set, b, cols, rows_b)?));
-    };
+    }
     let rows = rows_a
         .checked_add(rows_b)
         .ok_or_else(|| ModelError::Hparam(format!("{merged}: row count overflows")))?;
-    let shape_err = || ModelError::Shape {
-        name: merged.to_owned(),
-        expected: vec![cols as u64, rows as u64],
-        found: info.dims.clone(),
-    };
-    if info.dims != [cols as u64, rows as u64] {
-        return Err(shape_err());
-    }
-    let data = set.tensor_data(merged)?;
-    let (be, bb) = (info.ty.block_elems(), info.ty.block_bytes());
-    if be == 0 || !cols.is_multiple_of(be) {
-        return Err(shape_err());
-    }
-    let row_bytes = cols / be * bb;
-    let split = rows_a
-        .checked_mul(row_bytes)
-        .filter(|s| data.len() == rows.saturating_mul(row_bytes) && *s <= data.len())
-        .ok_or_else(shape_err)?;
-    let (da, db) = data.split_at(split);
+    let (da, db) = set
+        .view(merged, &[cols, rows], Dims::Exact)?
+        .split_rows(rows_a)
+        .ok_or_else(|| ModelError::Hparam(format!("{merged}: fewer than {rows_a} rows")))?;
     Ok((
-        Matrix::new(da, info.ty, rows_a, cols)?,
-        Matrix::new(db, info.ty, rows_b, cols)?,
+        Matrix::new(da.data, da.ty, rows_a, cols)?,
+        Matrix::new(db.data, db.ty, rows_b, cols)?,
     ))
 }
 

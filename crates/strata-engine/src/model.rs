@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use strata_gguf::{GgufError, GgufSet, dequantize_row};
+use strata_gguf::{Dims, GgufError, GgufSet};
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
@@ -51,7 +51,7 @@ pub enum ModelError {
     Arch(String),
     /// Lower-level GGUF error.
     #[error(transparent)]
-    Gguf(#[from] GgufError),
+    Gguf(GgufError),
     /// A hyperparameter value that cannot describe a runnable model.
     #[error("invalid hyperparameter: {0}")]
     Hparam(String),
@@ -91,6 +91,25 @@ pub enum ModelError {
         /// How many values the row holds.
         len: usize,
     },
+}
+
+/// A missing tensor and one of another shape are the engine's own errors; the rest stays a GGUF error.
+impl From<GgufError> for ModelError {
+    fn from(e: GgufError) -> Self {
+        match e {
+            GgufError::NoSuchTensor(name) => Self::Tensor(name),
+            GgufError::Shape {
+                tensor,
+                want,
+                found,
+            } => Self::Shape {
+                name: tensor,
+                expected: want,
+                found,
+            },
+            e => Self::Gguf(e),
+        }
+    }
 }
 
 /// Fails with [`ModelError::NonFinite`] if `x` holds a NaN or infinity. One pass over a few thousand floats per layer.
@@ -507,48 +526,23 @@ pub(crate) fn read_rope_sections(
     Ok(Some(s))
 }
 
+/// The `len` values of a tensor as `f32`, whatever its dims.
 pub(crate) fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
-    if info.n_elements() as usize != len {
-        return Err(ModelError::Shape {
-            name: name.to_owned(),
-            expected: vec![len as u64],
-            found: info.dims.clone(),
-        });
-    }
-    let mut out = vec![0f32; len];
-    dequantize_row(info.ty, set.tensor_data(name)?, &mut out)?;
-    Ok(out)
+    Ok(set.values(name, len)?)
 }
 
-/// `dims` equals `want` once trailing dimensions of 1 are dropped from both: the Mistral 5 Nano file stores its matrices as
-/// `[cols, rows, 1, 1]`, which has the same layout and meaning as `[cols, rows]`.
-pub(crate) fn dims_match(dims: &[u64], want: &[u64]) -> bool {
-    let trim = |d: &[u64]| d.iter().rposition(|&x| x != 1).map_or(0, |i| i + 1);
-    dims[..trim(dims)] == want[..trim(want)]
-}
-
+/// A weight matrix; the file may pad its dims with ones (Mistral 5 Nano's are `[cols, rows, 1, 1]`).
 pub(crate) fn matrix<'a>(
     set: &'a GgufSet,
     name: &str,
     cols: usize,
     rows: usize,
 ) -> Result<Matrix<'a>, ModelError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
-    if !dims_match(&info.dims, &[cols as u64, rows as u64]) {
-        return Err(ModelError::Shape {
-            name: name.to_owned(),
-            expected: vec![cols as u64, rows as u64],
-            found: info.dims.clone(),
-        });
-    }
-    Ok(Matrix::new(set.tensor_data(name)?, info.ty, rows, cols)?)
+    let t = set.view(name, &[cols, rows], Dims::Padded)?;
+    Ok(Matrix::new(t.data, t.ty, rows, cols)?)
 }
 
+/// A stack of `n` expert matrices.
 pub(crate) fn experts<'a>(
     set: &'a GgufSet,
     name: &str,
@@ -556,23 +550,20 @@ pub(crate) fn experts<'a>(
     rows: usize,
     n: usize,
 ) -> Result<ExpertSet<'a>, ModelError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| ModelError::Tensor(name.to_owned()))?;
-    if !dims_match(&info.dims, &[cols as u64, rows as u64, n as u64]) {
-        return Err(ModelError::Shape {
-            name: name.to_owned(),
-            expected: vec![cols as u64, rows as u64, n as u64],
-            found: info.dims.clone(),
-        });
-    }
-    Ok(ExpertSet::new(
-        set.tensor_data(name)?,
-        info.ty,
-        rows,
-        cols,
-        n,
-    )?)
+    let t = set.view(name, &[cols, rows, n], Dims::Padded)?;
+    Ok(ExpertSet::new(t.data, t.ty, rows, cols, n)?)
+}
+
+/// A stack of `n` matrices that the file may also store as one, `[cols, rows * n]`.
+pub(crate) fn grouped<'a>(
+    set: &'a GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    n: usize,
+) -> Result<ExpertSet<'a>, ModelError> {
+    let t = set.view(name, &[cols, rows, n], Dims::PaddedOrFlat)?;
+    Ok(ExpertSet::new(t.data, t.ty, rows, cols, n)?)
 }
 
 impl<'a> Qwen35Moe<'a> {
@@ -1269,26 +1260,4 @@ pub(crate) fn kv_bytes(layers: &[LayerState]) -> usize {
             LayerState::Linear(_) => 0,
         })
         .sum()
-}
-
-#[cfg(test)]
-mod dims_tests {
-    use super::dims_match;
-
-    // covers S26-R003
-    #[test]
-    fn trailing_ones_are_padding() {
-        assert!(dims_match(&[3072, 262_144], &[3072, 262_144]));
-        assert!(dims_match(&[3072, 262_144, 1, 1], &[3072, 262_144]));
-        assert!(dims_match(&[8, 4, 2, 1], &[8, 4, 2]));
-        assert!(dims_match(&[8], &[8, 1]));
-    }
-
-    #[test]
-    fn real_differences_still_fail() {
-        assert!(!dims_match(&[3072, 262_144], &[262_144, 3072]));
-        assert!(!dims_match(&[8, 4], &[8, 4, 2]));
-        assert!(!dims_match(&[8, 4, 2, 1], &[8, 2, 4]));
-        assert!(!dims_match(&[8, 1, 4], &[8, 4]));
-    }
 }
