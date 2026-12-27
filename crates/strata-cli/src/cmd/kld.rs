@@ -111,6 +111,21 @@ fn argmax(row: &[f32]) -> usize {
     best
 }
 
+/// `KL(reference || run)` in nats of the two rows' softmaxes, at least 0. `lr` and `lt` are scratch.
+fn kl(reference: &[f32], row: &[f32], (lr, lt): (&mut Vec<f64>, &mut Vec<f64>)) -> f64 {
+    lr.resize(row.len(), 0.0);
+    lt.resize(row.len(), 0.0);
+    log_softmax(reference, lr);
+    log_softmax(row, lt);
+    let mut kl = 0.0f64;
+    for (&a, &b) in lr.iter().zip(lt.iter()) {
+        if a > f64::NEG_INFINITY {
+            kl += a.exp() * (a - b);
+        }
+    }
+    kl.max(0.0)
+}
+
 /// The running statistics of a comparison.
 #[derive(Default)]
 struct Stats {
@@ -119,6 +134,103 @@ struct Stats {
     max_abs_diff: f32,
     nll_sum: f64,
     nll_n: u64,
+    scratch: (Vec<f64>, Vec<f64>),
+}
+
+impl Stats {
+    /// One position: the reference's logits against this run's.
+    fn compare(&mut self, reference: &[f32], row: &[f32]) {
+        let (lr, lt) = &mut self.scratch;
+        self.kld.push(kl(reference, row, (lr, lt)));
+        if argmax(reference) == argmax(row) {
+            self.top1_same += 1;
+        }
+        for (&x, &y) in reference.iter().zip(row) {
+            let d = (x - y).abs();
+            if d > self.max_abs_diff || d.is_nan() {
+                self.max_abs_diff = d;
+            }
+        }
+    }
+
+    /// What the compared positions add up to; `None` when there are none.
+    fn summary(&self) -> Option<Summary> {
+        let mut k = self.kld.clone();
+        k.sort_by(f64::total_cmp);
+        let (n, &max) = (k.len(), k.last()?);
+        let q = |p: f64| k[(((n - 1) as f64) * p).round() as usize];
+        Some(Summary {
+            positions: n,
+            mean: self.kld.iter().sum::<f64>() / n as f64,
+            median: q(0.5),
+            p90: q(0.9),
+            p99: q(0.99),
+            max,
+            top1_pct: 100.0 * self.top1_same as f64 / n as f64,
+        })
+    }
+}
+
+/// The divergences of a comparison (nats).
+#[derive(Debug, PartialEq)]
+struct Summary {
+    positions: usize,
+    mean: f64,
+    median: f64,
+    p90: f64,
+    p99: f64,
+    max: f64,
+    /// Positions whose most likely token is the same, in percent.
+    top1_pct: f64,
+}
+
+/// Exactly one thing to do with the logits: save, compare, score (`--perplexity`) or nothing (`--dump-only`).
+fn check_mode(a: &KldArgs) -> Result<(), &'static str> {
+    let files = usize::from(a.save.is_some()) + usize::from(a.reference.is_some());
+    match (a.perplexity, a.dump_only, files) {
+        (true, false, 0) | (false, true, 0) | (false, false, 1) => Ok(()),
+        (true, ..) => Err("--perplexity keeps no logits: drop --save, --reference and --dump-only"),
+        (false, true, _) => Err("--dump-only keeps no logits: drop --save and --reference"),
+        (false, false, _) => Err(
+            "give exactly one of --save FILE (write the reference), --reference FILE (compare with it) or --dump-only",
+        ),
+    }
+}
+
+/// Writes the head of a logits file: magic, the number of documents, the vocabulary's size (at [`VOCAB_AT`]), then each
+/// document's length and token ids. The logits follow, a row per token.
+fn write_head(w: &mut impl Write, docs: &[Vec<u32>], vocab: u32) -> std::io::Result<()> {
+    w.write_all(MAGIC)?;
+    put_u32(w, docs.len() as u32)?;
+    put_u32(w, vocab)?;
+    for d in docs {
+        put_u32(w, d.len() as u32)?;
+        for &t in d {
+            put_u32(w, t)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where the vocabulary's size is in a logits file: it is known, and written, after the first row.
+const VOCAB_AT: u64 = 12;
+
+/// Reads what [`write_head`] wrote: the documents and the vocabulary's size; `None` for another kind of file.
+fn read_head(r: &mut impl Read) -> std::io::Result<Option<(Vec<Vec<u32>>, usize)>> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Ok(None);
+    }
+    let n_docs = get_u32(r)?;
+    let vocab = get_u32(r)? as usize;
+    // no memory is taken on the word of the counts: a damaged file ends the reading instead
+    let mut docs = Vec::new();
+    for _ in 0..n_docs {
+        let n = get_u32(r)?;
+        docs.push((0..n).map(|_| get_u32(r)).collect::<Result<_, _>>()?);
+    }
+    Ok(Some((docs, vocab)))
 }
 
 pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
@@ -133,48 +245,16 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
             )));
         }
     };
-    if a.perplexity {
-        if a.save.is_some() || a.reference.is_some() || a.dump_only {
-            return Err(CliError::Usage(
-                "--perplexity keeps no logits: drop --save, --reference and --dump-only".into(),
-            ));
-        }
-    } else if a.dump_only {
-        if a.save.is_some() || a.reference.is_some() {
-            return Err(CliError::Usage(
-                "--dump-only keeps no logits: drop --save and --reference".into(),
-            ));
-        }
-    } else if a.save.is_some() == a.reference.is_some() {
-        return Err(CliError::Usage(
-            "give exactly one of --save FILE (write the reference), --reference FILE (compare with it) or --dump-only".into(),
-        ));
-    }
+    check_mode(a).map_err(|e| CliError::Usage(e.into()))?;
     let kv = KvFormat::parse(&a.kv).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
     // the documents: read from --text (save) or from the reference file (compare)
     let mut ref_reader = None;
     let mut vocab_ref = 0usize;
     let docs: Vec<Vec<u32>> = if let Some(path) = &a.reference {
         let mut r = BufReader::new(std::fs::File::open(path)?);
-        let mut magic = [0u8; 8];
-        r.read_exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(CliError::Usage(format!(
-                "{}: not a strata kld file",
-                path.display()
-            )));
-        }
-        let n_docs = get_u32(&mut r)? as usize;
-        vocab_ref = get_u32(&mut r)? as usize;
-        let mut docs = Vec::with_capacity(n_docs);
-        for _ in 0..n_docs {
-            let n = get_u32(&mut r)? as usize;
-            let mut t = Vec::with_capacity(n);
-            for _ in 0..n {
-                t.push(get_u32(&mut r)?);
-            }
-            docs.push(t);
-        }
+        let (docs, vocab) = read_head(&mut r)?
+            .ok_or_else(|| CliError::Usage(format!("{}: not a strata kld file", path.display())))?;
+        vocab_ref = vocab;
         ref_reader = Some(r);
         docs
     } else {
@@ -265,23 +345,12 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     let mut writer = None;
     if let Some(path) = &a.save {
         let mut w = BufWriter::new(std::fs::File::create(path)?);
-        w.write_all(MAGIC)?;
-        put_u32(&mut w, docs.len() as u32)?;
-        // the vocabulary is written after the first row is known: reserve its place by writing 0 and patching at the end
-        put_u32(&mut w, 0)?;
-        for d in &docs {
-            put_u32(&mut w, d.len() as u32)?;
-            for &t in d {
-                put_u32(&mut w, t)?;
-            }
-        }
+        write_head(&mut w, &docs, 0)?; // the vocabulary is patched in at the end
         writer = Some(w);
     }
     let mut stats = Stats::default();
     let mut vocab = 0usize;
     let mut total_tokens = 0usize;
-    let mut lr = Vec::new();
-    let mut lt = Vec::new();
     let mut ref_row: Vec<f32> = Vec::new();
     let mut failure: Option<CliError> = None;
     for (di, doc) in docs.iter().enumerate() {
@@ -339,26 +408,7 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
             if i >= last || i < a.skip {
                 return;
             }
-            lr.resize(row.len(), 0.0);
-            lt.resize(row.len(), 0.0);
-            log_softmax(&ref_row, &mut lr);
-            log_softmax(row, &mut lt);
-            let mut kl = 0.0f64;
-            for (&a, &b) in lr.iter().zip(&lt) {
-                if a > f64::NEG_INFINITY {
-                    kl += a.exp() * (a - b);
-                }
-            }
-            stats.kld.push(kl.max(0.0));
-            if argmax(&ref_row) == argmax(row) {
-                stats.top1_same += 1;
-            }
-            for (&x, &y) in ref_row.iter().zip(row) {
-                let d = (x - y).abs();
-                if d > stats.max_abs_diff || d.is_nan() {
-                    stats.max_abs_diff = d;
-                }
-            }
+            stats.compare(&ref_row, row);
         });
         if let Some(f) = failure.take() {
             return Err(f);
@@ -376,13 +426,13 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     if let Some(mut w) = writer {
         w.flush()?;
         drop(w);
-        // patch the vocabulary into the header (offset 12)
+        // patch the vocabulary into the header
         let Some(path) = a.save.as_ref() else {
             return Ok(());
         };
         let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
         use std::io::{Seek, SeekFrom};
-        f.seek(SeekFrom::Start(12))?;
+        f.seek(SeekFrom::Start(VOCAB_AT))?;
         f.write_all(&(vocab as u32).to_le_bytes())?;
         let msg = format!(
             "saved {} documents, {total_tokens} tokens, vocabulary {vocab}, {seconds:.1} s -> {}",
@@ -418,32 +468,28 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         }
         return Ok(());
     }
-    let mut k = std::mem::take(&mut stats.kld);
-    if k.is_empty() {
-        return Err(CliError::Engine("no positions were compared".into()));
-    }
-    let n = k.len();
-    let mean = k.iter().sum::<f64>() / n as f64;
-    k.sort_by(|a, b| a.total_cmp(b));
-    let q = |p: f64| k[(((n - 1) as f64) * p).round() as usize];
-    let top1 = 100.0 * stats.top1_same as f64 / n as f64;
+    let sum = stats
+        .summary()
+        .ok_or_else(|| CliError::Engine("no positions were compared".into()))?;
+    let Summary {
+        positions: n,
+        mean,
+        top1_pct: top1,
+        ..
+    } = sum;
     if json {
         println!(
             "{}",
             serde_json::json!({
-                "positions": n, "mean_kld": mean, "median_kld": q(0.5), "p90_kld": q(0.9), "p99_kld": q(0.99),
-                "max_kld": k[n - 1], "top1_agreement_pct": top1, "max_abs_logit_diff": stats.max_abs_diff,
+                "positions": n, "mean_kld": mean, "median_kld": sum.median, "p90_kld": sum.p90, "p99_kld": sum.p99,
+                "max_kld": sum.max, "top1_agreement_pct": top1, "max_abs_logit_diff": stats.max_abs_diff,
                 "seconds": seconds,
             })
         );
     } else {
         println!(
             "positions {n}  mean KLD {mean:.6}  median {:.6}  p90 {:.6}  p99 {:.6}  max {:.6}  top-1 agreement {top1:.2}%  max |logit diff| {}  ({seconds:.1} s)",
-            q(0.5),
-            q(0.9),
-            q(0.99),
-            k[n - 1],
-            stats.max_abs_diff
+            sum.median, sum.p90, sum.p99, sum.max, stats.max_abs_diff
         );
     }
     Ok(())
@@ -451,7 +497,8 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::nll;
+    use super::*;
+    use clap::Parser;
 
     #[test]
     fn nll_of_a_uniform_row_is_ln_vocab() {
@@ -468,5 +515,96 @@ mod tests {
         assert!(nll(&row, 3).is_none());
         assert!(nll(&[f32::NEG_INFINITY, 1.0], 0).is_none());
         assert!(nll(&[f32::NAN, 1.0], 0).is_none());
+    }
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        kld: KldArgs,
+    }
+
+    #[test]
+    fn the_logits_have_exactly_one_use() {
+        let mode = |flags: &[&str]| {
+            check_mode(&Cli::parse_from([&["kld", "--model", "m"], flags].concat()).kld)
+        };
+        for ok in [
+            &["--save", "f"][..],
+            &["--reference", "f"],
+            &["--perplexity"],
+            &["--dump-only"],
+        ] {
+            assert_eq!(mode(ok), Ok(()), "{ok:?}");
+        }
+        assert!(mode(&[]).unwrap_err().starts_with("give exactly one"));
+        assert!(
+            mode(&["--save", "f", "--reference", "g"])
+                .unwrap_err()
+                .starts_with("give exactly one")
+        );
+        assert!(
+            mode(&["--perplexity", "--dump-only"])
+                .unwrap_err()
+                .starts_with("--perplexity")
+        );
+        assert!(
+            mode(&["--perplexity", "--save", "f"])
+                .unwrap_err()
+                .starts_with("--perplexity")
+        );
+        assert!(
+            mode(&["--dump-only", "--reference", "f"])
+                .unwrap_err()
+                .starts_with("--dump-only")
+        );
+    }
+
+    #[test]
+    fn the_head_of_a_file_reads_back() {
+        let docs = vec![vec![1, 2, 3], vec![], vec![u32::MAX]];
+        let mut file = Vec::new();
+        write_head(&mut file, &docs, 77).unwrap();
+        assert_eq!(file[VOCAB_AT as usize..][..4], 77u32.to_le_bytes());
+        assert_eq!(read_head(&mut &file[..]).unwrap(), Some((docs, 77)));
+        // a file cut short, one that claims more than it has, and another kind of file
+        assert!(read_head(&mut &file[..file.len() - 1]).is_err());
+        file[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_head(&mut &file[..]).is_err());
+        assert_eq!(read_head(&mut &b"GGUF1234"[..]).unwrap(), None);
+    }
+
+    #[test]
+    fn equal_logits_do_not_diverge_and_a_shift_does_not_count() {
+        let mut s = Stats::default();
+        s.compare(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]);
+        s.compare(&[1.0, 2.0, 3.0], &[2.0, 3.0, 4.0]);
+        assert!(s.kld.iter().all(|k| k.abs() < 1e-12), "{:?}", s.kld);
+        assert_eq!((s.top1_same, s.max_abs_diff), (2, 1.0));
+    }
+
+    #[test]
+    fn a_divergence_is_the_expected_log_ratio() {
+        // (1/2, 1/2) against (3/4, 1/4)
+        let mut s = Stats::default();
+        s.compare(&[0.0, 0.0], &[3f32.ln(), 0.0]);
+        let want = 0.5 * (0.5f64 / 0.75).ln() + 0.5 * (0.5f64 / 0.25).ln();
+        assert!((s.kld[0] - want).abs() < 1e-7, "{} {want}", s.kld[0]);
+        // a token the reference rules out adds nothing
+        s.compare(&[0.0, f32::NEG_INFINITY], &[0.0, f32::NEG_INFINITY]);
+        assert_eq!(s.kld[1], 0.0);
+    }
+
+    #[test]
+    fn the_summary_orders_the_positions() {
+        let s = Stats {
+            kld: (0..=100).rev().map(f64::from).collect(),
+            top1_same: 50,
+            ..Stats::default()
+        };
+        let sum = s.summary().unwrap();
+        assert_eq!((sum.positions, sum.mean, sum.median), (101, 50.0, 50.0));
+        assert_eq!((sum.p90, sum.p99, sum.max), (90.0, 99.0, 100.0));
+        assert!((sum.top1_pct - 5000.0 / 101.0).abs() < 1e-12);
+        assert_eq!(Stats::default().summary(), None);
     }
 }
