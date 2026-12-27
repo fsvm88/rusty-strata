@@ -28,7 +28,7 @@ use crate::model::{
 use crate::model_support::{
     check_expert_used, check_finite, check_positive, check_tokens, reject_zero, set_rope_scaling_fn,
 };
-use crate::moe::{ExpertSet, top_k};
+use crate::moe::{ExpertSet, sum_slots, top_k};
 use crate::offload::Stack;
 use crate::ops::{axpy, axpy4, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
 use crate::prof::{self, Phase};
@@ -1591,15 +1591,7 @@ impl<'a> NemoChonk<'a> {
             .zip(lats)
             .map(|(((sel, weights), runs), lat)| {
                 let mut out = vec![0f32; lat.len()];
-                for (slot, run) in runs.iter().take(sel.len()).enumerate() {
-                    for (o, &t) in out.iter_mut().zip(run) {
-                        if slot == 0 {
-                            *o = t * weights[slot];
-                        } else {
-                            *o += t * weights[slot];
-                        }
-                    }
-                }
+                sum_slots(&runs, &weights, &mut out);
                 Routed {
                     latent: out,
                     ids: sel.iter().map(|&e| e as i32).collect(),
@@ -1634,15 +1626,7 @@ impl<'a> NemoChonk<'a> {
             .zip(runs)
             .map(|((sel, weights), runs)| {
                 let mut out = vec![0f32; nl];
-                for (slot, run) in runs.iter().take(sel.len()).enumerate() {
-                    for (o, &t) in out.iter_mut().zip(run) {
-                        if slot == 0 {
-                            *o = t * weights[slot];
-                        } else {
-                            *o += t * weights[slot];
-                        }
-                    }
-                }
+                sum_slots(&runs, &weights, &mut out);
                 Routed {
                     latent: out,
                     ids: sel.iter().map(|&e| e as i32).collect(),

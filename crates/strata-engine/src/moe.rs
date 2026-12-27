@@ -224,21 +224,27 @@ fn routed_sum_grouped(
     combine_slots(&results, routes, width)
 }
 
-/// The slot-order weighted sum of per-token expert rows: slot 0 assigns and the rest add.
+/// The slot-order weighted sum of per-token expert rows ([`sum_slots`]).
 fn combine_slots(results: &[Vec<Vec<f32>>], routes: &[Route], width: usize) -> Vec<f32> {
     let mut out = vec![0f32; results.len() * width];
     for ((o, runs), (_, weights)) in out.chunks_mut(width).zip(results).zip(routes) {
-        for (slot, (run, &w)) in runs.iter().zip(weights).enumerate() {
-            for (ov, &v) in o.iter_mut().zip(run) {
-                if slot == 0 {
-                    *ov = v * w;
-                } else {
-                    *ov += v * w;
-                }
+        sum_slots(runs, weights, o);
+    }
+    out
+}
+
+/// One token's weighted sum of its experts' rows, in slot order: slot 0 assigns and the rest add. The order is part of the result's bits;
+/// a slot without a weight does not count.
+pub(crate) fn sum_slots(runs: &[Vec<f32>], weights: &[f32], out: &mut [f32]) {
+    for (slot, (run, &w)) in runs.iter().zip(weights).enumerate() {
+        for (o, &v) in out.iter_mut().zip(run) {
+            if slot == 0 {
+                *o = v * w;
+            } else {
+                *o += v * w;
             }
         }
     }
-    out
 }
 
 /// Weights of one MoE layer.
@@ -795,7 +801,21 @@ mod tests {
 
     use super::{
         ExpertSet, Matrix, MoeWeights, shared_batch_add, shared_expert_add, shared_expert_gate,
+        sum_slots,
     };
+
+    #[test]
+    fn the_first_slot_replaces_and_a_slot_without_a_weight_does_not_count() {
+        let runs = [vec![1.0f32, 2.0], vec![10.0, 20.0], vec![99.0, 99.0]];
+        // what the output held before is gone
+        let mut out = [7f32, f32::NAN];
+        sum_slots(&runs, &[0.5, 0.25], &mut out);
+        assert_eq!(out, [3.0, 6.0]);
+        // a negative zero comes through a single slot: 0 + -0 would lose its sign
+        let mut out = [5f32];
+        sum_slots(&[vec![-0.0]], &[1.0], &mut out);
+        assert_eq!(out[0].to_bits(), (-0f32).to_bits());
+    }
 
     /// A layer whose routed half and shared expert are all zeros, at the shapes the shared paths read: `e = 2`,
     /// shared width 1.
