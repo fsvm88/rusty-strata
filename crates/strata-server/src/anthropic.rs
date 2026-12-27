@@ -219,7 +219,7 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
     if thinking.and_then(|t| t.get("type")).and_then(Value::as_str) == Some("disabled") {
         kwargs.insert("enable_thinking".into(), json!(false));
     } else if let Some(e) = effort {
-        effort_kwargs(e, &mut kwargs)?;
+        effort_kwargs("output_config.effort", e, &mut kwargs)?;
     } else if let Some(eff) = thinking
         .and_then(|t| t.get("budget_tokens"))
         .and_then(budget_effort)

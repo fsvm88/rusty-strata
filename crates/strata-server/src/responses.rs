@@ -586,9 +586,8 @@ pub fn parse_request(body: &Value) -> Result<(ChatRequest, Parsed), RespError> {
     };
     let mut kwargs = Map::new();
     if let Some(e) = reasoning.and_then(|r| r.get("effort")) {
-        effort_kwargs(e, &mut kwargs).map_err(|_| {
-            RespError::bad("reasoning.effort: expected a string", "reasoning.effort")
-        })?;
+        let field = "reasoning.effort";
+        effort_kwargs(field, e, &mut kwargs).map_err(|e| RespError::bad(e.message, field))?;
     }
     let response_format = text_format(obj)?;
     let messages = input_messages(obj)?;
@@ -1165,5 +1164,26 @@ mod argument_tests {
         // the field is a JSON string here: another type is a request error, not a conversion
         assert!(arguments_of(Some(&json!([1])), "p").is_err());
         assert!(arguments_of(Some(&json!(3)), "p").is_err());
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    // covers S12a-R010
+    #[test]
+    fn a_bad_effort_is_named_for_what_it_is() {
+        let refused = |effort: Value| {
+            let body = json!({"input": "hi", "reasoning": {"effort": effort}});
+            let e = parse_request(&body).err().expect("refused");
+            assert_eq!(e.param.as_deref(), Some("reasoning.effort"));
+            e.message
+        };
+        assert_eq!(
+            refused(json!("very high!")),
+            "reasoning.effort: expected a short word such as low, medium, high or xhigh, not \"very high!\""
+        );
+        assert_eq!(refused(json!(3)), "reasoning.effort: expected a string");
     }
 }

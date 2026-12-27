@@ -50,8 +50,13 @@ pub(crate) fn cache_hints(req: &Value) -> (bool, Option<Value>) {
 /// (`ChatTemplate::resolve_effort`, in `prepare_request`), from the efforts its template declares.
 ///
 /// A string is trimmed and lower-cased and must be a short word (`[a-z0-9_-]`, 1 to 32 characters: some templates print it into
-/// the system prompt); `false` becomes `enable_thinking=false`; null and the empty string are no request; anything else is a 400.
-pub(crate) fn effort_kwargs(v: &Value, kwargs: &mut Map<String, Value>) -> Result<(), ApiError> {
+/// the system prompt); `false` becomes `enable_thinking=false`; null and the empty string are no request; anything else is a 400
+/// that names `field`, which each API calls differently.
+pub(crate) fn effort_kwargs(
+    field: &str,
+    v: &Value,
+    kwargs: &mut Map<String, Value>,
+) -> Result<(), ApiError> {
     match v {
         Value::Null => Ok(()),
         Value::Bool(false) => {
@@ -67,13 +72,13 @@ pub(crate) fn effort_kwargs(v: &Value, kwargs: &mut Map<String, Value>) -> Resul
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
             {
                 return Err(ApiError::invalid(format!(
-                    "reasoning_effort: expected a short word such as low, medium, high or xhigh, not {s:?}"
+                    "{field}: expected a short word such as low, medium, high or xhigh, not {s:?}"
                 )));
             }
             kwargs.insert("reasoning_effort".into(), json!(word));
             Ok(())
         }
-        _ => Err(ApiError::invalid("reasoning_effort: expected a string")),
+        _ => Err(ApiError::invalid(format!("{field}: expected a string"))),
     }
 }
 
@@ -273,21 +278,18 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
     };
 
     let mut kwargs = Map::new();
-    let reasoning = obj.get("reasoning").and_then(|r| r.get("effort")).cloned();
-    effort_kwargs(
-        obj.get("reasoning_effort")
-            .filter(|v| !v.is_null())
-            .or(reasoning.as_ref())
-            .unwrap_or(&Value::Null),
-        &mut kwargs,
-    )?;
+    if let Some(v) = obj.get("reasoning_effort").filter(|v| !v.is_null()) {
+        effort_kwargs("reasoning_effort", v, &mut kwargs)?;
+    } else if let Some(v) = obj.get("reasoning").and_then(|r| r.get("effort")) {
+        effort_kwargs("reasoning.effort", v, &mut kwargs)?;
+    }
     if let Some(Value::Object(k)) = obj.get("chat_template_kwargs") {
         for (key, v) in k {
             if key == "enable_thinking" && v.as_bool() == Some(false) {
                 kwargs.clear();
                 kwargs.insert("enable_thinking".into(), json!(false));
             } else if key == "reasoning_effort" && !kwargs.contains_key("enable_thinking") {
-                effort_kwargs(v, &mut kwargs)?;
+                effort_kwargs("chat_template_kwargs.reasoning_effort", v, &mut kwargs)?;
             }
         }
     }
