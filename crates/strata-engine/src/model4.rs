@@ -22,17 +22,18 @@ use crate::blocks::{
 };
 use crate::blocks::{HyperStreams, hyper_batch_layers, hyper_token_layers};
 use crate::deltanet::LinearShape;
+use crate::keys::Keys;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, check_layer_count, dim_add, dim_mul, ensure_finite,
-    experts, f32_tensor, key_f, key_u, matrix, read_rope_sections,
+    experts, f32_tensor, matrix, read_rope_sections,
 };
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
-use crate::rope::{RopeScaling, Sections, read_rope_scaling};
+use crate::rope::{RopeScaling, Sections};
 
 /// Most f32 values one PLE convolution history may hold (256 MiB). A real block is far below 1 MiB, so this only
 /// rejects a hostile `ple.conv_kernel`/`ple.ngram_size` that would turn a small file into a huge per-sequence
@@ -112,6 +113,119 @@ pub struct PleHp {
 }
 
 impl Hp4 {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        let n_embd = k.u("embedding_length")?;
+        let n_blocks = k.u("block_count")?;
+        // the Qwen4-35B-A3B packs append the MTP block to the main file: it is not a main layer (S04-R071)
+        let nextn = k.u_or("nextn_predict_layers", 0)?;
+        if nextn >= n_blocks {
+            return Err(ModelError::Hparam(format!(
+                "nextn_predict_layers {nextn} leaves no main layer of the {n_blocks} blocks"
+            )));
+        }
+        let n_layer = n_blocks - nextn;
+        check_layer_count(n_layer)?;
+        let hc = k.u("hyper_connection.count")?;
+        let hc_rank = k.u("hyper_connection.low_rank")?;
+        if hc <= 1 || hc_rank == 0 {
+            return Err(k.bad("hyper_connection.count/low_rank"));
+        }
+        let linear = LinearShape {
+            conv_kernel: k.u("ssm.conv_kernel")?,
+            head_dim: k.u("ssm.state_size")?,
+            n_k_heads: k.u("ssm.group_count")?,
+            n_v_heads: k.u("ssm.time_step_rank")?,
+        };
+        let interval = k.u_or("full_attention_interval", 4)?;
+        if interval == 0 {
+            return Err(ModelError::Hparam("full_attention_interval is zero".into()));
+        }
+        let recurrent: Vec<bool> = match k.get("attention.recurrent_layers") {
+            Some(Value::Array(a)) if a.len() >= n_layer => a
+                .iter()
+                .take(n_layer)
+                .map(|v| match v {
+                    // an integer-encoded array (0/1) is a common spelling; a non-bool element used to mean "dense"
+                    Value::Bool(b) => *b,
+                    Value::U32(n) => *n != 0,
+                    Value::I32(n) => *n != 0,
+                    Value::U64(n) => *n != 0,
+                    Value::I64(n) => *n != 0,
+                    _ => false,
+                })
+                .collect(),
+            _ => (0..n_layer).map(|i| (i + 1) % interval != 0).collect(),
+        };
+        let top_k = k.u("attention.indexer.top_k")?;
+        let mut ratios: Vec<usize> = match k.get("attention.compress_ratios") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect(),
+            _ => Vec::new(),
+        };
+        // one entry per block, the MTP block's included: keep the main layers' (any other length stays for `validate`)
+        if nextn > 0 && ratios.len() == n_blocks {
+            ratios.truncate(n_layer);
+        }
+        let index_hp = (
+            k.u_or("attention.indexer.head_count", 0)?,
+            k.u_or("attention.indexer.key_length", 0)?,
+            top_k,
+        );
+        let ple = match k.get("ple.layers") {
+            Some(Value::Array(a)) if !a.is_empty() => {
+                if a.len() != 1 {
+                    return Err(ModelError::Unsupported("more than one PLE layer".into()));
+                }
+                let layer = a[0].as_u64().ok_or_else(|| k.bad("ple.layers"))? as usize;
+                if layer >= n_layer || !recurrent[layer] {
+                    return Err(k.bad("ple.layers (must name a linear-attention layer)"));
+                }
+                let hp = PleHp {
+                    layer,
+                    ngram: k.u("ple.ngram_size")?,
+                    heads_per_ngram: k.u("ple.heads_per_ngram")?,
+                    conv_kernel: k.u("ple.conv_kernel")?,
+                    eos: k.u("ple.eos_token_id")? as i64,
+                    row_dim: k.u("embedding_length_per_layer_input")?,
+                    multipliers: k.ints("ple.layer_multipliers")?,
+                    offsets: k.ints("ple.head_offsets")?,
+                    vocab_sizes: k.ints("ple.head_vocab_sizes")?,
+                };
+                // `Hp4::validate` checks the derived head count, widths and history size before anything uses them
+                Some(hp)
+            }
+            _ => None,
+        };
+        let n_ff_exp = k.u("expert_feed_forward_length")?;
+        let n_ff_shexp = k.u("expert_shared_feed_forward_length")?;
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head: k.u("attention.head_count")?,
+            n_head_kv: k.u("attention.head_count_kv")?,
+            head_dim: k.u("attention.key_length")?,
+            n_expert: k.u("expert_count")?,
+            n_expert_used: k.u("expert_used_count")?,
+            n_ff_exp,
+            n_ff_shexp,
+            rope_base: k.f("rope.freq_base")?,
+            n_rot: k.u("rope.dimension_count")?,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            hc,
+            hc_rank,
+            linear,
+            recurrent,
+            // set after the layers are known: only a sparse layer without indexer weights needs the dense window
+            dense_limit: usize::MAX,
+            index: (index_hp.0 > 0 && index_hp.1 > 0).then_some(index_hp),
+            ratios,
+            n_vocab: k.vocab()?,
+            ple,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// Rejects values that would divide by zero or index out of range later (spec S17-R003).
     ///
     /// # Errors
@@ -640,16 +754,6 @@ impl HyperStreams for Qwen4Exp<'_> {
     }
 }
 
-fn u64_array(set: &GgufSet, k: &str) -> Result<Vec<u64>, ModelError> {
-    match set.get(k) {
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|v| v.as_u64().ok_or_else(|| ModelError::Key(k.to_owned())))
-            .collect(),
-        _ => Err(ModelError::Key(k.to_owned())),
-    }
-}
-
 pub(crate) fn hc_weights<'a>(
     set: &'a GgufSet,
     prefix: &str,
@@ -727,128 +831,19 @@ impl<'a> Qwen4Exp<'a> {
     /// # Errors
     /// Wrong architecture, missing keys or tensors, shape mismatches.
     pub fn load_with(set: &'a GgufSet, ple_stream: PleStream) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != "qwen4exp" {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("qwen4exp.{s}");
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_blocks = key_u(set, &p("block_count"))?;
-        // the Qwen4-35B-A3B packs append the MTP block to the main file: it is not a main layer (S04-R071)
-        let nextn = set.get_u64(&p("nextn_predict_layers")).unwrap_or(0) as usize;
-        if nextn >= n_blocks {
-            return Err(ModelError::Hparam(format!(
-                "nextn_predict_layers {nextn} leaves no main layer of the {n_blocks} blocks"
-            )));
-        }
-        let n_layer = n_blocks - nextn;
-        check_layer_count(n_layer)?;
-        let hc = key_u(set, &p("hyper_connection.count"))?;
-        let hc_rank = key_u(set, &p("hyper_connection.low_rank"))?;
-        if hc <= 1 || hc_rank == 0 {
-            return Err(ModelError::Key(p("hyper_connection.count/low_rank")));
-        }
-        let dh = dim_mul("embedding_length * hyper_connection.count", n_embd, hc)?;
-        let linear = LinearShape {
-            conv_kernel: key_u(set, &p("ssm.conv_kernel"))?,
-            head_dim: key_u(set, &p("ssm.state_size"))?,
-            n_k_heads: key_u(set, &p("ssm.group_count"))?,
-            n_v_heads: key_u(set, &p("ssm.time_step_rank"))?,
-        };
-        let interval = set.get_u64(&p("full_attention_interval")).unwrap_or(4) as usize;
-        if interval == 0 {
-            return Err(ModelError::Hparam("full_attention_interval is zero".into()));
-        }
-        let recurrent: Vec<bool> = match set.get(&p("attention.recurrent_layers")) {
-            Some(Value::Array(a)) if a.len() >= n_layer => a
-                .iter()
-                .take(n_layer)
-                .map(|v| match v {
-                    // an integer-encoded array (0/1) is a common spelling; a non-bool element used to mean "dense"
-                    Value::Bool(b) => *b,
-                    Value::U32(n) => *n != 0,
-                    Value::I32(n) => *n != 0,
-                    Value::U64(n) => *n != 0,
-                    Value::I64(n) => *n != 0,
-                    _ => false,
-                })
-                .collect(),
-            _ => (0..n_layer).map(|i| (i + 1) % interval != 0).collect(),
-        };
-        let top_k = key_u(set, &p("attention.indexer.top_k"))?;
-        let mut ratios: Vec<usize> = match set.get(&p("attention.compress_ratios")) {
-            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect(),
-            _ => Vec::new(),
-        };
-        // one entry per block, the MTP block's included: keep the main layers' (any other length stays for `validate`)
-        if nextn > 0 && ratios.len() == n_blocks {
-            ratios.truncate(n_layer);
-        }
-        let index_hp = (
-            key_u(set, &p("attention.indexer.head_count")).unwrap_or(0),
-            key_u(set, &p("attention.indexer.key_length")).unwrap_or(0),
-            top_k,
-        );
-        let ple = match set.get(&p("ple.layers")) {
-            Some(Value::Array(a)) if !a.is_empty() => {
-                if a.len() != 1 {
-                    return Err(ModelError::Unsupported("more than one PLE layer".into()));
-                }
-                let layer = a[0]
-                    .as_u64()
-                    .ok_or_else(|| ModelError::Key(p("ple.layers")))?
-                    as usize;
-                if layer >= n_layer || !recurrent[layer] {
-                    return Err(ModelError::Key(p(
-                        "ple.layers (must name a linear-attention layer)",
-                    )));
-                }
-                let hp = PleHp {
-                    layer,
-                    ngram: key_u(set, &p("ple.ngram_size"))?,
-                    heads_per_ngram: key_u(set, &p("ple.heads_per_ngram"))?,
-                    conv_kernel: key_u(set, &p("ple.conv_kernel"))?,
-                    eos: key_u(set, &p("ple.eos_token_id"))? as i64,
-                    row_dim: key_u(set, &p("embedding_length_per_layer_input"))?,
-                    multipliers: u64_array(set, &p("ple.layer_multipliers"))?,
-                    offsets: u64_array(set, &p("ple.head_offsets"))?,
-                    vocab_sizes: u64_array(set, &p("ple.head_vocab_sizes"))?,
-                };
-                // `Hp4::validate` checks the derived head count, widths and history size before anything uses them
-                Some(hp)
-            }
-            _ => None,
-        };
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let n_ff_exp = key_u(set, &p("expert_feed_forward_length"))?;
-        let n_ff_shexp = key_u(set, &p("expert_shared_feed_forward_length"))?;
-        let mut hp = Hp4 {
+        let k = Keys::of(set, &["qwen4exp"])?;
+        let mut hp = Hp4::read(&k)?;
+        let Hp4 {
             n_layer,
             n_embd,
-            n_head: key_u(set, &p("attention.head_count"))?,
-            n_head_kv: key_u(set, &p("attention.head_count_kv"))?,
-            head_dim: key_u(set, &p("attention.key_length"))?,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used: key_u(set, &p("expert_used_count"))?,
-            n_ff_exp,
-            n_ff_shexp,
-            rope_base: key_f(set, &p("rope.freq_base"))?,
-            n_rot: key_u(set, &p("rope.dimension_count"))?,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
             hc,
             hc_rank,
             linear,
-            recurrent,
-            // set after the layers are known: only a sparse layer without indexer weights needs the dense window
-            dense_limit: usize::MAX,
-            index: (index_hp.0 > 0 && index_hp.1 > 0).then_some(index_hp),
-            ratios,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-            ple,
-        };
-        hp.validate()?;
+            n_ff_exp,
+            n_ff_shexp,
+            ..
+        } = hp;
+        let dh = dim_mul("embedding_length * hyper_connection.count", n_embd, hc)?;
         let tok_embd = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
         let output = if set.tensor_info("output.weight").is_some() {
             matrix(set, "output.weight", n_embd, hp.n_vocab)?
@@ -1009,10 +1004,11 @@ impl<'a> Qwen4Exp<'a> {
                 hp.dense_limit = hp.dense_limit.min(top_k + ratio - 1);
             }
         }
-        let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
+        let rope_sections =
+            read_rope_sections(set, &k.name("rope.dimension_sections"), hp.head_dim)?;
         // llama.cpp asserts the sections also fit the indexer's query rope (its head dimension) when there is an indexer
         if let Some(sec) = rope_sections {
-            let idx_dim = key_u(set, &p("attention.indexer.key_length")).unwrap_or(0);
+            let idx_dim = k.u_or("attention.indexer.key_length", 0)?;
             let sum: usize = sec.iter().sum();
             if idx_dim > 0 && sum > idx_dim {
                 return Err(ModelError::Hparam(format!(
@@ -1020,7 +1016,7 @@ impl<'a> Qwen4Exp<'a> {
                 )));
             }
         }
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
         let plan = Self::build_plan(&layers);
         Ok(Self {
             head: hc_weights(set, "output_hc", dh, hc_rank, hc, false)?,

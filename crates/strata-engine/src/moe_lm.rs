@@ -18,18 +18,18 @@ use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
     AttnDims, AttnLayer, UngatedQk, attn_batch_layers, attn_token_layers, attn_ungated_token,
 };
+use crate::keys::Keys;
 use crate::layer_plan::{Ffn as PlanFfn, LayerKind, LayerPlan, Mixer, Residual};
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, SeqState, Tracer, ensure_finite, experts, f32_tensor, matrix,
 };
-use crate::model_support::set_rope_scaling_fn;
+use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
 use crate::moe::{
     DenseFfn, MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
     moe_forward_batch_routed_probed_with, moe_forward_routed_with, moe_forward_with,
 };
 use crate::ops::{dot, rms_norm_weighted};
-use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
 use strata_gguf::GgufSet;
 
@@ -351,21 +351,22 @@ pub(crate) fn check_experts_and_rope(
 /// The head width of a model from its keys (the reference's defaults: `n_embd / n_head`), with the checks that the value
 /// width equals it and the rotated width is the head width. `label` names the model in the messages.
 pub(crate) fn read_head_dim(
-    set: &GgufSet,
-    p: &dyn Fn(&str) -> String,
+    k: &Keys,
     label: &str,
     n_embd: usize,
     n_head: usize,
 ) -> Result<usize, ModelError> {
-    let default_head = n_embd.checked_div(n_head).unwrap_or(0);
-    let head_dim = opt_u(set, &p("attention.key_length"))?.unwrap_or(default_head);
-    let value_len = opt_u(set, &p("attention.value_length"))?.unwrap_or(default_head);
+    let head_dim = k.head_dim(n_embd, n_head)?;
+    let value_len = k.u_or(
+        "attention.value_length",
+        n_embd.checked_div(n_head).unwrap_or(0),
+    )?;
     if value_len != head_dim {
         return Err(ModelError::Hparam(format!(
             "attention.value_length ({value_len}) must equal attention.key_length ({head_dim}) for {label}"
         )));
     }
-    let n_rot = opt_u(set, &p("rope.dimension_count"))?.unwrap_or(head_dim);
+    let n_rot = k.u_or("rope.dimension_count", head_dim)?;
     if n_rot != head_dim {
         return Err(ModelError::Hparam(format!(
             "rope.dimension_count ({n_rot}) must equal attention.key_length ({head_dim}) for {label}"
@@ -399,13 +400,6 @@ pub(crate) fn load_layer<'a, F>(
 ) -> Result<Layer<'a, F>, ModelError> {
     let t = |s: &str| format!("blk.{il}.{s}");
     let (e, hd, nh, nkv) = (d.e, d.hd, d.nh, d.nkv);
-    let bias = |name: &str, len: usize| -> Result<Option<Vec<f32>>, ModelError> {
-        if set.tensor_info(name).is_some() {
-            f32_tensor(set, name, len).map(Some)
-        } else {
-            Ok(None)
-        }
-    };
     let attn_norm = f32_tensor(set, &t("attn_norm.weight"), e)?;
     let q = matrix(set, &t("attn_q.weight"), e, nh * hd)?;
     let k = matrix(set, &t("attn_k.weight"), e, nkv * hd)?;
@@ -413,9 +407,9 @@ pub(crate) fn load_layer<'a, F>(
     let o = matrix(set, &t("attn_output.weight"), nh * hd, e)?;
     let (bq, bk, bv) = if biases {
         (
-            bias(&t("attn_q.bias"), nh * hd)?,
-            bias(&t("attn_k.bias"), nkv * hd)?,
-            bias(&t("attn_v.bias"), nkv * hd)?,
+            opt_f32_tensor(set, &t("attn_q.bias"), nh * hd)?,
+            opt_f32_tensor(set, &t("attn_k.bias"), nkv * hd)?,
+            opt_f32_tensor(set, &t("attn_v.bias"), nkv * hd)?,
         )
     } else {
         (None, None, None)

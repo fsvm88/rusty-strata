@@ -37,23 +37,23 @@ use std::collections::VecDeque;
 
 use rayon::prelude::*;
 
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::GgufSet;
 
 use crate::deepseek4::{
     Hc, embed_streams, hc_post_streams, hc_sinkhorn, hc_tensors, layer_rope_scaling, out_proj,
-    per_layer_f32, rotate_rope_tail,
+    rotate_rope_tail,
 };
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor,
-    grouped, key_f, key_u, matrix,
+    grouped, matrix,
 };
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
 use crate::moe_lm::{load_dense, load_routed};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
-use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling};
+use crate::rope::RopeScaling;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "deepseek41";
@@ -172,6 +172,102 @@ pub struct Deepseek41Hparams {
 }
 
 impl Deepseek41Hparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        let n_layer = k.blocks()?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let head_dim = k.u("attention.key_length")?;
+        if let Some(v) = k.opt_u("attention.value_length")?
+            && v != head_dim
+        {
+            return Err(ModelError::Unsupported(format!(
+                "attention.value_length ({v}) differs from attention.key_length ({head_dim})"
+            )));
+        }
+        if k.u_or("hash_layer_count", 0)? != 0 {
+            return Err(ModelError::Unsupported(
+                "hash_layer_count > 0: deepseek41 has no hash-routed layers in the reference graph"
+                    .into(),
+            ));
+        }
+        let gating = k.u("expert_gating_func")?;
+        if gating != 4 {
+            return Err(ModelError::Unsupported(format!(
+                "{} = {gating}: only sqrt-softplus gating (4) is implemented",
+                k.name("expert_gating_func")
+            )));
+        }
+        let ratios_all = k.ints("attention.compress_ratios")?;
+        if ratios_all.len() < n_layer {
+            return Err(ModelError::Hparam(
+                "attention.compress_ratios is shorter than block_count".into(),
+            ));
+        }
+        let ratios: Vec<usize> = ratios_all[..n_layer].iter().map(|&r| r as usize).collect();
+        let (kv_src, topk_src) = source_layers(
+            &ratios,
+            &layer_list(k, "attention.kv_source_layers")?,
+            &layer_list(k, "attention.indexer.source_layers")?,
+        )?;
+        let cand = match k.opt_u("attention.indexer.candidate_source_layer")? {
+            Some(src) => {
+                check_candidate_source(src, &ratios, &topk_src)?;
+                Some(Candidates {
+                    src,
+                    top_k_blocks: k.u("attention.indexer.candidate_top_k_blocks")?,
+                    block_size: k.u("attention.indexer.candidate_block_size")?,
+                })
+            }
+            None => None,
+        };
+        let engram = EngramHparams::read(k, n_layer)?;
+        let clamp_exp = k
+            .layer_floats("swiglu_clamp_exp", n_layer)?
+            .ok_or_else(|| k.bad("swiglu_clamp_exp"))?;
+        let clamp_sh = k
+            .layer_floats("swiglu_clamp_shexp", n_layer)?
+            .unwrap_or_else(|| clamp_exp.clone());
+        let weights_norm = k.flag("expert_weights_norm")?;
+        let rope_base = k.f("rope.freq_base")?;
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            head_dim,
+            rope: k.u("rope.dimension_count")?,
+            q_lora: k.u("attention.q_lora_rank")?,
+            o_groups: k.u("attention.output_group_count")?,
+            o_lora: k.u("attention.output_lora_rank")?,
+            n_swa: k.u("attention.sliding_window")?,
+            n_expert: k.u("expert_count")?,
+            n_expert_used: k.u("expert_used_count")?,
+            n_ff_exp: k.u("expert_feed_forward_length")?,
+            n_expert_shared: k.u("expert_shared_count")?,
+            expert_weights_scale: k.f("expert_weights_scale")?,
+            expert_weights_norm: weights_norm,
+            swiglu_clamp_exp: clamp_exp[..n_layer].to_vec(),
+            swiglu_clamp_shexp: clamp_sh[..n_layer].to_vec(),
+            idx_heads: k.u("attention.indexer.head_count")?,
+            idx_dim: k.u("attention.indexer.key_length")?,
+            top_k: k.u("attention.indexer.top_k")?,
+            ratios,
+            kv_src,
+            topk_src,
+            cand,
+            engram,
+            compress_rope_base: k.f("attention.compress_rope_freq_base")?,
+            rope_base,
+            hc_mult: k.u("hyper_connection.count")?,
+            hc_sinkhorn_iters: k.u("hyper_connection.sinkhorn_iterations")?,
+            hc_eps: k.f("hyper_connection.epsilon")?,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// Rejects values that would divide by zero, index out of range or describe a graph the reference does not run.
     ///
     /// # Errors
@@ -543,52 +639,152 @@ pub struct Deepseek41<'a> {
     prefill_rows: usize,
 }
 
-/// An integer array key as `u64`s (any integer element type).
-fn int_array(set: &GgufSet, key: &str) -> Result<Option<Vec<u64>>, ModelError> {
-    let Some(v) = set.get(key) else {
-        return Ok(None);
-    };
-    let Value::Array(a) = v else {
-        return Err(ModelError::Key(key.to_owned()));
-    };
-    a.iter()
-        .map(|v| match v {
-            Value::U8(x) => Ok(u64::from(*x)),
-            Value::U16(x) => Ok(u64::from(*x)),
-            Value::U32(x) => Ok(u64::from(*x)),
-            Value::U64(x) => Ok(*x),
-            Value::I8(x) if *x >= 0 => Ok(*x as u64),
-            Value::I16(x) if *x >= 0 => Ok(*x as u64),
-            Value::I32(x) if *x >= 0 => Ok(*x as u64),
-            _ => Err(ModelError::Key(key.to_owned())),
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+/// The layer each compressed layer reads its rows from, and the one it takes its selection from (-1: an uncompressed
+/// layer reads neither): the last source at or before it, which must have the layer's compress ratio
+/// (`llama_model_deepseek41::load_arch_hparams`).
+fn source_layers(
+    ratios: &[usize],
+    kv_list: &[usize],
+    idx_list: &[usize],
+) -> Result<(Vec<i32>, Vec<i32>), ModelError> {
+    let n_layer = ratios.len();
+    if kv_list.iter().chain(idx_list).any(|&l| l >= n_layer) {
+        return Err(ModelError::Hparam(
+            "a kv or index source layer is out of range".into(),
+        ));
+    }
+    let (mut kv_src, mut topk_src) = (vec![-1i32; n_layer], vec![-1i32; n_layer]);
+    let (mut last_kv, mut last_idx) = (-1i32, -1i32);
+    for il in 0..n_layer {
+        let (is_kv, is_idx) = (kv_list.contains(&il), idx_list.contains(&il));
+        if (is_kv || is_idx) && ratios[il] == 0 {
+            return Err(ModelError::Hparam(format!(
+                "source layer {il} has compress ratio 0"
+            )));
+        }
+        if is_kv {
+            last_kv = il as i32;
+        }
+        if is_idx {
+            last_idx = il as i32;
+        }
+        if ratios[il] == 0 {
+            continue;
+        }
+        if ratios[il] > 2
+            || last_kv < 0
+            || last_idx < last_kv
+            || ratios[last_kv as usize] != ratios[il]
+            || ratios[last_idx as usize] != ratios[il]
+        {
+            return Err(ModelError::Hparam(format!(
+                "layer {il}: ratio {} without a matching kv and index source",
+                ratios[il]
+            )));
+        }
+        kv_src[il] = last_kv;
+        topk_src[il] = last_idx;
+    }
+    Ok((kv_src, topk_src))
 }
 
-/// A signed integer array key (the token map has `-1` entries).
-fn signed_array(set: &GgufSet, key: &str) -> Result<Vec<i64>, ModelError> {
-    let Some(Value::Array(a)) = set.get(key) else {
-        return Err(ModelError::Key(key.to_owned()));
-    };
-    a.iter()
-        .map(|v| match v {
-            Value::U8(x) => Ok(i64::from(*x)),
-            Value::I8(x) => Ok(i64::from(*x)),
-            Value::U16(x) => Ok(i64::from(*x)),
-            Value::I16(x) => Ok(i64::from(*x)),
-            Value::U32(x) => Ok(i64::from(*x)),
-            Value::I32(x) => Ok(i64::from(*x)),
-            Value::U64(x) => i64::try_from(*x).map_err(|_| ModelError::Key(key.to_owned())),
-            _ => Err(ModelError::Key(key.to_owned())),
-        })
-        .collect()
+/// The layer that narrows the later layers' candidates must select for itself, and the later selecting layers must have
+/// its compress ratio.
+fn check_candidate_source(
+    src: usize,
+    ratios: &[usize],
+    topk_src: &[i32],
+) -> Result<(), ModelError> {
+    let selects = |il: usize| topk_src.get(il).is_some_and(|&s| s == il as i32);
+    if !selects(src) {
+        return Err(ModelError::Hparam(
+            "candidate_source_layer must be an index source layer".into(),
+        ));
+    }
+    if (src + 1..ratios.len()).any(|il| selects(il) && ratios[il] != ratios[src]) {
+        return Err(ModelError::Hparam(
+            "candidate consumers must share the source's compress ratio".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl EngramHparams {
+    /// The n-gram memory a file's metadata declares, checked (`None`: no layer has one).
+    fn read(k: &Keys, n_layer: usize) -> Result<Option<Self>, ModelError> {
+        let layers = k.opt_ints("ple.layers")?.unwrap_or_default();
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let n_gram = k.u("ple.ngram_size")?;
+        let heads = k.u("ple.heads_per_ngram")?;
+        let head_dim_e = k.u("embedding_length_per_layer_input")?;
+        let mult = k.ints("ple.layer_multipliers")?;
+        let offsets = k.ints("ple.head_offsets")?;
+        let primes = k.ints("ple.head_vocab_sizes")?;
+        let pad_id = k.u("engram.pad_token_id")?;
+        let token_map = k.signed_ints("engram.token_map")?;
+        let n_e = layers.len();
+        let cols = if n_gram >= 2 {
+            dim_mul(
+                "(ple.ngram_size - 1) * ple.heads_per_ngram",
+                n_gram - 1,
+                heads,
+            )?
+        } else {
+            0
+        };
+        let mult_len = n_e.checked_mul(n_gram).filter(|&n| n == mult.len());
+        let head_len = n_e
+            .checked_mul(cols)
+            .filter(|&n| n == primes.len() && n == offsets.len());
+        if cols == 0
+            || head_dim_e == 0
+            || mult_len.is_none()
+            || head_len.is_none()
+            || mult.len() > 8
+            || primes.len() > 64
+            || pad_id >= token_map.len()
+        {
+            return Err(ModelError::Hparam("engram metadata is inconsistent".into()));
+        }
+        let layers: Vec<usize> = layers.into_iter().map(|l| l as usize).collect();
+        if layers
+            .iter()
+            .enumerate()
+            .any(|(i, &l)| l >= n_layer || (i > 0 && l <= layers[i - 1]))
+        {
+            return Err(ModelError::Hparam(
+                "engram layers are out of range or out of order".into(),
+            ));
+        }
+        for (&pr, &of) in primes.iter().zip(&offsets) {
+            if pr < 2 || of.checked_add(pr).is_none_or(|end| end > i32::MAX as u64) {
+                return Err(ModelError::Hparam(
+                    "an engram head's bucket range is out of range".into(),
+                ));
+            }
+        }
+        let pad = token_map[pad_id];
+        Ok(Some(Self {
+            layers,
+            n_gram,
+            heads_per_ngram: heads,
+            head_dim: head_dim_e,
+            mult,
+            offsets,
+            primes,
+            pad,
+            token_map,
+        }))
+    }
 }
 
 /// Tensors that change the arithmetic and that this engine does not implement. Their presence is an error.
-fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
-    for il in 0..n_layer {
-        for s in [
+fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError> {
+    k.refuse_tensors(
+        n_layer,
+        &[
             "ffn_gate_up_exps.weight",
             "ffn_gate_tid2eid.weight",
             "ffn_gate_inp.bias",
@@ -601,20 +797,11 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
             "ffn_up_exps.scale",
             "ffn_down_exps.scale",
             "attn_compressor_ape.weight",
-        ] {
-            let name = format!("blk.{il}.{s}");
-            if set.tensor_info(&name).is_some() {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name}: hash routing, fused gate/up, biases, RoPE factors, scales and position embeddings are not \
-                     part of the deepseek41 graph in this engine"
-                )));
-            }
-        }
-    }
-    if set
-        .tensor_info(&format!("blk.{n_layer}.nextn.eh_proj.weight"))
-        .is_some()
-    {
+        ],
+        "hash routing, fused gate/up, biases, RoPE factors, scales and position embeddings are not \
+                     part of the deepseek41 graph in this engine",
+    )?;
+    if k.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) {
         return Err(ModelError::Unsupported(
             "this file carries a next-token-prediction (MTP) block; deepseek41 has no MTP graph"
                 .into(),
@@ -623,13 +810,9 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
     Ok(())
 }
 
-/// Reads a float or integer-valued array of per-layer numbers as `i32`s (`kv_source_layers` and friends hold layer indexes).
-fn layer_list(set: &GgufSet, key: &str) -> Result<Vec<usize>, ModelError> {
-    Ok(int_array(set, key)?
-        .ok_or_else(|| ModelError::Key(key.to_owned()))?
-        .into_iter()
-        .map(|v| v as usize)
-        .collect())
+/// An array of layer indexes (`kv_source_layers` and friends).
+fn layer_list(k: &Keys, s: &str) -> Result<Vec<usize>, ModelError> {
+    Ok(k.ints(s)?.into_iter().map(|v| v as usize).collect())
 }
 
 impl<'a> Deepseek41<'a> {
@@ -639,225 +822,10 @@ impl<'a> Deepseek41<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features
     /// and hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        let n_layer = key_u(set, &p("block_count"))?;
-        check_layer_count(n_layer)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let head_dim = key_u(set, &p("attention.key_length"))?;
-        if let Some(v) = opt_u(set, &p("attention.value_length"))?
-            && v != head_dim
-        {
-            return Err(ModelError::Unsupported(format!(
-                "attention.value_length ({v}) differs from attention.key_length ({head_dim})"
-            )));
-        }
-        if opt_u(set, &p("hash_layer_count"))?.unwrap_or(0) != 0 {
-            return Err(ModelError::Unsupported(
-                "hash_layer_count > 0: deepseek41 has no hash-routed layers in the reference graph"
-                    .into(),
-            ));
-        }
-        let gating = key_u(set, &p("expert_gating_func"))?;
-        if gating != 4 {
-            return Err(ModelError::Unsupported(format!(
-                "{} = {gating}: only sqrt-softplus gating (4) is implemented",
-                p("expert_gating_func")
-            )));
-        }
-        let ratios_all = int_array(set, &p("attention.compress_ratios"))?
-            .ok_or_else(|| ModelError::Key(p("attention.compress_ratios")))?;
-        if ratios_all.len() < n_layer {
-            return Err(ModelError::Hparam(
-                "attention.compress_ratios is shorter than block_count".into(),
-            ));
-        }
-        let ratios: Vec<usize> = ratios_all[..n_layer].iter().map(|&r| r as usize).collect();
-        // which layer each compressed layer reads rows and a selection from (llama_model_deepseek41::load_arch_hparams)
-        let kv_list = layer_list(set, &p("attention.kv_source_layers"))?;
-        let idx_list = layer_list(set, &p("attention.indexer.source_layers"))?;
-        if kv_list.iter().chain(&idx_list).any(|&l| l >= n_layer) {
-            return Err(ModelError::Hparam(
-                "a kv or index source layer is out of range".into(),
-            ));
-        }
-        let (mut kv_src, mut topk_src) = (vec![-1i32; n_layer], vec![-1i32; n_layer]);
-        let (mut last_kv, mut last_idx) = (-1i32, -1i32);
-        for il in 0..n_layer {
-            let (is_kv, is_idx) = (kv_list.contains(&il), idx_list.contains(&il));
-            if (is_kv || is_idx) && ratios[il] == 0 {
-                return Err(ModelError::Hparam(format!(
-                    "source layer {il} has compress ratio 0"
-                )));
-            }
-            if is_kv {
-                last_kv = il as i32;
-            }
-            if is_idx {
-                last_idx = il as i32;
-            }
-            if ratios[il] == 0 {
-                continue;
-            }
-            if ratios[il] > 2
-                || last_kv < 0
-                || last_idx < last_kv
-                || ratios[last_kv as usize] != ratios[il]
-                || ratios[last_idx as usize] != ratios[il]
-            {
-                return Err(ModelError::Hparam(format!(
-                    "layer {il}: ratio {} without a matching kv and index source",
-                    ratios[il]
-                )));
-            }
-            kv_src[il] = last_kv;
-            topk_src[il] = last_idx;
-        }
-        let cand = match opt_u(set, &p("attention.indexer.candidate_source_layer"))? {
-            Some(src) => {
-                let c = Candidates {
-                    src,
-                    top_k_blocks: key_u(set, &p("attention.indexer.candidate_top_k_blocks"))?,
-                    block_size: key_u(set, &p("attention.indexer.candidate_block_size"))?,
-                };
-                if c.src >= n_layer || topk_src[c.src] != c.src as i32 {
-                    return Err(ModelError::Hparam(
-                        "candidate_source_layer must be an index source layer".into(),
-                    ));
-                }
-                for il in c.src + 1..n_layer {
-                    if topk_src[il] == il as i32 && ratios[il] != ratios[c.src] {
-                        return Err(ModelError::Hparam(
-                            "candidate consumers must share the source's compress ratio".into(),
-                        ));
-                    }
-                }
-                Some(c)
-            }
-            None => None,
-        };
-        let engram = match int_array(set, &p("ple.layers"))? {
-            Some(layers) if !layers.is_empty() => {
-                let n_gram = key_u(set, &p("ple.ngram_size"))?;
-                let heads = key_u(set, &p("ple.heads_per_ngram"))?;
-                let head_dim_e = key_u(set, &p("embedding_length_per_layer_input"))?;
-                let mult = int_array(set, &p("ple.layer_multipliers"))?
-                    .ok_or_else(|| ModelError::Key(p("ple.layer_multipliers")))?;
-                let offsets = int_array(set, &p("ple.head_offsets"))?
-                    .ok_or_else(|| ModelError::Key(p("ple.head_offsets")))?;
-                let primes = int_array(set, &p("ple.head_vocab_sizes"))?
-                    .ok_or_else(|| ModelError::Key(p("ple.head_vocab_sizes")))?;
-                let pad_id = key_u(set, &p("engram.pad_token_id"))?;
-                let token_map = signed_array(set, &p("engram.token_map"))?;
-                let n_e = layers.len();
-                let cols = if n_gram >= 2 {
-                    dim_mul(
-                        "(ple.ngram_size - 1) * ple.heads_per_ngram",
-                        n_gram - 1,
-                        heads,
-                    )?
-                } else {
-                    0
-                };
-                let mult_len = n_e.checked_mul(n_gram).filter(|&n| n == mult.len());
-                let head_len = n_e
-                    .checked_mul(cols)
-                    .filter(|&n| n == primes.len() && n == offsets.len());
-                if cols == 0
-                    || head_dim_e == 0
-                    || mult_len.is_none()
-                    || head_len.is_none()
-                    || mult.len() > 8
-                    || primes.len() > 64
-                    || pad_id >= token_map.len()
-                {
-                    return Err(ModelError::Hparam("engram metadata is inconsistent".into()));
-                }
-                let layers: Vec<usize> = layers.into_iter().map(|l| l as usize).collect();
-                if layers
-                    .iter()
-                    .enumerate()
-                    .any(|(i, &l)| l >= n_layer || (i > 0 && l <= layers[i - 1]))
-                {
-                    return Err(ModelError::Hparam(
-                        "engram layers are out of range or out of order".into(),
-                    ));
-                }
-                for (&pr, &of) in primes.iter().zip(&offsets) {
-                    if pr < 2 || of.checked_add(pr).is_none_or(|end| end > i32::MAX as u64) {
-                        return Err(ModelError::Hparam(
-                            "an engram head's bucket range is out of range".into(),
-                        ));
-                    }
-                }
-                let pad = token_map[pad_id];
-                Some(EngramHparams {
-                    layers,
-                    n_gram,
-                    heads_per_ngram: heads,
-                    head_dim: head_dim_e,
-                    mult,
-                    offsets,
-                    primes,
-                    pad,
-                    token_map,
-                })
-            }
-            _ => None,
-        };
-        let clamp_exp = per_layer_f32(set, &p("swiglu_clamp_exp"), n_layer, true)?
-            .ok_or_else(|| ModelError::Key(p("swiglu_clamp_exp")))?;
-        let clamp_sh = per_layer_f32(set, &p("swiglu_clamp_shexp"), n_layer, false)?
-            .unwrap_or_else(|| clamp_exp.clone());
-        let weights_norm = match set.get(&p("expert_weights_norm")) {
-            Some(Value::Bool(b)) => *b,
-            _ => return Err(ModelError::Key(p("expert_weights_norm"))),
-        };
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let rope_base = key_f(set, &p("rope.freq_base"))?;
-        let hp = Deepseek41Hparams {
-            n_layer,
-            n_embd,
-            n_head,
-            head_dim,
-            rope: key_u(set, &p("rope.dimension_count"))?,
-            q_lora: key_u(set, &p("attention.q_lora_rank"))?,
-            o_groups: key_u(set, &p("attention.output_group_count"))?,
-            o_lora: key_u(set, &p("attention.output_lora_rank"))?,
-            n_swa: key_u(set, &p("attention.sliding_window"))?,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used: key_u(set, &p("expert_used_count"))?,
-            n_ff_exp: key_u(set, &p("expert_feed_forward_length"))?,
-            n_expert_shared: key_u(set, &p("expert_shared_count"))?,
-            expert_weights_scale: key_f(set, &p("expert_weights_scale"))?,
-            expert_weights_norm: weights_norm,
-            swiglu_clamp_exp: clamp_exp[..n_layer].to_vec(),
-            swiglu_clamp_shexp: clamp_sh[..n_layer].to_vec(),
-            idx_heads: key_u(set, &p("attention.indexer.head_count"))?,
-            idx_dim: key_u(set, &p("attention.indexer.key_length"))?,
-            top_k: key_u(set, &p("attention.indexer.top_k"))?,
-            ratios,
-            kv_src,
-            topk_src,
-            cand,
-            engram,
-            compress_rope_base: key_f(set, &p("attention.compress_rope_freq_base"))?,
-            rope_base,
-            hc_mult: key_u(set, &p("hyper_connection.count"))?,
-            hc_sinkhorn_iters: key_u(set, &p("hyper_connection.sinkhorn_iterations"))?,
-            hc_eps: key_f(set, &p("hyper_connection.epsilon"))?,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate()?;
-        reject_unsupported_tensors(set, hp.n_layer)?;
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let k = Keys::of(set, &[ARCH])?;
+        let hp = Deepseek41Hparams::read(&k)?;
+        reject_unsupported_tensors(&k, hp.n_layer)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
 
         let (e, nh, d) = (hp.n_embd, hp.n_head, hp.head_dim);
         let hc = hp.hc_mult;
@@ -1903,5 +1871,45 @@ impl<'a> Deepseek41<'a> {
         }
         st.pos += tokens.len() as u32;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_reads_from_the_last_source_of_its_ratio() {
+        // two ratio groups with an uncompressed layer between them; layer 2 selects again from the rows of layer 0
+        let ratios = [1, 1, 1, 0, 2, 2];
+        let (kv, idx) = source_layers(&ratios, &[0, 4], &[0, 2, 4]).unwrap();
+        assert_eq!(kv, [0, 0, 0, -1, 4, 4]);
+        assert_eq!(idx, [0, 0, 2, -1, 4, 4]);
+
+        let says = |ratios: &[usize], kv: &[usize], idx: &[usize]| {
+            source_layers(ratios, kv, idx).unwrap_err().to_string()
+        };
+        assert!(says(&[1, 1], &[0, 2], &[0]).contains("out of range"));
+        assert!(says(&[0, 1], &[0], &[1]).contains("source layer 0 has compress ratio 0"));
+        for (ratios, kv, idx) in [
+            (&[1usize, 1][..], &[1usize][..], &[1usize][..]), // nothing to read at layer 0
+            (&[1, 2], &[0], &[0]),                            // the source has another ratio
+            (&[1, 1], &[0, 1], &[0]),                         // new rows without a new selection
+            (&[3], &[0], &[0]),                               // no such ratio
+        ] {
+            assert!(says(ratios, kv, idx).contains("without a matching kv and index source"));
+        }
+    }
+
+    #[test]
+    fn candidates_come_from_a_selecting_layer_and_go_to_its_ratio() {
+        let ratios = [1, 1, 1, 2];
+        assert!(check_candidate_source(0, &ratios[..3], &[0, 0, 2]).is_ok());
+        for (src, topk_src) in [(1, &[0, 0, 2, 3]), (9, &[0, 0, 2, 3])] {
+            let e = check_candidate_source(src, &ratios, topk_src).unwrap_err();
+            assert!(e.to_string().contains("must be an index source layer"));
+        }
+        let e = check_candidate_source(0, &ratios, &[0, 0, 2, 3]).unwrap_err();
+        assert!(e.to_string().contains("share the source's compress ratio"));
     }
 }

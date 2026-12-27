@@ -19,19 +19,17 @@ use strata_gguf::{GgmlType, GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat, KvStore};
 use crate::deltanet::LinearState;
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
     Checkpoint, LayerCheckpoint, LayerState, ModelError, SeqState, check_layer_count,
-    ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
+    ensure_finite, experts, f32_tensor, matrix,
 };
-use crate::model_support::{
-    check_expert_used, check_positive, per_layer, reject_zero, set_rope_scaling_fn,
-};
+use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, top_k};
 use crate::offload::Stack;
 use crate::ops::{axpy, axpy4, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
 use crate::prof::{self, Phase};
-use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
 use crate::routetrace::TraceWriter;
 
@@ -100,7 +98,104 @@ pub struct NemoChonkHparams {
     pub n_vocab: usize,
 }
 
+/// What differs between the blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BlockWidths {
+    /// Key/value heads (0: a GDP block).
+    pub n_kv: Vec<usize>,
+    /// Dense FFN width.
+    pub n_ff: Vec<usize>,
+    /// Expert width.
+    pub n_ff_exp: Vec<usize>,
+}
+
 impl NemoChonkHparams {
+    /// The hyperparameters a file's metadata declares, validated, and each block's sizes.
+    pub(crate) fn read(k: &Keys) -> Result<(Self, BlockWidths), ModelError> {
+        let n_layer = run_blocks(k)?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let n_kv = k.per_layer("attention.head_count_kv", n_layer)?;
+        let n_ff = k.per_layer("feed_forward_length", n_layer)?;
+        let n_ff_exp = k.per_layer("expert_feed_forward_length", n_layer)?;
+        if n_kv.iter().any(|&v| v > 1) {
+            return Err(ModelError::Unsupported(
+                "nemochonk attention blocks have one key/value head".into(),
+            ));
+        }
+        let head_dim = k.u("attention.key_length")?;
+        if k.u("attention.value_length")? != head_dim {
+            return Err(ModelError::Unsupported(
+                "nemochonk: the value width differs from the key width".into(),
+            ));
+        }
+        let gdp_heads = k.u("ssm.group_count")?;
+        if k.u("ssm.time_step_rank")? != gdp_heads {
+            return Err(ModelError::Unsupported(
+                "nemochonk: ssm.time_step_rank differs from ssm.group_count".into(),
+            ));
+        }
+        let d_inner = k.u("ssm.inner_size")?;
+        let gdp_dv = d_inner.checked_div(gdp_heads).unwrap_or(0);
+        if gdp_dv * gdp_heads != d_inner {
+            return Err(ModelError::Hparam(
+                "ssm.inner_size is not a multiple of ssm.group_count".into(),
+            ));
+        }
+        let bias_space = k
+            .get("router_bias_space")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if bias_space != "score" && bias_space != "logit" {
+            return Err(ModelError::Unsupported(format!(
+                "nemochonk router_bias_space {bias_space:?}"
+            )));
+        }
+        if k.u_or("expert_gating_func", 0)? != 2 {
+            return Err(ModelError::Unsupported(
+                "nemochonk: only sigmoid expert gating is implemented".into(),
+            ));
+        }
+        if k.u_or("expert_shared_count", 1)? != 1 {
+            return Err(ModelError::Unsupported(
+                "nemochonk: exactly one shared expert is expected".into(),
+            ));
+        }
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            head_dim,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            ln_eps: k.f("attention.layer_norm_epsilon")?,
+            n_stream: k.u("hyper_connection.count")?,
+            n_expert: k.u_or("expert_count", 0)?,
+            n_expert_used: k.u_or("expert_used_count", 0)?,
+            moe_latent: k.u_or("moe_latent_size", 0)?,
+            weights_norm: k.flag("expert_weights_norm")?,
+            weights_scale: k.f("expert_weights_scale")?,
+            bias_on_logits: bias_space == "logit",
+            idx_heads: k.u("attention.indexer.head_count")?,
+            idx_dim: k.u("attention.indexer.key_length")?,
+            idx_top_k: k.u("attention.indexer.top_k")?,
+            gdp_heads,
+            gdp_dk: k.u("ssm.state_size")?,
+            gdp_dv,
+            conv_kernel: k.u("ssm.conv_kernel")?,
+            decay_min: k.f_or("ssm.decay_min", 0.0)?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate()?;
+        Ok((
+            hp,
+            BlockWidths {
+                n_kv,
+                n_ff,
+                n_ff_exp,
+            },
+        ))
+    }
+
     /// Channels of the GDP convolution: one query row, and `HOUSEHOLDER` key and value rows.
     #[must_use]
     pub fn conv_dim(&self) -> usize {
@@ -256,7 +351,7 @@ pub struct DenseTensor {
 
 /// The matrices a device could hold if it took their kind, with that kind.
 fn dense_matrices(set: &GgufSet) -> impl Iterator<Item = (GgmlType, DenseTensor)> {
-    let blocks = run_blocks(set).unwrap_or(0);
+    let blocks = run_blocks(&keys(set)).unwrap_or(0);
     let runs = move |n: &str| {
         let block = n.strip_prefix("blk.").and_then(|n| n.split_once('.'));
         block.map_or(n == "output.weight", |(il, _)| {
@@ -307,7 +402,7 @@ pub fn dense_kinds(set: &GgufSet) -> Vec<&'static str> {
 /// The distinct kinds (`up`, `down`) of the routed expert stacks, in block order.
 #[must_use]
 pub fn expert_kinds(set: &GgufSet) -> Vec<(GgmlType, GgmlType)> {
-    let blocks = run_blocks(set).unwrap_or(0);
+    let blocks = run_blocks(&keys(set)).unwrap_or(0);
     let kind = |il: usize, side: &str| {
         let info = set.tensor_info(&format!("blk.{il}.ffn_{side}_exps.weight"))?;
         Some(info.ty)
@@ -327,7 +422,7 @@ pub fn expert_kinds(set: &GgufSet) -> Vec<(GgmlType, GgmlType)> {
 #[must_use]
 pub fn expert_total(set: &GgufSet) -> (u64, u64) {
     let mut total = (0u64, 0u64);
-    for il in 0..run_blocks(set).unwrap_or(0) {
+    for il in 0..run_blocks(&keys(set)).unwrap_or(0) {
         let side = |side: &str| {
             let name = format!("blk.{il}.ffn_{side}_exps.weight");
             let n = set.tensor_info(&name)?.dims.get(2).copied()?;
@@ -346,8 +441,8 @@ pub fn expert_total(set: &GgufSet) -> (u64, u64) {
 /// # Errors
 /// Missing or invalid block/expert metadata, or a dimension that does not fit the profile format.
 pub fn profile_dimensions(set: &GgufSet) -> Result<(u32, u32), ModelError> {
-    let blocks = run_blocks(set)?;
-    let experts = opt_u(set, &format!("{ARCH}.expert_count"))?.unwrap_or(0);
+    let blocks = run_blocks(&keys(set))?;
+    let experts = keys(set).u_or("expert_count", 0)?;
     if blocks > usize::from(u16::MAX) || experts > usize::from(u16::MAX) {
         return Err(ModelError::Hparam(
             "block_count/expert_count exceeds the STRP dimension limit".into(),
@@ -367,10 +462,10 @@ pub fn profile_dimensions(set: &GgufSet) -> Result<(u32, u32), ModelError> {
 pub fn expert_stacks<'a>(
     set: &'a GgufSet,
 ) -> Result<Vec<(usize, Stack<'a>, Stack<'a>)>, ModelError> {
-    let blocks = run_blocks(set)?;
-    let n_expert = opt_u(set, &format!("{ARCH}.expert_count"))?.unwrap_or(0);
-    let latent = opt_u(set, &format!("{ARCH}.moe_latent_size"))?.unwrap_or(0);
-    let widths = per_layer(set, &format!("{ARCH}.expert_feed_forward_length"), blocks)?;
+    let blocks = run_blocks(&keys(set))?;
+    let n_expert = keys(set).u_or("expert_count", 0)?;
+    let latent = keys(set).u_or("moe_latent_size", 0)?;
+    let widths = keys(set).per_layer("expert_feed_forward_length", blocks)?;
     if widths.iter().any(|&width| width > 0) {
         reject_zero(&[("expert_count", n_expert), ("moe_latent_size", latent)])?;
     }
@@ -397,11 +492,15 @@ pub fn expert_stacks<'a>(
     Ok(out)
 }
 
+/// The keys under this architecture's prefix, whatever the file says it is: the functions below are asked about any file.
+fn keys(set: &GgufSet) -> Keys<'_> {
+    Keys { set, arch: ARCH }
+}
+
 /// The blocks the engine runs: all but the draft layer some files have at the end (one at most, as in llama.cpp).
-fn run_blocks(set: &GgufSet) -> Result<usize, ModelError> {
-    let n_all = key_u(set, &format!("{ARCH}.block_count"))?;
-    check_layer_count(n_all)?;
-    let nextn = opt_u(set, &format!("{ARCH}.nextn_predict_layers"))?.unwrap_or(0);
+fn run_blocks(k: &Keys) -> Result<usize, ModelError> {
+    let n_all = k.blocks()?;
+    let nextn = k.u_or("nextn_predict_layers", 0)?;
     if nextn > 1 || nextn >= n_all {
         return Err(ModelError::Hparam(format!(
             "nextn_predict_layers is {nextn} of {n_all} blocks; at most one, behind at least one other, is expected"
@@ -704,92 +803,16 @@ impl<'a> NemoChonk<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features and
     /// hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        let n_layer = run_blocks(set)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let n_kv = per_layer(set, &p("attention.head_count_kv"), n_layer)?;
-        let n_ff = per_layer(set, &p("feed_forward_length"), n_layer)?;
-        let n_ff_exp = per_layer(set, &p("expert_feed_forward_length"), n_layer)?;
-        if n_kv.iter().any(|&v| v > 1) {
-            return Err(ModelError::Unsupported(
-                "nemochonk attention blocks have one key/value head".into(),
-            ));
-        }
-        let head_dim = key_u(set, &p("attention.key_length"))?;
-        if key_u(set, &p("attention.value_length"))? != head_dim {
-            return Err(ModelError::Unsupported(
-                "nemochonk: the value width differs from the key width".into(),
-            ));
-        }
-        let gdp_heads = key_u(set, &p("ssm.group_count"))?;
-        if key_u(set, &p("ssm.time_step_rank"))? != gdp_heads {
-            return Err(ModelError::Unsupported(
-                "nemochonk: ssm.time_step_rank differs from ssm.group_count".into(),
-            ));
-        }
-        let d_inner = key_u(set, &p("ssm.inner_size"))?;
-        let gdp_dv = d_inner.checked_div(gdp_heads).unwrap_or(0);
-        if gdp_dv * gdp_heads != d_inner {
-            return Err(ModelError::Hparam(
-                "ssm.inner_size is not a multiple of ssm.group_count".into(),
-            ));
-        }
-        let bias_space = set.get_str(&p("router_bias_space")).unwrap_or_default();
-        if bias_space != "score" && bias_space != "logit" {
-            return Err(ModelError::Unsupported(format!(
-                "nemochonk router_bias_space {bias_space:?}"
-            )));
-        }
-        if opt_u(set, &p("expert_gating_func"))?.unwrap_or(0) != 2 {
-            return Err(ModelError::Unsupported(
-                "nemochonk: only sigmoid expert gating is implemented".into(),
-            ));
-        }
-        if opt_u(set, &p("expert_shared_count"))?.unwrap_or(1) != 1 {
-            return Err(ModelError::Unsupported(
-                "nemochonk: exactly one shared expert is expected".into(),
-            ));
-        }
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let hp = NemoChonkHparams {
-            n_layer,
-            n_embd,
-            n_head,
-            head_dim,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            ln_eps: key_f(set, &p("attention.layer_norm_epsilon"))?,
-            n_stream: key_u(set, &p("hyper_connection.count"))?,
-            n_expert: opt_u(set, &p("expert_count"))?.unwrap_or(0),
-            n_expert_used: opt_u(set, &p("expert_used_count"))?.unwrap_or(0),
-            moe_latent: opt_u(set, &p("moe_latent_size"))?.unwrap_or(0),
-            weights_norm: match set.get(&p("expert_weights_norm")) {
-                Some(Value::Bool(norm)) => *norm,
-                _ => return Err(ModelError::Key(p("expert_weights_norm"))),
-            },
-            weights_scale: key_f(set, &p("expert_weights_scale"))?,
-            bias_on_logits: bias_space == "logit",
-            idx_heads: key_u(set, &p("attention.indexer.head_count"))?,
-            idx_dim: key_u(set, &p("attention.indexer.key_length"))?,
-            idx_top_k: key_u(set, &p("attention.indexer.top_k"))?,
-            gdp_heads,
-            gdp_dk: key_u(set, &p("ssm.state_size"))?,
-            gdp_dv,
-            conv_kernel: key_u(set, &p("ssm.conv_kernel"))?,
-            decay_min: if set.get(&p("ssm.decay_min")).is_some() {
-                key_f(set, &p("ssm.decay_min"))?
-            } else {
-                0.0
-            },
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate()?;
+        let k = Keys::of(set, &[ARCH])?;
+        let (hp, widths) = NemoChonkHparams::read(&k)?;
+        let NemoChonkHparams {
+            n_layer, n_embd, ..
+        } = hp;
+        let BlockWidths {
+            n_kv,
+            n_ff,
+            n_ff_exp,
+        } = widths;
         let e = n_embd;
         let s = hp.n_stream;
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;

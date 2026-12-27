@@ -22,20 +22,17 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
 use crate::deltanet::{LinearShape, LinearState, conv_step, kda_step};
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
-    f32_tensor, key_f, key_u, matrix,
+    f32_tensor, matrix,
 };
-use crate::model_support::{
-    check_expert_used, f_or, per_layer_array, reject_zero, seq_surface_base, set_rope_scaling_fn,
-    trunk_layers,
-};
+use crate::model_support::{check_expert_used, reject_zero, seq_surface_base, set_rope_scaling_fn};
 use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
 use crate::moe_lm::{load_dense, load_routed, tied_output};
 use crate::ops::{rms_norm_weighted, sigmoid, softmax};
-use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
+use crate::rope::{RopeScaling, rope_text_interleaved_scaling};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "bailingmoe3";
@@ -159,97 +156,23 @@ impl<'a> BailingMoe3<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features and
     /// hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        let n_layer = trunk_layers(set, &p)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let head_dim = key_u(set, &p("kda.head_dim"))?;
-        let d_conv = key_u(set, &p("ssm.conv_kernel"))?;
-        let rope = key_u(set, &p("rope.dimension_count"))?;
-        let k_mla = key_u(set, &p("attention.key_length_mla"))?;
-        let v_dim = key_u(set, &p("attention.value_length_mla"))?;
-        let kv_lora = key_u(set, &p("attention.kv_lora_rank"))?;
-        let q_lora = opt_u(set, &p("attention.q_lora_rank"))?.unwrap_or(0);
-        if k_mla <= rope {
-            return Err(ModelError::Hparam(format!(
-                "attention.key_length_mla ({k_mla}) must exceed rope.dimension_count ({rope})"
-            )));
-        }
-        if !matches!(set.get(&p("kda.safe_gate")), None | Some(Value::Bool(true))) {
-            return Err(ModelError::Unsupported(
-                "kda.safe_gate = false is not implemented".into(),
-            ));
-        }
-        let gate_lower_bound = key_f(set, &p("kda.gate_lower_bound"))?;
-        if gate_lower_bound >= 0.0 {
-            return Err(ModelError::Hparam(
-                "kda.gate_lower_bound must be negative".into(),
-            ));
-        }
-        if matches!(
-            set.get(&p("expert_feed_forward_length")),
-            Some(Value::Array(_))
-        ) {
-            return Err(ModelError::Unsupported(format!(
-                "{} is per-layer (an array); only one expert width is implemented",
-                p("expert_feed_forward_length")
-            )));
-        }
-        let n_ff_exp = key_u(set, &p("expert_feed_forward_length"))?;
-        let n_expert_shared = opt_u(set, &p("expert_shared_count"))?.unwrap_or(1);
-        let n_ff_shexp = match opt_u(set, &p("expert_shared_feed_forward_length"))? {
-            Some(n) => n,
-            None => dim_mul(
-                "expert_feed_forward_length * expert_shared_count",
-                n_ff_exp,
-                n_expert_shared.max(1),
-            )?,
-        };
-        let gating = key_u(set, &p("expert_gating_func"))?;
-        if gating != 1 && gating != 2 {
-            return Err(ModelError::Unsupported(format!(
-                "expert_gating_func {gating}: only softmax (1) and sigmoid (2) are implemented"
-            )));
-        }
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let hp = BailingHparams {
+        let k = Keys::of(set, &[ARCH])?;
+        let hp = BailingHparams::read(&k)?;
+        let BailingHparams {
             n_layer,
             n_embd,
             n_head,
             head_dim,
             d_conv,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            rope_base: key_f(set, &p("rope.freq_base"))?,
             rope,
-            nope: k_mla - rope,
             v_dim,
             kv_lora,
             q_lora,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used: key_u(set, &p("expert_used_count"))?,
-            n_groups: opt_u(set, &p("expert_group_count"))?.unwrap_or(1),
-            n_group_used: opt_u(set, &p("expert_group_used_count"))?.unwrap_or(1),
-            sigmoid_gating: gating == 2,
-            weights_norm: matches!(set.get(&p("expert_weights_norm")), Some(Value::Bool(true))),
-            weights_scale: f_or(set, &p("expert_weights_scale"), 1.0)?,
-            n_ff: opt_u(set, &p("feed_forward_length"))?.unwrap_or(0),
-            n_ff_exp,
-            n_ff_shexp,
-            n_dense_lead: opt_u(set, &p("leading_dense_block_count"))?.unwrap_or(0),
-            gate_lower_bound,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate()?;
-        let kv_key = p("attention.head_count_kv");
-        let n_kv = per_layer_array(set, &kv_key, n_layer)?.ok_or_else(|| {
+            ..
+        } = hp;
+        let n_kv = k.layer_ints("attention.head_count_kv", n_layer)?.ok_or_else(|| {
             ModelError::Unsupported(format!(
-                "{kv_key} must be a per-layer array: it marks the delta-attention layers (0) and the MLA layers"
+                "{ARCH}.attention.head_count_kv must be a per-layer array: it marks the delta-attention layers (0) and the MLA layers"
             ))
         })?;
         let shape = LinearShape {
@@ -333,7 +256,7 @@ impl<'a> BailingMoe3<'a> {
                 ffn,
             });
         }
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", e)?,
             hp,
@@ -610,6 +533,82 @@ impl<'a> BailingMoe3<'a> {
 }
 
 impl BailingHparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        let n_layer = k.trunk_layers()?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let head_dim = k.u("kda.head_dim")?;
+        let d_conv = k.u("ssm.conv_kernel")?;
+        let rope = k.u("rope.dimension_count")?;
+        let k_mla = k.u("attention.key_length_mla")?;
+        let v_dim = k.u("attention.value_length_mla")?;
+        let kv_lora = k.u("attention.kv_lora_rank")?;
+        let q_lora = k.u_or("attention.q_lora_rank", 0)?;
+        if k_mla <= rope {
+            return Err(ModelError::Hparam(format!(
+                "attention.key_length_mla ({k_mla}) must exceed rope.dimension_count ({rope})"
+            )));
+        }
+        if !matches!(k.get("kda.safe_gate"), None | Some(Value::Bool(true))) {
+            return Err(ModelError::Unsupported(
+                "kda.safe_gate = false is not implemented".into(),
+            ));
+        }
+        let gate_lower_bound = k.f("kda.gate_lower_bound")?;
+        if gate_lower_bound >= 0.0 {
+            return Err(ModelError::Hparam(
+                "kda.gate_lower_bound must be negative".into(),
+            ));
+        }
+        k.refuse_arrays(&["expert_feed_forward_length"])?;
+        let n_ff_exp = k.u("expert_feed_forward_length")?;
+        let n_expert_shared = k.u_or("expert_shared_count", 1)?;
+        let n_ff_shexp = match k.opt_u("expert_shared_feed_forward_length")? {
+            Some(n) => n,
+            None => dim_mul(
+                "expert_feed_forward_length * expert_shared_count",
+                n_ff_exp,
+                n_expert_shared.max(1),
+            )?,
+        };
+        let gating = k.u("expert_gating_func")?;
+        if gating != 1 && gating != 2 {
+            return Err(ModelError::Unsupported(format!(
+                "expert_gating_func {gating}: only softmax (1) and sigmoid (2) are implemented"
+            )));
+        }
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            head_dim,
+            d_conv,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            rope_base: k.f("rope.freq_base")?,
+            rope,
+            nope: k_mla - rope,
+            v_dim,
+            kv_lora,
+            q_lora,
+            n_expert: k.u("expert_count")?,
+            n_expert_used: k.u("expert_used_count")?,
+            n_groups: k.u_or("expert_group_count", 1)?,
+            n_group_used: k.u_or("expert_group_used_count", 1)?,
+            sigmoid_gating: gating == 2,
+            weights_norm: matches!(k.get("expert_weights_norm"), Some(Value::Bool(true))),
+            weights_scale: k.f_or("expert_weights_scale", 1.0)?,
+            n_ff: k.u_or("feed_forward_length", 0)?,
+            n_ff_exp,
+            n_ff_shexp,
+            n_dense_lead: k.u_or("leading_dense_block_count", 0)?,
+            gate_lower_bound,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// Rejects values that would divide by zero, index out of range, or describe a graph this engine does not run.
     ///
     /// # Errors

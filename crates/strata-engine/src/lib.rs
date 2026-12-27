@@ -17,6 +17,9 @@ pub mod gptoss;
 mod gqa;
 pub mod granitehybrid;
 pub mod hadamard;
+#[cfg(test)]
+mod hparams_tests;
+mod keys;
 pub mod layer_plan;
 pub mod lfm2;
 pub mod linear;

@@ -37,22 +37,20 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 
-use strata_gguf::{Dims, GgufSet, Value};
+use strata_gguf::{Dims, GgufSet};
 
 use crate::attention::{KvCache, KvFormat};
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
-    f32_tensor, key_f, key_u, matrix,
+    f32_tensor, matrix,
 };
 use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
 use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
 use crate::moe_lm::{load_dense, load_routed};
 use crate::ops::{dot, rms_norm_weighted, softmax};
-use crate::qwen3moe::opt_u;
-use crate::rope::{
-    RopeScaling, read_rope_scaling, rope_text_interleaved_scaling, rope_text_scaling,
-};
+use crate::rope::{RopeScaling, rope_text_interleaved_scaling, rope_text_scaling};
 
 /// The `general.architecture` string of V2/V3.
 pub const ARCH: &str = "deepseek2";
@@ -137,6 +135,98 @@ pub struct Deepseek2Hparams {
 }
 
 impl Deepseek2Hparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        let dsa = k.arch == ARCH_DSA;
+        k.refuse_arrays(&["expert_feed_forward_length", "feed_forward_length"])?;
+        let n_layer = k.blocks()?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let rope = k.u("rope.dimension_count")?;
+        // the MLA key lengths are what the graph uses; without them the file is the legacy non-MLA layout
+        let mut k_mla = k.opt_u("attention.key_length_mla")?;
+        let mut v_dim = k.opt_u("attention.value_length_mla")?;
+        // the legacy layout (unsplit `attn_kv_b`) carries the head widths under the plain names
+        let legacy = legacy_layout(k);
+        if legacy && k_mla.is_none() {
+            k_mla = k.opt_u("attention.key_length")?;
+            v_dim = k.opt_u("attention.value_length")?;
+        }
+        let (Some(k_mla), Some(v_dim)) = (k_mla, v_dim) else {
+            return Err(ModelError::Unsupported(
+                "attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented"
+                    .into(),
+            ));
+        };
+        if k_mla <= rope {
+            return Err(ModelError::Hparam(format!(
+                "attention.key_length_mla ({k_mla}) must exceed rope.dimension_count ({rope})"
+            )));
+        }
+        let q_lora = if k.has("blk.0.attn_q_a.weight") || dsa {
+            k.u("attention.q_lora_rank")?
+        } else {
+            0
+        };
+        let gating = match k.opt_u("expert_gating_func")? {
+            None | Some(1) => Gating::Softmax,
+            Some(2) => Gating::Sigmoid,
+            Some(g) => {
+                return Err(ModelError::Unsupported(format!(
+                    "{} = {g}: only softmax (1) and sigmoid (2) gating are implemented",
+                    k.name("expert_gating_func")
+                )));
+            }
+        };
+        let rope_base = k.f_or("rope.freq_base", 10_000.0)?;
+        let weights_norm = k.opt_flag("expert_weights_norm")?.unwrap_or(false);
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            kv_lora: k.u("attention.kv_lora_rank")?,
+            q_lora,
+            nope: k_mla - rope,
+            rope,
+            v_dim,
+            n_dense_lead: k.u_or("leading_dense_block_count", 0)?,
+            n_ff: k.u_or("feed_forward_length", 0)?,
+            n_expert: k.u_or("expert_count", 0)?,
+            n_expert_used: k.u_or("expert_used_count", 0)?,
+            n_ff_exp: k.u_or("expert_feed_forward_length", 0)?,
+            n_expert_shared: k.u_or("expert_shared_count", 0)?,
+            expert_weights_scale: k.f_or("expert_weights_scale", 0.0)?,
+            expert_weights_norm: weights_norm,
+            gating,
+            // llama.cpp's deepseek32 loader does not read the group keys: no group-limited routing there
+            n_expert_groups: if dsa {
+                0
+            } else {
+                k.u_or("expert_group_count", 0)?
+            },
+            n_group_used: if dsa {
+                0
+            } else {
+                k.u_or("expert_group_used_count", 0)?
+            },
+            rope_base,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            yarn_log_mul: k.f_or("rope.scaling.yarn_log_multiplier", 0.0)? / 0.1,
+            n_vocab: k.vocab()?,
+            indexer: if dsa {
+                Some(IndexerHparams {
+                    n_head: k.u("attention.indexer.head_count")?,
+                    head_dim: k.u("attention.indexer.key_length")?,
+                    top_k: k.u("attention.indexer.top_k")?,
+                })
+            } else {
+                None
+            },
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// The per-head query/key width (`nope + rope`).
     #[must_use]
     pub fn k_dim(&self) -> usize {
@@ -417,10 +507,16 @@ fn legacy_kv_b<'a>(
     Ok((KeyB::Legacy(w), all.rows_view(nope, vd)))
 }
 
+/// Is the key/value projection one tensor (`attn_kv_b`), as in files made before llama.cpp split it?
+fn legacy_layout(k: &Keys) -> bool {
+    k.has("blk.0.attn_kv_b.weight") && !k.has("blk.0.attn_k_b.weight")
+}
+
 /// Tensors that change the arithmetic and that this engine does not implement (S17f-R003). Their presence is an error.
-fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
-    for il in 0..n_layer {
-        for s in [
+fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError> {
+    k.refuse_tensors(
+        n_layer,
+        &[
             "ffn_gate_up_exps.weight",
             "ffn_gate_inp.bias",
             "ffn_gate_exps.bias",
@@ -433,21 +529,12 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
             "ffn_gate_exps.scale",
             "ffn_up_exps.scale",
             "ffn_down_exps.scale",
-        ] {
-            let name = format!("blk.{il}.{s}");
-            if set.tensor_info(&name).is_some() {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name}: the unsplit KV projection, fused gate/up, biases, RoPE factors and scales are not part \
-                     of the deepseek2 graph in this engine"
-                )));
-            }
-        }
-    }
+        ],
+        "the unsplit KV projection, fused gate/up, biases, RoPE factors and scales are not part \
+                     of the deepseek2 graph in this engine",
+    )?;
     // next-token-prediction blocks past the last layer are not run
-    if set
-        .tensor_info(&format!("blk.{n_layer}.nextn.eh_proj.weight"))
-        .is_some()
-    {
+    if k.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) {
         return Err(ModelError::Unsupported(
             "this file carries a next-token-prediction (MTP) block; it is not run by the deepseek2 engine".into(),
         ));
@@ -462,133 +549,16 @@ impl<'a> Deepseek2<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features
     /// and hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        let dsa = arch == ARCH_DSA;
-        if arch != ARCH && !dsa {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{arch}.{s}");
-        for key in ["expert_feed_forward_length", "feed_forward_length"] {
-            if matches!(set.get(&p(key)), Some(Value::Array(_))) {
-                return Err(ModelError::Unsupported(format!(
-                    "{} is per-layer (an array); only one value is implemented",
-                    p(key)
-                )));
-            }
-        }
-        let n_layer = key_u(set, &p("block_count"))?;
-        check_layer_count(n_layer)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let rope = key_u(set, &p("rope.dimension_count"))?;
-        // the MLA key lengths are what the graph uses; without them the file is the legacy non-MLA layout
-        let mut k_mla = opt_u(set, &p("attention.key_length_mla"))?;
-        let mut v_dim = opt_u(set, &p("attention.value_length_mla"))?;
-        // the legacy layout (unsplit `attn_kv_b`) carries the head widths under the plain names
-        let legacy = set.tensor_info("blk.0.attn_kv_b.weight").is_some()
-            && set.tensor_info("blk.0.attn_k_b.weight").is_none();
-        if legacy && k_mla.is_none() {
-            k_mla = opt_u(set, &p("attention.key_length"))?;
-            v_dim = opt_u(set, &p("attention.value_length"))?;
-        }
-        let (Some(k_mla), Some(v_dim)) = (k_mla, v_dim) else {
-            return Err(ModelError::Unsupported(
-                "attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented"
-                    .into(),
-            ));
-        };
-        if k_mla <= rope {
-            return Err(ModelError::Hparam(format!(
-                "attention.key_length_mla ({k_mla}) must exceed rope.dimension_count ({rope})"
-            )));
-        }
-        let q_lora = if set.tensor_info("blk.0.attn_q_a.weight").is_some() || dsa {
-            key_u(set, &p("attention.q_lora_rank"))?
-        } else {
-            0
-        };
-        let gating = match opt_u(set, &p("expert_gating_func"))? {
-            None | Some(1) => Gating::Softmax,
-            Some(2) => Gating::Sigmoid,
-            Some(g) => {
-                return Err(ModelError::Unsupported(format!(
-                    "{} = {g}: only softmax (1) and sigmoid (2) gating are implemented",
-                    p("expert_gating_func")
-                )));
-            }
-        };
-        let rope_base = if set.get(&p("rope.freq_base")).is_some() {
-            key_f(set, &p("rope.freq_base"))?
-        } else {
-            10_000.0
-        };
-        let weights_norm = match set.get(&p("expert_weights_norm")) {
-            None => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(ModelError::Key(p("expert_weights_norm"))),
-        };
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let hp = Deepseek2Hparams {
-            n_layer,
-            n_embd,
-            n_head,
-            kv_lora: key_u(set, &p("attention.kv_lora_rank"))?,
-            q_lora,
-            nope: k_mla - rope,
-            rope,
-            v_dim,
-            n_dense_lead: opt_u(set, &p("leading_dense_block_count"))?.unwrap_or(0),
-            n_ff: opt_u(set, &p("feed_forward_length"))?.unwrap_or(0),
-            n_expert: opt_u(set, &p("expert_count"))?.unwrap_or(0),
-            n_expert_used: opt_u(set, &p("expert_used_count"))?.unwrap_or(0),
-            n_ff_exp: opt_u(set, &p("expert_feed_forward_length"))?.unwrap_or(0),
-            n_expert_shared: opt_u(set, &p("expert_shared_count"))?.unwrap_or(0),
-            expert_weights_scale: if set.get(&p("expert_weights_scale")).is_some() {
-                key_f(set, &p("expert_weights_scale"))?
-            } else {
-                0.0
-            },
-            expert_weights_norm: weights_norm,
-            gating,
-            // llama.cpp's deepseek32 loader does not read the group keys: no group-limited routing there
-            n_expert_groups: if dsa {
-                0
-            } else {
-                opt_u(set, &p("expert_group_count"))?.unwrap_or(0)
-            },
-            n_group_used: if dsa {
-                0
-            } else {
-                opt_u(set, &p("expert_group_used_count"))?.unwrap_or(0)
-            },
-            rope_base,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            yarn_log_mul: if set.get(&p("rope.scaling.yarn_log_multiplier")).is_some() {
-                key_f(set, &p("rope.scaling.yarn_log_multiplier"))? / 0.1
-            } else {
-                0.0
-            },
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-            indexer: if dsa {
-                Some(IndexerHparams {
-                    n_head: key_u(set, &p("attention.indexer.head_count"))?,
-                    head_dim: key_u(set, &p("attention.indexer.key_length"))?,
-                    top_k: key_u(set, &p("attention.indexer.top_k"))?,
-                })
-            } else {
-                None
-            },
-        };
-        hp.validate()?;
+        let k = Keys::of(set, &[ARCH, ARCH_DSA])?;
+        let hp = Deepseek2Hparams::read(&k)?;
+        let legacy = legacy_layout(&k);
         if hp.n_dense_lead < hp.n_layer && hp.n_expert_shared == 0 {
             return Err(ModelError::Hparam(
                 "expert_shared_count is zero: the shared expert is required (the reference loads its tensors)".into(),
             ));
         }
-        reject_unsupported_tensors(set, hp.n_layer)?;
-        let mut rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        reject_unsupported_tensors(&k, hp.n_layer)?;
+        let mut rope_scaling = k.rope_scaling(hp.rope_base)?;
         // llama-context.cpp: the YaRN attention factor the graph's RoPE sees
         if rope_scaling.ext_factor != 0.0 {
             let factor = (1.0 / rope_scaling.freq_scale()) as f32;
@@ -606,8 +576,8 @@ impl<'a> Deepseek2<'a> {
             a *= 1.0 / (1.0 + 0.1 * factor.ln());
             rope_scaling.attn_factor = f64::from(a);
         }
-        if set.get(&p("rope.scaling.attn_factor")).is_some() {
-            rope_scaling.attn_factor *= f64::from(key_f(set, &p("rope.scaling.attn_factor"))?);
+        if k.get("rope.scaling.attn_factor").is_some() {
+            rope_scaling.attn_factor *= f64::from(k.f("rope.scaling.attn_factor")?);
         }
 
         let (e, nh, nope, rp, vd, kl) =

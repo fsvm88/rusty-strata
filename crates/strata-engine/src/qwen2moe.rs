@@ -9,17 +9,13 @@
 
 use strata_gguf::GgufSet;
 
-use crate::model::{
-    ModelError, SeqState, Tracer, check_layer_count, dim_mul, f32_tensor, key_f, key_u, matrix,
-};
+use crate::keys::Keys;
+use crate::model::{ModelError, SeqState, Tracer, check_layer_count, dim_mul, f32_tensor, matrix};
 use crate::moe::MoeWeights;
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, check_gqa,
     check_nonzero, dims_fn, load_layer, load_routed, read_head_dim,
 };
-
-use crate::qwen3moe::{opt_u, reject_unsupported_keys};
-use crate::rope::read_rope_scaling;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "qwen2moe";
@@ -63,6 +59,44 @@ pub struct Qwen2MoeHparams {
 }
 
 impl Qwen2MoeHparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        k.refuse_arrays(&["expert_feed_forward_length"])?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        // the fork's defaults: n_embd / n_head for the head widths, n_head for the kv heads
+        let head_dim = read_head_dim(k, "qwen2moe", n_embd, n_head)?;
+        let n_expert_used = k.u("expert_used_count")?;
+        // the fork's fallbacks: routed width n_ff / n_expert_used, shared width n_ff (feed_forward_length)
+        let n_ff_exp = match k.opt_u("expert_feed_forward_length")? {
+            Some(n) => n,
+            None => k
+                .u("feed_forward_length")?
+                .checked_div(n_expert_used)
+                .unwrap_or(0),
+        };
+        let n_ff_shexp = match k.opt_u("expert_shared_feed_forward_length")? {
+            Some(n) => n,
+            None => k.u("feed_forward_length")?,
+        };
+        let hp = Self {
+            n_layer: k.u("block_count")?,
+            n_embd,
+            n_head,
+            n_head_kv: k.u_or("attention.head_count_kv", n_head)?,
+            head_dim,
+            n_expert: k.u("expert_count")?,
+            n_expert_used,
+            n_ff_exp,
+            n_ff_shexp,
+            rope_base: k.f_or("rope.freq_base", 10_000.0)?,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// Rejects values that would divide by zero, index out of range, or describe a graph the reference does not run
     /// (S17c-R001).
     ///
@@ -107,23 +141,17 @@ impl Qwen2MoeHparams {
 
 /// Tensors that exist in other files of this family or in other architectures, and change the arithmetic this engine does
 /// not implement (S17c-R003). Their presence is an error, not an ignored extra.
-fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
-    for il in 0..n_layer {
-        for s in [
+fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError> {
+    k.refuse_tensors(
+        n_layer,
+        &[
             "attn_qkv.weight",
             "attn_output.bias",
             "attn_q_norm.weight",
             "attn_k_norm.weight",
-        ] {
-            let name = format!("blk.{il}.{s}");
-            if set.tensor_info(&name).is_some() {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name}: fused QKV, an output bias and QK-norm are not part of qwen2moe in this engine"
-                )));
-            }
-        }
-    }
-    Ok(())
+        ],
+        "fused QKV, an output bias and QK-norm are not part of qwen2moe in this engine",
+    )
 }
 
 impl HasDims for Qwen2MoeHparams {
@@ -141,52 +169,10 @@ impl<'a> Qwen2Moe<'a> {
     /// Wrong architecture, missing keys or tensors (named), shape mismatches (named), unsupported features, and
     /// hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        reject_unsupported_keys(set, &p)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        // the fork's defaults: n_embd / n_head for the head widths, n_head for the kv heads
-        let head_dim = read_head_dim(set, &p, "qwen2moe", n_embd, n_head)?;
-        let n_expert_used = key_u(set, &p("expert_used_count"))?;
-        // the fork's fallbacks: routed width n_ff / n_expert_used, shared width n_ff (feed_forward_length)
-        let n_ff_exp = match opt_u(set, &p("expert_feed_forward_length"))? {
-            Some(n) => n,
-            None => key_u(set, &p("feed_forward_length"))?
-                .checked_div(n_expert_used)
-                .unwrap_or(0),
-        };
-        let n_ff_shexp = match opt_u(set, &p("expert_shared_feed_forward_length"))? {
-            Some(n) => n,
-            None => key_u(set, &p("feed_forward_length"))?,
-        };
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let hp = Qwen2MoeHparams {
-            n_layer: key_u(set, &p("block_count"))?,
-            n_embd,
-            n_head,
-            n_head_kv: opt_u(set, &p("attention.head_count_kv"))?.unwrap_or(n_head),
-            head_dim,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used,
-            n_ff_exp,
-            n_ff_shexp,
-            rope_base: if set.get(&p("rope.freq_base")).is_some() {
-                key_f(set, &p("rope.freq_base"))?
-            } else {
-                10_000.0
-            },
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate()?;
-        reject_unsupported_tensors(set, hp.n_layer)?;
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let k = Keys::of(set, &[ARCH])?;
+        let hp = Qwen2MoeHparams::read(&k)?;
+        reject_unsupported_tensors(&k, hp.n_layer)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
 
         let (e, ne, nff, nsh) = (hp.n_embd, hp.n_expert, hp.n_ff_exp, hp.n_ff_shexp);
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;

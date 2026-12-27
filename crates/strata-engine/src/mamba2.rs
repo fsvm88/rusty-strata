@@ -12,8 +12,9 @@
 use strata_gguf::GgufSet;
 
 use crate::deltanet::LinearState;
+use crate::keys::Keys;
 use crate::linear::Matrix;
-use crate::model::{ModelError, f32_tensor, key_u, matrix};
+use crate::model::{ModelError, f32_tensor, matrix};
 use crate::model_support::opt_f32_tensor;
 use crate::ops::{rms_norm_weighted, silu, softplus};
 
@@ -34,13 +35,13 @@ pub struct Mamba2Shape {
 
 impl Mamba2Shape {
     /// The shape a file declares under its `ssm.*` keys (not validated: a file without Mamba2 layers may hold anything).
-    pub(crate) fn read(set: &GgufSet, p: &dyn Fn(&str) -> String) -> Result<Self, ModelError> {
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
         Ok(Self {
-            d_conv: key_u(set, &p("ssm.conv_kernel"))?,
-            d_inner: key_u(set, &p("ssm.inner_size"))?,
-            d_state: key_u(set, &p("ssm.state_size"))?,
-            n_head: key_u(set, &p("ssm.time_step_rank"))?,
-            n_group: key_u(set, &p("ssm.group_count"))?,
+            d_conv: k.u("ssm.conv_kernel")?,
+            d_inner: k.u("ssm.inner_size")?,
+            d_state: k.u("ssm.state_size")?,
+            n_head: k.u("ssm.time_step_rank")?,
+            n_group: k.u("ssm.group_count")?,
         })
     }
 

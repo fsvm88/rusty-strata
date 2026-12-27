@@ -9,19 +9,15 @@
 //! checkpoint types [`crate::model`]'s. `forward` runs one token; `forward_batch` runs a chunk and is bit-identical to
 //! running its tokens one by one (S17d-R005).
 
-use strata_gguf::GgufSet;
+use strata_gguf::{GgufSet, Value};
 
-use crate::model::{
-    ModelError, NoTrace, SeqState, check_layer_count, dim_mul, f32_tensor, key_f, key_u, matrix,
-};
+use crate::keys::Keys;
+use crate::model::{ModelError, NoTrace, SeqState, check_layer_count, dim_mul, f32_tensor, matrix};
 use crate::moe::RoutedMoe;
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, check_gqa,
     check_nonzero, dims_fn, load_layer, load_routed, read_head_dim, tied_output,
 };
-
-use crate::qwen3moe::{opt_u, reject_unsupported_keys};
-use crate::rope::read_rope_scaling;
 
 /// The `general.architecture` string this module loads (the dense family shares it; see [`crate::arch`]).
 pub const ARCH: &str = "llama";
@@ -63,6 +59,36 @@ pub struct MixtralHparams {
 }
 
 impl MixtralHparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        if k.u_or("expert_count", 0)? == 0 {
+            return Err(ModelError::Unsupported(DENSE.to_owned()));
+        }
+        k.refuse_arrays(&["expert_feed_forward_length"])?;
+        reject_unsupported_mixtral_keys(k)?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        // the reference's defaults: n_embd / n_head for the head widths, n_head for the kv heads
+        let head_dim = read_head_dim(k, "mixtral", n_embd, n_head)?;
+        let hp = Self {
+            n_layer: k.u("block_count")?,
+            n_embd,
+            n_head,
+            n_head_kv: k.u_or("attention.head_count_kv", n_head)?,
+            head_dim,
+            n_expert: k.u("expert_count")?,
+            n_expert_used: k.u("expert_used_count")?,
+            // the reference reads the expert width from feed_forward_length (its expert_feed_forward_length is not read
+            // for llama; S17d-U4)
+            n_ff: k.u("feed_forward_length")?,
+            rope_base: k.f_or("rope.freq_base", 10_000.0)?,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// Rejects values that would divide by zero, index out of range, or describe a graph the reference does not run
     /// (S17d-R001). Unlike `qwen2moe`, the query and output projections need not be square: the reference allocates
     /// them as `n_head * head_dim` wide.
@@ -106,26 +132,21 @@ const DENSE: &str = "dense llama not supported yet: this file has no llama.exper
 /// Refuses the GGUF keys whose values the reference never reads, when they declare something other than what the graph
 /// does (S17d-R003). The reference ignores them and runs the default; this engine refuses a file that sets them, so
 /// it is never run as a different model than its author wrote.
-fn reject_unsupported_mixtral_keys(
-    set: &GgufSet,
-    p: &dyn Fn(&str) -> String,
-) -> Result<(), ModelError> {
-    let scale = p("expert_weights_scale");
-    if set.get(&scale).is_some() && key_f(set, &scale)? != 0.0 {
+fn reject_unsupported_mixtral_keys(k: &Keys) -> Result<(), ModelError> {
+    if k.f_or("expert_weights_scale", 0.0)? != 0.0 {
+        let scale = k.name("expert_weights_scale");
         return Err(ModelError::Unsupported(format!(
             "{scale} is set: the router scale is not implemented (the reference never reads it; S17d-U3)"
         )));
     }
-    let norm = p("expert_weights_norm");
-    if let Some(v) = set.get(&norm)
-        && matches!(v, strata_gguf::Value::Bool(false))
-    {
+    if matches!(k.get("expert_weights_norm"), Some(Value::Bool(false))) {
+        let norm = k.name("expert_weights_norm");
         return Err(ModelError::Unsupported(format!(
             "{norm} = false: unnormalised routing is not the llama graph (the reference always renormalises; S17d-U2)"
         )));
     }
-    let gating = p("expert_gating_func");
-    if set.get(&gating).is_some() && opt_u(set, &gating)? != Some(1) {
+    if k.u_or("expert_gating_func", 1)? != 1 {
+        let gating = k.name("expert_gating_func");
         return Err(ModelError::Unsupported(format!(
             "{gating} is not softmax (1): only the softmax gate is implemented (S17d-U3)"
         )));
@@ -135,42 +156,35 @@ fn reject_unsupported_mixtral_keys(
 
 /// Tensors that the reference loads and applies, or that change the arithmetic this engine does not implement (S17d-R003).
 /// Their presence is an error, not an ignored extra.
-fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
-    const NAMES: [&str; 20] = [
-        "attn_qkv.weight",
-        "attn_output.bias",
-        "attn_q_norm.weight",
-        "attn_k_norm.weight",
-        "rope_freqs.weight",
-        "rope_factors_long.weight",
-        "rope_factors_short.weight",
-        "ffn_gate_up_exps.weight",
-        "ffn_gate_shexp.weight",
-        "ffn_up_shexp.weight",
-        "ffn_down_shexp.weight",
-        "ffn_gate_inp_shexp.weight",
-        // per-tensor and per-expert scales: the reference multiplies by them in the graph
-        "attn_q.scale",
-        "attn_k.scale",
-        "attn_v.scale",
-        "attn_output.scale",
-        "ffn_gate_exps.scale",
-        "ffn_up_exps.scale",
-        "ffn_down_exps.scale",
-        "ffn_gate_inp.bias",
-    ];
-    for il in 0..n_layer {
-        for s in NAMES {
-            let name = format!("blk.{il}.{s}");
-            if set.tensor_info(&name).is_some() {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name}: fused QKV, output bias, QK-norm, RoPE factors, shared expert, scales and router bias \
-                     are not part of the mixtral graph in this engine"
-                )));
-            }
-        }
-    }
-    Ok(())
+fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError> {
+    k.refuse_tensors(
+        n_layer,
+        &[
+            "attn_qkv.weight",
+            "attn_output.bias",
+            "attn_q_norm.weight",
+            "attn_k_norm.weight",
+            "rope_freqs.weight",
+            "rope_factors_long.weight",
+            "rope_factors_short.weight",
+            "ffn_gate_up_exps.weight",
+            "ffn_gate_shexp.weight",
+            "ffn_up_shexp.weight",
+            "ffn_down_shexp.weight",
+            "ffn_gate_inp_shexp.weight",
+            // per-tensor and per-expert scales: the reference multiplies by them in the graph
+            "attn_q.scale",
+            "attn_k.scale",
+            "attn_v.scale",
+            "attn_output.scale",
+            "ffn_gate_exps.scale",
+            "ffn_up_exps.scale",
+            "ffn_down_exps.scale",
+            "ffn_gate_inp.bias",
+        ],
+        "fused QKV, output bias, QK-norm, RoPE factors, shared expert, scales and router bias \
+                     are not part of the mixtral graph in this engine",
+    )
 }
 
 /// The routing probe of [`Mixtral::forward_traced`]: called with `(layer, selected experts, their weights)`.
@@ -190,45 +204,10 @@ impl<'a> Mixtral<'a> {
     /// Wrong architecture or a dense llama (named), missing keys or tensors (named), shape mismatches (named),
     /// unsupported features, and hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        if opt_u(set, &p("expert_count"))?.unwrap_or(0) == 0 {
-            return Err(ModelError::Unsupported(DENSE.to_owned()));
-        }
-        reject_unsupported_keys(set, &p)?;
-        reject_unsupported_mixtral_keys(set, &p)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        // the reference's defaults: n_embd / n_head for the head widths, n_head for the kv heads
-        let head_dim = read_head_dim(set, &p, "mixtral", n_embd, n_head)?;
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let hp = MixtralHparams {
-            n_layer: key_u(set, &p("block_count"))?,
-            n_embd,
-            n_head,
-            n_head_kv: opt_u(set, &p("attention.head_count_kv"))?.unwrap_or(n_head),
-            head_dim,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used: key_u(set, &p("expert_used_count"))?,
-            // the reference reads the expert width from feed_forward_length (its expert_feed_forward_length is not read
-            // for llama; S17d-U4)
-            n_ff: key_u(set, &p("feed_forward_length"))?,
-            rope_base: if set.get(&p("rope.freq_base")).is_some() {
-                key_f(set, &p("rope.freq_base"))?
-            } else {
-                10_000.0
-            },
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate()?;
-        reject_unsupported_tensors(set, hp.n_layer)?;
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let k = Keys::of(set, &[ARCH])?;
+        let hp = MixtralHparams::read(&k)?;
+        reject_unsupported_tensors(&k, hp.n_layer)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
 
         let (e, ne, nff) = (hp.n_embd, hp.n_expert, hp.n_ff);
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;

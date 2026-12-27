@@ -6,43 +6,12 @@
 //!
 //! The chunk size is shared too: it was a private `BATCH_CHUNK` in four modules.
 
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::GgufSet;
 
-use crate::model::{ModelError, check_layer_count, f32_tensor, key_f, key_u};
-use crate::qwen3moe::opt_u;
+use crate::model::{ModelError, f32_tensor};
 
 /// Tokens per prompt chunk in the plain `forward_batch` (the models whose prompt is fed layer by layer).
 pub(crate) const BATCH_CHUNK: usize = 64;
-
-/// The first `n` values of a per-layer integer array; `None` when the key is absent or not an array.
-pub(crate) fn per_layer_array(
-    set: &GgufSet,
-    key: &str,
-    n: usize,
-) -> Result<Option<Vec<usize>>, ModelError> {
-    let Some(Value::Array(a)) = set.get(key) else {
-        return Ok(None);
-    };
-    a.iter()
-        .map(|x| match x {
-            Value::U32(v) => Some(*v as usize),
-            Value::I32(v) => usize::try_from(*v).ok(),
-            Value::U64(v) => Some(*v as usize),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .and_then(|v| v.get(..n).map(<[usize]>::to_vec))
-        .ok_or_else(|| ModelError::Key(key.to_owned()))
-        .map(Some)
-}
-
-/// One value per layer from an array, or from a single integer that holds for all.
-pub(crate) fn per_layer(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, ModelError> {
-    match per_layer_array(set, key, n)? {
-        Some(v) => Ok(v),
-        None => Ok(vec![key_u(set, key)?; n]),
-    }
-}
 
 /// The key/value head count of the attention layers, from one count per layer (0: another kind of layer).
 pub(crate) fn one_kv_count(n_kv: &[usize]) -> Result<usize, ModelError> {
@@ -53,30 +22,6 @@ pub(crate) fn one_kv_count(n_kv: &[usize]) -> Result<usize, ModelError> {
         ));
     }
     Ok(n)
-}
-
-/// The layers of the trunk: `block_count` without the next-token-prediction blocks, when the file has their tensors.
-pub(crate) fn trunk_layers(set: &GgufSet, p: &dyn Fn(&str) -> String) -> Result<usize, ModelError> {
-    let n_all = key_u(set, &p("block_count"))?;
-    check_layer_count(n_all)?;
-    let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
-    let has = |il: usize| {
-        let name = format!("blk.{il}.nextn.eh_proj.weight");
-        set.tensor_info(&name).is_some()
-    };
-    Ok(if nextn > 0 && nextn < n_all && has(n_all - nextn) {
-        n_all - nextn
-    } else {
-        n_all
-    })
-}
-
-/// A float key, or `default` when the file does not have it.
-pub(crate) fn f_or(set: &GgufSet, key: &str, default: f32) -> Result<f32, ModelError> {
-    match set.get(key) {
-        Some(_) => key_f(set, key),
-        None => Ok(default),
-    }
 }
 
 /// An `f32` tensor of `len` values, when the file has it.
@@ -335,3 +280,46 @@ macro_rules! set_rope_scaling_fn {
 }
 
 pub(crate) use set_rope_scaling_fn;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(r: Result<(), ModelError>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn the_attention_layers_share_one_key_value_head_count() {
+        assert_eq!(one_kv_count(&[0, 2, 0, 2]).unwrap(), 2);
+        assert_eq!(one_kv_count(&[0, 0]).unwrap(), 0);
+        assert!(one_kv_count(&[0, 2, 4]).is_err());
+    }
+
+    #[test]
+    fn the_first_zero_field_is_named() {
+        assert!(reject_zero(&[("a", 1), ("b", 2)]).is_ok());
+        assert_eq!(
+            text(reject_zero(&[("a", 1), ("b", 0), ("c", 0)])),
+            "invalid hyperparameter: b is zero"
+        );
+    }
+
+    #[test]
+    fn sizes_that_cannot_run_are_refused() {
+        assert!(check_head_kv(8, 2).is_ok() && check_head_kv(8, 0).is_ok());
+        assert!(check_head_kv(8, 3).is_err() && check_head_kv(2, 8).is_err());
+        assert!(check_expert_used(4, 4).is_ok() && check_expert_used(5, 4).is_err());
+        assert!(check_rope_dim(8, 8).is_ok() && check_rope_dim(0, 8).is_ok());
+        assert!(check_rope_dim(10, 8).is_err() && check_rope_dim(7, 8).is_err());
+        assert!(check_positive(1e-6, 1e4).is_ok());
+        for (eps, base) in [
+            (0.0, 1e4),
+            (f32::NAN, 1e4),
+            (1e-6, -1.0),
+            (1e-6, f32::INFINITY),
+        ] {
+            assert!(check_positive(eps, base).is_err(), "{eps} {base}");
+        }
+    }
+}

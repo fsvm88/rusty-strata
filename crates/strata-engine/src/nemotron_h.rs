@@ -18,21 +18,21 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
 use crate::gqa::Projections;
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::mamba2::{Mamba2Shape, Mamba2Weights};
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
-    f32_tensor, key_f, key_u, matrix,
+    f32_tensor, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, check_rope_dim, f_or, one_kv_count,
-    per_layer, reject_zero, seq_surface, set_rope_scaling_fn, trunk_layers,
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, one_kv_count, reject_zero,
+    seq_surface, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, Routing, routed_sum};
 use crate::moe_lm::tied_output;
 use crate::ops::rms_norm_weighted;
-use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling};
+use crate::rope::RopeScaling;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "nemotron_h_moe";
@@ -151,63 +151,17 @@ impl<'a> NemotronH<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features and
     /// hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        let n_layer = trunk_layers(set, &p)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let n_kv = per_layer(set, &p("attention.head_count_kv"), n_layer)?;
-        let n_ff = per_layer(set, &p("feed_forward_length"), n_layer)?;
-        let n_head_kv = one_kv_count(&n_kv)?;
-        let head_dim = match opt_u(set, &p("attention.key_length"))? {
-            Some(k) => k,
-            None => n_embd.checked_div(n_head).unwrap_or(0),
-        };
-        let shape = Mamba2Shape::read(set, &p)?;
-        if (0..n_layer).any(|il| n_kv[il] == 0 && n_ff[il] == 0) {
-            shape.validate().map_err(ModelError::Hparam)?;
-        }
-        if opt_u(set, &p("expert_group_count"))?.unwrap_or(1) > 1 {
-            return Err(ModelError::Unsupported(
-                "expert groups are not implemented for nemotron_h_moe".into(),
-            ));
-        }
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let n_expert = opt_u(set, &p("expert_count"))?.unwrap_or(0);
-        let rms = if set.get(&p("attention.layer_norm_rms_epsilon")).is_some() {
-            key_f(set, &p("attention.layer_norm_rms_epsilon"))?
-        } else {
-            key_f(set, &p("attention.layer_norm_epsilon"))?
-        };
-        let hp = NemotronHparams {
+        let k = Keys::of(set, &[ARCH])?;
+        let (hp, n_kv, n_ff, shape) = NemotronHparams::read(&k)?;
+        let NemotronHparams {
             n_layer,
             n_embd,
             n_head,
             n_head_kv,
             head_dim,
-            eps: rms,
-            rope_base: f_or(set, &p("rope.freq_base"), 10_000.0)?,
-            n_rot: opt_u(set, &p("rope.dimension_count"))?.unwrap_or(head_dim),
-            rope: matches!(
-                set.get(&p("rope.scaling.finetuned")),
-                None | Some(Value::Bool(true))
-            ),
-            attention_scale: f_or(set, &p("attention.scale"), 0.0)?,
             n_expert,
-            n_expert_used: opt_u(set, &p("expert_used_count"))?.unwrap_or(0),
-            n_ff_exp: opt_u(set, &p("expert_feed_forward_length"))?.unwrap_or(0),
-            n_ff_shexp: opt_u(set, &p("expert_shared_feed_forward_length"))?.unwrap_or(0),
-            moe_latent: opt_u(set, &p("moe_latent_size"))?.unwrap_or(0),
-            weights_norm: matches!(set.get(&p("expert_weights_norm")), Some(Value::Bool(true))),
-            weights_scale: f_or(set, &p("expert_weights_scale"), 0.0)?,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate(&n_kv, &n_ff)?;
+            ..
+        } = hp;
         let e = n_embd;
         let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
@@ -258,7 +212,7 @@ impl<'a> NemotronH<'a> {
                 block,
             });
         }
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", e)?,
             hp,
@@ -418,6 +372,60 @@ impl<'a> NemotronH<'a> {
 }
 
 impl NemotronHparams {
+    /// The hyperparameters a file's metadata declares, validated; then, per layer, the key/value heads and the FFN
+    /// width (both 0: Mamba2), and the shape of the Mamba2 layers.
+    pub(crate) fn read(
+        k: &Keys,
+    ) -> Result<(Self, Vec<usize>, Vec<usize>, Mamba2Shape), ModelError> {
+        let n_layer = k.trunk_layers()?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let n_kv = k.per_layer("attention.head_count_kv", n_layer)?;
+        let n_ff = k.per_layer("feed_forward_length", n_layer)?;
+        let n_head_kv = one_kv_count(&n_kv)?;
+        let head_dim = k.head_dim(n_embd, n_head)?;
+        let shape = Mamba2Shape::read(k)?;
+        if (0..n_layer).any(|il| n_kv[il] == 0 && n_ff[il] == 0) {
+            shape.validate().map_err(ModelError::Hparam)?;
+        }
+        if k.u_or("expert_group_count", 1)? > 1 {
+            return Err(ModelError::Unsupported(
+                "expert groups are not implemented for nemotron_h_moe".into(),
+            ));
+        }
+        let n_expert = k.u_or("expert_count", 0)?;
+        let rms = if k.get("attention.layer_norm_rms_epsilon").is_some() {
+            k.f("attention.layer_norm_rms_epsilon")?
+        } else {
+            k.f("attention.layer_norm_epsilon")?
+        };
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            n_head_kv,
+            head_dim,
+            eps: rms,
+            rope_base: k.f_or("rope.freq_base", 10_000.0)?,
+            n_rot: k.u_or("rope.dimension_count", head_dim)?,
+            rope: matches!(
+                k.get("rope.scaling.finetuned"),
+                None | Some(Value::Bool(true))
+            ),
+            attention_scale: k.f_or("attention.scale", 0.0)?,
+            n_expert,
+            n_expert_used: k.u_or("expert_used_count", 0)?,
+            n_ff_exp: k.u_or("expert_feed_forward_length", 0)?,
+            n_ff_shexp: k.u_or("expert_shared_feed_forward_length", 0)?,
+            moe_latent: k.u_or("moe_latent_size", 0)?,
+            weights_norm: matches!(k.get("expert_weights_norm"), Some(Value::Bool(true))),
+            weights_scale: k.f_or("expert_weights_scale", 0.0)?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate(&n_kv, &n_ff)?;
+        Ok((hp, n_kv, n_ff, shape))
+    }
+
     /// Rejects values that would divide by zero, index out of range, or describe a graph this engine does not run.
     ///
     /// # Errors

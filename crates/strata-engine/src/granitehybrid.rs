@@ -18,23 +18,22 @@ use strata_gguf::{GgufSet, Value};
 use crate::attention::{KvCache, KvFormat};
 use crate::deltanet::LinearState;
 use crate::gqa::Projections;
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::mamba2::{Mamba2Shape, Mamba2Weights};
 use crate::model::{
-    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, key_f,
-    key_u, matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, check_rope_dim, f_or, one_kv_count,
-    per_layer_array, reject_zero, seq_surface, set_rope_scaling_fn,
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, one_kv_count, reject_zero,
+    seq_surface, set_rope_scaling_fn,
 };
 use crate::moe::{
     DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
 };
 use crate::moe_lm::{load_dense, load_routed, tied_output};
 use crate::ops::rms_norm_weighted;
-use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling};
+use crate::rope::RopeScaling;
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "granitehybrid";
@@ -123,66 +122,17 @@ impl<'a> GraniteHybrid<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features and
     /// hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        let n_layer = key_u(set, &p("block_count"))?;
-        check_layer_count(n_layer)?;
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let kv_key = p("attention.head_count_kv");
-        let n_kv = per_layer_array(set, &kv_key, n_layer)?.ok_or_else(|| {
-            ModelError::Unsupported(format!(
-                "{kv_key} must be a per-layer array: a zero marks a Mamba2 layer"
-            ))
-        })?;
-        let n_head_kv = one_kv_count(&n_kv)?;
-        let head_dim = match opt_u(set, &p("attention.key_length"))? {
-            Some(k) => k,
-            None => n_embd.checked_div(n_head).unwrap_or(0),
-        };
-        let rope = matches!(
-            set.get(&p("rope.scaling.finetuned")),
-            None | Some(Value::Bool(true))
-        );
-        let n_rot = opt_u(set, &p("rope.dimension_count"))?.unwrap_or(head_dim);
-        let shape = Mamba2Shape::read(set, &p)?;
-        let any_mamba = n_kv.contains(&0);
-        if any_mamba {
-            shape.validate().map_err(ModelError::Hparam)?;
-        }
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let n_expert = opt_u(set, &p("expert_count"))?.unwrap_or(0);
-        let hp = GraniteHparams {
+        let k = Keys::of(set, &[ARCH])?;
+        let (hp, n_kv, shape) = GraniteHparams::read(&k)?;
+        let GraniteHparams {
             n_layer,
             n_embd,
             n_head,
             n_head_kv,
             head_dim,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            rope_base: f_or(set, &p("rope.freq_base"), 10_000.0)?,
-            n_rot,
-            rope,
-            attention_scale: f_or(set, &p("attention.scale"), 0.0)?,
-            embedding_scale: f_or(set, &p("embedding_scale"), 0.0)?,
-            residual_scale: f_or(set, &p("residual_scale"), 0.0)?,
-            logit_scale: f_or(set, &p("logit_scale"), 0.0)?,
             n_expert,
-            n_expert_used: if n_expert > 0 {
-                key_u(set, &p("expert_used_count"))?
-            } else {
-                0
-            },
-            expert_weights_scale: f_or(set, &p("expert_weights_scale"), 0.0)?,
-            n_ff: key_u(set, &p("feed_forward_length"))?,
-            n_ff_shexp: opt_u(set, &p("expert_shared_feed_forward_length"))?.unwrap_or(0),
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate(any_mamba)?;
+            ..
+        } = hp;
         let e = n_embd;
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
         let output = tied_output(set, tok_embd, e, hp.n_vocab)?;
@@ -212,7 +162,7 @@ impl<'a> GraniteHybrid<'a> {
                 ffn,
             });
         }
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", e)?,
             hp,
@@ -373,6 +323,59 @@ impl<'a> GraniteHybrid<'a> {
 }
 
 impl GraniteHparams {
+    /// The hyperparameters a file's metadata declares, validated; then the key/value heads per layer (0: Mamba2) and
+    /// the shape of the Mamba2 layers.
+    pub(crate) fn read(k: &Keys) -> Result<(Self, Vec<usize>, Mamba2Shape), ModelError> {
+        let n_layer = k.blocks()?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let n_kv = k.layer_ints("attention.head_count_kv", n_layer)?.ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "{ARCH}.attention.head_count_kv must be a per-layer array: a zero marks a Mamba2 layer"
+            ))
+        })?;
+        let n_head_kv = one_kv_count(&n_kv)?;
+        let head_dim = k.head_dim(n_embd, n_head)?;
+        let rope = matches!(
+            k.get("rope.scaling.finetuned"),
+            None | Some(Value::Bool(true))
+        );
+        let n_rot = k.u_or("rope.dimension_count", head_dim)?;
+        let shape = Mamba2Shape::read(k)?;
+        let any_mamba = n_kv.contains(&0);
+        if any_mamba {
+            shape.validate().map_err(ModelError::Hparam)?;
+        }
+        let n_expert = k.u_or("expert_count", 0)?;
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            n_head_kv,
+            head_dim,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            rope_base: k.f_or("rope.freq_base", 10_000.0)?,
+            n_rot,
+            rope,
+            attention_scale: k.f_or("attention.scale", 0.0)?,
+            embedding_scale: k.f_or("embedding_scale", 0.0)?,
+            residual_scale: k.f_or("residual_scale", 0.0)?,
+            logit_scale: k.f_or("logit_scale", 0.0)?,
+            n_expert,
+            n_expert_used: if n_expert > 0 {
+                k.u("expert_used_count")?
+            } else {
+                0
+            },
+            expert_weights_scale: k.f_or("expert_weights_scale", 0.0)?,
+            n_ff: k.u("feed_forward_length")?,
+            n_ff_shexp: k.u_or("expert_shared_feed_forward_length", 0)?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate(any_mamba)?;
+        Ok((hp, n_kv, shape))
+    }
+
     /// Rejects values that would divide by zero, index out of range, or describe a graph this engine does not run.
     ///
     /// # Errors

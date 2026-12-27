@@ -36,17 +36,17 @@ use rayon::prelude::*;
 
 use strata_gguf::{Dims, GgmlType, GgufSet, Value};
 
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor,
-    grouped, key_f, key_u, matrix,
+    grouped, matrix,
 };
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
 use crate::moe_lm::{load_dense, load_routed};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
-use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling, rope_pair_cos_sin};
+use crate::rope::{RopeScaling, rope_pair_cos_sin};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "deepseek4";
@@ -126,6 +126,94 @@ pub struct Deepseek4Hparams {
 }
 
 impl Deepseek4Hparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        let n_all = k.blocks()?;
+        // a next-token-prediction block makes `block_count` larger than the trunk; llama.cpp drops the count when the tensors are absent
+        let n_layer = k.trunk_layers()?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let head_dim = k.u("attention.key_length")?;
+        if let Some(v) = k.opt_u("attention.value_length")?
+            && v != head_dim
+        {
+            return Err(ModelError::Unsupported(format!(
+                "attention.value_length ({v}) differs from attention.key_length ({head_dim})"
+            )));
+        }
+        let gating = k.u("expert_gating_func")?;
+        if gating != 4 {
+            return Err(ModelError::Unsupported(format!(
+                "{} = {gating}: only sqrt-softplus gating (4) is implemented",
+                k.name("expert_gating_func")
+            )));
+        }
+        let ratios: Vec<usize> = match k.get("attention.compress_ratios") {
+            Some(Value::Array(a)) => {
+                if a.len() < n_all {
+                    return Err(ModelError::Hparam(
+                        "attention.compress_ratios is shorter than block_count".into(),
+                    ));
+                }
+                a.iter()
+                    .take(n_layer)
+                    .map(|v| match v {
+                        Value::U32(x) => Ok(*x as usize),
+                        Value::I32(x) if *x >= 0 => Ok(*x as usize),
+                        Value::U8(x) => Ok(usize::from(*x)),
+                        Value::U64(x) => Ok(*x as usize),
+                        _ => Err(k.bad("attention.compress_ratios")),
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+            _ => return Err(k.bad("attention.compress_ratios")),
+        };
+        let weights_norm = k.flag("expert_weights_norm")?;
+        let clamp_exp = k
+            .layer_floats("swiglu_clamp_exp", n_all)?
+            .ok_or_else(|| k.bad("swiglu_clamp_exp"))?;
+        let clamp_sh = k
+            .layer_floats("swiglu_clamp_shexp", n_all)?
+            .unwrap_or_else(|| clamp_exp.clone());
+        let n_vocab = k.vocab()?;
+        let rope_base = k.f("rope.freq_base")?;
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            head_dim,
+            rope: k.u("rope.dimension_count")?,
+            q_lora: k.u("attention.q_lora_rank")?,
+            o_groups: k.u("attention.output_group_count")?,
+            o_lora: k.u("attention.output_lora_rank")?,
+            n_swa: k.u("attention.sliding_window")?,
+            n_expert: k.u("expert_count")?,
+            n_expert_used: k.u("expert_used_count")?,
+            n_ff_exp: k.u("expert_feed_forward_length")?,
+            n_expert_shared: k.u("expert_shared_count")?,
+            expert_weights_scale: k.f("expert_weights_scale")?,
+            expert_weights_norm: weights_norm,
+            swiglu_clamp_exp: clamp_exp[..n_layer].to_vec(),
+            swiglu_clamp_shexp: clamp_sh[..n_layer].to_vec(),
+            hash_layers: k.u("hash_layer_count")?,
+            indexer: Indexer4Hparams {
+                n_head: k.u("attention.indexer.head_count")?,
+                head_dim: k.u("attention.indexer.key_length")?,
+                top_k: k.u("attention.indexer.top_k")?,
+            },
+            ratios,
+            compress_rope_base: k.f("attention.compress_rope_freq_base")?,
+            rope_base,
+            hc_mult: k.u("hyper_connection.count")?,
+            hc_sinkhorn_iters: k.u("hyper_connection.sinkhorn_iterations")?,
+            hc_eps: k.f("hyper_connection.epsilon")?,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            n_vocab,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// The width of the non-rotated leading part of a head.
     #[must_use]
     pub fn nope(&self) -> usize {
@@ -488,44 +576,11 @@ pub struct Deepseek4<'a> {
     prefill_rows: usize,
 }
 
-/// A float key that is one value for every layer or one per layer.
-pub(crate) fn per_layer_f32(
-    set: &GgufSet,
-    key: &str,
-    n_layer: usize,
-    required: bool,
-) -> Result<Option<Vec<f32>>, ModelError> {
-    let as_f = |v: &Value| match v {
-        Value::F32(x) => Some(*x),
-        Value::F64(x) => Some(*x as f32),
-        _ => None,
-    };
-    match set.get(key) {
-        None if required => Err(ModelError::Key(key.to_owned())),
-        None => Ok(None),
-        Some(Value::Array(a)) => {
-            if a.len() < n_layer {
-                return Err(ModelError::Hparam(format!(
-                    "{key} has {} entries for {n_layer} layers",
-                    a.len()
-                )));
-            }
-            a.iter()
-                .take(n_layer)
-                .map(|v| as_f(v).ok_or_else(|| ModelError::Key(key.to_owned())))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some)
-        }
-        Some(v) => as_f(v)
-            .map(|x| Some(vec![x; n_layer]))
-            .ok_or_else(|| ModelError::Key(key.to_owned())),
-    }
-}
-
 /// Tensors that change the arithmetic and that this engine does not implement (S17h-R003). Their presence is an error.
-fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
-    for il in 0..n_layer {
-        for s in [
+fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError> {
+    k.refuse_tensors(
+        n_layer,
+        &[
             "ffn_gate_up_exps.weight",
             "ffn_exp_probs_b_vl.bias",
             "ffn_gate_inp.bias",
@@ -537,20 +592,11 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
             "ffn_gate_exps.scale",
             "ffn_up_exps.scale",
             "ffn_down_exps.scale",
-        ] {
-            let name = format!("blk.{il}.{s}");
-            if set.tensor_info(&name).is_some() {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name}: fused gate/up, biases, the image-token routing bias, RoPE factors and scales are not part \
-                     of the deepseek4 graph in this engine"
-                )));
-            }
-        }
-    }
-    if set
-        .tensor_info(&format!("blk.{n_layer}.nextn.eh_proj.weight"))
-        .is_some()
-    {
+        ],
+        "fused gate/up, biases, the image-token routing bias, RoPE factors and scales are not part \
+                     of the deepseek4 graph in this engine",
+    )?;
+    if k.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) {
         return Err(ModelError::Unsupported(
             "this file carries a next-token-prediction (MTP) block; it is not run by the deepseek4 engine".into(),
         ));
@@ -630,107 +676,10 @@ impl<'a> Deepseek4<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features
     /// and hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        let n_all = key_u(set, &p("block_count"))?;
-        check_layer_count(n_all)?;
-        // a next-token-prediction block makes `block_count` larger than the trunk; llama.cpp drops the count when the tensors are absent
-        let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
-        let has_mtp = nextn > 0
-            && nextn < n_all
-            && set
-                .tensor_info(&format!("blk.{}.nextn.eh_proj.weight", n_all - nextn))
-                .is_some();
-        let n_layer = if has_mtp { n_all - nextn } else { n_all };
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let head_dim = key_u(set, &p("attention.key_length"))?;
-        if let Some(v) = opt_u(set, &p("attention.value_length"))?
-            && v != head_dim
-        {
-            return Err(ModelError::Unsupported(format!(
-                "attention.value_length ({v}) differs from attention.key_length ({head_dim})"
-            )));
-        }
-        let gating = key_u(set, &p("expert_gating_func"))?;
-        if gating != 4 {
-            return Err(ModelError::Unsupported(format!(
-                "{} = {gating}: only sqrt-softplus gating (4) is implemented",
-                p("expert_gating_func")
-            )));
-        }
-        let ratios: Vec<usize> = match set.get(&p("attention.compress_ratios")) {
-            Some(Value::Array(a)) => {
-                if a.len() < n_all {
-                    return Err(ModelError::Hparam(
-                        "attention.compress_ratios is shorter than block_count".into(),
-                    ));
-                }
-                a.iter()
-                    .take(n_layer)
-                    .map(|v| match v {
-                        Value::U32(x) => Ok(*x as usize),
-                        Value::I32(x) if *x >= 0 => Ok(*x as usize),
-                        Value::U8(x) => Ok(usize::from(*x)),
-                        Value::U64(x) => Ok(*x as usize),
-                        _ => Err(ModelError::Key(p("attention.compress_ratios"))),
-                    })
-                    .collect::<Result<_, _>>()?
-            }
-            _ => return Err(ModelError::Key(p("attention.compress_ratios"))),
-        };
-        let weights_norm = match set.get(&p("expert_weights_norm")) {
-            Some(Value::Bool(b)) => *b,
-            _ => return Err(ModelError::Key(p("expert_weights_norm"))),
-        };
-        let clamp_exp = per_layer_f32(set, &p("swiglu_clamp_exp"), n_all, true)?
-            .ok_or_else(|| ModelError::Key(p("swiglu_clamp_exp")))?;
-        let clamp_sh = per_layer_f32(set, &p("swiglu_clamp_shexp"), n_all, false)?
-            .unwrap_or_else(|| clamp_exp.clone());
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let n_vocab = tok.dims.get(1).copied().unwrap_or(0) as usize;
-        let rope_base = key_f(set, &p("rope.freq_base"))?;
-        let hp = Deepseek4Hparams {
-            n_layer,
-            n_embd,
-            n_head,
-            head_dim,
-            rope: key_u(set, &p("rope.dimension_count"))?,
-            q_lora: key_u(set, &p("attention.q_lora_rank"))?,
-            o_groups: key_u(set, &p("attention.output_group_count"))?,
-            o_lora: key_u(set, &p("attention.output_lora_rank"))?,
-            n_swa: key_u(set, &p("attention.sliding_window"))?,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used: key_u(set, &p("expert_used_count"))?,
-            n_ff_exp: key_u(set, &p("expert_feed_forward_length"))?,
-            n_expert_shared: key_u(set, &p("expert_shared_count"))?,
-            expert_weights_scale: key_f(set, &p("expert_weights_scale"))?,
-            expert_weights_norm: weights_norm,
-            swiglu_clamp_exp: clamp_exp[..n_layer].to_vec(),
-            swiglu_clamp_shexp: clamp_sh[..n_layer].to_vec(),
-            hash_layers: key_u(set, &p("hash_layer_count"))?,
-            indexer: Indexer4Hparams {
-                n_head: key_u(set, &p("attention.indexer.head_count"))?,
-                head_dim: key_u(set, &p("attention.indexer.key_length"))?,
-                top_k: key_u(set, &p("attention.indexer.top_k"))?,
-            },
-            ratios,
-            compress_rope_base: key_f(set, &p("attention.compress_rope_freq_base"))?,
-            rope_base,
-            hc_mult: key_u(set, &p("hyper_connection.count"))?,
-            hc_sinkhorn_iters: key_u(set, &p("hyper_connection.sinkhorn_iterations"))?,
-            hc_eps: key_f(set, &p("hyper_connection.epsilon"))?,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            n_vocab,
-        };
-        hp.validate()?;
-        reject_unsupported_tensors(set, hp.n_layer)?;
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let k = Keys::of(set, &[ARCH])?;
+        let hp = Deepseek4Hparams::read(&k)?;
+        reject_unsupported_tensors(&k, hp.n_layer)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
 
         let (e, nh, d, rp) = (hp.n_embd, hp.n_head, hp.head_dim, hp.rope);
         let hc = hp.hc_mult;

@@ -23,16 +23,17 @@ use rayon::prelude::*;
 use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
-    f32_tensor, key_f, key_u, matrix,
+    f32_tensor, matrix,
 };
-use crate::model_support::set_rope_scaling_fn;
+use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
 use crate::moe::{ExpertSet, routed_sum, top_k, weigh};
+use crate::moe_lm::read_head_dim;
 use crate::ops::{dot, rms_norm_weighted, softmax, softmax_with_sink};
-use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling, rope_text_scaling};
+use crate::rope::{RopeScaling, rope_text_scaling};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "gpt-oss";
@@ -75,6 +76,49 @@ pub struct GptOssHparams {
 }
 
 impl GptOssHparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        k.refuse_arrays(&["expert_feed_forward_length", "attention.head_count_kv"])?;
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let head_dim = read_head_dim(k, "gpt-oss", n_embd, n_head)?;
+        let n_layer = k.blocks()?;
+        let swa = match k.get("attention.sliding_window_pattern") {
+            None => swa_pattern(n_layer, 2),
+            Some(Value::Array(_)) => {
+                return Err(ModelError::Unsupported(format!(
+                    "{} is a per-layer array; only a numeric pattern is implemented",
+                    k.name("attention.sliding_window_pattern")
+                )));
+            }
+            Some(_) => swa_pattern(n_layer, k.u("attention.sliding_window_pattern")?),
+        };
+        let rope_base = k.f_or("rope.freq_base", 10_000.0)?;
+        if k.f_or("rope.freq_base_swa", rope_base)? != rope_base {
+            return Err(ModelError::Unsupported(
+                "rope.freq_base_swa differs from rope.freq_base: a second rope base is not implemented".into(),
+            ));
+        }
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            n_head_kv: k.u_or("attention.head_count_kv", n_head)?,
+            head_dim,
+            n_expert: k.u("expert_count")?,
+            n_expert_used: k.u("expert_used_count")?,
+            n_ff_exp: k.u("expert_feed_forward_length")?,
+            rope_base,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            n_swa: k.u("attention.sliding_window")?,
+            swa,
+            expert_weights_scale: k.f_or("expert_weights_scale", 0.0)?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// Rejects values that would divide by zero, index out of range or describe a graph the reference does not run.
     ///
     /// # Errors
@@ -188,9 +232,10 @@ pub struct GptOss<'a> {
 }
 
 /// Tensors that change the arithmetic and that this engine does not implement (S17e-R003). Their presence is an error.
-fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), ModelError> {
-    for il in 0..n_layer {
-        for s in [
+fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError> {
+    k.refuse_tensors(
+        n_layer,
+        &[
             "attn_qkv.weight",
             "attn_qkv.bias",
             "attn_q_norm.weight",
@@ -208,17 +253,10 @@ fn reject_unsupported_tensors(set: &GgufSet, n_layer: usize) -> Result<(), Model
             "attn_k.scale",
             "attn_v.scale",
             "attn_output.scale",
-        ] {
-            let name = format!("blk.{il}.{s}");
-            if set.tensor_info(&name).is_some() {
-                return Err(ModelError::Unsupported(format!(
-                    "tensor {name}: fused QKV or gate/up, QK-norm, a shared expert, RoPE factors and scales are not part \
-                     of the gpt-oss graph in this engine"
-                )));
-            }
-        }
-    }
-    Ok(())
+        ],
+        "fused QKV or gate/up, QK-norm, a shared expert, RoPE factors and scales are not part \
+                     of the gpt-oss graph in this engine",
+    )
 }
 
 impl<'a> GptOss<'a> {
@@ -228,85 +266,10 @@ impl<'a> GptOss<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features
     /// and hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        for key in ["expert_feed_forward_length", "attention.head_count_kv"] {
-            if matches!(set.get(&p(key)), Some(Value::Array(_))) {
-                return Err(ModelError::Unsupported(format!(
-                    "{} is per-layer (an array); only one value is implemented",
-                    p(key)
-                )));
-            }
-        }
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let default_head = n_embd.checked_div(n_head).unwrap_or(0);
-        let head_dim = opt_u(set, &p("attention.key_length"))?.unwrap_or(default_head);
-        let value_len = opt_u(set, &p("attention.value_length"))?.unwrap_or(default_head);
-        if value_len != head_dim {
-            return Err(ModelError::Hparam(format!(
-                "attention.value_length ({value_len}) must equal attention.key_length ({head_dim}) for gpt-oss"
-            )));
-        }
-        let n_rot = opt_u(set, &p("rope.dimension_count"))?.unwrap_or(head_dim);
-        if n_rot != head_dim {
-            return Err(ModelError::Hparam(format!(
-                "rope.dimension_count ({n_rot}) must equal attention.key_length ({head_dim}) for gpt-oss"
-            )));
-        }
-        let n_layer = key_u(set, &p("block_count"))?;
-        check_layer_count(n_layer)?;
-        let swa = match set.get(&p("attention.sliding_window_pattern")) {
-            None => swa_pattern(n_layer, 2),
-            Some(Value::Array(_)) => {
-                return Err(ModelError::Unsupported(format!(
-                    "{} is a per-layer array; only a numeric pattern is implemented",
-                    p("attention.sliding_window_pattern")
-                )));
-            }
-            Some(_) => swa_pattern(n_layer, key_u(set, &p("attention.sliding_window_pattern"))?),
-        };
-        let rope_base = if set.get(&p("rope.freq_base")).is_some() {
-            key_f(set, &p("rope.freq_base"))?
-        } else {
-            10_000.0
-        };
-        if set.get(&p("rope.freq_base_swa")).is_some()
-            && key_f(set, &p("rope.freq_base_swa"))? != rope_base
-        {
-            return Err(ModelError::Unsupported(
-                "rope.freq_base_swa differs from rope.freq_base: a second rope base is not implemented".into(),
-            ));
-        }
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let hp = GptOssHparams {
-            n_layer,
-            n_embd,
-            n_head,
-            n_head_kv: opt_u(set, &p("attention.head_count_kv"))?.unwrap_or(n_head),
-            head_dim,
-            n_expert: key_u(set, &p("expert_count"))?,
-            n_expert_used: key_u(set, &p("expert_used_count"))?,
-            n_ff_exp: key_u(set, &p("expert_feed_forward_length"))?,
-            rope_base,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            n_swa: key_u(set, &p("attention.sliding_window"))?,
-            swa,
-            expert_weights_scale: if set.get(&p("expert_weights_scale")).is_some() {
-                key_f(set, &p("expert_weights_scale"))?
-            } else {
-                0.0
-            },
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate()?;
-        reject_unsupported_tensors(set, hp.n_layer)?;
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let k = Keys::of(set, &[ARCH])?;
+        let hp = GptOssHparams::read(&k)?;
+        reject_unsupported_tensors(&k, hp.n_layer)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
 
         let (e, hd, nh, nkv, ne, nff) = (
             hp.n_embd,
@@ -316,13 +279,6 @@ impl<'a> GptOss<'a> {
             hp.n_expert,
             hp.n_ff_exp,
         );
-        let bias = |name: &str, len: usize| -> Result<Option<Vec<f32>>, ModelError> {
-            if set.tensor_info(name).is_some() {
-                f32_tensor(set, name, len).map(Some)
-            } else {
-                Ok(None)
-            }
-        };
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -333,9 +289,9 @@ impl<'a> GptOss<'a> {
                 k: matrix(set, &t("attn_k.weight"), e, nkv * hd)?,
                 v: matrix(set, &t("attn_v.weight"), e, nkv * hd)?,
                 o: matrix(set, &t("attn_output.weight"), nh * hd, e)?,
-                bq: bias(&t("attn_q.bias"), nh * hd)?,
-                bk: bias(&t("attn_k.bias"), nkv * hd)?,
-                bv: bias(&t("attn_v.bias"), nkv * hd)?,
+                bq: opt_f32_tensor(set, &t("attn_q.bias"), nh * hd)?,
+                bk: opt_f32_tensor(set, &t("attn_k.bias"), nkv * hd)?,
+                bv: opt_f32_tensor(set, &t("attn_v.bias"), nkv * hd)?,
                 bo: f32_tensor(set, &t("attn_output.bias"), e)?,
                 sinks: f32_tensor(set, &t("attn_sinks.weight"), nh)?,
                 router: matrix(set, &t("ffn_gate_inp.weight"), e, ne)?,

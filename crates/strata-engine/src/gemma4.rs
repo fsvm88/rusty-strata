@@ -19,22 +19,20 @@
     reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
 )]
 
-use strata_gguf::{GgufSet, Value, f16_to_f32, f32_to_f16};
+use strata_gguf::{GgufSet, f16_to_f32, f32_to_f16};
 
 use crate::attention::{KvCache, KvFormat};
 use crate::gqa::gqa_attend;
+use crate::keys::Keys;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
-    f32_tensor, key_f, key_u, matrix,
+    f32_tensor, matrix,
 };
-use crate::model_support::{
-    check_expert_used, f_or, opt_f32_tensor, per_layer, reject_zero, seq_surface,
-};
+use crate::model_support::{check_expert_used, opt_f32_tensor, reject_zero, seq_surface};
 use crate::moe::{DenseFfn, ExpertSet, Routing, routed_sum};
 use crate::moe_lm::{load_dense, tied_output};
 use crate::ops::{rms_norm, rms_norm_weighted};
-use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
 
 /// The `general.architecture` string this module loads.
@@ -146,26 +144,6 @@ pub struct Gemma4<'a> {
     layers: Vec<Layer<'a>>,
 }
 
-fn bools(set: &GgufSet, key: &str, n: usize) -> Result<Vec<bool>, ModelError> {
-    match set.get(key) {
-        Some(Value::Array(a)) => {
-            let v: Option<Vec<bool>> = a
-                .iter()
-                .map(|x| match x {
-                    Value::Bool(b) => Some(*b),
-                    _ => None,
-                })
-                .collect();
-            let v = v.ok_or_else(|| ModelError::Key(key.to_owned()))?;
-            if v.len() < n {
-                return Err(ModelError::Key(key.to_owned()));
-            }
-            Ok(v[..n].to_vec())
-        }
-        _ => Err(ModelError::Key(key.to_owned())),
-    }
-}
-
 impl<'a> Gemma4<'a> {
     /// Binds the model's hyperparameters and tensors from `set`.
     ///
@@ -173,77 +151,17 @@ impl<'a> Gemma4<'a> {
     /// Wrong architecture (named), missing keys or tensors (named), shape mismatches (named), unsupported features and
     /// hyperparameters that cannot describe a runnable model.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let p = |s: &str| format!("{ARCH}.{s}");
-        let n_layer = key_u(set, &p("block_count"))?;
-        check_layer_count(n_layer)?;
-        if n_layer == 0 {
-            // the per-layer arrays below are indexed by layer, and `n_ff[0]` would panic on an empty one
-            return Err(ModelError::Hparam("block_count is zero".into()));
-        }
-        if opt_u(set, &p("embedding_length_per_layer_input"))?.unwrap_or(0) > 0 {
-            return Err(ModelError::Unsupported(
-                "per-layer embeddings (embedding_length_per_layer_input > 0) are not implemented for gemma4".into(),
-            ));
-        }
-        if opt_u(set, &p("attention.shared_kv_layers"))?.unwrap_or(0) > 0 {
-            return Err(ModelError::Unsupported(
-                "shared KV layers (attention.shared_kv_layers > 0) are not implemented for gemma4"
-                    .into(),
-            ));
-        }
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let n_head = key_u(set, &p("attention.head_count"))?;
-        let n_kv = per_layer(set, &p("attention.head_count_kv"), n_layer)?;
-        let swa = bools(set, &p("attention.sliding_window_pattern"), n_layer)?;
-        let n_ff = per_layer(set, &p("feed_forward_length"), n_layer)?;
-        if n_ff.iter().any(|&f| f != n_ff[0]) {
-            return Err(ModelError::Unsupported(
-                "per-layer feed_forward_length (double-wide MLPs) is not implemented for gemma4"
-                    .into(),
-            ));
-        }
-        let head_dim = key_u(set, &p("attention.key_length"))?;
-        let head_dim_swa = opt_u(set, &p("attention.key_length_swa"))?.unwrap_or(head_dim);
-        if key_u(set, &p("attention.value_length"))? != head_dim
-            || opt_u(set, &p("attention.value_length_swa"))?.unwrap_or(head_dim_swa) != head_dim_swa
-        {
-            return Err(ModelError::Unsupported(
-                "gemma4 needs attention.value_length equal to key_length (and the same for the sliding-window layers)"
-                    .into(),
-            ));
-        }
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        let n_expert = opt_u(set, &p("expert_count"))?.unwrap_or(0);
-        let hp = Gemma4Hparams {
+        let k = Keys::of(set, &[ARCH])?;
+        let (hp, n_kv, swa) = Gemma4Hparams::read(&k)?;
+        let Gemma4Hparams {
             n_layer,
             n_embd,
             n_head,
             head_dim,
             head_dim_swa,
-            n_rot: opt_u(set, &p("rope.dimension_count"))?.unwrap_or(head_dim),
-            n_rot_swa: opt_u(set, &p("rope.dimension_count_swa"))?.unwrap_or(head_dim_swa),
-            rope_base: key_f(set, &p("rope.freq_base"))?,
-            rope_base_swa: f_or(
-                set,
-                &p("rope.freq_base_swa"),
-                key_f(set, &p("rope.freq_base"))?,
-            )?,
-            window: key_u(set, &p("attention.sliding_window"))?,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            softcap: f_or(set, &p("final_logit_softcapping"), 0.0)?,
-            n_ff: n_ff[0],
             n_expert,
-            n_expert_used: opt_u(set, &p("expert_used_count"))?.unwrap_or(0),
-            n_ff_exp: opt_u(set, &p("expert_feed_forward_length"))?.unwrap_or(0),
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate(&n_kv, &swa)?;
+            ..
+        } = hp;
         let e = n_embd;
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
         let output = tied_output(set, tok_embd, e, hp.n_vocab)?;
@@ -576,6 +494,70 @@ impl<'a> Gemma4<'a> {
 }
 
 impl Gemma4Hparams {
+    /// The hyperparameters a file's metadata declares, validated; then, per layer, the key/value heads and whether
+    /// the sliding window applies.
+    pub(crate) fn read(k: &Keys) -> Result<(Self, Vec<usize>, Vec<bool>), ModelError> {
+        let n_layer = k.blocks()?;
+        if n_layer == 0 {
+            // the per-layer arrays below are indexed by layer, and `n_ff[0]` would panic on an empty one
+            return Err(ModelError::Hparam("block_count is zero".into()));
+        }
+        if k.u_or("embedding_length_per_layer_input", 0)? > 0 {
+            return Err(ModelError::Unsupported(
+                "per-layer embeddings (embedding_length_per_layer_input > 0) are not implemented for gemma4".into(),
+            ));
+        }
+        if k.u_or("attention.shared_kv_layers", 0)? > 0 {
+            return Err(ModelError::Unsupported(
+                "shared KV layers (attention.shared_kv_layers > 0) are not implemented for gemma4"
+                    .into(),
+            ));
+        }
+        let n_embd = k.u("embedding_length")?;
+        let n_head = k.u("attention.head_count")?;
+        let n_kv = k.per_layer("attention.head_count_kv", n_layer)?;
+        let swa = k.layer_flags("attention.sliding_window_pattern", n_layer)?;
+        let n_ff = k.per_layer("feed_forward_length", n_layer)?;
+        if n_ff.iter().any(|&f| f != n_ff[0]) {
+            return Err(ModelError::Unsupported(
+                "per-layer feed_forward_length (double-wide MLPs) is not implemented for gemma4"
+                    .into(),
+            ));
+        }
+        let head_dim = k.u("attention.key_length")?;
+        let head_dim_swa = k.u_or("attention.key_length_swa", head_dim)?;
+        if k.u("attention.value_length")? != head_dim
+            || k.u_or("attention.value_length_swa", head_dim_swa)? != head_dim_swa
+        {
+            return Err(ModelError::Unsupported(
+                "gemma4 needs attention.value_length equal to key_length (and the same for the sliding-window layers)"
+                    .into(),
+            ));
+        }
+        let n_expert = k.u_or("expert_count", 0)?;
+        let hp = Self {
+            n_layer,
+            n_embd,
+            n_head,
+            head_dim,
+            head_dim_swa,
+            n_rot: k.u_or("rope.dimension_count", head_dim)?,
+            n_rot_swa: k.u_or("rope.dimension_count_swa", head_dim_swa)?,
+            rope_base: k.f("rope.freq_base")?,
+            rope_base_swa: k.f_or("rope.freq_base_swa", k.f("rope.freq_base")?)?,
+            window: k.u("attention.sliding_window")?,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            softcap: k.f_or("final_logit_softcapping", 0.0)?,
+            n_ff: n_ff[0],
+            n_expert,
+            n_expert_used: k.u_or("expert_used_count", 0)?,
+            n_ff_exp: k.u_or("expert_feed_forward_length", 0)?,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate(&n_kv, &swa)?;
+        Ok((hp, n_kv, swa))
+    }
+
     /// Rejects values that would divide by zero, index out of range, or describe a graph this engine does not run.
     ///
     /// # Errors

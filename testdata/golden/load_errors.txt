@@ -1,6 +1,5 @@
-qwen35moe: as expected 34 keys, 27 absent tensors, 40 shapes, 56 loads
+qwen35moe: as expected 35 keys, 27 absent tensors, 40 shapes, 56 loads
   qwen35moe.full_attention_interval absent: loads, no change
-  qwen35moe.full_attention_interval of another type: loads, no change
   qwen35moe.ssm.inner_size absent: loads, no change
   qwen35moe.ssm.inner_size of another type: loads, no change
   token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
@@ -11,9 +10,8 @@ qwen35moe: as expected 34 keys, 27 absent tensors, 40 shapes, 56 loads
   blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
   blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
   blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
-qwen35: as expected 28 keys, 22 absent tensors, 31 shapes, 46 loads
+qwen35: as expected 29 keys, 22 absent tensors, 31 shapes, 46 loads
   qwen35.full_attention_interval absent: loads, no change
-  qwen35.full_attention_interval of another type: loads, no change
   qwen35.ssm.inner_size absent: loads, no change
   qwen35.ssm.inner_size of another type: loads, no change
   token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
@@ -418,9 +416,8 @@ nemochonk: as expected 49 keys, 43 absent tensors, 59 shapes, 86 loads
   blk.0.hc_ffn_mix.weight one longer: error: tensor blk.0.hc_ffn_mix.weight: expected dims [9], found [3, 4]
   blk.2.ffn_up_exps.weight flat: error: tensor blk.2.ffn_up_exps.weight: expected dims [24, 32, 8], found [24, 256]
   blk.2.ffn_down_exps.weight flat: error: tensor blk.2.ffn_down_exps.weight: expected dims [32, 24, 8], found [32, 192]
-qwen4exp: as expected 40 keys, 35 absent tensors, 56 shapes, 72 loads
+qwen4exp: as expected 41 keys, 35 absent tensors, 56 shapes, 72 loads
   qwen4exp.full_attention_interval absent: loads, no change
-  qwen4exp.full_attention_interval of another type: loads, no change
   qwen4exp.ssm.inner_size absent: loads, no change
   qwen4exp.ssm.inner_size of another type: loads, no change
   token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
@@ -431,9 +428,8 @@ qwen4exp: as expected 40 keys, 35 absent tensors, 56 shapes, 72 loads
   blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
   blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
   blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
-qwen4exp-ple: as expected 56 keys, 42 absent tensors, 62 shapes, 85 loads
+qwen4exp-ple: as expected 57 keys, 42 absent tensors, 62 shapes, 85 loads
   qwen4exp.full_attention_interval absent: loads, no change
-  qwen4exp.full_attention_interval of another type: loads, no change
   qwen4exp.ple.layers absent: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
   qwen4exp.ple.layers of another type: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
   qwen4exp.ssm.inner_size absent: loads, no change
@@ -451,15 +447,12 @@ qwen4exp-ple: as expected 56 keys, 42 absent tensors, 62 shapes, 85 loads
   blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
   blk.1.ple_conv1d.weight one longer: error: tensor blk.1.ple_conv1d.weight: expected dims [384], found [3, 129]
   blk.1.ple_conv1d.weight transposed: loads, no change
-qwen4exp-qsa: as expected 40 keys, 38 absent tensors, 62 shapes, 80 loads
+qwen4exp-qsa: as expected 43 keys, 38 absent tensors, 62 shapes, 80 loads
   qwen4exp.attention.compress_ratios absent: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: Some((2, 16, 8)), ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
   qwen4exp.attention.compress_ratios of another type: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: Some((2, 16, 8)), ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
   qwen4exp.attention.indexer.head_count absent: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
-  qwen4exp.attention.indexer.head_count of another type: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
   qwen4exp.attention.indexer.key_length absent: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
-  qwen4exp.attention.indexer.key_length of another type: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
   qwen4exp.full_attention_interval absent: loads, no change
-  qwen4exp.full_attention_interval of another type: loads, no change
   qwen4exp.ssm.inner_size absent: loads, no change
   qwen4exp.ssm.inner_size of another type: loads, no change
   token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
@@ -471,13 +464,11 @@ qwen4exp-qsa: as expected 40 keys, 38 absent tensors, 62 shapes, 80 loads
   blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
   blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
   blk.3.indexer.q_proj.weight absent: loads: dense_limit: 11
-qwen4exp-packed: as expected 40 keys, 27 absent tensors, 49 shapes, 72 loads
+qwen4exp-packed: as expected 42 keys, 27 absent tensors, 49 shapes, 72 loads
   qwen4exp.attention.recurrent_layers absent: loads, no change
   qwen4exp.attention.recurrent_layers of another type: loads, no change
   qwen4exp.full_attention_interval absent: loads, no change
-  qwen4exp.full_attention_interval of another type: loads, no change
   qwen4exp.nextn_predict_layers absent: loads: Hp4 { n_layer: 5, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
-  qwen4exp.nextn_predict_layers of another type: loads: Hp4 { n_layer: 5, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
   qwen4exp.ssm.inner_size absent: loads, no change
   qwen4exp.ssm.inner_size of another type: loads, no change
   token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]

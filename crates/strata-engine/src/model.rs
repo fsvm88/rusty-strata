@@ -15,12 +15,13 @@ use crate::blocks::{
     plain_batch_layers, plain_token_layers,
 };
 use crate::deltanet::{LinearShape, LinearState};
+use crate::keys::Keys;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::rms_norm_weighted;
-use crate::rope::{RopeScaling, Sections, read_rope_scaling};
+use crate::rope::{RopeScaling, Sections};
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]
@@ -324,6 +325,54 @@ pub struct Qwen35Moe<'a> {
 }
 
 impl Hparams {
+    /// The hyperparameters a file's metadata declares, validated.
+    pub(crate) fn read(k: &Keys) -> Result<Self, ModelError> {
+        let dense = k.arch == "qwen35";
+        let n_embd = k.u("embedding_length")?;
+        let linear = LinearShape {
+            conv_kernel: k.u("ssm.conv_kernel")?,
+            head_dim: k.u("ssm.state_size")?,
+            n_k_heads: k.u("ssm.group_count")?,
+            n_v_heads: k.u("ssm.time_step_rank")?,
+        };
+        // A next-token-prediction (MTP) block makes `block_count` larger than the trunk (Ornith-1.5 has 41 blocks and
+        // `nextn_predict_layers = 1`); like llama.cpp the count is kept only when the block's tensors are there. The
+        // block is not run and not exposed as a draft head here (queue item Q0b).
+        let n_trunk = k.trunk_layers()?;
+        let hp = Self {
+            n_layer: n_trunk,
+            n_embd,
+            n_head: k.u("attention.head_count")?,
+            n_head_kv: k.u("attention.head_count_kv")?,
+            head_dim: k.u("attention.key_length")?,
+            n_expert: if dense { 0 } else { k.u("expert_count")? },
+            n_expert_used: if dense { 0 } else { k.u("expert_used_count")? },
+            n_ff_exp: if dense {
+                0
+            } else {
+                k.u("expert_feed_forward_length")?
+            },
+            n_ff_shexp: if dense {
+                0
+            } else {
+                k.u("expert_shared_feed_forward_length")?
+            },
+            n_ff: if dense {
+                k.u("feed_forward_length")?
+            } else {
+                0
+            },
+            rope_base: k.f("rope.freq_base")?,
+            n_rot: k.u("rope.dimension_count")?,
+            eps: k.f("attention.layer_norm_rms_epsilon")?,
+            full_attention_interval: k.u_or("full_attention_interval", 4)?,
+            linear,
+            n_vocab: k.vocab()?,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
     /// Rejects values that would divide by zero or index out of range later (spec S17-R003).
     ///
     /// # Errors
@@ -425,12 +474,6 @@ impl Hparams {
     }
 }
 
-pub(crate) fn key_u(set: &GgufSet, k: &str) -> Result<usize, ModelError> {
-    set.get_u64(k)
-        .map(|v| v as usize)
-        .ok_or_else(|| ModelError::Key(k.to_owned()))
-}
-
 /// A checked dimension product (S01/S17): hyperparameters come from the file, so a hostile pair must yield a typed
 /// error rather than an overflow panic in a load path (ADR 0040).
 pub(crate) fn dim_mul(what: &str, a: usize, b: usize) -> Result<usize, ModelError> {
@@ -457,14 +500,6 @@ pub(crate) fn check_layer_count(n: usize) -> Result<(), ModelError> {
         )));
     }
     Ok(())
-}
-
-pub(crate) fn key_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
-    match set.get(k) {
-        Some(strata_gguf::Value::F32(v)) => Ok(*v),
-        Some(strata_gguf::Value::F64(v)) => Ok(*v as f32),
-        _ => Err(ModelError::Key(k.to_owned())),
-    }
 }
 
 /// `rope.dimension_sections` (imrope, llama.cpp `hparams.rope_sections`, S04-R021).
@@ -572,78 +607,10 @@ impl<'a> Qwen35Moe<'a> {
     /// # Errors
     /// Wrong architecture, missing keys/tensors, shape mismatches.
     pub fn load(set: &'a GgufSet) -> Result<Self, ModelError> {
-        let arch = set.get_str("general.architecture").unwrap_or_default();
-        if arch != "qwen35moe" && arch != "qwen35" {
-            return Err(ModelError::Arch(arch.to_owned()));
-        }
-        let dense = arch == "qwen35";
-        let p = |s: &str| format!("{arch}.{s}");
-        let n_embd = key_u(set, &p("embedding_length"))?;
-        let linear = LinearShape {
-            conv_kernel: key_u(set, &p("ssm.conv_kernel"))?,
-            head_dim: key_u(set, &p("ssm.state_size"))?,
-            n_k_heads: key_u(set, &p("ssm.group_count"))?,
-            n_v_heads: key_u(set, &p("ssm.time_step_rank"))?,
-        };
-        let tok = set
-            .tensor_info("token_embd.weight")
-            .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
-        // A next-token-prediction (MTP) block makes `block_count` larger than the trunk (Ornith-1.5 has 41 blocks and
-        // `nextn_predict_layers = 1`); like llama.cpp the count is kept only when the block's tensors are there. The
-        // block is not run and not exposed as a draft head here (queue item Q0b).
-        let n_all = key_u(set, &p("block_count"))?;
-        check_layer_count(n_all)?;
-        let nextn = set.get_u64(&p("nextn_predict_layers")).unwrap_or(0) as usize;
-        let n_trunk = if nextn > 0
-            && nextn < n_all
-            && set
-                .tensor_info(&format!("blk.{}.nextn.eh_proj.weight", n_all - nextn))
-                .is_some()
-        {
-            n_all - nextn
-        } else {
-            n_all
-        };
-        let hp = Hparams {
-            n_layer: n_trunk,
-            n_embd,
-            n_head: key_u(set, &p("attention.head_count"))?,
-            n_head_kv: key_u(set, &p("attention.head_count_kv"))?,
-            head_dim: key_u(set, &p("attention.key_length"))?,
-            n_expert: if dense {
-                0
-            } else {
-                key_u(set, &p("expert_count"))?
-            },
-            n_expert_used: if dense {
-                0
-            } else {
-                key_u(set, &p("expert_used_count"))?
-            },
-            n_ff_exp: if dense {
-                0
-            } else {
-                key_u(set, &p("expert_feed_forward_length"))?
-            },
-            n_ff_shexp: if dense {
-                0
-            } else {
-                key_u(set, &p("expert_shared_feed_forward_length"))?
-            },
-            n_ff: if dense {
-                key_u(set, &p("feed_forward_length"))?
-            } else {
-                0
-            },
-            rope_base: key_f(set, &p("rope.freq_base"))?,
-            n_rot: key_u(set, &p("rope.dimension_count"))?,
-            eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            full_attention_interval: set.get_u64(&p("full_attention_interval")).unwrap_or(4)
-                as usize,
-            linear,
-            n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
-        };
-        hp.validate()?;
+        let k = Keys::of(set, &["qwen35moe", "qwen35"])?;
+        let hp = Hparams::read(&k)?;
+        let dense = k.arch == "qwen35";
+        let Hparams { n_embd, linear, .. } = hp;
         // Hadamard-folded files (Ternary Bonsai, S17-R009): the folded weights read a transformed activation; only the dense
         // family is wired (the expert stacks have no transform hook)
         let hdmd = crate::hadamard::Hadamard::from_gguf(set)?;
@@ -749,8 +716,9 @@ impl<'a> Qwen35Moe<'a> {
                 ffn,
             });
         }
-        let rope_sections = read_rope_sections(set, &p("rope.dimension_sections"), hp.head_dim)?;
-        let rope_scaling = read_rope_scaling(set, &p, hp.rope_base)?;
+        let rope_sections =
+            read_rope_sections(set, &k.name("rope.dimension_sections"), hp.head_dim)?;
+        let rope_scaling = k.rope_scaling(hp.rope_base)?;
         let plan = Self::build_plan(&layers);
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", n_embd)?,
