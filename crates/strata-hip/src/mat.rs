@@ -1445,9 +1445,7 @@ impl Mat {
         // a window of several rows on the ternary types reads the weights once on the int8 matrix cores (the dp4a columns apply
         // every column's arithmetic to the same weights: three columns cost half as much again as one)
         if ncols >= 2
-            && matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Q2_0)
-            && self.cols.is_multiple_of(128)
-            && self.rows.is_multiple_of(64)
+            && crate::gemm::mmq_takes(self.kind, (self.cols, self.rows))
             && Hip::mmq_enabled()
         {
             return hip.mmq_rows(self.kind, &self.buf, xq, y, (self.cols, self.rows), ncols);
@@ -2057,7 +2055,7 @@ impl Mat {
             // same weights
             // the ternary types multiply the quantised weights directly on the int8 matrix cores; the rest dequantise to fp16
             if ntok >= crate::gemm::MIN_ROWS
-                && matches!(self.kind, GgmlType::Pq2_0 | GgmlType::Q2_0)
+                && crate::gemm::mmq_takes(self.kind, (self.cols, self.rows))
                 && hip
                     .mmq_f32(self.kind, &self.buf, x, y, self.cols, self.rows, ntok)
                     .is_ok()

@@ -26,6 +26,73 @@ pub(crate) const SPLIT_MAX: usize = 8;
 pub(crate) const SPLIT_MAX_ROWS: usize = 24576;
 pub(crate) const PART_BYTES: usize = SPLIT_MAX * 16 * SPLIT_MAX_ROWS * 4;
 
+/// Whether the int8 matrix cores take a matrix: ternary weights of whole blocks across and whole tiles down.
+pub(crate) fn mmq_takes(kind: GgmlType, (n_in, n_out): (usize, usize)) -> bool {
+    matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
+        && n_in.is_multiple_of(128)
+        && n_out.is_multiple_of(64)
+}
+
+/// # Errors
+/// [`HipError::Unsupported`] for a matrix the int8 matrix cores do not take ([`mmq_takes`]) or no tokens.
+pub(crate) fn check_mmq(
+    kind: GgmlType,
+    shape: (usize, usize),
+    ntok: usize,
+) -> Result<(), HipError> {
+    if mmq_takes(kind, shape) && ntok > 0 {
+        return Ok(());
+    }
+    Err(HipError::Unsupported(
+        "the int8 matrix-core path takes Q2_0 or PQ2_0 with n_in % 128 == 0 and n_out % 64 == 0"
+            .into(),
+    ))
+}
+
+/// Whether few tokens on a narrow matrix split K over more workgroups; their partial planes fit [`PART_BYTES`].
+fn splits(n_out: usize, ntok: usize) -> bool {
+    ntok <= 16 && n_out < SPLIT_MAX_ROWS
+}
+
+/// The kernels' arguments for the partial planes `part`: where they are and into how many parts K splits.
+pub(crate) fn split_args(part: Option<&Buffer>) -> (*mut f32, i32) {
+    part.map_or((std::ptr::null_mut(), 1), |p| {
+        (p.ptr.cast(), SPLIT_MAX as i32)
+    })
+}
+
+#[cfg(test)]
+mod mmq_shape_tests {
+    use super::{GgmlType, PART_BYTES, SPLIT_MAX, SPLIT_MAX_ROWS, check_mmq, mmq_takes, splits};
+
+    #[test]
+    fn the_int8_cores_take_whole_ternary_tiles() {
+        for kind in [GgmlType::Q2_0, GgmlType::Pq2_0] {
+            assert!(mmq_takes(kind, (128, 64)) && mmq_takes(kind, (5120, 27_648)));
+            for shape in [(64, 64), (129, 64), (128, 32), (128, 65)] {
+                assert!(!mmq_takes(kind, shape), "{shape:?}");
+            }
+            assert!(check_mmq(kind, (128, 64), 1).is_ok());
+            assert!(check_mmq(kind, (128, 64), 0).is_err());
+            assert!(check_mmq(kind, (128, 32), 1).is_err());
+        }
+        assert!(!mmq_takes(GgmlType::Ptq1_0, (128, 64)) && !mmq_takes(GgmlType::Q8_0, (128, 64)));
+    }
+
+    #[test]
+    fn a_split_product_fits_the_partial_planes() {
+        for (n_out, ntok, want) in [
+            (SPLIT_MAX_ROWS - 64, 16, true),
+            (SPLIT_MAX_ROWS, 16, false),
+            (64, 17, false),
+            (64, 1, true),
+        ] {
+            assert_eq!(splits(n_out, ntok), want, "{n_out} {ntok}");
+            assert!(!want || SPLIT_MAX * ntok * n_out * 4 <= PART_BYTES);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct GemmState {
     inner: Mutex<Inner>,
@@ -116,17 +183,28 @@ impl Hip {
         (n_in, n_out): (usize, usize),
         ntok: usize,
     ) -> Result<(), HipError> {
-        if ntok <= 16 && n_out < SPLIT_MAX_ROWS {
-            let mut g = self
-                .gemm
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Inner::ensure(&mut g.part, self, PART_BYTES)?;
-            let part = g.part.as_ref().expect("scratch just ensured");
-            return self.mmq_rows_with(kind, weights, xq, y, (n_in, n_out), ntok, Some(part));
+        self.with_split(n_out, ntok, |part| {
+            self.mmq_rows_with(kind, weights, xq, y, (n_in, n_out), ntok, part)
+        })
+    }
+
+    /// Runs `launch` with the shared scratch for the partial planes when the product splits K ([`splits`]), else without.
+    fn with_split(
+        &self,
+        n_out: usize,
+        ntok: usize,
+        launch: impl FnOnce(Option<&Buffer>) -> Result<(), HipError>,
+    ) -> Result<(), HipError> {
+        if !splits(n_out, ntok) {
+            return launch(None);
         }
-        self.mmq_rows_with(kind, weights, xq, y, (n_in, n_out), ntok, None)
+        let mut g = self
+            .gemm
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Inner::ensure(&mut g.part, self, PART_BYTES)?;
+        launch(g.part.as_ref())
     }
 
     /// The prompt-chunk product on activation rows already quantised with one scale per 128 values (the fused launches'
@@ -143,18 +221,9 @@ impl Hip {
         (n_in, n_out): (usize, usize),
         ntok: usize,
     ) -> Result<(), HipError> {
-        if ntok <= 16 && n_out < SPLIT_MAX_ROWS {
-            // few tokens: the K loop may split over workgroups, each writing a partial plane to the shared scratch
-            let mut g = self
-                .gemm
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Inner::ensure(&mut g.part, self, PART_BYTES)?;
-            let part = g.part.as_ref().expect("scratch just ensured");
-            return self.mmq128_pre_with(kind, weights, xq, y, (n_in, n_out), ntok, Some(part));
-        }
-        self.mmq128_pre_with(kind, weights, xq, y, (n_in, n_out), ntok, None)
+        self.with_split(n_out, ntok, |part| {
+            self.mmq128_pre_with(kind, weights, xq, y, (n_in, n_out), ntok, part)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -168,17 +237,10 @@ impl Hip {
         ntok: usize,
         part: Option<&Buffer>,
     ) -> Result<(), HipError> {
-        if !matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
-            || !n_in.is_multiple_of(128)
-            || !n_out.is_multiple_of(64)
-            || ntok == 0
-        {
-            return Err(HipError::Unsupported(
-                "the int8 matrix-core path takes Q2_0 or PQ2_0 with n_in % 128 == 0 and n_out % 64 == 0".into(),
-            ));
-        }
+        check_mmq(kind, (n_in, n_out), ntok)?;
         matvec_need(kind, n_in, n_out, ntok)?.check("mmq128", &[(weights, 0)], &[], &[(y, 0)])?;
         check_activation("mmq128", xq, mmq128_bytes(n_in, ntok))?;
+        let (planes, parts) = split_args(part);
         // SAFETY: the buffers hold the shapes checked above.
         check("mmq128 pre", unsafe {
             ffi::strata_hip_mmq128_pre(
@@ -189,8 +251,8 @@ impl Hip {
                 n_in as i32,
                 n_out as i32,
                 ntok as i32,
-                part.map_or(std::ptr::null_mut(), |p| p.ptr.cast()),
-                if part.is_some() { SPLIT_MAX as i32 } else { 1 },
+                planes,
+                parts,
                 self.stream,
             )
         })
@@ -259,6 +321,7 @@ impl Hip {
                 "the int8 matrix-core path is off".into(),
             ));
         }
+        check_mmq(kind, (n_in, n_out), ntok)?;
         if !crate::f32_fits(0, n_in.saturating_mul(ntok), x.bytes) {
             return Err(HipError::Invalid(
                 "mmq: the activation buffer is too small".into(),
@@ -269,12 +332,7 @@ impl Hip {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ntok > 16
-            && matches!(kind, GgmlType::Q2_0 | GgmlType::Pq2_0)
-            && n_in.is_multiple_of(128)
-            && n_out.is_multiple_of(64)
-            && Self::mmq128_enabled()
-        {
+        if ntok > 16 && Self::mmq128_enabled() {
             // a prompt chunk: one activation scale per 128 values, one scaling per accumulator per step
             Inner::ensure(&mut g.q, self, mmq128_bytes(n_in, ntok))?;
             let q = g.q.as_ref().expect("scratch just ensured");
