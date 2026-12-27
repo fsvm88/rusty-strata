@@ -473,3 +473,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | B14 (date) | `strata_template::civil_from_days` for the templates' dates and the backup names of `strata tune` |
 | B14 (expert sum), E05 | `moe::sum_slots`: the slot-order weighted sum of the experts' rows, once for the MoE family and both paths of `nemochonk`, whose parallel parts stay apart as measured |
 | B14 (bias) | One `blocks::add_bias` for the projections of the MoE family |
+| B14 (usage) | `openai::usage`: the object of a chat completion, for its five places. Left of B14: `rope_pairs`, whose other copy is in the frozen `strata-gpu`, and the little-endian f32/f16 bytes, where the parallel form in `slotfile.rs` and `vulkan/engine.rs` was not looked at |

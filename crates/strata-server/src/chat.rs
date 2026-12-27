@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::openai::parse_chat_request;
+use crate::openai::{parse_chat_request, usage};
 use crate::think::Kind;
 
 use crate::auth::authorized;
@@ -243,8 +243,7 @@ pub(crate) async fn chat_completions(
     if stream {
         // spec S12e-R010: the validated answer arrives whole
         let mut last = chunk(json!({}), json!(finish));
-        last["usage"] = json!({"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
-            "prompt_tokens_details": {"cached_tokens": cached}});
+        last["usage"] = usage(pt, ct, cached);
         let mut deltas = vec![json!({"role": "assistant", "content": ""})];
         if !reasoning.is_empty() {
             deltas.push(json!({"reasoning_content": reasoning}));
@@ -278,7 +277,7 @@ pub(crate) async fn chat_completions(
     let body = json!({
         "id": c["id"], "object": "chat.completion", "created": c["created"], "model": c["model"],
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": {"cached_tokens": cached}}
+        "usage": usage(pt, ct, cached)
     });
     monitor.http(200, &body);
     Ok(axum::Json(body).into_response())

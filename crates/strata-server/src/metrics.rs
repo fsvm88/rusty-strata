@@ -1406,10 +1406,7 @@ impl Metrics {
         }
         let mut i = self.lock();
         if let Some(r) = i.monitor.iter_mut().find(|r| r.id == id) {
-            r.usage = Some(
-                json!({"prompt_tokens": prompt, "completion_tokens": completion,
-                "total_tokens": prompt + completion, "prompt_tokens_details": {"cached_tokens": cached}}),
-            );
+            r.usage = Some(crate::openai::usage(prompt, completion, cached));
         }
     }
 

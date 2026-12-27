@@ -51,8 +51,7 @@ pub(crate) fn async_stream_events(
             Out::Piece(Kind::Reasoning, t) => vec![Ok(Event::default().data(chunk(json!({"reasoning_content": t}), Value::Null).to_string()))],
             Out::Done { finish, prompt_tokens, completion_tokens, cached_tokens, .. } => {
                 let mut last = chunk(json!({}), json!(finish));
-                last["usage"] = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens, "prompt_tokens_details": {"cached_tokens": cached_tokens}});
+                last["usage"] = crate::openai::usage(prompt_tokens, completion_tokens, cached_tokens);
                 vec![Ok(Event::default().data(last.to_string())), Ok(Event::default().data("[DONE]"))]
             }
             Out::Failed(m) => vec![

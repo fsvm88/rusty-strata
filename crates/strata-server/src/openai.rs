@@ -99,6 +99,12 @@ pub(crate) fn tool_arguments(v: Option<&Value>) -> Value {
     }
 }
 
+/// The `usage` object of a chat completion: `cached` of the `prompt` tokens were not computed again.
+pub(crate) fn usage(prompt: usize, completion: usize, cached: usize) -> Value {
+    json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+           "prompt_tokens_details": {"cached_tokens": cached}})
+}
+
 /// The name of a declared tool; `None` when it has none, or an empty one that no call could name (S12a-R008, S12b-R008).
 pub(crate) fn tool_name(name: Option<&Value>) -> Option<&str> {
     name.and_then(Value::as_str).filter(|n| !n.is_empty())

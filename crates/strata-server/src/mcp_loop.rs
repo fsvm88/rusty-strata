@@ -367,9 +367,7 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
     );
     if !error && !tx.is_closed() {
         let mut last = chunk(json!({}), json!(finish));
-        last["usage"] = json!({"prompt_tokens": last_prompt, "completion_tokens": total_completion,
-            "total_tokens": last_prompt + total_completion,
-            "prompt_tokens_details": {"cached_tokens": sum_cached}});
+        last["usage"] = crate::openai::usage(last_prompt, total_completion, sum_cached);
         let _ = mcp_send(&tx, &cancel, McpOut::Chunk(last)).await;
     }
     let outcome = if error {
