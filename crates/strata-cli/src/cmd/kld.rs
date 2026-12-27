@@ -89,6 +89,12 @@ fn log_softmax(row: &[f32], out: &mut [f64]) {
     }
 }
 
+/// Whether position `i` of a document of `len` tokens counts: past the `skip`ped start, and with a next token to predict. Perplexity and
+/// KLD count the same ones.
+fn scored(i: usize, len: usize, skip: usize) -> bool {
+    i >= skip && i.saturating_add(1) < len
+}
+
 /// Negative log-likelihood (nats) of `target` under the softmax of `row`; `None` when `target` is out of range or its
 /// logit is not finite.
 fn nll(row: &[f32], target: usize) -> Option<f64> {
@@ -235,6 +241,7 @@ fn read_head(r: &mut impl Read) -> std::io::Result<Option<(Vec<Vec<u32>>, usize)
 
 pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     use strata_engine::attention::KvFormat;
+    use strata_engine::le_bytes;
     use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe};
     let json = match a.output.as_str() {
         "human" => false,
@@ -264,7 +271,8 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         docs.iter().map(Vec::len).max().unwrap_or(1)
     } else {
         a.max_tokens.max(2)
-    } + 16;
+    }
+    .saturating_add(16);
     let req = DeviceRequest {
         kind: DeviceKind::Hip,
         path: &a.model,
@@ -351,28 +359,22 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     let mut stats = Stats::default();
     let mut vocab = 0usize;
     let mut total_tokens = 0usize;
-    let mut ref_row: Vec<f32> = Vec::new();
     let mut failure: Option<CliError> = None;
     for (di, doc) in docs.iter().enumerate() {
         total_tokens += doc.len();
-        let last = doc.len() - 1;
         let result = engine.teacher_logits(doc, &mut |i, row| {
             if failure.is_some() {
                 return;
             }
             vocab = row.len();
             if let Some(w) = writer.as_mut() {
-                let mut bytes = Vec::with_capacity(row.len() * 4);
-                for &x in row {
-                    bytes.extend_from_slice(&x.to_le_bytes());
-                }
-                if let Err(e) = w.write_all(&bytes) {
+                if let Err(e) = w.write_all(&le_bytes::to_vec(row, f32::to_le_bytes)) {
                     failure = Some(e.into());
                 }
                 return;
             }
             if a.perplexity {
-                if i < last && i >= a.skip {
+                if scored(i, doc.len(), a.skip) {
                     match nll(row, doc[i + 1] as usize) {
                         Some(v) => {
                             stats.nll_sum += v;
@@ -395,20 +397,15 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
                 )));
                 return;
             }
-            ref_row.resize(row.len(), 0.0);
+            // the file holds a row for every position, scored or not
             let mut bytes = vec![0u8; row.len() * 4];
             if let Err(e) = r.read_exact(&mut bytes) {
                 failure = Some(e.into());
                 return;
             }
-            let (words, _) = bytes.as_chunks::<4>();
-            for (x, c) in ref_row.iter_mut().zip(words) {
-                *x = f32::from_le_bytes(*c);
+            if scored(i, doc.len(), a.skip) {
+                stats.compare(&le_bytes::read(&bytes, f32::from_le_bytes), row);
             }
-            if i >= last || i < a.skip {
-                return;
-            }
-            stats.compare(&ref_row, row);
         });
         if let Some(f) = failure.take() {
             return Err(f);
@@ -499,6 +496,18 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn a_position_counts_past_the_skip_and_before_the_last_token() {
+        let counted =
+            |len, skip| -> Vec<usize> { (0..6).filter(|&i| scored(i, len, skip)).collect() };
+        assert_eq!(counted(5, 0), [0, 1, 2, 3]);
+        assert_eq!(counted(5, 2), [2, 3]);
+        assert_eq!(counted(2, 0), [0]);
+        for (len, skip) in [(5, 4), (5, 9), (1, 0), (0, 0)] {
+            assert!(counted(len, skip).is_empty(), "{len} {skip}");
+        }
+    }
 
     #[test]
     fn nll_of_a_uniform_row_is_ln_vocab() {
