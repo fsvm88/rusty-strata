@@ -8,9 +8,7 @@ use strata_engine::mixtral::Mixtral;
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_gguf::GgufSet;
 
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 const TOKENS: [u32; 3] = [5, 17, 42];
 

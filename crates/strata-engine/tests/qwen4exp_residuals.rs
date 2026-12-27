@@ -7,9 +7,7 @@ use strata_gguf::GgufSet;
 
 const PROMPT: [u32; 9] = [5, 17, 3, 90, 41, 41, 8, 63, 2];
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// Runs `f` on the tiny qwen4exp model, with or without the per-layer-embedding block.
 fn with_model<R>(ple: bool, f: impl FnOnce(&Qwen4Exp) -> R) -> R {

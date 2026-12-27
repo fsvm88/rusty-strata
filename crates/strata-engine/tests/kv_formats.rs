@@ -9,9 +9,7 @@ use strata_gguf::GgufSet;
 
 const PROMPT: [u32; 11] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 77, 30];
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 fn pseudo(n: usize) -> Vec<f32> {
     let mut s = 0x2545_f491_4f6c_dd1du64;

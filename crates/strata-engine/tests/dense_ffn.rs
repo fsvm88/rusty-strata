@@ -14,9 +14,7 @@ use strata_gguf::GgufSet;
 
 const TOKENS: [u32; 7] = [5, 17, 3, 90, 41, 41, 8];
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 // covers S17-R008
 #[test]

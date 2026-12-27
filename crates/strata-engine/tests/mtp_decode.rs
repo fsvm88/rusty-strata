@@ -14,6 +14,7 @@ use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpStats, MtpSubsetHead};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{DecodeParams, Decoder, Drafter, LookupDrafter, decode};
 use strata_gguf::GgufSet;
+use strata_testkit::moe_engine::bits;
 
 /// The tiny model behind the decode loop. Residuals are reported by the traced calls.
 struct Run<'a, 'm> {
@@ -295,10 +296,6 @@ fn fresh_cache(
     assert!(fresh.active(), "the reference drafter must not break");
     assert_eq!(fresh.cells(), cells);
     fresh.cache_values()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn prompts() -> Vec<Vec<u32>> {

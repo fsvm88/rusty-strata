@@ -5,7 +5,7 @@
 #![allow(missing_docs)]
 
 mod common;
-use common::{Arch, CTX, Quant, hip_enabled_for};
+use common::{Arch, CTX, Quant, bits, hip_enabled_for};
 #[path = "common/expert.rs"]
 mod expert;
 use expert::fixture_set;
@@ -16,10 +16,6 @@ use strata_hip::model4::HipQwen4;
 const PREFIX: [u32; 6] = [5, 17, 3, 90, 41, 8];
 const REJECTED: [u32; 4] = [63, 12, 7, 22];
 const REPLAY: [u32; 4] = [30, 58, 9, 44];
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 #[test]
 fn a_device_rollback_point_restores_the_recurrent_state_bit_for_bit() {

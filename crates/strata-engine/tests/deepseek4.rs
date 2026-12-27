@@ -10,22 +10,10 @@ use strata_engine::model::{LayerState, ModelError, SeqState};
 use strata_engine::slotfile::{Slot, SlotError};
 use strata_gguf::{GgufSet, Value};
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// A deterministic token stream.
-fn tokens(n: usize) -> Vec<u32> {
-    let mut s = 12345u64;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 33) % N_VOCAB as u64) as u32
-        })
-        .collect()
-}
+use strata_testkit::oracle::lcg_tokens as tokens;
 
 fn with_bytes<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
     common::moe_trio::with_file("strata-ds4t", tag, bytes, f)

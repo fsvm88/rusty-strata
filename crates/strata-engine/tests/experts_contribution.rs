@@ -7,9 +7,7 @@ use strata_engine::linear::Matrix;
 use strata_engine::moe::{ExpertSet, MoeWeights, experts_contribution, moe_forward_routed_with};
 use strata_gguf::GgmlType;
 
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()

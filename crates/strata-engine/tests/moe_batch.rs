@@ -21,9 +21,7 @@ const N_USED: usize = 2;
 const T: usize = 24;
 const SEED: u64 = 0x0517_2c0d_e5a1_9b33;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|f| f.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 // covers S09-R005
 #[test]

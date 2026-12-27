@@ -7,9 +7,7 @@ use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::NemoChonk;
 use strata_gguf::Value;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 // covers S27-R016
 #[test]

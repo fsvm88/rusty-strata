@@ -8,6 +8,7 @@
 - Done `450e0975` (P14): one key-driven meminfo parser behind both public readers. Expanded boundary test and scoped Clippy passed; no device/real-file run.
 - Done `6379e87e` (P12): shared embedded-MTP name/refusal in `Keys`, trunk detection and three loaders. Boundary test, 151 engine lib tests, `load_golden` and scoped Clippy passed; no real-file run.
 - Done `314a87f7` (P13): inline `GgufSet::located` shared by data/advice/range readers. Shard-1 and all missing-name tests plus the full GGUF suite and scoped Clippy passed; no performance measurement.
+- Done `a64dda15` (T2): seven `with_bytes` wrappers now call `moe_trio::with_file`; same 86 tests before/after and scoped Clippy. Net -71 lines.
 
 ## Third DRY survey, 2026-12-27: DONE, survey only
 - At `d7b4d184` on clean `main`. Fresh full index: 25,939 nodes, 146,292 edges, 1,227 files (117 partial parses, 738 unresolved calls, 40 exclusions by design).

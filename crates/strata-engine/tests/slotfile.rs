@@ -11,9 +11,7 @@ use strata_gguf::GgufSet;
 
 const PROMPT: [u32; 9] = [5, 17, 3, 90, 41, 8, 63, 2, 77];
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// Saves `$m`'s session, restores it with `$into`, continues one token on both sides, and compares the re-encoded
 /// state. The encode kind and the binding are passed so each architecture uses its own (S17b-R009, S17c-R010,

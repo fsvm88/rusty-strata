@@ -5,6 +5,7 @@
 
 use crate::{Hip, f32_buffer, f32_buffer_of};
 use strata_gguf::GgmlType;
+use strata_testkit::moe_engine::bits;
 
 struct Lcg(u32);
 impl Lcg {
@@ -26,10 +27,6 @@ fn q8_0(rng: &mut Lcg, rows: usize, cols: usize) -> Vec<u8> {
         w.extend((0..32).map(|_| rng.next() as u8));
     }
     w
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 // covers S19-R127

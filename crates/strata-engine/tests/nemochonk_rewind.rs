@@ -8,9 +8,7 @@ use strata_engine::model::{LayerState, SeqState};
 use strata_engine::nemochonk::NemoChonk;
 use strata_gguf::Value;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// Everything a state holds, as bits.
 fn all(st: &SeqState) -> Vec<Vec<u32>> {

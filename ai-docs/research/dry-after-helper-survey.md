@@ -154,6 +154,7 @@ Survey only: no source changed, and no test or benchmark was run. This starts af
 - `450e0975` (P14): `meminfo_kib` now parses either key for `mem_available_of` and `mem_total_of`. The expanded test failed before the helper existed and passes after it, covering both keys, missing/malformed lines and a longer non-matching name; scoped Clippy passed. No device or real-file run.
 - `6379e87e` (P12): `Keys::embedded_mtp` and `refuse_embedded_mtp` now own the draft tensor name and refusal for trunk detection and DeepSeek2/4/4.1. The boundary test failed before the methods existed; all 151 engine lib tests, `load_golden` and scoped Clippy passed with the loaders' error text unchanged. No real-file run.
 - `314a87f7` (P13): private inline `GgufSet::located` now supplies the shard/index and missing-name error to data, advice and both range readers; optional `tensor_info` is unchanged. The new test failed before the helper existed, then passed for shard 1 and every missing-name entry point. The full `strata-gguf` suite and scoped Clippy passed. No performance measurement.
+- `a64dda15` (T2): seven engine test files now delegate their `with_bytes` wrapper to `moe_trio::with_file`, preserving every call site and filename prefix. The same 86 tests passed before and after, and scoped Clippy passed: 78 lines removed for 7 added.
 
 ### Method and current size
 

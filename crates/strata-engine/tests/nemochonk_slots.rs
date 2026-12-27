@@ -9,9 +9,7 @@ use strata_engine::model::{LayerState, SeqState};
 use strata_engine::nemochonk::NemoChonk;
 use strata_engine::slotfile::Slot;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// The recurrent values and the indexer keys of every layer.
 fn parts(st: &SeqState) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {

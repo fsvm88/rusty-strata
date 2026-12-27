@@ -10,9 +10,7 @@ use strata_gguf::GgufSet;
 const A: [u32; 7] = [5, 17, 3, 90, 41, 8, 2];
 const B: [u32; 7] = [60, 1, 44, 44, 9, 70, 12];
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// Logits after each token of `seq`, run alone on a fresh state.
 fn solo<M, S>(

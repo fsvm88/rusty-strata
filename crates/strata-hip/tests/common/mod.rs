@@ -70,9 +70,8 @@ pub fn argmax_u32(v: &[f32]) -> u32 {
     best as u32
 }
 
-pub fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+#[allow(unused_imports)]
+pub use strata_testkit::moe_engine::bits;
 
 #[allow(unused_imports)]
 pub use device::{Rng, kquant_rows};

@@ -7,9 +7,7 @@ use strata_gguf::{GgmlType, GgufSet};
 
 const PROMPT: [u32; 6] = [5, 17, 3, 90, 41, 8];
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 // covers S04-R070
 #[test]

@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use crate::moe_engine::bits;
 use strata_engine::attention::KvFormat;
 use strata_engine::linear::Matrix;
 use strata_engine::nemochonk::{NemoChonk, RELU_CLAMP, relu_sq_clamped};
@@ -149,10 +150,6 @@ const TOKENS: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 7, 11, 13];
 const ITEMS: u64 = 2 * 12 * 3 * 3;
 /// Room for every expert of the small model, with any backend's scratch.
 pub const ALL: u64 = 1 << 24;
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 /// The logits of every token, fed one at a time and then as one chunk.
 fn pass(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {

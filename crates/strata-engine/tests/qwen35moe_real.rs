@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use strata_engine::model::Qwen35Moe;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
+use strata_testkit::moe_engine::bits;
 use strata_tok::Tokenizer;
 
 /// The continuation length compared after the reload.
@@ -59,10 +60,6 @@ fn greedy(mut logits: Vec<f32>, n: usize, mut step: impl FnMut(u32) -> Vec<f32>)
         logits = step(best as u32);
     }
     out
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 // covers S04-R010

@@ -24,9 +24,7 @@ const D: Dims = Dims {
 };
 const SEED: u64 = 0x0814_7b00_d5ee_d001;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|f| f.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// Expert batch, a Q4_K and an F32 matrix product, all on the calling thread's current pool.
 fn run_all(ty: GgmlType, threads: usize) -> Vec<Vec<u32>> {

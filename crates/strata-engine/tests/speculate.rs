@@ -7,9 +7,7 @@ use strata_engine::model4::Qwen4Exp;
 use strata_engine::speculate::LookupDrafter;
 use strata_gguf::GgufSet;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 // covers S06-R030
 #[test]

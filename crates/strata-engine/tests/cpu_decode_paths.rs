@@ -12,9 +12,7 @@ use strata_gguf::GgmlType;
 
 const SEED: u64 = 0xc9d0_dec0_de57_0001;
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|f| f.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 #[test]
 fn the_single_threaded_matvec_is_the_parallel_one_for_every_weight_type() {

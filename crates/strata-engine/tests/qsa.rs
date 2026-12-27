@@ -9,9 +9,7 @@ use strata_engine::rope::RopeScaling;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet, Value};
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 fn pseudo(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;

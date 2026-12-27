@@ -20,9 +20,7 @@ const N_LAYER: usize = 3;
 /// Twelve tokens, as in the S19-R061 check; all below `N_VOCAB`.
 const STREAM: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 30, 7, 60];
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use strata_testkit::moe_engine::bits;
 
 /// Writes `bytes` to a temp file, opens it and runs `f` on it; the file is removed afterwards.
 fn with_bytes<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
