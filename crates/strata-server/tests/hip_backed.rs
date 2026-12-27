@@ -431,6 +431,25 @@ fn the_recurrent_models_reuse_sessions_roll_back_drafts_and_keep_slots() {
             fresh.slot_restore(&slot).expect("restore").tokens,
             info.tokens
         );
+        // the very prompt of the restored session: a recurrent state cannot step back one token for its logits, so the
+        // session is served from the saved ones
+        let saved = strata_engine::slotfile::Slot::decode(
+            &std::fs::read(&slot).unwrap(),
+            &strata_gguf::GgufSet::open(&path)
+                .unwrap()
+                .model_id()
+                .to_string(),
+        )
+        .unwrap();
+        let same = request_default(saved.ids.clone(), 4);
+        let (again, st) = gen_stats(&fresh, &same);
+        assert_eq!(st.cached_tokens, saved.ids.len(), "{name}: read again");
+        assert_eq!(
+            again,
+            gen_stats(&mk(HipOptions::default()), &same).0,
+            "{name}"
+        );
+        fresh.slot_restore(&slot).expect("restore");
         let mut more = follow.ids.clone();
         more.extend(&got);
         more.extend([33]);

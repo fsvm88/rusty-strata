@@ -2781,15 +2781,22 @@ impl Engine for HipEngine {
                     seq.failed = true;
                     return Err(e);
                 }
-                let tokens = ids.len();
+                let info = SlotInfo {
+                    tokens: ids.len(),
+                    bytes: bytes.len() as u64,
+                };
+                // the restored session is a saved session too (S19-R105): a repeat of its prompt reuses it
+                if seq.is_recurrent() {
+                    self.snapshots
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(ids.clone(), bytes, false);
+                }
                 seq.history = ids;
                 seq.last = logits;
                 seq.last_on_device = false;
                 seq.failed = false;
-                Ok(SlotInfo {
-                    tokens,
-                    bytes: bytes.len() as u64,
-                })
+                Ok(info)
             }
             Err(e) => {
                 // a refused file leaves the state as it was; a device fault leaves it unknown
