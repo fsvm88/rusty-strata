@@ -497,3 +497,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S16 | `vram_governor::{to_reserve, up_to_reserve, grow_above_reserve, held_by_others}` and `hip::decayed`: what a resize does with the free memory it finds is decided without a card. Which failed resize unloads the model still depends on a text in the error |
 | S17 | `prompt_cache::usable_prefix`: which prefix of a prompt can be pinned, for the resolver, the schedule and both request paths |
 | R21 | `kld::scored`: perplexity and KLD count the same positions; the rows of the file go through `le_bytes` |
+| R23 | `bench_url::stream_line`: which event of a reply starts and moves the clock of `strata bench --url` |

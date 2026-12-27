@@ -447,32 +447,16 @@ impl Client {
             }
             let line = std::str::from_utf8(&raw)
                 .map_err(|_| format!("POST {url}: the stream is not UTF-8"))?;
-            let line = line.trim_end_matches(['\n', '\r']);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            let v: Value = serde_json::from_str(data)
-                .map_err(|e| format!("POST {url}: a stream event is not JSON: {e}"))?;
-            if let Some(err) = v.get("error") {
-                return Err(format!("POST {url}: the server reported an error: {err}"));
-            }
-            let delta = &v["choices"][0]["delta"];
-            let has_text = ["content", "reasoning_content"].iter().any(|k| {
-                delta
-                    .get(*k)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            });
-            if has_text {
-                let now = start.elapsed().as_secs_f64();
-                first.get_or_insert(now);
-                // more deltas than the request could produce tokens are a mismatch anyway: stop keeping them
-                if delta_times.len() < keep {
-                    delta_times.push(now);
+            match stream_line(line).map_err(|e| format!("POST {url}: {e}"))? {
+                StreamLine::Done => break,
+                StreamLine::Other => {}
+                StreamLine::Text => {
+                    let now = start.elapsed().as_secs_f64();
+                    first.get_or_insert(now);
+                    // more deltas than the request could produce tokens are a mismatch anyway: stop keeping them
+                    if delta_times.len() < keep {
+                        delta_times.push(now);
+                    }
                 }
             }
         }
@@ -527,6 +511,43 @@ fn finished_since(after: &Value, before_id: u64) -> Vec<&Value> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// What a line of the reply's event stream is to the clock.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamLine {
+    /// The reply is over.
+    Done,
+    /// A piece of the reply or of its reasoning.
+    Text,
+    /// Anything without a text: a blank or keep-alive line, the role, the finish reason, the usage.
+    Other,
+}
+
+/// # Errors
+/// An event that is not JSON, or the error that the server reports in one.
+fn stream_line(line: &str) -> Result<StreamLine, String> {
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(StreamLine::Other);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Ok(StreamLine::Done);
+    }
+    let event: Value =
+        serde_json::from_str(data).map_err(|e| format!("a stream event is not JSON: {e}"))?;
+    if let Some(err) = event.get("error") {
+        return Err(format!("the server reported an error: {err}"));
+    }
+    let delta = &event["choices"][0]["delta"];
+    let has_text = ["content", "reasoning_content"]
+        .iter()
+        .any(|k| delta[*k].as_str().is_some_and(|s| !s.is_empty()));
+    Ok(if has_text {
+        StreamLine::Text
+    } else {
+        StreamLine::Other
+    })
 }
 
 /// Runs the plan against the server at `client` (S14-R026). Repetitions are sequential.
@@ -601,6 +622,35 @@ pub fn run(client: &Client, url: &str, plan: &Plan) -> Result<UrlReport, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // covers S14-R026
+    #[test]
+    fn only_a_text_of_the_reply_starts_the_clock() {
+        let delta = |d: &str| format!("data: {{\"choices\":[{{\"delta\":{d}}}]}}\r\n");
+        for text in [
+            delta(r#"{"content":"a"}"#),
+            delta(r#"{"reasoning_content":"b"}"#),
+            // the space after the colon is optional
+            delta(r#"{"content":" "}"#).replacen("data: ", "data:", 1),
+        ] {
+            assert_eq!(stream_line(&text), Ok(StreamLine::Text), "{text}");
+        }
+        for other in [
+            String::new(),
+            "\n".into(),
+            ": keep-alive\n".into(),
+            "event: message\n".into(),
+            delta(r#"{"role":"assistant","content":""}"#),
+            delta("{}"),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3}}\n".into(),
+        ] {
+            assert_eq!(stream_line(&other), Ok(StreamLine::Other), "{other}");
+        }
+        assert_eq!(stream_line("data: [DONE]\r\n"), Ok(StreamLine::Done));
+        let error = stream_line("data: {\"error\":{\"message\":\"no memory\"}}\n").unwrap_err();
+        assert!(error.contains("no memory"), "{error}");
+        assert!(stream_line("data: {\n").unwrap_err().contains("not JSON"));
+    }
 
     fn rep(
         attr: Attribution,
