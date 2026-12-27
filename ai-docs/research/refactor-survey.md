@@ -464,3 +464,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S22 | `toolcall::typed_value` and `is_text`: the pieces of a streamed call and its final parse give a parameter its type by one rule |
 | S23 (rest) | One `holdback` for the thinking and the tool-call reader, with tests of its own, and `prompt_cache::lcp` in the device request path |
 | S19 | `mcp::take_line`: the blocking and the async reader of a capped line share their one step; the test ran on both old copies first |
+| S20 | `metrics::decode_rate` and `prefill_rate` for the histograms, the monitor and the request log |

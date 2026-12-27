@@ -548,6 +548,19 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// Tokens a second of a reply's `tokens` over `secs` of decoding: the first one comes out of the prompt, so it does not count, and
+/// one token alone has no rate.
+fn decode_rate(tokens: usize, secs: f64) -> Option<f64> {
+    (tokens > 1 && secs > 0.0).then(|| (tokens - 1) as f64 / secs)
+}
+
+/// Prompt tokens a second up to the first token, of those that were computed and not reused.
+fn prefill_rate(prompt: usize, reused: usize, ttft: Option<f64>) -> Option<f64> {
+    let computed = prompt.saturating_sub(reused);
+    ttft.filter(|t| computed > 0 && *t > 0.0)
+        .map(|t| computed as f64 / t)
+}
+
 /// Epoch seconds as a float, what the monitor page renders.
 fn epoch() -> f64 {
     SystemTime::now()
@@ -1521,15 +1534,14 @@ impl Metrics {
         i.strata.duration.observe(queued + wall);
         if let Some(ttft) = ttft {
             i.strata.prefill.observe(ttft);
-            let computed = i.prompt_tokens.saturating_sub(i.strata.reused_now);
-            if computed > 0 && ttft > 0.0 {
-                i.strata.prefill_rate.observe(computed as f64 / ttft);
-            }
         }
-        if completion_tokens > 1 && decode > 0.0 {
-            i.strata
-                .decode_rate
-                .observe((completion_tokens - 1) as f64 / decode);
+        let prefill_rate = prefill_rate(i.prompt_tokens, i.strata.reused_now, ttft);
+        if let Some(rate) = prefill_rate {
+            i.strata.prefill_rate.observe(rate);
+        }
+        let decode_rate = decode_rate(completion_tokens, decode);
+        if let Some(rate) = decode_rate {
+            i.strata.decode_rate.observe(rate);
         }
         match outcome {
             Outcome::Error => *i.strata.errors.entry("engine").or_default() += 1,
@@ -1558,8 +1570,7 @@ impl Metrics {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let prompt = i.prompt_tokens;
-        let decode_tok_s = (completion_tokens > 1 && decode > 0.0)
-            .then(|| round1((completion_tokens - 1) as f64 / decode));
+        let decode_tok_s = decode_rate.map(round1);
         let hit_rate = expert_hit_rate(&i.req.steps);
         if let Some(r) = i.ring.iter_mut().find(|r| r.id == id) {
             *r = Record {
@@ -1581,7 +1592,6 @@ impl Metrics {
         let record = self.request_log.get().map(|_| {
             let r = &i.req;
             let has_token = i.first_token.is_some();
-            let computed = i.prompt_tokens.saturating_sub(i.strata.reused_now);
             RequestRecord {
                 ts: epoch_ms(),
                 request_id: id,
@@ -1598,8 +1608,7 @@ impl Metrics {
                 decode_seconds: has_token.then(|| secs(decode)),
                 total_seconds: secs(queued + wall),
                 ttft_seconds: has_token.then(|| secs(queued + ttft.unwrap_or(0.0))),
-                prefill_tok_s: (has_token && computed > 0 && ttft.is_some_and(|t| t > 0.0))
-                    .then(|| round1(computed as f64 / ttft.unwrap_or(1.0))),
+                prefill_tok_s: prefill_rate.filter(|_| has_token).map(round1),
                 decode_tok_s,
                 draft_proposed: r.proposed,
                 draft_accepted: r.accepted,
@@ -2074,8 +2083,33 @@ impl Metrics {
 
 #[cfg(test)]
 mod tests {
-    use super::expert_hit_rate;
+    use super::{decode_rate, expert_hit_rate, prefill_rate};
     use crate::engine::StepStats;
+
+    // covers S23-R011
+    #[test]
+    fn a_rate_needs_something_to_divide() {
+        assert_eq!(decode_rate(11, 2.0), Some(5.0));
+        assert_eq!(decode_rate(2, 0.5), Some(2.0));
+        for (tokens, secs) in [(0, 2.0), (1, 2.0), (11, 0.0), (11, -1.0), (11, f64::NAN)] {
+            assert_eq!(decode_rate(tokens, secs), None, "{tokens} {secs}");
+        }
+        assert_eq!(prefill_rate(100, 20, Some(2.0)), Some(40.0));
+        assert_eq!(prefill_rate(100, 0, Some(2.0)), Some(50.0));
+        for (prompt, reused, ttft) in [
+            (100, 100, Some(2.0)),
+            // more reused than asked for is a count from another moment, not a negative rate
+            (100, 120, Some(2.0)),
+            (100, 0, Some(0.0)),
+            (100, 0, None),
+        ] {
+            assert_eq!(
+                prefill_rate(prompt, reused, ttft),
+                None,
+                "{prompt} {reused}"
+            );
+        }
+    }
 
     // covers S23-R011
     #[test]
