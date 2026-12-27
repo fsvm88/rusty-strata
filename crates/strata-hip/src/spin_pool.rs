@@ -278,16 +278,18 @@ impl Coordinator {
     }
 
     /// Hands `job` to the coordinator (jobs run one after another; the caller waits for the previous one first).
+    /// Without a thread (the system refused one) the caller runs it: whoever waits for the job would wait forever.
     pub(crate) fn submit(&self, job: Job) {
+        let Some(thread) = &self.thread else {
+            return job();
+        };
         while self.mb.ready.load(Ordering::Acquire) {
             std::hint::spin_loop();
         }
         *self.mb.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(job);
         self.mb.ready.store(true, Ordering::SeqCst);
-        if self.mb.parked.load(Ordering::SeqCst)
-            && let Some(t) = &self.thread
-        {
-            t.thread().unpark();
+        if self.mb.parked.load(Ordering::SeqCst) {
+            thread.thread().unpark();
         }
     }
 }
@@ -360,6 +362,20 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         c.submit(Box::new(move || tx.send(7).unwrap()));
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(1)), Ok(7));
+    }
+
+    #[test]
+    fn a_coordinator_without_a_thread_runs_the_job_itself() {
+        let mut c = Coordinator::new();
+        c.mb.stop.store(true, Ordering::SeqCst);
+        let t = c.thread.take().unwrap();
+        t.thread().unpark();
+        t.join().unwrap();
+        for want in [1, 2] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            c.submit(Box::new(move || tx.send(want).unwrap()));
+            assert_eq!(rx.try_recv(), Ok(want));
+        }
     }
 
     #[test]

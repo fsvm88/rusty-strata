@@ -425,3 +425,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | H02, H03 | A verify window is refused before it moves the sequence (over 8 rows, `qwen4exp`), and a one-row window, which takes no rewind points, cannot be rewound (Bonsai). `rewind_spans` is tested against a list of inputs |
 | W25, H23 | One view into a buffer (`chunk::cells`), checked in release builds too: a view past the end panics instead of claiming a size no wrapper can check |
 | W19, W24 | A failed GEMM is a device error (it was reported as a bad argument), and `hc_sum_inject` refuses a width whose double does not fit instead of overflowing |
+| H25 | A CPU coordinator that got no thread runs its jobs on the caller; the caller waited for them forever |
