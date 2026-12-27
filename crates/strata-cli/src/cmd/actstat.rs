@@ -98,6 +98,95 @@ struct ExpertStatic {
     sum: [Vec<f32>; 2],
 }
 
+/// The shares of the channels (or groups) a static ranking keeps in the report.
+const KEEPS: [f64; 3] = [0.7, 0.5, 0.3];
+
+impl ExpertStatic {
+    /// Whether the expert gets a static verdict: `min_samples` activations in all, and one at least in each half, since each half is
+    /// scored with the ranking of the other.
+    fn eligible(&self, min_samples: usize) -> bool {
+        (self.n[0] + self.n[1]) as usize >= min_samples && self.n[0] > 0 && self.n[1] > 0
+    }
+
+    /// The share of the energy of one half held by the top [`KEEPS`] of the other half's ranking, the mean of both ways round: by
+    /// channel, and by group of [`GROUP`] channels. A half without energy counts as nothing kept.
+    fn held_out_kept(&self) -> ([f64; 3], [f64; 3]) {
+        let groups = |v: &[f32]| -> Vec<f64> {
+            v.chunks(GROUP)
+                .map(|c| c.iter().map(|&v| f64::from(v)).sum())
+                .collect()
+        };
+        let wide = |v: &[f32]| -> Vec<f64> { v.iter().map(|&v| f64::from(v)).collect() };
+        let (mut channels, mut grouped) = ([0f64; 3], [0f64; 3]);
+        for half in 0..2 {
+            let (rank, eval) = (&self.sum[half], &self.sum[1 - half]);
+            let total: f64 = wide(eval).iter().sum();
+            if total <= 0.0 {
+                continue;
+            }
+            for (out, rank, eval) in [
+                (&mut channels, wide(rank), wide(eval)),
+                (&mut grouped, groups(rank), groups(eval)),
+            ] {
+                let mut best: Vec<usize> = (0..rank.len()).collect();
+                best.sort_unstable_by(|&a, &b| rank[b].total_cmp(&rank[a]));
+                for (share, keep) in out.iter_mut().zip(KEEPS) {
+                    let k = (keep * best.len() as f64).round() as usize;
+                    *share += best.iter().take(k).map(|&j| eval[j]).sum::<f64>() / total / 2.0;
+                }
+            }
+        }
+        (channels, grouped)
+    }
+}
+
+/// Why a dump cannot be used: `routes` has each layer's (route records, sum of their positions), `fed` the tokens it should have, and
+/// `summary` what the engine wrote when it finished.
+fn dump_problems(
+    routes: &[(u64, u64)],
+    fed: Option<u64>,
+    summary: Option<&[(String, u64)]>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let first = routes.first().copied().unwrap_or((0, 0));
+    for (l, &(tokens, positions)) in routes.iter().enumerate() {
+        if (tokens, positions) != first {
+            problems.push(format!(
+                "layer {l} has {tokens} route records (position sum {positions}), layer 0 has {} ({})",
+                first.0, first.1
+            ));
+        }
+        if let Some(fed) = fed
+            && tokens != fed
+        {
+            problems.push(format!(
+                "layer {l} has {tokens} route records, {fed} tokens were fed"
+            ));
+        }
+    }
+    match summary {
+        None => {
+            problems.push("summary.txt is missing: the engine did not finish the dump".into());
+        }
+        Some(s) if s.iter().any(|(k, v)| k == "nonfinite_f16" && *v > 0) => {
+            problems
+                .push("f16 overflow or NaN in the dumped activations (nonfinite_f16 > 0)".into());
+        }
+        Some(_) => {}
+    }
+    problems
+}
+
+/// The width of a head in a dense input: only the input of a mixer's output projection has heads, a linear layer's (`L`) of the
+/// SSM state size. The other inputs go by groups of channels.
+fn head_width(out_proj: bool, layer_kind: Option<u8>, ssm_head: usize, head_dim: usize) -> usize {
+    match (out_proj, layer_kind) {
+        (false, _) => GROUP,
+        (true, Some(b'L')) => ssm_head,
+        (true, _) => head_dim,
+    }
+}
+
 /// Per-(layer, dense kind) statistics.
 #[derive(Default, Clone)]
 struct DenseAcc {
@@ -351,32 +440,8 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
         .as_ref()
         .and_then(|s| s.iter().find(|(k, _)| k == "tokens").map(|(_, v)| *v));
     let want = a.expect_tokens.or(seen);
-    let mut problems = Vec::new();
-    let first = routes.first().map_or((0, 0), |r| (r.tokens, r.pos_sum));
-    for (l, r) in routes.iter().enumerate() {
-        if (r.tokens, r.pos_sum) != first {
-            problems.push(format!(
-                "layer {l} has {} route records (position sum {}), layer 0 has {} ({})",
-                r.tokens, r.pos_sum, first.0, first.1
-            ));
-        }
-        if let Some(w) = want
-            && r.tokens != w
-        {
-            problems.push(format!(
-                "layer {l} has {} route records, {w} tokens were fed",
-                r.tokens
-            ));
-        }
-    }
-    if summary.is_none() {
-        problems.push("summary.txt is missing: the engine did not finish the dump".into());
-    }
-    if let Some(s) = &summary
-        && s.iter().any(|(k, v)| k == "nonfinite_f16" && *v > 0)
-    {
-        problems.push("f16 overflow or NaN in the dumped activations (nonfinite_f16 > 0)".into());
-    }
+    let counts: Vec<(u64, u64)> = routes.iter().map(|r| (r.tokens, r.pos_sum)).collect();
+    let problems = dump_problems(&counts, want, summary.as_deref());
     if !problems.is_empty() {
         return Err(CliError::Engine(format!(
             "the dump is incomplete or damaged:\n  {}",
@@ -417,18 +482,13 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
                 }
             }
             Kind::MixIn | Kind::FfnIn | Kind::MixOutIn => {
-                let k = rec.kind as usize;
-                let head = match (rec.kind, meta.layer_kinds.as_bytes().get(l)) {
-                    (Kind::MixOutIn, Some(b'L')) => a.ssm_head,
-                    (Kind::MixOutIn, _) => meta.head_dim,
-                    _ => GROUP,
-                };
                 let slot = match rec.kind {
                     Kind::MixIn => 0,
                     Kind::MixOutIn => 1,
                     _ => 2,
                 };
-                let _ = k;
+                let layer_kind = meta.layer_kinds.as_bytes().get(l).copied();
+                let head = head_width(slot == 1, layer_kind, a.ssm_head, meta.head_dim);
                 dense(&mut denses[l][slot], &rec.data, head);
             }
         }
@@ -480,7 +540,7 @@ fn read_all(a: &ActstatArgs, meta: &Meta, rd: &ActReader) -> Result<Report, CliE
         denses,
         colnorm,
         sampled_tokens,
-        tokens: first.0,
+        tokens: counts.first().map_or(0, |c| c.0),
     })
 }
 
@@ -786,8 +846,7 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
     );
     let _ = writeln!(
         o,
-        "Only (layer, expert) pairs with at least {} sampled activations per half... (total >= {}) count. `kept` = share of the held-out activation energy held by the top channels (or groups of {GROUP}) of the expert's own static ranking, keeping 70% / 50% / 30% of them.\n",
-        a.min_samples / 2,
+        "Only (layer, expert) pairs with at least {} sampled activations in all, and one or more in each half, count. `kept` = share of the held-out activation energy held by the top channels (or groups of {GROUP}) of the expert's own static ranking, keeping 70% / 50% / 30% of them.\n",
         a.min_samples
     );
     let _ = writeln!(
@@ -799,45 +858,15 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
         let mut samples = 0f64;
         let mut chk = [0f64; 3];
         let mut grk = [0f64; 3];
-        let mut touched = 0usize;
-        for st in row {
-            let n = st.n[0] + st.n[1];
-            if n > 0 {
-                touched += 1;
-            }
-            if (n as usize) < a.min_samples || st.n[0] == 0 || st.n[1] == 0 {
-                continue;
-            }
+        for st in row.iter().filter(|st| st.eligible(a.min_samples)) {
             el += 1;
-            samples += f64::from(n);
-            for half in 0..2 {
-                let (rank, eval) = (&st.sum[half], &st.sum[1 - half]);
-                let tot: f64 = eval.iter().map(|&v| f64::from(v)).sum();
-                if tot <= 0.0 {
-                    continue;
-                }
-                let mut idx: Vec<usize> = (0..rank.len()).collect();
-                idx.sort_unstable_by(|&a_, &b_| rank[b_].total_cmp(&rank[a_]));
-                let gr: Vec<f64> = rank
-                    .chunks(GROUP)
-                    .map(|c| c.iter().map(|&v| f64::from(v)).sum())
-                    .collect();
-                let ge: Vec<f64> = eval
-                    .chunks(GROUP)
-                    .map(|c| c.iter().map(|&v| f64::from(v)).sum())
-                    .collect();
-                let mut gi: Vec<usize> = (0..gr.len()).collect();
-                gi.sort_unstable_by(|&a_, &b_| gr[b_].total_cmp(&gr[a_]));
-                for (s, keep) in [0.7f64, 0.5, 0.3].iter().enumerate() {
-                    let k = (keep * idx.len() as f64).round() as usize;
-                    chk[s] +=
-                        idx.iter().take(k).map(|&j| f64::from(eval[j])).sum::<f64>() / tot / 2.0;
-                    let kg = (keep * gi.len() as f64).round() as usize;
-                    grk[s] += gi.iter().take(kg).map(|&j| ge[j]).sum::<f64>() / tot / 2.0;
-                }
+            samples += f64::from(st.n[0] + st.n[1]);
+            let (channels, groups) = st.held_out_kept();
+            for s in 0..KEEPS.len() {
+                chk[s] += channels[s];
+                grk[s] += groups[s];
             }
         }
-        let _ = touched;
         if el == 0 {
             let _ = writeln!(o, "| {l} | {} | 0 | - | - | - | - | - | - | - |", kind(l));
         } else {
@@ -885,11 +914,8 @@ fn render(a: &ActstatArgs, meta: &Meta, r: &Report) -> String {
                 continue;
             }
             let n = d.n as f64;
-            let head = match (k, kind(l)) {
-                (1, 'L') => a.ssm_head,
-                (1, _) => meta.head_dim,
-                _ => GROUP,
-            };
+            let layer_kind = meta.layer_kinds.as_bytes().get(l).copied();
+            let head = head_width(k == 1, layer_kind, a.ssm_head, meta.head_dim);
             let dead = d
                 .nonneg
                 .iter()
@@ -1007,4 +1033,85 @@ pub(crate) fn actstat_cmd(a: &ActstatArgs) -> Result<(), CliError> {
         None => print!("{text}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExpertStatic, GROUP, dump_problems, head_width};
+
+    fn expert(n: [u32; 2], a: Vec<f32>, b: Vec<f32>) -> ExpertStatic {
+        ExpertStatic { n, sum: [a, b] }
+    }
+
+    #[test]
+    fn an_expert_needs_the_samples_in_all_and_one_in_each_half() {
+        for (n, eligible) in [
+            ([32, 32], true),
+            ([63, 1], true),
+            ([1, 63], true),
+            ([64, 0], false),
+            ([0, 64], false),
+            ([31, 32], false),
+            ([0, 0], false),
+        ] {
+            let e = expert(n, vec![], vec![]);
+            assert_eq!(e.eligible(64), eligible, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn each_half_is_scored_with_the_ranking_of_the_other() {
+        // ten channels, so 7, 5 and 3 are kept: the first half ranks them 0, 1, 2, ..., the second 9, 8, 7, ...
+        let up: Vec<f32> = (1..=10).map(|v| v as f32).collect();
+        let down: Vec<f32> = up.iter().rev().copied().collect();
+        let (channels, groups) = expert([1, 1], down, up).held_out_kept();
+        // the channels one half ranks best are the weakest of the other: 1 + 2 + ... of 55
+        for (got, sum) in channels.into_iter().zip([28.0, 15.0, 6.0]) {
+            assert!((got - sum / 55.0).abs() < 1e-12, "{got} {sum}");
+        }
+        // one group: 0.7 and 0.5 of it round to all, 0.3 to none
+        assert_eq!(groups, [1.0, 1.0, 0.0]);
+
+        // two groups, all energy in the first in both halves
+        let mut one = vec![0f32; 2 * GROUP];
+        one[..GROUP].fill(1.0);
+        let (_, groups) = expert([1, 1], one.clone(), one.clone()).held_out_kept();
+        assert_eq!(groups, [1.0, 1.0, 1.0]);
+        // a half without energy keeps nothing, and the other counts for its half
+        let none = vec![0f32; 2 * GROUP];
+        let (_, groups) = expert([1, 1], one, none).held_out_kept();
+        assert_eq!(groups, [0.5, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_dump_is_complete_when_every_layer_saw_every_token() {
+        let done = [("tokens".to_owned(), 5), ("nonfinite_f16".to_owned(), 0)];
+        let find = |routes: &[(u64, u64)], fed, summary| dump_problems(routes, fed, summary);
+        assert_eq!(find(&[(5, 10), (5, 10)], Some(5), Some(&done)), [""; 0]);
+        assert_eq!(find(&[], None, Some(&done)), [""; 0]);
+        for (routes, fed, says) in [
+            (
+                vec![(5, 10), (4, 6)],
+                None,
+                "layer 1 has 4 route records (position sum 6)",
+            ),
+            // as many records, of other positions
+            (vec![(5, 10), (5, 11)], None, "position sum 11"),
+            (vec![(5, 10)], Some(6), "6 tokens were fed"),
+        ] {
+            let p = find(&routes, fed, Some(&done));
+            assert!(p.len() == 1 && p[0].contains(says), "{p:?}");
+        }
+        assert!(find(&[(5, 10)], None, None)[0].contains("did not finish"));
+        let bad = [("nonfinite_f16".to_owned(), 2)];
+        assert!(find(&[(5, 10)], None, Some(&bad))[0].contains("f16 overflow"));
+    }
+
+    #[test]
+    fn only_the_output_projection_has_heads() {
+        assert_eq!(head_width(false, Some(b'L'), 128, 64), GROUP);
+        assert_eq!(head_width(true, Some(b'L'), 128, 64), 128);
+        assert_eq!(head_width(true, Some(b'A'), 128, 64), 64);
+        assert_eq!(head_width(true, None, 128, 64), 64);
+    }
 }

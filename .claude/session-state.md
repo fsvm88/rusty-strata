@@ -2,8 +2,8 @@
 
 ## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): IN PROGRESS, not pushed
 - What is done, one row per commit: the table at the end of `ai-docs/research/refactor-survey.md`, section 14 (commits from `abc648c0` on, local on `main`). Per fix: failing test first, then the fix, review, scoped tests and lints, a table row, one commit.
-- Done: table A (17 bugs), table B except B14, the latent HIP and engine items, R09, R10.
-- Left: R16, R13, R14, R08 (CLI); S10 to S14, S18 to S24 (server); B14 (exact copies between crates); section C as far as sensible. Findings with sites and test cases: `ai-docs/research/helper-survey/` (sub-agents' claims, check them).
+- Done: table A (17 bugs), table B except B14, the latent HIP, engine, GGUF, config and CLI items.
+- Left: S10 to S14, S18 to S24 (server); B14 (exact copies between crates); section C as far as sensible. Findings with sites and test cases: `ai-docs/research/helper-survey/` (sub-agents' claims, check them).
 - Lint `strata-server` in the default build too, not only with `gpu,hip,vulkan`: a helper with callers in the device builds alone fails there.
 - A nextest filter that names a missing test binary runs nothing: look for the summary line.
 - Before the end: full `scripts/ci.sh` (in parts), `xtask spec-coverage` and `hip-layout`, `scripts/real-files.sh nemochonk hip vulkan`, Bonsai and Qwen4-35B replies, then the README index line and this entry. None of these has run on the new commits yet.
