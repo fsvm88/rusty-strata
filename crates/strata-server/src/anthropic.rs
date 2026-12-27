@@ -46,15 +46,34 @@ pub fn pin_billing_stamp(system: &str) -> String {
     s.into_iter().collect()
 }
 
-fn text_of(v: &Value) -> String {
+/// The text of a string or of a list of blocks, joined; `other` says what a block of another type (its name) becomes.
+fn text_of(
+    v: &Value,
+    other: impl Fn(&str) -> Result<String, ApiError>,
+) -> Result<String, ApiError> {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(blocks) => blocks
             .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(|b| {
+                let kind = b.get("type").and_then(Value::as_str);
+                match (b.get("text").and_then(Value::as_str), kind) {
+                    (Some(text), _) => Ok(text.to_owned()),
+                    (None, Some("text")) => Ok(String::new()),
+                    (None, kind) => other(kind.unwrap_or("unknown block")),
+                }
+            })
             .collect(),
-        _ => String::new(),
+        _ => Ok(String::new()),
     }
+}
+
+/// The content of a `tool_result`. What is not text is named, not dropped without a word, and not refused: the result stays in the
+/// client's history, and each later turn would be refused with it (S12b-R007).
+fn result_text(content: Option<&Value>) -> Result<String, ApiError> {
+    text_of(content.unwrap_or(&Value::Null), |kind| {
+        Ok(format!("[{kind}: not supported by this server, left out]"))
+    })
 }
 
 fn budget_effort(tokens: &Value) -> Option<Value> {
@@ -82,7 +101,11 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
         .ok_or_else(|| ApiError::invalid("messages: expected a list"))?;
     let mut messages: Vec<Value> = Vec::new();
     if let Some(sys) = obj.get("system").filter(|v| !v.is_null()) {
-        let text = text_of(sys);
+        let text = text_of(sys, |kind| {
+            Err(ApiError::invalid(format!(
+                "system: expected text blocks, not {kind}"
+            )))
+        })?;
         if !text.is_empty() {
             messages.push(json!({"role": "system", "content": pin_billing_stamp(&text)}));
         }
@@ -138,7 +161,9 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
                                 reasoning.clear();
                                 calls.clear();
                             }
-                            messages.push(json!({"role": "tool", "content": text_of(b.get("content").unwrap_or(&Value::Null))}));
+                            messages.push(
+                                json!({"role": "tool", "content": result_text(b.get("content"))?}),
+                            );
                         }
                         Some("image") => {
                             return Err(ApiError::invalid(

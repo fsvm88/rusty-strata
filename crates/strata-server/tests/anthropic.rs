@@ -505,6 +505,38 @@ async fn system_and_message_blocks_become_template_messages() {
     );
 }
 
+// covers S12b-R006
+// covers S12b-R007
+#[test]
+fn a_tool_result_says_what_was_left_out_of_it() {
+    let parse = |system: Value, result: Value| {
+        strata_server::anthropic::parse_messages_request(&json!({
+            "max_tokens": 5, "system": system,
+            "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": result}]}]}))
+    };
+    let tool = |result: Value| {
+        let messages = parse(json!("s"), result).unwrap().messages;
+        messages.last().unwrap()["content"].clone()
+    };
+    let image = json!({"type": "image", "source": {"type": "base64", "data": "AAAA"}});
+    let note = "[image: not supported by this server, left out]";
+    assert_eq!(tool(json!([image])), note);
+    assert_eq!(
+        tool(json!([{"type": "text", "text": "a.png "}, image, {"type": "text", "text": " end"}])),
+        format!("a.png {note} end")
+    );
+    assert_eq!(tool(json!("plain")), "plain");
+    assert_eq!(tool(json!([{"type": "text", "text": ""}])), "");
+    assert_eq!(tool(Value::Null), "");
+
+    // instructions are not something to go on without
+    let refused = parse(json!([{"type": "text", "text": "s"}, image]), json!("x"));
+    assert!(refused.unwrap_err().message.starts_with("system: "));
+}
+
 // covers S12b-R007
 // covers S12b-R008
 #[tokio::test(flavor = "multi_thread")]
