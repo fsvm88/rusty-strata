@@ -281,7 +281,7 @@ pub trait DeviceSeq {
     fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), Self::Error>;
     /// The logits after the last fed token (a slot save stores them).
     fn last(&self) -> &[f32];
-    /// Records the logits after the last fed token.
+    /// Records the logits after the last fed token; an empty row when there are none for the end of the history.
     fn set_last(&mut self, logits: Vec<f32>);
     /// One token, returning the first `k` candidates of its logits instead of the row (S05-R014), when the engine can:
     /// the row stays on the device and [`Self::last`] does not hold it until [`Self::sync_last`]. `None` (the default):
@@ -400,10 +400,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// expert counters' reset). `device_steps` receives the tokens the sequence advanced by after the prefix decision (the
 /// adaptive tier counts them).
 ///
+/// [`DeviceSeq::last`] belongs to the end of the history on every way out: a request that is cancelled or fails after it
+/// moved the history leaves no row.
+///
 /// # Errors
 /// The engine error of a failed device step, a damaged saved session, or a failed rollback after the last window.
-#[allow(clippy::too_many_lines)] // one request, top to bottom
 pub fn run_request<S: DeviceSeq>(
+    ctx: &RequestCtx<'_>,
+    seq: &mut S,
+    req: &GenRequest,
+    cancel: &AtomicBool,
+    on_token: &mut dyn FnMut(u32),
+    device_steps: &mut u64,
+) -> Result<GenStats, EngineError> {
+    let out = run_checked(ctx, seq, req, cancel, on_token, device_steps);
+    if out.is_err() {
+        seq.set_last(Vec::new());
+    }
+    out
+}
+
+#[allow(clippy::too_many_lines)] // one request, top to bottom
+fn run_checked<S: DeviceSeq>(
     ctx: &RequestCtx<'_>,
     seq: &mut S,
     req: &GenRequest,
@@ -429,6 +447,7 @@ pub fn run_request<S: DeviceSeq>(
         .zip(&req.ids)
         .take_while(|(a, b)| a == b)
         .count();
+    let live_whole = common == seq.history().len();
     let mut seed = None;
     let mut from_checkpoint = false;
     let reused = if mtp_active {
@@ -492,6 +511,10 @@ pub fn run_request<S: DeviceSeq>(
             None => 0,
         }
     };
+    // the live state goes on as it is, or it was rolled back, replaced or reset: then the row of its end is gone
+    if !live_whole || reused != common {
+        seq.set_last(Vec::new());
+    }
     // the device steps of this request are the history growth after this point (S08-R013)
     let base = seq.history().len();
     req.prefill.start(req.ids.len(), reused);
@@ -561,6 +584,7 @@ pub fn run_request<S: DeviceSeq>(
             if cancel.load(Ordering::Relaxed) {
                 return Ok(cancelled());
             }
+            seq.set_last(Vec::new());
             let stop = (n - 1).min(at.saturating_add(seq.prefill_piece()));
             let r = seq
                 .prefill_residual(&req.ids[at..stop])
@@ -576,6 +600,7 @@ pub fn run_request<S: DeviceSeq>(
             if cancel.load(Ordering::Relaxed) {
                 return Ok(cancelled());
             }
+            seq.set_last(Vec::new());
             let (l, r) = seq
                 .step_residual(req.ids[at])
                 .map_err(|e| seq.engine_error(e))?;
@@ -592,6 +617,7 @@ pub fn run_request<S: DeviceSeq>(
         if cancel.load(Ordering::Relaxed) {
             return Ok(cancelled());
         }
+        seq.set_last(Vec::new());
         let needs_logits = |j: usize| j == n - 1 || pin == Some(j + 1);
         let end = (at..n).find(|&j| needs_logits(j)).unwrap_or(n - 1);
         let stop = end.min(at.saturating_add(seq.prefill_piece()));
@@ -1049,6 +1075,8 @@ mod tests {
     /// Slot bytes are the history as little-endian words.
     #[derive(Default)]
     struct Mock {
+        /// Set by the next `prefill` call: a client that leaves while its prompt is read.
+        cancel_in_prefill: Option<Arc<AtomicBool>>,
         recurrent: bool,
         piece: usize,
         history: Vec<u32>,
@@ -1126,6 +1154,9 @@ mod tests {
                 return Err(MockErr("the prefill failed".into()));
             }
             self.prefill_calls.push(tokens.len());
+            if let Some(c) = &self.cancel_in_prefill {
+                c.store(true, Ordering::Relaxed);
+            }
             self.history.extend_from_slice(tokens);
             self.fed.extend_from_slice(tokens);
             Ok(())
@@ -1542,6 +1573,61 @@ mod tests {
         assert_eq!(stats.completion_tokens, 0);
         assert!(out.is_empty());
         assert!(seq.prefill_calls.is_empty());
+    }
+
+    // the row a session file takes along belongs to the end of the history, or there is none
+    #[test]
+    fn the_last_logits_never_outlive_the_history_they_belong_to() {
+        for recurrent in [false, true] {
+            let fx = Fixture::new();
+            let fresh = || {
+                let mut seq = Mock {
+                    recurrent,
+                    piece: 2,
+                    ..Mock::default()
+                };
+                run(&fx, &mut seq, &request(&[1, 2, 3], 1, None)).unwrap();
+                assert_eq!(seq.last, row(*seq.history.last().unwrap()));
+                seq
+            };
+            let ask = |seq: &mut Mock, ids: &[u32], cancel: &AtomicBool| {
+                run_request(
+                    &fx.ctx(),
+                    seq,
+                    &request(ids, 1, None),
+                    cancel,
+                    &mut |_| {},
+                    &mut 0,
+                )
+            };
+            // cancelled inside a prompt that extends the live state, and inside one that replaces it
+            for extends in [true, false] {
+                let mut seq = fresh();
+                let mut ids = if extends {
+                    seq.history.clone()
+                } else {
+                    vec![9]
+                };
+                ids.extend([4, 5, 6, 7, 8]);
+                let cancel = Arc::new(AtomicBool::new(false));
+                seq.cancel_in_prefill = Some(cancel.clone());
+                let stats = ask(&mut seq, &ids, &cancel).unwrap();
+                assert_eq!(stats.finish, Finish::Cancelled);
+                assert!(seq.last.is_empty(), "{recurrent} {extends}: {:?}", seq.last);
+            }
+            // cancelled before anything was read: the live state and its row are as they were
+            let mut seq = fresh();
+            let mut ids = seq.history.clone();
+            ids.push(4);
+            ask(&mut seq, &ids, &AtomicBool::new(true)).unwrap();
+            assert_eq!(seq.last, row(*seq.history.last().unwrap()));
+            // a failed step
+            let mut seq = fresh();
+            // the prompt's last token: one of the four is reused where the state can be rolled back
+            seq.fail_step_at = Some(seq.fed.len() + if recurrent { 3 } else { 2 });
+            assert!(ask(&mut seq, &[1, 9, 9, 9], &AtomicBool::new(false)).is_err());
+            assert!(seq.last.is_empty(), "{recurrent}: {:?}", seq.last);
+        }
     }
 
     #[test]

@@ -947,9 +947,7 @@ impl Engine for GpuBackedEngine {
         let mut device_steps = 0;
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
         self.adapt_tokens.fetch_add(device_steps, Ordering::Relaxed);
-        if out.is_ok() {
-            self.set_session(Some(seq.last));
-        }
+        self.set_session(Some(seq.last));
         out
     }
 }

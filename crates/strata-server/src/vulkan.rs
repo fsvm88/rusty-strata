@@ -303,9 +303,8 @@ impl Engine for VulkanBackedEngine {
         };
         let mut device_steps = 0;
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
-        if out.is_ok() {
-            *lock(&self.session) = Some(seq.last);
-        } else if let Err(EngineError::Failed(msg)) = &out
+        *lock(&self.session) = Some(seq.last);
+        if let Err(EngineError::Failed(msg)) = &out
             && is_device_lost(msg)
         {
             // A lost device (a GPU reset, a driver crash) leaves every buffer and the saved sessions unusable: unload, so the next
