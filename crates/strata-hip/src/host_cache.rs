@@ -468,10 +468,7 @@ impl HostExpertCache {
         let todo: Vec<usize> = ids
             .iter()
             .copied()
-            .filter(|&id| {
-                host.get(id).is_some_and(|&(_, on_host)| on_host)
-                    && self.slot_of.get(id).is_some_and(Option::is_none)
-            })
+            .filter(|&id| missing(host, &self.slot_of, id))
             .collect();
         if todo.is_empty() {
             return Ok(0);
@@ -662,16 +659,13 @@ impl HostExpertCache {
         let data = set
             .tensor_data(&self.name)
             .map_err(|e| HipError::Invalid(format!("{}: {e}", self.name)))?;
-        let offset = id
-            .checked_mul(self.per_expert)
-            .ok_or_else(|| HipError::Invalid("expert offset overflows".into()))?;
-        data.get(offset..offset + self.per_expert).ok_or_else(|| {
-            HipError::Invalid(format!(
-                "{}: expert {id} outside {} bytes",
-                self.name,
-                data.len()
-            ))
-        })
+        expert_range(id, self.per_expert, data.len())
+            .map(|r| &data[r])
+            .ok_or_else(|| self.outside(id, data.len()))
+    }
+
+    fn outside(&self, id: usize, len: usize) -> HipError {
+        HipError::Invalid(format!("{}: expert {id} outside {len} bytes", self.name))
     }
 
     /// Unmaps expert `id`'s file pages from this process after a caller copied them off the mapping
@@ -701,9 +695,9 @@ impl HostExpertCache {
         // SAFETY: as in `copy`: the set outlives the cache.
         let set = unsafe { &*(self.set as *const GgufSet) };
         for &id in ids {
-            let missing = host.get(id).is_some_and(|&(_, on_host)| on_host)
-                && self.slot_of.get(id).is_some_and(Option::is_none);
-            if missing && let Some(offset) = id.checked_mul(self.per_expert) {
+            if missing(host, &self.slot_of, id)
+                && let Some(offset) = id.checked_mul(self.per_expert)
+            {
                 let _ =
                     set.will_need_tensor_range(&self.name, offset as u64, self.per_expert as u64);
             }
@@ -715,22 +709,12 @@ impl HostExpertCache {
         // model (`seq`) before the set, so the pointer is live for every call on this cache.
         let set = unsafe { &*(self.set as *const GgufSet) };
         let per = self.per_expert;
-        let offset = id
-            .checked_mul(per)
-            .ok_or_else(|| HipError::Invalid("expert offset overflows".into()))?;
-        let end = offset
-            .checked_add(per)
-            .ok_or_else(|| HipError::Invalid("expert range overflows".into()))?;
         let len = set
             .tensor_data(&self.name)
             .map_err(|e| HipError::Invalid(format!("{}: {e}", self.name)))?
             .len();
-        if end > len {
-            return Err(HipError::Invalid(format!(
-                "{}: expert {id} outside {len} bytes",
-                self.name
-            )));
-        }
+        let range = expert_range(id, per, len).ok_or_else(|| self.outside(id, len))?;
+        let offset = range.start;
         // SAFETY: `slot` is one reserved slot of `per` bytes of pinned host memory this cache owns; nothing else writes it
         // during the copy (the same contract as the mapped copy below).
         let dst = unsafe { std::slice::from_raw_parts_mut(self.slot_addr[slot] as *mut u8, per) };
@@ -748,7 +732,7 @@ impl HostExpertCache {
         let data = set
             .tensor_data(&self.name)
             .map_err(|e| HipError::Invalid(format!("{}: {e}", self.name)))?;
-        dst.copy_from_slice(&data[offset..end]);
+        dst.copy_from_slice(&data[range]);
         let _ = set.drop_tensor_range(&self.name, offset as u64, per as u64);
         Ok(())
     }
@@ -850,6 +834,19 @@ impl HostExpertPolicy {
     }
 }
 
+/// The bytes of expert `id` in a tensor of `len` bytes, `per` to an expert; `None` when they are not all inside it.
+fn expert_range(id: usize, per: usize, len: usize) -> Option<std::ops::Range<usize>> {
+    let start = id.checked_mul(per)?;
+    let end = start.checked_add(per)?;
+    (end <= len).then_some(start..end)
+}
+
+/// Whether expert `id` has to be staged before the device may read it: its table entry is on the host and it holds no slot.
+fn missing(host: &[(usize, bool)], slot_of: &[Option<usize>], id: usize) -> bool {
+    host.get(id).is_some_and(|&(_, on_host)| on_host)
+        && slot_of.get(id).is_some_and(Option::is_none)
+}
+
 /// The whole slots of `stride` bytes in a grant, at most `max`, and the bytes of the grant they do not use.
 fn whole_slots(granted: u64, stride: usize, max: usize) -> (usize, u64) {
     let slots = usize::try_from(granted / stride.max(1) as u64)
@@ -860,7 +857,29 @@ fn whole_slots(granted: u64, stride: usize, max: usize) -> (usize, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostExpertPolicy, drop_plan, whole_slots};
+    use super::{HostExpertPolicy, drop_plan, expert_range, missing, whole_slots};
+
+    #[test]
+    fn an_experts_bytes_are_inside_its_tensor_or_there_are_none() {
+        assert_eq!(expert_range(0, 10, 30), Some(0..10));
+        assert_eq!(expert_range(2, 10, 30), Some(20..30));
+        for id in [3, usize::MAX / 10, usize::MAX] {
+            assert_eq!(expert_range(id, 10, 30), None, "{id}");
+        }
+        assert_eq!(expert_range(2, 10, 29), None);
+        // `offset` fits and `offset + per` does not
+        assert_eq!(expert_range(1, usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn only_a_host_expert_without_a_slot_is_missing() {
+        let host = [(0, true), (0, true), (0, false)];
+        let slots = [None, Some(4), None];
+        assert_eq!(
+            [0, 1, 2, 3].map(|e| missing(&host, &slots, e)),
+            [true, false, false, false]
+        );
+    }
 
     #[test]
     fn a_grant_is_cut_to_whole_slots_and_the_rest_goes_back() {
