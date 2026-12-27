@@ -130,11 +130,8 @@ fn a_file_that_is_not_a_draft_file_is_refused_at_configuration() {
 
 /// The tiny qwen4exp model with the draft head embedded in the same file (S17-R006), tokenizer included.
 fn embedded_fixture(tag: &str) -> PathBuf {
-    let bytes = kit::tiny_qwen4_embedded_with(
-        11,
-        &common::arch::tokenizer_extra(),
-        &MtpFixture::default(),
-    );
+    let bytes =
+        kit::tiny_qwen4_embedded_with(11, &common::arch::tokenizer_extra(), &MtpFixture::default());
     common::arch::write_fixture(&format!("strata-mtpsrv-{tag}"), &bytes)
 }
 
