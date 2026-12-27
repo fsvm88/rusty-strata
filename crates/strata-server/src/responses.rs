@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::Out;
 use crate::error::ApiError;
-use crate::openai::{ChatRequest, effort_kwargs, parse_sampling};
+use crate::openai::{ChatRequest, effort_kwargs, parse_sampling, tool_name};
 use crate::think::Kind;
 
 const ENCRYPTED_PREFIX: &str = "strata.r1:";
@@ -448,11 +448,7 @@ fn request_tools(req: &Map<String, Value>) -> Result<(Option<Vec<Value>>, Names)
                    ns: Option<&str>,
                    ns_desc: &str|
      -> Result<(), RespError> {
-        let Some(name) = tool
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-        else {
+        let Some(name) = tool_name(tool.get("name")) else {
             return Err(RespError::bad(
                 "a tool needs a name",
                 format!("{param}.name"),

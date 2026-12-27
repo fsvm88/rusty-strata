@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use crate::Out;
 use crate::error::ApiError;
-use crate::openai::{ChatRequest, effort_kwargs, parse_sampling};
+use crate::openai::{ChatRequest, effort_kwargs, parse_sampling, tool_name};
 use crate::stop::stop_strings;
 use crate::think::Kind;
 
@@ -183,9 +183,7 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
         Some(Value::Array(a)) => {
             let mut out = Vec::new();
             for t in a {
-                let name = t
-                    .get("name")
-                    .and_then(Value::as_str)
+                let name = tool_name(t.get("name"))
                     .ok_or_else(|| ApiError::invalid("tools: each tool needs a name"))?;
                 let schema = t.get("input_schema").cloned().unwrap_or_else(|| json!({}));
                 if !schema.is_object() {

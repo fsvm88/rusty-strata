@@ -107,6 +107,31 @@ async fn required_opens_a_call_and_names_the_only_tool() {
     assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
 }
 
+// covers S12a-R008
+// covers S12b-R008
+// covers S12c-R007
+#[test]
+fn a_tool_needs_a_name_on_every_api() {
+    let schema = json!({"type": "object", "properties": {}});
+    let message = json!([{"role": "user", "content": "weather?"}]);
+    let taken = |name: Value| {
+        let chat = json!({"messages": message, "tools": [{"type": "function", "function": {"name": name}}]});
+        let messages = json!({"messages": message, "max_tokens": 5,
+                              "tools": [{"name": name, "input_schema": schema}]});
+        let responses = json!({"input": "weather?",
+                               "tools": [{"type": "function", "name": name, "parameters": schema}]});
+        [
+            strata_server::openai::parse_chat_request(&chat).is_ok(),
+            strata_server::anthropic::parse_messages_request(&messages).is_ok(),
+            strata_server::responses::parse_request(&responses).is_ok(),
+        ]
+    };
+    assert_eq!(taken(json!("get_weather")), [true; 3]);
+    for name in [json!(""), Value::Null, json!(3)] {
+        assert_eq!(taken(name.clone()), [false; 3], "{name}");
+    }
+}
+
 // covers S12d-R007
 #[test]
 fn none_offers_no_tools_in_either_shape_on_every_api() {

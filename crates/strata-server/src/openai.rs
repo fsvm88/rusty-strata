@@ -98,6 +98,11 @@ pub(crate) fn tool_arguments(v: Option<&Value>) -> Value {
     }
 }
 
+/// The name of a declared tool; `None` when it has none, or an empty one that no call could name (S12a-R008, S12b-R008).
+pub(crate) fn tool_name(name: Option<&Value>) -> Option<&str> {
+    name.and_then(Value::as_str).filter(|n| !n.is_empty())
+}
+
 pub(crate) fn number(req: &Value, key: &str) -> Result<Option<f64>, ApiError> {
     match req.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -254,7 +259,7 @@ pub fn parse_chat_request(req: &Value) -> Result<ChatRequest, ApiError> {
                 } else {
                     t
                 };
-                if f.get("name").and_then(Value::as_str).is_none() {
+                if tool_name(f.get("name")).is_none() {
                     return Err(ApiError::invalid("tools: each tool needs a name"));
                 }
                 if f.get("parameters")
