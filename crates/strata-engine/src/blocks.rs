@@ -530,9 +530,9 @@ pub(crate) fn attn_token_layers<'a>(
             &mut [(l.q, &mut qraw), (l.k, &mut kraw), (l.v, &mut vraw)],
             &cur,
         );
-        add_bias_slice(&mut qraw, l.bq);
-        add_bias_slice(&mut kraw, l.bk);
-        add_bias_slice(&mut vraw, l.bv);
+        add_bias(&mut qraw, l.bq);
+        add_bias(&mut kraw, l.bk);
+        add_bias(&mut vraw, l.bv);
         if tr.enabled() {
             tr.trace(&format!("Vcur-{il}"), &vraw);
         }
@@ -622,11 +622,11 @@ pub(crate) fn attn_batch_layers<'a>(
             vec![0f32; t * nkv * hd],
         );
         l.q.matmul(&cur, t, &mut qraw);
-        add_bias_slice(&mut qraw, l.bq);
+        add_bias(&mut qraw, l.bq);
         l.k.matmul(&cur, t, &mut kraw);
-        add_bias_slice(&mut kraw, l.bk);
+        add_bias(&mut kraw, l.bk);
         l.v.matmul(&cur, t, &mut vraw);
-        add_bias_slice(&mut vraw, l.bv);
+        add_bias(&mut vraw, l.bv);
         let mut att = vec![0f32; t * nh * hd];
         let LayerState::Attn(cache) = &mut states[il] else {
             unreachable!("attention-only states hold only attention caches")
@@ -977,8 +977,9 @@ pub(crate) fn hyper_batch_layers<H: HyperStreams>(
     Ok(())
 }
 
-/// Adds `b` to every `b.len()`-long row of `x` when there is a bias. The same loop as `qwen2moe::add_bias`, on a slice.
-fn add_bias_slice(x: &mut [f32], b: Option<&[f32]>) {
+/// Adds the bias `b`, if there is one, to every `b.len()`-long row of `x` (the query, key or value projection of one token or of a
+/// chunk).
+pub(crate) fn add_bias(x: &mut [f32], b: Option<&[f32]>) {
     if let Some(b) = b {
         for row in x.chunks_mut(b.len()) {
             for (v, &bv) in row.iter_mut().zip(b) {

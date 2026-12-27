@@ -472,3 +472,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | B14 (shards) | `strata_gguf::shard_name` for the loader and `strata models list`; a number with a sign in it is no shard number |
 | B14 (date) | `strata_template::civil_from_days` for the templates' dates and the backup names of `strata tune` |
 | B14 (expert sum), E05 | `moe::sum_slots`: the slot-order weighted sum of the experts' rows, once for the MoE family and both paths of `nemochonk`, whose parallel parts stay apart as measured |
+| B14 (bias) | One `blocks::add_bias` for the projections of the MoE family |

@@ -16,7 +16,8 @@ use std::ops::Range;
 
 use crate::attention::{AttnShape, KvCache, KvFormat};
 use crate::blocks::{
-    AttnDims, AttnLayer, UngatedQk, attn_batch_layers, attn_token_layers, attn_ungated_token,
+    AttnDims, AttnLayer, UngatedQk, add_bias, attn_batch_layers, attn_token_layers,
+    attn_ungated_token,
 };
 use crate::keys::Keys;
 use crate::layer_plan::{Ffn as PlanFfn, LayerKind, LayerPlan, Mixer, Residual};
@@ -274,17 +275,6 @@ fn build_plan<F: MoeBlock>(style: Style, layers: &[Layer<'_, F>]) -> LayerPlan {
                 ple: false,
             })
             .collect(),
-    }
-}
-
-/// Adds a bias vector to every `b.len()`-long row of `x` (the query, key or value projection of one token or of a chunk).
-pub(crate) fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>) {
-    if let Some(b) = b {
-        for row in x.chunks_mut(b.len()) {
-            for (v, &bv) in row.iter_mut().zip(b) {
-                *v += bv;
-            }
-        }
     }
 }
 
@@ -763,11 +753,11 @@ impl<'a, H: HasDims, F: MoeBlock> MoeModel<'a, H, F> {
             vec![0f32; nkv * hd],
         );
         layer.q.matvec(&cur, &mut qraw);
-        add_bias(&mut qraw, &layer.bq);
+        add_bias(&mut qraw, layer.bq.as_deref());
         layer.k.matvec(&cur, &mut kraw);
-        add_bias(&mut kraw, &layer.bk);
+        add_bias(&mut kraw, layer.bk.as_deref());
         layer.v.matvec(&cur, &mut vraw);
-        add_bias(&mut vraw, &layer.bv);
+        add_bias(&mut vraw, layer.bv.as_deref());
         let mut att = vec![0f32; nh * hd];
         let LayerState::Attn(cache) = &mut st.layers[il] else {
             unreachable!("attention-only states hold only attention caches")
