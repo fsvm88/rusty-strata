@@ -16,6 +16,7 @@ pub mod offload;
 #[cfg(test)]
 mod offload_fault_tests;
 pub use offload::VkOffload;
+mod plan;
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
@@ -753,29 +754,13 @@ impl Vulkan {
                 )));
             }
         }
-        // (part, source offset, length, offset in the output) pieces of at most the staging size
-        let mut pieces: Vec<(usize, u64, u64)> = Vec::new();
-        for (i, (_, n)) in parts.iter().enumerate() {
-            let mut off = 0;
-            while off < *n {
-                let len = (*n - off).min(READBACK_STAGE);
-                pieces.push((i, off, len));
-                off += len;
-            }
-        }
+        let sizes: Vec<u64> = parts.iter().map(|(_, n)| *n).collect();
         let mut out: Vec<Vec<u8>> = parts
             .iter()
             .map(|(_, n)| Vec::with_capacity(*n as usize))
             .collect();
-        let mut at = 0;
-        while at < pieces.len() {
-            // the pieces of this submission
-            let (mut end, mut total) = (at, 0u64);
-            while end < pieces.len() && total + pieces[end].2.next_multiple_of(16) <= READBACK_STAGE
-            {
-                total += pieces[end].2.next_multiple_of(16);
-                end += 1;
-            }
+        for pieces in plan::readbacks(&sizes, READBACK_STAGE) {
+            let total: u64 = pieces.iter().map(|p| p.2.next_multiple_of(16)).sum();
             let mut cache = self.readback.borrow_mut();
             if cache.as_ref().is_none_or(|h| h.buf.size < total) {
                 *cache = None;
@@ -788,7 +773,7 @@ impl Vulkan {
             };
             let mut rec = self.record()?;
             let mut off = 0u64;
-            for &(i, src, len) in &pieces[at..end] {
+            for &(i, src, len) in &pieces {
                 self.copy_range(
                     &mut rec,
                     Bind::range(parts[i].0, src, len),
@@ -802,11 +787,10 @@ impl Vulkan {
             self.free_recorder(rec);
             done?;
             let mut off = 0u64;
-            for &(i, _, len) in &pieces[at..end] {
+            for &(i, _, len) in &pieces {
                 out[i].extend_from_slice(&stage.read(off as usize, len as usize)?);
                 off += len.next_multiple_of(16);
             }
-            at = end;
         }
         Ok(out)
     }

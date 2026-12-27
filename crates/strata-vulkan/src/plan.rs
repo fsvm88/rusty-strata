@@ -1,0 +1,216 @@
+//! What the engine decides from sizes and positions before it records anything: no device here.
+use strata_engine::model::{LayerState, SeqState};
+
+use crate::engine::SNAP_ROWS;
+
+/// The rewind points that a chunk of `rows` tokens leaves: one after each row but the last of a verify window, none for a longer chunk.
+pub(crate) fn snap_rows(rows: usize) -> usize {
+    if rows <= SNAP_ROWS + 1 {
+        rows.saturating_sub(1)
+    } else {
+        0
+    }
+}
+
+/// Where a rewind to the first `rows` rows of the last window ends: the window started at `base` and saved `saved` points, the mark is at
+/// `mark`, and the sequence is at `pos`. `None` when it cannot: no such point, a mark somewhere else, or nothing to take back.
+pub(crate) fn rewind_to(
+    (base, saved): (usize, usize),
+    mark: Option<usize>,
+    pos: usize,
+    rows: usize,
+) -> Option<usize> {
+    let end = base.checked_add(rows)?;
+    (rows > 0 && rows <= saved && mark == Some(base) && pos > end).then_some(end)
+}
+
+/// Over how many cell ranges a prompt attention over `cells` cells is split, and the cells of each: about 384 workgroups when one range
+/// takes `groups`, at least 512 cells a range, and at most `most` ranges.
+pub(crate) fn coop_splits(groups: usize, cells: usize, most: usize) -> (usize, usize) {
+    let splits = 384usize.div_ceil(groups).min(cells / 512).clamp(1, most);
+    (splits, cells.div_ceil(splits).next_multiple_of(32))
+}
+
+/// A part of a buffer that is read back: (buffer, offset, length).
+pub(crate) type Piece = (usize, u64, u64);
+
+/// The submissions that read buffers of `sizes` bytes through a staging buffer of `stage`: pieces in order, each starting at a multiple of 16
+/// in the staging buffer.
+pub(crate) fn readbacks(sizes: &[u64], stage: u64) -> Vec<Vec<Piece>> {
+    let mut batches: Vec<Vec<Piece>> = Vec::new();
+    let mut used = stage;
+    for (i, &size) in sizes.iter().enumerate() {
+        let mut at = 0;
+        while at < size {
+            let len = (size - at).min(stage);
+            let room = len.next_multiple_of(16);
+            match batches.last_mut().filter(|_| used + room <= stage) {
+                Some(batch) => {
+                    batch.push((i, at, len));
+                    used += room;
+                }
+                None => {
+                    batches.push(vec![(i, at, len)]);
+                    used = room;
+                }
+            }
+            at += len;
+        }
+    }
+    batches
+}
+
+/// The sizes of a sequence's state, in values.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateShape {
+    /// The convolution history of a delta layer.
+    pub(crate) conv: usize,
+    /// The recurrent state of a delta layer.
+    pub(crate) state: usize,
+    /// The keys (and the values) of a position in an attention layer.
+    pub(crate) row: usize,
+    /// The positions the cache holds.
+    pub(crate) positions: usize,
+}
+
+/// Checks a whole saved state before any of it is uploaded, so that a refused one leaves the sequence as it was. `attention` says of each
+/// layer whether it is an attention layer.
+///
+/// # Errors
+/// What does not fit.
+pub(crate) fn check_state(
+    st: &SeqState,
+    attention: &[bool],
+    shape: StateShape,
+) -> Result<(), String> {
+    if st.layers.len() != attention.len() {
+        return Err(format!(
+            "the state has {} layers, the model {}",
+            st.layers.len(),
+            attention.len()
+        ));
+    }
+    let pos = st.pos as usize;
+    if pos > shape.positions {
+        return Err(format!(
+            "the state holds {pos} positions, the cache {}",
+            shape.positions
+        ));
+    }
+    for (il, (layer, &attention)) in st.layers.iter().zip(attention).enumerate() {
+        match layer {
+            LayerState::Linear(s) if !attention => {
+                if s.conv.len() != shape.conv || s.s.len() != shape.state {
+                    return Err(format!("the state of delta layer {il} has the wrong size"));
+                }
+            }
+            LayerState::Attn(c) if attention => {
+                if c.k.len() != pos * shape.row || c.v.len() != c.k.len() {
+                    return Err(format!(
+                        "the KV of attention layer {il} is not the state's position"
+                    ));
+                }
+            }
+            _ => return Err(format!("layer {il} of the state is of another kind")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StateShape, check_state, coop_splits, readbacks, rewind_to, snap_rows};
+    use crate::engine::SNAP_ROWS;
+    use strata_engine::attention::{KvCache, KvFormat};
+    use strata_engine::deltanet::LinearState;
+    use strata_engine::model::{LayerState, SeqState};
+
+    #[test]
+    fn a_window_leaves_a_point_after_each_row_but_the_last() {
+        assert_eq!([0, 1, 2].map(snap_rows), [0, 0, 1]);
+        assert_eq!(snap_rows(SNAP_ROWS + 1), SNAP_ROWS);
+        assert_eq!(snap_rows(SNAP_ROWS + 2), 0);
+    }
+
+    #[test]
+    fn a_rewind_ends_at_a_saved_row_of_the_marked_window() {
+        // a window of four rows at 100 saved three points
+        let window = (100, snap_rows(4));
+        for (rows, end) in [(0, None), (1, Some(101)), (3, Some(103)), (4, None)] {
+            assert_eq!(rewind_to(window, Some(100), 104, rows), end, "{rows}");
+        }
+        assert_eq!(rewind_to(window, Some(99), 104, 2), None);
+        assert_eq!(rewind_to(window, None, 104, 2), None);
+        // already there, or before it
+        assert_eq!(rewind_to(window, Some(100), 102, 2), None);
+        assert_eq!(rewind_to((100, 0), Some(100), 104, 1), None);
+    }
+
+    #[test]
+    fn an_attention_splits_when_its_ranges_stay_long() {
+        assert_eq!(coop_splits(32, 511, 8), (1, 512));
+        assert_eq!(coop_splits(32, 2047, 8), (3, 704));
+        assert_eq!(coop_splits(32, 2048, 8), (4, 512));
+        assert_eq!(coop_splits(32, 65_536, 8), (8, 8192));
+        // enough workgroups without a split
+        assert_eq!(coop_splits(384, 65_536, 8), (1, 65_536));
+        for cells in [1, 513, 5000, 32_768] {
+            let (splits, each) = coop_splits(48, cells, 8);
+            assert!(splits * each >= cells && each % 32 == 0, "{cells}");
+        }
+    }
+
+    #[test]
+    fn readbacks_fill_the_staging_buffer_in_order() {
+        assert_eq!(readbacks(&[], 64), Vec::<Vec<_>>::new());
+        // 20 bytes take 32 of the staging buffer: a third does not fit beside two
+        let batches = readbacks(&[20, 0, 20, 20], 64);
+        assert_eq!(batches, [vec![(0, 0, 20), (2, 0, 20)], vec![(3, 0, 20)]]);
+        // a buffer larger than the staging one comes in pieces, the last beside the next buffer
+        let batches = readbacks(&[150, 30], 64);
+        let want = [
+            vec![(0, 0, 64)],
+            vec![(0, 64, 64)],
+            vec![(0, 128, 22), (1, 0, 30)],
+        ];
+        assert_eq!(batches, want);
+    }
+
+    #[test]
+    fn a_state_is_checked_to_its_last_layer() {
+        let delta = |conv, s| {
+            LayerState::Linear(LinearState {
+                conv: vec![0.0; conv],
+                s: vec![0.0; s],
+            })
+        };
+        let attn = |k: usize, v: usize| {
+            let mut c = KvCache::new(KvFormat::F32);
+            c.k.push(&vec![0.0; k], k.max(1));
+            c.v.push(&vec![0.0; v], v.max(1));
+            LayerState::Attn(c)
+        };
+        let shape = StateShape {
+            conv: 6,
+            state: 9,
+            row: 4,
+            positions: 10,
+        };
+        let check = |pos, layers| check_state(&SeqState { pos, layers }, &[false, true], shape);
+        assert_eq!(check(3, vec![delta(6, 9), attn(12, 12)]), Ok(()));
+        assert_eq!(check(0, vec![delta(6, 9), attn(0, 0)]), Ok(()));
+        for (pos, layers, says) in [
+            (3, vec![delta(6, 9)], "1 layers"),
+            (11, vec![delta(6, 9), attn(44, 44)], "11 positions"),
+            (3, vec![delta(6, 8), attn(12, 12)], "delta layer 0"),
+            (3, vec![delta(5, 9), attn(12, 12)], "delta layer 0"),
+            (3, vec![delta(6, 9), attn(8, 8)], "attention layer 1"),
+            (3, vec![delta(6, 9), attn(12, 8)], "attention layer 1"),
+            (3, vec![delta(6, 9), delta(6, 9)], "another kind"),
+            (3, vec![attn(12, 12), attn(12, 12)], "another kind"),
+        ] {
+            let e = check(pos, layers).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+    }
+}

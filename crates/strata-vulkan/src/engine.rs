@@ -18,7 +18,7 @@ use strata_gguf::{Dims, GgmlType, GgufSet, TensorView};
 
 mod mtp;
 
-use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, shader};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, plan, shader};
 
 /// The most tokens one recorded chunk carries (the scratch is sized for it).
 pub const CHUNK: usize = 256;
@@ -1091,20 +1091,18 @@ impl<'a> VkBonsai<'a> {
     /// [`VkError`] for a state that does not fit this model (layer kinds or sizes, a position past the cache) or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
         let hp = &self.model.hp;
-        let width = hp.n_head_kv * hp.head_dim;
-        if st.layers.len() != self.layers.len() {
-            return Err(err(format!(
-                "the state has {} layers, the model {}",
-                st.layers.len(),
-                self.layers.len()
-            )));
-        }
-        if st.pos as usize > self.max_ctx {
-            return Err(err(format!(
-                "the state holds {} positions, the cache {}",
-                st.pos, self.max_ctx
-            )));
-        }
+        let attention: Vec<bool> = self
+            .layers
+            .iter()
+            .map(|l| matches!(l.mixer, Mixer::Attn { .. }))
+            .collect();
+        let shape = plan::StateShape {
+            conv: hp.linear.window_len(),
+            state: hp.linear.state_len(),
+            row: hp.n_head_kv * hp.head_dim,
+            positions: self.max_ctx,
+        };
+        plan::check_state(st, &attention, shape).map_err(err)?;
         let up = |b: &Buffer, x: &[f32]| -> Result<(), VkError> {
             if x.is_empty() {
                 return Ok(());
@@ -1123,18 +1121,10 @@ impl<'a> VkBonsai<'a> {
         for (l, ls) in self.layers.iter().zip(&st.layers) {
             match (&l.mixer, ls) {
                 (Mixer::Delta { hist, state, .. }, LayerState::Linear(s)) => {
-                    if 4 * s.conv.len() as u64 != hist.size()
-                        || 4 * s.s.len() as u64 != state.size()
-                    {
-                        return Err(err("a delta layer's state has the wrong size"));
-                    }
                     up(hist, &s.conv)?;
                     up(state, &s.s)?;
                 }
                 (Mixer::Attn { kc, vc, ks, vs, .. }, LayerState::Attn(c)) => {
-                    if c.k.len() != st.pos as usize * width || c.v.len() != c.k.len() {
-                        return Err(err("an attention layer's KV is not the state's position"));
-                    }
                     // stores already in this device's own format (a session this engine saved): upload the bytes as they are
                     if let (Some((kb, ksc)), Some((vb, vsc))) = (
                         self.native_cells(&c.k, false, hp.head_dim),
@@ -1278,11 +1268,10 @@ impl<'a> VkBonsai<'a> {
     /// # Errors
     /// [`VkError`] when the copy fails.
     pub fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
-        let (base, saved) = self.snap_at.get();
-        if rows == 0 || rows > saved || self.mark_pos.get() != Some(base) || self.pos <= base + rows
-        {
+        let window = self.snap_at.get();
+        let Some(end) = plan::rewind_to(window, self.mark_pos.get(), self.pos, rows) else {
             return Ok(false);
-        }
+        };
         let hp = &self.model.hp;
         let hbytes = 4 * hp.linear.window_len() as u64;
         let sbytes = 4 * hp.linear.state_len() as u64;
@@ -1315,8 +1304,8 @@ impl<'a> VkBonsai<'a> {
         let done = self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec));
         self.vk.free_recorder(rec);
         done?;
-        self.pos = base + rows;
-        self.snap_at.set((base, 0));
+        self.pos = end;
+        self.snap_at.set((window.0, 0));
         Ok(true)
     }
 
@@ -1391,8 +1380,7 @@ impl<'a> VkBonsai<'a> {
         }
         self.vk.free_recorder(rec);
         done?;
-        self.snap_at
-            .set((pos0, if t <= SNAP_ROWS + 1 { t - 1 } else { 0 }));
+        self.snap_at.set((pos0, plan::snap_rows(t)));
         self.pos += t;
         if head_rows > 0 {
             let b = self.sc.hout.read(0, 4 * head_rows * hp.n_vocab)?;
@@ -1453,12 +1441,7 @@ impl<'a> VkBonsai<'a> {
     ) -> Result<(), VkError> {
         let total = pos0 + t;
         let base = nkv * (rpad / 128);
-        // about 384 workgroups, each range at least 512 cells
-        let ns = 384usize
-            .div_ceil(base)
-            .min(total / 512)
-            .clamp(1, COOP_SPLITS_MAX);
-        let split = total.div_ceil(ns).next_multiple_of(32);
+        let (ns, split) = plan::coop_splits(base, total, COOP_SPLITS_MAX);
         let words = |split: usize| {
             pc(&[
                 nh as u32,
@@ -1936,7 +1919,7 @@ impl<'a> VkBonsai<'a> {
                 } => {
                     let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
                     // a window (a few rows) saves a rewind point after each of its rows but the last
-                    let snap = if t <= SNAP_ROWS + 1 { t - 1 } else { 0 } as u32;
+                    let snap = plan::snap_rows(t) as u32;
                     first_norm(rec)?;
                     // the qkv and z projections read the same transformed activation (xh/xq) and the two gate matrices the normed one
                     // (cur); the four write distinct buffers, so one barrier serves them all
