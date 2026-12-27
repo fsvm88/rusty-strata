@@ -448,6 +448,7 @@ impl<'a> HipDeepseek2<'a> {
         let legacy_kv = !split_kv
             && set.tensor_info("blk.0.attn_kv_b.weight").is_some_and(|i| {
                 Hip::mmvq_ids_supported(i.ty)
+                    && Hip::grouped_supported(i.ty)
                     && kl.is_multiple_of(i.ty.block_elems().max(32))
                     && nope.is_multiple_of(32)
             });
@@ -463,7 +464,11 @@ impl<'a> HipDeepseek2<'a> {
         });
         let device_attn = hip.fast_matvec()
             && indexer_ok
-            && (legacy_kv || (split_kv && crate::mla::per_head_ok(set, 0, nope, kl)))
+            // a chunk of two or more tokens goes through the grouped launch, whatever the layer
+            && (legacy_kv
+                || (split_kv
+                    && (0..hp.n_layer)
+                        .all(|il| crate::mla::per_head_ok(set, il, (nope, kl), true))))
             && hip.kv_window().is_none()
             && Hip::mla_part_floats(context, CHUNK, nh, kl) * 4 <= 256 << 20
             && (nope + rp) <= 512

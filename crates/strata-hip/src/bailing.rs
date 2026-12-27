@@ -257,7 +257,7 @@ impl<'a> HipBailing<'a> {
                     s_state: f32_buffer(&hip, nh * hp.head_dim * hp.head_dim)?,
                 }
             } else {
-                if !per_head_ok(set, il, nope, kl) {
+                if !per_head_ok(set, il, (nope, kl), false) {
                     return Err(HipError::Unsupported(format!(
                         "layer {il}: the per-head MLA matrices have no native expert-indexed kernel"
                     )));

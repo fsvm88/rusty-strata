@@ -49,11 +49,19 @@ pub(crate) struct DMlaW {
     pub(crate) wv_b: Mat,
 }
 
-/// Whether layer `il`'s per-head tensors are of a kind and width the native expert-indexed launch runs.
-pub(crate) fn per_head_ok(set: &GgufSet, il: usize, nope: usize, kl: usize) -> bool {
+/// Whether layer `il`'s per-head tensors are of a kind and width the native expert-indexed launch runs; with `grouped` the
+/// grouped launch too, which [`mla_rows`] needs (it runs fewer kinds: not Q3_K).
+pub(crate) fn per_head_ok(
+    set: &GgufSet,
+    il: usize,
+    (nope, kl): (usize, usize),
+    grouped: bool,
+) -> bool {
     let ok = |name: String, cols: usize| {
         set.tensor_info(&name).is_some_and(|i| {
-            Hip::mmvq_ids_supported(i.ty) && cols.is_multiple_of(i.ty.block_elems().max(32))
+            Hip::mmvq_ids_supported(i.ty)
+                && (!grouped || Hip::grouped_supported(i.ty))
+                && cols.is_multiple_of(i.ty.block_elems().max(32))
         })
     };
     ok(format!("blk.{il}.attn_k_b.weight"), nope) && ok(format!("blk.{il}.attn_v_b.weight"), kl)
@@ -226,4 +234,54 @@ pub(crate) fn mla_rows(
     }
     hip.quantize_q8_1(&c.lat, &c.q81l, kl, np)?;
     w.wv_b.matvec_grouped(hip, &c.q81l, 1, att, tl, mt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_gguf::GgmlType;
+    use strata_gguf::writer::{TensorSpec, write_gguf};
+
+    // covers S24-R005
+    #[test]
+    fn the_chunked_attention_takes_only_kinds_the_grouped_launch_runs() {
+        if !Hip::is_built() {
+            eprintln!("SKIP: the real HIP backend is not built");
+            return;
+        }
+        let file = |ty: GgmlType| {
+            let tensor = |name: &str, cols: usize| TensorSpec {
+                name: format!("blk.0.{name}.weight"),
+                dims: vec![cols as u64, 2, 2],
+                ty,
+                data: vec![0; cols * 4 / ty.block_elems() * ty.block_bytes()],
+            };
+            let tensors = [tensor("attn_k_b", 256), tensor("attn_v_b", 512)];
+            GgufSet::from_bytes(write_gguf(&[], &tensors, 32)).unwrap()
+        };
+        for (ty, ids, grouped) in [
+            (GgmlType::Q8_0, true, true),
+            (GgmlType::Q4K, true, true),
+            (GgmlType::Q3K, true, false),
+            (GgmlType::F32, false, false),
+        ] {
+            let set = file(ty);
+            assert_eq!(
+                per_head_ok(&set, 0, (256, 512), false),
+                ids,
+                "{}",
+                ty.name()
+            );
+            assert_eq!(
+                per_head_ok(&set, 0, (256, 512), true),
+                grouped,
+                "{}",
+                ty.name()
+            );
+        }
+        // a width that is not whole blocks, and a layer without the tensors
+        let set = file(GgmlType::Q8_0);
+        assert!(!per_head_ok(&set, 0, (250, 512), false));
+        assert!(!per_head_ok(&set, 1, (256, 512), false));
+    }
 }

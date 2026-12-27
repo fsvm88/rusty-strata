@@ -428,3 +428,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | H25 | A CPU coordinator that got no thread runs its jobs on the caller; the caller waited for them forever |
 | H12 | `expert_range` and `missing` in the host cache: one of the two places that take an expert's bytes added its offset unchecked |
 | W11 | The choice of a rope table (`table_plan`) is a function with a table of cases, and a table counts as filled only after its upload |
+| W26 | `deepseek2` runs its attention on the card only when every layer's per-head matrices are of a kind the grouped launch takes too (not Q3_K), which a prompt chunk needs; only layer 0 was asked |
