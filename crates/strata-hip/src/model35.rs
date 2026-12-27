@@ -75,6 +75,16 @@ pub struct Hp35 {
 }
 
 impl Hp35 {
+    /// The shape of the delta-net layers.
+    fn linear(&self) -> strata_engine::deltanet::LinearShape {
+        strata_engine::deltanet::LinearShape {
+            conv_kernel: self.conv_kernel,
+            head_dim: self.ssm_head_dim,
+            n_k_heads: self.n_k_heads,
+            n_v_heads: self.n_v_heads,
+        }
+    }
+
     /// From the CPU engine's hyperparameters; a dense model is one expert of its dense width.
     fn of(hp: &strata_engine::model::Hparams) -> Self {
         Self {
@@ -110,12 +120,12 @@ impl Hp35 {
     /// `2 * key_dim + value_dim`.
     #[must_use]
     pub fn conv_dim(&self) -> usize {
-        2 * self.n_k_heads * self.ssm_head_dim + self.n_v_heads * self.ssm_head_dim
+        self.linear().conv_dim()
     }
     /// `n_v_heads * head_dim`.
     #[must_use]
     pub fn value_dim(&self) -> usize {
-        self.n_v_heads * self.ssm_head_dim
+        self.linear().value_dim()
     }
     /// Whether layer `il` is full attention (the CPU engine's `(il + 1) % interval != 0` rule is the inverse).
     #[must_use]
@@ -317,8 +327,7 @@ pub fn plan_split(
             let state = if h.is_attention(il) {
                 context as u64 * cell_bytes(kv, h.n_head_kv, h.head_dim)
             } else {
-                ((h.conv_kernel - 1) * h.conv_dim() * 4
-                    + h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim * 4) as u64
+                ((h.linear().window_len() + h.linear().state_len()) * 4) as u64
             };
             whole_model::layer_bytes(set, il) + state
         })
@@ -501,8 +510,8 @@ impl<'a> HipQwen35<'a> {
                     } else {
                         kv.push(None);
                         gdn.push(Some(Gdn35 {
-                            conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
-                            s: f32_buffer(&hip, h.n_v_heads * h.ssm_head_dim * h.ssm_head_dim)?,
+                            conv: f32_buffer(&hip, h.linear().window_len())?,
+                            s: f32_buffer(&hip, h.linear().state_len())?,
                         }));
                         Mixer35::Linear(Box::new(Linear35 {
                             qkv: Mat::load(&hip, set, &t("attn_qkv.weight"), e, shape.conv_dim, 1)?,
@@ -846,12 +855,8 @@ impl<'a> HipQwen35<'a> {
             self.cpu_state.pos = 0;
         }
         for s in self.gdn.iter().flatten() {
-            self.hip
-                .fill_zero(&s.conv, (self.hp.conv_kernel - 1) * self.shape.conv_dim)?;
-            self.hip.fill_zero(
-                &s.s,
-                self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim,
-            )?;
+            self.hip.fill_zero(&s.conv, self.hp.linear().window_len())?;
+            self.hip.fill_zero(&s.s, self.hp.linear().state_len())?;
         }
         Ok(())
     }
@@ -878,8 +883,8 @@ impl<'a> HipQwen35<'a> {
             return Ok(());
         }
         self.win = None;
-        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
+        let s_len = self.hp.linear().state_len();
+        let conv_len = self.hp.linear().window_len();
         let (mut s, mut cp, mut ch) = (Vec::new(), Vec::new(), Vec::new());
         for g in &self.gdn {
             if g.is_some() {
@@ -981,7 +986,7 @@ impl<'a> HipQwen35<'a> {
                 w.rows
             )));
         }
-        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
+        let s_len = self.hp.linear().state_len();
         let cd = self.shape.conv_dim;
         let ck = self.hp.conv_kernel - 1;
         for (il, g) in self.gdn.iter().enumerate() {
@@ -1634,8 +1639,8 @@ impl HipQwen35<'_> {
     /// state of every device delta-net layer, and the logits.
     #[must_use]
     pub fn slot_bytes_estimate(&self) -> usize {
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
-        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
+        let conv_len = self.hp.linear().window_len();
+        let s_len = self.hp.linear().state_len();
         let attn = (0..self.split.min(self.kv.len()))
             .filter(|&l| self.kv[l].is_some())
             .count();
@@ -1660,8 +1665,8 @@ impl HipQwen35<'_> {
         use strata_engine::deltanet::LinearState;
         use strata_engine::model::LayerState;
         let width = self.shape.kvdim;
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
-        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
+        let conv_len = self.hp.linear().window_len();
+        let s_len = self.hp.linear().state_len();
         let mut layers = Vec::with_capacity(self.cpu_state.layers.len());
         for (l, tail) in self.cpu_state.layers.iter().enumerate() {
             if l >= self.split {
@@ -1715,8 +1720,8 @@ impl HipQwen35<'_> {
             )));
         }
         let width = self.shape.kvdim;
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
-        let s_len = self.hp.n_v_heads * self.hp.ssm_head_dim * self.hp.ssm_head_dim;
+        let conv_len = self.hp.linear().window_len();
+        let s_len = self.hp.linear().state_len();
         let mut tail = self.cpu.new_state_with(self.hip.kv_format());
         // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
         // sequence and N.. with the old one (the position and the CPU tail are not touched either)
@@ -2208,7 +2213,7 @@ impl HipQwen35<'_> {
                             0,
                             wn.conv_pre[il].as_ref().expect("window conv"),
                             0,
-                            (hp.conv_kernel - 1) * s.conv_dim,
+                            hp.linear().window_len(),
                         )?;
                         hip.copy_span(
                             &c.qkv,

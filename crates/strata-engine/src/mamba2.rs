@@ -63,12 +63,24 @@ impl Mamba2Shape {
         2 * self.d_inner + 2 * self.n_group * self.d_state + self.n_head
     }
 
+    /// Values of the convolution window: the last `d_conv - 1` inputs of every channel.
+    #[must_use]
+    pub fn window_len(&self) -> usize {
+        (self.d_conv - 1) * self.conv_dim()
+    }
+
+    /// Values of the recurrent state: `d_state` per inner channel.
+    #[must_use]
+    pub fn state_len(&self) -> usize {
+        self.d_inner * self.d_state
+    }
+
     /// A zero state.
     #[must_use]
     pub fn new_state(&self) -> LinearState {
         LinearState {
-            conv: vec![0.0; (self.d_conv - 1) * self.conv_dim()],
-            s: vec![0.0; self.d_inner * self.d_state],
+            conv: vec![0.0; self.window_len()],
+            s: vec![0.0; self.state_len()],
         }
     }
 

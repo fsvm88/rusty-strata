@@ -196,10 +196,7 @@ pub fn plan_fit_bytes(set: &GgufSet, context: usize) -> Result<u64, HipError> {
     // every KDA layer's convolution window and [head][dk][dk] delta state
     let kda_layers = (0..hp.n_layer).filter(|&il| cpu.is_kda(il)).count() as u64;
     let shape = cpu.linear_shape();
-    total += kda_layers
-        * (((hp.d_conv - 1) as u64 * 3 * shape.value_dim() as u64
-            + hp.n_head as u64 * hp.head_dim as u64 * hp.head_dim as u64)
-            * 4);
+    total += kda_layers * ((shape.window_len() + shape.state_len()) as u64 * 4);
     Ok(total)
 }
 
@@ -253,8 +250,8 @@ impl<'a> HipBailing<'a> {
                         &f32_vec(set, &t("ssm_norm.weight"), hp.head_dim)?,
                     )?,
                     wo: mat("attn_output.weight", di, e)?,
-                    conv_state: f32_buffer(&hip, (hp.d_conv - 1) * cd)?,
-                    s_state: f32_buffer(&hip, nh * hp.head_dim * hp.head_dim)?,
+                    conv_state: f32_buffer(&hip, shape.window_len())?,
+                    s_state: f32_buffer(&hip, shape.state_len())?,
                 }
             } else {
                 if !per_head_ok(set, il, (nope, kl), false) {
@@ -495,8 +492,6 @@ impl<'a> HipBailing<'a> {
     }
 
     fn zero_state(&self) -> Result<(), HipError> {
-        let hp = &self.cpu.hp;
-        let cd = 3 * self.shape.value_dim();
         for layer in &self.layers {
             if let DMixer::Kda {
                 conv_state,
@@ -505,9 +500,9 @@ impl<'a> HipBailing<'a> {
             } = &layer.mixer
             {
                 self.hip
-                    .upload_f32(conv_state, &vec![0f32; (hp.d_conv - 1) * cd])?;
+                    .upload_f32(conv_state, &vec![0f32; self.shape.window_len()])?;
                 self.hip
-                    .upload_f32(s_state, &vec![0f32; hp.n_head * hp.head_dim * hp.head_dim])?;
+                    .upload_f32(s_state, &vec![0f32; self.shape.state_len()])?;
             }
         }
         Ok(())
@@ -866,9 +861,7 @@ impl<'a> HipBailing<'a> {
     /// # Errors
     /// A device readback error.
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
-        let hp = &self.cpu.hp;
         let width = self.cpu.cache_row_width();
-        let cd = 3 * self.shape.value_dim();
         let mut state = self.cpu.new_state_with(KvFormat::F32);
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &mut state.layers[il]) {
@@ -881,10 +874,8 @@ impl<'a> HipBailing<'a> {
                     LayerState::Linear(ls),
                 ) => {
                     *ls = LinearState {
-                        conv: self.hip.download_f32(conv_state, (hp.d_conv - 1) * cd)?,
-                        s: self
-                            .hip
-                            .download_f32(s_state, hp.n_head * hp.head_dim * hp.head_dim)?,
+                        conv: self.hip.download_f32(conv_state, self.shape.window_len())?,
+                        s: self.hip.download_f32(s_state, self.shape.state_len())?,
                     };
                 }
                 (DMixer::Mla { kc, .. }, LayerState::Attn(c)) => {
@@ -903,17 +894,15 @@ impl<'a> HipBailing<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-        let hp = &self.cpu.hp;
         let pos = whole_model::check_slot(&state, self.context, self.layers.len())?;
         let width = self.cpu.cache_row_width();
-        let cd = 3 * self.shape.value_dim();
         // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
         // sequence and N.. with the old one (the position is not advanced either)
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &state.layers[il]) {
                 (DMixer::Kda { .. }, LayerState::Linear(ls)) => {
-                    if ls.conv.len() != (hp.d_conv - 1) * cd
-                        || ls.s.len() != hp.n_head * hp.head_dim * hp.head_dim
+                    if ls.conv.len() != self.shape.window_len()
+                        || ls.s.len() != self.shape.state_len()
                     {
                         return Err(HipError::Invalid(format!(
                             "layer {il}: a recurrent state of {} and {} values does not fit",

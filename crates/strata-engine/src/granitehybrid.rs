@@ -16,7 +16,6 @@
 use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
-use crate::deltanet::LinearState;
 use crate::gqa::Projections;
 use crate::keys::Keys;
 use crate::linear::Matrix;
@@ -235,8 +234,7 @@ impl<'a> GraniteHybrid<'a> {
     /// The recurrent state size of a Mamba2 layer: `(conv, state)` lengths.
     #[must_use]
     pub fn mamba_state_lens(&self) -> (usize, usize) {
-        let s: LinearState = self.shape.new_state();
-        (s.conv.len(), s.s.len())
+        (self.shape.window_len(), self.shape.state_len())
     }
 
     /// The feed-forward of layer `il` for the `t` normed token rows of `xs`: softmax over the experts, the best `n_expert_used`, weights

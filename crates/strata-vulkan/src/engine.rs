@@ -771,14 +771,12 @@ impl<'a> VkBonsai<'a> {
                     dt_bias: f32b(&t("ssm_dt.bias"), nv)?,
                     a_gain: f32b(&t("ssm_a"), nv)?,
                     norm: f32b(&t("ssm_norm.weight"), hp.linear.head_dim)?,
-                    hist: zero(4 * ((hp.linear.conv_kernel - 1) * cd) as u64)?,
-                    state: zero(4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64)?,
-                    hist_mark: zero(4 * ((hp.linear.conv_kernel - 1) * cd) as u64)?,
-                    state_mark: zero(4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64)?,
-                    hist_snap: zero(4 * (SNAP_ROWS * (hp.linear.conv_kernel - 1) * cd) as u64)?,
-                    state_snap: zero(
-                        4 * (SNAP_ROWS * nv * hp.linear.head_dim * hp.linear.head_dim) as u64,
-                    )?,
+                    hist: zero(4 * hp.linear.window_len() as u64)?,
+                    state: zero(4 * hp.linear.state_len() as u64)?,
+                    hist_mark: zero(4 * hp.linear.window_len() as u64)?,
+                    state_mark: zero(4 * hp.linear.state_len() as u64)?,
+                    hist_snap: zero(4 * (SNAP_ROWS * hp.linear.window_len()) as u64)?,
+                    state_snap: zero(4 * (SNAP_ROWS * hp.linear.state_len()) as u64)?,
                 }
             };
             layers.push(Layer {
@@ -960,14 +958,8 @@ impl<'a> VkBonsai<'a> {
         for l in &self.layers {
             match &l.mixer {
                 Mixer::Delta { hist, state, .. } => {
-                    parts.push((
-                        hist,
-                        4 * ((hp.linear.conv_kernel - 1) * hp.linear.conv_dim()) as u64,
-                    ));
-                    parts.push((
-                        state,
-                        4 * (hp.linear.n_v_heads * hp.linear.head_dim * hp.linear.head_dim) as u64,
-                    ));
+                    parts.push((hist, 4 * hp.linear.window_len() as u64));
+                    parts.push((state, 4 * (hp.linear.state_len()) as u64));
                 }
                 Mixer::Attn { kc, vc, ks, vs, .. } => {
                     parts.push((kc, k_bytes));
@@ -1336,9 +1328,8 @@ impl<'a> VkBonsai<'a> {
             return Ok(false);
         }
         let hp = &self.model.hp;
-        let (cd, nv) = (hp.linear.conv_dim(), hp.linear.n_v_heads);
-        let hbytes = 4 * ((hp.linear.conv_kernel - 1) * cd) as u64;
-        let sbytes = 4 * (nv * hp.linear.head_dim * hp.linear.head_dim) as u64;
+        let hbytes = 4 * hp.linear.window_len() as u64;
+        let sbytes = 4 * hp.linear.state_len() as u64;
         let mut rec = self.vk.record()?;
         for l in &self.layers {
             if let Mixer::Delta {

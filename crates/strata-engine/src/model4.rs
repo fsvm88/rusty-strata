@@ -329,6 +329,12 @@ impl Hp4 {
 }
 
 impl PleHp {
+    /// Values of the convolution history: `conv_kernel - 1` n-gram columns of every channel of `hc` streams, `n_embd` wide.
+    #[must_use]
+    pub fn history_len(&self, hc: usize, n_embd: usize) -> usize {
+        (self.conv_kernel - 1) * self.ngram * hc * n_embd
+    }
+
     /// Hash heads: `(ngram - 1) * heads_per_ngram`.
     #[must_use]
     pub fn n_heads(&self) -> usize {
@@ -1027,9 +1033,11 @@ impl<'a> Qwen4Exp<'a> {
                 Mixer::Attn { .. } => LayerState::Attn(KvCache::new(kv)),
             })
             .collect();
-        let hist = self.hp.ple.as_ref().map_or(0, |p| {
-            (p.conv_kernel - 1) * p.ngram * self.hp.hc * self.hp.n_embd
-        });
+        let hist = self
+            .hp
+            .ple
+            .as_ref()
+            .map_or(0, |p| p.history_len(self.hp.hc, self.hp.n_embd));
         SeqState4 {
             pos: 0,
             layers,

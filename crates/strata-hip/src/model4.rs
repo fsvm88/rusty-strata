@@ -348,6 +348,16 @@ pub struct Hp4 {
 }
 
 impl Hp4 {
+    /// The shape of the delta-net layers.
+    fn linear(&self) -> strata_engine::deltanet::LinearShape {
+        strata_engine::deltanet::LinearShape {
+            conv_kernel: self.conv_kernel,
+            head_dim: self.ssm_head,
+            n_k_heads: self.n_k,
+            n_v_heads: self.n_v,
+        }
+    }
+
     /// From the CPU engine's hyperparameters.
     fn of(hp: &strata_engine::model4::Hp4) -> Self {
         Self {
@@ -375,10 +385,10 @@ impl Hp4 {
     }
 
     fn conv_dim(&self) -> usize {
-        2 * self.n_k * self.ssm_head + self.n_v * self.ssm_head
+        self.linear().conv_dim()
     }
     fn value_dim(&self) -> usize {
-        self.n_v * self.ssm_head
+        self.linear().value_dim()
     }
 }
 
@@ -403,8 +413,7 @@ pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<boo
     } else {
         (context * h.n_head_kv * h.head_dim * 4 * 2) as u64
     };
-    let linear_state =
-        ((h.conv_kernel - 1) * h.conv_dim() * 4 + h.n_v * h.ssm_head * h.ssm_head * 4) as u64;
+    let linear_state = ((h.linear().window_len() + h.linear().state_len()) * 4) as u64;
     let head = bytes("output_hc_norm.weight")
         + bytes("output_hc_down.weight")
         + bytes("output_hc_up.weight")
@@ -572,8 +581,8 @@ impl<'a> HipQwen4<'a> {
                     };
                     let mixer = if hp.recurrent[il] {
                         states[il] = Some(State4::Linear(crate::model35::Gdn35 {
-                            conv: f32_buffer(&hip, (h.conv_kernel - 1) * shape.conv_dim)?,
-                            s: f32_buffer(&hip, h.n_v * h.ssm_head * h.ssm_head)?,
+                            conv: f32_buffer(&hip, h.linear().window_len())?,
+                            s: f32_buffer(&hip, h.linear().state_len())?,
                         }));
                         // `attn_qkv_gate` and `ssm_beta_alpha` store two projections of the same input as one tensor (S04-R072)
                         let (qkv, gate) = Mat::load_pair(
@@ -815,10 +824,7 @@ impl<'a> HipQwen4<'a> {
         let ple_hist = match &ple {
             Some(_) => {
                 let p = hp.ple.as_ref().expect("PLE hp");
-                Some(f32_buffer(
-                    &hip,
-                    (p.conv_kernel - 1) * p.ngram * h.hc * h.n_embd,
-                )?)
+                Some(f32_buffer(&hip, p.history_len(h.hc, h.n_embd))?)
             }
             None => None,
         };
@@ -1292,18 +1298,14 @@ impl<'a> HipQwen4<'a> {
         self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
         if let Some(hist) = &self.ple_hist {
             let p = self.ple_hp.as_ref().expect("PLE hp");
-            self.hip.fill_zero(
-                hist,
-                (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e,
-            )?;
+            self.hip
+                .fill_zero(hist, p.history_len(self.shape.hc, self.shape.e))?;
         }
         for s in self.states.iter().flatten() {
             match s {
                 State4::Linear(g) => {
-                    self.hip
-                        .fill_zero(&g.conv, (self.hp.conv_kernel - 1) * self.shape.conv_dim)?;
-                    self.hip
-                        .fill_zero(&g.s, self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head)?;
+                    self.hip.fill_zero(&g.conv, self.hp.linear().window_len())?;
+                    self.hip.fill_zero(&g.s, self.hp.linear().state_len())?;
                 }
                 State4::Attn(_) => {}
             }
@@ -2280,8 +2282,8 @@ impl HipQwen4<'_> {
         use strata_engine::attention::{KvCache, KvFormat, KvStore};
         use strata_engine::deltanet::LinearState;
         use strata_engine::model::LayerState;
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
-        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let conv_len = self.hp.linear().window_len();
+        let s_len = self.hp.linear().state_len();
         let mut layers = Vec::with_capacity(self.cpu_state.layers.len());
         for (l, tail) in self.cpu_state.layers.iter().enumerate() {
             if !self.mask[l] {
@@ -2333,10 +2335,9 @@ impl HipQwen4<'_> {
             }
         }
         let ple_hist = match (&self.ple_hist, &self.ple_hp) {
-            (Some(h), Some(p)) => self.hip.download_f32(
-                h,
-                (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e,
-            )?,
+            (Some(h), Some(p)) => self
+                .hip
+                .download_f32(h, p.history_len(self.shape.hc, self.shape.e))?,
             _ => self.cpu_state.ple_hist.clone(),
         };
         Ok(strata_engine::model4::SeqState4 {
@@ -2438,12 +2439,12 @@ impl HipQwen4<'_> {
                 "a device rollback point needs every layer on the device".into(),
             ));
         }
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
-        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let conv_len = self.hp.linear().window_len();
+        let s_len = self.hp.linear().state_len();
         let ple_len = self
             .ple_hp
             .as_ref()
-            .map(|p| (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e);
+            .map(|p| p.history_len(self.shape.hc, self.shape.e));
         let mut guard = self
             .mark
             .lock()
@@ -2495,12 +2496,12 @@ impl HipQwen4<'_> {
     /// # Errors
     /// [`HipError::Invalid`] when no rollback point was taken; a device error.
     pub fn rollback(&mut self) -> Result<(), HipError> {
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
-        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let conv_len = self.hp.linear().window_len();
+        let s_len = self.hp.linear().state_len();
         let ple_len = self
             .ple_hp
             .as_ref()
-            .map(|p| (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e);
+            .map(|p| p.history_len(self.shape.hc, self.shape.e));
         let guard = self
             .mark
             .lock()
@@ -2549,8 +2550,8 @@ impl HipQwen4<'_> {
             )));
         }
         let width = self.shape.kvdim;
-        let conv_len = (self.hp.conv_kernel - 1) * self.shape.conv_dim;
-        let s_len = self.hp.n_v * self.hp.ssm_head * self.hp.ssm_head;
+        let conv_len = self.hp.linear().window_len();
+        let s_len = self.hp.linear().state_len();
         let f32_bytes = |d: &[f32]| -> Vec<u8> { d.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let mut tail = self.cpu.new_state_with(self.hip.kv_format());
         // validate every layer and the PLE history before writing anything: a refusal on layer N (or on the history,
@@ -2614,7 +2615,7 @@ impl HipQwen4<'_> {
             }
         }
         if let (Some(_), Some(p)) = (&self.ple_hist, &self.ple_hp) {
-            let want = (p.conv_kernel - 1) * p.ngram * self.shape.hc * self.shape.e;
+            let want = p.history_len(self.shape.hc, self.shape.e);
             if state.ple_hist.len() != want {
                 return Err(HipError::Invalid(
                     "the slot's PLE history is of another shape".into(),

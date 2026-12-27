@@ -145,8 +145,8 @@ impl DMamba2 {
             d: f32_buffer_of(hip, &f32_vec(set, &t("ssm_d"), sh.n_head)?)?,
             norm: opt(&t("ssm_norm.weight"), sh.d_inner)?,
             out: Mat::load(hip, set, &t("ssm_out.weight"), sh.d_inner, e, 1)?,
-            conv_state: f32_buffer(hip, (sh.d_conv - 1) * cd)?,
-            s_state: f32_buffer(hip, sh.d_inner * sh.d_state)?,
+            conv_state: f32_buffer(hip, sh.window_len())?,
+            s_state: f32_buffer(hip, sh.state_len())?,
         })
     }
 
@@ -209,15 +209,14 @@ impl DMamba2 {
     /// The state read back.
     pub(crate) fn read_state(&self, hip: &Hip, sh: &Mamba2Shape) -> Result<LinearState, HipError> {
         Ok(LinearState {
-            conv: hip.download_f32(&self.conv_state, (sh.d_conv - 1) * sh.conv_dim())?,
-            s: hip.download_f32(&self.s_state, sh.d_inner * sh.d_state)?,
+            conv: hip.download_f32(&self.conv_state, sh.window_len())?,
+            s: hip.download_f32(&self.s_state, sh.state_len())?,
         })
     }
 
     /// Checks a state's widths without writing anything (the validate pass of a slot install).
     pub(crate) fn check_state(&self, sh: &Mamba2Shape, st: &LinearState) -> Result<(), HipError> {
-        if st.conv.len() != (sh.d_conv - 1) * sh.conv_dim() || st.s.len() != sh.d_inner * sh.d_state
-        {
+        if st.conv.len() != sh.window_len() || st.s.len() != sh.state_len() {
             return Err(HipError::Invalid(format!(
                 "a Mamba2 state of {} and {} values does not fit the layer",
                 st.conv.len(),
@@ -241,10 +240,7 @@ impl DMamba2 {
 
     /// Zeroes the state (a fresh sequence).
     pub(crate) fn zero_state(&self, hip: &Hip, sh: &Mamba2Shape) -> Result<(), HipError> {
-        hip.upload_f32(
-            &self.conv_state,
-            &vec![0f32; (sh.d_conv - 1) * sh.conv_dim()],
-        )?;
-        hip.upload_f32(&self.s_state, &vec![0f32; sh.d_inner * sh.d_state])
+        hip.upload_f32(&self.conv_state, &vec![0f32; sh.window_len()])?;
+        hip.upload_f32(&self.s_state, &vec![0f32; sh.state_len()])
     }
 }

@@ -41,6 +41,16 @@ impl LinearShape {
     pub fn conv_dim(&self) -> usize {
         2 * self.key_dim() + self.value_dim()
     }
+    /// Values of the convolution window: the last `conv_kernel - 1` inputs of every channel.
+    #[must_use]
+    pub fn window_len(&self) -> usize {
+        (self.conv_kernel - 1) * self.conv_dim()
+    }
+    /// Values of the recurrent state: a `head_dim` square per value head.
+    #[must_use]
+    pub fn state_len(&self) -> usize {
+        self.value_dim() * self.head_dim
+    }
     /// Refuses a shape the layer cannot run, and one whose widths overflow where a load or a state multiplies them (S17-R003,
     /// ADR 0040). The sizes themselves are checked to be positive by the caller.
     ///
@@ -83,8 +93,8 @@ impl LinearShape {
     #[must_use]
     pub fn new_state(&self) -> LinearState {
         LinearState {
-            conv: vec![0.0; (self.conv_kernel - 1) * self.conv_dim()],
-            s: vec![0.0; self.n_v_heads * self.head_dim * self.head_dim],
+            conv: vec![0.0; self.window_len()],
+            s: vec![0.0; self.state_len()],
         }
     }
 }
@@ -210,6 +220,19 @@ pub fn kda_step(
 #[cfg(test)]
 mod shape_tests {
     use super::LinearShape;
+
+    #[test]
+    fn the_state_holds_a_window_and_a_square_per_head() {
+        let s = LinearShape {
+            conv_kernel: 4,
+            head_dim: 8,
+            n_k_heads: 2,
+            n_v_heads: 6,
+        };
+        assert_eq!((s.window_len(), s.state_len()), (3 * (2 * 16 + 48), 6 * 64));
+        let st = s.new_state();
+        assert_eq!((st.conv.len(), st.s.len()), (s.window_len(), s.state_len()));
+    }
 
     // covers S17-R003
     #[test]
