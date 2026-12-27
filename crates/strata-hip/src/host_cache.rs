@@ -538,17 +538,18 @@ impl HostExpertCache {
         } else {
             hip.host_expert_cache_grant(want)
         };
-        if granted < self.stride as u64 {
+        // What makes no whole slot goes straight back, all of it when that is no slot at all: the chunk below is exactly
+        // `slots * stride` bytes, and `shrink` releases that same figure, so the policy's `granted` stays exact.
+        let (slots, rest) = whole_slots(granted, self.stride, max_slots.max(1));
+        hip.host_expert_cache_release(rest);
+        if slots == 0 {
             return Ok(false);
         }
-        let slots = ((granted as usize) / self.stride).clamp(1, max_slots.max(1));
-        // Give the sub-stride remainder straight back: the chunk below is exactly `slots * stride` bytes, and `shrink`
-        // releases that same figure, so the policy's `granted` stays exact.
-        let used = (slots * self.stride) as u64;
-        hip.host_expert_cache_release(granted.saturating_sub(used));
         // The slots are written by `copy` before the table publishes them, so the chunk needs no zero fill.
         let t0 = std::time::Instant::now();
-        let buf = hip.buffer_host_uninit(slots * self.stride)?;
+        let buf = hip
+            .buffer_host_uninit(slots * self.stride)
+            .inspect_err(|_| hip.host_expert_cache_release((slots * self.stride) as u64))?;
         hip.note_host_grow(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let base = buf.address();
         let first = self.slot_addr.len();
@@ -849,9 +850,39 @@ impl HostExpertPolicy {
     }
 }
 
+/// The whole slots of `stride` bytes in a grant, at most `max`, and the bytes of the grant they do not use.
+fn whole_slots(granted: u64, stride: usize, max: usize) -> (usize, u64) {
+    let slots = usize::try_from(granted / stride.max(1) as u64)
+        .unwrap_or(usize::MAX)
+        .min(max);
+    (slots, granted - (slots * stride) as u64)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HostExpertPolicy, drop_plan};
+    use super::{HostExpertPolicy, drop_plan, whole_slots};
+
+    #[test]
+    fn a_grant_is_cut_to_whole_slots_and_the_rest_goes_back() {
+        for (granted, max, slots, rest) in [
+            (0, 4, 0, 0),
+            (99, 4, 0, 99),
+            (100, 4, 1, 0),
+            (307, 4, 3, 7),
+            (900, 4, 4, 500),
+        ] {
+            assert_eq!(whole_slots(granted, 100, max), (slots, rest), "{granted}");
+        }
+        // misses that find less than a slot of free memory must not use up the budget
+        let mut p = HostExpertPolicy::test(400, 750, 0, 80);
+        for _ in 0..50 {
+            let granted = p.grant(400, 60);
+            let (slots, rest) = whole_slots(granted, 100, 4);
+            assert_eq!(slots, 0);
+            p.release(rest);
+        }
+        assert_eq!(p.grant(400, 10_000), 400, "memory is free again");
+    }
 
     #[test]
     fn the_soft_ceiling_is_the_default_and_the_hard_one_needs_a_low_hit_rate() {
