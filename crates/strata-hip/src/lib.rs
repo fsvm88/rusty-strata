@@ -102,6 +102,41 @@ where
 }
 
 #[cfg(test)]
+mod rope_table_tests {
+    use super::{TableKey, TablePlan, table_plan};
+
+    // covers S19-R154
+    #[test]
+    fn a_rope_table_serves_shorter_calls_from_its_own_position() {
+        let key = |n_rot, step, multi| TableKey { n_rot, step, multi };
+        let many = key(64, 1, true);
+        let one = key(64, 1, false);
+        let held = [(one, Some((7, 1)), 256), (many, Some((100, 16)), 4096)];
+        for (k, pos0, rows, need, plan) in [
+            (many, 100, 16, 4096, TablePlan::Hit(1)),
+            (many, 100, 2, 512, TablePlan::Hit(1)),
+            (many, 100, 17, 4352, TablePlan::Grow(1)),
+            (many, 101, 16, 4096, TablePlan::Rewrite(1)),
+            (many, 0, 32, 8192, TablePlan::Grow(1)),
+            // a one-row call neither uses nor replaces the table of several rows
+            (one, 100, 1, 256, TablePlan::Rewrite(0)),
+            (one, 7, 1, 256, TablePlan::Hit(0)),
+            (key(64, 2, true), 100, 16, 4096, TablePlan::New),
+            (key(32, 1, true), 100, 16, 4096, TablePlan::New),
+        ] {
+            assert_eq!(
+                table_plan(held, k, pos0, rows, need),
+                plan,
+                "{k:?} {pos0} {rows}"
+            );
+        }
+        // a table whose upload failed holds nothing
+        let empty = [(many, None, 4096)];
+        assert_eq!(table_plan(empty, many, 0, 16, 4096), TablePlan::Rewrite(0));
+    }
+}
+
+#[cfg(test)]
 mod int_test {
     // covers S11-R011: the last value the C `int` takes, and the first it does not
     #[test]
@@ -362,11 +397,49 @@ const _: () = assert!(std::mem::size_of::<RopeCfg>() == 32);
 /// A device table of the (cos, sin) pairs of `rows` positions `pos0 + r * step`, for `n_rot` rotated dimensions (`step` 1:
 /// consecutive tokens; a QSA ratio: the first cells of a chunk's pooled indexer blocks, S19-R122).
 struct RopeTable {
-    n_rot: usize,
-    rows: usize,
-    step: usize,
-    pos0: usize,
+    key: TableKey,
+    /// The positions its buffer holds: the first one and how many; none until an upload has gone through.
+    filled: Option<(usize, usize)>,
     buf: Buffer,
+}
+
+/// What tells the rope tables apart (S19-R154): rotated dims, position step, and one row or several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableKey {
+    n_rot: usize,
+    step: usize,
+    multi: bool,
+}
+
+/// How a call for some rows gets its rope table ([`table_plan`]).
+#[derive(Debug, PartialEq, Eq)]
+enum TablePlan {
+    /// Table `.0` holds the rows.
+    Hit(usize),
+    /// Table `.0` is rewritten in place.
+    Rewrite(usize),
+    /// Table `.0` is replaced by a larger one.
+    Grow(usize),
+    /// There is no table of this kind yet.
+    New,
+}
+
+/// The table for `rows` positions from `pos0`, `need` bytes, among `tables` (their key, filled positions and buffer bytes): one
+/// of the same key and first position serves any call with at most its rows, another one is rewritten.
+fn table_plan(
+    tables: impl IntoIterator<Item = (TableKey, Option<(usize, usize)>, usize)>,
+    key: TableKey,
+    pos0: usize,
+    rows: usize,
+    need: usize,
+) -> TablePlan {
+    let of_key = tables.into_iter().enumerate().find(|(_, t)| t.0 == key);
+    match of_key {
+        None => TablePlan::New,
+        Some((i, (_, Some((p, n)), _))) if p == pos0 && rows <= n => TablePlan::Hit(i),
+        Some((i, (_, _, bytes))) if bytes >= need => TablePlan::Rewrite(i),
+        Some((i, _)) => TablePlan::Grow(i),
+    }
 }
 
 impl RopeCfg {
@@ -1142,14 +1215,15 @@ impl Hip {
         // any call from the same position with at most as many rows, and a miss rewrites it in place (the upload is
         // ordered on the stream after the launches that read the old angles), growing its buffer only when too small:
         // a prompt's tail chunk of a new size no longer allocates device memory inside a request
-        let multi = rows > 1;
-        let at = tables
-            .iter()
-            .position(|t| t.n_rot == n_rot && t.step == step && (t.rows > 1) == multi);
-        if let Some(i) = at
-            && tables[i].pos0 == pos0
-            && rows <= tables[i].rows
-        {
+        let key = TableKey {
+            n_rot,
+            step,
+            multi: rows > 1,
+        };
+        let need = product(&[rows, half, 8]).max(8);
+        let held = tables.iter().map(|t| (t.key, t.filled, t.buf.bytes));
+        let plan = table_plan(held, key, pos0, rows, need);
+        if let TablePlan::Hit(i) = plan {
             cfg.tab = tables[i].buf.ptr as u64;
             return Ok(cfg);
         }
@@ -1165,35 +1239,25 @@ impl Hip {
                 bytes.extend_from_slice(&s.to_le_bytes());
             }
         }
-        let need = bytes.len().max(8);
-        let i = match at {
-            Some(i) if tables[i].buf.bytes >= need => i,
-            Some(i) => {
-                // free the small buffer before the larger one is made
-                tables.swap_remove(i);
+        let i = match plan {
+            TablePlan::Hit(i) | TablePlan::Rewrite(i) => i,
+            TablePlan::Grow(_) | TablePlan::New => {
+                if let TablePlan::Grow(i) = plan {
+                    // free the small buffer before the larger one is made
+                    tables.swap_remove(i);
+                }
                 tables.push(RopeTable {
-                    n_rot,
-                    rows,
-                    step,
-                    pos0,
-                    buf: self.alloc(need)?,
-                });
-                tables.len() - 1
-            }
-            None => {
-                tables.push(RopeTable {
-                    n_rot,
-                    rows,
-                    step,
-                    pos0,
+                    key,
+                    filled: None,
                     buf: self.alloc(need)?,
                 });
                 tables.len() - 1
             }
         };
+        // nothing counts as filled while the upload can fail: the next call would read angles nobody wrote
+        tables[i].filled = None;
         self.upload(&tables[i].buf, &bytes)?;
-        tables[i].pos0 = pos0;
-        tables[i].rows = rows;
+        tables[i].filled = Some((pos0, rows));
         cfg.tab = tables[i].buf.ptr as u64;
         Ok(cfg)
     }

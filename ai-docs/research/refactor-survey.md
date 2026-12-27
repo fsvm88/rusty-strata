@@ -427,3 +427,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | W19, W24 | A failed GEMM is a device error (it was reported as a bad argument), and `hc_sum_inject` refuses a width whose double does not fit instead of overflowing |
 | H25 | A CPU coordinator that got no thread runs its jobs on the caller; the caller waited for them forever |
 | H12 | `expert_range` and `missing` in the host cache: one of the two places that take an expert's bytes added its offset unchecked |
+| W11 | The choice of a rope table (`table_plan`) is a function with a table of cases, and a table counts as filled only after its upload |
