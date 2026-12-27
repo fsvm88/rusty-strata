@@ -61,7 +61,7 @@ restore go through `kv_read` / `kv_write`, `kv_usage` counts the packed cell byt
 `the_device_mla_attention_runs_packed_latent_caches_like_the_cpu_engine` (S24-R025): prefill, slot round trip and rollback against the CPU engine with
 the same format on the wide synthetic fixture at two splits: 1e-7 of scale for int8/q4/k8v4, up to 2.8e-3 for f16 (threshold 5e-2). **Evidence
 (GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap, 512-token prompt, 1 rep):** decode f16 41.1, int8 42.4, q4_0 44.4 tok/s (f32: 55.8; the layers ran on the host
-core, about 15 tok/s, before), prefill 317 to 369 (f32 362). The legacy `attn_kv_b` layout and the old non-split `k_mla_attention` kernel (bailing) are unchanged.
+core, about 15 tok/s, before), prefill 317 to 369 (f32 362). The legacy `attn_kv_b` layout and the old non-split `k_mla_attention` kernel (bailing) are unchanged. (That kernel had lost its last caller by 2026-12-27 and was removed.)
 
 ## Addendum: packed KV in the split decode attention
 The split decode kernel (`k_attn_split_part`) now reads packed caches too: `kv_load4` returns a f32 `float4` for an f32 cache and four

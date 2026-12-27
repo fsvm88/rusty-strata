@@ -2583,93 +2583,6 @@ __global__ void k_mla_cache_rows(const float* kv, const float* norm_w, float* kc
     }
 }
 
-// MLA attention over the latent cache `kc` (`[cell][kl + rp]`: the normed latent then the rotated rope key; the values are the latent
-// half): block (head, token row); row r attends to `n_pos0 + r` cells. The query of head h is `qa[h]` (kl, the absorbed nope part) and
-// `qpe[h]` (rp). Output `lat[h]` (kl): the probability-weighted latent. One kv head, so every query head reads the same cells.
-__global__ void k_mla_attention(const float* qa_all, const float* qpe_all, const float* kc, int n_pos0, int n_head, int kl, int rp,
-                                float* scores, int score_stride, float* lat_all, float scale) {
-    const int h = blockIdx.x;
-    const int row = blockIdx.y;
-    const int t = threadIdx.x;
-    const int nt = blockDim.x;
-    const int n = n_pos0 + row;
-    const int w = kl + rp;
-    const float* qa = qa_all + (size_t(row) * n_head + h) * size_t(kl);
-    const float* qpe = qpe_all + (size_t(row) * n_head + h) * size_t(rp);
-    float* sc = scores + (size_t(row) * n_head + h) * size_t(score_stride);
-    float* lat = lat_all + (size_t(row) * n_head + h) * size_t(kl);
-    __shared__ float red[256];
-    __shared__ float qs[1088];  // the query [qa | qpe] of the head (kl + rp <= 1088)
-    for (int i = t; i < kl; i += nt) {
-        qs[i] = qa[i];
-    }
-    for (int i = t; i < rp; i += nt) {
-        qs[kl + i] = qpe[i];
-    }
-    __syncthreads();
-    // one warp per cell: coalesced reads of the cell's row, a shuffle reduction
-    const int lane = t & 31;
-    const int warp = t >> 5;
-    const int nwarp = nt >> 5;
-    for (int p = warp; p < n; p += nwarp) {
-        const float* krow = kc + size_t(p) * w;
-        float s = 0.0f;
-        for (int i = lane; i < w; i += 32) {
-            s += qs[i] * krow[i];
-        }
-        for (int o = 16; o > 0; o >>= 1) {
-            s += __shfl_xor(s, o, 32);
-        }
-        if (lane == 0) {
-            sc[p] = s * scale;
-        }
-    }
-    __syncthreads();
-    float m = -INFINITY;
-    for (int p = t; p < n; p += nt) {
-        m = fmaxf(m, sc[p]);
-    }
-    red[t] = m;
-    __syncthreads();
-    for (int s = nt / 2; s > 0; s >>= 1) {
-        if (t < s) {
-            red[t] = fmaxf(red[t], red[t + s]);
-        }
-        __syncthreads();
-    }
-    const float mx = red[0];
-    __syncthreads();
-    float sum = 0.0f;
-    for (int p = t; p < n; p += nt) {
-        const float e = expf(sc[p] - mx);
-        sc[p] = e;
-        sum += e;
-    }
-    red[t] = sum;
-    __syncthreads();
-    for (int s = nt / 2; s > 0; s >>= 1) {
-        if (t < s) {
-            red[t] += red[t + s];
-        }
-        __syncthreads();
-    }
-    const float inv = 1.0f / red[0];
-    for (int d = t; d < kl; d += nt) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        int p = 0;
-        for (; p + 4 <= n; p += 4) {
-            a0 += sc[p] * kc[size_t(p) * w + d];
-            a1 += sc[p + 1] * kc[size_t(p + 1) * w + d];
-            a2 += sc[p + 2] * kc[size_t(p + 2) * w + d];
-            a3 += sc[p + 3] * kc[size_t(p + 3) * w + d];
-        }
-        for (; p < n; ++p) {
-            a0 += sc[p] * kc[size_t(p) * w + d];
-        }
-        lat[d] = ((a0 + a1) + (a2 + a3)) * inv;
-    }
-}
-
 // Split-cells MLA decode attention (one token row): block (head, chunk) handles up to `MLA_CHUNK` cells with a local softmax and the
 // unnormalised weighted latent, and `k_mla_merge` combines the chunks of a head with the usual rescaling by the running maximum.
 #define MLA_CHUNK 128
@@ -9039,21 +8952,6 @@ int strata_hip_mla_attention_split(const float* qa, const float* qpe, const floa
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     k_mla_attn_part<<<dim3(n_head, n_chunk, rows), 256, 0, s>>>(qa, qpe, kc, n0, n_head, kl, rp, part, n_chunk, scale, kmode, kscale, cells);
     k_mla_merge<<<dim3(n_head, rows), 256, 0, s>>>(part, n0, n_chunk, kl, n_head, lat);
-    return int(hipGetLastError());
-}
-
-int strata_hip_mla_attention(const float* qa, const float* qpe, const float* kc, int n_pos0, int n_head, int kl, int rp,
-                             float* scores, int score_stride, float* lat, float scale, int rows, void* stream) {
-    STRATA_REQUIRE(qa != nullptr && qpe != nullptr && kc != nullptr && scores != nullptr && lat != nullptr, val::kNull);
-    STRATA_REQUIRE(n_pos0 >= 0 && val::positive(n_head) && val::positive(kl) && val::positive(rp), val::kPositive);
-    if (rows < 1) {
-        return val::kPositive;
-    }
-    if (score_stride < n_pos0 + rows - 1) {
-        return val::kStride;
-    }
-    k_mla_attention<<<dim3(n_head, rows), 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(qa, qpe, kc, n_pos0, n_head, kl, rp, scores,
-                                                                                         score_stride, lat, scale);
     return int(hipGetLastError());
 }
 

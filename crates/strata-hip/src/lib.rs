@@ -4866,57 +4866,6 @@ impl Hip {
         product(&[rows, n_head, n_max.div_ceil(128), kl.saturating_add(2)])
     }
 
-    /// The MLA attention of `rows` token rows over the latent cache `kc` (`[cell][kl + rp]`, f32), fast mode only: row `r` attends to the
-    /// first `n_pos0 + r` cells. `qa` is `[row][head][kl]`, `qpe` `[row][head][rp]`; `lat` gets `[row][head][kl]`.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for scratch that is too small.
-    #[allow(clippy::too_many_arguments)]
-    pub fn mla_attention(
-        &self,
-        qa: &Buffer,
-        qpe: &Buffer,
-        kc: &Buffer,
-        n_pos0: usize,
-        n_head: usize,
-        (kl, rp): (usize, usize),
-        scores: &Buffer,
-        score_stride: usize,
-        lat: &Buffer,
-        scale: f32,
-        rows: usize,
-    ) -> Result<(), HipError> {
-        if kc.packed
-            || kl.saturating_add(rp) > 1088
-            || !cells_fit(n_pos0, rows.saturating_sub(1), (kl + rp) * 4, kc.bytes)
-            || score_stride < n_pos0 + rows.saturating_sub(1)
-            || scores.bytes < product(&[rows, n_head, score_stride, 4])
-            || lat.bytes < product(&[rows, n_head, kl, 4])
-        {
-            return Err(HipError::Invalid(
-                "the MLA attention needs an f32 cache and big enough scratch".into(),
-            ));
-        }
-        // SAFETY: the sizes are checked above.
-        check("mla_attention", unsafe {
-            ffi::strata_hip_mla_attention(
-                qa.ptr.cast(),
-                qpe.ptr.cast(),
-                kc.ptr.cast(),
-                n_pos0 as i32,
-                n_head as i32,
-                kl as i32,
-                rp as i32,
-                scores.ptr.cast(),
-                score_stride as i32,
-                lat.ptr.cast(),
-                scale,
-                rows as i32,
-                self.stream,
-            )
-        })
-    }
-
     /// Whether the grouped expert launch ([`Self::mmvq_grouped`]) has a kernel for `kind`.
     #[must_use]
     pub fn grouped_supported(kind: GgmlType) -> bool {

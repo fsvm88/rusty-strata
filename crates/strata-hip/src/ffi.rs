@@ -1466,21 +1466,6 @@ unsafe extern "C" {
         cells: *const i32,
         stream: HipStream,
     ) -> c_int;
-    pub(crate) fn strata_hip_mla_attention(
-        qa: *const f32,
-        qpe: *const f32,
-        kc: *const f32,
-        n_pos0: c_int,
-        n_head: c_int,
-        kl: c_int,
-        rp: c_int,
-        scores: *mut f32,
-        score_stride: c_int,
-        lat: *mut f32,
-        scale: f32,
-        rows: c_int,
-        stream: HipStream,
-    ) -> c_int;
     pub(crate) fn strata_hip_grouped_supported(ty: c_int) -> c_int;
     pub(crate) fn strata_hip_group_max_tiles(n_pairs: c_int, experts: c_int) -> c_int;
     pub(crate) fn strata_hip_group_build(
