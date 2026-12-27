@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use strata_gguf::GgmlType;
 
+use crate::shapes::{check_activation, matvec_need};
 use crate::{Buffer, Hip, HipError, check, ffi};
 
 /// The largest matrix (in values) the GEMM path dequantises into its scratch: 96 Mi values, 192 MiB of fp16 (a 27B dense
@@ -176,15 +177,8 @@ impl Hip {
                 "the int8 matrix-core path takes Q2_0 or PQ2_0 with n_in % 128 == 0 and n_out % 64 == 0".into(),
             ));
         }
-        let w_need = crate::mat::Mat::row_bytes_checked(kind, n_in)?
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmq weight size overflows".into()))?;
-        if weights.bytes < w_need
-            || xq.bytes < crate::product(&[ntok, n_in / 128, 144])
-            || !crate::f32_fits(0, crate::product(&[n_out, ntok]), y.bytes)
-        {
-            return Err(HipError::Invalid("mmq128: a buffer is too small".into()));
-        }
+        matvec_need(kind, n_in, n_out, ntok)?.check("mmq128", &[(weights, 0)], &[], &[(y, 0)])?;
+        check_activation("mmq128", xq, mmq128_bytes(n_in, ntok))?;
         // SAFETY: the buffers hold the shapes checked above.
         check("mmq128 pre", unsafe {
             ffi::strata_hip_mmq128_pre(
@@ -282,15 +276,14 @@ impl Hip {
             && Self::mmq128_enabled()
         {
             // a prompt chunk: one activation scale per 128 values, one scaling per accumulator per step
-            let need = crate::product(&[ntok, n_in / 128, 144]);
-            Inner::ensure(&mut g.q, self, need)?;
+            Inner::ensure(&mut g.q, self, mmq128_bytes(n_in, ntok))?;
             let q = g.q.as_ref().expect("scratch just ensured");
-            let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
-            if y.bytes < crate::product(&[n_out, ntok, 4])
-                || weights.bytes < crate::product(&[row, n_out])
-            {
-                return Err(HipError::Invalid("mmq128: a buffer is too small".into()));
-            }
+            matvec_need(kind, n_in, n_out, ntok)?.check(
+                "mmq128",
+                &[(weights, 0)],
+                &[],
+                &[(y, 0)],
+            )?;
             // SAFETY: the activation, scratch, weight and output buffers hold the shapes checked above.
             return check("mmq128", unsafe {
                 ffi::strata_hip_mmq128(
@@ -397,29 +390,14 @@ impl Hip {
             }
             // A safe API must not hand rocBLAS/hipBLASLt a short buffer: check the weight rows and both activation
             // matrices before any launch (the sibling `matvec_rows` does the same).
-            let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
-            let w_need = row
-                .checked_mul(n_out)
-                .ok_or_else(|| HipError::Invalid("the GEMM weight size overflows".into()))?;
-            let x_vals = ntok
-                .checked_mul(n_in)
-                .ok_or_else(|| HipError::Invalid("the GEMM input size overflows".into()))?;
-            let y_vals = ntok
-                .checked_mul(n_out)
-                .ok_or_else(|| HipError::Invalid("the GEMM output size overflows".into()))?;
-            if !crate::fits(w_off, w_need, weights.bytes)
-                || !crate::f32_fits(0, x_vals, x.bytes)
-                || !crate::f32_fits(0, y_vals, y.bytes)
-            {
-                return Err(HipError::Invalid(format!(
-                    "gemm_f16 buffers: weights {} of {w_need}, input {} of {}, output {} of {} bytes",
-                    weights.bytes,
-                    x.bytes,
-                    x_vals * 4,
-                    y.bytes,
-                    y_vals * 4
-                )));
-            }
+            matvec_need(kind, n_in, n_out, ntok)?.check(
+                "gemm_f16",
+                &[(weights, w_off)],
+                &[(x, 0)],
+                &[(y, 0)],
+            )?;
+            // the check above has shown that the product fits
+            let x_vals = ntok * n_in;
             let mut g = self
                 .gemm
                 .inner
@@ -479,6 +457,11 @@ impl Hip {
             Ok(())
         }
     }
+}
+
+/// Bytes of `rows` activation rows with one scale per 128 values: 128 codes, a scale and their sums.
+fn mmq128_bytes(n_in: usize, rows: usize) -> usize {
+    crate::product(&[rows, n_in / 128, 144])
 }
 
 /// The result of the GEMM call: our own argument checks and a missing backend as every wrapper reports them, another code is a

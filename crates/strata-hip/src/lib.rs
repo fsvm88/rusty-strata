@@ -40,6 +40,7 @@ pub mod model4;
 pub mod moe;
 pub mod nemotron;
 pub mod offload;
+mod shapes;
 mod shared_impl;
 mod spin_pool;
 pub(crate) mod weights;
@@ -2147,29 +2148,13 @@ impl Hip {
         if !(1..=8).contains(&ncols) {
             return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
         }
-        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
-        let w_need = row
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-        let x_vals = ncols
-            .checked_mul(n_in)
-            .ok_or_else(|| HipError::Invalid("mmvq input size overflows".into()))?;
-        let y_vals = ncols
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmvq output size overflows".into()))?;
-        if weights.bytes < w_need
-            || !crate::f32_fits(0, x_vals, x.bytes)
-            || !crate::f32_fits(0, y_vals, y.bytes)
-        {
-            return Err(HipError::Invalid(format!(
-                "mmvq buffers: weights {} of {w_need}, input {} of {}, output {} of {} bytes",
-                weights.bytes,
-                x.bytes,
-                x_vals * 4,
-                y.bytes,
-                y_vals * 4
-            )));
-        }
+        shapes::matvec_need(kind, n_in, n_out, ncols)?.check(
+            "native mmvq",
+            &[(weights, 0)],
+            &[(x, 0)],
+            &[(y, 0)],
+        )?;
+        shapes::check_activation("native mmvq", scratch, Self::q8_1_bytes(n_in, ncols))?;
         // SAFETY: every buffer is owned and at least the size its shape implies (the caller checks the model's).
         check("native mmvq", unsafe {
             ffi::strata_hip_mmvq_f32(
@@ -2314,24 +2299,12 @@ impl Hip {
                 "the fast f32 matvec needs a nonzero matrix with a width divisible by 4 ({n_out} x {n_in})"
             )));
         }
-        let w_bytes = n_in
-            .checked_mul(n_out)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| HipError::Invalid("fast f32 weight size overflows".into()))?;
-        let x_bytes = rows
-            .checked_mul(n_in)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| HipError::Invalid("fast f32 input size overflows".into()))?;
-        let y_bytes = rows
-            .checked_mul(n_out)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| HipError::Invalid("fast f32 output size overflows".into()))?;
-        if w.bytes < w_bytes || x.bytes < x_bytes || y.bytes < y_bytes {
-            return Err(HipError::Invalid(format!(
-                "fast f32 matvec buffers: weights {} of {w_bytes}, input {} of {x_bytes}, output {} of {y_bytes}",
-                w.bytes, x.bytes, y.bytes
-            )));
-        }
+        shapes::matvec_need(GgmlType::F32, n_in, n_out, rows)?.check(
+            "fast f32 matvec",
+            &[(w, 0)],
+            &[(x, 0)],
+            &[(y, 0)],
+        )?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: `w` is `n_out` rows of `n_in`, `x` and `y` hold `rows` rows.
@@ -2368,19 +2341,12 @@ impl Hip {
                 "f32 pair matvec: {n_out} x {n_in} x {rows} is not a shape this kernel takes"
             )));
         }
-        let w_need = n_in.saturating_mul(n_out).saturating_mul(4);
-        let x_need = rows.saturating_mul(n_in).saturating_mul(4);
-        let y_need = rows.saturating_mul(n_out).saturating_mul(4);
-        if w1.bytes < w_need
-            || w2.bytes < w_need
-            || x.bytes < x_need
-            || y1.bytes < y_need
-            || y2.bytes < y_need
-        {
-            return Err(HipError::Invalid(
-                "f32 pair matvec: a buffer is smaller than its shape".into(),
-            ));
-        }
+        shapes::matvec_need(GgmlType::F32, n_in, n_out, rows)?.check(
+            "f32 pair matvec",
+            &[(w1, 0), (w2, 0)],
+            &[(x, 0)],
+            &[(y1, 0), (y2, 0)],
+        )?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the checks above prove the buffers hold the shapes.
@@ -2420,14 +2386,12 @@ impl Hip {
                 "bf16 matvec + silu: {n_out} x {n_in} x {rows} is not a shape this kernel takes"
             )));
         }
-        if w.bytes < product(&[n_in, n_out, 2])
-            || x.bytes < product(&[rows, n_in, 4])
-            || y.bytes < product(&[rows, n_out, 4])
-        {
-            return Err(HipError::Invalid(
-                "bf16 matvec + silu: a buffer is smaller than its shape".into(),
-            ));
-        }
+        shapes::matvec_need(GgmlType::Bf16, n_in, n_out, rows)?.check(
+            "bf16 matvec + silu",
+            &[(w, 0)],
+            &[(x, 0)],
+            &[(y, 0)],
+        )?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the checks above prove the buffers hold the shapes.
@@ -3882,17 +3846,12 @@ impl Hip {
                 "bf16 pair matvec: {n_out} x {n_in} x {rows} is not a shape this kernel takes"
             )));
         }
-        let w_need = n_in.saturating_mul(n_out).saturating_mul(2);
-        if w1.bytes < w_need
-            || w2.bytes < w_need
-            || x.bytes < rows.saturating_mul(n_in).saturating_mul(4)
-            || y1.bytes < rows.saturating_mul(n_out).saturating_mul(4)
-            || y2.bytes < rows.saturating_mul(n_out).saturating_mul(4)
-        {
-            return Err(HipError::Invalid(
-                "bf16 pair matvec: a buffer is smaller than its shape".into(),
-            ));
-        }
+        shapes::matvec_need(GgmlType::Bf16, n_in, n_out, rows)?.check(
+            "bf16 pair matvec",
+            &[(w1, 0), (w2, 0)],
+            &[(x, 0)],
+            &[(y1, 0), (y2, 0)],
+        )?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the checks above prove the buffers hold the shapes.
@@ -4205,39 +4164,13 @@ impl Hip {
         if !(1..=8).contains(&ncols) {
             return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
         }
-        // The single-row `_at` wrappers check their whole range; this one only checked `ncols`, so a bad expert offset
-        // or short activation could launch an out-of-bounds device read/write.
-        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
-        let w_need = row
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-        let x_vals = ncols
-            .checked_mul(n_in)
-            .ok_or_else(|| HipError::Invalid("mmvq input size overflows".into()))?;
-        let y_vals = ncols
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmvq output size overflows".into()))?;
-        if !crate::fits(w_off, w_need, weights.bytes) {
-            return Err(HipError::Invalid(format!(
-                "mmvq weights at {w_off} for {n_out} rows of {row} bytes in a {}-byte weight buffer",
-                weights.bytes
-            )));
-        }
-        if !x_vals
-            .checked_mul(4)
-            .is_some_and(|need| fits(x_off, need, x.bytes))
-        {
-            return Err(HipError::Invalid(format!(
-                "mmvq input at {x_off} for {x_vals} values in a {}-byte activation buffer, {ncols} columns",
-                x.bytes
-            )));
-        }
-        if !crate::f32_fits(y_off, y_vals, y.bytes) {
-            return Err(HipError::Invalid(format!(
-                "mmvq output at {y_off} for {y_vals} values in a {}-byte output buffer, {ncols} columns",
-                y.bytes
-            )));
-        }
+        shapes::matvec_need(kind, n_in, n_out, ncols)?.check(
+            "native mmvq",
+            &[(weights, w_off)],
+            &[(x, x_off)],
+            &[(y, product(&[y_off, 4]))],
+        )?;
+        shapes::check_activation("native mmvq", scratch, Self::q8_1_bytes(n_in, ncols))?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the offsets stay inside buffers the caller sized for the shapes; the kernel reads `n_out` rows of
@@ -4345,25 +4278,20 @@ impl Hip {
                 "mmvq_pair_pre: {kind:?} has no pair launch"
             )));
         }
-        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
-        let w_need = row
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-        let w2_need = row
-            .checked_mul(n_out2)
-            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-        if (kind == GgmlType::Q8_0 && n_in < 1024)
-            || w1.bytes < w_need
-            || w2.bytes < w2_need
-            || xq.bytes < Self::q8_1_bytes(n_in, 1)
-            || !crate::f32_fits(0, n_out, y1.bytes)
-            || !crate::f32_fits(0, n_out2, y2.bytes)
-            || (kind == GgmlType::Q8_0 && n_out2 != n_out)
-        {
+        if kind == GgmlType::Q8_0 && (n_in < 1024 || n_out2 != n_out) {
             return Err(HipError::Invalid(format!(
-                "mmvq_pair_pre: a buffer is too small or n_in {n_in} is under 1024 for {n_out} rows"
+                "mmvq_pair_pre: Q8_0 takes two matrices of one shape and 1024 inputs or more, not {n_out} and {n_out2} rows of {n_in}"
             )));
         }
+        for (w, y, rows) in [(w1, y1, n_out), (w2, y2, n_out2)] {
+            shapes::matvec_need(kind, n_in, rows, 1)?.check(
+                "mmvq_pair_pre",
+                &[(w, 0)],
+                &[],
+                &[(y, 0)],
+            )?;
+        }
+        shapes::check_activation("mmvq_pair_pre", xq, Self::q8_1_bytes(n_in, 1))?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the checks above prove the weights, the quantised row and the outputs hold the shapes.
@@ -4403,23 +4331,15 @@ impl Hip {
                 "mmvq_triple_pre: {kind:?} has no triple launch"
             )));
         }
-        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
         for i in 0..3 {
-            let need = row
-                .checked_mul(rows[i])
-                .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-            if ws[i].bytes < need || !crate::f32_fits(0, rows[i], ys[i].bytes) {
-                return Err(HipError::Invalid(format!(
-                    "mmvq_triple_pre: a buffer is too small for {} rows",
-                    rows[i]
-                )));
-            }
+            shapes::matvec_need(kind, n_in, rows[i], 1)?.check(
+                "mmvq_triple_pre",
+                &[(ws[i], 0)],
+                &[],
+                &[(ys[i], 0)],
+            )?;
         }
-        if xq.bytes < Self::q8_1_bytes(n_in, 1) {
-            return Err(HipError::Invalid(
-                "mmvq_triple_pre: the quantised row is too short".into(),
-            ));
-        }
+        shapes::check_activation("mmvq_triple_pre", xq, Self::q8_1_bytes(n_in, 1))?;
         let cint =
             |v: usize, what: &str| i32::try_from(v).map_err(|_| HipError::Invalid(what.to_owned()));
         self.fast_launches
@@ -4461,18 +4381,13 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
-        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
-        let w_need = row
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-        if !crate::fits(w_off, w_need, weights.bytes)
-            || xq.bytes < Self::q8_1_bytes(n_in, 1)
-            || !crate::f32_fits(0, n_out, y.bytes)
-        {
-            return Err(HipError::Invalid(format!(
-                "mmvq_pre: a buffer is too small for {n_out} rows of {n_in} values"
-            )));
-        }
+        shapes::matvec_need(kind, n_in, n_out, 1)?.check(
+            "mmvq_pre",
+            &[(weights, w_off)],
+            &[],
+            &[(y, 0)],
+        )?;
+        shapes::check_activation("mmvq_pre", xq, Self::q8_1_bytes(n_in, 1))?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the checks above prove the weights, the quantised row and the output hold the shapes.
@@ -4506,19 +4421,16 @@ impl Hip {
         ncols: usize,
     ) -> Result<(), HipError> {
         let ty = i32::try_from(kind.id()).map_err(|_| HipError::Unsupported("type id".into()))?;
-        let row = crate::mat::Mat::row_bytes_checked(kind, n_in)?;
-        let w_need = row
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmvq weight size overflows".into()))?;
-        if !(1..=8).contains(&ncols)
-            || !crate::fits(0, w_need, weights.bytes)
-            || xq.bytes < Self::q8_1_rows_bytes(n_in, ncols)
-            || !crate::f32_fits(0, product(&[n_out, ncols]), y.bytes)
-        {
-            return Err(HipError::Invalid(format!(
-                "mmvq_pre_cols: a buffer is too small for {ncols} x {n_out} rows of {n_in} values"
-            )));
+        if !(1..=8).contains(&ncols) {
+            return Err(HipError::Invalid(format!("ncols {ncols} outside 1..=8")));
         }
+        shapes::matvec_need(kind, n_in, n_out, ncols)?.check(
+            "mmvq_pre_cols",
+            &[(weights, 0)],
+            &[],
+            &[(y, 0)],
+        )?;
+        shapes::check_activation("mmvq_pre_cols", xq, Self::q8_1_rows_bytes(n_in, ncols))?;
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the checks above prove the weights, the quantised rows and the output hold the shapes.
@@ -4563,6 +4475,39 @@ impl Hip {
         let c = |v: usize, what: &str| {
             i32::try_from(v).map_err(|_| HipError::Invalid(format!("{what} too large")))
         };
+        let need = shapes::matvec_need(kind, n_in, n_out, ntok)?;
+        if need.weights > per_expert || per_expert > weights.bytes {
+            return Err(HipError::Invalid(format!(
+                "native mmvq ids: an expert of {} bytes, {per_expert} apart, in a {}-byte buffer",
+                need.weights, weights.bytes
+            )));
+        }
+        let read = if broadcast { 1 } else { ntok };
+        shapes::matvec_need(kind, n_in, n_out, read)?.check(
+            "native mmvq ids",
+            &[],
+            &[(x, 0)],
+            &[],
+        )?;
+        need.check("native mmvq ids", &[], &[], &[(y, 0)])?;
+        shapes::check_activation(
+            "native mmvq ids",
+            scratch,
+            Self::q8_1_rows_bytes(n_in, read),
+        )?;
+        if ntok == 0
+            || !cells_fit(
+                product(&[ntok - 1, id_stride]).saturating_add(id_slot),
+                1,
+                4,
+                ids.bytes,
+            )
+        {
+            return Err(HipError::Invalid(format!(
+                "native mmvq ids: {ntok} ids, {id_stride} apart from {id_slot}, in a {}-byte buffer",
+                ids.bytes
+            )));
+        }
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the caller sized every buffer for the shapes (see the method docs); the kernel reads `ntok` ids, the
@@ -6160,13 +6105,12 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         let id = crate::batch::exact_q8k(kind)?;
-        let need = product(&[n_out, crate::mat::Mat::row_bytes_checked(kind, n_in)?]);
-        if !fits(offset, need, w.bytes) {
-            return Err(HipError::Invalid(format!(
-                "K-quant matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
-                w.bytes
-            )));
-        }
+        shapes::matvec_need(kind, n_in, n_out, 1)?.check(
+            "K-quant matvec",
+            &[(w, offset)],
+            &[],
+            &[(y, 0)],
+        )?;
         // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes from it.
         check("matvec_q8k_at", unsafe {
             ffi::strata_hip_matvec_q8k(

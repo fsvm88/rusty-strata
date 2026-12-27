@@ -5,7 +5,7 @@
 mod common;
 use common::hip_or_skip;
 use strata_gguf::GgmlType;
-use strata_hip::{HipError, RowSel, RowsAct};
+use strata_hip::{Buffer, Hip, HipError, RowSel, RowsAct};
 
 fn refused(r: Result<(), HipError>) -> bool {
     matches!(r, Err(HipError::Invalid(_)))
@@ -152,6 +152,31 @@ fn a_native_mmvq_with_a_short_buffer_is_refused() {
         n_out,
         1
     )));
+    // the kernel writes the quantised rows there
+    let kind = GgmlType::Q8_0;
+    let short = hip.alloc(scratch.bytes() - 1).unwrap();
+    assert!(refused(
+        hip.mmvq_f32(kind, &w, &x, &short, &y, n_in, n_out, 1)
+    ));
+    // the expert-indexed form: two experts, one row each
+    let per = n_out * (n_in / 32) * 34;
+    let two = hip.alloc(2 * per).unwrap();
+    let ids = hip.buffer(&[0, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    let (x2, y2) = (
+        hip.alloc(2 * n_in * 4).unwrap(),
+        hip.alloc(2 * n_out * 4).unwrap(),
+    );
+    let s2 = hip.alloc(Hip::q8_1_rows_bytes(n_in, 2)).unwrap();
+    let run = |w: &Buffer, per, x: &Buffer, s: &Buffer, ids: &Buffer, stride, y: &Buffer| {
+        hip.mmvq_ids(kind, w, per, x, false, s, ids, stride, 0, y, n_in, n_out, 2)
+    };
+    run(&two, per, &x2, &s2, &ids, 1, &y2).unwrap();
+    assert!(refused(run(&two, per - 1, &x2, &s2, &ids, 1, &y2)));
+    assert!(refused(run(&w, 2 * per, &x2, &s2, &ids, 1, &y2)));
+    assert!(refused(run(&two, per, &x, &s2, &ids, 1, &y2)));
+    assert!(refused(run(&two, per, &x2, &scratch, &ids, 1, &y2)));
+    assert!(refused(run(&two, per, &x2, &s2, &ids, 2, &y2)));
+    assert!(refused(run(&two, per, &x2, &s2, &ids, 1, &y)));
 }
 
 // covers S11-R011

@@ -133,21 +133,6 @@ pub enum RowsAct<'a> {
     Q8K(&'a Buffer, &'a Buffer),
 }
 
-/// Bytes of one weight row of `n_in` values in `kind`, or `None` when the width is not a whole block or overflows.
-fn weight_row_bytes(kind: GgmlType, n_in: usize) -> Option<usize> {
-    match kind {
-        GgmlType::F32 => n_in.checked_mul(4),
-        GgmlType::F16 | GgmlType::Bf16 => n_in.checked_mul(2),
-        _ => {
-            let (be, bb) = (kind.block_elems(), kind.block_bytes());
-            if be == 0 || bb == 0 || !n_in.is_multiple_of(be) {
-                return None;
-            }
-            (n_in / be).checked_mul(bb)
-        }
-    }
-}
-
 /// Complete blocks of `ratio` cells the last of `rows` rows sees, the first seeing `cells0`; `usize::MAX` when the count wraps.
 fn widest_row_blocks(cells0: usize, rows: usize, ratio: usize) -> usize {
     cells0
@@ -218,20 +203,12 @@ impl Hip {
         sel2.check()?;
         crate::int_args(&[n_in, n_out])?;
         let ty = exact_q8k(kind)?;
-        let row = weight_row_bytes(kind, n_in).ok_or_else(|| {
-            HipError::Invalid(format!(
-                "{} rows of {n_in} values are not a whole number of blocks",
-                kind.name()
-            ))
-        })?;
-        let need = row
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid(format!("{n_out} rows of {row} bytes overflow")))?;
-        if need > w1.bytes || need > w2.bytes {
-            return Err(HipError::Invalid(format!(
-                "pair matvec: {n_out} rows of {row} bytes do not fit the weight buffers"
-            )));
-        }
+        crate::shapes::matvec_need(kind, n_in, n_out, 1)?.check(
+            "pair matvec",
+            &[(w1, 0), (w2, 0)],
+            &[],
+            &[],
+        )?;
         // SAFETY: the buffers are sized by the caller for `sel1` / `sel2` as for two `matvec_rows` calls; the launch checks the
         // shapes and strides.
         check("matvec_q8k_pair_rows", unsafe {
@@ -274,21 +251,12 @@ impl Hip {
         crate::int_args(&[n_in, n_out])?;
         // The single-row `_at` wrappers check the whole range; this row-batched one only checked the offset, so a
         // caller could launch a read past the buffer (a safe API must not do that).
-        let row = weight_row_bytes(kind, n_in).ok_or_else(|| {
-            HipError::Invalid(format!(
-                "{} rows of {n_in} values are not a whole number of blocks",
-                kind.name()
-            ))
-        })?;
-        let need = row
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid(format!("{n_out} rows of {row} bytes overflow")))?;
-        if offset > w.bytes || !crate::fits(offset, need, w.bytes) {
-            return Err(HipError::Invalid(format!(
-                "matvec at {offset} for {n_out} rows of {row} bytes in a {}-byte weight buffer",
-                w.bytes
-            )));
-        }
+        crate::shapes::matvec_need(kind, n_in, n_out, 1)?.check(
+            "matvec",
+            &[(w, offset)],
+            &[],
+            &[],
+        )?;
         // SAFETY: `offset` is inside the buffer; the caller sized the activation, output and expert ids for
         // `sel`, as for the single-token launches.
         let wp = unsafe { w.ptr.cast::<u8>().add(offset) };
@@ -479,16 +447,15 @@ impl Hip {
         groups: &ExpertGroups<'_>,
         x_stride: usize,
     ) -> Result<(), HipError> {
-        let expert =
-            weight_row_bytes(GgmlType::Mxfp4, n_in).map(|row| crate::product(&[row, n_out]));
+        let need = crate::shapes::matvec_need(GgmlType::Mxfp4, n_in, n_out, groups.rows)?;
         let one = x_stride == 0 && groups.acts == 1;
         let values = crate::product(&[if one { 1 } else { groups.rows }, n_in]);
         if !(one || x_stride == n_in)
-            || expert.is_none_or(|bytes| bytes > per_expert)
+            || need.weights > per_expert
             || crate::product(&[groups.experts, per_expert]) > w.bytes
             || values > xq.bytes
             || !crate::cells_fit(0, values / 32, 2, xd.bytes)
-            || !crate::f32_fits(0, crate::product(&[groups.rows, n_out]), y.bytes)
+            || need.output > y.bytes
         {
             return Err(HipError::Invalid(format!(
                 "a grouped matvec of {} rows, {n_out} x {n_in}, does not fit its buffers",
@@ -547,15 +514,13 @@ impl Hip {
                 "the int8 matrix-core path takes Q2_0 or PQ2_0 with n_in % 128 == 0 and n_out % 64 == 0".into(),
             ));
         }
-        let w_need = crate::mat::Mat::row_bytes_checked(kind, n_in)?
-            .checked_mul(n_out)
-            .ok_or_else(|| HipError::Invalid("mmq weight size overflows".into()))?;
-        if weights.bytes < w_need
-            || xq.bytes < Self::q8_1_rows_bytes(n_in, ntok)
-            || !crate::f32_fits(0, crate::product(&[n_out, ntok]), y.bytes)
-        {
-            return Err(HipError::Invalid("mmq: a buffer is too small".into()));
-        }
+        crate::shapes::matvec_need(kind, n_in, n_out, ntok)?.check(
+            "mmq",
+            &[(weights, 0)],
+            &[],
+            &[(y, 0)],
+        )?;
+        crate::shapes::check_activation("mmq", xq, Self::q8_1_rows_bytes(n_in, ntok))?;
         // SAFETY: the buffers hold the shapes checked above.
         check("mmq", unsafe {
             ffi::strata_hip_mmq(
@@ -2758,7 +2723,7 @@ mod kind_tests {
         for (kind, id, bytes) in table {
             assert_eq!(exact_q8k_id(kind), Some(id), "{}", kind.name());
             assert_eq!(
-                weight_row_bytes(kind, 512),
+                crate::mat::Mat::row_bytes_checked(kind, 512).ok(),
                 Some(2 * bytes),
                 "{}",
                 kind.name()

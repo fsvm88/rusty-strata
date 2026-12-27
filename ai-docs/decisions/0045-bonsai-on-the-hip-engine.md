@@ -57,4 +57,6 @@ Details, numbers and the negative results are in `research/bonsai-2-5-hip.md` (l
 record dropped every row still waiting: the prompt's last token is such a step, so the head started a reply without up to 256 rows of the
 prompt. The bookkeeping is one tested type for both engines now (`strata_engine::draft_rows::DraftRows`). Accepted drafts on Bonsai Q2_0 (f16
 cache, 3 drafts, 24 prompts per length, 16 rounds): 43 % to 58 % after a prompt of 40 tokens, 42 % to 56 % after 160, 49 % to 55 % after 600.
-Acceptance figures for HIP measured before this date are too low; decode speed was not measured again.
+Acceptance figures for HIP measured before this date are too low. Decode speed, `strata bench` with 200 prompt tokens, 128 generated, f16,
+3 drafts, one run of three repetitions each: median 66 tok/s before (62 to 93) and 120 after (65 to 121); the text of the bench prompt drafts
+easily and the spread is wide, so take the direction, not the factor. Without drafts nothing changed (49.7 tok/s both).
