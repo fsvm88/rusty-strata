@@ -342,6 +342,141 @@ pub fn add(
     });
 }
 
+/// The per-layer mixer shape and kinds shared by the qwen35 and qwen4exp fixture writers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MixerShape {
+    /// Model width.
+    pub e: u64,
+    /// Query heads.
+    pub nh: u64,
+    /// Key/value heads.
+    pub nkv: u64,
+    /// Attention head dimension.
+    pub hd: u64,
+    /// SSM conv kernel.
+    pub conv_kernel: u64,
+    /// SSM head dimension.
+    pub state: u64,
+    /// SSM key-head groups.
+    pub groups: u64,
+    /// SSM value heads.
+    pub nv: u64,
+    /// Mixer projection kind.
+    pub mix: GgmlType,
+    /// Kind of `ssm_alpha` and `ssm_beta`.
+    pub half: GgmlType,
+}
+
+/// Appends the linear-attention or full-attention mixer tensors of layer `il`, in the order both writers use.
+pub(crate) fn add_mixer(
+    ts: &mut Vec<TensorSpec>,
+    r: &mut Rng,
+    il: usize,
+    attn: bool,
+    shape: MixerShape,
+    q: f32,
+) {
+    let MixerShape {
+        e,
+        nh,
+        nkv,
+        hd,
+        conv_kernel,
+        state,
+        groups,
+        nv,
+        mix,
+        half,
+    } = shape;
+    let key_dim = groups * state;
+    let value_dim = nv * state;
+    let conv_dim = 2 * key_dim + value_dim;
+    let f = GgmlType::F32;
+    let t = |s: &str| format!("blk.{il}.{s}");
+    if !attn {
+        add(
+            ts,
+            r,
+            t("attn_qkv.weight"),
+            &[e, conv_dim],
+            mix,
+            (0.0, 0.25),
+            q,
+        );
+        add(
+            ts,
+            r,
+            t("attn_gate.weight"),
+            &[e, value_dim],
+            mix,
+            (0.0, 0.25),
+            q,
+        );
+        add(
+            ts,
+            r,
+            t("ssm_conv1d.weight"),
+            &[conv_kernel, conv_dim],
+            f,
+            (0.0, 0.5),
+            q,
+        );
+        add(ts, r, t("ssm_dt.bias"), &[nv], f, (0.0, 0.5), q);
+        add(ts, r, t("ssm_a"), &[nv], f, (-0.6, 0.4), q);
+        add(ts, r, t("ssm_beta.weight"), &[e, nv], half, (0.0, 0.3), q);
+        add(ts, r, t("ssm_alpha.weight"), &[e, nv], half, (0.0, 0.3), q);
+        add(ts, r, t("ssm_norm.weight"), &[state], f, (1.0, 0.1), q);
+        add(
+            ts,
+            r,
+            t("ssm_out.weight"),
+            &[value_dim, e],
+            mix,
+            (0.0, 0.25),
+            q,
+        );
+    } else {
+        add(
+            ts,
+            r,
+            t("attn_q.weight"),
+            &[e, 2 * hd * nh],
+            mix,
+            (0.0, 0.25),
+            q,
+        );
+        add(
+            ts,
+            r,
+            t("attn_k.weight"),
+            &[e, hd * nkv],
+            mix,
+            (0.0, 0.25),
+            q,
+        );
+        add(
+            ts,
+            r,
+            t("attn_v.weight"),
+            &[e, hd * nkv],
+            mix,
+            (0.0, 0.25),
+            q,
+        );
+        add(
+            ts,
+            r,
+            t("attn_output.weight"),
+            &[hd * nh, e],
+            mix,
+            (0.0, 0.25),
+            q,
+        );
+        add(ts, r, t("attn_q_norm.weight"), &[hd], f, (1.0, 0.1), q);
+        add(ts, r, t("attn_k_norm.weight"), &[hd], f, (1.0, 0.1), q);
+    }
+}
+
 /// Writes the GGUF file of `c` (in memory).
 #[must_use]
 pub fn write(c: &Cfg4) -> Vec<u8> {
@@ -351,9 +486,7 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
     let hc = c.hc as u64;
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let p = |s: &str| format!("qwen4exp.{s}");
-    let key_dim = c.groups * c.state;
     let value_dim = c.nv * c.state;
-    let conv_dim = 2 * key_dim + value_dim;
     let mut meta = vec![
         kv("general.architecture", Value::Str("qwen4exp".into())),
         kv(&p("block_count"), Value::U32(c.n_layer as u32)),
@@ -508,6 +641,18 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
     let mix = c.kinds.mix;
     let half = c.half;
     let (nh, nkv, hd) = (c.nh as u64, c.nkv as u64, c.hd as u64);
+    let mixer = MixerShape {
+        e,
+        nh,
+        nkv,
+        hd,
+        conv_kernel: c.conv_kernel as u64,
+        state: c.state as u64,
+        groups: c.groups as u64,
+        nv: c.nv as u64,
+        mix,
+        half,
+    };
     for il in 0..c.n_layer {
         let t = |s: &str| format!("blk.{il}.{s}");
         for hcn in ["hc_attn", "hc_ffn"] {
@@ -549,12 +694,14 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             );
         }
         let attn = (il + 1).is_multiple_of(c.interval);
-        if !attn {
+        add_mixer(&mut ts, &mut r, il, attn, mixer, q);
+        if attn && c.index_ratio > 0 && c.index_tensors {
+            // the QSA indexer (S19-R110): the query and key projections (the projections' kind) and their gains
             add(
                 &mut ts,
                 &mut r,
-                t("attn_qkv.weight"),
-                &[e, conv_dim as u64],
+                t("indexer.q_proj.weight"),
+                &[e, (c.index_dim * c.index_heads) as u64],
                 mix,
                 (0.0, 0.25),
                 q,
@@ -562,8 +709,8 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             add(
                 &mut ts,
                 &mut r,
-                t("attn_gate.weight"),
-                &[e, value_dim as u64],
+                t("indexer.k_proj.weight"),
+                &[e, c.index_dim as u64],
                 mix,
                 (0.0, 0.25),
                 q,
@@ -571,53 +718,8 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             add(
                 &mut ts,
                 &mut r,
-                t("ssm_conv1d.weight"),
-                &[c.conv_kernel as u64, conv_dim as u64],
-                f,
-                (0.0, 0.5),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_dt.bias"),
-                &[c.nv as u64],
-                f,
-                (0.0, 0.5),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_a"),
-                &[c.nv as u64],
-                f,
-                (-0.6, 0.4),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_beta.weight"),
-                &[e, c.nv as u64],
-                half,
-                (0.0, 0.3),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_alpha.weight"),
-                &[e, c.nv as u64],
-                half,
-                (0.0, 0.3),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_norm.weight"),
-                &[c.state as u64],
+                t("indexer.q_norm.weight"),
+                &[c.index_dim as u64],
                 f,
                 (1.0, 0.1),
                 q,
@@ -625,106 +727,12 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             add(
                 &mut ts,
                 &mut r,
-                t("ssm_out.weight"),
-                &[value_dim as u64, e],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-        } else {
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_q.weight"),
-                &[e, 2 * hd * nh],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_k.weight"),
-                &[e, hd * nkv],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_v.weight"),
-                &[e, hd * nkv],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_output.weight"),
-                &[hd * nh, e],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_q_norm.weight"),
-                &[hd],
+                t("indexer.k_norm.weight"),
+                &[c.index_dim as u64],
                 f,
                 (1.0, 0.1),
                 q,
             );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_k_norm.weight"),
-                &[hd],
-                f,
-                (1.0, 0.1),
-                q,
-            );
-            if c.index_ratio > 0 && c.index_tensors {
-                // the QSA indexer (S19-R110): the query and key projections (the projections' kind) and their gains
-                add(
-                    &mut ts,
-                    &mut r,
-                    t("indexer.q_proj.weight"),
-                    &[e, (c.index_dim * c.index_heads) as u64],
-                    mix,
-                    (0.0, 0.25),
-                    q,
-                );
-                add(
-                    &mut ts,
-                    &mut r,
-                    t("indexer.k_proj.weight"),
-                    &[e, c.index_dim as u64],
-                    mix,
-                    (0.0, 0.25),
-                    q,
-                );
-                add(
-                    &mut ts,
-                    &mut r,
-                    t("indexer.q_norm.weight"),
-                    &[c.index_dim as u64],
-                    f,
-                    (1.0, 0.1),
-                    q,
-                );
-                add(
-                    &mut ts,
-                    &mut r,
-                    t("indexer.k_norm.weight"),
-                    &[c.index_dim as u64],
-                    f,
-                    (1.0, 0.1),
-                    q,
-                );
-            }
         }
         if c.ple_layer == Some(il) {
             add(

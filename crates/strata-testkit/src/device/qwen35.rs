@@ -11,7 +11,7 @@ use strata_gguf::writer::{TensorSpec, write_gguf};
 use strata_gguf::{GgmlType, Value};
 
 use super::Rng;
-use super::qwen4::{Kinds4, add};
+use super::qwen4::{Kinds4, MixerShape, add, add_mixer};
 
 /// A fixture shape and its types.
 #[derive(Clone, Debug)]
@@ -121,9 +121,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let arch = if c.dense { "qwen35" } else { "qwen35moe" };
     let p = |s: &str| format!("{arch}.{s}");
-    let key_dim = c.groups * c.state;
     let value_dim = c.nv * c.state;
-    let conv_dim = 2 * key_dim + value_dim;
     let mut meta = vec![
         kv("general.architecture", Value::Str(arch.into())),
         kv(
@@ -203,6 +201,18 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
     let mix = c.proj_type.unwrap_or(c.kinds.mix);
     let half = c.half;
     let (nh, nkv, hd) = (c.nh as u64, c.nkv as u64, c.hd as u64);
+    let mixer = MixerShape {
+        e,
+        nh,
+        nkv,
+        hd,
+        conv_kernel: c.conv_kernel as u64,
+        state: c.state as u64,
+        groups: c.groups as u64,
+        nv: c.nv as u64,
+        mix,
+        half,
+    };
     for il in 0..c.n_layer {
         let t = |s: &str| format!("blk.{il}.{s}");
         add(
@@ -224,144 +234,7 @@ pub fn write(c: &Cfg35) -> Vec<u8> {
             q,
         );
         let attn = (il + 1).is_multiple_of(c.interval);
-        if !attn {
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_qkv.weight"),
-                &[e, conv_dim as u64],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_gate.weight"),
-                &[e, value_dim as u64],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_conv1d.weight"),
-                &[c.conv_kernel as u64, conv_dim as u64],
-                f,
-                (0.0, 0.5),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_dt.bias"),
-                &[c.nv as u64],
-                f,
-                (0.0, 0.5),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_a"),
-                &[c.nv as u64],
-                f,
-                (-0.6, 0.4),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_beta.weight"),
-                &[e, c.nv as u64],
-                half,
-                (0.0, 0.3),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_alpha.weight"),
-                &[e, c.nv as u64],
-                half,
-                (0.0, 0.3),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_norm.weight"),
-                &[c.state as u64],
-                f,
-                (1.0, 0.1),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("ssm_out.weight"),
-                &[value_dim as u64, e],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-        } else {
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_q.weight"),
-                &[e, 2 * hd * nh],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_k.weight"),
-                &[e, hd * nkv],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_v.weight"),
-                &[e, hd * nkv],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_output.weight"),
-                &[hd * nh, e],
-                mix,
-                (0.0, 0.25),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_q_norm.weight"),
-                &[hd],
-                f,
-                (1.0, 0.1),
-                q,
-            );
-            add(
-                &mut ts,
-                &mut r,
-                t("attn_k_norm.weight"),
-                &[hd],
-                f,
-                (1.0, 0.1),
-                q,
-            );
-        }
+        add_mixer(&mut ts, &mut r, il, attn, mixer, q);
         let (ne, ff, shff) = (c.ne as u64, c.ff as u64, c.shff as u64);
         if c.dense {
             let kd = c.kinds;
