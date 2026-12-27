@@ -465,3 +465,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S23 (rest) | One `holdback` for the thinking and the tool-call reader, with tests of its own, and `prompt_cache::lcp` in the device request path |
 | S19 | `mcp::take_line`: the blocking and the async reader of a capped line share their one step; the test ran on both old copies first |
 | S20 | `metrics::decode_rate` and `prefill_rate` for the histograms, the monitor and the request log |
+| S18 | `mcp::{told, cut_to, tools_page}`: what the model is told of a tool's answer, where it is cut, and one page of a tool list, tested without a server process |

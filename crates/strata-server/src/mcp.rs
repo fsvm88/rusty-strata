@@ -700,42 +700,11 @@ impl Hub {
             json!({})
         };
         let (text, is_error) = match route.server.call(&route.tool.name, arguments, cancel).await {
-            Ok(result) => {
-                let text = result_text(&result);
-                let is_error = result
-                    .get("isError")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let text = if is_error {
-                    format!(
-                        "error: {}",
-                        if text.is_empty() {
-                            "the tool reported an error".to_owned()
-                        } else {
-                            text
-                        }
-                    )
-                } else {
-                    text
-                };
-                (text, is_error)
-            }
+            Ok(result) => told(&result),
             Err(McpError::Cancelled) => return Err(McpError::Cancelled),
             Err(e) => (format!("error: {e}"), true),
         };
-        let chars = text.chars().count();
-        let cap = self.settings.max_result_chars;
-        let truncated = cap > 0 && chars > cap;
-        let text = if truncated {
-            format!(
-                "{}\n\n[... truncated: the tool returned {} characters; only the first {} are shown]",
-                text.chars().take(cap).collect::<String>(),
-                commas(chars),
-                commas(cap)
-            )
-        } else {
-            text
-        };
+        let (text, chars, truncated) = cut_to(text, self.settings.max_result_chars);
         Ok(CallResult {
             text,
             is_error,
@@ -841,38 +810,9 @@ async fn handshake(
             .map_or_else(|| json!({}), |c| json!({"cursor": c}));
         match transport.request("tools/list", params, timeout, None).await {
             Ok(page) => {
-                if let Some(list) = page.get("tools").and_then(Value::as_array) {
-                    for value in list {
-                        let Some(object) = value.as_object() else {
-                            continue;
-                        };
-                        let Some(name) = object
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        tools.push(RawTool {
-                            name: name.to_owned(),
-                            description: object
-                                .get("description")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            title: object
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            input_schema: object.get("inputSchema").cloned().unwrap_or(Value::Null),
-                        });
-                    }
-                }
-                cursor = page
-                    .get("nextCursor")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                let (listed, next) = tools_page(&page);
+                tools.extend(listed);
+                cursor = next;
                 if cursor.is_none() {
                     break;
                 }
@@ -1648,6 +1588,53 @@ fn find_response(value: &Value, id: u64) -> Option<Value> {
 
 // ------------------------------------------------------------------------------------------------ results
 
+/// The tools of one `tools/list` answer and the cursor of the next page, if there is one. An entry without a name cannot be called and
+/// is left out.
+fn tools_page(page: &Value) -> (Vec<RawTool>, Option<String>) {
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+    let listed = page.get("tools").and_then(Value::as_array);
+    let tools = listed.into_iter().flatten().filter_map(|tool| {
+        Some(RawTool {
+            name: text(tool, "name").filter(|n| !n.is_empty())?,
+            description: text(tool, "description").unwrap_or_default(),
+            title: text(tool, "title"),
+            input_schema: tool.get("inputSchema").cloned().unwrap_or(Value::Null),
+        })
+    });
+    let next = text(page, "nextCursor").filter(|c| !c.is_empty());
+    (tools.collect(), next)
+}
+
+/// What the model is told of a `tools/call` result, and whether the tool reported an error (spec S12g-R013).
+fn told(result: &Value) -> (String, bool) {
+    let text = result_text(result);
+    if result.get("isError").and_then(Value::as_bool) != Some(true) {
+        return (text, false);
+    }
+    let why = if text.is_empty() {
+        "the tool reported an error"
+    } else {
+        &text
+    };
+    (format!("error: {why}"), true)
+}
+
+/// `text` cut to its first `cap` characters (0: no limit) with a note that says so, its length before, and whether it was cut
+/// (spec S12g-R013).
+fn cut_to(text: String, cap: usize) -> (String, usize, bool) {
+    let chars = text.chars().count();
+    if cap == 0 || chars <= cap {
+        return (text, chars, false);
+    }
+    let head: String = text.chars().take(cap).collect();
+    let note = format!(
+        "[... truncated: the tool returned {} characters; only the first {} are shown]",
+        commas(chars),
+        commas(cap)
+    );
+    (format!("{head}\n\n{note}"), chars, true)
+}
+
 /// Renders a `tools/call` result as the text the model reads (spec S12g-R012).
 #[must_use]
 pub fn result_text(result: &Value) -> String {
@@ -1764,6 +1751,76 @@ fn commas(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::{cut_to, told, tools_page};
+    use serde_json::json;
+
+    // covers S12g-R013
+    #[test]
+    fn a_long_result_is_cut_by_characters_and_says_so() {
+        let text = "\u{e8}bcde";
+        for cap in [0, 5, 6] {
+            assert_eq!(cut_to(text.into(), cap), (text.into(), 5, false), "{cap}");
+        }
+        let (cut, chars, truncated) = cut_to(text.into(), 4);
+        assert_eq!((chars, truncated), (5, true));
+        assert_eq!(
+            cut,
+            "\u{e8}bcd\n\n[... truncated: the tool returned 5 characters; only the first 4 are shown]"
+        );
+        assert_eq!(cut_to(String::new(), 4), (String::new(), 0, false));
+    }
+
+    // covers S12g-R013
+    #[test]
+    fn an_error_of_the_tool_is_marked_even_without_a_text() {
+        let result = |text: &str, error| json!({"content": [{"type": "text", "text": text}], "isError": error});
+        assert_eq!(
+            told(&result("sunny", json!(false))),
+            ("sunny".into(), false)
+        );
+        assert_eq!(
+            told(&result("no key", json!(true))),
+            ("error: no key".into(), true)
+        );
+        assert_eq!(
+            told(&json!({"isError": true})),
+            ("error: the tool reported an error".into(), true)
+        );
+        // only a JSON true is an error
+        assert_eq!(told(&result("x", json!("true"))), ("x".into(), false));
+    }
+
+    #[test]
+    fn a_page_lists_the_tools_with_a_name_and_the_next_cursor() {
+        let page = json!({"tools": [
+            {"name": "a", "description": "does a", "title": "A", "inputSchema": {"type": "object"}},
+            {"name": ""}, {"description": "no name"}, "text", {"name": 3}, {"name": "b"}], "nextCursor": "2"});
+        let (tools, next) = tools_page(&page);
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(
+            (tools[0].description.as_str(), tools[0].title.as_deref()),
+            ("does a", Some("A"))
+        );
+        assert_eq!(
+            (&tools[0].input_schema, &tools[1].input_schema),
+            (&json!({"type": "object"}), &json!(null))
+        );
+        assert_eq!(next.as_deref(), Some("2"));
+        for last in [
+            json!({}),
+            json!({"nextCursor": ""}),
+            json!({"nextCursor": null}),
+            json!({"tools": "x"}),
+        ] {
+            let (tools, next) = tools_page(&last);
+            assert!(tools.is_empty() && next.is_none(), "{last}");
+        }
+    }
 }
 
 #[cfg(test)]
