@@ -1,13 +1,10 @@
 # Session state (resume log)
 
-## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): IN PROGRESS, not pushed
-- What is done, one row per commit: the table at the end of `ai-docs/research/refactor-survey.md`, section 14 (commits from `abc648c0` on, local on `main`). Per fix: failing test first, then the fix, review, scoped tests and lints, a table row, one commit.
-- Done: table A (17 bugs), table B except B14, the latent HIP, engine, GGUF, config and CLI items, the server findings S10 to S14 and S18 to S24.
-- Left: B14 (exact copies between crates); section C as far as sensible. Findings with sites and test cases: `ai-docs/research/helper-survey/` (sub-agents' claims, check them).
+## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): DONE, not pushed
+- What changed, one row per commit, the gate and what was left out: the end of `ai-docs/research/refactor-survey.md`, section 14 (commits from `abc648c0` on, local on `main`).
 - Lint `strata-server` in the default build too, not only with `gpu,hip,vulkan`: a helper with callers in the device builds alone fails there.
 - A nextest filter that names a missing test binary runs nothing: look for the summary line.
-- Before the end: full `scripts/ci.sh` (in parts), `xtask spec-coverage` and `hip-layout`, `scripts/real-files.sh nemochonk hip vulkan`, Bonsai and Qwen4-35B replies, then the README index line and this entry. None of these has run on the new commits yet.
-- Scratch folders of this work, git-ignored: `target/lint-*`, `target/old`.
+- Open for the user: the `qwen4exp` planner's f32 KV charge (behaviour change), and the small notes listed there.
 
 ## Refactoring, 2026-12-27 (user: "more pure functions ... properly unit-tested", file loading "written once"): DONE, not pushed
 - `6810bca9`.. on `main`: one tensor reader (`GgufSet::view`), one key reader (`Keys`), `<Hparams>::read` per CPU loader, `weights`/`embed_rows` in HIP, `ReplyRoute` in the server, `launch`/`kld`/`serve` rules as functions. Table, behaviour changes and evidence: `ai-docs/research/refactor-survey.md`, section 13; design: ADR 0059.
