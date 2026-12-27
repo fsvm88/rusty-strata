@@ -6693,6 +6693,28 @@ impl RouteCounts {
         }))
     }
 
+    /// What a kernel that publishes `ids` routed ids needs to count them for a layer: the counters, the layer's first one and how many it
+    /// has; a null pointer when nothing is counted.
+    ///
+    /// # Errors
+    /// [`HipError::Invalid`] for a layer without counters or more ids than the kernels count.
+    fn args(
+        counts: Option<(&Self, usize)>,
+        ids: usize,
+    ) -> Result<(*mut std::ffi::c_void, i32, i32), HipError> {
+        let Some((r, layer)) = counts else {
+            return Ok((std::ptr::null_mut(), 0, 0));
+        };
+        if layer >= r.layers || ids > 64 {
+            return Err(HipError::Invalid(
+                "route counts: a layer outside the counters, or more than 64 ids".into(),
+            ));
+        }
+        // `new` allocated `layers * n_expert` counters, which fit an `i32`
+        let first = (layer * r.n_expert) as i32;
+        Ok((r.buf.ptr.cast(), first, r.n_expert as i32))
+    }
+
     /// Counts the `rows` routed rows of `layer`: `ids` holds `rows * k` expert ids (row-major, as the router writes them).
     ///
     /// # Errors
@@ -6806,6 +6828,53 @@ unsafe impl Send for PinnedFetch {}
 // SAFETY: as above; `begin`/`finish_i32` are used by one request at a time (the model is behind a lock).
 unsafe impl Sync for PinnedFetch {}
 
+/// The generation after `last`. 0 is what a fresh landing buffer holds, so no publish has it.
+fn next_generation(last: u32) -> u32 {
+    last.wrapping_add(1).max(1)
+}
+
+/// Whether `bytes` can be published from a buffer of `src` bytes into a landing buffer of `landing` bytes.
+///
+/// # Errors
+/// [`HipError::Invalid`] when they are more than either holds, none, or not whole words.
+fn publish_range(bytes: usize, src: usize, landing: usize) -> Result<(), HipError> {
+    if bytes > src || bytes > landing || !bytes.is_multiple_of(4) || bytes == 0 {
+        return Err(HipError::Invalid(format!(
+            "fetch of {bytes} bytes from a {src}-byte buffer into a {landing}-byte landing buffer"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::{next_generation, publish_range};
+
+    #[test]
+    fn a_generation_is_never_the_one_of_a_fresh_buffer() {
+        assert_eq!(
+            [0, 1, 41, u32::MAX - 1, u32::MAX].map(next_generation),
+            [1, 2, 42, u32::MAX, 1]
+        );
+    }
+
+    #[test]
+    fn a_publish_is_whole_words_inside_both_buffers() {
+        for (bytes, src, landing) in [(4, 4, 8), (64, 64, 64), (8, 100, 8)] {
+            assert!(
+                publish_range(bytes, src, landing).is_ok(),
+                "{bytes} {src} {landing}"
+            );
+        }
+        for (bytes, src, landing) in [(0, 8, 8), (6, 8, 8), (12, 8, 16), (12, 16, 8)] {
+            assert!(
+                publish_range(bytes, src, landing).is_err(),
+                "{bytes} {src} {landing}"
+            );
+        }
+    }
+}
+
 impl PinnedFetch {
     /// A fetch of up to `bytes` bytes (a multiple of 4).
     ///
@@ -6850,40 +6919,40 @@ impl PinnedFetch {
         bytes: usize,
         counts: Option<(&RouteCounts, usize)>,
     ) -> Result<(), HipError> {
-        if bytes > src.bytes || bytes > self.data_bytes || !bytes.is_multiple_of(4) || bytes == 0 {
-            return Err(HipError::Invalid(format!(
-                "fetch of {bytes} bytes from a {}-byte buffer into a {}-byte landing buffer",
-                src.bytes, self.data_bytes
-            )));
-        }
-        if counts.is_some_and(|(r, layer)| layer >= r.layers || bytes / 4 > 64) {
-            return Err(HipError::Invalid(
-                "route counts: a layer outside the counters, or more than 64 ids".into(),
-            ));
-        }
-        let mut g = self
-            .gen_
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1);
-        if g == 0 {
-            g = 1;
-        }
-        self.gen_.store(g, std::sync::atomic::Ordering::Relaxed);
+        publish_range(bytes, src.bytes, self.data_bytes)?;
+        let (counters, first, n_expert) = RouteCounts::args(counts, bytes / 4)?;
+        let r = self.next_region(src, bytes);
         // SAFETY: both ranges are inside their allocations (checked above); the landing buffer outlives the kernel
         // because `finish_i32` waits for the generation before the next `begin` and `Drop` waits too.
         check("fetch publish", unsafe {
             ffi::strata_hip_pub_words(
-                src.ptr.cast(),
-                self.host.ptr.cast(),
-                (bytes / 4) as i32,
-                self.host.ptr.cast::<u8>().add(self.data_bytes).cast(),
-                g,
-                counts.map_or(std::ptr::null_mut(), |(r, _)| r.buf.ptr.cast()),
-                counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
-                counts.map_or(0, |(r, _)| r.n_expert as i32),
+                r.src.cast(),
+                r.dst.cast(),
+                r.n,
+                r.flag.cast(),
+                r.gen_,
+                counters.cast(),
+                first,
+                n_expert,
                 hip.stream,
             )
         })
+    }
+
+    /// The region that publishes the first `bytes` bytes of `src` here, under the next generation. The caller has checked the range
+    /// ([`publish_range`]) and launches it: a generation that no kernel publishes would be waited for in vain.
+    fn next_region(&self, src: &Buffer, bytes: usize) -> ffi::PubRegion {
+        use std::sync::atomic::Ordering::Relaxed;
+        let gen_ = next_generation(self.gen_.load(Relaxed));
+        self.gen_.store(gen_, Relaxed);
+        ffi::PubRegion {
+            src: src.ptr.cast(),
+            dst: self.host.ptr.cast(),
+            // SAFETY: the flag word sits `data_bytes` into the allocation (`new` added 8 bytes).
+            flag: unsafe { self.host.ptr.cast::<u8>().add(self.data_bytes) }.cast(),
+            n: (bytes / 4) as i32,
+            gen_,
+        }
     }
 
     /// [`Self::begin`] for this fetch and two more in ONE launch (the ids, the weights and the activation the CPU pool takes
@@ -6898,62 +6967,23 @@ impl PinnedFetch {
         (src, bytes, counts): (&Buffer, usize, Option<(&RouteCounts, usize)>),
         others: [(&PinnedFetch, &Buffer, usize); 2],
     ) -> Result<(), HipError> {
-        let regions = Self::regions(
-            [(self, src, bytes), others[0], others[1]],
-            counts.map(|(r, layer)| (r, layer, bytes)),
-        )?;
+        let (counters, first, n_expert) = RouteCounts::args(counts, bytes / 4)?;
+        let regions = Self::regions([(self, src, bytes), others[0], others[1]])?;
         // SAFETY: every range is inside its allocation (checked in `regions`); the landing buffers outlive the kernel because
         // `finish_*` waits for the generation before the next `begin` and `Drop` waits too.
         check("fetch publish", unsafe {
-            ffi::strata_hip_pub_words3(
-                regions.as_ptr(),
-                counts.map_or(std::ptr::null_mut(), |(r, _)| r.buf.ptr.cast()),
-                counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
-                counts.map_or(0, |(r, _)| r.n_expert as i32),
-                hip.stream,
-            )
+            ffi::strata_hip_pub_words3(regions.as_ptr(), counters, first, n_expert, hip.stream)
         })
     }
 
-    /// The three regions of one multi-publish launch, each checked against its source and landing buffer and given its next
-    /// generation; `counts` is the counters, the layer and the byte count of the first region (the ids).
+    /// The three regions of one multi-publish launch: all of them checked before the first takes its next generation.
     fn regions(
         parts: [(&PinnedFetch, &Buffer, usize); 3],
-        counts: Option<(&RouteCounts, usize, usize)>,
     ) -> Result<[ffi::PubRegion; 3], HipError> {
-        for (f, s, b) in &parts {
-            if *b > s.bytes || *b > f.data_bytes || !b.is_multiple_of(4) || *b == 0 {
-                return Err(HipError::Invalid(format!(
-                    "fetch of {b} bytes from a {}-byte buffer into a {}-byte landing buffer",
-                    s.bytes, f.data_bytes
-                )));
-            }
+        for (f, src, bytes) in parts {
+            publish_range(bytes, src.bytes, f.data_bytes)?;
         }
-        if counts.is_some_and(|(r, layer, bytes)| layer >= r.layers || bytes / 4 > 64) {
-            return Err(HipError::Invalid(
-                "route counts: a layer outside the counters, or more than 64 ids".into(),
-            ));
-        }
-        let mut regions = [ffi::PubRegion::default(); 3];
-        for (i, (f, s, b)) in parts.iter().enumerate() {
-            let mut g = f
-                .gen_
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .wrapping_add(1);
-            if g == 0 {
-                g = 1;
-            }
-            f.gen_.store(g, std::sync::atomic::Ordering::Relaxed);
-            regions[i] = ffi::PubRegion {
-                src: s.ptr.cast(),
-                dst: f.host.ptr.cast(),
-                // SAFETY: the flag word sits `data_bytes` into the allocation (`new` added 8 bytes).
-                flag: unsafe { f.host.ptr.cast::<u8>().add(f.data_bytes) }.cast(),
-                n: (*b / 4) as i32,
-                gen_: g,
-            };
-        }
-        Ok(regions)
+        Ok(parts.map(|(f, src, bytes)| f.next_region(src, bytes)))
     }
 
     /// [`Self::begin_with`] fused with the router that makes the words (S19-R137): ONE launch computes the F32 router row
@@ -6981,8 +7011,7 @@ impl PinnedFetch {
                 "fused route publish: {n} experts of {n_in} inputs, top {k}"
             )));
         }
-        let fits =
-            |b: &Buffer, words: usize| words.checked_mul(4).is_some_and(|need| b.bytes >= need);
+        let fits = |b: &Buffer, words: usize| f32_fits(0, words, b.bytes);
         if !(n.checked_mul(n_in).is_some_and(|c| fits(w, c))
             && fits(x, n_in)
             && fits(logits, n)
@@ -6996,10 +7025,8 @@ impl PinnedFetch {
                 "fused route publish: a buffer is smaller than its shape".into(),
             ));
         }
-        let regions = Self::regions(
-            [(self, ids, 4 * k), (fw, wts, w_bytes), (fx, x, x_bytes)],
-            counts.map(|(r, layer)| (r, layer, 4 * k)),
-        )?;
+        let (counters, first, n_expert) = RouteCounts::args(counts, k)?;
+        let regions = Self::regions([(self, ids, 4 * k), (fw, wts, w_bytes), (fx, x, x_bytes)])?;
         // SAFETY: the shapes fit their buffers (checked above), every publish range is inside its allocation (checked in
         // `regions`), and the landing buffers outlive the kernel (`finish_*` waits for the generation, as `Drop` does).
         check("fused route publish", unsafe {
@@ -7015,9 +7042,9 @@ impl PinnedFetch {
                 ids.ptr.cast(),
                 wts.ptr.cast(),
                 regions.as_ptr(),
-                counts.map_or(std::ptr::null_mut(), |(r, _)| r.buf.ptr.cast()),
-                counts.map_or(0, |(r, layer)| (layer * r.n_expert) as i32),
-                counts.map_or(0, |(r, _)| r.n_expert as i32),
+                counters,
+                first,
+                n_expert,
                 done.ptr.cast(),
                 gate.map_or(std::ptr::null(), |(w2, _)| w2.ptr.cast_const().cast()),
                 gate.map_or(std::ptr::null_mut(), |(_, y2)| y2.ptr.cast()),

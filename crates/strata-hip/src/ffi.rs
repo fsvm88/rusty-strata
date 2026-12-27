@@ -2059,15 +2059,3 @@ pub(crate) struct PubRegion {
     pub n: c_int,
     pub gen_: u32,
 }
-
-impl Default for PubRegion {
-    fn default() -> Self {
-        Self {
-            src: std::ptr::null(),
-            dst: std::ptr::null_mut(),
-            flag: std::ptr::null_mut(),
-            n: 0,
-            gen_: 0,
-        }
-    }
-}
