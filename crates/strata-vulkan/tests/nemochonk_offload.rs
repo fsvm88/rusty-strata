@@ -1,27 +1,10 @@
 //! S27-R008: `nemochonk` with its dense matrices on Vulkan gives the CPU engine's bits. Skips without a device or `glslc`.
 #![allow(missing_docs)]
-use std::sync::Arc;
-
 use strata_testkit as common;
 
 use common::moe_engine::with_bytes;
-use strata_engine::attention::KvFormat;
-use strata_engine::nemochonk::{self, NemoChonk};
-use strata_engine::offload::register;
+use common::offload_tests::dense;
 use strata_vulkan::{VkError, VkOffload, Vulkan, shader};
-
-const TOKENS: [u32; 12] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 7, 11, 13];
-
-fn run(m: &NemoChonk<'_>) -> Vec<Vec<u32>> {
-    let mut st = m.new_state_with(KvFormat::F32);
-    TOKENS
-        .iter()
-        .map(|&t| {
-            let l = m.forward(&mut st, t).unwrap();
-            l.iter().map(|v| v.to_bits()).collect()
-        })
-        .collect()
-}
 
 // covers S27-R026
 #[test]
@@ -83,38 +66,10 @@ fn check(open: fn() -> Result<Vulkan, VkError>) {
     };
     let fused = vk.float64();
     with_bytes(&common::tiny_nemochonk_q8(7), |set| {
-        let m = NemoChonk::load(set).unwrap();
-        let want = run(&m);
-        let dense: Vec<_> = nemochonk::dense_tensors(set)
-            .into_iter()
-            .map(|d| (d.name, d.rows, d.cols))
-            .collect();
+        let dense = dense(set);
         assert!(VkOffload::load(set, &dense, 1000).is_err());
-        let off = Arc::new(VkOffload::load_on(vk, set, &dense, 1 << 30).unwrap());
-        assert_eq!(off.matrices(), dense.len());
-        let reg = register(off.clone());
-        let got = run(&m);
-        // a prompt in chunks: several activations per submission (S27-R016)
-        assert_eq!(off.batches_run(), 0);
-        let mut st = m.new_state_with(KvFormat::F32);
-        let all = m.forward_batch_all(&mut st, &TOKENS).unwrap();
-        assert!(off.batches_run() > 0, "no batched submission");
-        drop(reg);
-        let chunked: Vec<Vec<u32>> = all
-            .chunks(all.len() / TOKENS.len())
-            .map(|r| r.iter().map(|v| v.to_bits()).collect())
-            .collect();
-        assert!(off.calls() > 100, "{} device products", off.calls());
-        assert_eq!(off.failed_calls(), 0);
-        assert!(off.groups_run() > 0, "no grouped submission");
+        let off = VkOffload::load_on(vk, set, &dense, 1 << 30).unwrap();
         // covers S27-R020: the FFNs ran as one submission each where the device has double precision in shaders
-        assert_eq!(off.ffns_run() > 0, fused, "{} fused FFNs", off.ffns_run());
-        for (p, (a, b)) in want.iter().zip(&got).enumerate() {
-            assert!(a == b, "position {p} differs");
-        }
-        assert_eq!(off.failed_calls(), 0);
-        for (p, (a, b)) in want.iter().zip(&chunked).enumerate() {
-            assert!(a == b, "chunked position {p} differs");
-        }
+        common::check_dense_offload!(set, off, fused);
     });
 }

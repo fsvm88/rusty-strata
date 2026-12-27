@@ -20,6 +20,7 @@ pub mod experts;
 pub mod faults;
 pub mod moe_engine;
 pub mod moe_trio;
+pub mod offload_tests;
 pub mod oracle;
 pub mod q8_extremes;
 pub mod require;
