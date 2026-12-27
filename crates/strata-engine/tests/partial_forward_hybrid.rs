@@ -24,18 +24,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 /// Writes `bytes` to a temp file, opens it and runs `f` on it; the file is removed afterwards.
 fn with_bytes<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "strata-partial-hybrid-{tag}-{}-{n}.gguf",
-        std::process::id()
-    ));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
+    common::moe_trio::with_file("strata-partial-hybrid", tag, bytes, f)
 }
 
 /// Runs `split(t)` as the layer split of token `t` through the pieces of `qwen4exp`, and compares every token with

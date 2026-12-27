@@ -17,16 +17,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 /// Writes `bytes` to a temp file, opens it and runs `f` on it; the file is removed afterwards.
 fn with_bytes<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path =
-        std::env::temp_dir().join(format!("strata-go-{tag}-{}-{n}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
+    common::moe_trio::with_file("strata-go", tag, bytes, f)
 }
 
 fn load_error(opts: &GptOssOpts) -> String {

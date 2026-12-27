@@ -20,18 +20,7 @@ use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgufSet, Value};
 
 fn with_bytes<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "strata-hostile-meta-{tag}-{}-{n}.gguf",
-        std::process::id()
-    ));
-    std::fs::write(&path, bytes).unwrap();
-    let set = GgufSet::open(&path).unwrap();
-    let r = f(&set);
-    drop(set);
-    std::fs::remove_file(&path).unwrap();
-    r
+    common::moe_trio::with_file("strata-hostile-meta", tag, bytes, f)
 }
 
 fn refused(
