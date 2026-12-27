@@ -417,3 +417,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S05 | `slots::check_save`, `check_restored` and `vocab_rows` for all four engines: no save after a failed or cancelled request, no restore of a short logits row (only the CPU engine checked) |
 | S04 | HIP keeps a restored slot of a recurrent model as a saved session, as wgpu and Vulkan do: a repeat of its prompt is served instead of read again |
 | S02 | `/v1/vram` without the governor sizes a HIP reload by `reload_expert_budget`: weights read from host memory no longer count against the card, the KV cache does |
+| S08 | One `has_kv_window` for wgpu and HIP: `device.kv_resident` works for a dense `qwen3` on HIP too. The engine was already bit-exact there, now tested |

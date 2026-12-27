@@ -1100,7 +1100,7 @@ impl Loaded {
         // a view of the open requests that outlives the move of `hip` into the model (the token callback reads it)
         let probe = hip.request_probe();
         if let Some(window) = kv_resident {
-            if !matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral) {
+            if !crate::device::has_kv_window(arch) {
                 return Err(HipLoadError::Unsupported(format!(
                     "a KV residency window is for the attention-only engines, not {}",
                     arch.name()

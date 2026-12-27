@@ -463,12 +463,7 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
     let arch = architecture(req.path)?;
     // S07-R005: the KV residency window is the dense attention-only engines' cache; the recurrent engines keep their
     // own KV state and have no window path.
-    if req.kv_resident.is_some()
-        && !matches!(
-            arch,
-            Arch::Qwen3Moe | Arch::Qwen3 | Arch::Qwen2Moe | Arch::Mixtral
-        )
-    {
+    if req.kv_resident.is_some() && !has_kv_window(arch) {
         return Err(Refusal::Option(format!(
             "a KV residency window on {} (no windowed KV path on the recurrent engines, S07-R005)",
             arch.name()
@@ -809,6 +804,16 @@ fn hip_attempt(
     })?;
     let summary = engine.describe();
     Ok((Arc::new(engine), summary))
+}
+
+/// The architectures whose engines keep only a window of the KV cache on the device (`device.kv_resident`, S07-R005): the
+/// attention-only ones with a cache of plain key and value rows.
+#[cfg_attr(not(any(feature = "gpu", feature = "hip")), allow(dead_code))]
+pub(crate) fn has_kv_window(arch: Arch) -> bool {
+    matches!(
+        arch,
+        Arch::Qwen3Moe | Arch::Qwen3 | Arch::Qwen2Moe | Arch::Mixtral
+    )
 }
 
 /// The architecture of the file, or the refusal that says why there is none (S19-R070). Reads only the header.

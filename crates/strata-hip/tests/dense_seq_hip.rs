@@ -15,11 +15,18 @@ use strata_hip::moe::{HipMoe, MoeFamily};
 const SEQ: [u32; 7] = [5, 17, 3, 90, 41, 8, 63];
 
 fn file(family: Family, seed: u64, tag: &str, weight: GgmlType) -> (std::path::PathBuf, Cfg) {
-    let cfg = Cfg {
-        weight,
-        n_layer: 3,
-        ..Cfg::base(family, seed)
-    };
+    file_of(
+        Cfg {
+            weight,
+            n_layer: 3,
+            ..Cfg::base(family, seed)
+        },
+        tag,
+    )
+}
+
+fn file_of(cfg: Cfg, tag: &str) -> (std::path::PathBuf, Cfg) {
+    let weight = cfg.weight;
     let p = std::env::temp_dir().join(format!(
         "strata-hip-seq-{tag}-{}-{}.gguf",
         weight.name(),
@@ -144,14 +151,20 @@ const LONG: [u32; 14] = [5, 17, 3, 90, 41, 8, 63, 12, 77, 20, 33, 61, 4, 29];
 /// A windowed KV cache (the newest 4 cells on the device, the rest read from the host mirror) gives the full cache's
 /// rows bit for bit: token by token, as one prefill chunk, after a rollback and after a slot round trip.
 macro_rules! window_test {
-    ($name:ident, $family:expr, $seed:expr, $load:ident, $encode:path, $shape:ident) => {
+    ($name:ident, $family:expr, $seed:expr, $dense:expr, $load:ident, $encode:path, $shape:ident) => {
         // covers S07-R005
         #[test]
         fn $name() {
             let Some(_) = hip_or_skip_device_named(stringify!($name)) else {
                 return;
             };
-            let (path, _cfg) = file($family, $seed, stringify!($name), GgmlType::Q8_0);
+            let cfg = Cfg {
+                weight: GgmlType::Q8_0,
+                n_layer: 3,
+                dense: $dense,
+                ..Cfg::base($family, $seed)
+            };
+            let (path, _cfg) = file_of(cfg, stringify!($name));
             let set = GgufSet::open(&path).expect("open");
             for split in [1usize, 3] {
                 let mut full = $load(Hip::open().unwrap(), &set, split);
@@ -223,6 +236,16 @@ window_test!(
     qwen3moe_window_equals_the_full_cache,
     Family::Qwen3Moe,
     81,
+    false,
+    load_q3,
+    Slot::encode_qwen3,
+    into_qwen3_shape
+);
+window_test!(
+    dense_qwen3_window_equals_the_full_cache,
+    Family::Qwen3Moe,
+    84,
+    true,
     load_q3,
     Slot::encode_qwen3,
     into_qwen3_shape
@@ -231,6 +254,7 @@ window_test!(
     qwen2moe_window_equals_the_full_cache,
     Family::Qwen2Moe,
     82,
+    false,
     load_q2,
     Slot::encode_qwen2,
     into_qwen2_shape
@@ -239,6 +263,7 @@ window_test!(
     mixtral_window_equals_the_full_cache,
     Family::Mixtral,
     83,
+    false,
     load_mx,
     Slot::encode_mixtral,
     into_mixtral_shape

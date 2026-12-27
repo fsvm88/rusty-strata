@@ -695,8 +695,22 @@ fn a_kv_window_keeps_the_text_and_is_refused_on_recurrent_models() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    for family in [Family::Qwen3Moe, Family::Qwen2Moe, Family::Mixtral] {
+    for (family, dense) in [
+        (Family::Qwen3Moe, false),
+        (Family::Qwen3Moe, true),
+        (Family::Qwen2Moe, false),
+        (Family::Mixtral, false),
+    ] {
         let path = model_file(dir.path(), family, 71);
+        if dense {
+            let cfg = Cfg {
+                dense,
+                vocab: 96,
+                extra_meta: sized_tokenizer_meta(96),
+                ..Cfg::base(family, 71)
+            };
+            std::fs::write(&path, fixture::write(&cfg)).unwrap();
+        }
         let req = request_default(vec![5, 17, 3, 90, 41, 8, 63, 12, 77, 20], 8);
         let full = HipEngine::open(&path, "hip", 64).unwrap();
         let windowed = HipEngine::open_full(
