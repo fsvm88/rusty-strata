@@ -705,13 +705,14 @@ impl GgufFile {
     /// Advises the OS about `len` bytes at `offset` (relative to the tensor's data) of `t`.
     ///
     /// A non-mapped file (an in-memory test set) treats every advice as a no-op. The range is checked before any
-    /// syscall; an out-of-range request is a typed error, never a madvise on unrelated pages.
+    /// syscall, against the bytes that are there (a truncated file may declare more): a request outside them is a typed
+    /// error, never a madvise on unrelated pages.
     ///
     /// # Errors
-    /// [`GgufError::DataOutOfRange`] for a range outside the tensor, [`GgufError::Advise`] when the OS refuses the
-    /// advice.
-    #[cfg(unix)]
-    #[allow(unsafe_code)] // madvise(DONTNEED); see the SAFETY comment inside
+    /// [`GgufError::DataOutOfRange`] for a range outside the tensor or the file, [`GgufError::Advise`] when the OS refuses
+    /// the advice.
+    #[cfg_attr(unix, allow(unsafe_code))] // madvise(DONTNEED); see the SAFETY comment inside
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn advise_tensor_range(
         &self,
         t: &TensorInfo,
@@ -719,44 +720,13 @@ impl GgufFile {
         len: u64,
         advice: TensorAdvice,
     ) -> Result<()> {
-        let n = t.n_bytes()?;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| GgufError::DataOutOfRange {
-                tensor: t.name.clone(),
-                start: offset,
-                end: u64::MAX,
-                len: n,
-            })?;
-        if end > n {
-            return Err(GgufError::DataOutOfRange {
-                tensor: t.name.clone(),
-                start: offset,
-                end,
-                len: n,
-            });
-        }
-        let start = self
-            .data_start
-            .checked_add(t.offset)
-            .and_then(|s| s.checked_add(offset))
-            .ok_or_else(|| GgufError::DataOutOfRange {
-                tensor: t.name.clone(),
-                start: offset,
-                end,
-                len: n,
-            })?;
-        let (start, len) = match (usize::try_from(start), usize::try_from(len)) {
-            (Ok(s), Ok(l)) => (s, l),
-            _ => {
-                return Err(GgufError::DataOutOfRange {
-                    tensor: t.name.clone(),
-                    start,
-                    end,
-                    len: self.backing.bytes().len() as u64,
-                });
-            }
-        };
+        // a length past `usize` is past every tensor's data too
+        let (data, start) =
+            self.tensor_range(t, offset, usize::try_from(len).unwrap_or(usize::MAX))?;
+        let len = data.len();
+        // the mapping holds it, so its position fits
+        let start = start as usize;
+        #[cfg(unix)]
         match &self.backing {
             Backing::Map(map, _) => {
                 let result = match advice {
@@ -777,40 +747,9 @@ impl GgufFile {
                         }
                     }
                 };
-                result.map_err(|source| GgufError::Advise { source })
+                result.map_err(|source| GgufError::Advise { source })?;
             }
-            Backing::Owned(_) => Ok(()),
-        }
-    }
-
-    /// [`Self::advise_tensor_range`] for a non-Unix target: validates the range and does nothing.
-    ///
-    /// # Errors
-    /// [`GgufError::DataOutOfRange`] for a range outside the tensor.
-    #[cfg(not(unix))]
-    pub fn advise_tensor_range(
-        &self,
-        t: &TensorInfo,
-        offset: u64,
-        len: u64,
-        _advice: TensorAdvice,
-    ) -> Result<()> {
-        let n = t.n_bytes()?;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| GgufError::DataOutOfRange {
-                tensor: t.name.clone(),
-                start: offset,
-                end: u64::MAX,
-                len: n,
-            })?;
-        if end > n {
-            return Err(GgufError::DataOutOfRange {
-                tensor: t.name.clone(),
-                start: offset,
-                end,
-                len: n,
-            });
+            Backing::Owned(_) => {}
         }
         Ok(())
     }

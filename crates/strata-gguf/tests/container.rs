@@ -335,6 +335,37 @@ fn page_cache_advice_is_a_no_op_on_an_owned_set() {
     assert!(set.advise_tensor("missing", TensorAdvice::Random).is_err());
 }
 
+#[test]
+fn page_cache_advice_stays_inside_a_file_shorter_than_it_declares() {
+    use strata_gguf::TensorAdvice;
+
+    let whole = write(3, &[], &[q8_tensor("t", 64, 4096)], 32);
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("cut.gguf");
+    std::fs::write(&p, &whole[..whole.len() / 2]).unwrap();
+    let f = GgufFile::open(&p).unwrap();
+    let t = &f.tensors()[0];
+    let n = t.n_bytes().unwrap();
+    // inside the declared size, past the end of the mapping
+    let r = f.advise_tensor_range(t, n - 4096, 4096, TensorAdvice::WillNeed);
+    assert!(matches!(r, Err(GgufError::DataOutOfRange { .. })), "{r:?}");
+
+    std::fs::write(&p, &whole).unwrap();
+    let f = GgufFile::open(&p).unwrap();
+    let t = &f.tensors()[0];
+    f.advise_tensor_range(t, n - 4096, 4096, TensorAdvice::WillNeed)
+        .unwrap();
+    f.advise_tensor_range(t, n, 0, TensorAdvice::WillNeed)
+        .unwrap();
+    for (offset, len) in [(n - 4095, 4096), (1, u64::MAX), (u64::MAX, 1)] {
+        let r = f.advise_tensor_range(t, offset, len, TensorAdvice::WillNeed);
+        assert!(
+            matches!(r, Err(GgufError::DataOutOfRange { .. })),
+            "{offset} {len}"
+        );
+    }
+}
+
 // covers S19-R166
 #[test]
 fn a_tensor_range_read_is_the_mapped_bytes_on_an_owned_and_a_file_set() {
