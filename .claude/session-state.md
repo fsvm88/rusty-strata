@@ -1,5 +1,8 @@
 # Session state (resume log)
 
+## Second DRY survey, 2026-12-27: DONE, survey only
+- At `8614bbc7`, additional candidates and stop conditions are in `ai-docs/research/dry-after-helper-survey.md`, "Second survey". Largest: shared NemoChonk offload rules, the testkit hybrid mixer, DeepSeek V4/V4.1 arithmetic and one HTTP generation starter. No code changed; no tests or benchmarks run.
+
 ## DRY implementation, 2026-12-27: DONE, local only
 - [Changes, repeat scan and gate](../ai-docs/research/dry-after-helper-survey.md), `895b7ee0` through `8ff03774`: 713 fewer lines in crates/tools. All engines kept, wgpu and Qwen4 placement policy unchanged. `f22e727d` fixes stale stub linkage when switching back to native HIP.
 - CI passed (2,642 default + 1,033 device-feature). Nine greedy messages matched, strict NemoChonk replies and slots all equal on HIP and Vulkan. A large apparent Vulkan speedup did not repeat. Local harness `/tmp/opencode/dry_compare.py`; baseline binary `target/dry-baseline-895b7ee0/target/release/strata`.

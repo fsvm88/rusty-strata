@@ -86,3 +86,45 @@ Figures here are extra exact lines for groups wholly inside each named scope. Th
 ## Stop conditions
 
 Keep wgpu frozen, all architectures and analysis tools present. Keep independent scalar/SIMD and CPU/device oracles, upstream templates, kernel specializations and FFI declarations. `Keys::refuse_tensors` already shares the mechanism; the lists in Qwen2 and Qwen3 encode different support. Avoid macros solely to compress registry data or public signatures. Review each patch for net lines including adapters, testability, hot-path allocations and arithmetic order. Apply the [existing parity gate](refactor-survey.md#13-pure-functions-and-one-tensor-reader-2026-12-27) where relevant. The original survey was static; the implementation checks are recorded above.
+
+## Second survey at `8614bbc7`: additional candidates
+
+Survey only: no code changed, and no test or benchmark was run. The exact/masked scan repeated over 1,023 files and 275,722 retained lines with the same totals as the repeat scan above: 596 exact groups and 9,059 extra exact lines; 817 masked groups and 20,406 extra masked lines. I then read the production candidates and their callers. Counts below describe a clone, not estimated net savings; the scans overlap. The graph index was fresh, but had unresolved calls, so the citations here were verified in source rather than inferred from the graph.
+
+### Largest opportunities
+
+1. **Share the NemoChonk offload's rules, not its device operations.** `engine/offload.rs`, `hip/offload.rs:58-60,338-351,431-465,755-767,882-1055` and `vulkan/offload.rs:36-38,99-109,350-378,545-555,620-814` repeat batch/FFN/group geometry, the group limit of eight, submission counters, matrix lookup and store locking. Start with pure `batch_rows`, `ffn_shape` and `group_shape` helpers and one `GROUP_MAX` beside `BATCH_MAX`; then consider moving `ffns_run`/`groups_run`/`batches_run` and their record methods into `Counters`. Keep supported types, scratch capacity, device lookup/execution and output layout in each backend. A generic store-lock helper or a new `MatvecOffload::counters` accessor is a later, public-API decision, not part of the first patch. Test empty/zero-width/non-multiple inputs, `BATCH_MAX` and `BATCH_MAX + 1`, eight and nine jobs, mismatched matrix/output geometry, and acceptance versus CPU fallback; then run the shared HIP/Vulkan offload tests and real NemoChonk reply/slot parity. Several exact or masked clones are 13-18 lines, but their totals must not be added across scans.
+
+2. **Share the device fixture's hybrid mixer block.** `testkit/device/qwen35.rs:226-364` and `testkit/device/qwen4.rs:551-689` are a 138-line masked clone that emits the same recurrent or attention tensors. A small shape/kinds value plus one `add_mixer` function could serve both writers; leave Qwen4's hyper-connection, PLE, indexer and later expert tensors in place. This is test support, not production validation. Freeze SHA-256 digests for every fixture configuration used before editing, and require byte-identical files afterward: tensor order and seeded RNG consumption must not move, including for fused, dense, MTP and refusal variants. Do not edit frozen `strata-gpu`; run its fixture consumers as a check.
+
+3. **Finish sharing DeepSeek V4/V4.1 arithmetic, with bit gates.** This extends the earlier partial sharing rather than replacing it.
+   - `engine/deepseek4.rs:827-852` and `engine/deepseek41.rs:999-1032` independently compute the RMS norm, HC projection, `pre`/`post`/`comb`, Sinkhorn normalization and stream collapse. A shared `HcMix`/`mix_streams` and `collapse_streams` beside the existing helpers at `engine/deepseek4.rs:1340-1443` would cover both. Keep V4.1's lagged choice of which `pre` collapses each input (`engine/deepseek41.rs:1415-1474`) local. Preserve the first stream's assignment versus later streams' accumulation; a generic `sum()` or a zero-initialized fold can change floating-point results.
+   - `engine/deepseek4.rs:1039-1052` and `engine/deepseek41.rs:1284-1296` share a 14-line exact per-head clone: scaled scores, sink softmax, weighted row accumulation and inverse RoPE. Extract only that arithmetic; row selection and compression stay model-specific.
+   - The one-line `sinkhorn`/`hc_post`/RoPE wrappers left by `af79b509` can go only where direct calls are clearer, not behind a new macro.
+
+   For each numerical patch, compare logits **bit for bit** before/after on both synthetic models and run their existing oracle suites; tolerance-only oracle checks are not enough to prove an operation-order-preserving refactor. No real-file run was made in this survey.
+
+4. **Give the three HTTP APIs one request-generation starter.** `server/chat.rs:112-132`, `server/messages.rs:54-75` and `server/responses_api.rs:141-162` each create the ticket, FIFO guard and cancellation flag, then build `GenRun` and `CallReading`. A helper beside `spawn_generation` in `server/generation.rs` could return the receiver and shared cancel flag, with the path, `defer_success` and call-streaming decision as arguments. Keep the MCP loop's `Accounting::Shared` path (`server/mcp_loop.rs:85-106`) and each API's error conversion local. Test disconnect during prefill for all three APIs, structured-output deferred success, and the existing streamed-call behavior.
+
+### Small, independent first patches
+
+| Sites | What to share | Gate and limit |
+|---|---|---|
+| `engine/linear.rs:266-284,315-334` | One helper that checks offload eligibility, builds the `Vec<offload::Job>` and calls `try_matvec_group`, with `cols` and row count supplied by the caller. | Empty/single/multiple jobs, folded `pre`, wrong cols/output length, device acceptance and fallback. Preserve the single allocation, CPU fallback order and Rayon behavior. The exact clone is 11 retained lines. |
+| `server/anthropic.rs:146-163,176-190` | One flush of pending text, reasoning and calls into an OpenAI-style message, used before a `tool_result` and at end of blocks. | Existing `text_before_a_tool_result_keeps_its_order`, plus empty flush, reasoning-only/call-only and text on both sides of a result. Preserve insertion order and the current string/vector reuse; do not change allocation behavior accidentally. |
+| `server/metrics.rs:115-126,647,731-733,1917-1939,2020-2074` | Two independent helpers: a histogram renderer parameterized by family prefix/bounds/counts/sum/count, and one optional-sample constructor replacing the two local `one` closures and repeated chains. | Golden Prometheus output, absent and non-finite samples, `+Inf`, sum/count and spacing. Do **not** merge `Histogram` with `Hist`: their observation rules differ (`times` and negative-value handling). |
+| `engine/slotfile.rs:929-935,953-959,990-996` | One checked layer-count reader for Gemma4/DeepSeek4/DeepSeek4.1, sharing the count-mismatch formatting with `check_each` at `:406-424`. | Wrong count is refused before a per-layer width closure or layer bytes are read; truncated count; existing slot-corruption and `load_golden` tests. |
+
+### Conditional and test-only follow-ups
+
+- `engine/model.rs:927-931,957-961,1084-1088,1116-1120` and `engine/model4.rs:1217-1221,1278-1282,1418-1422,1453-1457` repeat the optional-`Tracer`/`NoTrace` adapter eight times. Prototype a small borrowed adapter only if it reduces the call sites without lifetime gymnastics or a new public trait; otherwise leave it.
+- The YaRN metadata block in `strata-engine/tests/{gptoss,deepseek2,deepseek4,deepseek41}_oracle.rs` and the case-input writer in the two DeepSeek oracle tests can move to `strata-engine/tests/support/gguf.rs`. Keep each model's context length, extra keys, positions, tolerance and construction explicit. The ignored regeneration writers need a manual byte comparison; CI does not exercise them.
+- The five server architecture test files repeat `GgufSet::open`/load/new-state around `greedy_run`. A test-local loaded-model helper is worth trying only if its closures are simpler than the current 12-line functions; keep every `#[test]` name and model choice visible.
+
+### Looked at and not proposing
+
+- **`strata-gpu` and its tests:** frozen by the user's decision.
+- **Kernel/shader specializations, scalar versus SIMD forms, and independent CPU/device oracles:** the separate implementation is the check, not accidental duplication.
+- **Upstream Jinja templates and registry-like env/config entries:** preserve the upstream bytes and explicit data; masking identifiers makes distinct entries look alike.
+- **Public `forward_batch` forwarders and the four engines' identity getters:** a trait or macro would mostly move signatures around. Also do not blindly apply `seq_surface_base!` to DeepSeek/gpt-oss: its generated `forward_batch_all` (`engine/model_support.rs:351-366`) feeds tokens one at a time, while their custom `run_batch` is chunked, and their traced/head paths differ.
+- **One driver for all small HIP engines and a generic store-lock/offload hierarchy:** previous redesigns with adapters and public-API effects, not small DRY patches. Reconsider only after the pure helpers above, with a separate design note.
