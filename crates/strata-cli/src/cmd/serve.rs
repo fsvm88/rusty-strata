@@ -1,5 +1,11 @@
 use std::path::PathBuf;
 
+use strata_config::{Config, ConfigError};
+use strata_engine::mtp::MtpTuning;
+use strata_engine::speculate::DraftAccept;
+use strata_server::device::DeviceKind;
+use strata_server::prompt_cache::Schedule;
+
 use crate::CliError;
 
 use super::common::{DEFAULT_MTP_DRAFT, DEFAULT_VRAM_RESERVE_MIB};
@@ -38,6 +44,7 @@ pub(crate) fn serve(
     for w in file.iter().flat_map(strata_config::ConfigFile::warnings) {
         eprintln!("warning: {w}");
     }
+    let env = |name: &str| std::env::var(name).ok();
     let overridden;
     let cfg = if sets.is_empty() {
         file.as_ref().map(strata_config::ConfigFile::config)
@@ -61,13 +68,13 @@ pub(crate) fn serve(
     // the rope scaling: the flags over the config over the model file over the defaults (spec S20). Validated
     // here so a bad knob dies at startup rather than inside the first rotation.
     let rope_args = rope.args(cfg)?;
+    // what a missing file or section means
+    let defaults = Config::default();
+    let settings = cfg.unwrap_or(&defaults);
     // MCP servers are validated here, before the engine loads (spec S12g-R003, S13-R003); the hub itself starts inside
     // the runtime below (spec S12g-R005).
-    let mcp_settings = {
-        let empty = strata_config::Config::default();
-        let base = cfg.unwrap_or(&empty);
-        strata_server::mcp::McpSettings::from_config(base, mcp_config).map_err(CliError::Config)?
-    };
+    let mcp_settings = strata_server::mcp::McpSettings::from_config(settings, mcp_config)
+        .map_err(CliError::Config)?;
     // command line > config file > default
     let path = model
         .or_else(|| cfg.and_then(|c| c.model.path.as_deref().map(PathBuf::from)))
@@ -84,25 +91,14 @@ pub(crate) fn serve(
     let context = context
         .or_else(|| cfg.and_then(|c| c.model.context).map(|n| n as usize))
         .unwrap_or(8192);
-    // A zero (or absurd) context binds a server that refuses every request; the flag is the one source the config's
-    // own `>= 1` validation does not cover.
-    if context == 0 {
-        return Err(CliError::Usage(
-            "--context 0: give at least 1 token (for example 8192 or 8k)".into(),
-        ));
-    }
-    if context > 1 << 30 {
-        return Err(CliError::Usage(
-            "--context: at most 1 Gi tokens (1073741824)".into(),
-        ));
-    }
+    check_context(context)?;
     let name = name.or_else(|| cfg.and_then(|c| c.model.name.clone()));
     let api_key = match (api_key, cfg) {
         (Some(k), _) if k.trim().is_empty() => {
             return Err(CliError::Usage("--api-key must not be empty".into()));
         }
         (Some(k), _) => Some(k),
-        (None, Some(c)) => c.server.resolve_api_key(|n| std::env::var(n).ok())?,
+        (None, Some(c)) => c.server.resolve_api_key(env)?,
         (None, None) => None,
     };
     let path = path.as_path();
@@ -128,44 +124,9 @@ pub(crate) fn serve(
         .transpose()
         .map_err(CliError::Usage)?
         .unwrap_or(strata_server::cpu::DEFAULT_PREFILL_CHUNK);
-    // the prompt-cache checkpoints and snapshot count (spec S10-R005/R011), the upstream engine's options: the config
-    // file, and for the message boundary the upstream switch `STRATA_CACHE_MESSAGE_BOUNDARY` over it (S13-R007)
-    let mut prompt_cache = strata_server::prompt_cache::Schedule::default();
-    if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_every) {
-        prompt_cache.every = usize::try_from(n).unwrap_or(usize::MAX);
-    }
-    if let Some(n) = cfg.and_then(|c| c.model.prompt_cache_root) {
-        prompt_cache.root = usize::try_from(n).unwrap_or(usize::MAX);
-    }
-    if let Some(b) = cfg.and_then(|c| c.model.prompt_cache_tail) {
-        prompt_cache.tail = b;
-    }
-    prompt_cache.message_boundary =
-        match strata_config::env::get("STRATA_CACHE_MESSAGE_BOUNDARY", &|n| std::env::var(n).ok())?
-        {
-            Some(v) => strata_config::env::parse_switch("STRATA_CACHE_MESSAGE_BOUNDARY", &v)?,
-            None => cfg.is_some_and(|c| c.model.cache_message_boundary.unwrap_or(false)),
-        };
-    let prompt_cache_entries = cfg
-        .and_then(|c| c.model.prompt_cache)
-        .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE, |n| {
-            usize::try_from(n).unwrap_or(usize::MAX)
-        });
-    let prompt_cache_bytes = mib_to_bytes(
-        cfg.and_then(|c| c.model.prompt_cache_mib)
-            .map_or(strata_server::cpu::DEFAULT_PROMPT_CACHE_MIB, |n| {
-                usize::try_from(n).unwrap_or(usize::MAX)
-            }),
-    );
+    let (prompt_cache, prompt_cache_entries, prompt_cache_bytes) = prompt_cache(settings, &env)?;
     // command line > environment > config file > off (spec S05-R010)
-    let gumbel = if gumbel {
-        true
-    } else {
-        match strata_config::env::get("STRATA_SPEC_GUMBEL", &|n| std::env::var(n).ok())? {
-            Some(v) => strata_config::env::parse_switch("STRATA_SPEC_GUMBEL", &v)?,
-            None => cfg.is_some_and(|c| c.sampling.gumbel),
-        }
-    };
+    let gumbel = gumbel || switch("STRATA_SPEC_GUMBEL", &env)?.unwrap_or(settings.sampling.gumbel);
     let mtp = mtp.or_else(|| cfg.and_then(|c| c.model.mtp.clone()).map(PathBuf::from));
     let mtp_draft_vocab = mtp_draft_vocab.or_else(|| {
         cfg.and_then(|c| c.mtp.draft_vocab.clone())
@@ -183,67 +144,12 @@ pub(crate) fn serve(
     let draft_len = lookup_draft
         .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
         .unwrap_or(if mtp.is_some() { DEFAULT_MTP_DRAFT } else { 0 });
-    // the acceptance rule of sampled drafts (spec S06-R020/R021, S13-R011): the upstream environment switches take
-    // precedence (`STRATA_SPEC_PROB` over `STRATA_SPEC_COUPLED`), then config `speculation.accept`, exact by default
-    let from_config = match cfg.and_then(|c| c.speculation.accept.as_deref()) {
-        Some("probabilistic") => strata_engine::speculate::DraftAccept::Prob,
-        Some("coupled") => strata_engine::speculate::DraftAccept::Coupled,
-        _ => strata_engine::speculate::DraftAccept::Exact,
-    };
-    let spec_switch = |name: &str| -> Result<bool, CliError> {
-        match strata_config::env::get(name, &|n| std::env::var(n).ok())? {
-            Some(v) => Ok(strata_config::env::parse_switch(name, &v)?),
-            None => Ok(false),
-        }
-    };
-    let accept = if spec_switch("STRATA_SPEC_PROB")? {
-        strata_engine::speculate::DraftAccept::Prob
-    } else if spec_switch("STRATA_SPEC_COUPLED")? {
-        strata_engine::speculate::DraftAccept::Coupled
-    } else {
-        from_config
-    };
+    let accept = draft_accept(settings, &env)?;
     // S06 Part B: the adaptive MTP draft length, config only (`speculation.adaptive`), off by default
     let spec_adaptive = cfg.and_then(|c| c.speculation.adaptive).unwrap_or(false);
-    // S06 Part B's tuning switches, ported from upstream: `--spec-min-p` (the draft-chain probability floor) and the
-    // `STRATA_SPEC_MIN_TEMP` / `STRATA_SPEC_PROB_GATE` / `STRATA_SPEC_PROB_DT` variables. All draft-only.
-    let spec_min_p = spec_min_p
-        .or_else(|| cfg.and_then(|c| c.speculation.min_p))
-        .unwrap_or(0.0);
-    if !(0.0..=1.0).contains(&spec_min_p) {
-        return Err(CliError::Usage(format!(
-            "--spec-min-p {spec_min_p}: give a probability in 0..=1 (0 turns the gate off)"
-        )));
-    }
-    let spec_number = |name: &str, default: f32| -> Result<f32, CliError> {
-        match strata_config::env::get(name, &|n| std::env::var(n).ok())? {
-            Some(v) => Ok(strata_config::env::parse_f32(name, &v)?),
-            None => Ok(default),
-        }
-    };
-    let min_temp = spec_number("STRATA_SPEC_MIN_TEMP", 0.0)?.max(0.0);
-    let draft_temp_scale = {
-        let v = spec_number("STRATA_SPEC_PROB_DT", 1.0)?;
-        if v > 0.0 { v } else { 1.0 }
-    };
-    let prob_gate_top =
-        strata_config::env::get("STRATA_SPEC_PROB_GATE", &|n| std::env::var(n).ok())?
-            .is_some_and(|v| v.trim() == "top");
-    let mtp_tuning = strata_engine::mtp::MtpTuning {
-        min_p: spec_min_p as f32,
-        min_temp,
-        prob_gate_top,
-        draft_temp_scale,
-    };
+    let mtp_tuning = mtp_tuning(spec_min_p, settings, &env)?;
     // the engine: `--device` > config `device.kind` > cpu (spec S19-R068); the choice and its reason (S19-R069)
-    let kind = match (device, cfg.and_then(|c| c.device.kind.as_deref())) {
-        (Some(text), _) => strata_server::device::DeviceKind::parse(text)
-            .map_err(|e| CliError::Usage(format!("--device: {e}")))?,
-        (None, Some(text)) => {
-            strata_server::device::DeviceKind::parse(text).map_err(CliError::Usage)?
-        }
-        (None, None) => strata_server::device::DeviceKind::Cpu,
-    };
+    let kind = device_kind(device, settings)?;
     let vram_reserve_mib = cfg
         .and_then(|c| c.device.vram_reserve_mib)
         .unwrap_or(DEFAULT_VRAM_RESERVE_MIB);
@@ -488,6 +394,107 @@ pub(crate) fn serve(
     Ok(())
 }
 
+/// The process environment, or a test's.
+type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// An on/off environment variable, when it is set.
+fn switch(name: &str, env: Env) -> Result<Option<bool>, ConfigError> {
+    strata_config::env::get(name, env)?
+        .map(|v| strata_config::env::parse_switch(name, &v))
+        .transpose()
+}
+
+/// A zero (or absurd) context binds a server that refuses every request; the flag is the one source the config's own
+/// `>= 1` validation does not cover.
+fn check_context(context: usize) -> Result<(), CliError> {
+    match context {
+        0 => Err(CliError::Usage(
+            "--context 0: give at least 1 token (for example 8192 or 8k)".into(),
+        )),
+        n if n > 1 << 30 => Err(CliError::Usage(
+            "--context: at most 1 Gi tokens (1073741824)".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The prompt cache's checkpoints (spec S10-R005/R011), its snapshot count and its bytes, the upstream engine's options:
+/// from the config, with the upstream switch `STRATA_CACHE_MESSAGE_BOUNDARY` over the message boundary (S13-R007).
+fn prompt_cache(cfg: &Config, env: Env) -> Result<(Schedule, usize, usize), ConfigError> {
+    use strata_server::cpu::{DEFAULT_PROMPT_CACHE, DEFAULT_PROMPT_CACHE_MIB};
+    let m = &cfg.model;
+    let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let default = Schedule::default();
+    let boundary = switch("STRATA_CACHE_MESSAGE_BOUNDARY", env)?;
+    let schedule = Schedule {
+        every: m.prompt_cache_every.map_or(default.every, count),
+        root: m.prompt_cache_root.map_or(default.root, count),
+        tail: m.prompt_cache_tail.unwrap_or(default.tail),
+        message_boundary: boundary
+            .or(m.cache_message_boundary)
+            .unwrap_or(default.message_boundary),
+        ..default
+    };
+    Ok((
+        schedule,
+        m.prompt_cache.map_or(DEFAULT_PROMPT_CACHE, count),
+        mib_to_bytes(m.prompt_cache_mib.map_or(DEFAULT_PROMPT_CACHE_MIB, count)),
+    ))
+}
+
+/// The acceptance rule of sampled drafts (spec S06-R020/R021, S13-R011): the upstream environment switches take
+/// precedence (`STRATA_SPEC_PROB` over `STRATA_SPEC_COUPLED`), then config `speculation.accept`, exact by default.
+fn draft_accept(cfg: &Config, env: Env) -> Result<DraftAccept, ConfigError> {
+    if switch("STRATA_SPEC_PROB", env)? == Some(true) {
+        return Ok(DraftAccept::Prob);
+    }
+    if switch("STRATA_SPEC_COUPLED", env)? == Some(true) {
+        return Ok(DraftAccept::Coupled);
+    }
+    Ok(match cfg.speculation.accept.as_deref() {
+        Some("probabilistic") => DraftAccept::Prob,
+        Some("coupled") => DraftAccept::Coupled,
+        _ => DraftAccept::Exact,
+    })
+}
+
+/// S06 Part B's tuning switches, ported from upstream: `--spec-min-p` (the draft-chain probability floor) over config
+/// `speculation.min_p`, and the `STRATA_SPEC_MIN_TEMP` / `STRATA_SPEC_PROB_GATE` / `STRATA_SPEC_PROB_DT` variables. All
+/// draft-only.
+fn mtp_tuning(min_p: Option<f64>, cfg: &Config, env: Env) -> Result<MtpTuning, CliError> {
+    use strata_config::env::{get, parse_f32};
+    let min_p = min_p.or(cfg.speculation.min_p).unwrap_or(0.0);
+    if !(0.0..=1.0).contains(&min_p) {
+        return Err(CliError::Usage(format!(
+            "--spec-min-p {min_p}: give a probability in 0..=1 (0 turns the gate off)"
+        )));
+    }
+    let number = |name: &str| get(name, env)?.map(|v| parse_f32(name, &v)).transpose();
+    let min_temp = number("STRATA_SPEC_MIN_TEMP")?.unwrap_or(0.0);
+    let draft_temp_scale = number("STRATA_SPEC_PROB_DT")?.unwrap_or(1.0);
+    Ok(MtpTuning {
+        min_p: min_p as f32,
+        min_temp: min_temp.max(0.0),
+        prob_gate_top: get("STRATA_SPEC_PROB_GATE", env)?.is_some_and(|v| v.trim() == "top"),
+        draft_temp_scale: if draft_temp_scale > 0.0 {
+            draft_temp_scale
+        } else {
+            1.0
+        },
+    })
+}
+
+/// Where the model runs: `--device`, else config `device.kind`, else the CPU (spec S19-R068).
+fn device_kind(flag: Option<&str>, cfg: &Config) -> Result<DeviceKind, CliError> {
+    match (flag, cfg.device.kind.as_deref()) {
+        (Some(text), _) => {
+            DeviceKind::parse(text).map_err(|e| CliError::Usage(format!("--device: {e}")))
+        }
+        (None, Some(text)) => DeviceKind::parse(text).map_err(CliError::Usage),
+        (None, None) => Ok(DeviceKind::Cpu),
+    }
+}
+
 /// MiB to bytes without wrapping: an absurd config value saturates instead of silently turning into a tiny budget.
 fn mib_to_bytes(mib: usize) -> usize {
     mib.saturating_mul(1 << 20)
@@ -528,7 +535,103 @@ async fn axum_serve(
 
 #[cfg(test)]
 mod tests {
-    use super::{duration_secs, mib_to_bytes};
+    use super::*;
+
+    /// A config file's text, and the variables of a process.
+    fn config(text: &str) -> Config {
+        strata_config::with_overrides(text, &[]).unwrap().0
+    }
+
+    fn vars<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        |name| {
+            let hit = set.iter().find(|(k, _)| *k == name);
+            hit.map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn the_context_has_a_floor_and_a_ceiling() {
+        assert!(check_context(1).is_ok() && check_context(1 << 30).is_ok());
+        assert!(check_context(0).is_err() && check_context((1 << 30) + 1).is_err());
+    }
+
+    #[test]
+    fn the_acceptance_rule_comes_from_the_environment_then_the_config() {
+        let coupled = config("[speculation]\naccept = \"coupled\"\n");
+        let rule = |cfg: &Config, set: &[(&str, &str)]| draft_accept(cfg, &vars(set)).unwrap();
+        assert_eq!(rule(&Config::default(), &[]), DraftAccept::Exact);
+        assert_eq!(rule(&coupled, &[]), DraftAccept::Coupled);
+        let prob = ("STRATA_SPEC_PROB", "1");
+        assert_eq!(rule(&coupled, &[prob]), DraftAccept::Prob);
+        // both set: the probabilistic rule; a 0 leaves the choice to the config
+        assert_eq!(
+            rule(&Config::default(), &[("STRATA_SPEC_COUPLED", "1"), prob]),
+            DraftAccept::Prob
+        );
+        assert_eq!(
+            rule(&coupled, &[("STRATA_SPEC_PROB", "0")]),
+            DraftAccept::Coupled
+        );
+        assert!(draft_accept(&coupled, &vars(&[("STRATA_SPEC_PROB", "yes")])).is_err());
+    }
+
+    #[test]
+    fn the_prompt_cache_keeps_the_defaults_the_config_does_not_set() {
+        let read = |cfg: &Config, set: &[(&str, &str)]| prompt_cache(cfg, &vars(set)).unwrap();
+        let (plain, entries, bytes) = read(&Config::default(), &[]);
+        assert_eq!(plain, Schedule::default());
+        assert_eq!(entries, strata_server::cpu::DEFAULT_PROMPT_CACHE);
+        assert_eq!(bytes, strata_server::cpu::DEFAULT_PROMPT_CACHE_MIB << 20);
+        let cfg = config(
+            "[model]\nprompt_cache = 5\nprompt_cache_mib = 2\nprompt_cache_root = 0\ncache_message_boundary = true\n",
+        );
+        let (set, entries, bytes) = read(&cfg, &[]);
+        assert_eq!((entries, bytes), (5, 2 << 20));
+        assert_eq!(
+            (set.root, set.every, set.message_boundary),
+            (0, plain.every, true)
+        );
+        let off = [("STRATA_CACHE_MESSAGE_BOUNDARY", "0")];
+        assert!(!read(&cfg, &off).0.message_boundary);
+    }
+
+    #[test]
+    fn the_draft_tuning_is_off_by_default_and_bounded() {
+        let none = Config::default();
+        assert_eq!(
+            mtp_tuning(None, &none, &vars(&[])).unwrap(),
+            MtpTuning::default()
+        );
+        let cfg = config("[speculation]\nmin_p = 0.25\n");
+        assert_eq!(mtp_tuning(None, &cfg, &vars(&[])).unwrap().min_p, 0.25);
+        assert_eq!(mtp_tuning(Some(0.5), &cfg, &vars(&[])).unwrap().min_p, 0.5);
+        for p in [-0.1, 1.1, f64::NAN] {
+            assert!(mtp_tuning(Some(p), &none, &vars(&[])).is_err(), "{p}");
+        }
+        let set = [
+            ("STRATA_SPEC_MIN_TEMP", "-1"),
+            ("STRATA_SPEC_PROB_DT", "0"),
+            ("STRATA_SPEC_PROB_GATE", " top "),
+        ];
+        let t = mtp_tuning(None, &none, &vars(&set)).unwrap();
+        assert_eq!(
+            (t.min_temp, t.draft_temp_scale, t.prob_gate_top),
+            (0.0, 1.0, true)
+        );
+    }
+
+    #[test]
+    fn the_device_flag_goes_over_the_config() {
+        let cfg = config("[device]\nkind = \"hip\"\n");
+        assert_eq!(
+            device_kind(None, &Config::default()).unwrap(),
+            DeviceKind::Cpu
+        );
+        assert_eq!(device_kind(None, &cfg).unwrap(), DeviceKind::Hip);
+        assert_eq!(device_kind(Some("cpu"), &cfg).unwrap(), DeviceKind::Cpu);
+        let e = device_kind(Some("tpu"), &cfg).unwrap_err().to_string();
+        assert!(e.contains("--device: "), "{e}");
+    }
 
     #[test]
     fn mib_to_bytes_saturates_instead_of_wrapping() {
