@@ -4,9 +4,12 @@
 
 pub use strata_testkit as engine_fixture;
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 
-use strata_gguf::Value;
+use strata_gguf::writer::{TensorSpec, write_gguf};
+use strata_gguf::{GgmlType, Value};
 
 /// A GPT-2 style tokenizer with 96 tokens and a chat template.
 fn tokenizer() -> Vec<(&'static str, Value)> {
@@ -52,6 +55,77 @@ pub fn tiny_model(dir: &std::path::Path, name: &str, seed: u64) -> PathBuf {
     let bytes = engine_fixture::tiny_model_with(seed, &meta);
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// A loopback server over a `MockEngine` that replies with `script` (cycling), optionally keyed.
+pub fn serve_mock(script: &[&str], key: Option<&str>) -> String {
+    let engine = std::sync::Arc::new(strata_server::engine::MockEngine::new(script));
+    let app = strata_server::router(
+        engine,
+        strata_server::ServerConfig {
+            api_key: key.map(str::to_owned),
+            ..strata_server::ServerConfig::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::from_std(listener).unwrap();
+                let _ = strata_server::serve(l, app).await;
+            });
+    });
+    url
+}
+
+/// Serves `body` on 127.0.0.1 for every request until the test process exits.
+pub fn serve_http(body: Vec<u8>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/m.gguf", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(&body);
+        }
+    });
+    url
+}
+
+/// A metadata-only `qwen35moe` file with one small tensor, for launch-plan tests that never load its weights.
+pub fn tiny_metadata_model(dir: &std::path::Path) -> PathBuf {
+    let meta = vec![
+        (
+            "general.architecture".to_owned(),
+            Value::Str("qwen35moe".into()),
+        ),
+        ("general.name".to_owned(), Value::Str("tiny".into())),
+    ];
+    let ts = vec![TensorSpec {
+        name: "a".into(),
+        dims: vec![32],
+        ty: GgmlType::F32,
+        data: vec![0; 128],
+    }];
+    let p = dir.join("tiny.gguf");
+    std::fs::write(&p, write_gguf(&meta, &ts, 32)).unwrap();
     p
 }
 

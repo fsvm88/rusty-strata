@@ -3,7 +3,7 @@
 //! the argument contract through the real binary.
 #![allow(missing_docs)]
 
-use std::sync::Arc;
+mod support;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -128,32 +128,6 @@ fn the_seven_views_render_their_fields_from_a_snapshot() {
     assert!(View::parse(8).unwrap_err().contains("views 1 to 7"));
 }
 
-/// The mock server of the CLI tests (a real `strata_server` router over a `MockEngine`).
-fn serve_mock(key: Option<&str>) -> String {
-    let engine = Arc::new(strata_server::engine::MockEngine::new(&[]));
-    let app = strata_server::router(
-        engine,
-        strata_server::ServerConfig {
-            api_key: key.map(str::to_owned),
-            ..strata_server::ServerConfig::default()
-        },
-    );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let l = tokio::net::TcpListener::from_std(listener).unwrap();
-                let _ = strata_server::serve(l, app).await;
-            });
-    });
-    url
-}
-
 fn run_monitor(args: &[&str]) -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_strata"))
         .arg("monitor")
@@ -165,7 +139,7 @@ fn run_monitor(args: &[&str]) -> std::process::Output {
 // covers S14-R017
 #[test]
 fn a_once_run_prints_a_snapshot_from_the_mock_server() {
-    let url = serve_mock(None);
+    let url = support::serve_mock(&[], None);
     // the default view (Overview) on a live server
     let out = run_monitor(&["--url", &url, "--once"]);
     assert!(out.status.success(), "{:?}", out);
@@ -194,7 +168,7 @@ fn a_once_run_prints_a_snapshot_from_the_mock_server() {
     let out = run_monitor(&["--host", "127.0.0.1", "--port", port, "--once"]);
     assert!(out.status.success(), "{:?}", out);
     // a server with a key: the wrong key is a 401 and exit 1, the right one succeeds
-    let url = serve_mock(Some("sk-test-key-1234"));
+    let url = support::serve_mock(&[], Some("sk-test-key-1234"));
     let out = run_monitor(&["--url", &url, "--once", "--api-key", "wrong"]);
     assert!(!out.status.success());
     let err = String::from_utf8(out.stderr).unwrap();

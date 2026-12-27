@@ -10,6 +10,7 @@
 - Done `314a87f7` (P13): inline `GgufSet::located` shared by data/advice/range readers. Shard-1 and all missing-name tests plus the full GGUF suite and scoped Clippy passed; no performance measurement.
 - Done `a64dda15` (T2): seven `with_bytes` wrappers now call `moe_trio::with_file`; same 86 tests before/after and scoped Clippy. Net -71 lines.
 - Done `84a9a54c` (T3): 30 `bits` copies and both token LCGs now use shared helpers, plus HIP/testkit variants. Full engine package passed before/after; affected HIP/testkit targets and Clippy passed. Commit net -92 lines including staged notes; ignored real files unrun.
+- Done `e9146d80` (T1): one `common::device_request` default constructor replaces eight full literals, with local overrides only. First migration failed before the helper existed; 65 default + 152 active device-feature tests passed serially (3 real-file ignored), Clippy both ways. Net -151 lines including staged notes.
 
 ## Third DRY survey, 2026-12-27: DONE, survey only
 - At `d7b4d184` on clean `main`. Fresh full index: 25,939 nodes, 146,292 edges, 1,227 files (117 partial parses, 738 unresolved calls, 40 exclusions by design).

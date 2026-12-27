@@ -2,36 +2,10 @@
 //! and no device is involved.
 #![allow(missing_docs)]
 
+mod support;
+use support::serve_mock;
+
 use std::process::{Command, Output};
-use std::sync::Arc;
-
-use strata_server::engine::MockEngine;
-
-/// A loopback server over a `MockEngine` that replies with `script` (cycling), optionally keyed.
-fn serve_mock(script: &[&str], key: Option<&str>) -> String {
-    let engine = Arc::new(MockEngine::new(script));
-    let app = strata_server::router(
-        engine,
-        strata_server::ServerConfig {
-            api_key: key.map(str::to_owned),
-            ..strata_server::ServerConfig::default()
-        },
-    );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let l = tokio::net::TcpListener::from_std(listener).unwrap();
-                let _ = strata_server::serve(l, app).await;
-            });
-    });
-    url
-}
 
 fn bench(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_strata"))

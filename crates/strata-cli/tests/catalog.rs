@@ -1,8 +1,9 @@
 //! S16-R004/R006: the catalog file, license lines, and `models pull NAME` through the real binary.
 #![allow(missing_docs)]
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+mod support;
+use support::serve_http as serve_once;
+
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
@@ -97,30 +98,6 @@ license_url = "https://example.org/license"
         ),
         "unknown keys are refused"
     );
-}
-
-fn serve_once(body: Vec<u8>) -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/m.gguf", l.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for s in l.incoming() {
-            let Ok(mut s) = s else { return };
-            let mut r = BufReader::new(s.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                    break;
-                }
-            }
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = s.write_all(&body);
-        }
-    });
-    url
 }
 
 // covers S16-R004

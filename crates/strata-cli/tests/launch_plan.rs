@@ -1,30 +1,12 @@
 //! S14-R001 (`launch --plan` changes nothing) and S14-R005 (context spellings, parallel, mtp), through the binary.
 #![allow(missing_docs)]
 
+mod support;
+use support::tiny_metadata_model as tiny_model;
+
 use std::process::Command;
 
 use strata_cli::launch::parse_context;
-use strata_gguf::writer::{TensorSpec, write_gguf};
-use strata_gguf::{GgmlType, Value};
-
-fn tiny_model(dir: &std::path::Path) -> std::path::PathBuf {
-    let meta = vec![
-        (
-            "general.architecture".to_owned(),
-            Value::Str("qwen35moe".into()),
-        ),
-        ("general.name".to_owned(), Value::Str("tiny".into())),
-    ];
-    let ts = vec![TensorSpec {
-        name: "a".into(),
-        dims: vec![32],
-        ty: GgmlType::F32,
-        data: vec![0; 128],
-    }];
-    let p = dir.join("tiny.gguf");
-    std::fs::write(&p, write_gguf(&meta, &ts, 32)).unwrap();
-    p
-}
 
 fn launch(args: &[&str], state: &std::path::Path) -> (i32, String, String) {
     let o = Command::new(env!("CARGO_BIN_EXE_strata"))
