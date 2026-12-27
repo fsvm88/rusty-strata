@@ -167,6 +167,7 @@ Survey only: no source changed, and no test or benchmark was run. This starts af
 
 - **T7 (DeepSeek fixture writers):** not integrated. The allocation-preserving revision saved only 13 source lines, while even a reduced permanent golden test made the patch net-positive. The agent reported all 121 V4/V4.1 call-site combinations byte-identical before/after; external patches, generator and manifests are under `/tmp/opencode/t7-exhaustive/`. This is agent-reported evidence, not a parent-integrated result.
 - **P15 (Vulkan descriptors):** not integrated and the worktree was restored clean. The meaningful reuse was in `dispatch`/`time_dispatches`, saving only about 5 production lines while adding substantial tests; no device allocation, performance or parity gate was available for that hot path.
+- **P6/P7 (HIP range and Q8 checks):** not integrated and the worktree was restored clean. Even the compact revision was 96 insertions/49 deletions (net +47) with adequate boundary coverage. The production helpers would need `#[inline]` and device allocation/performance/parity evidence if this is revived; the earlier host tests and Clippy passes do not establish hot-path neutrality.
 
 ### Method and current size
 
