@@ -133,7 +133,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table with the sa
 
 ## Research (`research/`)
 
-- [Duplication survey and implementation](research/dry-after-helper-survey.md): shared validation, device operations, tests and oracles. At `8ff03774`, 713 fewer lines in `crates/` and `tools/` and 1,325 fewer exact duplicate lines in the scan. A second, survey-only pass at `8614bbc7` ranks additional cross-backend, fixture, numerical and server candidates.
+- [Duplication survey and implementation](research/dry-after-helper-survey.md): shared validation, device operations, tests and oracles. At `8ff03774`, 713 fewer lines in `crates/` and `tools/` and 1,325 fewer exact duplicate lines in the scan. A second pass at `8614bbc7` ranks cross-backend, fixture, numerical and server candidates and records their scoped implementation gates. The third survey at `d7b4d184` reindexes the current tree and ranks mechanical reuse, small pure helpers and fixture drivers, with per-patch gates and stop conditions.
 
 - [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md): `nemochonk` HIP/Vulkan speed before and after tuning; freshbench 7/7 and freshbench2 23/25 on both backends with one build, same answers, 28-29 tok/s
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts

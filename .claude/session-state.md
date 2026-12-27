@@ -1,6 +1,12 @@
 # Session state (resume log)
 
-## Second DRY implementation, 2026-12-27: IN PROGRESS
+## Third DRY survey, 2026-12-27: DONE, survey only
+- At `d7b4d184` on clean `main`. Fresh full index: 25,939 nodes, 146,292 edges, 1,227 files (117 partial parses, 738 unresolved calls, 40 exclusions by design).
+- Repeat scan: 1,023 files, 276,008 retained lines; 590 exact groups / 8,943 extra lines and 806 masked groups / 20,098, down from 596 / 9,059 and 817 / 20,406 at `8614bbc7`. These are clone upper bounds, not savings.
+- Ranked production and fixture queues, current line references, gates and stop conditions: `ai-docs/research/dry-after-helper-survey.md`, "Third survey". Rough planning total: 0.85–1.15k net lines unconditional, 0.95–1.35k including conditional/optional rows; not measured and not additive guarantees.
+- No source changed and no tests or benchmarks run for this survey. Largest mechanical items: shared `DeviceRequest`, existing `with_file`/`bits`/test helpers, CLI support and Vulkan real-test drivers. First numerical item: P1, DeepSeek per-head attention with a bit gate.
+
+## Second DRY implementation, 2026-12-27: PAUSED at `d7b4d184` (scoped gates only)
 - User: "Use DeepSeek sub-agents to fix everything". Using `openrouter/deepseek/deepseek-v4.1-flash-1214` in isolated worktrees under `/home/falcon/.local/share/opencode/worktree/38df9d/`; parent reviews every diff before commit. Targets are under `/data/projects/fsvm88/rusty-strata-targets/`.
 - Done `b24a5e83`: one `take_pending` rule for Anthropic text/reasoning/calls, with table-driven parser coverage. Parent ran 21 tests and production/test Clippy with the `scripts/ci.sh` policies. Raw `-D warnings` on test targets is the wrong policy; use its `TEST_ALLOW` flags.
 - Done `4a6ca299`: one Prometheus histogram renderer for `strata:` and `vllm:` families. Parent ran 18 metrics + 18 step-metrics + 5 lib tests and production/all-target Clippy. The optional-sample helper is still separate.
@@ -13,7 +19,7 @@
 - Done `b5895fc2`: shared `GROUP_MAX`, `batch_rows`, `ffn_rows`, `output_len`, `group_base` and `job_shape`, all inlined. Per-job lookup, Vulkan lock/alignment and short-circuit order match the original; real-device performance is unmeasured. Parent ran 7 offload lib + 3 batch-head + 1 fault tests, HIP/Vulkan checks and Clippy.
 - Done `7a53d536`: FFN/group/batch submission atomics and record rules moved into `Counters`, with inlined methods and unchanged backend getters/update order/`OffloadStats`. Parent ran 8 offload lib + 3 batch-head + 1 fault tests, HIP/Vulkan test-target checks and Clippy. Device execution remains unmeasured.
 - Done `96473012`: `HcMix`, `mix_streams` and `collapse_streams` share V4/V4.1 HC arithmetic; V4's original triple return and `pre` lifetime are restored and both helpers are inlined. Parent independently regenerated 6 fixtures x 4 paths: all 537,600 logits matched byte-for-before/after (SHA-256 `22eddc97...a675d`). Scoped DeepSeek tests, 145 lib tests and Clippy passed. Real-file DeepSeek runs remain unmeasured.
-- Next: DeepSeek per-head attention arithmetic with the same exact bit gate; then conditional oracle/server-test helpers and an offload lookup/store-lock simplicity review. Full CI and device/real-file gates have not run yet.
+- Old next queue: DeepSeek per-head attention arithmetic with the same exact bit gate; then conditional oracle/server-test helpers and an offload lookup/store-lock simplicity review. The third survey above supersedes the order; its P1 is the same attention item. Full CI and device/real-file gates have not run for the second implementation series.
 
 ## Second DRY survey, 2026-12-27: DONE, survey only
 - At `8614bbc7`, additional candidates and stop conditions are in `ai-docs/research/dry-after-helper-survey.md`, "Second survey". Largest: shared NemoChonk offload rules, the testkit hybrid mixer, DeepSeek V4/V4.1 arithmetic and one HTTP generation starter. No code changed; no tests or benchmarks run.
