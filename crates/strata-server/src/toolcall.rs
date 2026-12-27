@@ -613,17 +613,8 @@ fn parse_template(schemas: &Map<String, Value>, body: &str) -> Option<(String, V
             },
         };
         rest = after;
-        let value = unframe(value);
-        let declared = props
-            .and_then(|p| p.get(&pname))
-            .and_then(|p| p.get("type"))
-            .and_then(Value::as_str);
-        let v = if declared == Some("string") {
-            Value::String(value.to_owned())
-        } else {
-            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
-        };
-        args.insert(pname, v);
+        let text = is_text(props.and_then(|p| p.get(&pname)));
+        args.insert(pname, typed_value(unframe(value), text));
     }
     Some((name.to_owned(), Value::Object(args)))
 }
@@ -1013,6 +1004,20 @@ pub fn forced_opening(choice: Option<&Value>, tools: Option<&[Value]>) -> Option
     }
 }
 
+/// Whether a parameter is declared as a string by its `schema`.
+fn is_text(schema: Option<&Value>) -> bool {
+    schema.and_then(|p| p.get("type")).and_then(Value::as_str) == Some("string")
+}
+
+/// A parameter's value from its text (S12d-R001): the text of a declared string; of any other the JSON it holds, else the text. The
+/// streamed pieces and the final parse both read it here: they must add up to the same arguments.
+fn typed_value(raw: &str, text: bool) -> Value {
+    (!text)
+        .then(|| serde_json::from_str(raw).ok())
+        .flatten()
+        .unwrap_or_else(|| Value::String(raw.to_owned()))
+}
+
 /// The text inside a parameter's `<parameter=..>...</parameter>`: one leading and one trailing newline removed (S12d-R001).
 fn unframe(raw: &str) -> &str {
     let v = raw.strip_prefix('\n').unwrap_or(raw);
@@ -1097,11 +1102,7 @@ impl Streamed {
     }
 
     fn declared_string(&self) -> bool {
-        self.props
-            .get(self.key.as_str())
-            .and_then(|p| p.get("type"))
-            .and_then(Value::as_str)
-            == Some("string")
+        is_text(self.props.get(self.key.as_str()))
     }
 
     fn send(&mut self, out: &mut String, piece: &str) {
@@ -1159,8 +1160,7 @@ impl Streamed {
                     let Some(e) = param_end(region, false) else {
                         break;
                     };
-                    let v = unframe(&region[..e]);
-                    let v = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_owned()));
+                    let v = typed_value(unframe(&region[..e]), false);
                     let piece =
                         format!("{}{}", self.open_member(), py_json::dumps(&v, None, false));
                     self.send(&mut out, &piece);
@@ -1246,5 +1246,44 @@ impl ToolParser {
             arguments,
             complete: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::{is_text, typed_value};
+    use serde_json::{Value, json};
+
+    // covers S12d-R001
+    #[test]
+    fn a_value_is_json_unless_it_is_declared_or_only_reads_as_text() {
+        for (raw, value) in [
+            ("1", json!(1)),
+            ("true", json!(true)),
+            ("[1, 2]", json!([1, 2])),
+            ("null", Value::Null),
+            ("\"x\"", json!("x")),
+            // not JSON: the text itself
+            ("01", json!("01")),
+            ("{", json!("{")),
+            ("Paris", json!("Paris")),
+            ("", json!("")),
+        ] {
+            assert_eq!(typed_value(raw, false), value, "{raw:?}");
+            assert_eq!(
+                typed_value(raw, true),
+                json!(raw),
+                "{raw:?} declared a string"
+            );
+        }
+        assert!(is_text(Some(&json!({"type": "string"}))));
+        for schema in [
+            json!({"type": "integer"}),
+            json!({"type": ["string", "null"]}),
+            json!({}),
+        ] {
+            assert!(!is_text(Some(&schema)), "{schema}");
+        }
+        assert!(!is_text(None));
     }
 }
