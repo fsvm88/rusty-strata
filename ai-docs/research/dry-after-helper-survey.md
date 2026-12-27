@@ -179,6 +179,7 @@ At `15457eca`, `scripts/ci.sh` passed in 435 s with `STRATA_REQUIRE_DEVICE=hip,v
 
 ### Method and current size
 
+- Final repeat scan at `199737c6` was **not run**: `/tmp/opencode/dry.py` and `/tmp/opencode/summarize_dry.py` were absent, and no repository-tracked alternative was found. The clone counts below are the earlier third-survey measurements, not refreshed final-tree figures; no new scan result is claimed.
 - Fresh full `codebase-memory-mcp` index: **25,939 nodes, 146,292 edges, 1,227 files**. The index reports 117 partial parses, 738 unresolved calls and 40 files excluded by design; reported sites below were checked in source rather than inferred from call edges. Its 794 `SIMILAR_TO` edges were used as another candidate source.
 - The same independent scanner as the second survey, over **1,023 files and 276,008 retained lines** (324,706 physical lines before retaining): Rust, C/C++ and headers, HIP/CUDA, shaders, shell, Python, HTML/CSS/JS and Jinja, including research programs. `ggml/`, generated tables and Unicode tables stay out.
 
