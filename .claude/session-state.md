@@ -1,9 +1,10 @@
 # Session state (resume log)
 
-## Refactoring, 2026-12-27 (user: "more pure functions ... properly unit-tested", file loading "written once"): BUILT, not pushed
+## Refactoring, 2026-12-27 (user: "more pure functions ... properly unit-tested", file loading "written once"): DONE, not pushed
 - `6810bca9`.. on `main`: one tensor reader (`GgufSet::view`), one key reader (`Keys`), `<Hparams>::read` per CPU loader, `weights`/`embed_rows` in HIP, `ReplyRoute` in the server, `launch`/`kld`/`serve` rules as functions. Table, behaviour changes and evidence: `ai-docs/research/refactor-survey.md`, section 13; design: ADR 0059.
 - A change to any loader: run `cargo test -p strata-engine --test load_golden` (`STRATA_BLESS=1` records it again; read the diff).
 - Not deployed to `strata.service`. `strata-gpu` untouched on the user's word.
+- Gate on `17eccbfb` passes; real files (Bonsai, Qwen4-35B, NemoChonk) give the same replies at `17643566`, before the server and CLI commits.
 - Left: `CpuEngine::generate`, `step_rows*`, one driver for the small HIP engines.
 
 ## Clean-up, 2026-12-27 (user: "Keep wgpu for now, leave it there. Lets do the rest of cleaning and dead code"): DONE, not pushed

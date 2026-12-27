@@ -266,7 +266,7 @@ User: "focus now on refactoring: ideally I want to have more pure functions and 
 
 The seven left in `strata-hip` want raw bytes: the host cache's staging, a size estimate, and the embedding table kept for `embed_rows`. `strata-gpu` keeps its five (the user's word).
 
-**This is not a smaller code base.** Without the tests the six crates have 8 lines fewer than before. What changed is what can be tested: about 1,270 lines of unit tests, none of which needs a card, a server or a model file.
+**This is not a smaller code base.** Without the tests the six crates have 21 lines fewer than before. What changed is what can be tested: about 1,670 lines of unit tests, none of which needs a card, a server or a model file.
 
 **What was built**
 
@@ -279,23 +279,26 @@ The seven left in `strata-hip` want raw bytes: the host cache's staging, a size 
 | `62a8ab45` | HIP: `weights` and `embed_rows` (`strata-hip/src/weights.rs`) |
 | `17643566` | Vulkan |
 | the four after it | `ReplyRoute` (server); `launch/plan.rs`, `kld`, `serve` (CLI) |
+| `17eccbfb` | tests for the metadata rules of the six loaders that had none (the message of `8b9a9153` says all had them) |
 
 Functions by length: `spawn_generation` 401 -> 222 lines, `launch` 541 -> 337, `serve` 481 -> 381, `kld_cmd` 327 -> 261.
 
 **What behaves differently, on purpose**
 
-- `qwen35`, `qwen35moe`, `qwen4exp`: `full_attention_interval`, `nextn_predict_layers` and the indexer widths used their default when the key had the wrong type. They now name the key, as every other loader did.
+- `qwen35`, `qwen35moe`, `qwen4exp`: `full_attention_interval`, `nextn_predict_layers` and the indexer widths used their default when the key had the wrong type. They now name the key, as the other loaders do for their numbers. Some booleans and arrays are still read as absent then (ADR 0059, "Limits").
 - Per-layer integer arrays may hold any integer type (they took three).
 - `deepseek4`: an expert-id table of a type other than I32 says so, instead of reporting dims that match. `wo_a` may be padded with ones.
-- HIP: a placed expert stack and an offloaded matrix are checked by dims, not only by bytes. Prompt chunks of `moe.rs` read their embedding rows in parallel.
-- Vulkan: the length of a 2-bit matrix is checked (a short one was cut silently); norms may be of any type the dequantiser knows.
+- HIP: a placed expert stack and an offloaded matrix are checked by dims, not only by bytes. Prompt chunks of `moe.rs` and the draft head (`model35/mtp.rs`) read their embedding rows in parallel. `STRATA_HC_Q8_0` also requantises a matrix whose dims are padded with ones, which it used to load as stored.
+- Vulkan: dims may be padded with ones, and norms may be of any type the dequantiser knows. (The message of `17643566` says that a short 2-bit matrix was cut silently. That is wrong: the reader sizes a tensor's bytes from its dims, so one with the right dims cannot be short.)
 - Some error texts of the HIP and Vulkan readers are now those of `strata-gguf`.
 
 **Evidence**
 
 - `load_golden`: of the 4,131 results, 9 changed, all from the first point above; the logits hashes of all files that load are the same.
 - Real files, `85fbd755` against `17643566`, greedy, two prompts, 64 tokens: the same replies for Bonsai Q2_0 and PTQ1_0 on HIP and Vulkan with the draft head, Qwen4-35B UD-Q5_K_XL on HIP (fixed placement) and NemoChonk on HIP and Vulkan. Peak memory within 5%. Load time the same where both runs had the file in the page cache (Bonsai, NemoChonk on Vulkan); for Qwen4-35B and NemoChonk on HIP the old binary ran first on a cold cache, so those times say nothing.
+- The real files were run before the server and CLI commits: those have the tests only.
 - Every other architecture: synthetic files only.
+- Gate: every step of `scripts/ci.sh` in parts. On the last CLI commit 2,461 default tests and the lints; on `17eccbfb` 975 device tests, the 684 of `strata-engine` and `strata-gguf`, the lints, `hip-layout` and `spec-coverage`. One failure on the way: `hip_is_not_opened_when_its_runtime_does_not_fit_beside_the_matrices` compares the card's free memory to 100 MiB while other device tests run; it passed three times alone and in the next full pass.
 - Decode speed was not measured beyond the times of those replies.
 
 **Left as it is:** `CpuEngine::generate` (its schedule of checkpoints is already a function; the rest is the order of device and cache calls), the `step_rows*` functions, one driver for the small HIP engines (a redesign, section 12).

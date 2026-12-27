@@ -31,6 +31,10 @@ Engine boundary: the server talks to the `Engine` trait, so tests run against `M
 - **Metadata:** `Keys` (`strata-engine/src/keys.rs`) reads keys under the architecture's prefix; each model's `<Hparams>::read` holds its own fallbacks and refusals, and `load` then only binds tensors. Rules shared by the MoE models are in `moe_lm.rs` and `model_support.rs`.
 - **Tests:** `hparams_tests.rs` (metadata-only files), `tests/load_golden.rs` (every key and tensor of 23 synthetic files, missing or damaged; `STRATA_BLESS=1` records it again).
 
+## Decisions kept apart from I/O (as built, `research/refactor-survey.md` section 13)
+- **A reply's text to its events:** `ReplyRoute` (`strata-server/src/reply_route.rs`): reasoning, rescued calls, the tool parser and the stop strings; text in, events out. `spawn_generation` owns the channel, the metrics and the cancelling.
+- **`strata launch`:** `strata-cli/src/cmd/launch/plan.rs`: context, key, identity, the server's arguments and the reports. The identity strings are hashed into state files, so they must stay as they are.
+
 ## Qwen4 (`qwen4exp`) decode on the HIP device (as built, ADR 0051, `research/qwen4-35b-a3b.md`)
 One token is about 1,385 launches on one stream (about 34 per layer), all in `strata-hip/src/model4.rs` (`HipQwen4`, the chunk path with `n == 1`) over the kernels in `hip/kernels.hip` and `hip/native_mmvq.cu`:
 - **Per layer:** `hc_combine_norm_q81` (stream write-back, RMS norm and the Q8_1 row in one launch, bit-identical to the CPU order) -> mixer (GDN: qkv/gate pair, beta/alpha pair, conv, delta, out; or sparse attention: q/k/v on one Q8_1 row, qk-norm-rope, KV append, split attention) -> `hc_sum_q81` (stream sum plus the next Q8_1 row) -> MoE: `k_quant3` (Q8_1 + Q8_K rows), router, `k_pub_words3` (publishes ids and weights to pinned memory), routed gate/up pair launch (Q5_K), `silu_mul`, routed down (Q6_K wave kernel), shared expert, then `combine_join_gate`, which waits on the CPU pool's flag only for experts that were not resident.
