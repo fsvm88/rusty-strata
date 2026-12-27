@@ -23,7 +23,7 @@
 use std::sync::Mutex;
 
 use strata_engine::expert_plan::{self, Profile};
-use strata_gguf::GgufSet;
+use strata_gguf::{Dims, GgufError, GgufSet};
 
 use crate::mat::Mat;
 use crate::{Buffer, ExpertStats, Hip, HipError, RouteCounts};
@@ -462,38 +462,23 @@ fn replan_shrink(failed: u64, earlier: u32) -> u64 {
 fn routed_geometry(set: &GgufSet, name: &str, n_expert: usize) -> Result<MatGeom, HipError> {
     let info = set
         .tensor_info(name)
-        .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
-    if info.dims.len() != 3 || info.dims[2] as usize != n_expert {
+        .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+    let [cols, rows, _] = info.dims[..] else {
         return Err(HipError::Invalid(format!(
             "{name}: dims {:?}, expected [cols, rows, {n_expert}]",
             info.dims
         )));
-    }
-    let (cols, rows) = (info.dims[0] as usize, info.dims[1] as usize);
-    let kind = info.ty;
-    if !crate::mat::exact_kind(kind) {
+    };
+    let (cols, rows) = (cols as usize, rows as usize);
+    // not `weights`: this only plans, and the load that follows scans the values
+    let t = set.view(name, &[cols, rows, n_expert], Dims::Exact)?;
+    if !crate::mat::exact_kind(t.ty) {
         return Err(HipError::Unsupported(format!(
             "{name}: weight kind {} has no HIP kernel",
-            kind.name()
+            t.ty.name()
         )));
     }
-    if !cols.is_multiple_of(kind.block_elems()) {
-        return Err(HipError::Invalid(format!(
-            "{name}: {cols} inputs is not a whole number of {}-value blocks",
-            kind.block_elems()
-        )));
-    }
-    let per_expert = crate::product(&[rows, cols / kind.block_elems(), kind.block_bytes()]);
-    let data = set
-        .tensor_data(name)
-        .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-    if data.len() != crate::product(&[per_expert, n_expert]) {
-        return Err(HipError::Invalid(format!(
-            "{name}: {} bytes, expected {per_expert} x {n_expert}",
-            data.len()
-        )));
-    }
-    Ok(MatGeom::new(per_expert))
+    Ok(MatGeom::new(t.row_bytes * rows))
 }
 
 /// The routed-use accounting of a per-expert placement (ADR 0021 D9).

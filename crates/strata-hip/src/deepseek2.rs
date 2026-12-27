@@ -444,11 +444,6 @@ impl<'a> HipDeepseek2<'a> {
         // matrices of a kind the native indexed launch runs, an f32 unwindowed latent cache, scores for the context under 256 MiB
         let split_kv = set.tensor_info("blk.0.attn_k_b.weight").is_some()
             && set.tensor_info("blk.0.attn_v_b.weight").is_some();
-        let kind_ok = |name: &str, cols: usize| {
-            set.tensor_info(name).is_some_and(|i| {
-                Hip::mmvq_ids_supported(i.ty) && cols.is_multiple_of(i.ty.block_elems().max(32))
-            })
-        };
         // the legacy unsplit `attn_kv_b` is split at load (the value half as stored, the key half requantised to Q8_0)
         let legacy_kv = !split_kv
             && set.tensor_info("blk.0.attn_kv_b.weight").is_some_and(|i| {
@@ -468,10 +463,7 @@ impl<'a> HipDeepseek2<'a> {
         });
         let device_attn = hip.fast_matvec()
             && indexer_ok
-            && (legacy_kv
-                || (split_kv
-                    && kind_ok("blk.0.attn_k_b.weight", nope)
-                    && kind_ok("blk.0.attn_v_b.weight", kl)))
+            && (legacy_kv || (split_kv && crate::mla::per_head_ok(set, 0, nope, kl)))
             && hip.kv_window().is_none()
             && Hip::mla_part_floats(context, CHUNK, nh, kl) * 4 <= 256 << 20
             && (nope + rp) <= 512

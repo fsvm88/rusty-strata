@@ -18,7 +18,7 @@ use strata_engine::offload::{
 use strata_engine::residency::{
     Admitted, ExpertStore, ProfileUpload, StoreSize, validate_profile_uploads,
 };
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::{Dims, GgmlType, GgufSet};
 
 use crate::batch::{GROUP_ACTS, GROUP_BYTES, RowSel, RowsAct};
 use crate::mat::{Mat, exact_kind};
@@ -88,15 +88,14 @@ fn find<'a>(
     let mut need = 64u64 << 20;
     let mut found = Vec::with_capacity(tensors.len());
     for (name, rows, cols) in tensors {
-        let info = set
-            .tensor_info(name)
-            .filter(|i| exact_kind(i.ty))
-            .ok_or_else(|| HipError::Invalid(format!("{name}: no tensor with an exact kernel")))?;
-        let data = set
-            .tensor_data(name)
-            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        need = need.saturating_add(allocated(data.len() as u64));
-        found.push((name.as_str(), *rows, *cols, info.ty, data));
+        let t = set.view(name, &[*cols, *rows], Dims::Padded)?;
+        if !exact_kind(t.ty) {
+            return Err(HipError::Invalid(format!(
+                "{name}: no tensor with an exact kernel"
+            )));
+        }
+        need = need.saturating_add(allocated(t.data.len() as u64));
+        found.push((name.as_str(), *rows, *cols, t.ty, t.data));
     }
     if need > budget {
         return Err(HipError::Unsupported(format!(

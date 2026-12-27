@@ -16,9 +16,10 @@
     reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
 )]
 
+use crate::weights::embed_rows;
 use std::sync::Arc;
 use strata_engine::model4::{PleHp, Qwen4Exp};
-use strata_gguf::{GgmlType, GgufSet, dequantize_row};
+use strata_gguf::{GgmlType, GgufSet};
 
 use crate::expert_place;
 use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
@@ -1565,17 +1566,7 @@ impl<'a> HipQwen4<'a> {
         let w = &mut self.work;
         // start the stream: a device layer 0 repeats the host gather, otherwise the CPU embed runs
         if self.mask[0] {
-            let rb = Mat::row_bytes(self.tok_kind, s.e);
-            let at = token as usize * rb;
-            let mut row = vec![0f32; s.e];
-            dequantize_row(
-                self.tok_kind,
-                self.tok.get(at..at + rb).ok_or_else(|| {
-                    HipError::Invalid(format!("embedding row {token} outside the table"))
-                })?,
-                &mut row,
-            )
-            .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            let row = embed_rows((self.tok_kind, self.tok), s.e, &[token], None)?;
             hip.upload_f32(&w.x, &row)?;
             hip.repeat(&w.x, s.e, s.hc, &w.res)?;
         } else {
@@ -3743,27 +3734,7 @@ impl HipQwen4<'_> {
             st.stage(hip, 0, [&l0.moe.gate, &l0.moe.up, &l0.moe.down])?;
         }
         // the embeddings, one host-dequantised row per token, repeated into the hyper-connection streams
-        let rb = Mat::row_bytes(self.tok_kind, s.e);
-        let mut rows = vec![0f32; n * s.e];
-        {
-            // one row per token, independent: dequantised in parallel (a 2,048-row chunk took ~15 ms on one thread with the
-            // device idle)
-            use rayon::prelude::*;
-            let (tok_kind, tok) = (self.tok_kind, &self.tok);
-            rows.par_chunks_mut(s.e)
-                .zip(tokens.par_iter())
-                .try_for_each(|(dst, &token)| {
-                    let at = token as usize * rb;
-                    dequantize_row(
-                        tok_kind,
-                        tok.get(at..at + rb).ok_or_else(|| {
-                            HipError::Invalid(format!("embedding row {token} outside the table"))
-                        })?,
-                        dst,
-                    )
-                    .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))
-                })?;
-        }
+        let rows = embed_rows((self.tok_kind, self.tok), s.e, tokens, None)?;
         hip.upload_f32(&c.x, &rows)?;
         hip.repeat_rows(&c.x, s.e, s.hc, &c.res, n)?;
         // The PLE layer's per-token embeddings and the token history advance in token order on a *local* view: the

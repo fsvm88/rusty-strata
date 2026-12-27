@@ -15,12 +15,13 @@
 
 use std::ops::Range;
 
+use crate::weights::embed_rows;
 use strata_engine::arch::Arch;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::{ModelError, SeqState};
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
-use strata_gguf::{GgmlType, GgufSet, dequantize_row};
+use strata_gguf::{GgmlType, GgufSet};
 
 use crate::dense_seq::Kv;
 use crate::expert_place;
@@ -932,17 +933,8 @@ impl<'a> HipMoe<'a> {
         let q8 = Some((&w.q8d, &w.q8s));
         // the embedding row: a device gather for the supported kinds, else one host dequantised row
         if let Some(data) = self.embed_host {
-            let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
-            let at = token as usize * rb;
-            let mut row = vec![0f32; s.e];
-            dequantize_row(
-                self.tok_embd.kind,
-                data.get(at..at + rb).ok_or_else(|| {
-                    HipError::Invalid(format!("embedding row {token} outside the table"))
-                })?,
-                &mut row,
-            )
-            .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
+            let table = (self.tok_embd.kind, data);
+            let row = embed_rows(table, s.e, &[token], None)?;
             hip.upload_f32(&w.x, &row)?;
         } else {
             let tok = i32::try_from(token).map_err(|_| HipError::Invalid("token".into()))?;
@@ -1195,19 +1187,8 @@ impl HipMoe<'_> {
         let bucket_family = self.cpu.family() == MoeFamily::Qwen3;
         // embeddings: a device gather for the supported kinds, else one host-dequantised row per token
         if let Some(data) = self.embed_host {
-            let rb = Mat::row_bytes(self.tok_embd.kind, s.e);
-            let mut rows = vec![0f32; n * s.e];
-            for (i, &token) in tokens.iter().enumerate() {
-                let at = token as usize * rb;
-                dequantize_row(
-                    self.tok_embd.kind,
-                    data.get(at..at + rb).ok_or_else(|| {
-                        HipError::Invalid(format!("embedding row {token} outside the table"))
-                    })?,
-                    &mut rows[i * s.e..(i + 1) * s.e],
-                )
-                .map_err(|e| HipError::Invalid(format!("embedding row {token}: {e}")))?;
-            }
+            let table = (self.tok_embd.kind, data);
+            let rows = embed_rows(table, s.e, tokens, None)?;
             hip.upload_f32(&c.x, &rows)?;
         } else {
             let ids: Vec<u8> = tokens

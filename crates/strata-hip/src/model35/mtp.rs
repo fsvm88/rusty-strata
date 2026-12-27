@@ -232,29 +232,11 @@ impl HipQwen35<'_> {
     /// The embedding rows of `tokens` as the model's input basis (`n * e` values): the file's rows mapped back from the
     /// Hadamard-rotated table, as the main forward does.
     fn embed_rows_host(&self, tokens: &[u32]) -> Result<Vec<f32>, HipError> {
-        let e = self.shape.e;
         let data = self
             .embed_host
             .ok_or_else(|| HipError::Unsupported("the draft head embeds on the host".into()))?;
-        let rb = Mat::row_bytes(self.tok_embd.kind, e);
-        let mut rows = vec![0f32; tokens.len() * e];
-        for (i, &t) in tokens.iter().enumerate() {
-            let at = t as usize * rb;
-            let row = &mut rows[i * e..(i + 1) * e];
-            dequantize_row(
-                self.tok_embd.kind,
-                data.get(at..at + rb).ok_or_else(|| {
-                    HipError::Invalid(format!("embedding row {t} outside the table"))
-                })?,
-                row,
-            )
-            .map_err(|er| HipError::Invalid(format!("embedding row {t}: {er}")))?;
-            if let Some(tx) = self.hd.as_ref().and_then(|x| x.embed) {
-                let r = tx.apply(row);
-                row.copy_from_slice(&r);
-            }
-        }
-        Ok(rows)
+        let latent = self.hd.as_ref().and_then(|x| x.embed);
+        embed_rows((self.tok_embd.kind, data), self.shape.e, tokens, latent)
     }
 
     /// One draft-block forward over `tokens.len()` (at most [`R`]) consecutive positions starting at `q0`, with the hidden

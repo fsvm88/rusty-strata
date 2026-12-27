@@ -10,11 +10,12 @@
 )]
 
 use strata_engine::model::ModelError;
-use strata_gguf::{GgmlType, GgufSet, dequantize_row};
+use strata_gguf::{GgmlType, GgufSet, TensorView, dequantize_row};
 
 use crate::batch::ExpertTiles;
 use crate::expert_place;
 use crate::host_cache::HostExpertCache;
+use crate::weights::weights;
 use crate::{Buffer, ExpertTableLayout, Hip, HipError, RowSel, RowsAct, f32_buffer};
 
 /// The error bridge from the CPU engine's loader.
@@ -302,60 +303,34 @@ impl Mat {
         rows_a: usize,
         rows_b: usize,
     ) -> Result<(Self, Self), HipError> {
-        let Some(info) = set.tensor_info(merged) else {
+        if set.tensor_info(merged).is_none() {
             return Ok((
                 Self::load(hip, set, a, cols, rows_a, 1)?,
                 Self::load(hip, set, b, cols, rows_b, 1)?,
             ));
-        };
+        }
         let rows = rows_a
             .checked_add(rows_b)
             .ok_or_else(|| HipError::Invalid(format!("{merged}: row count overflows")))?;
-        if info.dims != [cols as u64, rows as u64] {
-            return Err(HipError::Invalid(format!(
-                "{merged}: dims {:?}, expected [{cols}, {rows}]",
-                info.dims
-            )));
-        }
-        let kind = info.ty;
-        if !loadable_kind(kind) {
-            return Err(HipError::Unsupported(format!(
-                "{merged}: weight kind {} has no HIP kernel",
-                kind.name()
-            )));
-        }
-        let (bytes_a, bytes_b) = (
-            Self::tensor_bytes(kind, cols, rows_a, 1)
-                .map_err(|e| HipError::Invalid(format!("{merged}: {e}")))?,
-            Self::tensor_bytes(kind, cols, rows_b, 1)
-                .map_err(|e| HipError::Invalid(format!("{merged}: {e}")))?,
-        );
-        let data = set
-            .tensor_data(merged)
-            .map_err(|e| HipError::Invalid(format!("{merged}: {e}")))?;
-        check_finite_values(merged, kind, data)?;
-        if data.len() != bytes_a.saturating_add(bytes_b) {
-            return Err(HipError::Invalid(format!(
-                "{merged}: {} bytes, expected {bytes_a} + {bytes_b}",
-                data.len()
-            )));
-        }
-        let (da, db) = data.split_at(bytes_a);
+        let both = weights(set, merged, (cols, rows, 1), loadable_kind)?;
+        let (a, b) = both
+            .split_rows(rows_a)
+            .ok_or_else(|| HipError::Invalid(format!("{merged}: fewer than {rows_a} rows")))?;
         Ok((
             Self::assemble(
                 hip,
-                kind,
+                both.ty,
                 (cols, rows_a, 1),
-                (hip.buffer(da)?, None),
-                bytes_a,
+                (hip.buffer(a.data)?, None),
+                a.data.len(),
                 false,
             )?,
             Self::assemble(
                 hip,
-                kind,
+                both.ty,
                 (cols, rows_b, 1),
-                (hip.buffer(db)?, None),
-                bytes_b,
+                (hip.buffer(b.data)?, None),
+                b.data.len(),
                 false,
             )?,
         ))
@@ -388,28 +363,12 @@ impl Mat {
         cols: usize,
         rows: usize,
     ) -> Result<Self, HipError> {
-        let info = set
-            .tensor_info(name)
-            .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
-        let kind = info.ty;
-        if !matches!(kind, GgmlType::Bf16 | GgmlType::F16)
-            || !cols.is_multiple_of(32)
-            || info.dims != [cols as u64, rows as u64]
-        {
+        let float16 = |kind| matches!(kind, GgmlType::Bf16 | GgmlType::F16);
+        if !cols.is_multiple_of(32) || !set.tensor_info(name).is_some_and(|i| float16(i.ty)) {
             return Self::load(hip, set, name, cols, rows, 1);
         }
-        let data = set
-            .tensor_data(name)
-            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        check_finite_values(name, kind, data)?;
-        let rb = Self::row_bytes_checked(kind, cols)?;
-        if data.len() != crate::product(&[rows, rb]) {
-            return Err(HipError::Invalid(format!(
-                "{name}: {} bytes, expected {rows} x {rb}",
-                data.len()
-            )));
-        }
-        let bytes = requantize_rows_q8_0(kind, data, cols, rows)
+        let t = weights(set, name, (cols, rows, 1), float16)?;
+        let bytes = requantize_rows_q8_0(t.ty, t.data, cols, rows)
             .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
         let per_expert = bytes.len();
         Self::assemble(
@@ -481,32 +440,16 @@ impl Mat {
         layer: usize,
         matrix: usize,
     ) -> Result<Self, HipError> {
-        let info = set
-            .tensor_info(name)
-            .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
-        let kind = info.ty;
-        // the same gate as `load_in`: a kind with no exact kernel, a partial block and an overflowing size are all
-        // refused before a placed tensor is published or a segment is allocated
-        if !loadable_kind(kind) {
-            return Err(HipError::Unsupported(format!(
-                "{name}: weight kind {} has no HIP kernel",
-                kind.name()
-            )));
-        }
-        let per_expert = Self::tensor_bytes(kind, cols, rows, 1)?;
-        let total = per_expert.checked_mul(experts).ok_or_else(|| {
-            HipError::Invalid(format!(
-                "{name}: {per_expert} bytes x {experts} experts overflow"
-            ))
-        })?;
-        let data = set
-            .tensor_data(name)
-            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        check_finite_values(name, kind, data)?;
-        if data.len() != total || plan.n_expert != experts {
+        // checked before a placed tensor is published or a segment is allocated
+        let TensorView {
+            ty: kind,
+            data,
+            row_bytes,
+        } = weights(set, name, (cols, rows, experts), loadable_kind)?;
+        let per_expert = row_bytes * rows;
+        if plan.n_expert != experts {
             return Err(HipError::Invalid(format!(
-                "{name}: {} bytes for {experts} experts, the placement has {} per layer",
-                data.len(),
+                "{name}: {experts} experts, the placement has {} per layer",
                 plan.n_expert
             )));
         }
@@ -638,48 +581,12 @@ impl Mat {
         host: bool,
         layout: Option<ExpertTableLayout>,
     ) -> Result<Self, HipError> {
-        let info = set
-            .tensor_info(name)
-            .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
-        let want = if experts > 1 {
-            vec![cols as u64, rows as u64, experts as u64]
-        } else {
-            vec![cols as u64, rows as u64]
-        };
-        // one-row tensors are stored as a plain vector in the GGUF (for example the shared-expert gate)
-        let vector_ok = experts == 1 && rows == 1 && info.dims == [cols as u64];
-        // a grouped tensor may be stored flat, `[cols, rows * groups]` (DeepSeek V4's `wo_a`): the same bytes
-        let flat_ok =
-            experts > 1 && info.dims == [cols as u64, crate::product(&[rows, experts]) as u64];
-        // some converters pad a matrix to four dimensions with ones (`nemochonk`): the same bytes
-        let padded_ok = info.dims.len() > want.len()
-            && info.dims.starts_with(&want)
-            && info.dims[want.len()..].iter().all(|&d| d == 1);
-        if info.dims != want && !vector_ok && !flat_ok && !padded_ok {
-            return Err(HipError::Invalid(format!(
-                "{name}: dims {:?}, expected {want:?}",
-                info.dims
-            )));
-        }
-        let kind = info.ty;
-        if !loadable_kind(kind) {
-            return Err(HipError::Unsupported(format!(
-                "{name}: weight kind {} has no HIP kernel",
-                kind.name()
-            )));
-        }
-        let per_expert = Self::tensor_bytes(kind, cols, rows, 1)
-            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        let data = set
-            .tensor_data(name)
-            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        check_finite_values(name, kind, data)?;
-        if data.len() != crate::product(&[per_expert, experts]) {
-            return Err(HipError::Invalid(format!(
-                "{name}: {} bytes, expected {per_expert} x {experts}",
-                data.len()
-            )));
-        }
+        let TensorView {
+            ty: kind,
+            data,
+            row_bytes,
+        } = weights(set, name, (cols, rows, experts), loadable_kind)?;
+        let per_expert = row_bytes * rows;
         // Ternary Bonsai `PTQ1_0` (1.75 bits) matrices run through the 2-bit `PQ2_0` layout on the device: the same trits and
         // scales (repacked at load, about 21% more video memory for the matrix), decoded by the faster kernel. The token
         // embedding stays as stored (the host gathers its rows from the file's bytes). `STRATA_PTQ1_REPACK=0` keeps the 1.75-bit
@@ -749,30 +656,16 @@ impl Mat {
     ) -> Result<(Self, Self), HipError> {
         let per = nope.saturating_add(vd);
         let rows = crate::product(&[nh, per]);
-        let info = set
-            .tensor_info(name)
-            .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
-        if info.dims != [kl as u64, rows as u64] {
-            return Err(HipError::Invalid(format!(
-                "{name}: dims {:?}, expected [{kl}, {rows}]",
-                info.dims
-            )));
-        }
-        let kind = info.ty;
-        if !exact_kind(kind) || !kl.is_multiple_of(kind.block_elems()) || !nope.is_multiple_of(32) {
+        if !nope.is_multiple_of(32) {
             return Err(HipError::Unsupported(format!(
-                "{name}: weight kind {} with {kl} columns and {nope} key rows has no device split",
-                kind.name()
+                "{name}: {nope} key rows have no device split (a multiple of 32 does)"
             )));
         }
-        let data = set
-            .tensor_data(name)
-            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-        check_finite_values(name, kind, data)?;
-        let rb = Self::row_bytes_checked(kind, kl)?;
-        if data.len() != crate::product(&[rows, rb]) {
-            return Err(HipError::Invalid(format!("{name}: {} bytes", data.len())));
-        }
+        let TensorView {
+            ty: kind,
+            data,
+            row_bytes: rb,
+        } = weights(set, name, (kl, rows, 1), exact_kind)?;
         let mut vbytes = Vec::with_capacity(nh * vd * rb);
         let mut kbytes = Vec::with_capacity(nh * kl * (nope / 32) * 34);
         let mut w = vec![0f32; nope * kl];
@@ -2479,21 +2372,7 @@ pub(crate) fn check_finite_values(name: &str, kind: GgmlType, data: &[u8]) -> Re
 
 /// Converts a one-dimensional f32/F16/BF16 tensor to host f32 (the CPU engine's `f32_tensor`).
 pub(crate) fn f32_vec(set: &GgufSet, name: &str, n: usize) -> Result<Vec<f32>, HipError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| HipError::Invalid(format!("missing tensor {name}")))?;
-    let total: usize = info.dims.iter().map(|&d| d as usize).product();
-    if total != n {
-        return Err(HipError::Invalid(format!(
-            "{name}: {total} values, expected {n}"
-        )));
-    }
-    let data = set
-        .tensor_data(name)
-        .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-    let mut out = vec![0f32; n];
-    dequantize_row(info.ty, data, &mut out)
-        .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
+    let out = set.values(name, n)?;
     if let Some(i) = out.iter().position(|v| !v.is_finite()) {
         return Err(HipError::Invalid(format!(
             "{name}: non-finite value {} at {i} of {n} (a corrupt weight file)",

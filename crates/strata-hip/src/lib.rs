@@ -42,6 +42,7 @@ pub mod nemotron;
 pub mod offload;
 mod shared_impl;
 mod spin_pool;
+pub(crate) mod weights;
 mod whole_model;
 
 use std::ffi::CStr;
