@@ -20,6 +20,7 @@ use strata_engine::speculate::{
 use strata_gguf::GgufSet;
 
 use crate::engine::{EngineError, Finish, GenRequest, GenStats, StepStats, Timed};
+use crate::prompt_cache::usable_prefix;
 use crate::spec_support::{CountedDrafter, SnapshotCache};
 
 /// The shortest turn-boundary prefix worth a session (S19-R118): a shorter one is read again faster than a device read-back.
@@ -562,7 +563,7 @@ fn run_checked<S: DeviceSeq>(
     // an MTP engine reuses nothing, so a pin has no later request to serve
     let pin = req
         .pin
-        .filter(|&p| req.checkpoint && p < n && p > reused && !mtp_active);
+        .filter(|&p| req.checkpoint && usable_prefix(p, n) && p > reused && !mtp_active);
     // S19-R118: without a pin, the last turn marker of the prompt is the boundary the next turn of the conversation
     // repeats (the generation prompt after it is not). The session saved there replaces the prompt-end one.
     let turn_at = turn_boundary(ctx.turn, &req.ids, 0)
@@ -789,18 +790,18 @@ fn run_checked<S: DeviceSeq>(
     })
 }
 
-/// Whether a saved session of the sequence can fit the session cache at all ([`DeviceSeq::slot_bytes_estimate`] against
-/// [`SNAPSHOT_BYTES`]): a session over the budget is dropped by the cache, so reading it back first only costs time and memory
-/// (a 33k-token Bonsai session read back as f32 is about 4 GB and took about 4 s, at the prompt end and again at the end of
-/// the reply).
 /// The position of the prompt's last turn marker when a session there is worth taking (S19-R118): past what was reused,
 /// at least [`DEVICE_TURN_MIN`] tokens in, and not the last token.
 fn turn_boundary(turn: Option<u32>, ids: &[u32], reused: usize) -> Option<usize> {
     let turn = turn?;
     let at = ids.iter().rposition(|&t| t == turn)?;
-    (at >= DEVICE_TURN_MIN && at > reused && at + 1 < ids.len()).then_some(at)
+    (at >= DEVICE_TURN_MIN && at > reused && usable_prefix(at, ids.len())).then_some(at)
 }
 
+/// Whether a saved session of the sequence can fit the session cache at all ([`DeviceSeq::slot_bytes_estimate`] against
+/// [`SNAPSHOT_BYTES`]): a session over the budget is dropped by the cache, so reading it back first only costs time and memory
+/// (a 33k-token Bonsai session read back as f32 is about 4 GB and took about 4 s, at the prompt end and again at the end of
+/// the reply).
 fn save_fits<S: DeviceSeq>(seq: &S, budget: usize) -> bool {
     seq.slot_bytes_estimate() <= budget
 }

@@ -261,7 +261,7 @@ fn resolve_prefix(
             crate::prompt_cache::lcp(&head, ids)
         }
     };
-    if n < 1 || n >= ids.len().saturating_sub(1) {
+    if !crate::prompt_cache::usable_prefix(n, ids.len()) {
         return Ok(unusable(format!("tokens={n}")));
     }
     Ok(Some(n))

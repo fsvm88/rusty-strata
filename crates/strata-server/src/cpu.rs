@@ -1188,7 +1188,7 @@ impl Engine for CpuEngine {
         // request may checkpoint at all. A pin inside the reused prefix pins the checkpoint already there.
         let pin = req
             .pin
-            .filter(|&p| p + 1 < req.ids.len())
+            .filter(|&p| crate::prompt_cache::usable_prefix(p, req.ids.len()))
             .filter(|_| req.checkpoint)
             .filter(|_| self.prompt_cache_entries >= 3);
         if let Some(p) = req.pin

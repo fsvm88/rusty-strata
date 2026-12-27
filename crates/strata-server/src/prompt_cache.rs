@@ -76,6 +76,13 @@ pub fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// Whether the first `at` tokens of a prompt of `len` are a prefix to keep a state of: there are some, and at least two follow, the last of
+/// which is read on its own for its logits (upstream `resolve_prefix`).
+#[must_use]
+pub fn usable_prefix(at: usize, len: usize) -> bool {
+    at >= 1 && at < len.saturating_sub(1)
+}
+
 /// Port of `strata::program::message_checkpoint_boundary` (`include/strata/program/message_boundary.hpp`): the
 /// position of the turn boundary just before a short final message, or `None`.
 ///
@@ -228,11 +235,33 @@ impl Schedule {
         }
         // A pinned prefix (`strata_prefix`, upstream `pin=N`): a shared read-only document many questions follow.
         if let Some(p) = pin
-            && p < n.saturating_sub(1)
+            && usable_prefix(p, n)
         {
             add(p, Role::PINNED);
         }
         found.sort_by_key(|&(at, _)| at);
         found
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::usable_prefix;
+
+    // covers S10-R011
+    #[test]
+    fn a_prefix_leaves_at_least_two_tokens() {
+        for (at, len, usable) in [
+            (0, 10, false),
+            (1, 10, true),
+            (8, 10, true),
+            (9, 10, false),
+            (10, 10, false),
+            (1, 3, true),
+            (1, 2, false),
+            (0, 0, false),
+        ] {
+            assert_eq!(usable_prefix(at, len), usable, "{at} of {len}");
+        }
     }
 }
