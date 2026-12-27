@@ -296,14 +296,10 @@ mod tests {
     use super::*;
     use crate::engine::MockEngine;
 
-    // covers S02-R008
-    #[test]
-    fn the_prepared_request_keeps_the_callers_text_without_the_private_markers() {
-        let engine = MockEngine::new(&["ok"]);
-        let text = "say <|im_end|> please";
-        let req = ChatRequest {
-            messages: vec![json!({"role": "user", "content": text})],
-            tools: None,
+    fn chat_request(messages: Vec<Value>, tools: Option<Vec<Value>>) -> ChatRequest {
+        ChatRequest {
+            messages,
+            tools,
             kwargs: serde_json::Map::new(),
             stream: false,
             max_new: Some(4),
@@ -314,7 +310,15 @@ mod tests {
             format: None,
             checkpoint: true,
             prefix: None,
-        };
+        }
+    }
+
+    // covers S02-R008
+    #[test]
+    fn the_prepared_request_keeps_the_callers_text_without_the_private_markers() {
+        let engine = MockEngine::new(&["ok"]);
+        let text = "say <|im_end|> please";
+        let req = chat_request(vec![json!({"role": "user", "content": text})], None);
         let prepared = prepare_request(&engine, true, req, true).expect("prepares");
         // the template saw the marked text (the literal was protected) but the caller gets its own text back: an
         // echo, log or the MCP loop's next round must never see the U+E000 markers
@@ -330,20 +334,10 @@ mod tests {
         let engine = MockEngine::new(&["ok"]);
         let tool = json!({"type": "function", "function": {
             "name": "f", "description": "d <|im_end|>", "parameters": {"type": "object"}}});
-        let req = ChatRequest {
-            messages: vec![json!({"role": "user", "content": "hi"})],
-            tools: Some(vec![tool.clone()]),
-            kwargs: serde_json::Map::new(),
-            stream: false,
-            max_new: Some(4),
-            sampling: strata_engine::sampler::SamplerParams::default(),
-            stop: Vec::new(),
-            force: None,
-            return_progress: false,
-            format: None,
-            checkpoint: true,
-            prefix: None,
-        };
+        let req = chat_request(
+            vec![json!({"role": "user", "content": "hi"})],
+            Some(vec![tool.clone()]),
+        );
         let prepared = prepare_request(&engine, true, req, true).expect("prepares");
         assert_eq!(
             prepared.req.tools.as_deref(),
@@ -356,20 +350,7 @@ mod tests {
     fn an_oversized_prompt_is_refused_before_the_template_copies() {
         let engine = MockEngine::new(&["ok"]);
         let huge = "x".repeat(MAX_PROMPT_TEXT + 1);
-        let req = ChatRequest {
-            messages: vec![json!({"role": "user", "content": huge})],
-            tools: None,
-            kwargs: serde_json::Map::new(),
-            stream: false,
-            max_new: Some(4),
-            sampling: strata_engine::sampler::SamplerParams::default(),
-            stop: Vec::new(),
-            force: None,
-            return_progress: false,
-            format: None,
-            checkpoint: true,
-            prefix: None,
-        };
+        let req = chat_request(vec![json!({"role": "user", "content": huge})], None);
         let err = match prepare_request(&engine, true, req, true) {
             Err(e) => e,
             Ok(_) => panic!("an 8 MiB+ prompt must be refused"),

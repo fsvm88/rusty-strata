@@ -8,14 +8,13 @@ use std::sync::atomic::AtomicBool;
 
 use strata_engine::attention::KvFormat;
 use strata_engine::slotfile::Slot;
-use strata_gguf::Value;
 use strata_server::engine::{Engine, GenRequest, SlotFail};
 use strata_server::hip::{HipEngine, HipOptions};
 
 use strata_testkit::device;
 
 use common::generation::request_default;
-use common::meta::sized_tokenizer_meta;
+use common::meta::{byte_tokenizer_meta, sized_tokenizer_meta};
 use device::fixture::{self, Cfg, Family};
 
 fn model_file(dir: &std::path::Path, family: Family, seed: u64) -> std::path::PathBuf {
@@ -351,23 +350,6 @@ fn a_pinned_prefix_survives_an_unrelated_request() {
     gen_stats(&engine, &request_default(vec![60, 61, 62, 63], 3));
     let (_, stats) = gen_stats(&engine, &three);
     assert_eq!(stats.cached_tokens, 0);
-}
-
-/// The byte-level tokenizer keys: one token per byte, vocabulary 256.
-fn byte_tokenizer_meta() -> Vec<(String, Value)> {
-    let tokens: Vec<Value> = (0..=255u8)
-        .map(|b| Value::Str(strata_tok::byte_to_char(b).to_string()))
-        .collect();
-    vec![
-        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-        ("tokenizer.ggml.merges".into(), Value::Array(Vec::new())),
-        (
-            "tokenizer.chat_template".into(),
-            Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-        ),
-    ]
 }
 
 fn recurrent_files(dir: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {

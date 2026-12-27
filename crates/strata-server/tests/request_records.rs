@@ -1,7 +1,7 @@
 //! S23-R019..R025: the per-request records file, end to end through the router and the CPU synthetic engine.
 #![allow(missing_docs)]
 
-use strata_testkit as common;
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use strata_gguf::Value as GValue;
 use strata_server::cpu::CpuEngine;
 use strata_server::engine::MockEngine;
 use strata_server::metrics::{Metrics, Outcome};
@@ -68,33 +67,7 @@ fn cfg_in(dir: &Path) -> (PathBuf, RequestLogConfig) {
 }
 
 fn q3_fixture(tag: &str) -> PathBuf {
-    let tokens: Vec<GValue> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| GValue::Str((*t).into()))
-        .collect();
-    let bytes = common::tiny_qwen3moe_opts(
-        11,
-        &common::Qwen3Opts {
-            meta: vec![
-                ("tokenizer.ggml.model".into(), GValue::Str("gpt2".into())),
-                ("tokenizer.ggml.pre".into(), GValue::Str("qwen35".into())),
-                ("tokenizer.ggml.tokens".into(), GValue::Array(tokens)),
-                (
-                    "tokenizer.ggml.merges".into(),
-                    GValue::Array(vec![GValue::Str("a b".into())]),
-                ),
-                (
-                    "tokenizer.chat_template".into(),
-                    GValue::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-                ),
-            ],
-            ..common::Qwen3Opts::default()
-        },
-    );
-    let path =
-        std::env::temp_dir().join(format!("strata-reqrec-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    common::meta::q3_fixture("strata-reqrec", tag)
 }
 
 // covers S23-R019
