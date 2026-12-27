@@ -6,6 +6,10 @@ arithmetic orders, strict parity tests on the synthetic fixtures and real-file r
 Q2_K, Mixtral-8x7B Q2_K, Qwen3.6-35B IQ2_M and the Swift IQ2_XS pack under the 6 GB cap; the remaining device features of
 S19 (batched prefill, speculation, slots) are not part of this slice.
 
+## Switching build modes (2026-12-27, S11-R013)
+
+Rebuild the kernel archive from scratch in both modes. Cargo can reuse `OUT_DIR` after `ROCM_PATH` changes. `ar crs` replaces named members but keeps omitted ones: a stub followed by a native build left `stub.o` first and every device test skipped. Check the archive membership against the selected build mode.
+
 ## Context
 
 `strata-gpu` is the wgpu/Vulkan device path (ADR 0009/0014/0015). It covers every shipped architecture, but it is a

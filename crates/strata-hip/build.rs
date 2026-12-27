@@ -51,6 +51,28 @@ fn arch() -> String {
     "gfx1201".to_owned()
 }
 
+fn archive(out: &std::path::Path, objects: &[PathBuf]) {
+    // `ar crs` retains old members, including stub.o after switching back to ROCm.
+    let lib = out.join("libstrata_hip_kernels.a");
+    if let Err(e) = std::fs::remove_file(&lib) {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "{}: {e}",
+            lib.display()
+        );
+    }
+    let status = Command::new("ar")
+        .arg("crs")
+        .arg(lib)
+        .args(objects)
+        .status()
+        .expect("ar");
+    assert!(status.success(), "ar failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=strata_hip_kernels");
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(hip_backend)");
     println!("cargo:rustc-check-cfg=cfg(hip_backend_missing)");
@@ -61,6 +83,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HIP_PATH");
     let root = rocm();
     let hipcc = root.join("bin/hipcc");
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     if !hipcc.exists() {
         // A set-but-wrong ROCM_PATH/HIP_PATH used to build the stub silently: say which variable named the missing
         // tool, so a typo is not mistaken for "no ROCm installed".
@@ -73,7 +96,6 @@ fn main() {
                 hipcc.display()
             );
         }
-        let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
         let obj = out.join("stub.o");
         let status = Command::new("cc")
             .args(["-O2", "-c", "hip/stub.c", "-o"])
@@ -81,24 +103,10 @@ fn main() {
             .status()
             .expect("cc for the HIP stub");
         assert!(status.success(), "cc failed for hip/stub.c");
-        let lib = out.join("libstrata_hip_kernels.a");
-        let _ = std::fs::remove_file(&lib);
-        assert!(
-            Command::new("ar")
-                .arg("crs")
-                .arg(&lib)
-                .arg(&obj)
-                .status()
-                .expect("ar")
-                .success(),
-            "ar failed for the HIP stub"
-        );
-        println!("cargo:rustc-link-search=native={}", out.display());
-        println!("cargo:rustc-link-lib=static=strata_hip_kernels");
+        archive(&out, &[obj]);
         println!("cargo:rustc-cfg=hip_backend_missing");
         return;
     }
-    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let arch = arch();
     let sources = ["native_mmvq.cu", "iq_kernels.cu", "kernels.hip", "blas.hip"];
     let mut objects = Vec::new();
@@ -154,15 +162,7 @@ fn main() {
         }
         objects.push(obj);
     }
-    let lib = out.join("libstrata_hip_kernels.a");
-    let mut ar = Command::new("ar");
-    ar.arg("crs").arg(&lib);
-    for o in &objects {
-        ar.arg(o);
-    }
-    assert!(ar.status().expect("ar").success(), "ar failed");
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=strata_hip_kernels");
+    archive(&out, &objects);
     println!(
         "cargo:rustc-link-search=native={}",
         root.join("lib").display()
