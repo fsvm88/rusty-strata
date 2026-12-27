@@ -29,7 +29,10 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, matrix,
 };
-use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
+use crate::model_support::{
+    check_expert_used, check_finite, check_head_kv, check_positive, opt_f32_tensor, reject_zero,
+    set_rope_scaling_fn,
+};
 use crate::moe::{ExpertSet, routed_sum, top_k, weigh};
 use crate::moe_lm::read_head_dim;
 use crate::ops::{dot, rms_norm_weighted, softmax, softmax_with_sink};
@@ -138,15 +141,9 @@ impl GptOssHparams {
             ("attention.sliding_window", self.n_swa),
             ("vocabulary size", self.n_vocab),
         ];
-        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
-        if !self.n_head.is_multiple_of(self.n_head_kv) {
-            return bad("attention.head_count is not a multiple of head_count_kv");
-        }
-        if self.n_expert_used > self.n_expert {
-            return bad("expert_used_count exceeds expert_count");
-        }
+        reject_zero(&positive)?;
+        check_head_kv(self.n_head, self.n_head_kv)?;
+        check_expert_used(self.n_expert_used, self.n_expert)?;
         if !self.head_dim.is_multiple_of(2) {
             return bad("attention.key_length (the rotated width) must be even");
         }
@@ -169,16 +166,8 @@ impl GptOssHparams {
         if self.swa.len() != self.n_layer {
             return bad("the sliding-window pattern does not cover every layer");
         }
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0
-            && self.expert_weights_scale.is_finite())
-        {
-            return bad(
-                "rms epsilon, rope base and expert weight scale must be finite and the first two positive",
-            );
-        }
+        check_positive(self.eps, self.rope_base)?;
+        check_finite(&[("expert_weights_scale", self.expert_weights_scale)])?;
         Ok(())
     }
 }

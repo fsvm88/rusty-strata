@@ -25,7 +25,9 @@ use crate::model::{
     Checkpoint, LayerCheckpoint, LayerState, ModelError, SeqState, check_layer_count, dim_add,
     dim_mul, ensure_finite, experts, f32_tensor, matrix,
 };
-use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
+use crate::model_support::{
+    check_expert_used, check_finite, check_positive, reject_zero, set_rope_scaling_fn,
+};
 use crate::moe::{ExpertSet, top_k};
 use crate::offload::Stack;
 use crate::ops::{axpy, axpy4, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
@@ -246,14 +248,10 @@ impl NemoChonkHparams {
             check_expert_used(self.n_expert_used, self.n_expert)?;
         }
         check_positive(self.eps, self.ln_eps)?;
-        for (name, v) in [
+        check_finite(&[
             ("expert_weights_scale", self.weights_scale),
             ("ssm.decay_min", self.decay_min),
-        ] {
-            if !v.is_finite() {
-                return Err(ModelError::Hparam(format!("{name} is {v}")));
-            }
-        }
+        ])?;
         if self.gdp_dv > self.gdp_dk {
             return Err(ModelError::Unsupported(
                 "ssm value width above the key width is not implemented".into(),

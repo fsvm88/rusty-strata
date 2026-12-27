@@ -28,7 +28,10 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, matrix,
 };
-use crate::model_support::{check_expert_used, reject_zero, seq_surface_base, set_rope_scaling_fn};
+use crate::model_support::{
+    check_expert_groups, check_expert_used, check_positive, check_rope_dim, reject_zero,
+    seq_surface_base, set_rope_scaling_fn,
+};
 use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
 use crate::moe_lm::{load_dense, load_routed, tied_output};
 use crate::ops::{rms_norm_weighted, sigmoid, softmax};
@@ -636,15 +639,13 @@ impl BailingHparams {
             ));
         }
         check_expert_used(self.n_expert_used, self.n_expert)?;
-        if self.n_groups > 1
-            && (!self.n_expert.is_multiple_of(self.n_groups)
-                || self.n_group_used == 0
-                || self.n_group_used > self.n_groups
-                || self.n_expert / self.n_groups < 2)
-        {
-            return Err(ModelError::Hparam(
-                "expert_group_count must divide expert_count and expert_group_used_count lie in 1..=group count".into(),
-            ));
+        // a file that keeps every group narrows nothing
+        if self.n_group_used != self.n_groups {
+            check_expert_groups(
+                self.n_expert,
+                self.n_expert_used,
+                (self.n_groups, self.n_group_used),
+            )?;
         }
         if self.n_dense_lead > self.n_layer || (self.n_dense_lead > 0 && self.n_ff == 0) {
             return Err(ModelError::Hparam(
@@ -681,17 +682,8 @@ impl BailingHparams {
         )?;
         let conv_width = dim_mul("the KDA convolution width", d_inner, self.d_conv)?;
         dim_mul("3 * the KDA convolution width", conv_width, 3)?;
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0)
-            || !self.rope.is_multiple_of(2)
-        {
-            return Err(ModelError::Hparam(
-                "rms epsilon and rope base must be positive and finite, and the rotated width even"
-                    .into(),
-            ));
-        }
+        check_positive(self.eps, self.rope_base)?;
+        check_rope_dim(self.rope, kd)?;
         Ok(())
     }
 }

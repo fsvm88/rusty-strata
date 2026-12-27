@@ -29,7 +29,9 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, matrix,
 };
-use crate::model_support::{check_expert_used, opt_f32_tensor, reject_zero, seq_surface};
+use crate::model_support::{
+    check_expert_used, check_positive, opt_f32_tensor, reject_zero, seq_surface,
+};
 use crate::moe::{DenseFfn, ExpertSet, Routing, routed_sum};
 use crate::moe_lm::{load_dense, tied_output};
 use crate::ops::{rms_norm, rms_norm_weighted};
@@ -609,14 +611,10 @@ impl Gemma4Hparams {
             }
         }
         if self.n_expert > 0 {
-            for (name, v) in [
+            reject_zero(&[
                 ("expert_used_count", self.n_expert_used),
                 ("expert_feed_forward_length", self.n_ff_exp),
-            ] {
-                if v == 0 {
-                    return Err(ModelError::Hparam(format!("{name} is zero")));
-                }
-            }
+            ])?;
             dim_mul(
                 "2 * expert_feed_forward_length (the fused gate+up width)",
                 self.n_ff_exp,
@@ -624,14 +622,8 @@ impl Gemma4Hparams {
             )?;
             check_expert_used(self.n_expert_used, self.n_expert)?;
         }
-        if !(self.eps.is_finite() && self.eps > 0.0)
-            || !(self.rope_base.is_finite() && self.rope_base > 0.0)
-            || !(self.rope_base_swa.is_finite() && self.rope_base_swa > 0.0)
-        {
-            return Err(ModelError::Hparam(
-                "rms epsilon and the rope bases must be positive and finite".into(),
-            ));
-        }
+        check_positive(self.eps, self.rope_base)?;
+        check_positive(self.eps, self.rope_base_swa)?;
         let _ = swa;
         Ok(())
     }

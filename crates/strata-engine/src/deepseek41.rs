@@ -49,7 +49,9 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor,
     grouped, matrix,
 };
-use crate::model_support::set_rope_scaling_fn;
+use crate::model_support::{
+    check_expert_used, check_finite, check_positive, reject_zero, set_rope_scaling_fn,
+};
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
 use crate::moe_lm::{load_dense, load_routed};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
@@ -298,9 +300,7 @@ impl Deepseek41Hparams {
             ),
             ("vocabulary size", self.n_vocab),
         ];
-        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
+        reject_zero(&positive)?;
         if self.hc_mult != 4 {
             return Err(ModelError::Unsupported(format!(
                 "hyper_connection.count = {}: the reference graph only runs 4 streams",
@@ -320,9 +320,7 @@ impl Deepseek41Hparams {
                 "attention.head_count is not a multiple of attention.output_group_count".to_owned(),
             );
         }
-        if self.n_expert_used > self.n_expert {
-            return bad("expert_used_count exceeds expert_count".to_owned());
-        }
+        check_expert_used(self.n_expert_used, self.n_expert)?;
         if self.ratios.len() != self.n_layer
             || self.kv_src.len() != self.n_layer
             || self.topk_src.len() != self.n_layer
@@ -394,19 +392,12 @@ impl Deepseek41Hparams {
                 self.hc_mult + 1,
             )?;
         }
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0
-            && self.compress_rope_base.is_finite()
-            && self.compress_rope_base > 0.0
-            && self.hc_eps.is_finite()
-            && self.expert_weights_scale.is_finite())
-        {
-            return bad(
-                "epsilons and rope bases must be positive and finite, scales finite".to_owned(),
-            );
-        }
+        check_positive(self.eps, self.rope_base)?;
+        check_positive(self.eps, self.compress_rope_base)?;
+        check_finite(&[
+            ("hyper_connection epsilon", self.hc_eps),
+            ("expert_weights_scale", self.expert_weights_scale),
+        ])?;
         Ok(())
     }
 }

@@ -18,7 +18,10 @@ use crate::deltanet::{LinearShape, LinearState};
 use crate::keys::Keys;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
-use crate::model_support::set_rope_scaling_fn;
+use crate::model_support::{
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero,
+    set_rope_scaling_fn,
+};
 use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::rms_norm_weighted;
 use crate::rope::{RopeScaling, Sections};
@@ -378,7 +381,6 @@ impl Hparams {
     /// # Errors
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
-        let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
         check_layer_count(self.n_layer)?;
         let positive = [
             ("block_count", self.n_layer),
@@ -393,9 +395,7 @@ impl Hparams {
             ("ssm.time_step_rank", self.linear.n_v_heads),
             ("vocabulary size", self.n_vocab),
         ];
-        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
+        reject_zero(&positive)?;
         // a dense model has no experts and a dense width; anything else must be a complete MoE description
         if !(self.n_expert == 0 && self.n_ff > 0) {
             let experts = [
@@ -403,19 +403,11 @@ impl Hparams {
                 ("expert_used_count", self.n_expert_used),
                 ("expert_feed_forward_length", self.n_ff_exp),
             ];
-            if let Some((name, _)) = experts.iter().find(|(_, v)| *v == 0) {
-                return Err(ModelError::Hparam(format!("{name} is zero")));
-            }
+            reject_zero(&experts)?;
         }
-        if !self.n_head.is_multiple_of(self.n_head_kv) {
-            return bad("attention.head_count is not a multiple of head_count_kv");
-        }
-        if self.n_expert_used > self.n_expert {
-            return bad("expert_used_count exceeds expert_count");
-        }
-        if self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2) {
-            return bad("rope.dimension_count must be even and at most key_length");
-        }
+        check_head_kv(self.n_head, self.n_head_kv)?;
+        check_expert_used(self.n_expert_used, self.n_expert)?;
+        check_rope_dim(self.n_rot, self.head_dim)?;
         self.linear.validate()?;
         // the projection and state widths the load multiplies from the metadata (`2 * hd * nh` for the query gate);
         // a hostile pair must be a typed error, not an overflow panic or a wrapped allocation (ADR 0040)
@@ -430,13 +422,7 @@ impl Hparams {
             self.n_head_kv,
             self.head_dim,
         )?;
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0)
-        {
-            return bad("rms epsilon and rope base must be positive and finite");
-        }
+        check_positive(self.eps, self.rope_base)?;
         Ok(())
     }
 }

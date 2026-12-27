@@ -13,10 +13,11 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::keys::Keys;
 use crate::model::{ModelError, NoTrace, SeqState, check_layer_count, dim_mul, f32_tensor, matrix};
+use crate::model_support::{check_head_kv, reject_zero};
 use crate::moe::RoutedMoe;
 use crate::moe_lm::{
-    Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, check_gqa,
-    check_nonzero, dims_fn, load_layer, load_routed, read_head_dim, tied_output,
+    Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, dims_fn,
+    load_layer, load_routed, read_head_dim, tied_output,
 };
 
 /// The `general.architecture` string this module loads (the dense family shares it; see [`crate::arch`]).
@@ -97,7 +98,7 @@ impl MixtralHparams {
     /// [`ModelError::Hparam`] naming the first offending field.
     pub fn validate(&self) -> Result<(), ModelError> {
         check_layer_count(self.n_layer)?;
-        check_nonzero(&[
+        reject_zero(&[
             ("block_count", self.n_layer),
             ("embedding_length", self.n_embd),
             ("attention.head_count", self.n_head),
@@ -108,7 +109,7 @@ impl MixtralHparams {
             ("feed_forward_length", self.n_ff),
             ("vocabulary size", self.n_vocab),
         ])?;
-        check_gqa(self.n_head, self.n_head_kv)?;
+        check_head_kv(self.n_head, self.n_head_kv)?;
         // the query and output projections are `n_head * head_dim` wide (moe_lm::Layer::bind)
         dim_mul(
             "attention.head_count * attention.key_length",

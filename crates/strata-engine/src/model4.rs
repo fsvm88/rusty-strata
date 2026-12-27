@@ -29,7 +29,10 @@ use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, matrix, read_rope_sections,
 };
-use crate::model_support::set_rope_scaling_fn;
+use crate::model_support::{
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero,
+    set_rope_scaling_fn,
+};
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
@@ -251,9 +254,7 @@ impl Hp4 {
             ("vocabulary size", self.n_vocab),
         ];
         let bad = |m: &str| Err(ModelError::Hparam(m.to_owned()));
-        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
+        reject_zero(&positive)?;
         if self.recurrent.len() != self.n_layer {
             return bad("recurrent layer map does not match block_count");
         }
@@ -262,15 +263,9 @@ impl Hp4 {
             self.n_embd,
             self.hc,
         )?;
-        if !self.n_head.is_multiple_of(self.n_head_kv) {
-            return bad("attention.head_count is not a multiple of head_count_kv");
-        }
-        if self.n_expert_used > self.n_expert {
-            return bad("expert_used_count exceeds expert_count");
-        }
-        if self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2) {
-            return bad("rope.dimension_count must be even and at most key_length");
-        }
+        check_head_kv(self.n_head, self.n_head_kv)?;
+        check_expert_used(self.n_expert_used, self.n_expert)?;
+        check_rope_dim(self.n_rot, self.head_dim)?;
         self.linear.validate()?;
         // A file that declares sparse layers must carry the indexer's hyperparameters. Without them the engine would
         // silently attend every cell while the file means "masked attention beyond the ratio's window", i.e. it would
@@ -331,13 +326,7 @@ impl Hp4 {
         if let Some(p) = &self.ple {
             p.validate(self.n_layer, &self.recurrent, self.n_embd, self.hc)?;
         }
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0)
-        {
-            return bad("rms epsilon and rope base must be positive and finite");
-        }
+        check_positive(self.eps, self.rope_base)?;
         Ok(())
     }
 }

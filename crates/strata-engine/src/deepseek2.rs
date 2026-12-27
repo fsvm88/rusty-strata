@@ -46,7 +46,10 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, matrix,
 };
-use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
+use crate::model_support::{
+    check_expert_groups, check_expert_used, check_finite, check_positive, opt_f32_tensor,
+    reject_zero, set_rope_scaling_fn,
+};
 use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
 use crate::moe_lm::{load_dense, load_routed};
 use crate::ops::{dot, rms_norm_weighted, softmax};
@@ -253,9 +256,7 @@ impl Deepseek2Hparams {
             ("attention.value_length_mla", self.v_dim),
             ("vocabulary size", self.n_vocab),
         ];
-        if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-            return Err(ModelError::Hparam(format!("{name} is zero")));
-        }
+        reject_zero(&positive)?;
         if !self.rope.is_multiple_of(2) {
             return bad("rope.dimension_count (the rotated width) must be even");
         }
@@ -271,32 +272,13 @@ impl Deepseek2Hparams {
                 ("expert_used_count", self.n_expert_used),
                 ("expert_feed_forward_length", self.n_ff_exp),
             ];
-            if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
-                return Err(ModelError::Hparam(format!("{name} is zero")));
-            }
-            if self.n_expert_used > self.n_expert {
-                return bad("expert_used_count exceeds expert_count");
-            }
-            if self.n_expert_groups > 1 {
-                if !self.n_expert.is_multiple_of(self.n_expert_groups) {
-                    return bad("expert_count is not a multiple of expert_group_count");
-                }
-                if self.n_group_used == 0 || self.n_group_used >= self.n_expert_groups {
-                    return bad("expert_group_used_count must be in 1..expert_group_count");
-                }
-                // the group score is the sum of each group's two best selection scores
-                if self.n_expert / self.n_expert_groups < 2 {
-                    return bad("expert groups of fewer than two experts cannot be scored");
-                }
-                if dim_mul(
-                    "expert_group_used_count * experts per group",
-                    self.n_group_used,
-                    self.n_expert / self.n_expert_groups,
-                )? < self.n_expert_used
-                {
-                    return bad("the kept groups hold fewer experts than expert_used_count");
-                }
-            }
+            reject_zero(&positive)?;
+            check_expert_used(self.n_expert_used, self.n_expert)?;
+            check_expert_groups(
+                self.n_expert,
+                self.n_expert_used,
+                (self.n_expert_groups, self.n_group_used),
+            )?;
         }
         // the per-head widths and the projections built from them (load multiplies these before binding tensors)
         let k_dim = dim_add("attention.key_length_mla", self.nope, self.rope)?;
@@ -355,15 +337,11 @@ impl Deepseek2Hparams {
                 ix.head_dim,
             )?;
         }
-        if !(self.eps.is_finite()
-            && self.eps > 0.0
-            && self.rope_base.is_finite()
-            && self.rope_base > 0.0
-            && self.expert_weights_scale.is_finite()
-            && self.yarn_log_mul.is_finite())
-        {
-            return bad("rms epsilon and rope base must be positive and finite, scales finite");
-        }
+        check_positive(self.eps, self.rope_base)?;
+        check_finite(&[
+            ("expert_weights_scale", self.expert_weights_scale),
+            ("rope.scaling.yarn_log_multiplier", self.yarn_log_mul),
+        ])?;
         Ok(())
     }
 }

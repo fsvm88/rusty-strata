@@ -24,6 +24,7 @@ use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, SeqState, Tracer, ensure_finite, experts, f32_tensor, matrix,
 };
+use crate::model_support::{check_expert_used, check_positive};
 use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
 use crate::moe::{
     DenseFfn, MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
@@ -304,24 +305,6 @@ fn trace_moe(tr: &mut dyn Tracer, il: usize, name: &str, d: &[f32]) {
     }
 }
 
-/// The first zero-valued size of a model's `validate` (the first check of each model, S17b/c/d-R001).
-pub(crate) fn check_nonzero(fields: &[(&str, usize)]) -> Result<(), ModelError> {
-    if let Some((name, _)) = fields.iter().find(|(_, v)| *v == 0) {
-        return Err(ModelError::Hparam(format!("{name} is zero")));
-    }
-    Ok(())
-}
-
-/// The grouped-query check of a model's `validate`.
-pub(crate) fn check_gqa(n_head: usize, n_head_kv: usize) -> Result<(), ModelError> {
-    if !n_head.is_multiple_of(n_head_kv) {
-        return Err(ModelError::Hparam(
-            "attention.head_count is not a multiple of head_count_kv".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 /// The expert-count, rotated-width, epsilon and rope-base checks of a model's `validate`.
 pub(crate) fn check_experts_and_rope(
     n_expert: usize,
@@ -330,22 +313,13 @@ pub(crate) fn check_experts_and_rope(
     eps: f32,
     rope_base: f32,
 ) -> Result<(), ModelError> {
-    if n_expert_used > n_expert {
-        return Err(ModelError::Hparam(
-            "expert_used_count exceeds expert_count".to_owned(),
-        ));
-    }
+    check_expert_used(n_expert_used, n_expert)?;
     if !head_dim.is_multiple_of(2) {
         return Err(ModelError::Hparam(
             "attention.key_length (the rotated width) must be even".to_owned(),
         ));
     }
-    if !(eps.is_finite() && eps > 0.0 && rope_base.is_finite() && rope_base > 0.0) {
-        return Err(ModelError::Hparam(
-            "rms epsilon and rope base must be positive and finite".to_owned(),
-        ));
-    }
-    Ok(())
+    check_positive(eps, rope_base)
 }
 
 /// The head width of a model from its keys (the reference's defaults: `n_embd / n_head`), with the checks that the value

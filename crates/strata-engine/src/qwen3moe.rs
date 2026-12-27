@@ -11,12 +11,13 @@ use strata_gguf::GgufSet;
 
 use crate::keys::Keys;
 use crate::model::{ModelError, SeqState, check_layer_count, dim_mul, f32_tensor, matrix};
+use crate::model_support::{check_head_kv, reject_zero};
 use crate::moe::{
     DenseFfn, MoeTrace, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
 };
 use crate::moe_lm::{
-    Dims, HasDims, LayerDims, MoeBlock, MoeModel, Style, check_experts_and_rope, check_gqa,
-    check_nonzero, dims_fn, load_dense, load_layer, load_routed, read_head_dim, tied_output,
+    Dims, HasDims, LayerDims, MoeBlock, MoeModel, Style, check_experts_and_rope, dims_fn,
+    load_dense, load_layer, load_routed, read_head_dim, tied_output,
 };
 
 pub use crate::moe_lm::LayerProbe;
@@ -132,8 +133,8 @@ impl Qwen3MoeHparams {
             fields.push(("expert_used_count", self.n_expert_used));
             fields.push(("expert_feed_forward_length", self.n_ff_exp));
         }
-        check_nonzero(&fields)?;
-        check_gqa(self.n_head, self.n_head_kv)?;
+        reject_zero(&fields)?;
+        check_head_kv(self.n_head, self.n_head_kv)?;
         // the query and output projections are `n_head * head_dim` wide (moe_lm::Layer::bind)
         dim_mul(
             "attention.head_count * attention.key_length",

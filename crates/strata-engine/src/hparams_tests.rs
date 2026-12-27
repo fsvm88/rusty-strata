@@ -330,6 +330,21 @@ fn bailing_sizes_the_shared_expert_by_the_number_of_them() {
         H::read,
     );
     assert!(e.unwrap_err().contains("must be negative"));
+    // four experts, two to a token: the one group of two that is kept holds them, and one of three to a token does not
+    let groups = |kept, used| {
+        with(
+            &base,
+            &[
+                ("expert_group_count", Some(u(2))),
+                ("expert_group_used_count", Some(u(kept))),
+                ("expert_used_count", Some(u(used))),
+            ],
+        )
+    };
+    let read_groups = |kept, used| read("bailingmoe3", &groups(kept, used), &[], H::read);
+    assert!(read_groups(1, 2).is_ok() && read_groups(2, 4).is_ok());
+    let e = read_groups(1, 3).unwrap_err();
+    assert!(e.contains("hold fewer experts"), "{e}");
 }
 
 #[test]

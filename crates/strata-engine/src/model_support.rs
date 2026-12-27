@@ -8,7 +8,7 @@
 
 use strata_gguf::GgufSet;
 
-use crate::model::{ModelError, f32_tensor};
+use crate::model::{ModelError, dim_mul, f32_tensor};
 
 /// Tokens per prompt chunk in the plain `forward_batch` (the models whose prompt is fed layer by layer).
 pub(crate) const BATCH_CHUNK: usize = 64;
@@ -79,6 +79,42 @@ pub(crate) fn check_positive(eps: f32, rope_base: f32) -> Result<(), ModelError>
         return Err(ModelError::Hparam(
             "rms epsilon and rope base must be positive and finite".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Factors that may be zero or negative, but not infinite or NaN.
+pub(crate) fn check_finite(fields: &[(&str, f32)]) -> Result<(), ModelError> {
+    match fields.iter().find(|(_, v)| !v.is_finite()) {
+        Some((name, v)) => Err(ModelError::Hparam(format!("{name} is {v}"))),
+        None => Ok(()),
+    }
+}
+
+/// Expert groups `(count, kept)`: routing narrows to the `kept` best groups first (one group: no narrowing). The kept groups have
+/// to hold the experts a token uses, or the selection goes on into groups it has dropped.
+pub(crate) fn check_expert_groups(
+    n_expert: usize,
+    used: usize,
+    (groups, kept): (usize, usize),
+) -> Result<(), ModelError> {
+    let bad = |why: &str| Err(ModelError::Hparam(why.to_owned()));
+    if groups <= 1 {
+        return Ok(());
+    }
+    if !n_expert.is_multiple_of(groups) {
+        return bad("expert_count is not a multiple of expert_group_count");
+    }
+    if kept == 0 || kept >= groups {
+        return bad("expert_group_used_count must be in 1..expert_group_count");
+    }
+    // the group score is the sum of each group's two best selection scores
+    let per = n_expert / groups;
+    if per < 2 {
+        return bad("expert groups of fewer than two experts cannot be scored");
+    }
+    if dim_mul("expert_group_used_count * experts per group", kept, per)? < used {
+        return bad("the kept groups hold fewer experts than expert_used_count");
     }
     Ok(())
 }
@@ -294,6 +330,34 @@ mod tests {
         assert_eq!(one_kv_count(&[0, 2, 0, 2]).unwrap(), 2);
         assert_eq!(one_kv_count(&[0, 0]).unwrap(), 0);
         assert!(one_kv_count(&[0, 2, 4]).is_err());
+    }
+
+    #[test]
+    fn the_kept_groups_hold_the_experts_a_token_uses() {
+        assert!(check_expert_groups(8, 8, (1, 0)).is_ok(), "no groups");
+        assert!(check_expert_groups(8, 4, (4, 2)).is_ok());
+        for (n, used, groups, says) in [
+            (8, 5, (4, 2), "hold fewer experts"),
+            (8, 4, (4, 1), "hold fewer experts"),
+            (8, 2, (3, 1), "not a multiple"),
+            (8, 2, (4, 0), "in 1..expert_group_count"),
+            (8, 2, (4, 4), "in 1..expert_group_count"),
+            (4, 1, (4, 1), "fewer than two"),
+        ] {
+            let e = text(check_expert_groups(n, used, groups));
+            assert!(e.contains(says), "{n} {used} {groups:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_factor_may_be_negative_but_not_infinite() {
+        assert!(check_finite(&[("a", -1.0), ("b", 0.0)]).is_ok());
+        let e = text(check_finite(&[
+            ("a", 1.0),
+            ("b", f32::NAN),
+            ("c", f32::INFINITY),
+        ]));
+        assert!(e.contains("b is NaN"), "{e}");
     }
 
     #[test]
