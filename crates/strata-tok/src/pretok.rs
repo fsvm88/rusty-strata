@@ -243,18 +243,21 @@ pub(crate) fn match_gpt4o(s: &str) -> usize {
             .map(char::len_utf8)
             .sum();
     }
-    // ` ?[^\s\p{L}\p{N}]+[\r\n/]*` (marks are punctuation here)
-    {
-        let lead = usize::from(c == ' ');
-        let rest = &s[lead..];
-        let punct = run_len(rest, |x| !is_space(x) && !is_letter(x) && !is_number(x));
-        if punct > 0 {
-            let tail = rest[punct..]
-                .chars()
-                .take_while(|&x| is_nl(x) || x == '/')
-                .count();
-            return lead + punct + tail; // `\r`, `\n` and `/` are one byte each
-        }
+    punct_slash_or_whitespace(s, c)
+}
+
+/// The fallback after the word and digit rules of `gpt-4o` and `tekken-num3`: ` ?[^\s\p{L}\p{N}]+[\r\n/]*` (marks are
+/// punctuation here), else whitespace.
+fn punct_slash_or_whitespace(s: &str, c: char) -> usize {
+    let lead = usize::from(c == ' ');
+    let rest = &s[lead..];
+    let punct = run_len(rest, |x| !is_space(x) && !is_letter(x) && !is_number(x));
+    if punct > 0 {
+        let tail = rest[punct..]
+            .chars()
+            .take_while(|&x| is_nl(x) || x == '/')
+            .count();
+        return lead + punct + tail; // `\r`, `\n` and `/` are one byte each
     }
     whitespace(s, c)
 }
@@ -369,17 +372,5 @@ pub(crate) fn match_tekken(s: &str) -> usize {
     if word > 0 {
         return word;
     }
-    {
-        let lead = usize::from(c == ' ');
-        let rest = &s[lead..];
-        let punct = run_len(rest, |x| !is_space(x) && !is_letter(x) && !is_number(x));
-        if punct > 0 {
-            let tail = rest[punct..]
-                .chars()
-                .take_while(|&x| is_nl(x) || x == '/')
-                .count();
-            return lead + punct + tail;
-        }
-    }
-    whitespace(s, c)
+    punct_slash_or_whitespace(s, c)
 }

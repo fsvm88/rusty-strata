@@ -191,6 +191,22 @@ fn tekken_cuts_digits_from_the_right_whatever_is_around_them() {
     }
 }
 
+// covers S02-R047
+// covers S26-R008
+#[test]
+fn cased_variants_share_their_punctuation_and_whitespace_fallback() {
+    for (text, want) in [
+        (" !\u{301}\r\n/x", &[" !\u{301}\r\n/", "x"][..]),
+        ("!\t", &["!", "\t"]),
+    ] {
+        for pre in ["gpt-4o", "tekken-num3"] {
+            assert_eq!(pretokenize_as(pre, text).unwrap(), want, "{pre} {text:?}");
+        }
+    }
+    let got = pretokenize_as("tekken-num3", "don't").unwrap();
+    assert_eq!(got, ["don", "'t"]);
+}
+
 // covers S26-R008: with a cost that grows with the square of the run these would take minutes
 #[test]
 fn a_long_run_of_one_kind_is_cut_in_linear_time() {
