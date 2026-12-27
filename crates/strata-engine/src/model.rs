@@ -152,6 +152,18 @@ impl Tracer for NoTrace {
     }
 }
 
+/// Borrows the caller's tracer, or the disabled `no` fallback when none was supplied.
+#[inline]
+pub(crate) fn or_no_trace<'a, 't: 'a>(
+    tracer: Option<&'a mut (dyn Tracer + 't)>,
+    no: &'a mut NoTrace,
+) -> &'a mut (dyn Tracer + 't) {
+    match tracer {
+        Some(t) => t,
+        None => no,
+    }
+}
+
 /// Hyperparameters.
 #[derive(Debug, Clone)]
 pub struct Hparams {
@@ -925,10 +937,7 @@ impl<'a> Qwen35Moe<'a> {
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<Vec<f32>, ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let hp = &self.hp;
         if token as usize >= hp.n_vocab {
             return Err(ModelError::BadToken(token));
@@ -956,10 +965,7 @@ impl<'a> Qwen35Moe<'a> {
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<(), ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let hp = &self.hp;
         assert!(
             range.start <= range.end && range.end <= hp.n_layer,
@@ -1082,10 +1088,7 @@ impl<'a> Qwen35Moe<'a> {
     /// [`ModelError::NonFinite`] (the state must then be discarded or restored from a checkpoint).
     pub fn head(&self, x: &[f32], tracer: Option<&mut dyn Tracer>) -> Result<Vec<f32>, ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let hp = &self.hp;
         let mut cur = vec![0f32; hp.n_embd];
         rms_norm_weighted(x, &self.output_norm, hp.eps, &mut cur);
@@ -1114,10 +1117,7 @@ impl<'a> Qwen35Moe<'a> {
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<Vec<f32>, ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let mut x = self.embed(token, Some(&mut *tr))?;
         self.forward_layers(st, &mut x, 0..self.hp.n_layer, Some(&mut *tr))?;
         let logits = self.head(&x, Some(tr))?;
@@ -1167,4 +1167,26 @@ pub(crate) fn kv_bytes(layers: &[LayerState]) -> usize {
             LayerState::Linear(_) => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_tracer_forwards_and_fallback_is_disabled() {
+        let mut seen = Vec::new();
+        {
+            let mut record = |name: &str, data: &[f32]| seen.push((name.to_owned(), data.to_vec()));
+            let mut no = NoTrace;
+            let tr = or_no_trace(Some(&mut record), &mut no);
+            tr.trace("layer-0", &[1.5]);
+            assert!(tr.enabled());
+        }
+        assert_eq!(seen, [("layer-0".to_owned(), vec![1.5])]);
+        let mut no = NoTrace;
+        let tr = or_no_trace(None, &mut no);
+        assert!(!tr.enabled());
+        tr.trace("ignored", &[2.0]);
+    }
 }

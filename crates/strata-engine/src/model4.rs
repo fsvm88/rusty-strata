@@ -27,7 +27,7 @@ use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, Tracer, check_layer_count, dim_mul, ensure_finite, experts,
-    f32_tensor, matrix, read_rope_sections,
+    f32_tensor, matrix, or_no_trace, read_rope_sections,
 };
 use crate::model_support::{
     check_expert_used, check_head_kv, check_positive, check_rope_dim, check_tokens, head_logits,
@@ -1215,10 +1215,7 @@ impl<'a> Qwen4Exp<'a> {
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<Vec<f32>, ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let hp = &self.hp;
         if token as usize >= hp.n_vocab {
             return Err(ModelError::BadToken(token));
@@ -1276,10 +1273,7 @@ impl<'a> Qwen4Exp<'a> {
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<(), ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let hp = &self.hp;
         assert!(
             range.start <= range.end && range.end <= hp.n_layer,
@@ -1416,10 +1410,7 @@ impl<'a> Qwen4Exp<'a> {
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<Vec<f32>, ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let hp = &self.hp;
         let (fin, _) = self.hc_mix(&self.head, res);
         tr.trace("result_norm", &fin);
@@ -1451,10 +1442,7 @@ impl<'a> Qwen4Exp<'a> {
         tracer: Option<&mut dyn Tracer>,
     ) -> Result<Vec<f32>, ModelError> {
         let mut no = NoTrace;
-        let tr: &mut dyn Tracer = match tracer {
-            Some(t) => t,
-            None => &mut no,
-        };
+        let tr = or_no_trace(tracer, &mut no);
         let mut res = self.embed(st, token, Some(&mut *tr))?;
         self.forward_layers(st, &mut res, 0..self.hp.n_layer, token, Some(&mut *tr))?;
         let logits = self.head(&res, Some(tr))?;
