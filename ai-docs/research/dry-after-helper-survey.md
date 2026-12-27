@@ -94,6 +94,7 @@ Survey only: no code changed, and no test or benchmark was run. The exact/masked
 ### Implementation log
 
 - `b24a5e83` (**Anthropic flush**): `take_pending` now builds the optional OpenAI-style message once, and both block exits use it. Serialization, key order and reuse are unchanged. A table-driven parser test covers empty, reasoning-only, call-only and tool-result ordering cases. Parent verification: 21 `strata-server --test anthropic` tests passed; production and test Clippy passed with the `scripts/ci.sh` lint policies. Full CI and device/real-file gates not run for this patch.
+- `4a6ca299` (**Histogram rendering**): one private renderer now emits the `strata:` and `vllm:` histogram families with identical names, labels, bucket order, `+Inf`, six-decimal sums and counts. `Histogram` and `Hist` keep their different observation rules. Parent verification: 18 metrics, 18 step-metrics and 5 lib tests passed; production and all-target Clippy passed. Full CI and device/real-file gates not run.
 
 ### Largest opportunities
 

@@ -3,7 +3,8 @@
 ## Second DRY implementation, 2026-12-27: IN PROGRESS
 - User: "Use DeepSeek sub-agents to fix everything". Using `openrouter/deepseek/deepseek-v4.1-flash-1214` in isolated worktrees under `/home/falcon/.local/share/opencode/worktree/38df9d/`; parent reviews every diff before commit. Targets are under `/data/projects/fsvm88/rusty-strata-targets/`.
 - Done `b24a5e83`: one `take_pending` rule for Anthropic text/reasoning/calls, with table-driven parser coverage. Parent ran 21 tests and production/test Clippy with the `scripts/ci.sh` policies. Raw `-D warnings` on test targets is the wrong policy; use its `TEST_ALLOW` flags.
-- Remaining: linear offload groups (agent running), metrics, slot count, optional tracer, generation starter, NemoChonk offload rules, testkit mixer, DeepSeek V4/V4.1 arithmetic, and conditional test helpers. No device or real-file gate run yet.
+- Done `4a6ca299`: one Prometheus histogram renderer for `strata:` and `vllm:` families. Parent ran 18 metrics + 18 step-metrics + 5 lib tests and production/all-target Clippy. The optional-sample helper is still separate.
+- Running/review: linear offload groups (revision for compact tests/inlining), slot layer counts. Remaining after those: metrics optional samples, optional tracer, generation starter, NemoChonk offload rules, testkit mixer, DeepSeek V4/V4.1 arithmetic, and conditional test helpers. No device or real-file gate run yet.
 
 ## Second DRY survey, 2026-12-27: DONE, survey only
 - At `8614bbc7`, additional candidates and stop conditions are in `ai-docs/research/dry-after-helper-survey.md`, "Second survey". Largest: shared NemoChonk offload rules, the testkit hybrid mixer, DeepSeek V4/V4.1 arithmetic and one HTTP generation starter. No code changed; no tests or benchmarks run.
