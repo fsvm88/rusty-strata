@@ -272,6 +272,46 @@ fn probe(port: u16, key: Option<&str>) -> Option<Value> {
     Some(info)
 }
 
+/// Whether `strata_stop` may touch the server on `port`, from what [`probe`] said (S22-R013). A key mismatch hides whether a
+/// request runs, so it counts as one unless `force` is set.
+fn stop_allowed(port: u16, info: Option<&Value>, force: bool) -> Result<(), String> {
+    let Some(info) = info.filter(|i| i["other"] != true && !force) else {
+        return Ok(());
+    };
+    if info["status_note"].is_string() {
+        return Err(format!(
+            "the Strata server on port {port} does not accept the API key in its run state, so a running request cannot be ruled out; call strata_stop with force=true to stop it anyway"
+        ));
+    }
+    if info["busy"].as_bool() == Some(true) {
+        return Err(busy_error(port));
+    }
+    Ok(())
+}
+
+fn busy_error(port: u16) -> String {
+    format!(
+        "a request is running on port {port} right now; wait for it, or call strata_stop with force=true to stop anyway"
+    )
+}
+
+/// What the answer to `POST /unload` means for `strata_stop`: whether the model was unloaded, or why the server must stay up
+/// (S22-R013). 409 is a request that began after the probe.
+fn unload_outcome(
+    port: u16,
+    status: u16,
+    body: Option<&Value>,
+    force: bool,
+) -> Result<bool, String> {
+    match status {
+        401 if !force => Err(format!(
+            "the Strata server on port {port} refused the API key while unloading; call strata_stop with force=true to stop it anyway"
+        )),
+        409 if !force => Err(busy_error(port)),
+        _ => Ok(status == 200 && body.is_some_and(|b| b["status"] == "unloaded")),
+    }
+}
+
 /// The settings of the apps `strata connect` knows, as `strata_connect_info` shows them (S22-R016): the same content, with a
 /// placeholder in `t.key` where the key goes.
 fn app_examples(t: &connect::Target) -> Value {
@@ -1392,33 +1432,18 @@ impl Mcp {
                 "stopped": [], "engine_unloaded": unloaded, "port": port,
             }));
         }
-        // A key mismatch leaves `busy` unknown, and `strata_stop` used to kill the pid anyway: an in-flight request
-        // was lost exactly when the tool could not see it. Refuse before touching anything unless `force` is set.
-        if !force {
-            for s in &states {
-                if let Some(info) = probe(s.port, s.api_key.as_deref())
-                    && info["other"] != true
-                    && info["status_note"].is_string()
-                {
-                    return Err(format!(
-                        "the Strata server on port {} does not accept the API key in its run state, so a running request cannot be ruled out; call strata_stop with force=true to stop it anyway",
-                        s.port
-                    ));
-                }
-            }
+        // every server is asked before one is stopped: a refusal must not leave half of them down
+        let probed: Vec<_> = states
+            .into_iter()
+            .map(|s| (probe(s.port, s.api_key.as_deref()), s))
+            .collect();
+        for (info, s) in &probed {
+            stop_allowed(s.port, info.as_ref(), force)?;
         }
         let mut stopped = Vec::new();
         let mut unloaded: Option<bool> = None;
-        for s in states {
-            if let Some(info) = probe(s.port, s.api_key.as_deref())
-                && info["other"] != true
-            {
-                if info["busy"].as_bool() == Some(true) && !force {
-                    return Err(format!(
-                        "a request is running on port {} right now; wait for it, or call strata_stop with force=true to stop anyway",
-                        s.port
-                    ));
-                }
+        for (info, s) in probed {
+            if info.is_some_and(|i| i["other"] != true) {
                 let (st, body) = http(
                     s.port,
                     "/unload",
@@ -1426,14 +1451,14 @@ impl Mcp {
                     s.api_key.as_deref(),
                     Duration::from_secs(120),
                 );
-                if st == 401 && !force {
-                    return Err(format!(
-                        "the Strata server on port {} refused the API key while unloading; call strata_stop with force=true to stop it anyway",
-                        s.port
-                    ));
-                }
-                unloaded =
-                    Some(st == 200 && body.as_ref().is_some_and(|b| b["status"] == "unloaded"));
+                let done = unload_outcome(s.port, st, body.as_ref(), force).map_err(|e| {
+                    if stopped.is_empty() {
+                        e
+                    } else {
+                        format!("{e} (already stopped: {stopped:?})")
+                    }
+                })?;
+                unloaded = Some(done);
             }
             let ports = runstate::stop(&self.opts.state_dir, Some(s.port), Duration::from_secs(20))
                 .map_err(|e| e.to_string())?;
@@ -2052,6 +2077,37 @@ mod port_tests {
         remaining_with_slack,
     };
     use serde_json::json;
+
+    // covers S22-R013
+    #[test]
+    fn a_server_with_a_request_is_stopped_only_by_force() {
+        use super::{stop_allowed, unload_outcome};
+        let busy = json!({"busy": true});
+        let locked = json!({"status_note": "the server wants an API key"});
+        for (info, refused) in [
+            (Some(&busy), true),
+            (Some(&locked), true),
+            (Some(&json!({"busy": false})), false),
+            (Some(&json!({"other": true, "busy": true})), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                stop_allowed(8080, info, false).is_err(),
+                refused,
+                "{info:?}"
+            );
+            assert_eq!(stop_allowed(8080, info, true), Ok(()));
+        }
+        let done = json!({"status": "unloaded"});
+        assert_eq!(unload_outcome(8080, 200, Some(&done), false), Ok(true));
+        assert_eq!(unload_outcome(8080, 200, None, false), Ok(false));
+        assert_eq!(unload_outcome(8080, 0, None, false), Ok(false));
+        for status in [401, 409] {
+            let e = unload_outcome(8080, status, Some(&json!({"error": {}})), false).unwrap_err();
+            assert!(e.contains("force=true"), "{status}: {e}");
+            assert_eq!(unload_outcome(8080, status, None, true), Ok(false));
+        }
+    }
 
     // covers S22-R016
     #[test]

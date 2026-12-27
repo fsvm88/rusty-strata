@@ -404,3 +404,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | A16 | `models pull` refuses an `--sha256` that is not 64 hexadecimal digits before any request; the catalog check uses the same function |
 | A14 | The lines `strata tune` prints come from `config_edits`, the list `--write` applies; an unpinned winner says `--cpu-set none` and `model.cpu_set = "none"` |
 | A13 | `strata_connect_info` shows the Claude Code, Codex and OpenCode settings of `connect::render` instead of a copy: `env_key` when a key is needed, `limit.input`/`output` for OpenCode |
+| A11 | `strata_stop` asks every server before it stops one, and takes a 409 from `/unload` as "a request is running" unless `force` is set |

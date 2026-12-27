@@ -900,6 +900,52 @@ fn stop_only_signals_recorded_processes_and_start_refuses_cleanly() {
 }
 
 // covers S22-R013
+#[test]
+fn stop_leaves_an_idle_server_up_when_another_one_is_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // the servers are taken in the order of their ports: the idle one has to come first
+    let idle = FakeHttp::strata_recording(false, Arc::clone(&log));
+    let mut busy = FakeHttp::strata_recording(true, Arc::clone(&log));
+    let mut below = Vec::new();
+    while busy.port < idle.port {
+        below.push(busy);
+        busy = FakeHttp::strata_recording(true, Arc::clone(&log));
+    }
+    let servers = [idle, busy];
+    let mut children = servers.each_ref().map(|f| {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        RunState {
+            pid: child.id(),
+            port: f.port,
+            host: "127.0.0.1".into(),
+            access: "local".into(),
+            model: "/models/x.gguf".into(),
+            context: 8192,
+            api_key: None,
+            started_at: now(),
+            settings: None,
+        }
+        .write(&state)
+        .unwrap();
+        child
+    });
+    let mut s = Server::start(root);
+    s.init(1, "2025-06-18");
+    let err = s.tool_err(2, "strata_stop", json!({}));
+    assert!(err.contains(&servers[1].port.to_string()), "{err}");
+    let up = children.each_mut().map(|c| c.try_wait().unwrap().is_none());
+    for c in &mut children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert_eq!(up, [true, true]);
+    assert!(!log.lock().unwrap().iter().any(|l| l == "POST /unload"));
+}
+
+// covers S22-R013
 // covers S22-R018
 #[test]
 fn stop_refuses_while_busy_and_only_unloads_external_servers() {
