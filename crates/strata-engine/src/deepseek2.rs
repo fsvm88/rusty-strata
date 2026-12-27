@@ -526,12 +526,10 @@ fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError
         "the unsplit KV projection, fused gate/up, biases, RoPE factors and scales are not part \
                      of the deepseek2 graph in this engine",
     )?;
-    // next-token-prediction blocks past the last layer are not run
-    if k.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) {
-        return Err(ModelError::Unsupported(
-            "this file carries a next-token-prediction (MTP) block; it is not run by the deepseek2 engine".into(),
-        ));
-    }
+    k.refuse_embedded_mtp(
+        n_layer,
+        "this file carries a next-token-prediction (MTP) block; it is not run by the deepseek2 engine",
+    )?;
     Ok(())
 }
 

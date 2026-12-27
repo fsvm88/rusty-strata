@@ -165,7 +165,7 @@ impl<'a> Keys<'a> {
     pub fn trunk_layers(&self) -> Result<usize, ModelError> {
         let all = self.blocks()?;
         let trunk = all.saturating_sub(self.u_or("nextn_predict_layers", 0)?);
-        let drafts = trunk > 0 && self.has(&format!("blk.{trunk}.nextn.eh_proj.weight"));
+        let drafts = trunk > 0 && self.embedded_mtp(trunk);
         Ok(if drafts { trunk } else { all })
     }
 
@@ -195,6 +195,19 @@ impl<'a> Keys<'a> {
     /// Does the file have the tensor `name`?
     pub fn has(&self, name: &str) -> bool {
         self.set.tensor_info(name).is_some()
+    }
+
+    /// Whether the file carries the input projection of an embedded next-token-prediction block at `n_layer`.
+    pub fn embedded_mtp(&self, n_layer: usize) -> bool {
+        self.has(&format!("blk.{n_layer}.nextn.eh_proj.weight"))
+    }
+
+    /// Refuses an embedded next-token-prediction block at `n_layer` with the loader's own `why` text.
+    pub fn refuse_embedded_mtp(&self, n_layer: usize, why: &str) -> Result<(), ModelError> {
+        if self.embedded_mtp(n_layer) {
+            return Err(ModelError::Unsupported(why.into()));
+        }
+        Ok(())
     }
 
     /// Refuses a file with one of the per-layer tensors `parts`: they change the arithmetic, and `why` says what the engine
@@ -408,6 +421,20 @@ mod tests {
         );
         assert_eq!(count(4, Some(9), &[]).unwrap(), 4);
         assert!(text(count(10_001, None, &[])).contains("10000-layer limit"));
+    }
+
+    #[test]
+    fn embedded_mtp_is_refused_at_the_exact_trunk_boundary() {
+        let set = metadata_file("a", &[], &["blk.3.nextn.eh_proj.weight"]);
+        let k = Keys::of(&set, &["a"]).unwrap();
+        assert!(k.embedded_mtp(3));
+        assert!(!k.embedded_mtp(2));
+        assert!(!k.embedded_mtp(4));
+        assert_eq!(
+            text(k.refuse_embedded_mtp(3, "no draft")),
+            "unsupported: no draft"
+        );
+        assert!(k.refuse_embedded_mtp(2, "no draft").is_ok());
     }
 
     #[test]

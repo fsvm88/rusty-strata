@@ -758,12 +758,10 @@ fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError
         "hash routing, fused gate/up, biases, RoPE factors, scales and position embeddings are not \
                      part of the deepseek41 graph in this engine",
     )?;
-    if k.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) {
-        return Err(ModelError::Unsupported(
-            "this file carries a next-token-prediction (MTP) block; deepseek41 has no MTP graph"
-                .into(),
-        ));
-    }
+    k.refuse_embedded_mtp(
+        n_layer,
+        "this file carries a next-token-prediction (MTP) block; deepseek41 has no MTP graph",
+    )?;
     Ok(())
 }
 

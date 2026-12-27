@@ -552,11 +552,10 @@ fn reject_unsupported_tensors(k: &Keys, n_layer: usize) -> Result<(), ModelError
         "fused gate/up, biases, the image-token routing bias, RoPE factors and scales are not part \
                      of the deepseek4 graph in this engine",
     )?;
-    if k.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) {
-        return Err(ModelError::Unsupported(
-            "this file carries a next-token-prediction (MTP) block; it is not run by the deepseek4 engine".into(),
-        ));
-    }
+    k.refuse_embedded_mtp(
+        n_layer,
+        "this file carries a next-token-prediction (MTP) block; it is not run by the deepseek4 engine",
+    )?;
     Ok(())
 }
 
