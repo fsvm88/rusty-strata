@@ -688,9 +688,9 @@ impl<'a> HipGptOss<'a> {
         self.hip.upload_f32(&self.work.x, &row)?;
         self.device_layers_step(pos)?;
         let n = self.cpu.hp.n_layer;
-        self.pos += 1;
-        self.state.pos = self.pos as u32;
         if let Some(head) = &self.head {
+            self.pos += 1;
+            self.state.pos = self.pos as u32;
             if !want_logits {
                 return Ok(Vec::new());
             }
@@ -711,6 +711,8 @@ impl<'a> HipGptOss<'a> {
             .cpu
             .forward_layers(&mut self.state, hidden, self.layers.len()..n, pos)
             .map_err(model_error)?;
+        self.pos += 1;
+        self.state.pos = self.pos as u32;
         if want_logits {
             self.cpu.head(&hidden).map_err(model_error)
         } else {
