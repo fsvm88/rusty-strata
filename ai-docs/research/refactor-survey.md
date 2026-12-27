@@ -485,3 +485,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | C (runs) | `whole_model::layer_runs`: the runs of device and host layers for both passes of `split_step_fns!` |
 | H19 | `mat::{split_kv_b, push_q8_0}`: the split of a legacy `attn_kv_b` is tested on marked values |
 | E06 | One commit and one timed sampler call for the four picks of the speculative loop; the overlapped proposal now reports its sampling time like the others (S23-R010) |
+| E08, E16 | `ngram::{context, rows, remember}` for the hashed tables of `qwen4exp` and `deepseek41`; what cuts the context stays each model's own rule |

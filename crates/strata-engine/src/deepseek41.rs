@@ -54,6 +54,7 @@ use crate::model_support::{
 };
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
 use crate::moe_lm::{load_dense, load_routed};
+use crate::ngram;
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
 use crate::rope::RopeScaling;
 
@@ -1085,35 +1086,15 @@ impl<'a> Deepseek41<'a> {
         let mult = &g.mult[m * n_gram..(m + 1) * n_gram];
         let primes = &g.primes[m * cols..(m + 1) * cols];
         let offs = &g.offsets[m * cols..(m + 1) * cols];
-        let cid = |t: u32| g.token_map.get(t as usize).copied().filter(|&c| c >= 0);
-        // shift 0 is the token itself; once a shift is blocked (sequence start or an unmapped token) every longer one is too
-        let mut blocked = false;
-        let mut toks = vec![0u64; n_gram];
-        for (s, slot) in toks.iter_mut().enumerate() {
-            let c = if s == 0 {
-                cid(token)
-            } else if prev.len() >= s {
-                cid(prev[prev.len() - s])
-            } else {
-                None
-            };
-            blocked = blocked || c.is_none();
-            *slot = if blocked {
-                g.pad as u64
-            } else {
-                c.unwrap_or(0) as u64
-            };
-        }
-        let mut ids = vec![0usize; cols];
-        let mut rolling = toks[0].wrapping_mul(mult[0]);
-        for o in 1..n_gram {
-            rolling ^= toks[o].wrapping_mul(mult[o]);
-            for h in 0..n_head {
-                let col = (o - 1) * n_head + h;
-                ids[col] = (rolling % primes[col] + offs[col]) as usize;
-            }
-        }
-        ids
+        // an unmapped token cuts itself and what came before it
+        let compressed = |&t: &u32| {
+            g.token_map
+                .get(t as usize)
+                .and_then(|&c| u64::try_from(c).ok())
+        };
+        let ids = std::iter::once(&token).chain(prev.iter().rev());
+        let ctx = ngram::context(ids.map(compressed), n_gram, g.pad as u64);
+        ngram::rows(&ctx, mult, (primes, offs), n_head)
     }
 
     /// Adds layer `il`'s n-gram embedding to the streams `x`.
@@ -1606,11 +1587,7 @@ impl<'a> Deepseek41<'a> {
             let LayerState::Dsv41(l0) = &mut st.layers[0] else {
                 unreachable!("deepseek41 states hold only Dsv41 layers")
             };
-            l0.hist.push(token);
-            let keep = g.n_gram - 1;
-            if l0.hist.len() > keep {
-                l0.hist.drain(..l0.hist.len() - keep);
-            }
+            ngram::remember(&mut l0.hist, token, g.n_gram - 1);
         }
     }
 

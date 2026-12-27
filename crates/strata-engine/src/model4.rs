@@ -34,6 +34,7 @@ use crate::model_support::{
     reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
+use crate::ngram;
 use crate::ops::{rms_norm_weighted, sigmoid, silu};
 use crate::qsa::{IndexHp, IndexWeights, RopeCfg};
 use crate::rope::{RopeScaling, Sections};
@@ -1438,10 +1439,7 @@ impl<'a> Qwen4Exp<'a> {
     pub fn advance(&self, st: &mut SeqState4, token: u32) {
         st.pos += 1;
         if let Some(p) = &self.hp.ple {
-            st.prev.push(i64::from(token));
-            if st.prev.len() > p.ngram - 1 {
-                st.prev.remove(0);
-            }
+            ngram::remember(&mut st.prev, i64::from(token), p.ngram - 1);
         }
     }
 
@@ -1563,10 +1561,7 @@ impl<'a> Qwen4Exp<'a> {
         for &tok in tokens {
             ple_embs.push(self.ple_embedding_after(&prev, tok));
             if let Some(p) = &hp.ple {
-                prev.push(i64::from(tok));
-                if prev.len() > p.ngram - 1 {
-                    prev.remove(0);
-                }
+                ngram::remember(&mut prev, i64::from(tok), p.ngram - 1);
             }
         }
         // the layer loop runs over the plan (S17-R002, pass 8); the per-layer embedding of each row, the stream reads and
@@ -1722,29 +1717,16 @@ impl<'a> Qwen4Exp<'a> {
     /// As [`Self::ple_embedding`], with the previous tokens given explicitly (a batch advances them itself).
     fn ple_embedding_after(&self, prev: &[i64], token: u32) -> Option<Vec<f32>> {
         let (p, table) = (self.hp.ple.as_ref()?, self.ple_table.as_ref()?);
-        let mut ctx = vec![i64::from(token)];
-        let mut cut = false;
-        for s in 1..p.ngram {
-            let raw = if s <= prev.len() {
-                prev[prev.len() - s]
-            } else {
-                -1
-            };
-            cut = cut || raw < 0 || raw == p.eos;
-            ctx.push(if cut { p.eos } else { raw });
-        }
-        // the table row of every head, in head order
-        let mut rows = Vec::with_capacity(p.n_heads());
-        for n in 2..=p.ngram {
-            let mut mixed = (ctx[0] as u64).wrapping_mul(p.multipliers[0]);
-            for (c, m) in ctx.iter().zip(&p.multipliers).take(n).skip(1) {
-                mixed ^= (*c as u64).wrapping_mul(*m);
-            }
-            for g in 0..p.heads_per_ngram {
-                let head = (n - 2) * p.heads_per_ngram + g;
-                rows.push((mixed % p.vocab_sizes[head] + p.offsets[head]) as usize);
-            }
-        }
+        // an end of text cuts what came before it, but not the token itself
+        let before = prev.iter().rev();
+        let before = before.map(|&t| (t >= 0 && t != p.eos).then_some(t as u64));
+        let ids = std::iter::once(Some(u64::from(token))).chain(before);
+        let rows = ngram::rows(
+            &ngram::context(ids, p.ngram, p.eos as u64),
+            &p.multipliers,
+            (&p.vocab_sizes, &p.offsets),
+            p.heads_per_ngram,
+        );
         let mut emb = vec![0f32; rows.len() * p.row_dim];
         if table.stream {
             // A streamed row not in the page cache is a storage read: one after another the token's rows would cost one

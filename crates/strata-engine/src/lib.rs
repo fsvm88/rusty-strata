@@ -35,6 +35,7 @@ mod moe_lm;
 pub mod mtp;
 pub mod nemochonk;
 pub mod nemotron_h;
+mod ngram;
 pub mod offload;
 pub mod ops;
 pub mod phases;
