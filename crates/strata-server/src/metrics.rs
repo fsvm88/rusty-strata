@@ -659,6 +659,11 @@ fn family(
     }
 }
 
+/// One sample with no extra labels, or no sample when the value is absent.
+fn optional_sample(v: Option<f64>) -> Vec<(String, f64)> {
+    v.map(|v| (String::new(), v)).into_iter().collect()
+}
+
 /// The hardware gauges from the `hardware` section of the JSON (spec S15-R005); `Null` = no section.
 fn hardware_families(out: &mut String, lab: &str, hw: &Value) {
     type Samples = Vec<(String, f64)>;
@@ -669,7 +674,6 @@ fn hardware_families(out: &mut String, lab: &str, hw: &Value) {
             .filter_map(|(idx, g)| Some((format!(",gpu=\"{idx}\""), g[key].as_f64()?)))
             .collect()
     };
-    let one = |v: Option<f64>| -> Samples { v.map(|v| (String::new(), v)).into_iter().collect() };
     let ram_used = hw["memory_total_bytes"]
         .as_f64()
         .zip(hw["memory_available_bytes"].as_f64())
@@ -703,17 +707,17 @@ fn hardware_families(out: &mut String, lab: &str, hw: &Value) {
         (
             "cpu",
             "CPU busy, percent (hardware.cpu_percent).",
-            one(hw["cpu_percent"].as_f64()),
+            optional_sample(hw["cpu_percent"].as_f64()),
         ),
         (
             "ram_used_bytes",
             "RAM in use (hardware.memory_total_bytes - hardware.memory_available_bytes).",
-            one(ram_used),
+            optional_sample(ram_used),
         ),
         (
             "ram_total_bytes",
             "RAM (hardware.memory_total_bytes).",
-            one(hw["memory_total_bytes"].as_f64()),
+            optional_sample(hw["memory_total_bytes"].as_f64()),
         ),
     ];
     for (name, help, samples) in families {
@@ -753,9 +757,6 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
     ] {
         h.render(out, lab, name, help);
     }
-    let one = |v: Option<f64>| -> Vec<(String, f64)> {
-        v.map(|v| (String::new(), v)).into_iter().collect()
-    };
     let phases: Vec<(String, f64)> = Phase::ALL
         .iter()
         .filter_map(|p| Some((format!(",phase=\"{}\"", p.name()), m.phase[*p as usize]?)))
@@ -845,7 +846,7 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             "spec_accept_ratio",
             "Accepted over offered draft tokens, all drafters together (no drafter was reported).",
             "gauge",
-            &one(Some(
+            &optional_sample(Some(
                 i.totals.accepted_tokens as f64 / i.totals.draft_tokens as f64,
             )),
         );
@@ -856,7 +857,7 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         "layers_on_device",
         "Layers the device engine keeps on the device (the split point).",
         "gauge",
-        &one(m.layers_on_device.map(|v| v as f64)),
+        &optional_sample(m.layers_on_device.map(|v| v as f64)),
     );
     family(
         out,
@@ -903,7 +904,14 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             m.expert_read_bytes,
         ),
     ] {
-        family(out, lab, name, help, "counter", &one(v.map(|v| v as f64)));
+        family(
+            out,
+            lab,
+            name,
+            help,
+            "counter",
+            &optional_sample(v.map(|v| v as f64)),
+        );
     }
     let http: Vec<(String, f64)> = m
         .http
@@ -937,7 +945,7 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
         "tool_calls_total",
         "Tool calls delivered to clients.",
         "counter",
-        &one(Some(i.totals.tool_calls as f64)),
+        &optional_sample(Some(i.totals.tool_calls as f64)),
     );
     let mcp: Vec<(String, f64)> = m
         .mcp
@@ -984,7 +992,7 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             "load_seconds",
             "Seconds the last model load took.",
             "gauge",
-            &one(Some(l.seconds)),
+            &optional_sample(Some(l.seconds)),
         );
     }
     if let Some(o) = &m.offload {
@@ -1032,7 +1040,7 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
                 o.admission_bytes,
             ),
         ] {
-            family(out, lab, name, help, kind, &one(Some(v as f64)));
+            family(out, lab, name, help, kind, &optional_sample(Some(v as f64)));
         }
     }
     if let Some(now) = m.store {
@@ -2040,10 +2048,7 @@ impl Metrics {
             "gauge",
             &[(String::new(), live_tok_s(&i))],
         );
-        let prefill: Vec<(String, f64)> = prefill_tok_s(&i)
-            .map(|v| (String::new(), v))
-            .into_iter()
-            .collect();
+        let prefill = optional_sample(prefill_tok_s(&i));
         family(
             &mut out,
             &lab,
@@ -2052,10 +2057,7 @@ impl Metrics {
             "gauge",
             &prefill,
         );
-        let read: Vec<(String, f64)> = prompt_read(&i)
-            .map(|v| (String::new(), v as f64))
-            .into_iter()
-            .collect();
+        let read = optional_sample(prompt_read(&i).map(|v| v as f64));
         family(
             &mut out,
             &lab,
@@ -2064,13 +2066,7 @@ impl Metrics {
             "gauge",
             &read,
         );
-        let last: Vec<(String, f64)> = i
-            .ring
-            .front()
-            .and_then(|r| r.decode_tok_s)
-            .map(|v| (String::new(), v))
-            .into_iter()
-            .collect();
+        let last = optional_sample(i.ring.front().and_then(|r| r.decode_tok_s));
         family(
             &mut out,
             &lab,
@@ -2080,13 +2076,7 @@ impl Metrics {
             &last,
         );
         // the expert-cache hit rate of the last request (requests[0].hit_rate); absent when it counted no routed expert
-        let last_hit: Vec<(String, f64)> = i
-            .ring
-            .front()
-            .and_then(|r| r.hit_rate)
-            .map(|v| (String::new(), v))
-            .into_iter()
-            .collect();
+        let last_hit = optional_sample(i.ring.front().and_then(|r| r.hit_rate));
         family(
             &mut out,
             &lab,
@@ -2103,8 +2093,27 @@ impl Metrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_rate, expert_hit_rate, prefill_rate};
+    use super::{decode_rate, expert_hit_rate, family, optional_sample, prefill_rate};
     use crate::engine::StepStats;
+
+    #[test]
+    fn optional_sample_is_present_absent_and_family_filters_non_finite() {
+        assert!(optional_sample(None).is_empty());
+        assert_eq!(optional_sample(Some(1.5)), [(String::new(), 1.5)]);
+        let nan = optional_sample(Some(f64::NAN));
+        assert_eq!(nan.len(), 1, "the helper does not filter");
+        let render = |samples: &[(String, f64)]| {
+            let mut out = String::new();
+            family(&mut out, "l", "x", "h", "gauge", samples);
+            out
+        };
+        assert_eq!(render(&optional_sample(None)), "");
+        assert_eq!(render(&nan), "");
+        assert_eq!(
+            render(&optional_sample(Some(2.0))),
+            "# HELP strata:x h\n# TYPE strata:x gauge\nstrata:x{l} 2\n"
+        );
+    }
 
     // covers S23-R011
     #[test]
