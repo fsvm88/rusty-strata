@@ -155,6 +155,26 @@ pub enum GgufError {
         /// Found.
         found: u64,
     },
+    /// A tensor does not have the shape its reader expects.
+    #[error("tensor {tensor}: expected dims {want:?}, found {found:?}")]
+    Shape {
+        /// Tensor name.
+        tensor: String,
+        /// The expected dimensions.
+        want: Vec<u64>,
+        /// The dimensions in the file.
+        found: Vec<u64>,
+    },
+    /// A tensor's bytes are not as many as its shape and type need.
+    #[error("tensor `{tensor}`: {found} bytes, expected {want}")]
+    WrongLength {
+        /// Tensor name.
+        tensor: String,
+        /// The bytes there are.
+        found: usize,
+        /// The bytes the shape needs.
+        want: usize,
+    },
     /// Unknown tensor name.
     #[error("no tensor named `{0}`")]
     NoSuchTensor(String),

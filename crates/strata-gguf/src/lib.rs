@@ -14,6 +14,7 @@ mod table_tests;
 mod tables;
 mod types;
 pub mod vecdot;
+mod view;
 pub mod writer;
 
 pub use dequant::{dequantize_row, f16_to_f32, f32_to_bf16, f32_to_f16, ptq1_0_block_as_pq2_0};
@@ -21,3 +22,4 @@ pub use error::{GgufError, Result};
 pub use file::{GgufFile, TensorAdvice, TensorInfo, Value};
 pub use set::{GgufSet, ModelId};
 pub use types::GgmlType;
+pub use view::{Dims, TensorView, check_shape};
