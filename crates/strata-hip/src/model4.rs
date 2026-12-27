@@ -21,6 +21,7 @@ use std::sync::Arc;
 use strata_engine::model4::{PleHp, Qwen4Exp};
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::expert_path::{ExpertPath, Experts, Mode};
 use crate::expert_place;
 use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::model35::Moe35;
@@ -4253,16 +4254,31 @@ impl HipQwen4<'_> {
             ]
             .iter()
             .any(|m| m.needs_q8_0_input());
+            let host_cache = hip.host_expert_cache_enabled();
+            let path = ExpertPath::of(
+                n,
+                &Experts {
+                    used: s.used,
+                    e: s.e,
+                    n_ff: hp.n_ff,
+                    q8k: layer.moe.gate.wants_q8_k() && layer.moe.up.wants_q8_k(),
+                    pairs: layer.moe.gate.pairs_with(&layer.moe.up),
+                    down_q80: layer.moe.down.wants_q8_0(),
+                },
+                &Mode {
+                    window_seq: self.window_seq,
+                    window_overlap: self.window_overlap,
+                    host_cache,
+                    cpu_pool: self.cpu_experts > 0,
+                    probed: self.dump.is_some() || self.emu_tau.is_some(),
+                },
+            );
             // one decode token on the host cache: the Q8_0, Q8_1 and Q8_K rows of the FFN input come from
             // one launch instead of three
-            let fuse3 = n == 1
+            let fuse3 = path.one_cached
+                && path.q8k_row
                 && self.fuse_quant
-                && s.used <= CHUNK_ROWS
-                && hip.host_expert_cache_enabled()
-                && share_q81(&[&layer.moe.sh_gate, &layer.moe.sh_up], s.e)
-                && layer.moe.gate.wants_q8_k()
-                && layer.moe.up.wants_q8_k()
-                && s.e.is_multiple_of(256);
+                && share_q81(&[&layer.moe.sh_gate, &layer.moe.sh_up], s.e);
             let q80 = any_q80.then_some((&c.q8a_d, &c.q8a_s));
             // S19-R169: the stream sum writes the three rows itself when its own launch is the separate sum
             let fused3 = hc_mix_rows(
@@ -4300,15 +4316,10 @@ impl HipQwen4<'_> {
             let a8 = Some((&c.q8a_d, &c.q8a_s));
             let b8 = Some((&c.q8b_d, &c.q8b_s));
             let moe = &layer.moe;
-            // one token on the CPU pool path (the `pool` rule below, with the counts fused into the publish and nothing reading
-            // the ids before it): the router, its selection and the publish run as one launch at the publish (S19-R137)
+            // one token on the CPU pool path, with the counts fused into the publish and nothing reading the ids before it: the
+            // router, its selection and the publish run as one launch at the publish (S19-R137)
             let route_fused = self.route_pub
-                && n == 1
-                && s.used <= CHUNK_ROWS
-                && hip.host_expert_cache_enabled()
-                && self.cpu_experts > 0
-                && self.dump.is_none()
-                && self.emu_tau.is_none()
+                && path.pool
                 && self.trace.is_none()
                 && self.fuse_quant
                 && hip.fast_matvec()
@@ -4332,10 +4343,7 @@ impl HipQwen4<'_> {
                 dump_ids = Some(dump_route(d, hip, il, pos0, n, s.used, &c.ids, &c.wts)?);
             }
             // one decode token on the host cache: the ids' publish kernel does the counting (one launch less)
-            let count_fused = n == 1
-                && s.used <= CHUNK_ROWS
-                && hip.host_expert_cache_enabled()
-                && self.fuse_quant;
+            let count_fused = path.one_cached && self.fuse_quant;
             if !count_fused
                 && !(self.in_prefill && !self.count_prompt_routes)
                 && let Some(r) = &self.routes
@@ -4353,37 +4361,12 @@ impl HipQwen4<'_> {
             // them) runs on the device while the host stages the routed experts and queues their launches
             // a verify window on the per-token expert path overlaps the same way: its ids read back while the shared
             // expert runs for every row
-            let win_overlap = n > 1
-                && n <= self.window_seq
-                && s.used <= CHUNK_ROWS
-                && self.cpu_experts == 0
-                && self.dump.is_none()
-                && self.emu_tau.is_none()
-                && s.e.is_multiple_of(256)
-                && moe.gate.wants_q8_k()
-                && moe.up.wants_q8_k()
-                && moe.gate.pairs_with(&moe.up)
-                && moe.down.wants_q8_0()
-                && hp.n_ff.is_multiple_of(8)
-                && (s.used * hp.n_ff).is_multiple_of(32)
-                && hip.host_expert_cache_enabled()
-                && self.window_overlap;
-            let overlap =
-                (n == 1 && s.used <= CHUNK_ROWS && hip.host_expert_cache_enabled()) || win_overlap;
+            let overlap = path.overlap;
             // the CPU expert pool (S08-R014) needs the weights and the input on the host too, fetched with the ids
-            let pool = overlap
-                && n == 1
-                && self.cpu_experts > 0
-                && self.dump.is_none()
-                && self.emu_tau.is_none();
+            let pool = path.pool;
             // the expert input's Q8_K quantisation does not depend on the routing: queue it before the host waits for the ids,
             // so one launch fewer sits between the ids arriving and the expert launches
-            let q8k_queued = overlap
-                && n == 1
-                && !pool
-                && moe.gate.wants_q8_k()
-                && moe.up.wants_q8_k()
-                && s.e.is_multiple_of(256);
+            let q8k_queued = path.one_cached && !pool && path.q8k_row;
             if q8k_queued && !fuse3 {
                 hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
             }
@@ -4427,7 +4410,7 @@ impl HipQwen4<'_> {
                     n,
                 )?;
                 Some(c.fetch.finish_i32(n * s.used)?)
-            } else if hip.host_expert_cache_enabled() {
+            } else if host_cache {
                 Some(hip.download_i32(&c.ids, n * s.used)?)
             } else {
                 None
@@ -4503,20 +4486,7 @@ impl HipQwen4<'_> {
                 Some((cids, _, _)) => (&c.ids_g, &c.wts_g, s.used - cids.len()),
                 None => (&c.ids, &c.wts, s.used),
             };
-            let win_seq = n > 1
-                && n <= self.window_seq
-                && s.used <= CHUNK_ROWS
-                && cpu.is_none()
-                && self.dump.is_none()
-                && self.emu_tau.is_none()
-                && s.e.is_multiple_of(256)
-                && moe.gate.wants_q8_k()
-                && moe.up.wants_q8_k()
-                && moe.gate.pairs_with(&moe.up)
-                && moe.down.wants_q8_0()
-                && hp.n_ff.is_multiple_of(8)
-                && (s.used * hp.n_ff).is_multiple_of(32);
-            if win_seq {
+            if path.window {
                 window_experts_seq(hip, moe, c, s, hp, n)?;
             } else if n > 1 && c.grouped {
                 // a prompt chunk or a verify window (ADR 0034): the pairs sorted by expert and cut into tiles, each
@@ -4580,15 +4550,14 @@ impl HipQwen4<'_> {
                     st.stage(hip, il + 1, [&next.moe.gate, &next.moe.up, &next.moe.down])?;
                 }
                 hip.combine_pairs(&c.ffn, &c.pout, &c.wts, s.used, s.e, n)?;
-            } else if n == 1 && s.used <= CHUNK_ROWS && r_used == 0 {
+            } else if path.one && r_used == 0 {
                 // every routed expert went to the CPU pool
                 hip.fill_zero(&c.ffn, s.e)?;
-            } else if n == 1 && s.used <= CHUNK_ROWS {
+            } else if path.one {
                 // one token: the routed experts as `used` rows of one launch per matrix, instead of one launch per slot and
                 // matrix; `combine_pairs` adds the slots in order from 0.0, as fill-zero and the per-slot axpy do
                 // both read the same input: one Q8_K quantisation for the pair when they take that form
-                let q8k = if moe.gate.wants_q8_k() && moe.up.wants_q8_k() && s.e.is_multiple_of(256)
-                {
+                let q8k = if path.q8k_row {
                     if !q8k_queued && !fuse3 {
                         hip.quantize_q8_k(&c.hc_cur, &c.q8k_d, &c.q8k_s, s.e)?;
                     }
@@ -4660,11 +4629,11 @@ impl HipQwen4<'_> {
                     &c.pout,
                     r_used,
                 )?;
-                if overlap && n == 1 && pool && self.fuse_quant && cpu.is_some() {
+                if self.fuse_quant && cpu.is_some() {
                     // the combine, the CPU pool's join and the shared expert's gated add run as ONE launch after the pool job
                     // is spawned below (the same adds in the same order)
                     defer_combine = true;
-                } else if overlap && n == 1 && (!pool || cpu.is_none()) && self.fuse_quant {
+                } else if self.fuse_quant && overlap {
                     // the shared expert's gated add rides on the combine (one launch, the same bytes)
                     hip.combine_pairs_gate(
                         &c.ffn, &c.pout, r_wts, r_used, s.e, n, &c.stmp, &c.sscalar,

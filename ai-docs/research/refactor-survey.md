@@ -480,3 +480,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | W18 | `publish_range`, `next_generation`, `PinnedFetch::next_region` and `RouteCounts::args`: the three publishing launches share their checks; every range is still checked before the first generation advances |
 | W20 | `gemm::{mmq_takes, check_mmq, splits, split_args}`: which matrices the int8 matrix cores take, five times before, and when a product splits. A matrix they do not take is refused before its activations are quantised |
 | H06 | `expert_stage::plan`: which runs of host-cached experts are copied where, apart from the copies |
+| H10 (`qwen4exp`) | `expert_path::ExpertPath`: how a step runs a layer's experts, decided once from plain facts instead of in seven conditions; that an overlapping window is a sequential window now holds by construction |

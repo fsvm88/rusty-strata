@@ -18,6 +18,7 @@ mod chunk;
 mod cpu_pool;
 pub use cpu_pool::{PoolCounts, PoolStats};
 pub mod deepseek2;
+mod expert_path;
 pub mod expert_place;
 mod expert_stage;
 pub use expert_stage::StageCounts;
