@@ -155,6 +155,7 @@ Survey only: no source changed, and no test or benchmark was run. This starts af
 - `6379e87e` (P12): `Keys::embedded_mtp` and `refuse_embedded_mtp` now own the draft tensor name and refusal for trunk detection and DeepSeek2/4/4.1. The boundary test failed before the methods existed; all 151 engine lib tests, `load_golden` and scoped Clippy passed with the loaders' error text unchanged. No real-file run.
 - `314a87f7` (P13): private inline `GgufSet::located` now supplies the shard/index and missing-name error to data, advice and both range readers; optional `tensor_info` is unchanged. The new test failed before the helper existed, then passed for shard 1 and every missing-name entry point. The full `strata-gguf` suite and scoped Clippy passed. No performance measurement.
 - `a64dda15` (T2): seven engine test files now delegate their `with_bytes` wrapper to `moe_trio::with_file`, preserving every call site and filename prefix. The same 86 tests passed before and after, and scoped Clippy passed: 78 lines removed for 7 added.
+- `84a9a54c` (T3): 30 exact `bits` copies and both DeepSeek token LCGs now import the existing helpers, with the testkit/HIP variants and import placement cleaned up. The full engine package passed before and after; testkit, the affected HIP targets and scoped Clippy passed. The commit is 39 insertions / 131 deletions including the staged notes, net -92 lines. Ignored real-file tests still provide no new evidence.
 
 ### Method and current size
 

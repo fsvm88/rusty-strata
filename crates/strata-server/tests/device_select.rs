@@ -3,10 +3,10 @@
 #![allow(missing_docs)]
 
 // the tiny random qwen3moe fixture from the shared test crate (`strata-testkit`)
-use strata_testkit as common;
+use strata_testkit as engine_common;
+mod common;
 #[cfg(feature = "hip")]
-#[path = "common/logs.rs"]
-mod logs;
+use common::logs;
 
 use std::path::{Path, PathBuf};
 
@@ -51,39 +51,12 @@ fn header_only(dir: &Path, arch: &str) -> PathBuf {
 
 fn qwen3moe(dir: &Path) -> PathBuf {
     let path = dir.join("qwen3moe.gguf");
-    std::fs::write(&path, common::tiny_qwen3moe_bytes(11)).unwrap();
+    std::fs::write(&path, engine_common::tiny_qwen3moe_bytes(11)).unwrap();
     path
 }
 
 fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRequest<'a> {
-    DeviceRequest {
-        kind,
-        path,
-        name: "m",
-        context: 256,
-        vram_reserve_mib: 700,
-        vram_budget_mib: None,
-        lookup_draft: 0,
-        mtp_path: None,
-        kv: KvFormat::F32,
-        rope_scaling: false,
-        rope_args: Default::default(),
-        gumbel: false,
-        expert_cache_mib: None,
-        kv_resident: None,
-        mtp_draft_vocab: None,
-        spec_adaptive: false,
-        expert_adapt_every: None,
-        expert_adapt_max_swaps: None,
-        expert_profile_save: None,
-        expert_profile_save_every: None,
-        expert_profile: None,
-        expert_segment_mib: None,
-        vram_governor: None,
-        mtp_tuning: Default::default(),
-        before_load: hook,
-        lazy: false,
-    }
+    common::device_request(kind, path, hook)
 }
 
 /// The reason of an `auto` fallback, or the refusal of `gpu`; panics on a device engine.

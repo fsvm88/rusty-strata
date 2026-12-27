@@ -1068,34 +1068,7 @@ fn auto_chooses_the_device_engine_for_a_model_that_fits() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_model(dir.path());
     let hook: Vec<String> = Vec::new();
-    let req = DeviceRequest {
-        kind: DeviceKind::Auto,
-        path: &path,
-        name: "m",
-        context: 256,
-        vram_reserve_mib: 700,
-        vram_budget_mib: None,
-        lookup_draft: 0,
-        mtp_path: None,
-        kv: strata_engine::attention::KvFormat::F32,
-        rope_scaling: false,
-        rope_args: Default::default(),
-        gumbel: false,
-        expert_cache_mib: None,
-        kv_resident: None,
-        mtp_draft_vocab: None,
-        spec_adaptive: false,
-        expert_adapt_every: None,
-        expert_adapt_max_swaps: None,
-        expert_profile_save: None,
-        expert_profile_save_every: None,
-        expert_profile: None,
-        expert_segment_mib: None,
-        vram_governor: None,
-        mtp_tuning: Default::default(),
-        before_load: &hook,
-        lazy: false,
-    };
+    let req = common::device_request(DeviceKind::Auto, &path, &hook);
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {
             engine, summary, ..
@@ -1169,32 +1142,8 @@ fn auto_chooses_the_device_engine_for_a_qwen4exp_file_that_fits() {
     let path = write_qwen4(dir.path());
     let hook: Vec<String> = Vec::new();
     let req = DeviceRequest {
-        kind: DeviceKind::Auto,
-        path: &path,
-        name: "m",
         context: 64,
-        vram_reserve_mib: 700,
-        vram_budget_mib: None,
-        lookup_draft: 0,
-        mtp_path: None,
-        kv: strata_engine::attention::KvFormat::F32,
-        rope_scaling: false,
-        rope_args: Default::default(),
-        gumbel: false,
-        expert_cache_mib: None,
-        kv_resident: None,
-        mtp_draft_vocab: None,
-        spec_adaptive: false,
-        expert_adapt_every: None,
-        expert_adapt_max_swaps: None,
-        expert_profile_save: None,
-        expert_profile_save_every: None,
-        expert_profile: None,
-        expert_segment_mib: None,
-        vram_governor: None,
-        mtp_tuning: Default::default(),
-        before_load: &hook,
-        lazy: false,
+        ..common::device_request(DeviceKind::Auto, &path, &hook)
     };
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {
@@ -1269,32 +1218,8 @@ fn auto_chooses_the_device_engine_for_a_qwen35moe_file_that_fits() {
     let path = write_qwen35(dir.path());
     let hook: Vec<String> = Vec::new();
     let req = DeviceRequest {
-        kind: DeviceKind::Auto,
-        path: &path,
-        name: "m",
         context: 64,
-        vram_reserve_mib: 700,
-        vram_budget_mib: None,
-        lookup_draft: 0,
-        mtp_path: None,
-        kv: strata_engine::attention::KvFormat::F32,
-        rope_scaling: false,
-        rope_args: Default::default(),
-        gumbel: false,
-        expert_cache_mib: None,
-        kv_resident: None,
-        mtp_draft_vocab: None,
-        spec_adaptive: false,
-        expert_adapt_every: None,
-        expert_adapt_max_swaps: None,
-        expert_profile_save: None,
-        expert_profile_save_every: None,
-        expert_profile: None,
-        expert_segment_mib: None,
-        vram_governor: None,
-        mtp_tuning: Default::default(),
-        before_load: &hook,
-        lazy: false,
+        ..common::device_request(DeviceKind::Auto, &path, &hook)
     };
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {

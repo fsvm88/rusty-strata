@@ -955,32 +955,8 @@ fn auto_chooses_the_hip_engine_first_when_a_device_opens() {
     let path = model_file(dir.path(), Family::Qwen3Moe, 71);
     let hook: Vec<String> = Vec::new();
     let req = DeviceRequest {
-        kind: DeviceKind::Auto,
-        path: &path,
-        name: "m",
         context: 64,
-        vram_reserve_mib: 700,
-        vram_budget_mib: None,
-        lookup_draft: 0,
-        mtp_path: None,
-        kv: KvFormat::F32,
-        rope_scaling: false,
-        rope_args: Default::default(),
-        gumbel: false,
-        expert_cache_mib: None,
-        kv_resident: None,
-        mtp_draft_vocab: None,
-        spec_adaptive: false,
-        expert_adapt_every: None,
-        expert_adapt_max_swaps: None,
-        expert_profile_save: None,
-        expert_profile_save_every: None,
-        expert_profile: None,
-        expert_segment_mib: None,
-        vram_governor: None,
-        mtp_tuning: Default::default(),
-        before_load: &hook,
-        lazy: false,
+        ..common::device_request(DeviceKind::Auto, &path, &hook)
     };
     match choose(&req, Probe::Real) {
         Ok(Choice::Device {
@@ -1012,32 +988,9 @@ fn lazy_load_starts_the_hip_engine_unloaded_and_the_first_request_loads_it() {
     let marker = dir.path().join("hook-ran");
     let hook = vec!["touch".to_owned(), marker.display().to_string()];
     let req = DeviceRequest {
-        kind: DeviceKind::Hip,
-        path: &path,
-        name: "m",
         context: 64,
-        vram_reserve_mib: 700,
-        vram_budget_mib: None,
-        lookup_draft: 0,
-        mtp_path: None,
-        kv: KvFormat::F32,
-        rope_scaling: false,
-        rope_args: Default::default(),
-        gumbel: false,
-        expert_cache_mib: None,
-        kv_resident: None,
-        mtp_draft_vocab: None,
-        spec_adaptive: false,
-        expert_adapt_every: None,
-        expert_adapt_max_swaps: None,
-        expert_profile_save: None,
-        expert_profile_save_every: None,
-        expert_profile: None,
-        expert_segment_mib: None,
-        vram_governor: None,
-        mtp_tuning: Default::default(),
-        before_load: &hook,
         lazy: true,
+        ..common::device_request(DeviceKind::Hip, &path, &hook)
     };
     let Ok(Choice::Device { engine, .. }) = choose(&req, Probe::Real) else {
         panic!("the lazy HIP choice must build an engine");

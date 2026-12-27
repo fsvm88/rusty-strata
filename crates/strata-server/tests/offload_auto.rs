@@ -17,7 +17,6 @@ use common::generation::{PROMPT, request_greedy};
 use common::http::send;
 use common::logs::Sink;
 use serde_json::{Value, json};
-use strata_engine::attention::KvFormat;
 use strata_engine::offload::{MatvecOffload, OffloadStats, StoreState};
 use strata_gguf::GgmlType;
 use strata_server::cpu::CpuEngine;
@@ -617,32 +616,10 @@ fn a_tick_beside_the_attempts_does_nothing() {
 /// Without an expert store: unset, the option means as large a one as there is room for.
 fn asks(kind: DeviceKind, path: &Path) -> DeviceRequest<'_> {
     DeviceRequest {
-        kind,
-        path,
-        name: "m",
-        context: 256,
         vram_reserve_mib: 0,
-        vram_budget_mib: None,
-        lookup_draft: 0,
-        mtp_path: None,
-        kv: KvFormat::F32,
-        rope_scaling: false,
-        rope_args: Default::default(),
-        gumbel: false,
         expert_cache_mib: Some(0),
-        kv_resident: None,
-        mtp_draft_vocab: None,
-        spec_adaptive: false,
-        expert_adapt_every: None,
-        expert_adapt_max_swaps: None,
-        expert_profile_save: None,
-        expert_profile_save_every: None,
-        expert_profile: None,
-        expert_segment_mib: None,
-        vram_governor: None,
-        mtp_tuning: Default::default(),
-        before_load: &[],
         lazy: true,
+        ..common::device_request(kind, path, &[])
     }
 }
 
