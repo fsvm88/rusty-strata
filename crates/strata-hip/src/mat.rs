@@ -507,12 +507,9 @@ impl Mat {
                     on_host.push(false);
                 }
                 None => {
-                    if host_cache {
-                        addrs.push(homes.address());
-                    } else {
-                        addrs.push(homes.address() + e * per_expert);
-                    }
-                    on_host.push(true);
+                    let (addr, host) = home_entry(homes.address(), e, per_expert, host_cache);
+                    addrs.push(addr);
+                    on_host.push(host);
                 }
             }
         }
@@ -933,11 +930,8 @@ impl Mat {
     /// The table entry of an expert that is not on the device: its pinned home row, or with the host LRU cache the shared
     /// dummy (the next `ensure_host` that needs it stages it).
     fn demoted_entry(&self, e: usize) -> (usize, bool) {
-        if self.host_cache.is_some() {
-            (self.buf.address(), true)
-        } else {
-            (self.buf.address() + e * self.per_expert, true)
-        }
+        let cached = self.host_cache.is_some();
+        home_entry(self.buf.address(), e, self.per_expert, cached)
     }
 
     /// Copies expert `e`'s bytes into the device buffer `dst`: from its pinned home row, from its staged host slot, or with
@@ -1028,12 +1022,8 @@ impl Mat {
                 "a placed matrix's home is not pinned host memory".into(),
             ));
         }
-        let home = if self.host_cache.is_some() {
-            None
-        } else {
-            Some(self.buf.address())
-        };
-        let (per, dummy) = (self.per_expert, self.buf.address());
+        let cached = self.host_cache.is_some();
+        let (per, home) = (self.per_expert, self.buf.address());
         let t = self
             .table
             .as_mut()
@@ -1056,7 +1046,7 @@ impl Mat {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (e, entry) in entries.iter_mut().enumerate() {
             if !entry.1 && entry.0 >= lo && entry.0 < hi {
-                *entry = (home.map_or(dummy, |h| h + e * per), true);
+                *entry = home_entry(home, e, per, cached);
                 demoted.push(e);
             }
         }
@@ -2706,5 +2696,24 @@ mod table_bytes_tests {
         assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 0x2000);
         assert_eq!(u64::from_le_bytes(b[16..24].try_into().unwrap()), 0x30);
         assert_eq!(&b[24..], &[0, 1, 1]);
+    }
+}
+
+/// The table entry (address, on the host) of expert `e` while it is not on the device: its row of the pinned homes, or with a host
+/// cache the start of the shared buffer, which stands in until the cache stages the expert.
+fn home_entry(home: usize, e: usize, per_expert: usize, cached: bool) -> (usize, bool) {
+    let at = if cached { 0 } else { e * per_expert };
+    (home + at, true)
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::home_entry;
+
+    #[test]
+    fn an_expert_off_the_card_is_at_its_home_or_at_the_stand_in() {
+        assert_eq!(home_entry(4096, 0, 64, false), (4096, true));
+        assert_eq!(home_entry(4096, 3, 64, false), (4288, true));
+        assert_eq!(home_entry(4096, 3, 64, true), (4096, true));
     }
 }

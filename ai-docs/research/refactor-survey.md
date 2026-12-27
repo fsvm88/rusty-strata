@@ -441,3 +441,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | B10 | One `theta_scale` (`strata-reference`, seen through `strata_engine::rope`) for 14 copies that had to agree to the last bit; the four copies in the HIP kernel tests stay as the independent check |
 | B8 (HIP) | The three older HIP engines check their tokens and the room through `check_prompt`, as the others do (eight copies less); of two errors at once, the full context is reported first now |
 | B13 | `head_logits`: the step from the last hidden rows to logits, once for `qwen35`, `qwen4exp`, `gpt-oss` and the MoE family |
+| B12 | `home_entry`: where the card reads an expert that is not on it, once for the load, a demotion and a resize |
