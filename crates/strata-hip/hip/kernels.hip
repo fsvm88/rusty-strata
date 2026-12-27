@@ -303,51 +303,8 @@ __device__ float dot_f32_order_win(const float* vring, const float* vhost, int r
     return sumf;
 }
 
-
-// The same dot with the `a` operand given by a function of the cell position (packed KV caches dequantise on read).
-template <class F>
-__device__ float dot_f32_order_fn(F a, const float* b, int n) {
-    const int np = n & ~31;
-    float acc[4][8];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        #pragma unroll
-        for (int l = 0; l < 8; ++l) {
-            acc[j][l] = 0.0f;
-        }
-    }
-    for (int i = 0; i < np; i += 32) {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                const int at = i + j * 8 + l;
-                acc[j][l] = fmaf(a(at), b[at], acc[j][l]);
-            }
-        }
-    }
-    float r[8];
-    #pragma unroll
-    for (int l = 0; l < 8; ++l) {
-        r[l] = fadd(fadd(acc[0][l], acc[2][l]), fadd(acc[1][l], acc[3][l]));
-    }
-    float sumf = fadd(fadd(fadd(r[0], r[4]), fadd(r[1], r[5])), fadd(fadd(r[2], r[6]), fadd(r[3], r[7])));
-    int i = np;
-    while (i + 8 <= n) {
-        for (int j = 0; j < 8; ++j) {
-            sumf = fadd(sumf, fmul(a(i + j), b[i + j]));
-        }
-        i += 8;
-    }
-    while (i < n) {
-        sumf = fmaf(a(i), b[i], sumf);
-        ++i;
-    }
-    return sumf;
-}
-
-// `dot_f32_order_fn` with the loads of a step batched: the term of position `at` is `term(at) * b[at]`. The arithmetic (the 32
-// interleaved accumulators, the same reduction, the same tails) is `dot_f32_order_fn`'s; the main loop evaluates the 32 terms
+// The same dot with the `a` operand given by a function of the cell position and the loads of a step batched: the term of position
+// `at` is `term(at) * b[at]`. The arithmetic (the 32 interleaved accumulators, the reduction, the tails) is the same; the main loop evaluates the 32 terms
 // and weights of a step into registers before any multiply-add, so the memory loads overlap instead of costing one round
 // trip per term (a packed KV cache dequantises on read: one dependent load chain per element made the decode attention
 // 4x slower than it needs to be).
@@ -427,19 +384,6 @@ __device__ __forceinline__ float kv_get_c(const unsigned char* base, float scale
     }
 }
 
-// `kv_get` with the row scale given (loaded once by a caller that reads many values of one row).
-__device__ __forceinline__ float kv_get_scaled(const unsigned char* base, float scale, size_t row, int i, int hd, int code) {
-    if (code == 1) {
-        return f16_to_f32(reinterpret_cast<const uint16_t*>(base)[row * size_t(hd) + size_t(i)]);
-    }
-    if (code == 2) {
-        return fmul(float(reinterpret_cast<const int8_t*>(base)[row * size_t(hd) + size_t(i)]), scale);
-    }
-    const unsigned char byte = base[row * size_t((hd + 1) / 2) + size_t(i / 2)];
-    const int nib = (i & 1) != 0 ? (byte >> 4) : (byte & 15);
-    return fmul(fadd(float(nib), -8.0f), scale);
-}
-
 // Four consecutive values of a KV head row (`row` = cell * kv_heads + head): a float4 load from an f32 cache, or four packed reads (`mode` >= 10 is
 // the packed code + 10, see `kv_get`).
 __device__ __forceinline__ float4 kv_load4(const float* base, const float* scale, int mode, size_t row, int lane, int hd) {
@@ -471,17 +415,6 @@ __device__ __forceinline__ float4 kv_load4(const float* base, const float* scale
     }
     return make_float4(kv_get(u, scale, row, 4 * lane, hd, mode - 10), kv_get(u, scale, row, 4 * lane + 1, hd, mode - 10),
                        kv_get(u, scale, row, 4 * lane + 2, hd, mode - 10), kv_get(u, scale, row, 4 * lane + 3, hd, mode - 10));
-}
-
-// One value of a KV head row in any cache format (`mode` < 10: an f32 cache; otherwise the packed code + 10). `row` = cell * kv_heads + head.
-__device__ __forceinline__ float kv_elem(const float* base, const float* scale, int mode, size_t row, int i, int hd) {
-    if (mode < 10) {
-        return base[row * size_t(hd) + size_t(i)];
-    }
-    if (mode == 11) {
-        return __half2float(reinterpret_cast<const __half*>(base)[row * size_t(hd) + size_t(i)]);
-    }
-    return kv_get(reinterpret_cast<const unsigned char*>(base), scale, row, i, hd, mode - 10);
 }
 
 // The same dot with a stride on `a` (the attention V columns over the KV cache).
@@ -759,36 +692,6 @@ __device__ float logf_libm(float x) {
     y = a0 * r2 + y;
     y = y * r2 + (y0 + r);
     return float(y);
-}
-
-
-// The CPU's `ops::softmax` (llama.cpp's `ggml_vec_soft_max_f32`): 8-element groups use expf_ggml and a f32 horizontal
-// sum accumulated in f64; the tail uses libm expf; scale = (1/sum in f64) as f32.
-__device__ void softmax_device(float* x, int n) {
-    float max = -INFINITY;
-    for (int i = 0; i < n; ++i) {
-        max = fmaxf(max, x[i]);
-    }
-    double sum = 0.0;
-    int i = 0;
-    for (; i + 8 <= n; i += 8) {
-        for (int j = 0; j < 8; ++j) {
-            x[i + j] = expf_ggml(fadd(x[i + j], -max));
-        }
-        const float* v = x + i;
-        const float g = fadd(fadd(fadd(v[0], v[4]), fadd(v[2], v[6])),
-                             fadd(fadd(v[1], v[5]), fadd(v[3], v[7])));
-        sum += double(g);
-    }
-    for (; i < n; ++i) {
-        const float v = expf_libm(fadd(x[i], -max));
-        x[i] = v;
-        sum += double(v);
-    }
-    const float scale = float(1.0 / sum);
-    for (int k = 0; k < n; ++k) {
-        x[k] = fmul(x[k], scale);
-    }
 }
 
 __device__ __forceinline__ float silu_libm(float x) {
@@ -1923,45 +1826,6 @@ __device__ __forceinline__ float softmax_group8(const float* v) {
 // 256.
 #define V_TILE 128
 #define TCELL_MAX 2304
-// Loads `cnt` (<= V_TILE) cache rows of one KV head, the cells `tcell[base ..]`, into `tile` (`stride` bytes per row) and their
-// row scales into `tscale`: every load of the step is issued before the first store, so one memory round trip serves the tile.
-__device__ __forceinline__ void stage_tile(const unsigned char* data, const float* scale_arr, const int* tcell, int base,
-                                           int cnt, int kvh, int nkv, int hd, int stride, unsigned char* tile, float* tscale,
-                                           const float* extra, float* textra) {
-    const int t = threadIdx.x;
-    const int nt = blockDim.x;
-    const int per = hd / 16;
-    uint4 v[8];
-    #pragma unroll
-    for (int u = 0; u < 8; ++u) {
-        const int idx = t + u * nt;
-        if (idx < cnt * per) {
-            const int c = idx / per;
-            const int qd = idx - c * per;
-            const size_t row = size_t(tcell[base + c]) * size_t(nkv) + size_t(kvh);
-            v[u] = *reinterpret_cast<const uint4*>(data + row * size_t(hd) + size_t(qd) * 16);
-        }
-    }
-    float sv = 0.0f;
-    float ev = 0.0f;
-    if (t < cnt) {
-        sv = scale_arr[size_t(tcell[base + t]) * size_t(nkv) + size_t(kvh)];
-        ev = extra[base + t];
-    }
-    #pragma unroll
-    for (int u = 0; u < 8; ++u) {
-        const int idx = t + u * nt;
-        if (idx < cnt * per) {
-            const int c = idx / per;
-            const int qd = idx - c * per;
-            *reinterpret_cast<uint4*>(tile + size_t(c) * size_t(stride) + size_t(qd) * 16) = v[u];
-        }
-    }
-    if (t < cnt) {
-        tscale[t] = sv;
-        textra[t] = ev;
-    }
-}
 __device__ float v_phase_int8_tiled(const unsigned char* vb, const float* vscale, const int* cells, const int* tcell, const float* sc, int n_pos,
                                     int kvh, int nkv, int hd, unsigned char* tile, float* tscale, float* tsc) {
     const int t = threadIdx.x;
@@ -4258,19 +4122,6 @@ __device__ __forceinline__ void att_ld8(const float* base, const float* scale, s
         }
     }
 }
-template <int MODE>
-__device__ __forceinline__ float att_ld1(const float* base, const float* scale, size_t row, int d, int hd) {
-    if constexpr (MODE == 0) {
-        return base[row * size_t(hd) + size_t(d)];
-    } else if constexpr (MODE == 11) {
-        return __half2float(reinterpret_cast<const __half*>(base)[row * size_t(hd) + size_t(d)]);
-    } else if constexpr (MODE == 12) {
-        return fmul(float(reinterpret_cast<const int8_t*>(base)[row * size_t(hd) + size_t(d)]), scale[row]);
-    } else {
-        const unsigned char byte = reinterpret_cast<const unsigned char*>(base)[row * size_t(hd / 2) + size_t(d / 2)];
-        return fmul(fadd(float((d & 1) != 0 ? (byte >> 4) : (byte & 15)), -8.0f), scale[row]);
-    }
-}
 // Four consecutive values (dims 4 d4 .. 4 d4 + 3) of one cache row as floats: one 16-, 8-, 4- or 2-byte load per lane (the V phase of
 // `k_attn_dec_part`; the old one-value-per-lane loop moved about a third of the card's bandwidth).
 template <int MODE>
@@ -5608,49 +5459,8 @@ __device__ __forceinline__ void q3_block(const uint8_t* b, const int8_t* y8, int
     }
 }
 
-__device__ __forceinline__ void k_block(const uint8_t* b, const int8_t* y8, bool has_qh, int* total, int* sumi) {
-    uint8_t scales[8];
-    uint8_t mins[8];
-    unpack_scales_mins(b + 4, scales, mins);
-    const uint8_t* hm = b + 16;
-    const uint8_t* ql = has_qh ? b + 48 : b + 16;
-    *total = 0;
-    *sumi = 0;
-    for (int j = 0; j < 4; ++j) {
-        const uint8_t* q = ql + j * 32;
-        const int8_t* lo_q8 = y8 + j * 64;
-        const int8_t* hi_q8 = y8 + j * 64 + 32;
-        int lo = 0;
-        int hi = 0;
-        for (int i = 0; i < 32; ++i) {
-            int lv;
-            int hv;
-            if (has_qh) {
-                const uint8_t m_lo = uint8_t(1u << (2 * j));
-                const uint8_t m_hi = uint8_t(1u << (2 * j + 1));
-                lv = int(q[i] & 0xF) + ((hm[i] & m_lo) != 0 ? 16 : 0);
-                hv = int(q[i] >> 4) + ((hm[i] & m_hi) != 0 ? 16 : 0);
-            } else {
-                lv = int(q[i] & 0xF);
-                hv = int(q[i] >> 4);
-            }
-            lo += int(lo_q8[i]) * lv;
-            hi += int(hi_q8[i]) * hv;
-        }
-        *total += int(scales[2 * j]) * lo + int(scales[2 * j + 1]) * hi;
-        int slo = 0;
-        int shi = 0;
-        for (int i = 0; i < 32; ++i) {
-            slo += int(lo_q8[i]);
-            shi += int(hi_q8[i]);
-        }
-        *sumi += int(mins[2 * j]) * slo + int(mins[2 * j + 1]) * shi;
-    }
-}
-
-
 // Packed int8 dot product: four signed byte products summed into `c` (v_dot4_i32). Exact integer arithmetic, so the block
-// sums below equal `k_block`'s whatever the evaluation order.
+// sums below do not depend on the evaluation order.
 __device__ __forceinline__ int dot4s(int a, int b, int c) { return __builtin_amdgcn_sudot4(true, a, true, b, c, false); }
 
 __device__ __forceinline__ int ld32(const void* p) {
@@ -8386,28 +8196,10 @@ static bool fast_tile_on(int rows) {
     return on && rows >= FAST_TILE_MIN_ROWS;
 }
 
-// One wave per row, four rows per block, for BF16 rows of at most 128 16-byte groups (`n_in` <= 1024, a multiple of 8).
-// The 128-thread kernel above gives a short row to the first threads only (one group each, the other threads idle), so a
-// 640-byte row (the `hc` up projection) paid a whole block. Here lane `l` of the row's wave computes the groups `l`, `l + 32`,
-// `l + 64`, `l + 96` the way threads `l`, `l + 32`, ... do there (each from a zero start, the same eight fmas), and the four
-// wave sums are added in the same tree, so the result is bit-identical to `k_matvec_bf16_fast_u4`.
-__device__ __forceinline__ float bf16_dot8(const uint4 a, const float* __restrict__ xr, int base) {
-    float s = 0.0f;
-    const uint32_t v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
-    s = fmaf(bf16_to_f32(uint16_t(v0 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 0])), s);
-    s = fmaf(bf16_to_f32(uint16_t(v0 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 1])), s);
-    s = fmaf(bf16_to_f32(uint16_t(v1 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 2])), s);
-    s = fmaf(bf16_to_f32(uint16_t(v1 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 3])), s);
-    s = fmaf(bf16_to_f32(uint16_t(v2 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 4])), s);
-    s = fmaf(bf16_to_f32(uint16_t(v2 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 5])), s);
-    s = fmaf(bf16_to_f32(uint16_t(v3 & 0xffffu)), bf16_to_f32(f32_to_bf16(xr[base + 6])), s);
-    s = fmaf(bf16_to_f32(uint16_t(v3 >> 16)), bf16_to_f32(f32_to_bf16(xr[base + 7])), s);
-    return s;
-}
-
 // Four rows per wave: the wave's `x` slices (rounded to bf16 once) stay in registers for all four rows, and the four rows'
-// weight loads are issued together, so more bytes are in flight per wave than with one row. Each row's arithmetic is the
-// same as before (per-group zero-start fma chain, four wave sums added as (s0 + s1) + (s2 + s3)), so it is bit-identical.
+// weight loads are issued together, so more bytes are in flight per wave than with one row. Each row's arithmetic is
+// `k_matvec_bf16_fast_u4`'s (per-group zero-start fma chain, four wave sums added as (s0 + s1) + (s2 + s3)), so it is bit-identical.
+// That kernel gives a short row to its first threads only; here a row of at most 128 16-byte groups fills a wave.
 #define BF16_SHORT_RPW 4
 __global__ void k_matvec_bf16_fast_short(const uint4* __restrict__ w, const float* __restrict__ x_all,
                                          float* __restrict__ y_all, int n_in, int n_out) {
