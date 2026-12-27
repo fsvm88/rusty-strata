@@ -152,6 +152,7 @@ Survey only: no source changed, and no test or benchmark was run. This starts af
 - `ee49dbba` (P8): `whole_model::check_rollback` now owns the bounds error in the shared macro and both DeepSeek loaders, which also reuse `dense_seq::truncate_cpu`. The new test failed before the helper existed and passes after it; scoped Clippy and all 29 `deepseek2_hip`, `gptoss_hip` and `dense_seq_hip` tests passed serially. No real-file run or speed measurement.
 - `52714f2f` (P10): the existing E8M0 conversion is now public and inline, and Vulkan's repack uses it instead of a second match. Both new tests failed on the private function first. All 4 GGUF corrupt-scale tests, 36 Vulkan lib tests and 13 active NemoChonk expert-cache tests passed, plus scoped Clippy; one exhaustive test stayed ignored. No real-file pack or timing run.
 - `450e0975` (P14): `meminfo_kib` now parses either key for `mem_available_of` and `mem_total_of`. The expanded test failed before the helper existed and passes after it, covering both keys, missing/malformed lines and a longer non-matching name; scoped Clippy passed. No device or real-file run.
+- `6379e87e` (P12): `Keys::embedded_mtp` and `refuse_embedded_mtp` now own the draft tensor name and refusal for trunk detection and DeepSeek2/4/4.1. The boundary test failed before the methods existed; all 151 engine lib tests, `load_golden` and scoped Clippy passed with the loaders' error text unchanged. No real-file run.
 
 ### Method and current size
 

@@ -215,15 +215,21 @@ impl GgufSet {
         Some(&self.shards[s].tensors()[t])
     }
 
+    /// The shard and tensor index of `name`, or the same missing-name error every reader reports.
+    #[inline]
+    fn located(&self, name: &str) -> Result<(usize, usize)> {
+        self.index
+            .get(name)
+            .copied()
+            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))
+    }
+
     /// Raw tensor bytes.
     ///
     /// # Errors
     /// [`GgufError::NoSuchTensor`] or data errors.
     pub fn tensor_data(&self, name: &str) -> Result<&[u8]> {
-        let &(s, t) = self
-            .index
-            .get(name)
-            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        let (s, t) = self.located(name)?;
         self.shards[s].tensor_data(&self.shards[s].tensors()[t])
     }
 
@@ -232,10 +238,7 @@ impl GgufSet {
     /// # Errors
     /// [`GgufError::NoSuchTensor`], a data error, or [`GgufError::Advise`].
     pub fn advise_tensor(&self, name: &str, advice: TensorAdvice) -> Result<()> {
-        let &(s, t) = self
-            .index
-            .get(name)
-            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        let (s, t) = self.located(name)?;
         self.shards[s].advise_tensor(&self.shards[s].tensors()[t], advice)
     }
 
@@ -258,10 +261,7 @@ impl GgufSet {
     /// # Errors
     /// [`GgufError::NoSuchTensor`], [`GgufError::DataOutOfRange`] for a range outside the tensor, [`GgufError::Read`].
     pub fn read_tensor_range(&self, name: &str, offset: u64, out: &mut [u8]) -> Result<()> {
-        let &(s, t) = self
-            .index
-            .get(name)
-            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        let (s, t) = self.located(name)?;
         self.shards[s].read_tensor_range(&self.shards[s].tensors()[t], offset, out)
     }
 
@@ -271,10 +271,7 @@ impl GgufSet {
     /// # Errors
     /// As [`Self::read_tensor_range`].
     pub fn try_read_tensor_range(&self, name: &str, offset: u64, out: &mut [u8]) -> Result<bool> {
-        let &(s, t) = self
-            .index
-            .get(name)
-            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        let (s, t) = self.located(name)?;
         self.shards[s].try_read_tensor_range(&self.shards[s].tensors()[t], offset, out)
     }
 
@@ -288,10 +285,7 @@ impl GgufSet {
     }
 
     fn advise_range(&self, name: &str, offset: u64, len: u64, advice: TensorAdvice) -> Result<()> {
-        let &(s, t) = self
-            .index
-            .get(name)
-            .ok_or_else(|| GgufError::NoSuchTensor(name.to_owned()))?;
+        let (s, t) = self.located(name)?;
         self.shards[s].advise_tensor_range(&self.shards[s].tensors()[t], offset, len, advice)
     }
 }
@@ -302,6 +296,52 @@ impl std::fmt::Debug for GgufSet {
             .field("shards", &self.shards.len())
             .field("tensors", &self.order.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use crate::writer::{TensorSpec, write_gguf};
+
+    fn file(name: &str, value: f32) -> GgufFile {
+        GgufFile::from_bytes(write_gguf(
+            &[],
+            &[TensorSpec {
+                name: name.into(),
+                dims: vec![1],
+                ty: crate::GgmlType::F32,
+                data: value.to_le_bytes().to_vec(),
+            }],
+            32,
+        ))
+        .unwrap()
+    }
+
+    fn text<T: std::fmt::Debug>(r: Result<T>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn one_lookup_preserves_the_shard_and_the_missing_name_error() {
+        let set = GgufSet {
+            shards: vec![file("a", 1.0), file("b", 2.0)],
+            order: vec!["a".into(), "b".into()],
+            index: HashMap::from([("a".into(), (0, 0)), ("b".into(), (1, 0))]),
+        };
+        assert_eq!(set.located("b").unwrap(), (1, 0));
+        assert_eq!(set.tensor_data("b").unwrap(), 2.0f32.to_le_bytes());
+        let want = "no tensor named `gone`";
+        assert_eq!(text(set.located("gone")), want);
+        assert_eq!(text(set.tensor_data("gone")), want);
+        assert_eq!(
+            text(set.advise_tensor("gone", TensorAdvice::DontNeed)),
+            want
+        );
+        assert_eq!(text(set.read_tensor_range("gone", 0, &mut [])), want);
+        assert_eq!(text(set.try_read_tensor_range("gone", 0, &mut [])), want);
+        assert_eq!(text(set.drop_tensor_range("gone", 0, 1)), want);
+        assert_eq!(text(set.will_need_tensor_range("gone", 0, 1)), want);
     }
 }
 
