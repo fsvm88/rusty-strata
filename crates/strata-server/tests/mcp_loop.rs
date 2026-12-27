@@ -351,6 +351,42 @@ async fn own_tools_still_go_to_the_client() {
     hub.close().await;
 }
 
+// covers S12g-R017
+// covers S15-R023
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_call_beside_an_mcp_call_ends_the_loop() {
+    let block = |name: &str, key: &str| {
+        format!(
+            "<tool_call>\n<function={name}>\n<parameter={key}>\nx\n</parameter>\n</function>\n</tool_call>"
+        )
+    };
+    let (own, mcp) = (block("lookup", "q"), block("fake__echo", "text"));
+    for calls in [format!("{own}\n{mcp}"), format!("{mcp}\n{own}")] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("fake.jsonl");
+        let hub = loop_hub(&[], &log).await;
+        let e = engine(&[
+            &format!("</think>\n\nBoth.\n\n{calls}"),
+            "</think>\n\nnever",
+        ]);
+        let a = app(e.clone(), Some(hub.clone()), None);
+        let mut body = chat(true);
+        body["tools"] = lookup_tool();
+        let (st, text) = post(&a, &body, "application/json", &[]).await;
+        assert_eq!(st, StatusCode::OK, "{text}");
+        let cs = chunks(&text);
+        assert_eq!(e.seen.lock().unwrap().len(), 1, "one generation: {text}");
+        let finish = &cs.last().unwrap()["choices"][0]["finish_reason"];
+        assert_eq!(finish, "tool_calls", "{text}");
+        let kinds: Vec<Value> = events(&cs).iter().map(|e| e["event"].clone()).collect();
+        assert_eq!(kinds, ["start", "result"], "announced, never run: {text}");
+        assert_eq!(events(&cs)[1]["skipped"], true);
+        let (_, m) = get(&a, "/metrics", &[]).await;
+        assert_eq!(m["totals"]["tool_calls"], 1, "the own call was delivered");
+        hub.close().await;
+    }
+}
+
 // covers S12g-R015 S12g-R017
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_own_call_rescued_from_the_reasoning_finishes_as_tool_calls() {

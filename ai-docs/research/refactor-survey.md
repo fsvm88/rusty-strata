@@ -412,3 +412,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | A9 | Responses takes stored tool arguments through `openai::tool_arguments`: JSON that is no object is kept as text (S12c-R005) |
 | S23 | The `vllm:` metrics escape a newline in the model name, with the `escape` the other metrics use |
 | S07 | One `origin_listed` for `cors_origins` and `trusted_origins`: an entry with a trailing `/` or blanks counts everywhere (it passed one of three checks) |
+| A1 | An own call beside an MCP call ends the MCP loop: the MCP call is closed as skipped, no second generation (S12g-R017). `round_step` holds the rule; own calls count in `totals.tool_calls` |

@@ -168,6 +168,35 @@ pub(crate) fn mcp_finish(
     if whole { "tool_calls" } else { "stop" }
 }
 
+/// What the loop does after a generation (spec S12g-R015/R017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundStep {
+    /// Run the generation's completed MCP calls and generate again.
+    Run,
+    /// As [`Self::Finish`], and say that the round limit is why.
+    Limit,
+    /// End the reply; the completed MCP calls are closed as skipped.
+    Finish,
+}
+
+/// Decides the step from the generation's completed calls: `mcp` calls of offered MCP tools, `own` calls of the client's own
+/// tools. An own call goes to the client, which has to answer it, so no MCP call beside it runs.
+pub(crate) fn round_step(
+    mcp: usize,
+    own: usize,
+    round: &RoundDone,
+    rounds: usize,
+    limit: usize,
+) -> RoundStep {
+    if mcp == 0 || own > 0 || round.cancelled || round.finish == "length" {
+        RoundStep::Finish
+    } else if rounds >= limit {
+        RoundStep::Limit
+    } else {
+        RoundStep::Run
+    }
+}
+
 /// Appends one executed round to the conversation (spec S12g-R016).
 pub(crate) fn append_round(
     messages: &mut Vec<Value>,
@@ -329,4 +358,45 @@ pub(crate) async fn chat_completions_mcp(
     let body = collect_mcp_chunks(&chunks);
     s.metrics.monitor_http(monitor_id, 200, &body);
     Ok(axum::Json(body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // covers S12g-R015 S12g-R017
+    #[test]
+    fn a_round_runs_only_completed_mcp_calls_without_an_own_call() {
+        let done = |finish, cancelled| RoundDone {
+            finish,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cached_tokens: 0,
+            stop_sequence: None,
+            rescued: 0,
+            refused: 0,
+            draft_proposed: 0,
+            draft_accepted: 0,
+            cancelled,
+        };
+        let ok = done("tool_calls", false);
+        for (mcp, own, round, rounds, step) in [
+            (1, 0, &ok, 0, RoundStep::Run),
+            (2, 0, &ok, 1, RoundStep::Run),
+            (1, 0, &ok, 2, RoundStep::Limit),
+            (1, 1, &ok, 0, RoundStep::Finish),
+            // the limit is not the reason when the own call already ends the reply
+            (1, 1, &ok, 2, RoundStep::Finish),
+            (0, 0, &ok, 0, RoundStep::Finish),
+            (0, 1, &ok, 0, RoundStep::Finish),
+            (1, 0, &done("length", false), 0, RoundStep::Finish),
+            (1, 0, &done("tool_calls", true), 0, RoundStep::Finish),
+        ] {
+            assert_eq!(
+                round_step(mcp, own, round, rounds, 2),
+                step,
+                "{mcp} {own} {rounds}"
+            );
+        }
+    }
 }

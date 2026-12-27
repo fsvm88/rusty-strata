@@ -7,7 +7,8 @@ use crate::error::ApiError;
 use crate::think::Kind;
 
 use crate::chat_mcp::{
-    McpOut, McpRoundCall, McpRun, RoundDone, append_round, mcp_finish, mcp_send,
+    McpOut, McpRoundCall, McpRun, RoundDone, RoundStep, append_round, mcp_finish, mcp_send,
+    round_step,
 };
 use crate::generation::{Accounting, CallReading, GenRun, Out, call_json, spawn_generation};
 use crate::metrics;
@@ -270,27 +271,19 @@ pub(crate) async fn run_mcp_loop(run: McpRun, mut prepared: Prepared) {
         rescued += round.rescued;
         refused += round.refused;
 
-        let mcp_calls: Vec<&McpRoundCall> = calls
-            .iter()
-            .filter(|c| offered.contains(&c.name) && c.complete)
-            .collect();
-        let own_done = calls
-            .iter()
-            .filter(|c| !offered.contains(&c.name) && c.complete)
-            .count();
+        // `calls` holds the calls of offered MCP tools only
+        let mcp_calls: Vec<&McpRoundCall> = calls.iter().filter(|c| c.complete).collect();
         // `totals.tool_calls` is "calls delivered to clients" (S15-R023, S12d): an MCP call is never in
-        // `message.tool_calls`, so it must not count here (an incomplete own call is still delivered, as content)
-        tool_calls += calls.iter().filter(|c| !offered.contains(&c.name)).count();
-        let engine_stop = !round.cancelled && round.finish != "length";
-        let mut run_them = !mcp_calls.is_empty() && own_done == 0 && engine_stop;
-        if run_them && rounds >= rounds_limit {
+        // `message.tool_calls`, so it must not count here (a cut own call is still delivered)
+        tool_calls += own_started;
+        let step = round_step(mcp_calls.len(), own_completed, &round, rounds, rounds_limit);
+        if step == RoundStep::Limit {
             let ev = json!({"event": "limit", "max_rounds": rounds_limit});
             if !mcp_send(&tx, &cancel, McpOut::Chunk(mcp_chunk(ev))).await {
                 break 'request;
             }
-            run_them = false;
         }
-        if !run_them {
+        if step != RoundStep::Run {
             // announced, never run: close them in the client's view (spec S12g-R015 step 4)
             for c in &mcp_calls {
                 let cid = c.id.clone().unwrap_or_else(&call_id);
