@@ -825,41 +825,16 @@ impl<'a> Deepseek4<'a> {
 
     /// One hyper-connection input: the mixed `n_embd` vector and the `post` / `comb` that spread the sublayer's output.
     fn hc_pre(&self, x: &[f32], hc: &Hc<'_>) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let (e, n) = (self.hp.n_embd, self.hp.hc_mult);
-        let eps = self.hp.hc_eps;
-        let mut flat = vec![0f32; x.len()];
-        rms_norm(x, self.hp.eps, &mut flat);
-        let mut mixes = vec![0f32; (2 + n) * n];
-        hc.fn_.matvec(&flat, &mut mixes);
-        let pre: Vec<f32> = (0..n)
-            .map(|i| sigmoid(mixes[i] * hc.scale[0] + hc.base[i]) + eps)
-            .collect();
-        let post: Vec<f32> = (0..n)
-            .map(|i| 2.0 * sigmoid(mixes[n + i] * hc.scale[1] + hc.base[n + i]))
-            .collect();
-        // comb[dst + n * src]
-        let mut comb: Vec<f32> = (0..n * n)
-            .map(|k| mixes[2 * n + k] * hc.scale[2] + hc.base[2 * n + k])
-            .collect();
-        self.sinkhorn(&mut comb);
-        let mut cur = vec![0f32; e];
-        for (h, &w) in pre.iter().enumerate() {
-            let xh = &x[h * e..(h + 1) * e];
-            for (c, &v) in cur.iter_mut().zip(xh) {
-                *c = if h == 0 { v * w } else { *c + v * w };
-            }
-        }
-        (cur, post, comb)
-    }
-
-    /// llama.cpp's `build_hc_sinkhorn`: a softmax over `dst` for every `src`, `+ eps`, then alternating normalisations.
-    fn sinkhorn(&self, m: &mut [f32]) {
-        hc_sinkhorn(
+        let HcMix { pre, post, comb } = mix_streams(
+            x,
+            hc,
             self.hp.hc_mult,
+            self.hp.eps,
             self.hp.hc_eps,
             self.hp.hc_sinkhorn_iters,
-            m,
         );
+        let cur = collapse_streams(self.hp.n_embd, x, &pre);
+        (cur, post, comb)
     }
 
     /// The streams after a sublayer: `out[dst] = post[dst] * y + sum_src comb[dst][src] * residual[src]`.
@@ -1440,6 +1415,55 @@ pub(crate) fn hc_post_streams(
         }
     }
     out
+}
+
+/// What one hyper-connection computes from the streams: `pre`, `post` and `comb` (`comb[dst + n * src]`).
+pub(crate) struct HcMix {
+    pub(crate) pre: Vec<f32>,
+    pub(crate) post: Vec<f32>,
+    pub(crate) comb: Vec<f32>,
+}
+
+/// `hc_pre` of the deepseek4 and deepseek41 models: RMS norm over the streams, the hyper-connection projection and the `pre`,
+/// `post` and Sinkhorn-normalised `comb` of one sublayer (`n` = `hc_mult`; `eps` and `hc_eps` the two hyperparameters).
+#[inline]
+pub(crate) fn mix_streams(
+    x: &[f32],
+    hc: &Hc<'_>,
+    n: usize,
+    eps: f32,
+    hc_eps: f32,
+    sinkhorn_iters: usize,
+) -> HcMix {
+    let mut flat = vec![0f32; x.len()];
+    rms_norm(x, eps, &mut flat);
+    let mut mixes = vec![0f32; (2 + n) * n];
+    hc.fn_.matvec(&flat, &mut mixes);
+    let pre: Vec<f32> = (0..n)
+        .map(|i| sigmoid(mixes[i] * hc.scale[0] + hc.base[i]) + hc_eps)
+        .collect();
+    let post: Vec<f32> = (0..n)
+        .map(|i| 2.0 * sigmoid(mixes[n + i] * hc.scale[1] + hc.base[n + i]))
+        .collect();
+    // comb[dst + n * src]
+    let mut comb: Vec<f32> = (0..n * n)
+        .map(|k| mixes[2 * n + k] * hc.scale[2] + hc.base[2 * n + k])
+        .collect();
+    hc_sinkhorn(n, hc_eps, sinkhorn_iters, &mut comb);
+    HcMix { pre, post, comb }
+}
+
+/// `collapse` of the deepseek4 and deepseek41 models: the streams weighted by `pre` into one `e`-wide vector.
+#[inline]
+pub(crate) fn collapse_streams(e: usize, x: &[f32], pre: &[f32]) -> Vec<f32> {
+    let mut cur = vec![0f32; e];
+    for (h, &w) in pre.iter().enumerate() {
+        let xh = &x[h * e..(h + 1) * e];
+        for (c, &v) in cur.iter_mut().zip(xh) {
+            *c = if h == 0 { v * w } else { *c + v * w };
+        }
+    }
+    cur
 }
 
 /// Which rows a block of `ratio` positions from `start` is pooled from, as (position, half of the row's channels), in order. With `halves`
