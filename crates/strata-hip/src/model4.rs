@@ -1418,15 +1418,7 @@ impl<'a> HipQwen4<'a> {
     /// # Errors
     /// As [`Self::prefill`].
     pub fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, HipError> {
-        if self.pos + tokens.len() > self.context {
-            return Err(whole_model::context_full(self.context));
-        }
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape.vocab) {
-            return Err(HipError::Invalid(format!(
-                "token {t} outside the vocabulary {}",
-                self.shape.vocab
-            )));
-        }
+        whole_model::check_prompt(tokens, self.pos, self.context, self.shape.vocab)?;
         let mut out = Vec::with_capacity(tokens.len() * self.shape.hc * self.shape.e);
         let mut rest = tokens;
         while !rest.is_empty() {
@@ -1470,15 +1462,7 @@ impl<'a> HipQwen4<'a> {
     }
 
     fn prefill_chunks(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-        if self.pos + tokens.len() > self.context {
-            return Err(whole_model::context_full(self.context));
-        }
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape.vocab) {
-            return Err(HipError::Invalid(format!(
-                "token {t} outside the vocabulary {}",
-                self.shape.vocab
-            )));
-        }
+        whole_model::check_prompt(tokens, self.pos, self.context, self.shape.vocab)?;
         let mut rest = tokens;
         while !rest.is_empty() {
             let cap = self.chunk.as_ref().map_or(1, |c| c.cap);
@@ -1517,15 +1501,7 @@ impl<'a> HipQwen4<'a> {
             ));
         }
         let s = &self.shape;
-        if token as usize >= s.vocab {
-            return Err(HipError::Invalid(format!(
-                "token {token} outside the vocabulary {}",
-                s.vocab
-            )));
-        }
-        if self.pos >= self.context {
-            return Err(whole_model::context_full(self.context));
-        }
+        whole_model::check_prompt(&[token], self.pos, self.context, s.vocab)?;
         self.experts.note_rows(1);
         let pos = self.pos;
         self.last_selections.clear();
@@ -3632,15 +3608,7 @@ impl HipQwen4<'_> {
         }
         let s = &self.shape;
         let c = self.chunk.as_ref().expect("checked");
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= s.vocab) {
-            return Err(HipError::Invalid(format!(
-                "token {t} outside the vocabulary {}",
-                s.vocab
-            )));
-        }
-        if self.pos + n > self.context {
-            return Err(whole_model::context_full(self.context));
-        }
+        whole_model::check_prompt(tokens, self.pos, self.context, s.vocab)?;
         // before anything is fed: the head of the rows comes after the state has moved
         if want_logits && n > MAX_VERIFY_ROWS {
             return Err(HipError::Unsupported(format!(

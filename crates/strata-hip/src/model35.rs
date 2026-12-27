@@ -1037,15 +1037,7 @@ impl<'a> HipQwen35<'a> {
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         let s = &self.shape;
         let t0 = std::time::Instant::now();
-        if token as usize >= s.vocab {
-            return Err(HipError::Invalid(format!(
-                "token {token} outside the vocabulary {}",
-                s.vocab
-            )));
-        }
-        if self.pos >= self.context {
-            return Err(whole_model::context_full(self.context));
-        }
+        whole_model::check_prompt(&[token], self.pos, self.context, s.vocab)?;
         self.experts.note_rows(1);
         let pos = self.pos;
         let hip = &self.hip;
@@ -1985,15 +1977,7 @@ impl HipQwen35<'_> {
                 c.cap
             )));
         }
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= s.vocab) {
-            return Err(HipError::Invalid(format!(
-                "token {t} outside the vocabulary {}",
-                s.vocab
-            )));
-        }
-        if self.pos + n > self.context {
-            return Err(whole_model::context_full(self.context));
-        }
+        whole_model::check_prompt(tokens, self.pos, self.context, s.vocab)?;
         self.experts.note_rows(n as u64);
         let pos0 = self.pos;
         // a step that is not a verify window leaves no rewind points behind
