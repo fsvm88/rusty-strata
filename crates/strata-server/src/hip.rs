@@ -2587,8 +2587,8 @@ impl Engine for HipEngine {
     /// `POST /v1/vram` (S08-R016): leave `reserve_mib` free on the card by moving routed experts between video memory and
     /// pinned host memory. A model placed per expert (ADR 0021) is resized in place ([`Self::resize_in_place`]); any other
     /// model is reloaded. The model is reloaded with the new expert budget (every layer on the device); the budget is
-    /// the free memory with the model unloaded, minus the reserve, the non-expert weights and a 128 MiB allowance for
-    /// the KV cache and scratch. An unloaded engine keeps the new budget for its next load.
+    /// the free memory with the model unloaded, minus the reserve and what the load needs besides experts
+    /// ([`reload_expert_budget`]). An unloaded engine keeps the new budget for its next load.
     fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
         if self.tier.vram_governor {
             // S19-R156: the POST sets the governor's reserve; a loaded model settles to it within the ceiling, and an
@@ -2616,12 +2616,9 @@ impl Engine for HipEngine {
         let free = hip.info().free_bytes as u64;
         drop(hip);
         let set = GgufSet::open(&self.file).map_err(|e| format!("VRAM: {e}"))?;
-        let (non_expert, expert) = expert_split_bytes(&set);
-        let budget = free
-            .saturating_sub(reserve_mib.saturating_mul(1 << 20))
-            .saturating_sub(non_expert)
-            .saturating_sub(128 << 20)
-            .min(expert);
+        let (_, expert) = expert_split_bytes(&set);
+        let reserve = reserve_mib.saturating_mul(1 << 20);
+        let budget = reload_expert_budget(&set, free, reserve, self.context, self.kv_format);
         *self
             .expert_vram
             .lock()
@@ -3195,6 +3192,25 @@ fn governed_kv_estimate(set: &GgufSet, context: usize, kv_format: KvFormat) -> u
     crate::vram_governor::kv_bytes_estimate(shape, context as u64, k, v)
 }
 
+/// What a reload without the governor allows for scratch buffers.
+const RELOAD_SCRATCH: u64 = 128 << 20;
+
+/// The expert budget of a reload that leaves `reserve` bytes of `free` (S08-R016 without the governor): the non-expert weights
+/// that go to the card, the KV cache of `context` tokens and [`RELOAD_SCRATCH`] come first.
+fn reload_expert_budget(
+    set: &GgufSet,
+    free: u64,
+    reserve: u64,
+    context: usize,
+    kv_format: KvFormat,
+) -> u64 {
+    let fixed = device_non_expert_bytes(set)
+        .saturating_add(governed_kv_estimate(set, context, kv_format))
+        .saturating_add(RELOAD_SCRATCH);
+    let (_, expert) = expert_split_bytes(set);
+    crate::vram_governor::initial_expert_budget(free, reserve, fixed, None, expert)
+}
+
 /// The expert budget of a governed load (ADR 0056, S19-R149): the card's free memory now, minus the reserve, the
 /// non-expert weights and [`GOVERNED_LOAD_ALLOWANCE`], capped by the ceiling and by the routed experts' bytes.
 fn governed_expert_budget(
@@ -3324,6 +3340,50 @@ mod tests {
             ranked: vec![(1, 2), (0, 0), (1, 0)],
         };
         assert_eq!(ranking_scores(&p), vec![2, 0, 0, 1, 0, 3]);
+    }
+
+    // covers S08-R016
+    #[test]
+    fn a_reload_budgets_what_goes_to_the_card() {
+        use strata_gguf::Value;
+        use strata_gguf::writer::TensorSpec;
+        const KIB: u64 = 1 << 10;
+        let tensor = |name: &str, kib: u64| TensorSpec {
+            name: name.into(),
+            dims: vec![kib * KIB / 4],
+            ty: strata_gguf::GgmlType::F32,
+            data: vec![0; (kib * KIB) as usize],
+        };
+        let meta = |k: &str, v: u32| (format!("m.{k}"), Value::U32(v));
+        let bytes = write_gguf(
+            &[
+                ("general.architecture".into(), Value::Str("m".into())),
+                meta("block_count", 1),
+                meta("attention.head_count", 2),
+                meta("attention.head_count_kv", 2),
+                meta("attention.key_length", 4),
+                meta("attention.value_length", 4),
+            ],
+            &[
+                // read from host memory: not a cost on the card
+                tensor("per_layer_token_embd.weight", 64),
+                tensor("token_embd.weight", 8),
+                tensor("output.weight", 8),
+                tensor("blk.0.attn_q.weight", 4),
+                tensor("blk.0.ffn_up_exps.weight", 32),
+            ],
+            32,
+        );
+        let set = GgufSet::from_bytes(bytes).unwrap();
+        let kv = governed_kv_estimate(&set, 16, KvFormat::F32);
+        assert!(kv > 0);
+        let fixed = 12 * KIB + kv + RELOAD_SCRATCH;
+        let budget = |free| reload_expert_budget(&set, free, 1000, 16, KvFormat::F32);
+        // room for part of the experts, for all of them, and for none
+        assert_eq!(budget(fixed + 1000 + 5 * KIB), 5 * KIB);
+        assert_eq!(budget(u64::MAX), 32 * KIB);
+        assert_eq!(budget(fixed + 1000), 0);
+        assert_eq!(budget(0), 0);
     }
 
     // covers S19-R150
