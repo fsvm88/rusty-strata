@@ -69,6 +69,6 @@ output equals plain decoding whatever the drafter proposes (our `decode` already
 
 ## Result of the port
 
-Measured on the real files (spec S25-R009): acceptance 90% on code and 40-50% on free text with 2-3 drafts, text identical to plain decoding, but slower on this disk-bound machine. The published speed-ups were not reproduced here and
+Measured on the real files (spec S25-R009): acceptance 90% on code and 40-50% on free text with 2-3 drafts, text identical to plain decoding, but slower on this disk-bound machine. The drafter was removed on 2026-12-27 (ADR 0027). The published speed-ups were not reproduced here and
 should not be expected on a machine whose target does not fit in memory. The unverified choices listed above (rope on injected rows, tap order in `fc`) were not varied: the acceptance rate does not call for it.
 

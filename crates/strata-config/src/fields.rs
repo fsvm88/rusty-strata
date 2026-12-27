@@ -145,7 +145,6 @@ pub(crate) static FIELDS: &[Field] = &[
     ),
     f("model.lookup_draft", Kind::Int(0, Some(16))),
     f("model.mtp", Kind::Text),
-    f("model.dspark", Kind::Text),
     f("mtp.draft_vocab", Kind::Text),
     f("model.prefill", Kind::Prefill),
     f("model.prompt_cache", Kind::Int(0, Some(64))),

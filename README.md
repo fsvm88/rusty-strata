@@ -46,7 +46,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | gpt-oss, Qwen1.5/2 MoE, Mixtral | Barely tested: one real file each (gpt-oss 20B; small 2-bit Qwen and Mixtral files). |
 | Ling 3, Granite 4.0-H, Nemotron-H, LFM2.5, Gemma 4 | Barely tested: one real file each, with a short check on the CPU. Their GPU engines exist only in fast mode, tested on small synthetic models and one short real run each. |
 
-- **Speculative decoding** (drafting several tokens ahead with MTP or DSpark) works and gives the same text, but it is
+- **Speculative decoding** (drafting several tokens ahead with MTP) works and gives the same text, but it is
   slower than plain decoding on this machine, so it is off by default.
 - **Not supported:** NVIDIA (CUDA), Apple (Metal), Intel (SYCL), Windows and macOS; dense Llama-family models; image
   input. The CPU kernels use AVX2, with a slower plain fallback (no AVX-512, no ARM).

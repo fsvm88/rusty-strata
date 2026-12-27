@@ -83,8 +83,6 @@ pub struct ModelCfg {
     /// MTP draft layer file (qwen4exp models); when set it is the draft source instead of prompt lookup. Never changes
     /// the text.
     pub mtp: Option<String>,
-    /// DSpark drafter file (`deepseek4` models, CPU engine; spec S25): the draft source instead of prompt lookup. Never changes the text.
-    pub dspark: Option<String>,
     /// Prompt tokens per prefill pass: a whole number of at least 1, or `"auto"`. Never changes the text. For `nemochonk` on a
     /// device more than 64 counts as 64 while `device.vram_governor` guards the card's memory (S27-R025).
     pub prefill: Option<PrefillCfg>,

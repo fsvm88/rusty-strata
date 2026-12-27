@@ -63,9 +63,6 @@ pub(crate) struct BenchArgs {
     /// MTP draft layer file (qwen4exp models), as `serve --mtp`.
     #[arg(long, value_name = "PATH")]
     mtp: Option<PathBuf>,
-    /// DSpark drafter file (`deepseek4` models, CPU engine; spec S25), as `serve --dspark`.
-    #[arg(long, value_name = "PATH")]
-    dspark: Option<PathBuf>,
     /// The MTP draft head's token subset, as `serve --mtp-draft-vocab`.
     #[arg(long, value_name = "PATH")]
     mtp_draft_vocab: Option<PathBuf>,
@@ -147,19 +144,11 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         parse_prefill(&prefill_text).map_err(|e| CliError::Usage(format!("--prefill: {e}")))?;
     let kv_text = a.kv.clone().unwrap_or_else(|| "f32".into());
     let kv = KvFormat::parse(&kv_text).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
-    let draft_len = a
-        .lookup_draft
-        .unwrap_or(if a.mtp.is_some() || a.dspark.is_some() {
-            DEFAULT_MTP_DRAFT
-        } else {
-            0
-        });
-    if a.dspark.is_some() && device != DeviceKind::Cpu {
-        return Err(CliError::Usage(format!(
-            "--dspark runs on the CPU engine (S25-R008); drop --device {} or --dspark",
-            device.name()
-        )));
-    }
+    let draft_len = a.lookup_draft.unwrap_or(if a.mtp.is_some() {
+        DEFAULT_MTP_DRAFT
+    } else {
+        0
+    });
     let req = DeviceRequest {
         kind: device,
         path: model_path,
@@ -254,9 +243,6 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
             if let Some(m) = &a.mtp {
                 engine = engine.with_mtp(m)?;
             }
-            if let Some(d) = &a.dspark {
-                engine = engine.with_dspark(d)?;
-            }
             if let Some(v) = &a.mtp_draft_vocab {
                 engine = engine.with_mtp_draft_vocab(v)?;
             }
@@ -325,7 +311,6 @@ fn bench_url_cmd(a: &BenchArgs, url: &str, json: bool) -> Result<(), CliError> {
         ("--device", a.device.is_some()),
         ("--lookup-draft", a.lookup_draft.is_some()),
         ("--mtp", a.mtp.is_some()),
-        ("--dspark", a.dspark.is_some()),
         ("--mtp-draft-vocab", a.mtp_draft_vocab.is_some()),
     ]
     .into_iter()
