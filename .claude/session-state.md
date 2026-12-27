@@ -1,10 +1,11 @@
 # Session state (resume log)
 
-## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): DONE, not pushed
+## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): DONE except the list "Not done" there, not pushed
 - What changed, one row per commit, the gate and what was left out: the end of `ai-docs/research/refactor-survey.md`, section 14 (commits from `abc648c0` on, local on `main`).
 - Lint `strata-server` in the default build too, not only with `gpu,hip,vulkan`: a helper with callers in the device builds alone fails there.
 - A nextest filter that names a missing test binary runs nothing: look for the summary line.
-- Open for the user: the `qwen4exp` planner's f32 KV charge (behaviour change), and the small notes listed there.
+- Open for the user: the `qwen4exp` planner's f32 KV charge (behaviour change).
+- A build in a used target folder can hand back an old binary for an exported tree: compare with `cmp`, or use an empty folder.
 
 ## Refactoring, 2026-12-27 (user: "more pure functions ... properly unit-tested", file loading "written once"): DONE, not pushed
 - `6810bca9`.. on `main`: one tensor reader (`GgufSet::view`), one key reader (`Keys`), `<Hparams>::read` per CPU loader, `weights`/`embed_rows` in HIP, `ReplyRoute` in the server, `launch`/`kld`/`serve` rules as functions. Table, behaviour changes and evidence: `ai-docs/research/refactor-survey.md`, section 13; design: ADR 0059.

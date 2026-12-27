@@ -320,7 +320,7 @@ Not looked at: GPU kernels, shaders, `tools/`, `scripts/`, the web app.
 
 Evidence marks: **R** reproduced by a throwaway test on a copy of the tree; **C** the sites were opened and the claim holds by reading; **A** a sub-agent's claim, not checked again. Paths are `crates/strata-<first part>/src/<rest>`.
 
-### A. Bugs found on the way (nothing fixed)
+### A. Bugs found on the way (all fixed since, see the last table of this section)
 
 | # | Mark | What | Where | Helper that would hold the rule |
 |---|---|---|---|---|
@@ -510,6 +510,10 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | W22, H15 | `shapes::{split_min_cells, check_rotated, check_top_k, rows_in}`: when an attention is split, which heads and selections the kernels take, and how many rows a scratch holds. An odd rotated width is refused by name before the launch; an absurd `STRATA_HIP_SCORES_MIB` no longer shifts its bits away. Four comments that said something else than the code are corrected |
 | H20, H21 | `kvfmt::{cells_of, store_from}`: packed KV cells to bytes and back, with a round trip per format; values that are not whole rows are refused. `shapes::expert_index`: the check of a routed id, three times before |
 
-**Gate (2026-12-27, `1cd4ece0`).** Every step of `scripts/ci.sh`, in parts: 2,611 default and 1,027 device tests, doc tests, `hip-layout`, `spec-coverage`. `scripts/real-files.sh nemochonk hip vulkan`: all equal. Six greedy replies each of Bonsai Q2_0 on HIP, Bonsai Q2_0 on Vulkan and Qwen4-35B Q5_K_XL on HIP (fixed expert placement, governor and CPU pool off) are the same text as with the build of `6296b5da`; decode speed level in that one run. Seven of the real-file Vulkan Bonsai tests passed at `1683f5dc`. The files of the other architectures are gone, so for them the evidence is the synthetic oracles and `load_golden`.
+**Gate (2026-12-27).** Every step of `scripts/ci.sh`, in parts, at `1cd4ece0`: 2,611 default and 1,027 device tests, doc tests, `hip-layout`, `spec-coverage`. The three HIP commits after it: the full `strata-hip` suite (439 tests) at each, and both builds of `strata-server` (611 and 755 tests) at `a9d39f25`. `scripts/real-files.sh nemochonk hip vulkan` at `1cd4ece0`: all equal. Replies before the series (`7710cab0`) and after it (`a9d39f25`), six greedy ones each: Bonsai Q2_0 on HIP and on Vulkan without the draft head (whose drafting A3 changed), and Qwen4-35B Q5_K_XL on HIP with the CPU expert pool and a fixed expert placement: the same text, decode speed level in that one run. With the governor and the adaptation on, Qwen4-35B settled, adapted five times and replied without a warning (`1cd4ece0`; not compared). Seven real-file Vulkan Bonsai tests passed at `1683f5dc`. The files of the other architectures are gone, so for them the evidence is the synthetic oracles and `load_golden`.
 
-**Not done.** Notes of the helper survey that are in none of the tables, whose copies agree today: H15 (rows in a scratch budget), H21 (routed id check), W6 to W8 (buffer sizes of the delta rule, the convolution and the quantised rows), W17 (last position), W22 (head-size and top-k limits of the attention wrappers), E18 (table sizes of the n-gram embeddings), the `moe.rs` half of H10. H14 has one that would change behaviour: the `qwen4exp` planner charges an f32 KV cache whatever format is asked for, so with int8 or q4 it can leave layers off the card that would fit. `rope_pairs` stays double because its other copy is in the frozen `strata-gpu`.
+**Not done.**
+
+- Copies that agree today: W7 and W8 (sizes of the convolution and of quantised rows), W17 (last position), E18 (table sizes of the n-gram embeddings), the `moe.rs` half of H10, `rope_pairs` (other copy in the frozen `strata-gpu`).
+- Parts of findings whose row above covers the rest: of H18 the host preload choice, the replan budget and the count checks; of S17 the bytes a snapshot retains; of R18 the device-only flags of `bench` and the port precedence of `launch`; of R23 the numbers taken from a request record; of R15 the rounding of cooperative rows to 128.
+- H14 has one that would change behaviour: the `qwen4exp` planner charges an f32 KV cache whatever format is asked for, so with int8 or q4 it can leave layers off the card that would fit.
