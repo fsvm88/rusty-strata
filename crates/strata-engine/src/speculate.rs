@@ -484,7 +484,7 @@ struct SpecTiming {
 impl SpecTiming {
     fn new() -> Self {
         Self {
-            on: std::env::var_os("STRATA_SPEC_TIMING").is_some(),
+            on: strata_gguf::switch::given("STRATA_SPEC_TIMING"),
             propose: 0.0,
             rounds: 0,
             plain: 0.0,
@@ -541,7 +541,7 @@ impl Drop for SpecTiming {
 
 /// `STRATA_SPEC_OVERLAP=0` turns the overlapped draft round of [`decode`] off.
 fn overlap_enabled() -> bool {
-    std::env::var("STRATA_SPEC_OVERLAP").map_or(true, |v| v.trim() != "0")
+    strata_gguf::switch::default_on("STRATA_SPEC_OVERLAP")
 }
 
 /// Generates up to `max_new` tokens after `prompt` (whose last logits are `logits`), calling `on_token` for each.

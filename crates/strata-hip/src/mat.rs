@@ -26,7 +26,7 @@ pub(crate) fn model_error(e: ModelError) -> HipError {
 /// Whether `PTQ1_0` matrices are repacked to the `PQ2_0` layout at load (default yes; `STRATA_PTQ1_REPACK=0` keeps them).
 pub(crate) fn ptq1_repack_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STRATA_PTQ1_REPACK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| strata_gguf::switch::default_on("STRATA_PTQ1_REPACK"))
 }
 
 /// `PTQ1_0` blocks (28 bytes) as `PQ2_0` blocks (34 bytes), the same 128 weights per block

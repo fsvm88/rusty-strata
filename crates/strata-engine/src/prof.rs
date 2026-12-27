@@ -41,7 +41,7 @@ static HITS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STRATA_PHASE_PROFILE").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| strata_gguf::switch::given("STRATA_PHASE_PROFILE"))
 }
 
 /// Charges the time until the guard drops to `phase`.

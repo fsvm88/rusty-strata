@@ -206,7 +206,7 @@ impl Hip {
     #[must_use]
     pub(crate) fn mmq_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("STRATA_MMQ").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| strata_gguf::switch::default_on("STRATA_MMQ"))
     }
 
     /// Whether a one-row Ternary Bonsai decode launches the gate and up projections as one pair kernel (default yes;
@@ -214,7 +214,7 @@ impl Hip {
     #[must_use]
     pub(crate) fn pair_launch_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("STRATA_BONSAI_PAIR").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| strata_gguf::switch::default_on("STRATA_BONSAI_PAIR"))
     }
 
     /// Whether a one-row Ternary Bonsai decode launches the q, k and v projections of an attention layer as one triple kernel
@@ -222,7 +222,7 @@ impl Hip {
     #[must_use]
     pub(crate) fn triple_launch_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("STRATA_BONSAI_TRIPLE").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| strata_gguf::switch::default_on("STRATA_BONSAI_TRIPLE"))
     }
 
     /// Whether verify windows of 2 to 8 rows use one activation scale per 128 values too (default no; `STRATA_MMQ128_WINDOWS=1`
@@ -232,8 +232,7 @@ impl Hip {
     pub(crate) fn mmq128_windows_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            Self::mmq128_enabled()
-                && std::env::var_os("STRATA_MMQ128_WINDOWS").is_some_and(|v| v == "1")
+            Self::mmq128_enabled() && strata_gguf::switch::default_off("STRATA_MMQ128_WINDOWS")
         })
     }
 
@@ -241,7 +240,7 @@ impl Hip {
     #[must_use]
     pub(crate) fn mmq128_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("STRATA_MMQ128").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| strata_gguf::switch::default_on("STRATA_MMQ128"))
     }
 
     /// `y[t * n_out + r] = sum_k W[r][k] * x[t * n_in + k]` for `ntok` f32 rows through the int8 matrix cores: the rows are

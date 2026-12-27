@@ -145,9 +145,7 @@ impl VulkanBackedEngine {
             VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
         // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
         // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
-        let explicit = std::env::var("STRATA_QWEN35_MTP")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok());
+        let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
         let k = explicit.unwrap_or(3);
         if k > 0 {
             match eng.arm_mtp(self.set, k.min(7)) {

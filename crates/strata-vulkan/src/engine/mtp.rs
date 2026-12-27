@@ -255,9 +255,7 @@ impl VkBonsai<'_> {
             pend_h: f(PEND * e)?,
             k_max: k,
             rows: DraftRows::new(PEND),
-            block: std::env::var("STRATA_MTP_BLOCK")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
+            block: strata_gguf::switch::number::<usize>("STRATA_MTP_BLOCK")
                 .map_or(R, |b| b.clamp(1, R)),
             proposals: 0,
         };

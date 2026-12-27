@@ -60,8 +60,7 @@ impl HostExpertPolicy {
 
     /// Reads the environment and `/proc/meminfo`. Anything malformed disables the cache rather than guessing.
     pub(crate) fn from_env() -> Self {
-        let enabled = std::env::var_os("STRATA_HOST_EXPERT_CACHE")
-            .is_none_or(|v| v != std::ffi::OsStr::new("0"));
+        let enabled = strata_gguf::switch::default_on("STRATA_HOST_EXPERT_CACHE");
         if !enabled {
             return Self::off();
         }
@@ -72,9 +71,7 @@ impl HostExpertPolicy {
             return Self::off();
         };
         let num = |name: &str, default: u64, lo: u64, hi: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
+            strata_gguf::switch::number(name)
                 .unwrap_or(default)
                 .clamp(lo, hi)
         };

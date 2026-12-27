@@ -71,12 +71,9 @@ impl PleStream {
     /// `STRATA_PLE_CACHE_MIB` (default 0, capped at 4096 so a bad value cannot ask for a huge allocation).
     #[must_use]
     pub fn from_env() -> Self {
-        let enabled =
-            std::env::var_os("STRATA_PLE_STREAM").is_none_or(|v| v != std::ffi::OsStr::new("0"));
+        let enabled = strata_gguf::switch::default_on("STRATA_PLE_STREAM");
         let cache_mib = if enabled {
-            std::env::var("STRATA_PLE_CACHE_MIB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
+            strata_gguf::switch::number::<usize>("STRATA_PLE_CACHE_MIB")
                 .unwrap_or(0)
                 .min(4096)
         } else {

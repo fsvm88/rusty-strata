@@ -31,17 +31,17 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_HIP_EXACT",
         default: "unset: the HIP engine runs the fast native matvec kernels",
-        doc: "Set to any value to make the HIP engine (`--device hip`) use the exact kernels that reproduce the CPU engine bit for bit, slower (spec S11-R015, ADR 0029).",
+        doc: "Set to any value but 0 to make the HIP engine (`--device hip`) use the exact kernels that reproduce the CPU engine bit for bit, slower (spec S11-R015, ADR 0029).",
     },
     EnvVar {
         name: "STRATA_HIP_CHECK",
         default: "unset: no diagnostic readbacks",
-        doc: "Diagnostic for the split HIP engines: set to any value to read back the gpt-oss prefill buffers (attention norm and output, residual, router logits/probabilities/weights, expert activations and outputs) and fail with the first non-finite value, its index and the largest magnitude seen. It allocates and synchronises, so it slows the run; a clean run prints nothing.",
+        doc: "Diagnostic for the split HIP engines: set to any value but 0 to read back the gpt-oss prefill buffers (attention norm and output, residual, router logits/probabilities/weights, expert activations and outputs) and fail with the first non-finite value, its index and the largest magnitude seen. It allocates and synchronises, so it slows the run; a clean run prints nothing.",
     },
     EnvVar {
         name: "STRATA_HIP_POISON",
         default: "unset: fresh device memory is left as the allocator returns it",
-        doc: "Diagnostic for the HIP backend: set to any value to fill every fresh device allocation with 0xFF (a NaN float) before use, so a kernel that reads memory nobody wrote produces a visible non-finite value instead of the allocator's leftovers. Slower; for pointer hunting only.",
+        doc: "Diagnostic for the HIP backend: set to any value but 0 to fill every fresh device allocation with 0xFF (a NaN float) before use, so a kernel that reads memory nobody wrote produces a visible non-finite value instead of the allocator's leftovers. Slower; for pointer hunting only.",
     },
     EnvVar {
         name: "STRATA_HIP_CHUNK_ROWS",
@@ -176,7 +176,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_PLAN_KV_EXCLUDED",
         default: "unset: the qwen4exp layer plan counts the f32 KV cache in device.vram_budget_mib",
-        doc: "Diagnostic (Q4d 128k sweep): set to any value to make the qwen4exp layer plan count only the layer weights against device.vram_budget_mib; the KV cache is then allocated separately in the selected --kv format. Not a supported production mode.",
+        doc: "Diagnostic (Q4d 128k sweep): set to any value but 0 to make the qwen4exp layer plan count only the layer weights against device.vram_budget_mib; the KV cache is then allocated separately in the selected --kv format. Not a supported production mode.",
     },
     EnvVar {
         name: "STRATA_LOG",
@@ -446,7 +446,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_SPEC_TIMING",
         default: "unset (no timing)",
-        doc: "Any value: the speculative decode loop prints one `spec-timing:` block per request on stderr (time in the draft proposal, the verify window, single-token feeds, the checkpoint restore and replay, and the loop total). A diagnostic for MTP and prompt-lookup speed (`ai-docs/research/upstream-speed-gap.md`).",
+        doc: "Any value but 0: the speculative decode loop prints one `spec-timing:` block per request on stderr (time in the draft proposal, the verify window, single-token feeds, the checkpoint restore and replay, and the loop total). A diagnostic for MTP and prompt-lookup speed (`ai-docs/research/upstream-speed-gap.md`).",
     },
     EnvVar {
         name: "STRATA_ROUTE_TRACE_MAX_GIB",

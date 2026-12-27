@@ -336,7 +336,7 @@ pub(crate) fn check_device_residual(values: &[f32], device_layers: usize) -> Res
 /// Diagnostic for the split engines (ADR 0042): with `STRATA_HIP_CHECK` set, reports the first non-finite value in
 /// `what` (and the largest magnitude seen). It changes nothing when the variable is absent.
 pub(crate) fn debug_values(values: &[f32], what: &str) -> Result<(), HipError> {
-    if std::env::var_os("STRATA_HIP_CHECK").is_none() {
+    if !strata_gguf::switch::given("STRATA_HIP_CHECK") {
         return Ok(());
     }
     if let Some(i) = values.iter().position(|v| !v.is_finite()) {
@@ -756,11 +756,11 @@ impl Hip {
             late_bytes: std::sync::atomic::AtomicU64::new(0),
             resize_in_request: std::sync::atomic::AtomicBool::new(false),
             attn_rows_cap: std::sync::atomic::AtomicUsize::new(0),
-            chunk_arena: std::sync::atomic::AtomicBool::new(
-                !std::env::var("STRATA_CHUNK_ARENA").is_ok_and(|v| v.trim() == "0"),
-            ),
+            chunk_arena: std::sync::atomic::AtomicBool::new(strata_gguf::switch::default_on(
+                "STRATA_CHUNK_ARENA",
+            )),
             // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
-            hc_q8_0: std::env::var_os("STRATA_HC_Q8_0").is_none_or(|v| v != "0"),
+            hc_q8_0: strata_gguf::switch::default_on("STRATA_HC_Q8_0"),
             requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             swap_fault_at: std::sync::atomic::AtomicU64::new(0),
             swap_copies: std::sync::atomic::AtomicU64::new(0),
@@ -811,7 +811,7 @@ impl Hip {
         self.note_late_alloc(bytes);
         // Diagnostic (ADR 0042): with STRATA_HIP_POISON set, a fresh allocation holds a NaN pattern, so a kernel that
         // reads a region nobody wrote produces a visible non-finite value instead of the allocator's leftovers.
-        if std::env::var_os("STRATA_HIP_POISON").is_some() {
+        if strata_gguf::switch::given("STRATA_HIP_POISON") {
             // SAFETY: `p` is the allocation of `bytes` bytes just made, and the stream is this device's own.
             check("memset", unsafe {
                 ffi::strata_hip_memset(p, 0xFF, bytes, self.stream)
@@ -1052,9 +1052,7 @@ impl Hip {
             // (`qwen4exp` takes at least `QWEN4_CHUNK_ROWS` unless the variable is set)
             static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             *ROWS.get_or_init(|| {
-                std::env::var("STRATA_HIP_CHUNK_ROWS")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
+                strata_gguf::switch::number::<usize>("STRATA_HIP_CHUNK_ROWS")
                     .map_or(256, |n| n.clamp(32, 8192))
             })
         } else {
@@ -1884,9 +1882,7 @@ impl Hip {
     pub fn upload_at(&self, dst: &Buffer, offset: usize, data: &[u8]) -> Result<(), HipError> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if data.len() < BOUNCE_MIN
-            || *OFF.get_or_init(|| {
-                std::env::var("STRATA_UPLOAD_BOUNCE").is_ok_and(|v| v.trim() == "0")
-            })
+            || *OFF.get_or_init(|| !strata_gguf::switch::default_on("STRATA_UPLOAD_BOUNCE"))
         {
             return self.upload_direct(dst, offset, data);
         }
@@ -2100,7 +2096,7 @@ impl Hip {
     /// [`HipError::Invalid`] when a value is not finite; a device readback error.
     #[doc(hidden)]
     pub fn debug_check(&self, buf: &Buffer, n: usize, what: &str) -> Result<(), HipError> {
-        if std::env::var_os("STRATA_HIP_CHECK").is_none() {
+        if !strata_gguf::switch::given("STRATA_HIP_CHECK") {
             return Ok(());
         }
         let values = self.download_f32(buf, n)?;
@@ -6028,7 +6024,7 @@ impl Hip {
     /// group was produced before the group's first (in-order) launch. `STRATA_ANY_ORDER=0` turns every call into a no-op.
     pub(crate) fn any_order(&self, on: bool) {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var("STRATA_ANY_ORDER").is_ok_and(|v| v.trim() == "0")) {
+        if *OFF.get_or_init(|| !strata_gguf::switch::default_on("STRATA_ANY_ORDER")) {
             return;
         }
         // SAFETY: a plain thread-local flag setter with no pointer arguments.

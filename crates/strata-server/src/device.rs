@@ -740,7 +740,7 @@ fn hip_attempt(
         // without `device.expert_adapt_every` the swaps are never read: ignored, as the wgpu engine ignores it
         adapt_max_swaps: req.expert_adapt_max_swaps.map(|n| n as usize),
         // ADR 0029: the fast native kernels unless the exact ones are asked for
-        fast: std::env::var_os("STRATA_HIP_EXACT").is_none(),
+        fast: !strata_gguf::switch::given("STRATA_HIP_EXACT"),
         // `open` marks the cold-start ranking it makes for the adaptive tier
         cold_start: false,
         vram_governor: governor,
@@ -789,7 +789,7 @@ fn hip_attempt(
                 mtp_tuning: req.mtp_tuning,
                 mtp_path: req.mtp_path.map(Path::to_path_buf),
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
-                no_device_topk: std::env::var("STRATA_DEVICE_TOPK").is_ok_and(|v| v.trim() == "0"),
+                no_device_topk: !strata_gguf::switch::default_on("STRATA_DEVICE_TOPK"),
             })
     })
     .map_err(|e| {

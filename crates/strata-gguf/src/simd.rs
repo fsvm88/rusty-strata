@@ -23,7 +23,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn disabled_by_env() -> bool {
-    std::env::var_os("STRATA_NO_SIMD").is_some_and(|v| !v.is_empty() && v != "0")
+    crate::switch::given("STRATA_NO_SIMD")
 }
 
 #[cfg(target_arch = "x86_64")]

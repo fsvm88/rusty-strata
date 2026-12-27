@@ -682,7 +682,7 @@ impl<'a> HipQwen35<'a> {
             && chunk.is_some()
             && split == h.n_layer
             && hip.fast_matvec()
-            && std::env::var_os("STRATA_BONSAI_LANE").is_none_or(|v| v != "0")
+            && strata_gguf::switch::default_on("STRATA_BONSAI_LANE")
             && output.as_ref().unwrap_or(&tok_embd).has_plain()
             && layers.iter().all(|l| {
                 let mixer = match &l.mixer {
@@ -1301,7 +1301,7 @@ impl<'a> HipQwen35<'a> {
 /// the one-thread-per-row kernel).
 fn gdn_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STRATA_GDN_SPLIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| strata_gguf::switch::default_on("STRATA_GDN_SPLIT"))
 }
 
 /// The rows of a window of `n` that can be rewound: a one-row window takes no rewind points.
@@ -1886,9 +1886,7 @@ impl Chunk35 {
         // the partials of a prompt chunk: enough for the full chunk at the configured context, between 128 MiB and 512 MiB (a prompt of
         // 33k tokens with a 128 MiB scratch read 160-row chunks: every weight was dequantised 1.6 times more often, 957 against
         // 1,134 tok/s with full 256-row chunks; a 512-row chunk gains nothing). `STRATA_HIP_SCORES_MIB` overrides.
-        let budget_mib = std::env::var("STRATA_HIP_SCORES_MIB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        let budget_mib = strata_gguf::switch::number::<usize>("STRATA_HIP_SCORES_MIB")
             .unwrap_or_else(|| (((rows * per_row) >> 20) + 1).clamp(128, 512));
         let cap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
         // the scratch holds the larger of a prompt chunk's partials and the 15 rows a window or decode step may take

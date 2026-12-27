@@ -1266,7 +1266,7 @@ async fn read_stderr(mut reader: AsyncBufReader<ChildStderr>, inner: Arc<StdioIn
         if line.is_empty() {
             continue;
         }
-        if std::env::var_os("STRATA_DEBUG").is_some() {
+        if strata_gguf::switch::given("STRATA_DEBUG") {
             tracing::debug!(target: "strata::mcp", "{line}");
         }
         let mut tail = lock(&inner.stderr);

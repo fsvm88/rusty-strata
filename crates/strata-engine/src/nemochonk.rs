@@ -994,9 +994,7 @@ impl<'a> NemoChonk<'a> {
         let Some(dir) = std::env::var_os("STRATA_ROUTE_TRACE").filter(|d| !d.is_empty()) else {
             return;
         };
-        let gib = std::env::var("STRATA_ROUTE_TRACE_MAX_GIB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        let gib = strata_gguf::switch::number::<u64>("STRATA_ROUTE_TRACE_MAX_GIB")
             .filter(|&v| v > 0)
             .unwrap_or(200);
         if let Err(e) = self.enable_route_trace(Path::new(&dir), gib << 30) {

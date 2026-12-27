@@ -1216,19 +1216,15 @@ impl Loaded {
                 let mut m = HipQwen35::load_split(hip, static_set, context, split).map_err(map)?;
                 // verify windows with rewind points (a rejected draft costs a few copies, not a second pass): rows per window,
                 // 0 = off; about 155 MB of video memory per row on the 27B model
-                let rows = std::env::var("STRATA_QWEN35_WINDOW")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(0);
+                let rows =
+                    strata_gguf::switch::number::<usize>("STRATA_QWEN35_WINDOW").unwrap_or(0);
                 if rows >= 2 && m.can_window() {
                     m.arm_window(rows.min(8)).map_err(map)?;
                 }
                 // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off).
                 // Left unset it is best effort (no head in the file, or not enough video memory for the rewind points: the
                 // model then decodes plainly); set explicitly it must load.
-                let explicit = std::env::var("STRATA_QWEN35_MTP")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok());
+                let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
                 // the head, its rewind points and its cache take about 1.7 GB of video memory: by default only up to a 32768-cell
                 // context (the planner does not count them), a longer one needs the variable set
                 let mtp_k = match explicit {
@@ -1283,10 +1279,7 @@ impl Loaded {
                 view: static_set,
                 adapt_tokens: 0,
                 mark_len: std::cell::Cell::new(0),
-                mtp_depth_max: std::env::var("STRATA_QWEN35_MTP_DEPTH")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
+                mtp_depth_max: strata_gguf::switch::number("STRATA_QWEN35_MTP_DEPTH").unwrap_or(0),
                 guard: None,
             }),
             probe,
@@ -1370,9 +1363,7 @@ const DEFAULT_HOST_EXPERT_PRELOAD_MIB: u64 = 16384;
 /// Stages the profile's hottest non-resident experts into the host cache at load (`STRATA_HOST_EXPERT_PRELOAD_MIB`,
 /// upstream's `--resident-budget-gib`), so the first requests after a (re)load do not stage them one miss at a time.
 fn preload_host_experts(m: &HipQwen4<'_>) -> Result<(), strata_hip::HipError> {
-    let mib = std::env::var("STRATA_HOST_EXPERT_PRELOAD_MIB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    let mib = strata_gguf::switch::number::<u64>("STRATA_HOST_EXPERT_PRELOAD_MIB")
         .unwrap_or(DEFAULT_HOST_EXPERT_PRELOAD_MIB);
     if mib == 0 {
         return Ok(());
@@ -1396,9 +1387,7 @@ const DEFAULT_HOST_EXPERT_SPARE_SLOTS: usize = 8;
 /// Gives each routed matrix's host cache free pinned slots at load (`STRATA_HOST_EXPERT_SPARE_SLOTS`, 0 disables), so the
 /// first request's misses take a free slot instead of allocating pinned memory while the device works (S19-R142).
 fn reserve_host_expert_slots(m: &HipQwen4<'_>) -> Result<(), strata_hip::HipError> {
-    let slots = std::env::var("STRATA_HOST_EXPERT_SPARE_SLOTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    let slots = strata_gguf::switch::number::<usize>("STRATA_HOST_EXPERT_SPARE_SLOTS")
         .unwrap_or(DEFAULT_HOST_EXPERT_SPARE_SLOTS);
     if slots == 0 {
         return Ok(());
@@ -3021,7 +3010,7 @@ fn placement_profile(
     routes: &RouteTotals,
 ) -> Option<Arc<strata_engine::expert_plan::Profile>> {
     let base = tier.profile.as_ref()?;
-    if std::env::var_os("STRATA_EXPERT_LEARNED_PLACEMENT").is_some_and(|v| v == "0") {
+    if !strata_gguf::switch::default_on("STRATA_EXPERT_LEARNED_PLACEMENT") {
         return Some(Arc::clone(base));
     }
     let dims = base.n_layers as usize * base.n_expert as usize;

@@ -20,9 +20,7 @@ const CHUNK: usize = 80;
 
 /// The experts per layer the CPU may take, from `STRATA_CPU_EXPERTS` (0 when unset, malformed or 0: off).
 pub(crate) fn from_env() -> usize {
-    std::env::var("STRATA_CPU_EXPERTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS")
         .unwrap_or(0)
         .min(64)
 }
@@ -169,9 +167,7 @@ unsafe impl Sync for Out {}
 fn spin() -> &'static crate::spin_pool::SpinPool {
     static POOL: std::sync::OnceLock<crate::spin_pool::SpinPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let n = std::env::var("STRATA_CPU_SPIN_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        let n = strata_gguf::switch::number::<usize>("STRATA_CPU_SPIN_THREADS")
             .unwrap_or(5)
             .min(31);
         crate::spin_pool::SpinPool::new(n)
@@ -186,7 +182,7 @@ fn coordinator() -> &'static crate::spin_pool::Coordinator {
 /// Whether the CPU experts run on the spinning pool: on unless `STRATA_CPU_SPIN=0` (measured +3.5-4.4% decode against the
 /// rayon path with identical output bits, `ai-docs/research/qwen4-35b-a3b.md`, ADR 0051 step 3).
 pub(crate) fn spin_from_env() -> bool {
-    !std::env::var("STRATA_CPU_SPIN").is_ok_and(|v| v.trim() == "0")
+    strata_gguf::switch::default_on("STRATA_CPU_SPIN")
 }
 
 /// [`experts`] on the spinning pool: the same row kernels over the same row chunks and the same summation order (so the

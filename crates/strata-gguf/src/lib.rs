@@ -9,6 +9,7 @@ mod file;
 pub mod pq2x;
 mod set;
 mod simd;
+pub mod switch;
 #[cfg(test)]
 mod table_tests;
 mod tables;

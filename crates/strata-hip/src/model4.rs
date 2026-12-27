@@ -398,7 +398,7 @@ pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<boo
     }
     let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let h = Hp4::of(hp);
-    let kv = if std::env::var_os("STRATA_PLAN_KV_EXCLUDED").is_some() {
+    let kv = if strata_gguf::switch::given("STRATA_PLAN_KV_EXCLUDED") {
         0
     } else {
         (context * h.n_head_kv * h.head_dim * 4 * 2) as u64
@@ -995,37 +995,29 @@ impl<'a> HipQwen4<'a> {
             host_select: false,
             cpu_inflight: None,
             stager: None,
-            stage_mib: std::env::var("STRATA_PREFILL_STAGE_MIB")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
+            stage_mib: strata_gguf::switch::number::<usize>("STRATA_PREFILL_STAGE_MIB")
                 .unwrap_or(STAGE_MIB),
             cpu_gen: 0,
-            window_overlap: !std::env::var("STRATA_WINDOW_OVERLAP").is_ok_and(|v| v.trim() == "0"),
-            window_seq: std::env::var("STRATA_WINDOW_SEQ")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(8),
-            fuse_quant: !std::env::var("STRATA_FUSE_QUANT").is_ok_and(|v| v == "0"),
-            split_shadow: std::env::var("STRATA_SPLIT_SHADOW").is_ok_and(|v| v.trim() == "1"),
-            cpu_early: !std::env::var("STRATA_CPU_EARLY").is_ok_and(|v| v.trim() == "0"),
-            route_pub: !std::env::var("STRATA_ROUTE_PUB").is_ok_and(|v| v.trim() == "0"),
-            sum_triple: !std::env::var("STRATA_SUM_TRIPLE").is_ok_and(|v| v.trim() == "0"),
+            window_overlap: strata_gguf::switch::default_on("STRATA_WINDOW_OVERLAP"),
+            window_seq: strata_gguf::switch::number("STRATA_WINDOW_SEQ").unwrap_or(8),
+            fuse_quant: strata_gguf::switch::default_on("STRATA_FUSE_QUANT"),
+            split_shadow: strata_gguf::switch::default_off("STRATA_SPLIT_SHADOW"),
+            cpu_early: strata_gguf::switch::default_on("STRATA_CPU_EARLY"),
+            route_pub: strata_gguf::switch::default_on("STRATA_ROUTE_PUB"),
+            sum_triple: strata_gguf::switch::default_on("STRATA_SUM_TRIPLE"),
             route_pub_launches: 0,
             cpu_experts: crate::cpu_pool::from_env(),
             pool_stats: Arc::default(),
             cpu_spin: crate::cpu_pool::spin_from_env(),
             in_prefill: false,
-            count_prompt_routes: std::env::var("STRATA_ROUTE_COUNT_PROMPT")
-                .is_ok_and(|v| v.trim() == "1"),
+            count_prompt_routes: strata_gguf::switch::default_off("STRATA_ROUTE_COUNT_PROMPT"),
             dump: None,
             trace: None,
             emu_tau: None,
         };
         model.trace = route_trace_from_env(&model);
         if let Some(dir) = std::env::var_os("STRATA_DUMP_ACT") {
-            let stride = std::env::var("STRATA_DUMP_STRIDE")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
+            let stride = strata_gguf::switch::number::<usize>("STRATA_DUMP_STRIDE")
                 .filter(|&v| v > 0)
                 .unwrap_or(2);
             let meta = strata_engine::actdump::Meta {
@@ -2363,7 +2355,7 @@ impl HipQwen4<'_> {
     /// The server's default for the CPU expert pool: when `STRATA_CPU_EXPERTS` is unset, `cpu_pool::auto_experts` for this
     /// host's thread count (`drafting`: a draft source is on). A set variable, including 0, wins (it was read at load).
     pub fn set_cpu_experts_auto(&mut self, drafting: bool) {
-        if std::env::var_os("STRATA_CPU_EXPERTS").is_none() {
+        if strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS").is_none() {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             self.set_cpu_experts(crate::cpu_pool::auto_experts(cores, drafting));
         }
@@ -2863,7 +2855,7 @@ impl Chunk4 {
             // a chunk reads every routed expert once however many rows it carries, so the taller the better until the
             // chunk buffers cost cache (ADR 0051 step 3: 1024 rows measured 2.4x the prefill of 256, 2048 another 6%;
             // 4096 another 14% once the one-phase buffers shared an arena, S19-R124, at less VRAM than 2048 rows took before)
-            if std::env::var_os("STRATA_HIP_CHUNK_ROWS").is_some() {
+            if strata_gguf::switch::number::<usize>("STRATA_HIP_CHUNK_ROWS").is_some() {
                 hip.chunk_rows()
             } else {
                 hip.chunk_rows().max(QWEN4_CHUNK_ROWS)
@@ -2875,10 +2867,8 @@ impl Chunk4 {
         // The scores scratch is `cap` rows of one float per cell per head, so the chunk size falls as the configured context grows: with a
         // fixed 128 MiB a 65,536-cell context ran 31-row chunks instead of 256 (every expert re-read ~8x as often: 4k-token prefill 96 against
         // 223 tok/s at 16k). Like `model35`: enough for a full chunk, between 128 and 512 MiB; `STRATA_HIP_SCORES_MIB` overrides.
-        let budget_mib = std::env::var("STRATA_HIP_SCORES_MIB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(128);
+        let budget_mib =
+            strata_gguf::switch::number::<usize>("STRATA_HIP_SCORES_MIB").unwrap_or(128);
         // The scores scratch only bounds the attention's query sub-block (`acap`); every other buffer, and so the chunk the
         // grouped experts see (each expert is read once per chunk, not once per sub-block), is `rows` tall (ADR 0051 step 3).
         let acap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
@@ -2889,7 +2879,7 @@ impl Chunk4 {
         let cap = rows;
         let (q_hd, q_width, q_stride) = match qsa {
             Some((heads, dim, width, rmin))
-                if !std::env::var("STRATA_QSA_ROWS").is_ok_and(|v| v.trim() == "0") =>
+                if strata_gguf::switch::default_on("STRATA_QSA_ROWS") =>
             {
                 (heads * dim, width, s.context / rmin + 1)
             }
@@ -3127,9 +3117,7 @@ struct RouteTrace {
 /// reported and the model loads without a trace: a trace must never keep a service from starting.
 fn route_trace_from_env(model: &HipQwen4) -> Option<RouteTrace> {
     let dir = std::env::var_os("STRATA_ROUTE_TRACE").filter(|d| !d.is_empty())?;
-    let gib = std::env::var("STRATA_ROUTE_TRACE_MAX_GIB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
+    let gib = strata_gguf::switch::number::<u64>("STRATA_ROUTE_TRACE_MAX_GIB")
         .filter(|&v| v > 0)
         .unwrap_or(200);
     open_route_trace(model, std::path::Path::new(&dir), gib << 30)
@@ -4725,7 +4713,7 @@ impl HipQwen4<'_> {
                     && (r_used * hp.n_ff).is_multiple_of(32)
                 {
                     hip.silu_mul_quant(&c.pgate, &c.pup, r_used * hp.n_ff, &c.q8b_d, &c.q8b_s)?;
-                } else if !std::env::var("STRATA_FUSE_SILU_Q8K").is_ok_and(|v| v.trim() == "0")
+                } else if strata_gguf::switch::default_on("STRATA_FUSE_SILU_Q8K")
                     && (r_used * hp.n_ff).is_multiple_of(256)
                     && let Some((kd, kq)) = moe.down.q8k_scratch_for(r_used)
                 {

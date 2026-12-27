@@ -884,7 +884,7 @@ impl<'a> VkBonsai<'a> {
             mtp: None,
             rec_at: std::cell::Cell::new(0),
             defer_barrier: std::cell::Cell::new(false),
-            join: std::env::var("STRATA_VK_JOIN").map_or(true, |v| v != "0"),
+            join: strata_gguf::switch::default_on("STRATA_VK_JOIN"),
             model_id: set.model_id().to_string(),
             mem,
         })
