@@ -440,16 +440,9 @@ impl Hip {
             }
             Inner::ensure(&mut g.x, self, x_vals * 2)?;
             let (wb, xb) = (g.w.as_ref().expect("made"), g.x.as_ref().expect("made"));
-            let check = |what: &str, code: i32| {
-                if code == 0 {
-                    Ok(())
-                } else {
-                    Err(HipError::Invalid(format!("{what} failed ({code})")))
-                }
-            };
             // SAFETY: the scratch buffers are sized for the shapes; `weights` holds `total` values from `w_off`.
             unsafe {
-                check(
+                crate::check(
                     "dequantise",
                     ffi::strata_hip_dequant_f16(
                         kind.id() as i32,
@@ -460,25 +453,22 @@ impl Hip {
                     ),
                 )?;
                 if !reuse {
-                    check(
+                    crate::check(
                         "f32 to f16",
                         ffi::strata_hip_f32_to_f16(x.ptr.cast(), xb.ptr, x_vals, self.stream),
                     )?;
                 }
                 // row-major Y (ntok x n_out) = X (ntok x n_in) * W^T: column-major, C (n_out x ntok) = op(A) * B with
                 // A = W as a column-major n_in x n_out matrix, transposed
-                check(
-                    "gemm",
-                    ffi::strata_hip_gemm_f16(
-                        g.handle as *mut c_void,
-                        n_out as i32,
-                        ntok as i32,
-                        n_in as i32,
-                        wb.ptr,
-                        xb.ptr,
-                        y.ptr,
-                    ),
-                )?;
+                gemm_status(ffi::strata_hip_gemm_f16(
+                    g.handle as *mut c_void,
+                    n_out as i32,
+                    ntok as i32,
+                    n_in as i32,
+                    wb.ptr,
+                    xb.ptr,
+                    y.ptr,
+                ))?;
             }
             if !reuse {
                 g.converts += 1;
@@ -489,5 +479,36 @@ impl Hip {
             }
             Ok(())
         }
+    }
+}
+
+/// The result of the GEMM call: our own argument checks and a missing backend as every wrapper reports them, another code is a
+/// rocBLAS status, which has no HIP error text.
+fn gemm_status(code: i32) -> Result<(), HipError> {
+    if code <= 0 || (crate::FIRST_VALIDATION..=crate::LAST_VALIDATION).contains(&code) {
+        return check("gemm", code);
+    }
+    Err(HipError::Hip {
+        op: "gemm",
+        code,
+        message: format!("rocBLAS status {code}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_gemm_is_a_device_error_and_a_refused_one_is_not() {
+        assert!(gemm_status(0).is_ok());
+        assert!(matches!(
+            gemm_status(4),
+            Err(HipError::Hip { op: "gemm", code: 4, message }) if message == "rocBLAS status 4"
+        ));
+        assert!(matches!(
+            gemm_status(crate::FIRST_VALIDATION),
+            Err(HipError::Invalid(_))
+        ));
     }
 }

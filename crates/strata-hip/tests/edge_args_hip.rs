@@ -93,3 +93,21 @@ fn group_tile_capacity_does_not_truncate_a_huge_input() {
         "n_pairs and experts were truncated to one: {huge:?}"
     );
 }
+
+// covers S11-R011: a shape whose size does not fit is a refusal, in debug builds too
+#[test]
+fn a_huge_stream_width_is_refused_by_the_sum_and_inject_launch() {
+    if !Hip::is_available() {
+        eprintln!("SKIP: no HIP device");
+        return;
+    }
+    let hip = Hip::open().unwrap();
+    let b = hip.alloc(256).unwrap();
+    for (e, h) in [(usize::MAX, 2), (usize::MAX / 2 + 1, 1), (12, 1)] {
+        let r = hip.hc_sum_inject(&b, &b, e, h, &b, &b, &b, 4);
+        assert!(
+            matches!(r, Err(strata_hip::HipError::Invalid(_))),
+            "{e} x {h}"
+        );
+    }
+}

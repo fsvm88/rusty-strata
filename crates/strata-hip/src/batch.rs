@@ -2373,7 +2373,7 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         let he = h.saturating_mul(e);
-        if !(he * 2).is_multiple_of(16)
+        if !he.is_multiple_of(8)
             || !crate::f32_fits(0, he, xn.bytes)
             || !crate::f32_fits(0, he, gate.bytes)
             || !crate::f32_fits(0, e, out.bytes)
