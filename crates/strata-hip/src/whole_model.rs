@@ -149,11 +149,27 @@ pub(crate) fn plan_layers(
     })
 }
 
-/// Refuses what these engines do not run: a zero context, exact mode, a KV window and a KV format other than f32.
-pub(crate) fn check_load(hip: &Hip, arch: &str, context: usize) -> Result<(), HipError> {
+/// Refuses a zero context.
+pub(crate) fn check_context(context: usize) -> Result<(), HipError> {
     if context == 0 {
         return Err(HipError::Invalid("a zero context".into()));
     }
+    Ok(())
+}
+
+/// Refuses a split outside `1..=n_layer`.
+pub(crate) fn check_split(split: usize, n_layer: usize) -> Result<(), HipError> {
+    if split == 0 || split > n_layer {
+        return Err(HipError::Invalid(format!(
+            "split {split} outside 1..={n_layer}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses what these engines do not run: a zero context, exact mode, a KV window and a KV format other than f32.
+pub(crate) fn check_load(hip: &Hip, arch: &str, context: usize) -> Result<(), HipError> {
+    check_context(context)?;
     if !hip.fast_matvec() {
         return Err(HipError::Unsupported(format!(
             "the {arch} HIP engine needs the fast kernels (STRATA_HIP_EXACT is set)"
@@ -394,6 +410,28 @@ mod plan_tests {
             Err(u64::MAX)
         );
         assert_eq!(fit_prefix(0, 7, &[], 0), Ok(0));
+    }
+
+    #[test]
+    fn context_and_split_checks_keep_their_errors() {
+        assert_eq!(check_context(1), Ok(()));
+        assert_eq!(
+            check_context(0),
+            Err(HipError::Invalid("a zero context".into()))
+        );
+        assert_eq!(check_split(1, 4), Ok(()));
+        assert_eq!(check_split(4, 4), Ok(()));
+        for (split, n_layer, says) in [
+            (0, 4, "split 0 outside 1..=4"),
+            (5, 4, "split 5 outside 1..=4"),
+            (1, 0, "split 1 outside 1..=0"),
+        ] {
+            assert_eq!(
+                check_split(split, n_layer),
+                Err(HipError::Invalid(says.into())),
+                "{split}/{n_layer}"
+            );
+        }
     }
 
     #[test]

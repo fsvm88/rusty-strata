@@ -312,9 +312,7 @@ pub fn plan_split(
 ) -> Result<usize, HipError> {
     let cpu = Qwen35Moe::load(set).map_err(model_error)?;
     let hp = &cpu.hp;
-    if context == 0 {
-        return Err(HipError::Invalid("a zero context".into()));
-    }
+    whole_model::check_context(context)?;
     let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let base = bytes("token_embd.weight")
         + bytes("output_norm.weight")
@@ -364,15 +362,8 @@ impl<'a> HipQwen35<'a> {
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = &cpu.hp;
-        if context == 0 {
-            return Err(HipError::Invalid("a zero context".into()));
-        }
-        if split == 0 || split > hp.n_layer {
-            return Err(HipError::Invalid(format!(
-                "split {split} outside 1..={}",
-                hp.n_layer
-            )));
-        }
+        whole_model::check_context(context)?;
+        whole_model::check_split(split, hp.n_layer)?;
         // `k_gdn_delta`/`k_gdn_delta_rows` update state rows with a 128-thread block: a wider state would be decayed
         // but only half-updated, silently. The CPU engine supports any width, so this is a device limit.
         if hp.linear.head_dim > 128 {

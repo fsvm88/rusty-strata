@@ -161,9 +161,7 @@ pub fn plan_split(
     kv: KvFormat,
 ) -> Result<usize, HipError> {
     let cpu = Deepseek2::load(set).map_err(model_error)?;
-    if context == 0 {
-        return Err(HipError::Invalid("a zero context".into()));
-    }
+    whole_model::check_context(context)?;
     // every device layer owns its latent MLA cache (`kv_lora + rope` in `kv`'s format, plus the V3.2 indexer key in
     // f32); the host path keeps it in the CPU state, but counting it for every layer is the safe side of the plan
     let width = cpu.hp.kv_lora + cpu.hp.rope;
@@ -398,15 +396,8 @@ impl<'a> HipDeepseek2<'a> {
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
-        if context == 0 {
-            return Err(HipError::Invalid("a zero context".into()));
-        }
-        if split == 0 || split > hp.n_layer {
-            return Err(HipError::Invalid(format!(
-                "split {split} outside 1..={}",
-                hp.n_layer
-            )));
-        }
+        whole_model::check_context(context)?;
+        whole_model::check_split(split, hp.n_layer)?;
         let (e, nh, nope, rp, kl, vd) =
             (hp.n_embd, hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
         let kd = nope + rp;

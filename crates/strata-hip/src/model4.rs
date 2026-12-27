@@ -407,9 +407,7 @@ impl Hp4 {
 pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<bool>, HipError> {
     let cpu = Qwen4Exp::load(set).map_err(model_error)?;
     let hp = &cpu.hp;
-    if context == 0 {
-        return Err(HipError::Invalid("a zero context".into()));
-    }
+    whole_model::check_context(context)?;
     let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let h = Hp4::of(hp);
     let kv = if strata_gguf::switch::given("STRATA_PLAN_KV_EXCLUDED") {

@@ -179,9 +179,7 @@ impl<'a> HipGemma4<'a> {
         split: usize,
     ) -> Result<Self, HipError> {
         let n = Gemma4::load(set).map_err(model_error)?.hp.n_layer;
-        if split == 0 || split > n {
-            return Err(HipError::Invalid(format!("split {split} outside 1..={n}")));
-        }
+        whole_model::check_split(split, n)?;
         let mask: Vec<bool> = (0..n).map(|il| il < split).collect();
         Self::load_masked(hip, set, context, &mask)
     }

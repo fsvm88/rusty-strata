@@ -276,9 +276,7 @@ pub fn plan_split(
 ) -> Result<usize, HipError> {
     let cpu = cpu_model(set, family)?;
     let hp = cpu.hp();
-    if context == 0 {
-        return Err(HipError::Invalid("a zero context".into()));
-    }
+    whole_model::check_context(context)?;
     let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let kv_bytes = kv.layer_bytes(context, hp.n_head_kv, hp.head_dim);
     let base = bytes("token_embd.weight")
@@ -495,15 +493,8 @@ impl<'a> HipMoe<'a> {
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp();
-        if context == 0 {
-            return Err(HipError::Invalid("a zero context".into()));
-        }
-        if split == 0 || split > hp.n_layer {
-            return Err(HipError::Invalid(format!(
-                "split {split} outside 1..={}",
-                hp.n_layer
-            )));
-        }
+        whole_model::check_context(context)?;
+        whole_model::check_split(split, hp.n_layer)?;
         let theta_scale = scaling.theta_scale(hp.head_dim);
         let (e, hd, nh, nkv, ne, nff, nsh, nv) = (
             hp.n_embd,

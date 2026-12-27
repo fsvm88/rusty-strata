@@ -166,9 +166,7 @@ pub fn plan_split(
     fast: bool,
 ) -> Result<usize, HipError> {
     let cpu = GptOss::load(set).map_err(model_error)?;
-    if context == 0 {
-        return Err(HipError::Invalid("a zero context".into()));
-    }
+    whole_model::check_context(context)?;
     // the device attention keeps both KV sides and a score row per cached cell in every device layer, plus one shared
     // 16-row score block; with it off those live in the CPU state and the scratch is one float, so only the weights are
     // charged (the safe direction would be to charge them always, but that moves layers off the device for memory that
@@ -220,15 +218,8 @@ impl<'a> HipGptOss<'a> {
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
-        if context == 0 {
-            return Err(HipError::Invalid("a zero context".into()));
-        }
-        if split == 0 || split > hp.n_layer {
-            return Err(HipError::Invalid(format!(
-                "split {split} outside 1..={}",
-                hp.n_layer
-            )));
-        }
+        whole_model::check_context(context)?;
+        whole_model::check_split(split, hp.n_layer)?;
         let (e, hd, nh, nkv, ne, nff) = (
             hp.n_embd,
             hp.head_dim,
