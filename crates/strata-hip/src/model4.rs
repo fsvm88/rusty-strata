@@ -250,6 +250,7 @@ struct Shape4 {
 impl Work4 {
     fn new(hip: &Hip, s: &Shape4) -> Result<Self, HipError> {
         let f = |n: usize| f32_buffer(hip, n);
+        let q8 = shapes::q8_0_scratch(s.q8_n);
         Ok(Self {
             x: f(s.e)?,
             res: f(s.hc * s.e)?,
@@ -299,8 +300,8 @@ impl Work4 {
             idx_q: f(s.index_max.max(1))?,
             idx_qn: f(s.index_max.max(1))?,
             idx_k: f(s.index_dim.max(1))?,
-            q8d: hip.alloc(s.q8_n.div_ceil(32) * 2)?,
-            q8s: hip.alloc(s.q8_n.div_ceil(32) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
         })
     }
 }
@@ -2848,6 +2849,10 @@ impl Chunk4 {
         };
         let f = |n: usize| f32_buffer(hip, n * cap);
         let wide = s.q8_n.max(s.hc * s.e).max(s.qdim).max(s.rank);
+        let q8a = shapes::q8_0_scratch(s.e).rows(cap);
+        let q8b = shapes::q8_0_scratch(wide).rows(cap.max(s.used));
+        let q8k = shapes::q8_k_scratch(s.e);
+        let q8c = shapes::q8_0_scratch(s.rank).rows(cap.max(s.used));
         // S19-R124: the buffers only one phase of a layer reads and writes, per phase in carve order (floats a row); the
         // per-token-embedding buffers are only read by a model that has PLE (one float each otherwise)
         let ple_w = |n: usize| if has_ple { n } else { 0 };
@@ -2982,18 +2987,18 @@ impl Chunk4 {
             ple_norm,
             ple_gates,
             idx_k,
-            q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
-            q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
-            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
-            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
-            q8k_d: hip.alloc((s.e.div_ceil(256) * 4).max(4))?,
-            q8k_s: hip.alloc(s.e.next_multiple_of(256))?,
+            q8a_d: hip.alloc(q8a.scales)?,
+            q8a_s: hip.alloc(q8a.data)?,
+            q8b_d: hip.alloc(q8b.scales)?,
+            q8b_s: hip.alloc(q8b.data)?,
+            q8k_d: hip.alloc(q8k.scales.max(4))?,
+            q8k_s: hip.alloc(q8k.data)?,
             sgate: f(s.ff)?,
             sup: f(s.ff)?,
             stmp: f(s.e)?,
             sscalar: f(1)?,
-            q8s_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
-            q8s_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
+            q8s_d: hip.alloc(q8b.scales)?,
+            q8s_s: hip.alloc(q8b.data)?,
             fetch: crate::PinnedFetch::new(hip, 4 * s.used * cap)?,
             fetch_w: crate::PinnedFetch::new(hip, 4 * s.used)?,
             fetch_x: crate::PinnedFetch::new(hip, 4 * s.e)?,
@@ -3011,20 +3016,17 @@ impl Chunk4 {
                 unsafe { std::ptr::write_bytes(b.ptr.cast::<u8>(), 0, (s.e + 2) * 4) };
                 b
             },
-            q8c_d: hip.alloc(s.rank.div_ceil(32) * 2 * cap.max(s.used))?,
-            q8c_s: hip.alloc(s.rank.div_ceil(32) * 32 * cap.max(s.used))?,
+            q8c_d: hip.alloc(q8c.scales)?,
+            q8c_s: hip.alloc(q8c.data)?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
             gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
                 (s.used * cap).max(1),
                 s.experts.max(1),
             )))?,
             n_gtiles: hip.alloc(4)?,
-            q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
-            q81xn: hip.alloc(Hip::q8_1_rows_bytes((s.hc * s.e).next_multiple_of(32), 1))?,
-            q81a: hip.alloc(Hip::q8_1_rows_bytes(
-                n_ff_exp.next_multiple_of(32),
-                (s.used * cap).max(1),
-            ))?,
+            q81x: hip.alloc(shapes::q8_1_scratch(s.e, cap))?,
+            q81xn: hip.alloc(shapes::q8_1_scratch(s.hc * s.e, 1))?,
+            q81a: hip.alloc(shapes::q8_1_scratch(n_ff_exp, (s.used * cap).max(1)))?,
             _arena: arena,
             _owned: owned,
         };

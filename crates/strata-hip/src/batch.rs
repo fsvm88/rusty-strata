@@ -5,7 +5,10 @@
 
 use strata_gguf::GgmlType;
 
-use crate::shapes::{check_rotated, check_top_k, delta_need, split_min_cells};
+use crate::shapes::{
+    check_rotated, check_top_k, conv_need, delta_need, last_position, q8_0_aligned, q8_1_aligned,
+    split_min_cells,
+};
 use crate::{Buffer, Hip, HipError, check, ffi};
 
 /// The tile table of one expert-bucketed chunk: `expert[k]` is tile `k`'s expert, `pairs[4k..4k+4]` its pairs (-1
@@ -143,11 +146,7 @@ fn widest_row_blocks(cells0: usize, rows: usize, ratio: usize) -> usize {
 
 /// The last row's cell index reaches C as part of the row geometry, so it must fit even when each argument does.
 fn check_last_row(cells0: usize, rows: usize) -> Result<(), HipError> {
-    if rows > 0
-        && cells0
-            .checked_add(rows - 1)
-            .is_none_or(|last| last > i32::MAX as usize)
-    {
+    if rows > 0 && last_position(cells0, rows, 1).is_none() {
         return Err(HipError::Invalid(format!(
             "the last of {rows} rows from {cells0} cells is past i32::MAX"
         )));
@@ -451,11 +450,11 @@ impl Hip {
         let need = crate::shapes::matvec_need(GgmlType::Mxfp4, n_in, n_out, groups.rows)?;
         let one = x_stride == 0 && groups.acts == 1;
         let values = crate::product(&[if one { 1 } else { groups.rows }, n_in]);
+        let act = q8_0_aligned(values);
         if !(one || x_stride == n_in)
             || need.weights > per_expert
             || crate::product(&[groups.experts, per_expert]) > w.bytes
-            || values > xq.bytes
-            || !crate::cells_fit(0, values / 32, 2, xd.bytes)
+            || act.is_none_or(|a| a.data > xq.bytes || a.scales > xd.bytes)
             || need.output > y.bytes
         {
             return Err(HipError::Invalid(format!(
@@ -1170,7 +1169,7 @@ impl Hip {
                 scores.bytes, out.bytes
             )));
         }
-        let Some(widest) = n_pos0.checked_add(rows - 1) else {
+        let Some(widest) = last_position(n_pos0, rows, 1) else {
             return Err(HipError::Invalid(format!(
                 "attention of {rows} rows from {n_pos0} cells"
             )));
@@ -1879,19 +1878,9 @@ impl Hip {
         kernel: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        let window = kernel
-            .checked_sub(1)
-            .and_then(|k| k.checked_mul(channels))
-            .and_then(|v| v.checked_mul(4));
-        let weights = channels.checked_mul(kernel).and_then(|v| v.checked_mul(4));
-        let rows_bytes = rows.checked_mul(channels).and_then(|v| v.checked_mul(4));
-        if kernel < 2
-            || channels == 0
-            || rows == 0
-            || window.is_none_or(|need| need > state.bytes)
-            || weights.is_none_or(|need| need > w.bytes)
-            || rows_bytes.is_none_or(|need| need > qkv.bytes || need > out.bytes)
-        {
+        let fits = conv_need(channels, kernel, rows)
+            .is_some_and(|need| need.fits(state.bytes, w.bytes, qkv.bytes, out.bytes));
+        if !fits {
             return Err(HipError::Invalid("gdn conv rows scratch too small".into()));
         }
         // SAFETY: the sizes are checked above.
@@ -2428,10 +2417,11 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         let stream_vals = h.saturating_mul(e).saturating_mul(rows);
+        let row_vals = crate::product(&[h, e]);
         if !e.is_multiple_of(256)
             || !crate::f32_fits(0, stream_vals, res.bytes)
             || !crate::f32_fits(0, stream_vals, xn.bytes)
-            || q81.bytes < stream_vals / 32 * 36
+            || q8_1_aligned(row_vals, rows).is_none_or(|need| q81.bytes < need)
             || !crate::f32_fits(0, e.saturating_mul(rows), block_out.bytes)
             || !crate::f32_fits(0, h.saturating_mul(rows), inject.bytes)
             || !crate::f32_fits(0, h.saturating_mul(e), norm.bytes)
@@ -2470,11 +2460,10 @@ impl Hip {
         (out, q81): (&Buffer, &Buffer),
     ) -> Result<(), HipError> {
         let he = h.saturating_mul(e);
-        if !e.is_multiple_of(32)
+        if q8_1_aligned(e, 1).is_none_or(|need| q81.bytes < need)
             || !crate::f32_fits(0, he, xn.bytes)
             || !crate::f32_fits(0, he, gate.bytes)
             || !crate::f32_fits(0, e, out.bytes)
-            || q81.bytes < e / 32 * 36
         {
             return Err(HipError::Invalid(
                 "hc sum+q81: a buffer is smaller than its shape or the width is not whole 32-blocks".into(),

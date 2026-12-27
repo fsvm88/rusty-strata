@@ -261,6 +261,7 @@ struct Shape35 {
 impl Work35 {
     fn new(hip: &Hip, s: &Shape35) -> Result<Self, HipError> {
         let f = |n: usize| f32_buffer(hip, n);
+        let q8 = shapes::q8_0_scratch(s.q8_n);
         Ok(Self {
             token: hip.alloc(4)?,
             x: f(s.e)?,
@@ -293,8 +294,8 @@ impl Work35 {
             ids: hip.alloc(s.used * 4)?,
             wts: hip.alloc(s.used * 4)?,
             scalar: f(1)?,
-            q8d: hip.alloc(s.q8_n.div_ceil(32) * 2)?,
-            q8s: hip.alloc(s.q8_n.div_ceil(32) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
         })
     }
 }
@@ -1359,7 +1360,7 @@ struct Lane35 {
 impl Lane35 {
     fn new(hip: &Hip, s: &Shape35, h: &Hp35, rows: usize) -> Result<Self, HipError> {
         // up to a whole prompt chunk of rows (Q8_1 for windows, one scale per 128 values for chunks: the same bytes per value)
-        let q = |width: usize| hip.alloc(Hip::q8_1_rows_bytes(width, rows));
+        let q = |width: usize| hip.alloc(shapes::q8_1_scratch(width, rows));
         Ok(Self {
             qe: q(s.e)?,
             qatt: q(h.head_dim * h.n_head)?,
@@ -1848,6 +1849,8 @@ impl Chunk35 {
         let f = |n: usize| f32_buffer(hip, n * cap);
         let ff = hp.n_ff_exp.max(hp.n_ff_shexp);
         let wide = s.q8_n.max(s.qdim * 2);
+        let q8a = shapes::q8_0_scratch(s.e).rows(cap);
+        let q8b = shapes::q8_0_scratch(wide).rows(cap.max(s.used));
         Ok(Self {
             cap,
             tokens: hip.alloc(4 * cap)?,
@@ -1886,21 +1889,18 @@ impl Chunk35 {
             pgate: f32_buffer(hip, ff * s.used * cap)?,
             pup: f32_buffer(hip, ff * s.used * cap)?,
             pout: f32_buffer(hip, s.e * s.used * cap)?,
-            q8a_d: hip.alloc(s.e.div_ceil(32) * 2 * cap)?,
-            q8a_s: hip.alloc(s.e.div_ceil(32) * 32 * cap)?,
-            q8b_d: hip.alloc(wide.div_ceil(32) * 2 * cap.max(s.used))?,
-            q8b_s: hip.alloc(wide.div_ceil(32) * 32 * cap.max(s.used))?,
+            q8a_d: hip.alloc(q8a.scales)?,
+            q8a_s: hip.alloc(q8a.data)?,
+            q8b_d: hip.alloc(q8b.scales)?,
+            q8b_s: hip.alloc(q8b.data)?,
             perm: hip.alloc((s.used * cap).max(1) * 4)?,
             gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(
                 (s.used * cap).max(1),
                 s.experts.max(1),
             )))?,
             n_gtiles: hip.alloc(4)?,
-            q81x: hip.alloc(Hip::q8_1_rows_bytes(s.e.next_multiple_of(32), cap))?,
-            q81a: hip.alloc(Hip::q8_1_rows_bytes(
-                hp.n_ff_exp.next_multiple_of(32),
-                (s.used * cap).max(1),
-            ))?,
+            q81x: hip.alloc(shapes::q8_1_scratch(s.e, cap))?,
+            q81a: hip.alloc(shapes::q8_1_scratch(hp.n_ff_exp, (s.used * cap).max(1)))?,
         })
     }
 }

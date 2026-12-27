@@ -161,15 +161,19 @@ fn triple_flags(
     let flags = i32::from(q80.is_some())
         | (i32::from(q81.is_some()) << 1)
         | (i32::from(q8k.is_some()) << 2);
-    if flags == 0 || n == 0 || !n.is_multiple_of(256) || n > 1 << 24 {
+    let Some(q8k_need) = shapes::q8_k_aligned(n).filter(|_| flags != 0 && n != 0 && n <= 1 << 24)
+    else {
         return Err(HipError::Invalid(format!(
             "triple quantisation of {n} values (formats {flags}): bad width"
         )));
-    }
+    };
+    // A whole Q8_K block also contains a whole number of 32-value blocks.
+    let q80_need = shapes::q8_0_scratch(n);
+    let q81_need = shapes::q8_1_scratch(n, 1);
     let small = |b: &Buffer, need: usize| b.bytes < need;
-    if q80.is_some_and(|(d, q)| small(d, n / 32 * 2) || small(q, n))
-        || q81.is_some_and(|b| small(b, n / 32 * 36))
-        || q8k.is_some_and(|(d, q)| small(d, n / 256 * 4) || small(q, n))
+    if q80.is_some_and(|(d, q)| small(d, q80_need.scales) || small(q, q80_need.data))
+        || q81.is_some_and(|b| small(b, q81_need))
+        || q8k.is_some_and(|(d, q)| small(d, q8k_need.scales) || small(q, q8k_need.data))
     {
         return Err(HipError::Invalid(format!(
             "triple quantisation of {n} values: a destination is too small"
@@ -1185,16 +1189,10 @@ impl Hip {
         int_args(&[n_rot, rows])?;
         // one row has one position whatever the step: one table serves both
         let step = if rows <= 1 { 1 } else { step };
-        if rows > 0 {
-            let last = rows
-                .checked_sub(1)
-                .and_then(|r| r.checked_mul(step))
-                .and_then(|d| pos0.checked_add(d));
-            if last.is_none_or(|p| p > i32::MAX as usize) {
-                return Err(HipError::Invalid(format!(
-                    "rope position of the last of {rows} rows from {pos0} with step {step} is past i32::MAX"
-                )));
-            }
+        if rows > 0 && shapes::last_position(pos0, rows, step).is_none() {
+            return Err(HipError::Invalid(format!(
+                "rope position of the last of {rows} rows from {pos0} with step {step} is past i32::MAX"
+            )));
         }
         let scaling = *self
             .rope
@@ -2613,18 +2611,9 @@ impl Hip {
         kernel: usize,
     ) -> Result<(), HipError> {
         // `kernel == 1` means a zero-column state, which the kernel writes *before* the allocation (`state[ch - channels]`)
-        let window = kernel
-            .checked_sub(1)
-            .and_then(|k| k.checked_mul(channels))
-            .and_then(|v| v.checked_mul(4));
-        let weights = channels.checked_mul(kernel).and_then(|v| v.checked_mul(4));
-        if kernel < 2
-            || channels == 0
-            || window.is_none_or(|need| need > state.bytes)
-            || weights.is_none_or(|need| need > w.bytes)
-            || !f32_fits(0, channels, qkv.bytes)
-            || !f32_fits(0, channels, out.bytes)
-        {
+        let fits = shapes::conv_need(channels, kernel, 1)
+            .is_some_and(|need| need.fits(state.bytes, w.bytes, qkv.bytes, out.bytes));
+        if !fits {
             return Err(HipError::Invalid("gdn conv scratch too small".into()));
         }
         // SAFETY: the sizes are checked above.
@@ -3222,10 +3211,9 @@ impl Hip {
         let rows = e.saturating_mul(h);
         if h != 4
             || rank == 0
-            || !rank.is_multiple_of(32)
+            || shapes::q8_1_aligned(rank, 1).is_none_or(|need| q81.bytes < need)
             || !rows.is_multiple_of(8)
-            || w.bytes < rows.saturating_mul(rank / 32).saturating_mul(34)
-            || q81.bytes < product(&[rank / 32, 36])
+            || w.bytes < shapes::q8_0_packed_bytes(rank, rows)
             || !f32_fits(0, rows, xn.bytes)
             || !f32_fits(0, e, out.bytes)
             || inj_w.bytes < inj_rows.saturating_mul(rows).saturating_mul(2)
@@ -3267,9 +3255,8 @@ impl Hip {
         q81: &Buffer,
     ) -> Result<(), HipError> {
         if n == 0
-            || !n.is_multiple_of(32)
+            || shapes::q8_1_aligned(n, 1).is_none_or(|need| q81.bytes < need)
             || !f32_fits(0, n, x.bytes)
-            || q81.bytes < product(&[n / 32, 36])
         {
             return Err(HipError::Invalid(format!(
                 "silu_scale_q81({n}): not whole 32-blocks or a buffer is too small"
@@ -3302,7 +3289,7 @@ impl Hip {
             || n_out == 0
             || n_out > i32::MAX as usize
             || x.bytes < rank * 4
-            || w.bytes < n_out.saturating_mul(rank / 32 * 34)
+            || w.bytes < shapes::q8_0_packed_bytes(rank, n_out)
             || y.bytes < n_out.saturating_mul(4)
         {
             return Err(HipError::Invalid(format!(
@@ -3774,15 +3761,15 @@ impl Hip {
         d: &Buffer,
         qs: &Buffer,
     ) -> Result<(), HipError> {
-        if n == 0 || !n.is_multiple_of(32) {
+        let Some(need) = shapes::q8_0_aligned(n).filter(|_| n > 0) else {
             return Err(HipError::Invalid(format!(
                 "{what}: Q8_0 needs whole 32-blocks, not {n}"
             )));
-        }
+        };
         let blocks = n / 32;
         if floats.iter().any(|b| b.bytes() < n.saturating_mul(4))
-            || d.bytes() < blocks * 2
-            || qs.bytes() < blocks * 32
+            || d.bytes() < need.scales
+            || qs.bytes() < need.data
         {
             return Err(HipError::Invalid(format!(
                 "{what}({n}): a buffer is smaller than its {n} values or {blocks} quantised blocks"
@@ -3851,15 +3838,10 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         let total = nv.saturating_mul(rows);
-        let conv_rows = channels.saturating_mul(rows);
-        if kernel < 2
-            || channels == 0
-            || nv == 0
-            || rows == 0
-            || state.bytes < (kernel - 1).saturating_mul(channels).saturating_mul(4)
-            || cw.bytes < channels.saturating_mul(kernel).saturating_mul(4)
-            || qkv.bytes < conv_rows.saturating_mul(4)
-            || conv_out.bytes < conv_rows.saturating_mul(4)
+        let fits = shapes::conv_need(channels, kernel, rows)
+            .is_some_and(|need| need.fits(state.bytes, cw.bytes, qkv.bytes, conv_out.bytes));
+        if nv == 0
+            || !fits
             || [braw, araw, beta, g]
                 .iter()
                 .any(|b| b.bytes < total.saturating_mul(4))
@@ -3907,17 +3889,14 @@ impl Hip {
         nv: usize,
         (l2_heads, l2_eps, l2_nscale, l2_scale): (usize, f32, usize, f32),
     ) -> Result<(), HipError> {
-        if kernel < 2
-            || channels == 0
-            || nv == 0
+        let fits = shapes::conv_need(channels, kernel, 1)
+            .is_some_and(|need| need.fits(state.bytes, cw.bytes, qkv.bytes, conv_out.bytes));
+        if nv == 0
             || l2_heads == 0
             || !l2_heads.is_multiple_of(2)
             || l2_nscale > l2_heads
             || product(&[l2_heads, 128]) > channels
-            || state.bytes < (kernel - 1).saturating_mul(channels).saturating_mul(4)
-            || cw.bytes < channels.saturating_mul(kernel).saturating_mul(4)
-            || qkv.bytes < channels.saturating_mul(4)
-            || conv_out.bytes < channels.saturating_mul(4)
+            || !fits
             || [braw, araw, beta, g, dt, a]
                 .iter()
                 .any(|b| b.bytes < nv.saturating_mul(4))
@@ -3992,7 +3971,7 @@ impl Hip {
         (n_v, n_k): (usize, usize),
     ) -> Result<(), HipError> {
         let head = 128usize;
-        if q81.is_some_and(|q| q.bytes < product(&[n_v, head / 32, 36])) {
+        if q81.is_some_and(|q| shapes::q8_1_aligned(head, n_v).is_none_or(|need| q.bytes < need)) {
             return Err(HipError::Invalid(
                 "gdn delta+norm-gate: the Q8_1 row is smaller than its shape".into(),
             ));
@@ -5833,23 +5812,22 @@ impl Hip {
         qs: &Buffer,
         n: usize,
     ) -> Result<(), HipError> {
-        if !n.is_multiple_of(32) {
+        let Some(need) = shapes::q8_0_aligned(n) else {
             return Err(HipError::Invalid(format!(
                 "Q8_0 needs whole 32-blocks, not {n}"
             )));
-        }
+        };
         // A destination smaller than the quantised output would make the kernel write past the allocation. Checking
         // here turns a scratch-sizing bug into an error instead of device corruption.
-        let blocks = n / 32;
-        if x.bytes() < n.saturating_mul(4) || d.bytes() < blocks * 2 || qs.bytes() < blocks * 32 {
+        if x.bytes() < n.saturating_mul(4) || d.bytes() < need.scales || qs.bytes() < need.data {
             return Err(HipError::Invalid(format!(
                 "quantize_q8_0({n}): the source holds {} bytes (needs {}), destinations {} + {} (need {} + {})",
                 x.bytes(),
                 n.saturating_mul(4),
                 d.bytes(),
                 qs.bytes(),
-                blocks * 2,
-                blocks * 32
+                need.scales,
+                need.data
             )));
         }
         // SAFETY: the check above proves `d` and `qs` fit `n / 32` blocks.
@@ -5875,21 +5853,20 @@ impl Hip {
         qs: &Buffer,
         n: usize,
     ) -> Result<(), HipError> {
-        if !n.is_multiple_of(256) {
+        let Some(need) = shapes::q8_k_aligned(n) else {
             return Err(HipError::Invalid(format!(
                 "Q8_K needs whole 256-blocks, not {n}"
             )));
-        }
-        let blocks = n / 256;
-        if x.bytes() < n.saturating_mul(4) || d.bytes() < blocks * 4 || qs.bytes() < blocks * 256 {
+        };
+        if x.bytes() < n.saturating_mul(4) || d.bytes() < need.scales || qs.bytes() < need.data {
             return Err(HipError::Invalid(format!(
                 "quantize_q8_k({n}): the source holds {} bytes (needs {}), destinations {} + {} (need {} + {})",
                 x.bytes(),
                 n.saturating_mul(4),
                 d.bytes(),
                 qs.bytes(),
-                blocks * 4,
-                blocks * 256
+                need.scales,
+                need.data
             )));
         }
         // SAFETY: the check above proves `d` and `qs` fit `n / 256` blocks.
@@ -5951,13 +5928,15 @@ impl Hip {
         d: &Buffer,
         qs: &Buffer,
     ) -> Result<(), HipError> {
-        let blocks = n / 256;
-        if n == 0
-            || !n.is_multiple_of(256)
-            || gate.bytes() < n.saturating_mul(4)
+        let Some(need) = shapes::q8_k_aligned(n).filter(|_| n > 0) else {
+            return Err(HipError::Invalid(format!(
+                "silu_mul_quant_q8_k({n}): needs whole 256-blocks and buffers that hold them"
+            )));
+        };
+        if gate.bytes() < n.saturating_mul(4)
             || up.bytes() < n.saturating_mul(4)
-            || d.bytes() < blocks * 4
-            || qs.bytes() < n
+            || d.bytes() < need.scales
+            || qs.bytes() < need.data
         {
             return Err(HipError::Invalid(format!(
                 "silu_mul_quant_q8_k({n}): needs whole 256-blocks and buffers that hold them"
@@ -6118,7 +6097,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = product(&[n_out, n_in / 32, 34]);
+        let need = shapes::q8_0_packed_bytes(n_in, n_out);
         if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "q8_0 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",

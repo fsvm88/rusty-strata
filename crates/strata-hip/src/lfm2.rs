@@ -21,6 +21,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
+use crate::shapes;
 use crate::shared_impl::{
     attn_layers_kv_usage_fn, chunked_prefill_fn, hybrid_slot_fns, mv_fn, plain_forward_fn,
     routed_token_fn, whole_model_accessors, whole_model_plan_fit, whole_step_fn,
@@ -243,6 +244,8 @@ impl<'a> HipLfm2<'a> {
         let used = hp.n_expert_used;
         let wide = e.max(nh * hd).max(hp.n_ff).max(hp.n_ff_exp);
         let f = |n: usize| f32_buffer(&hip, n.max(1));
+        let q8 = shapes::q8_0_scratch(wide);
+        let q8a = shapes::q8_0_scratch(crate::product(&[used, hp.n_ff_exp]).max(1));
         let work = Work {
             x: f(e)?,
             cur: f(e)?,
@@ -266,10 +269,10 @@ impl<'a> HipLfm2<'a> {
             pu: f(used * hp.n_ff_exp)?,
             pd: f(used * e)?,
             out: f(hp.n_vocab)?,
-            q8d: hip.alloc(wide.div_ceil(32) * 2)?,
-            q8s: hip.alloc(wide.div_ceil(32) * 32)?,
-            q8ad: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 2)?,
-            q8as: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
+            q8ad: hip.alloc(q8a.scales)?,
+            q8as: hip.alloc(q8a.data)?,
         };
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
         let theta_scale = cpu.rope_scaling().theta_scale(hd);
@@ -300,6 +303,7 @@ impl<'a> HipLfm2<'a> {
             && output.fast_rows_ok();
         let chunk = if chunk_ok {
             let g = |n: usize| f32_buffer(&hip, (n * rows).max(1));
+            let q8 = shapes::q8_0_scratch(crate::product(&[rows, wide]));
             Some(Chunk {
                 rows,
                 x: g(e)?,
@@ -319,8 +323,8 @@ impl<'a> HipLfm2<'a> {
                 gate: g(hp.n_ff)?,
                 up: g(hp.n_ff)?,
                 group: GroupBufs::new(&hip, rows, (e, used, hp.n_ff_exp, hp.n_expert))?,
-                q8d: hip.alloc((rows * wide).div_ceil(32) * 2)?,
-                q8s: hip.alloc((rows * wide).div_ceil(32) * 32)?,
+                q8d: hip.alloc(q8.scales)?,
+                q8s: hip.alloc(q8.data)?,
             })
         } else {
             None

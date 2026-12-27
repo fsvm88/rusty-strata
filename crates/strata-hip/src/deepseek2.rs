@@ -19,6 +19,7 @@ use crate::chunk::view;
 use crate::kvfmt::{cell_side_bytes, format_codes};
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::per_head;
+use crate::shapes;
 use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
 use crate::whole_model;
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
@@ -549,6 +550,8 @@ impl<'a> HipDeepseek2<'a> {
             .max(hp.n_ff_exp)
             .max(shared);
         let f = |n: usize| f32_buffer(&hip, n.max(1));
+        let q8 = shapes::q8_0_scratch(wide);
+        let q8a = shapes::q8_0_scratch(crate::product(&[hp.n_expert_used, hp.n_ff_exp]).max(1));
         let work = Work {
             x: f(e)?,
             cur: f(e)?,
@@ -569,15 +572,15 @@ impl<'a> HipDeepseek2<'a> {
             sup: f(shared)?,
             logits: f(hp.n_expert)?,
             out: f(hp.n_vocab)?,
-            q8d: hip.alloc(wide.div_ceil(32) * 2)?,
-            q8s: hip.alloc(wide.div_ceil(32) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
             ids: hip.alloc(hp.n_expert_used.max(1) * 4)?,
             wts: hip.alloc(hp.n_expert_used.max(1) * 4)?,
             pg: f(hp.n_expert_used * hp.n_ff_exp)?,
             pu: f(hp.n_expert_used * hp.n_ff_exp)?,
             pd: f(hp.n_expert_used * e)?,
-            q8ad: hip.alloc((hp.n_expert_used * hp.n_ff_exp).div_ceil(32).max(1) * 2)?,
-            q8as: hip.alloc((hp.n_expert_used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
+            q8ad: hip.alloc(q8a.scales)?,
+            q8as: hip.alloc(q8a.data)?,
             qn: f(if device_attn { nh * nope } else { 1 })?,
             qpe: f(if device_attn { nh * rp } else { 1 })?,
             qa: f(if device_attn { nh * kl } else { 1 })?,
@@ -649,6 +652,7 @@ impl<'a> HipDeepseek2<'a> {
         };
         let cf = |n: usize| f32_buffer(&hip, (n * crows).max(1));
         let wide_rows = wide * crows;
+        let q8 = shapes::q8_0_scratch(wide_rows);
         let pairs = crows * used.max(nh).max(1);
         let ne_all = hp.n_expert.max(nh).max(1);
         let chunk = ChunkWork {
@@ -673,27 +677,24 @@ impl<'a> HipDeepseek2<'a> {
             ids: hip.alloc((crows * used).max(1) * 4)?,
             wts: hip.alloc((crows * used).max(1) * 4)?,
             dn: cf(e * used.max(1))?,
-            q8d: hip.alloc(wide_rows.div_ceil(32) * 2)?,
-            q8s: hip.alloc(wide_rows.div_ceil(32) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
             perm: hip.alloc(pairs * 4)?,
             gtiles: hip.alloc(Hip::group_tile_bytes(Hip::group_max_tiles(pairs, ne_all)))?,
             n_gtiles: hip.alloc(4)?,
-            q81x: hip.alloc(Hip::q8_1_rows_bytes(e.next_multiple_of(32), crows))?,
-            q81a: hip.alloc(Hip::q8_1_rows_bytes(
-                hp.n_ff_exp.next_multiple_of(32),
-                (crows * used).max(1),
-            ))?,
+            q81x: hip.alloc(shapes::q8_1_scratch(e, crows))?,
+            q81a: hip.alloc(shapes::q8_1_scratch(hp.n_ff_exp, (crows * used).max(1)))?,
             qn: f32_buffer(&hip, if device_attn { crows * nh * nope } else { 1 })?,
             qpe: f32_buffer(&hip, if device_attn { crows * nh * rp } else { 1 })?,
             qa: f32_buffer(&hip, if device_attn { crows * nh * kl } else { 1 })?,
             lat: f32_buffer(&hip, if device_attn { crows * nh * kl } else { 1 })?,
             q81n: hip.alloc(if device_attn {
-                Hip::q8_1_rows_bytes(nope.next_multiple_of(32), crows * nh)
+                shapes::q8_1_scratch(nope, crows * nh)
             } else {
                 4
             })?,
             q81l: hip.alloc(if device_attn {
-                Hip::q8_1_rows_bytes(kl.next_multiple_of(32), crows * nh)
+                shapes::q8_1_scratch(kl, crows * nh)
             } else {
                 4
             })?,

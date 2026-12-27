@@ -190,10 +190,8 @@ fn q8k_scratch(
             | GgmlType::Iq1M
             | GgmlType::Iq4Xs
     ) {
-        Ok(Some((
-            hip.alloc(cols.div_ceil(256) * 4 * CHUNK_ROWS)?,
-            hip.alloc(cols.div_ceil(256) * 256 * CHUNK_ROWS)?,
-        )))
+        let need = crate::shapes::q8_k_scratch(cols).rows(CHUNK_ROWS);
+        Ok(Some((hip.alloc(need.scales)?, hip.alloc(need.data)?)))
     } else {
         Ok(None)
     }
@@ -709,7 +707,7 @@ impl Mat {
         let block_ok = cols.is_multiple_of(kind.block_elems().max(32));
         let plain_ok = hip.fast_matvec() && !host && table.is_none() && block_ok;
         let plain = if plain_ok && Hip::mmvq_supported(kind) {
-            Some(hip.alloc(Hip::q8_1_bytes(cols, 8))?)
+            Some(hip.alloc(crate::shapes::q8_1_scratch(cols, 8))?)
         } else {
             None
         };
@@ -724,7 +722,7 @@ impl Mat {
             && experts > 1
             && Hip::mmvq_ids_supported(kind)
         {
-            Some(hip.alloc(2 * Hip::q8_1_bytes(cols, 8))?)
+            Some(hip.alloc(2 * crate::shapes::q8_1_scratch(cols, 8))?)
         } else {
             None
         };
@@ -2463,6 +2461,10 @@ impl ChunkWork {
         let cap = crate::shapes::rows_in(128, per_row, w.rows);
         let f = |n: usize| f32_buffer(hip, n * cap);
         let pairs = w.used * cap;
+        let q8a = crate::shapes::q8_0_scratch(w.e).rows(cap);
+        let q8b = crate::shapes::q8_0_scratch(w.q8_n).rows(cap.max(w.used));
+        let tq = crate::shapes::q8_k_scratch(w.e).rows(cap);
+        let pq = crate::shapes::q8_k_scratch(w.ff).rows(pairs);
         Ok(Self {
             cap,
             tokens: hip.alloc(4 * cap)?,
@@ -2484,17 +2486,17 @@ impl ChunkWork {
             ids: hip.alloc(w.used * 4 * cap)?,
             wts: hip.alloc(w.used * 4 * cap)?,
             scores: f32_buffer(hip, cap * w.n_head * (w.context + cap))?,
-            q8a_d: hip.alloc(w.e.div_ceil(32) * 2 * cap)?,
-            q8a_s: hip.alloc(w.e.div_ceil(32) * 32 * cap)?,
+            q8a_d: hip.alloc(q8a.scales)?,
+            q8a_s: hip.alloc(q8a.data)?,
             // the single-token path quantises `used` rows, the chunk path `cap`: size for the larger
-            q8b_d: hip.alloc(w.q8_n.div_ceil(32) * 2 * cap.max(w.used))?,
-            q8b_s: hip.alloc(w.q8_n.div_ceil(32) * 32 * cap.max(w.used))?,
+            q8b_d: hip.alloc(q8b.scales)?,
+            q8b_s: hip.alloc(q8b.data)?,
             scalar: f32_buffer(hip, cap)?,
             tiles: hip.expert_tiles()?,
-            tq_d: hip.alloc(w.e.div_ceil(256) * 4 * cap)?,
-            tq_qs: hip.alloc(w.e.div_ceil(256) * 256 * cap)?,
-            pq_d: hip.alloc(w.ff.div_ceil(256) * 4 * pairs)?,
-            pq_qs: hip.alloc(w.ff.div_ceil(256) * 256 * pairs)?,
+            tq_d: hip.alloc(tq.scales)?,
+            tq_qs: hip.alloc(tq.data)?,
+            pq_d: hip.alloc(pq.scales)?,
+            pq_qs: hip.alloc(pq.data)?,
             pgate: f32_buffer(hip, w.ff * pairs)?,
             pup: f32_buffer(hip, w.ff * pairs)?,
             pout: f32_buffer(hip, w.e * pairs)?,
@@ -2504,11 +2506,8 @@ impl ChunkWork {
                 w.experts.max(1),
             )))?,
             n_gtiles: hip.alloc(4)?,
-            q81x: hip.alloc(Hip::q8_1_rows_bytes(w.e.next_multiple_of(32), cap))?,
-            q81a: hip.alloc(Hip::q8_1_rows_bytes(
-                w.ff.next_multiple_of(32),
-                pairs.max(1),
-            ))?,
+            q81x: hip.alloc(crate::shapes::q8_1_scratch(w.e, cap))?,
+            q81a: hip.alloc(crate::shapes::q8_1_scratch(w.ff, pairs.max(1)))?,
         })
     }
 }

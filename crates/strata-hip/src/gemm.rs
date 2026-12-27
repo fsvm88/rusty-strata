@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use strata_gguf::GgmlType;
 
-use crate::shapes::{check_activation, matvec_need};
+use crate::shapes::{check_activation, matvec_need, mmq128_bytes};
 use crate::{Buffer, Hip, HipError, check, ffi};
 
 /// The largest matrix (in values) the GEMM path dequantises into its scratch: 96 Mi values, 192 MiB of fp16 (a 27B dense
@@ -515,11 +515,6 @@ impl Hip {
             Ok(())
         }
     }
-}
-
-/// Bytes of `rows` activation rows with one scale per 128 values: 128 codes, a scale and their sums.
-fn mmq128_bytes(n_in: usize, rows: usize) -> usize {
-    crate::product(&[rows, n_in / 128, 144])
 }
 
 /// The result of the GEMM call: our own argument checks and a missing backend as every wrapper reports them, another code is a

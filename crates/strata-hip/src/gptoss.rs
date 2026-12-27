@@ -15,6 +15,7 @@ use crate::chunk::{view, view_bytes};
 use crate::dense_seq::{Kv, KvRef};
 use crate::kvfmt::KvPlan;
 use crate::mat::{Mat, f32_vec, model_error};
+use crate::shapes;
 use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
 use crate::whole_model;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
@@ -297,6 +298,8 @@ impl<'a> HipGptOss<'a> {
         let used = hp.n_expert_used;
         let f = |n: usize| f32_buffer(&hip, n);
         let wide = e.max(nh * hd).max(nff);
+        let q8 = shapes::q8_0_scratch(wide);
+        let q8a = shapes::q8_0_scratch(crate::product(&[used, nff])).scales;
         let work = Work {
             x: f(e)?,
             cur: f(e)?,
@@ -312,12 +315,12 @@ impl<'a> HipGptOss<'a> {
             gu: f(used * 2 * nff)?,
             ids: hip.alloc(used * 8)?,
             act: f(used * nff)?,
-            q8ad: hip.alloc((used * nff).div_ceil(32) * 2)?,
+            q8ad: hip.alloc(q8a)?,
             q8as: hip.alloc(used * nff)?,
             dn: f(used * e)?,
             out: f(hp.n_vocab)?,
-            q8d: hip.alloc(wide.div_ceil(32) * 2)?,
-            q8s: hip.alloc(wide.div_ceil(32) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
         };
         let (qd, kd) = (nh * hd, nkv * hd);
         let g = |n: usize| f32_buffer(&hip, n);
@@ -334,6 +337,8 @@ impl<'a> HipGptOss<'a> {
                         .all(|m| m.fast_rows_ok())
             });
         let crows = if grouped { hip.chunk_rows() } else { CHUNK };
+        let q8d = shapes::q8_0_scratch(crate::product(&[crows, rows_wide])).scales;
+        let q8ad = shapes::q8_0_scratch(crate::product(&[used, crows, nff])).scales;
         let chunk = ChunkWork {
             x: g(crows * e)?,
             cur: g(crows * e)?,
@@ -353,9 +358,9 @@ impl<'a> HipGptOss<'a> {
             act: g(used * crows * nff)?,
             dn: g(used * crows * e)?,
             ffn: g(crows * e)?,
-            q8d: hip.alloc((crows * rows_wide).div_ceil(32) * 2)?,
+            q8d: hip.alloc(q8d)?,
             q8s: hip.alloc(crows * rows_wide)?,
-            q8ad: hip.alloc((used * crows * nff).div_ceil(32) * 2)?,
+            q8ad: hip.alloc(q8ad)?,
             q8as: hip.alloc(used * crows * nff)?,
             wts: hip.alloc(crows * used * 4)?,
             probs: g(crows * ne)?,
@@ -365,8 +370,8 @@ impl<'a> HipGptOss<'a> {
                 ne,
             )))?,
             n_gtiles: hip.alloc(4)?,
-            q81x: hip.alloc(Hip::q8_1_rows_bytes(e, crows))?,
-            q81a: hip.alloc(Hip::q8_1_rows_bytes(nff, crows * used))?,
+            q81x: hip.alloc(shapes::q8_1_scratch(e, crows))?,
+            q81a: hip.alloc(shapes::q8_1_scratch(nff, crows * used))?,
         };
         let state = cpu.new_state_with(hip.kv_format());
         let dkv = if device_attn {

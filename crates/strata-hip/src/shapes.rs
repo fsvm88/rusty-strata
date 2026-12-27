@@ -130,6 +130,112 @@ impl DeltaNeed {
     }
 }
 
+/// The bytes of the GDN causal convolution over `rows` token rows of `channels` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConvNeed {
+    /// The carried state: `kernel - 1` rows of `channels` f32 values.
+    pub(crate) state: usize,
+    /// The kernel weights: `channels * kernel` f32 values.
+    pub(crate) weight: usize,
+    /// The `rows` token rows of `channels` f32 values (the input and output).
+    pub(crate) rows: usize,
+}
+
+impl ConvNeed {
+    /// Whether a state, weights and two row buffers of these byte sizes hold the convolution.
+    pub(crate) fn fits(&self, state: usize, weight: usize, first: usize, second: usize) -> bool {
+        self.state <= state && self.weight <= weight && self.rows <= first && self.rows <= second
+    }
+}
+
+/// `None` for no channels or rows, or a kernel under 2 (a zero-column state reads before its window).
+pub(crate) fn conv_need(channels: usize, kernel: usize, rows: usize) -> Option<ConvNeed> {
+    if channels == 0 || kernel < 2 || rows == 0 {
+        return None;
+    }
+    Some(ConvNeed {
+        state: product(&[kernel - 1, channels, 4]),
+        weight: product(&[channels, kernel, 4]),
+        rows: product(&[rows, channels, 4]),
+    })
+}
+
+/// The bytes of a quantised activation's separate buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Q8Need {
+    /// The scales: f16 a 32-block for Q8_0, f32 a 256-block for Q8_K.
+    pub(crate) scales: usize,
+    /// The quants, one i8 a value.
+    pub(crate) data: usize,
+}
+
+impl Q8Need {
+    /// The same layout over `rows` rows, saturating on overflow.
+    pub(crate) fn rows(self, rows: usize) -> Self {
+        Self {
+            scales: product(&[self.scales, rows]),
+            data: product(&[self.data, rows]),
+        }
+    }
+}
+
+/// A Q8_0 scratch for `values` values, rounded up to whole 32-blocks: f16 scales and i8 data.
+pub(crate) fn q8_0_scratch(values: usize) -> Q8Need {
+    let blocks = values.div_ceil(32);
+    Q8Need {
+        scales: product(&[blocks, 2]),
+        data: product(&[blocks, 32]),
+    }
+}
+
+/// A Q8_0 activation of `values` values, `None` unless whole 32-blocks.
+pub(crate) fn q8_0_aligned(values: usize) -> Option<Q8Need> {
+    values.is_multiple_of(32).then(|| q8_0_scratch(values))
+}
+
+/// Bytes of `rows` packed Q8_0 weight rows of `values` values (34 bytes a 32-block).
+pub(crate) fn q8_0_packed_bytes(values: usize, rows: usize) -> usize {
+    product(&[rows, values / 32, 34])
+}
+
+/// A Q8_K scratch for `values` values, rounded up to whole 256-blocks: f32 scales and i8 data.
+pub(crate) fn q8_k_scratch(values: usize) -> Q8Need {
+    let blocks = values.div_ceil(256);
+    Q8Need {
+        scales: product(&[blocks, 4]),
+        data: product(&[blocks, 256]),
+    }
+}
+
+/// A Q8_K activation of `values` values, `None` unless whole 256-blocks.
+pub(crate) fn q8_k_aligned(values: usize) -> Option<Q8Need> {
+    values.is_multiple_of(256).then(|| q8_k_scratch(values))
+}
+
+/// A Q8_1 scratch for `rows` rows of `values` values, rounded up to whole 32-blocks (36 bytes a block).
+pub(crate) fn q8_1_scratch(values: usize, rows: usize) -> usize {
+    product(&[rows, values.div_ceil(32), 36])
+}
+
+/// Q8_1 bytes of `rows` rows of `values` values, `None` unless whole 32-blocks.
+pub(crate) fn q8_1_aligned(values: usize, rows: usize) -> Option<usize> {
+    values
+        .is_multiple_of(32)
+        .then(|| q8_1_scratch(values, rows))
+}
+
+/// MMQ128 bytes of `rows` rows of `values` values (144 bytes a 128-block).
+pub(crate) fn mmq128_bytes(values: usize, rows: usize) -> usize {
+    product(&[rows, values / 128, 144])
+}
+
+/// The last of `rows` positions `start + r * step`: `None` when there are no rows, the product or the addition
+/// overflows, or the position is past `i32::MAX`. A caller that checks an exclusive end adds one explicitly.
+pub(crate) fn last_position(start: usize, rows: usize, step: usize) -> Option<usize> {
+    let last = rows.checked_sub(1)?.checked_mul(step)?.checked_add(start)?;
+    (last <= i32::MAX as usize).then_some(last)
+}
+
 /// From how many cells on an attention of `rows` rows takes the split kernel; `None` when it cannot. The generic kernel is faster below
 /// (the split form costs about 60 us a layer). `bonsai`: every attention may take the matrix-core kernel, which reads any cache format;
 /// else a packed cache is read by the split kernel in the one-row form only. Measured on Bonsai 2.5 decode (24 heads over 4 KV heads of
@@ -306,6 +412,97 @@ mod tests {
         assert_eq!((rows_in(1, 1 << 30, 256), rows_in(1, 0, 256)), (1, 256));
         // an absurd STRATA_HIP_SCORES_MIB used to shift its bits away
         assert_eq!(rows_in(usize::MAX, 1 << 20, 256), 256);
+    }
+
+    // covers S11-R011
+    #[test]
+    fn the_conv_needs_its_window_weights_and_rows() {
+        let one = conv_need(8, 2, 1).unwrap();
+        assert_eq!((one.state, one.weight, one.rows), (32, 64, 32));
+        assert_eq!(conv_need(8, 2, 3).unwrap().rows, 3 * one.rows);
+        for problem in [(8, 1, 1), (8, 0, 1), (0, 2, 1), (8, 2, 0)] {
+            assert_eq!(conv_need(problem.0, problem.1, problem.2), None);
+        }
+        let all = usize::MAX;
+        assert_eq!(conv_need(all, 4, 1).unwrap().state, all);
+        assert_eq!(conv_need(1, all, 1).unwrap().weight, all);
+        assert_eq!(conv_need(1, 2, all).unwrap().rows, all);
+        let sizes = [one.state, one.weight, one.rows, one.rows];
+        for short in 0..=4 {
+            let [state, weight, input, output]: [_; 4] =
+                std::array::from_fn(|i| sizes[i] - usize::from(i == short));
+            assert_eq!(one.fits(state, weight, input, output), short == 4);
+        }
+    }
+
+    #[test]
+    fn q8_sizes_round_scratch_and_require_aligned_inputs() {
+        for width in [0usize, 31, 32, 33, 127, 128, 129] {
+            let (blocks, rows) = (width.div_ceil(32), 3);
+            assert_eq!(
+                q8_0_scratch(width),
+                Q8Need {
+                    scales: blocks * 2,
+                    data: blocks * 32
+                }
+            );
+            assert_eq!(q8_0_scratch(width).rows(rows).data, blocks * 32 * rows);
+            assert_eq!(q8_0_aligned(width).is_some(), width.is_multiple_of(32));
+            assert_eq!(q8_0_packed_bytes(width, rows), rows * (width / 32) * 34);
+            let k = width.div_ceil(256);
+            assert_eq!(
+                (q8_k_scratch(width).scales, q8_k_scratch(width).data),
+                (k * 4, k * 256)
+            );
+            assert_eq!(q8_k_aligned(width).is_some(), width.is_multiple_of(256));
+            assert_eq!(q8_1_scratch(width, rows), blocks * 36 * rows);
+            assert_eq!(
+                q8_1_aligned(width, rows).is_some(),
+                width.is_multiple_of(32)
+            );
+            if crate::Hip::is_built() && width.is_multiple_of(32) && width > 0 {
+                assert_eq!(
+                    q8_1_aligned(width, rows),
+                    Some(crate::Hip::q8_1_rows_bytes(width, rows))
+                );
+            }
+            assert_eq!(mmq128_bytes(width, rows), rows * (width / 128) * 144);
+        }
+        let all = usize::MAX;
+        assert_eq!(
+            q8_0_scratch(all).rows(all),
+            Q8Need {
+                scales: all,
+                data: all
+            }
+        );
+        assert_eq!(q8_k_scratch(all).data, all);
+        assert_eq!(q8_1_scratch(all, 1), all);
+        assert_eq!(q8_0_packed_bytes(all, all), all);
+        assert_eq!(mmq128_bytes(all, all), all);
+        assert_eq!(crate::Hip::q8_1_rows_bytes(all, 1), all);
+    }
+
+    #[test]
+    fn the_last_of_rows_positions_is_checked() {
+        assert_eq!(last_position(0, 0, 1), None);
+        assert_eq!(last_position(7, 1, usize::MAX), Some(7));
+        assert_eq!(last_position(10, 4, 3), Some(19));
+        let max = i32::MAX as usize;
+        assert_eq!(last_position(max, 1, 1), Some(max));
+        assert_eq!(last_position(max - 3, 2, 3), Some(max));
+        for (start, rows, step) in [
+            (max, 2, 1),
+            (max - 2, 2, 3),
+            (usize::MAX, 2, 1),
+            (0, 2, usize::MAX),
+        ] {
+            assert_eq!(
+                last_position(start, rows, step),
+                None,
+                "{start} {rows} {step}"
+            );
+        }
     }
 
     // covers S11-R011

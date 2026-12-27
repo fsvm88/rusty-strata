@@ -21,6 +21,7 @@ use strata_gguf::GgufSet;
 use crate::chunk::{GroupBufs, mm_rows, view, view as cview};
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::{DMlaW, MlaBufs, MlaChunk, mla_decode, mla_rows, per_head_grouped, per_head_ok};
+use crate::shapes;
 use crate::shared_impl::{
     chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn, routed_token_fn,
     whole_model_accessors, whole_model_plan_fit, whole_step_fn,
@@ -344,6 +345,8 @@ impl<'a> HipBailing<'a> {
             .max(ffw)
             .max(hp.n_ff_exp);
         let f = |n: usize| f32_buffer(&hip, n.max(1));
+        let q8 = shapes::q8_0_scratch(wide);
+        let q8a = shapes::q8_0_scratch(crate::product(&[used, hp.n_ff_exp]).max(1));
         let work = Work {
             x: f(e)?,
             cur: f(e)?,
@@ -374,10 +377,10 @@ impl<'a> HipBailing<'a> {
             pu: f(used * hp.n_ff_exp)?,
             pd: f(used * e)?,
             out: f(hp.n_vocab)?,
-            q8d: hip.alloc(wide.div_ceil(32) * 2)?,
-            q8s: hip.alloc(wide.div_ceil(32) * 32)?,
-            q8ad: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 2)?,
-            q8as: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
+            q8ad: hip.alloc(q8a.scales)?,
+            q8as: hip.alloc(q8a.data)?,
         };
         let theta_scale = cpu.rope_scaling().theta_scale(rp);
         // the batched prompt path: every matrix with a row-batched fast kernel, the per-head MLA matrices and the routed experts grouped
@@ -433,6 +436,7 @@ impl<'a> HipBailing<'a> {
             && rows_ok(&output);
         let chunk = if chunk_ok {
             let g = |n: usize| f32_buffer(&hip, (n * rows).max(1));
+            let q8 = shapes::q8_0_scratch(crate::product(&[rows, wide]));
             Some(Chunk {
                 rows,
                 x: g(e)?,
@@ -458,8 +462,8 @@ impl<'a> HipBailing<'a> {
                 gate: g(ffw)?,
                 up: g(ffw)?,
                 group: GroupBufs::new(&hip, rows, (e, used, hp.n_ff_exp, hp.n_expert))?,
-                q8d: hip.alloc((rows * wide).div_ceil(32) * 2)?,
-                q8s: hip.alloc((rows * wide).div_ceil(32) * 32)?,
+                q8d: hip.alloc(q8.scales)?,
+                q8s: hip.alloc(q8.data)?,
             })
         } else {
             None

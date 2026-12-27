@@ -20,6 +20,7 @@ use strata_gguf::GgufSet;
 
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error};
+use crate::shapes;
 use crate::shared_impl::{
     mv_fn, plain_forward_fn, split_prefill_fn, split_step_fns, whole_model_accessors,
 };
@@ -338,6 +339,8 @@ impl<'a> HipGemma4<'a> {
         let used = hp.n_expert_used.max(1);
         let wide = e.max(nh * hd_max).max(hp.n_ff).max(nff);
         let f = |n: usize| f32_buffer(&hip, n.max(1));
+        let q8 = shapes::q8_0_scratch(wide);
+        let q8a = shapes::q8_0_scratch(crate::product(&[used, nff]).max(1));
         let work = Work {
             x: f(e)?,
             cur: f(e)?,
@@ -367,10 +370,10 @@ impl<'a> HipGemma4<'a> {
             routed: f(e)?,
             moe2: f(e)?,
             head: f(if all { hp.n_vocab } else { 1 })?,
-            q8d: hip.alloc(wide.div_ceil(32) * 2)?,
-            q8s: hip.alloc(wide.div_ceil(32) * 32)?,
-            q8ad: hip.alloc((used * nff).div_ceil(32).max(1) * 2)?,
-            q8as: hip.alloc((used * nff).div_ceil(32).max(1) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
+            q8ad: hip.alloc(q8a.scales)?,
+            q8as: hip.alloc(q8a.data)?,
         };
         let ones = f32_buffer_of(&hip, &vec![1.0; hd_max])?;
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
