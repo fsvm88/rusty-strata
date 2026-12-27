@@ -272,6 +272,25 @@ fn probe(port: u16, key: Option<&str>) -> Option<Value> {
     Some(info)
 }
 
+/// What one poll of a start's child says (S22-R012).
+#[derive(Debug, PartialEq, Eq)]
+enum JobState {
+    /// Still running.
+    Live,
+    /// Ended with status 0.
+    Done,
+    /// Ended otherwise: its exit code, or `signal`.
+    Failed(String),
+}
+
+fn job_state(exited: Option<std::process::ExitStatus>) -> JobState {
+    match exited {
+        None => JobState::Live,
+        Some(st) if st.success() => JobState::Done,
+        Some(st) => JobState::Failed(st.code().map_or("signal".to_owned(), |c| c.to_string())),
+    }
+}
+
 /// Whether `strata_stop` may touch the server on `port`, from what [`probe`] said (S22-R013). A key mismatch hides whether a
 /// request runs, so it counts as one unless `force` is set.
 fn stop_allowed(port: u16, info: Option<&Value>, force: bool) -> Result<(), String> {
@@ -762,17 +781,16 @@ impl Mcp {
         let mut jobs = self.lock_starts();
         let mut live = Vec::new();
         let mut failed = Vec::new();
-        for j in jobs.iter_mut() {
-            match j.child.try_wait() {
-                Ok(Some(st)) => {
-                    if st.success() {
-                        continue;
-                    }
+        // one poll decides each job: a child that ends between two polls used to be listed as live and then dropped, its
+        // failure never recorded
+        for mut j in std::mem::take(&mut *jobs) {
+            match job_state(j.child.try_wait().ok().flatten()) {
+                JobState::Done => {}
+                JobState::Failed(code) => {
                     let last = read_tail(&j.log, 1, LOG_TAIL_BYTES)
                         .ok()
                         .and_then(|t| t.into_iter().rev().find(|l| !l.trim().is_empty()))
                         .unwrap_or_default();
-                    let code = st.code().map_or("signal".to_owned(), |c| c.to_string());
                     failed.push(json!({
                         "port": j.port, "model": j.model, "pid": j.pid, "log": j.log,
                         "started": j.started_at, "ended": now(), "exit": code,
@@ -783,14 +801,15 @@ impl Mcp {
                         "last": last,
                     }));
                 }
-                _ => live.push(
-                    json!({"port": j.port, "model": j.model, "pid": j.pid, "log": j.log,
+                JobState::Live => {
+                    live.push(
+                        json!({"port": j.port, "model": j.model, "pid": j.pid, "log": j.log,
                                       "started": j.started_at}),
-                ),
+                    );
+                    jobs.push(j);
+                }
             }
         }
-        // `try_wait` keeps returning the cached status, so this drops every child that has exited.
-        jobs.retain_mut(|j| !matches!(j.child.try_wait(), Ok(Some(_))));
         drop(jobs);
         if !failed.is_empty() {
             let mut kept = self.failed_starts.lock().unwrap_or_else(|e| e.into_inner());
@@ -2077,6 +2096,18 @@ mod port_tests {
         remaining_with_slack,
     };
     use serde_json::json;
+
+    // covers S22-R012
+    #[test]
+    fn a_start_is_live_done_or_failed() {
+        use super::{JobState, job_state};
+        use std::os::unix::process::ExitStatusExt;
+        let of = |raw| job_state(Some(std::process::ExitStatus::from_raw(raw)));
+        assert_eq!(job_state(None), JobState::Live);
+        assert_eq!(of(0), JobState::Done);
+        assert_eq!(of(3 << 8), JobState::Failed("3".into()));
+        assert_eq!(of(9), JobState::Failed("signal".into()));
+    }
 
     // covers S22-R013
     #[test]
