@@ -1439,15 +1439,6 @@ impl Hip {
             .stats()
     }
 
-    /// Whether the next layer's predicted experts are staged during the current layer's device work (Q5).
-    #[must_use]
-    pub fn host_expert_prefetch_enabled(&self) -> bool {
-        self.host_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prefetch()
-    }
-
     /// Bytes the host cache should free to keep its reserve free, 0 when memory is not tight (Q5).
     pub(crate) fn host_expert_cache_relief(&self) -> u64 {
         let Some(available) = self.host_mem_available_bytes() else {

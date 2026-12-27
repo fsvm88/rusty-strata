@@ -284,14 +284,6 @@ fn launches_of_several_rows_refuse_a_size_past_i32() {
     );
     let delta = [0, 256, 512, 1024, 2, 4];
     t.each(
-        "gdn_delta_rows_chunk",
-        delta,
-        |h, b, [q, k, v, stride, n_k, rows]| {
-            let (s, w) = ((&b[0], &b[1]), (&b[2], &b[3], &b[4]));
-            h.gdn_delta_rows_chunk(s, (q, k, v), stride, w, (2, n_k), rows)
-        },
-    );
-    t.each(
         "gdn_delta_rows_x4",
         delta,
         |h, b, [q, k, v, stride, n_k, rows]| {

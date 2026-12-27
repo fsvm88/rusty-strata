@@ -249,11 +249,6 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Hard ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100), used only after the soft ceiling is reached and the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`; always bounded by `MemAvailable` minus the reserve and by the cold expert set.",
     },
     EnvVar {
-        name: "STRATA_GDN_CHUNK",
-        default: "unset: the prompt path's delta rule runs token by token (the four-lane kernel)",
-        doc: "Set to 1 to run the HIP prompt path's delta rule of a dense Ternary Bonsai file (folded, 128-wide heads) in chunks of 16 tokens (`k_gdn_delta_chunk`, the chunked WY form: the same maths in another float order, about 1e-6 relative apart) instead of token by token. Measured 24% SLOWER prompt reading than the default at 2048 tokens (LDS-bandwidth-bound; ai-docs/research/bonsai-2-5-hip.md), kept as an experiment. Pieces of fewer than 16 rows and verify windows always take the sequential kernel. Read by `strata-hip` at the first launch; process-wide.",
-    },
-    EnvVar {
         name: "STRATA_GDN_ROW_SPLIT",
         default: "4",
         doc: "Blocks per value head of the HIP prompt-path delta rule (`k_gdn_delta_rows_x4`, dense Ternary Bonsai prefill): 1, 2 or 4, each block owning 128 / N of the head's state rows. Every row's arithmetic is its own, so the output is the same bits for any value; 4 measured +3.5% prompt tokens per second against 1 (pp2048, RX 9070 XT). Read by `strata-hip` at the first launch; process-wide.",
@@ -427,11 +422,6 @@ pub static REGISTRY: &[EnvVar] = &[
         name: "STRATA_WINDOW_SEQ",
         default: "8",
         doc: "The longest speculative verify window (tokens) whose routed experts run token by token through the one-token expert path (`qwen4exp` HIP, the fused pair launch, SwiGLU quantisation, down and combine of plain decode) instead of the grouped tile kernels (ADR 0034). Each token's expert output is the bytes plain decode makes; 0 keeps the grouped kernels for every window. See `research/upstream-speed-gap.md` (MTP on the converged build).",
-    },
-    EnvVar {
-        name: "STRATA_HOST_EXPERT_PREFETCH",
-        default: "off",
-        doc: "1 turns on the Q5 prefetch: each layer stages the next layer's predicted experts (the previous token's routing) while the current layer's device work runs. Off by default because the real-pack A/B was a wash: the prediction is recent enough that the LRU still holds it, so it staged no cold expert. Only applies when the host LRU expert cache is on.",
     },
     EnvVar {
         name: "STRATA_HC_Q8_0",

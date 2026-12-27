@@ -1198,8 +1198,8 @@ commands: `ai-docs/research/qwen4exp-ssd-queue.md` (Q5).
 
 *Prefetch* stages layer `il+1`'s predicted experts right after layer `il`'s `hc_combine_rows` launch, so the
 staging overlaps the next layer's setup; the prediction is the previous token's routing for that layer and
-`il`'s ids are the keep set. It is **off by default** (`STRATA_HOST_EXPERT_PREFETCH`): on the real IQ2_XS
-pack it is a wash (19.76 vs 19.76 tok/s at 128/128 and 6 reps; 18.27 vs 18.17 in the controlled reverse
+`il`'s ids are the keep set. It was off by default (`STRATA_HOST_EXPERT_PREFETCH`) and was **removed on 2026-12-27**:
+on the real IQ2_XS pack it is a wash (19.76 vs 19.76 tok/s at 128/128 and 6 reps; 18.27 vs 18.17 in the controlled reverse
 512-token pair, inside the ±0.6% noise) because the cumulative miss counts are identical to the digit with it
 on and off (29,298 / 29,796 / 30,510 after requests 1-3). The prediction is one token old for the same
 layer, which the LRU still holds, so every prefetch lookup hits and nothing cold is staged; it can only hide

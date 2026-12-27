@@ -1016,7 +1016,6 @@ impl<'a> HipQwen4<'a> {
             routes,
             placed,
             host_select: false,
-            prefetch: vec![Vec::new(); h.n_layer],
             cpu_inflight: None,
             stager: None,
             stage_mib: std::env::var("STRATA_PREFILL_STAGE_MIB")
@@ -2258,9 +2257,6 @@ pub struct HipQwen4<'a> {
     routes: Option<RouteCounts>,
     /// The per-expert placement's accounting (ADR 0021 D9); `None` for the per-tensor placement.
     placed: Option<expert_place::Account>,
-    /// Q5 prefetch: per layer, the routed experts the previous token (or chunk) selected, used to stage the next
-    /// layer's set while the current layer's device work runs. Empty without the host cache.
-    prefetch: Vec<Vec<usize>>,
     /// The CPU expert pool (S08-R014, `STRATA_CPU_EXPERTS`): host-resident routed experts per layer the CPU computes on
     /// a one-token step; 0 is off.
     cpu_experts: usize,
@@ -3718,13 +3714,11 @@ impl HipQwen4<'_> {
         let hip = &self.hip;
         let hp = &self.hp;
         // S19-R121: a prompt chunk on the grouped expert launches copies each layer's host-cached experts to the device
-        // on a second stream while the layer before it runs. Off with the Q5 prefetch (it rewrites the next layer's host
-        // cache while the copies may still read it), a dump or the up-mask emulation.
+        // on a second stream while the layer before it runs. Off with a dump or the up-mask emulation.
         let stage_on = n >= STAGE_MIN_ROWS
             && c.grouped
             && self.stage_mib > 0
             && hip.host_expert_cache_enabled()
-            && !hip.host_expert_prefetch_enabled()
             && self.dump.is_none()
             && self.emu_tau.is_none();
         if let Some(st) = self.stager.as_mut()
@@ -4601,9 +4595,8 @@ impl HipQwen4<'_> {
                 Some(st) if stage_on => st.take(hip, il)?,
                 _ => None,
             };
-            let mut unique: Vec<usize> = Vec::new();
             if let Some(ids) = &host_ids {
-                unique = ids.iter().map(|&x| x as usize).collect();
+                let mut unique: Vec<usize> = ids.iter().map(|&x| x as usize).collect();
                 unique.sort_unstable();
                 unique.dedup();
                 // The layer's own set is the keep set: a shrink during this layer must not evict what it is about
@@ -4920,23 +4913,6 @@ impl HipQwen4<'_> {
                 carry = true;
             } else {
                 hip.hc_combine_rows(&c.res, &c.ffn, &c.hc_inject, s.e, s.hc, n)?;
-            }
-            // Q5 prefetch: while this layer's kernels run, stage the next layer's experts from the previous token's
-            // routing (the best prediction available). The current layer's ids are the keep set, so a wrong
-            // prediction cannot evict what is in flight.
-            if hip.host_expert_prefetch_enabled() && !unique.is_empty() {
-                if let Some(next) = self.layers.get(il + 1).and_then(Option::as_ref) {
-                    let predicted = self.prefetch.get(il + 1).map(Vec::as_slice).unwrap_or(&[]);
-                    if !predicted.is_empty() {
-                        next.moe.gate.ensure_host(hip, predicted, &unique)?;
-                        next.moe.up.ensure_host(hip, predicted, &unique)?;
-                        next.moe.down.ensure_host(hip, predicted, &unique)?;
-                    }
-                }
-                if let Some(slot) = self.prefetch.get_mut(il) {
-                    slot.clear();
-                    slot.extend_from_slice(&unique);
-                }
             }
         }
         self.last_selections.clear();

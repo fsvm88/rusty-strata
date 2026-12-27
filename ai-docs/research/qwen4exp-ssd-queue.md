@@ -64,7 +64,7 @@ PLE streaming on (`STRATA_PLE_CACHE_MIB=0`), a per-pack expert profile with `dev
 - The freshbench sweep ("Freshbench sweep of the three packs") gives the cold-server view of the same three: 16.4 / 13.4
   / 17.2 tok/s at 8k with f16 KV, all 7/7 on freshbench, and 128k/256k failing for all three at f16 (HIP OOM).
 
-**Works with caveats.** The prefetch (`STRATA_HOST_EXPERT_PREFETCH`) is off by default and measured as a wash; the host
+**Works with caveats.** The prefetch measured as a wash and was removed on 2026-12-27; the host
 cache shrink is unit-tested only (both Q5b). A pack-specific profile for IQ3_S lifts the cold hit rate but not steady
 state (Q4b); IQ1_M ran with the Swift profile (Q7). The 9 GB expert cache helps IQ2_XS only at long context (Q4c).
 
@@ -423,8 +423,8 @@ shrink path for later memory pressure.
 **Prefetch.** After a layer's last device call, `model4.rs` stages the *next* layer's predicted experts with the same
 `Mat::ensure_host` path the layer itself uses. The prediction is the previous token's routing for that layer (stored per
 layer in `HipQwen4::prefetch`), and the current layer's ids are the keep set, so a wrong prediction cannot evict what is
-in flight. `STRATA_HOST_EXPERT_PREFETCH` (registered in `strata-config/src/env.rs`) switches it; **it is off by
-default**.
+in flight. `STRATA_HOST_EXPERT_PREFETCH` switched it, off by default. **Removed on 2026-12-27** (the user's cleanup) for
+the result below; the code is in the history before that date.
 
 Real-pack A/B (Swift IQ2_XS, 48/48 profile/table placement, 64k context, Q8 KV, 32 threads, `--cpu-set none`, 8 GB
 expert cache, 4096 MiB layer budget, PLE stream on with cache 0, profile + adapt 128, `strata bench --url`, one
@@ -444,7 +444,7 @@ is visible in the counters: the misses are **identical to the digit** with prefe
 double (852,993 -> 1,711,764 after request 3). The prefetch therefore staged **zero** cold experts: it predicts the
 previous token's routing for the same layer, which the LRU still holds (hits are 95-98% of lookups), so every predicted
 expert is already resident and the staging is a duplicate lookup. It can only hide a read that is not happening, so it
-cannot help this engine; keeping it default-on would just add ~1 lookup per real one. The switch stays as an opt-in.
+cannot help this engine; keeping it default-on would just add ~1 lookup per real one.
 
 **Shrink.** `HostExpertCache::relieve` reads `/proc/meminfo` at most once per 64 lookups; when `MemAvailable` is under
 the reserve it calls `shrink`, which drops whole chunks newest first (skipping any chunk that holds an expert in the

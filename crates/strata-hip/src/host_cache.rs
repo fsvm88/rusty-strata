@@ -8,9 +8,7 @@
 //! `STRATA_HOST_EXPERT_CACHE_HIT_PCT` (default 80), and `STRATA_HOST_EXPERT_CACHE_RESERVE_MIB` (default 2048)
 //! kept free from `MemAvailable`. The cache starts empty and grows in chunks on demand; eviction is LRU. When
 //! `MemAvailable` later falls under the reserve, whole chunks are dropped until it is back above it, so the cache
-//! gives memory back instead of only taking it, down to a floor of one live chunk. `STRATA_HOST_EXPERT_PREFETCH`
-//! (off by default) stages the next layer's predicted experts during the current layer's device work; it measured as
-//! a wash on the real pack and is only an opt-in switch.
+//! gives memory back instead of only taking it, down to a floor of one live chunk.
 
 use std::collections::VecDeque;
 use strata_gguf::GgufSet;
@@ -40,7 +38,6 @@ pub(crate) struct HostExpertPolicy {
     hard: u64,
     reserve: u64,
     hit_pct: u64,
-    prefetch: bool,
     granted: u64,
     hits: u64,
     misses: u64,
@@ -55,7 +52,6 @@ impl HostExpertPolicy {
             hard: 0,
             reserve: 0,
             hit_pct: 80,
-            prefetch: false,
             granted: 0,
             hits: 0,
             misses: 0,
@@ -86,10 +82,6 @@ impl HostExpertPolicy {
         let hard_pct = num("STRATA_HOST_EXPERT_CACHE_HARD_PCT", 85, 1, 100);
         let reserve_mib = num("STRATA_HOST_EXPERT_CACHE_RESERVE_MIB", 2048, 0, 1 << 20);
         let hit_pct = num("STRATA_HOST_EXPERT_CACHE_HIT_PCT", 80, 1, 100);
-        // Off by default: the A/B on the real pack was a wash (Q5), and the prediction is the previous token's
-        // routing, which the LRU almost always still holds, so it stages no cold expert. Kept as an opt-in switch.
-        let prefetch = std::env::var_os("STRATA_HOST_EXPERT_PREFETCH")
-            .is_some_and(|v| v != std::ffi::OsStr::new("0"));
         let mut soft = total.saturating_mul(soft_pct) / 100;
         let mut hard = total.saturating_mul(hard_pct) / 100;
         if hard < soft {
@@ -101,7 +93,6 @@ impl HostExpertPolicy {
             hard,
             reserve: reserve_mib.saturating_mul(1 << 20),
             hit_pct,
-            prefetch,
             granted: 0,
             hits: 0,
             misses: 0,
@@ -110,11 +101,6 @@ impl HostExpertPolicy {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
-    }
-
-    /// Whether the next layer's predicted experts are staged during the current layer's device work.
-    pub(crate) fn prefetch(&self) -> bool {
-        self.enabled && self.prefetch
     }
 
     /// The `MemAvailable` floor the cache keeps free.
@@ -851,7 +837,6 @@ impl HostExpertPolicy {
             hard,
             reserve,
             hit_pct,
-            prefetch: true,
             granted: 0,
             hits: 0,
             misses: 0,
@@ -978,9 +963,8 @@ mod tests {
     }
 
     #[test]
-    fn the_off_policy_never_prefetches_or_frees() {
+    fn the_off_policy_never_frees() {
         let p = HostExpertPolicy::off();
-        assert!(!p.prefetch());
         assert_eq!(p.relief(0), 0);
     }
 
