@@ -192,48 +192,13 @@ pub(crate) fn install_state(
     state: SeqState,
     tail: &mut SeqState,
 ) -> Result<(), HipError> {
-    if state.layers.len() != tail.layers.len() {
-        return Err(HipError::Invalid(format!(
-            "the slot has {} layers, the model {}",
-            state.layers.len(),
-            tail.layers.len()
-        )));
-    }
-    let pos = state.pos as usize;
-    if pos > context {
-        return Err(HipError::Invalid(format!(
-            "the slot holds {pos} cells, the context is {context}"
-        )));
-    }
-    // validate every device layer before writing any: a refusal on layer N must not leave layers 0..N written
-    // with the new sequence and N.. with the old one (the position is not advanced either)
+    let pos =
+        crate::whole_model::check_state((state.pos, &state.layers), &tail.layers, context, |_| {
+            crate::whole_model::Cells::Both(width)
+        })?;
     for (l, layer) in state.layers.iter().enumerate().take(split) {
         let LayerState::Attn(c) = layer else {
-            return Err(HipError::Invalid(format!(
-                "layer {l} of the slot is not an attention cache"
-            )));
-        };
-        if c.k.len() != pos * width || c.v.len() != pos * width {
-            return Err(HipError::Invalid(format!(
-                "layer {l} of the slot holds {} values, expected {}",
-                c.k.len(),
-                pos * width
-            )));
-        }
-    }
-    // the CPU tail keeps the slot's layers: their kind must be the model's, or a later step would index a mixed state
-    for (l, layer) in state.layers.iter().enumerate().skip(split) {
-        if std::mem::discriminant(layer) != std::mem::discriminant(&tail.layers[l]) {
-            return Err(HipError::Invalid(format!(
-                "layer {l} of the slot is of the wrong kind"
-            )));
-        }
-    }
-    for (l, layer) in state.layers.iter().enumerate().take(split) {
-        let LayerState::Attn(c) = layer else {
-            return Err(HipError::Invalid(format!(
-                "layer {l} of the slot is not an attention cache"
-            )));
+            return Err(crate::whole_model::wrong_kind(l));
         };
         let (k, v) = (c.k.to_f32(), c.v.to_f32());
         if let Some((hk, hv)) = kv[l].host {

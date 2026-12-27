@@ -2521,82 +2521,40 @@ impl HipQwen4<'_> {
         state: strata_engine::model4::SeqState4,
     ) -> Result<(), HipError> {
         use strata_engine::model::LayerState;
-        let pos = state.pos as usize;
-        if state.layers.len() != self.cpu_state.layers.len() {
-            return Err(HipError::Invalid(format!(
-                "the slot has {} layers, the model {}",
-                state.layers.len(),
-                self.cpu_state.layers.len()
-            )));
-        }
-        if pos > self.context {
-            return Err(HipError::Invalid(format!(
-                "the slot holds {pos} cells, the context is {}",
-                self.context
-            )));
-        }
-        let width = self.shape.kvdim;
-        let conv_len = self.hp.linear().window_len();
-        let s_len = self.hp.linear().state_len();
         let f32_bytes = |d: &[f32]| -> Vec<u8> { d.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let mut tail = self.cpu.new_state_with(self.hip.kv_format());
-        // validate every layer and the PLE history before writing anything: a refusal on layer N (or on the history,
-        // which used to be checked after the layers) must not leave layers 0..N with the new sequence and N.. with the
-        // old one (the position is not advanced either)
+        let width = self.shape.kvdim;
+        // everything is checked before anything is written, the indexer keys and the PLE history too
+        let pos = whole_model::check_state(
+            (state.pos, &state.layers),
+            &tail.layers,
+            self.context,
+            |_| whole_model::Cells::Both(width),
+        )?;
         for (l, layer) in state.layers.iter().enumerate() {
-            if !self.mask[l] {
-                if std::mem::discriminant(layer) != std::mem::discriminant(&tail.layers[l]) {
+            let LayerState::Attn(c) = layer else { continue };
+            // A sparse layer's indexer keys are device state too: a slot from another qwen4exp geometry (or
+            // one whose keys were dropped) would leave the previous sequence's pooled blocks in place while
+            // `pos` advances, selecting cells from stale keys. Validate before anything is uploaded.
+            if let (Some(Mixer4::Attn(a)), Some(_)) =
+                (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
+                && a.index.is_some()
+                && pos > 0
+            {
+                let geom = index_geom(self.index_hp, &self.ratios, l);
+                let (dim, ratio) = (geom.dim, geom.ratio);
+                let (want_raw, want_pooled) = geom.key_lens(pos);
+                if c.index.dim != dim
+                    || c.index.ratio != ratio
+                    || c.index.raw.len() != want_raw
+                    || c.index.pooled.len() != want_pooled
+                {
                     return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot is of the wrong kind"
-                    )));
-                }
-                continue;
-            }
-            match (layer, &self.states[l]) {
-                (LayerState::Attn(c), Some(State4::Attn(_))) => {
-                    if c.k.len() != pos * width || c.v.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot holds {} values, expected {}",
-                            c.k.len(),
-                            pos * width
-                        )));
-                    }
-                    // A sparse layer's indexer keys are device state too: a slot from another qwen4exp geometry (or
-                    // one whose keys were dropped) would leave the previous sequence's pooled blocks in place while
-                    // `pos` advances, selecting cells from stale keys. Validate before anything is uploaded.
-                    if let (Some(Mixer4::Attn(a)), Some(_)) =
-                        (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
-                        && a.index.is_some()
-                        && pos > 0
-                    {
-                        let geom = index_geom(self.index_hp, &self.ratios, l);
-                        let (dim, ratio) = (geom.dim, geom.ratio);
-                        let (want_raw, want_pooled) = geom.key_lens(pos);
-                        if c.index.dim != dim
-                            || c.index.ratio != ratio
-                            || c.index.raw.len() != want_raw
-                            || c.index.pooled.len() != want_pooled
-                        {
-                            return Err(HipError::Invalid(format!(
-                                "layer {l} of the slot has indexer keys of another geometry (dim {}, ratio {}, {} raw, {} pooled; expected dim {dim}, ratio {ratio}, {want_raw} raw, {want_pooled} pooled)",
-                                c.index.dim,
-                                c.index.ratio,
-                                c.index.raw.len(),
-                                c.index.pooled.len()
-                            )));
-                        }
-                    }
-                }
-                (LayerState::Linear(ls), Some(State4::Linear(_))) => {
-                    if ls.conv.len() != conv_len || ls.s.len() != s_len {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot has a recurrent state of another shape"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot is of the wrong kind"
+                        "layer {l} of the slot has indexer keys of another geometry (dim {}, ratio {}, {} raw, {} pooled; expected dim {dim}, ratio {ratio}, {want_raw} raw, {want_pooled} pooled)",
+                        c.index.dim,
+                        c.index.ratio,
+                        c.index.raw.len(),
+                        c.index.pooled.len()
                     )));
                 }
             }

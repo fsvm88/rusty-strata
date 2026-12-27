@@ -894,37 +894,15 @@ impl<'a> HipBailing<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-        let pos = whole_model::check_slot(&state, self.context, self.layers.len())?;
         let width = self.cpu.cache_row_width();
-        // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
-        // sequence and N.. with the old one (the position is not advanced either)
-        for (il, layer) in self.layers.iter().enumerate() {
-            match (&layer.mixer, &state.layers[il]) {
-                (DMixer::Kda { .. }, LayerState::Linear(ls)) => {
-                    if ls.conv.len() != self.shape.window_len()
-                        || ls.s.len() != self.shape.state_len()
-                    {
-                        return Err(HipError::Invalid(format!(
-                            "layer {il}: a recurrent state of {} and {} values does not fit",
-                            ls.conv.len(),
-                            ls.s.len()
-                        )));
-                    }
-                }
-                (DMixer::Mla { .. }, LayerState::Attn(c)) => {
-                    if c.k.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {il}: {} cache values, expected {}",
-                            c.k.len(),
-                            pos * width
-                        )));
-                    }
-                }
-                (DMixer::Kda { .. }, _) | (DMixer::Mla { .. }, _) => {
-                    return Err(whole_model::wrong_kind(il));
-                }
-            }
-        }
+        let fresh = self.cpu.new_state_with(KvFormat::F32);
+        let cells = |_| whole_model::Cells::Keys(width);
+        let pos = whole_model::check_state(
+            (state.pos, &state.layers),
+            &fresh.layers,
+            self.context,
+            cells,
+        )?;
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &state.layers[il]) {
                 (

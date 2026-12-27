@@ -444,3 +444,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | B12 | `home_entry`: where the card reads an expert that is not on it, once for the load, a demotion and a resize |
 | B9 | `device::profile_save_interval`: minutes to a time, and the refusal without a path, for the wgpu, HIP and offload devices; compiled and tested in the default build |
 | B11 | The sparse attention window: `IndexHp` (already in the engine) gained `dense_rows`, `blocks` and `key_lens`, and HIP builds one per layer (`index_geom`) in place of a dozen copies |
+| B5 (HIP) | `whole_model::check_state`: a saved state against a fresh one of the model, for the ten HIP engines, tested without a card. Layers that stay on the host were checked by kind only, and `deepseek2` and `gpt-oss` without a device cache by the number of layers: a short cache was installed there |

@@ -2,7 +2,7 @@
 //! file-size sums every planner makes: planning, the guards of a load, the prompt checks and the copies between a device KV cache and a slot.
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
-use strata_engine::model::SeqState;
+use strata_engine::model::LayerState;
 use strata_gguf::{GgufSet, TensorInfo};
 
 use crate::dense_seq::Kv;
@@ -224,34 +224,71 @@ pub(crate) fn write_kv(hip: &Hip, kv: &Kv, c: &KvCache, hd: usize) -> Result<(),
     hip.kv_write(&kv.v, KvSide::Values, &c.v.to_f32(), hd)
 }
 
-/// Refuses a slot layer that does not hold `cells` values a side.
-pub(crate) fn check_kv(il: usize, c: &KvCache, cells: usize) -> Result<(), HipError> {
-    if c.k.len() != cells || c.v.len() != cells {
+/// What the cache of an attention layer holds for every position of the sequence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Cells {
+    /// This many key values and as many of the other side.
+    Both(usize),
+    /// This many key values; the other side is not used (the latent caches of MLA).
+    Keys(usize),
+    /// The layer has no attention: its cache is a placeholder.
+    None,
+}
+
+/// Refuses a saved state that this model cannot go on from, before anything of it is written: a state installed in part leaves
+/// some layers with the new sequence and the others with the old one. `fresh` is a new state of the model: every layer must be of
+/// its kind, and a recurrent one of its size. A layer that stays on the host is held to the same: the CPU engine indexes what it is given.
+///
+/// Returns the position.
+pub(crate) fn check_state(
+    (pos, layers): (u32, &[LayerState]),
+    fresh: &[LayerState],
+    context: usize,
+    cells: impl Fn(usize) -> Cells,
+) -> Result<usize, HipError> {
+    let pos = pos as usize;
+    if pos > context || layers.len() != fresh.len() {
         return Err(HipError::Invalid(format!(
-            "layer {il}: {} cache values, expected {cells}",
-            c.k.len()
+            "a state of {pos} positions and {} layers does not fit the context {context} and {} layers",
+            layers.len(),
+            fresh.len()
         )));
     }
-    Ok(())
+    for (il, (layer, new)) in layers.iter().zip(fresh).enumerate() {
+        match (layer, new) {
+            (LayerState::Attn(c), LayerState::Attn(_)) => {
+                let (k, v) = match cells(il) {
+                    Cells::Both(w) => (pos * w, pos * w),
+                    Cells::Keys(w) => (pos * w, c.v.len()),
+                    Cells::None => continue,
+                };
+                if (c.k.len(), c.v.len()) != (k, v) {
+                    return Err(HipError::Invalid(format!(
+                        "layer {il} of the slot holds {} and {} cache values, expected {k} and {v}",
+                        c.k.len(),
+                        c.v.len()
+                    )));
+                }
+            }
+            (LayerState::Linear(s), LayerState::Linear(new)) => {
+                if (s.conv.len(), s.s.len()) != (new.conv.len(), new.s.len()) {
+                    return Err(HipError::Invalid(format!(
+                        "layer {il} of the slot has a recurrent state of {} and {} values, expected {} and {}",
+                        s.conv.len(),
+                        s.s.len(),
+                        new.conv.len(),
+                        new.s.len()
+                    )));
+                }
+            }
+            _ => return Err(wrong_kind(il)),
+        }
+    }
+    Ok(pos)
 }
 
 pub(crate) fn wrong_kind(il: usize) -> HipError {
     HipError::Invalid(format!("layer {il} of the slot is of another kind"))
-}
-
-/// Refuses a slot longer than the context or with another number of layers; its position otherwise.
-pub(crate) fn check_slot(
-    state: &SeqState,
-    context: usize,
-    n_layer: usize,
-) -> Result<usize, HipError> {
-    let (pos, layers) = (state.pos as usize, state.layers.len());
-    if pos > context || layers != n_layer {
-        return Err(HipError::Invalid(format!(
-            "a state of {pos} positions and {layers} layers does not fit the context {context} and {n_layer} layers"
-        )));
-    }
-    Ok(pos)
 }
 
 #[cfg(test)]
@@ -301,5 +338,63 @@ mod plan_tests {
         assert_eq!(pick(54), None);
         // one layer that fits without its head is no split
         assert_eq!(pick_layers(&[(10, 1)], 0, 5, 12), None);
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use strata_engine::attention::KvFormat;
+    use strata_engine::deltanet::LinearState;
+
+    fn attn(k: usize, v: usize) -> LayerState {
+        let mut c = KvCache::new(KvFormat::F32);
+        c.k.push(&vec![0.0; k], k.max(1));
+        c.v.push(&vec![0.0; v], v.max(1));
+        LayerState::Attn(c)
+    }
+
+    fn linear(conv: usize, s: usize) -> LayerState {
+        LayerState::Linear(LinearState {
+            conv: vec![0.0; conv],
+            s: vec![0.0; s],
+        })
+    }
+
+    // covers S24-R005
+    #[test]
+    fn a_state_is_taken_only_when_every_layer_fits() {
+        let fresh = [attn(0, 0), linear(6, 4), attn(0, 0), attn(0, 0)];
+        let cells = |il| [Cells::Both(8), Cells::None, Cells::Keys(5), Cells::None][il];
+        let check = |pos, layers: &[LayerState]| {
+            check_state((pos, layers), &fresh, 10, cells).map_err(|e| e.to_string())
+        };
+        let state = |a, b, c| [a, b, c, attn(0, 0)];
+        assert_eq!(
+            check(3, &state(attn(24, 24), linear(6, 4), attn(15, 0))),
+            Ok(3)
+        );
+        assert_eq!(check(0, &fresh), Ok(0));
+        for (pos, layers, says) in [
+            (3, state(attn(24, 16), linear(6, 4), attn(15, 0)), "layer 0"),
+            (3, state(attn(16, 24), linear(6, 4), attn(15, 0)), "layer 0"),
+            (3, state(attn(24, 24), linear(6, 5), attn(15, 0)), "layer 1"),
+            (3, state(attn(24, 24), linear(5, 4), attn(15, 0)), "layer 1"),
+            (
+                3,
+                state(attn(24, 24), attn(0, 0), attn(15, 0)),
+                "another kind",
+            ),
+            (3, state(attn(24, 24), linear(6, 4), attn(10, 0)), "layer 2"),
+            (
+                11,
+                state(attn(88, 88), linear(6, 4), attn(55, 0)),
+                "context 10",
+            ),
+        ] {
+            let e = check(pos, &layers).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+        assert!(check(0, &fresh[..3]).unwrap_err().contains("3 layers"));
     }
 }

@@ -737,21 +737,15 @@ impl<'a> HipGranite<'a> {
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
-        let pos = whole_model::check_slot(&state, self.context, self.layers.len())?;
         let width = hp.n_head_kv * hp.head_dim;
-        // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
-        // sequence and N.. with the old one (the position is not advanced either)
-        for (il, layer) in self.layers.iter().enumerate() {
-            match (&layer.mixer, &state.layers[il]) {
-                (DMixer::Mamba(m), LayerState::Linear(ls)) => m.check_state(&self.shape, ls)?,
-                (DMixer::Attn { .. }, LayerState::Attn(c)) => {
-                    whole_model::check_kv(il, c, pos * width)?;
-                }
-                (DMixer::Mamba(_), _) | (DMixer::Attn { .. }, _) => {
-                    return Err(whole_model::wrong_kind(il));
-                }
-            }
-        }
+        let fresh = self.cpu.new_state_with(KvFormat::F32);
+        let cells = |_| whole_model::Cells::Both(width);
+        let pos = whole_model::check_state(
+            (state.pos, &state.layers),
+            &fresh.layers,
+            self.context,
+            cells,
+        )?;
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &state.layers[il]) {
                 (DMixer::Mamba(m), LayerState::Linear(ls)) => {

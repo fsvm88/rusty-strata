@@ -536,36 +536,18 @@ impl<'a> HipNemotron<'a> {
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, mut state: SeqState) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
-        let pos = whole_model::check_slot(&state, self.context, self.cpu.hp.n_layer)?;
         let width = hp.n_head_kv * hp.head_dim;
-        // a host (CPU-tail) layer keeps the slot's state: its kind must be the model's, or the next step would hit
-        // the engine's `unreachable!` (a mixed state is a typed refusal here, as in `dense_seq`)
         let fresh = self.cpu.new_state_with(KvFormat::F32);
-        for (il, layer) in state.layers.iter().enumerate() {
-            if self.dev_idx.contains(&il) {
-                continue;
-            }
-            if std::mem::discriminant(layer) != std::mem::discriminant(&fresh.layers[il]) {
-                return Err(HipError::Invalid(format!(
-                    "layer {il} of the slot is of the wrong kind"
-                )));
-            }
-        }
-        // validate every device layer before writing any: a refusal on layer N must not leave layers 0..N with the
-        // new sequence and N.. with the old one (the position is not advanced either)
-        for (j, layer) in self.layers.iter().enumerate() {
-            let il = self.dev_idx[j];
-            match (&layer.block, &state.layers[il]) {
-                (DBlock::Mamba(m), LayerState::Linear(ls)) => m.check_state(&self.shape, ls)?,
-                (DBlock::Attn { .. }, LayerState::Attn(c)) => {
-                    whole_model::check_kv(il, c, pos * width)?;
-                }
-                (DBlock::Mamba(_), _) | (DBlock::Attn { .. }, _) => {
-                    return Err(whole_model::wrong_kind(il));
-                }
-                _ => {}
-            }
-        }
+        let cells = |il| match self.cpu.is_attention(il) {
+            true => whole_model::Cells::Both(width),
+            false => whole_model::Cells::None,
+        };
+        let pos = whole_model::check_state(
+            (state.pos, &state.layers),
+            &fresh.layers,
+            self.context,
+            cells,
+        )?;
         for (j, layer) in self.layers.iter().enumerate() {
             let il = self.dev_idx[j];
             match (&layer.block, &state.layers[il]) {

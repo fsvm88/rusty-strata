@@ -1697,59 +1697,14 @@ impl HipQwen35<'_> {
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
         use strata_engine::model::LayerState;
-        let pos = state.pos as usize;
-        if state.layers.len() != self.cpu_state.layers.len() {
-            return Err(HipError::Invalid(format!(
-                "the slot has {} layers, the model {}",
-                state.layers.len(),
-                self.cpu_state.layers.len()
-            )));
-        }
-        if pos > self.context {
-            return Err(HipError::Invalid(format!(
-                "the slot holds {pos} cells, the context is {}",
-                self.context
-            )));
-        }
-        let width = self.shape.kvdim;
-        let conv_len = self.hp.linear().window_len();
-        let s_len = self.hp.linear().state_len();
         let mut tail = self.cpu.new_state_with(self.hip.kv_format());
-        // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
-        // sequence and N.. with the old one (the position and the CPU tail are not touched either)
-        for (l, layer) in state.layers.iter().enumerate() {
-            if l >= self.split {
-                if std::mem::discriminant(layer) != std::mem::discriminant(&tail.layers[l]) {
-                    return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot is of the wrong kind"
-                    )));
-                }
-                continue;
-            }
-            match (layer, &self.kv[l], &self.gdn[l]) {
-                (LayerState::Attn(c), Some(_), _) => {
-                    if c.k.len() != pos * width || c.v.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot holds {} values, expected {}",
-                            c.k.len(),
-                            pos * width
-                        )));
-                    }
-                }
-                (LayerState::Linear(ls), _, Some(_)) => {
-                    if ls.conv.len() != conv_len || ls.s.len() != s_len {
-                        return Err(HipError::Invalid(format!(
-                            "layer {l} of the slot has a recurrent state of another shape"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot is of the wrong kind"
-                    )));
-                }
-            }
-        }
+        let width = self.shape.kvdim;
+        let pos = whole_model::check_state(
+            (state.pos, &state.layers),
+            &tail.layers,
+            self.context,
+            |_| whole_model::Cells::Both(width),
+        )?;
         for (l, layer) in state.layers.into_iter().enumerate() {
             if l >= self.split {
                 tail.layers[l] = layer;

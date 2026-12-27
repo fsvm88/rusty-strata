@@ -1069,47 +1069,15 @@ impl<'a> HipDeepseek2<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, mut state: SeqState) -> Result<(), HipError> {
-        let pos = state.pos as usize;
-        if pos > self.context {
-            return Err(HipError::Invalid(format!(
-                "a state of {pos} positions does not fit the context {}",
-                self.context
-            )));
-        }
+        let w = self.cpu.cache_row_width();
+        let fresh = self.cpu.new_state_with(self.hip.kv_format());
+        let pos = whole_model::check_state(
+            (state.pos, &state.layers),
+            &fresh.layers,
+            self.context,
+            |_| whole_model::Cells::Keys(w),
+        )?;
         if let Some(dkv) = &self.dkv {
-            let w = self.cpu.cache_row_width();
-            let fresh = self.cpu.new_state_with(self.hip.kv_format());
-            if state.layers.len() != fresh.layers.len() {
-                return Err(HipError::Invalid(format!(
-                    "the slot has {} layers, the model {}",
-                    state.layers.len(),
-                    fresh.layers.len()
-                )));
-            }
-            // validate every device layer before writing any: a refusal on layer N must not leave layers 0..N with
-            // the new sequence and N.. with the old one (the position is not advanced either)
-            for (l, _) in dkv.iter().enumerate() {
-                let strata_engine::model::LayerState::Attn(c) = &state.layers[l] else {
-                    return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot is not an attention cache"
-                    )));
-                };
-                if c.k.len() != pos * w {
-                    return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot holds {} values, expected {}",
-                        c.k.len(),
-                        pos * w
-                    )));
-                }
-            }
-            // the CPU tail keeps the slot's layers: their kind must be the model's
-            for (l, layer) in state.layers.iter().enumerate().skip(dkv.len()) {
-                if std::mem::discriminant(layer) != std::mem::discriminant(&fresh.layers[l]) {
-                    return Err(HipError::Invalid(format!(
-                        "layer {l} of the slot is of the wrong kind"
-                    )));
-                }
-            }
             for (l, buf) in dkv.iter().enumerate() {
                 let strata_engine::model::LayerState::Attn(c) = &state.layers[l] else {
                     return Err(HipError::Invalid(format!(
@@ -1135,12 +1103,6 @@ impl<'a> HipDeepseek2<'a> {
                 }
                 state.layers[l] = fresh.layers[l].clone();
             }
-        } else if state.layers.len() != self.state.layers.len() {
-            return Err(HipError::Invalid(format!(
-                "the slot has {} layers, the model {}",
-                state.layers.len(),
-                self.state.layers.len()
-            )));
         }
         self.state = state;
         self.pos = pos;

@@ -1021,16 +1021,10 @@ impl<'a> HipGptOss<'a> {
     /// # Errors
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+        let hp = &self.cpu.hp;
         let pos = state.pos as usize;
-        if pos > self.context {
-            return Err(HipError::Invalid(format!(
-                "a state of {pos} positions does not fit the context {}",
-                self.context
-            )));
-        }
+        let mut tail = self.cpu.new_state_with(self.hip.kv_format());
         if self.dkv.is_some() {
-            let hp = &self.cpu.hp;
-            let mut tail = self.cpu.new_state_with(self.hip.kv_format());
             crate::dense_seq::install_state(
                 &self.hip,
                 &self.kv_refs(),
@@ -1043,13 +1037,12 @@ impl<'a> HipGptOss<'a> {
             )?;
             self.state = tail;
         } else {
-            if state.layers.len() != self.state.layers.len() {
-                return Err(HipError::Invalid(format!(
-                    "the slot has {} layers, the model {}",
-                    state.layers.len(),
-                    self.state.layers.len()
-                )));
-            }
+            whole_model::check_state(
+                (state.pos, &state.layers),
+                &tail.layers,
+                self.context,
+                |_| whole_model::Cells::Both(hp.n_head_kv * hp.head_dim),
+            )?;
             self.state = state;
         }
         self.pos = pos;
