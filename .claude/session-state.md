@@ -2,7 +2,8 @@
 
 ## Clean-up, 2026-12-27 (user: "Keep wgpu for now, leave it there. Lets do the rest of cleaning and dead code"): DONE, not pushed
 - `7ef912b4`..`9036d567` on `nemochonk`, 9 commits, 6,616 lines fewer. Table, gate results and what was left out: `ai-docs/research/refactor-survey.md`, section 11.
-- Not run: real files (`scripts/real-files.sh nemochonk hip vulkan`, Bonsai, Qwen4-35B) on this code; not deployed to `strata.service`.
+- Real files on this code: `scripts/real-files.sh nemochonk hip vulkan` all equal. Not run: Bonsai, Qwen4-35B. Not deployed to `strata.service`.
+- Fifth survey (same day, section 12, nothing removed yet): about 2,550 unreachable lines in the HIP kernels; 24.3k lines of architectures with no model file here. Waiting for the user's choice.
 - The user's to decide: one driver for the five small HIP engines, the `strata-hip/src/lib.rs` wrappers, the activation-analysis tools, DeepSeek V4/V4.1 on the CPU, trimming this file (206 KB).
 
 ## CLOSED, 2026-12-26: p5a and p5b done; work on `nemochonk` stopped at the user's word

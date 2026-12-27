@@ -186,4 +186,38 @@ Left, on purpose:
 (`strata-cli` `mcp_server a_running_tool_call_does_not_block_ping`, timing under load, known; 10 of 10 alone). 2,405 default and 948 device tests. The first of those 3 runs failed another one,
 `the_reserve_reaches_the_hip_expert_store` (370 MiB less free than the reserve, 128 allowed); the next two runs passed whole, and alone it passed 25 of 25 on the code before the clean-up and 25 of 25 after,
 in turns. Its cause is not proven: the idle desktop alone moved the card's memory by 206 MiB within 20 s. `memory_taken_after_the_load_shrinks_the_store` (`strata-vulkan`) failed once the same way during the work,
-and once in 25 runs on the old code. **Not run**: real model files (`scripts/real-files.sh`).
+and once in 25 runs on the old code. Real files, run afterwards on a binary built at `31c56a1e`: `scripts/real-files.sh nemochonk hip vulkan`, all equal on both. **Not run**: Bonsai and Qwen4-35B.
+
+## 12. Fifth survey, 2026-12-27 (user: "identify opportunities for DRY and cleanup. We need to shrink a lot")
+
+Survey only; no source changed. Section 11 stands: copies are 10.8k lines exact (8-line windows) and 16.3k normalised (12-line windows) of 230,738, so only removals shrink the repo much. New here:
+
+**A. Unreachable HIP kernel code, about 2,550 lines** (`iq_kernels.cu` about 1,890, `native_mmvq.cu` about 470, `kernels.hip` about 190). Section 11 left the kernels alone because *merging* them changes generated code; this code has no caller.
+Mostly the vendored grouped-expert path (`native_expert_grouped` and its S26/S27, LDS, fused and AMD variants), the packed Q6_K/Q8_0 forms and the interleaved kernels. Method: a walk by name from the functions `ffi.rs` declares, then the result stripped in a scratch copy and compiled with the flags of `build.rs` for gfx1201. The remaining device functions against the original's:
+
+| File | Left | Gone | Difference |
+|---|---|---|---|
+| `kernels.hip` | 173 | 0 | none |
+| `native_mmvq.cu` | 564 | 1 | none |
+| `iq_kernels.cu` | 191 | 73 | offsets to constant tables only, except `mmvq_kernel<23>` (IQ4_XS), whose instructions changed; it runs only with `STRATA_OLD_IQ_MMVQ=1` |
+
+Limits: compiled, not linked or run. The walk also took `native_mmvq_small_k_rows` and `native_mmvq_set_small_k_rows`, which `kernels.hip` calls: they stay. The scratch files are no patch (orphaned comments, empty `#if`); the edit is by hand, with a link, the device tests, an IQ4_XS check and the real files.
+
+Found on the way: the kernels read `STRATA_*` switches that the registry does not list (`STRATA_TSUM`, `STRATA_EXPERT_V2`, `STRATA_Q6_PACKED`, `STRATA_MMVQ_WAVE`, `STRATA_MMQ_NF`, `STRATA_ATTN_V2` and others). The S13-R007 test scans `.rs` files only. Lines behind them outside the figure above: not measured.
+
+**B. Architectures without a model file here.** The models folder holds Bonsai (`qwen35`), NemoChonk (`nemochonk`) and Qwen4-35B (`qwen4exp`); a search of `/data` and `/home/falcon`, stopped at 40 s each, found no other GGUF. Lines in files of their own (sources, tests, fixtures, oracle tools) and their builders in `strata-testkit`, measured:
+
+| Group | Own files | Builders | Sum |
+|---|---|---|---|
+| `granitehybrid`, `lfm2moe`, `bailingmoe3`, `nemotron_h_moe`, `gemma4` | 8,686 | 721 | 9,407 |
+| `deepseek4`, `deepseek41` (CPU only) | 5,265 | 431 | 5,696 |
+| `deepseek2`, `deepseek32` | 4,961 | 285 | 5,246 |
+| `gpt-oss` | 3,868 | 108 | 3,976 |
+| all four | 22,780 | 1,545 | 24,325 |
+
+On top, only if all four go (*estimate*): about 750 lines of tests in shared files, 830 of `Hip` methods and FFI, their kernels, and `mla.rs` (229, shared by `bailingmoe3` and `deepseek2`). `model.rs`, `slotfile.rs` and `seq_lm.rs` name these families, so it is not only deleting files. It narrows "any MoE" (ADR 0003, S17) and needs an ADR.
+`qwen3moe`, `qwen2moe` and `mixtral` are not candidates: small, shared with `strata-gpu`, and the fixtures of the placement tests.
+
+**C. Still open from section 11:** activation analysis (1.7k), one driver for the small HIP engines (moot if the first group of B goes), the `strata-hip/src/lib.rs` wrappers. `.claude/session-state.md` is 639 lines and 207 KB, against its purpose as a short resume journal.
+
+Not counted as shrinking: repacking the generated tables (8.1k lines, one value per line) or minifying the JSON fixtures.
