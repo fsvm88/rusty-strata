@@ -88,16 +88,26 @@ pub(crate) fn mm_rows(
 
 /// A non-owning view of `n` f32 values at `at` values into `b`.
 pub(crate) fn view(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
-    // every caller computes `at`/`n` from the model's shape; a mismatch would read another allocation's memory, so the
-    // device test suite checks the arithmetic where it is cheap to check (tests run with debug assertions on)
-    debug_assert!(
-        at.saturating_add(n).saturating_mul(4) <= b.bytes(),
-        "a view of {n} f32 at {at} past the {} bytes of the buffer",
+    cells(b, at, n, 4)
+}
+
+/// A non-owning view of `n` bytes at `at` bytes into `b`.
+pub(crate) fn view_bytes(b: &Buffer, at: usize, n: usize) -> std::mem::ManuallyDrop<Buffer> {
+    cells(b, at, n, 1)
+}
+
+/// The view of `n` cells of `cell` bytes at cell `at`. Every caller computes the range from the model's shape. It is checked in
+/// release builds too: a view past the end claims the size it asked for, so no wrapper could catch it later, and the device
+/// would read another allocation's memory.
+fn cells(b: &Buffer, at: usize, n: usize, cell: usize) -> std::mem::ManuallyDrop<Buffer> {
+    assert!(
+        crate::cells_fit(at, n, cell, b.bytes()),
+        "a view of {n} x {cell} bytes at {at} past the {} bytes of the buffer",
         b.bytes()
     );
     Buffer::borrowed(
-        (b.address() + at * 4) as *mut std::os::raw::c_void,
-        n * 4,
+        (b.address() + at * cell) as *mut std::os::raw::c_void,
+        n * cell,
         false,
     )
 }
@@ -107,13 +117,22 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "past the")]
-    fn a_view_past_the_allocation_is_caught() {
-        // a borrowed host buffer needs no device: `view` only does arithmetic on the address and the size
+    fn a_view_lies_inside_its_buffer_or_panics() {
+        // a borrowed host buffer needs no device: a view only does arithmetic on the address and the size
         let vals = [0f32; 8];
         let b = Buffer::borrowed(vals.as_ptr().cast_mut().cast(), 32, true);
-        // 4 + 8 values do not fit 8
-        let _ = view(&b, 4, 8);
+        let v = view(&b, 6, 2);
+        assert_eq!((v.address() - b.address(), v.bytes()), (24, 8));
+        let v = view_bytes(&b, 32, 0);
+        assert_eq!((v.address() - b.address(), v.bytes()), (32, 0));
+        for (at, n, cell) in [
+            (4, 5, 4),
+            (31, 2, 1),
+            (usize::MAX, 2, 1),
+            (1, usize::MAX / 2, 4),
+        ] {
+            let past = std::panic::catch_unwind(|| cells(&b, at, n, cell).bytes());
+            assert!(past.is_err(), "{at} {n} {cell}");
+        }
     }
 }

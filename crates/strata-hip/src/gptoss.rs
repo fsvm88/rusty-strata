@@ -11,7 +11,7 @@ use strata_engine::gptoss::GptOss;
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
-use crate::chunk::view;
+use crate::chunk::{view, view_bytes};
 use crate::dense_seq::{Kv, KvRef};
 use crate::kvfmt::KvPlan;
 use crate::mat::{Mat, f32_vec, model_error};
@@ -131,21 +131,6 @@ struct ChunkWork {
 
 /// Tokens per chunk of the batched prefill (the matrices' batched kernels hold at most this many rows).
 const CHUNK: usize = crate::mat::CHUNK_ROWS;
-
-/// A non-owning view of `bytes` bytes at `at` bytes into `b`.
-fn view_bytes(b: &Buffer, at: usize, bytes: usize) -> std::mem::ManuallyDrop<Buffer> {
-    // the byte-view equivalent of `chunk::view`'s check: a mismatched range would read past the allocation
-    debug_assert!(
-        at.saturating_add(bytes) <= b.bytes(),
-        "a view of {bytes} bytes at {at} past the {} bytes of the buffer",
-        b.bytes()
-    );
-    Buffer::borrowed(
-        (b.address() + at) as *mut std::os::raw::c_void,
-        bytes,
-        false,
-    )
-}
 
 /// A `gpt-oss` model with its leading layers on the device.
 pub struct HipGptOss<'a> {

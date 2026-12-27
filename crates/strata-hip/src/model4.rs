@@ -3306,18 +3306,7 @@ fn window_experts_seq(
     n: usize,
 ) -> Result<(), HipError> {
     // one row of a chunk buffer as its own buffer: the kernels take the row in place, with no copy launches
-    let row = |b: &Buffer, at: usize, len: usize| -> std::mem::ManuallyDrop<Buffer> {
-        assert!(
-            crate::f32_fits(at, len, b.bytes),
-            "a window row lies inside its buffer"
-        );
-        // SAFETY: the view lies inside `b` (asserted above) and is dropped before the next launch of the window; it frees nothing.
-        Buffer::borrowed(
-            unsafe { b.ptr.cast::<u8>().add(4 * at) }.cast(),
-            4 * len,
-            false,
-        )
-    };
+    let row = crate::chunk::view;
     for t in 0..n {
         let ids1 = row(&c.ids, t * s.used, s.used);
         let wts1 = row(&c.wts, t * s.used, s.used);
