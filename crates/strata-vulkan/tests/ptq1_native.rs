@@ -3,22 +3,10 @@
 //! `strata_gguf::dequantize_row` on the same blocks.
 #![allow(missing_docs)]
 
+mod common;
+use common::{Rng, floats};
 use strata_gguf::{GgmlType, dequantize_row, f16_to_f32, f32_to_f16};
 use strata_vulkan::{Vulkan, shader};
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn unit(&mut self) -> f32 {
-        ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
 
 /// `rows` x `cols` random PTQ1_0 weights as the file stores them (28 bytes per 128: 24 `qs`, 2 `qh`, the f16 scale), and as f32.
 fn weights(rng: &mut Rng, rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
@@ -37,14 +25,6 @@ fn weights(rng: &mut Rng, rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
         dev.extend(blk);
     }
     (dev, f)
-}
-
-fn floats(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
 }
 
 // covers S19-R021 (the native ternary kernels)

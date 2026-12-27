@@ -1,58 +1,81 @@
-//! The 4-bit KV cache kernels of the native Vulkan engine: the quantising store (the reference engine's `KvStore::Q4` rule), the split
-//! attention and the cooperative prompt attention (single pass and split over cell ranges) that read 4-bit cells with per-row scales, against
-//! a CPU softmax over the dequantised cache and against the f32 kernels on that dequantised cache (close).
+//! The packed KV cache kernels of the native Vulkan engine (`q4`, `int8`, and `k8v4`: int8 K with 4-bit V): the quantising stores, the split
+//! attention, and for the 4-bit V formats the cooperative prompt attention (single pass and split over cell ranges), against a CPU softmax over
+//! the dequantised cache and against the f32 kernels on that dequantised cache (close).
 #![allow(missing_docs)]
 
+mod common;
+use common::{Rng, buf, device, floats, pc};
 use strata_vulkan::{Bind, Buffer, Vulkan, shader};
 
-struct Rng(u64);
-impl Rng {
-    fn unit(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+/// A cell format of the packed caches (the reference engine's `KvStore::Q4` and `KvStore::Int8`).
+#[derive(Clone, Copy, PartialEq)]
+enum Cell {
+    Q4,
+    Int8,
+}
+
+impl Cell {
+    /// The largest quantised value.
+    fn top(self) -> f32 {
+        match self {
+            Self::Q4 => 7.0,
+            Self::Int8 => 127.0,
+        }
     }
-    fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
-        (0..n).map(|_| self.unit() * scale).collect()
+    /// Bytes of a row of 256 values.
+    fn row_bytes(self) -> usize {
+        match self {
+            Self::Q4 => 128,
+            Self::Int8 => 256,
+        }
+    }
+    fn store_kernel(self) -> &'static str {
+        match self {
+            Self::Q4 => "kv_store_q4",
+            Self::Int8 => "kv_store_i8",
+        }
+    }
+    /// The quantised value of element `d` of row `r` in the stored bytes; 4-bit cells hold it plus 8.
+    fn value(self, stored: &[u8], r: usize, d: usize) -> i32 {
+        match self {
+            Self::Q4 => i32::from((stored[r * 128 + d / 2] >> (4 * (d % 2))) & 15) - 8,
+            Self::Int8 => i32::from(stored[r * 256 + d] as i8),
+        }
+    }
+    /// The reference rule: scale = max|x| / top (NaN for a non-finite row), q = round(x / scale) clamped to +-top.
+    fn quant_row(self, r: &[f32]) -> (Vec<i32>, f32) {
+        let top = self.top();
+        let finite = r.iter().all(|f| f.is_finite());
+        let max = r.iter().fold(0f32, |m, &f| m.max(f.abs()));
+        let scale = if finite { max / top } else { f32::NAN };
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let q = |&f: &f32| (f * inv).round().clamp(-top, top) as i32;
+        (r.iter().map(q).collect(), scale)
     }
 }
 
-fn pc(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+/// The formats of a cache's K and V sides, with the suffix of the attention kernels that read them.
+#[derive(Clone, Copy)]
+struct Format {
+    k: Cell,
+    v: Cell,
+    kernel: &'static str,
 }
-
-fn buf(vk: &Vulkan, data: &[f32]) -> Buffer {
-    let b = vk.buffer((data.len().max(1) * 4) as u64).expect("buffer");
-    if !data.is_empty() {
-        let raw: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-        vk.upload(&b, &raw).expect("upload");
-    }
-    b
-}
-
-fn floats(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
-/// The reference rule (`KvStore::Q4`): scale = max|x| / 7 (NaN for a non-finite row), q = round(x / scale) clamped to +-7, stored as q + 8.
-fn quant_row(r: &[f32]) -> (Vec<u8>, f32) {
-    let finite = r.iter().all(|f| f.is_finite());
-    let max = r.iter().fold(0f32, |m, &f| m.max(f.abs()));
-    let scale = if finite { max / 7.0 } else { f32::NAN };
-    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-    (
-        r.iter()
-            .map(|&f| ((f * inv).round().clamp(-7.0, 7.0) as i32 + 8) as u8)
-            .collect(),
-        scale,
-    )
-}
+const Q4: Format = Format {
+    k: Cell::Q4,
+    v: Cell::Q4,
+    kernel: "q4",
+};
+const INT8: Format = Format {
+    k: Cell::Int8,
+    v: Cell::Int8,
+    kernel: "i8",
+};
+const K8V4: Format = Format {
+    k: Cell::Int8,
+    v: Cell::Q4,
+    kernel: "k8v4",
+};
 
 /// Records and runs one dispatch on a fresh recorder (the buffers outlive the submission).
 fn run(vk: &Vulkan, name: &str, sg: Option<u32>, bufs: &[&Buffer], push: &[u8], groups: [u32; 3]) {
@@ -70,49 +93,51 @@ fn run(vk: &Vulkan, name: &str, sg: Option<u32>, bufs: &[&Buffer], push: &[u8], 
     vk.free_pipeline(pipe);
 }
 
-/// The nibble of element `d` of row `r` in the stored words.
-fn nibble(words: &[u8], r: usize, d: usize) -> u8 {
-    (words[r * 128 + d / 2] >> (4 * (d % 2))) & 15
-}
-
 struct Cache {
     q: Buffer,
     sc: Buffer,
     deq: Vec<f32>,
 }
 
-/// Stores `src` rows (n_kv-grouped) with `kv_store_q4`, checks the store against the CPU rule and returns the cache with its dequantisation.
-fn store(vk: &Vulkan, src: &[f32], rows: usize, n_kv: usize) -> Cache {
+/// Stores `src` rows (n_kv-grouped), checks the store against the CPU rule and returns the cache with its dequantisation.
+fn store(vk: &Vulkan, cell: Cell, src: &[f32], n_kv: usize) -> Cache {
     let hd = 256;
+    let rows = src.len() / hd;
+    let size = (rows * cell.row_bytes()) as u64;
     let sbuf = buf(vk, src);
-    let qbuf = vk.buffer((rows * 128) as u64).expect("q");
+    let qbuf = vk.buffer(size).expect("q");
     let cbuf = vk.buffer((rows * 4) as u64).expect("scales");
     run(
         vk,
-        "kv_store_q4",
+        cell.store_kernel(),
         None,
         &[&sbuf, &qbuf, &cbuf],
         &pc(&[n_kv as u32, 0]),
         [rows as u32, 1, 1],
     );
-    let q = vk.download(&qbuf, (rows * 128) as u64).expect("q down");
+    let q = vk.download(&qbuf, size).expect("q down");
     let sc = floats(&vk.download(&cbuf, (rows * 4) as u64).expect("sc down"));
     let mut deq = vec![0f32; rows * hd];
     for r in 0..rows {
-        let (wq, ws) = quant_row(&src[r * hd..(r + 1) * hd]);
+        let (wq, ws) = cell.quant_row(&src[r * hd..(r + 1) * hd]);
+        if ws.is_nan() {
+            // a NaN scale, so the finite guard still fires downstream
+            assert!(sc[r].is_nan(), "row {r}: scale {} for a NaN row", sc[r]);
+            continue;
+        }
         assert!(
             (sc[r] - ws).abs() <= 1e-6 * ws.abs(),
             "row {r}: scale {} want {ws}",
             sc[r]
         );
         for d in 0..hd {
-            let got = nibble(&q, r, d);
+            let got = cell.value(&q, r, d);
             assert!(
-                (i16::from(got) - i16::from(wq[d])).abs() <= 1,
+                (got - wq[d]).abs() <= 1,
                 "row {r} dim {d}: {got} want {}",
                 wq[d]
             );
-            deq[r * hd + d] = (f32::from(got) - 8.0) * sc[r];
+            deq[r * hd + d] = got as f32 * sc[r];
         }
     }
     Cache {
@@ -122,46 +147,8 @@ fn store(vk: &Vulkan, src: &[f32], rows: usize, n_kv: usize) -> Cache {
     }
 }
 
-/// As [`store`] for the int8 K side of `K8V4` (`kv_store_i8`: scale = max|x| / 127, one byte per value).
-fn store_i8(vk: &Vulkan, src: &[f32], rows: usize, n_kv: usize) -> Cache {
-    let hd = 256;
-    let sbuf = buf(vk, src);
-    let qbuf = vk.buffer((rows * hd) as u64).expect("q");
-    let cbuf = vk.buffer((rows * 4) as u64).expect("scales");
-    run(
-        vk,
-        "kv_store_i8",
-        None,
-        &[&sbuf, &qbuf, &cbuf],
-        &pc(&[n_kv as u32, 0]),
-        [rows as u32, 1, 1],
-    );
-    let q = vk.download(&qbuf, (rows * hd) as u64).expect("q down");
-    let sc = floats(&vk.download(&cbuf, (rows * 4) as u64).expect("sc down"));
-    let deq = (0..rows * hd)
-        .map(|j| f32::from(q[j] as i8) * sc[j / hd])
-        .collect();
-    Cache {
-        q: qbuf,
-        sc: cbuf,
-        deq,
-    }
-}
-
-/// The K side of a cache: 4-bit for `q4`, int8 for `K8V4`.
-fn store_k(vk: &Vulkan, k8v4: bool, src: &[f32], rows: usize, n_kv: usize) -> Cache {
-    if k8v4 {
-        store_i8(vk, src, rows, n_kv)
-    } else {
-        store(vk, src, rows, n_kv)
-    }
-}
-
-fn split_attention(k8v4: bool) {
-    let Ok(vk) = Vulkan::new() else {
-        eprintln!("SKIP: no Vulkan device");
-        return;
-    };
+fn split_attention(format: Format) {
+    let Some(vk) = device() else { return };
     let mut rng = Rng(5);
     let (n_head, n_kv, hd) = (12usize, 2usize, 256usize);
     let (pos0, t) = (1300usize, 3usize);
@@ -179,26 +166,13 @@ fn split_attention(k8v4: bool) {
     }
     k[5 * hd..6 * hd].fill(0.0);
     let (ck, cv) = (
-        store_k(&vk, k8v4, &k, rows, n_kv),
-        store(&vk, &v, rows, n_kv),
+        store(&vk, format.k, &k, n_kv),
+        store(&vk, format.v, &v, n_kv),
     );
-    // a NaN row: a NaN scale, so the finite guard still fires downstream
+    // a NaN row
     let mut bad = rng.vec(hd, 1.0);
     bad[17] = f32::NAN;
-    let (bs, bq, bc) = (
-        buf(&vk, &bad),
-        vk.buffer(128).expect("q"),
-        vk.buffer(4).expect("sc"),
-    );
-    run(
-        &vk,
-        "kv_store_q4",
-        None,
-        &[&bs, &bq, &bc],
-        &pc(&[1, 0]),
-        [1, 1, 1],
-    );
-    assert!(floats(&vk.download(&bc, 4).expect("sc"))[0].is_nan());
+    store(&vk, format.v, &bad, 1);
     // the split attention over that cache against a CPU softmax over its dequantised values
     let (kd, vd) = (&ck.deq, &cv.deq);
     let q = rng.vec(t * n_head * hd, 1.0);
@@ -212,11 +186,7 @@ fn split_attention(k8v4: bool) {
     let ns = (pos0 + t).div_ceil(512);
     run(
         &vk,
-        if k8v4 {
-            "attention_split_k8v4"
-        } else {
-            "attention_split_q4"
-        },
+        &format!("attention_split_{}", format.kernel),
         Some(32),
         &[&bqq, &ck.q, &cv.q, &bpart, &ck.sc, &cv.sc],
         &pc(&[
@@ -268,17 +238,14 @@ fn split_attention(k8v4: bool) {
             }
         }
     }
-    eprintln!("q4 split attention: worst abs {worst:e}");
+    eprintln!("{} split attention: worst abs {worst:e}", format.kernel);
     assert!(worst < 2e-4, "worst {worst}");
 }
 
 /// The cooperative prompt attention reading 4-bit (or, with `k8v4`, int8 K and 4-bit V) cells (one pass, and split over cell ranges with the merge) equals the f32 kernels run on
 /// the CPU-dequantised cache bit for bit: the staged f16 tiles hold the same values.
-fn coop_attention(k8v4: bool) {
-    let Ok(vk) = Vulkan::new() else {
-        eprintln!("SKIP: no Vulkan device");
-        return;
-    };
+fn coop_attention(format: Format) {
+    let Some(vk) = device() else { return };
     let mut rng = Rng(11);
     let (n_head, n_kv, hd) = (12usize, 2usize, 256usize);
     let g = n_head / n_kv;
@@ -289,8 +256,8 @@ fn coop_attention(k8v4: bool) {
         let k = rng.vec(rows * hd, 1.0);
         let v = rng.vec(rows * hd, 1.0);
         let (ck, cv) = (
-            store_k(&vk, k8v4, &k, rows, n_kv),
-            store(&vk, &v, rows, n_kv),
+            store(&vk, format.k, &k, n_kv),
+            store(&vk, format.v, &v, n_kv),
         );
         let (bkd, bvd) = (buf(&vk, &ck.deq), buf(&vk, &cv.deq));
         let q = rng.vec(t * n_head * hd, 1.0);
@@ -323,10 +290,10 @@ fn coop_attention(k8v4: bool) {
             let bog = vk.buffer((n_kv * rpad * hd * 4) as u64).expect("og");
             let (kb, vb) = if q4 { (&ck.q, &cv.q) } else { (&bkd, &bvd) };
             if ns == 1 {
-                let name = match (q4, k8v4) {
-                    (true, true) => "attention_coop_k8v4",
-                    (true, false) => "attention_coop_q4",
-                    _ => "attention_coop",
+                let name = if q4 {
+                    format!("attention_coop_{}", format.kernel)
+                } else {
+                    "attention_coop".to_owned()
                 };
                 let mut bufs = vec![&bqg, kb, vb, &bog];
                 if q4 {
@@ -334,7 +301,7 @@ fn coop_attention(k8v4: bool) {
                 }
                 run(
                     &vk,
-                    name,
+                    &name,
                     Some(32),
                     &bufs,
                     &pa,
@@ -343,10 +310,10 @@ fn coop_attention(k8v4: bool) {
             } else {
                 let bpart = vk.buffer((ns * n_kv * rpad * hd * 4) as u64).expect("part");
                 let bml = vk.buffer((ns * n_kv * rpad * 8) as u64).expect("ml");
-                let name = match (q4, k8v4) {
-                    (true, true) => "attention_coop_part_k8v4",
-                    (true, false) => "attention_coop_part_q4",
-                    _ => "attention_coop_part",
+                let name = if q4 {
+                    format!("attention_coop_part_{}", format.kernel)
+                } else {
+                    "attention_coop_part".to_owned()
                 };
                 let mut bufs = vec![&bqg, kb, vb, &bpart, &bml];
                 if q4 {
@@ -354,7 +321,7 @@ fn coop_attention(k8v4: bool) {
                 }
                 run(
                     &vk,
-                    name,
+                    &name,
                     Some(32),
                     &bufs,
                     &pa,
@@ -391,27 +358,33 @@ fn coop_attention(k8v4: bool) {
             "pos0 {pos0} t {t} splits {ns}: the 4-bit kernel differs from the f32 kernel on the dequantised cache by {worst:e}"
         );
         eprintln!(
-            "q4 coop attention pos0 {pos0} t {t} splits {ns}: worst abs {worst:e} against the f32 kernel"
+            "{} coop attention pos0 {pos0} t {t} splits {ns}: worst abs {worst:e} against the f32 kernel",
+            format.kernel
         );
     }
 }
 
 #[test]
 fn the_q4_store_and_split_attention_match_the_reference() {
-    split_attention(false);
+    split_attention(Q4);
+}
+
+#[test]
+fn the_int8_store_and_split_attention_match_the_reference() {
+    split_attention(INT8);
 }
 
 #[test]
 fn the_k8v4_split_attention_matches_the_reference() {
-    split_attention(true);
+    split_attention(K8V4);
 }
 
 #[test]
 fn the_q4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
-    coop_attention(false);
+    coop_attention(Q4);
 }
 
 #[test]
 fn the_k8v4_coop_attention_matches_the_f32_kernels_on_the_dequantised_cache() {
-    coop_attention(true);
+    coop_attention(K8V4);
 }

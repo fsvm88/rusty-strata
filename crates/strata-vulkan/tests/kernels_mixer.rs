@@ -2,52 +2,10 @@
 //! head norm and recurrence (over a chunk of tokens in one dispatch) against the CPU engine's own functions (`strata_engine::deltanet`).
 #![allow(missing_docs)]
 
+mod common;
+use common::{Rng, buf, device, floats, pc};
 use strata_engine::deltanet::{LinearShape, conv_step, delta_step};
 use strata_vulkan::{Bind, Buffer, Vulkan, shader};
-
-struct Rng(u64);
-impl Rng {
-    fn unit(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-    fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
-        (0..n).map(|_| self.unit() * scale).collect()
-    }
-}
-
-fn bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-fn floats(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-fn pc(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
-fn device() -> Option<Vulkan> {
-    let vk = Vulkan::new().ok();
-    if vk.is_none() {
-        eprintln!("SKIP: no Vulkan device with cooperative matrices");
-    }
-    vk
-}
-
-fn buf(vk: &Vulkan, data: &[f32]) -> Buffer {
-    let b = vk.buffer((data.len().max(1) * 4) as u64).expect("buffer");
-    if !data.is_empty() {
-        vk.upload(&b, &bytes(data)).expect("upload");
-    }
-    b
-}
 
 /// One dispatch of `name` over `bufs` (in binding order), then reads back buffer `read` (all f32).
 fn run(

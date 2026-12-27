@@ -1,34 +1,9 @@
 //! Each ported kernel of the native Vulkan engine (ADR 0047 stage 3) against a CPU reference on the same inputs.
 #![allow(missing_docs)]
 
+mod common;
+use common::{Rng, bytes, device, floats, pc};
 use strata_vulkan::{Bind, Vulkan, shader};
-
-struct Rng(u64);
-impl Rng {
-    fn unit(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
-fn bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn floats(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
-fn pc(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
 
 /// Runs the shader `name` over three f32 input/output buffers (a, b, o) and returns `o`.
 fn run3(
@@ -69,14 +44,6 @@ fn run3(
     vk.free_buffer(bb);
     vk.free_buffer(bo);
     Some(out)
-}
-
-fn device() -> Option<Vulkan> {
-    let vk = Vulkan::new().ok();
-    if vk.is_none() {
-        eprintln!("SKIP: no Vulkan device with cooperative matrices");
-    }
-    vk
 }
 
 #[test]
