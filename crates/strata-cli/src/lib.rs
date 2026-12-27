@@ -10,6 +10,7 @@ pub mod download;
 pub mod fsutil;
 pub mod http;
 pub mod launch;
+mod mcp_choice;
 pub mod mcp_server;
 pub mod models;
 pub mod monitor;

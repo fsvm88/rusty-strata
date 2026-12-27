@@ -26,6 +26,7 @@ use crate::catalog;
 use crate::connect;
 use crate::doctor;
 use crate::download;
+use crate::mcp_choice;
 use crate::models;
 use crate::runstate::{self, RunState, is_alive};
 
@@ -726,48 +727,19 @@ impl Mcp {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let chosen = if let Some(w) = want {
-            let by = models
-                .iter()
-                .find(|m| m["path"].as_str() == Some(w) || m["name"].as_str() == Some(w));
-            match by {
-                Some(m) => m.clone(),
-                None => {
-                    return Err(format!(
-                        "no model {w:?} was found; only model files under the model directories are accepted. Found: {}",
-                        names()
-                    ));
-                }
-            }
-        } else {
-            let states = runstate::read_all(&self.opts.state_dir, &is_alive);
-            let running = runstate::default_server(&states).and_then(|s| {
-                models
-                    .iter()
-                    .find(|m| m["path"].as_str() == Some(s.model.as_str()))
-            });
-            match running {
-                Some(m) => m.clone(),
-                None => {
-                    let mut best: Option<(&Value, u64)> = None;
-                    for m in &models {
-                        if let Some(p) = m["path"].as_str() {
-                            let t = std::fs::metadata(p)
-                                .and_then(|md| md.modified())
-                                .ok()
-                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map_or(0, |d| d.as_secs());
-                            if best.is_none_or(|(_, bt)| t > bt) {
-                                best = Some((m, t));
-                            }
-                        }
-                    }
-                    match best {
-                        Some((m, _)) => m.clone(),
-                        None => models.first().cloned().unwrap_or(Value::Null),
-                    }
-                }
-            }
+        let states = runstate::read_all(&self.opts.state_dir, &is_alive);
+        let running = runstate::default_server(&states).map(|s| s.model.as_str());
+        let modified = |p: &str| {
+            let at = std::fs::metadata(p).and_then(|md| md.modified()).ok();
+            at.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs())
+        };
+        let Some(chosen) = mcp_choice::model(&models, want, running, modified).cloned() else {
+            return Err(format!(
+                "no model {:?} was found; only model files under the model directories are accepted. Found: {}",
+                want.unwrap_or_default(),
+                names()
+            ));
         };
         let path = chosen["path"]
             .as_str()
@@ -910,46 +882,8 @@ impl Mcp {
         let starting = self.starting_jobs();
         let failed = self.failed_starts();
         let downloads = self.pull_reports();
-        let model_count = models.len();
-        let mut summary = if let Some(r) = running.first() {
-            let busy = match r["busy"].as_bool() {
-                Some(true) => ", busy",
-                Some(false) => ", idle",
-                None => "",
-            };
-            format!(
-                "Strata is running on port {}: {}{busy}",
-                r["port"],
-                r["model"].as_str().unwrap_or("?")
-            )
-        } else if let Some(s) = starting.first() {
-            format!(
-                "Strata is loading {} (port {})",
-                s["model"].as_str().unwrap_or("?"),
-                s["port"]
-            )
-        } else if let Some(f) = failed.last() {
-            format!(
-                "Strata is not running; the last start on port {} failed (exit {}): {}",
-                f["port"],
-                f["exit"].as_str().unwrap_or("?"),
-                f["last"].as_str().unwrap_or("no log line")
-            )
-        } else {
-            "Strata is not running".to_owned()
-        };
-        if let Some(d) = downloads
-            .iter()
-            .find(|d| d["result"] == "running")
-            .and_then(|d| d["download"]["name"].as_str())
-        {
-            summary.push_str(&format!("; a download is running ({d})"));
-        }
-        summary.push_str(&if model_count == 0 {
-            "; no model files were found".to_owned()
-        } else {
-            format!("; {model_count} model files found on disk")
-        });
+        let summary =
+            mcp_choice::status_summary((&running, &starting, &failed), &downloads, models.len());
         let mut out = json!({
             "summary": summary,
             "running": running,
@@ -1513,62 +1447,28 @@ impl Mcp {
         let states = runstate::read_all(&self.opts.state_dir, &is_alive);
         let port = match port_of(args)? {
             Some(p) => p,
-            None => match states.as_slice() {
-                [one] => one.port,
-                [] => match log_ports(&self.opts.state_dir).as_slice() {
-                    [only] => *only,
-                    [] => {
-                        return Err(
-                            "no server log exists yet: start a server with strata_start".to_owned()
-                        );
-                    }
-                    other => {
-                        return Err(format!(
-                            "several launch logs exist ({}); pass port to choose one",
-                            other
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                    }
-                },
-                _ => {
-                    return Err(format!(
-                        "several servers are running ({}); pass port to choose one",
-                        states
-                            .iter()
-                            .map(|s| s.port.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-            },
+            None => {
+                let running: Vec<u16> = states.iter().map(|s| s.port).collect();
+                mcp_choice::log_port(&running, &log_ports(&self.opts.state_dir))?
+            }
         };
         // a launch writes launch-<port>.log; a start through this MCP server writes its own log until the server is
         // up, so a start that failed before that point is readable here too (S22-R014)
         let launch_log = self.opts.state_dir.join(format!("launch-{port}.log"));
         let mcp_log = self.opts.state_dir.join(format!("mcp-start-{port}.log"));
-        let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        // A live server's own log is the one to read. Otherwise (a start that failed before `launch` created its log) a
-        // failed start leaves the previous server's launch log in place: pick the newer file then.
+        let written = |p: &Path| {
+            let file = std::fs::metadata(p).ok()?;
+            Some(file.modified().unwrap_or(UNIX_EPOCH))
+        };
         let live = states.iter().any(|s| s.port == port);
-        let log = if live && launch_log.exists() {
-            launch_log
-        } else {
-            match (launch_log.exists(), mcp_log.exists()) {
-                (true, true) => match (mtime(&launch_log), mtime(&mcp_log)) {
-                    (Some(a), Some(b)) if b > a => mcp_log,
-                    _ => launch_log,
-                },
-                (true, false) => launch_log,
-                (false, true) => mcp_log,
-                (false, false) => {
-                    return Ok(json!({
-                        "summary": format!("no {source} log exists yet ({})", launch_log.display()),
-                        "source": source, "log": launch_log, "lines": [],
-                    }));
-                }
+        let log = match mcp_choice::log(live, written(&launch_log), written(&mcp_log)) {
+            Some(mcp_choice::Log::Launch) => launch_log,
+            Some(mcp_choice::Log::Start) => mcp_log,
+            None => {
+                return Ok(json!({
+                    "summary": format!("no {source} log exists yet ({})", launch_log.display()),
+                    "source": source, "log": launch_log, "lines": [],
+                }));
             }
         };
         let tail = read_tail(&log, lines, LOG_TAIL_BYTES).map_err(|e| e.to_string())?;
