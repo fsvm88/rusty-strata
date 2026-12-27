@@ -9,11 +9,12 @@
 # Include an identical-condition null run now and then: the first condition in the list reads 0.3-1% faster than its twins.
 OUT=$1; BIN=$2; CYC=$3; shift 3
 LOG=${STRATA_PAIRED_LOG:-/tmp/strata-paired}; mkdir -p $LOG
-M=${STRATA_MODEL_DIR:-/var/lib/strata/Strata-data/models/swift-iq3_s}
-GGUF=${STRATA_GGUF:-$M/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf}
-PROFILE=${STRATA_PROFILE:-$M/iq3s-profile.bin}
+M=${STRATA_MODEL_DIR:-/var/lib/strata/Strata-data/models/qwen4-35b-a3b}
+GGUF=${STRATA_GGUF:-$M/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}
+PROFILE=${STRATA_PROFILE:-$M/q5xl-profile.bin}
+[ -f "$GGUF" ] || { echo "no model file $GGUF (set STRATA_GGUF)"; exit 1; }
 rm -rf /tmp/strata-exp; mkdir -p /tmp/strata-exp; : > $OUT
-STRATA_PLE_STREAM=1 STRATA_PLE_CACHE_MIB=1024 $BIN serve --device hip --model $GGUF --context 8192 --kv int8 --threads 16 --cpu-set none --port 8099 --set device.vram_budget_mib=4096 --set device.expert_cache_mib=8192 --set device.expert_profile=$PROFILE --set device.expert_adapt_every=128 > $LOG/serve.log 2>&1 &
+$BIN serve --device hip --model $GGUF --context 8192 --kv int8 --threads 16 --cpu-set none --port 8099 --set device.vram_budget_mib=3072 --set device.vram_governor=false --set device.expert_cache_mib=6144 --set device.expert_profile=$PROFILE --set device.expert_adapt_every=128 > $LOG/serve.log 2>&1 &
 PID=$!
 until curl -s localhost:8099/health | grep -q '"status":"ok"'; do sleep 2; done
 curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8099/load >/dev/null
