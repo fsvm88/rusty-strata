@@ -1,5 +1,9 @@
 # Session state (resume log)
 
+## Mechanical DRY implementation, 2026-12-27: IN PROGRESS
+- User selected "Mechanical reuse first" from the third survey. Small commits, scoped tests, no numerical/device hot-path redesign in this pass. Queue: existing-helper reuse and host-side validation, then T1-T5 fixture drivers; numerical P1/P2/P4 and the other hot paths wait for a later gated pass.
+- Survey and ranked queue committed at `0a122493`. Full CI has not run for the new implementation series yet.
+
 ## Third DRY survey, 2026-12-27: DONE, survey only
 - At `d7b4d184` on clean `main`. Fresh full index: 25,939 nodes, 146,292 edges, 1,227 files (117 partial parses, 738 unresolved calls, 40 exclusions by design).
 - Repeat scan: 1,023 files, 276,008 retained lines; 590 exact groups / 8,943 extra lines and 806 masked groups / 20,098, down from 596 / 9,059 and 817 / 20,406 at `8614bbc7`. These are clone upper bounds, not savings.

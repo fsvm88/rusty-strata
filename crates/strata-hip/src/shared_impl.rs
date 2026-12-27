@@ -27,12 +27,7 @@ macro_rules! session_state_methods {
         /// # Errors
         /// [`HipError::Invalid`] when `n` is past the current position.
         pub fn truncate_to(&mut self, n: usize) -> Result<(), HipError> {
-            if n > self.pos {
-                return Err(HipError::Invalid(format!(
-                    "cannot roll back to {n}: the position is {}",
-                    self.pos
-                )));
-            }
+            crate::whole_model::check_rollback(self.pos, n)?;
             crate::dense_seq::truncate_cpu(&mut self.cpu_state, n, self.shape.kvdim);
             crate::dense_seq::refill_rings(
                 &self.hip,

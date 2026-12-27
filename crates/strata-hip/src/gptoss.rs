@@ -970,19 +970,9 @@ impl<'a> HipGptOss<'a> {
     /// # Errors
     /// [`HipError::Invalid`] when `n` is past the current position.
     pub fn truncate_to(&mut self, n: usize) -> Result<(), HipError> {
-        if n > self.pos {
-            return Err(HipError::Invalid(format!(
-                "cannot roll back to {n}: the position is {}",
-                self.pos
-            )));
-        }
+        crate::whole_model::check_rollback(self.pos, n)?;
         let width = self.cpu.hp.n_head_kv * self.cpu.hp.head_dim;
-        for l in &mut self.state.layers {
-            if let strata_engine::model::LayerState::Attn(c) = l {
-                c.truncate(n * width, n);
-            }
-        }
-        self.state.pos = n as u32;
+        crate::dense_seq::truncate_cpu(&mut self.state, n, width);
         self.pos = n;
         Ok(())
     }

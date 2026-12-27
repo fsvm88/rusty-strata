@@ -177,6 +177,16 @@ pub(crate) fn check_head(hd: usize, n_rot: usize, max: usize) -> Result<(), HipE
     Ok(())
 }
 
+/// Refuses a rollback past the sequence's current position, before any cache is touched.
+pub(crate) fn check_rollback(pos: usize, n: usize) -> Result<(), HipError> {
+    if n > pos {
+        return Err(HipError::Invalid(format!(
+            "cannot roll back to {n}: the position is {pos}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn context_full(context: usize) -> HipError {
     HipError::Invalid(format!("context {context} is full"))
 }
@@ -316,6 +326,22 @@ pub(crate) fn layer_runs(mask: &[bool]) -> Vec<LayerRun> {
         LayerRun { layers, device }
     });
     runs.collect()
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::check_rollback;
+
+    #[test]
+    fn rollback_checks_the_position_before_touching_state() {
+        assert!(check_rollback(3, 0).is_ok());
+        assert!(check_rollback(3, 3).is_ok());
+        let e = check_rollback(3, 4).unwrap_err().to_string();
+        assert!(
+            e.contains("cannot roll back to 4: the position is 3"),
+            "{e}"
+        );
+    }
 }
 
 #[cfg(test)]
