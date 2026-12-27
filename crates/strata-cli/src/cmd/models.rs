@@ -169,7 +169,8 @@ pub(crate) fn models_pull(
     )
     .map_err(|e| match e {
         strata_cli::download::DownloadError::BadUrl(_)
-        | strata_cli::download::DownloadError::BadName(_) => CliError::Usage(e.to_string()),
+        | strata_cli::download::DownloadError::BadName(_)
+        | strata_cli::download::DownloadError::BadHash(_) => CliError::Usage(e.to_string()),
         other => CliError::Engine(other.to_string()),
     })?;
     if human {

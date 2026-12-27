@@ -585,6 +585,26 @@ fn a_redirect_to_a_non_local_host_is_refused_and_not_followed() {
 
 // covers S16-R004
 #[test]
+fn a_digest_that_no_file_can_have_is_refused_before_the_download() {
+    let d = data();
+    let s = serve(d.clone(), Behaviour::default());
+    let good = hex(&d);
+    let prefixed = format!("sha256:{good}");
+    let short = &good[1..];
+    let long = format!("{good}0");
+    let not_hex = format!("g{}", &good[1..]);
+    for bad in ["", short, &long, &not_hex, &prefixed] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = pull_to(dir.path(), &s.url, Some(bad)).unwrap_err();
+        assert!(matches!(e, DownloadError::BadHash(_)), "{bad:?}: {e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{bad:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    pull_to(dir.path(), &s.url, Some(&format!(" {good}\n"))).unwrap();
+}
+
+// covers S16-R004
+#[test]
 fn unsafe_requests_are_refused_before_any_network_use() {
     let dir = tempfile::tempdir().unwrap();
     let bad_url = |u: &str| matches!(pull_to(dir.path(), u, None), Err(DownloadError::BadUrl(_)));

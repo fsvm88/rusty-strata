@@ -89,7 +89,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, CatalogError> {
             problems.push(format!("{who}: the url must start with https://"));
         }
         if let Some(h) = &e.sha256
-            && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            && !crate::download::is_sha256_hex(h)
         {
             problems.push(format!("{who}: sha256 must be 64 hexadecimal digits"));
         }

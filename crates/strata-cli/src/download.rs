@@ -41,6 +41,9 @@ pub enum DownloadError {
     /// The file name is not safe or not a model file.
     #[error("{0}")]
     BadName(String),
+    /// The expected digest is not a sha256 digest, so no download could match it.
+    #[error("sha256 {0:?}: 64 hexadecimal digits are needed; nothing was downloaded")]
+    BadHash(String),
     /// The final file is already there.
     #[error("{0} already exists; nothing was downloaded")]
     Exists(PathBuf),
@@ -122,6 +125,11 @@ pub(crate) fn check_name(name: &str) -> Result<(), DownloadError> {
         return bad("must end in .gguf");
     }
     Ok(())
+}
+
+/// Whether `digest` is written as a sha256 digest: 64 hexadecimal digits, nothing around them.
+pub(crate) fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Free bytes on the file system holding `dir` (statvfs). `strata mcp` uses it to check a download's plan
@@ -215,6 +223,9 @@ pub fn pull(
     p: &Pull<'_>,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, DownloadError> {
+    if let Some(h) = p.sha256.filter(|h| !is_sha256_hex(h.trim())) {
+        return Err(DownloadError::BadHash(h.to_owned()));
+    }
     let uri: ureq::http::Uri = p
         .url
         .parse()
