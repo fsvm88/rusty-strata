@@ -10,6 +10,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::mcp_entry::Entry;
 use crate::{ConfigError, Secret};
 
 /// Default `mcp.timeout_s` (seconds): the `tools/call` deadline.
@@ -269,18 +270,6 @@ fn invalid(path: &Path, message: String) -> ConfigError {
     ConfigError::Invalid(format!("{}: {message}", path.display()))
 }
 
-fn opt_string(
-    value: Option<&Value>,
-    path: &Path,
-    what: &str,
-) -> Result<Option<String>, ConfigError> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(v) => Err(invalid(path, format!("{what}: expected text, not {v}"))),
-    }
-}
-
 /// Python `str()` for the scalar JSON values the upstream configs use, compact JSON for the rest.
 pub(crate) fn py_str(v: &Value) -> String {
     match v {
@@ -292,93 +281,28 @@ pub(crate) fn py_str(v: &Value) -> String {
     }
 }
 
-fn string_map(
-    value: Option<&Value>,
-    path: &Path,
-    what: &str,
-) -> Result<BTreeMap<String, Secret>, ConfigError> {
-    match value {
-        None | Some(Value::Null) => Ok(BTreeMap::new()),
-        Some(Value::Object(o)) => Ok(o
-            .iter()
-            .map(|(k, v)| (k.clone(), Secret::new(py_str(v))))
-            .collect()),
-        Some(v) => Err(invalid(
-            path,
-            format!("{what}: expected an object of text values, not {v}"),
-        )),
-    }
-}
-
 fn file_server(name: &str, value: &Value, path: &Path) -> Result<McpServerCfg, ConfigError> {
-    let Value::Object(o) = value else {
-        return Err(invalid(
-            path,
-            format!("mcpServers.{name}: expected an object"),
-        ));
-    };
-    let disabled = match o.get("disabled") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(v) => {
-            return Err(invalid(
-                path,
-                format!("mcpServers.{name}.disabled: expected true or false, not {v}"),
-            ));
-        }
-    };
-    if disabled {
+    let wrong = |e: String| invalid(path, e);
+    let entry = Entry::new("mcpServers", name, value).map_err(wrong)?;
+    if entry.disabled().map_err(wrong)? {
         // omitted before transport validation, as upstream does
         return Ok(McpServerCfg {
             disabled: true,
             ..McpServerCfg::default()
         });
     }
-    if let Some(Value::String(kind)) = o.get("type")
-        && kind == "sse"
-    {
-        return Err(invalid(
-            path,
-            format!(
-                "mcpServers.{name}: uses the old SSE transport (\"type\": \"sse\"); Strata speaks Streamable HTTP"
-            ),
-        ));
-    }
-    let command = opt_string(
-        o.get("command"),
-        path,
-        &format!("mcpServers.{name}.command"),
-    )?;
-    let url = opt_string(o.get("url"), path, &format!("mcpServers.{name}.url"))?;
-    let cwd = opt_string(o.get("cwd"), path, &format!("mcpServers.{name}.cwd"))?;
-    let args = match o.get("args") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(a)) => {
-            let mut out = Vec::with_capacity(a.len());
-            for x in a {
-                let Some(s) = x.as_str() else {
-                    return Err(invalid(
-                        path,
-                        format!("mcpServers.{name}.args: expected a list of text, not {x}"),
-                    ));
-                };
-                out.push(s.to_owned());
-            }
-            out
-        }
-        Some(v) => {
-            return Err(invalid(
-                path,
-                format!("mcpServers.{name}.args: expected a list of text, not {v}"),
-            ));
-        }
+    entry.check_transport().map_err(wrong)?;
+    let secrets = |key: &str| -> Result<BTreeMap<String, Secret>, ConfigError> {
+        let pairs = entry.pairs(key).map_err(wrong)?;
+        Ok(pairs
+            .map(|(k, v)| (k.clone(), Secret::new(py_str(v))))
+            .collect())
     };
-    let env = string_map(o.get("env"), path, &format!("mcpServers.{name}.env"))?;
-    let headers = string_map(
-        o.get("headers"),
-        path,
-        &format!("mcpServers.{name}.headers"),
-    )?;
+    let (command, url) = (entry.text("command"), entry.text("url"));
+    let (command, url) = (command.map_err(wrong)?, url.map_err(wrong)?);
+    let cwd = entry.text("cwd").map_err(wrong)?;
+    let args = entry.args().map_err(wrong)?;
+    let (env, headers) = (secrets("env")?, secrets("headers")?);
     let server = McpServerCfg {
         command,
         args,

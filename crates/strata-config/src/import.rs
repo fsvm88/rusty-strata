@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::mcp::py_str;
+use crate::mcp_entry::Entry;
 use crate::{Config, ConfigError};
 
 /// The result of an import.
@@ -193,53 +194,14 @@ fn mcp_error(message: String) -> ConfigError {
     ConfigError::Invalid(message)
 }
 
-fn mcp_string(value: Option<&Value>, name: &str, key: &str) -> Result<Option<String>, ConfigError> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(v) => Err(mcp_error(format!(
-            "mcp_servers.{name}.{key}: expected text, not {v}"
-        ))),
-    }
-}
-
-fn mcp_args(value: Option<&Value>, name: &str) -> Result<Vec<String>, ConfigError> {
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(a)) => {
-            let mut out = Vec::with_capacity(a.len());
-            for x in a {
-                let Some(s) = x.as_str() else {
-                    return Err(mcp_error(format!(
-                        "mcp_servers.{name}.args: expected a list of text, not {x}"
-                    )));
-                };
-                out.push(s.to_owned());
-            }
-            Ok(out)
-        }
-        Some(v) => Err(mcp_error(format!(
-            "mcp_servers.{name}.args: expected a list of text, not {v}"
-        ))),
-    }
-}
-
 fn mcp_string_map(
-    values: Option<&Value>,
+    entry: &Entry<'_>,
     name: &str,
     key: &str,
     warnings: &mut Vec<String>,
 ) -> Result<toml_edit::Table, ConfigError> {
-    let Some(map) = values.filter(|v| !v.is_null()) else {
-        return Ok(toml_edit::Table::new());
-    };
-    let Value::Object(o) = map else {
-        return Err(mcp_error(format!(
-            "mcp_servers.{name}.{key}: expected an object of text values, not {map}"
-        )));
-    };
     let mut table = toml_edit::Table::new();
-    for (k, v) in o {
+    for (k, v) in entry.pairs(key).map_err(mcp_error)? {
         if !v.is_string() {
             warnings.push(format!(
                 "mcp_servers.{name}.{key}.{k}: the value {v} is not a string; written as {:?}",
@@ -327,31 +289,14 @@ fn import_server(
     entry: &Value,
     warnings: &mut Vec<String>,
 ) -> Result<Table, ConfigError> {
-    let Value::Object(o) = entry else {
-        return Err(mcp_error(format!(
-            "mcp_servers.{name}: expected an object, not {entry}"
-        )));
-    };
-    let disabled = match o.get("disabled") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(v) => {
-            return Err(mcp_error(format!(
-                "mcp_servers.{name}.disabled: expected true or false, not {v}"
-            )));
-        }
-    };
+    let entry = Entry::new("mcp_servers", name, entry).map_err(mcp_error)?;
+    let disabled = entry.disabled().map_err(mcp_error)?;
     // a disabled entry is imported as disabled and never started, so its transport is not validated (as in `mcp.rs`)
-    if !disabled
-        && let Some(Value::String(kind)) = o.get("type")
-        && kind == "sse"
-    {
-        return Err(mcp_error(format!(
-            "mcp_servers.{name}: uses the old SSE transport (\"type\": \"sse\"); Strata speaks Streamable HTTP"
-        )));
+    if !disabled {
+        entry.check_transport().map_err(mcp_error)?;
     }
-    let mut command = mcp_string(o.get("command"), name, "command")?;
-    let url = mcp_string(o.get("url"), name, "url")?;
+    let mut command = entry.text("command").map_err(mcp_error)?;
+    let url = entry.text("url").map_err(mcp_error)?;
     if command.is_some() && url.is_some() {
         warnings.push(format!(
             "mcp_servers.{name}: both command and url are set; url is kept and command is ignored"
@@ -363,10 +308,10 @@ fn import_server(
             "mcp_servers.{name}: needs command (a program to start) or url"
         )));
     }
-    let args = mcp_args(o.get("args"), name)?;
-    let env = mcp_string_map(o.get("env"), name, "env", warnings)?;
-    let headers = mcp_string_map(o.get("headers"), name, "headers", warnings)?;
-    let cwd = mcp_string(o.get("cwd"), name, "cwd")?;
+    let args = entry.args().map_err(mcp_error)?;
+    let env = mcp_string_map(&entry, name, "env", warnings)?;
+    let headers = mcp_string_map(&entry, name, "headers", warnings)?;
+    let cwd = entry.text("cwd").map_err(mcp_error)?;
     let mut t = Table::new();
     if let Some(c) = command {
         t.insert("command", value(c));
@@ -393,7 +338,7 @@ fn import_server(
     if disabled {
         t.insert("disabled", value(true));
     }
-    for key in o.keys() {
+    for key in entry.keys() {
         if ![
             "command", "args", "env", "cwd", "url", "headers", "disabled", "type",
         ]
