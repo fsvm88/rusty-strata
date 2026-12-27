@@ -22,8 +22,9 @@ use crate::dense_seq::Kv;
 use crate::mamba2::{DMamba2, MambaChunk, MambaWork};
 use crate::mat::{Mat, model_error, silu_mul_rows};
 use crate::shared_impl::{
-    attn_layers_kv_usage_fn, chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn,
-    whole_model_accessors, whole_model_plan_fit, whole_step_fn,
+    attn_layers_kv_usage_fn, attn_token_fn, chunked_prefill_fn, dense_swiglu_fn, hybrid_slot_fns,
+    mv_fn, plain_forward_fn, routed_token_fn, whole_model_accessors, whole_model_plan_fit,
+    whole_step_fn,
 };
 use crate::whole_model;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
@@ -387,21 +388,16 @@ impl<'a> HipGranite<'a> {
     }
 
     dense_swiglu_fn!();
+    attn_token_fn!();
+    routed_token_fn!(n_ff);
 
     /// One token through every layer; the residual stream is left in `work.x`.
     fn layers_step(&mut self, pos: usize) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
-        let (e, nh, nkv, hd, eps, rs) = (
-            hp.n_embd,
-            hp.n_head,
-            hp.n_head_kv,
-            hp.head_dim,
-            hp.eps,
-            hp.residual_scale,
-        );
+        let (e, eps, rs) = (hp.n_embd, hp.eps, hp.residual_scale);
         let hip = &self.hip;
-        let w = &mut self.work;
         for layer in &self.layers {
+            let w = &self.work;
             hip.rms_norm(&w.x, &layer.attn_norm, e, eps, &w.cur)?;
             match &layer.mixer {
                 DMixer::Mamba(m) => {
@@ -416,52 +412,7 @@ impl<'a> HipGranite<'a> {
                     )?;
                 }
                 DMixer::Attn { q, k, v, o, kv } => {
-                    Self::mv(hip, w, q, &w.cur, &w.qraw)?;
-                    Self::mv(hip, w, k, &w.cur, &w.kraw)?;
-                    Self::mv(hip, w, v, &w.cur, &w.vraw)?;
-                    let (qr, kr) = if hp.rope {
-                        hip.rope(
-                            &w.qraw,
-                            nh,
-                            hd,
-                            hp.n_rot,
-                            pos as u32,
-                            self.theta_scale,
-                            true,
-                            &w.q,
-                        )?;
-                        hip.rope(
-                            &w.kraw,
-                            nkv,
-                            hd,
-                            hp.n_rot,
-                            pos as u32,
-                            self.theta_scale,
-                            true,
-                            &w.k,
-                        )?;
-                        (&w.q, &w.k)
-                    } else {
-                        (&w.qraw, &w.kraw)
-                    };
-                    hip.kv_append_rows(kr, &w.vraw, &kv.k, &kv.v, nkv, hd, pos, 1)?;
-                    hip.attention_sink(
-                        qr,
-                        &kv.k,
-                        &kv.v,
-                        &self.neg_sinks,
-                        pos + 1,
-                        nh,
-                        nkv,
-                        hd,
-                        &w.scores,
-                        self.context,
-                        &w.att,
-                        1,
-                        0,
-                        hp.attention_scale,
-                    )?;
-                    Self::mv(hip, w, o, &w.att, &w.mixed)?;
+                    self.attn_token((q, k, v, o, kv), pos, &w.mixed)?;
                 }
             }
             // the FFN input is the (scaled) mixer output plus the residual
@@ -481,7 +432,7 @@ impl<'a> HipGranite<'a> {
                     down,
                     shared,
                 } => {
-                    let (used, nff) = (hp.n_expert_used, hp.n_ff);
+                    let used = hp.n_expert_used;
                     Self::mv(hip, w, router, &w.cur, &w.logits_r)?;
                     hip.route_ds2(
                         &w.logits_r,
@@ -496,25 +447,7 @@ impl<'a> HipGranite<'a> {
                         &w.wts,
                         1,
                     )?;
-                    if gate.wants_q8_0_ids() || up.wants_q8_0_ids() {
-                        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
-                    }
-                    let q8 = Some((&w.q8d, &w.q8s));
-                    gate.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pg, used)?;
-                    up.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pu, used)?;
-                    silu_mul_rows(hip, &w.pg, &w.pu, nff, used)?;
-                    if down.wants_q8_0_ids() {
-                        hip.quantize_q8_0(&w.pg, &w.q8ad, &w.q8as, used * nff)?;
-                    }
-                    down.matvec_rows(
-                        hip,
-                        Some((&w.ids, 0, 1)),
-                        &w.pg,
-                        Some((&w.q8ad, &w.q8as)),
-                        &w.pd,
-                        used,
-                    )?;
-                    hip.combine_pairs(&w.ffn, &w.pd, &w.wts, used, e, 1)?;
+                    self.routed_token((gate, up, down), &w.ffn)?;
                     if let Some(s) = shared {
                         Self::swiglu(hip, w, s, hp.n_ff_shexp, &w.tmp)?;
                         hip.add_inplace(&w.ffn, &w.tmp, e)?;
@@ -526,7 +459,7 @@ impl<'a> HipGranite<'a> {
             } else {
                 hip.add_inplace(&w.inp, &w.ffn, e)?;
             }
-            std::mem::swap(&mut w.x, &mut w.inp);
+            std::mem::swap(&mut self.work.x, &mut self.work.inp);
         }
         Ok(())
     }
@@ -709,60 +642,15 @@ impl<'a> HipGranite<'a> {
         Ok(())
     }
 
-    /// The whole sequence as one host state (recurrent state and KV caches read back), for a slot file or a saved session.
-    ///
-    /// # Errors
-    /// A device readback error.
-    pub fn slot_state(&self) -> Result<SeqState, HipError> {
-        let hp = &self.cpu.hp;
-        let mut state = self.cpu.new_state_with(KvFormat::F32);
-        for (il, layer) in self.layers.iter().enumerate() {
-            match (&layer.mixer, &mut state.layers[il]) {
-                (DMixer::Mamba(m), LayerState::Linear(ls)) => {
-                    *ls = m.read_state(&self.hip, &self.shape)?;
-                }
-                (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    *c = whole_model::read_kv(&self.hip, kv, self.pos, hp.n_head_kv, hp.head_dim)?;
-                }
-                _ => unreachable!("the state kind always matches the layer kind"),
-            }
-        }
-        state.pos = self.pos as u32;
-        Ok(state)
-    }
-
-    /// Installs a state from [`Self::slot_state`] or a decoded slot.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
-    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-        let hp = &self.cpu.hp;
-        let width = hp.n_head_kv * hp.head_dim;
-        let fresh = self.cpu.new_state_with(KvFormat::F32);
-        let cells = |_| whole_model::Cells::Both(width);
-        let pos = whole_model::check_state(
-            (state.pos, &state.layers),
-            &fresh.layers,
-            self.context,
-            cells,
-        )?;
-        for (il, layer) in self.layers.iter().enumerate() {
-            match (&layer.mixer, &state.layers[il]) {
-                (DMixer::Mamba(m), LayerState::Linear(ls)) => {
-                    m.write_state(&self.hip, &self.shape, ls)?;
-                }
-                (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    whole_model::write_kv(&self.hip, kv, c, hp.head_dim)?;
-                }
-                _ => {
-                    return Err(whole_model::wrong_kind(il));
-                }
-            }
-        }
-        self.pos = pos;
-        self.dirty = false;
-        Ok(())
-    }
+    hybrid_slot_fns!(
+        /// The whole sequence as one host state (recurrent state and KV caches read back), for a slot file or a saved session.
+        ///
+        /// # Errors
+        /// A device readback error.
+        linear: DMixer::Mamba(m), |this, ls|
+        read: *ls = m.read_state(&this.hip, &this.shape)?,
+        write: m.write_state(&this.hip, &this.shape, ls)?,
+    );
 
     attn_layers_kv_usage_fn! {
     /// The KV bytes the sequence holds now, all on the device (the recurrent state is not KV).

@@ -108,6 +108,76 @@ macro_rules! session_state_methods {
 }
 pub(crate) use session_state_methods;
 
+// The slot pair of a whole-model hybrid engine (`granite`, `lfm2`): layers are read and written in order, with the
+// linear mixer's pattern and operations supplied at the call site.
+macro_rules! hybrid_slot_fns {
+    (
+        $(#[$meta:meta])*
+        linear: $linear:pat, |$this:ident, $ls:ident|
+        read: $read:expr,
+        write: $write:expr $(,)?
+    ) => {
+        $(#[$meta])*
+        pub fn slot_state(&self) -> Result<SeqState, HipError> {
+            let hp = &self.cpu.hp;
+            let mut state = self.cpu.new_state_with(KvFormat::F32);
+            for (il, layer) in self.layers.iter().enumerate() {
+                match (&layer.mixer, &mut state.layers[il]) {
+                    (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
+                        *c = crate::whole_model::read_kv(
+                            &self.hip,
+                            kv,
+                            self.pos,
+                            hp.n_head_kv,
+                            hp.head_dim,
+                        )?;
+                    }
+                    ($linear, LayerState::Linear($ls)) => {
+                        let $this = self;
+                        $read
+                    }
+                    _ => unreachable!("the state kind always matches the layer kind"),
+                }
+            }
+            state.pos = self.pos as u32;
+            Ok(state)
+        }
+
+        /// Installs a state from [`Self::slot_state`] or a decoded slot.
+        ///
+        /// # Errors
+        /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
+        pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
+            let hp = &self.cpu.hp;
+            let width = hp.n_head_kv * hp.head_dim;
+            let fresh = self.cpu.new_state_with(KvFormat::F32);
+            let cells = |_| crate::whole_model::Cells::Both(width);
+            let pos = crate::whole_model::check_state(
+                (state.pos, &state.layers),
+                &fresh.layers,
+                self.context,
+                cells,
+            )?;
+            for (il, layer) in self.layers.iter().enumerate() {
+                match (&layer.mixer, &state.layers[il]) {
+                    (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
+                        crate::whole_model::write_kv(&self.hip, kv, c, hp.head_dim)?;
+                    }
+                    ($linear, LayerState::Linear($ls)) => {
+                        let $this = &*self;
+                        $write
+                    }
+                    _ => return Err(crate::whole_model::wrong_kind(il)),
+                }
+            }
+            self.pos = pos;
+            self.dirty = false;
+            Ok(())
+        }
+    };
+}
+pub(crate) use hybrid_slot_fns;
+
 // Routed-expert bookkeeping (HipMoe, HipQwen35, HipQwen4).
 macro_rules! take_route_counts_fn {
     () => {
@@ -483,6 +553,111 @@ macro_rules! dense_swiglu_fn {
     };
 }
 pub(crate) use dense_swiglu_fn;
+
+// One token through an attention layer of a whole-model hybrid engine (`granite`, `nemotron`): Q/K/V, optional
+// interleaved rope, KV append, sink attention and output projection into `out`.
+macro_rules! attn_token_fn {
+    () => {
+        /// One token through an attention layer: Q/K/V, optional interleaved rope, KV append, sink attention and output
+        /// projection into `out`.
+        fn attn_token(
+            &self,
+            (q, k, v, o, kv): (&Mat, &Mat, &Mat, &Mat, &Kv),
+            pos: usize,
+            out: &Buffer,
+        ) -> Result<(), HipError> {
+            let hp = &self.cpu.hp;
+            let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
+            let hip = &self.hip;
+            let w = &self.work;
+            Self::mv(hip, w, q, &w.cur, &w.qraw)?;
+            Self::mv(hip, w, k, &w.cur, &w.kraw)?;
+            Self::mv(hip, w, v, &w.cur, &w.vraw)?;
+            let (qr, kr) = if hp.rope {
+                hip.rope(
+                    &w.qraw,
+                    nh,
+                    hd,
+                    hp.n_rot,
+                    pos as u32,
+                    self.theta_scale,
+                    true,
+                    &w.q,
+                )?;
+                hip.rope(
+                    &w.kraw,
+                    nkv,
+                    hd,
+                    hp.n_rot,
+                    pos as u32,
+                    self.theta_scale,
+                    true,
+                    &w.k,
+                )?;
+                (&w.q, &w.k)
+            } else {
+                (&w.qraw, &w.kraw)
+            };
+            hip.kv_append_rows(kr, &w.vraw, &kv.k, &kv.v, nkv, hd, pos, 1)?;
+            hip.attention_sink(
+                qr,
+                &kv.k,
+                &kv.v,
+                &self.neg_sinks,
+                pos + 1,
+                nh,
+                nkv,
+                hd,
+                &w.scores,
+                self.context,
+                &w.att,
+                1,
+                0,
+                hp.attention_scale,
+            )?;
+            Self::mv(hip, w, o, &w.att, out)
+        }
+    };
+}
+pub(crate) use attn_token_fn;
+
+// The routed expert projection of one token (`granite`, `lfm2`, `bailing`); `$nff` is the expert width field of the
+// model's hyperparameters.
+macro_rules! routed_token_fn {
+    ($nff:ident) => {
+        /// One token through a routed FFN's experts: gate, up, SiLU product, down and the weighted slot sum into `out`.
+        fn routed_token(
+            &self,
+            (gate, up, down): (&Mat, &Mat, &Mat),
+            out: &Buffer,
+        ) -> Result<(), HipError> {
+            let hip = &self.hip;
+            let w = &self.work;
+            let hp = &self.cpu.hp;
+            let (e, used, nff) = (hp.n_embd, hp.n_expert_used, hp.$nff);
+            if gate.wants_q8_0_ids() || up.wants_q8_0_ids() {
+                hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
+            }
+            let q8 = Some((&w.q8d, &w.q8s));
+            gate.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pg, used)?;
+            up.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pu, used)?;
+            silu_mul_rows(hip, &w.pg, &w.pu, nff, used)?;
+            if down.wants_q8_0_ids() {
+                hip.quantize_q8_0(&w.pg, &w.q8ad, &w.q8as, used * nff)?;
+            }
+            down.matvec_rows(
+                hip,
+                Some((&w.ids, 0, 1)),
+                &w.pg,
+                Some((&w.q8ad, &w.q8as)),
+                &w.pd,
+                used,
+            )?;
+            hip.combine_pairs(out, &w.pd, &w.wts, used, e, 1)
+        }
+    };
+}
+pub(crate) use routed_token_fn;
 
 // The plain one-token forward of the split/recurrent engines (`self.step(token, want_logits = true)`).
 macro_rules! plain_forward_fn {

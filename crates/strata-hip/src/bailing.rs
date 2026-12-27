@@ -22,8 +22,8 @@ use crate::chunk::{GroupBufs, mm_rows, view, view as cview};
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::{DMlaW, MlaBufs, MlaChunk, mla_decode, mla_rows, per_head_grouped, per_head_ok};
 use crate::shared_impl::{
-    chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn, whole_model_accessors,
-    whole_model_plan_fit, whole_step_fn,
+    chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn, routed_token_fn,
+    whole_model_accessors, whole_model_plan_fit, whole_step_fn,
 };
 use crate::whole_model;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
@@ -513,6 +513,7 @@ impl<'a> HipBailing<'a> {
     }
 
     dense_swiglu_fn!();
+    routed_token_fn!(n_ff_exp);
 
     /// One token through every layer; the residual stream is left in `work.x`.
     fn layers_step(&mut self, pos: usize) -> Result<(), HipError> {
@@ -522,9 +523,9 @@ impl<'a> HipBailing<'a> {
         );
         let (dk, di) = (hp.head_dim, self.shape.value_dim());
         let hip = &self.hip;
-        let w = &mut self.work;
         let mla_scale = 1.0 / ((nope + rp) as f32).sqrt();
         for layer in &self.layers {
+            let w = &self.work;
             hip.rms_norm(&w.x, &layer.attn_norm, e, eps, &w.cur)?;
             match &layer.mixer {
                 DMixer::Kda {
@@ -621,7 +622,7 @@ impl<'a> HipBailing<'a> {
                     down,
                     shared,
                 } => {
-                    let (used, nff) = (hp.n_expert_used, hp.n_ff_exp);
+                    let used = hp.n_expert_used;
                     Self::mv(hip, w, router, &w.cur, &w.logits_r)?;
                     hip.route_ds2(
                         &w.logits_r,
@@ -636,31 +637,13 @@ impl<'a> HipBailing<'a> {
                         &w.wts,
                         1,
                     )?;
-                    if gate.wants_q8_0_ids() || up.wants_q8_0_ids() {
-                        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
-                    }
-                    let q8 = Some((&w.q8d, &w.q8s));
-                    gate.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pg, used)?;
-                    up.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pu, used)?;
-                    silu_mul_rows(hip, &w.pg, &w.pu, nff, used)?;
-                    if down.wants_q8_0_ids() {
-                        hip.quantize_q8_0(&w.pg, &w.q8ad, &w.q8as, used * nff)?;
-                    }
-                    down.matvec_rows(
-                        hip,
-                        Some((&w.ids, 0, 1)),
-                        &w.pg,
-                        Some((&w.q8ad, &w.q8as)),
-                        &w.pd,
-                        used,
-                    )?;
-                    hip.combine_pairs(&w.ffn, &w.pd, &w.wts, used, e, 1)?;
+                    self.routed_token((gate, up, down), &w.ffn)?;
                     Self::swiglu(hip, w, shared, hp.n_ff_shexp, &w.tmp)?;
                     hip.add_inplace(&w.ffn, &w.tmp, e)?;
                 }
             }
             hip.add_inplace(&w.ffn, &w.inp, e)?;
-            std::mem::swap(&mut w.x, &mut w.ffn);
+            std::mem::swap(&mut self.work.x, &mut self.work.ffn);
         }
         Ok(())
     }

@@ -22,8 +22,8 @@ use crate::chunk::{GroupBufs, mm_rows, view as cview};
 use crate::dense_seq::Kv;
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::shared_impl::{
-    attn_layers_kv_usage_fn, chunked_prefill_fn, mv_fn, plain_forward_fn, whole_model_accessors,
-    whole_model_plan_fit, whole_step_fn,
+    attn_layers_kv_usage_fn, chunked_prefill_fn, hybrid_slot_fns, mv_fn, plain_forward_fn,
+    routed_token_fn, whole_model_accessors, whole_model_plan_fit, whole_step_fn,
 };
 use crate::whole_model;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
@@ -373,6 +373,8 @@ impl<'a> HipLfm2<'a> {
     /// `y = m * x` for one token; the Q8_0 activation is made when the kind wants one and the fast kernel does not take the call.
     }
 
+    routed_token_fn!(n_ff_exp);
+
     /// One token through every layer; the residual stream is left in `work.x`.
     fn layers_step(&mut self, pos: usize) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
@@ -385,8 +387,8 @@ impl<'a> HipLfm2<'a> {
             hp.eps,
         );
         let hip = &self.hip;
-        let w = &mut self.work;
         for layer in &self.layers {
+            let w = &self.work;
             hip.rms_norm(&w.x, &layer.attn_norm, e, eps, &w.cur)?;
             match &layer.mixer {
                 DMixer::Conv {
@@ -474,7 +476,7 @@ impl<'a> HipLfm2<'a> {
                     up,
                     down,
                 } => {
-                    let (used, nff) = (hp.n_expert_used, hp.n_ff_exp);
+                    let used = hp.n_expert_used;
                     Self::mv(hip, w, router, &w.cur, &w.logits_r)?;
                     hip.route_ds2(
                         &w.logits_r,
@@ -489,29 +491,11 @@ impl<'a> HipLfm2<'a> {
                         &w.wts,
                         1,
                     )?;
-                    if gate.wants_q8_0_ids() || up.wants_q8_0_ids() {
-                        hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, e)?;
-                    }
-                    let q8 = Some((&w.q8d, &w.q8s));
-                    gate.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pg, used)?;
-                    up.matvec_slots(hip, &w.ids, &w.cur, q8, None, &w.pu, used)?;
-                    silu_mul_rows(hip, &w.pg, &w.pu, nff, used)?;
-                    if down.wants_q8_0_ids() {
-                        hip.quantize_q8_0(&w.pg, &w.q8ad, &w.q8as, used * nff)?;
-                    }
-                    down.matvec_rows(
-                        hip,
-                        Some((&w.ids, 0, 1)),
-                        &w.pg,
-                        Some((&w.q8ad, &w.q8as)),
-                        &w.pd,
-                        used,
-                    )?;
-                    hip.combine_pairs(&w.ffn, &w.pd, &w.wts, used, e, 1)?;
+                    self.routed_token((gate, up, down), &w.ffn)?;
                 }
             }
             hip.add_inplace(&w.ffn, &w.mixed, e)?;
-            std::mem::swap(&mut w.x, &mut w.ffn);
+            std::mem::swap(&mut self.work.x, &mut self.work.ffn);
         }
         Ok(())
     }
@@ -680,63 +664,21 @@ impl<'a> HipLfm2<'a> {
         Ok(())
     }
 
-    /// The whole sequence as one host state (convolution windows and KV caches read back), for a slot file or a saved session.
-    ///
-    /// # Errors
-    /// A device readback error.
-    pub fn slot_state(&self) -> Result<SeqState, HipError> {
-        let hp = &self.cpu.hp;
-        let mut state = self.cpu.new_state_with(KvFormat::F32);
-        for (il, layer) in self.layers.iter().enumerate() {
-            match (&layer.mixer, &mut state.layers[il]) {
-                (DMixer::Conv { state: s, .. }, LayerState::Linear(ls)) => {
-                    *ls = LinearState {
-                        conv: self.hip.download_f32(s, (hp.l_cache - 1) * hp.n_embd)?,
-                        s: Vec::new(),
-                    };
-                }
-                (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    *c = whole_model::read_kv(&self.hip, kv, self.pos, hp.n_head_kv, hp.head_dim)?;
-                }
-                _ => unreachable!("the state kind always matches the layer kind"),
-            }
-        }
-        state.pos = self.pos as u32;
-        Ok(state)
-    }
-
-    /// Installs a state from [`Self::slot_state`] or a decoded slot.
-    ///
-    /// # Errors
-    /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
-    pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
-        let hp = &self.cpu.hp;
-        let width = hp.n_head_kv * hp.head_dim;
-        let fresh = self.cpu.new_state_with(KvFormat::F32);
-        let cells = |_| whole_model::Cells::Both(width);
-        let pos = whole_model::check_state(
-            (state.pos, &state.layers),
-            &fresh.layers,
-            self.context,
-            cells,
-        )?;
-        for (il, layer) in self.layers.iter().enumerate() {
-            match (&layer.mixer, &state.layers[il]) {
-                (DMixer::Conv { state: s, .. }, LayerState::Linear(ls)) => {
-                    self.hip.upload_f32(s, &ls.conv)?;
-                }
-                (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    whole_model::write_kv(&self.hip, kv, c, hp.head_dim)?;
-                }
-                _ => {
-                    return Err(whole_model::wrong_kind(il));
-                }
-            }
-        }
-        self.pos = pos;
-        self.dirty = false;
-        Ok(())
-    }
+    hybrid_slot_fns!(
+        /// The whole sequence as one host state (convolution windows and KV caches read back), for a slot file or a saved session.
+        ///
+        /// # Errors
+        /// A device readback error.
+        linear: DMixer::Conv { state: s, .. }, |this, ls|
+        read: {
+            let hp = &this.cpu.hp;
+            *ls = LinearState {
+                conv: this.hip.download_f32(s, (hp.l_cache - 1) * hp.n_embd)?,
+                s: Vec::new(),
+            };
+        },
+        write: this.hip.upload_f32(s, &ls.conv)?,
+    );
 
     attn_layers_kv_usage_fn! {
     /// The KV bytes the sequence holds now, all on the device (the convolution windows are not KV).

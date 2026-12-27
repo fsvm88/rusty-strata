@@ -18,7 +18,7 @@ use crate::dense_seq::Kv;
 use crate::mamba2::{DMamba2, MambaWork};
 use crate::mat::{Mat, f32_vec, model_error};
 use crate::shared_impl::{
-    mv_fn, plain_forward_fn, split_prefill_fn, split_step_fns, whole_model_accessors,
+    attn_token_fn, mv_fn, plain_forward_fn, split_prefill_fn, split_step_fns, whole_model_accessors,
 };
 use crate::whole_model;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
@@ -356,6 +356,7 @@ impl<'a> HipNemotron<'a> {
     }
 
     mv_fn!();
+    attn_token_fn!();
 
     /// A squared-ReLU FFN on `cur` into `out`.
     fn relu_ffn(hip: &Hip, w: &Work, f: &DRelu, out: &Buffer) -> Result<(), HipError> {
@@ -366,10 +367,10 @@ impl<'a> HipNemotron<'a> {
 
     fn layers_step(&mut self, pos: usize, run: std::ops::Range<usize>) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
-        let (e, nh, nkv, hd, eps) = (hp.n_embd, hp.n_head, hp.n_head_kv, hp.head_dim, hp.eps);
+        let (e, eps) = (hp.n_embd, hp.eps);
         let hip = &self.hip;
-        let w = &mut self.work;
         for layer in &self.layers[run] {
+            let w = &self.work;
             hip.rms_norm(&w.x, &layer.norm, e, eps, &w.cur)?;
             match &layer.block {
                 DBlock::Mamba(m) => m.token(
@@ -382,52 +383,7 @@ impl<'a> HipNemotron<'a> {
                     &w.out,
                 )?,
                 DBlock::Attn { q, k, v, o, kv } => {
-                    Self::mv(hip, w, q, &w.cur, &w.qraw)?;
-                    Self::mv(hip, w, k, &w.cur, &w.kraw)?;
-                    Self::mv(hip, w, v, &w.cur, &w.vraw)?;
-                    let (qr, kr) = if hp.rope {
-                        hip.rope(
-                            &w.qraw,
-                            nh,
-                            hd,
-                            hp.n_rot,
-                            pos as u32,
-                            self.theta_scale,
-                            true,
-                            &w.q,
-                        )?;
-                        hip.rope(
-                            &w.kraw,
-                            nkv,
-                            hd,
-                            hp.n_rot,
-                            pos as u32,
-                            self.theta_scale,
-                            true,
-                            &w.k,
-                        )?;
-                        (&w.q, &w.k)
-                    } else {
-                        (&w.qraw, &w.kraw)
-                    };
-                    hip.kv_append_rows(kr, &w.vraw, &kv.k, &kv.v, nkv, hd, pos, 1)?;
-                    hip.attention_sink(
-                        qr,
-                        &kv.k,
-                        &kv.v,
-                        &self.neg_sinks,
-                        pos + 1,
-                        nh,
-                        nkv,
-                        hd,
-                        &w.scores,
-                        self.context,
-                        &w.att,
-                        1,
-                        0,
-                        hp.attention_scale,
-                    )?;
-                    Self::mv(hip, w, o, &w.att, &w.out)?;
+                    self.attn_token((q, k, v, o, kv), pos, &w.out)?;
                 }
                 DBlock::Dense(f) => Self::relu_ffn(hip, w, f, &w.out)?,
                 DBlock::Moe {
@@ -488,7 +444,7 @@ impl<'a> HipNemotron<'a> {
                 }
             }
             hip.add_inplace(&w.out, &w.x, e)?;
-            std::mem::swap(&mut w.x, &mut w.out);
+            std::mem::swap(&mut self.work.x, &mut self.work.out);
         }
         Ok(())
     }
