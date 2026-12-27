@@ -13,7 +13,7 @@ use strata_engine::model::{LayerState, Qwen35Moe, SeqState};
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
 use strata_gguf::pq2x::{PQ2X_BYTES, pack_block};
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::{Dims, GgmlType, GgufSet, TensorView};
 
 mod mtp;
 
@@ -453,26 +453,7 @@ fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections
 
 /// A `PTQ1_0` tensor as the file stores it (28-byte blocks of 128 trits per row, which the native ternary kernels read): checked, not converted.
 fn ptq1_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("{name}: missing")))?;
-    if info.dims != [k as u64, n as u64] {
-        return Err(err(format!(
-            "{name}: dims {:?}, want [{k}, {n}]",
-            info.dims
-        )));
-    }
-    if !k.is_multiple_of(128) {
-        return Err(err(format!("{name}: {k} columns is not a multiple of 128")));
-    }
-    let bytes = set
-        .tensor_data(name)
-        .map_err(|e| err(format!("{name}: {e}")))?;
-    let want = n.saturating_mul(k / 128).saturating_mul(28);
-    if bytes.len() != want {
-        return Err(err(format!("{name}: {} bytes, want {want}", bytes.len())));
-    }
-    let out = bytes.to_vec();
+    let out = set.view(name, &[k, n], Dims::Padded)?.data.to_vec();
     release_mapped(set, name);
     Ok(out)
 }
@@ -485,23 +466,14 @@ fn release_mapped(set: &GgufSet, name: &str) {
 
 /// The device form of a 2-bit tensor: 36-byte blocks of 128 values.
 fn pq2x_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("{name}: missing")))?;
-    if info.dims != [k as u64, n as u64] {
-        return Err(err(format!(
-            "{name}: dims {:?}, want [{k}, {n}]",
-            info.dims
-        )));
-    }
     if !k.is_multiple_of(128) {
         return Err(err(format!("{name}: {k} columns is not a multiple of 128")));
     }
-    let bytes = set
-        .tensor_data(name)
-        .map_err(|e| err(format!("{name}: {e}")))?;
+    let TensorView {
+        ty, data: bytes, ..
+    } = set.view(name, &[k, n], Dims::Padded)?;
     let mut out = vec![0u8; n * k / 128 * PQ2X_BYTES];
-    match info.ty {
+    match ty {
         GgmlType::Q2_0 => out
             .par_chunks_mut(PQ2X_BYTES)
             .zip(bytes.par_chunks(36))
@@ -526,26 +498,6 @@ fn pq2x_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, 
     }
     release_mapped(set, name);
     Ok(out)
-}
-
-fn f32_tensor(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("{name}: missing")))?;
-    if info.ty != GgmlType::F32 || info.dims.iter().product::<u64>() != len as u64 {
-        return Err(err(format!(
-            "{name}: want {len} f32 values, have {:?} {:?}",
-            info.ty, info.dims
-        )));
-    }
-    let b = set
-        .tensor_data(name)
-        .map_err(|e| err(format!("{name}: {e}")))?;
-    Ok(b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect())
 }
 
 impl<'a> VkBonsai<'a> {
@@ -773,7 +725,7 @@ impl<'a> VkBonsai<'a> {
             Ok(Mat { buf, n, k, ptq1 })
         };
         let f32b = |name: &str, len: usize| -> Result<Buffer, VkError> {
-            let v = f32_tensor(set, name, len)?;
+            let v = set.values(name, len)?;
             let b = vk.buffer(4 * len as u64)?;
             vk.upload(
                 &b,

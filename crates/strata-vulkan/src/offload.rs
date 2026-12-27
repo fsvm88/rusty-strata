@@ -13,7 +13,7 @@ use strata_engine::offload::{
 use strata_engine::prof::{self, Phase};
 use strata_engine::residency::{ProfileUpload, StoreSize};
 use strata_gguf::vecdot::quantize_q8_0;
-use strata_gguf::{GgmlType, GgufSet, f16_to_f32};
+use strata_gguf::{Dims, GgmlType, GgufSet, f16_to_f32};
 
 use crate::experts::Store;
 #[cfg(test)]
@@ -150,19 +150,9 @@ impl VkOffload {
         // the input buffers, the pipelines and the device itself, on top of what is counted below
         let mut need = 64u64 << 20;
         for (name, rows, cols) in tensors {
-            let data = set
-                .tensor_data(name)
-                .map_err(|e| VkError::new(format!("{name}: {e}")))?;
-            let q8 = set
-                .tensor_info(name)
-                .is_some_and(|i| i.ty == GgmlType::Q8_0);
-            let blocks = rows.checked_mul(cols / 32);
-            if !q8
-                || *rows == 0
-                || *cols == 0
-                || cols % 32 != 0
-                || blocks.and_then(|b| b.checked_mul(BLOCK)) != Some(data.len())
-            {
+            let t = set.view(name, &[*cols, *rows], Dims::Padded)?;
+            let data = t.data;
+            if t.ty != GgmlType::Q8_0 || data.is_empty() {
                 return Err(VkError::new(format!(
                     "{name}: not a {rows} x {cols} Q8_0 matrix"
                 )));

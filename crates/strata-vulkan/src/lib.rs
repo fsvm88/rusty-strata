@@ -50,6 +50,12 @@ impl VkError {
     }
 }
 
+impl From<strata_gguf::GgufError> for VkError {
+    fn from(e: strata_gguf::GgufError) -> Self {
+        Self::new(e.to_string())
+    }
+}
+
 impl std::fmt::Display for VkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "vulkan: {}", self.what)

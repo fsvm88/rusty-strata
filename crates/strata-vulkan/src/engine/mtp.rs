@@ -9,11 +9,9 @@
 //! token), then single-row chain steps on the head's own output. Verification by the main model decides every emitted token: a poor draft
 //! costs speed, never output.
 use rayon::prelude::*;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::{Dims, GgmlType, GgufSet};
 
-use super::{
-    Bind, Buffer, HostBuffer, KvKind, KvView, VkBonsai, VkError, err, f32_tensor, pc, rope_pairs,
-};
+use super::{Bind, Buffer, HostBuffer, KvKind, KvView, VkBonsai, VkError, err, pc, rope_pairs};
 use crate::Pipeline;
 
 /// Draft rows per forward call (scratch size). 64: the matvec reads each weight block once per call, so a larger block means fewer passes over the
@@ -34,21 +32,13 @@ pub(super) struct Q4Mat {
 }
 
 fn q4_bytes(set: &GgufSet, name: &str, n: usize, k: usize) -> Result<Vec<u8>, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("{name}: missing")))?;
-    if info.ty != GgmlType::Q4_0 || info.dims != [k as u64, n as u64] || !k.is_multiple_of(32) {
-        return Err(err(format!(
-            "{name}: want Q4_0 [{k}, {n}], have {:?} {:?}",
-            info.ty, info.dims
-        )));
+    let t = set.view(name, &[k, n], Dims::Padded)?;
+    if t.ty != GgmlType::Q4_0 {
+        return Err(err(format!("{name}: want Q4_0, have {:?}", t.ty)));
     }
-    let bytes = set
-        .tensor_data(name)
-        .map_err(|e| err(format!("{name}: {e}")))?;
     let mut out = vec![0u8; n * (k / 32) * Q4_BLOCK];
     out.par_chunks_mut(Q4_BLOCK)
-        .zip(bytes.par_chunks(18))
+        .zip(t.data.par_chunks(18))
         .for_each(|(o, b)| {
             o[..2].copy_from_slice(&b[..2]);
             o[4..].copy_from_slice(&b[2..18]);
@@ -176,7 +166,7 @@ impl VkBonsai<'_> {
             Ok(Q4Mat { buf, n, k: kk })
         };
         let vec = |s: &str, n: usize| -> Result<Buffer, VkError> {
-            let v = f32_tensor(set, &name(s), n)?;
+            let v = set.values(&name(s), n)?;
             let b = vk.buffer(4 * n as u64)?;
             vk.upload(
                 &b,
