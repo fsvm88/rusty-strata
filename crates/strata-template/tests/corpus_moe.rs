@@ -108,3 +108,30 @@ fn strftime_now_and_from_json_follow_python() {
     let t = ChatTemplate::new("{{ 'nope' | from_json }}").unwrap();
     assert!(t.render(&serde_json::json!({})).is_err());
 }
+
+#[test]
+fn the_calendar_knows_its_leap_years() {
+    use strata_template::civil_from_days;
+    for (days, date) in [
+        (0, (1970, 1, 1)),
+        (-1, (1969, 12, 31)),
+        // 2000 is a leap year, 1900 and 2100 are not
+        (11_016, (2000, 2, 29)),
+        (11_017, (2000, 3, 1)),
+        (-25_509, (1900, 2, 28)),
+        (-25_508, (1900, 3, 1)),
+        (47_540, (2100, 2, 28)),
+        (47_541, (2100, 3, 1)),
+    ] {
+        assert_eq!(civil_from_days(days), date, "{days}");
+    }
+    // each day follows the one before it
+    let mut last = civil_from_days(-200_000);
+    for days in -199_999..200_000 {
+        let (y, m, d) = civil_from_days(days);
+        let follows = (y, m, d) == (last.0, last.1, last.2 + 1)
+            || d == 1 && ((y, m) == (last.0, last.1 + 1) || (y, m, last.1) == (last.0 + 1, 1, 12));
+        assert!(follows, "{last:?} then {y}-{m}-{d}");
+        last = (y, m, d);
+    }
+}

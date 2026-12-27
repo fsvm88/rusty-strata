@@ -470,3 +470,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S14 | `sampling_limits`: the ranges of `temperature`, `top_p`, `top_k` and `min_p` for a request, a model file and the web page, whose temperature still ends at 2 (S21-R009) |
 | B14 (thresholds) | `actdump::{write_up_taus, read_up_taus}`: `strata actstat` and the HIP engine had a reader each for the file that the first writes |
 | B14 (shards) | `strata_gguf::shard_name` for the loader and `strata models list`; a number with a sign in it is no shard number |
+| B14 (date) | `strata_template::civil_from_days` for the templates' dates and the backup names of `strata tune` |
