@@ -10,8 +10,7 @@ use strata_testkit as common;
 use common::oracle::check_logits_at;
 use strata_engine::attention::KvFormat;
 use strata_engine::gptoss::GptOss;
-use strata_gguf::Value;
-use support::gguf::{fixture_with_sha256, tokenizer_meta_owned};
+use support::gguf::{fixture_with_sha256, tokenizer_meta_owned, yarn_meta};
 
 /// One committed oracle input: which generator settings, which fixture.
 #[derive(Clone, Copy)]
@@ -64,15 +63,8 @@ fn fixture_path(c: Case) -> String {
 fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
     let mut meta = tokenizer_meta_owned();
     if c.yarn {
-        // factor 4 over an original context of 16 positions, so the nine oracle positions already sit in the scaled range
-        meta.extend([
-            ("rope.scaling.type".into(), Value::Str("yarn".into())),
-            ("rope.scaling.factor".into(), Value::F32(4.0)),
-            (
-                "rope.scaling.original_context_length".into(),
-                Value::U32(16),
-            ),
-        ]);
+        // an original context of 16 positions, so the nine oracle positions already sit in the scaled range
+        meta.extend(yarn_meta(16, &[]));
     }
     common::tiny_gptoss_opts(
         c.seed,

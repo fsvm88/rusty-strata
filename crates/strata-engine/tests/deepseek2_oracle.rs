@@ -11,7 +11,7 @@ use common::oracle::check_logits_at;
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
 use strata_gguf::Value;
-use support::gguf::{fixture_with_sha256, tokenizer_meta_owned};
+use support::gguf::{fixture_with_sha256, tokenizer_meta_owned, yarn_meta};
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -89,17 +89,12 @@ fn fixture_path(c: Case) -> String {
 fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
     let mut meta = tokenizer_meta_owned();
     if c.yarn {
-        // factor 4 over an original context of 16 positions; the log multiplier is what DeepSeek's converter writes
+        // an original context of 16 positions; the log multiplier is what DeepSeek's converter writes
         // (mscale_all_dim * 0.1, here 0.1)
-        meta.extend([
-            ("rope.scaling.type".into(), Value::Str("yarn".into())),
-            ("rope.scaling.factor".into(), Value::F32(4.0)),
-            (
-                "rope.scaling.original_context_length".into(),
-                Value::U32(16),
-            ),
-            ("rope.scaling.yarn_log_multiplier".into(), Value::F32(0.1)),
-        ]);
+        meta.extend(yarn_meta(
+            16,
+            &[("rope.scaling.yarn_log_multiplier", Value::F32(0.1))],
+        ));
     }
     common::tiny_deepseek2_opts(
         c.seed,

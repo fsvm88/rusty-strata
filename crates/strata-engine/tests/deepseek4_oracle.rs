@@ -11,8 +11,9 @@ use strata_testkit as common;
 use common::oracle::{Case, check_logits_at, lcg_tokens};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek4::Deepseek4;
-use strata_gguf::Value;
-use support::gguf::{fixture_with_sha256, tokenizer_meta_owned};
+use support::gguf::{
+    fixture_with_sha256, oracle_gguf_dir, tokenizer_meta_owned, write_oracle_list, yarn_meta,
+};
 
 /// The base model, and the same with YaRN scaling (the compressing layers use it; the others do not).
 const CASES: [Case; 2] = [
@@ -58,15 +59,8 @@ fn fixture_path(c: Case) -> String {
 fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
     let mut meta = tokenizer_meta_owned();
     if c.yarn {
-        // factor 4 over an original context of 64 positions
-        meta.extend([
-            ("rope.scaling.type".into(), Value::Str("yarn".into())),
-            ("rope.scaling.factor".into(), Value::F32(4.0)),
-            (
-                "rope.scaling.original_context_length".into(),
-                Value::U32(64),
-            ),
-        ]);
+        // an original context of 64 positions
+        meta.extend(yarn_meta(64, &[]));
     }
     common::tiny_deepseek4_opts(
         c.seed,
@@ -82,11 +76,9 @@ fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
 #[test]
 #[ignore = "writes the oracle inputs; see tools/oracle/README.md"]
 fn write_oracle_inputs() {
-    let Some(dir) = std::env::var_os("STRATA_ORACLE_GGUF_DIR") else {
-        eprintln!("SKIP: STRATA_ORACLE_GGUF_DIR not set (see tools/oracle/README.md)");
+    let Some(dir) = oracle_gguf_dir() else {
         return;
     };
-    let dir = std::path::Path::new(&dir);
     for c in CASES {
         std::fs::write(
             dir.join(format!("deepseek4_synth_{}.gguf", c.name)),
@@ -94,17 +86,12 @@ fn write_oracle_inputs() {
         )
         .unwrap();
     }
-    let join = |v: Vec<u64>| v.iter().map(u64::to_string).collect::<Vec<_>>().join(" ");
-    std::fs::write(
-        dir.join("tokens.txt"),
-        join(tokens().iter().map(|&t| u64::from(t)).collect()),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("positions.txt"),
-        join(positions().iter().map(|&p| p as u64).collect()),
-    )
-    .unwrap();
+    write_oracle_list(&dir, "tokens.txt", tokens().into_iter().map(u64::from));
+    write_oracle_list(
+        &dir,
+        "positions.txt",
+        positions().into_iter().map(|p| p as u64),
+    );
 }
 
 fn check(c: Case) {
