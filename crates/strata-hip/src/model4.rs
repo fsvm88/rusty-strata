@@ -3687,6 +3687,12 @@ impl HipQwen4<'_> {
         if self.pos + n > self.context {
             return Err(whole_model::context_full(self.context));
         }
+        // before anything is fed: the head of the rows comes after the state has moved
+        if want_logits && n > MAX_VERIFY_ROWS {
+            return Err(HipError::Unsupported(format!(
+                "a verify window of {n} rows exceeds the {MAX_VERIFY_ROWS}-row head buffer"
+            )));
+        }
         self.experts.note_rows(n as u64);
         let pos0 = self.pos;
         let t0 = std::time::Instant::now();
@@ -4889,11 +4895,6 @@ impl HipQwen4<'_> {
         if n > 1 {
             // the head of every row (a verify window), through the token-batched path; its output is one vocab row per
             // token
-            if n > MAX_VERIFY_ROWS {
-                return Err(HipError::Unsupported(format!(
-                    "a verify window of {n} rows exceeds the {MAX_VERIFY_ROWS}-row head buffer"
-                )));
-            }
             let c = self.chunk.as_ref().expect("checked");
             hc_mix_rows(
                 hip,

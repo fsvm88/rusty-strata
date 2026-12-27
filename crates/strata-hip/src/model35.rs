@@ -978,7 +978,7 @@ impl<'a> HipQwen35<'a> {
             Some(w) if (1..=w.w).contains(&n) => {
                 w.active = true;
                 w.base = base;
-                w.rows = n;
+                w.rows = rewindable_rows(n);
             }
             _ => {
                 return Err(HipError::Unsupported(
@@ -1031,12 +1031,11 @@ impl<'a> HipQwen35<'a> {
                 w.conv_pre[il].as_ref().expect("window conv"),
                 w.conv_hist[il].as_ref().expect("window conv"),
             );
-            let from_pre = ck.saturating_sub(kept).min(ck);
+            let (from_pre, first) = rewind_spans(ck, kept);
             if from_pre > 0 {
                 hip.copy_span(pre, kept * cd, &g.conv, 0, from_pre * cd)?;
             }
             if from_pre < ck {
-                let first = (kept + from_pre).saturating_sub(ck);
                 hip.copy_span(
                     hist,
                     first * cd,
@@ -1336,6 +1335,17 @@ impl<'a> HipQwen35<'a> {
 fn gdn_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("STRATA_GDN_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// The rows of a window of `n` that can be rewound: a one-row window takes no rewind points.
+fn rewindable_rows(n: usize) -> usize {
+    if n >= 2 { n } else { 0 }
+}
+
+/// Where the `ck` rows of the conv state after `kept` rows of a window come from: the first `.0` of them from the state before
+/// the window, starting at its row `kept`; the others from the window's own conv inputs, starting at row `.1`.
+fn rewind_spans(ck: usize, kept: usize) -> (usize, usize) {
+    (ck.saturating_sub(kept), kept.saturating_sub(ck))
 }
 
 /// The rewind points of a speculative verify window on a recurrent model (armed by [`HipQwen35::arm_window`]): per delta-net
@@ -2223,10 +2233,9 @@ impl HipQwen35<'_> {
                     let key = hp.n_k_heads * hp.ssm_head_dim;
                     let scale = 1.0 / (hp.ssm_head_dim as f32).sqrt();
                     // a verify window keeps its rewind points: the conv state before it and the conv inputs of its rows
-                    let snap = self
-                        .win
-                        .as_ref()
-                        .filter(|w| w.active && n >= 2 && n <= w.w && hp.ssm_head_dim == 128);
+                    let snap = self.win.as_ref().filter(|w| {
+                        w.active && rewindable_rows(n) > 0 && n <= w.w && hp.ssm_head_dim == 128
+                    });
                     if let Some(wn) = snap {
                         hip.copy_span(
                             &state.conv,
@@ -2651,5 +2660,32 @@ impl HipQwen35<'_> {
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         self.pos += n;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{rewind_spans, rewindable_rows};
+
+    #[test]
+    fn a_rewound_conv_state_is_the_one_after_the_kept_rows() {
+        for ck in 1..=4usize {
+            // the inputs so far: `ck` before the window, then the window's rows
+            for (rows, kept) in (2..=8usize).flat_map(|n| (0..n).map(move |k| (n, k))) {
+                let pre: Vec<usize> = (0..ck).collect();
+                let hist: Vec<usize> = (ck..ck + rows).collect();
+                let want: Vec<usize> = (kept..kept + ck).collect();
+                let (from_pre, first) = rewind_spans(ck, kept);
+                let mut got = pre[kept.min(ck)..].to_vec();
+                assert_eq!(got.len(), from_pre, "ck {ck} kept {kept}");
+                got.extend(&hist[first..first + ck - from_pre]);
+                assert_eq!(got, want, "ck {ck} kept {kept}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_of_one_row_cannot_be_rewound() {
+        assert_eq!([0, 1, 2, 8].map(rewindable_rows), [0, 0, 2, 8]);
     }
 }

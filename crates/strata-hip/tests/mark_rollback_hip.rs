@@ -87,3 +87,21 @@ fn a_window_through_the_per_token_expert_path_equals_the_token_by_token_logits()
         assert_eq!(bits(&rows), want, "window_seq {seq}");
     }
 }
+
+#[test]
+fn a_window_over_the_row_limit_is_refused_before_it_moves_the_sequence() {
+    if !hip_enabled_for("a_window_over_the_row_limit_is_refused_before_it_moves_the_sequence") {
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
+    let mask = vec![true; n_layer];
+    let mut m =
+        HipQwen4::load_split(Hip::open().expect("HIP opens"), &set, CTX, &mask).expect("load");
+    m.prefill(&PREFIX).expect("prefill");
+    let at = m.position();
+    let window = [REPLAY[0]; 9];
+    assert!(m.window(&window).is_err());
+    assert_eq!(m.position(), at);
+    m.window(&window[..8]).expect("eight rows fit");
+    assert_eq!(m.position(), at + 8);
+}
