@@ -236,6 +236,20 @@ fn stack_bytes(stack: Stack<'_>) -> Result<usize, String> {
     Ok(total)
 }
 
+/// Checks that `up` and `down` are the two matrices of the same experts and that `expert` is one of them.
+fn check_pair(up: Stack<'_>, down: Stack<'_>, expert: usize) -> Result<(), String> {
+    if up.rows != down.cols || up.cols != down.rows || up.n != down.n {
+        return Err("has mismatched up/down shapes".into());
+    }
+    if expert >= up.n {
+        return Err(format!(
+            "expert {expert} is outside the stack's {} experts",
+            up.n
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the geometry and key of every upload before a backend slices or allocates from it.
 ///
 /// # Errors
@@ -246,17 +260,9 @@ pub fn validate_profile_uploads(uploads: &[ProfileUpload<'_>]) -> Result<(), Str
         let (up, down) = (upload.up, upload.down);
         stack_bytes(up).map_err(|e| format!("profile upload {at} up: {e}"))?;
         stack_bytes(down).map_err(|e| format!("profile upload {at} down: {e}"))?;
-        if up.rows != down.cols || up.cols != down.rows || up.n != down.n {
-            return Err(format!("profile upload {at} has mismatched up/down shapes"));
-        }
+        check_pair(up, down, upload.key.1).map_err(|e| format!("profile upload {at} {e}"))?;
         if upload.key.0 != up.data.as_ptr() as usize {
             return Err(format!("profile upload {at} has a foreign stack key"));
-        }
-        if upload.key.1 >= up.n {
-            return Err(format!(
-                "profile upload {at} expert {} is outside the stack's {} experts",
-                upload.key.1, up.n
-            ));
         }
         let current = (
             up.ty,
@@ -310,17 +316,7 @@ pub fn profile_uploads<'a>(
             else {
                 return Err(format!("profile stack {0} has no upload bytes", key.0));
             };
-            if up.rows != down.cols || up.cols != down.rows || up.n != down.n {
-                return Err(format!(
-                    "profile block {block} has mismatched up/down shapes"
-                ));
-            }
-            if key.1 >= up.n {
-                return Err(format!(
-                    "profile block {block} expert {} is outside the stack's {} experts",
-                    key.1, up.n
-                ));
-            }
+            check_pair(*up, *down, key.1).map_err(|e| format!("profile block {block} {e}"))?;
             Ok(ProfileUpload {
                 key,
                 count,
@@ -544,7 +540,8 @@ impl ExpertStore {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExpertStore, MARGIN, ProfileLog, Residency, plan_profile, profile_uploads, store_slots,
+        ExpertStore, MARGIN, ProfileLog, Residency, check_pair, plan_profile, profile_uploads,
+        store_slots,
     };
     use crate::expert_plan::Profile;
     use crate::offload::{Experts, Stack};
@@ -580,6 +577,24 @@ mod tests {
         assert_eq!(n, 30);
         let n = store_slots(100 * MIB, None, 600 * MIB, 10 * MIB, 3 * MIB, 7);
         assert_eq!(n, 7);
+    }
+
+    #[test]
+    fn a_pair_is_two_shapes_of_the_same_experts() {
+        let stack = |rows, cols, n| Stack {
+            data: &[],
+            ty: strata_gguf::GgmlType::F32,
+            rows,
+            cols,
+            n,
+        };
+        let up = stack(8, 2, 3);
+        assert!(check_pair(up, stack(2, 8, 3), 2).is_ok());
+        let outside = check_pair(up, stack(2, 8, 3), 3).unwrap_err();
+        assert_eq!(outside, "expert 3 is outside the stack's 3 experts");
+        for down in [stack(2, 9, 3), stack(1, 8, 3), stack(2, 8, 4)] {
+            assert!(check_pair(up, down, 0).unwrap_err().contains("mismatched"));
+        }
     }
 
     // covers S27-R018, S27-R019
