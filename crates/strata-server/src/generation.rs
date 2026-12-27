@@ -217,6 +217,41 @@ pub(crate) struct GenRun {
     pub(crate) defer_success: bool,
 }
 
+/// Starts one HTTP request's generation under [`Accounting::Own`]: takes the queue ticket and FIFO slot, creates the
+/// shared cancel flag, and spawns the worker. The handler keeps the returned flag in its cancel guard.
+pub(crate) async fn start_generation(
+    s: &AppState,
+    engine: Arc<dyn Engine>,
+    prepared: Prepared,
+    monitor: &Monitor,
+    path: &'static str,
+    defer_success: bool,
+    stream_calls: bool,
+) -> (mpsc::Receiver<Out>, Arc<AtomicBool>) {
+    let ticket = Ticket::new(&s.metrics);
+    let guard = s.fifo.clone().lock_owned().await;
+    // the client's disconnect must stop the prompt read too, not only the next token write (S12-R016)
+    let cancel = Arc::new(AtomicBool::new(false));
+    let rx = spawn_generation(
+        engine,
+        prepared,
+        GenRun {
+            guard: Some(guard),
+            accounting: Accounting::Own(ticket),
+            cancel: Some(cancel.clone()),
+            monitor: monitor.id(),
+            defer_success,
+        },
+        path,
+        s.config.engine_silence,
+        CallReading {
+            recover: s.config.tool_call_recovery,
+            stream: stream_calls,
+        },
+    );
+    (rx, cancel)
+}
+
 /// Runs the generation on a worker thread and streams processed pieces.
 pub(crate) fn spawn_generation(
     engine: Arc<dyn Engine>,

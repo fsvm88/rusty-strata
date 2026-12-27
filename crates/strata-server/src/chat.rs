@@ -1,6 +1,5 @@
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -16,10 +15,7 @@ use crate::think::Kind;
 
 use crate::auth::authorized;
 use crate::chat_mcp::{chat_completions_mcp, mcp_own_page};
-use crate::generation::{
-    Accounting, CallReading, CancelOnDrop, GenRun, Monitor, Out, Ticket, call_json,
-    spawn_generation,
-};
+use crate::generation::{CancelOnDrop, Monitor, Out, call_json, start_generation};
 use crate::mcp;
 use crate::prepare::{prepare, prepare_request};
 use crate::state::{ApiKind, Shared, new_hex, new_id};
@@ -109,27 +105,16 @@ pub(crate) async fn chat_completions(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     );
-    let ticket = Ticket::new(&s.metrics);
-    let guard = s.fifo.clone().lock_owned().await;
-    // the client's disconnect must stop the prompt read too, not only the next token write (S12-R016)
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut rx = spawn_generation(
+    let (mut rx, cancel) = start_generation(
+        &s,
         engine,
         prepared,
-        GenRun {
-            guard: Some(guard),
-            accounting: Accounting::Own(ticket),
-            cancel: Some(cancel.clone()),
-            monitor: monitor.id(),
-            defer_success: format.is_some(),
-        },
+        &monitor,
         "/v1/chat/completions",
-        s.config.engine_silence,
-        CallReading {
-            recover: s.config.tool_call_recovery,
-            stream: stream && format.is_none(),
-        },
-    );
+        format.is_some(),
+        stream && format.is_none(),
+    )
+    .await;
     let chunk = move |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     if stream && format.is_none() {
         let state = s.clone();

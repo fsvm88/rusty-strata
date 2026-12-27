@@ -1,6 +1,4 @@
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -15,9 +13,7 @@ use crate::error::ApiError;
 use crate::think::Kind;
 
 use crate::auth::authorized;
-use crate::generation::{
-    Accounting, CallReading, CancelOnDrop, GenRun, Monitor, Out, Ticket, spawn_generation,
-};
+use crate::generation::{CancelOnDrop, Monitor, Out, start_generation};
 use crate::prepare::prepare_request;
 pub(crate) use crate::responses;
 use crate::state::{ApiKind, Shared, new_hex};
@@ -138,28 +134,17 @@ pub(crate) async fn responses(
     // a call-shaped block is only a tool call when the request declared tools; without them the parser still reads
     // one (it takes an empty schema map), and the structured-output check must not be skipped for it
     let declared_tools = prepared.req.tools.as_ref().is_some_and(|t| !t.is_empty());
-    let ticket = Ticket::new(&s.metrics);
-    let guard = s.fifo.clone().lock_owned().await;
-    // a client that goes away stops the prompt read too, not only the next write (S12-R016)
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut rx = spawn_generation(
+    let (mut rx, cancel) = start_generation(
+        &s,
         engine,
         prepared,
-        GenRun {
-            guard: Some(guard),
-            accounting: Accounting::Own(ticket),
-            cancel: Some(cancel.clone()),
-            monitor: monitor.id(),
-            defer_success: format.is_some(),
-        },
+        &monitor,
         "/v1/responses",
-        s.config.engine_silence,
-        CallReading {
-            recover: s.config.tool_call_recovery,
-            // the buffered structured-output replay (S12e-R012) stays one-shot (R013)
-            stream: stream && format.is_none(),
-        },
-    );
+        format.is_some(),
+        // the buffered structured-output replay (S12e-R012) stays one-shot (R013)
+        stream && format.is_none(),
+    )
+    .await;
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
     if let Some(f) = format {

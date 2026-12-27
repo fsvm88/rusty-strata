@@ -1,6 +1,4 @@
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -14,9 +12,7 @@ use crate::error::ApiError;
 
 use crate::anthropic;
 use crate::auth::authorized;
-use crate::generation::{
-    Accounting, CallReading, CancelOnDrop, GenRun, Monitor, Out, Ticket, spawn_generation,
-};
+use crate::generation::{CancelOnDrop, Monitor, Out, start_generation};
 use crate::prepare::prepare_request;
 use crate::state::{ApiKind, Shared, new_hex, new_msg_id};
 use crate::stream::keep_alive;
@@ -51,28 +47,17 @@ pub(crate) async fn messages(
         s.engine.model_name().to_owned(),
         prompt_tokens,
     );
-    let ticket = Ticket::new(&s.metrics);
-    let guard = s.fifo.clone().lock_owned().await;
-    // a client that goes away stops the prompt read too, not only the next write (S12-R016)
-    let cancel = Arc::new(AtomicBool::new(false));
-    let rx = spawn_generation(
+    let (rx, cancel) = start_generation(
+        &s,
         engine,
         prepared,
-        GenRun {
-            guard: Some(guard),
-            accounting: Accounting::Own(ticket),
-            cancel: Some(cancel.clone()),
-            monitor: monitor.id(),
-            defer_success: false,
-        },
+        &monitor,
         "/v1/messages",
-        s.config.engine_silence,
-        CallReading {
-            recover: s.config.tool_call_recovery,
-            // Anthropic has no buffered structured-output path, so the request's `stream` is the whole gate (R013)
-            stream,
-        },
-    );
+        false,
+        // Anthropic has no buffered structured-output path, so the request's `stream` is the whole gate (R013)
+        stream,
+    )
+    .await;
     let state = s.clone();
     let mut call_id = move || format!("call_{}", new_hex(&state, 24));
     let sse_event =
