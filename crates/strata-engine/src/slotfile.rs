@@ -464,57 +464,52 @@ impl IntoLayer for KvCache {
     }
 }
 
-/// Checks a position-and-layers state against the model's shape directly: the layer count and every layer an
-/// attention cache of `pos` cells of `kv_dim` values (S19-R103, the device engines' binding).
-fn check_shape(
+/// Refuses a state with another number of layers than the model's, or with a layer that does not fit it.
+fn check_each(
     got: &[LayerState],
     n_layer: usize,
-    pos: u32,
-    kv_dim: usize,
+    fits: impl Fn(usize, &LayerState) -> bool,
 ) -> Result<(), SlotError> {
-    let bad = |m: String| Err(SlotError::Mismatch(m));
     if got.len() != n_layer {
-        return bad(format!("{} layers, the model has {n_layer}", got.len()));
+        return Err(SlotError::Mismatch(format!(
+            "{} layers, the model has {n_layer}",
+            got.len()
+        )));
     }
-    for (i, g) in got.iter().enumerate() {
-        match g {
-            LayerState::Attn(a)
-                if a.k.len() == a.v.len()
-                    && a.k.len() == pos as usize * kv_dim
-                    && (a.index.dim == 0 || a.index.cells() == pos as usize) => {}
-            _ => return bad(format!("layer {i} has the wrong kind or size")),
-        }
+    match got.iter().enumerate().find(|(i, l)| !fits(*i, l)) {
+        Some((i, _)) => Err(SlotError::Mismatch(format!(
+            "layer {i} has the wrong kind or size"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// Checks `got` has the structure of a fresh state and consistent attention lengths.
-fn check_layers(
+/// [`check_each`] against a fresh state: every layer of its kind, a recurrent one of its size, and what `cache` says of an attention
+/// layer's cache.
+fn check_against(
     got: &[LayerState],
     fresh: &[LayerState],
-    pos: u32,
-    kv_dim: usize,
+    cache: impl Fn(usize, &KvCache) -> bool,
 ) -> Result<(), SlotError> {
-    let bad = |m: String| Err(SlotError::Mismatch(m));
-    if got.len() != fresh.len() {
-        return bad(format!(
-            "{} layers, the model has {}",
-            got.len(),
-            fresh.len()
-        ));
-    }
-    for (i, (g, f)) in got.iter().zip(fresh).enumerate() {
-        match (g, f) {
-            (LayerState::Linear(a), LayerState::Linear(b))
-                if a.conv.len() == b.conv.len() && a.s.len() == b.s.len() => {}
-            (LayerState::Attn(a), LayerState::Attn(_))
-                if a.k.len() == a.v.len()
-                    && a.k.len() == pos as usize * kv_dim
-                    && (a.index.dim == 0 || a.index.cells() == pos as usize) => {}
-            _ => return bad(format!("layer {i} has the wrong kind or size")),
+    check_each(got, fresh.len(), |i, l| match (l, &fresh[i]) {
+        (LayerState::Linear(a), LayerState::Linear(b)) => {
+            (a.conv.len(), a.s.len()) == (b.conv.len(), b.s.len())
         }
-    }
-    Ok(())
+        (LayerState::Attn(a), LayerState::Attn(_)) => cache(i, a),
+        _ => false,
+    })
+}
+
+/// A cache of `pos` rows of `width` values a side; its indexer keys, if there are any, reach `pos` too.
+fn both_sides(c: &KvCache, pos: u32, width: usize) -> bool {
+    let cells = pos as usize * width;
+    (c.k.len(), c.v.len()) == (cells, cells)
+        && (c.index.dim == 0 || c.index.cells() == pos as usize)
+}
+
+/// A cache of `pos` latent key rows: no other side and no indexer keys of its own.
+fn keys_only(c: &KvCache, pos: u32, width: usize) -> bool {
+    c.k.len() == pos as usize * width && c.v.is_empty() && c.index.dim == 0
 }
 
 fn header(model_id: &str, kind: u8, ids: &[u32], logits: &[f32]) -> W {
@@ -840,6 +835,23 @@ impl Slot {
         self.into_seq_shape(KIND_MIXTRAL, n_layer, head_dim, n_head_kv)
     }
 
+    /// The reader of the state, past its position, when it is of `kind` and holds as many positions as the slot has tokens.
+    fn open(&self, kind: u8) -> Result<(R<'_>, u32), SlotError> {
+        if self.kind != kind {
+            return Err(SlotError::Mismatch(
+                "it holds another architecture's state".into(),
+            ));
+        }
+        let mut r = R(&self.state);
+        let pos = r.u32()?;
+        if pos as usize != self.ids.len() {
+            return Err(SlotError::Mismatch(
+                "position and prompt length differ".into(),
+            ));
+        }
+        Ok((r, pos))
+    }
+
     /// The shared decoder of the position-and-layers kinds: the shape comes from a fresh state of the CPU model.
     fn into_seq(
         self,
@@ -848,20 +860,10 @@ impl Slot {
         n_head_kv: usize,
         fresh: SeqState,
     ) -> Result<SeqState, SlotError> {
-        if self.kind != kind {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(kind)?;
         let layers = layers_from(&mut r, head_dim)?;
-        check_layers(&layers, &fresh.layers, pos, n_head_kv * head_dim)?;
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        let width = n_head_kv * head_dim;
+        check_against(&layers, &fresh.layers, |_, c| both_sides(c, pos, width))?;
         Ok(SeqState { pos, layers })
     }
 
@@ -878,20 +880,14 @@ impl Slot {
         head_dim: usize,
         n_head_kv: usize,
     ) -> Result<SeqState, SlotError> {
-        if self.kind != kind {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(kind)?;
         let layers = layers_from(&mut r, head_dim)?;
-        check_shape(&layers, n_layer, pos, n_head_kv * head_dim)?;
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        let width = n_head_kv * head_dim;
+        check_each(
+            &layers,
+            n_layer,
+            |_, l| matches!(l, LayerState::Attn(c) if both_sides(c, pos, width)),
+        )?;
         Ok(SeqState { pos, layers })
     }
 
@@ -901,38 +897,14 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_deepseek2(self, m: &Deepseek2) -> Result<SeqState, SlotError> {
-        if self.kind != KIND_DEEPSEEK2 {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
         let width = m.cache_row_width();
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(KIND_DEEPSEEK2)?;
         let layers = layers_from(&mut r, width)?;
-        if layers.len() != m.hp.n_layer {
-            return Err(SlotError::Mismatch(format!(
-                "{} layers, the model has {}",
-                layers.len(),
-                m.hp.n_layer
-            )));
-        }
-        for (i, l) in layers.iter().enumerate() {
-            match l {
-                LayerState::Attn(a)
-                    if a.k.len() == pos as usize * width && a.v.is_empty() && a.index.dim == 0 => {}
-                _ => {
-                    return Err(SlotError::Mismatch(format!(
-                        "layer {i} has the wrong kind or size"
-                    )));
-                }
-            }
-        }
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        check_each(
+            &layers,
+            m.hp.n_layer,
+            |_, l| matches!(l, LayerState::Attn(c) if keys_only(c, pos, width)),
+        )?;
         Ok(SeqState { pos, layers })
     }
 
@@ -942,44 +914,12 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_bailingmoe3(self, m: &BailingMoe3) -> Result<SeqState, SlotError> {
-        if self.kind != KIND_BAILINGMOE3 {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
         let width = m.cache_row_width();
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(KIND_BAILINGMOE3)?;
         let layers = layers_from(&mut r, width)?;
-        let fresh = m.new_state();
-        if layers.len() != fresh.layers.len() {
-            return Err(SlotError::Mismatch(format!(
-                "{} layers, the model has {}",
-                layers.len(),
-                fresh.layers.len()
-            )));
-        }
-        for (i, (got, want)) in layers.iter().zip(&fresh.layers).enumerate() {
-            let fits = match (got, want) {
-                (LayerState::Linear(a), LayerState::Linear(b)) => {
-                    a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
-                }
-                (LayerState::Attn(a), LayerState::Attn(_)) => {
-                    a.k.len() == pos as usize * width && a.v.is_empty() && a.index.dim == 0
-                }
-                _ => false,
-            };
-            if !fits {
-                return Err(SlotError::Mismatch(format!(
-                    "layer {i} has the wrong kind or size"
-                )));
-            }
-        }
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        check_against(&layers, &m.new_state().layers, |_, c| {
+            keys_only(c, pos, width)
+        })?;
         Ok(SeqState { pos, layers })
     }
 
@@ -999,52 +939,14 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_nemotron_h(self, m: &NemotronH) -> Result<SeqState, SlotError> {
-        if self.kind != KIND_NEMOTRONH {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
         let width = m.kv_row_width();
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(KIND_NEMOTRONH)?;
         let layers = layers_from(&mut r, width.max(1))?;
-        let fresh = m.new_state();
-        if layers.len() != fresh.layers.len() {
-            return Err(SlotError::Mismatch(format!(
-                "{} layers, the model has {}",
-                layers.len(),
-                fresh.layers.len()
-            )));
-        }
-        for (i, (got, want)) in layers.iter().zip(&fresh.layers).enumerate() {
-            let fits = match (got, want) {
-                (LayerState::Linear(a), LayerState::Linear(b)) => {
-                    a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
-                }
-                (LayerState::Attn(a), LayerState::Attn(_)) => {
-                    // an attention layer holds `pos` rows of keys and values; a feed-forward layer holds nothing, and
-                    // an empty cache there must not pass for a real attention layer's dropped keys
-                    if m.is_attention(i) {
-                        a.k.len() == pos as usize * width
-                            && a.v.len() == a.k.len()
-                            && a.index.dim == 0
-                    } else {
-                        a.k.is_empty() && a.v.is_empty() && a.index.dim == 0
-                    }
-                }
-                _ => false,
-            };
-            if !fits {
-                return Err(SlotError::Mismatch(format!(
-                    "layer {i} has the wrong kind or size"
-                )));
-            }
-        }
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        check_against(&layers, &m.new_state().layers, |i, c| {
+            // a feed-forward layer holds nothing, and an empty cache there must not pass for a real attention layer's dropped keys
+            let width = if m.is_attention(i) { width } else { 0 };
+            both_sides(c, pos, width) && c.index.dim == 0
+        })?;
         Ok(SeqState { pos, layers })
     }
 
@@ -1053,50 +955,18 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_nemochonk(self, m: &NemoChonk) -> Result<SeqState, SlotError> {
-        if self.kind != KIND_NEMOCHONK {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
         let width = m.hp.kv_row_width();
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(KIND_NEMOCHONK)?;
         let layers = layers_from(&mut r, width.max(1))?;
-        let fresh = m.new_state();
-        if layers.len() != fresh.layers.len() {
-            return Err(SlotError::Mismatch(format!(
-                "{} layers, the model has {}",
-                layers.len(),
-                fresh.layers.len()
-            )));
-        }
-        for (i, (got, want)) in layers.iter().zip(&fresh.layers).enumerate() {
-            let fits = match (got, want) {
-                (LayerState::Linear(a), LayerState::Linear(b)) => {
-                    a.conv.len() == b.conv.len() && a.s.len() == b.s.len()
-                }
-                (LayerState::Attn(a), LayerState::Attn(_)) => {
-                    // one key row, one value row and one raw indexer key per position, and no pooled ones
-                    let ratio = crate::nemochonk::RAW_ONLY_RATIO;
-                    a.k.len() == pos as usize * width
-                        && a.v.len() == a.k.len()
-                        && (pos == 0 || (a.index.dim, a.index.ratio) == (m.hp.idx_dim, ratio))
-                        && a.index.pooled.is_empty()
-                        && a.index.raw.len() == pos as usize * m.hp.idx_dim
-                }
-                _ => false,
-            };
-            if !fits {
-                return Err(SlotError::Mismatch(format!(
-                    "block {i} has the wrong kind or size"
-                )));
-            }
-        }
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        check_against(&layers, &m.new_state().layers, |_, c| {
+            // one key row, one value row and one raw indexer key per position, and no pooled ones
+            let ratio = crate::nemochonk::RAW_ONLY_RATIO;
+            let (cells, raw) = (pos as usize * width, pos as usize * m.hp.idx_dim);
+            (c.k.len(), c.v.len()) == (cells, cells)
+                && (pos == 0 || (c.index.dim, c.index.ratio) == (m.hp.idx_dim, ratio))
+                && c.index.pooled.is_empty()
+                && c.index.raw.len() == raw
+        })?;
         Ok(SeqState { pos, layers })
     }
 
@@ -1114,13 +984,7 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_gemma4(self, m: &Gemma4) -> Result<SeqState, SlotError> {
-        if self.kind != KIND_GEMMA4 {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(KIND_GEMMA4)?;
         // Check the count before reading any layer: the per-layer width closure indexes the model's own layer list, so
         // a file with more layers than the model must be a `Mismatch`, not an index panic (ADR 0040).
         let n = r.u32()? as usize;
@@ -1133,24 +997,11 @@ impl Slot {
         // the cache rows differ between the layer kinds: build each layer's scale rows with its own width (using one
         // global width re-quantises a layer's keys with another layer's scale)
         let layers = layers_from_n(&mut r, n, |i| m.kv_row_width(i))?;
-        for (i, l) in layers.iter().enumerate() {
-            match l {
-                LayerState::Attn(a)
-                    if a.k.len() == pos as usize * m.kv_row_width(i)
-                        && a.v.len() == a.k.len()
-                        && a.index.dim == 0 => {}
-                _ => {
-                    return Err(SlotError::Mismatch(format!(
-                        "layer {i} has the wrong kind or size"
-                    )));
-                }
-            }
-        }
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        check_each(
+            &layers,
+            n,
+            |i, l| matches!(l, LayerState::Attn(c) if both_sides(c, pos, m.kv_row_width(i)) && c.index.dim == 0),
+        )?;
         Ok(SeqState { pos, layers })
     }
 
@@ -1159,18 +1010,7 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_deepseek4(self, m: &Deepseek4) -> Result<SeqState, SlotError> {
-        if self.kind != KIND_DEEPSEEK4 {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        let (mut r, pos) = self.open(KIND_DEEPSEEK4)?;
         let n = r.u32()? as usize;
         if n != m.hp.n_layer {
             return Err(SlotError::Mismatch(format!(
@@ -1207,18 +1047,7 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_deepseek41(self, m: &Deepseek41) -> Result<SeqState, SlotError> {
-        if self.kind != KIND_DEEPSEEK41 {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
-        if pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "position and prompt length differ".into(),
-            ));
-        }
+        let (mut r, pos) = self.open(KIND_DEEPSEEK41)?;
         let n = r.u32()? as usize;
         if n != m.hp.n_layer {
             return Err(SlotError::Mismatch(format!(
@@ -1256,13 +1085,7 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`].
     pub fn into_qwen4(self, m: &Qwen4Exp) -> Result<SeqState4, SlotError> {
-        if self.kind != KIND_QWEN4 {
-            return Err(SlotError::Mismatch(
-                "it holds another architecture's state".into(),
-            ));
-        }
-        let mut r = R(&self.state);
-        let pos = r.u32()?;
+        let (mut r, pos) = self.open(KIND_QWEN4)?;
         let layers = layers_from(&mut r, m.hp.head_dim)?;
         let ple_hist = r.f32s()?;
         let n_prev = r.u32()? as usize;
@@ -1271,11 +1094,10 @@ impl Slot {
             prev.push(i64::from_le_bytes(r.array()?));
         }
         let fresh = m.new_state();
-        check_layers(&layers, &fresh.layers, pos, m.hp.n_head_kv * m.hp.head_dim)?;
-        if ple_hist.len() != fresh.ple_hist.len() || pos as usize != self.ids.len() {
-            return Err(SlotError::Mismatch(
-                "PLE history or position do not fit".into(),
-            ));
+        let width = m.hp.n_head_kv * m.hp.head_dim;
+        check_against(&layers, &fresh.layers, |_, c| both_sides(c, pos, width))?;
+        if ple_hist.len() != fresh.ple_hist.len() {
+            return Err(SlotError::Mismatch("the PLE history does not fit".into()));
         }
         // the n-gram history is exactly the last `ngram - 1` tokens, and every entry is a token id (S04: a slot with
         // more or alien entries would silently change the hash, and `advance`'s `remove(0)` would grow O(n) work)
@@ -1319,10 +1141,43 @@ impl From<SlotError> for ModelError {
 
 #[cfg(test)]
 mod tests {
-    use super::{R, W, layers_from_with, layers_to};
+    use super::{R, W, both_sides, check_against, keys_only, layers_from_with, layers_to};
     use crate::attention::{KvCache, KvFormat, KvStore};
     use crate::deltanet::LinearState;
     use crate::model::LayerState;
+
+    fn sides(k: usize, v: usize) -> KvCache {
+        let mut c = KvCache::new(KvFormat::F32);
+        c.k.push(&vec![0.0; k], k.max(1));
+        c.v.push(&vec![0.0; v], v.max(1));
+        c
+    }
+
+    #[test]
+    fn a_layer_fits_by_its_kind_and_its_sizes() {
+        assert!(both_sides(&sides(12, 12), 3, 4) && both_sides(&sides(0, 0), 3, 0));
+        assert!(!both_sides(&sides(12, 8), 3, 4) && !both_sides(&sides(8, 8), 3, 4));
+        assert!(keys_only(&sides(12, 0), 3, 4) && !keys_only(&sides(12, 12), 3, 4));
+        let recurrent = |conv, s| {
+            LayerState::Linear(LinearState {
+                conv: vec![0.0; conv],
+                s: vec![0.0; s],
+            })
+        };
+        let fresh = [recurrent(2, 3), LayerState::Attn(sides(0, 0))];
+        let check = |a, b| check_against(&[a, b], &fresh, |_, c| both_sides(c, 3, 4));
+        let full = || LayerState::Attn(sides(12, 12));
+        assert!(check(recurrent(2, 3), full()).is_ok());
+        for (a, b, says) in [
+            (recurrent(2, 4), full(), "layer 0"),
+            (full(), full(), "layer 0"),
+            (recurrent(2, 3), LayerState::Attn(sides(8, 8)), "layer 1"),
+        ] {
+            let e = check(a, b).unwrap_err().to_string();
+            assert!(e.contains(says), "{e}");
+        }
+        assert!(check_against(&fresh[..1], &fresh, |_, _| true).is_err());
+    }
 
     /// The byte layout `f32s` has always written: a u32 count, then each value little-endian.
     fn naive(v: &[f32]) -> Vec<u8> {
