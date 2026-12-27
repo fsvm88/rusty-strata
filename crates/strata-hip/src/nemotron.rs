@@ -3,12 +3,12 @@
 //! One block per layer behind a pre-norm and a residual: a Mamba2 mixer ([`crate::mamba2`]), grouped-query attention (interleaved rope when
 //! the model rotates, a device KV cache), a dense squared-ReLU FFN, or a sigmoid-routed MoE (selection bias, optional normalisation and scale,
 //! optional latent down/up projections around the experts, squared-ReLU experts without a gate matrix) plus a shared squared-ReLU expert.
-//! Token by token, whole model on the device, not bit-identical to the CPU engine. **Built and tested on the synthetic fixture only: the real
-//! Nemotron-3-Nano file (24.6 GB) does not fit the 15.5 GB card this was developed on**, so `plan_fit` refuses it there and the latent
-//! projections are untested against a real file. A model that does not fit, a KV format other than f32, exact mode and expert kinds without a
-//! native kernel are refused with [`HipError::Unsupported`], so the server falls back to the CPU engine.
+//! Token by token, not bit-identical to the CPU engine. When the model does not fit, [`plan_layers`] picks the layers for the device and the
+//! CPU engine runs the others and the head (ADR 0038, which has the runs of the real Nemotron-3-Nano file; the latent projections are
+//! untested against a real file). A KV format other than f32, exact mode and expert kinds without a native kernel are refused with
+//! [`HipError::Unsupported`], so the server falls back to the CPU engine.
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::attention::KvFormat;
 use strata_engine::mamba2::Mamba2Shape;
 use strata_engine::model::{LayerState, SeqState};
 use strata_engine::nemotron_h::{BlockKind, NemotronH};
@@ -17,8 +17,11 @@ use strata_gguf::GgufSet;
 use crate::dense_seq::Kv;
 use crate::mamba2::{DMamba2, MambaWork};
 use crate::mat::{Mat, f32_vec, model_error};
-use crate::shared_impl::{mv_fn, plain_forward_fn, split_prefill_fn, whole_model_accessors};
-use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
+use crate::shared_impl::{
+    mv_fn, plain_forward_fn, split_prefill_fn, split_step_fns, whole_model_accessors,
+};
+use crate::whole_model;
+use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// A squared-ReLU FFN (no gate matrix).
 struct DRelu {
@@ -107,160 +110,28 @@ pub struct HipNemotron<'a> {
     dirty: bool,
 }
 
-/// Which layers go on the device when the whole model does not fit `budget` bytes: the whole model if it fits, else the layers with the most
-/// bytes the CPU engine would read per token for each byte of video memory they need (attention, recurrent and dense blocks before the routed
-/// experts, of which a token reads only `n_expert_used / n_expert`), until the budget is spent. The CPU engine runs the others and the head.
+/// Which layers go on the device for `budget` bytes (`crate::whole_model::plan_layers`); the CPU engine runs the others and the head.
 ///
 /// # Errors
 /// [`HipError::Unsupported`] when not even one layer fits; [`HipError::Invalid`] for a file the CPU engine refuses.
 pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<bool>, HipError> {
     let cpu = NemotronH::load(set).map_err(model_error)?;
     let hp = &cpu.hp;
-    let bytes = |name: &str| -> u64 {
-        set.tensor_info(name).map_or(0, |i| {
-            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
-        })
-    };
-    let head = bytes("output_norm.weight")
-        + if set.tensor_info("output.weight").is_some() {
-            bytes("output.weight")
-        } else {
-            bytes("token_embd.weight")
-        };
     let base = (128u64 << 20) + (hp.n_head * context) as u64 * 4;
-    // (device bytes, bytes read per token) of every layer
-    let mut cost = Vec::with_capacity(hp.n_layer);
-    for il in 0..hp.n_layer {
-        let prefix = format!("blk.{il}.");
-        let (mut total, mut active) = (0u64, 0u64);
-        for n in set.tensor_names().filter(|n| n.starts_with(&prefix)) {
-            let b = bytes(n);
-            total += b;
-            active += if n.ends_with("_exps.weight") && hp.n_expert > 0 {
-                b * hp.n_expert_used as u64 / hp.n_expert as u64
-            } else {
-                b
-            };
-        }
-        total += if cpu.block_kind(il) == BlockKind::Attn {
-            context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4
-        } else {
-            0
-        };
-        cost.push((total, active));
-    }
-    if base + head + cost.iter().map(|c| c.0).sum::<u64>() <= budget {
-        return Ok(vec![true; hp.n_layer]);
-    }
-    let mut order: Vec<usize> = (0..hp.n_layer).collect();
-    // active / total, largest first (compared without division); ties by position
-    order.sort_by(|&a, &b| {
-        let (ca, cb) = (cost[a], cost[b]);
-        (u128::from(cb.1) * u128::from(ca.0))
-            .cmp(&(u128::from(ca.1) * u128::from(cb.0)))
-            .then(a.cmp(&b))
-    });
-    let mut mask = vec![false; hp.n_layer];
-    let mut used = base;
-    for il in order {
-        if used + cost[il].0 <= budget {
-            mask[il] = true;
-            used += cost[il].0;
-        }
-    }
-    if !mask.iter().any(|&m| m) {
-        return Err(HipError::Unsupported(format!(
-            "not one nemotron_h_moe layer fits the {} MiB of video memory available",
-            budget >> 20
-        )));
-    }
-    Ok(mask)
-}
-
-/// The number of leading layers whose device weights, KV cache and scratch fit `budget` bytes (the head counted when every layer fits): the
-/// device runs that prefix and the CPU engine the rest.
-///
-/// # Errors
-/// [`HipError::Unsupported`] when not even one layer fits; [`HipError::Invalid`] for a file the CPU engine refuses.
-pub fn plan_split(set: &GgufSet, context: usize, budget: u64) -> Result<usize, HipError> {
-    let cpu = NemotronH::load(set).map_err(model_error)?;
-    let hp = &cpu.hp;
-    let bytes = |name: &str| -> u64 {
-        set.tensor_info(name).map_or(0, |i| {
-            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
-        })
+    let cache = |il| match cpu.block_kind(il) {
+        BlockKind::Attn => context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4,
+        _ => 0,
     };
-    let head = bytes("output_norm.weight")
-        + if set.tensor_info("output.weight").is_some() {
-            bytes("output.weight")
-        } else {
-            bytes("token_embd.weight")
-        };
-    let shape = cpu.mamba_shape();
-    let mamba_state = ((shape.d_conv - 1) as u64 * shape.conv_dim() as u64
-        + shape.d_inner as u64 * shape.d_state as u64)
-        * 4;
-    let mut used = (128u64 << 20) + (hp.n_head * context) as u64 * 4;
-    for il in 0..hp.n_layer {
-        let prefix = format!("blk.{il}.");
-        let mut layer: u64 = set
-            .tensor_names()
-            .filter(|n| n.starts_with(&prefix))
-            .map(bytes)
-            .sum();
-        if cpu.block_kind(il) == BlockKind::Attn {
-            layer += context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4;
-        } else if cpu.is_mamba(il) {
-            layer += mamba_state;
-        }
-        let last = il + 1 == hp.n_layer;
-        if used + layer + if last { head } else { 0 } > budget {
-            if il == 0 {
-                return Err(HipError::Unsupported(format!(
-                    "one nemotron_h_moe layer needs {} MiB of video memory, {} MiB are available",
-                    layer >> 20,
-                    budget >> 20
-                )));
-            }
-            return Ok(il);
-        }
-        used += layer;
-    }
-    Ok(hp.n_layer)
-}
-
-/// Whether the whole model (weights, caches and scratch) fits `budget` bytes.
-///
-/// # Errors
-/// [`HipError::Unsupported`] when it does not; [`HipError::Invalid`] for a file the CPU engine refuses.
-pub fn plan_fit(set: &GgufSet, context: usize, budget: u64) -> Result<(), HipError> {
-    let cpu = NemotronH::load(set).map_err(model_error)?;
-    let hp = &cpu.hp;
-    let mut total = 128u64 << 20;
-    for t in set.tensor_names() {
-        if let Some(i) = set.tensor_info(t) {
-            total += (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64;
-        }
-    }
-    let attn = (0..hp.n_layer)
-        .filter(|&il| cpu.block_kind(il) == BlockKind::Attn)
-        .count() as u64;
-    total += attn * context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4;
-    total += (hp.n_head * context) as u64 * 4;
-    let shape = cpu.mamba_shape();
-    let mamba_layers = (0..hp.n_layer).filter(|&il| cpu.is_mamba(il)).count() as u64;
-    total += mamba_layers
-        * (((shape.d_conv - 1) as u64 * shape.conv_dim() as u64
-            + shape.d_inner as u64 * shape.d_state as u64)
-            * 4);
-    if total > budget {
-        return Err(HipError::Unsupported(format!(
-            "the whole nemotron_h_moe model needs about {} MiB of video memory, {} MiB are available (no layer split on this engine)",
-            total >> 20,
-            budget >> 20
-        )));
-    }
-    Ok(())
+    let experts = (hp.n_expert, hp.n_expert_used);
+    whole_model::plan_layers(
+        set,
+        "nemotron_h_moe",
+        hp.n_layer,
+        experts,
+        base,
+        cache,
+        budget,
+    )
 }
 
 impl<'a> HipNemotron<'a> {
@@ -318,30 +189,8 @@ impl<'a> HipNemotron<'a> {
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
-        if context == 0 {
-            return Err(HipError::Invalid("a zero context".into()));
-        }
-        if !hip.fast_matvec() {
-            return Err(HipError::Unsupported(
-                "the nemotron_h_moe HIP engine needs the fast kernels (STRATA_HIP_EXACT is set)"
-                    .into(),
-            ));
-        }
-        if hip.kv_window().is_some() || hip.kv_format_codes() != (0, 0) {
-            return Err(HipError::Unsupported(
-                "the nemotron_h_moe HIP engine keeps an f32 KV cache without a window".into(),
-            ));
-        }
-        if hp.head_dim > 256
-            || !hp.head_dim.is_multiple_of(4)
-            || hp.n_rot > hp.head_dim
-            || !hp.n_rot.is_multiple_of(2)
-        {
-            return Err(HipError::Unsupported(format!(
-                "head size {} / rotated width {} is outside the attention kernels' range",
-                hp.head_dim, hp.n_rot
-            )));
-        }
+        whole_model::check_load(&hip, "nemotron_h_moe", context)?;
+        whole_model::check_head(hp.head_dim, hp.n_rot, 256)?;
         let shape = cpu.mamba_shape();
         let (e, nh, nkv, hd) = (hp.n_embd, hp.n_head, hp.n_head_kv, hp.head_dim);
         let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
@@ -420,11 +269,7 @@ impl<'a> HipNemotron<'a> {
             });
         }
         let head = if all {
-            let output_name = if set.tensor_info("output.weight").is_some() {
-                "output.weight"
-            } else {
-                "token_embd.weight"
-            };
+            let output_name = whole_model::output_name(set);
             Some((
                 f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?,
                 Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?,
@@ -651,113 +496,16 @@ impl<'a> HipNemotron<'a> {
     plain_forward_fn!();
     split_prefill_fn!();
 
-    fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
-        if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
-        }
-        if self.dirty {
-            self.zero_state()?;
-            self.dirty = false;
-        }
-        let row = self.cpu.embed(token).map_err(model_error)?;
-        self.hip.upload_f32(&self.work.x, &row)?;
-        let pos = self.pos;
-        let n_layer = self.cpu.hp.n_layer;
-        // runs of device layers and of host layers, in model order; the hidden vector crosses the bus where they change
-        let mut host_x: Vec<f32> = Vec::new();
-        let mut on_device = true;
-        let (mut il, mut j) = (0usize, 0usize);
-        while il < n_layer {
-            let dev = self.mask[il];
-            let mut run = 1;
-            while il + run < n_layer && self.mask[il + run] == dev {
-                run += 1;
+    split_step_fns!(
+        |m: &mut Self| {
+            if m.dirty {
+                m.zero_state()?;
+                m.dirty = false;
             }
-            if dev {
-                if !on_device {
-                    self.hip.upload_f32(&self.work.x, &host_x)?;
-                    on_device = true;
-                }
-                self.layers_step(pos, j..j + run)?;
-                j += run;
-            } else {
-                if on_device {
-                    host_x = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
-                    on_device = false;
-                }
-                host_x = self
-                    .cpu
-                    .forward_layers(&mut self.state, host_x, il..il + run, pos as u32)
-                    .map_err(model_error)?;
-            }
-            il += run;
-        }
-        self.pos += 1;
-        let hp = &self.cpu.hp;
-        let w = &self.work;
-        let Some((out_norm, output)) = &self.head else {
-            // some layers on the host: the head on the CPU engine too
-            self.state.pos = self.pos as u32;
-            if !want_logits {
-                return Ok(Vec::new());
-            }
-            if on_device {
-                host_x = self.hip.download_f32(&w.x, hp.n_embd)?;
-            }
-            return self.cpu.head(&host_x).map_err(model_error);
-        };
-        if !want_logits {
-            return Ok(Vec::new());
-        }
-        self.hip
-            .rms_norm(&w.x, out_norm, hp.n_embd, hp.eps, &w.cur)?;
-        Self::mv(&self.hip, w, output, &w.cur, &w.head)?;
-        self.hip.download_f32(&w.head, hp.n_vocab)
-    }
-
-    /// `chunk` prompt tokens through all layers, run by run: a run of device layers takes the tokens one at a time (their state and KV advance in
-    /// order), a run of host layers takes all of them through the CPU engine's batched forward. Same values as feeding the tokens one at a time.
-    fn prefill_chunk(&mut self, chunk: &[u32]) -> Result<(), HipError> {
-        let (e, n_layer, t) = (self.cpu.hp.n_embd, self.cpu.hp.n_layer, chunk.len());
-        if self.dirty {
-            self.zero_state()?;
-            self.dirty = false;
-        }
-        let mut xs: Vec<f32> = Vec::with_capacity(t * e);
-        for &tok in chunk {
-            xs.extend(self.cpu.embed(tok).map_err(model_error)?);
-        }
-        let pos0 = self.pos;
-        let (mut il, mut j) = (0usize, 0usize);
-        while il < n_layer {
-            let dev = self.mask[il];
-            let mut run = 1;
-            while il + run < n_layer && self.mask[il + run] == dev {
-                run += 1;
-            }
-            if dev {
-                for i in 0..t {
-                    self.hip.upload_f32(&self.work.x, &xs[i * e..(i + 1) * e])?;
-                    self.layers_step(pos0 + i, j..j + run)?;
-                    let x = self.hip.download_f32(&self.work.x, e)?;
-                    xs[i * e..(i + 1) * e].copy_from_slice(&x);
-                }
-                j += run;
-            } else {
-                xs = self
-                    .cpu
-                    .forward_layers_batch(&mut self.state, xs, il..il + run, pos0 as u32)
-                    .map_err(model_error)?;
-            }
-            il += run;
-        }
-        self.pos += t;
-        self.state.pos = self.pos as u32;
-        Ok(())
-    }
+            Ok::<(), HipError>(())
+        },
+        |_, _| {}
+    );
 
     /// The whole sequence as one host state (the feed-forward layers keep an empty cache, as the CPU engine's state does).
     ///
@@ -765,7 +513,6 @@ impl<'a> HipNemotron<'a> {
     /// A device readback error.
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
         let hp = &self.cpu.hp;
-        let width = hp.n_head_kv * hp.head_dim;
         let mut state = self.state.clone();
         for (j, layer) in self.layers.iter().enumerate() {
             let il = self.dev_idx[j];
@@ -774,18 +521,7 @@ impl<'a> HipNemotron<'a> {
                     *ls = m.read_state(&self.hip, &self.shape)?
                 }
                 (DBlock::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    let k = self
-                        .hip
-                        .kv_read(&kv.k, self.pos, hp.n_head_kv, hp.head_dim)?;
-                    let v = self
-                        .hip
-                        .kv_read(&kv.v, self.pos, hp.n_head_kv, hp.head_dim)?;
-                    *c = KvCache {
-                        format: KvFormat::F32,
-                        k: KvStore::from_f32(KvFormat::F32, &k, width),
-                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
-                        index: strata_engine::qsa::IndexCache::default(),
-                    };
+                    *c = whole_model::read_kv(&self.hip, kv, self.pos, hp.n_head_kv, hp.head_dim)?;
                 }
                 _ => {}
             }
@@ -800,15 +536,8 @@ impl<'a> HipNemotron<'a> {
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, mut state: SeqState) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
-        let (pos, width) = (state.pos as usize, hp.n_head_kv * hp.head_dim);
-        if pos > self.context || state.layers.len() != hp.n_layer {
-            return Err(HipError::Invalid(format!(
-                "a state of {pos} positions and {} layers does not fit the context {} and {} layers",
-                state.layers.len(),
-                self.context,
-                hp.n_layer
-            )));
-        }
+        let pos = whole_model::check_slot(&state, self.context, self.cpu.hp.n_layer)?;
+        let width = hp.n_head_kv * hp.head_dim;
         // a host (CPU-tail) layer keeps the slot's state: its kind must be the model's, or the next step would hit
         // the engine's `unreachable!` (a mixed state is a typed refusal here, as in `dense_seq`)
         let fresh = self.cpu.new_state_with(KvFormat::F32);
@@ -829,18 +558,10 @@ impl<'a> HipNemotron<'a> {
             match (&layer.block, &state.layers[il]) {
                 (DBlock::Mamba(m), LayerState::Linear(ls)) => m.check_state(&self.shape, ls)?,
                 (DBlock::Attn { .. }, LayerState::Attn(c)) => {
-                    if c.k.len() != pos * width || c.v.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {il}: {} cache values, expected {}",
-                            c.k.len(),
-                            pos * width
-                        )));
-                    }
+                    whole_model::check_kv(il, c, pos * width)?;
                 }
                 (DBlock::Mamba(_), _) | (DBlock::Attn { .. }, _) => {
-                    return Err(HipError::Invalid(format!(
-                        "layer {il} of the slot is of another kind"
-                    )));
+                    return Err(whole_model::wrong_kind(il));
                 }
                 _ => {}
             }
@@ -852,9 +573,7 @@ impl<'a> HipNemotron<'a> {
                     m.write_state(&self.hip, &self.shape, ls)?
                 }
                 (DBlock::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    let (k, v) = (c.k.to_f32(), c.v.to_f32());
-                    self.hip.kv_write(&kv.k, KvSide::Keys, &k, hp.head_dim)?;
-                    self.hip.kv_write(&kv.v, KvSide::Values, &v, hp.head_dim)?;
+                    whole_model::write_kv(&self.hip, kv, c, hp.head_dim)?;
                 }
                 _ => {}
             }

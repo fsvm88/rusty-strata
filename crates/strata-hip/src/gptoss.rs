@@ -16,6 +16,7 @@ use crate::dense_seq::{Kv, KvRef};
 use crate::kvfmt::KvPlan;
 use crate::mat::{Mat, f32_vec, model_error};
 use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
+use crate::whole_model;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One device layer.
@@ -193,11 +194,7 @@ pub fn plan_split(
     } else {
         0
     };
-    let bytes = |name: &str| -> u64 {
-        set.tensor_info(name).map_or(0, |i| {
-            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
-        })
-    };
+    let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let head = bytes("output.weight") + bytes("output_norm.weight");
     let mut used = (64u64 << 20)
         + if attn {
@@ -684,10 +681,7 @@ impl<'a> HipGptOss<'a> {
 
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         let pos = self.pos as u32;
         let row = self.cpu.embed(token).map_err(model_error)?;

@@ -29,6 +29,7 @@ use crate::shared_impl::{
     expert_resize_methods, expert_slots_fn, forward_fn, prefill_moe_fn, session_state_methods,
     take_expert_stats_fn, take_route_counts_fn,
 };
+use crate::whole_model;
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, KvPlan, RouteCounts, f32_buffer, f32_buffer_of,
 };
@@ -277,11 +278,7 @@ pub fn plan_split(
     if context == 0 {
         return Err(HipError::Invalid("a zero context".into()));
     }
-    let bytes = |name: &str| -> u64 {
-        set.tensor_info(name).map_or(0, |i| {
-            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
-        })
-    };
+    let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let kv_bytes = kv.layer_bytes(context, hp.n_head_kv, hp.head_dim);
     let base = bytes("token_embd.weight")
         + bytes("output_norm.weight")
@@ -926,10 +923,7 @@ impl<'a> HipMoe<'a> {
             )));
         }
         if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         self.experts.note_rows(1);
         let pos = self.pos;
@@ -1192,10 +1186,7 @@ impl HipMoe<'_> {
             )));
         }
         if self.pos + n > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         self.experts.note_rows(n as u64);
         let pos0 = self.pos;

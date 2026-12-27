@@ -76,8 +76,6 @@ macro_rules! whole_model_tests {
                     $dev::load(strata_hip::Hip::open().unwrap(), set, 64),
                     Err(strata_hip::HipError::Unsupported(_))
                 ));
-                assert!(strata_hip::$module::plan_fit(set, 64, 1 << 20).is_err());
-                assert!(strata_hip::$module::plan_fit(set, 64, 1 << 30).is_ok());
             });
         }
 
@@ -126,6 +124,8 @@ macro_rules! fit_plan_tests {
                 return;
             }
             with_set(concat!($tag, "-plan"), &$q8(36), |set| {
+                assert!(strata_hip::$module::plan_fit(set, 64, 1 << 20).is_err());
+                assert!(strata_hip::$module::plan_fit(set, 64, 1 << 30).is_ok());
                 for context in [64usize, 1 << 20] {
                     let before = strata_hip::live_device_bytes();
                     let m = $dev::load(fast_hip(), set, context).unwrap();
@@ -171,15 +171,6 @@ macro_rules! layer_split_tests {
                     assert_eq!(load().device_layers(), split);
                     matches_the_cpu_engine(set, &format!("split {split}"), load);
                 }
-                // the planner picks a prefix by budget
-                let plan = |budget| strata_hip::$module::plan_split(set, 64, budget);
-                assert_eq!(plan(1 << 30).unwrap(), n);
-                assert!(plan(1 << 20).is_err());
-                eprintln!(
-                    "{} plan_split with a tight budget: {:?}",
-                    $tag,
-                    plan((128 << 20) + 600_000)
-                );
             });
         }
 

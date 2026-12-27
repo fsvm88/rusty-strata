@@ -11,7 +11,7 @@
     reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
 )]
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::attention::KvFormat;
 use strata_engine::granitehybrid::GraniteHybrid;
 use strata_engine::mamba2::Mamba2Shape;
 use strata_engine::model::{LayerState, SeqState};
@@ -23,9 +23,10 @@ use crate::mamba2::{DMamba2, MambaChunk, MambaWork};
 use crate::mat::{Mat, model_error, silu_mul_rows};
 use crate::shared_impl::{
     attn_layers_kv_usage_fn, chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn,
-    whole_model_accessors, whole_model_plan_fit,
+    whole_model_accessors, whole_model_plan_fit, whole_step_fn,
 };
-use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
+use crate::whole_model;
+use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// One layer's mixer.
 #[allow(clippy::large_enum_variant)] // one per layer, built once at load and never moved
@@ -152,12 +153,7 @@ whole_model_plan_fit!("granitehybrid");
 pub fn plan_fit_bytes(set: &GgufSet, context: usize) -> Result<u64, HipError> {
     let cpu = GraniteHybrid::load(set).map_err(model_error)?;
     let hp = &cpu.hp;
-    let mut total = 128u64 << 20;
-    for t in set.tensor_names() {
-        if let Some(i) = set.tensor_info(t) {
-            total += (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64;
-        }
-    }
+    let mut total = (128u64 << 20) + whole_model::all_tensor_bytes(set);
     let attn_layers = (0..hp.n_layer).filter(|&il| !cpu.is_mamba(il)).count() as u64;
     total += attn_layers * context as u64 * 2 * (hp.n_head_kv * hp.head_dim) as u64 * 4;
     // the per-token score row and the batched prompt path's 16-row score block (the chunk is built whenever the fast
@@ -183,30 +179,8 @@ impl<'a> HipGranite<'a> {
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
-        if context == 0 {
-            return Err(HipError::Invalid("a zero context".into()));
-        }
-        if !hip.fast_matvec() {
-            return Err(HipError::Unsupported(
-                "the granitehybrid HIP engine needs the fast kernels (STRATA_HIP_EXACT is set)"
-                    .into(),
-            ));
-        }
-        if hip.kv_window().is_some() || hip.kv_format_codes() != (0, 0) {
-            return Err(HipError::Unsupported(
-                "the granitehybrid HIP engine keeps an f32 KV cache without a window".into(),
-            ));
-        }
-        if hp.head_dim > 256
-            || !hp.head_dim.is_multiple_of(4)
-            || hp.n_rot > hp.head_dim
-            || !hp.n_rot.is_multiple_of(2)
-        {
-            return Err(HipError::Unsupported(format!(
-                "head size {} / rotated width {} is outside the attention kernels' range",
-                hp.head_dim, hp.n_rot
-            )));
-        }
+        whole_model::check_load(&hip, "granitehybrid", context)?;
+        whole_model::check_head(hp.head_dim, hp.n_rot, 256)?;
         let shape = cpu.mamba_shape();
         let (e, nh, nkv, hd) = (hp.n_embd, hp.n_head, hp.n_head_kv, hp.head_dim);
         let mut layers = Vec::with_capacity(hp.n_layer);
@@ -277,11 +251,7 @@ impl<'a> HipGranite<'a> {
                 ffn,
             });
         }
-        let output_name = if set.tensor_info("output.weight").is_some() {
-            "output.weight"
-        } else {
-            "token_embd.weight"
-        };
+        let output_name = whole_model::output_name(set);
         let output = Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?;
         let out_norm = f32_buffer_of(&hip, &crate::mat::f32_vec(set, "output_norm.weight", e)?)?;
         let used = hp.n_expert_used;
@@ -564,36 +534,12 @@ impl<'a> HipGranite<'a> {
     plain_forward_fn!();
     chunked_prefill_fn!();
 
-    fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
-        if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+    whole_step_fn!(
+        |hp: &strata_engine::granitehybrid::GraniteHparams| match hp.logit_scale {
+            0.0 => 1.0,
+            s => 1.0 / s,
         }
-        if self.dirty {
-            self.zero_state()?;
-            self.dirty = false;
-        }
-        let row = self.cpu.embed(token).map_err(model_error)?;
-        self.hip.upload_f32(&self.work.x, &row)?;
-        self.layers_step(self.pos)?;
-        self.pos += 1;
-        if !want_logits {
-            return Ok(Vec::new());
-        }
-        let hp = &self.cpu.hp;
-        let w = &self.work;
-        self.hip
-            .rms_norm(&w.x, &self.out_norm, hp.n_embd, hp.eps, &w.cur)?;
-        Self::mv(&self.hip, w, &self.output, &w.cur, &w.out)?;
-        let mut logits = self.hip.download_f32(&w.out, hp.n_vocab)?;
-        if hp.logit_scale != 0.0 {
-            let inv = 1.0 / hp.logit_scale;
-            logits.iter_mut().for_each(|v| *v *= inv);
-        }
-        Ok(logits)
-    }
+    );
 
     /// The token rows of one batched prompt chunk (1 when the batched path is off).
     #[must_use]
@@ -769,7 +715,6 @@ impl<'a> HipGranite<'a> {
     /// A device readback error.
     pub fn slot_state(&self) -> Result<SeqState, HipError> {
         let hp = &self.cpu.hp;
-        let width = hp.n_head_kv * hp.head_dim;
         let mut state = self.cpu.new_state_with(KvFormat::F32);
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &mut state.layers[il]) {
@@ -777,18 +722,7 @@ impl<'a> HipGranite<'a> {
                     *ls = m.read_state(&self.hip, &self.shape)?;
                 }
                 (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    let k = self
-                        .hip
-                        .kv_read(&kv.k, self.pos, hp.n_head_kv, hp.head_dim)?;
-                    let v = self
-                        .hip
-                        .kv_read(&kv.v, self.pos, hp.n_head_kv, hp.head_dim)?;
-                    *c = KvCache {
-                        format: KvFormat::F32,
-                        k: KvStore::from_f32(KvFormat::F32, &k, width),
-                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
-                        index: strata_engine::qsa::IndexCache::default(),
-                    };
+                    *c = whole_model::read_kv(&self.hip, kv, self.pos, hp.n_head_kv, hp.head_dim)?;
                 }
                 _ => unreachable!("the state kind always matches the layer kind"),
             }
@@ -803,33 +737,18 @@ impl<'a> HipGranite<'a> {
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
-        let (pos, width) = (state.pos as usize, hp.n_head_kv * hp.head_dim);
-        if pos > self.context || state.layers.len() != self.layers.len() {
-            return Err(HipError::Invalid(format!(
-                "a state of {pos} positions and {} layers does not fit the context {} and {} layers",
-                state.layers.len(),
-                self.context,
-                self.layers.len()
-            )));
-        }
+        let pos = whole_model::check_slot(&state, self.context, self.layers.len())?;
+        let width = hp.n_head_kv * hp.head_dim;
         // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
         // sequence and N.. with the old one (the position is not advanced either)
         for (il, layer) in self.layers.iter().enumerate() {
             match (&layer.mixer, &state.layers[il]) {
                 (DMixer::Mamba(m), LayerState::Linear(ls)) => m.check_state(&self.shape, ls)?,
                 (DMixer::Attn { .. }, LayerState::Attn(c)) => {
-                    if c.k.len() != pos * width || c.v.len() != pos * width {
-                        return Err(HipError::Invalid(format!(
-                            "layer {il}: {} cache values, expected {}",
-                            c.k.len(),
-                            pos * width
-                        )));
-                    }
+                    whole_model::check_kv(il, c, pos * width)?;
                 }
                 (DMixer::Mamba(_), _) | (DMixer::Attn { .. }, _) => {
-                    return Err(HipError::Invalid(format!(
-                        "layer {il} of the slot is of another kind"
-                    )));
+                    return Err(whole_model::wrong_kind(il));
                 }
             }
         }
@@ -839,14 +758,10 @@ impl<'a> HipGranite<'a> {
                     m.write_state(&self.hip, &self.shape, ls)?;
                 }
                 (DMixer::Attn { kv, .. }, LayerState::Attn(c)) => {
-                    let (k, v) = (c.k.to_f32(), c.v.to_f32());
-                    self.hip.kv_write(&kv.k, KvSide::Keys, &k, hp.head_dim)?;
-                    self.hip.kv_write(&kv.v, KvSide::Values, &v, hp.head_dim)?;
+                    whole_model::write_kv(&self.hip, kv, c, hp.head_dim)?;
                 }
                 _ => {
-                    return Err(HipError::Invalid(format!(
-                        "layer {il} of the slot is of another kind"
-                    )));
+                    return Err(whole_model::wrong_kind(il));
                 }
             }
         }

@@ -27,6 +27,7 @@ use crate::shared_impl::expert_resize_methods;
 use crate::shared_impl::{
     expert_slots_fn, forward_fn, prefill_moe_fn, take_expert_stats_fn, take_route_counts_fn,
 };
+use crate::whole_model;
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, RouteCounts, f32_buffer, f32_buffer_of,
 };
@@ -270,11 +271,7 @@ pub fn plan_split(
     if context == 0 {
         return Err(HipError::Invalid("a zero context".into()));
     }
-    let bytes = |name: &str| -> u64 {
-        set.tensor_info(name).map_or(0, |i| {
-            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
-        })
-    };
+    let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let base = bytes("token_embd.weight")
         + bytes("output_norm.weight")
         + bytes("output.weight")
@@ -1076,10 +1073,7 @@ impl<'a> HipQwen35<'a> {
             )));
         }
         if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         self.experts.note_rows(1);
         let pos = self.pos;
@@ -1520,11 +1514,7 @@ impl HdSites {
                 site(&t(n), *w)?;
             }
         }
-        let head_name = if set.tensor_info("output.weight").is_some() {
-            "output.weight"
-        } else {
-            "token_embd.weight"
-        };
+        let head_name = whole_model::output_name(set);
         let attn_layer = h.interval.saturating_sub(1);
         Ok(Some(Self {
             norm: site("blk.0.ffn_gate.weight", e)?,
@@ -2032,10 +2022,7 @@ impl HipQwen35<'_> {
             )));
         }
         if self.pos + n > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         self.experts.note_rows(n as u64);
         let pos0 = self.pos;

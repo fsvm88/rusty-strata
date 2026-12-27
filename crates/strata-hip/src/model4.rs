@@ -25,6 +25,7 @@ use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::model35::Moe35;
 use crate::shared_impl::expert_resize_methods;
 use crate::shared_impl::{expert_slots_fn, take_expert_stats_fn, take_route_counts_fn};
+use crate::whole_model;
 use crate::{
     Buffer, ExpertCount, ExpertStats, Hip, HipError, LogitsTop, RouteCounts, f32_buffer,
     f32_buffer_of,
@@ -368,11 +369,7 @@ pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<boo
     if context == 0 {
         return Err(HipError::Invalid("a zero context".into()));
     }
-    let bytes = |name: &str| -> u64 {
-        set.tensor_info(name).map_or(0, |i| {
-            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
-        })
-    };
+    let bytes = |name: &str| whole_model::tensor_bytes(set, name);
     let h = Hp4 {
         n_layer: hp.n_layer,
         n_embd: hp.n_embd,
@@ -858,11 +855,14 @@ impl<'a> HipQwen4<'a> {
             inject: None,
         };
         let tok_kind_exact = crate::mat::exact_kind(tok_kind);
-        let output = if set.tensor_info("output.weight").is_some() {
-            Mat::load(&hip, set, "output.weight", h.n_embd, h.n_vocab, 1)?
-        } else {
-            Mat::load(&hip, set, "token_embd.weight", h.n_embd, h.n_vocab, 1)?
-        };
+        let output = Mat::load(
+            &hip,
+            set,
+            whole_model::output_name(set),
+            h.n_embd,
+            h.n_vocab,
+            1,
+        )?;
         let ple_hp = hp.ple.clone();
         let index_hp = hp.index;
         let ratios = hp.ratios.clone();
@@ -1448,10 +1448,7 @@ impl<'a> HipQwen4<'a> {
     /// As [`Self::prefill`].
     pub fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, HipError> {
         if self.pos + tokens.len() > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape.vocab) {
             return Err(HipError::Invalid(format!(
@@ -1503,10 +1500,7 @@ impl<'a> HipQwen4<'a> {
 
     fn prefill_chunks(&mut self, tokens: &[u32]) -> Result<(), HipError> {
         if self.pos + tokens.len() > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape.vocab) {
             return Err(HipError::Invalid(format!(
@@ -1559,10 +1553,7 @@ impl<'a> HipQwen4<'a> {
             )));
         }
         if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         self.experts.note_rows(1);
         let pos = self.pos;
@@ -3703,10 +3694,7 @@ impl HipQwen4<'_> {
             )));
         }
         if self.pos + n > self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         self.experts.note_rows(n as u64);
         let pos0 = self.pos;

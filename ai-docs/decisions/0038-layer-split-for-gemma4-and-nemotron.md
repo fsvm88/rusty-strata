@@ -12,7 +12,8 @@ budget (weights, KV, scratch; the head counted only when every layer fits) on th
 back (`n_embd` floats), and the CPU engine's `forward_layers` runs the remaining layers and `head` (including gemma4's soft-cap) against a host
 `SeqState` for those layers. A prompt token without logits still runs the host layers (their state must advance). Slot state merges the device
 layers' KV / Mamba state with the host layers' into one CPU-format `SeqState`; `install_slot_state` splits it again; `kv_usage` reports both sides.
-`load` is `load_split` with every layer. The server arms use `plan_split`.
+`load` is `load_split` with every layer. The server arms used `plan_split` until the addendum below; it was removed on 2026-12-27, when only its
+own test still called it (`plan_layers` for both engines is one function now, `strata-hip/src/whole_model.rs`).
 The sink attention kernel (`k_attention_sink`) now takes head sizes up to 512 (the real gemma4's full-attention layers use 512; the split and tiled
 kernels stay at 256 and are not used for it).
 

@@ -20,6 +20,7 @@ use crate::kvfmt::{cell_side_bytes, format_codes};
 use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::per_head;
 use crate::shared_impl::{rows_prefill_fn, whole_model_accessors};
+use crate::whole_model;
 use crate::{Buffer, Hip, HipError, KvSide, f32_buffer, f32_buffer_of};
 
 /// A query projection: plain (the lite variant) or low-rank.
@@ -167,17 +168,8 @@ pub fn plan_split(
     let indexer = cpu.hp.indexer.map_or(0, |ix| ix.head_dim);
     let (k_code, _) = format_codes(kv);
     let cache = context as u64 * (cell_side_bytes(k_code, 1, width) + indexer as u64 * 4);
-    let bytes = |name: &str| -> u64 {
-        set.tensor_info(name).map_or(0, |i| {
-            (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64
-        })
-    };
-    let head = bytes("output_norm.weight")
-        + if set.tensor_info("output.weight").is_some() {
-            bytes("output.weight")
-        } else {
-            bytes("token_embd.weight")
-        };
+    let bytes = |name: &str| whole_model::tensor_bytes(set, name);
+    let head = whole_model::head_bytes(set);
     // the batched MLA attention keeps a score block over the cached cells for a chunk of rows
     let scratch = Hip::mla_part_floats(context, 16, cpu.hp.n_head, cpu.hp.kv_lora) as u64 * 4;
     let mut used = (64u64 << 20) + scratch;
@@ -645,11 +637,7 @@ impl<'a> HipDeepseek2<'a> {
             hip.upload(&work.hids, &ids)?;
         }
         let head = if split == hp.n_layer {
-            let output = if set.tensor_info("output.weight").is_some() {
-                "output.weight"
-            } else {
-                "token_embd.weight"
-            };
+            let output = whole_model::output_name(set);
             Some((
                 f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?,
                 Mat::load(&hip, set, output, e, hp.n_vocab, 1)?,
@@ -1011,10 +999,7 @@ impl<'a> HipDeepseek2<'a> {
 
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
         if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
+            return Err(whole_model::context_full(self.context));
         }
         let pos = self.pos as u32;
         let row = self.cpu.embed(token).map_err(model_error)?;

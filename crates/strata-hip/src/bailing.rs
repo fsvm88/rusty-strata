@@ -23,8 +23,9 @@ use crate::mat::{Mat, f32_vec, model_error, silu_mul_rows};
 use crate::mla::{DMlaW, MlaBufs, MlaChunk, mla_decode, mla_rows, per_head_grouped, per_head_ok};
 use crate::shared_impl::{
     chunked_prefill_fn, dense_swiglu_fn, mv_fn, plain_forward_fn, whole_model_accessors,
-    whole_model_plan_fit,
+    whole_model_plan_fit, whole_step_fn,
 };
+use crate::whole_model;
 use crate::{Buffer, Hip, HipError, f32_buffer, f32_buffer_of};
 
 /// The MLA query projection: direct or through a normed latent.
@@ -186,12 +187,7 @@ whole_model_plan_fit!("bailingmoe3");
 pub fn plan_fit_bytes(set: &GgufSet, context: usize) -> Result<u64, HipError> {
     let cpu = BailingMoe3::load(set).map_err(model_error)?;
     let hp = &cpu.hp;
-    let mut total = 128u64 << 20;
-    for t in set.tensor_names() {
-        if let Some(i) = set.tensor_info(t) {
-            total += (i.n_elements() / i.ty.block_elems() as u64) * i.ty.block_bytes() as u64;
-        }
-    }
+    let mut total = (128u64 << 20) + whole_model::all_tensor_bytes(set);
     let mla_layers = (0..hp.n_layer).filter(|&il| !cpu.is_kda(il)).count() as u64;
     total += mla_layers * context as u64 * cpu.cache_row_width() as u64 * 4;
     total += Hip::mla_part_floats(context, 1, hp.n_head, hp.kv_lora) as u64 * 4;
@@ -219,20 +215,7 @@ impl<'a> HipBailing<'a> {
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
-        if context == 0 {
-            return Err(HipError::Invalid("a zero context".into()));
-        }
-        if !hip.fast_matvec() {
-            return Err(HipError::Unsupported(
-                "the bailingmoe3 HIP engine needs the fast kernels (STRATA_HIP_EXACT is set)"
-                    .into(),
-            ));
-        }
-        if hip.kv_window().is_some() || hip.kv_format_codes() != (0, 0) {
-            return Err(HipError::Unsupported(
-                "the bailingmoe3 HIP engine keeps an f32 latent cache without a window".into(),
-            ));
-        }
+        whole_model::check_load(&hip, "bailingmoe3", context)?;
         if hp.head_dim > 256 || !hp.rope.is_multiple_of(2) {
             return Err(HipError::Unsupported(format!(
                 "KDA head width {} / rope width {} is outside the kernels' range",
@@ -352,11 +335,7 @@ impl<'a> HipBailing<'a> {
                 ffn,
             });
         }
-        let output_name = if set.tensor_info("output.weight").is_some() {
-            "output.weight"
-        } else {
-            "token_embd.weight"
-        };
+        let output_name = whole_model::output_name(set);
         let output = Mat::load(&hip, set, output_name, e, hp.n_vocab, 1)?;
         let out_norm = f32_buffer_of(&hip, &f32_vec(set, "output_norm.weight", e)?)?;
         let used = hp.n_expert_used;
@@ -694,31 +673,7 @@ impl<'a> HipBailing<'a> {
     plain_forward_fn!();
     chunked_prefill_fn!();
 
-    fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
-        if self.pos >= self.context {
-            return Err(HipError::Invalid(format!(
-                "context {} is full",
-                self.context
-            )));
-        }
-        if self.dirty {
-            self.zero_state()?;
-            self.dirty = false;
-        }
-        let row = self.cpu.embed(token).map_err(model_error)?;
-        self.hip.upload_f32(&self.work.x, &row)?;
-        self.layers_step(self.pos)?;
-        self.pos += 1;
-        if !want_logits {
-            return Ok(Vec::new());
-        }
-        let hp = &self.cpu.hp;
-        let w = &self.work;
-        self.hip
-            .rms_norm(&w.x, &self.out_norm, hp.n_embd, hp.eps, &w.cur)?;
-        Self::mv(&self.hip, w, &self.output, &w.cur, &w.out)?;
-        self.hip.download_f32(&w.out, hp.n_vocab)
-    }
+    whole_step_fn!(|_| 1.0);
 
     /// The token rows of one batched prompt chunk (1 when the batched path is off).
     #[must_use]
@@ -949,16 +904,9 @@ impl<'a> HipBailing<'a> {
     /// [`HipError::Invalid`] for a state of another shape or longer than the context; a device error.
     pub fn install_slot_state(&mut self, state: SeqState) -> Result<(), HipError> {
         let hp = &self.cpu.hp;
-        let (pos, width) = (state.pos as usize, self.cpu.cache_row_width());
+        let pos = whole_model::check_slot(&state, self.context, self.layers.len())?;
+        let width = self.cpu.cache_row_width();
         let cd = 3 * self.shape.value_dim();
-        if pos > self.context || state.layers.len() != self.layers.len() {
-            return Err(HipError::Invalid(format!(
-                "a state of {pos} positions and {} layers does not fit the context {} and {} layers",
-                state.layers.len(),
-                self.context,
-                self.layers.len()
-            )));
-        }
         // validate every layer before writing any: a refusal on layer N must not leave layers 0..N with the new
         // sequence and N.. with the old one (the position is not advanced either)
         for (il, layer) in self.layers.iter().enumerate() {
@@ -984,9 +932,7 @@ impl<'a> HipBailing<'a> {
                     }
                 }
                 (DMixer::Kda { .. }, _) | (DMixer::Mla { .. }, _) => {
-                    return Err(HipError::Invalid(format!(
-                        "layer {il} of the slot is of another kind"
-                    )));
+                    return Err(whole_model::wrong_kind(il));
                 }
             }
         }
@@ -1010,9 +956,7 @@ impl<'a> HipBailing<'a> {
                     }
                 }
                 _ => {
-                    return Err(HipError::Invalid(format!(
-                        "layer {il} of the slot is of another kind"
-                    )));
+                    return Err(whole_model::wrong_kind(il));
                 }
             }
         }

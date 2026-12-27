@@ -177,18 +177,7 @@ macro_rules! prefill_moe_fn {
         /// # Errors
         /// [`HipError::Invalid`] for a token outside the vocabulary or a chunk that does not fit the context; a device fault.
         pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-            if self.pos + tokens.len() > self.context {
-                return Err(HipError::Invalid(format!(
-                    "context {} is full",
-                    self.context
-                )));
-            }
-            if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.shape_vocab()) {
-                return Err(HipError::Invalid(format!(
-                    "token {t} outside the vocabulary {}",
-                    self.shape_vocab()
-                )));
-            }
+            crate::whole_model::check_prompt(tokens, self.pos, self.context, self.shape_vocab())?;
             if let Some(cap) = self.chunk.as_ref().map(|c| c.cap) {
                 for piece in tokens.chunks(cap) {
                     self.step_rows(piece, false)?;
@@ -518,20 +507,7 @@ macro_rules! chunked_prefill_fn {
         /// # Errors
         /// As [`Self::forward`].
         pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-            if self.pos + tokens.len() > self.context {
-                return Err(HipError::Invalid(format!(
-                    "context {} is full",
-                    self.context
-                )));
-            }
-            // Scan the whole prompt before the first chunk: a bad token found in the second chunk used to be reported
-            // after the first one had already committed KV cells and advanced `pos` (a retry then appended twice).
-            if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.cpu.hp.n_vocab) {
-                return Err(HipError::Invalid(format!(
-                    "token {t} outside the vocabulary {}",
-                    self.cpu.hp.n_vocab
-                )));
-            }
+            crate::whole_model::check_prompt(tokens, self.pos, self.context, self.cpu.hp.n_vocab)?;
             let rows = self.chunk.as_ref().map_or(1, |c| c.rows);
             for piece in tokens.chunks(rows) {
                 if piece.len() == 1 || self.chunk.is_none() {
@@ -557,21 +533,7 @@ macro_rules! rows_prefill_fn {
         /// # Errors
         /// As [`Self::forward`].
         pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-            if self.pos + tokens.len() > self.context {
-                return Err(HipError::Invalid(format!(
-                    "context {} is full",
-                    self.context
-                )));
-            }
-            // Scan the whole prompt before the first chunk: a bad token found in the second chunk would otherwise be
-            // reported after the first one had already committed KV cells and advanced `pos` (a retry then appended
-            // twice).
-            if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.cpu.hp.n_vocab) {
-                return Err(HipError::Invalid(format!(
-                    "token {t} outside the vocabulary {}",
-                    self.cpu.hp.n_vocab
-                )));
-            }
+            crate::whole_model::check_prompt(tokens, self.pos, self.context, self.cpu.hp.n_vocab)?;
             for chunk in tokens.chunks(self.crows) {
                 if chunk.len() == 1 {
                     self.step(chunk[0], false)?;
@@ -595,19 +557,7 @@ macro_rules! split_prefill_fn {
         /// # Errors
         /// As [`Self::forward`].
         pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), HipError> {
-            if self.pos + tokens.len() > self.context {
-                return Err(HipError::Invalid(format!(
-                    "context {} is full",
-                    self.context
-                )));
-            }
-            // as in `chunked_prefill_fn`: refuse a bad token before any chunk commits state
-            if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.cpu.hp.n_vocab) {
-                return Err(HipError::Invalid(format!(
-                    "token {t} outside the vocabulary {}",
-                    self.cpu.hp.n_vocab
-                )));
-            }
+            crate::whole_model::check_prompt(tokens, self.pos, self.context, self.cpu.hp.n_vocab)?;
             if self.mask.iter().all(|&m| m) {
                 for &t in tokens {
                     self.step(t, false)?;
@@ -626,3 +576,145 @@ macro_rules! split_prefill_fn {
     };
 }
 pub(crate) use split_prefill_fn;
+
+// The token and chunk passes of an engine with a per-layer `mask` (some layers on the device, the others and then the head on the CPU
+// engine). `$prepare` runs before a pass (`|&mut Self| -> Result<(), HipError>`), `$finish` on the device head's logits (`|&hp, &mut Vec<f32>|`).
+macro_rules! split_step_fns {
+    ($prepare:expr, $finish:expr) => {
+        fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
+            if self.pos >= self.context {
+                return Err(crate::whole_model::context_full(self.context));
+            }
+            $prepare(self)?;
+            let row = self.cpu.embed(token).map_err(model_error)?;
+            self.hip.upload_f32(&self.work.x, &row)?;
+            let pos = self.pos;
+            let n_layer = self.cpu.hp.n_layer;
+            // runs of device layers and of host layers, in model order; the hidden vector crosses the bus where they change
+            let mut host_x: Vec<f32> = Vec::new();
+            let mut on_device = true;
+            let (mut il, mut j) = (0usize, 0usize);
+            while il < n_layer {
+                let dev = self.mask[il];
+                let mut run = 1;
+                while il + run < n_layer && self.mask[il + run] == dev {
+                    run += 1;
+                }
+                if dev {
+                    if !on_device {
+                        self.hip.upload_f32(&self.work.x, &host_x)?;
+                        on_device = true;
+                    }
+                    self.layers_step(pos, j..j + run)?;
+                    j += run;
+                } else {
+                    if on_device {
+                        host_x = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
+                        on_device = false;
+                    }
+                    host_x = self
+                        .cpu
+                        .forward_layers(&mut self.state, host_x, il..il + run, pos as u32)
+                        .map_err(model_error)?;
+                }
+                il += run;
+            }
+            self.pos += 1;
+            let hp = &self.cpu.hp;
+            let w = &self.work;
+            let Some((out_norm, output)) = &self.head else {
+                // some layers on the host: the head on the CPU engine too
+                self.state.pos = self.pos as u32;
+                if !want_logits {
+                    return Ok(Vec::new());
+                }
+                if on_device {
+                    host_x = self.hip.download_f32(&w.x, hp.n_embd)?;
+                }
+                return self.cpu.head(&host_x).map_err(model_error);
+            };
+            if !want_logits {
+                return Ok(Vec::new());
+            }
+            self.hip
+                .rms_norm(&w.x, out_norm, hp.n_embd, hp.eps, &w.cur)?;
+            Self::mv(&self.hip, w, output, &w.cur, &w.head)?;
+            let mut logits = self.hip.download_f32(&w.head, hp.n_vocab)?;
+            $finish(hp, &mut logits);
+            Ok(logits)
+        }
+
+        /// `chunk` prompt tokens through all layers, run by run: a run of device layers takes the tokens one at a time (their state and KV advance in
+        /// order), a run of host layers takes all of them through the CPU engine's batched forward. Same values as feeding the tokens one at a time.
+        fn prefill_chunk(&mut self, chunk: &[u32]) -> Result<(), HipError> {
+            let (e, n_layer, t) = (self.cpu.hp.n_embd, self.cpu.hp.n_layer, chunk.len());
+            $prepare(self)?;
+            let mut xs: Vec<f32> = Vec::with_capacity(t * e);
+            for &tok in chunk {
+                xs.extend(self.cpu.embed(tok).map_err(model_error)?);
+            }
+            let pos0 = self.pos;
+            let (mut il, mut j) = (0usize, 0usize);
+            while il < n_layer {
+                let dev = self.mask[il];
+                let mut run = 1;
+                while il + run < n_layer && self.mask[il + run] == dev {
+                    run += 1;
+                }
+                if dev {
+                    for i in 0..t {
+                        self.hip.upload_f32(&self.work.x, &xs[i * e..(i + 1) * e])?;
+                        self.layers_step(pos0 + i, j..j + run)?;
+                        let x = self.hip.download_f32(&self.work.x, e)?;
+                        xs[i * e..(i + 1) * e].copy_from_slice(&x);
+                    }
+                    j += run;
+                } else {
+                    xs = self
+                        .cpu
+                        .forward_layers_batch(&mut self.state, xs, il..il + run, pos0 as u32)
+                        .map_err(model_error)?;
+                }
+                il += run;
+            }
+            self.pos += t;
+            self.state.pos = self.pos as u32;
+            Ok(())
+        }
+    };
+}
+pub(crate) use split_step_fns;
+
+// The token pass of an engine with every layer on the device; the logits are multiplied by `$factor(hp)`.
+macro_rules! whole_step_fn {
+    ($factor:expr) => {
+        fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
+            if self.pos >= self.context {
+                return Err(crate::whole_model::context_full(self.context));
+            }
+            if self.dirty {
+                self.zero_state()?;
+                self.dirty = false;
+            }
+            let row = self.cpu.embed(token).map_err(model_error)?;
+            self.hip.upload_f32(&self.work.x, &row)?;
+            self.layers_step(self.pos)?;
+            self.pos += 1;
+            if !want_logits {
+                return Ok(Vec::new());
+            }
+            let hp = &self.cpu.hp;
+            let w = &self.work;
+            self.hip
+                .rms_norm(&w.x, &self.out_norm, hp.n_embd, hp.eps, &w.cur)?;
+            Self::mv(&self.hip, w, &self.output, &w.cur, &w.out)?;
+            let mut logits = self.hip.download_f32(&w.out, hp.n_vocab)?;
+            let factor: f32 = $factor(hp);
+            if factor != 1.0 {
+                logits.iter_mut().for_each(|v| *v *= factor);
+            }
+            Ok(logits)
+        }
+    };
+}
+pub(crate) use whole_step_fn;
