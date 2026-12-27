@@ -1526,14 +1526,7 @@ fn moe_forward(
     let wts = hip.download_f32(&w.wts, used)?;
     hip.fill_zero(&w.ffn, s.e)?;
     for (&expert, &weight) in ids.iter().zip(&wts) {
-        let expert = usize::try_from(expert)
-            .map_err(|_| HipError::Invalid(format!("negative expert {expert}")))?;
-        if expert >= s.experts {
-            return Err(HipError::Invalid(format!(
-                "expert {expert} outside {}",
-                s.experts
-            )));
-        }
+        let expert = shapes::expert_index(expert, s.experts)?;
         hip.quantize_q8_0(xin, &w.q8d, &w.q8s, s.e)?;
         moe.gate.matvec(hip, Some(expert), xin, q8, &w.gate)?;
         moe.up.matvec(hip, Some(expert), xin, q8, &w.up)?;

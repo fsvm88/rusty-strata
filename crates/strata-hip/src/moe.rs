@@ -1030,14 +1030,7 @@ impl<'a> HipMoe<'a> {
             let wts = hip.download_f32(&w.wts, s.used)?;
             hip.fill_zero(&w.ffn, s.e)?;
             for (&expert, &weight) in ids.iter().zip(&wts) {
-                let expert = usize::try_from(expert)
-                    .map_err(|_| HipError::Invalid(format!("negative expert {expert}")))?;
-                if expert >= s.experts {
-                    return Err(HipError::Invalid(format!(
-                        "expert {expert} outside {}",
-                        s.experts
-                    )));
-                }
+                let expert = crate::shapes::expert_index(expert, s.experts)?;
                 // the gate's quantised copy below is the *down* matvec's activation: re-quantise the expert input
                 hip.quantize_q8_0(&w.cur, &w.q8d, &w.q8s, s.e)?;
                 layer.gate.matvec(hip, Some(expert), &w.cur, q8, &w.gate)?;

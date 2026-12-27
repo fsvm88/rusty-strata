@@ -172,6 +172,17 @@ pub(crate) fn check_top_k(k: usize, n: usize) -> Result<(), HipError> {
     Ok(())
 }
 
+/// The expert that a router on the card chose, out of `n`.
+///
+/// # Errors
+/// [`HipError::Invalid`] for an id that names none (a failed launch leaves whatever was there).
+pub(crate) fn expert_index(id: i32, n: usize) -> Result<usize, HipError> {
+    usize::try_from(id)
+        .ok()
+        .filter(|&e| e < n)
+        .ok_or_else(|| HipError::Invalid(format!("expert {id} outside {n}")))
+}
+
 /// How many of `rows` rows of `row_bytes` a scratch of `mib` MiB holds, one at least.
 pub(crate) fn rows_in(mib: usize, row_bytes: usize, rows: usize) -> usize {
     let bytes = mib.saturating_mul(1 << 20);
@@ -273,6 +284,17 @@ mod tests {
         assert!(check_top_k(1, 1).is_ok() && check_top_k(64, 64).is_ok());
         for (k, n) in [(0, 8), (65, 100), (9, 8)] {
             assert!(check_top_k(k, n).is_err(), "{k} of {n}");
+        }
+    }
+
+    #[test]
+    fn a_routed_id_names_an_expert() {
+        assert_eq!(
+            [0, 7].map(|id| expert_index(id, 8).ok()),
+            [Some(0), Some(7)]
+        );
+        for id in [-1, 8, i32::MIN, i32::MAX] {
+            assert!(expert_index(id, 8).is_err(), "{id}");
         }
     }
 

@@ -3,7 +3,10 @@
 //! cell as `KvStore::push` does and the attention kernels dequantise on read as `KvStore::read` does, so the numbers are
 //! the CPU's and the cache is 2x (f16), about 4x (int8) or 8x (q4) smaller than f32.
 
+use std::borrow::Cow;
+
 use strata_engine::attention::{KvFormat, KvStore};
+use strata_engine::le_bytes;
 
 use crate::{Buffer, Hip, HipError};
 
@@ -198,25 +201,7 @@ impl Hip {
             Some(a) if rows > 0 => self.download_f32(a, rows)?,
             _ => Vec::new(),
         };
-        Ok(match buf.pack_code {
-            1 => KvStore::F16(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect(),
-            ),
-            2 => KvStore::Int8 {
-                q: bytes.iter().map(|&b| b as i8).collect(),
-                scales,
-            },
-            _ => KvStore::Q4 {
-                q: bytes,
-                scales,
-                row_len: hd,
-            },
-        })
+        Ok(store_from(buf.pack_code, bytes, scales, hd))
     }
 
     /// Writes `values` (cells x heads x head_dim f32) into the start of a cache buffer in its own format: packed buffers
@@ -235,21 +220,24 @@ impl Hip {
             return Ok(());
         }
         if !buf.packed {
-            let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
-            return self.upload_at(buf, 0, &bytes);
+            return self.upload_at(buf, 0, &le_bytes::to_vec(values, f32::to_le_bytes));
+        }
+        if !values.len().is_multiple_of(hd) {
+            return Err(HipError::Invalid(format!(
+                "{} KV values are not whole rows of {hd}",
+                values.len()
+            )));
         }
         let fmt = self.side_format(side);
         let store = KvStore::from_f32(fmt, values, hd);
-        let (q, scales): (Vec<u8>, Vec<f32>) = match store {
-            KvStore::F16(v) => (v.iter().flat_map(|h| h.to_le_bytes()).collect(), Vec::new()),
-            KvStore::Int8 { q, scales } => (q.iter().map(|&b| b as u8).collect(), scales),
-            KvStore::Q4 { q, scales, .. } => (q, scales),
-            KvStore::F32(_) => (Vec::new(), Vec::new()),
-        };
+        self.upload_cells(buf, cells_of(&store))
+    }
+
+    /// Uploads packed cells and their scales to the start of `buf`.
+    fn upload_cells(&self, buf: &Buffer, (q, scales): Cells<'_>) -> Result<(), HipError> {
         self.upload_at(buf, 0, &q)?;
         if let Some(a) = &buf.aux {
-            let bytes: Vec<u8> = scales.iter().flat_map(|x| x.to_le_bytes()).collect();
-            self.upload_at(a, 0, &bytes)?;
+            self.upload_at(a, 0, &le_bytes::to_vec(scales, f32::to_le_bytes))?;
         }
         Ok(())
     }
@@ -268,14 +256,15 @@ impl Hip {
         store: &KvStore,
         hd: usize,
     ) -> Result<(), HipError> {
-        let (q, scales): (Vec<u8>, &[f32]) = match (buf.packed, buf.pack_code, store) {
-            (true, 1, KvStore::F16(v)) => (v.iter().flat_map(|h| h.to_le_bytes()).collect(), &[]),
-            (true, 2, KvStore::Int8 { q, scales }) => {
-                (q.iter().map(|&b| b as u8).collect(), scales)
-            }
-            (true, 3, KvStore::Q4 { q, scales, row_len }) if *row_len == hd => (q.clone(), scales),
-            _ => return self.kv_write(buf, side, &store.to_f32(), hd),
+        let own = match (buf.pack_code, store) {
+            (1, KvStore::F16(_)) | (2, KvStore::Int8 { .. }) => true,
+            (3, KvStore::Q4 { row_len, .. }) => *row_len == hd,
+            _ => false,
         };
+        if !buf.packed || !own {
+            return self.kv_write(buf, side, &store.to_f32(), hd);
+        }
+        let (q, scales) = cells_of(store);
         let rows = if hd == 0 {
             0
         } else {
@@ -294,12 +283,7 @@ impl Hip {
         if q.is_empty() {
             return Ok(());
         }
-        self.upload_at(buf, 0, &q)?;
-        if let Some(a) = &buf.aux {
-            let bytes: Vec<u8> = scales.iter().flat_map(|x| x.to_le_bytes()).collect();
-            self.upload_at(a, 0, &bytes)?;
-        }
-        Ok(())
+        self.upload_cells(buf, (q, scales))
     }
 }
 
@@ -314,6 +298,59 @@ pub(crate) fn cache_format(k: &KvStore, v: &KvStore) -> Option<KvFormat> {
         (KvStore::Q4 { .. }, KvStore::Q4 { .. }) => Some(KvFormat::Q4),
         (KvStore::Int8 { .. }, KvStore::Q4 { .. }) => Some(KvFormat::K8V4),
         _ => None,
+    }
+}
+
+/// A packed store as the device keeps it: the cells' bytes and a scale a row (none for f16).
+type Cells<'a> = (Cow<'a, [u8]>, &'a [f32]);
+
+/// The device form of a packed store; an f32 one has none.
+fn cells_of(store: &KvStore) -> Cells<'_> {
+    match store {
+        KvStore::F16(v) => (le_bytes::to_vec(v, u16::to_le_bytes).into(), &[]),
+        KvStore::Int8 { q, scales } => (q.iter().map(|&b| b as u8).collect(), scales),
+        KvStore::Q4 { q, scales, .. } => (Cow::Borrowed(q), scales),
+        KvStore::F32(_) => (Cow::Borrowed(&[]), &[]),
+    }
+}
+
+/// The store of a cache packed as `code` (1 f16, 2 int8, 3 q4) with heads of `hd` values: the inverse of [`cells_of`].
+fn store_from(code: i32, bytes: Vec<u8>, scales: Vec<f32>, hd: usize) -> KvStore {
+    match code {
+        1 => KvStore::F16(le_bytes::read(&bytes, u16::from_le_bytes)),
+        2 => KvStore::Int8 {
+            q: bytes.iter().map(|&b| b as i8).collect(),
+            scales,
+        },
+        _ => KvStore::Q4 {
+            q: bytes,
+            scales,
+            row_len: hd,
+        },
+    }
+}
+
+#[cfg(test)]
+mod cells_tests {
+    use super::*;
+
+    // covers S19-R126
+    #[test]
+    fn packed_cells_come_back_as_they_were() {
+        let hd = 8;
+        let values: Vec<f32> = (0..3 * hd).map(|i| (i as f32 - 11.0) * 0.37).collect();
+        for (code, format) in [(1, KvFormat::F16), (2, KvFormat::Int8), (3, KvFormat::Q4)] {
+            let store = KvStore::from_f32(format, &values, hd);
+            let (bytes, scales) = cells_of(&store);
+            assert_eq!(bytes.len(), 3 * row_bytes(code, hd), "{code}");
+            assert_eq!(scales.len(), if code == 1 { 0 } else { 3 }, "{code}");
+            let back = store_from(code, bytes.to_vec(), scales.to_vec(), hd);
+            let (again, scales_again) = cells_of(&back);
+            assert_eq!((again, scales_again), (bytes, scales), "{code}");
+            let bits = |s: &KvStore| s.to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&back), bits(&store), "{code}");
+        }
+        assert!(cells_of(&KvStore::F32(values)).0.is_empty());
     }
 }
 
