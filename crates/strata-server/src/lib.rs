@@ -49,6 +49,7 @@ mod messages;
 mod metrics_api;
 mod pages;
 mod prepare;
+mod reply_route;
 mod responses_api;
 mod router;
 mod slot_actions;
