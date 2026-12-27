@@ -269,22 +269,26 @@ pub fn host_mem_available() -> Option<u64> {
     mem_available_of(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
+/// The value of the `key` line of a `/proc/meminfo` text, in bytes: `None` when the line is absent or its value is not
+/// a number. The key includes its colon, so a longer name does not match.
+fn meminfo_kib(meminfo: &str, key: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with(key))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib << 10)
+}
+
 /// The `MemAvailable` value of a `/proc/meminfo` text, in bytes: `None` when the line is absent or its value is not a
 /// number (pure, so it is tested on sample texts).
 #[must_use]
 pub fn mem_available_of(meminfo: &str) -> Option<u64> {
-    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib << 10)
+    meminfo_kib(meminfo, "MemAvailable:")
 }
 
 /// The `MemTotal` value of a `/proc/meminfo` text, in bytes: `None` when the line is absent or its value is not a
 /// number. The host expert cache uses it for its 40%/75% ceilings.
 #[must_use]
 pub fn mem_total_of(meminfo: &str) -> Option<u64> {
-    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib << 10)
+    meminfo_kib(meminfo, "MemTotal:")
 }
 
 /// Runs a model load with the per-expert placement of its device layers (ADR 0021 stage 2, S08-R011, S08-R015). Returns
@@ -1730,6 +1734,11 @@ mod tests {
         assert_eq!(mem_available_of("MemAvailable: lots kB\n"), None);
         assert_eq!(mem_available_of("MemAvailableX: 9 kB\n"), None);
         assert_eq!(mem_available_of(""), None);
+        assert_eq!(mem_total_of(sample), Some(65_848_100 << 10));
+        assert_eq!(mem_total_of("MemAvailable: 2048 kB\n"), None);
+        assert_eq!(meminfo_kib(sample, "MemTotal:"), Some(65_848_100 << 10));
+        assert_eq!(meminfo_kib(sample, "MemAvailable:"), Some(40_000_000 << 10));
+        assert_eq!(meminfo_kib("MemTotalX: 9 kB\n", "MemTotal:"), None);
     }
 
     fn seg(layer: usize, index: usize, bytes: u64, experts: &[usize]) -> SegInfo {

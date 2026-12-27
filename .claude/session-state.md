@@ -4,6 +4,7 @@
 - User selected "Mechanical reuse first" from the third survey. Small commits, scoped tests, no numerical/device hot-path redesign in this pass. Queue: existing-helper reuse and host-side validation, then T1-T5 fixture drivers; numerical P1/P2/P4 and the other hot paths wait for a later gated pass.
 - Survey and ranked queue committed at `0a122493`. Full CI has not run for the new implementation series yet.
 - Done `ee49dbba` (P8): shared rollback bounds check and existing `dense_seq::truncate_cpu` in the macro and both DeepSeek loaders. New host test plus scoped Clippy and 29 serial device tests passed; no real-file or speed run. Implementation log staged in the survey document.
+- Done `52714f2f` (P10): public inline E8M0 helper shared with Vulkan repack. Both tests failed on privacy first; 4 GGUF + 36 Vulkan lib + 13 active expert-cache tests and scoped Clippy passed (one exhaustive ignored). No real-file pack or timing run.
 
 ## Third DRY survey, 2026-12-27: DONE, survey only
 - At `d7b4d184` on clean `main`. Fresh full index: 25,939 nodes, 146,292 edges, 1,227 files (117 partial parses, 738 unresolved calls, 40 exclusions by design).
