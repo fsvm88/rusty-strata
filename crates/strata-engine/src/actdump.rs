@@ -436,6 +436,88 @@ impl ActReader {
     }
 }
 
+/// The first line of a threshold file.
+const UP_TAU_HEADER: &str = "strata-up-tau v1";
+
+/// Writes the per-layer `|up|` thresholds of `strata actstat --tau-out`, which `STRATA_EMU_UP_TAU` reads: the header, `n_layer N`, then
+/// one value a line.
+///
+/// # Errors
+/// The I/O error of the write.
+pub fn write_up_taus(path: &Path, taus: &[f32]) -> std::io::Result<()> {
+    let mut text = format!("{UP_TAU_HEADER}\nn_layer {}\n", taus.len());
+    for t in taus {
+        text.push_str(&format!("{t:.9e}\n"));
+    }
+    std::fs::write(path, text)
+}
+
+/// Reads a file of [`write_up_taus`].
+///
+/// # Errors
+/// The problem, as text, for a wrong header, a count that differs from the values, or a negative or non-finite value.
+pub fn read_up_taus(path: &Path) -> Result<Vec<f32>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_up_taus(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn parse_up_taus(text: &str) -> Result<Vec<f32>, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(UP_TAU_HEADER) {
+        return Err(format!("not a {UP_TAU_HEADER} file"));
+    }
+    let n: usize = lines
+        .next()
+        .and_then(|l| l.strip_prefix("n_layer "))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or("no n_layer line")?;
+    let taus: Vec<f32> = lines
+        .map(|l| l.trim().parse().map_err(|e| format!("{l}: {e}")))
+        .collect::<Result<_, _>>()?;
+    if taus.len() != n || taus.iter().any(|t| !t.is_finite() || *t < 0.0) {
+        return Err(format!(
+            "{} values for n_layer {n}, or a bad value",
+            taus.len()
+        ));
+    }
+    Ok(taus)
+}
+
+#[cfg(test)]
+mod up_tau_tests {
+    use super::{parse_up_taus, read_up_taus, write_up_taus};
+
+    #[test]
+    fn thresholds_come_back_as_they_were_written() {
+        let path = std::env::temp_dir().join(format!("strata-up-tau-{}", std::process::id()));
+        let taus = [0.5, 0.0, 1.25e-3, 0.1, f32::MIN_POSITIVE];
+        write_up_taus(&path, &taus).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("strata-up-tau v1\nn_layer 5\n"), "{text}");
+        assert_eq!(read_up_taus(&path).unwrap(), taus);
+        std::fs::remove_file(&path).unwrap();
+        let gone = read_up_taus(&path).unwrap_err();
+        assert!(gone.contains("strata-up-tau-"), "names the file: {gone}");
+    }
+
+    #[test]
+    fn a_damaged_threshold_file_is_refused() {
+        let ok = "strata-up-tau v1\nn_layer 2\n1.5e-2\n0.0\n";
+        assert_eq!(parse_up_taus(ok).unwrap(), [0.015, 0.0]);
+        for text in [
+            "",
+            "v0\nn_layer 1\n1.0\n",
+            "strata-up-tau v1\n1.0\n",
+            "strata-up-tau v1\nn_layer 2\n1.0\n",
+            "strata-up-tau v1\nn_layer 1\n-1.0\n",
+            "strata-up-tau v1\nn_layer 1\nNaN\n",
+            "strata-up-tau v1\nn_layer 1\nabc\n",
+        ] {
+            assert!(parse_up_taus(text).is_err(), "{text:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

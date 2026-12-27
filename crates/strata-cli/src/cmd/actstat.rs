@@ -17,10 +17,12 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use clap::Args;
-use strata_engine::actdump::{ActReader, ActRec, Kind, Meta, RouteRec};
+use strata_engine::actdump::{
+    ActReader, ActRec, Kind, Meta, RouteRec, read_up_taus, write_up_taus,
+};
 use strata_gguf::{GgufSet, dequantize_row};
 
-use super::actstat_tau::{TauAcc, read_taus, write_taus};
+use super::actstat_tau::TauAcc;
 use crate::CliError;
 
 /// `strata actstat` arguments.
@@ -986,14 +988,14 @@ fn tau_section(a: &ActstatArgs, acc: &TauAcc) -> Result<String, CliError> {
                 prefix.display(),
                 (s * 100.0).round() as u32
             );
-            write_taus(std::path::Path::new(&name), &t)?;
+            write_up_taus(std::path::Path::new(&name), &t)?;
             sets.push((format!("calibrated {name}"), t));
         }
     }
     for f in &a.tau_eval {
         sets.push((
             format!("loaded {}", f.display()),
-            read_taus(f).map_err(cerr)?,
+            read_up_taus(f).map_err(cerr)?,
         ));
     }
     if sets.is_empty() {

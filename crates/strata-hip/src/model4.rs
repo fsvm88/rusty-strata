@@ -1059,7 +1059,8 @@ impl<'a> HipQwen4<'a> {
             );
         }
         if let Some(path) = std::env::var_os("STRATA_EMU_UP_TAU") {
-            let taus = read_up_taus(std::path::Path::new(&path)).map_err(HipError::Invalid)?;
+            let taus = strata_engine::actdump::read_up_taus(std::path::Path::new(&path))
+                .map_err(HipError::Invalid)?;
             if taus.len() != model.hp.n_layer {
                 return Err(HipError::Invalid(format!(
                     "STRATA_EMU_UP_TAU has {} thresholds for {} layers",
@@ -3036,31 +3037,6 @@ impl Chunk4 {
     }
 }
 
-/// The per-layer thresholds of `strata actstat --tau-out` (`strata-up-tau v1`, `n_layer N`, then N values).
-fn read_up_taus(path: &std::path::Path) -> Result<Vec<f32>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut lines = text.lines();
-    if lines.next() != Some("strata-up-tau v1") {
-        return Err(format!("{}: not a strata-up-tau v1 file", path.display()));
-    }
-    let n: usize = lines
-        .next()
-        .and_then(|l| l.strip_prefix("n_layer "))
-        .and_then(|v| v.trim().parse().ok())
-        .ok_or_else(|| format!("{}: no n_layer line", path.display()))?;
-    let taus: Vec<f32> = lines
-        .map(|l| l.trim().parse::<f32>().map_err(|e| format!("{l}: {e}")))
-        .collect::<Result<_, _>>()?;
-    if taus.len() != n || taus.iter().any(|t| !t.is_finite() || *t < 0.0) {
-        return Err(format!(
-            "{}: {} thresholds for n_layer {n}, or a bad value",
-            path.display(),
-            taus.len()
-        ));
-    }
-    Ok(taus)
-}
-
 /// The router trace of a model: the file writer and a device staging buffer. Each layer copies its ids and gate weights
 /// into the buffer without a synchronisation (`[layer][ids n*used | weights n*used]`), and the step reads the whole buffer
 /// once after its logits readback, so tracing adds no stall inside the layer loop.
@@ -4838,31 +4814,5 @@ impl HipQwen4<'_> {
         // the whole model is on the device: the embedding, the layers and the head end at this readback (S23-R010)
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         Ok(logits)
-    }
-}
-
-#[cfg(test)]
-mod emu_tau_tests {
-    use super::read_up_taus;
-
-    fn file(name: &str, text: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("strata-up-tau-{}-{name}", std::process::id()));
-        std::fs::write(&p, text).expect("write");
-        p
-    }
-
-    #[test]
-    fn a_threshold_file_is_read_and_checked() {
-        let ok = file("ok", "strata-up-tau v1\nn_layer 2\n1.5e-2\n0.0\n");
-        assert_eq!(read_up_taus(&ok).expect("parse"), vec![0.015, 0.0]);
-        for (name, text) in [
-            ("hdr", "v0\nn_layer 1\n1.0\n"),
-            ("count", "strata-up-tau v1\nn_layer 2\n1.0\n"),
-            ("neg", "strata-up-tau v1\nn_layer 1\n-1.0\n"),
-            ("nan", "strata-up-tau v1\nn_layer 1\nNaN\n"),
-            ("junk", "strata-up-tau v1\nn_layer 1\nabc\n"),
-        ] {
-            assert!(read_up_taus(&file(name, text)).is_err(), "{name}");
-        }
     }
 }

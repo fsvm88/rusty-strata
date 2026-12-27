@@ -130,44 +130,6 @@ impl TauAcc {
     }
 }
 
-/// Writes the threshold file the engine reads (`strata-up-tau v1`, `n_layer N`, then one value per line).
-pub(crate) fn write_taus(path: &std::path::Path, taus: &[f32]) -> std::io::Result<()> {
-    use std::fmt::Write as _;
-    let mut text = format!("strata-up-tau v1\nn_layer {}\n", taus.len());
-    for t in taus {
-        let _ = writeln!(text, "{t:.9e}");
-    }
-    std::fs::write(path, text)
-}
-
-/// Reads a threshold file written by [`write_taus`].
-///
-/// # Errors
-/// The problem, as text, for a wrong header, a count that differs from the values, or a negative or non-finite value.
-pub(crate) fn read_taus(path: &std::path::Path) -> Result<Vec<f32>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut lines = text.lines();
-    if lines.next() != Some("strata-up-tau v1") {
-        return Err(format!("{}: not a strata-up-tau v1 file", path.display()));
-    }
-    let n: usize = lines
-        .next()
-        .and_then(|l| l.strip_prefix("n_layer "))
-        .and_then(|v| v.trim().parse().ok())
-        .ok_or_else(|| format!("{}: no n_layer line", path.display()))?;
-    let taus: Vec<f32> = lines
-        .map(|l| l.trim().parse::<f32>().map_err(|e| format!("{l}: {e}")))
-        .collect::<Result<_, _>>()?;
-    if taus.len() != n || taus.iter().any(|t| !t.is_finite() || *t < 0.0) {
-        return Err(format!(
-            "{}: {} values for n_layer {n}, or a bad value",
-            path.display(),
-            taus.len()
-        ));
-    }
-    Ok(taus)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,20 +180,5 @@ mod tests {
         a.add(5, &[1.0], &[1.0]);
         a.add(0, &[f32::NAN, 1.0], &[1.0, f32::INFINITY]);
         assert_eq!(a.taus(0.5), vec![0.0]);
-    }
-
-    #[test]
-    fn the_file_has_a_header_a_count_and_one_line_per_layer() {
-        let p = std::env::temp_dir().join(format!("strata-tau-{}", std::process::id()));
-        write_taus(&p, &[0.5, 0.0, 1.25e-3]).expect("write");
-        let text = std::fs::read_to_string(&p).expect("read");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "strata-up-tau v1");
-        assert_eq!(lines[1], "n_layer 3");
-        assert_eq!(lines.len(), 5);
-        assert!(lines[4].parse::<f32>().is_ok());
-        let back = read_taus(&p).expect("read back");
-        assert_eq!(back.len(), 3);
-        assert!((back[2] - 1.25e-3).abs() < 1e-9);
     }
 }
