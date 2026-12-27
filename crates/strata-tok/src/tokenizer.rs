@@ -371,12 +371,6 @@ impl Tokenizer {
         self.vocab.offsets.len() - 1
     }
 
-    /// Whether this is the SentencePiece (`llama`) tokenizer (S02-R025).
-    #[must_use]
-    pub fn is_sentencepiece(&self) -> bool {
-        matches!(self.kind, Kind::Spm(_))
-    }
-
     /// The BOS id that [`crate::Tokenizer::encode`] callers prepend for `add_special` (S02-R033): present when the
     /// metadata sets a BOS id and `add_bos_token` holds. `encode` itself never adds it.
     #[must_use]

@@ -14,7 +14,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use serde_json::Value;
@@ -600,12 +600,6 @@ pub fn snapshot_from(
         slots,
         prometheus,
     }
-}
-
-/// The line style the tests use to look for a value (exposed so a test does not repeat it).
-#[must_use]
-pub fn bold() -> Style {
-    Style::default().add_modifier(Modifier::BOLD)
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ const STAGE_MIB: usize = 0;
 /// copying every host-cached one.
 const STAGE_MIN_ROWS: usize = 256;
 
-/// One hyper-connection down/up matrix: as the file stores it, or requantised to Q8_0 ([`Hip::set_hc_q8_0`]; on by
+/// One hyper-connection down/up matrix: as the file stores it, or requantised to Q8_0 (`STRATA_HC_Q8_0`; on by
 /// default in the fast matvec mode only, 768 MiB on the IQ3_S pack; the official unsloth packs already store Q8_0, so it changes nothing there).
 fn hc_load(
     hip: &Hip,

@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 memmap2 = "0.9.12"
 sha2 = "0.11.2"
-hex = "0.4.3"
 thiserror = "2.0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]

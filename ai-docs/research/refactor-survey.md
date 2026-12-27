@@ -136,3 +136,23 @@ The five open items of the third pass, in order, each gated before the next:
 | HIP split engines | `plain_forward_fn!`, `chunked_prefill_fn!`, `split_prefill_fn!` replace five copies of the forward/prefill wrappers | 179 HIP tests on the device; the `step`/`step_rows` mixer bodies remain per engine (a generic driver is a design pass) |
 
 Net of this pass: the workspace line coverage is 90.52% (70,276/77,637) including the 4,748 testkit lines at 93.34%, or 90.33% without it — level with the 90.32% before the pass while the new code landed covered. `scripts/ci.sh` exit 0 (241 s). Commits: `9790d50`, `b95326d`, `8407188`, `a5fbfb3`, `2be5f98`, `9352357` (plus the first round's `ad541f9`..`d3cabbc`).
+
+## 11. Fourth survey, 2026-12-27 (user: "we need to shrink a lot"; survey only, nothing changed)
+
+Method: fresh `codebase-memory-mcp` index; clone scan over 229,076 normalised lines (Rust, HIP/`.cu`, WGSL, GLSL, C, Python, shell, JS; `ggml/` and generated tables left out); name-count scans for unreferenced code and for what each removal would orphan. The crates, `xtask`, `fuzz`, `tools` and `scripts` hold about 339k lines, tests and fixtures in those directories included.
+
+**Finding: deduplication cannot shrink the repo a lot.** Redundant copies are 9.5k lines exact (8-line windows) or 16.6k with identifiers normalised (10-line windows), an upper bound. Earlier passes saved well under their estimates (cluster A 455 of 900; ADR 0026 stage 3 about 80 of 1,000-1,300; pass-10 follow-up net 212). Large reductions have to come from removing features.
+
+Removal candidates (all are the user's decision; none taken):
+
+| Candidate | Lines (measured) | What goes with it |
+|---|---|---|
+| wgpu backend: `strata-gpu`, `strata-server/src/gpu.rs`, its tests | 52.9k (49.4k + 3.5k); 33 more lines orphaned outside | the only non-AMD device path for the MoE architectures (written for any Vulkan GPU, recorded runs on RADV only); device-loss replay. ADR 0026 "Follow-ups evaluated" has the same-file timing (Qwen3-30B Q4_K_M: HIP about 8% faster decode, 10% prefill; not repeated since) and kept both. `strata-vulkan` is no substitute: Bonsai and the `nemochonk` offload only, and it needs `VK_KHR_cooperative_matrix`, with 16x16 shapes and 32-lane subgroups fixed in the Bonsai kernels and no check of the device's shapes |
+| DeepSeek V4/V4.1 family, with DSpark and the HIP offload wrapper | about 7.3k (7.0k in own files) | both architectures; 145/217 GB files, disk-bound here |
+| of which DSpark alone | about 1.5k | slower than plain decoding here (S25-R009), off by default |
+| of which `HipDeepseek4x` alone | about 450 | slower than the CPU engine (2.89 against 3.44 tok/s, ADR 0025); the rest of `offload.rs` serves `nemochonk` |
+| Activation analysis: `actstat`, `actstat_tau`, `actdump` | 1.7k plus hooks in `model4.rs` and `kernels.hip` | the analysis behind `actstat-report.md`; `kld` is separate and stays |
+
+Deduplication candidates (savings are *estimates*, already discounted): HIP wrapper boilerplate in `strata-hip/src/lib.rs` (270 functions in 7.3k non-test lines; the ADR 0041 checks must stay) 600-1,000; a generic driver for the five small HIP engines (4.6k lines, a design change) 800-1,200; the per-architecture HIP tests 350-450; Vulkan KV and fault tests about 400; `tools/oracle/oracle_trace*.c` about 400; server tests about 400; `nemotron_h`/`lfm2`/`granitehybrid` on the CPU about 300.
+
+Checked and rejected: identical pairs inside `iq_kernels.cu` in the graph (one function indexed twice); testdata with no literal reference (names not checked against the loaders); the `*_host` runners (the kernel test harness); removing every bit-identical switch (many "0" arms are the reference side of a test).

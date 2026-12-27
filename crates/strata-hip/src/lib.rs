@@ -481,8 +481,8 @@ pub struct Hip {
     late_bytes: std::sync::atomic::AtomicU64,
     /// ADR 0056 G4 (S19-R159): a shrink may run while a request is open (the in-request guard, at a pass boundary).
     resize_in_request: std::sync::atomic::AtomicBool,
-    /// Whether the BF16 hyper-connection down/up matrices are requantised to Q8_0 at load ([`Self::set_hc_q8_0`]).
-    hc_q8_0: std::sync::atomic::AtomicBool,
+    /// Whether the BF16 hyper-connection down/up matrices are requantised to Q8_0 at load ([`Self::hc_q8_0`]).
+    hc_q8_0: bool,
     /// A cap on the query rows one prompt-attention launch carries (0: the scores scratch decides); tests use it to force sub-blocks.
     attn_rows_cap: std::sync::atomic::AtomicUsize,
     /// Whether a prompt chunk's one-phase buffers share one allocation ([`Self::set_chunk_arena`], S19-R124).
@@ -680,14 +680,12 @@ impl Hip {
             declared: std::sync::atomic::AtomicUsize::new(0),
             late_bytes: std::sync::atomic::AtomicU64::new(0),
             resize_in_request: std::sync::atomic::AtomicBool::new(false),
-            // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
             attn_rows_cap: std::sync::atomic::AtomicUsize::new(0),
             chunk_arena: std::sync::atomic::AtomicBool::new(
                 !std::env::var("STRATA_CHUNK_ARENA").is_ok_and(|v| v.trim() == "0"),
             ),
-            hc_q8_0: std::sync::atomic::AtomicBool::new(
-                std::env::var_os("STRATA_HC_Q8_0").is_none_or(|v| v != "0"),
-            ),
+            // on unless `STRATA_HC_Q8_0=0` (768 MiB on the IQ3_S pack for a mean KLD of 0.0245, vram-reduction.md)
+            hc_q8_0: std::env::var_os("STRATA_HC_Q8_0").is_none_or(|v| v != "0"),
             requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             swap_fault_at: std::sync::atomic::AtomicU64::new(0),
             swap_copies: std::sync::atomic::AtomicU64::new(0),
@@ -1012,18 +1010,12 @@ impl Hip {
         self.chunk_arena.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Requantises the BF16 hyper-connection down/up matrices of the models loaded from now on to Q8_0 (the default,
-    /// unless `STRATA_HC_Q8_0=0`; fast matvec mode only), or keeps them as the file stores them.
-    pub fn set_hc_q8_0(&self, on: bool) {
-        self.hc_q8_0.store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Whether the hyper-connection matrices are requantised to Q8_0 at load ([`Self::set_hc_q8_0`]): only in the fast
-    /// matvec mode, which already trades CPU bit-identity for speed (ADR 0029). The exact kernels keep every weight as
-    /// the file stores it, so their bit-for-bit comparison with the CPU engine still holds.
+    /// Whether the hyper-connection matrices are requantised to Q8_0 at load (on unless `STRATA_HC_Q8_0=0`): only in the
+    /// fast matvec mode, which already trades CPU bit-identity for speed (ADR 0029). The exact kernels keep every weight
+    /// as the file stores it, so their bit-for-bit comparison with the CPU engine still holds.
     #[must_use]
     pub(crate) fn hc_q8_0(&self) -> bool {
-        self.fast_matvec() && self.hc_q8_0.load(std::sync::atomic::Ordering::Relaxed)
+        self.fast_matvec() && self.hc_q8_0
     }
 
     /// Whether the fast matvec mode is on (see [`Self::set_fast_matvec`]).
@@ -6874,8 +6866,8 @@ unsafe impl Send for Buffer {}
 // API guards by taking `&Buffer` (device memory is interior-mutable by design, and models serialize their calls).
 unsafe impl Sync for Buffer {}
 
-/// EXPERIMENT SUPPORT (temporary): whether the file `/tmp/strata-exp/<name>` exists, looked up at most every 50 ms per
-/// thread, so a benchmark can switch a change on and off inside one running server.
+/// EXPERIMENT SUPPORT for `scripts/paired-ab.sh`: whether the file `/tmp/strata-exp/<name>` exists, looked up at most every
+/// 50 ms per thread, so a benchmark can switch a change on and off inside one running server. No caller outside an experiment.
 #[allow(dead_code)]
 pub(crate) fn exp_flag(name: &str) -> bool {
     thread_local! {

@@ -399,17 +399,6 @@ fn restore(staged: &mut Staged<'_>) -> bool {
     ok
 }
 
-/// A single file through a temporary file and a rename; see [`apply_all`]. An existing destination is kept as
-/// `<dst>.bak`.
-///
-/// # Errors
-/// Any filesystem error, with the path it concerns.
-pub fn apply_step(step: &Step, _executable: bool) -> Result<(), String> {
-    let (tmp, _) = paths(step)?;
-    let mut staged = stage(step, tmp)?;
-    install(&mut staged)
-}
-
 /// Installs every step, staging all new files before replacing any of them (S14-R025). A failure while staging changes
 /// nothing; a failure while committing restores the files already replaced from their `.bak`, so an update cannot
 /// leave half a new release in place.

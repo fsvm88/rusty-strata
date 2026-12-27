@@ -359,12 +359,6 @@ impl Transform {
         self.perm
     }
 
-    /// Is this the row inverse `D (H z)` (embedding rows) rather than the input transform `H (D x)`?
-    #[must_use]
-    pub fn is_inverse(&self) -> bool {
-        self.inverse
-    }
-
     /// The transformed copy of `x` (`x.len()` is the width this transform was made for).
     ///
     /// # Panics

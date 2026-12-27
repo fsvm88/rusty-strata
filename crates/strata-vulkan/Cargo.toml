@@ -13,7 +13,6 @@ rayon = "1.12.0"
 strata-gguf = { path = "../strata-gguf" }
 strata-engine = { path = "../strata-engine" }
 ash = "0.38"
-tracing = "0.1"
 
 [dev-dependencies]
 strata-tok = { path = "../strata-tok" }
