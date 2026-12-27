@@ -421,3 +421,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | A7 | The host expert cache gives back a grant smaller than one slot, and the bytes of an allocation that failed (`whole_slots`) |
 | W5 | `exact_q8k_id` knows only the kinds of the exact Q8_K kernels, for all three wrappers; another kind is `Invalid` instead of running the IQ1_M kernel |
 | W10 | `gpt-oss` on HIP moves its position after the CPU tail, not before: a token that fails leaves it where it was |
+| W9 | Every split HIP engine checks the residual that leaves its device layers (`gpt-oss` only, before): the error names the device layer, not the first CPU layer |

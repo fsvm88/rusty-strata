@@ -1011,6 +1011,7 @@ impl<'a> HipDeepseek2<'a> {
             return self.hip.download_f32(&w.out, self.cpu.hp.n_vocab);
         }
         let mut hidden = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
+        crate::check_device_residual(&hidden, self.layers.len())?;
         if self.layers.len() < n {
             hidden = self
                 .cpu
@@ -1445,6 +1446,7 @@ impl<'a> HipDeepseek2<'a> {
         let n = self.cpu.hp.n_layer;
         if self.layers.len() < n {
             let x = hip.download_f32(&c.x, t * e)?;
+            crate::check_device_residual(&x, self.layers.len())?;
             for ti in 0..t {
                 self.cpu
                     .forward_layers(

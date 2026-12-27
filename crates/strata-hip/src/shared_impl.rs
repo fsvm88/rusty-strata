@@ -610,6 +610,7 @@ macro_rules! split_step_fns {
                 } else {
                     if on_device {
                         host_x = self.hip.download_f32(&self.work.x, self.cpu.hp.n_embd)?;
+                        crate::check_device_residual(&host_x, il)?;
                         on_device = false;
                     }
                     host_x = self
@@ -630,6 +631,7 @@ macro_rules! split_step_fns {
                 }
                 if on_device {
                     host_x = self.hip.download_f32(&w.x, hp.n_embd)?;
+                    crate::check_device_residual(&host_x, n_layer)?;
                 }
                 return self.cpu.head(&host_x).map_err(model_error);
             };
@@ -666,6 +668,7 @@ macro_rules! split_step_fns {
                         self.hip.upload_f32(&self.work.x, &xs[i * e..(i + 1) * e])?;
                         self.layers_step(pos0 + i, j..j + run)?;
                         let x = self.hip.download_f32(&self.work.x, e)?;
+                        crate::check_device_residual(&x, il + run)?;
                         xs[i * e..(i + 1) * e].copy_from_slice(&x);
                     }
                     j += run;

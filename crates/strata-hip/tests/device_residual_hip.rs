@@ -5,11 +5,14 @@
 #[path = "common/mod.rs"]
 mod hip_common;
 
-use hip_common::{skip, with_set};
+use hip_common::{fast_hip, skip, with_set};
 use strata_gguf::GgufSet;
+use strata_hip::deepseek2::HipDeepseek2;
+use strata_hip::gemma4::HipGemma4;
 use strata_hip::gptoss::HipGptOss;
+use strata_hip::nemotron::HipNemotron;
 use strata_hip::{Hip, HipError};
-use strata_testkit::{self as common, GptOssOpts};
+use strata_testkit::{self as common, Deepseek2Opts, GptOssOpts};
 
 /// The file with the norm before layer 0's mixer so large that the layer overflows.
 fn overflowing(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -56,4 +59,15 @@ fn an_overflow_in_a_device_layer_is_named_and_moves_nothing() {
         common::tiny_gptoss_opts(9, &GptOssOpts::default()),
         |set| { HipGptOss::load_split(Hip::open().unwrap(), set, 64, 1).unwrap() }
     );
+    check!(
+        "deepseek2",
+        common::tiny_deepseek2_opts(21, &Deepseek2Opts::default()),
+        |set| { HipDeepseek2::load_split(Hip::open().unwrap(), set, 64, 1).unwrap() }
+    );
+    check!("gemma4", common::tiny_gemma4_q8(38), |set| {
+        HipGemma4::load_split(fast_hip(), set, 64, 1).unwrap()
+    });
+    check!("nemotron", common::tiny_nemotron_h_q8(38), |set| {
+        HipNemotron::load_split(fast_hip(), set, 64, 1).unwrap()
+    });
 }
