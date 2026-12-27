@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::mcp;
 use crate::request_log;
+use crate::sampling_limits::{Limit, MIN_P, TEMPERATURE, TOP_K, TOP_P};
 
 /// Server settings.
 #[derive(Clone, Debug, Default)]
@@ -77,7 +78,7 @@ impl SamplingDefaults {
     ) -> (Self, Vec<String>) {
         use strata_gguf::Value as V;
         let mut refused = Vec::new();
-        let mut take = |name: &str, allowed: &str, fits: fn(f64) -> bool| -> Option<f64> {
+        let mut take = |name: &str, limit: &Limit| -> Option<f64> {
             let key = format!("general.sampling.{name}");
             let value = get(&key)?;
             let number = match value {
@@ -88,21 +89,17 @@ impl SamplingDefaults {
                 V::U32(v) => Some(f64::from(*v)),
                 _ => None,
             };
-            let number = number.filter(|&n| fits(n));
+            let number = number.filter(|&n| (limit.fits)(n));
             if number.is_none() {
-                refused.push(format!("{key} = {value:?}: expected {allowed}"));
+                refused.push(format!("{key} = {value:?}: expected {}", limit.allowed));
             }
             number
         };
-        // the limits are those of `openai::parse_sampling`
         let file = Self {
-            temperature: take("temp", "a number >= 0", |t| t >= 0.0 && t.is_finite()),
-            top_p: take("top_p", "0 < top_p <= 1", |p| p > 0.0 && p <= 1.0),
-            top_k: take("top_k", "an integer 1..64", |k| {
-                k.fract() == 0.0 && (1.0..=64.0).contains(&k)
-            })
-            .map(|k| k as i64),
-            min_p: take("min_p", "0 <= min_p <= 1", |p| (0.0..=1.0).contains(&p)),
+            temperature: take("temp", &TEMPERATURE),
+            top_p: take("top_p", &TOP_P),
+            top_k: take("top_k", &TOP_K).map(|k| k as i64),
+            min_p: take("min_p", &MIN_P),
             ..Self::default()
         };
         (file, refused)

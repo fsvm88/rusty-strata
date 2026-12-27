@@ -8,6 +8,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
+use crate::sampling_limits::{SHARED_TEMPERATURE, TOP_K, TOP_P};
 
 /// One embedded asset.
 pub struct File {
@@ -99,23 +100,24 @@ pub fn clean_shared_defaults(d: &Value) -> Result<Map<String, Value>, ApiError> 
                     ));
                 }
             },
-            "temperature" => match value.as_f64().filter(|t| (0.0..=2.0).contains(t)) {
-                Some(t) => {
-                    out.insert(key.clone(), json!(t));
+            "temperature" | "top_p" => {
+                let limit = if key == "top_p" {
+                    &TOP_P
+                } else {
+                    &SHARED_TEMPERATURE
+                };
+                match value.as_f64().filter(|v| (limit.fits)(*v)) {
+                    Some(v) => {
+                        out.insert(key.clone(), json!(v));
+                    }
+                    None => return Err(ApiError::invalid(format!("{key}: {}", limit.allowed))),
                 }
-                None => return Err(ApiError::invalid("temperature: 0..2")),
-            },
-            "top_p" => match value.as_f64().filter(|p| *p > 0.0 && *p <= 1.0) {
-                Some(p) => {
-                    out.insert(key.clone(), json!(p));
-                }
-                None => return Err(ApiError::invalid("top_p: 0 < top_p <= 1")),
-            },
-            "top_k" => match value.as_i64().filter(|k| (1..=64).contains(k)) {
+            }
+            "top_k" => match value.as_i64().filter(|k| (TOP_K.fits)(*k as f64)) {
                 Some(k) => {
                     out.insert(key.clone(), json!(k));
                 }
-                None => return Err(ApiError::invalid("top_k: an integer 1..64")),
+                None => return Err(ApiError::invalid(format!("top_k: {}", TOP_K.allowed))),
             },
             "seed" | "max_tokens" => match value.as_i64().filter(|n| *n > 0) {
                 Some(n) => {

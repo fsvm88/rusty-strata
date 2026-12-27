@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 use strata_engine::sampler::SamplerParams;
 
 use crate::error::ApiError;
+use crate::sampling_limits::{Limit, MIN_P, TEMPERATURE, TOP_K, TOP_P};
 use crate::stop::stop_strings;
 
 /// A validated chat request.
@@ -341,28 +342,20 @@ pub(crate) fn parse_sampling(req: &Value) -> Result<SamplerParams, ApiError> {
         temperature: 0.0,
         ..SamplerParams::default()
     };
-    if let Some(t) = number(req, "temperature")? {
-        if !(t >= 0.0 && t.is_finite()) {
-            return Err(ApiError::invalid("temperature: expected a number >= 0"));
-        }
+    let limited = |key: &str, limit: &Limit| match number(req, key)? {
+        Some(v) if !(limit.fits)(v) => Err(ApiError::invalid(format!("{key}: {}", limit.allowed))),
+        v => Ok(v),
+    };
+    if let Some(t) = limited("temperature", &TEMPERATURE)? {
         sampling.temperature = t as f32;
     }
-    if let Some(p) = number(req, "top_p")? {
-        if !(p > 0.0 && p <= 1.0) {
-            return Err(ApiError::invalid("top_p: 0 < top_p <= 1"));
-        }
+    if let Some(p) = limited("top_p", &TOP_P)? {
         sampling.top_p = p as f32;
     }
-    if let Some(k) = number(req, "top_k")? {
-        if k.fract() != 0.0 || !(1.0..=64.0).contains(&k) {
-            return Err(ApiError::invalid("top_k: an integer 1..64"));
-        }
+    if let Some(k) = limited("top_k", &TOP_K)? {
         sampling.top_k = k as i32;
     }
-    if let Some(p) = number(req, "min_p")? {
-        if !(0.0..=1.0).contains(&p) {
-            return Err(ApiError::invalid("min_p: 0 <= min_p <= 1"));
-        }
+    if let Some(p) = limited("min_p", &MIN_P)? {
         sampling.min_p = p as f32;
     }
     if let Some(r) = number(req, "repetition_penalty")? {

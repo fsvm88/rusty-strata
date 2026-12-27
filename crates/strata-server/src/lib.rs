@@ -52,6 +52,7 @@ mod prepare;
 mod reply_route;
 mod responses_api;
 mod router;
+mod sampling_limits;
 mod slot_actions;
 mod state;
 mod stream;
