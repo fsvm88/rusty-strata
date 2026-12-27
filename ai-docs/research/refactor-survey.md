@@ -483,3 +483,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | H10 (`qwen4exp`) | `expert_path::ExpertPath`: how a step runs a layer's experts, decided once from plain facts instead of in seven conditions; that an overlapping window is a sequential window now holds by construction |
 | H16 | `hc_path::HcPath`: which launches mix the hyper-connection streams, as a table with tests; `hc_mix_rows` only follows it. One arm that could never run is gone |
 | C (runs) | `whole_model::layer_runs`: the runs of device and host layers for both passes of `split_step_fns!` |
+| H19 | `mat::{split_kv_b, push_q8_0}`: the split of a legacy `attn_kv_b` is tested on marked values |

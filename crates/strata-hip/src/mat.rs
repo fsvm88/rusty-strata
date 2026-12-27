@@ -651,8 +651,7 @@ impl Mat {
         name: &str,
         (nope, vd, kl, nh): (usize, usize, usize, usize),
     ) -> Result<(Self, Self), HipError> {
-        let per = nope.saturating_add(vd);
-        let rows = crate::product(&[nh, per]);
+        let rows = crate::product(&[nh, nope.saturating_add(vd)]);
         if !nope.is_multiple_of(32) {
             return Err(HipError::Unsupported(format!(
                 "{name}: {nope} key rows have no device split (a multiple of 32 does)"
@@ -663,27 +662,8 @@ impl Mat {
             data,
             row_bytes: rb,
         } = weights(set, name, (kl, rows, 1), exact_kind)?;
-        let mut vbytes = Vec::with_capacity(nh * vd * rb);
-        let mut kbytes = Vec::with_capacity(nh * kl * (nope / 32) * 34);
-        let mut w = vec![0f32; nope * kl];
-        for h in 0..nh {
-            vbytes.extend_from_slice(&data[(h * per + nope) * rb..(h + 1) * per * rb]);
-            for c in 0..nope {
-                let src = &data[(h * per + c) * rb..][..rb];
-                dequantize_row(kind, src, &mut w[c * kl..][..kl])
-                    .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
-            }
-            let mut col = vec![0f32; nope];
-            for j in 0..kl {
-                for (c, v) in col.iter_mut().enumerate() {
-                    *v = w[c * kl + j];
-                }
-                for b in strata_engine::quant::quantize_q8_0(&col) {
-                    kbytes.extend_from_slice(&b.d.to_le_bytes());
-                    kbytes.extend(b.qs.iter().map(|&q| q as u8));
-                }
-            }
-        }
+        let (kbytes, vbytes) = split_kv_b(kind, data, (nope, vd, kl), rb)
+            .map_err(|e| HipError::Invalid(format!("{name}: {e}")))?;
         let wk_b = Self::assemble(
             hip,
             GgmlType::Q8_0,
@@ -2301,12 +2281,44 @@ fn requantize_rows_q8_0(
     let mut w = vec![0f32; cols];
     for r in 0..rows {
         dequantize_row(kind, &data[r * rb..][..rb], &mut w).map_err(|e| e.to_string())?;
-        for b in strata_engine::quant::quantize_q8_0(&w) {
-            bytes.extend_from_slice(&b.d.to_le_bytes());
-            bytes.extend(b.qs.iter().map(|&q| q as u8));
-        }
+        push_q8_0(&mut bytes, &w);
     }
     Ok(bytes)
+}
+
+/// Appends `row` as Q8_0 blocks: `d` as f16, then 32 `i8`.
+fn push_q8_0(bytes: &mut Vec<u8>, row: &[f32]) {
+    for b in strata_engine::quant::quantize_q8_0(row) {
+        bytes.extend_from_slice(&b.d.to_le_bytes());
+        bytes.extend(b.qs.iter().map(|&q| q as u8));
+    }
+}
+
+/// The two halves of a legacy `attn_kv_b` of whole heads, `nope` key rows and then `vd` value rows of `kl` values each (`rb` bytes a row):
+/// per head the key half transposed as Q8_0 (`nope` a multiple of 32), and the value rows as they are.
+fn split_kv_b(
+    kind: GgmlType,
+    data: &[u8],
+    (nope, vd, kl): (usize, usize, usize),
+    rb: usize,
+) -> Result<(Vec<u8>, Vec<u8>), strata_gguf::GgufError> {
+    let (mut keys, mut values) = (Vec::new(), Vec::new());
+    let mut w = vec![0f32; nope * kl];
+    let mut col = vec![0f32; nope];
+    for head in data.chunks_exact((nope + vd) * rb) {
+        let (k, v) = head.split_at(nope * rb);
+        values.extend_from_slice(v);
+        for (src, row) in k.chunks_exact(rb).zip(w.chunks_exact_mut(kl)) {
+            dequantize_row(kind, src, row)?;
+        }
+        for j in 0..kl {
+            for (row, v) in w.chunks_exact(kl).zip(&mut col) {
+                *v = row[j];
+            }
+            push_q8_0(&mut keys, &col);
+        }
+    }
+    Ok((keys, values))
 }
 
 /// Refuses a small tensor whose values are not finite (ADR 0041/0042): a NaN or infinite norm, bias, router, sink or
@@ -2537,6 +2549,33 @@ mod tests {
         let text = e.to_string();
         assert!(text.contains("33") && text.contains("32"), "{text}");
         assert_eq!(Mat::row_bytes_checked(GgmlType::Q8_0, 64).unwrap(), 68);
+    }
+
+    #[test]
+    fn a_legacy_key_value_matrix_splits_per_head() {
+        // two heads of 32 key rows and 2 value rows, 3 values each; a value says its head, row and column
+        let (nope, vd, kl) = (32, 2, 3);
+        let at = |h: usize, r: usize, j: usize| (100 * h + r) as f32 + 0.25 * j as f32;
+        let cells = (0..2 * (nope + vd) * kl).map(|i| {
+            let (row, j) = (i / kl, i % kl);
+            at(row / (nope + vd), row % (nope + vd), j)
+        });
+        let data: Vec<u8> = cells.flat_map(f32::to_le_bytes).collect();
+        let (keys, values) = split_kv_b(GgmlType::F32, &data, (nope, vd, kl), 4 * kl).unwrap();
+        // the value rows of head 0, then of head 1
+        let want = [0, 1].map(|h| [32, 33].map(|r| [0, 1, 2].map(|j| at(h, r, j))));
+        let values = strata_engine::le_bytes::read(&values, f32::from_le_bytes);
+        assert_eq!(values, want.as_flattened().as_flattened());
+        // per head and column, the 32 key rows as one block
+        assert_eq!(keys.len(), 2 * kl * 34);
+        for (i, block) in keys.as_chunks::<34>().0.iter().enumerate() {
+            let mut got = [0f32; 32];
+            dequantize_row(GgmlType::Q8_0, block, &mut got).unwrap();
+            for (r, got) in got.into_iter().enumerate() {
+                let want = at(i / kl, r, i % kl);
+                assert!((got - want).abs() <= 0.6, "{i} {r}: {got} for {want}");
+            }
+        }
     }
 
     #[test]
