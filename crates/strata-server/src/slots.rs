@@ -60,6 +60,10 @@ pub(crate) fn vocab_rows(set: &GgufSet, tokenizer: usize) -> usize {
 ///
 /// # Errors
 /// [`SlotFail::Refused`] with the reason.
+#[cfg_attr(
+    not(any(feature = "gpu", feature = "hip", feature = "vulkan")),
+    allow(dead_code)
+)]
 pub(crate) fn check_save(
     tokens: usize,
     failed: bool,
