@@ -15,6 +15,14 @@ pub enum Kind {
     Content,
 }
 
+/// The bytes at the end of `buf` that may be the start of the ASCII `tag`, whose rest has not arrived yet: they cannot be sent on.
+pub(crate) fn holdback(buf: &str, tag: &str) -> usize {
+    (1..tag.len().min(buf.len() + 1))
+        .rev()
+        .find(|&k| buf.is_char_boundary(buf.len() - k) && buf.ends_with(&tag[..k]))
+        .unwrap_or(0)
+}
+
 /// Incremental splitter.
 #[derive(Debug)]
 pub struct ThinkSplitter {
@@ -46,13 +54,6 @@ impl ThinkSplitter {
         self.reasoning
     }
 
-    fn holdback(buf: &str, tag: &str) -> usize {
-        (1..tag.len().min(buf.len() + 1))
-            .rev()
-            .find(|&k| buf.is_char_boundary(buf.len() - k) && buf.ends_with(&tag[..k]))
-            .unwrap_or(0)
-    }
-
     /// Feeds text and returns the finished `(kind, text)` pieces in order.
     pub fn push(&mut self, text: &str) -> Vec<(Kind, String)> {
         self.buf.push_str(text);
@@ -80,7 +81,7 @@ impl ThinkSplitter {
                     self.lead = true;
                     continue;
                 }
-                let keep = Self::holdback(&self.buf, close);
+                let keep = holdback(&self.buf, close);
                 let emit = self.buf.len() - keep;
                 if emit > 0 {
                     out.push((Kind::Reasoning, self.buf[..emit].to_owned()));
@@ -110,7 +111,7 @@ impl ThinkSplitter {
                 let keep = if self.bracket {
                     0
                 } else {
-                    Self::holdback(&self.buf, OPEN)
+                    holdback(&self.buf, OPEN)
                 };
                 let emit = self.buf.len() - keep;
                 if emit > 0 {
@@ -195,6 +196,27 @@ mod tests {
             assert_eq!(join(Kind::Reasoning), "why");
             let answer = "The tag [THINK] opens it, [/THINK] ends it";
             assert_eq!(join(Kind::Content), answer);
+        }
+    }
+
+    #[test]
+    fn only_the_start_of_a_tag_at_the_very_end_is_held_back() {
+        for (buf, held) in [
+            ("", 0),
+            ("text", 0),
+            ("text<", 1),
+            ("text<thi", 4),
+            ("<think", 6),
+            // the whole tag is found, not held back, and a start with something after it is none
+            ("<think>", 0),
+            ("<thi x", 0),
+            ("<<", 1),
+            ("<think<", 1),
+            // the end of a character of several bytes is no place to cut
+            ("\u{e8}", 0),
+            ("\u{e8}<t", 2),
+        ] {
+            assert_eq!(super::holdback(buf, "<think>"), held, "{buf:?}");
         }
     }
 

@@ -4,6 +4,8 @@
 use serde_json::{Map, Value};
 use strata_template::py_json;
 
+use crate::think::holdback;
+
 const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
 const FUNC_START: &str = "<function=";
@@ -161,13 +163,6 @@ impl ToolParser {
         self
     }
 
-    fn holdback(buf: &str, lit: &str) -> usize {
-        (1..lit.len().min(buf.len() + 1))
-            .rev()
-            .find(|&k| buf.is_char_boundary(buf.len() - k) && buf.ends_with(&lit[..k]))
-            .unwrap_or(0)
-    }
-
     /// Text that is final content: it also advances the code state (S12d-R011).
     fn content(&mut self, text: String) -> ToolEvent {
         self.code.feed(&text);
@@ -272,9 +267,9 @@ impl ToolParser {
                 continue;
             }
             // no opener yet: hold back a possible partial opener and any whitespace that might precede a call
-            let mut keep_open = Self::holdback(&self.buf, OPEN);
+            let mut keep_open = holdback(&self.buf, OPEN);
             if self.recover {
-                keep_open = keep_open.max(Self::holdback(&self.buf, FUNC_START));
+                keep_open = keep_open.max(holdback(&self.buf, FUNC_START));
             }
             let end = self.buf.len() - keep_open;
             let ws = self.buf[..end].len() - self.buf[..end].trim_end().len();
@@ -829,9 +824,9 @@ impl ReasonCalls {
                     }
                     None => {
                         // hold back a partial opener; everything before it is reasoning text
-                        let mut keep = ToolParser::holdback(&self.buf, OPEN);
+                        let mut keep = holdback(&self.buf, OPEN);
                         if self.reader.recover {
-                            keep = keep.max(ToolParser::holdback(&self.buf, FUNC_START));
+                            keep = keep.max(holdback(&self.buf, FUNC_START));
                         }
                         let emit = self.buf.len() - keep;
                         let text: String = self.buf.drain(..emit).collect();

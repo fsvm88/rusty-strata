@@ -441,12 +441,7 @@ fn run_checked<S: DeviceSeq>(
     // session (a `strata_prefix` pin) may reach farther. The recurrent models cannot roll back: they continue when the
     // live history is a strict prefix of the prompt, and otherwise restore the longest saved session that is one (S19-R105).
     // `seed` carries the logits a restored session already has when it covers the whole prompt.
-    let common = seq
-        .history()
-        .iter()
-        .zip(&req.ids)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let common = crate::prompt_cache::lcp(seq.history(), &req.ids);
     let live_whole = common == seq.history().len();
     let mut seed = None;
     let mut from_checkpoint = false;
