@@ -2,12 +2,13 @@
 //! llama.cpp accepts and refuses malformed ones with a typed `ModelError::Hparam`.
 // covers S04-R021
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
-use common::N_VOCAB;
 use strata_engine::model::{ModelError, Qwen35Moe};
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::{GgufSet, Value};
+use support::gguf::tokenizer_meta;
 
 fn sections(vals: Vec<Value>) -> (&'static str, Value) {
     ("rope.dimension_sections", Value::Array(vals))
@@ -24,15 +25,8 @@ fn open(bytes: &[u8]) -> GgufSet {
 
 /// The qwen35moe tiny model (head dimension 16) with the tokenizer llama.cpp needs and the given extra keys.
 fn qwen35(extra: Vec<(&str, Value)>) -> Vec<u8> {
-    let tokens = (0..N_VOCAB).map(|i| Value::Str(format!("t{i}"))).collect();
     let mut meta = extra;
-    meta.push(("tokenizer.ggml.model", Value::Str("gpt2".into())));
-    meta.push(("tokenizer.ggml.pre", Value::Str("default".into())));
-    meta.push(("tokenizer.ggml.tokens", Value::Array(tokens)));
-    meta.push((
-        "tokenizer.ggml.merges",
-        Value::Array(vec![Value::Str("t1 t2".into())]),
-    ));
+    meta.extend(tokenizer_meta());
     common::tiny_model_with(3, &meta)
 }
 

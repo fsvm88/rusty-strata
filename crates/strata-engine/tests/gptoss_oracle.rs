@@ -4,14 +4,14 @@
 //! are not committed; the SHA-256 of those bytes is in each header, so the test fails if the generator changes without
 //! the fixture being regenerated (tools/oracle/README.md, section 10).
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
-use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;
-use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::gptoss::GptOss;
 use strata_gguf::Value;
+use support::gguf::{fixture_with_sha256, tokenizer_meta_owned};
 
 /// One committed oracle input: which generator settings, which fixture.
 #[derive(Clone, Copy)]
@@ -62,18 +62,7 @@ fn fixture_path(c: Case) -> String {
 /// The oracle's input for `c`: the synthetic gpt-oss model plus a 96-token byte-level BPE vocabulary (llama.cpp refuses a
 /// GGUF without `tokenizer.ggml.*`; the engine ignores these keys).
 fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
-    let tokens = (0..common::N_VOCAB)
-        .map(|i| Value::Str(format!("t{i}")))
-        .collect();
-    let mut meta = vec![
-        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::Str("default".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
-        (
-            "tokenizer.ggml.merges".into(),
-            Value::Array(vec![Value::Str("t1 t2".into())]),
-        ),
-    ];
+    let mut meta = tokenizer_meta_owned();
     if c.yarn {
         // factor 4 over an original context of 16 positions, so the nine oracle positions already sit in the scaled range
         meta.extend([
@@ -111,13 +100,11 @@ fn write_oracle_ggufs() {
 }
 
 fn check(c: Case, tol: f32) {
-    let fx = Fixture::parse(&std::fs::read_to_string(fixture_path(c)).expect("oracle fixture"));
     let bytes = oracle_gguf_bytes(c);
-    assert_eq!(
-        hex::encode(Sha256::digest(&bytes)),
-        fx.get("gguf_sha256"),
-        "the synthetic gpt-oss GGUF ({}) changed: regenerate testdata/oracle (tools/oracle/README.md)",
-        c.name
+    let fx = fixture_with_sha256(
+        &fixture_path(c),
+        &bytes,
+        &format!("the synthetic gpt-oss GGUF ({})", c.name),
     );
     let tokens = fx.tokens();
     assert_eq!(fx.rows.len(), tokens.len(), "one oracle row per token");

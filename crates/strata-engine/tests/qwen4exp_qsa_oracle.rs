@@ -10,28 +10,7 @@
 use std::path::Path;
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::GgufSet;
-
-fn read_dump(dir: &Path, name: &str) -> Option<Vec<f32>> {
-    let b = std::fs::read(dir.join(format!("{name}.f32"))).ok()?;
-    assert_eq!(&b[..4], b"TFX1");
-    Some(
-        b[20..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
-    )
-}
-
-fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
-    let (mut num, mut den) = (0f64, 0f64);
-    for (x, y) in a.iter().zip(b) {
-        num += f64::from(x - y).powi(2);
-        den += f64::from(*y).powi(2);
-    }
-    (num / den.max(1e-30)).sqrt()
-}
+use strata_testkit::oracle::{read_dump, rel_l2};
 
 fn top5(v: &[f32]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
@@ -77,7 +56,7 @@ fn logits_after_a_prompt_past_the_dense_budget_match_llama_cpp() {
         }
     );
 
-    let want = read_dump(Path::new(&dumps), "result_output").expect("result_output dump");
+    let (_, want) = read_dump(Path::new(&dumps), "result_output").expect("result_output dump");
     let set = GgufSet::open(Path::new(&model)).unwrap();
     let mut m = Qwen4Exp::load(&set).unwrap();
     assert_eq!(
@@ -112,23 +91,6 @@ fn logits_after_a_prompt_past_the_dense_budget_match_llama_cpp() {
     );
     // the bound is loose on purpose: a 2000+ token prefill drifts numerically (see the S04 spec for the measured values)
     assert!(err < 0.1, "relative L2 {err}");
-}
-
-fn read_dump_shaped(dir: &Path, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
-    let b = std::fs::read(dir.join(format!("{name}.f32"))).ok()?;
-    assert_eq!(&b[..4], b"TFX1");
-    let ne: Vec<usize> = (0..4)
-        .map(|i| i32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize)
-        .collect();
-    Some((
-        ne,
-        b[20..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
-    ))
 }
 
 // covers S04-R060
@@ -168,7 +130,7 @@ fn indexer_stages_of_the_last_token_match_llama_cpp() {
     let mut worst: f64 = 0.0;
     for (name, ours) in &seen {
         let base = name.split('-').next().unwrap();
-        let Some((ne, theirs)) = read_dump_shaped(dumps, name) else {
+        let Some((ne, theirs)) = read_dump(dumps, name) else {
             continue;
         };
         // the reference holds every token of the prompt; the last token's slice is what this single step produced

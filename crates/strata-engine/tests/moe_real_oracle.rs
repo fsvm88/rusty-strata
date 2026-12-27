@@ -12,6 +12,8 @@
 //! (`STRATA_REAL_DEEPSEEK2` for the deepseek2 test, `STRATA_REAL_QWEN35MOE` for the qwen35moe test, `STRATA_REAL_BAILINGMOE3` for the bailingmoe3 test.)
 #![allow(missing_docs)]
 
+mod support;
+
 use std::path::PathBuf;
 
 use strata_engine::attention::KvFormat;
@@ -56,11 +58,13 @@ trait Real {
     fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32>;
 }
 
+/// Implements `Real` for a plain layer stack; `$advance` is whether `nudged` advances `st.pos` after the token
+/// (`GptOss` and `Deepseek2` do not, the other five do).
 macro_rules! real {
-    ($ty:ty, $kv:expr) => {
+    ($ty:ty, $advance:expr) => {
         impl Real for $ty {
             fn state(&self) -> SeqState {
-                self.new_state_with($kv)
+                self.new_state_with(KvFormat::F32)
             }
             fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
                 self.forward_batch_all(st, toks).expect("prompt")
@@ -72,18 +76,25 @@ macro_rules! real {
                 nudge: &mut dyn FnMut(&mut [f32]),
             ) -> Vec<f32> {
                 let pos = st.pos;
-                let mut h = <$ty>::embed(self, tok).expect("embed");
-                for il in 0..self.hp.n_layer {
-                    nudge(&mut h);
-                    h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
+                let h = self.embed(tok).expect("embed");
+                let h = support::nudged_layers(self.hp.n_layer, h, nudge, |h, il| {
+                    self.forward_layers(st, h, il..il + 1, pos).expect("layer")
+                });
+                if $advance {
+                    st.pos += 1;
                 }
-                <$ty>::head(self, &h).expect("head")
+                self.head(&h).expect("head")
             }
         }
     };
 }
-real!(GptOss<'_>, KvFormat::F32);
-real!(Deepseek2<'_>, KvFormat::F32);
+real!(GptOss<'_>, false);
+real!(Deepseek2<'_>, false);
+real!(BailingMoe3<'_>, true);
+real!(GraniteHybrid<'_>, true);
+real!(NemotronH<'_>, true);
+real!(Lfm2Moe<'_>, true);
+real!(Gemma4<'_>, true);
 
 impl Real for Qwen35Moe<'_> {
     fn state(&self) -> SeqState {
@@ -102,101 +113,6 @@ impl Real for Qwen35Moe<'_> {
         let logits = self.head(&h, None).expect("head");
         self.advance(st);
         logits
-    }
-}
-
-impl Real for BailingMoe3<'_> {
-    fn state(&self) -> SeqState {
-        self.new_state_with(KvFormat::F32)
-    }
-    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
-        self.forward_batch_all(st, toks).expect("prompt")
-    }
-    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
-        let pos = st.pos;
-        let mut h = self.embed(tok).expect("embed");
-        for il in 0..self.hp.n_layer {
-            nudge(&mut h);
-            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
-        }
-        st.pos += 1;
-        self.head(&h).expect("head")
-    }
-}
-
-impl Real for GraniteHybrid<'_> {
-    fn state(&self) -> SeqState {
-        self.new_state_with(KvFormat::F32)
-    }
-    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
-        self.forward_batch_all(st, toks).expect("prompt")
-    }
-    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
-        let pos = st.pos;
-        let mut h = self.embed(tok).expect("embed");
-        for il in 0..self.hp.n_layer {
-            nudge(&mut h);
-            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
-        }
-        st.pos += 1;
-        self.head(&h).expect("head")
-    }
-}
-
-impl Real for NemotronH<'_> {
-    fn state(&self) -> SeqState {
-        self.new_state_with(KvFormat::F32)
-    }
-    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
-        self.forward_batch_all(st, toks).expect("prompt")
-    }
-    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
-        let pos = st.pos;
-        let mut h = self.embed(tok).expect("embed");
-        for il in 0..self.hp.n_layer {
-            nudge(&mut h);
-            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
-        }
-        st.pos += 1;
-        self.head(&h).expect("head")
-    }
-}
-
-impl Real for Lfm2Moe<'_> {
-    fn state(&self) -> SeqState {
-        self.new_state_with(KvFormat::F32)
-    }
-    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
-        self.forward_batch_all(st, toks).expect("prompt")
-    }
-    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
-        let pos = st.pos;
-        let mut h = self.embed(tok).expect("embed");
-        for il in 0..self.hp.n_layer {
-            nudge(&mut h);
-            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
-        }
-        st.pos += 1;
-        self.head(&h).expect("head")
-    }
-}
-
-impl Real for Gemma4<'_> {
-    fn state(&self) -> SeqState {
-        self.new_state_with(KvFormat::F32)
-    }
-    fn batch_all(&self, st: &mut SeqState, toks: &[u32]) -> Vec<f32> {
-        self.forward_batch_all(st, toks).expect("prompt")
-    }
-    fn nudged(&self, st: &mut SeqState, tok: u32, nudge: &mut dyn FnMut(&mut [f32])) -> Vec<f32> {
-        let pos = st.pos;
-        let mut h = self.embed(tok).expect("embed");
-        for il in 0..self.hp.n_layer {
-            nudge(&mut h);
-            h = self.forward_layers(st, h, il..il + 1, pos).expect("layer");
-        }
-        st.pos += 1;
-        self.head(&h).expect("head")
     }
 }
 

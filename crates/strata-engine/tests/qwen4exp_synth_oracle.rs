@@ -6,14 +6,14 @@
 //! plus the keys llama.cpp's loader requires) and are not committed. Their SHA-256 is in the headers, so a changed
 //! generator fails the test until the fixture is regenerated (tools/oracle/README.md).
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
-use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;
-use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::Value;
+use support::gguf::{fixture_with_sha256, rope_sections, tokenizer_meta, write_oracle_env};
 
 const ORACLE_SEED: u64 = 3;
 const FIXTURE_DENSE: &str = concat!(
@@ -39,25 +39,14 @@ const ROPE_SECTIONS: [i32; 4] = [2, 1, 1, 0];
 /// the indexer keys (read unconditionally by llama.cpp; without compress ratios every layer is dense in both), and the
 /// tokenizer (96 tokens t0..t95).
 fn llama_only_meta(sections: [i32; 4]) -> Vec<(&'static str, Value)> {
-    let tokens = (0..common::N_VOCAB)
-        .map(|i| Value::Str(format!("t{i}")))
-        .collect();
-    vec![
+    let mut meta = vec![
         ("context_length", Value::U32(256)),
-        (
-            "rope.dimension_sections",
-            Value::Array(sections.iter().map(|&s| Value::I32(s)).collect()),
-        ),
+        rope_sections(sections),
         ("attention.indexer.head_count", Value::U32(2)),
         ("attention.indexer.key_length", Value::U32(16)),
-        ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre", Value::Str("default".into())),
-        ("tokenizer.ggml.tokens", Value::Array(tokens)),
-        (
-            "tokenizer.ggml.merges",
-            Value::Array(vec![Value::Str("t1 t2".into())]),
-        ),
-    ]
+    ];
+    meta.extend(tokenizer_meta());
+    meta
 }
 
 /// The dense oracle input (no PLE block).
@@ -72,12 +61,7 @@ fn oracle_gguf_ple_bytes(sections: [i32; 4]) -> Vec<u8> {
 
 /// Runs the engine on the GGUF `bytes` token by token and compares every position with the fixture at `fixture`.
 fn compare_with_llama_cpp(fixture: &str, bytes: Vec<u8>, tag: &str) {
-    let fx = Fixture::parse(&std::fs::read_to_string(fixture).expect("oracle fixture"));
-    assert_eq!(
-        hex::encode(Sha256::digest(&bytes)),
-        fx.get("gguf_sha256"),
-        "the synthetic {tag} GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
-    );
+    let fx = fixture_with_sha256(fixture, &bytes, &format!("the synthetic {tag} GGUF"));
     let tokens = fx.tokens();
     assert_eq!(fx.rows.len(), tokens.len(), "one oracle row per token");
 
@@ -106,33 +90,27 @@ fn compare_with_llama_cpp(fixture: &str, bytes: Vec<u8>, tag: &str) {
 #[test]
 #[ignore = "writes the oracle input; see tools/oracle/README.md"]
 fn write_oracle_gguf() {
-    let Some(out) = std::env::var_os("STRATA_ORACLE_GGUF_OUT") else {
-        eprintln!("SKIP: STRATA_ORACLE_GGUF_OUT not set (see tools/oracle/README.md)");
-        return;
-    };
-    std::fs::write(out, oracle_gguf_bytes(ROPE_SECTIONS)).unwrap();
+    write_oracle_env("STRATA_ORACLE_GGUF_OUT", || {
+        oracle_gguf_bytes(ROPE_SECTIONS)
+    });
 }
 
 /// Regenerates the PLE GGUF (`STRATA_ORACLE_GGUF_PLE_OUT`), as [`write_oracle_gguf`].
 #[test]
 #[ignore = "writes the oracle input; see tools/oracle/README.md"]
 fn write_oracle_gguf_ple() {
-    let Some(out) = std::env::var_os("STRATA_ORACLE_GGUF_PLE_OUT") else {
-        eprintln!("SKIP: STRATA_ORACLE_GGUF_PLE_OUT not set (see tools/oracle/README.md)");
-        return;
-    };
-    std::fs::write(out, oracle_gguf_ple_bytes(ROPE_SECTIONS)).unwrap();
+    write_oracle_env("STRATA_ORACLE_GGUF_PLE_OUT", || {
+        oracle_gguf_ple_bytes(ROPE_SECTIONS)
+    });
 }
 
 /// Regenerates the `[1,1,1,1]` dense GGUF (`STRATA_ORACLE_GGUF_SECTIONS1111_OUT`), as [`write_oracle_gguf`].
 #[test]
 #[ignore = "writes the oracle input; see tools/oracle/README.md"]
 fn write_oracle_gguf_sections1111() {
-    let Some(out) = std::env::var_os("STRATA_ORACLE_GGUF_SECTIONS1111_OUT") else {
-        eprintln!("SKIP: STRATA_ORACLE_GGUF_SECTIONS1111_OUT not set (see tools/oracle/README.md)");
-        return;
-    };
-    std::fs::write(out, oracle_gguf_bytes([1, 1, 1, 1])).unwrap();
+    write_oracle_env("STRATA_ORACLE_GGUF_SECTIONS1111_OUT", || {
+        oracle_gguf_bytes([1, 1, 1, 1])
+    });
 }
 
 // covers S17-R004

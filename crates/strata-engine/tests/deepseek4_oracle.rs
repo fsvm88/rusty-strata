@@ -5,14 +5,14 @@
 //! regenerated (tools/oracle/README.md, section 12). 300 tokens are decoded in one batch and the logits at 55 listed positions are
 //! compared: the compressed blocks only appear after 4 (the 4-ratio layers) and 128 (the 128-ratio layers) positions.
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
-use common::moe_trio::Fixture;
 use common::oracle::{Case, check_logits_at, lcg_tokens};
-use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek4::Deepseek4;
 use strata_gguf::Value;
+use support::gguf::{fixture_with_sha256, tokenizer_meta_owned};
 
 /// The base model, and the same with YaRN scaling (the compressing layers use it; the others do not).
 const CASES: [Case; 2] = [
@@ -56,18 +56,7 @@ fn fixture_path(c: Case) -> String {
 }
 
 fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
-    let toks = (0..common::N_VOCAB)
-        .map(|i| Value::Str(format!("t{i}")))
-        .collect();
-    let mut meta = vec![
-        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::Str("default".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(toks)),
-        (
-            "tokenizer.ggml.merges".into(),
-            Value::Array(vec![Value::Str("t1 t2".into())]),
-        ),
-    ];
+    let mut meta = tokenizer_meta_owned();
     if c.yarn {
         // factor 4 over an original context of 64 positions
         meta.extend([
@@ -119,13 +108,11 @@ fn write_oracle_inputs() {
 }
 
 fn check(c: Case) {
-    let fx = Fixture::parse(&std::fs::read_to_string(fixture_path(c)).expect("oracle fixture"));
     let bytes = oracle_gguf_bytes(c);
-    assert_eq!(
-        hex::encode(Sha256::digest(&bytes)),
-        fx.get("gguf_sha256"),
-        "the synthetic deepseek4 GGUF ({}) changed: regenerate testdata/oracle (tools/oracle/README.md)",
-        c.name
+    let fx = fixture_with_sha256(
+        &fixture_path(c),
+        &bytes,
+        &format!("the synthetic deepseek4 GGUF ({})", c.name),
     );
     let want_pos = positions();
     assert_eq!(

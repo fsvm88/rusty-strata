@@ -5,13 +5,14 @@
 //! if the generator changes without the fixture being regenerated (tools/oracle/README.md, section 2: the same recipe as
 //! `qwen3moe`, with `write_oracle_gguf` of this file).
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
 use common::Qwen3Opts;
-use common::moe_trio::{self, Fixture, ModelError};
-use sha2::{Digest, Sha256};
+use common::moe_trio::{self, ModelError};
 use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::GgufSet;
+use support::gguf::fixture_with_sha256;
 
 const ORACLE_SEED: u64 = 3;
 const Q8_SEED: u64 = 55;
@@ -48,12 +49,7 @@ fn bytes_for(seed: u64, quantised: bool) -> Vec<u8> {
 }
 
 fn check(fixture: &str, bytes: &[u8], what: &str) {
-    let fx = Fixture::parse(&std::fs::read_to_string(fixture).expect("oracle fixture"));
-    assert_eq!(
-        hex::encode(Sha256::digest(bytes)),
-        fx.get("gguf_sha256"),
-        "{what} changed: regenerate testdata/oracle (tools/oracle/README.md)"
-    );
+    let fx = fixture_with_sha256(fixture, bytes, what);
     let (worst, failures) = moe_trio::oracle_logits::<Qwen3DenseArch>(&fx, bytes, TOL);
     eprintln!(
         "{what} vs llama.cpp: worst absolute logit difference {worst:e} over {} positions",

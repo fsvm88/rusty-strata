@@ -4,16 +4,15 @@
 //! needs: a tokenizer) and are not committed. Their SHA-256 is in the headers, so a test fails if a generator changes
 //! without its fixture being regenerated (tools/oracle/README.md, section 3).
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
-use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;
-use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::granitehybrid::GraniteHybrid;
 use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::nemotron_h::NemotronH;
-use strata_gguf::Value;
+use support::gguf::{fixture_with_sha256, tokenizer_meta};
 
 const SEED: u64 = 3;
 const GRANITE: &str = concat!(
@@ -30,21 +29,6 @@ const NEMOTRON: &str = concat!(
 );
 /// Absolute tolerance on every logit (the other oracles' 1e-4).
 const TOL: f32 = 1e-4;
-
-fn tokenizer_meta() -> Vec<(&'static str, Value)> {
-    let tokens = (0..common::N_VOCAB)
-        .map(|i| Value::Str(format!("t{i}")))
-        .collect();
-    vec![
-        ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre", Value::Str("default".into())),
-        ("tokenizer.ggml.tokens", Value::Array(tokens)),
-        (
-            "tokenizer.ggml.merges",
-            Value::Array(vec![Value::Str("t1 t2".into())]),
-        ),
-    ]
-}
 
 fn granite_bytes() -> Vec<u8> {
     common::tiny_granitehybrid_with(SEED, &tokenizer_meta())
@@ -73,14 +57,8 @@ fn write_oracle_gguf() {
     }
 }
 
-fn header_check(fixture: &str, bytes: &[u8], what: &str) -> Fixture {
-    let fx = Fixture::parse(&std::fs::read_to_string(fixture).expect("oracle fixture"));
-    assert_eq!(
-        hex::encode(Sha256::digest(bytes)),
-        fx.get("gguf_sha256"),
-        "the synthetic {what} GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
-    );
-    fx
+fn header_check(fixture: &str, bytes: &[u8], what: &str) -> common::moe_trio::Fixture {
+    fixture_with_sha256(fixture, bytes, &format!("the synthetic {what} GGUF"))
 }
 
 // covers S17-R011

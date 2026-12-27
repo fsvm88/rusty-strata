@@ -3,14 +3,14 @@
 //! oracle outputs are committed in `testdata/oracle/qwen35_dense_synth_{f32,q8_f32}.txt` with provenance headers; the GGUFs
 //! are regenerated here (not committed) and their SHA-256 is in the headers (tools/oracle/README.md, sections 2 and 3).
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
-use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;
-use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::model::Qwen35Moe;
 use strata_gguf::Value;
+use support::gguf::{fixture_with_sha256, rope_sections, tokenizer_meta};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -27,36 +27,16 @@ const Q8_SEED: u64 = 55;
 /// The oracle's input: the synthetic dense model plus what llama.cpp's loader needs (a tokenizer, `context_length`,
 /// `rope.dimension_sections` `[2,1,1,0]`).
 fn oracle_gguf_bytes(seed: u64, quantised: bool) -> Vec<u8> {
-    let tokens = (0..common::N_VOCAB)
-        .map(|i| Value::Str(format!("t{i}")))
-        .collect();
-    common::tiny_qwen35_dense_with(
-        seed,
-        quantised,
-        &[
-            ("context_length", Value::U32(256)),
-            (
-                "rope.dimension_sections",
-                Value::Array([2, 1, 1, 0].iter().map(|&s| Value::I32(s)).collect()),
-            ),
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("default".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("t1 t2".into())]),
-            ),
-        ],
-    )
+    let mut meta = vec![
+        ("context_length", Value::U32(256)),
+        rope_sections([2, 1, 1, 0]),
+    ];
+    meta.extend(tokenizer_meta());
+    common::tiny_qwen35_dense_with(seed, quantised, &meta)
 }
 
 fn compare_with_llama_cpp(fixture: &str, bytes: Vec<u8>) {
-    let fx = Fixture::parse(&std::fs::read_to_string(fixture).expect("oracle fixture"));
-    assert_eq!(
-        hex::encode(Sha256::digest(&bytes)),
-        fx.get("gguf_sha256"),
-        "the synthetic dense qwen35 GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
-    );
+    let fx = fixture_with_sha256(fixture, &bytes, "the synthetic dense qwen35 GGUF");
     let tokens = fx.tokens();
     assert_eq!(fx.rows.len(), tokens.len(), "one oracle row per token");
     let stem = std::path::Path::new(fixture)

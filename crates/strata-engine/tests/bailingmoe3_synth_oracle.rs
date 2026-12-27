@@ -4,14 +4,13 @@
 //! committed. Its SHA-256 is in the header, so the test fails if the generator changes without the fixture being
 //! regenerated (tools/oracle/README.md, section 3).
 #![allow(missing_docs)]
+mod support;
 use strata_testkit as common;
 
-use common::moe_trio::Fixture;
 use common::oracle::check_logits_at;
-use sha2::{Digest, Sha256};
 use strata_engine::attention::KvFormat;
 use strata_engine::bailingmoe3::BailingMoe3;
-use strata_gguf::Value;
+use support::gguf::{fixture_with_sha256, tokenizer_meta, write_oracle_env};
 
 const SEED: u64 = 3;
 const FIXTURE: &str = concat!(
@@ -26,21 +25,7 @@ const FIXTURE: &str = concat!(
 const TOL: f32 = 2e-4;
 
 fn oracle_gguf_bytes() -> Vec<u8> {
-    let tokens = (0..common::N_VOCAB)
-        .map(|i| Value::Str(format!("t{i}")))
-        .collect();
-    common::tiny_bailingmoe3_with(
-        SEED,
-        &[
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("default".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("t1 t2".into())]),
-            ),
-        ],
-    )
+    common::tiny_bailingmoe3_with(SEED, &tokenizer_meta())
 }
 
 /// Regenerates the GGUF the oracle fixture is computed on: `STRATA_ORACLE_GGUF_OUT=/path/bl.gguf cargo test -p strata-engine
@@ -48,23 +33,14 @@ fn oracle_gguf_bytes() -> Vec<u8> {
 #[test]
 #[ignore = "writes the oracle input; see tools/oracle/README.md"]
 fn write_oracle_gguf() {
-    let Some(out) = std::env::var_os("STRATA_ORACLE_GGUF_OUT") else {
-        eprintln!("SKIP: STRATA_ORACLE_GGUF_OUT not set (see tools/oracle/README.md)");
-        return;
-    };
-    std::fs::write(out, oracle_gguf_bytes()).unwrap();
+    write_oracle_env("STRATA_ORACLE_GGUF_OUT", oracle_gguf_bytes);
 }
 
 // covers S17-R010
 #[test]
 fn logits_and_top1_match_the_llama_cpp_oracle() {
-    let fx = Fixture::parse(&std::fs::read_to_string(FIXTURE).expect("oracle fixture"));
     let bytes = oracle_gguf_bytes();
-    assert_eq!(
-        hex::encode(Sha256::digest(&bytes)),
-        fx.get("gguf_sha256"),
-        "the synthetic bailingmoe3 GGUF changed: regenerate testdata/oracle (tools/oracle/README.md)"
-    );
+    let fx = fixture_with_sha256(FIXTURE, &bytes, "the synthetic bailingmoe3 GGUF");
     let tokens = fx.tokens();
     assert_eq!(fx.rows.len(), tokens.len(), "one oracle row per token");
     let want_pos: Vec<usize> = (0..tokens.len()).collect();
