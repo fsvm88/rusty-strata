@@ -19,7 +19,7 @@ use crate::keys::Keys;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero,
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, check_tokens, reject_zero,
     set_rope_scaling_fn,
 };
 use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
@@ -804,12 +804,7 @@ impl<'a> Qwen35Moe<'a> {
         all_rows: bool,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
+        check_tokens(tokens, hp.n_vocab)?;
         let (t, e) = (tokens.len(), hp.n_embd);
         let t0 = std::time::Instant::now();
         let mut x = vec![0f32; t * e];

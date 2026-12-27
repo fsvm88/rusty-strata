@@ -30,7 +30,7 @@ use crate::model::{
     f32_tensor, matrix, read_rope_sections,
 };
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero,
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, check_tokens, reject_zero,
     set_rope_scaling_fn,
 };
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
@@ -1534,12 +1534,7 @@ impl<'a> Qwen4Exp<'a> {
         res_out: Option<&mut Vec<f32>>,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
+        check_tokens(tokens, hp.n_vocab)?;
         if st.pos as usize + tokens.len() > hp.dense_limit {
             return Err(ModelError::Unsupported(format!(
                 "context beyond {} cells needs the sparse (QSA) attention, which is not implemented yet",

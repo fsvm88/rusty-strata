@@ -43,7 +43,7 @@ use crate::model::{
     grouped, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_finite, check_positive, reject_zero, set_rope_scaling_fn,
+    check_expert_used, check_finite, check_positive, check_tokens, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
 use crate::moe_lm::{load_dense, load_routed};
@@ -1355,12 +1355,7 @@ impl<'a> Deepseek4<'a> {
         all_rows: bool,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
+        check_tokens(tokens, hp.n_vocab)?;
         let base = st.pos;
         let mut logits = Vec::new();
         // blocks of rows share each weight read; the state carries across blocks

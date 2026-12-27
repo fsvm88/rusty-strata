@@ -30,8 +30,8 @@ use crate::model::{
     f32_tensor, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_finite, check_head_kv, check_positive, opt_f32_tensor, reject_zero,
-    set_rope_scaling_fn,
+    check_expert_used, check_finite, check_head_kv, check_positive, check_tokens, opt_f32_tensor,
+    reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, routed_sum, top_k, weigh};
 use crate::moe_lm::read_head_dim;
@@ -707,12 +707,7 @@ impl<'a> GptOss<'a> {
         all_rows: bool,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
+        check_tokens(tokens, hp.n_vocab)?;
         let t0 = std::time::Instant::now();
         let e = hp.n_embd;
         let base = st.pos;

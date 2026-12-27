@@ -26,7 +26,7 @@ use crate::model::{
     dim_mul, ensure_finite, experts, f32_tensor, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_finite, check_positive, reject_zero, set_rope_scaling_fn,
+    check_expert_used, check_finite, check_positive, check_tokens, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, top_k};
 use crate::offload::Stack;
@@ -1833,13 +1833,7 @@ impl<'a> NemoChonk<'a> {
     }
 
     fn check_tokens(&self, tokens: &[u32]) -> Result<(), ModelError> {
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= self.hp.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
-        Ok(())
+        check_tokens(tokens, self.hp.n_vocab)
     }
 
     /// Runs `tokens` in chunks of [`CHUNK`], calling `each` with the streams of every token of a chunk.

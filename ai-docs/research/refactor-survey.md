@@ -433,3 +433,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | A6 | `nemochonk` checks every width that its loader and its states multiply (ADR 0040): a hostile file is a named error, not a panic |
 | E03 | `LinearShape::validate` for `qwen35`/`qwen35moe` and `qwen4exp`: both checked `(kernel - 1) * width` and loaded `kernel * width` |
 | B4, E04, E13 | One set of hyperparameter helpers: the eight older validators use `reject_zero`, `check_positive`, `check_expert_used`, `check_head_kv`, `check_rope_dim`, and the second set in `moe_lm.rs` is gone. New: `check_finite` (names the factor), `check_expert_groups` (`bailingmoe3` lacked the rule that the kept groups hold the experts a token uses) |
+| B8 (engine) | One `check_tokens` for the nine places that refused an empty batch or a token outside the vocabulary |

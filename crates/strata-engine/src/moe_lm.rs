@@ -24,7 +24,7 @@ use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, SeqState, Tracer, ensure_finite, experts, f32_tensor, matrix,
 };
-use crate::model_support::{check_expert_used, check_positive};
+use crate::model_support::{check_expert_used, check_positive, check_tokens};
 use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
 use crate::moe::{
     DenseFfn, MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
@@ -824,12 +824,7 @@ impl<'a, H: HasDims, F: MoeBlock> MoeModel<'a, H, F> {
         all_rows: bool,
     ) -> Result<Vec<f32>, ModelError> {
         let d = self.hp.dims();
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= d.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
+        check_tokens(tokens, d.n_vocab)?;
         let (t, e) = (tokens.len(), d.n_embd);
         let base = st.pos;
         let t0 = std::time::Instant::now();

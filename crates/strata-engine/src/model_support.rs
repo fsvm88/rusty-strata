@@ -119,6 +119,17 @@ pub(crate) fn check_expert_groups(
     Ok(())
 }
 
+/// A batch holds at least one token, and only tokens of the vocabulary; checked before anything is consumed.
+pub(crate) fn check_tokens(tokens: &[u32], n_vocab: usize) -> Result<(), ModelError> {
+    if tokens.is_empty() {
+        return Err(ModelError::EmptyBatch);
+    }
+    match tokens.iter().find(|&&t| t as usize >= n_vocab) {
+        Some(&bad) => Err(ModelError::BadToken(bad)),
+        None => Ok(()),
+    }
+}
+
 /// Generates `embed`, `head`, `forward`, `forward_batch`, `forward_batch_all` and `check_tokens` in the current impl.
 ///
 /// `tok`, `norm` and `out` are the embedding matrix, the output norm and the output matrix. The optional knobs cover
@@ -278,13 +289,7 @@ macro_rules! seq_surface_base {
         }
 
         fn check_tokens(&self, tokens: &[u32]) -> Result<(), ModelError> {
-            if tokens.is_empty() {
-                return Err(ModelError::EmptyBatch);
-            }
-            if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= self.hp.n_vocab) {
-                return Err(ModelError::BadToken(bad));
-            }
-            Ok(())
+            $crate::model_support::check_tokens(tokens, self.hp.n_vocab)
         }
     };
 }
@@ -358,6 +363,16 @@ mod tests {
             ("c", f32::INFINITY),
         ]));
         assert!(e.contains("b is NaN"), "{e}");
+    }
+
+    #[test]
+    fn a_batch_has_tokens_and_all_are_in_the_vocabulary() {
+        assert!(check_tokens(&[0, 9], 10).is_ok());
+        assert!(matches!(check_tokens(&[], 10), Err(ModelError::EmptyBatch)));
+        assert!(matches!(
+            check_tokens(&[3, 10, 11], 10),
+            Err(ModelError::BadToken(10))
+        ));
     }
 
     #[test]

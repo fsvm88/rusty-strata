@@ -47,8 +47,8 @@ use crate::model::{
     f32_tensor, matrix,
 };
 use crate::model_support::{
-    check_expert_groups, check_expert_used, check_finite, check_positive, opt_f32_tensor,
-    reject_zero, set_rope_scaling_fn,
+    check_expert_groups, check_expert_used, check_finite, check_positive, check_tokens,
+    opt_f32_tensor, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
 use crate::moe_lm::{load_dense, load_routed};
@@ -1119,12 +1119,7 @@ impl<'a> Deepseek2<'a> {
         all_rows: bool,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
-        if tokens.is_empty() {
-            return Err(ModelError::EmptyBatch);
-        }
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
-            return Err(ModelError::BadToken(bad));
-        }
+        check_tokens(tokens, hp.n_vocab)?;
         let t0 = std::time::Instant::now();
         let base = st.pos;
         let mut finals: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
