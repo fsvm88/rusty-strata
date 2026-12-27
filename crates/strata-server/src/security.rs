@@ -124,7 +124,7 @@ pub fn host_names_for(
     names.extend(
         trusted_origins
             .iter()
-            .map(|o| host_name(o.rsplit("://").next().unwrap_or("")))
+            .map(|o| host_name(trim_origin(o).rsplit("://").next().unwrap_or("")))
             .filter(|n| !n.is_empty()),
     );
     names
@@ -147,6 +147,19 @@ pub fn host_allowed(host: Option<&str>, names: &HashSet<String>, any_host: bool)
             || name_in(&name, names))
 }
 
+/// An origin as it is compared: without blanks around it and without a trailing `/`.
+fn trim_origin(origin: &str) -> &str {
+    origin.trim().trim_end_matches('/')
+}
+
+/// Whether `origin` is one of `list`, however either is written (S12h-R005, S12g-R020). `*` is no origin: what it means is up
+/// to the list.
+#[must_use]
+pub fn origin_listed(origin: &str, list: &[String]) -> bool {
+    let origin = trim_origin(origin);
+    list.iter().any(|o| trim_origin(o) == origin)
+}
+
 /// Whether a browser page's `Origin` may use a keyless server (spec S12h-R005).
 #[must_use]
 pub fn origin_allowed(
@@ -155,10 +168,10 @@ pub fn origin_allowed(
     names: &HashSet<String>,
     origins: &[String],
 ) -> bool {
-    let origin = origin.trim().trim_end_matches('/');
-    if origins.iter().any(|o| o == origin || o == "*") {
+    if origin_listed(origin, origins) || origins.iter().any(|o| o == "*") {
         return true;
     }
+    let origin = trim_origin(origin);
     let lower = origin.to_lowercase();
     let Some((scheme, rest)) = lower.split_once("://") else {
         return false;
@@ -184,16 +197,10 @@ pub fn origin_allowed(
 /// `trusted_origins`. Unlike [`origin_allowed`], loopback names and `cors_origins` open nothing.
 #[must_use]
 pub fn own_page_origin(origin: Option<&str>, host: Option<&str>, trusted: &[String]) -> bool {
-    let Some(origin) = origin
-        .map(|o| o.trim().trim_end_matches('/'))
-        .filter(|o| !o.is_empty())
-    else {
+    let Some(origin) = origin.map(trim_origin).filter(|o| !o.is_empty()) else {
         return true;
     };
-    if trusted
-        .iter()
-        .any(|t| t.trim().trim_end_matches('/') == origin)
-    {
+    if origin_listed(origin, trusted) {
         return true;
     }
     let Some((_, rest)) = origin.split_once("://") else {

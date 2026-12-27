@@ -83,9 +83,7 @@ async fn guard_checks(
         .cloned()
         .collect();
     let cors_listed = origin.as_deref().is_some_and(|o| {
-        cfg.cors_origins
-            .iter()
-            .any(|c| c == "*" || c == o.trim_end_matches('/'))
+        security::origin_listed(o, &cfg.cors_origins) || cfg.cors_origins.iter().any(|c| c == "*")
     });
     if method == Method::OPTIONS && path.starts_with("/v1/") {
         let mut b = Response::builder().status(StatusCode::NO_CONTENT);

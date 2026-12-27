@@ -11,7 +11,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::security::{
-    allowed_hosts_of, host_allowed, host_name, host_names_for, origin_allowed,
+    allowed_hosts_of, host_allowed, host_name, host_names_for, origin_allowed, origin_listed,
+    own_page_origin,
 };
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
@@ -179,6 +180,38 @@ fn origin_check() {
             "{o:?}"
         );
     }
+}
+
+// covers S12h-R005
+// covers S12g-R020
+#[test]
+fn a_listed_origin_counts_with_a_slash_or_blanks_around_it() {
+    let origin = "https://chat.example.com";
+    for entry in [
+        origin,
+        "https://chat.example.com/",
+        " https://chat.example.com ",
+    ] {
+        let list = [entry.to_owned()];
+        assert!(origin_listed(origin, &list), "{entry:?}");
+        assert!(
+            origin_allowed(origin, Some("x"), &local(), &list),
+            "{entry:?}"
+        );
+        assert!(own_page_origin(Some(origin), Some("x"), &list), "{entry:?}");
+        let names = host_names_for("127.0.0.1", &[], &list, None, &[]);
+        assert!(names.contains("chat.example.com"), "{entry:?}: {names:?}");
+    }
+    let list = ["https://chat.example.com/".to_owned(), "*".to_owned()];
+    // another scheme or host is another origin, and `*` is no origin here: each list decides what it means
+    for other in ["http://chat.example.com", "https://chat.example.co", "*x"] {
+        assert!(!origin_listed(other, &list), "{other}");
+    }
+    assert!(!own_page_origin(
+        Some("https://evil.example.com"),
+        Some("x"),
+        &list
+    ));
 }
 
 fn app(cfg: ServerConfig) -> Router {

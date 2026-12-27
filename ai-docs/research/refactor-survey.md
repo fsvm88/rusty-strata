@@ -411,3 +411,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | A10 | `Monitor::no_result` answers and records a worker that ended without a result, for the three APIs; Messages and one arm of Responses recorded it as completed |
 | A9 | Responses takes stored tool arguments through `openai::tool_arguments`: JSON that is no object is kept as text (S12c-R005) |
 | S23 | The `vllm:` metrics escape a newline in the model name, with the `escape` the other metrics use |
+| S07 | One `origin_listed` for `cors_origins` and `trusted_origins`: an entry with a trailing `/` or blanks counts everywhere (it passed one of three checks) |
