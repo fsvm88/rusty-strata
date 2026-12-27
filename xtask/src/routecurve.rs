@@ -11,6 +11,43 @@ use std::path::{Path, PathBuf};
 use strata_engine::residency::Residency;
 use strata_engine::routetrace::{self, Rec};
 
+/// The shape of the model that trace files come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dims {
+    /// Layers of the model.
+    pub n_layer: u16,
+    /// Experts a layer.
+    pub n_expert: u16,
+}
+
+impl Dims {
+    /// The shape `(n_layer, n_expert)` of the next file, which must be that of the ones before it (`seen`).
+    pub fn join(seen: &mut Option<Self>, (n_layer, n_expert): (u16, u16)) -> Result<Self, String> {
+        let this = Self { n_layer, n_expert };
+        let first = *seen.get_or_insert(this);
+        if first != this {
+            return Err(format!(
+                "{n_layer} x {n_expert} experts, the others {} x {}",
+                first.n_layer, first.n_expert
+            ));
+        }
+        Ok(this)
+    }
+
+    /// Experts of the whole model.
+    pub fn experts(self) -> usize {
+        usize::from(self.n_layer) * usize::from(self.n_expert)
+    }
+
+    /// The place of an expert among them, layer after layer.
+    pub fn flat(self, layer: u8, expert: u16) -> Result<usize, String> {
+        if u16::from(layer) >= self.n_layer || expert >= self.n_expert {
+            return Err(format!("layer {layer} expert {expert} outside the model"));
+        }
+        Ok(usize::from(layer) * usize::from(self.n_expert) + usize::from(expert))
+    }
+}
+
 /// One token: the ids (`k * n_expert + expert`, `k` counting only the layers that route) it read, layer by layer.
 pub type Token = Vec<u32>;
 /// One sequence of tokens.
@@ -29,26 +66,13 @@ pub struct Corpus {
 /// record. Every file must have the same dimensions. With `prompt_lens` (one per sequence, in trace order), the rows at
 /// `pos < len` are dropped, so only generated tokens remain; their layers still count as routing.
 pub fn load(files: &[PathBuf], prompt_lens: Option<&[usize]>) -> Result<Corpus, String> {
-    let mut dims: Option<(u16, u16)> = None;
+    let mut dims = None;
     let mut seqs: Vec<Seq> = Vec::new();
     let mut routing = std::collections::BTreeSet::new();
     for f in files {
+        let named = |e: String| format!("{}: {e}", f.display());
         let t = routetrace::read(f)?;
-        let d = (t.n_layer, t.n_expert);
-        match dims {
-            None => dims = Some(d),
-            Some(have) if have != d => {
-                return Err(format!(
-                    "{}: {} x {} experts, the others {} x {}",
-                    f.display(),
-                    d.0,
-                    d.1,
-                    have.0,
-                    have.1
-                ));
-            }
-            Some(_) => {}
-        }
+        let d = Dims::join(&mut dims, (t.n_layer, t.n_expert)).map_err(named)?;
         let mut cur_seq: Option<u32> = None;
         // the latest token record was dropped as prompt, and its layer records go with it
         let mut skipped = false;
@@ -74,19 +98,13 @@ pub fn load(files: &[PathBuf], prompt_lens: Option<&[usize]>) -> Result<Corpus, 
                         format!("{}: a layer record before any token", f.display())
                     })?;
                     for &e in ids {
-                        if e >= d.1 || u16::from(*layer) >= d.0 {
-                            return Err(format!(
-                                "{}: layer {layer} expert {e} outside the model",
-                                f.display()
-                            ));
-                        }
-                        tok.push(u32::from(*layer) * u32::from(d.1) + u32::from(e));
+                        tok.push(d.flat(*layer, e).map_err(named)? as u32);
                     }
                 }
             }
         }
     }
-    let (_, e) = dims.ok_or("no trace files")?;
+    let e = dims.ok_or("no trace files")?.n_expert;
     if let Some(lens) = prompt_lens
         && lens.len() != seqs.len()
     {
@@ -305,6 +323,18 @@ pub fn expand(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_of_one_model_share_a_shape_and_its_experts_are_numbered_through() {
+        let mut seen = None;
+        let d = Dims::join(&mut seen, (3, 8)).unwrap();
+        assert_eq!(Dims::join(&mut seen, (3, 8)), Ok(d));
+        let e = Dims::join(&mut seen, (3, 9)).unwrap_err();
+        assert_eq!(e, "3 x 9 experts, the others 3 x 8");
+        assert_eq!((d.flat(0, 0), d.flat(2, 7)), (Ok(0), Ok(d.experts() - 1)));
+        assert_eq!(d.flat(1, 2), Ok(10));
+        assert!(d.flat(3, 0).is_err() && d.flat(0, 8).is_err());
+    }
 
     struct Rng(u64);
     impl Rng {

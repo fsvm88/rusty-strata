@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod routecurve;
+use routecurve::Dims;
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
@@ -246,26 +247,13 @@ fn trace_counts(args: &[String]) -> ExitCode {
         eprintln!("usage: xtask trace-counts <trace dir or files...> <out.counts>");
         return ExitCode::from(2);
     };
-    let mut files = Vec::new();
-    for i in inputs {
-        let p = Path::new(i);
-        if p.is_dir() {
-            match fs::read_dir(p) {
-                Ok(rd) => files.extend(rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| {
-                    f.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("route-") && n.ends_with(".bin"))
-                })),
-                Err(e) => {
-                    eprintln!("trace-counts: {}: {e}", p.display());
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else {
-            files.push(p.to_path_buf());
+    let files = match routecurve::expand(inputs) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("trace-counts: {e}");
+            return ExitCode::FAILURE;
         }
-    }
-    files.sort();
+    };
     match sum_traces(&files) {
         Ok((n_layer, n_expert, counts, rows)) => {
             let bytes = strata_engine::expert_plan::counts_to_bytes(n_layer, n_expert, &counts);
@@ -289,46 +277,25 @@ fn trace_counts(args: &[String]) -> ExitCode {
 /// `(n_layer, n_expert, counts, layer rows)` over `files`; every file must have the same dimensions. A file with only a
 /// header counts nothing.
 fn sum_traces(files: &[PathBuf]) -> Result<(u32, u32, Vec<u64>, u64), String> {
-    let mut dims: Option<(u16, u16)> = None;
+    let mut dims = None;
     let mut counts = Vec::new();
     let mut rows = 0u64;
     for f in files {
+        let named = |e: String| format!("{}: {e}", f.display());
         let t = strata_engine::routetrace::read(f)?;
-        let d = (t.n_layer, t.n_expert);
-        match dims {
-            None => {
-                dims = Some(d);
-                counts = vec![0u64; usize::from(d.0) * usize::from(d.1)];
-            }
-            Some(have) if have != d => {
-                return Err(format!(
-                    "{}: {} x {} experts, the others {} x {}",
-                    f.display(),
-                    d.0,
-                    d.1,
-                    have.0,
-                    have.1
-                ));
-            }
-            Some(_) => {}
-        }
+        let d = Dims::join(&mut dims, (t.n_layer, t.n_expert)).map_err(named)?;
+        counts.resize(d.experts(), 0u64);
         for r in &t.recs {
             if let strata_engine::routetrace::Rec::Layer { layer, ids, .. } = r {
                 rows += 1;
                 for &e in ids {
-                    if *layer as u16 >= d.0 || e >= d.1 {
-                        return Err(format!(
-                            "{}: layer {layer} expert {e} outside the model",
-                            f.display()
-                        ));
-                    }
-                    counts[usize::from(*layer) * usize::from(d.1) + usize::from(e)] += 1;
+                    counts[d.flat(*layer, e).map_err(named)?] += 1;
                 }
             }
         }
     }
-    let (l, e) = dims.ok_or("no trace files")?;
-    Ok((u32::from(l), u32::from(e), counts, rows))
+    let d = dims.ok_or("no trace files")?;
+    Ok((u32::from(d.n_layer), u32::from(d.n_expert), counts, rows))
 }
 
 #[cfg(test)]
