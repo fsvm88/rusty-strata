@@ -112,11 +112,7 @@ impl RopeScalingArgs {
     pub fn resolve(&self, file: &RopeScaling) -> Result<RopeScaling, String> {
         self.check()?;
         let kind = self.kind.unwrap_or(file.kind);
-        let auto_ext = if kind == RopeScalingType::Yarn {
-            1.0
-        } else {
-            0.0
-        };
+        let auto_ext = auto_ext_factor(kind);
         let ext_factor = match self.ext_factor {
             Some(v) if v >= 0.0 => v,
             // auto: the file's own resolved value when its type stands, else the resolved type's default
@@ -148,6 +144,11 @@ impl RopeScalingArgs {
         out.validate()?;
         Ok(out)
     }
+}
+
+/// The extrapolation mix of a scaling type that none is given for (S20): all of it for YaRN, which is the only type that has one.
+fn auto_ext_factor(kind: RopeScalingType) -> f64 {
+    f64::from(u8::from(kind == RopeScalingType::Yarn))
 }
 
 /// Reads the `<arch>.rope.scaling.*` keys into a [`RopeScaling`] (spec S20). `base` is the model's
@@ -201,13 +202,8 @@ pub fn read_rope_scaling(
         }
     }
     let orig_ctx = number("rope.scaling.original_context_length")?.unwrap_or(262_144.0);
-    let ext_factor = number("rope.scaling.yarn_ext_factor")?.unwrap_or_else(|| {
-        if kind == RopeScalingType::Yarn {
-            1.0
-        } else {
-            0.0
-        }
-    });
+    let ext_factor =
+        number("rope.scaling.yarn_ext_factor")?.unwrap_or_else(|| auto_ext_factor(kind));
     let mut scaling = RopeScaling {
         kind,
         freq_base: f64::from(base),
