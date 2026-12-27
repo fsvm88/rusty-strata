@@ -26,8 +26,8 @@ use crate::keys::Keys;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, NoTrace, Tracer, check_layer_count, dim_add, dim_mul, ensure_finite,
-    experts, f32_tensor, matrix, read_rope_sections,
+    LayerState, ModelError, NoTrace, Tracer, check_layer_count, dim_mul, ensure_finite, experts,
+    f32_tensor, matrix, read_rope_sections,
 };
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{MoeWeights, moe_forward, moe_forward_batch};
@@ -254,13 +254,6 @@ impl Hp4 {
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(ModelError::Hparam(format!("{name} is zero")));
         }
-        // the linear convolution keeps `conv_kernel - 1` columns; kernel 1 underflows the shift in `conv_step`
-        // (`deltanet.rs`), exactly like the `qwen35moe` check in `Hparams::validate`
-        if self.linear.conv_kernel < 2 {
-            return Err(ModelError::Hparam(
-                "ssm.conv_kernel must be at least 2".into(),
-            ));
-        }
         if self.recurrent.len() != self.n_layer {
             return bad("recurrent layer map does not match block_count");
         }
@@ -278,35 +271,7 @@ impl Hp4 {
         if self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2) {
             return bad("rope.dimension_count must be even and at most key_length");
         }
-        if !self.linear.n_v_heads.is_multiple_of(self.linear.n_k_heads) {
-            return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
-        }
-        // the linear-attention state and convolution widths (`deltanet::LinearShape`)
-        let key_dim = dim_mul(
-            "ssm.group_count * ssm.state_size",
-            self.linear.n_k_heads,
-            self.linear.head_dim,
-        )?;
-        let value_dim = dim_mul(
-            "ssm.time_step_rank * ssm.state_size",
-            self.linear.n_v_heads,
-            self.linear.head_dim,
-        )?;
-        let conv_dim = dim_add(
-            "the linear convolution width",
-            dim_mul("2 * the key width", key_dim, 2)?,
-            value_dim,
-        )?;
-        dim_mul(
-            "the linear convolution window",
-            self.linear.conv_kernel - 1,
-            conv_dim,
-        )?;
-        dim_mul(
-            "the linear recurrent state size",
-            value_dim,
-            self.linear.head_dim,
-        )?;
+        self.linear.validate()?;
         // A file that declares sparse layers must carry the indexer's hyperparameters. Without them the engine would
         // silently attend every cell while the file means "masked attention beyond the ratio's window", i.e. it would
         // compute a different model (S04-R001: validation is a typed error, never a silent fallback).

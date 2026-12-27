@@ -396,12 +396,6 @@ impl Hparams {
         if let Some((name, _)) = positive.iter().find(|(_, v)| *v == 0) {
             return Err(ModelError::Hparam(format!("{name} is zero")));
         }
-        // the convolution window keeps `conv_kernel - 1` columns; kernel 1 underflows the shift and the window size
-        if self.linear.conv_kernel < 2 {
-            return Err(ModelError::Hparam(
-                "ssm.conv_kernel must be at least 2".into(),
-            ));
-        }
         // a dense model has no experts and a dense width; anything else must be a complete MoE description
         if !(self.n_expert == 0 && self.n_ff > 0) {
             let experts = [
@@ -422,9 +416,7 @@ impl Hparams {
         if self.n_rot > self.head_dim || !self.n_rot.is_multiple_of(2) {
             return bad("rope.dimension_count must be even and at most key_length");
         }
-        if !self.linear.n_v_heads.is_multiple_of(self.linear.n_k_heads) {
-            return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
-        }
+        self.linear.validate()?;
         // the projection and state widths the load multiplies from the metadata (`2 * hd * nh` for the query gate);
         // a hostile pair must be a typed error, not an overflow panic or a wrapped allocation (ADR 0040)
         let attn = dim_mul(
@@ -437,31 +429,6 @@ impl Hparams {
             "attention.head_count_kv * attention.key_length",
             self.n_head_kv,
             self.head_dim,
-        )?;
-        let key_dim = dim_mul(
-            "ssm.group_count * ssm.state_size",
-            self.linear.n_k_heads,
-            self.linear.head_dim,
-        )?;
-        let value_dim = dim_mul(
-            "ssm.time_step_rank * ssm.state_size",
-            self.linear.n_v_heads,
-            self.linear.head_dim,
-        )?;
-        let conv_dim = dim_add(
-            "the linear convolution width",
-            dim_mul("2 * the key width", key_dim, 2)?,
-            value_dim,
-        )?;
-        dim_mul(
-            "the linear convolution window",
-            self.linear.conv_kernel - 1,
-            conv_dim,
-        )?;
-        dim_mul(
-            "the linear recurrent state size",
-            value_dim,
-            self.linear.head_dim,
         )?;
         if !(self.eps.is_finite()
             && self.eps > 0.0

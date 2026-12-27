@@ -1,5 +1,6 @@
 //! Gated delta net recurrence and causal depthwise convolution (spec S04-R030), one token at a time.
 
+use crate::model::{ModelError, dim_add, dim_mul};
 use crate::ops::{l2_norm, silu};
 
 /// Per-sequence recurrent state of one linear-attention layer.
@@ -40,6 +41,44 @@ impl LinearShape {
     pub fn conv_dim(&self) -> usize {
         2 * self.key_dim() + self.value_dim()
     }
+    /// Refuses a shape the layer cannot run, and one whose widths overflow where a load or a state multiplies them (S17-R003,
+    /// ADR 0040). The sizes themselves are checked to be positive by the caller.
+    ///
+    /// # Errors
+    /// [`ModelError::Hparam`] naming the first problem.
+    pub fn validate(&self) -> Result<(), ModelError> {
+        // the window keeps `conv_kernel - 1` columns: a kernel of 1 underflows the shift in `conv_step`
+        if self.conv_kernel < 2 {
+            return Err(ModelError::Hparam(
+                "ssm.conv_kernel must be at least 2".into(),
+            ));
+        }
+        if self.n_k_heads == 0 || !self.n_v_heads.is_multiple_of(self.n_k_heads) {
+            return Err(ModelError::Hparam(
+                "ssm.time_step_rank is not a multiple of ssm.group_count".into(),
+            ));
+        }
+        let key = dim_mul(
+            "ssm.group_count * ssm.state_size",
+            self.n_k_heads,
+            self.head_dim,
+        )?;
+        let value = dim_mul(
+            "ssm.time_step_rank * ssm.state_size",
+            self.n_v_heads,
+            self.head_dim,
+        )?;
+        let conv = dim_add(
+            "the linear convolution width",
+            dim_mul("2 * the key width", key, 2)?,
+            value,
+        )?;
+        // the kernel weights are the largest product with it: the window holds one column fewer
+        dim_mul("the linear convolution kernel", self.conv_kernel, conv)?;
+        dim_mul("the linear recurrent state size", value, self.head_dim)?;
+        Ok(())
+    }
+
     /// A zero state.
     #[must_use]
     pub fn new_state(&self) -> LinearState {
@@ -164,6 +203,40 @@ pub fn kda_step(
                 *sv += kv * d;
             }
             o[j] = crate::ops::dot(row, &qh);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::LinearShape;
+
+    // covers S17-R003
+    #[test]
+    fn a_shape_is_refused_when_a_width_does_not_fit() {
+        let shape = |conv_kernel, head_dim, n_k_heads, n_v_heads| LinearShape {
+            conv_kernel,
+            head_dim,
+            n_k_heads,
+            n_v_heads,
+        };
+        assert!(shape(4, 128, 16, 32).validate().is_ok());
+        for (s, says) in [
+            (shape(1, 8, 2, 4), "at least 2"),
+            (shape(4, 8, 3, 4), "not a multiple"),
+            (shape(4, 8, 0, 4), "not a multiple"),
+            (shape(4, 1 << 63, 2, 2), "ssm.state_size"),
+            (
+                shape(4, 1 << 63, 1, 2),
+                "ssm.time_step_rank * ssm.state_size",
+            ),
+            (shape(4, 1 << 62, 2, 2), "2 * the key width"),
+            (shape(4, 1 << 33, 1, 1), "recurrent state"),
+            // three columns fit and four do not: the state would, the kernel's weights would not
+            (shape(4, (1 << 62) / 3 + 1, 1, 1), "convolution kernel"),
+        ] {
+            let e = s.validate().unwrap_err().to_string();
+            assert!(e.contains(says), "{s:?}: {e}");
         }
     }
 }
