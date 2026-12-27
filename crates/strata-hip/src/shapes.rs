@@ -60,6 +60,76 @@ impl MatvecNeed {
     }
 }
 
+/// The bytes of the delta rule over some token rows of `n_v` value heads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeltaNeed {
+    /// The recurrent state: a square a head.
+    pub(crate) state: usize,
+    /// The rows of the convolution's output, up to the end of the last part read.
+    conv: usize,
+    /// One scalar a head and row (`g`, `beta`).
+    scalars: usize,
+    /// The heads' values of every row (the output, and the gate of the norm).
+    pub(crate) values: usize,
+}
+
+/// `offs` are where the q, k and v parts start in a row of `stride` values.
+///
+/// # Errors
+/// [`HipError::Invalid`] for no heads or rows, value heads that the key heads do not divide, or a part outside its row.
+pub(crate) fn delta_need(
+    (n_v, n_k, hd): (usize, usize, usize),
+    (q, k, v): (usize, usize, usize),
+    stride: usize,
+    rows: usize,
+) -> Result<DeltaNeed, HipError> {
+    let (key, value) = (product(&[n_k, hd]), product(&[n_v, hd]));
+    let end = q
+        .saturating_add(key)
+        .max(k.saturating_add(key))
+        .max(v.saturating_add(value));
+    if [n_v, n_k, hd, rows].contains(&0) || !n_v.is_multiple_of(n_k) || end > stride {
+        return Err(HipError::Invalid(format!(
+            "delta rule: {n_v} value and {n_k} key heads of {hd}, parts at {q}, {k}, {v} of {stride} values, {rows} rows"
+        )));
+    }
+    Ok(DeltaNeed {
+        state: product(&[n_v, hd, hd, 4]),
+        conv: product(&[rows - 1, stride])
+            .saturating_add(end)
+            .saturating_mul(4),
+        scalars: product(&[rows, n_v, 4]),
+        values: product(&[rows, n_v, hd, 4]),
+    })
+}
+
+impl DeltaNeed {
+    /// Refuses the launch `what` when a buffer is too short; `scalars` are `g` and `beta`.
+    pub(crate) fn check(
+        &self,
+        what: &str,
+        (state, conv): (&Buffer, &Buffer),
+        scalars: [&Buffer; 2],
+        out: &Buffer,
+    ) -> Result<(), HipError> {
+        for (part, b, need) in [
+            ("state", state, self.state),
+            ("convolved row", conv, self.conv),
+            ("g", scalars[0], self.scalars),
+            ("beta", scalars[1], self.scalars),
+            ("output", out, self.values),
+        ] {
+            if b.bytes < need {
+                return Err(HipError::Invalid(format!(
+                    "{what}: the {part} needs {need} bytes of a {}-byte buffer",
+                    b.bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Refuses the launch `what` when the quantised activation `b` is shorter than `need` bytes.
 pub(crate) fn check_activation(what: &str, b: &Buffer, need: usize) -> Result<(), HipError> {
     if b.bytes < need {
@@ -99,6 +169,42 @@ mod tests {
             (huge.weights, huge.input, huge.output),
             (usize::MAX, usize::MAX, usize::MAX)
         );
+    }
+
+    // covers S11-R011
+    #[test]
+    fn the_delta_rule_needs_whole_heads_inside_each_row() {
+        // 4 value and 2 key heads of 8: q and k take 16 values, v 32; a row of 70 has 6 unused at its end
+        let heads = (4, 2, 8);
+        let need = delta_need(heads, (0, 16, 32), 70, 3).unwrap();
+        assert_eq!((need.state, need.values), (4 * 8 * 8 * 4, 3 * 4 * 8 * 4));
+        // the last row ends with v, not with the stride
+        assert_eq!((need.conv, need.scalars), ((2 * 70 + 64) * 4, 3 * 4 * 4));
+        for (heads, offs, stride, rows) in [
+            (heads, (0, 16, 32), 63, 3),
+            (heads, (0, 55, 16), 70, 3),
+            (heads, (usize::MAX, 16, 32), 70, 3),
+            (heads, (0, 16, 32), 70, 0),
+            ((4, 3, 8), (0, 24, 48), 90, 1),
+            ((4, 0, 8), (0, 0, 0), 90, 1),
+            ((0, 2, 8), (0, 16, 32), 90, 1),
+            ((4, 2, 0), (0, 0, 0), 90, 1),
+        ] {
+            assert!(delta_need(heads, offs, stride, rows).is_err(), "{heads:?}");
+        }
+        let sizes = [
+            need.state,
+            need.conv,
+            need.scalars,
+            need.scalars,
+            need.values,
+        ];
+        for short in 0..=sizes.len() {
+            let [state, conv, g, beta, out]: [_; 5] =
+                std::array::from_fn(|i| buffer(sizes[i] - usize::from(i == short)));
+            let got = need.check("test", (&state, &conv), [&g, &beta], &out);
+            assert_eq!(got.is_ok(), short == sizes.len(), "{short}: {got:?}");
+        }
     }
 
     // covers S11-R011

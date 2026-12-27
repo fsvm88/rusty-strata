@@ -506,6 +506,7 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | R12, R22 | `strata-vulkan/src/plan.rs`: rewind points, the splits of a prompt attention, the batches of a readback, and a check of a whole saved state before its first upload (a bad last layer used to leave the first ones overwritten). The memory need of the offload is right as it is: its base covers the input buffers |
 | H18 (segments) | `expert_place::{seg_infos, detach_order}`: the bookkeeping of a shrink; a matrix with more segments than the gate is refused as well |
 | R15 | `experts::{takes, expert_bytes}` in `strata-vulkan`: which expert jobs the shaders run; stacks without a width are refused instead of dividing by zero |
+| W6 | `shapes::delta_need`: what the delta rule needs of its buffers, for its five entry points. The public `gdn_delta_rows` checked none of them, `_x4`, `_snap` and `gdn_delta_at` only some (ADR 0041) |
 
 **Gate (2026-12-27, `1cd4ece0`).** Every step of `scripts/ci.sh`, in parts: 2,611 default and 1,027 device tests, doc tests, `hip-layout`, `spec-coverage`. `scripts/real-files.sh nemochonk hip vulkan`: all equal. Six greedy replies each of Bonsai Q2_0 on HIP, Bonsai Q2_0 on Vulkan and Qwen4-35B Q5_K_XL on HIP (fixed expert placement, governor and CPU pool off) are the same text as with the build of `6296b5da`; decode speed level in that one run. Seven of the real-file Vulkan Bonsai tests passed at `1683f5dc`. The files of the other architectures are gone, so for them the evidence is the synthetic oracles and `load_golden`.
 

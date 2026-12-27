@@ -2729,16 +2729,20 @@ impl Hip {
         n_k: usize,
         hd: usize,
     ) -> Result<(), HipError> {
-        let key = product(&[n_k, hd, 4]);
-        if !fits(q_off, key, qkv.bytes)
-            || !fits(k_off, key, qkv.bytes)
-            || !fits(v_off, product(&[n_v, hd, 4]), qkv.bytes)
-        {
+        if [q_off, k_off, v_off].iter().any(|at| !at.is_multiple_of(4)) {
             return Err(HipError::Invalid(
-                "gdn_delta views outside the QKV buffer".into(),
+                "gdn_delta views are not at whole values".into(),
             ));
         }
-        // SAFETY: the checked views start at the offsets; the other buffers have the caller's shapes.
+        // one row, which is the whole buffer
+        let offs = (q_off / 4, k_off / 4, v_off / 4);
+        shapes::delta_need((n_v, n_k, hd), offs, qkv.bytes / 4, 1)?.check(
+            "gdn_delta_at",
+            (state, qkv),
+            [g, beta],
+            out,
+        )?;
+        // SAFETY: the views start at the offsets, and every buffer holds the checked shape.
         check("gdn_delta_at", unsafe {
             ffi::strata_hip_gdn_delta(
                 state.ptr.cast(),
@@ -4008,19 +4012,9 @@ impl Hip {
                 "gdn delta+norm-gate: the Q8_1 row is smaller than its shape".into(),
             ));
         }
-        if n_v == 0
-            || n_k == 0
-            || !n_v.is_multiple_of(n_k)
-            || state.bytes < product(&[n_v, head, head, 4])
-            || [(q_off, n_k), (k_off, n_k), (v_off, n_v)]
-                .iter()
-                .map(|&(at, n)| (at, product(&[n, head])))
-                .any(|(at, n)| !fits(at, n, stride) || !f32_fits(at, n, conv.bytes))
-            || [g, beta].iter().any(|b| !f32_fits(0, n_v, b.bytes))
-            || z.bytes < product(&[n_v, head, 4])
-            || normw.bytes < head * 4
-            || out.bytes < product(&[n_v, head, 4])
-        {
+        let need = shapes::delta_need((n_v, n_k, head), (q_off, k_off, v_off), stride, 1)?;
+        need.check("gdn delta+norm-gate", (state, conv), [g, beta], out)?;
+        if z.bytes < need.values || normw.bytes < head * 4 {
             return Err(HipError::Invalid(
                 "gdn delta+norm-gate: a buffer is smaller than its shape".into(),
             ));

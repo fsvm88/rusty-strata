@@ -5,6 +5,7 @@
 
 use strata_gguf::GgmlType;
 
+use crate::shapes::delta_need;
 use crate::{Buffer, Hip, HipError, check, ffi};
 
 /// The tile table of one expert-bucketed chunk: `expert[k]` is tile `k`'s expert, `pairs[4k..4k+4]` its pairs (-1
@@ -2057,7 +2058,8 @@ impl Hip {
     /// `rows * n_v * hd`.
     ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for heads that do not fit together, a part outside its row or a short buffer; [`HipError::Hip`] on a
+    /// launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_delta_rows(
         &self,
@@ -2074,7 +2076,13 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[offs.0, offs.1, offs.2, stride, n_v, n_k, hd, rows])?;
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        delta_need((n_v, n_k, hd), offs, stride, rows)?.check(
+            "gdn_delta_rows",
+            (state, conv),
+            [g, beta],
+            out,
+        )?;
+        // SAFETY: every buffer holds `rows` token rows of the checked shape.
         check("gdn_delta_rows", unsafe {
             ffi::strata_hip_gdn_delta_rows(
                 state.ptr.cast(),
@@ -2113,12 +2121,14 @@ impl Hip {
         snap: Option<&Buffer>,
     ) -> Result<(), HipError> {
         crate::int_args(&[offs.0, offs.1, offs.2, stride, n_v, n_k, rows])?;
-        if snap.is_some_and(|s| s.bytes < crate::product(&[rows, n_v, 128, 128, 4]))
-            || state.bytes < crate::product(&[n_v, 128, 128, 4])
-        {
-            return Err(HipError::Invalid("gdn delta buffer too small".into()));
+        let need = delta_need((n_v, n_k, 128), offs, stride, rows)?;
+        need.check("gdn_delta_rows_x4", (state, conv), [g, beta], out)?;
+        if snap.is_some_and(|s| s.bytes < need.state.saturating_mul(rows)) {
+            return Err(HipError::Invalid(
+                "gdn delta snapshot buffer too small".into(),
+            ));
         }
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the plain launch; `snap` was checked above.
+        // SAFETY: every buffer holds `rows` token rows of the checked shape, `snap` a state for each.
         check("gdn_delta_rows_x4", unsafe {
             ffi::strata_hip_gdn_delta_rows_x4(
                 state.ptr.cast(),
@@ -2156,14 +2166,14 @@ impl Hip {
         snap: &Buffer,
     ) -> Result<(), HipError> {
         crate::int_args(&[offs.0, offs.1, offs.2, stride, n_v, n_k, rows])?;
-        if snap.bytes < crate::product(&[rows, n_v, 128, 128, 4])
-            || state.bytes < crate::product(&[n_v, 128, 128, 4])
-        {
+        let need = delta_need((n_v, n_k, 128), offs, stride, rows)?;
+        need.check("gdn_delta_rows_snap", (state, conv), [g, beta], out)?;
+        if snap.bytes < need.state.saturating_mul(rows) {
             return Err(HipError::Invalid(
                 "gdn delta snapshot buffer too small".into(),
             ));
         }
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the plain launch; `snap` was checked above.
+        // SAFETY: every buffer holds `rows` token rows of the checked shape, `snap` a state for each.
         check("gdn_delta_rows_snap", unsafe {
             ffi::strata_hip_gdn_delta_rows_snap(
                 state.ptr.cast(),
