@@ -409,3 +409,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | A17 | The readers of an activation dump report a file cut inside a record, wherever the cut is; the end between two records is still the end |
 | A8 | One `hook::before_load` for all five places: a HIP start logs what the program prints and names the error once |
 | A10 | `Monitor::no_result` answers and records a worker that ended without a result, for the three APIs; Messages and one arm of Responses recorded it as completed |
+| A9 | Responses takes stored tool arguments through `openai::tool_arguments`: JSON that is no object is kept as text (S12c-R005) |

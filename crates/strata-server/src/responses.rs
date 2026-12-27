@@ -180,16 +180,12 @@ fn reasoning_text(item: &Value, param: &str) -> Result<String, RespError> {
     Ok(String::new())
 }
 
+/// A stored call's `arguments` as the object the prompt renders (S12c-R005), by the rule of the other APIs.
 fn arguments_of(raw: Option<&Value>, param: &str) -> Result<Value, RespError> {
     match raw {
-        None | Some(Value::Null) => Ok(json!({})),
-        Some(v @ Value::Object(_)) => Ok(v.clone()),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(json!({})),
-        Some(Value::String(s)) => Ok(match serde_json::from_str::<Value>(s) {
-            Ok(v @ Value::Object(_)) => v,
-            Ok(v) => json!({"arguments": v}),
-            Err(_) => json!({"arguments": s}),
-        }),
+        None | Some(Value::Null | Value::Object(_) | Value::String(_)) => {
+            Ok(crate::openai::tool_arguments(raw))
+        }
         Some(_) => Err(RespError::bad(
             "function_call arguments must be a JSON string",
             param,
@@ -1136,5 +1132,38 @@ impl Assembler {
         self.response["error"] = json!({"code": code, "message": message});
         let r = self.response.clone();
         vec![self.event("response.failed", json!({"response": r}))]
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+
+    // covers S12c-R005
+    #[test]
+    fn stored_arguments_become_the_same_prompt_as_on_the_other_apis() {
+        for raw in [
+            "",
+            "{\"a\":1}",
+            "[1, 2]",
+            "3",
+            "null",
+            "\"x\"",
+            "{cut",
+            "not json",
+        ] {
+            let v = json!(raw);
+            assert_eq!(
+                arguments_of(Some(&v), "p").ok(),
+                Some(crate::openai::tool_arguments(Some(&v))),
+                "{raw:?}"
+            );
+        }
+        let list = arguments_of(Some(&json!("[1, 2]")), "p").ok();
+        assert_eq!(list, Some(json!({"arguments": "[1, 2]"})));
+        assert_eq!(arguments_of(None, "p").ok(), Some(json!({})));
+        // the field is a JSON string here: another type is a request error, not a conversion
+        assert!(arguments_of(Some(&json!([1])), "p").is_err());
+        assert!(arguments_of(Some(&json!(3)), "p").is_err());
     }
 }
