@@ -933,6 +933,44 @@ pub struct SegInfo {
     pub experts: Vec<usize>,
 }
 
+/// The device segments of one matrix, (bytes, the experts that live in it) each; `None` for a matrix that is not placed per expert.
+type Segments = Option<Vec<(usize, Vec<usize>)>>;
+
+/// The records of a layer from the segments of its gate, up and down matrices.
+///
+/// # Errors
+/// [`HipError::Invalid`] when a matrix has none, or the three do not hold the same experts segment by segment.
+fn seg_infos(layer: usize, matrices: [Segments; 3]) -> Result<Vec<SegInfo>, HipError> {
+    let invalid = |why: &str| HipError::Invalid(format!("layer {layer} {why}"));
+    let [Some(gate), Some(up), Some(down)] = matrices else {
+        return Err(invalid("has a matrix without a per-expert placement"));
+    };
+    if up.len() != gate.len() || down.len() != gate.len() {
+        return Err(invalid("has matrices of unequal numbers of segments"));
+    }
+    let rows = gate.into_iter().zip(up).zip(down).enumerate();
+    rows.map(|(index, ((g, u), d))| {
+        if u.1 != g.1 || d.1 != g.1 {
+            return Err(invalid(&format!(
+                "has matrices that disagree on segment {index}"
+            )));
+        }
+        Ok(SegInfo {
+            layer,
+            index,
+            bytes: (g.0 + u.0 + d.0) as u64,
+            experts: g.1,
+        })
+    })
+    .collect()
+}
+
+/// `(layer, index)` of the segments to detach, in an order that keeps the indexes still to come right: within a layer the highest first.
+fn detach_order(mut victims: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    victims.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    victims
+}
+
 /// The segments a shrink frees to release at least `need` bytes (ADR 0021 D10), as `(layer, index)` in choice order.
 ///
 /// The coldest segment goes first: the lowest route count per resident expert (compared exactly, with no division); a tie
@@ -1163,35 +1201,8 @@ pub(crate) fn shrink_pass(
     let mut infos = Vec::new();
     for (layer, ms) in by_layer.iter().enumerate() {
         let Some(ms) = ms else { continue };
-        let gate = ms[0].segment_residents().ok_or_else(|| {
-            HipError::Invalid(format!("layer {layer} has no per-expert placement"))
-        })?;
-        let others: Vec<_> = ms[1..]
-            .iter()
-            .map(|m| m.segment_residents())
-            .collect::<Option<_>>()
-            .ok_or_else(|| {
-                HipError::Invalid(format!("layer {layer} has a matrix without a placement"))
-            })?;
-        for (i, (_, experts)) in gate.iter().enumerate() {
-            let mut bytes = gate[i].0 as u64;
-            for o in &others {
-                match o.get(i) {
-                    Some((b, e)) if e == experts => bytes += *b as u64,
-                    _ => {
-                        return Err(HipError::Invalid(format!(
-                            "layer {layer}: the three matrices disagree on segment {i}"
-                        )));
-                    }
-                }
-            }
-            infos.push(SegInfo {
-                layer,
-                index: i,
-                bytes,
-                experts: experts.clone(),
-            });
-        }
+        let segments = ms.each_ref().map(|m| m.segment_residents());
+        infos.extend(seg_infos(layer, segments)?);
     }
     let victims = plan_shrink(&counts, n, &infos, need);
     if victims.is_empty() {
@@ -1205,10 +1216,7 @@ pub(crate) fn shrink_pass(
     let mut report = ResizeReport::default();
     let mut detached: Vec<Buffer> = Vec::new();
     let mut touched: Vec<usize> = Vec::new();
-    // within a layer the highest index first, so the indexes still to detach keep their meaning
-    let mut ordered = victims;
-    ordered.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    for (layer, index) in ordered {
+    for (layer, index) in detach_order(victims) {
         let ms = by_layer[layer].as_mut().expect("a victim has matrices");
         for (matrix, m) in ms.iter_mut().enumerate() {
             let (buf, demoted) = m.detach_segment(index)?;
@@ -1374,6 +1382,44 @@ pub(crate) struct MatResized {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_is_the_three_matrices_together() {
+        let list = |bytes: usize, experts: &[&[usize]]| {
+            Some(experts.iter().map(|e| (bytes, e.to_vec())).collect())
+        };
+        let two: &[&[usize]] = &[&[4, 1], &[7]];
+        let infos = seg_infos(3, [list(10, two), list(20, two), list(30, two)]).unwrap();
+        let want = |index, experts: &[usize]| SegInfo {
+            layer: 3,
+            index,
+            bytes: 60,
+            experts: experts.to_vec(),
+        };
+        assert_eq!(infos, [want(0, &[4, 1]), want(1, &[7])]);
+        let none = seg_infos(3, [list(1, &[]), list(1, &[]), list(1, &[])]);
+        assert_eq!(none.unwrap(), []);
+        for (down, says) in [
+            (None, "without a per-expert placement"),
+            (list(30, &two[..1]), "unequal"),
+            (list(30, &[&[4, 1], &[7], &[8]]), "unequal"),
+            (list(30, &[&[4, 1], &[8]]), "disagree on segment 1"),
+        ] {
+            let e = seg_infos(3, [list(10, two), list(20, two), down]).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains("layer 3") && e.contains(says), "{e}");
+        }
+    }
+
+    #[test]
+    fn segments_leave_a_layer_from_the_last_one() {
+        let order = detach_order(vec![(1, 0), (0, 2), (1, 3), (0, 5)]);
+        assert_eq!(order, [(0, 5), (0, 2), (1, 3), (1, 0)]);
+        // removing them one by one from lists that shift finds each of them
+        let mut lists = [vec![10, 11, 12, 13, 14, 15], vec![20, 21, 22, 23]];
+        let gone: Vec<i32> = order.iter().map(|&(l, i)| lists[l].remove(i)).collect();
+        assert_eq!(gone, [15, 12, 23, 20]);
+    }
 
     // covers S08-R015: the first replan drops the failed segment, later ones double, and a large shortfall converges
     #[test]
