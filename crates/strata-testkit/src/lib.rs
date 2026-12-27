@@ -81,6 +81,66 @@ fn mxfp4_bytes(r: &mut Rng, n_elems: usize) -> Vec<u8> {
     out
 }
 
+const NO_DROPS: &[String] = &[];
+const GENERAL: &[&str] = &["general."];
+const PRISM_GENERAL: &[&str] = &["prism.", "general."];
+
+/// Applies `extra` metadata overrides (`tokenizer.*` and `global` prefixes stay unprefixed, others go through `p`),
+/// replacing matching entries, then applies `drops` (full names, or short names when `short_drops`) and sorts.
+fn overlay_meta<K: AsRef<str>, D: AsRef<str>>(
+    meta: &mut Vec<(String, Value)>,
+    extra: &[(K, Value)],
+    p: impl Fn(&str) -> String,
+    global: &[&str],
+    drops: &[D],
+    short_drops: bool,
+) {
+    let full = |k: &str| {
+        if k.starts_with("tokenizer.") || global.iter().any(|g| k.starts_with(g)) {
+            k.to_owned()
+        } else {
+            p(k)
+        }
+    };
+    for (k, v) in extra {
+        let key = full(k.as_ref());
+        meta.retain(|(have, _)| have != &key);
+        meta.push((key, v.clone()));
+    }
+    if short_drops {
+        for key in drops.iter().map(|d| full(d.as_ref())) {
+            meta.retain(|(have, _)| have != &key);
+        }
+    } else if !drops.is_empty() {
+        meta.retain(|(k, _)| !drops.iter().any(|d| k == d.as_ref()));
+    }
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// Appends a fixture tensor: Q8_0 signed blocks for a routed expert stack when `q8`, otherwise F32 from the shared RNG.
+fn push_exps_tensor(
+    ts: &mut Vec<TensorSpec>,
+    name: String,
+    dims: &[u64],
+    r: &mut Rng,
+    q8: bool,
+    scale: f32,
+    offset: f32,
+) {
+    let n: usize = dims.iter().product::<u64>() as usize;
+    let (ty, data) = if q8 && name.ends_with("_exps.weight") {
+        (GgmlType::Q8_0, q8_signed_bytes(r, n))
+    } else {
+        (GgmlType::F32, f32_bytes(r, n, scale, offset))
+    };
+    ts.push(TensorSpec {
+        name,
+        dims: dims.to_vec(),
+        ty,
+        data,
+    });
+}
+
 pub fn tiny_model_bytes(seed: u64, quantised: bool) -> Vec<u8> {
     tiny_model_impl(seed, quantised, None, &[], false)
 }
@@ -166,17 +226,8 @@ pub fn tiny_model_parts(
             Value::U32(32),
         ));
     }
-    for (k, v) in extra {
-        // `tokenizer.*` keys are not architecture-prefixed (as in tiny_qwen4_impl); others are qwen35moe keys
-        let key = if k.starts_with("tokenizer.") || k.starts_with("prism.") {
-            (*k).to_owned()
-        } else {
-            format!("{arch}.{k}")
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    let p = |k: &str| format!("{arch}.{k}");
+    overlay_meta(&mut meta, extra, p, &["prism."], NO_DROPS, false);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], big: bool, r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
@@ -377,17 +428,7 @@ pub fn tiny_qwen4_parts(
         kv(&p("ssm.time_step_rank"), Value::U32(4)),
         kv(&p("ssm.inner_size"), Value::U32(64)),
     ];
-    for (k, v) in extra {
-        // `tokenizer.*` keys are not architecture-prefixed (a test can add a tokenizer this way)
-        let key = if k.starts_with("tokenizer.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, extra, p, &[], NO_DROPS, false);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
@@ -1101,20 +1142,7 @@ fn moe_fixture(shape: &MoeShape, seed: u64, o: &MoeOpts) -> Vec<u8> {
             Value::U32(w as u32),
         ));
     }
-    for (k, v) in &o.meta {
-        let key = if k.starts_with("tokenizer.")
-            || k.starts_with("prism.")
-            || k.starts_with("general.")
-        {
-            k.clone()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.retain(|(k, _)| !o.drop_meta.contains(k));
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, &o.meta, p, PRISM_GENERAL, &o.drop_meta, false);
 
     // (name, dims innermost first, big (quantisable), scale, offset)
     let mut specs: Vec<(String, Vec<u64>, bool, f32, f32)> = Vec::new();
@@ -1308,17 +1336,7 @@ pub fn tiny_gptoss_opts(seed: u64, o: &GptOssOpts) -> Vec<u8> {
         kv(&p("rope.freq_base"), Value::F32(10000.0)),
         kv(&p("rope.dimension_count"), Value::U32(16)),
     ];
-    for (k, v) in &o.meta {
-        let key = if k.starts_with("tokenizer.") {
-            k.clone()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.retain(|(k, _)| !o.drop_meta.contains(k));
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, &o.meta, p, &[], &o.drop_meta, false);
 
     // (name, dims innermost first, expert stack (MXFP4 when asked), scale, offset)
     let mut specs: Vec<(String, Vec<u64>, bool, f32, f32)> = Vec::new();
@@ -1470,16 +1488,7 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
             kv(&p("expert_weights_scale"), Value::F32(1.5)),
         ]);
     }
-    for (k, v) in &o.meta {
-        let key = if k.starts_with("tokenizer.") {
-            k.clone()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.retain(|(k, _)| !o.drop_meta.contains(k));
+    overlay_meta(&mut meta, &o.meta, p, &[], &o.drop_meta, false);
     if o.legacy_kv_b {
         meta.retain(|(k, _)| !k.ends_with("_mla"));
         for (k, w) in [
@@ -1489,8 +1498,8 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
             meta.retain(|(have, _)| have != &p(k));
             meta.push((p(k), Value::U32(w)));
         }
+        meta.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
 
     // (name, dims innermost first, scale, offset)
     let mut specs: Vec<(String, Vec<u64>, f32, f32)> = Vec::new();
@@ -1733,17 +1742,7 @@ pub fn tiny_deepseek4_opts(seed: u64, o: &Deepseek4Opts) -> Vec<u8> {
         kv(&p("rope.freq_base"), Value::F32(10000.0)),
         kv(&p("rope.dimension_count"), Value::U32(16)),
     ];
-    for (k, v) in &o.meta {
-        let key = if k.starts_with("tokenizer.") {
-            k.clone()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.retain(|(k, _)| !o.drop_meta.contains(k));
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, &o.meta, p, &[], &o.drop_meta, false);
 
     // (name, dims innermost first, scale, offset)
     let mut specs: Vec<(String, Vec<u64>, f32, f32)> = Vec::new();
@@ -1990,17 +1989,7 @@ pub fn tiny_deepseek41_opts(seed: u64, o: &Deepseek41Opts) -> Vec<u8> {
             kv(&p("engram.token_map"), Value::Array(token_map)),
         ]);
     }
-    for (k, v) in &o.meta {
-        let key = if k.starts_with("tokenizer.") {
-            k.clone()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.retain(|(k, _)| !o.drop_meta.contains(k));
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, &o.meta, p, &[], &o.drop_meta, false);
 
     // (name, dims innermost first, scale, offset)
     let mut specs: Vec<(String, Vec<u64>, f32, f32)> = Vec::new();
@@ -2162,24 +2151,7 @@ fn tiny_bailingmoe3_impl(seed: u64, extra: &[(&str, Value)], q8: bool, drop: &[&
         kv(&p("expert_weights_scale"), Value::F32(2.5)),
         kv(&p("expert_weights_norm"), Value::Bool(true)),
     ];
-    for (k, v) in extra {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    for k in drop {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, extra, p, GENERAL, drop, true);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
@@ -2326,34 +2298,10 @@ fn tiny_granitehybrid_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<
         kv(&p("ssm.time_step_rank"), Value::U32(nh as u32)),
         kv(&p("rope.scaling.finetuned"), Value::Bool(false)),
     ];
-    for (k, v) in extra {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, extra, p, GENERAL, NO_DROPS, false);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
-        let n: usize = dims.iter().product::<u64>() as usize;
-        if q8 && name.ends_with("_exps.weight") {
-            ts.push(TensorSpec {
-                name,
-                dims: dims.to_vec(),
-                ty: GgmlType::Q8_0,
-                data: q8_signed_bytes(r, n),
-            });
-            return;
-        }
-        ts.push(TensorSpec {
-            name,
-            dims: dims.to_vec(),
-            ty: GgmlType::F32,
-            data: f32_bytes(r, n, scale, offset),
-        });
+        push_exps_tensor(&mut ts, name, dims, r, q8, scale, offset);
     };
     add(
         "token_embd.weight".into(),
@@ -2459,34 +2407,10 @@ fn tiny_nemotron_h_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8>
         kv(&p("ssm.time_step_rank"), Value::U32(nh as u32)),
         kv(&p("rope.scaling.finetuned"), Value::Bool(false)),
     ];
-    for (k, v) in extra {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, extra, p, GENERAL, NO_DROPS, false);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
-        let n: usize = dims.iter().product::<u64>() as usize;
-        if q8 && name.ends_with("_exps.weight") {
-            ts.push(TensorSpec {
-                name,
-                dims: dims.to_vec(),
-                ty: GgmlType::Q8_0,
-                data: q8_signed_bytes(r, n),
-            });
-            return;
-        }
-        ts.push(TensorSpec {
-            name,
-            dims: dims.to_vec(),
-            ty: GgmlType::F32,
-            data: f32_bytes(r, n, scale, offset),
-        });
+        push_exps_tensor(&mut ts, name, dims, r, q8, scale, offset);
     };
     add(
         "token_embd.weight".into(),
@@ -2662,16 +2586,7 @@ fn tiny_nemochonk_bytes(
         kv(&p("ssm.inner_size"), Value::U32(d_inner as u32)),
         kv(&p("ssm.time_step_rank"), Value::U32(ng as u32)),
     ];
-    for (k, v) in extra {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, extra, p, GENERAL, NO_DROPS, false);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
         let n: usize = dims.iter().product::<u64>() as usize;
@@ -2918,34 +2833,10 @@ fn tiny_lfm2moe_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
         kv(&p("vocab_size"), Value::U32(N_VOCAB as u32)),
         kv(&p("shortconv.l_cache"), Value::U32(lc as u32)),
     ];
-    for (k, v) in extra {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, extra, p, GENERAL, NO_DROPS, false);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
-        let n: usize = dims.iter().product::<u64>() as usize;
-        if q8 && name.ends_with("_exps.weight") {
-            ts.push(TensorSpec {
-                name,
-                dims: dims.to_vec(),
-                ty: GgmlType::Q8_0,
-                data: q8_signed_bytes(r, n),
-            });
-            return;
-        }
-        ts.push(TensorSpec {
-            name,
-            dims: dims.to_vec(),
-            ty: GgmlType::F32,
-            data: f32_bytes(r, n, scale, offset),
-        });
+        push_exps_tensor(&mut ts, name, dims, r, q8, scale, offset);
     };
     add(
         "token_embd.weight".into(),
@@ -3058,34 +2949,10 @@ fn tiny_gemma4_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
         kv(&p("expert_used_count"), Value::U32(2)),
         kv(&p("expert_feed_forward_length"), Value::U32(ffe as u32)),
     ];
-    for (k, v) in extra {
-        let key = if k.starts_with("tokenizer.") || k.starts_with("general.") {
-            (*k).to_owned()
-        } else {
-            p(k)
-        };
-        meta.retain(|(have, _)| have != &key);
-        meta.push((key, v.clone()));
-    }
-    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    overlay_meta(&mut meta, extra, p, GENERAL, NO_DROPS, false);
     let mut ts: Vec<TensorSpec> = Vec::new();
     let mut add = |name: String, dims: &[u64], r: &mut Rng, scale: f32, offset: f32| {
-        let n: usize = dims.iter().product::<u64>() as usize;
-        if q8 && name.ends_with("_exps.weight") {
-            ts.push(TensorSpec {
-                name,
-                dims: dims.to_vec(),
-                ty: GgmlType::Q8_0,
-                data: q8_signed_bytes(r, n),
-            });
-            return;
-        }
-        ts.push(TensorSpec {
-            name,
-            dims: dims.to_vec(),
-            ty: GgmlType::F32,
-            data: f32_bytes(r, n, scale, offset),
-        });
+        push_exps_tensor(&mut ts, name, dims, r, q8, scale, offset);
     };
     add(
         "token_embd.weight".into(),
@@ -3197,5 +3064,47 @@ pub fn corrupt_layer_state(st: &mut strata_engine::model::SeqState, layer: usize
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_meta_prefix_replace_drop_and_order() {
+        let p = |k: &str| format!("m.{k}");
+        let mut meta = vec![("m.c".into(), Value::U32(1)), ("z".into(), Value::U32(2))];
+        let extra = [
+            ("a", Value::U32(3)),
+            ("a", Value::U32(4)),
+            ("general.g", Value::Bool(true)),
+            ("tokenizer.t", Value::U32(5)),
+            ("drop", Value::U32(6)),
+        ];
+        let drops = ["m.drop".to_owned()];
+        overlay_meta(&mut meta, &extra, p, GENERAL, &drops, false);
+        let keys: Vec<_> = meta.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["general.g", "m.a", "m.c", "tokenizer.t", "z"]);
+        assert_eq!(meta[1].1, Value::U32(4));
+        let mut short = vec![("m.c".into(), Value::U32(1)), ("m.k".into(), Value::U32(2))];
+        let none: [(&str, Value); 0] = [];
+        overlay_meta(&mut short, &none, p, GENERAL, &["c"], true);
+        assert_eq!(short, vec![("m.k".into(), Value::U32(2))]);
+    }
+
+    #[test]
+    fn exps_tensor_q8_and_f32_rng_consumption() {
+        let dims = [64, 32, 8];
+        let mut ts = Vec::new();
+        let mut r = Rng(6);
+        let name = "x_exps.weight".to_owned();
+        push_exps_tensor(&mut ts, name, &dims, &mut r, true, 0.25, 0.0);
+        push_exps_tensor(&mut ts, "norm".into(), &[64], &mut r, true, 0.1, 1.0);
+        assert_eq!([ts[0].ty, ts[1].ty], [GgmlType::Q8_0, GgmlType::F32]);
+        let mut reference = Rng(6);
+        assert_eq!(ts[0].data, q8_signed_bytes(&mut reference, 64 * 32 * 8));
+        assert_eq!(ts[1].data, f32_bytes(&mut reference, 64, 0.1, 1.0));
+        assert_eq!(r.next().to_bits(), reference.next().to_bits());
     }
 }
