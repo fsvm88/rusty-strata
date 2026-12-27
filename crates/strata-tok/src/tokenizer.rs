@@ -816,21 +816,12 @@ const HARMONY_TEXTS: [&str; 4] = ["<|channel|>", "<|message|>", "<|start|>", "<|
 /// is no longer in the always-matched USER_DEFINED set), and the harmony literals become USER_DEFINED (so they are
 /// matched even without `parse_special`).
 fn build_vocab(tokens: &[String], mut types: Vec<i32>, specials: &[i32]) -> Result<Vocab> {
-    // the harmony/gemma4 workarounds below look at these five markers (`llama-vocab.cpp:2960-3020`)
-    let (mut has_return, mut has_call, mut has_flush) = (false, false, false);
-    let (mut end_id, mut tool_response, mut s_id) = (None, false, None);
+    // where the end-of-generation texts are, for the two workarounds below (the last one of a repeated text)
+    let mut ends: HashMap<&str, usize> = HashMap::new();
     for (i, t) in tokens.iter().enumerate() {
         if crate::special::EOG_TEXTS.contains(&t.as_str()) {
             types[i] = TYPE_CONTROL;
-            match t.as_str() {
-                "<|return|>" => has_return = true,
-                "<|call|>" | "<|calls|>" => has_call = true,
-                "<|flush|>" => has_flush = true,
-                "<|end|>" => end_id = Some(i as u32),
-                "<|tool_response>" => tool_response = true,
-                "</s>" => s_id = Some(i as u32),
-                _ => {}
-            }
+            ends.insert(t, i);
         } else if HARMONY_TEXTS.contains(&t.as_str()) {
             types[i] = TYPE_USER_DEFINED;
         }
@@ -838,13 +829,15 @@ fn build_vocab(tokens: &[String], mut types: Vec<i32>, specials: &[i32]) -> Resu
     // llama.cpp changes the *type* of these two, not only their place in the eog list: `<|end|>` becomes
     // USER_DEFINED (matched even without `parse_special`), and `</s>` becomes NORMAL (no longer special at all, so
     // `</s>` in a prompt is ordinary text; `special::end_of_generation` drops both from the eog set by the same rule)
-    if (has_return && has_call || has_call && has_flush)
-        && let Some(id) = end_id
+    if crate::special::is_harmony(|t| ends.contains_key(t))
+        && let Some(&i) = ends.get("<|end|>")
     {
-        types[id as usize] = TYPE_USER_DEFINED;
+        types[i] = TYPE_USER_DEFINED;
     }
-    if tool_response && let Some(id) = s_id {
-        types[id as usize] = TYPE_NORMAL;
+    if ends.contains_key("<|tool_response>")
+        && let Some(&i) = ends.get("</s>")
+    {
+        types[i] = TYPE_NORMAL;
     }
     let n_tokens = u32::try_from(tokens.len()).map_err(|_| TokError::TooLarge)?;
     let mut text = String::new();

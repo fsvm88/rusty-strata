@@ -163,6 +163,12 @@ fn ids(set: &GgufSet, key: &'static str, n: u64, warnings: &mut Vec<String>) -> 
     Ok(out)
 }
 
+/// Whether a vocabulary whose end-of-generation texts are those that `has` knows is a harmony one, in which `<|end|>` ends a message and
+/// not the generation (`llama-vocab.cpp:2960-3020`; o200k_harmony, solar-open): a call marker, and a return or a flush marker.
+pub(crate) fn is_harmony(has: impl Fn(&str) -> bool) -> bool {
+    (has("<|call|>") || has("<|calls|>")) && (has("<|return|>") || has("<|flush|>"))
+}
+
 /// Whether the token whose text is `text` exists and is in `set`.
 fn in_set(tok: &Tokenizer, set: &BTreeSet<u32>, text: &str) -> bool {
     tok.token_id(text).is_some_and(|id| set.contains(&id))
@@ -178,10 +184,9 @@ fn end_of_generation(tok: &Tokenizer, eos: &[u32], eot: Option<u32>, eom: Option
             set.insert(id);
         }
     }
-    let call = in_set(tok, &set, "<|call|>") || in_set(tok, &set, "<|calls|>");
-    let harmony =
-        (in_set(tok, &set, "<|return|>") && call) || (call && in_set(tok, &set, "<|flush|>"));
-    if harmony && let Some(id) = tok.token_id("<|end|>") {
+    if is_harmony(|text| in_set(tok, &set, text))
+        && let Some(id) = tok.token_id("<|end|>")
+    {
         set.remove(&id);
     }
     if in_set(tok, &set, "<|tool_response>")
@@ -190,4 +195,23 @@ fn end_of_generation(tok: &Tokenizer, eos: &[u32], eot: Option<u32>, eom: Option
         set.remove(&id);
     }
     set.into_iter().collect()
+}
+
+#[cfg(test)]
+mod harmony_tests {
+    use super::is_harmony;
+
+    // covers S02-R020
+    #[test]
+    fn a_harmony_vocabulary_has_a_call_and_an_end_of_its_own() {
+        for (texts, harmony) in [
+            (&["<|return|>", "<|call|>"][..], true),
+            (&["<|calls|>", "<|flush|>"], true),
+            (&["<|call|>", "<|end|>"], false),
+            (&["<|return|>", "<|flush|>"], false),
+            (&[], false),
+        ] {
+            assert_eq!(is_harmony(|t| texts.contains(&t)), harmony, "{texts:?}");
+        }
+    }
 }

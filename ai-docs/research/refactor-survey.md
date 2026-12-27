@@ -501,3 +501,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | R24 | `routecurve::{Dims, expand}` for both readers of router traces in `xtask` |
 | R18 | `common::{draft_len, wants_json}` and `bench::decode_tok_s` where they were written out: `strata generate --verbose` no longer prints an infinite rate, and a wrong `--output` is named by every command |
 | R17 | `mcp_choice`: which model, port and log the tools of `strata mcp` mean, and the summary of a status, from plain values |
+| R20 | `special::is_harmony` for the token types and the end-of-generation set. The two readings of `add_bos_token` stay: the tokenizer takes the default for a wrong type, `SpecialTokens` reports it (S02-R020) |
