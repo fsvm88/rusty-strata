@@ -1118,15 +1118,19 @@ impl Assembler {
         out
     }
 
-    /// Ends the response as failed with `code` (a single `response.failed` event).
+    /// Ends the response as failed with `code`: the reasoning held back while a call was written, if any, then `response.failed`.
     pub fn fail(&mut self, code: &str, message: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        // first the open item, and without its done events: a call that was cut off must not look complete
         if let Some(at) = self.open.take() {
             self.response["output"][at]["status"] = json!("incomplete");
         }
+        self.flush_deferred(&mut out);
         self.response["status"] = json!("failed");
         self.response["error"] = json!({"code": code, "message": message});
         let r = self.response.clone();
-        vec![self.event("response.failed", json!({"response": r}))]
+        out.push(self.event("response.failed", json!({"response": r})));
+        out
     }
 }
 
@@ -1160,6 +1164,42 @@ mod argument_tests {
         // the field is a JSON string here: another type is a request error, not a conversion
         assert!(arguments_of(Some(&json!([1])), "p").is_err());
         assert!(arguments_of(Some(&json!(3)), "p").is_err());
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    // covers S12d-R013
+    #[test]
+    fn a_failure_inside_a_call_keeps_the_thinking_and_leaves_the_call_incomplete() {
+        let tools = json!([{"type": "function", "name": "f", "parameters": {"type": "object"}}]);
+        let body = json!({"input": "hi", "tools": tools});
+        let parsed = parse_request(&body).expect("a request").1;
+        let mut asm = Assembler::new("resp_1".into(), 0, "m", &parsed);
+        let mut events = Vec::new();
+        for o in [
+            Out::CallStart { name: "f".into() },
+            Out::Args("{\"a\": ".into()),
+            Out::Piece(Kind::Reasoning, "wait".into()),
+            Out::Failed("the device is gone".into()),
+        ] {
+            events.extend(asm.push(o, &mut || "call_1".into()));
+        }
+        let last = events.last().expect("events");
+        assert_eq!(last["type"], "response.failed");
+        let output = last["response"]["output"].as_array().expect("output");
+        let states: Vec<_> = output.iter().map(|o| (&o["type"], &o["status"])).collect();
+        // a client must not run a call whose arguments were cut off
+        let (call, thought) = (json!("function_call"), json!("reasoning"));
+        let (cut, whole) = (json!("incomplete"), json!("completed"));
+        assert_eq!(states, [(&call, &cut), (&thought, &whole)]);
+        assert_eq!(output[1]["content"][0]["text"], "wait");
+        let call_done = events
+            .iter()
+            .any(|e| e["type"] == "response.function_call_arguments.done");
+        assert!(!call_done, "{events:?}");
     }
 }
 
