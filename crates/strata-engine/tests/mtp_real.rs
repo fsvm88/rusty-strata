@@ -7,12 +7,12 @@
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use strata_engine::model::ModelError;
-use strata_engine::model4::{Checkpoint4, Qwen4Exp, SeqState4};
+use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::MtpDrafter;
 use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::{DecodeParams, Decoder, Drafter, LookupDrafter, decode};
+use strata_engine::speculate::{DecodeParams, Drafter, LookupDrafter, decode};
 use strata_gguf::{GgmlType, GgufSet};
+use strata_testkit::qwen4::Qwen4Decoder;
 
 const DEFAULT_MTP: &str = "/var/lib/strata/Strata-data/mtp/mtp-q2_0.gguf";
 const DEFAULT_SWIFT: &str = "/var/lib/strata/Strata-data/models/swift-IQ2_XS/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf";
@@ -58,40 +58,6 @@ fn the_real_mtp_file_binds_against_the_swift_hparams() {
     assert_eq!(cell.logits.len(), main.hp.n_vocab);
 }
 
-/// The Swift pack behind the decode loop, with residuals reported on the traced calls (S06-R015/R016).
-struct Swift<'a, 'm> {
-    m: &'a Qwen4Exp<'m>,
-    st: SeqState4,
-}
-
-impl Decoder for Swift<'_, '_> {
-    type Checkpoint = Checkpoint4;
-    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.m.forward_batch(&mut self.st, t)
-    }
-    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.m.forward_batch_all(&mut self.st, t)
-    }
-    fn feed_traced(
-        &mut self,
-        t: &[u32],
-        all_rows: bool,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-        let (logits, res) = if all_rows {
-            self.m.forward_batch_all_residuals(&mut self.st, t)?
-        } else {
-            self.m.forward_batch_residuals(&mut self.st, t)?
-        };
-        Ok((logits, Some(res)))
-    }
-    fn checkpoint(&self) -> Checkpoint4 {
-        self.st.checkpoint()
-    }
-    fn restore(&mut self, ck: &Checkpoint4) {
-        self.st.restore(ck);
-    }
-}
-
 /// Greedy decode of `max_new` tokens after `prompt`, plain (`mtp` None) or with the MTP drafter. Returns the tokens,
 /// the drafter's counters (MTP only) and the seconds taken.
 fn greedy_run(
@@ -127,10 +93,7 @@ fn decode_run(
     accept: strata_engine::speculate::DraftAccept,
 ) -> (Vec<u32>, Option<strata_engine::mtp::MtpStats>, f64) {
     let started = Instant::now();
-    let mut d = Swift {
-        m,
-        st: m.new_state(),
-    };
+    let mut d = Qwen4Decoder::new(m, m.new_state(), true);
     let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
     let mut mine = mtp.map(|set| MtpDrafter::load(set, m).unwrap());
     if let Some(x) = mine.as_mut() {

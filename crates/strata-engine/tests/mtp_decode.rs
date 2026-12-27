@@ -8,69 +8,13 @@
 use strata_testkit as common;
 
 use common::{MtpFixture, N_VOCAB, tiny_mtp_file, tiny_qwen4_file};
-use strata_engine::model::ModelError;
-use strata_engine::model4::{Checkpoint4, Qwen4Exp, SeqState4};
+use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpStats, MtpSubsetHead};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{DecodeParams, Decoder, Drafter, LookupDrafter, decode};
 use strata_gguf::GgufSet;
 use strata_testkit::moe_engine::bits;
-
-/// The tiny model behind the decode loop. Residuals are reported by the traced calls.
-struct Run<'a, 'm> {
-    m: &'a Qwen4Exp<'m>,
-    st: SeqState4,
-}
-
-impl Decoder for Run<'_, '_> {
-    type Checkpoint = Checkpoint4;
-    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.m.forward_batch(&mut self.st, t)
-    }
-    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.m.forward_batch_all(&mut self.st, t)
-    }
-    fn feed_traced(
-        &mut self,
-        t: &[u32],
-        all_rows: bool,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-        let (logits, res) = if all_rows {
-            self.m.forward_batch_all_residuals(&mut self.st, t)?
-        } else {
-            self.m.forward_batch_residuals(&mut self.st, t)?
-        };
-        Ok((logits, Some(res)))
-    }
-    fn checkpoint(&self) -> Checkpoint4 {
-        self.st.checkpoint()
-    }
-    fn restore(&mut self, ck: &Checkpoint4) {
-        self.st.restore(ck);
-    }
-}
-
-/// A decoder with no residuals: the default `feed_traced` (S06-R016: the MTP drafter then proposes nothing).
-struct NoResiduals<'a, 'm> {
-    m: &'a Qwen4Exp<'m>,
-    st: SeqState4,
-}
-
-impl Decoder for NoResiduals<'_, '_> {
-    type Checkpoint = Checkpoint4;
-    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.m.forward_batch(&mut self.st, t)
-    }
-    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
-        self.m.forward_batch_all(&mut self.st, t)
-    }
-    fn checkpoint(&self) -> Checkpoint4 {
-        self.st.checkpoint()
-    }
-    fn restore(&mut self, ck: &Checkpoint4) {
-        self.st.restore(ck);
-    }
-}
+use strata_testkit::qwen4::Qwen4Decoder;
 
 /// Runs `f` with the tiny model and a synthetic MTP file bound to it; removes both files afterwards.
 fn with_pair<T>(tag: &str, fx: &MtpFixture, f: impl FnOnce(&Qwen4Exp<'_>, &GgufSet) -> T) -> T {
@@ -158,10 +102,7 @@ fn decode_run_opts(
     accept: strata_engine::speculate::DraftAccept,
     opts: MtpOptions,
 ) -> Outcome {
-    let mut d = Run {
-        m,
-        st: m.new_state(),
-    };
+    let mut d = Qwen4Decoder::new(m, m.new_state(), true);
     let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
     let mut mine = mtp.map(|set| MtpDrafter::load(set, m).unwrap().with_options(opts));
     if let Some(x) = mine.as_mut() {
@@ -242,10 +183,7 @@ fn decode_forced(
     max_draft: usize,
     truth: &[u32],
 ) -> Outcome {
-    let mut d = Run {
-        m,
-        st: m.new_state(),
-    };
+    let mut d = Qwen4Decoder::new(m, m.new_state(), true);
     let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
     let mut inner = MtpDrafter::load(mtp, m).unwrap();
     inner.observe_residuals(&rows);
@@ -466,10 +404,7 @@ fn a_decoder_without_residuals_gets_no_drafts_and_the_same_output() {
     with_pair("no-res", &MtpFixture::default(), |m, mtp| {
         let prompt = prompts().remove(0);
         let plain = decode_run(m, None, &prompt, &greedy(), 12, 0).tokens;
-        let mut d = NoResiduals {
-            m,
-            st: m.new_state(),
-        };
+        let mut d = Qwen4Decoder::new(m, m.new_state(), false);
         let (logits, _) = m.forward_batch_residuals(&mut d.st, &prompt).unwrap();
         let mut drafter = MtpDrafter::load(mtp, m).unwrap();
         let mut got = Vec::new();
@@ -493,6 +428,45 @@ fn a_decoder_without_residuals_gets_no_drafts_and_the_same_output() {
         assert_eq!(drafter.stats().proposed, 0, "no residuals, no drafts");
         assert!(!drafter.active(), "the gap turns the drafter off");
         assert!(!drafter.wants_residuals());
+    });
+}
+
+// covers S06-R015, S06-R016
+#[test]
+fn a_traced_decoder_reports_residuals_only_when_enabled_and_keeps_its_state() {
+    with_pair("traced-modes", &MtpFixture::default(), |m, _| {
+        let prompt = prompts().remove(0);
+        for residuals in [false, true] {
+            for all_rows in [false, true] {
+                let mut d = Qwen4Decoder::new(m, m.new_state(), residuals);
+                let (logits, rows) = d.feed_traced(&prompt, all_rows).unwrap();
+                let mut plain = m.new_state();
+                let (plain_logits, plain_rows) = match (residuals, all_rows) {
+                    (true, true) => {
+                        let (l, r) = m.forward_batch_all_residuals(&mut plain, &prompt).unwrap();
+                        (l, Some(r))
+                    }
+                    (true, false) => {
+                        let (l, r) = m.forward_batch_residuals(&mut plain, &prompt).unwrap();
+                        (l, Some(r))
+                    }
+                    (false, true) => (m.forward_batch_all(&mut plain, &prompt).unwrap(), None),
+                    (false, false) => (m.forward_batch(&mut plain, &prompt).unwrap(), None),
+                };
+                assert_eq!(bits(&logits), bits(&plain_logits), "{residuals} {all_rows}");
+                assert_eq!(
+                    rows.as_ref().map(|r| bits(r)),
+                    plain_rows.as_ref().map(|r| bits(r))
+                );
+                assert_eq!(d.st.pos, plain.pos);
+                let ck = d.checkpoint();
+                let (after, _) = d.feed_traced(&[7], false).unwrap();
+                d.restore(&ck);
+                assert_eq!(d.st.pos, plain.pos);
+                let (replayed, _) = d.feed_traced(&[7], false).unwrap();
+                assert_eq!(bits(&after), bits(&replayed));
+            }
+        }
     });
 }
 
@@ -567,10 +541,7 @@ fn decode_run_chunked(
     max_draft: usize,
     chunk: usize,
 ) -> Outcome {
-    let mut d = Run {
-        m,
-        st: m.new_state(),
-    };
+    let mut d = Qwen4Decoder::new(m, m.new_state(), true);
     let mut mine = MtpDrafter::load(mtp, m).unwrap();
     mine.expect_prompt(prompt).unwrap();
     let mut logits = Vec::new();
@@ -694,10 +665,7 @@ fn a_draft_vocab_subset_restricts_proposals_and_keeps_the_text() {
         let subset: Vec<u32> = (0..N_VOCAB as u32).step_by(3).collect();
         for prompt in prompts().iter().take(2) {
             let plain = decode_run(m, None, prompt, &greedy(), 16, 0).tokens;
-            let mut d = Run {
-                m,
-                st: m.new_state(),
-            };
+            let mut d = Qwen4Decoder::new(m, m.new_state(), true);
             let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
             let mut inner = MtpDrafter::load(mtp, m).unwrap().with_draft_vocab(&subset);
             inner.observe_residuals(&rows);
@@ -748,10 +716,7 @@ fn record_run(
     accept: strata_engine::speculate::DraftAccept,
     opts: MtpOptions,
 ) -> (Vec<u32>, Vec<u32>) {
-    let mut d = Run {
-        m,
-        st: m.new_state(),
-    };
+    let mut d = Qwen4Decoder::new(m, m.new_state(), true);
     let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
     let mut inner = MtpDrafter::load(mtp, m).unwrap().with_options(opts);
     inner.observe_residuals(&rows);
@@ -996,10 +961,7 @@ fn a_subset_head_proposes_the_same_tokens_as_the_masked_full_head() {
         let subset: Vec<u32> = (0..N_VOCAB as u32).step_by(3).collect();
         for prompt in prompts().iter().take(2) {
             let run = |head_subset: bool| -> (Vec<u32>, Vec<u32>) {
-                let mut d = Run {
-                    m,
-                    st: m.new_state(),
-                };
+                let mut d = Qwen4Decoder::new(m, m.new_state(), true);
                 let (logits, rows) = m.forward_batch_residuals(&mut d.st, prompt).unwrap();
                 let opts = MtpOptions {
                     head_subset,

@@ -23,6 +23,7 @@ pub mod moe_trio;
 pub mod offload_tests;
 pub mod oracle;
 pub mod q8_extremes;
+pub mod qwen4;
 pub mod require;
 pub mod test_rng;
 pub mod vram;
