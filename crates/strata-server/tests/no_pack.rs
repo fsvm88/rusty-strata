@@ -2,18 +2,15 @@
 #![allow(missing_docs)]
 
 // the tiny random qwen4exp fixture from the engine tests, as in prefill_chunk.rs
-use strata_testkit as common;
+mod common;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
-use strata_engine::sampler::SamplerParams;
-use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill};
+use strata_server::engine::Engine;
 
 /// The directory's entries with their sizes and contents.
 fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -40,26 +37,7 @@ impl Drop for Writable {
 
 fn model_bytes() -> Vec<u8> {
     // the fixture has no tokenizer or chat template; the CPU engine needs both to load
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
-    common::tiny_qwen4_with(
-        11,
-        &[
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("a b".into())]),
-            ),
-            (
-                "tokenizer.chat_template",
-                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-            ),
-        ],
-    )
+    common::arch::qwen4_bytes()
 }
 
 // covers S16-R001
@@ -74,18 +52,7 @@ fn a_gguf_loads_and_generates_from_a_read_only_directory_leaving_it_unchanged() 
     let _restore = Writable(dir.path().to_path_buf());
 
     let engine = CpuEngine::load(&path, "m", 1024).expect("a GGUF loads with no pack present");
-    let req = GenRequest {
-        ids: vec![1, 2, 3],
-        max_new: 4,
-        sampling: SamplerParams {
-            temperature: 0.0,
-            ..SamplerParams::default()
-        },
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    };
+    let req = common::generation::request_greedy(vec![1, 2, 3], 4);
     let mut out = Vec::new();
     engine
         .generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))

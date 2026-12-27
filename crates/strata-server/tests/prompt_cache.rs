@@ -8,17 +8,16 @@ use strata_testkit as engine_common;
 
 mod common;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
+use common::generation::greedy;
 use common::meta::{MARKER_END, MARKER_START};
 use serde_json::json;
 use strata_engine::prefix_cache::Role;
-use strata_engine::sampler::SamplerParams;
 use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
 use strata_server::engine::Engine;
-use strata_server::engine::{GenRequest, GenStats};
+use strata_server::engine::GenStats;
 use strata_server::prompt_cache::{
     MESSAGE_MAX_TAIL, MESSAGE_MIN_PREFIX, Schedule, message_checkpoint_boundary,
 };
@@ -59,25 +58,7 @@ fn fixture(tag: &str) -> PathBuf {
             ("tokenizer.chat_template", Value::Str(template())),
         ],
     );
-    let path =
-        std::env::temp_dir().join(format!("strata-pcache-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
-}
-
-fn greedy(max_new: usize, ids: Vec<u32>) -> GenRequest {
-    GenRequest {
-        ids,
-        max_new,
-        sampling: SamplerParams {
-            temperature: 0.0,
-            ..SamplerParams::default()
-        },
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(strata_server::engine::Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    }
+    common::arch::write_fixture(&format!("strata-pcache-{tag}"), &bytes)
 }
 
 fn run(e: &CpuEngine, ids: Vec<u32>) -> (Vec<u32>, GenStats) {

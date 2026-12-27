@@ -3,12 +3,12 @@
 //! which needs an adapter and a fixture.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::{ServerConfig, router};
@@ -25,17 +25,8 @@ fn app() -> Router {
 }
 
 async fn post(body: &str, content_type: &str) -> (StatusCode, Value) {
-    let req = Request::post("/v1/vram")
-        .header("content-type", content_type)
-        .body(Body::from(body.to_owned()))
-        .unwrap();
-    let res = app().oneshot(req).await.unwrap();
-    let status = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let req = common::http::post_request("/v1/vram", body.to_owned(), Some(content_type), &[]);
+    common::http::send_json_value(&app(), req).await
 }
 
 // covers S08-R016

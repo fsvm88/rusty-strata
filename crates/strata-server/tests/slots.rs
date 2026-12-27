@@ -1,17 +1,16 @@
 //! S12f / S10-R006: POST /slots/0?action=save|restore.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use axum::http::StatusCode;
+use common::http::post_json_value as post;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::slots::filename_problem;
 use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
 
 async fn call(
     a: &Router,
@@ -19,22 +18,8 @@ async fn call(
     headers: &[(&str, &str)],
     body: &Value,
 ) -> (StatusCode, Value) {
-    let mut r = Request::post(path);
-    for (k, v) in headers {
-        r = r.header(*k, *v);
-    }
-    let res = a
-        .clone()
-        .oneshot(r.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let st = res.status();
-    let b = res.into_body().collect().await.unwrap().to_bytes();
-    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
-}
-
-async fn post(a: &Router, path: &str, body: &Value) -> (StatusCode, Value) {
-    call(a, path, &[("content-type", "application/json")], body).await
+    let req = common::http::post_request(path, body.to_string(), None, headers);
+    common::http::send_json_value(a, req).await
 }
 
 fn setup(dir: Option<&std::path::Path>) -> (Router, Arc<MockEngine>) {

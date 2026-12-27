@@ -85,19 +85,8 @@ async fn post(
     content_type: &str,
     headers: &[(&str, &str)],
 ) -> (StatusCode, String) {
-    let mut req = Request::post("/v1/chat/completions").header("content-type", content_type);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let res = a
-        .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+    common::http::post_with_content_type(a, "/v1/chat/completions", body, content_type, headers)
         .await
-        .unwrap();
-    let status = res.status();
-    let text =
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    (status, text)
 }
 
 async fn get(a: &Router, path: &str, headers: &[(&str, &str)]) -> (StatusCode, Value) {

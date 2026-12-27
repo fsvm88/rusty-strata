@@ -14,18 +14,7 @@ use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
 
 async fn post(e: &Arc<MockEngine>, path: &str, body: &Value) -> (StatusCode, Value) {
-    let res = router(e.clone(), ServerConfig::default())
-        .oneshot(
-            Request::post(path)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let st = res.status();
-    let b = res.into_body().collect().await.unwrap().to_bytes();
-    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    common::http::post_json_value(&router(e.clone(), ServerConfig::default()), path, body).await
 }
 
 fn prompt(e: &MockEngine) -> String {

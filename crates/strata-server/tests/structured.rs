@@ -1,33 +1,19 @@
 //! S12e: structured output over the scripted MockEngine (port of upstream `test_structured.py`).
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::http::post_chat_completions as post;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::request_log::RequestLogConfig;
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-async fn post(app: &Router, body: &Value) -> (StatusCode, String) {
-    let res = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8(bytes.to_vec()).unwrap())
-}
 
 fn object_schema(props: &Value) -> Value {
     let required: Vec<&String> = props.as_object().unwrap().keys().collect();

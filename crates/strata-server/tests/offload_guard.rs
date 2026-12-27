@@ -775,9 +775,7 @@ mod device {
     use strata_server::offload_device::for_request;
     use strata_server::vram_governor::StoreAction;
     use strata_testkit::require;
-    use strata_testkit::vram::{
-        Holder, hold_when_asked, own_drm, own_hip, sysfs_free, wait_for_free,
-    };
+    use strata_testkit::vram::{Holder, own_drm, own_hip, sysfs_free, wait_for_free};
 
     /// What the counters of this process may be off by: the driver's own allocations.
     const SMALL: u64 = 16 * MIB;
@@ -868,19 +866,13 @@ mod device {
     #[cfg(feature = "hip")]
     #[test]
     fn hold_hip_memory_for_another_process() {
-        hold_when_asked(|bytes| {
-            let hip = strata_hip::Hip::open().unwrap();
-            (hip.alloc(usize::try_from(bytes).unwrap()).unwrap(), hip)
-        });
+        common::vram::hold_hip_memory();
     }
 
     #[cfg(feature = "vulkan")]
     #[test]
     fn hold_vulkan_memory_for_another_process() {
-        hold_when_asked(|bytes| {
-            let vk = strata_vulkan::Vulkan::new().unwrap();
-            (vk.buffer(bytes).unwrap(), vk)
-        });
+        common::vram::hold_vulkan_memory();
     }
 
     // covers S27-R026

@@ -3,48 +3,24 @@
 #![allow(missing_docs)]
 
 // the tiny random qwen4exp fixture from the engine tests (same fixture as prefill_chunk.rs)
-use strata_testkit as common;
+mod common;
+use strata_testkit as kit;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
 use strata_engine::sampler::SamplerParams;
-use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill};
+use strata_server::engine::Engine;
 
 /// Writes the tiny qwen4exp fixture (with tokenizer and chat template) to a file unique to `tag`.
 fn fixture(tag: &str) -> PathBuf {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
-    let bytes = common::tiny_qwen4_with(
-        11,
-        &[
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("a b".into())]),
-            ),
-            (
-                "tokenizer.chat_template",
-                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-            ),
-        ],
-    );
-    let path =
-        std::env::temp_dir().join(format!("strata-gumbel-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    common::arch::qwen4_fixture(&format!("strata-gumbel-{tag}"))
 }
 
 fn prompt() -> Vec<u32> {
     (0..12u32)
-        .map(|i| (i * 37 + 5) % common::N_VOCAB as u32)
+        .map(|i| (i * 37 + 5) % kit::N_VOCAB as u32)
         .collect()
 }
 
@@ -53,15 +29,7 @@ fn generate(path: &Path, gumbel: bool, sampling: SamplerParams) -> Vec<u32> {
     let e = CpuEngine::open_lazy(path, "m", 1024)
         .unwrap()
         .with_gumbel(gumbel);
-    let req = GenRequest {
-        ids: prompt(),
-        max_new: 12,
-        sampling,
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    };
+    let req = common::generation::request(prompt(), 12, sampling);
     let mut out = Vec::new();
     e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
         .unwrap();

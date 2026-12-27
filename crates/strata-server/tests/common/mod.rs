@@ -12,6 +12,7 @@ pub mod http;
 pub mod logs;
 pub mod mcp;
 pub mod meta;
+pub mod vram;
 
 pub const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
 

@@ -11,25 +11,33 @@ use strata_server::engine::Engine;
 
 use super::generation::{PROMPT, greedy};
 
-/// The tokenizer and chat template keys every tiny fixture carries (the CPU engine needs both).
-pub fn tokenizer_meta() -> Vec<(String, Value)> {
+/// The tokenizer and chat template keys every tiny fixture carries (the CPU engine needs both), as `tiny_*_with` takes them.
+pub fn tokenizer_extra() -> Vec<(&'static str, Value)> {
     let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
         .iter()
         .map(|t| Value::Str((*t).into()))
         .collect();
     vec![
-        ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
-        ("tokenizer.ggml.pre".into(), Value::Str("qwen35".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(tokens)),
+        ("tokenizer.ggml.model", Value::Str("gpt2".into())),
+        ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
+        ("tokenizer.ggml.tokens", Value::Array(tokens)),
         (
-            "tokenizer.ggml.merges".into(),
+            "tokenizer.ggml.merges",
             Value::Array(vec![Value::Str("a b".into())]),
         ),
         (
-            "tokenizer.chat_template".into(),
+            "tokenizer.chat_template",
             Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
         ),
     ]
+}
+
+/// The tokenizer and chat template keys every tiny fixture carries (the CPU engine needs both).
+pub fn tokenizer_meta() -> Vec<(String, Value)> {
+    tokenizer_extra()
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
 }
 
 /// Writes a fixture to `<temp dir>/<stem>-<pid>.gguf` and returns its path.
@@ -37,6 +45,16 @@ pub fn write_fixture(stem: &str, bytes: &[u8]) -> PathBuf {
     let path = std::env::temp_dir().join(format!("{stem}-{}.gguf", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     path
+}
+
+/// The tiny qwen4exp fixture bytes with the shared tokenizer and chat template.
+pub fn qwen4_bytes() -> Vec<u8> {
+    strata_testkit::tiny_qwen4_with(11, &tokenizer_extra())
+}
+
+/// Writes [`qwen4_bytes`] to `<temp dir>/<stem>-<pid>.gguf` and returns its path.
+pub fn qwen4_fixture(stem: &str) -> PathBuf {
+    write_fixture(stem, &qwen4_bytes())
 }
 
 /// The greedy continuation of `prompt` computed by a model's own loop: `prefill` runs the prompt, then `step` feeds each chosen

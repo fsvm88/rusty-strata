@@ -4,39 +4,16 @@
 mod common;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::CALL;
-use common::http::app;
+use common::http::{app, post_with_headers as post};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::anthropic::pin_billing_stamp;
 use strata_server::engine::{Engine, MockEngine};
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-async fn post(
-    a: &Router,
-    path: &str,
-    body: &Value,
-    headers: &[(&str, &str)],
-) -> (StatusCode, String) {
-    let mut req = Request::post(path).header("content-type", "application/json");
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let res = a
-        .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let st = res.status();
-    (
-        st,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
-    )
-}
 
 fn msg(text: &str) -> Value {
     json!({"model": "claude", "max_tokens": 200, "messages": [{"role": "user", "content": text}]})

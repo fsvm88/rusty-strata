@@ -10,16 +10,14 @@ mod common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
+use common::http::post_json_value as post;
 use common::meta::{MARKER_END, MARKER_START};
-use http_body_util::BodyExt;
 use serde_json::{Value as Json, json};
 use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
 use strata_server::prompt_cache::Schedule;
 use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
 
 /// The template the fixture carries.
 fn template() -> String {
@@ -58,25 +56,7 @@ fn fixture(tag: &str) -> PathBuf {
             ..engine_common::Qwen3Opts::default()
         },
     );
-    let path = std::env::temp_dir().join(format!("strata-hints-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
-}
-
-async fn post(app: &axum::Router, path: &str, body: &Json) -> (StatusCode, Json) {
-    let res = app
-        .clone()
-        .oneshot(
-            Request::post(path)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Json::Null))
+    common::arch::write_fixture(&format!("strata-hints-{tag}"), &bytes)
 }
 
 fn chat_body(content: &str) -> Json {

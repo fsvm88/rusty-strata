@@ -4,17 +4,14 @@
 mod common;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use common::CALL;
-use common::http::post_chat_completions;
-use http_body_util::BodyExt;
+use common::http::{post, post_chat_completions};
 use serde_json::{Map, Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::think::{Kind, ThinkSplitter};
 use strata_server::toolcall::{ReasonCalls, ReasonEvent};
 use strata_server::{ServerConfig, router};
-use tower::ServiceExt;
 
 fn schemas() -> Map<String, Value> {
     let mut m = Map::new();
@@ -324,18 +321,9 @@ async fn a_rescued_call_streams_as_one_whole_call() {
 }
 
 async fn post_to(a: &axum::Router, path: &str, body: &Value) -> String {
-    let res = a
-        .clone()
-        .oneshot(
-            Request::post(path)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK, "{path}");
-    String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    let (status, text) = post(a, path, body).await;
+    assert_eq!(status, StatusCode::OK, "{path}");
+    text
 }
 
 // covers S12d-R014

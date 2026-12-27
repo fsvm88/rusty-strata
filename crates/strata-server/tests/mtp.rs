@@ -3,63 +3,31 @@
 #![allow(missing_docs)]
 
 // the synthetic engine fixtures (tiny qwen4exp and qwen35moe models, MTP draft files)
-use strata_testkit as common;
+mod common;
+use strata_testkit as kit;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
-use common::{MtpFixture, tiny_mtp_file};
+use kit::{MtpFixture, tiny_mtp_file};
 use strata_engine::sampler::SamplerParams;
-use strata_gguf::Value;
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::{Engine, GenRequest, Prefill};
+use strata_server::engine::Engine;
 
 /// The tiny qwen4exp model with a tokenizer and chat template, written to a file unique to `tag`.
 fn main_fixture(tag: &str) -> PathBuf {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
-    let bytes = common::tiny_qwen4_with(
-        11,
-        &[
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("a b".into())]),
-            ),
-            (
-                "tokenizer.chat_template",
-                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-            ),
-        ],
-    );
-    let path =
-        std::env::temp_dir().join(format!("strata-mtpsrv-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    common::arch::qwen4_fixture(&format!("strata-mtpsrv-{tag}"))
 }
 
 fn prompt(seed: u32) -> Vec<u32> {
     (0..14u32)
-        .map(|i| (i * 29 + seed * 11 + 5) % common::N_VOCAB as u32)
+        .map(|i| (i * 29 + seed * 11 + 5) % kit::N_VOCAB as u32)
         .collect()
 }
 
 /// One request on `e`, cold or not; returns the text.
 fn run_text(e: &CpuEngine, ids: Vec<u32>, sampling: SamplerParams, max_new: usize) -> Vec<u32> {
-    let req = GenRequest {
-        ids,
-        max_new,
-        sampling,
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    };
+    let req = common::generation::request(ids, max_new, sampling);
     let mut out = Vec::new();
     e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
         .unwrap();
@@ -162,31 +130,12 @@ fn a_file_that_is_not_a_draft_file_is_refused_at_configuration() {
 
 /// The tiny qwen4exp model with the draft head embedded in the same file (S17-R006), tokenizer included.
 fn embedded_fixture(tag: &str) -> PathBuf {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
-    let bytes = common::tiny_qwen4_embedded_with(
+    let bytes = kit::tiny_qwen4_embedded_with(
         11,
-        &[
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("a b".into())]),
-            ),
-            (
-                "tokenizer.chat_template",
-                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-            ),
-        ],
+        &common::arch::tokenizer_extra(),
         &MtpFixture::default(),
     );
-    let path =
-        std::env::temp_dir().join(format!("strata-mtpsrv-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    common::arch::write_fixture(&format!("strata-mtpsrv-{tag}"), &bytes)
 }
 
 // covers S17-R006
@@ -240,33 +189,13 @@ fn a_head_carrying_model_file_is_accepted_as_an_explicit_mtp_file() {
 // covers S06-R016
 /// The tiny qwen35moe model with a tokenizer, so that it opens: `--mtp` must refuse it.
 fn qwen35_fixture() -> Vec<u8> {
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
-    common::tiny_model_with(
-        17,
-        &[
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("a b".into())]),
-            ),
-            (
-                "tokenizer.chat_template",
-                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-            ),
-        ],
-    )
+    kit::tiny_model_with(17, &common::arch::tokenizer_extra())
 }
 
 // covers S06-R016
 #[test]
 fn mtp_needs_a_qwen4exp_model() {
-    let qwen35 = std::env::temp_dir().join(format!("strata-mtpsrv-35-{}.gguf", std::process::id()));
-    std::fs::write(&qwen35, qwen35_fixture()).unwrap();
+    let qwen35 = common::arch::write_fixture("strata-mtpsrv-35", &qwen35_fixture());
     let mtp = tiny_mtp_file("srv-35", 5, &MtpFixture::default());
     let err = open(&qwen35, 3).with_mtp(&mtp).err().expect("refused");
     assert!(err.to_string().contains("qwen4exp"), "{err}");
@@ -295,15 +224,7 @@ fn a_draft_file_that_does_not_bind_is_a_load_error_not_a_panic() {
 fn generate_reports_the_drafts_it_proposed_and_kept() {
     let main = main_fixture("stats");
     let mtp = tiny_mtp_file("srv-stats", 6, &MtpFixture::default());
-    let req = |ids: Vec<u32>| GenRequest {
-        ids,
-        max_new: 16,
-        sampling: greedy(),
-        progress: Arc::new(AtomicU64::new(0)),
-        prefill: Arc::new(Prefill::default()),
-        pin: None,
-        checkpoint: true,
-    };
+    let req = |ids: Vec<u32>| common::generation::request(ids, 16, greedy());
     let with = open(&main, 3).with_mtp(&mtp).unwrap();
     let st = with
         .generate(&req(prompt(4)), &AtomicBool::new(false), &mut |_| {})
@@ -365,7 +286,7 @@ fn a_draft_vocab_subset_does_not_change_the_mtp_text() {
     // the subset, and the drafter still proposes
     let main = main_fixture("dvocab");
     let mtp = tiny_mtp_file("srv-dvocab", 5, &MtpFixture::default());
-    let subset = strata_tok::DraftVocab::from_ids((0..common::N_VOCAB as u32).step_by(2).collect());
+    let subset = strata_tok::DraftVocab::from_ids((0..kit::N_VOCAB as u32).step_by(2).collect());
     let path = std::env::temp_dir().join(format!("strata-draftvocab-{}.bin", std::process::id()));
     std::fs::write(&path, subset.to_bytes()).unwrap();
     let plain = open(&main, 3).with_mtp(&mtp).unwrap();

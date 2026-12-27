@@ -2,29 +2,19 @@
 //! `server.api_monitor` gate, and the fields the monitor page reads from `/api/requests` and `/v1/status`.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::http::post_bytes as post;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::MockEngine;
 use strata_server::{ServerConfig, router};
 use tower::ServiceExt;
-
-/// A chat request through the router; returns the status and the raw body.
-async fn post(a: &Router, path: &str, body: &Value) -> (StatusCode, Vec<u8>) {
-    let req = Request::post(path)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let res = a.clone().oneshot(req).await.unwrap();
-    let st = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
-    (st, bytes)
-}
 
 /// A GET; returns the status and the JSON body (`Null` when it is not JSON).
 async fn get(a: &Router, path: &str, key: Option<&str>) -> (StatusCode, Value) {

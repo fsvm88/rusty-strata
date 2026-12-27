@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::generation::greedy;
-use strata_gguf::Value;
 use strata_server::cpu::{
     CpuEngine, DEFAULT_PREFILL_CHUNK, OutOfMemory, PrefillProbe, parse_prefill,
 };
@@ -39,30 +38,7 @@ fn prefill_setting_parses_auto_and_whole_numbers_and_rejects_the_rest() {
 /// Writes the tiny qwen4exp fixture (with tokenizer and chat template) to a file unique to `tag`.
 fn fixture(tag: &str) -> PathBuf {
     // the fixture has no tokenizer or template; the CPU engine needs both to load
-    let tokens: Vec<Value> = ["a", "b", "ab", "<unused>"]
-        .iter()
-        .map(|t| Value::Str((*t).into()))
-        .collect();
-    let bytes = engine_common::tiny_qwen4_with(
-        11,
-        &[
-            ("tokenizer.ggml.model", Value::Str("gpt2".into())),
-            ("tokenizer.ggml.pre", Value::Str("qwen35".into())),
-            ("tokenizer.ggml.tokens", Value::Array(tokens)),
-            (
-                "tokenizer.ggml.merges",
-                Value::Array(vec![Value::Str("a b".into())]),
-            ),
-            (
-                "tokenizer.chat_template",
-                Value::Str("{% for m in messages %}{{ m['content'] }}{% endfor %}".into()),
-            ),
-        ],
-    );
-    let path =
-        std::env::temp_dir().join(format!("strata-prefill-{tag}-{}.gguf", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    path
+    common::arch::qwen4_fixture(&format!("strata-prefill-{tag}"))
 }
 
 /// A 40-token prompt: five passes at chunk 8.

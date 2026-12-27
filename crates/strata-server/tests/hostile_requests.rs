@@ -3,6 +3,7 @@
 //! black-box complement to the per-handler unit tests: it covers the extraction and parsing order of every route.
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 
 use axum::Router;
@@ -26,10 +27,7 @@ async fn send(req: Request<Body>) -> (StatusCode, Vec<u8>) {
 }
 
 async fn post(path: &str, body: &[u8]) -> (StatusCode, Vec<u8>) {
-    let req = Request::post(path)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_vec()))
-        .expect("a request builds");
+    let req = common::http::post_request(path, body.to_vec(), Some("application/json"), &[]);
     send(req).await
 }
 

@@ -985,9 +985,7 @@ mod device {
     use super::*;
     use strata_server::offload_device::for_request;
     use strata_testkit::require;
-    use strata_testkit::vram::{
-        Holder, hold_when_asked, own_drm, own_hip, sysfs_free, wait_for_free,
-    };
+    use strata_testkit::vram::{Holder, own_drm, own_hip, sysfs_free, wait_for_free};
 
     /// The backends that load `path` on this machine, asked for by name, in the order of `auto`.
     fn able(path: &Path) -> Vec<&'static str> {
@@ -1378,19 +1376,13 @@ mod device {
             eprintln!("SKIP: the HIP backend is not built");
             return;
         }
-        hold_when_asked(|bytes| {
-            let hip = strata_hip::Hip::open().unwrap();
-            (hip.alloc(usize::try_from(bytes).unwrap()).unwrap(), hip)
-        });
+        common::vram::hold_hip_memory();
     }
 
     #[cfg(feature = "vulkan")]
     #[test]
     fn hold_vulkan_memory_for_another_process() {
-        hold_when_asked(|bytes| {
-            let vk = strata_vulkan::Vulkan::new().unwrap();
-            (vk.buffer(bytes).unwrap(), vk)
-        });
+        common::vram::hold_vulkan_memory();
     }
 
     // covers S27-R011: another program has the memory at the load; when it is gone, the next load is on the card again

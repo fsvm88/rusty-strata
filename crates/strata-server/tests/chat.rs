@@ -1,12 +1,14 @@
 //! S12a: OpenAI chat completions over the scripted MockEngine (no model needed).
 #![allow(missing_docs)]
 
+mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::http::post_with_headers as post;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use strata_server::engine::{Engine, MockEngine};
@@ -20,28 +22,6 @@ fn app(engine: Arc<MockEngine>, key: Option<&str>) -> Router {
             api_key: key.map(str::to_owned),
             ..ServerConfig::default()
         },
-    )
-}
-
-async fn post(
-    app: &Router,
-    path: &str,
-    body: &Value,
-    headers: &[(&str, &str)],
-) -> (StatusCode, String) {
-    let mut req = Request::post(path).header("content-type", "application/json");
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let res = app
-        .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    (
-        status,
-        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap(),
     )
 }
 
