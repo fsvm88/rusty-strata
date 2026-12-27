@@ -8,6 +8,7 @@
 //! steps on the head's own output. Verification by the main model decides every emitted token: a poor draft costs speed,
 //! never output.
 use super::*;
+use strata_engine::draft_rows::{DraftRows, HiddenSource};
 
 /// Draft rows per forward call (scratch size).
 const R: usize = 32;
@@ -65,27 +66,16 @@ pub(super) struct Mtp35 {
     idx: Buffer,
     /// Longest draft chain.
     pub(super) k_max: usize,
-    /// Positions `1..=cells` have true cells.
-    cells: usize,
-    pend_pos0: usize,
-    pend_tok: Vec<u32>,
-    have_prev: bool,
+    /// Which rows wait in `pend_h`, and which positions have cells.
+    rows: DraftRows,
     /// Draft rounds, drafts proposed, for the log.
     pub(super) proposals: u64,
 }
 
 impl Mtp35 {
-    /// Rows waiting to become cells.
-    pub(super) fn pending(&self) -> usize {
-        self.pend_tok.len()
-    }
-
-    /// Forgets the sequence (a new request).
-    fn reset(&mut self) {
-        self.cells = 0;
-        self.pend_pos0 = 0;
-        self.pend_tok.clear();
-        self.have_prev = false;
+    /// Whether `n` more rows need the waiting ones turned into cells first.
+    pub(super) fn is_full_for(&self, n: usize) -> bool {
+        self.rows.is_full_for(n)
     }
 
     /// Records the final normed hidden rows `h` (`n * e`, device) of the `n` positions `pos0..` just fed with `tokens`.
@@ -97,18 +87,8 @@ impl Mtp35 {
         pos0: usize,
         h: &Buffer,
     ) -> Result<(), HipError> {
-        let n = tokens.len();
-        let contiguous = self.pend_tok.is_empty() || self.pend_pos0 + self.pend_tok.len() == pos0;
-        if !contiguous || self.pend_tok.len() + n > PEND {
-            // a gap or an overflow: the older rows are lost (their cells stay as they are)
-            self.pend_tok.clear();
-            self.have_prev = false;
-        }
-        if self.pend_tok.is_empty() {
-            self.pend_pos0 = pos0;
-        }
-        hip.copy_span(h, 0, &self.pend_h, self.pend_tok.len() * e, n * e)?;
-        self.pend_tok.extend_from_slice(tokens);
+        let at = self.rows.record(pos0, tokens);
+        hip.copy_span(h, 0, &self.pend_h, at * e, tokens.len() * e)?;
         Ok(())
     }
 }
@@ -200,10 +180,7 @@ impl HipQwen35<'_> {
             pend_h: f(PEND * e)?,
             idx: hip.alloc(4)?,
             k_max: k,
-            cells: 0,
-            pend_pos0: 0,
-            pend_tok: Vec::new(),
-            have_prev: false,
+            rows: DraftRows::new(PEND),
             proposals: 0,
         };
         self.mtp = Some(m);
@@ -225,7 +202,7 @@ impl HipQwen35<'_> {
     /// Forgets the head's sequence state (called with [`Self::reset`]).
     pub(super) fn mtp_reset(&mut self) {
         if let Some(m) = self.mtp.as_mut() {
-            m.reset();
+            m.rows.reset();
         }
     }
 
@@ -355,33 +332,9 @@ impl HipQwen35<'_> {
     ) -> Result<Option<u32>, HipError> {
         let e = self.shape.e;
         let pos = self.pos;
-        // the committed pending rows (rewinds drop the ones past the position)
-        let valid = pos.saturating_sub(m.pend_pos0).min(m.pend_tok.len());
-        m.pend_tok.truncate(valid);
-        // rows: (position, token, index of the h source: None = prev_h, Some(i) = pend row i)
-        let mut rows: Vec<(usize, u32, Option<usize>)> = Vec::new();
-        for i in 0..valid {
-            let q = m.pend_pos0 + i;
-            if q == 0 || q <= m.cells {
-                continue;
-            }
-            if i == 0 && !m.have_prev {
-                continue;
-            }
-            rows.push((q, m.pend_tok[i], i.checked_sub(1)));
-        }
-        if let Some(t) = anchor {
-            let src = if valid > 0 {
-                Some(valid - 1)
-            } else if m.have_prev && m.pend_pos0 == pos {
-                None
-            } else {
-                return Ok(None);
-            };
-            if pos > 0 {
-                rows.push((pos, t, src));
-            }
-        }
+        let Some(rows) = m.rows.plan(pos, anchor) else {
+            return Ok(None);
+        };
         let mut last_pick = None;
         let total = rows.len();
         // a batch is 16 rows or more (the matrix-core prompt kernel, small partials) or at most 8 (the decode-size partials)
@@ -393,28 +346,22 @@ impl HipQwen35<'_> {
                 take = 8;
             }
             let chunk = &rows[at..at + take];
-            for (j, &(_, _, src)) in chunk.iter().enumerate() {
-                match src {
-                    Some(i) => self.hip.copy_span(&m.pend_h, i * e, &m.h_in, j * e, e)?,
-                    None => self.hip.copy_span(&m.prev_h, 0, &m.h_in, j * e, e)?,
+            for (j, row) in chunk.iter().enumerate() {
+                match row.hidden {
+                    HiddenSource::Pending(i) => {
+                        self.hip.copy_span(&m.pend_h, i * e, &m.h_in, j * e, e)?;
+                    }
+                    HiddenSource::Kept => self.hip.copy_span(&m.prev_h, 0, &m.h_in, j * e, e)?,
                 }
             }
-            let toks: Vec<u32> = chunk.iter().map(|r| r.1).collect();
+            let toks: Vec<u32> = chunk.iter().map(|r| r.token).collect();
             let pick = anchor.is_some() && at + take == total;
-            last_pick = self.mtp_forward(m, &toks, chunk[0].0, pick)?;
+            last_pick = self.mtp_forward(m, &toks, chunk[0].pos, pick)?;
             at += take;
         }
         // everything pending is a cell now; the newest hidden state becomes the next round's `prev_h`
-        if valid > 0 {
-            self.hip
-                .copy_span(&m.pend_h, (valid - 1) * e, &m.prev_h, 0, e)?;
-            m.have_prev = true;
-            m.cells = m.cells.max(m.pend_pos0 + valid - 1);
-            m.pend_pos0 += valid;
-            m.pend_tok.clear();
-        }
-        if anchor.is_some() && pos > 0 {
-            m.cells = m.cells.max(pos);
+        if let Some(i) = m.rows.commit(pos, anchor) {
+            self.hip.copy_span(&m.pend_h, i * e, &m.prev_h, 0, e)?;
         }
         Ok(last_pick)
     }
@@ -448,11 +395,8 @@ impl HipQwen35<'_> {
         let pos = self.pos;
         tracing::debug!(
             target: "strata::mtp",
-            "propose: pos {pos} cells {} pend_pos0 {} pending {} have_prev {}",
-            m.cells,
-            m.pend_pos0,
-            m.pend_tok.len(),
-            m.have_prev
+            "propose: pos {pos} {} rows pending",
+            m.rows.pending()
         );
         let Some(first) = self.mtp_catch_up(m, Some(next))? else {
             tracing::debug!(target: "strata::mtp", "no draft (no anchor row)");

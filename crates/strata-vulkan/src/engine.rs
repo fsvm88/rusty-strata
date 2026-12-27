@@ -1429,7 +1429,7 @@ impl<'a> VkBonsai<'a> {
             }
         }
         self.sc.cs.write(0, &cs)?;
-        self.mtp_prepare(t, pos0)?;
+        self.mtp_prepare(tokens, pos0)?;
         let mut rec = if self.profiling.get() {
             self.vk.record_profiled(16384)?
         } else {
@@ -1444,7 +1444,6 @@ impl<'a> VkBonsai<'a> {
         }
         self.vk.free_recorder(rec);
         done?;
-        self.mtp_after(tokens);
         self.snap_at
             .set((pos0, if t <= SNAP_ROWS + 1 { t - 1 } else { 0 }));
         self.pos += t;

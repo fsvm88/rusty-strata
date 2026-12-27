@@ -9,6 +9,7 @@
 //! token), then single-row chain steps on the head's own output. Verification by the main model decides every emitted token: a poor draft
 //! costs speed, never output.
 use rayon::prelude::*;
+use strata_engine::draft_rows::{DraftRows, HiddenSource};
 use strata_gguf::{Dims, GgmlType, GgufSet};
 
 use super::{Bind, Buffer, HostBuffer, KvKind, KvView, VkBonsai, VkError, err, pc, rope_pairs};
@@ -109,13 +110,10 @@ pub(super) struct Mtp {
     pub(super) pend_h: Buffer,
     /// Longest draft chain.
     pub(super) k_max: usize,
-    /// Positions `1..=cells` have true cells.
-    cells: usize,
-    pend_pos0: usize,
+    /// Which rows wait in `pend_h`, and which positions have cells.
+    rows: DraftRows,
     /// Rows per catch-up call (at most [`R`]); `STRATA_MTP_BLOCK` overrides it for diagnostics (1 = the single-row path throughout).
     block: usize,
-    pend_tok: Vec<u32>,
-    have_prev: bool,
     /// Draft rounds, for the log.
     pub(super) proposals: u64,
 }
@@ -123,10 +121,8 @@ pub(super) struct Mtp {
 /// Where a draft row's hidden input comes from.
 #[derive(Clone, Copy)]
 enum HSrc {
-    /// The hidden state before the first pending row.
-    Prev,
-    /// Pending row `i`.
-    Pend(usize),
+    /// A row the main model has fed.
+    Fed(HiddenSource),
     /// The previous draft row's output (the chain).
     Chain,
 }
@@ -134,10 +130,7 @@ enum HSrc {
 impl Mtp {
     /// Forgets the sequence (a new request).
     pub(super) fn reset(&mut self) {
-        self.cells = 0;
-        self.pend_pos0 = 0;
-        self.pend_tok.clear();
-        self.have_prev = false;
+        self.rows.reset();
     }
 }
 
@@ -261,14 +254,11 @@ impl VkBonsai<'_> {
             prev_h: f(e)?,
             pend_h: f(PEND * e)?,
             k_max: k,
-            cells: 0,
-            pend_pos0: 0,
+            rows: DraftRows::new(PEND),
             block: std::env::var("STRATA_MTP_BLOCK")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .map_or(R, |b| b.clamp(1, R)),
-            pend_tok: Vec::new(),
-            have_prev: false,
             proposals: 0,
         };
         self.mtp = Some(Box::new(m));
@@ -287,39 +277,19 @@ impl VkBonsai<'_> {
         self.mtp.is_some()
     }
 
-    /// Before a chunk of `n` tokens at `pos0` is run: makes room in the pending rows (a contiguous overflow is turned into cells, a gap
-    /// drops the older rows) and says where in `pend_h` the chunk's hidden rows go.
-    pub(super) fn mtp_prepare(&mut self, n: usize, pos0: usize) -> Result<(), VkError> {
+    /// Before `tokens` are run at `pos0`: makes room in the pending rows and says where in `pend_h` their hidden rows go.
+    pub(super) fn mtp_prepare(&mut self, tokens: &[u32], pos0: usize) -> Result<(), VkError> {
         let Some(mut m) = self.mtp.take() else {
             return Ok(());
         };
-        // a rewind inside the pending rows (a rejected window rolled back and its kept rows fed again): the rows from `pos0` on are replaced
-        if pos0 >= m.pend_pos0 && pos0 < m.pend_pos0 + m.pend_tok.len() {
-            m.pend_tok.truncate(pos0 - m.pend_pos0);
-        }
-        let contiguous = m.pend_tok.is_empty() || m.pend_pos0 + m.pend_tok.len() == pos0;
-        let r = if contiguous && m.pend_tok.len() + n > PEND {
+        let r = if m.rows.is_full_for(tokens.len()) {
             self.mtp_catch_up(&mut m, None).map(|_| ())
         } else {
-            if !contiguous {
-                m.pend_tok.clear();
-                m.have_prev = false;
-            }
             Ok(())
         };
-        if m.pend_tok.is_empty() {
-            m.pend_pos0 = pos0;
-        }
-        self.rec_at.set(m.pend_tok.len());
+        self.rec_at.set(m.rows.record(pos0, tokens));
         self.mtp = Some(m);
         r
-    }
-
-    /// After a chunk ran: its tokens are now pending rows.
-    pub(super) fn mtp_after(&mut self, tokens: &[u32]) {
-        if let Some(m) = self.mtp.as_mut() {
-            m.pend_tok.extend_from_slice(tokens);
-        }
     }
 
     /// One draft-block forward over `tokens.len()` (at most [`R`]) consecutive positions starting at `q0`, with the hidden inputs given by
@@ -368,8 +338,8 @@ impl VkBonsai<'_> {
         // hidden inputs
         for (j, s) in srcs.iter().enumerate() {
             let (src, off) = match *s {
-                HSrc::Prev => (&m.prev_h, 0),
-                HSrc::Pend(i) => (&m.pend_h, i as u64 * rb),
+                HSrc::Fed(HiddenSource::Kept) => (&m.prev_h, 0),
+                HSrc::Fed(HiddenSource::Pending(i)) => (&m.pend_h, i as u64 * rb),
                 HSrc::Chain => (&m.hout, 0),
             };
             self.vk.copy_range(
@@ -570,59 +540,28 @@ impl VkBonsai<'_> {
     fn mtp_catch_up(&mut self, m: &mut Mtp, anchor: Option<u32>) -> Result<Option<u32>, VkError> {
         let e = self.model.hp.n_embd;
         let pos = self.pos;
-        // the committed pending rows (rewinds drop the ones past the position)
-        let valid = pos.saturating_sub(m.pend_pos0).min(m.pend_tok.len());
-        m.pend_tok.truncate(valid);
-        // rows: (position, token, source of the hidden input)
-        let mut rows: Vec<(usize, u32, HSrc)> = Vec::new();
-        for i in 0..valid {
-            let q = m.pend_pos0 + i;
-            if q == 0 || q <= m.cells {
-                continue;
-            }
-            if i == 0 && !m.have_prev {
-                continue;
-            }
-            rows.push((
-                q,
-                m.pend_tok[i],
-                i.checked_sub(1).map_or(HSrc::Prev, HSrc::Pend),
-            ));
-        }
-        if let Some(t) = anchor {
-            let src = if valid > 0 {
-                Some(HSrc::Pend(valid - 1))
-            } else if m.have_prev && m.pend_pos0 == pos {
-                Some(HSrc::Prev)
-            } else {
-                None
-            };
-            let Some(src) = src else {
-                return Ok(None);
-            };
-            if pos > 0 {
-                rows.push((pos, t, src));
-            }
-        }
+        let Some(rows) = m.rows.plan(pos, anchor) else {
+            return Ok(None);
+        };
         let mut last_pick = None;
         let total = rows.len();
         let mut at = 0;
         while at < total {
             let take = (total - at).min(m.block);
             let chunk = &rows[at..at + take];
-            let toks: Vec<u32> = chunk.iter().map(|r| r.1).collect();
-            let srcs: Vec<HSrc> = chunk.iter().map(|r| r.2).collect();
+            let toks: Vec<u32> = chunk.iter().map(|r| r.token).collect();
+            let srcs: Vec<HSrc> = chunk.iter().map(|r| HSrc::Fed(r.hidden)).collect();
             let pick = anchor.is_some() && at + take == total;
-            last_pick = self.mtp_forward(m, &toks, chunk[0].0, &srcs, pick)?;
+            last_pick = self.mtp_forward(m, &toks, chunk[0].pos, &srcs, pick)?;
             at += take;
         }
         // everything pending is a cell now; the newest hidden state becomes the next round's `prev_h`
-        if valid > 0 {
+        if let Some(i) = m.rows.commit(pos, anchor) {
             let mut rec = self.vk.record()?;
             let rb = 4 * e as u64;
             self.vk.copy_range(
                 &mut rec,
-                Bind::range(&m.pend_h, (valid as u64 - 1) * rb, rb),
+                Bind::range(&m.pend_h, i as u64 * rb, rb),
                 Bind::all(&m.prev_h),
                 rb,
             );
@@ -630,13 +569,6 @@ impl VkBonsai<'_> {
             let done = self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec));
             self.vk.free_recorder(rec);
             done?;
-            m.have_prev = true;
-            m.cells = m.cells.max(m.pend_pos0 + valid - 1);
-            m.pend_pos0 += valid;
-            m.pend_tok.clear();
-        }
-        if anchor.is_some() && pos > 0 {
-            m.cells = m.cells.max(pos);
         }
         Ok(last_pick)
     }

@@ -53,3 +53,8 @@ Details, numbers and the negative results are in `research/bonsai-2-5-hip.md` (l
 - **Decode attention (`k_attn_dec_part`):** the V phase now reads 8 dims per thread for the packed caches (4 for f32; q4_0 +6%, q8_0 +9% at 32k); the f16 K phase is coalesced per cell (`STRATA_ATTN_DEC_KCOOP`, default f16 only: +4.7%; worse for q8_0/q4_0); the per-cell K phase reads the query from global memory. Summation order of the attention sums changed; the reference tests (every cache format, golden hashes) pass.
 - **Findings that change earlier statements:** the few-token window kernel's floor is instruction/latency, not DRAM (the old "memory side" reading and the tile-layout idea are not supported); native `PTQ1_0` on HIP stays unpursued (ceiling about +4-5%).
 
+**2026-12-27, draft rows lost on HIP (fixed).** With the head armed, a step that returned logits recorded its rows twice, and the second
+record dropped every row still waiting: the prompt's last token is such a step, so the head started a reply without up to 256 rows of the
+prompt. The bookkeeping is one tested type for both engines now (`strata_engine::draft_rows::DraftRows`). Accepted drafts on Bonsai Q2_0 (f16
+cache, 3 drafts, 24 prompts per length, 16 rounds): 43 % to 58 % after a prompt of 40 tokens, 42 % to 56 % after 160, 49 % to 55 % after 600.
+Acceptance figures for HIP measured before this date are too low; decode speed was not measured again.

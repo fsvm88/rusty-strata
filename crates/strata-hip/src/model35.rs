@@ -1780,6 +1780,8 @@ impl HipQwen35<'_> {
         tail.pos = state.pos;
         self.cpu_state = tail;
         self.pos = pos;
+        // the draft head has not seen these positions
+        self.mtp_reset();
         Ok(())
     }
 
@@ -1959,8 +1961,7 @@ impl HipQwen35<'_> {
     fn step_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
         // the draft head's pending rows are about to overflow: turn them into cells first
         if let Some(mut m) = self.mtp.take() {
-            let full = m.pending() + tokens.len() > mtp::PEND;
-            let r = if full {
+            let r = if m.is_full_for(tokens.len()) {
                 self.mtp_catch_up_all(&mut m)
             } else {
                 Ok(())
@@ -2522,7 +2523,15 @@ impl HipQwen35<'_> {
             self.pos += n;
             return Ok(logits);
         }
-        if self.capture_h || self.mtp.is_some() {
+        // a verify window's head norms its rows itself, below
+        let window_head = want_logits
+            && lane.is_some()
+            && self.hd.is_some()
+            && self
+                .win
+                .as_ref()
+                .is_some_and(|w| n <= w.w && (w.active || self.mtp.is_some()));
+        if self.capture_h || (self.mtp.is_some() && !window_head) {
             // the final normed hidden state of every row (the MTP draft head's input for these prompt positions)
             let norm = self.output_norm.as_ref().ok_or_else(|| {
                 HipError::Invalid("the whole-model head has no output norm".into())
@@ -2538,7 +2547,7 @@ impl HipQwen35<'_> {
             if self.capture_h {
                 self.cap_h.extend(hip.download_f32(&c.cur, n * s.e)?);
             }
-            if let Some(m) = self.mtp.as_mut() {
+            if let Some(m) = self.mtp.as_mut().filter(|_| !window_head) {
                 m.record(hip, s.e, tokens, pos0, &c.cur)?;
             }
             if pend && want_logits {
@@ -2564,8 +2573,7 @@ impl HipQwen35<'_> {
         let head = self.output.as_ref().unwrap_or(&self.tok_embd);
         // a verify window: every row's logits and its final normed hidden state (the MTP draft head's input)
         if let (Some(wn), Some(ln), Some(h)) = (self.win.as_mut(), lane, &self.hd)
-            && (wn.active || self.mtp.is_some())
-            && n <= wn.w
+            && window_head
         {
             hip.norm_had_q8(
                 (x, None),
