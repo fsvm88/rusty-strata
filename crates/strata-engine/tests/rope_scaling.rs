@@ -644,62 +644,76 @@ fn flags_override_the_model_file_and_the_defaults() {
 // covers S20-R008
 #[test]
 fn invalid_flag_values_are_rejected_before_any_model() {
-    let cases: [(RopeScalingArgs, &str); 6] = [
-        (
-            RopeScalingArgs {
-                factor: Some(0.5),
-                ..RopeScalingArgs::default()
-            },
-            "scale",
-        ),
-        (
-            RopeScalingArgs {
-                factor: Some(f64::NAN),
-                ..RopeScalingArgs::default()
-            },
-            "scale",
-        ),
-        (
-            RopeScalingArgs {
-                freq_base: Some(1.0),
-                ..RopeScalingArgs::default()
-            },
-            "base",
-        ),
-        (
-            RopeScalingArgs {
-                freq_scale: Some(-1.0),
-                ..RopeScalingArgs::default()
-            },
-            "frequency scale",
-        ),
-        (
-            RopeScalingArgs {
-                orig_ctx: Some(0.0),
-                ..RopeScalingArgs::default()
-            },
-            "context",
-        ),
-        (
-            RopeScalingArgs {
-                attn_factor: Some(0.0),
-                ..RopeScalingArgs::default()
-            },
-            "attention factor",
-        ),
+    const MESSAGES: [&str; 8] = [
+        "the rope scale must be a finite value >= 1 (it extends the context, not shrinks it)",
+        "the rope frequency base must be a finite value above 1",
+        "the rope frequency scale must be finite and not negative (0 = 1/factor)",
+        "the original (trained) context must be a finite value above 0",
+        "the YaRN ext factor must be finite (negative = auto)",
+        "the attention factor must be finite and above 0",
+        "the YaRN beta-fast must be finite and above 0",
+        "the YaRN beta-slow must be finite and above 0",
     ];
-    for (args, needle) in cases {
-        let e = args.check().unwrap_err();
-        assert!(e.contains(needle), "{args:?}: {e}");
+    let flag = |field: usize, value: f64| {
+        let mut a = RopeScalingArgs::default();
+        match field {
+            0 => a.factor = Some(value),
+            1 => a.freq_base = Some(value),
+            2 => a.freq_scale = Some(value),
+            3 => a.orig_ctx = Some(value),
+            4 => a.ext_factor = Some(value),
+            5 => a.attn_factor = Some(value),
+            6 => a.beta_fast = Some(value),
+            _ => a.beta_slow = Some(value),
+        }
+        a
+    };
+    let message = |field: usize, value: f64| format!("{}, not {value}", MESSAGES[field]);
+    let err = |field: usize, value: f64| Err(message(field, value));
+    for field in 0..8 {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(flag(field, value).check(), err(field, value));
+        }
     }
-    // a resolved file value outside the ranges is refused too (the flags cannot see the file)
+    let next_up = f64::from_bits(1.0f64.to_bits() + 1);
+    let next_down = f64::from_bits(1.0f64.to_bits() - 1);
+    let bounds: [(usize, &[f64], &[f64]); 8] = [
+        (0, &[1.0, 2.0], &[0.5, next_down]),
+        (1, &[next_up, 2.0], &[1.0, next_down]),
+        (2, &[0.0, 1.0], &[-f64::MIN_POSITIVE]),
+        (3, &[f64::MIN_POSITIVE, 1.0], &[0.0]),
+        (4, &[-1.0, 0.0, 1.0], &[]),
+        (5, &[f64::MIN_POSITIVE, 1.0], &[0.0]),
+        (6, &[f64::MIN_POSITIVE, 32.0], &[0.0]),
+        (7, &[f64::MIN_POSITIVE, 1.0], &[0.0]),
+    ];
+    for (field, accepted, rejected) in bounds {
+        for &v in accepted {
+            assert_eq!(flag(field, v).check(), Ok(()), "field {field} accepts {v}");
+        }
+        for &v in rejected {
+            assert_eq!(flag(field, v).check(), err(field, v), "field {field}");
+        }
+    }
+    // two invalid flags report the first in field order; check() runs before file validation
+    let mut two = flag(1, 1.0);
+    two.factor = Some(0.5);
+    assert_eq!(two.check(), err(0, 0.5));
     let bad_file = RopeScaling {
         kind: RopeScalingType::Yarn,
         factor: 0.25,
         ..RopeScaling::none()
     };
-    let e = RopeScalingArgs::default().resolve(&bad_file).unwrap_err();
-    assert!(e.contains("factor"), "{e}");
+    assert_eq!(
+        flag(0, 0.5).resolve(&bad_file).unwrap_err(),
+        message(0, 0.5)
+    );
+    assert!(
+        RopeScalingArgs::default()
+            .resolve(&bad_file)
+            .unwrap_err()
+            .contains("factor")
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------

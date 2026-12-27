@@ -30,6 +30,21 @@ pub struct RopeScalingArgs {
     pub beta_slow: Option<f64>,
 }
 
+/// A bound accepting every finite value: the ext factor allows negatives, only non-finite values are refused.
+const ANY_FINITE: (f64, bool) = (f64::NEG_INFINITY, true);
+
+/// Error-message prefixes for the flag checks; [`RopeScalingArgs::check`] appends `, not {value}`.
+const FACTOR_MSG: &str =
+    "the rope scale must be a finite value >= 1 (it extends the context, not shrinks it)";
+const FREQ_BASE_MSG: &str = "the rope frequency base must be a finite value above 1";
+const FREQ_SCALE_MSG: &str =
+    "the rope frequency scale must be finite and not negative (0 = 1/factor)";
+const ORIG_CTX_MSG: &str = "the original (trained) context must be a finite value above 0";
+const EXT_FACTOR_MSG: &str = "the YaRN ext factor must be finite (negative = auto)";
+const ATTN_FACTOR_MSG: &str = "the attention factor must be finite and above 0";
+const BETA_FAST_MSG: &str = "the YaRN beta-fast must be finite and above 0";
+const BETA_SLOW_MSG: &str = "the YaRN beta-slow must be finite and above 0";
+
 impl RopeScalingArgs {
     /// Whether anything was given at all (all defaults = the flags and config say nothing).
     #[must_use]
@@ -43,61 +58,22 @@ impl RopeScalingArgs {
     /// # Errors
     /// A message naming the offending value.
     pub fn check(&self) -> Result<(), String> {
-        if let Some(f) = self.factor
-            && !(f.is_finite() && f >= 1.0)
-        {
-            return Err(format!(
-                "the rope scale must be a finite value >= 1 (it extends the context, not shrinks it), not {f}"
-            ));
-        }
-        if let Some(b) = self.freq_base
-            && !(b.is_finite() && b > 1.0)
-        {
-            return Err(format!(
-                "the rope frequency base must be a finite value above 1, not {b}"
-            ));
-        }
-        if let Some(s) = self.freq_scale
-            && !(s.is_finite() && s >= 0.0)
-        {
-            return Err(format!(
-                "the rope frequency scale must be finite and not negative (0 = 1/factor), not {s}"
-            ));
-        }
-        if let Some(c) = self.orig_ctx
-            && !(c.is_finite() && c > 0.0)
-        {
-            return Err(format!(
-                "the original (trained) context must be a finite value above 0, not {c}"
-            ));
-        }
-        if let Some(e) = self.ext_factor
-            && !e.is_finite()
-        {
-            return Err(format!(
-                "the YaRN ext factor must be finite (negative = auto), not {e}"
-            ));
-        }
-        if let Some(a) = self.attn_factor
-            && !(a.is_finite() && a > 0.0)
-        {
-            return Err(format!(
-                "the attention factor must be finite and above 0, not {a}"
-            ));
-        }
-        if let Some(b) = self.beta_fast
-            && !(b.is_finite() && b > 0.0)
-        {
-            return Err(format!(
-                "the YaRN beta-fast must be finite and above 0, not {b}"
-            ));
-        }
-        if let Some(b) = self.beta_slow
-            && !(b.is_finite() && b > 0.0)
-        {
-            return Err(format!(
-                "the YaRN beta-slow must be finite and above 0, not {b}"
-            ));
+        let flags = [
+            (self.factor, (1.0, true), FACTOR_MSG),
+            (self.freq_base, (1.0, false), FREQ_BASE_MSG),
+            (self.freq_scale, (0.0, true), FREQ_SCALE_MSG),
+            (self.orig_ctx, (0.0, false), ORIG_CTX_MSG),
+            (self.ext_factor, ANY_FINITE, EXT_FACTOR_MSG),
+            (self.attn_factor, (0.0, false), ATTN_FACTOR_MSG),
+            (self.beta_fast, (0.0, false), BETA_FAST_MSG),
+            (self.beta_slow, (0.0, false), BETA_SLOW_MSG),
+        ];
+        for (value, (low, inclusive), message) in flags {
+            if let Some(v) = value
+                && (!v.is_finite() || if inclusive { v < low } else { v <= low })
+            {
+                return Err(format!("{message}, not {v}"));
+            }
         }
         Ok(())
     }
