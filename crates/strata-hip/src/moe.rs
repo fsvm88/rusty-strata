@@ -374,6 +374,7 @@ struct Shape {
 impl Work {
     fn new(hip: &Hip, w: &Shape) -> Result<Self, HipError> {
         let f = |n: usize| f32_buffer(hip, n);
+        let q8 = crate::shapes::q8_0_scratch(w.q8_n);
         Ok(Self {
             token: hip.alloc(4)?,
             x: f(w.e)?,
@@ -395,8 +396,8 @@ impl Work {
             wts: hip.alloc(w.used * 4)?,
             scores: f(w.context * w.n_head)?,
             scalar: f(1)?,
-            q8d: hip.alloc(w.q8_n.div_ceil(32) * 2)?,
-            q8s: hip.alloc(w.q8_n.div_ceil(32) * 32)?,
+            q8d: hip.alloc(q8.scales)?,
+            q8s: hip.alloc(q8.data)?,
         })
     }
 }
@@ -847,13 +848,8 @@ impl<'a> HipMoe<'a> {
     pub fn expert_bucketed(&self) -> bool {
         let s = &self.shape;
         self.family() == MoeFamily::Qwen3
-            && self
-                .layers
-                .iter()
-                .all(|l| [&l.gate, &l.up, &l.down].iter().all(|m| m.bucketable()))
-            && s.e.is_multiple_of(256)
-            && s.ff.is_multiple_of(256)
-            && s.experts <= 256
+            && self.layers.iter().all(layer_bucketed)
+            && bucket_shape(s.e, s.ff, s.experts)
     }
 
     expert_resize_methods!(direct, resize_mats, offloaded);
@@ -1107,18 +1103,22 @@ impl HipMoe<'_> {
     session_state_methods!();
 }
 
-/// Whether a token-batched chunk of `n` rows takes the expert-bucketed path: at least two rows (one row has no other pair
-/// to share an expert block with), every routed matrix a K-quant the tiled kernels cover, and the widths and counts they
-/// support (`bucket_build`'s 256 pairs and experts).
+/// The bucketed kernels' shape limits: widths whole 256 and at most 256 experts (`bucket_build`'s 256 pairs).
+fn bucket_shape(e: usize, ff: usize, experts: usize) -> bool {
+    e.is_multiple_of(256) && ff.is_multiple_of(256) && experts <= 256
+}
+
+/// Whether every routed matrix of a layer is a K-quant the tiled buckets cover.
+fn layer_bucketed(layer: &Layer) -> bool {
+    [&layer.gate, &layer.up, &layer.down]
+        .iter()
+        .all(|m| m.bucketable())
+}
+
+/// Whether a token-batched chunk of `n` rows takes the expert-bucketed path: at least two rows, the shape limits,
+/// at most 256 routed pairs, and every routed matrix bucketable.
 fn bucket_ok(n: usize, s: &Shape, layer: &Layer) -> bool {
-    n >= 2
-        && s.e.is_multiple_of(256)
-        && s.ff.is_multiple_of(256)
-        && s.experts <= 256
-        && n * s.used <= 256
-        && [&layer.gate, &layer.up, &layer.down]
-            .iter()
-            .all(|m| m.bucketable())
+    n >= 2 && bucket_shape(s.e, s.ff, s.experts) && n * s.used <= 256 && layer_bucketed(layer)
 }
 
 impl HipMoe<'_> {
@@ -1535,5 +1535,23 @@ impl HipMoe<'_> {
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         self.pos += n;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bucket_shape;
+
+    #[test]
+    fn bucket_shape_needs_whole_256_widths_and_at_most_256_experts() {
+        assert!(bucket_shape(512, 512, 256));
+        for (e, ff, experts) in [
+            (255, 512, 16),
+            (512, 255, 16),
+            (512, 512, 257),
+            (257, 512, 16),
+        ] {
+            assert!(!bucket_shape(e, ff, experts));
+        }
     }
 }

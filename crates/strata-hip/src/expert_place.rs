@@ -20,6 +20,7 @@
     reason = "layer plans, per-layer device state and chunk buffers are created by the engine constructor or the caller before these paths run, so the lookups cannot fail; construction returns its errors (ADR 0040)"
 )]
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 use strata_engine::expert_plan::{self, Profile};
@@ -388,17 +389,18 @@ pub fn load_placed<T>(
                 // (the KV cache, scratch, a dense matrix): shrinking the expert budget frees room for either; with
                 // no resident expert left there is nothing to give back and the error is the caller's
                 let other = hip.take_alloc_failure();
-                let Some(failed) = hip
-                    .take_segment_failure()
-                    .or(other.filter(|_| plan.resident_bytes > 0))
-                else {
-                    return Err(e);
-                };
                 // the first replan drops the failed segment's bytes (S08-R015); every later one drops twice the
                 // previous multiple of it, so a card that is short by hundreds of MiB converges in a handful of
                 // attempts instead of one segment (about 50-70 MiB) per attempt
-                let shrink = replan_shrink(failed, replans);
-                let next = plan.resident_bytes.min(budget).saturating_sub(shrink);
+                let Some((failed, next)) = next_budget(
+                    plan.resident_bytes,
+                    budget,
+                    hip.take_segment_failure(),
+                    other,
+                    replans,
+                ) else {
+                    return Err(e);
+                };
                 replans += 1;
                 tracing::warn!(
                     target: "strata::device",
@@ -456,6 +458,21 @@ fn check_host_cache_room(plan: &Plan, capacity: u64, available: u64) -> Result<(
 /// did not allocate: the failed segment's bytes, doubled for each earlier replan (capped at 2^16 times, saturating).
 fn replan_shrink(failed: u64, earlier: u32) -> u64 {
     failed.saturating_mul(1u64 << earlier.min(16))
+}
+
+/// `(failed, next)` for a load replan, or `None` when nothing can be given back; a segment failure wins.
+fn next_budget(
+    resident_bytes: u64,
+    budget: u64,
+    segment_failure: Option<u64>,
+    other_failure: Option<u64>,
+    replans: u32,
+) -> Option<(u64, u64)> {
+    let failed = segment_failure.or(other_failure.filter(|_| resident_bytes > 0))?;
+    let next = resident_bytes
+        .min(budget)
+        .saturating_sub(replan_shrink(failed, replans));
+    Some((failed, next))
 }
 
 /// The geometry of one routed tensor `name` of `n_expert` experts: dims `[cols, rows, experts]`, an exact kernel.
@@ -695,6 +712,37 @@ impl Account {
     }
 }
 
+/// The hottest non-resident experts of `ranked` that fit `budget` bytes, per layer in rank order; a missing layer
+/// or an expert whose bytes would overflow or cross the budget stops/skips as the original preload did.
+fn choose_preload<T>(
+    ranked: &[(u16, u16)],
+    resident: &[bool],
+    n_expert: usize,
+    by_layer: &[Option<(T, u64)>],
+    budget: u64,
+) -> Vec<Vec<usize>> {
+    let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); by_layer.len()];
+    let mut bytes = 0u64;
+    for &(l, e) in ranked {
+        let (l, e) = (usize::from(l), usize::from(e));
+        let Some(Some((_, per))) = by_layer.get(l) else {
+            continue;
+        };
+        if resident.get(l * n_expert + e).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(next) = bytes.checked_add(*per) else {
+            break;
+        };
+        if next > budget {
+            break;
+        }
+        bytes = next;
+        chosen[l].push(e);
+    }
+    chosen
+}
+
 /// What [`preload_host`] staged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PreloadReport {
@@ -730,22 +778,7 @@ pub(crate) fn preload_host(
             *slot = Some((ms, per as u64));
         }
     }
-    let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); by_layer.len()];
-    let mut bytes = 0u64;
-    for &(l, e) in &profile.ranked {
-        let (l, e) = (usize::from(l), usize::from(e));
-        let Some(Some((_, per))) = by_layer.get(l) else {
-            continue;
-        };
-        if mask.get(l * n + e).copied().unwrap_or(true) {
-            continue;
-        }
-        if bytes.saturating_add(*per) > budget {
-            break;
-        }
-        bytes += per;
-        chosen[l].push(e);
-    }
+    let chosen = choose_preload(&profile.ranked, mask, n, &by_layer, budget);
     let mut report = PreloadReport::default();
     for (l, ids) in chosen.iter().enumerate() {
         if ids.is_empty() {
@@ -783,6 +816,53 @@ pub(crate) struct MatTable {
     pub(crate) on_host: Vec<bool>,
 }
 
+/// Refuses an expert operation while a request is open unless `allowed`; `adrs` names the cited rules.
+fn require_request_closed(
+    hip: &Hip,
+    what: &str,
+    allowed: bool,
+    adrs: &str,
+) -> Result<(), HipError> {
+    if hip.in_request() && !allowed {
+        return Err(HipError::RequestOpen(format!(
+            "an expert {what} runs between requests ({adrs})"
+        )));
+    }
+    Ok(())
+}
+
+/// Checked `pairs`-cell route counts: non-empty ones are borrowed, an empty resize list becomes zeros, others refused.
+fn checked_counts<'a>(
+    n_expert: usize,
+    pairs: usize,
+    counts: &'a [u64],
+    empty_is_zero: bool,
+) -> Result<Cow<'a, [u64]>, HipError> {
+    let wrong_len = counts.len() != pairs && !(empty_is_zero && counts.is_empty());
+    if n_expert == 0 || wrong_len {
+        return Err(HipError::Invalid(format!(
+            "{} route counts for {pairs} (layer, expert) pairs",
+            counts.len()
+        )));
+    }
+    Ok(if counts.is_empty() && empty_is_zero {
+        Cow::Owned(vec![0; pairs])
+    } else {
+        Cow::Borrowed(counts)
+    })
+}
+
+/// The matrices of a pass indexed by global layer (`None` off the device or not given).
+fn mats_by_layer<T>(layers: usize, mats: Vec<(usize, T)>) -> Vec<Option<T>> {
+    let mut by_layer: Vec<Option<T>> = (0..layers).map(|_| None).collect();
+    for (layer, ms) in mats {
+        if let Some(slot) = by_layer.get_mut(layer) {
+            *slot = Some(ms);
+        }
+    }
+    by_layer
+}
+
 /// One swap pass between requests (ADR 0021 D6, D7; stage 3).
 ///
 /// The planner's swaps for `counts` are applied in order. Each swap copies the hot expert's bytes from its pinned home
@@ -809,11 +889,7 @@ pub(crate) fn swap_pass(
     counts: &[u64],
     max_swaps: usize,
 ) -> Result<SwapReport, HipError> {
-    if hip.in_request() {
-        return Err(HipError::RequestOpen(
-            "an expert swap pass runs between requests (ADR 0021 D7)".into(),
-        ));
-    }
+    require_request_closed(hip, "swap pass", false, "ADR 0021 D7")?;
     let Some(placed) = placed else {
         return Err(HipError::Invalid(
             "the model is not placed per expert (device.expert_profile): there is nothing to swap"
@@ -822,19 +898,9 @@ pub(crate) fn swap_pass(
     };
     let n = placed.n_expert();
     let pairs = placed.resident_mask().len();
-    if n == 0 || counts.len() != pairs {
-        return Err(HipError::Invalid(format!(
-            "{} route counts for {pairs} (layer, expert) pairs",
-            counts.len()
-        )));
-    }
-    let mut by_layer: Vec<Option<[&mut Mat; 3]>> = (0..pairs / n).map(|_| None).collect();
-    for (layer, ms) in mats {
-        if let Some(slot) = by_layer.get_mut(layer) {
-            *slot = Some(ms);
-        }
-    }
-    let swaps = expert_plan::plan_swaps(counts, placed.resident_mask(), n, max_swaps);
+    let counts = checked_counts(n, pairs, counts, false)?;
+    let mut by_layer = mats_by_layer(pairs / n, mats);
+    let swaps = expert_plan::plan_swaps(&counts, placed.resident_mask(), n, max_swaps);
     if swaps.is_empty() {
         return Ok(SwapReport {
             swaps,
@@ -1107,19 +1173,20 @@ type LayerMats<'a> = Vec<Option<[&'a mut Mat; 3]>>;
 
 /// The matrices of a resize, by global layer, with the checks every resize shares: no request is open, the model is placed
 /// per expert, the counts fit (empty counts are all zero).
-fn resize_setup<'a>(
+fn resize_setup<'a, 'c>(
     hip: &Hip,
     placed: Option<&Account>,
-    counts: &[u64],
+    counts: &'c [u64],
     mats: Vec<(usize, [&'a mut Mat; 3])>,
     what: &str,
-) -> Result<(usize, Vec<u64>, LayerMats<'a>), HipError> {
+) -> Result<(usize, Cow<'c, [u64]>, LayerMats<'a>), HipError> {
     // ADR 0056 G4 (S19-R159): the in-request guard's shrink is the one exception, at a pass boundary
-    if hip.in_request() && !(what == "shrink" && hip.resize_in_request_allowed()) {
-        return Err(HipError::RequestOpen(format!(
-            "an expert {what} runs between requests (ADR 0021 D7, D10)"
-        )));
-    }
+    require_request_closed(
+        hip,
+        what,
+        what == "shrink" && hip.resize_in_request_allowed(),
+        "ADR 0021 D7, D10",
+    )?;
     let Some(placed) = placed else {
         return Err(HipError::Invalid(format!(
             "the model is not placed per expert (device.expert_profile): there is nothing to {what}"
@@ -1127,23 +1194,8 @@ fn resize_setup<'a>(
     };
     let n = placed.n_expert();
     let pairs = placed.resident_mask().len();
-    if n == 0 || (!counts.is_empty() && counts.len() != pairs) {
-        return Err(HipError::Invalid(format!(
-            "{} route counts for {pairs} (layer, expert) pairs",
-            counts.len()
-        )));
-    }
-    let counts = if counts.is_empty() {
-        vec![0; pairs]
-    } else {
-        counts.to_vec()
-    };
-    let mut by_layer: Vec<Option<[&mut Mat; 3]>> = (0..pairs / n).map(|_| None).collect();
-    for (layer, ms) in mats {
-        if let Some(slot) = by_layer.get_mut(layer) {
-            *slot = Some(ms);
-        }
-    }
+    let counts = checked_counts(n, pairs, counts, true)?;
+    let by_layer = mats_by_layer(pairs / n, mats);
     Ok((n, counts, by_layer))
 }
 
@@ -1789,5 +1841,23 @@ mod tests {
     fn a_grow_with_no_counts_offers_the_lowest_ids_and_a_tie_goes_to_the_lower_layer() {
         let layers = [room(0, 10, 2, &[3, 1, 2]), room(1, 10, 2, &[0, 1])];
         assert_eq!(plan_grow(&[], 4, &layers, 1000), Some((0, vec![1, 2])));
+    }
+
+    #[test]
+    fn preload_counts_and_replan_stay_within_their_budgets() {
+        let by = [Some(((), 5u64)), Some(((), 10)), None];
+        let ranked = [(0, 1), (1, 0), (2, 0), (0, 0)];
+        let preload = |budget| choose_preload(&ranked, &[false; 6], 2, &by, budget);
+        assert_eq!(preload(20), vec![vec![1, 0], vec![0], vec![]]);
+        assert_eq!(preload(19), vec![vec![1], vec![0], vec![]]);
+        let max = [Some(((), u64::MAX)); 2];
+        let over = choose_preload(&[(0, 0), (1, 0)], &[false; 2], 1, &max, u64::MAX);
+        assert_eq!(over, vec![vec![0], vec![]]);
+        let counts = checked_counts(2, 2, &[1, 2], true).unwrap();
+        assert!(matches!(counts, Cow::Borrowed(_)));
+        assert_eq!(checked_counts(2, 2, &[], true).unwrap().as_ref(), [0, 0]);
+        let replan = next_budget(1000, 800, Some(64), Some(32), 1);
+        assert_eq!(replan, Some((64, 672)));
+        assert_eq!(next_budget(0, 800, None, Some(64), 0), None);
     }
 }

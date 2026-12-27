@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use strata_engine::linear::{Matrix, QAct};
 
 use crate::HipError;
+use crate::host_cache::HostExpertCache;
 use crate::mat::Mat;
 
 /// Rows per parallel task.
@@ -47,7 +48,7 @@ pub(crate) fn pick(ids: &[usize], max: usize, on_host: impl Fn(usize) -> bool) -
 }
 
 /// The staged host bytes of expert `id` in `c`.
-fn staged(c: &crate::host_cache::HostExpertCache, id: usize) -> Result<&[u8], HipError> {
+fn staged(c: &HostExpertCache, id: usize) -> Result<&[u8], HipError> {
     c.staged_bytes(id)
         .ok_or_else(|| HipError::Invalid(format!("CPU expert pool: expert {id} is not staged")))
 }
@@ -56,6 +57,20 @@ fn staged(c: &crate::host_cache::HostExpertCache, id: usize) -> Result<&[u8], Hi
 fn matrix<'a>(m: &Mat, bytes: &'a [u8]) -> Result<Matrix<'a>, HipError> {
     Matrix::new(bytes, m.kind(), m.rows(), m.cols())
         .map_err(|e| HipError::Invalid(format!("CPU expert pool: {e}")))
+}
+
+/// The staged `[gate, up, down]` matrices of `ids` in order; the guards keep the slots in place.
+fn staged_mats<'a>(
+    mats: [&Mat; 3],
+    guards: [&'a HostExpertCache; 3],
+    ids: &[usize],
+) -> Result<Vec<[Matrix<'a>; 3]>, HipError> {
+    let mut staged_ids = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let get = |i: usize| matrix(mats[i], staged(guards[i], id)?);
+        staged_ids.push([get(0)?, get(1)?, get(2)?]);
+    }
+    Ok(staged_ids)
 }
 
 /// The activation quantised for `ty`'s CPU kernel.
@@ -85,14 +100,7 @@ pub(crate) fn experts(
             "CPU expert pool: the routed matrices have no host cache".into(),
         ));
     };
-    let mut mats = Vec::with_capacity(ids.len());
-    for &id in ids {
-        mats.push([
-            matrix(gate, staged(&gc, id)?)?,
-            matrix(up, staged(&uc, id)?)?,
-            matrix(down, staged(&dc, id)?)?,
-        ]);
-    }
+    let mats = staged_mats([gate, up, down], [&gc, &uc, &dc], ids)?;
     let (ff, e) = (gate.rows(), down.rows());
     let ax = [act(gate.kind(), x)?, act(up.kind(), x)?];
     // gate and up: (expert, matrix, row chunk) tasks
@@ -204,14 +212,7 @@ pub(crate) fn experts_spin(
             "CPU expert pool: the routed matrices have no host cache".into(),
         ));
     };
-    let mut mats = Vec::with_capacity(ids.len());
-    for &id in ids {
-        mats.push([
-            matrix(gate, staged(&gc, id)?)?,
-            matrix(up, staged(&uc, id)?)?,
-            matrix(down, staged(&dc, id)?)?,
-        ]);
-    }
+    let mats = staged_mats([gate, up, down], [&gc, &uc, &dc], ids)?;
     let (ff, e, nk) = (gate.rows(), down.rows(), ids.len());
     let ax = [act(gate.kind(), x)?, act(up.kind(), x)?];
     let pool = spin();

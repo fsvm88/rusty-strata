@@ -27,28 +27,18 @@
 
 mod common;
 use common::{
-    ARCHS, Arch, CTX, MatCheck, Quant, Spec, hip_enabled_for, host_bytes, load_hip,
-    mask_from_tables, mask_of, mat_checks, n_experts, profile_of, same_logits, slot_bytes,
-    spec_for,
+    ARCHS, Arch, MatCheck, Quant, Spec, hip_enabled_for, host_bytes, load_hip, mask_from_tables,
+    mask_of, mat_checks, n_experts, profile_of, same_logits, slot_bytes, spec_for,
 };
 #[path = "common/expert.rs"]
 mod expert;
-use expert::fixture_set;
+use expert::{PlacementTrace, TOKENS, assert_fresh_placement, fixture_set, load};
 
 use strata_gguf::GgufSet;
+use strata_hip::HipError;
 use strata_hip::expert_place::{
     GrowLayer, PlacementReport, ResizeReport, SegInfo, plan_grow, plan_shrink, slots_per_segment,
 };
-use strata_hip::model4::HipQwen4;
-use strata_hip::model35::HipQwen35;
-use strata_hip::moe::{HipMoe, MoeFamily};
-use strata_hip::{Hip, HipError};
-
-/// The token script: each request consumes the next tokens (prefill, then single-token forwards).
-const TOKENS: [u32; 32] = [
-    5, 17, 3, 90, 41, 41, 8, 63, 12, 7, 22, 30, 58, 2, 77, 19, 44, 9, 88, 51, 26, 73, 14, 60, 33,
-    66, 4, 85, 29, 11, 70, 48,
-];
 
 /// The premise of the byte arithmetic below: every layer has the same slot bytes, so one segment's bytes are the same
 /// for every layer.
@@ -249,97 +239,6 @@ struct Trace {
     mask_report: Vec<bool>,
 }
 
-/// The model of one architecture, for the driver.
-#[allow(clippy::large_enum_variant)] // a test-only handle, one per run
-enum Model<'a> {
-    Qwen3(HipMoe<'a>),
-    Moe(HipMoe<'a>),
-    Qwen35(HipQwen35<'a>),
-    Qwen4(HipQwen4<'a>),
-}
-
-impl Model<'_> {
-    fn hip(&self) -> &Hip {
-        match self {
-            Self::Qwen3(m) => m.hip(),
-            Self::Moe(m) => m.hip(),
-            Self::Qwen35(m) => m.hip(),
-            Self::Qwen4(m) => m.hip(),
-        }
-    }
-
-    fn prefill(&mut self, t: &[u32]) {
-        let r = match self {
-            Self::Qwen3(m) => m.prefill(t),
-            Self::Moe(m) => m.prefill(t),
-            Self::Qwen35(m) => m.prefill(t),
-            Self::Qwen4(m) => m.prefill(t),
-        };
-        r.expect("prefill");
-    }
-
-    fn forward(&mut self, t: u32) -> Vec<f32> {
-        let r = match self {
-            Self::Qwen3(m) => m.forward(t),
-            Self::Moe(m) => m.forward(t),
-            Self::Qwen35(m) => m.forward(t),
-            Self::Qwen4(m) => m.forward(t),
-        };
-        r.expect("forward")
-    }
-
-    /// The route counts since the last call (the counters are on for a placed model).
-    fn routes(&self) -> Vec<u64> {
-        let r = match self {
-            Self::Qwen3(m) => m.take_route_counts(),
-            Self::Moe(m) => m.take_route_counts(),
-            Self::Qwen35(m) => m.take_route_counts(),
-            Self::Qwen4(m) => m.take_route_counts(),
-        };
-        r.expect("route counts")
-            .expect("counting is on for a placed model")
-    }
-
-    /// The shrink of stage 5 (`expert_shrink_pass`): frees the coldest segments until `need` bytes are freed.
-    fn shrink(&mut self, counts: &[u64], need: u64) -> Result<ResizeReport, HipError> {
-        match self {
-            Self::Qwen3(m) => m.expert_shrink_pass(counts, need),
-            Self::Moe(m) => m.expert_shrink_pass(counts, need),
-            Self::Qwen35(m) => m.expert_shrink_pass(counts, need),
-            Self::Qwen4(m) => m.expert_shrink_pass(counts, need),
-        }
-    }
-
-    /// The grow of stage 5 (`expert_grow_pass`): adds segments of the hottest non-resident experts within `max` bytes.
-    fn grow(&mut self, counts: &[u64], max: u64) -> Result<ResizeReport, HipError> {
-        match self {
-            Self::Qwen3(m) => m.expert_grow_pass(counts, max),
-            Self::Moe(m) => m.expert_grow_pass(counts, max),
-            Self::Qwen35(m) => m.expert_grow_pass(counts, max),
-            Self::Qwen4(m) => m.expert_grow_pass(counts, max),
-        }
-    }
-}
-
-fn load<'a>(arch: Arch, hip: Hip, set: &'a GgufSet, n_layer: usize) -> Model<'a> {
-    match arch {
-        Arch::Qwen3 => Model::Qwen3(
-            HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Qwen3).expect("load"),
-        ),
-        Arch::Qwen2 => {
-            Model::Moe(HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Qwen2).expect("load"))
-        }
-        Arch::Mixtral => Model::Moe(
-            HipMoe::load_split(hip, set, CTX, n_layer, MoeFamily::Mixtral).expect("load"),
-        ),
-        Arch::Qwen35 => Model::Qwen35(HipQwen35::load_split(hip, set, CTX, n_layer).expect("load")),
-        Arch::Qwen4 => {
-            let mask = vec![true; n_layer];
-            Model::Qwen4(HipQwen4::load_split(hip, set, CTX, &mask).expect("load"))
-        }
-    }
-}
-
 /// Runs the events on a fresh device with `spec`, and reports.
 fn drive(
     arch: Arch,
@@ -423,49 +322,9 @@ fn drive(
     t
 }
 
-/// The checks every placement after a resize must pass: the tables are a fresh load's, and the bytes are right.
-fn assert_fresh_placement(after: &Trace, fresh: &Trace, mask: &[bool], what: &str) {
-    assert_eq!(
-        after.mask_table, mask,
-        "{what}: the tables hold the expected residents"
-    );
-    assert_eq!(
-        after.mask_report, mask,
-        "{what}: the report's resident list agrees with the tables"
-    );
-    assert_eq!(
-        fresh.mask_table, mask,
-        "{what}: the fresh load holds the same residents"
-    );
-    assert_eq!(after.mats.len(), fresh.mats.len(), "{what}: matrix count");
-    for (a, f) in after.mats.iter().zip(&fresh.mats) {
-        assert_eq!(
-            (a.layer, a.matrix),
-            (f.layer, f.matrix),
-            "{what}: matrix order"
-        );
-        assert_eq!(
-            a.on_host, f.on_host,
-            "{what}: layer {} {}: the host/device split",
-            a.layer, a.matrix
-        );
-    }
-    for m in after.mats.iter().chain(&fresh.mats) {
-        assert!(
-            m.dev_ok,
-            "{what}: layer {} matrix {}: the device table is not the host map",
-            m.layer, m.matrix
-        );
-        assert!(
-            m.bytes_ok,
-            "{what}: layer {} matrix {}: an entry's bytes differ from the file",
-            m.layer, m.matrix
-        );
-        assert!(
-            m.home_ok,
-            "{what}: layer {} matrix {}: a home entry is not home + e * per_expert",
-            m.layer, m.matrix
-        );
+impl PlacementTrace for Trace {
+    fn placement_parts(&self) -> (&[bool], &[bool], &[MatCheck]) {
+        (&self.mask_table, &self.mask_report, &self.mats)
     }
 }
 
