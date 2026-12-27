@@ -5,7 +5,7 @@
 
 use strata_gguf::GgmlType;
 
-use crate::shapes::delta_need;
+use crate::shapes::{check_rotated, check_top_k, delta_need, split_min_cells};
 use crate::{Buffer, Hip, HipError, check, ffi};
 
 /// The tile table of one expert-bucketed chunk: `expert[k]` is tile `k`'s expert, `pairs[4k..4k+4]` its pairs (-1
@@ -792,9 +792,7 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n_head, hd, n_rot, pos0, rows])?;
-        if hd > 256 {
-            return Err(HipError::Invalid(format!("head length {hd} over 256")));
-        }
+        check_rotated(hd, n_rot)?;
         let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
         // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
         check("qk_norm_rope_rows", unsafe {
@@ -1177,25 +1175,12 @@ impl Hip {
                 "attention of {rows} rows from {n_pos0} cells"
             )));
         };
-        // A packed cache takes the split kernel on the single-row (decode) form only: the tiled prompt kernels below
-        // read f32 caches (a packed prompt chunk keeps the generic row kernel).
-        // Bonsai mode (`set_attn_matrix_core_rows(1)`): decode, windows and packed prompt chunks take the matrix-core kernel, which reads
-        // any cache format. Crossover below which the generic row kernel is faster (the split form costs about 60 us a layer),
-        // measured on Bonsai 2.5 decode (24 heads over 4 KV heads, head size 256): f32 about 3000 cells, q8_0 and q4_0 about
-        // 1500-2000 (a packed cache gains earlier because the generic kernel dequantises every value).
+        // (the tiled prompt kernels read f32 caches: a packed prompt chunk keeps the generic row kernel unless in Bonsai mode,
+        // `set_attn_matrix_core_rows(1)`)
         let bonsai = self.attn_matrix_core_rows() == 1;
-        // (a verify window of 2 to 15 rows reads a packed cache through the same kernel: without this it took the generic per-head
-        // kernel, whose cost grows with every cached cell and took the MTP gain away beyond a few thousand cells on a q4_0 cache)
-        let packed_ok = (kc.packed || vc.packed) && (rows == 1 || bonsai);
-        let min_cells = if bonsai && rows == 1 {
-            if packed_ok { 1536 } else { 3072 }
-        } else if packed_ok {
-            128
-        } else {
-            384
-        };
+        let min_cells = split_min_cells(bonsai, rows, kc.packed || vc.packed);
         if win.is_none()
-            && (packed_ok || (!kc.packed && !vc.packed))
+            && let Some(min_cells) = min_cells
             && self.attn_split_ok_chunks(
                 widest,
                 widest,
@@ -1383,14 +1368,7 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n, k, rows])?;
-        if !(1..=64).contains(&k) {
-            return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
-        }
-        if k > n {
-            return Err(HipError::Invalid(format!(
-                "top-k {k} is more than the {n} routing logits"
-            )));
-        }
+        check_top_k(k, n)?;
         // the fast kernel's 16-register row covers 512 experts; the exact kernel handles any `n`
         if self.fast_matvec() && n <= 512 {
             return self.router_fast(logits, n, k, norm, probs, ids, wts, rows);

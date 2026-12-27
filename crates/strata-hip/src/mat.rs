@@ -2457,9 +2457,10 @@ pub(crate) struct ChunkDims {
 
 impl ChunkWork {
     pub(crate) fn new(hip: &Hip, w: &ChunkDims) -> Result<Self, HipError> {
-        // the attention scores of a chunk: rows x heads x (context + rows) values; keep them under 128 MiB
+        // the attention scores of a chunk: rows x heads x (context + rows) values; under 128 MiB (`STRATA_HIP_SCORES_MIB` is read by
+        // `model35` and `model4` only)
         let per_row = (w.context + w.rows) * w.n_head * 4;
-        let cap = ((128usize << 20) / per_row.max(1)).clamp(1, w.rows);
+        let cap = crate::shapes::rows_in(128, per_row, w.rows);
         let f = |n: usize| f32_buffer(hip, n * cap);
         let pairs = w.used * cap;
         Ok(Self {

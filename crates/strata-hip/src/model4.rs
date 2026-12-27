@@ -26,6 +26,7 @@ use crate::expert_place;
 use crate::hc_path::{Down, HcPath, Inject, Proj, Up};
 use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::model35::Moe35;
+use crate::shapes;
 use crate::shared_impl::expert_resize_methods;
 use crate::shared_impl::{expert_slots_fn, take_expert_stats_fn, take_route_counts_fn};
 use crate::whole_model;
@@ -2823,14 +2824,13 @@ impl Chunk4 {
             CHUNK_ROWS
         };
         let per_row = (s.context + rows) * s.n_head * 4;
-        // The scores scratch is `cap` rows of one float per cell per head, so the chunk size falls as the configured context grows: with a
-        // fixed 128 MiB a 65,536-cell context ran 31-row chunks instead of 256 (every expert re-read ~8x as often: 4k-token prefill 96 against
-        // 223 tok/s at 16k). Like `model35`: enough for a full chunk, between 128 and 512 MiB; `STRATA_HIP_SCORES_MIB` overrides.
+        // 128 MiB of attention scores, one float per cell per head and row; `STRATA_HIP_SCORES_MIB` overrides. A small scratch costs little
+        // here, unlike in `model35`: it bounds the attention's sub-block and not the chunk (see `acap`).
         let budget_mib =
             strata_gguf::switch::number::<usize>("STRATA_HIP_SCORES_MIB").unwrap_or(128);
         // The scores scratch only bounds the attention's query sub-block (`acap`); every other buffer, and so the chunk the
         // grouped experts see (each expert is read once per chunk, not once per sub-block), is `rows` tall (ADR 0051 step 3).
-        let acap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
+        let acap = shapes::rows_in(budget_mib, per_row, rows);
         let acap = match hip.attn_rows_cap() {
             0 => acap,
             n => acap.min(n),
@@ -2848,7 +2848,7 @@ impl Chunk4 {
         // blocks, `q_width` cells, `q_width` scores a head); 108 rows a launch at a 16k context became ~700, ~+2% 8k
         // prefill on Qwen4-35B-A3B (fewer launches, fuller grids). The ranks are no longer kept (S19-R168).
         let q_row = (q_stride + q_width * (1 + s.n_head)) * 4;
-        let qcap = ((budget_mib << 20) / q_row.max(1)).clamp(1, rows);
+        let qcap = shapes::rows_in(budget_mib, q_row, rows);
         let qcap = match hip.attn_rows_cap() {
             0 => qcap,
             n => qcap.min(n),

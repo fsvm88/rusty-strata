@@ -23,6 +23,7 @@ use strata_gguf::{GgmlType, GgufSet};
 use crate::expert_place;
 use crate::kvfmt::cell_bytes;
 use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
+use crate::shapes;
 use crate::shared_impl::expert_resize_methods;
 use crate::shared_impl::{
     expert_slots_fn, forward_fn, prefill_moe_fn, take_expert_stats_fn, take_route_counts_fn,
@@ -1848,7 +1849,7 @@ impl Chunk35 {
         // 1,134 tok/s with full 256-row chunks; a 512-row chunk gains nothing). `STRATA_HIP_SCORES_MIB` overrides.
         let budget_mib = strata_gguf::switch::number::<usize>("STRATA_HIP_SCORES_MIB")
             .unwrap_or_else(|| (((rows * per_row) >> 20) + 1).clamp(128, 512));
-        let cap = ((budget_mib << 20) / per_row.max(1)).clamp(1, rows);
+        let cap = shapes::rows_in(budget_mib, per_row, rows);
         // the scratch holds the larger of a prompt chunk's partials and the 15 rows a window or decode step may take
         let score_floats = (cap * stride_prompt).max(15.min(rows) * stride) * s.n_head;
         let f = |n: usize| f32_buffer(hip, n * cap);

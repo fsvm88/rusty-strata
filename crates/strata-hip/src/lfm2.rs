@@ -180,12 +180,7 @@ impl<'a> HipLfm2<'a> {
         cpu.set_rope_scaling(scaling).map_err(model_error)?;
         let hp = cpu.hp.clone();
         whole_model::check_load(&hip, "lfm2moe", context)?;
-        if hp.head_dim > 256 || !hp.head_dim.is_multiple_of(4) {
-            return Err(HipError::Unsupported(format!(
-                "head size {} is outside the attention kernel's range",
-                hp.head_dim
-            )));
-        }
+        whole_model::check_head(hp.head_dim, 0, 256)?;
         let (e, nh, nkv, hd, l) = (hp.n_embd, hp.n_head, hp.n_head_kv, hp.head_dim, hp.l_cache);
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {

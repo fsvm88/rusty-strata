@@ -130,6 +130,54 @@ impl DeltaNeed {
     }
 }
 
+/// From how many cells on an attention of `rows` rows takes the split kernel; `None` when it cannot. The generic kernel is faster below
+/// (the split form costs about 60 us a layer). `bonsai`: every attention may take the matrix-core kernel, which reads any cache format;
+/// else a packed cache is read by the split kernel in the one-row form only. Measured on Bonsai 2.5 decode (24 heads over 4 KV heads of
+/// 256): f32 about 3,000 cells, q8_0 and q4_0 about 1,500 to 2,000 (the generic kernel dequantises every value, so a packed cache gains
+/// earlier). A verify window of 2 to 15 rows must take it too: the generic kernel's cost grows with every cached cell.
+pub(crate) fn split_min_cells(bonsai: bool, rows: usize, packed: bool) -> Option<usize> {
+    match (bonsai, rows == 1, packed) {
+        (false, false, true) => None,
+        (true, true, true) => Some(1536),
+        (true, true, false) => Some(3072),
+        (_, _, true) => Some(128),
+        (_, _, false) => Some(384),
+    }
+}
+
+/// # Errors
+/// [`HipError::Invalid`] for heads that the rope kernels do not take: over 256 wide, or rotated by an odd number of values.
+pub(crate) fn check_rotated(hd: usize, n_rot: usize) -> Result<(), HipError> {
+    if hd > 256 {
+        return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
+    }
+    if !n_rot.is_multiple_of(2) {
+        return Err(HipError::Invalid(format!("rotate length {n_rot} is odd")));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// [`HipError::Invalid`] for a selection of `k` out of `n` logits that the routers do not make. More than there are would leave a round
+/// in which every entry is used, and read before the first one.
+pub(crate) fn check_top_k(k: usize, n: usize) -> Result<(), HipError> {
+    if !(1..=64).contains(&k) {
+        return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
+    }
+    if k > n {
+        return Err(HipError::Invalid(format!(
+            "top-k {k} is more than the {n} routing logits"
+        )));
+    }
+    Ok(())
+}
+
+/// How many of `rows` rows of `row_bytes` a scratch of `mib` MiB holds, one at least.
+pub(crate) fn rows_in(mib: usize, row_bytes: usize, rows: usize) -> usize {
+    let bytes = mib.saturating_mul(1 << 20);
+    (bytes / row_bytes.max(1)).clamp(1, rows.max(1))
+}
+
 /// Refuses the launch `what` when the quantised activation `b` is shorter than `need` bytes.
 pub(crate) fn check_activation(what: &str, b: &Buffer, need: usize) -> Result<(), HipError> {
     if b.bytes < need {
@@ -205,6 +253,37 @@ mod tests {
             let got = need.check("test", (&state, &conv), [&g, &beta], &out);
             assert_eq!(got.is_ok(), short == sizes.len(), "{short}: {got:?}");
         }
+    }
+
+    #[test]
+    fn a_long_enough_attention_is_split() {
+        let table = |packed| {
+            [(false, 1), (false, 8), (true, 1), (true, 8)]
+                .map(|(bonsai, rows)| split_min_cells(bonsai, rows, packed))
+        };
+        assert_eq!(table(false), [Some(384), Some(384), Some(3072), Some(384)]);
+        assert_eq!(table(true), [Some(128), None, Some(1536), Some(128)]);
+    }
+
+    // covers S11-R011
+    #[test]
+    fn heads_and_selections_outside_the_kernels_are_refused() {
+        assert!(check_rotated(256, 128).is_ok() && check_rotated(8, 0).is_ok());
+        assert!(check_rotated(257, 128).is_err() && check_rotated(256, 127).is_err());
+        assert!(check_top_k(1, 1).is_ok() && check_top_k(64, 64).is_ok());
+        for (k, n) in [(0, 8), (65, 100), (9, 8)] {
+            assert!(check_top_k(k, n).is_err(), "{k} of {n}");
+        }
+    }
+
+    #[test]
+    fn a_scratch_holds_whole_rows_and_one_at_least() {
+        assert_eq!(rows_in(1, 1 << 18, 256), 4);
+        assert_eq!(rows_in(1, (1 << 18) + 1, 256), 3);
+        assert_eq!((rows_in(128, 8, 256), rows_in(0, 8, 256)), (256, 1));
+        assert_eq!((rows_in(1, 1 << 30, 256), rows_in(1, 0, 256)), (1, 256));
+        // an absurd STRATA_HIP_SCORES_MIB used to shift its bits away
+        assert_eq!(rows_in(usize::MAX, 1 << 20, 256), 256);
     }
 
     // covers S11-R011

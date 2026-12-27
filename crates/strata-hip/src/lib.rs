@@ -2541,9 +2541,7 @@ impl Hip {
     ) -> Result<(), HipError> {
         int_args(&[n_head, hd, n_rot])?;
         int(pos)?;
-        if hd > 256 {
-            return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
-        }
+        shapes::check_rotated(hd, n_rot)?;
         let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
         // SAFETY: each block reads `hd` values from `x`/`gain` and writes `out`.
         check("qk_norm_rope", unsafe {
@@ -2582,12 +2580,7 @@ impl Hip {
     ) -> Result<(), HipError> {
         int_args(&[n_head, hd, n_rot])?;
         int(pos)?;
-        if hd > 256 {
-            return Err(HipError::Invalid(format!("head dimension {hd} over 256")));
-        }
-        if !n_rot.is_multiple_of(2) {
-            return Err(HipError::Invalid(format!("rotate length {n_rot} is odd")));
-        }
+        shapes::check_rotated(hd, n_rot)?;
         let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
         // SAFETY: each block reads `hd` values and writes `hd` values.
         check("rope", unsafe {
@@ -3592,17 +3585,17 @@ impl Hip {
         if scores.bytes < score_bytes || out.bytes < out_bytes {
             return Err(HipError::Invalid("attention scratch too small".into()));
         }
-        // the packed-cache kernel dequantises a key row into `float kf[256]`; a head wider than that would write past
-        // it. The model paths cap `head_dim` through rope, but `attention` is public.
+        // the generic kernel takes heads of up to 256; the split one reads wider heads from an f32 cache only
         if hd > 256 && (kc.packed || vc.packed) {
             return Err(HipError::Invalid(format!(
                 "a packed KV cache with head_dim {hd} exceeds the 256-wide kernel row"
             )));
         }
-        // f32 and packed caches both take the split kernel; a QSA selection (`cells`) does not. A packed cache reads
-        // every value through a conversion, so it gains from the split down to a smaller cell count.
-        let min_cells = if kc.packed || vc.packed { 128 } else { 384 };
-        if cells.is_none() && self.attn_split_ok(n_pos, n_pos, hd, n_pos, min_cells) {
+        // f32 and packed caches both take the split kernel; a QSA selection (`cells`) does not
+        let min_cells = shapes::split_min_cells(false, 1, kc.packed || vc.packed);
+        if cells.is_none()
+            && min_cells.is_some_and(|min| self.attn_split_ok(n_pos, n_pos, hd, n_pos, min))
+        {
             return self.attention_split(
                 (q, kc, vc),
                 (None, gate),
@@ -3652,15 +3645,7 @@ impl Hip {
         wts: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[n, k])?;
-        if !(1..=64).contains(&k) {
-            return Err(HipError::Invalid(format!("top-k {k} outside 1..=64")));
-        }
-        // `k > n` leaves a selection round with every entry used (`redi[0] == -1`, then `probs[-1]`)
-        if k > n {
-            return Err(HipError::Invalid(format!(
-                "top-k {k} is more than the {n} routing logits"
-            )));
-        }
+        shapes::check_top_k(k, n)?;
         // the fast kernel keeps a row of up to 512 experts in 16 registers per lane; above that the exact kernel
         if self.fast_matvec() && n <= 512 {
             return self.router_fast(logits, n, k, norm, probs, ids, wts, 1);
@@ -5483,7 +5468,7 @@ impl Hip {
     /// `scores` holds `rows * n_head * score_stride` values.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a packed cache, a head size that is not a multiple of 4 up to 256 or scratch that is too small.
+    /// [`HipError::Invalid`] for a head size that is not a multiple of 4 up to 512 or scratch that is too small.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_sink(
         &self,
