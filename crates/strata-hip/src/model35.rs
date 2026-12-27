@@ -704,10 +704,10 @@ impl<'a> HipQwen35<'a> {
                         .iter()
                         .all(|m| m.has_plain())
             });
-        let lane = if lane_ok {
-            Some(Lane35::new(&hip, &shape, &h)?)
-        } else {
-            None
+        let lane = match &chunk {
+            // a window or a decode step takes 8 rows, whatever the chunk
+            Some(c) if lane_ok => Some(Lane35::new(&hip, &shape, &h, c.cap.max(8))?),
+            _ => None,
         };
         let needs_q8 = output.as_ref().unwrap_or(&tok_embd).needs_q8_0_input()
             || layers.iter().any(|l| {
@@ -1356,9 +1356,9 @@ struct Lane35 {
 }
 
 impl Lane35 {
-    fn new(hip: &Hip, s: &Shape35, h: &Hp35) -> Result<Self, HipError> {
+    fn new(hip: &Hip, s: &Shape35, h: &Hp35, rows: usize) -> Result<Self, HipError> {
         // up to a whole prompt chunk of rows (Q8_1 for windows, one scale per 128 values for chunks: the same bytes per value)
-        let q = |width: usize| hip.alloc(Hip::q8_1_rows_bytes(width, 256));
+        let q = |width: usize| hip.alloc(Hip::q8_1_rows_bytes(width, rows));
         Ok(Self {
             qe: q(s.e)?,
             qatt: q(h.head_dim * h.n_head)?,

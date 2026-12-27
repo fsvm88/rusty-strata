@@ -12,8 +12,8 @@ use strata_engine::draft_rows::{DraftRows, HiddenSource};
 
 /// Draft rows per forward call (scratch size).
 const R: usize = 32;
-/// Fed rows held until the next proposal.
-pub(super) const PEND: usize = 256;
+/// Fed rows held until the next proposal; a longer prompt chunk makes the buffer as long as itself.
+const PEND: usize = 256;
 
 pub(super) struct Mtp35 {
     eh: Mat,
@@ -123,6 +123,7 @@ impl HipQwen35<'_> {
         let stride_dec = context + R + context / 64 + 1024;
         let stride_prompt = (context.div_ceil(256 * 8) + 1) * (hp.head_dim + 2) + 4096;
         let f = |n: usize| f32_buffer(hip, n);
+        let pend = self.chunk.as_ref().map_or(PEND, |c| c.cap.max(PEND));
         let m = Mtp35 {
             eh: Mat::load(hip, set, &name("nextn.eh_proj.weight"), 2 * e, e, 1)?,
             q: Mat::load(hip, set, &name("attn_q.weight"), e, qdim, 1)?,
@@ -177,10 +178,10 @@ impl HipQwen35<'_> {
             last: f(e)?,
             hout: f(e)?,
             prev_h: f(e)?,
-            pend_h: f(PEND * e)?,
+            pend_h: f(pend * e)?,
             idx: hip.alloc(4)?,
             k_max: k,
-            rows: DraftRows::new(PEND),
+            rows: DraftRows::new(pend),
             proposals: 0,
         };
         self.mtp = Some(m);
