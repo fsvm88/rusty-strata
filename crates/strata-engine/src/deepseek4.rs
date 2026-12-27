@@ -44,7 +44,8 @@ use crate::model::{
     grouped, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_finite, check_positive, check_tokens, reject_zero, set_rope_scaling_fn,
+    check_deepseek_heads, check_deepseek_outputs, check_expert_used, check_finite, check_positive,
+    check_streams_and_rope, check_tokens, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
 use crate::moe_lm::{load_dense, load_routed};
@@ -241,15 +242,7 @@ impl Deepseek4Hparams {
             ("vocabulary size", self.n_vocab),
         ];
         reject_zero(&positive)?;
-        if self.hc_mult != 4 {
-            return Err(ModelError::Unsupported(format!(
-                "hyper_connection.count = {}: the reference graph only runs 4 streams",
-                self.hc_mult
-            )));
-        }
-        if self.rope >= self.head_dim || !self.rope.is_multiple_of(2) {
-            return bad("rope.dimension_count must be even and below attention.key_length");
-        }
+        check_streams_and_rope(self.hc_mult, self.rope, self.head_dim)?;
         if self.indexer.head_dim < self.rope {
             return bad("attention.indexer.key_length is below rope.dimension_count");
         }
@@ -272,20 +265,12 @@ impl Deepseek4Hparams {
                 "compression ratio {r}: only 0, 4 and 128 are implemented"
             )));
         }
-        // the projection widths the load multiplies from the metadata
-        dim_mul(
-            "attention.head_count * attention.key_length",
-            self.n_head,
-            self.head_dim,
+        // the projection widths the load multiplies from the metadata; compressor rows pool `coff * width`
+        // values and store `coff * width * ratio` position embeddings (ratio 4/128, `coff` 1/2)
+        check_deepseek_heads(
+            (self.n_head, self.head_dim),
+            (self.indexer.n_head, self.indexer.head_dim),
         )?;
-        dim_mul(
-            "attention.indexer.head_count * attention.indexer.key_length",
-            self.indexer.n_head,
-            self.indexer.head_dim,
-        )?;
-        // the compressor pools `coff * width` values per row and stores `coff * width * ratio` position
-        // embeddings; the ratio is 4 or 128 and `coff` 1 or 2, so the bind's largest products are
-        // `128 * key_length` and `8 * indexer.key_length`
         dim_mul(
             "the compressor position-embedding width (128 * attention.key_length)",
             self.head_dim,
@@ -296,20 +281,10 @@ impl Deepseek4Hparams {
             self.indexer.head_dim,
             8,
         )?;
-        dim_mul(
-            "embedding_length * hyper_connection.count",
-            self.n_embd,
-            self.hc_mult,
-        )?;
-        dim_mul(
-            "expert_feed_forward_length * expert_shared_count",
-            self.n_ff_exp,
-            self.n_expert_shared,
-        )?;
-        dim_mul(
-            "attention.output_lora_rank * attention.output_group_count",
-            self.o_lora,
-            self.o_groups,
+        check_deepseek_outputs(
+            (self.n_embd, self.hc_mult),
+            (self.n_ff_exp, self.n_expert_shared),
+            (self.o_lora, self.o_groups),
         )?;
         check_positive(self.eps, self.rope_base)?;
         check_positive(self.eps, self.compress_rope_base)?;

@@ -811,14 +811,12 @@ impl<'a> Qwen4Exp<'a> {
                 let info = set
                     .tensor_info("per_layer_token_embd.weight")
                     .ok_or_else(|| ModelError::Tensor("per_layer_token_embd.weight".into()))?;
-                let need = h
-                    .offsets
-                    .iter()
-                    .zip(&h.vocab_sizes)
-                    .take(h.n_heads())
-                    .map(|(o, v)| o + v)
-                    .max()
-                    .unwrap_or(0);
+                let need = ngram::table_rows_needed(
+                    h.offsets.iter().zip(&h.vocab_sizes).take(h.n_heads()),
+                )
+                .ok_or_else(|| {
+                    ModelError::Hparam("per_layer_token_embd.weight: row count overflows".into())
+                })?;
                 if info.dims.len() != 2 || info.dims[0] as usize != h.row_dim || info.dims[1] < need
                 {
                     return Err(ModelError::Shape {
@@ -1677,7 +1675,7 @@ impl<'a> Qwen4Exp<'a> {
             },
         )?;
         let t2 = std::time::Instant::now();
-        let logits = head_logits(&self.output, &res, dh, (e, hp.n_vocab), all_rows, |r, n| {
+        let logits = head_logits(&self.output, &res, dh, all_rows, |r, n| {
             n.copy_from_slice(&self.hc_mix(&self.head, r).0)
         });
         crate::phases::record(crate::phases::CpuPhase::Embed, (t1 - t0).as_secs_f64());

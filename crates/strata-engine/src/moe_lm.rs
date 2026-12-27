@@ -842,7 +842,7 @@ impl<'a, H: HasDims, F: MoeBlock> MoeModel<'a, H, F> {
             },
         )?;
         let t2 = std::time::Instant::now();
-        let logits = head_logits(&self.output, &x, e, (e, d.n_vocab), all_rows, |x, n| {
+        let logits = head_logits(&self.output, &x, e, all_rows, |x, n| {
             rms_norm_weighted(x, &self.output_norm, d.eps, n)
         });
         crate::phases::record(crate::phases::CpuPhase::Embed, (t1 - t0).as_secs_f64());

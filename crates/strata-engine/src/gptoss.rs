@@ -735,14 +735,9 @@ impl<'a> GptOss<'a> {
         }
         let t1 = std::time::Instant::now();
         let t2 = t1;
-        let logits = head_logits(
-            &self.output,
-            &finals,
-            e,
-            (e, hp.n_vocab),
-            all_rows,
-            |x, n| rms_norm_weighted(x, &self.output_norm, hp.eps, n),
-        );
+        let logits = head_logits(&self.output, &finals, e, all_rows, |x, n| {
+            rms_norm_weighted(x, &self.output_norm, hp.eps, n)
+        });
         ensure_finite(&logits, hp.n_layer, "logits")?;
         let _ = t_embed;
         crate::phases::record(crate::phases::CpuPhase::Embed, t_embed);

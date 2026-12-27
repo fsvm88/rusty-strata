@@ -51,7 +51,8 @@ use crate::model::{
     grouped, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_finite, check_positive, check_tokens, reject_zero, set_rope_scaling_fn,
+    check_deepseek_heads, check_deepseek_outputs, check_expert_used, check_finite, check_positive,
+    check_streams_and_rope, check_tokens, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
 use crate::moe_lm::{load_dense, load_routed};
@@ -303,17 +304,7 @@ impl Deepseek41Hparams {
             ("vocabulary size", self.n_vocab),
         ];
         reject_zero(&positive)?;
-        if self.hc_mult != 4 {
-            return Err(ModelError::Unsupported(format!(
-                "hyper_connection.count = {}: the reference graph only runs 4 streams",
-                self.hc_mult
-            )));
-        }
-        if self.rope >= self.head_dim || !self.rope.is_multiple_of(2) {
-            return bad(
-                "rope.dimension_count must be even and below attention.key_length".to_owned(),
-            );
-        }
+        check_streams_and_rope(self.hc_mult, self.rope, self.head_dim)?;
         if self.idx_dim < self.rope {
             return bad("attention.indexer.key_length is below rope.dimension_count".to_owned());
         }
@@ -355,30 +346,11 @@ impl Deepseek41Hparams {
             }
         }
         // the projection widths the load multiplies from the metadata
-        dim_mul(
-            "attention.head_count * attention.key_length",
-            self.n_head,
-            self.head_dim,
-        )?;
-        dim_mul(
-            "attention.indexer.head_count * attention.indexer.key_length",
-            self.idx_heads,
-            self.idx_dim,
-        )?;
-        dim_mul(
-            "embedding_length * hyper_connection.count",
-            self.n_embd,
-            self.hc_mult,
-        )?;
-        dim_mul(
-            "expert_feed_forward_length * expert_shared_count",
-            self.n_ff_exp,
-            self.n_expert_shared,
-        )?;
-        dim_mul(
-            "attention.output_lora_rank * attention.output_group_count",
-            self.o_lora,
-            self.o_groups,
+        check_deepseek_heads((self.n_head, self.head_dim), (self.idx_heads, self.idx_dim))?;
+        check_deepseek_outputs(
+            (self.n_embd, self.hc_mult),
+            (self.n_ff_exp, self.n_expert_shared),
+            (self.o_lora, self.o_groups),
         )?;
         if let Some(g) = &self.engram {
             // the Engram KV row is `cols * head_dim` wide and `embedding_length * (hc + 1)` long
@@ -910,13 +882,12 @@ impl<'a> Deepseek41<'a> {
                 let info = set
                     .tensor_info(name)
                     .ok_or_else(|| ModelError::Tensor(name.into()))?;
-                let need = g
-                    .offsets
-                    .iter()
-                    .zip(&g.primes)
-                    .map(|(o, p)| o + p)
-                    .max()
-                    .unwrap_or(0);
+                let need =
+                    ngram::table_rows_needed(g.offsets.iter().zip(&g.primes)).ok_or_else(|| {
+                        ModelError::Hparam(
+                            "per_layer_token_embd.weight: row count overflows".into(),
+                        )
+                    })?;
                 let rows = info.dims.get(1).copied().unwrap_or(0);
                 if info.dims.first() != Some(&(g.head_dim as u64)) || rows < need {
                     return Err(ModelError::Shape {

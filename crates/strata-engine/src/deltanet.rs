@@ -122,6 +122,32 @@ pub fn conv_step(
     st.conv[tail..tail + cd].copy_from_slice(qkv);
 }
 
+/// The per-head update after its decay has been applied: `d = (v - S k) * beta`, `S += d k^T`, `out = S q`.
+fn update_head(s: &mut [f32], kk: &[f32], vh: &[f32], qh: &[f32], beta: f32, o: &mut [f32]) {
+    let dk = kk.len();
+    for j in 0..dk {
+        let row = &mut s[j * dk..(j + 1) * dk];
+        let sk = crate::ops::dot(row, kk);
+        let d = (vh[j] - sk) * beta;
+        for (sv, &kv) in row.iter_mut().zip(kk) {
+            *sv += kv * d;
+        }
+        o[j] = crate::ops::dot(row, qh);
+    }
+}
+
+/// The normed `[q | k]` halves of `conv_out`, with one L2 norm per key head.
+fn prepare_qk(shape: &LinearShape, conv_out: &[f32], eps: f32) -> (Vec<f32>, Vec<f32>) {
+    let (dk, kd) = (shape.head_dim, shape.key_dim());
+    let mut q = conv_out[..kd].to_vec();
+    let mut k = conv_out[kd..2 * kd].to_vec();
+    for h in 0..shape.n_k_heads {
+        l2_norm(&mut q[h * dk..(h + 1) * dk], eps);
+        l2_norm(&mut k[h * dk..(h + 1) * dk], eps);
+    }
+    (q, k)
+}
+
 /// One recurrence step for all value heads. `conv_out` is the convolved `[q | k | v]`; `g` (log decay) and `beta` are per
 /// value head; value head `j` reads key head `j % n_k_heads`. Returns the per-head outputs in `out` (`value_dim`).
 pub fn delta_step(
@@ -134,13 +160,8 @@ pub fn delta_step(
     out: &mut [f32],
 ) {
     let (dk, kd) = (shape.head_dim, shape.key_dim());
-    let mut q = conv_out[..kd].to_vec();
-    let mut k = conv_out[kd..2 * kd].to_vec();
+    let (q, k) = prepare_qk(shape, conv_out, eps);
     let v = &conv_out[2 * kd..];
-    for h in 0..shape.n_k_heads {
-        l2_norm(&mut q[h * dk..(h + 1) * dk], eps);
-        l2_norm(&mut k[h * dk..(h + 1) * dk], eps);
-    }
     let scale = 1.0 / (dk as f32).sqrt();
     for h in 0..shape.n_v_heads {
         let kh = h % shape.n_k_heads;
@@ -156,15 +177,7 @@ pub fn delta_step(
         }
         let vh = &v[h * dk..(h + 1) * dk];
         let o = &mut out[h * dk..(h + 1) * dk];
-        for j in 0..dk {
-            let row = &mut s[j * dk..(j + 1) * dk];
-            let sk = crate::ops::dot(row, kk);
-            let d = (vh[j] - sk) * beta[h];
-            for (sv, &kv) in row.iter_mut().zip(kk) {
-                *sv += kv * d;
-            }
-            o[j] = crate::ops::dot(row, &qh);
-        }
+        update_head(s, kk, vh, &qh, beta[h], o);
     }
 }
 
@@ -185,13 +198,8 @@ pub fn kda_step(
     assert_eq!(shape.n_k_heads, shape.n_v_heads, "KDA heads are shared");
     let (dk, kd) = (shape.head_dim, shape.key_dim());
     assert_eq!(g.len(), shape.value_dim(), "one log decay per key channel");
-    let mut q = conv_out[..kd].to_vec();
-    let mut k = conv_out[kd..2 * kd].to_vec();
+    let (q, k) = prepare_qk(shape, conv_out, eps);
     let v = &conv_out[2 * kd..];
-    for h in 0..shape.n_k_heads {
-        l2_norm(&mut q[h * dk..(h + 1) * dk], eps);
-        l2_norm(&mut k[h * dk..(h + 1) * dk], eps);
-    }
     let scale = 1.0 / (dk as f32).sqrt();
     for h in 0..shape.n_v_heads {
         let qh: Vec<f32> = q[h * dk..(h + 1) * dk].iter().map(|&x| x * scale).collect();
@@ -205,15 +213,7 @@ pub fn kda_step(
         }
         let vh = &v[h * dk..(h + 1) * dk];
         let o = &mut out[h * dk..(h + 1) * dk];
-        for j in 0..dk {
-            let row = &mut s[j * dk..(j + 1) * dk];
-            let sk = crate::ops::dot(row, kk);
-            let d = (vh[j] - sk) * beta[h];
-            for (sv, &kv) in row.iter_mut().zip(kk) {
-                *sv += kv * d;
-            }
-            o[j] = crate::ops::dot(row, &qh);
-        }
+        update_head(s, kk, vh, &qh, beta[h], o);
     }
 }
 
@@ -237,6 +237,22 @@ mod interval_tests {
         assert_eq!(attention(4), [3, 7]);
         assert_eq!(attention(1), (0..9).collect::<Vec<_>>());
         assert!(attention(10).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod update_head_tests {
+    use super::update_head;
+
+    #[test]
+    fn one_head_update_matches_the_hand_computed_state_and_output() {
+        let mut s = [1f32, 2.0, 3.0, 4.0];
+        let kk = [1f32, 1.0];
+        let qh = [1f32, 0.0];
+        let mut out = [0f32; 2];
+        update_head(&mut s, &kk, &[4.0, 11.0], &qh, 1.0, &mut out);
+        assert_eq!(s, [2.0, 3.0, 7.0, 8.0]);
+        assert_eq!(out, [2.0, 7.0]);
     }
 }
 

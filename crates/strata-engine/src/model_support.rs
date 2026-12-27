@@ -74,6 +74,58 @@ pub(crate) fn check_rope_dim(n_rot: usize, head_dim: usize) -> Result<(), ModelE
     Ok(())
 }
 
+/// The DeepSeek V4/V4.1 graph runs four streams with an even partial RoPE below the head width.
+pub(crate) fn check_streams_and_rope(
+    hc_mult: usize,
+    rope: usize,
+    head_dim: usize,
+) -> Result<(), ModelError> {
+    if hc_mult != 4 {
+        return Err(ModelError::Unsupported(format!(
+            "hyper_connection.count = {hc_mult}: the reference graph only runs 4 streams"
+        )));
+    }
+    if rope >= head_dim || !rope.is_multiple_of(2) {
+        return Err(ModelError::Hparam(
+            "rope.dimension_count must be even and below attention.key_length".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Projection widths common to DeepSeek V4 and V4.1, in loader error order.
+pub(crate) fn check_deepseek_heads(
+    (heads, width): (usize, usize),
+    (idx_heads, idx_width): (usize, usize),
+) -> Result<(), ModelError> {
+    dim_mul("attention.head_count * attention.key_length", heads, width)?;
+    dim_mul(
+        "attention.indexer.head_count * attention.indexer.key_length",
+        idx_heads,
+        idx_width,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn check_deepseek_outputs(
+    (embd, streams): (usize, usize),
+    (ff, shared): (usize, usize),
+    (rank, groups): (usize, usize),
+) -> Result<(), ModelError> {
+    dim_mul("embedding_length * hyper_connection.count", embd, streams)?;
+    dim_mul(
+        "expert_feed_forward_length * expert_shared_count",
+        ff,
+        shared,
+    )?;
+    dim_mul(
+        "attention.output_lora_rank * attention.output_group_count",
+        rank,
+        groups,
+    )?;
+    Ok(())
+}
+
 /// The RMS epsilon and the rope base must be positive and finite.
 pub(crate) fn check_positive(eps: f32, rope_base: f32) -> Result<(), ModelError> {
     if !(eps.is_finite() && eps > 0.0 && rope_base.is_finite() && rope_base > 0.0) {
@@ -131,23 +183,22 @@ pub(crate) fn check_tokens(tokens: &[u32], n_vocab: usize) -> Result<(), ModelEr
     }
 }
 
-/// The logits of the last of the rows of `x` (`width` wide), or of every row: `norm` turns a row into the `n_embd` values that the
-/// output matrix reads. One row takes the matvec, which spreads its own rows over the threads.
+/// The logits of the last of the rows of `x` (`width` wide), or of every row: `norm` turns a row into the `output.cols`
+/// values that the output matrix reads. One row takes the matvec, which spreads its own rows over the threads.
 pub(crate) fn head_logits(
     output: &Matrix,
     x: &[f32],
     width: usize,
-    (n_embd, n_vocab): (usize, usize),
     all_rows: bool,
     norm: impl Fn(&[f32], &mut [f32]),
 ) -> Vec<f32> {
     let first = if all_rows { 0 } else { x.len() - width };
     let rows = (x.len() - first) / width;
-    let mut normed = vec![0f32; rows * n_embd];
-    for (out, row) in normed.chunks_mut(n_embd).zip(x[first..].chunks(width)) {
+    let mut normed = vec![0f32; rows * output.cols];
+    for (out, row) in normed.chunks_mut(output.cols).zip(x[first..].chunks(width)) {
         norm(row, out);
     }
-    let mut logits = vec![0f32; rows * n_vocab];
+    let mut logits = vec![0f32; rows * output.rows];
     if rows == 1 {
         output.matvec(&normed, &mut logits);
     } else {
@@ -411,7 +462,7 @@ mod tests {
         let output = Matrix::new(&weights, strata_gguf::GgmlType::F32, 2, 2).unwrap();
         let x = [1f32, 2.0, 9.0, 3.0, 4.0, 9.0];
         let run = |all| {
-            head_logits(&output, &x, 3, (2, 2), all, |row, out| {
+            head_logits(&output, &x, 3, all, |row, out| {
                 out.copy_from_slice(&row[..2]);
             })
         };
@@ -426,6 +477,24 @@ mod tests {
             text(reject_zero(&[("a", 1), ("b", 0), ("c", 0)])),
             "invalid hyperparameter: b is zero"
         );
+    }
+
+    #[test]
+    fn the_deepseek_shared_rules_are_boundary_checked() {
+        assert!(check_streams_and_rope(4, 8, 16).is_ok());
+        assert!(check_streams_and_rope(usize::MAX, 8, 16).is_err());
+        assert!(check_streams_and_rope(4, 16, 16).is_err());
+        assert!(check_streams_and_rope(4, 7, 16).is_err());
+        assert!(check_streams_and_rope(4, usize::MAX, usize::MAX).is_err());
+        let fit = (usize::MAX, 1);
+        let big = (usize::MAX, 2);
+        assert!(check_deepseek_heads(fit, fit).is_ok());
+        assert!(text(check_deepseek_heads(big, big)).contains("attention.head_count *"));
+        assert!(text(check_deepseek_heads(fit, big)).contains("indexer"));
+        assert!(check_deepseek_outputs(fit, fit, fit).is_ok());
+        assert!(text(check_deepseek_outputs(big, big, big)).contains("embedding_length"));
+        assert!(text(check_deepseek_outputs(fit, big, big)).contains("expert_shared_count"));
+        assert!(text(check_deepseek_outputs(fit, fit, big)).contains("output_lora_rank"));
     }
 
     #[test]

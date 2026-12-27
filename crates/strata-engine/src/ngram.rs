@@ -30,6 +30,15 @@ pub(crate) fn rows(
         .collect()
 }
 
+/// The rows a hashed table needs: the largest `offset + size` of its parts, checked; `Some(0)` for an empty table.
+pub(crate) fn table_rows_needed<'a>(
+    parts: impl IntoIterator<Item = (&'a u64, &'a u64)>,
+) -> Option<u64> {
+    parts.into_iter().try_fold(0u64, |max, (offset, size)| {
+        Some(max.max(offset.checked_add(*size)?))
+    })
+}
+
 /// Appends `token` to the last `keep` tokens.
 pub(crate) fn remember<T>(last: &mut Vec<T>, token: T, keep: usize) {
     last.push(token);
@@ -38,7 +47,7 @@ pub(crate) fn remember<T>(last: &mut Vec<T>, token: T, keep: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{context, remember, rows};
+    use super::{context, remember, rows, table_rows_needed};
 
     #[test]
     fn nothing_older_than_a_missing_id_counts() {
@@ -58,6 +67,23 @@ mod tests {
         // the products wrap: 2^63 * 2 is 0
         let got = rows(&[1 << 63, 1], &[2, 6], (&[100], &[0]), 1);
         assert_eq!(got, [6]);
+    }
+
+    #[test]
+    fn the_table_bound_is_the_furthest_checked_offset_plus_size() {
+        let rows = |offsets: &[u64], sizes: &[u64]| table_rows_needed(offsets.iter().zip(sizes));
+        assert_eq!(rows(&[], &[]), Some(0));
+        assert_eq!(rows(&[10, 0, 4], &[5, 3, 2]), Some(15));
+        assert_eq!(rows(&[0, 10, 4], &[3, 5, 20]), Some(24));
+        let offsets = [0u64, 100, 500];
+        let sizes = [5u64, 7, 3];
+        assert_eq!(
+            table_rows_needed(offsets.iter().zip(&sizes).take(2)),
+            Some(107)
+        );
+        assert_eq!(rows(&[u64::MAX], &[1]), None);
+        assert_eq!(rows(&[u64::MAX - 3, 0], &[4, 10]), None);
+        assert_eq!(rows(&[u64::MAX - 1], &[1]), Some(u64::MAX));
     }
 
     #[test]
