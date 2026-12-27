@@ -1,5 +1,8 @@
 # Session state (resume log)
 
+## DRY inventory, 2026-12-27
+- Indexed `7b979d5d` and scanned tracked sources. [Findings and implementation order](../ai-docs/research/dry-after-helper-survey.md). Survey only. Start with testkit metadata or the HIP shape rules. Keep all engines and the wgpu freeze.
+
 ## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): DONE except the list "Not done" there, not pushed
 - What changed, one row per commit, the gate and what was left out: the end of `ai-docs/research/refactor-survey.md`, section 14 (commits from `abc648c0` on, local on `main`).
 - Lint `strata-server` in the default build too, not only with `gpu,hip,vulkan`: a helper with callers in the device builds alone fails there.
