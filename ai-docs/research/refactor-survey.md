@@ -494,3 +494,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | E22 | `rope::auto_ext_factor`: the default YaRN mix of a file and of a flag |
 | E20 | `residency::check_pair` for both ways to a profile upload |
 | E14 | The dense limit of a sparse layer without an indexer is `qsa::IndexHp::width`'s rule, not a second spelling of it |
+| S16 | `vram_governor::{to_reserve, up_to_reserve, grow_above_reserve, held_by_others}` and `hip::decayed`: what a resize does with the free memory it finds is decided without a card. Which failed resize unloads the model still depends on a text in the error |

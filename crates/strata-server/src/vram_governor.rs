@@ -92,6 +92,40 @@ pub fn settle(
     }
 }
 
+/// Brings the card to the `reserve` exactly, whichever side of it `free` is on (a resize an operator asks for, S08-R016).
+#[must_use]
+pub fn to_reserve(free: u64, reserve: u64) -> Settle {
+    match free.checked_sub(reserve) {
+        Some(room) => Settle::Grow(room),
+        None => Settle::Shrink(reserve - free),
+    }
+}
+
+/// Only frees what is missing from the `reserve`: after a grow that overshot, and for the governor's shrink, whose measurement is a
+/// moment old.
+#[must_use]
+pub fn up_to_reserve(free: u64, reserve: u64) -> Settle {
+    match reserve.checked_sub(free) {
+        Some(short) if short > 0 => Settle::Shrink(short),
+        _ => Settle::Hold,
+    }
+}
+
+/// Adds the `wanted` bytes that the governor decided on, as far as the card still has them above the `reserve`.
+#[must_use]
+pub fn grow_above_reserve(wanted: u64, free: u64, reserve: u64) -> Settle {
+    match wanted.min(free.saturating_sub(reserve)) {
+        0 => Settle::Hold,
+        bytes => Settle::Grow(bytes),
+    }
+}
+
+/// What the other programs hold of the card's `total` bytes when this process holds `ours`.
+#[must_use]
+pub fn held_by_others(total: u64, free: u64, ours: u64) -> u64 {
+    total.saturating_sub(free).saturating_sub(ours)
+}
+
 /// The between-requests governor's constants (ADR 0056 G3, S19-R157).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Policy {
@@ -627,6 +661,31 @@ mod tests {
             dwell_secs: 10.0,
             ..Policy::default()
         })
+    }
+
+    // covers S08-R016
+    #[test]
+    fn a_resize_moves_the_card_to_its_reserve_from_either_side() {
+        assert_eq!(to_reserve(700, 1_000), Settle::Shrink(300));
+        assert_eq!(to_reserve(1_300, 1_000), Settle::Grow(300));
+        assert_eq!(to_reserve(1_000, 1_000), Settle::Grow(0));
+        // only the shortfall
+        assert_eq!(up_to_reserve(700, 1_000), Settle::Shrink(300));
+        assert_eq!(up_to_reserve(1_000, 1_000), Settle::Hold);
+        assert_eq!(up_to_reserve(1_300, 1_000), Settle::Hold);
+        // only what is still there
+        assert_eq!(grow_above_reserve(200, 1_300, 1_000), Settle::Grow(200));
+        assert_eq!(grow_above_reserve(500, 1_300, 1_000), Settle::Grow(300));
+        assert_eq!(grow_above_reserve(500, 1_000, 1_000), Settle::Hold);
+        assert_eq!(grow_above_reserve(500, 700, 1_000), Settle::Hold);
+    }
+
+    #[test]
+    fn what_others_hold_is_never_negative() {
+        assert_eq!(held_by_others(16_000, 4_000, 9_000), 3_000);
+        // the driver still counts as free what this process already took
+        assert_eq!(held_by_others(16_000, 8_000, 9_000), 0);
+        assert_eq!(held_by_others(16_000, 17_000, 0), 0);
     }
 
     // covers S19-R157

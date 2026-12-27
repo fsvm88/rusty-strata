@@ -40,6 +40,7 @@ use crate::device_seq::{
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
 use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
+use crate::vram_governor::{self, Settle};
 
 /// Errors opening the HIP engine.
 #[derive(Debug, thiserror::Error)]
@@ -1913,6 +1914,12 @@ impl Drop for HipEngine {
 const ADAPT_DECAY_NUM: u64 = 7;
 const ADAPT_DECAY_DEN: u64 = 8;
 
+/// A route total after one decay, rounded down; in two parts, so that a large total does not overflow.
+fn decayed(count: u64) -> u64 {
+    let (whole, rest) = (count / ADAPT_DECAY_DEN, count % ADAPT_DECAY_DEN);
+    whole * ADAPT_DECAY_NUM + rest * ADAPT_DECAY_NUM / ADAPT_DECAY_DEN
+}
+
 /// The expert tier of the HIP engine (S08-R013): the device counters are folded into the host totals at each request
 /// end, on unload and on drop, and the profile is saved from the totals. Nothing here runs while the tier is off.
 impl HipEngine {
@@ -2172,11 +2179,7 @@ impl HipEngine {
         let ceiling = self.expert_ceiling;
         let total = self.routed_expert_bytes();
         let out = self.resize_in_place_by(reserve >> 20, |free, resident| {
-            match crate::vram_governor::settle(free, reserve, resident, ceiling, total, min_grow) {
-                crate::vram_governor::Settle::Shrink(b) => Some((false, b)),
-                crate::vram_governor::Settle::Grow(b) => Some((true, b)),
-                crate::vram_governor::Settle::Hold => None,
-            }
+            vram_governor::settle(free, reserve, resident, ceiling, total, min_grow)
         });
         // a grow's segment tables and the allocator's rounding are not in the bytes it was given: one shrink pass takes
         // the card back to the reserve when the grow overshot it (seen: 63 MiB under)
@@ -2187,7 +2190,7 @@ impl HipEngine {
                     .is_some_and(|a| a > 0) =>
             {
                 self.resize_in_place_by(reserve >> 20, |free, _| {
-                    (free < reserve).then(|| (false, reserve - free))
+                    vram_governor::up_to_reserve(free, reserve)
                 })
                 .map(|after| match after {
                     Some(mut a)
@@ -2242,20 +2245,16 @@ impl HipEngine {
     fn resize_in_place(&self, reserve_mib: u64) -> Result<Option<serde_json::Value>, String> {
         let reserve = reserve_mib.saturating_mul(1 << 20);
         self.resize_in_place_by(reserve_mib, |free, _| {
-            Some(if free >= reserve {
-                (true, free - reserve)
-            } else {
-                (false, reserve - free)
-            })
+            vram_governor::to_reserve(free, reserve)
         })
     }
 
     /// [`Self::resize_in_place`] with the decision made by `decide(free, resident)` from the card's free memory and the
-    /// device bytes the resident experts hold: `Some((grow, bytes))` resizes, `None` holds (answered as `"held"`).
+    /// device bytes the resident experts hold; [`Settle::Hold`] is answered as `"held"`.
     fn resize_in_place_by(
         &self,
         reserve_mib: u64,
-        decide: impl FnOnce(u64, u64) -> Option<(bool, u64)>,
+        decide: impl FnOnce(u64, u64) -> Settle,
     ) -> Result<Option<serde_json::Value>, String> {
         let Some(loaded) = self
             .model
@@ -2283,14 +2282,18 @@ impl HipEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or_else(|| seq.model.hip().expert_placement_report().resident_bytes);
-        let Some((grow, bytes)) = decide(free, resident) else {
-            return Ok(Some(serde_json::json!({
-                "status": "held",
-                "in_place": true,
-                "reserve_mib": reserve_mib,
-                "expert_cache_mib": resident >> 20,
-                "vram_free_mib": free >> 20,
-            })));
+        let (grow, bytes) = match decide(free, resident) {
+            Settle::Grow(bytes) => (true, bytes),
+            Settle::Shrink(bytes) => (false, bytes),
+            Settle::Hold => {
+                return Ok(Some(serde_json::json!({
+                    "status": "held",
+                    "in_place": true,
+                    "reserve_mib": reserve_mib,
+                    "expert_cache_mib": resident >> 20,
+                    "vram_free_mib": free >> 20,
+                })));
+            }
         };
         let began = std::time::Instant::now();
         let outcome = seq
@@ -2402,8 +2405,7 @@ impl HipEngine {
         let counts = {
             let mut t = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
             for c in &mut t.counts {
-                *c = *c / ADAPT_DECAY_DEN * ADAPT_DECAY_NUM
-                    + *c % ADAPT_DECAY_DEN * ADAPT_DECAY_NUM / ADAPT_DECAY_DEN;
+                *c = decayed(*c);
             }
             t.counts.clone()
         };
@@ -2521,7 +2523,7 @@ impl Engine for HipEngine {
         };
         drop(loaded);
         let ours = strata_hip::live_device_bytes();
-        let others = total.saturating_sub(free).saturating_sub(ours);
+        let others = vram_governor::held_by_others(total, free, ours);
         let reserve = self.governor_reserve.load(Ordering::Relaxed);
         let room_to_ceiling = self
             .expert_ceiling
@@ -2538,14 +2540,12 @@ impl Engine for HipEngine {
             crate::vram_governor::Action::Hold => return,
             crate::vram_governor::Action::Shrink(_) => self
                 .resize_in_place_by(reserve >> 20, |free, _| {
-                    (free < reserve).then(|| (false, reserve - free))
+                    vram_governor::up_to_reserve(free, reserve)
                 }),
-            crate::vram_governor::Action::Grow(b) => {
-                self.resize_in_place_by(reserve >> 20, |free, _| {
-                    let b = b.min(free.saturating_sub(reserve));
-                    (b > 0).then_some((true, b))
-                })
-            }
+            crate::vram_governor::Action::Grow(b) => self
+                .resize_in_place_by(reserve >> 20, |free, _| {
+                    vram_governor::grow_above_reserve(b, free, reserve)
+                }),
         };
         self.governor
             .lock()
@@ -3300,6 +3300,13 @@ fn slot_fail(e: strata_hip::HipError) -> SlotFail {
 mod tests {
     use super::*;
     use strata_gguf::writer::write_gguf;
+
+    #[test]
+    fn a_decay_takes_an_eighth_of_any_total() {
+        assert_eq!([0, 1, 7, 8, 9, 800].map(decayed), [0, 0, 6, 7, 7, 700]);
+        let want = u128::from(u64::MAX) * 7 / 8;
+        assert_eq!(u128::from(decayed(u64::MAX)), want);
+    }
 
     /// The cold-start ranking of `layers x experts`: expert 0 of every layer, then expert 1, ...
     fn cold_ranking(layers: u16, experts: u16) -> strata_engine::expert_plan::Profile {
