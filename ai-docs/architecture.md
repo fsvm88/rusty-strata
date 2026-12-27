@@ -32,6 +32,9 @@ Engine boundary: the server talks to the `Engine` trait, so tests run against `M
 - **Tests:** `hparams_tests.rs` (metadata-only files), `tests/load_golden.rs` (every key and tensor of 23 synthetic files, missing or damaged; `STRATA_BLESS=1` records it again).
 
 ## Decisions kept apart from I/O (as built, `research/refactor-survey.md` section 13)
+- **HIP:** `shapes.rs` distinguishes aligned activation inputs from padded scratch, packed weights and MMQ tiles. It also checks convolution buffers and inclusive last positions. `expert_place.rs` selects preloads and replan budgets; `cpu_pool.rs` stages matrices in routed order before either scheduler runs. `shared_impl.rs` shares Granite/LFM2 slot traversal and selected single-token launches while each engine supplies its own mixer and routing rules.
+- **Model arithmetic:** `model_support.rs` shares the DeepSeek V4 and V4.1 stream, partial RoPE and projection checks. `ngram.rs` calculates the extent of a table from the caller's offset/size pairs. `deltanet.rs` shares Q/K preparation and the per-head update; the decay differs between KDA and DeltaNet.
+- **Device state:** `strata-server/src/hip.rs` binds ordinary sequence slots through `SeqLm` and records operation outcomes in one place. `strata-vulkan` selects memory by policy and has one allocation path; only device-local allocations count toward `device_bytes`. Cooperative tile sizing lives in `plan.rs`.
 - **A reply's text to its events:** `ReplyRoute` (`strata-server/src/reply_route.rs`): reasoning, rescued calls, the tool parser and the stop strings; text in, events out. `spawn_generation` owns the channel, the metrics and the cancelling.
 - **`strata launch`:** `strata-cli/src/cmd/launch/plan.rs`: context, key, identity, the server's arguments and the reports. The identity strings are hashed into state files, so they must stay as they are.
 

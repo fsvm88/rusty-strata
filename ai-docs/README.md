@@ -133,7 +133,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table with the sa
 
 ## Research (`research/`)
 
-- [Remaining duplication at 7b979d5d](research/dry-after-helper-survey.md): measured copies, pure helper candidates, test and oracle consolidation, and boundaries to keep.
+- [Duplication survey and implementation](research/dry-after-helper-survey.md): shared validation, device operations, tests and oracles. At `8ff03774`, 713 fewer lines in `crates/` and `tools/` and 1,325 fewer exact duplicate lines in the scan.
 
 - [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md): `nemochonk` HIP/Vulkan speed before and after tuning; freshbench 7/7 and freshbench2 23/25 on both backends with one build, same answers, 28-29 tok/s
 - [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts

@@ -2,13 +2,36 @@
 
 Survey of `7b979d5d`. This follows [section 14](refactor-survey.md#14-sixth-survey-2026-12-27-small-pure-helpers-function-by-function); its completion table supersedes the original helper tickets. Paths below abbreviate `crates/strata-X/src/` as `X/`. Line numbers refer to the surveyed revision.
 
-## Implementation gate (in progress)
+## Implementation gate
 
 Compare with a clean release build of `895b7ee0` (HIP and Vulkan). Run one server at a time, 2,048 context, 16 threads, no CPU affinity, governor off. Bonsai Q2_0 with embedded draft, f16 KV and 12,800 MiB budget; Qwen4-35B Q5_K_XL int8 with 3,072 MiB budget, 6,144 MiB expert cache, q5xl-profile and adaptation interval 1,000,000. Three greedy chat prompts per backend (reverse a list, explain the blue sky, check five primes; 64 token cap), then HTTP bench 128/64, three repetitions. Compare messages including reasoning. Short timings during concurrent work are diagnostic only; Qwen4's host cache is warming up.
 
+`scripts/ci.sh` passed in 476 s with HIP and Vulkan required for NemoChonk: 2,642 default and 1,033 device-feature tests passed, 192 and 8 skipped respectively. Spec coverage: 760 of 780 requirements have tests. The two test configurations overlap.
+
+All nine greedy messages matched `895b7ee0`, including reasoning. Decode tokens/s, three repetitions per cell:
+
+| Model and device | Baseline median (range) | After median (range) |
+|---|---:|---:|
+| Bonsai HIP | 113.51 (112.30–113.51) | 114.75 (114.75–114.96) |
+| Bonsai Vulkan | 101.12 (97.83–105.18) | 138.16 (137.55–139.69) |
+| Qwen4 HIP | 37.72 (24.86–38.67) | 38.27 (34.75–41.50) |
+
+These runs showed no median slowdown. Background load differed. Repeating Bonsai Vulkan back-to-back gave 133.19 baseline and 136.66 after, with identical messages. The large initial difference did not reproduce; no speedup claim.
+
+`REAL_FILES_STRICT=1 scripts/real-files.sh nemochonk hip vulkan` passed on both devices. The short, 2,624-token and 7,024-token replies matched the reference, automatic expert storage was active, and slot saves, restores, continuations and rewinds matched including state hashes. Both devices performed matrix products with zero failed device calls.
+
 ### Completed changes
 
+- HIP: shared convolution and last-position checks, Q8 layouts, bucket eligibility, host staging, preload and retry budgets, and swap/resize setup. Nonempty route counts are borrowed. An overflowing preload total stops selection even at `u64::MAX`. The public native/stub sizing query, GPT-OSS unpadded buffers, exclusive QSA end and Qwen4 placement policy remain separate. Granite and LFM2 share slot traversal; selected hybrid engines share attention and routed launches. The 18 synthetic hybrid/residual and 19 CPU-pool/swap/resize device tests passed serially without skips. No allocator or kernel-launch instrumentation.
+- A stub-to-ROCm rebuild left `stub.o` in the archive and silently skipped the first HIP run. The new regression check failed on that archive and passed after rebuilding it, also passing in a separate stub build (ADR 0019, `f22e727d`). Only native reruns count above.
+- Test support: common metadata overlay and expert tensor generation in testkit (28 temporary fixture digests matched the original); shared trace comparisons, fixture readers and model loops in engine tests; shared server fixtures, requests, HTTP helpers and pressure holders. Model-dependent oracle runs without local files remain unverified.
+- CLI and tokenizer: shared punctuation fallback, bench summary formatting, device flag and context checks, URL record conversion and launch port selection. CPU engine: shared Q/K preparation and per-head recurrence, DeepSeek dimension checks, table sizes and batched head widths. The public single-row heads stay separate: routing them through a last-row slice would alter handling of a nonstandard input length.
+- Server: one HIP outcome handler for steps, prompts, verify windows, residual variants and top-K. Eight ordinary sequence slot binders use `SeqLm`; CPU snapshots use one retained-byte calculation. Vulkan: shared host/device allocation and row rounding. The device allocation/transfer/drop test passed; no fault injection for allocation or binding failure. Real Bonsai Q2_0 on Vulkan, drafts accepted of 72: f16 45, int8 45, q4 43, k8v4 36.
 - `tools/oracle/oracle_trace_common.h` shares trace selection, strided writes, the llama.cpp runner and ordinary argv parsing. The manual check passed on the fork and master. Synthetic Qwen2MoE, Qwen4, DeepSeek4.1 short and long (200 tokens and 600 truncated to 512) gave byte-identical traces and logits to the old tools. No real-file C trace comparison.
+
+### Repeat scan at `8ff03774`
+
+Compared with `895b7ee0`, `crates/` and `tools/` changed by +2,927 / −3,640 across 105 files, including tests (713 fewer lines). The scan below repeated on 1,023 files and 275,722 retained lines found 596 exact groups, down from 632. Exact extra lines fell from 10,384 to 9,059 (−12.8%); masked extra lines fell from 21,815 to 20,406. Verified exact matches and disjoint spans. The exact reduction splits into 664 lines in tests/testkit, 425 in other files and 236 in core Rust. The frozen wgpu and device-source counts stayed unchanged. Some individual changes grew, especially the HIP layout definitions and their boundary tests.
 
 ## How much is repeated?
 
@@ -62,4 +85,4 @@ Figures here are extra exact lines for groups wholly inside each named scope. Th
 
 ## Stop conditions
 
-Keep wgpu frozen, all architectures and analysis tools present. Keep independent scalar/SIMD and CPU/device oracles, upstream templates, kernel specializations and FFI declarations. `Keys::refuse_tensors` already shares the mechanism; the lists in Qwen2 and Qwen3 encode different support. Avoid macros solely to compress registry data or public signatures. Review each patch for net lines including adapters, testability, hot-path allocations and arithmetic order. Apply the [existing parity gate](refactor-survey.md#13-pure-functions-and-one-tensor-reader-2026-12-27) where relevant. No CI, device runs or throughput tests were performed for this survey.
+Keep wgpu frozen, all architectures and analysis tools present. Keep independent scalar/SIMD and CPU/device oracles, upstream templates, kernel specializations and FFI declarations. `Keys::refuse_tensors` already shares the mechanism; the lists in Qwen2 and Qwen3 encode different support. Avoid macros solely to compress registry data or public signatures. Review each patch for net lines including adapters, testability, hot-path allocations and arithmetic order. Apply the [existing parity gate](refactor-survey.md#13-pure-functions-and-one-tensor-reader-2026-12-27) where relevant. The original survey was static; the implementation checks are recorded above.

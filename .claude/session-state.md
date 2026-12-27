@@ -1,7 +1,8 @@
 # Session state (resume log)
 
-## DRY implementation, 2026-12-27 (in progress)
-- [Inventory and implementation order](../ai-docs/research/dry-after-helper-survey.md), baseline `895b7ee0`. User requested concurrent DeepSeek agents. Review before committing; keep all engines, wgpu freeze and Qwen4 placement policy. Baseline comparison script and replies: `/tmp/opencode/dry_compare.py`, `dry-before-*`. Baseline binary under `target/dry-baseline-895b7ee0/target/release`. Serial GPU gate after merge.
+## DRY implementation, 2026-12-27: DONE, local only
+- [Changes, repeat scan and gate](../ai-docs/research/dry-after-helper-survey.md), `895b7ee0` through `8ff03774`: 713 fewer lines in crates/tools. All engines kept, wgpu and Qwen4 placement policy unchanged. `f22e727d` fixes stale stub linkage when switching back to native HIP.
+- CI passed (2,642 default + 1,033 device-feature). Nine greedy messages matched, strict NemoChonk replies and slots all equal on HIP and Vulkan. A large apparent Vulkan speedup did not repeat. Local harness `/tmp/opencode/dry_compare.py`; baseline binary `target/dry-baseline-895b7ee0/target/release/strata`.
 
 ## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): DONE except the list "Not done" there, not pushed
 - What changed, one row per commit, the gate and what was left out: the end of `ai-docs/research/refactor-survey.md`, section 14 (commits from `abc648c0` on, local on `main`).
