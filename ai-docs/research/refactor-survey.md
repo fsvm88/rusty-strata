@@ -221,3 +221,33 @@ On top, only if all four go (*estimate*): about 750 lines of tests in shared fil
 **C. Still open from section 11:** activation analysis (1.7k), one driver for the small HIP engines (moot if the first group of B goes), the `strata-hip/src/lib.rs` wrappers. `.claude/session-state.md` is 639 lines and 207 KB, against its purpose as a short resume journal.
 
 Not counted as shrinking: repacking the generated tables (8.1k lines, one value per line) or minifying the JSON fixtures.
+
+### What was done with it (2026-12-27; user: "Keep all models and their engines. I was more thinking about dead code")
+
+**Decided:** B stays whole, and so do the activation-analysis tools. C's shared driver and wrapper rewrite are redesigns, not dead code: not done.
+
+**A is done**: 3,517 lines fewer in the kernel directory (sources, headers, stub), more than the 2,550 above, because the survey only followed calls. Also gone:
+- branches no build here compiles: CUDA (`!__HIPCC__`), `STRATA_HIP_GFX906` and `STRATA_Q6K_EXPERTS` (nothing defines the last two);
+- branches behind state that only the removed functions could set: the packed Q8_0/Q6_K registries, `g_multi_exact`;
+- nine weight types of `iq_mmvq` that `native_mmvq` sends to kernels of its own;
+- `k_mla_attention` with its wrapper and declaration, which had no caller, not even a test.
+
+| File | Before | After |
+|---|---|---|
+| `iq_kernels.cu` | 4,179 | 1,965 |
+| `native_mmvq.cu` | 3,936 | 3,043 |
+| `kernels.hip` | 11,896 | 11,586 |
+| `iq_kernels.hpp`, `native_mmvq.hpp` | 292 | 193 |
+
+**The remaining device code is the same**: every device function left (172 + 484 + 150) was disassembled before and after for gfx1201. The instructions are equal, except for the distances to constant tables in 47 and 105 of them.
+The kernel that the survey saw change (`mmvq_kernel<23>`, IQ4_XS) is one of the nine types nothing sends there, so it went. hipcc reports no unused function or template in the three files.
+
+**Rust side**: a scan for functions only tests call found 132 (1,089 lines, `strata-gpu` left out). A look at them found test seams, reference forms that the fast kernels are compared with, and parts that a requirement names: kept.
+
+**Scripts**: `scripts/qwen4-bench.sh` and `scripts/paired-ab.sh` now default to the Qwen4-35B UD-Q5_K_XL file. The Swift names in `tools/oracle` and `tools/analysis` stay: they say what the committed fixtures and results were made from.
+
+**Gate**: every step of `scripts/ci.sh`, run in parts: 2,405 default and 948 device tests, no failure, on the kernels before `k_mla_attention` went; after it (`5eab47a4`) the 404 tests of `strata-hip` and `xtask`, the lints and the single-feature builds.
+Real files: `scripts/real-files.sh nemochonk hip vulkan` all equal at `5eab47a4`. Bonsai Q2_0 and Qwen4-35B UD-Q5_K_XL on HIP give the replies of `strata-r4`, a binary from before section 11 (two greedy prompts each, 160 tokens; run before `k_mla_attention` went).
+Speed was not compared old against new.
+
+**Still open:** 13 switches the kernels read are not in the registry (24 before).

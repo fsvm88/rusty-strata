@@ -2,10 +2,11 @@
 
 ## Clean-up, 2026-12-27 (user: "Keep wgpu for now, leave it there. Lets do the rest of cleaning and dead code"): DONE, not pushed
 - `7ef912b4`..`9036d567` on `nemochonk`, 9 commits, 6,616 lines fewer. Table, gate results and what was left out: `ai-docs/research/refactor-survey.md`, section 11.
-- Real files on this code: `scripts/real-files.sh nemochonk hip vulkan` all equal. Not run: Bonsai, Qwen4-35B. Not deployed to `strata.service`.
-- Fifth survey (same day, section 12, nothing removed yet): about 2,550 unreachable lines in the HIP kernels; 24.3k lines of architectures with no model file here. Waiting for the user's choice.
-- Docs brought up to date the same day (index, spec backlog, architecture, CLAUDE.md, contradictions between specs). Left: `scripts/qwen4-bench.sh`, `scripts/paired-ab.sh` and some `tools/` scripts still default to Swift/Qwen3-30B files that are gone.
-- The user's to decide: one driver for the five small HIP engines, the `strata-hip/src/lib.rs` wrappers, the activation-analysis tools, DeepSeek V4/V4.1 on the CPU, trimming this file (206 KB).
+- Section 12, second round (user: "Keep all models and their engines. I was more thinking about dead code"): DONE up to `5eab47a4`, 3,517 lines fewer in `strata-hip/hip`, remaining device code unchanged. Gate and real files (NemoChonk, Bonsai, Qwen4-35B) pass.
+- Decided: all architectures, engines and the activation-analysis tools stay. Do not ask again.
+- Not pushed, not deployed to `strata.service`.
+- Left, not dead code: one driver for the five small HIP engines, the `strata-hip/src/lib.rs` wrappers, 13 kernel switches missing from the registry, trimming this file.
+- Next in the queue: ADR 0058 "Open work" 14a (measurements only), waiting for the user's go.
 
 ## CLOSED, 2026-12-26: p5a and p5b done; work on `nemochonk` stopped at the user's word
 - **User, 2026-12-26: "After this is done, update all docs and stop progress."** Done. Reopened by the user the same day, see the queue. Not pushed, not deployed to `strata.service`.

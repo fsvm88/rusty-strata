@@ -65,8 +65,8 @@ Two diagnostics exist for pointer hunting (both slow, both in the `STRATA_*` reg
 the largest magnitude seen; `STRATA_HIP_POISON=1` fills every fresh device allocation with 0xFF (NaN), so a kernel that
 reads memory nobody wrote produces a visible value instead of the allocator's leftovers.
 
-## Known leftovers (survey of 2026-12-27, nothing removed yet)
+## Known leftovers
 
-- About 2,550 lines have no caller on the Rust side: most of the vendored grouped-expert path in `iq_kernels.cu`, the packed Q6_K/Q8_0 and interleaved forms in `native_mmvq.cu`, and some helpers in
-  `kernels.hip`. Evidence and limits: `ai-docs/research/refactor-survey.md`, section 12.
-- The kernels read 24 `STRATA_*` switches that the `strata-config` registry does not list, because its test scans `.rs` files only (S13-R007).
+- The code without a caller was removed on 2026-12-27 (`ai-docs/research/refactor-survey.md`, section 12): the vendored grouped-expert path of `iq_kernels.cu`, the packed Q6_K/Q8_0 and interleaved
+  forms of `native_mmvq.cu`, the branches for CUDA and gfx906 builds in both files, and `k_mla_attention` with some helpers of `kernels.hip`. Upstream still has the vendored parts.
+- The kernels read 13 `STRATA_*` switches that the `strata-config` registry does not list, because its test scans `.rs` files only (S13-R007).
