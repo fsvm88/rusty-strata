@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::bench::{
     BENCH_TEXT, Plan, Summary, WINDOW_TOKENS, WindowSummary, decode_tok_s, prefill_tok_s,
-    summarize, window_rates, window_summary, windows_json, windows_line,
+    summarize, summary_line, window_rates, window_summary, windows_json, windows_line,
 };
 
 /// Largest single SSE line `bench --url` accepts (a tool-call delta is far below this).
@@ -304,21 +304,14 @@ impl UrlReport {
             self.reps.len(),
             self.attributed_count()
         );
-        let line = |label: &str, sum: Option<Summary>, unit: &str| match sum {
-            Some(v) => format!(
-                "{label} {:.2} {unit} (min {:.2}, max {:.2})",
-                v.median, v.min, v.max
-            ),
-            None => format!("{label} n/a"),
-        };
-        let _ = writeln!(out, "{}", line("prefill", self.prefill(), "tok/s"));
-        let _ = writeln!(out, "{}", line("decode ", self.decode(), "tok/s"));
+        let _ = writeln!(out, "{}", summary_line("prefill", self.prefill(), "tok/s"));
+        let _ = writeln!(out, "{}", summary_line("decode ", self.decode(), "tok/s"));
         let _ = writeln!(out, "{}", windows_line(self.windows()));
-        let _ = writeln!(out, "{}", line("ttft   ", self.ttft(), "s"));
+        let _ = writeln!(out, "{}", summary_line("ttft   ", self.ttft(), "s"));
         let _ = writeln!(
             out,
             "{}",
-            line("client ", self.client_ttft(), "s (first text delta)")
+            summary_line("client ", self.client_ttft(), "s (first text delta)")
         );
         for note in self.notes() {
             let _ = writeln!(out, "note     {note}");
@@ -550,6 +543,34 @@ fn stream_line(line: &str) -> Result<StreamLine, String> {
     })
 }
 
+/// One repetition's report from its server record and the client's stream (S14-R026): the record's numbers count only
+/// when it is ours; milliseconds become seconds, and missing or wrong-typed fields are zero or empty.
+fn recorded_rep(
+    attribution: Attribution,
+    rec: Option<&Value>,
+    reused: usize,
+    streamed: Streamed,
+) -> UrlRep {
+    let rec = rec.filter(|_| attribution == Attribution::Ours);
+    let number = |path: &[&str]| rec.map_or(0, |r| count(r, path)) as usize;
+    let secs = |key: &str| rec.and_then(|r| r[key].as_f64()).unwrap_or(0.0) / 1000.0;
+    UrlRep {
+        prompt_tokens: number(&["prompt_tokens"]),
+        cached_tokens: if rec.is_some() { reused } else { 0 },
+        output_tokens: number(&["output_tokens"]),
+        finish: rec
+            .and_then(|r| r["finish"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        ttft_s: secs("ttft_ms"),
+        decode_s: secs("decode_ms"),
+        client_ttft_s: streamed.first_text_s,
+        client_total_s: streamed.total_s,
+        attribution,
+        delta_times: streamed.delta_times,
+    }
+}
+
 /// Runs the plan against the server at `client` (S14-R026). Repetitions are sequential.
 ///
 /// # Errors
@@ -584,32 +605,9 @@ pub fn run(client: &Client, url: &str, plan: &Plan) -> Result<UrlReport, String>
         // only this repetition's record may feed the numbers: a second finished request means contention, and a
         // still-running one is not an answer at all
         let newest = (finished.len() == 1).then(|| finished[0]);
-        let path = newest.and_then(|r| r["path"].as_str());
-        let attribution = attribution(before_n, after_n, path);
-        let (prompt_tokens, output_tokens, ttft_s, decode_s, finish, cached) =
-            match (attribution, newest) {
-                (Attribution::Ours, Some(r)) => (
-                    count(r, &["prompt_tokens"]) as usize,
-                    count(r, &["output_tokens"]) as usize,
-                    r["ttft_ms"].as_f64().unwrap_or(0.0) / 1000.0,
-                    r["decode_ms"].as_f64().unwrap_or(0.0) / 1000.0,
-                    r["finish"].as_str().unwrap_or_default().to_owned(),
-                    count(&after, &["totals", "reused"]).saturating_sub(before_reused) as usize,
-                ),
-                _ => (0, 0, 0.0, 0.0, String::new(), 0),
-            };
-        reps.push(UrlRep {
-            prompt_tokens,
-            cached_tokens: cached,
-            output_tokens,
-            finish,
-            ttft_s,
-            decode_s,
-            client_ttft_s: streamed.first_text_s,
-            client_total_s: streamed.total_s,
-            attribution,
-            delta_times: streamed.delta_times,
-        });
+        let attribution = attribution(before_n, after_n, newest.and_then(|r| r["path"].as_str()));
+        let reused = count(&after, &["totals", "reused"]).saturating_sub(before_reused) as usize;
+        reps.push(recorded_rep(attribution, newest, reused, streamed));
     }
     Ok(UrlReport {
         url: url.trim_end_matches('/').to_owned(),
@@ -650,6 +648,26 @@ mod tests {
         let error = stream_line("data: {\"error\":{\"message\":\"no memory\"}}\n").unwrap_err();
         assert!(error.contains("no memory"), "{error}");
         assert!(stream_line("data: {\n").unwrap_err().contains("not JSON"));
+    }
+
+    // covers S14-R026
+    #[test]
+    fn a_request_record_becomes_a_url_rep() {
+        let rec = json!({"prompt_tokens": 12, "output_tokens": 5, "ttft_ms": 1250.0, "decode_ms": 350.0, "finish": "stop"});
+        let s = Streamed {
+            first_text_s: None,
+            delta_times: vec![],
+            total_s: 0.0,
+        };
+        let r = recorded_rep(Attribution::Ours, Some(&rec), 3, s.clone());
+        assert!(r.prompt_tokens == 12 && r.cached_tokens == 3 && r.output_tokens == 5);
+        assert!(r.finish == "stop" && r.ttft_s == 1.25 && r.decode_s == 0.35);
+        let r = recorded_rep(Attribution::Contended, Some(&rec), 3, s.clone());
+        assert!(r.prompt_tokens == 0 && r.cached_tokens == 0 && r.finish.is_empty());
+        let bad = json!({"prompt_tokens": 7.0, "ttft_ms": 500, "finish": 4});
+        let r = recorded_rep(Attribution::Ours, Some(&bad), 1, s);
+        assert!(r.prompt_tokens == 0 && r.output_tokens == 0 && r.cached_tokens == 1);
+        assert!(r.finish.is_empty() && r.ttft_s == 0.5 && r.decode_s == 0.0);
     }
 
     fn rep(

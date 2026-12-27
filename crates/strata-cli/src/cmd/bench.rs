@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use strata_cli::bench::Plan;
+use strata_server::device::DeviceKind;
+
 use crate::CliError;
 
 use super::common::{DEFAULT_VRAM_RESERVE_MIB, draft_len, wants_json};
@@ -73,10 +76,10 @@ pub(crate) struct BenchArgs {
 
 /// `strata bench` (spec S14-R019..R023): times the reference CPU engine in-process.
 pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
-    use strata_cli::bench::{Plan, Settings};
+    use strata_cli::bench::Settings;
     use strata_engine::attention::KvFormat;
     use strata_server::cpu::{CpuEngine, parse_prefill};
-    use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe};
+    use strata_server::device::{Choice, DeviceRequest, Probe};
     use strata_server::engine::Engine;
     use strata_server::offload_device::{for_auto, for_request};
     let json = wants_json(&a.output)?;
@@ -98,47 +101,7 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         Some(t) => DeviceKind::parse(t).map_err(|e| CliError::Usage(format!("--device: {e}")))?,
         None => DeviceKind::Cpu,
     };
-    if a.kv_resident == Some(0) {
-        return Err(CliError::Usage(
-            "--kv-resident must be at least 1 cell".into(),
-        ));
-    }
-    if a.vram_budget_mib.is_some() && device == DeviceKind::Cpu {
-        return Err(CliError::Usage(
-            "--vram-budget-mib: a device budget; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or auto"
-                .into(),
-        ));
-    }
-    if a.expert_cache_mib.is_some() && device == DeviceKind::Cpu {
-        return Err(CliError::Usage(
-            "--expert-cache-mib: experts on the card; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or \
-             auto"
-                .into(),
-        ));
-    }
-    if a.kv_resident.is_some() && device == DeviceKind::Cpu {
-        return Err(CliError::Usage(
-            "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, \
-             so bench cannot time it on the CPU. Pass --device gpu, hip, vulkan or auto"
-                .into(),
-        ));
-    }
-    let plan = Plan {
-        prompt_tokens: a.prompt_tokens,
-        gen_tokens: a.gen_tokens,
-        reps: a.reps,
-    };
-    plan.validate().map_err(CliError::Usage)?;
-    let need = plan
-        .prompt_tokens
-        .checked_add(plan.gen_tokens)
-        .ok_or_else(|| CliError::Usage("--prompt-tokens plus --gen is too large".into()))?;
-    let ctx = a.context.unwrap_or_else(|| need.saturating_add(16));
-    if ctx < need {
-        return Err(CliError::Usage(format!(
-            "--context {ctx} is shorter than the prompt and the generation together ({need} tokens)"
-        )));
-    }
+    let (plan, ctx) = check_bench(a, device).map_err(CliError::Usage)?;
     let prefill_text = a.prefill.clone().unwrap_or_else(|| "auto".into());
     let prefill =
         parse_prefill(&prefill_text).map_err(|e| CliError::Usage(format!("--prefill: {e}")))?;
@@ -293,6 +256,49 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Checks the device-only flags and the plan and context ranges of `bench` before any engine is built (S14-R019);
+/// returns the validated plan and the context length.
+fn check_bench(a: &BenchArgs, device: DeviceKind) -> Result<(Plan, usize), String> {
+    if a.kv_resident == Some(0) {
+        return Err("--kv-resident must be at least 1 cell".into());
+    }
+    if a.vram_budget_mib.is_some() && device == DeviceKind::Cpu {
+        return Err(
+            "--vram-budget-mib: a device budget; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or auto"
+                .into(),
+        );
+    }
+    if a.expert_cache_mib.is_some() && device == DeviceKind::Cpu {
+        return Err(
+            "--expert-cache-mib: experts on the card; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or auto"
+                .into(),
+        );
+    }
+    if a.kv_resident.is_some() && device == DeviceKind::Cpu {
+        return Err(
+            "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, so bench cannot time it on the CPU. Pass --device gpu, hip, vulkan or auto"
+                .into(),
+        );
+    }
+    let plan = Plan {
+        prompt_tokens: a.prompt_tokens,
+        gen_tokens: a.gen_tokens,
+        reps: a.reps,
+    };
+    plan.validate()?;
+    let need = plan
+        .prompt_tokens
+        .checked_add(plan.gen_tokens)
+        .ok_or_else(|| "--prompt-tokens plus --gen is too large".to_owned())?;
+    let ctx = a.context.unwrap_or_else(|| need.saturating_add(16));
+    if ctx < need {
+        return Err(format!(
+            "--context {ctx} is shorter than the prompt and the generation together ({need} tokens)"
+        ));
+    }
+    Ok((plan, ctx))
+}
+
 /// The options given that only set up the in-process engine. Every field is named, so a new option has to be sorted here.
 fn in_process_only_given(a: &BenchArgs) -> Vec<&'static str> {
     let BenchArgs {
@@ -383,6 +389,19 @@ mod tests {
     fn given(args: &[&str]) -> Vec<&'static str> {
         let all = ["bench", "--url", "http://x"].iter().chain(args);
         in_process_only_given(&Cli::try_parse_from(all).unwrap().bench)
+    }
+
+    // covers S14-R019
+    #[test]
+    fn bench_accepts_device_flags_off_cpu_and_an_exact_context() {
+        let a = Cli::try_parse_from("bench --model m.gguf --prompt-tokens 8 --gen 4 --context 12 --vram-budget-mib 1 --expert-cache-mib 0 --kv-resident 4".split_whitespace()).unwrap().bench;
+        for device in [DeviceKind::Gpu, DeviceKind::Auto] {
+            assert_eq!(check_bench(&a, device).unwrap().1, 12);
+        }
+        let text = "bench --model m.gguf --prompt-tokens 8 --gen 4 --context 11";
+        let a = Cli::try_parse_from(text.split_whitespace()).unwrap().bench;
+        let e = check_bench(&a, DeviceKind::Cpu).unwrap_err();
+        assert!(e.contains("--context 11") && e.contains("12 tokens"), "{e}");
     }
 
     // covers S14-R026

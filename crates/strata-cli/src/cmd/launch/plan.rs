@@ -50,6 +50,12 @@ pub(super) fn context(
     }
 }
 
+/// The port a launch means: the flag, else the preset's, else `None` (the caller applies the default 8080, or asks for
+/// every running server on `--stop` and the newest one on `--show-key`).
+pub(super) fn wanted_port(flag: Option<u16>, preset: Option<u16>) -> Option<u16> {
+    flag.or(preset)
+}
+
 /// The API key the user chose: the flag, else the environment, else the config; blank ones do not count. With `new_key` the
 /// config's is not used either: a fresh one is generated.
 pub(super) fn chosen_key(
@@ -308,6 +314,9 @@ mod tests {
 
     #[test]
     fn the_context_comes_from_the_nearest_source() {
+        assert_eq!(wanted_port(Some(18555), Some(8090)), Some(18555));
+        assert_eq!(wanted_port(None, Some(8090)), Some(8090));
+        assert_eq!(wanted_port(None, None), None);
         let sets = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let set = sets(&[
             "server.port=1",

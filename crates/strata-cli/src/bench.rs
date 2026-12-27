@@ -203,6 +203,18 @@ pub fn windows_json(w: Option<WindowSummary>) -> Value {
     )
 }
 
+/// One human line of a benchmark summary: the median, min and max with the unit, or `n/a` when there is no rate.
+#[must_use]
+pub(crate) fn summary_line(label: &str, sum: Option<Summary>, unit: &str) -> String {
+    match sum {
+        Some(v) => format!(
+            "{label} {:.2} {unit} (min {:.2}, max {:.2})",
+            v.median, v.min, v.max
+        ),
+        None => format!("{label} n/a"),
+    }
+}
+
 /// The human line of [`WindowSummary`] (S14-R027).
 #[must_use]
 pub fn windows_line(w: Option<WindowSummary>) -> String {
@@ -503,17 +515,10 @@ impl Report {
             self.plan.gen_tokens,
             self.reps.len()
         );
-        let line = |label: &str, sum: Option<Summary>, unit: &str| match sum {
-            Some(v) => format!(
-                "{label} {:.2} {unit} (min {:.2}, max {:.2})",
-                v.median, v.min, v.max
-            ),
-            None => format!("{label} n/a"),
-        };
-        let _ = writeln!(out, "{}", line("prefill", self.prefill(), "tok/s"));
-        let _ = writeln!(out, "{}", line("decode ", self.decode(), "tok/s"));
+        let _ = writeln!(out, "{}", summary_line("prefill", self.prefill(), "tok/s"));
+        let _ = writeln!(out, "{}", summary_line("decode ", self.decode(), "tok/s"));
         let _ = writeln!(out, "{}", windows_line(self.windows()));
-        let _ = writeln!(out, "{}", line("ttft   ", self.ttft(), "s"));
+        let _ = writeln!(out, "{}", summary_line("ttft   ", self.ttft(), "s"));
         let (drafter, proposed, accepted, windows) = self.drafts();
         match (drafter, proposed) {
             (Some(name), p) if p > 0 => {
@@ -620,4 +625,15 @@ pub fn run(engine: &dyn Engine, plan: &Plan, settings: Settings) -> Result<Repor
         // its memory is taken at the first token, so the size is known only now
         store: engine.store_state().map(|s| (s, engine.store_memory())),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{summarize, summary_line};
+    #[test]
+    fn summary_lines_show_units_rounding_and_n_a() {
+        let s = summarize(&[1.234, 0.5, 2.506]).unwrap();
+        assert!(summary_line("x", Some(s), "u") == "x 1.23 u (min 0.50, max 2.51)");
+        assert!(summary_line("d ", None, "u") == "d  n/a");
+    }
 }

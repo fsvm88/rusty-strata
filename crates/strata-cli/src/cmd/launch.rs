@@ -173,7 +173,8 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .transpose()
         .map_err(|e| CliError::Usage(e.to_string()))?;
     let pv = preset.as_ref();
-    let port = a.port.or_else(|| pv.and_then(|p| p.port)).unwrap_or(8080);
+    let wanted_port = plan::wanted_port(a.port, pv.and_then(|p| p.port));
+    let port = wanted_port.unwrap_or(8080);
     if port == 0 {
         return Err(CliError::Usage(
             "--port 0: give a port from 1 to 65535".into(),
@@ -245,15 +246,14 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     if a.show_key {
         // an explicitly requested port must be the server asked about; falling back to another server would print
         // a different server's secret (and the caller would not know)
-        let wanted = a.port.or_else(|| pv.and_then(|p| p.port));
-        let r = strata_cli::runstate::server_for(&running, wanted);
+        let r = strata_cli::runstate::server_for(&running, wanted_port);
         return match r.and_then(|r| r.api_key.as_deref()) {
             Some(k) => {
                 say((k.to_owned(), serde_json::json!({"ok": true, "key": k})));
                 Ok(())
             }
             // without a port the newest server is meant: name it, since an older one may have a key
-            None => Err(CliError::Engine(match wanted.or(r.map(|r| r.port)) {
+            None => Err(CliError::Engine(match wanted_port.or(r.map(|r| r.port)) {
                 Some(p) => format!("no running server on port {p} with an API key"),
                 None => "no running server with an API key".into(),
             })),
@@ -261,8 +261,7 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     }
     if a.stop {
         // S14-R004: `--preset` selects the launch to stop too, not only the flags that would start one
-        let want_port = a.port.or_else(|| pv.and_then(|p| p.port));
-        let stopped = stop(&dir, want_port, std::time::Duration::from_secs(20))?;
+        let stopped = stop(&dir, wanted_port, std::time::Duration::from_secs(20))?;
         say(plan::stopped_report(&stopped));
         return Ok(());
     }
