@@ -403,18 +403,29 @@ impl IntoLayer for KvCache {
     }
 }
 
+/// Refuses another number of layers than the model's, with the one wording every slot check uses.
+fn check_layer_count(found: usize, n_layer: usize) -> Result<usize, SlotError> {
+    if found != n_layer {
+        return Err(SlotError::Mismatch(format!(
+            "{found} layers, the model has {n_layer}"
+        )));
+    }
+    Ok(found)
+}
+
+/// Reads a layer count and checks it against the model's before any layer is read: a per-layer width closure may index
+/// the model's own layer list, so a wrong count must be a `Mismatch`, not an index panic (ADR 0040).
+fn read_layer_count(r: &mut R, n_layer: usize) -> Result<usize, SlotError> {
+    check_layer_count(r.u32()? as usize, n_layer)
+}
+
 /// Refuses a state with another number of layers than the model's, or with a layer that does not fit it.
 fn check_each(
     got: &[LayerState],
     n_layer: usize,
     fits: impl Fn(usize, &LayerState) -> bool,
 ) -> Result<(), SlotError> {
-    if got.len() != n_layer {
-        return Err(SlotError::Mismatch(format!(
-            "{} layers, the model has {n_layer}",
-            got.len()
-        )));
-    }
+    check_layer_count(got.len(), n_layer)?;
     match got.iter().enumerate().find(|(i, l)| !fits(*i, l)) {
         Some((i, _)) => Err(SlotError::Mismatch(format!(
             "layer {i} has the wrong kind or size"
@@ -924,15 +935,7 @@ impl Slot {
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_gemma4(self, m: &Gemma4) -> Result<SeqState, SlotError> {
         let (mut r, pos) = self.open(KIND_GEMMA4)?;
-        // Check the count before reading any layer: the per-layer width closure indexes the model's own layer list, so
-        // a file with more layers than the model must be a `Mismatch`, not an index panic (ADR 0040).
-        let n = r.u32()? as usize;
-        if n != m.hp.n_layer {
-            return Err(SlotError::Mismatch(format!(
-                "{n} layers, the model has {}",
-                m.hp.n_layer
-            )));
-        }
+        let n = read_layer_count(&mut r, m.hp.n_layer)?;
         // the cache rows differ between the layer kinds: build each layer's scale rows with its own width (using one
         // global width re-quantises a layer's keys with another layer's scale)
         let layers = layers_from_n(&mut r, n, |i| m.kv_row_width(i))?;
@@ -950,13 +953,7 @@ impl Slot {
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_deepseek4(self, m: &Deepseek4) -> Result<SeqState, SlotError> {
         let (mut r, pos) = self.open(KIND_DEEPSEEK4)?;
-        let n = r.u32()? as usize;
-        if n != m.hp.n_layer {
-            return Err(SlotError::Mismatch(format!(
-                "{n} layers, the model has {}",
-                m.hp.n_layer
-            )));
-        }
+        let n = read_layer_count(&mut r, m.hp.n_layer)?;
         let mut layers = Vec::with_capacity(n);
         for il in 0..n {
             let raw = r.f32s()?;
@@ -987,13 +984,7 @@ impl Slot {
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_deepseek41(self, m: &Deepseek41) -> Result<SeqState, SlotError> {
         let (mut r, pos) = self.open(KIND_DEEPSEEK41)?;
-        let n = r.u32()? as usize;
-        if n != m.hp.n_layer {
-            return Err(SlotError::Mismatch(format!(
-                "{n} layers, the model has {}",
-                m.hp.n_layer
-            )));
-        }
+        let n = read_layer_count(&mut r, m.hp.n_layer)?;
         let mut layers = Vec::with_capacity(n);
         for il in 0..n {
             let raw = r.f32s()?;
@@ -1080,7 +1071,10 @@ impl From<SlotError> for ModelError {
 
 #[cfg(test)]
 mod tests {
-    use super::{R, W, adds_up, both_sides, check_against, keys_only, layers_from_with, layers_to};
+    use super::{
+        R, SlotError, W, adds_up, both_sides, check_against, check_each, keys_only, layers_from_n,
+        layers_from_with, layers_to, read_layer_count,
+    };
     use crate::attention::{KvCache, KvFormat, KvStore};
     use crate::deltanet::LinearState;
     use crate::model::LayerState;
@@ -1091,6 +1085,41 @@ mod tests {
         c.k.push(&vec![0.0; k], k.max(1));
         c.v.push(&vec![0.0; v], v.max(1));
         c
+    }
+
+    #[test]
+    fn a_layer_count_is_checked_before_any_layer_bytes_or_widths() {
+        assert_eq!(read_layer_count(&mut R(&2u32.to_le_bytes()), 2), Ok(2));
+        let mismatch = "3 layers, the model has 2";
+        assert_eq!(
+            read_layer_count(&mut R(&3u32.to_le_bytes()), 2),
+            Err(SlotError::Mismatch(mismatch.into()))
+        );
+        assert_eq!(
+            check_each(&[], 2, |_, _| true),
+            Err(SlotError::Mismatch("0 layers, the model has 2".into()))
+        );
+        assert_eq!(
+            read_layer_count(&mut R(&[1, 0, 0]), 1),
+            Err(SlotError::Damaged("ends early".into()))
+        );
+        // A wrong count is refused before a per-layer width is asked for or any layer byte is read: the trailing byte
+        // is an unknown layer tag that would fail differently had a layer been read.
+        let bytes = [3u32.to_le_bytes().as_slice(), &[0xff]].concat();
+        let mut r = R(&bytes);
+        let widths = std::cell::Cell::new(0);
+        let err = read_layer_count(&mut r, 2)
+            .and_then(|n| {
+                layers_from_n(&mut r, n, |_| {
+                    widths.set(widths.get() + 1);
+                    ROW
+                })
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err, SlotError::Mismatch(mismatch.into()));
+        assert_eq!(widths.get(), 0);
+        assert_eq!(r.0, &[0xff][..]);
     }
 
     #[test]
