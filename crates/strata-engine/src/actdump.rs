@@ -298,6 +298,24 @@ pub struct ActRec {
     pub data: Vec<f32>,
 }
 
+/// Fills `buf` with the next record's fixed part; `false` at the end of the file.
+///
+/// # Errors
+/// An I/O error as text, or a file that ends inside the record.
+fn next_record(r: &mut impl Read, buf: &mut [u8]) -> Result<bool, String> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) if got == 0 => return Ok(false),
+            Ok(0) => return Err(format!("truncated record: {got} of {} bytes", buf.len())),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(true)
+}
+
 /// The reader of a dump directory.
 #[derive(Debug)]
 pub struct ActReader {
@@ -347,10 +365,8 @@ impl ActReader {
         let mut buf = vec![0u8; 5 + used * 6];
         let mut rec = RouteRec::default();
         loop {
-            match r.read_exact(&mut buf) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(e) => return Err(e.to_string()),
+            if !next_record(&mut r, &mut buf)? {
+                return Ok(());
             }
             rec.layer = usize::from(buf[0]);
             rec.pos = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
@@ -393,10 +409,8 @@ impl ActReader {
             data: Vec::new(),
         };
         loop {
-            match r.read_exact(&mut head) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(e) => return Err(e.to_string()),
+            if !next_record(&mut r, &mut head)? {
+                return Ok(());
             }
             rec.kind =
                 Kind::from_u8(head[0]).ok_or_else(|| format!("unknown record kind {}", head[0]))?;
@@ -497,6 +511,35 @@ mod tests {
             s.contains(&("nonfinite_f16".into(), 1)),
             "the overflow is counted"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // a file cut inside a record is an error wherever the cut is; between two records it is the end
+    #[test]
+    fn a_cut_record_is_an_error_at_every_length() {
+        let dir = std::env::temp_dir().join(format!("strata-actdump-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = ActWriter::create(&dir, meta()).unwrap();
+        for pos in 0..2 {
+            w.route(0, pos, &[3, 9], &[0.75, 0.25]).unwrap();
+            w.act(Kind::Gate, 0, 0, pos, None, &[1.0, 2.0]).unwrap();
+        }
+        w.finish().unwrap();
+        let r = ActReader::open(&dir).unwrap();
+        for (file, record) in [("route.bin", 5 + 2 * 6), ("acts.bin", 16 + 2 * 2)] {
+            let whole = std::fs::read(dir.join(file)).unwrap();
+            assert_eq!(whole.len(), 2 * record, "{file}");
+            for cut in 0..=whole.len() {
+                std::fs::write(dir.join(file), &whole[..cut]).unwrap();
+                let mut n = 0;
+                let read = match file {
+                    "route.bin" => r.for_each_route(|_| n += 1),
+                    _ => r.for_each_act(|_| n += 1),
+                };
+                assert_eq!(read.is_ok(), cut % record == 0, "{file} at {cut}: {read:?}");
+                assert_eq!(n, cut / record, "{file} at {cut}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
