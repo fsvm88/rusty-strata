@@ -49,3 +49,7 @@ experts are small and its Mamba layers dominate, so the batching saves less ther
 
 ## Not done
 NEON kernels.
+
+**Later (2026-12-27):** the one-token and the chunk forms described above are one function per model now (a token is a chunk of one). `Matrix::rows`
+picks `matvec` for one row and `matmul` for more, and `moe::routed_sum` runs one row's experts as one task each and several rows' experts grouped, so
+each case keeps the kernels it had. `moe_batch` is `moe`. The bits are unchanged (`refactor-survey.md`, section 11).

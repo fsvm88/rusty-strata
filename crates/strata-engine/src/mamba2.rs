@@ -9,8 +9,12 @@
 //! Reference: llama.cpp `build_mamba2_layer` and the `ssm_scan` CPU kernel (MIT, see `THIRD_PARTY_NOTICES.md`); the graph
 //! is re-derived from the spec, not copied.
 
+use strata_gguf::GgufSet;
+
 use crate::deltanet::LinearState;
 use crate::linear::Matrix;
+use crate::model::{ModelError, f32_tensor, key_u, matrix};
+use crate::model_support::opt_f32_tensor;
 use crate::ops::{rms_norm_weighted, silu, softplus};
 
 /// The static shape of a Mamba2 layer.
@@ -29,6 +33,17 @@ pub struct Mamba2Shape {
 }
 
 impl Mamba2Shape {
+    /// The shape a file declares under its `ssm.*` keys (not validated: a file without Mamba2 layers may hold anything).
+    pub(crate) fn read(set: &GgufSet, p: &dyn Fn(&str) -> String) -> Result<Self, ModelError> {
+        Ok(Self {
+            d_conv: key_u(set, &p("ssm.conv_kernel"))?,
+            d_inner: key_u(set, &p("ssm.inner_size"))?,
+            d_state: key_u(set, &p("ssm.state_size"))?,
+            n_head: key_u(set, &p("ssm.time_step_rank"))?,
+            n_group: key_u(set, &p("ssm.group_count"))?,
+        })
+    }
+
     /// Width of one head.
     #[must_use]
     pub fn head_dim(&self) -> usize {
@@ -138,26 +153,29 @@ pub struct Mamba2Weights<'a> {
     pub out: Matrix<'a>,
 }
 
-impl Mamba2Weights<'_> {
-    /// The mixer on one normed token `x` (`n_embd` values): updates `st` and returns the `n_embd` output.
-    #[must_use]
-    pub fn token(
-        &self,
+impl<'a> Mamba2Weights<'a> {
+    /// Loads a Mamba2 layer of a model `e` wide; `t` gives the layer's tensor names.
+    pub(crate) fn load(
+        set: &'a GgufSet,
+        t: &dyn Fn(&str) -> String,
         shape: &Mamba2Shape,
-        st: &mut LinearState,
-        x: &[f32],
-        eps: f32,
-    ) -> Vec<f32> {
-        let mut zxbcdt = vec![0f32; shape.in_proj_dim()];
-        self.ssm_in.matvec(x, &mut zxbcdt);
-        let y = self.scan(shape, st, &zxbcdt, eps);
-        let mut out = vec![0f32; self.out.rows];
-        self.out.matvec(&y, &mut out);
-        out
+        e: usize,
+    ) -> Result<Self, ModelError> {
+        let cd = shape.conv_dim();
+        Ok(Self {
+            ssm_in: matrix(set, &t("ssm_in.weight"), e, shape.in_proj_dim())?,
+            conv_w: f32_tensor(set, &t("ssm_conv1d.weight"), cd * shape.d_conv)?,
+            conv_b: opt_f32_tensor(set, &t("ssm_conv1d.bias"), cd)?,
+            dt_b: f32_tensor(set, &t("ssm_dt.bias"), shape.n_head)?,
+            a: f32_tensor(set, &t("ssm_a"), shape.n_head)?,
+            d: f32_tensor(set, &t("ssm_d"), shape.n_head)?,
+            norm: opt_f32_tensor(set, &t("ssm_norm.weight"), shape.d_inner)?,
+            out: matrix(set, &t("ssm_out.weight"), shape.d_inner, e)?,
+        })
     }
 
-    /// The mixer on `t` normed tokens (the rows of `xs`, in order): the in and out projections as `matmul`s over all the tokens, the convolution
-    /// and the state update token by token. Each row is bit-identical to [`Self::token`] on that token.
+    /// The mixer on `t` normed tokens (the rows of `xs`, in order): the in and out projections over all the tokens, the convolution
+    /// and the state update token by token. Each row has the bits of a call with that token alone.
     #[must_use]
     pub fn tokens(
         &self,
@@ -167,16 +185,12 @@ impl Mamba2Weights<'_> {
         t: usize,
         eps: f32,
     ) -> Vec<f32> {
-        let pd = shape.in_proj_dim();
-        let mut zx = vec![0f32; t * pd];
-        self.ssm_in.matmul(xs, t, &mut zx);
+        let zx = self.ssm_in.rows(xs, t, false);
         let mut ys = Vec::with_capacity(t * shape.d_inner);
-        for row in zx.chunks(pd) {
+        for row in zx.chunks(shape.in_proj_dim()) {
             ys.extend(self.scan(shape, st, row, eps));
         }
-        let mut out = vec![0f32; t * self.out.rows];
-        self.out.matmul(&ys, t, &mut out);
-        out
+        self.out.rows(&ys, t, false)
     }
 
     /// Convolution, state update, gate and norm of one token from its in-projection `zxbcdt`; returns the `d_inner` values before the out projection.

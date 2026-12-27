@@ -15,26 +15,23 @@
     reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
 )]
 
-use rayon::prelude::*;
 use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
 use crate::deltanet::LinearState;
-use crate::granitehybrid::gqa_attend;
+use crate::gqa::Projections;
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
-    f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, key_f,
+    key_u, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, reject_zero, seq_surface, set_rope_scaling_fn,
+    check_expert_used, check_head_kv, check_positive, f_or, one_kv_count, per_layer_array,
+    reject_zero, seq_surface, set_rope_scaling_fn,
 };
-use crate::moe::{
-    DenseFfn, ExpertSet, combine_slots, gather_rows, group_by_expert, scatter_rows, swiglu,
-    swiglu_seq, top_k,
-};
-use crate::moe_lm::tied_output;
-use crate::ops::{rms_norm_weighted, sigmoid, silu_mul, softmax};
+use crate::moe::{DenseFfn, Routing, SharedMoe};
+use crate::moe_lm::{load_dense, load_routed, tied_output};
+use crate::ops::rms_norm_weighted;
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_scaling};
 
@@ -87,10 +84,7 @@ enum Mixer<'a> {
         out_proj: Matrix<'a>,
     },
     Attn {
-        q: Matrix<'a>,
-        k: Matrix<'a>,
-        v: Matrix<'a>,
-        o: Matrix<'a>,
+        proj: Projections<'a>,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
     },
@@ -100,11 +94,8 @@ enum Mixer<'a> {
 enum Ffn<'a> {
     Dense(DenseFfn<'a>),
     Moe {
-        router: Matrix<'a>,
+        moe: SharedMoe<'a>,
         select_bias: Vec<f32>,
-        gate: ExpertSet<'a>,
-        up: ExpertSet<'a>,
-        down: ExpertSet<'a>,
     },
 }
 
@@ -143,34 +134,12 @@ impl<'a> Lfm2Moe<'a> {
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         let kv_key = p("attention.head_count_kv");
-        let n_kv: Vec<usize> = match set.get(&kv_key) {
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|v| match v {
-                    Value::U32(x) => Some(*x as usize),
-                    Value::I32(x) => usize::try_from(*x).ok(),
-                    Value::U64(x) => Some(*x as usize),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-                .filter(|v| v.len() >= n_layer)
-                .ok_or_else(|| ModelError::Key(kv_key.clone()))?,
-            _ => {
-                return Err(ModelError::Unsupported(format!(
-                    "{kv_key} must be a per-layer array: a zero marks a short-convolution layer"
-                )));
-            }
-        };
-        let n_head_kv = n_kv[..n_layer]
-            .iter()
-            .copied()
-            .find(|&v| v > 0)
-            .unwrap_or(0);
-        if n_kv[..n_layer].iter().any(|&v| v != 0 && v != n_head_kv) {
-            return Err(ModelError::Unsupported(
-                "attention layers with different key/value head counts are not implemented".into(),
-            ));
-        }
+        let n_kv = per_layer_array(set, &kv_key, n_layer)?.ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "{kv_key} must be a per-layer array: a zero marks a short-convolution layer"
+            ))
+        })?;
+        let n_head_kv = one_kv_count(&n_kv)?;
         let head_dim = match opt_u(set, &p("attention.key_length"))? {
             Some(k) => k,
             None => n_embd.checked_div(n_head).unwrap_or(0),
@@ -216,11 +185,7 @@ impl<'a> Lfm2Moe<'a> {
             n_expert: opt_u(set, &p("expert_count"))?.unwrap_or(0),
             n_expert_used: opt_u(set, &p("expert_used_count"))?.unwrap_or(0),
             sigmoid_gating: gating == 2,
-            weights_scale: if set.get(&p("expert_weights_scale")).is_some() {
-                key_f(set, &p("expert_weights_scale"))?
-            } else {
-                0.0
-            },
+            weights_scale: f_or(set, &p("expert_weights_scale"), 0.0)?,
             n_dense_lead: opt_u(set, &p("leading_dense_block_count"))?.unwrap_or(0),
             n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
         };
@@ -229,7 +194,7 @@ impl<'a> Lfm2Moe<'a> {
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
         let output = tied_output(set, tok_embd, e, hp.n_vocab)?;
         let mut layers = Vec::with_capacity(n_layer);
-        for (il, &kvh) in n_kv[..n_layer].iter().enumerate() {
+        for (il, &kvh) in n_kv.iter().enumerate() {
             let t = |s: &str| format!("blk.{il}.{s}");
             let mixer = if kvh == 0 {
                 Mixer::Conv {
@@ -238,41 +203,23 @@ impl<'a> Lfm2Moe<'a> {
                     out_proj: matrix(set, &t("shortconv.out_proj.weight"), e, e)?,
                 }
             } else {
-                for bias in [
-                    "attn_q.bias",
-                    "attn_k.bias",
-                    "attn_v.bias",
-                    "attn_output.bias",
-                ] {
-                    if set.tensor_info(&t(bias)).is_some() {
-                        return Err(ModelError::Unsupported(format!(
-                            "tensor blk.{il}.{bias}: attention biases are not implemented for lfm2moe"
-                        )));
-                    }
-                }
                 Mixer::Attn {
-                    q: matrix(set, &t("attn_q.weight"), e, n_head * head_dim)?,
-                    k: matrix(set, &t("attn_k.weight"), e, n_head_kv * head_dim)?,
-                    v: matrix(set, &t("attn_v.weight"), e, n_head_kv * head_dim)?,
-                    o: matrix(set, &t("attn_output.weight"), n_head * head_dim, e)?,
+                    proj: Projections::load(set, ARCH, il, e, (n_head, n_head_kv, head_dim))?,
                     q_norm: f32_tensor(set, &t("attn_q_norm.weight"), head_dim)?,
                     k_norm: f32_tensor(set, &t("attn_k_norm.weight"), head_dim)?,
                 }
             };
             let ffn = if il >= hp.n_dense_lead {
+                let routed = load_routed(set, &t, e, hp.n_ff_exp, hp.n_expert)?;
                 Ffn::Moe {
-                    router: matrix(set, &t("ffn_gate_inp.weight"), e, hp.n_expert)?,
+                    moe: SharedMoe {
+                        routed,
+                        shared: None,
+                    },
                     select_bias: f32_tensor(set, &t("exp_probs_b.bias"), hp.n_expert)?,
-                    gate: experts(set, &t("ffn_gate_exps.weight"), e, hp.n_ff_exp, hp.n_expert)?,
-                    up: experts(set, &t("ffn_up_exps.weight"), e, hp.n_ff_exp, hp.n_expert)?,
-                    down: experts(set, &t("ffn_down_exps.weight"), hp.n_ff_exp, e, hp.n_expert)?,
                 }
             } else {
-                Ffn::Dense(DenseFfn {
-                    gate: matrix(set, &t("ffn_gate.weight"), e, hp.n_ff)?,
-                    up: matrix(set, &t("ffn_up.weight"), e, hp.n_ff)?,
-                    down: matrix(set, &t("ffn_down.weight"), hp.n_ff, e)?,
-                })
+                Ffn::Dense(load_dense(set, &t, "", e, hp.n_ff)?)
             };
             layers.push(Layer {
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
@@ -341,137 +288,34 @@ impl<'a> Lfm2Moe<'a> {
 
     seq_surface!(tok = tok_embd, norm = output_norm, out = output);
 
-    fn conv_token(&self, il: usize, st: &mut LinearState, cur: &[f32]) -> Vec<f32> {
-        let hp = &self.hp;
-        let Mixer::Conv {
-            in_proj,
-            conv_w,
-            out_proj,
-        } = &self.layers[il].mixer
-        else {
-            unreachable!("conv_token on an attention layer")
-        };
-        let (e, l) = (hp.n_embd, hp.l_cache);
-        let mut bcx = vec![0f32; 3 * e];
-        in_proj.matvec(cur, &mut bcx);
-        let (b, rest) = bcx.split_at(e);
-        let (c, x) = rest.split_at(e);
-        // the window holds the last `l - 1` values of `b * x` per channel, oldest first
-        let mut y = vec![0f32; e];
-        for ch in 0..e {
-            let bx = b[ch] * x[ch];
-            let mut acc = 0f32;
-            for k in 0..l - 1 {
-                acc += st.conv[k * e + ch] * conv_w[ch * l + k];
-            }
-            acc += bx * conv_w[ch * l + l - 1];
-            y[ch] = c[ch] * acc;
-        }
-        // slide the window by one position
-        st.conv.copy_within(e.., 0);
-        let tail = (l - 2) * e;
-        for ch in 0..e {
-            st.conv[tail + ch] = b[ch] * x[ch];
-        }
-        let mut out = vec![0f32; e];
-        out_proj.matvec(&y, &mut out);
-        out
-    }
-
+    /// Attention for one normed token: a per-head RMS norm of the query and the key, then NEOX rope over the whole head.
     fn attn_token(&self, il: usize, cache: &mut KvCache, cur: &[f32], pos: u32) -> Vec<f32> {
         let hp = &self.hp;
         let Mixer::Attn {
-            q,
-            k,
-            v,
-            o,
+            proj,
             q_norm,
             k_norm,
         } = &self.layers[il].mixer
         else {
             unreachable!("attn_token on a short-convolution layer")
         };
-        let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-        let mut qv = vec![0f32; nh * hd];
-        let mut kv_ = vec![0f32; nkv * hd];
-        let mut vv = vec![0f32; nkv * hd];
-        Matrix::matvec_group(&mut [(q, &mut qv), (k, &mut kv_), (v, &mut vv)], cur);
-        // a per-head RMS norm, then NEOX rope over the whole head
-        let norm_heads = |x: &mut Vec<f32>, w: &[f32]| {
+        let hd = hp.head_dim;
+        let turn = |x: &mut Vec<f32>, w: &[f32]| {
             let mut out = vec![0f32; x.len()];
             for (src, dst) in x.chunks(hd).zip(out.chunks_mut(hd)) {
                 rms_norm_weighted(src, w, hp.eps, dst);
             }
+            rope_text_scaling(&mut out, hd, hd, pos, &self.rope_scaling);
             *x = out;
         };
-        norm_heads(&mut qv, q_norm);
-        norm_heads(&mut kv_, k_norm);
-        rope_text_scaling(&mut qv, hd, hd, pos, &self.rope_scaling);
-        rope_text_scaling(&mut kv_, hd, hd, pos, &self.rope_scaling);
-        let att = gqa_attend(
-            cache,
-            &qv,
-            &kv_,
-            &vv,
-            (nh, nkv, hd),
-            1.0 / (hd as f32).sqrt(),
-        );
-        let mut res = vec![0f32; hp.n_embd];
-        o.matvec(&att, &mut res);
-        res
+        proj.attend(cache, cur, 1.0 / (hd as f32).sqrt(), |q, k| {
+            turn(q, q_norm);
+            turn(k, k_norm);
+        })
     }
 
-    fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
-        let hp = &self.hp;
-        match &self.layers[il].ffn {
-            Ffn::Dense(d) => swiglu(d, x),
-            Ffn::Moe {
-                router,
-                select_bias,
-                gate,
-                up,
-                down,
-            } => {
-                let mut logits = vec![0f32; hp.n_expert];
-                router.matvec(x, &mut logits);
-                let probs: Vec<f32> = if hp.sigmoid_gating {
-                    logits.iter().map(|&v| sigmoid(v)).collect()
-                } else {
-                    let mut p = logits;
-                    softmax(&mut p);
-                    p
-                };
-                let sel_scores: Vec<f32> =
-                    probs.iter().zip(select_bias).map(|(p, b)| p + b).collect();
-                let sel = top_k(&sel_scores, hp.n_expert_used);
-                // the selected weights are always renormalised (`build_moe_ffn` with `norm_w` true)
-                let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
-                let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-                weights.iter_mut().for_each(|w| *w /= sum);
-                if hp.weights_scale != 0.0 && hp.weights_scale != 1.0 {
-                    weights.iter_mut().for_each(|w| *w *= hp.weights_scale);
-                }
-                let runs: Vec<Vec<f32>> = sel
-                    .par_iter()
-                    .map(|&ex| swiglu_seq(&gate.get(ex), &up.get(ex), &down.get(ex), x))
-                    .collect();
-                let mut out = vec![0f32; hp.n_embd];
-                for (slot, run) in runs.iter().enumerate() {
-                    for (o, &t) in out.iter_mut().zip(run) {
-                        if slot == 0 {
-                            *o = t * weights[slot];
-                        } else {
-                            *o += t * weights[slot];
-                        }
-                    }
-                }
-                out
-            }
-        }
-    }
-
-    /// The short convolution of `t` normed tokens (the rows of `xs`, in order): the in and out projections as `matmul`s over all the tokens, the
-    /// window update token by token; each row is bit-identical to [`Self::conv_token`] on it.
+    /// The short convolution of `t` normed tokens (the rows of `xs`, in order): the in and out projections over all the tokens, the
+    /// window update token by token.
     fn conv_tokens(&self, il: usize, st: &mut LinearState, xs: &[f32], t: usize) -> Vec<f32> {
         let hp = &self.hp;
         let Mixer::Conv {
@@ -483,12 +327,12 @@ impl<'a> Lfm2Moe<'a> {
             unreachable!("conv_tokens on an attention layer")
         };
         let (e, l) = (hp.n_embd, hp.l_cache);
-        let mut bcx_all = vec![0f32; t * 3 * e];
-        in_proj.matmul(xs, t, &mut bcx_all);
+        let bcx_all = in_proj.rows(xs, t, false);
         let mut ys = vec![0f32; t * e];
         for (bcx, y) in bcx_all.chunks(3 * e).zip(ys.chunks_mut(e)) {
             let (b, rest) = bcx.split_at(e);
             let (c, x) = rest.split_at(e);
+            // the window holds the last `l - 1` values of `b * x` per channel, oldest first
             for ch in 0..e {
                 let bx = b[ch] * x[ch];
                 let mut acc = 0f32;
@@ -498,74 +342,32 @@ impl<'a> Lfm2Moe<'a> {
                 acc += bx * conv_w[ch * l + l - 1];
                 y[ch] = c[ch] * acc;
             }
+            // slide the window by one position
             st.conv.copy_within(e.., 0);
             let tail = (l - 2) * e;
             for ch in 0..e {
                 st.conv[tail + ch] = b[ch] * x[ch];
             }
         }
-        let mut out = vec![0f32; t * e];
-        out_proj.matmul(&ys, t, &mut out);
-        out
+        out_proj.rows(&ys, t, false)
     }
 
-    /// The feed-forward of layer `il` for the `t` normed token rows of `xs`: the routed experts grouped by expert and run through `matmul` (each weight
-    /// row read once per chunk), the dense blocks per token; each row is bit-identical to [`Self::ffn`] on it.
-    fn ffn_batch(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
+    /// The feed-forward of layer `il` for the `t` normed token rows of `xs`. The selected weights are always renormalised
+    /// (`build_moe_ffn` with `norm_w` true).
+    fn ffn(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
         let hp = &self.hp;
-        let e = hp.n_embd;
         match &self.layers[il].ffn {
-            Ffn::Dense(d) => xs.chunks(e).flat_map(|x| swiglu(d, x)).collect(),
-            Ffn::Moe {
-                router,
-                select_bias,
-                gate,
-                up,
-                down,
-            } => {
-                let mut logits = vec![0f32; t * hp.n_expert];
-                router.matmul(xs, t, &mut logits);
-                let mut sel_all: Vec<Vec<usize>> = Vec::with_capacity(t);
-                let mut wts_all: Vec<Vec<f32>> = Vec::with_capacity(t);
-                for lg in logits.chunks(hp.n_expert) {
-                    let probs: Vec<f32> = if hp.sigmoid_gating {
-                        lg.iter().map(|&v| sigmoid(v)).collect()
-                    } else {
-                        let mut p = lg.to_vec();
-                        softmax(&mut p);
-                        p
-                    };
-                    let sel_scores: Vec<f32> =
-                        probs.iter().zip(select_bias).map(|(p, b)| p + b).collect();
-                    let sel = top_k(&sel_scores, hp.n_expert_used);
-                    let mut weights: Vec<f32> = sel.iter().map(|&x| probs[x]).collect();
-                    let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-                    weights.iter_mut().for_each(|w| *w /= sum);
-                    if hp.weights_scale != 0.0 && hp.weights_scale != 1.0 {
-                        weights.iter_mut().for_each(|w| *w *= hp.weights_scale);
-                    }
-                    sel_all.push(sel);
-                    wts_all.push(weights);
-                }
-                let by_expert = group_by_expert(&sel_all, hp.n_expert);
-                let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
-                for (ex, items) in by_expert.iter().enumerate() {
-                    if items.is_empty() {
-                        continue;
-                    }
-                    let n = items.len();
-                    let gather = gather_rows(xs, items, e);
-                    let (g_m, u_m, d_m) = (gate.get(ex), up.get(ex), down.get(ex));
-                    let mut g = vec![0f32; n * g_m.rows];
-                    let mut u = vec![0f32; n * u_m.rows];
-                    g_m.matmul(&gather, n, &mut g);
-                    u_m.matmul(&gather, n, &mut u);
-                    silu_mul(&mut g, &u);
-                    let mut o = vec![0f32; n * d_m.rows];
-                    d_m.matmul(&g, n, &mut o);
-                    scatter_rows(&mut results, items, &o, e);
-                }
-                combine_slots(&results, &wts_all, t, e)
+            Ffn::Dense(d) => d.rows(xs, t, 0.0),
+            Ffn::Moe { moe, select_bias } => {
+                let routing = Routing {
+                    sigmoid: hp.sigmoid_gating,
+                    groups: (1, 1),
+                    used: hp.n_expert_used,
+                    norm: true,
+                    scale: hp.weights_scale,
+                };
+                let routes = moe.routes(xs, |_, lg| routing.route(lg, Some(select_bias)));
+                moe.sum(xs, &routes, 0.0, 0.0)
             }
         }
     }
@@ -595,13 +397,10 @@ impl<'a> Lfm2Moe<'a> {
             }
             let mixed = match (&layer.mixer, &mut st.layers[il]) {
                 (Mixer::Conv { .. }, LayerState::Linear(s)) => self.conv_tokens(il, s, &cur, t),
-                (Mixer::Attn { .. }, LayerState::Attn(c)) => {
-                    let mut o = Vec::with_capacity(t * e);
-                    for (i, cr) in cur.chunks(e).enumerate() {
-                        o.extend(self.attn_token(il, c, cr, pos0 + i as u32));
-                    }
-                    o
-                }
+                (Mixer::Attn { .. }, LayerState::Attn(c)) => (pos0..)
+                    .zip(cur.chunks(e))
+                    .flat_map(|(pos, cr)| self.attn_token(il, c, cr, pos))
+                    .collect(),
                 _ => unreachable!("the state kind always matches the layer kind"),
             };
             let ffn_inp: Vec<f32> = mixed.iter().zip(&xs).map(|(a, r)| a + r).collect();
@@ -610,44 +409,11 @@ impl<'a> Lfm2Moe<'a> {
             for (x, c) in ffn_inp.chunks(e).zip(normed.chunks_mut(e)) {
                 rms_norm_weighted(x, &layer.ffn_norm, hp.eps, c);
             }
-            let f = self.ffn_batch(il, &normed, t);
+            let f = self.ffn(il, &normed, t);
             xs = f.iter().zip(&ffn_inp).map(|(a, r)| a + r).collect();
             ensure_finite(&xs, il, "layer output")?;
         }
         Ok(xs)
-    }
-
-    /// Runs the layers in `range` on the hidden vector of the token at position `pos`.
-    ///
-    /// # Errors
-    /// [`ModelError::NonFinite`].
-    pub fn forward_layers(
-        &self,
-        st: &mut SeqState,
-        mut x: Vec<f32>,
-        range: std::ops::Range<usize>,
-        pos: u32,
-    ) -> Result<Vec<f32>, ModelError> {
-        let hp = &self.hp;
-        assert_eq!(x.len(), hp.n_embd, "hidden width");
-        for il in range {
-            let layer = &self.layers[il];
-            let mut cur = vec![0f32; hp.n_embd];
-            rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
-            let mixed = match (&layer.mixer, &mut st.layers[il]) {
-                (Mixer::Conv { .. }, LayerState::Linear(s)) => self.conv_token(il, s, &cur),
-                (Mixer::Attn { .. }, LayerState::Attn(c)) => self.attn_token(il, c, &cur, pos),
-                _ => unreachable!("the state kind always matches the layer kind"),
-            };
-            let ffn_inp: Vec<f32> = mixed.iter().zip(&x).map(|(a, r)| a + r).collect();
-            ensure_finite(&ffn_inp, il, "mixer output")?;
-            let mut normed = vec![0f32; hp.n_embd];
-            rms_norm_weighted(&ffn_inp, &layer.ffn_norm, hp.eps, &mut normed);
-            let f = self.ffn(il, &normed);
-            x = f.iter().zip(&ffn_inp).map(|(a, r)| a + r).collect();
-            ensure_finite(&x, il, "layer output")?;
-        }
-        Ok(x)
     }
 }
 

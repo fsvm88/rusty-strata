@@ -3,7 +3,7 @@
 use strata_gguf::{GgmlType, GgufError};
 
 use crate::linear::Matrix;
-use crate::ops::{dot, silu, silu_mul, softmax};
+use crate::ops::{dot, sigmoid, silu, silu_mul, softmax};
 
 pub use strata_reference::routing::top_k;
 
@@ -107,52 +107,128 @@ impl<'a> ExpertSet<'a> {
     }
 }
 
-/// Groups each token's selected expert slots by expert. The order is token-major and slot order within a token, the
-/// order every batched MoE uses for its per-expert `matmul` (and the one the unbatched path sums in).
-pub(crate) fn group_by_expert(sel: &[Vec<usize>], n_expert: usize) -> Vec<Vec<(usize, usize)>> {
+/// One token's routing: the selected experts and their weights.
+pub(crate) type Route = (Vec<usize>, Vec<f32>);
+
+/// The route to the experts `sel`: their probabilities, divided by their sum with `norm`, times `scale` (0 and 1: none).
+pub(crate) fn weigh(probs: &[f32], sel: Vec<usize>, norm: bool, scale: f32) -> Route {
+    let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
+    if norm {
+        let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+        weights.iter_mut().for_each(|w| *w /= sum);
+    }
+    if scale != 0.0 && scale != 1.0 {
+        weights.iter_mut().for_each(|w| *w *= scale);
+    }
+    (sel, weights)
+}
+
+/// How a model turns a token's router logits into experts and weights (llama.cpp `build_moe_ffn`).
+pub(crate) struct Routing {
+    /// Sigmoid scores (true) or softmax (false).
+    pub sigmoid: bool,
+    /// Expert groups, and how many of them the selection narrows to first (1 group: no narrowing).
+    pub groups: (usize, usize),
+    /// Experts used per token.
+    pub used: usize,
+    /// The selected weights are divided by their sum.
+    pub norm: bool,
+    /// Factor on the selected weights (0 or 1: none).
+    pub scale: f32,
+}
+
+impl Routing {
+    /// Routes one token. `bias` moves the selection only, not the weights.
+    pub fn route(&self, logits: &[f32], bias: Option<&[f32]>) -> Route {
+        let mut probs = logits.to_vec();
+        if self.sigmoid {
+            probs.iter_mut().for_each(|v| *v = sigmoid(*v));
+        } else {
+            softmax(&mut probs);
+        }
+        let mut scores = probs.clone();
+        for (s, b) in scores.iter_mut().zip(bias.unwrap_or_default()) {
+            *s += b;
+        }
+        let (n_groups, kept) = self.groups;
+        if n_groups > 1 {
+            let per = scores.len() / n_groups;
+            // a group's score is the sum of its two best selection scores
+            let group_scores: Vec<f32> = scores
+                .chunks(per)
+                .map(|g| top_k(g, 2).iter().map(|&i| g[i]).sum())
+                .collect();
+            let keep = top_k(&group_scores, kept);
+            for (g, s) in scores.chunks_mut(per).enumerate() {
+                if !keep.contains(&g) {
+                    s.fill(f32::NEG_INFINITY);
+                }
+            }
+        }
+        weigh(&probs, top_k(&scores, self.used), self.norm, self.scale)
+    }
+}
+
+/// `run(expert, rows, n, seq)`: an expert's outputs for `n` rows of its input; `seq` as in [`Matrix::rows`].
+pub(crate) type RunExpert<'f> = dyn Fn(usize, &[f32], usize, bool) -> Vec<f32> + Sync + 'f;
+
+/// The weighted sum of the selected experts' outputs for every row of `xs`, `width` values each (as wide as the experts'
+/// input). One row runs an expert per task, each on its own
+/// thread (`seq`); several are grouped by expert, so an expert's weights are read once. A row's bits are the same either way.
+pub(crate) fn routed_sum(
+    xs: &[f32],
+    routes: &[Route],
+    n_expert: usize,
+    width: usize,
+    run: &RunExpert<'_>,
+) -> Vec<f32> {
+    use rayon::prelude::*;
+    if let [(sel, _)] = routes {
+        let runs = sel.par_iter().map(|&ex| run(ex, xs, 1, true)).collect();
+        return combine_slots(&[runs], routes, width);
+    }
+    routed_sum_grouped(xs, routes, n_expert, width, |ex, x, n| run(ex, x, n, false))
+}
+
+/// [`routed_sum`] for several rows: `run(expert, rows, n)` is called once per expert used, in expert order.
+fn routed_sum_grouped(
+    xs: &[f32],
+    routes: &[Route],
+    n_expert: usize,
+    width: usize,
+    mut run: impl FnMut(usize, &[f32], usize) -> Vec<f32>,
+) -> Vec<f32> {
     let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_expert];
-    for (ti, s) in sel.iter().enumerate() {
-        for (slot, &ex) in s.iter().enumerate() {
+    for (ti, (sel, _)) in routes.iter().enumerate() {
+        for (slot, &ex) in sel.iter().enumerate() {
             by_expert[ex].push((ti, slot));
         }
     }
-    by_expert
-}
-
-/// The `width`-wide rows of `xs` named by `(token, slot)` pairs, as one contiguous `items.len() * width` buffer.
-pub(crate) fn gather_rows(xs: &[f32], items: &[(usize, usize)], width: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(items.len() * width);
-    for &(ti, _) in items {
-        out.extend_from_slice(&xs[ti * width..(ti + 1) * width]);
+    let mut results: Vec<Vec<Vec<f32>>> = routes
+        .iter()
+        .map(|(sel, _)| vec![Vec::new(); sel.len()])
+        .collect();
+    for (ex, items) in by_expert.iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let mut gathered = Vec::with_capacity(items.len() * width);
+        for &(ti, _) in items {
+            gathered.extend_from_slice(&xs[ti * width..(ti + 1) * width]);
+        }
+        let out = run(ex, &gathered, items.len());
+        for (row, &(ti, slot)) in out.chunks(width).zip(items) {
+            results[ti][slot] = row.to_vec();
+        }
     }
-    out
+    combine_slots(&results, routes, width)
 }
 
-/// Writes each `width`-wide row of `o` (an `items.len() * width` buffer) back to `results[token][slot]`.
-pub(crate) fn scatter_rows(
-    results: &mut [Vec<Vec<f32>>],
-    items: &[(usize, usize)],
-    o: &[f32],
-    width: usize,
-) {
-    for (k, &(ti, slot)) in items.iter().enumerate() {
-        results[ti][slot] = o[k * width..(k + 1) * width].to_vec();
-    }
-}
-
-/// The slot-order weighted sum of per-token expert rows: slot 0 assigns and the rest add, the order the one-token path
-/// uses (bit-identical to summing the selected experts in slot order).
-pub(crate) fn combine_slots(
-    results: &[Vec<Vec<f32>>],
-    weights: &[Vec<f32>],
-    t: usize,
-    width: usize,
-) -> Vec<f32> {
-    let mut out = vec![0f32; t * width];
-    for ti in 0..t {
-        let o = &mut out[ti * width..(ti + 1) * width];
-        for (slot, run) in results[ti].iter().enumerate() {
-            let w = weights[ti][slot];
+/// The slot-order weighted sum of per-token expert rows: slot 0 assigns and the rest add.
+fn combine_slots(results: &[Vec<Vec<f32>>], routes: &[Route], width: usize) -> Vec<f32> {
+    let mut out = vec![0f32; results.len() * width];
+    for ((o, runs), (_, weights)) in out.chunks_mut(width).zip(results).zip(routes) {
+        for (slot, (run, &w)) in runs.iter().zip(weights).enumerate() {
             for (ov, &v) in o.iter_mut().zip(run) {
                 if slot == 0 {
                     *ov = v * w;
@@ -212,6 +288,11 @@ pub struct DenseFfn<'a> {
 }
 
 impl DenseFfn<'_> {
+    /// The outputs for the `t` rows of `xs`; the limit is [`swiglu_apply`]'s (0: none).
+    pub(crate) fn rows(&self, xs: &[f32], t: usize, limit: f32) -> Vec<f32> {
+        swiglu_rows([&self.gate, &self.up, &self.down], xs, t, limit, false)
+    }
+
     /// One token: the FFN output into `out`, with the intermediates named as llama.cpp's graph nodes.
     pub fn token(&self, x: &[f32], out: &mut [f32], tr: MoeTrace) {
         swiglu_ffn(
@@ -253,36 +334,83 @@ impl<'a> MoeWeights<'a> {
 /// Receives named intermediates (same names as llama.cpp's graph nodes, without the layer suffix).
 pub type MoeTrace<'t> = &'t mut dyn FnMut(&str, &[f32]);
 
-/// A dense SwiGLU FFN (`down(silu(gate x) * (up x))`) on one token: the `DenseFfn` of `bailingmoe3`,
-/// `granitehybrid` and `lfm2`, whose copies of this body were identical.
-pub(crate) fn swiglu(f: &DenseFfn<'_>, x: &[f32]) -> Vec<f32> {
-    let mut g = vec![0f32; f.gate.rows];
-    let mut u = vec![0f32; f.up.rows];
-    f.gate.matvec(x, &mut g);
-    f.up.matvec(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; f.down.rows];
-    f.down.matvec(&g, &mut out);
-    out
+/// `g = swiglu(g, u)` elementwise: with `limit > 1e-6` ggml's `swiglu_clamp` (`min(gate, limit)`, `clamp(up, -limit, limit)`), else
+/// the plain SwiGLU.
+fn swiglu_apply(g: &mut [f32], u: &[f32], limit: f32) {
+    if limit > 1e-6 {
+        for (gv, &uv) in g.iter_mut().zip(u) {
+            let gate = gv.min(limit);
+            let up = uv.clamp(-limit, limit);
+            *gv = gate / (1.0 + (-gate).exp()) * up;
+        }
+    } else {
+        silu_mul(g, u);
+    }
 }
 
-/// [`swiglu`] for one routed expert on the calling thread: the caller already runs one task per expert, so a parallel
-/// region per matrix would cost more than the matrix itself. [`Matrix::matvec_seq`] gives every row the same value as
-/// [`Matrix::matvec`], bit for bit.
-pub(crate) fn swiglu_seq(
-    gate: &Matrix<'_>,
-    up: &Matrix<'_>,
-    down: &Matrix<'_>,
-    x: &[f32],
+/// `down(swiglu(gate x, up x))` for the `t` rows of `xs`, clamped as [`swiglu_apply`] says; `seq` as in [`Matrix::rows`].
+fn swiglu_rows(
+    [gate, up, down]: [&Matrix<'_>; 3],
+    xs: &[f32],
+    t: usize,
+    limit: f32,
+    seq: bool,
 ) -> Vec<f32> {
-    let mut g = vec![0f32; gate.rows];
-    let mut u = vec![0f32; up.rows];
-    gate.matvec_seq(x, &mut g);
-    up.matvec_seq(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; down.rows];
-    down.matvec_seq(&g, &mut out);
-    out
+    let mut g = gate.rows(xs, t, seq);
+    swiglu_apply(&mut g, &up.rows(xs, t, seq), limit);
+    down.rows(&g, t, seq)
+}
+
+/// Routed SwiGLU experts and the shared expert beside them, if the layer has one.
+pub(crate) struct SharedMoe<'a> {
+    pub routed: RoutedMoe<'a>,
+    pub shared: Option<DenseFfn<'a>>,
+}
+
+impl SharedMoe<'_> {
+    /// The routes of the rows of `xs`: `route(row, logits)` is the model's rule.
+    pub fn routes(&self, xs: &[f32], mut route: impl FnMut(usize, &[f32]) -> Route) -> Vec<Route> {
+        let router = &self.routed.router;
+        let logits = router.rows(xs, xs.len() / router.cols, false);
+        logits
+            .chunks(router.rows)
+            .enumerate()
+            .map(|(i, lg)| route(i, lg))
+            .collect()
+    }
+
+    /// The routed sums and the shared expert's outputs for the rows of `xs`, apart; the limits are [`swiglu_apply`]'s.
+    pub fn parts(
+        &self,
+        xs: &[f32],
+        routes: &[Route],
+        limit: f32,
+        shared_limit: f32,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        let r = &self.routed;
+        let routed = routed_sum(
+            xs,
+            routes,
+            r.router.rows,
+            r.router.cols,
+            &|ex, x, n, seq| {
+                let m = [&r.gate.get(ex), &r.up.get(ex), &r.down.get(ex)];
+                swiglu_rows(m, x, n, limit, seq)
+            },
+        );
+        let shared = self.shared.as_ref();
+        let shared = shared.map(|s| s.rows(xs, routes.len(), shared_limit));
+        (routed, shared)
+    }
+
+    /// The sum of [`Self::parts`].
+    pub fn sum(&self, xs: &[f32], routes: &[Route], limit: f32, shared_limit: f32) -> Vec<f32> {
+        let (mut out, shared) = self.parts(xs, routes, limit, shared_limit);
+        for (o, s) in out.iter_mut().zip(shared.unwrap_or_default()) {
+            *o += s;
+        }
+        out
+    }
 }
 
 fn swiglu_ffn(
@@ -323,11 +451,7 @@ fn route_traced(
     softmax(&mut probs);
     tr("ffn_moe_probs", &probs);
     let sel = top_k(&probs, n_used);
-    let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
-    if norm {
-        let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-        weights.iter_mut().for_each(|v| *v /= sum);
-    }
+    let (sel, weights) = weigh(&probs, sel, norm, 0.0);
     tr("ffn_moe_weights_norm", &weights);
     (sel, weights)
 }
@@ -601,56 +725,16 @@ pub fn moe_forward_batch_routed_probed_with(
         return;
     }
     let e = xs.len() / t;
-    // routing per token
-    let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
-    let mut wts: Vec<Vec<f32>> = Vec::with_capacity(t);
-    for x in xs.chunks(e) {
-        let (s, wt) = route_traced(&r.router, x, n_used, norm, &mut |_, _| {});
-        sel.push(s);
-        wts.push(wt);
-    }
-    // group (token, slot) pairs by expert
-    let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); r.router.rows];
-    for (ti, s) in sel.iter().enumerate() {
-        for (slot, &ex) in s.iter().enumerate() {
-            by_expert[ex].push((ti, slot));
-        }
-    }
-    let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); n_used]; t];
-    for (ex, items) in by_expert.iter().enumerate() {
-        if items.is_empty() {
-            continue;
-        }
-        let n = items.len();
+    let routes: Vec<Route> = xs
+        .chunks(e)
+        .map(|x| route_traced(&r.router, x, n_used, norm, &mut |_, _| {}))
+        .collect();
+    let sums = routed_sum_grouped(xs, &routes, r.router.rows, e, |ex, x, n| {
         on_pass(ex, n);
-        let gather = gather_rows(xs, items, e);
-        let (gate, up, down) = (r.gate.get(ex), r.up.get(ex), r.down.get(ex));
-        let mut g = vec![0f32; n * gate.rows];
-        let mut u = vec![0f32; n * up.rows];
-        gate.matmul(&gather, n, &mut g);
-        up.matmul(&gather, n, &mut u);
-        silu_mul(&mut g, &u);
-        let mut d = vec![0f32; n * e];
-        down.matmul(&g, n, &mut d);
-        scatter_rows(&mut results, items, &d, e);
-    }
-    for ti in 0..t {
-        let o = &mut out[ti * e..(ti + 1) * e];
-        // `n_used == 0` has no routed sum: `out` is overwritten with zero, not left holding the caller's values
-        if results[ti].is_empty() {
-            o.fill(0.0);
-            continue;
-        }
-        for (slot, res) in results[ti].iter().enumerate() {
-            for (ov, &v) in o.iter_mut().zip(res) {
-                if slot == 0 {
-                    *ov = v * wts[ti][slot];
-                } else {
-                    *ov += v * wts[ti][slot];
-                }
-            }
-        }
-    }
+        let m = [&r.gate.get(ex), &r.up.get(ex), &r.down.get(ex)];
+        swiglu_rows(m, x, n, 0.0, false)
+    });
+    out[..xs.len()].copy_from_slice(&sums);
 }
 
 /// The shared expert of [`moe_forward_batch_probed`]: for all `t` tokens at once, adds its gated output to `out`

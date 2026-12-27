@@ -40,16 +40,17 @@ use rayon::prelude::*;
 use strata_gguf::{GgufSet, Value};
 
 use crate::deepseek4::{
-    Hc, embed_streams, hc_post_streams, hc_sinkhorn, hc_tensors, layer_rope_scaling,
-    out_proj_chunk, per_layer_f32, rotate_rope_tail,
+    Hc, embed_streams, hc_post_streams, hc_sinkhorn, hc_tensors, layer_rope_scaling, out_proj,
+    per_layer_f32, rotate_rope_tail,
 };
 use crate::linear::Matrix;
 use crate::model::{
-    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
-    f32_tensor, key_f, key_u, matrix,
+    LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, f32_tensor, key_f,
+    key_u, matrix,
 };
 use crate::model_support::set_rope_scaling_fn;
-use crate::moe::{ExpertSet, top_k};
+use crate::moe::{ExpertSet, SharedMoe, top_k, weigh};
+use crate::moe_lm::{load_dense, load_routed};
 use crate::ops::{dot, rms_norm, rms_norm_weighted, sigmoid, softmax, softmax_with_sink, softplus};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling};
@@ -363,15 +364,9 @@ struct Layer<'a> {
     source: Option<Source<'a>>,
     scorer: Option<Scorer<'a>>,
     engram: Option<EngramLayer<'a>>,
-    router: Matrix<'a>,
     select_bias: Vec<f32>,
     ffn_norm: Vec<f32>,
-    gate: ExpertSet<'a>,
-    up: ExpertSet<'a>,
-    down: ExpertSet<'a>,
-    sh_gate: Matrix<'a>,
-    sh_up: Matrix<'a>,
-    sh_down: Matrix<'a>,
+    moe: SharedMoe<'a>,
 }
 
 /// The state of one `deepseek41` layer (cloned whole by a checkpoint).
@@ -953,15 +948,12 @@ impl<'a> Deepseek41<'a> {
                 source,
                 scorer,
                 engram,
-                router: matrix(set, &t("ffn_gate_inp.weight"), e, ne)?,
                 select_bias: f32_tensor(set, &t("exp_probs_b.bias"), ne)?,
                 ffn_norm: f32_tensor(set, &t("ffn_norm.weight"), e)?,
-                gate: experts(set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
-                up: experts(set, &t("ffn_up_exps.weight"), e, nff, ne)?,
-                down: experts(set, &t("ffn_down_exps.weight"), nff, e, ne)?,
-                sh_gate: matrix(set, &t("ffn_gate_shexp.weight"), e, shared)?,
-                sh_up: matrix(set, &t("ffn_up_shexp.weight"), e, shared)?,
-                sh_down: matrix(set, &t("ffn_down_shexp.weight"), shared, e)?,
+                moe: SharedMoe {
+                    routed: load_routed(set, &t, e, nff, ne)?,
+                    shared: Some(load_dense(set, &t, "_shexp", e, shared)?),
+                },
             });
         }
         let engram_table = match eng {
@@ -1248,88 +1240,29 @@ impl<'a> Deepseek41<'a> {
         ls.pend_score.clear();
     }
 
-    /// The compressed rows layer `il` may read for the token at `pos`: positions in the rows of its kv source, ascending, as
-    /// chosen by the layer's index source (`sel`), or all visible ones.
-    /// The matrix products of layer `il`'s attention for one normed row `cur`: the latent query, the query, the key/value row,
-    /// the compressor's pooling row (kv sources), the index query and the index weights (index sources).
-    fn project(&self, il: usize, cur: &[f32]) -> AttnProj {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        let (nh, d) = (hp.n_head, hp.head_dim);
-        let mut a = vec![0f32; hp.q_lora];
-        layer.wq_a.matvec(cur, &mut a);
-        let mut qr = vec![0f32; hp.q_lora];
-        rms_norm_weighted(&a, &layer.q_a_norm, hp.eps, &mut qr);
-        let mut q = vec![0f32; nh * d];
-        layer.wq_b.matvec(&qr, &mut q);
-        let mut kv_raw = vec![0f32; d];
-        layer.wkv.matvec(cur, &mut kv_raw);
-        let pool = layer.source.as_ref().map(|src| {
-            let mut v = vec![0f32; d];
-            src.wkv.matvec(cur, &mut v);
-            let s = match &src.wgate {
-                Some(g) => {
-                    let mut s = vec![0f32; d];
-                    g.matvec(cur, &mut s);
-                    s
-                }
-                None => vec![0f32; d],
-            };
-            (v, s)
-        });
-        let (mut iq, mut w) = (Vec::new(), Vec::new());
-        if let Some(sc_l) = &layer.scorer {
-            iq = vec![0f32; hp.idx_heads * hp.idx_dim];
-            sc_l.q_b.matvec(&qr, &mut iq);
-            w = vec![0f32; hp.idx_heads];
-            sc_l.proj.matvec(cur, &mut w);
-        }
-        AttnProj {
-            qr,
-            q,
-            kv_raw,
-            pool,
-            iq,
-            w,
-        }
-    }
-
-    /// [`Self::project`] for `t` normed rows at once (`matmul`: each weight row is read once for all the rows); row `i` of the
-    /// result is bit-identical to `project` on that row alone.
+    /// The matrix products of layer `il`'s attention for `t` normed rows `cur`: per row the latent query, the query, the key/value
+    /// row, the compressor's pooling row (kv sources), the index query and the index weights (index sources).
     fn project_chunk(&self, il: usize, cur: &[f32], t: usize) -> Vec<AttnProj> {
         let hp = &self.hp;
         let layer = &self.layers[il];
         let (nh, d, e) = (hp.n_head, hp.head_dim, hp.n_embd);
         debug_assert_eq!(cur.len(), t * e);
-        let mut a = vec![0f32; t * hp.q_lora];
-        layer.wq_a.matmul(cur, t, &mut a);
+        let a = layer.wq_a.rows(cur, t, false);
         let mut qr = vec![0f32; t * hp.q_lora];
         for (o, i) in qr.chunks_mut(hp.q_lora).zip(a.chunks(hp.q_lora)) {
             rms_norm_weighted(i, &layer.q_a_norm, hp.eps, o);
         }
-        let mut q = vec![0f32; t * nh * d];
-        layer.wq_b.matmul(&qr, t, &mut q);
-        let mut kv_raw = vec![0f32; t * d];
-        layer.wkv.matmul(cur, t, &mut kv_raw);
+        let q = layer.wq_b.rows(&qr, t, false);
+        let kv_raw = layer.wkv.rows(cur, t, false);
         let pool = layer.source.as_ref().map(|src| {
-            let mut v = vec![0f32; t * d];
-            src.wkv.matmul(cur, t, &mut v);
-            let s = match &src.wgate {
-                Some(g) => {
-                    let mut s = vec![0f32; t * d];
-                    g.matmul(cur, t, &mut s);
-                    s
-                }
-                None => vec![0f32; t * d],
-            };
-            (v, s)
+            let gate = src.wgate.as_ref();
+            let s = gate.map_or_else(|| vec![0f32; t * d], |g| g.rows(cur, t, false));
+            (src.wkv.rows(cur, t, false), s)
         });
         let (mut iq, mut w) = (Vec::new(), Vec::new());
         if let Some(sc_l) = &layer.scorer {
-            iq = vec![0f32; t * hp.idx_heads * hp.idx_dim];
-            sc_l.q_b.matmul(&qr, t, &mut iq);
-            w = vec![0f32; t * hp.idx_heads];
-            sc_l.proj.matmul(cur, t, &mut w);
+            iq = sc_l.q_b.rows(&qr, t, false);
+            w = sc_l.proj.rows(cur, t, false);
         }
         (0..t)
             .map(|i| AttnProj {
@@ -1355,47 +1288,6 @@ impl<'a> Deepseek41<'a> {
                 },
             })
             .collect()
-    }
-
-    /// The output projection of layer `il`'s attention values `att` (`wo_a` per group, then `wo_b`).
-    fn out_proj(
-        &self,
-        il: usize,
-        att: &[f32],
-        trace: &mut dyn FnMut(&str, usize, &[f32]),
-    ) -> Vec<f32> {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        let (og, ol) = (hp.o_groups, hp.o_lora);
-        let gd = hp.n_head / og * hp.head_dim;
-        let mut oa = vec![0f32; og * ol];
-        for g in 0..og {
-            layer
-                .wo_a
-                .get(g)
-                .matvec_seq(&att[g * gd..(g + 1) * gd], &mut oa[g * ol..(g + 1) * ol]);
-        }
-        trace("attn_wo_a", il, &oa);
-        let mut out = vec![0f32; hp.n_embd];
-        layer.wo_b.matvec(&oa, &mut out);
-        out
-    }
-
-    /// [`Self::out_proj`] for `t` rows of attention values (`matmul`); row `i` is bit-identical to `out_proj` on that row.
-    fn out_proj_chunk(&self, il: usize, att: &[f32], t: usize) -> Vec<f32> {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        out_proj_chunk(
-            &layer.wo_a,
-            &layer.wo_b,
-            hp.n_head,
-            hp.head_dim,
-            hp.o_groups,
-            hp.o_lora,
-            hp.n_embd,
-            att,
-            t,
-        )
     }
 
     /// The attention of layer `il` for one token from its projections: updates the layer's state (window, pooling, blocks),
@@ -1543,35 +1435,6 @@ impl<'a> Deepseek41<'a> {
         att
     }
 
-    /// The attention of layer `il` for one normed row `cur` at `pos`: [`Self::project`], [`Self::attend_core`] and
-    /// [`Self::out_proj`].
-    #[allow(clippy::too_many_arguments)]
-    fn attention(
-        &self,
-        il: usize,
-        ls: &mut Dsv41Layer,
-        src_rows: Option<&[Vec<f32>]>,
-        cur: &[f32],
-        pos: u32,
-        topk_of: &mut [Option<Vec<usize>>],
-        cand_sel: &mut Option<Vec<usize>>,
-        trace: &mut dyn FnMut(&str, usize, &[f32]),
-    ) -> Vec<f32> {
-        let pj = self.project(il, cur);
-        trace("qr_norm", il, &pj.qr);
-        let att = self.attend_core(il, ls, src_rows, pj, pos, topk_of, cand_sel, trace);
-        self.out_proj(il, &att, trace)
-    }
-
-    /// The expert selection for one token: the experts and their weights.
-    fn route(&self, il: usize, x: &[f32]) -> (Vec<usize>, Vec<f32>) {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        let mut logits = vec![0f32; hp.n_expert];
-        layer.router.matvec(x, &mut logits);
-        self.route_from_logits(il, &logits)
-    }
-
     /// The selection and weights from a token's router logits.
     fn route_from_logits(&self, il: usize, logits: &[f32]) -> (Vec<usize>, Vec<f32>) {
         let hp = &self.hp;
@@ -1583,46 +1446,30 @@ impl<'a> Deepseek41<'a> {
             .map(|(p, b)| p + b)
             .collect();
         let sel = top_k(&sel_scores, hp.n_expert_used);
-        let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
         // the reference normalises only when it routes to more than one expert
-        if hp.expert_weights_norm && hp.n_expert_used > 1 {
-            let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-            weights.iter_mut().for_each(|w| *w /= sum);
-        }
-        let s = hp.expert_weights_scale;
-        if s != 0.0 && s != 1.0 {
-            weights.iter_mut().for_each(|w| *w *= s);
-        }
-        (sel, weights)
+        let norm = hp.expert_weights_norm && hp.n_expert_used > 1;
+        weigh(&probs, sel, norm, hp.expert_weights_scale)
     }
 
-    /// Layer `il`'s FFN on the normed input `x`.
+    /// Layer `il`'s FFN on the normed rows `xs`; `on_route` hears each row's routing, `trace` the values (of all rows at once).
     fn ffn(
         &self,
         il: usize,
-        x: &[f32],
+        xs: &[f32],
         on_route: &mut RouteProbe<'_>,
         trace: &mut dyn FnMut(&str, usize, &[f32]),
     ) -> Vec<f32> {
-        let layer = &self.layers[il];
-        trace("ffn_norm", il, x);
-        let (sel, weights) = self.route(il, x);
-        trace("ffn_moe_weights", il, &weights);
-        on_route(il, &sel, &weights);
-        let (routed, shared) = crate::deepseek4::moe_ffn_parts(
-            &layer.gate,
-            &layer.up,
-            &layer.down,
-            &layer.sh_gate,
-            &layer.sh_up,
-            &layer.sh_down,
-            &sel,
-            &weights,
-            x,
-            self.hp.n_embd,
-            self.hp.swiglu_clamp_exp[il],
-            self.hp.swiglu_clamp_shexp[il],
-        );
+        let (hp, moe) = (&self.hp, &self.layers[il].moe);
+        trace("ffn_norm", il, xs);
+        let routes = moe.routes(xs, |_, lg| {
+            let (sel, weights) = self.route_from_logits(il, lg);
+            trace("ffn_moe_weights", il, &weights);
+            on_route(il, &sel, &weights);
+            (sel, weights)
+        });
+        let limits = (hp.swiglu_clamp_exp[il], hp.swiglu_clamp_shexp[il]);
+        let (routed, shared) = moe.parts(xs, &routes, limits.0, limits.1);
+        let shared = shared.unwrap_or_default();
         trace("ffn_moe_out", il, &routed);
         trace("ffn_shexp", il, &shared);
         routed.iter().zip(&shared).map(|(a, b)| a + b).collect()
@@ -1641,7 +1488,13 @@ impl<'a> Deepseek41<'a> {
         let mut ls = Dsv41Layer::default();
         let mut topk_of = vec![None; self.hp.n_layer];
         let mut cand = None;
-        self.attention(il, &mut ls, None, cur, 0, &mut topk_of, &mut cand, trace)
+        let pj = self.project_chunk(il, cur, 1).remove(0);
+        trace("qr_norm", il, &pj.qr);
+        let att = self.attend_core(il, &mut ls, None, pj, 0, &mut topk_of, &mut cand, trace);
+        let layer = &self.layers[il];
+        out_proj(&layer.wo_a, &layer.wo_b, &att, 1, |oa| {
+            trace("attn_wo_a", il, oa)
+        })
     }
 
     /// Layer `il`'s routed and shared FFN outputs and the routing on a given normed input (the real-file isolation test of
@@ -1650,8 +1503,10 @@ impl<'a> Deepseek41<'a> {
     #[must_use]
     pub fn ffn_isolated(&self, il: usize, x: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<usize>, Vec<f32>) {
         let mut parts: Vec<(String, Vec<f32>)> = Vec::new();
-        let (sel, weights) = self.route(il, x);
-        let _ = self.ffn(il, x, &mut |_, _, _| {}, &mut |n, _, v| {
+        let (mut sel, mut weights) = (Vec::new(), Vec::new());
+        let mut on_route =
+            |_: usize, s: &[usize], w: &[f32]| (sel, weights) = (s.to_vec(), w.to_vec());
+        let _ = self.ffn(il, x, &mut on_route, &mut |n, _, v| {
             parts.push((n.to_owned(), v.to_vec()));
         });
         let get = |n: &str| {
@@ -1664,35 +1519,11 @@ impl<'a> Deepseek41<'a> {
         (get("ffn_moe_out"), get("ffn_shexp"), sel, weights)
     }
 
-    /// [`Self::ffn`] for `t` normed rows: the router, every expert matrix and the shared expert run once for the chunk
-    /// (`matmul`); the selection, the weights and the slot-order sum are per row. Row `i` is bit-identical to `ffn` on that row.
-    fn ffn_chunk(&self, il: usize, xs: &[f32]) -> Vec<f32> {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        crate::deepseek4::moe_ffn_chunk(
-            &layer.router,
-            &layer.gate,
-            &layer.up,
-            &layer.down,
-            &layer.sh_gate,
-            &layer.sh_up,
-            &layer.sh_down,
-            xs,
-            hp.n_embd,
-            hp.n_ff_exp,
-            hp.n_expert,
-            hp.n_expert_used,
-            hp.swiglu_clamp_exp[il],
-            hp.swiglu_clamp_shexp[il],
-            |_, lg| self.route_from_logits(il, lg),
-        )
-    }
-
     /// One layer for `t` tokens at once (positions `base..base + t`): per row the hyper-connection mixes and norms, for the
     /// chunk the projections, the output projection and the FFN as matrix products, per row (in order) the stateful attention
     /// core. `x[i]` are the streams entering the layer, `pre_prev[i]` the previous FFN's pre-mix of row `i`, `ctxs[i]` the
-    /// row's selections so far; on return `x[i]` are the streams out and `pre_prev[i]` this layer's FFN pre-mix. Row `i` is
-    /// bit-identical to [`Self::layer_step`] on that row alone.
+    /// row's selections so far; on return `x[i]` are the streams out and `pre_prev[i]` this layer's FFN pre-mix. Row `i` has the
+    /// bits of a pass with that row alone. `on_route` and `trace` hear of each row in turn.
     #[allow(clippy::too_many_arguments)]
     fn layer_chunk(
         &self,
@@ -1702,11 +1533,12 @@ impl<'a> Deepseek41<'a> {
         pre_prev: &mut [Option<Vec<f32>>],
         base: u32,
         ctxs: &mut [TokenCtx],
+        on_route: &mut RouteProbe<'_>,
+        trace: &mut dyn FnMut(&str, usize, &[f32]),
     ) -> Result<(), ModelError> {
         let hp = &self.hp;
         let (e, t) = (hp.n_embd, x.len());
         let layer = &self.layers[il];
-        let no_trace: &mut dyn FnMut(&str, usize, &[f32]) = &mut |_, _, _| {};
         // per row: the n-gram embedding, the attention mixes and the normed attention input
         let mut attn_mix = Vec::with_capacity(t);
         let mut normed = vec![0f32; t * e];
@@ -1715,8 +1547,10 @@ impl<'a> Deepseek41<'a> {
                 && let Some(m) = g.layers.iter().position(|&l| l == il)
             {
                 self.engram(il, &mut x[i], &ctxs[i].engram_ids[m]);
+                trace("engram_out", il, &x[i]);
             }
             attn_mix.push(self.mixes(&x[i], &layer.hc_attn));
+            // the first layer's attention reads stream 0; later ones collapse with the previous FFN's pre-mix
             let cur = match &pre_prev[i] {
                 Some(p) => self.collapse(&x[i], p),
                 None => x[i][..e].to_vec(),
@@ -1746,6 +1580,7 @@ impl<'a> Deepseek41<'a> {
         let row = hp.n_head * hp.head_dim;
         let mut att = vec![0f32; t * row];
         for (i, pj) in projs.into_iter().enumerate() {
+            trace("qr_norm", il, &pj.qr);
             let a = self.attend_core(
                 il,
                 ls,
@@ -1754,11 +1589,13 @@ impl<'a> Deepseek41<'a> {
                 base + i as u32,
                 &mut ctxs[i].topk_of,
                 &mut ctxs[i].cand_sel,
-                no_trace,
+                trace,
             );
             att[i * row..(i + 1) * row].copy_from_slice(&a);
         }
-        let attn_out = self.out_proj_chunk(il, &att, t);
+        let attn_out = out_proj(&layer.wo_a, &layer.wo_b, &att, t, |oa| {
+            trace("attn_wo_a", il, oa)
+        });
         // per row: the attention residual streams, the FFN mixes and the normed FFN input
         let mut mixed = Vec::with_capacity(t);
         let mut ffn_mix = Vec::with_capacity(t);
@@ -1766,8 +1603,11 @@ impl<'a> Deepseek41<'a> {
         for i in 0..t {
             let ao = &attn_out[i * e..(i + 1) * e];
             ensure_finite(ao, il, "attention output")?;
+            trace("attn_out", il, ao);
             let m = self.hc_post(ao, &x[i], &attn_mix[i].post, &attn_mix[i].comb);
+            trace("hc_attn_post", il, &m);
             ffn_mix.push(self.mixes(&m, &layer.hc_ffn));
+            // the FFN input is collapsed with the attention's pre-mix
             let cur = self.collapse(&m, &attn_mix[i].pre);
             rms_norm_weighted(
                 &cur,
@@ -1777,7 +1617,8 @@ impl<'a> Deepseek41<'a> {
             );
             mixed.push(m);
         }
-        let ffn = self.ffn_chunk(il, &ffn_in);
+        let ffn = self.ffn(il, &ffn_in, on_route, trace);
+        trace("ffn_out", il, &ffn);
         for i in 0..t {
             let out = self.hc_post(
                 &ffn[i * e..(i + 1) * e],
@@ -1786,6 +1627,7 @@ impl<'a> Deepseek41<'a> {
                 &ffn_mix[i].comb,
             );
             ensure_finite(&out, il, "layer output")?;
+            trace("l_out", il, &out);
             x[i] = out;
             pre_prev[i] = Some(std::mem::take(&mut ffn_mix[i].pre));
         }
@@ -1826,76 +1668,6 @@ impl<'a> Deepseek41<'a> {
         }
     }
 
-    /// One layer for one token: `x` the streams in, `pre_prev` the previous FFN's pre-mix (`None` on the first layer). Returns
-    /// the streams out and this layer's FFN pre-mix.
-    #[allow(clippy::too_many_arguments)]
-    fn layer_step(
-        &self,
-        il: usize,
-        layers: &mut [LayerState],
-        mut x: Vec<f32>,
-        pre_prev: Option<&[f32]>,
-        pos: u32,
-        ctx: &mut TokenCtx,
-        on_route: &mut RouteProbe<'_>,
-        trace: &mut dyn FnMut(&str, usize, &[f32]),
-    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
-        let hp = &self.hp;
-        if let Some(g) = &hp.engram
-            && let Some(m) = g.layers.iter().position(|&l| l == il)
-        {
-            self.engram(il, &mut x, &ctx.engram_ids[m]);
-            trace("engram_out", il, &x);
-        }
-        let layer = &self.layers[il];
-        let src = hp.kv_src[il];
-        let (head, tail) = layers.split_at_mut(il);
-        let LayerState::Dsv41(ls) = &mut tail[0] else {
-            unreachable!("deepseek41 states hold only Dsv41 layers")
-        };
-        let src_rows: Option<&[Vec<f32>]> = if src >= 0 && src as usize != il {
-            let LayerState::Dsv41(s) = &head[src as usize] else {
-                unreachable!("deepseek41 states hold only Dsv41 layers")
-            };
-            Some(&s.rows)
-        } else {
-            None
-        };
-        let residual = x;
-        let attn_mix = self.mixes(&residual, &layer.hc_attn);
-        // the first layer's attention reads stream 0; later ones collapse with the previous FFN's pre-mix
-        let cur = match pre_prev {
-            Some(p) => self.collapse(&residual, p),
-            None => residual[..hp.n_embd].to_vec(),
-        };
-        let mut normed = vec![0f32; hp.n_embd];
-        rms_norm_weighted(&cur, &layer.attn_norm, hp.eps, &mut normed);
-        let att = self.attention(
-            il,
-            ls,
-            src_rows,
-            &normed,
-            pos,
-            &mut ctx.topk_of,
-            &mut ctx.cand_sel,
-            trace,
-        );
-        ensure_finite(&att, il, "attention output")?;
-        trace("attn_out", il, &att);
-        let mixed = self.hc_post(&att, &residual, &attn_mix.post, &attn_mix.comb);
-        trace("hc_attn_post", il, &mixed);
-        let ffn_mix = self.mixes(&mixed, &layer.hc_ffn);
-        // the FFN input is collapsed with the attention's pre-mix
-        let cur = self.collapse(&mixed, &attn_mix.pre);
-        rms_norm_weighted(&cur, &layer.ffn_norm, hp.eps, &mut normed);
-        let ffn = self.ffn(il, &normed, on_route, trace);
-        trace("ffn_out", il, &ffn);
-        let out = self.hc_post(&ffn, &mixed, &ffn_mix.post, &ffn_mix.comb);
-        ensure_finite(&out, il, "layer output")?;
-        trace("l_out", il, &out);
-        Ok((out, ffn_mix.pre))
-    }
-
     /// Runs one token through every layer; returns the streams collapsed with the last FFN's `pre` (the head's input).
     #[allow(clippy::too_many_arguments)]
     fn run_layers(
@@ -1914,18 +1686,16 @@ impl<'a> Deepseek41<'a> {
         let mut pre_prev: Option<Vec<f32>> = None;
         for il in 0..hp.n_layer {
             nudge(&mut x);
-            let (out, pre) = self.layer_step(
+            self.layer_chunk(
                 il,
                 &mut st.layers,
-                x,
-                pre_prev.as_deref(),
+                std::slice::from_mut(&mut x),
+                std::slice::from_mut(&mut pre_prev),
                 pos,
-                &mut ctx,
+                std::slice::from_mut(&mut ctx),
                 on_route,
                 trace,
             )?;
-            x = out;
-            pre_prev = Some(pre);
         }
         self.push_history(st, token);
         let pre = pre_prev.ok_or_else(|| ModelError::Hparam("the model has no layers".into()))?;
@@ -1950,18 +1720,18 @@ impl<'a> Deepseek41<'a> {
         let pos = st.pos;
         let mut ctx = self.token_ctx(st, token);
         for il in 0..self.hp.n_layer {
-            let (x, pre_prev) = feed(self, il);
-            let (out, _) = self.layer_step(
+            let (mut x, mut pre_prev) = feed(self, il);
+            self.layer_chunk(
                 il,
                 &mut st.layers,
-                x,
-                pre_prev.as_deref(),
+                std::slice::from_mut(&mut x),
+                std::slice::from_mut(&mut pre_prev),
                 pos,
-                &mut ctx,
+                std::slice::from_mut(&mut ctx),
                 &mut |_, _, _| {},
                 &mut |_, _, _| {},
             )?;
-            got(il, &out);
+            got(il, &x);
         }
         self.push_history(st, token);
         st.pos += 1;
@@ -2127,6 +1897,8 @@ impl<'a> Deepseek41<'a> {
                     &mut pre_prev,
                     base + start as u32,
                     &mut ctxs,
+                    &mut |_, _, _| {},
+                    &mut |_, _, _| {},
                 )?;
             }
             for (i, xi) in x.iter().enumerate() {

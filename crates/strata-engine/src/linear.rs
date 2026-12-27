@@ -398,6 +398,18 @@ impl<'a> Matrix<'a> {
         self.rows * self.row_bytes
     }
 
+    /// The products with the `t` rows of `xs`, one after the other. `seq` keeps one row on the calling thread, for a caller that
+    /// is a task itself. [`Self::matvec`], [`Self::matvec_seq`] and [`Self::matmul`] give a row the same bits.
+    pub(crate) fn rows(&self, xs: &[f32], t: usize, seq: bool) -> Vec<f32> {
+        let mut out = vec![0f32; t * self.rows];
+        match (t, seq) {
+            (1, true) => self.matvec_seq(xs, &mut out),
+            (1, false) => self.matvec(xs, &mut out),
+            _ => self.matmul(xs, t, &mut out),
+        }
+        out
+    }
+
     /// `out[t][r] = dot(row r, x[t])` for `t` activation rows (`x` is `t * cols`, `out` is `t * rows`).
     ///
     /// Each weight row is read once for all `t` activations (integer-kernel types: one row decode per output row;

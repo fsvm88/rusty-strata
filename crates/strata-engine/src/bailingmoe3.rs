@@ -27,8 +27,12 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::{check_expert_used, reject_zero, seq_surface_base, set_rope_scaling_fn};
-use crate::moe::{DenseFfn, ExpertSet, swiglu, swiglu_seq, top_k};
+use crate::model_support::{
+    check_expert_used, f_or, per_layer_array, reject_zero, seq_surface_base, set_rope_scaling_fn,
+    trunk_layers,
+};
+use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
+use crate::moe_lm::{load_dense, load_routed, tied_output};
 use crate::ops::{rms_norm_weighted, sigmoid, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
@@ -123,16 +127,10 @@ enum Mixer<'a> {
 
 enum Ffn<'a> {
     Dense(DenseFfn<'a>),
-    Moe(Box<MoeLayer<'a>>),
-}
-
-struct MoeLayer<'a> {
-    router: Matrix<'a>,
-    select_bias: Vec<f32>,
-    gate: ExpertSet<'a>,
-    up: ExpertSet<'a>,
-    down: ExpertSet<'a>,
-    shared: DenseFfn<'a>,
+    Moe {
+        moe: Box<SharedMoe<'a>>,
+        select_bias: Vec<f32>,
+    },
 }
 
 struct Layer<'a> {
@@ -154,30 +152,6 @@ pub struct BailingMoe3<'a> {
     rope_scaling: RopeScaling,
 }
 
-fn per_layer_ints(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, ModelError> {
-    match set.get(key) {
-        Some(Value::Array(a)) => {
-            let v: Option<Vec<usize>> = a
-                .iter()
-                .map(|x| match x {
-                    Value::U32(v) => Some(*v as usize),
-                    Value::I32(v) => usize::try_from(*v).ok(),
-                    Value::U64(v) => Some(*v as usize),
-                    _ => None,
-                })
-                .collect();
-            let v = v.ok_or_else(|| ModelError::Key(key.to_owned()))?;
-            if v.len() < n {
-                return Err(ModelError::Key(key.to_owned()));
-            }
-            Ok(v[..n].to_vec())
-        }
-        _ => Err(ModelError::Unsupported(format!(
-            "{key} must be a per-layer array: it marks the delta-attention layers (0) and the MLA layers"
-        ))),
-    }
-}
-
 impl<'a> BailingMoe3<'a> {
     /// Binds the model's hyperparameters and tensors from `set`.
     ///
@@ -190,20 +164,7 @@ impl<'a> BailingMoe3<'a> {
             return Err(ModelError::Arch(arch.to_owned()));
         }
         let p = |s: &str| format!("{ARCH}.{s}");
-        // a next-token-prediction block makes `block_count` larger than the trunk (kept only when its tensors are present)
-        let n_all = key_u(set, &p("block_count"))?;
-        check_layer_count(n_all)?;
-        let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
-        let n_layer = if nextn > 0
-            && nextn < n_all
-            && set
-                .tensor_info(&format!("blk.{}.nextn.eh_proj.weight", n_all - nextn))
-                .is_some()
-        {
-            n_all - nextn
-        } else {
-            n_all
-        };
+        let n_layer = trunk_layers(set, &p)?;
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         let head_dim = key_u(set, &p("kda.head_dim"))?;
@@ -276,11 +237,7 @@ impl<'a> BailingMoe3<'a> {
             n_group_used: opt_u(set, &p("expert_group_used_count"))?.unwrap_or(1),
             sigmoid_gating: gating == 2,
             weights_norm: matches!(set.get(&p("expert_weights_norm")), Some(Value::Bool(true))),
-            weights_scale: if set.get(&p("expert_weights_scale")).is_some() {
-                key_f(set, &p("expert_weights_scale"))?
-            } else {
-                1.0
-            },
+            weights_scale: f_or(set, &p("expert_weights_scale"), 1.0)?,
             n_ff: opt_u(set, &p("feed_forward_length"))?.unwrap_or(0),
             n_ff_exp,
             n_ff_shexp,
@@ -289,7 +246,12 @@ impl<'a> BailingMoe3<'a> {
             n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
         };
         hp.validate()?;
-        let n_kv = per_layer_ints(set, &p("attention.head_count_kv"), n_layer)?;
+        let kv_key = p("attention.head_count_kv");
+        let n_kv = per_layer_array(set, &kv_key, n_layer)?.ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "{kv_key} must be a per-layer array: it marks the delta-attention layers (0) and the MLA layers"
+            ))
+        })?;
         let shape = LinearShape {
             conv_kernel: d_conv,
             head_dim,
@@ -300,11 +262,7 @@ impl<'a> BailingMoe3<'a> {
         let e = n_embd;
         let (nh, nope, rp, kl, vd) = (n_head, hp.nope, rope, kv_lora, v_dim);
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
-        let output = if set.tensor_info("output.weight").is_some() {
-            matrix(set, "output.weight", e, hp.n_vocab)?
-        } else {
-            tok_embd
-        };
+        let output = tied_output(set, tok_embd, e, hp.n_vocab)?;
         let mut layers = Vec::with_capacity(n_layer);
         for (il, &kv_heads) in n_kv.iter().enumerate() {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -358,24 +316,15 @@ impl<'a> BailingMoe3<'a> {
                 }
             };
             let ffn = if il < hp.n_dense_lead {
-                Ffn::Dense(DenseFfn {
-                    gate: matrix(set, &t("ffn_gate.weight"), e, hp.n_ff)?,
-                    up: matrix(set, &t("ffn_up.weight"), e, hp.n_ff)?,
-                    down: matrix(set, &t("ffn_down.weight"), hp.n_ff, e)?,
-                })
+                Ffn::Dense(load_dense(set, &t, "", e, hp.n_ff)?)
             } else {
-                Ffn::Moe(Box::new(MoeLayer {
-                    router: matrix(set, &t("ffn_gate_inp.weight"), e, hp.n_expert)?,
+                Ffn::Moe {
+                    moe: Box::new(SharedMoe {
+                        routed: load_routed(set, &t, e, hp.n_ff_exp, hp.n_expert)?,
+                        shared: Some(load_dense(set, &t, "_shexp", e, hp.n_ff_shexp)?),
+                    }),
                     select_bias: f32_tensor(set, &t("exp_probs_b.bias"), hp.n_expert)?,
-                    gate: experts(set, &t("ffn_gate_exps.weight"), e, hp.n_ff_exp, hp.n_expert)?,
-                    up: experts(set, &t("ffn_up_exps.weight"), e, hp.n_ff_exp, hp.n_expert)?,
-                    down: experts(set, &t("ffn_down_exps.weight"), hp.n_ff_exp, e, hp.n_expert)?,
-                    shared: DenseFfn {
-                        gate: matrix(set, &t("ffn_gate_shexp.weight"), e, hp.n_ff_shexp)?,
-                        up: matrix(set, &t("ffn_up_shexp.weight"), e, hp.n_ff_shexp)?,
-                        down: matrix(set, &t("ffn_down_shexp.weight"), hp.n_ff_shexp, e)?,
-                    },
-                }))
+                }
             };
             layers.push(Layer {
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
@@ -587,71 +536,21 @@ impl<'a> BailingMoe3<'a> {
         res
     }
 
-    /// The experts and weights selected from the router's logits (llama.cpp `build_moe_ffn`).
-    fn route(&self, logits: Vec<f32>, bias: &[f32]) -> (Vec<usize>, Vec<f32>) {
-        let hp = &self.hp;
-        let probs: Vec<f32> = if hp.sigmoid_gating {
-            logits.iter().map(|&v| sigmoid(v)).collect()
-        } else {
-            let mut p = logits;
-            softmax(&mut p);
-            p
-        };
-        let mut sel_scores: Vec<f32> = probs.iter().zip(bias).map(|(p, b)| p + b).collect();
-        if hp.n_groups > 1 {
-            let per = hp.n_expert / hp.n_groups;
-            // a group's score is the sum of its two best selection scores
-            let group_scores: Vec<f32> = (0..hp.n_groups)
-                .map(|g| {
-                    let top = top_k(&sel_scores[g * per..(g + 1) * per], 2);
-                    top.iter().map(|&i| sel_scores[g * per + i]).sum()
-                })
-                .collect();
-            let keep = top_k(&group_scores, hp.n_group_used);
-            for g in 0..hp.n_groups {
-                if !keep.contains(&g) {
-                    sel_scores[g * per..(g + 1) * per]
-                        .iter_mut()
-                        .for_each(|s| *s = f32::NEG_INFINITY);
-                }
-            }
-        }
-        let sel = top_k(&sel_scores, hp.n_expert_used);
-        let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
-        if hp.weights_norm {
-            let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-            weights.iter_mut().for_each(|w| *w /= sum);
-        }
-        if hp.weights_scale != 0.0 && hp.weights_scale != 1.0 {
-            weights.iter_mut().for_each(|w| *w *= hp.weights_scale);
-        }
-        (sel, weights)
-    }
-
     /// Layer `il`'s FFN on the normed input `x`.
     fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
+        let hp = &self.hp;
         match &self.layers[il].ffn {
-            Ffn::Dense(d) => swiglu(d, x),
-            Ffn::Moe(m) => {
-                let mut logits = vec![0f32; self.hp.n_expert];
-                m.router.matvec(x, &mut logits);
-                let (sel, weights) = self.route(logits, &m.select_bias);
-                let runs: Vec<Vec<f32>> = sel
-                    .par_iter()
-                    .map(|&ex| swiglu_seq(&m.gate.get(ex), &m.up.get(ex), &m.down.get(ex), x))
-                    .collect();
-                let mut out = vec![0f32; self.hp.n_embd];
-                for (slot, run) in runs.iter().enumerate() {
-                    for (o, &t) in out.iter_mut().zip(run) {
-                        if slot == 0 {
-                            *o = t * weights[slot];
-                        } else {
-                            *o += t * weights[slot];
-                        }
-                    }
-                }
-                let shared = swiglu(&m.shared, x);
-                out.iter().zip(&shared).map(|(a, b)| a + b).collect()
+            Ffn::Dense(d) => d.rows(x, 1, 0.0),
+            Ffn::Moe { moe, select_bias } => {
+                let routing = Routing {
+                    sigmoid: hp.sigmoid_gating,
+                    groups: (hp.n_groups, hp.n_group_used),
+                    used: hp.n_expert_used,
+                    norm: hp.weights_norm,
+                    scale: hp.weights_scale,
+                };
+                let routes = moe.routes(x, |_, lg| routing.route(lg, Some(select_bias)));
+                moe.sum(x, &routes, 0.0, 0.0)
             }
         }
     }

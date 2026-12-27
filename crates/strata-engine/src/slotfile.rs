@@ -988,7 +988,7 @@ impl Slot {
     /// # Errors
     /// [`SlotError::Mismatch`] / [`SlotError::Damaged`].
     pub fn into_granitehybrid(self, m: &GraniteHybrid) -> Result<SeqState, SlotError> {
-        // the live cache is written per `n_head_kv * head_dim` row (granitehybrid's `gqa_attend_window`), so a
+        // the live cache is written per `n_head_kv * head_dim` row (`gqa_attend`), so a
         // quantised restore must use that width: `head_dim` alone re-quantises every head with kv head 0's scale
         self.into_seq(KIND_GRANITEHYBRID, m.kv_row_width(), 1, m.new_state())
     }

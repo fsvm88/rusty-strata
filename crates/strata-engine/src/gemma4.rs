@@ -19,20 +19,21 @@
     reason = "layer kind and state kind are built together by the same constructor, so the mismatch arms cannot run; the trait and hot-path signatures carry no error (ADR 0040)"
 )]
 
-use rayon::prelude::*;
 use strata_gguf::{GgufSet, Value, f16_to_f32, f32_to_f16};
 
 use crate::attention::{KvCache, KvFormat};
-use crate::granitehybrid::gqa_attend_window;
+use crate::gqa::gqa_attend;
 use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::{check_expert_used, reject_zero, seq_surface};
-use crate::moe::{ExpertSet, gather_rows, scatter_rows, top_k};
-use crate::moe_lm::tied_output;
-use crate::ops::{rms_norm, rms_norm_weighted, softmax};
+use crate::model_support::{
+    check_expert_used, f_or, opt_f32_tensor, per_layer, reject_zero, seq_surface,
+};
+use crate::moe::{DenseFfn, ExpertSet, Routing, routed_sum};
+use crate::moe_lm::{load_dense, tied_output};
+use crate::ops::{rms_norm, rms_norm_weighted};
 use crate::qwen3moe::opt_u;
 use crate::rope::RopeScaling;
 
@@ -108,12 +109,6 @@ struct Attn<'a> {
     n_head_kv: usize,
 }
 
-struct Mlp<'a> {
-    gate: Matrix<'a>,
-    up: Matrix<'a>,
-    down: Matrix<'a>,
-}
-
 struct MoeBranch<'a> {
     router: Matrix<'a>,
     /// `ffn_gate_inp.scale`: the router input's per-channel scale.
@@ -121,10 +116,9 @@ struct MoeBranch<'a> {
     pre_norm_2: Vec<f32>,
     post_norm_1: Vec<f32>,
     post_norm_2: Vec<f32>,
-    /// Fused gate/up (`2 * n_ff_exp` rows: gate first), or separate gate and up.
-    gate_up: Option<ExpertSet<'a>>,
-    gate: Option<ExpertSet<'a>>,
-    up: Option<ExpertSet<'a>>,
+    /// The gate and the up projections; both are views of one tensor (`2 * n_ff_exp` rows: gate first) in a file that fuses them.
+    gate: ExpertSet<'a>,
+    up: ExpertSet<'a>,
     down: ExpertSet<'a>,
     /// `ffn_down_exps.scale`: one factor per expert on its down-projection output.
     down_scale: Option<Vec<f32>>,
@@ -134,7 +128,7 @@ struct Layer<'a> {
     attn_norm: Vec<f32>,
     attn: Attn<'a>,
     ffn_norm: Vec<f32>,
-    mlp: Mlp<'a>,
+    mlp: DenseFfn<'a>,
     post_ffw_norm: Vec<f32>,
     moe: Option<Box<MoeBranch<'a>>>,
     out_scale: Option<f32>,
@@ -172,29 +166,6 @@ fn bools(set: &GgufSet, key: &str, n: usize) -> Result<Vec<bool>, ModelError> {
     }
 }
 
-fn ints(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, ModelError> {
-    match set.get(key) {
-        Some(Value::Array(a)) => {
-            let v: Option<Vec<usize>> = a
-                .iter()
-                .map(|x| match x {
-                    Value::U32(v) => Some(*v as usize),
-                    Value::I32(v) => usize::try_from(*v).ok(),
-                    Value::U64(v) => Some(*v as usize),
-                    _ => None,
-                })
-                .collect();
-            let v = v.ok_or_else(|| ModelError::Key(key.to_owned()))?;
-            if v.len() < n {
-                return Err(ModelError::Key(key.to_owned()));
-            }
-            Ok(v[..n].to_vec())
-        }
-        Some(_) => Ok(vec![key_u(set, key)?; n]),
-        None => Err(ModelError::Key(key.to_owned())),
-    }
-}
-
 impl<'a> Gemma4<'a> {
     /// Binds the model's hyperparameters and tensors from `set`.
     ///
@@ -226,9 +197,9 @@ impl<'a> Gemma4<'a> {
         }
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
-        let n_kv = ints(set, &p("attention.head_count_kv"), n_layer)?;
+        let n_kv = per_layer(set, &p("attention.head_count_kv"), n_layer)?;
         let swa = bools(set, &p("attention.sliding_window_pattern"), n_layer)?;
-        let n_ff = ints(set, &p("feed_forward_length"), n_layer)?;
+        let n_ff = per_layer(set, &p("feed_forward_length"), n_layer)?;
         if n_ff.iter().any(|&f| f != n_ff[0]) {
             return Err(ModelError::Unsupported(
                 "per-layer feed_forward_length (double-wide MLPs) is not implemented for gemma4"
@@ -258,18 +229,14 @@ impl<'a> Gemma4<'a> {
             n_rot: opt_u(set, &p("rope.dimension_count"))?.unwrap_or(head_dim),
             n_rot_swa: opt_u(set, &p("rope.dimension_count_swa"))?.unwrap_or(head_dim_swa),
             rope_base: key_f(set, &p("rope.freq_base"))?,
-            rope_base_swa: if set.get(&p("rope.freq_base_swa")).is_some() {
-                key_f(set, &p("rope.freq_base_swa"))?
-            } else {
-                key_f(set, &p("rope.freq_base"))?
-            },
+            rope_base_swa: f_or(
+                set,
+                &p("rope.freq_base_swa"),
+                key_f(set, &p("rope.freq_base"))?,
+            )?,
             window: key_u(set, &p("attention.sliding_window"))?,
             eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            softcap: if set.get(&p("final_logit_softcapping")).is_some() {
-                key_f(set, &p("final_logit_softcapping"))?
-            } else {
-                0.0
-            },
+            softcap: f_or(set, &p("final_logit_softcapping"), 0.0)?,
             n_ff: n_ff[0],
             n_expert,
             n_expert_used: opt_u(set, &p("expert_used_count"))?.unwrap_or(0),
@@ -280,11 +247,7 @@ impl<'a> Gemma4<'a> {
         let e = n_embd;
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
         let output = tied_output(set, tok_embd, e, hp.n_vocab)?;
-        let rope_freqs = if set.tensor_info("rope_freqs.weight").is_some() {
-            Some(f32_tensor(set, "rope_freqs.weight", hp.n_rot / 2)?)
-        } else {
-            None
-        };
+        let rope_freqs = opt_f32_tensor(set, "rope_freqs.weight", hp.n_rot / 2)?;
         let mut layers = Vec::with_capacity(n_layer);
         for il in 0..n_layer {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -306,36 +269,15 @@ impl<'a> Gemma4<'a> {
                 n_head_kv: nkv,
             };
             let moe = if set.tensor_info(&t("ffn_gate_inp.weight")).is_some() {
-                let gate_up = if set.tensor_info(&t("ffn_gate_up_exps.weight")).is_some() {
-                    Some(experts(
-                        set,
-                        &t("ffn_gate_up_exps.weight"),
-                        e,
-                        2 * hp.n_ff_exp,
-                        n_expert,
-                    )?)
+                let ff = hp.n_ff_exp;
+                let (gate, up) = if set.tensor_info(&t("ffn_gate_up_exps.weight")).is_some() {
+                    let both = experts(set, &t("ffn_gate_up_exps.weight"), e, 2 * ff, n_expert)?;
+                    (both.rows_view(0, ff), both.rows_view(ff, ff))
                 } else {
-                    None
-                };
-                let (gate, up) = if gate_up.is_none() {
                     (
-                        Some(experts(
-                            set,
-                            &t("ffn_gate_exps.weight"),
-                            e,
-                            hp.n_ff_exp,
-                            n_expert,
-                        )?),
-                        Some(experts(
-                            set,
-                            &t("ffn_up_exps.weight"),
-                            e,
-                            hp.n_ff_exp,
-                            n_expert,
-                        )?),
+                        experts(set, &t("ffn_gate_exps.weight"), e, ff, n_expert)?,
+                        experts(set, &t("ffn_up_exps.weight"), e, ff, n_expert)?,
                     )
-                } else {
-                    (None, None)
                 };
                 Some(Box::new(MoeBranch {
                     router: matrix(set, &t("ffn_gate_inp.weight"), e, n_expert)?,
@@ -343,15 +285,10 @@ impl<'a> Gemma4<'a> {
                     pre_norm_2: f32_tensor(set, &t("pre_ffw_norm_2.weight"), e)?,
                     post_norm_1: f32_tensor(set, &t("post_ffw_norm_1.weight"), e)?,
                     post_norm_2: f32_tensor(set, &t("post_ffw_norm_2.weight"), e)?,
-                    gate_up,
                     gate,
                     up,
                     down: experts(set, &t("ffn_down_exps.weight"), hp.n_ff_exp, e, n_expert)?,
-                    down_scale: if set.tensor_info(&t("ffn_down_exps.scale")).is_some() {
-                        Some(f32_tensor(set, &t("ffn_down_exps.scale"), n_expert)?)
-                    } else {
-                        None
-                    },
+                    down_scale: opt_f32_tensor(set, &t("ffn_down_exps.scale"), n_expert)?,
                 }))
             } else {
                 None
@@ -360,18 +297,10 @@ impl<'a> Gemma4<'a> {
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
                 attn,
                 ffn_norm: f32_tensor(set, &t("ffn_norm.weight"), e)?,
-                mlp: Mlp {
-                    gate: matrix(set, &t("ffn_gate.weight"), e, hp.n_ff)?,
-                    up: matrix(set, &t("ffn_up.weight"), e, hp.n_ff)?,
-                    down: matrix(set, &t("ffn_down.weight"), hp.n_ff, e)?,
-                },
+                mlp: load_dense(set, &t, "", e, hp.n_ff)?,
                 post_ffw_norm: f32_tensor(set, &t("post_ffw_norm.weight"), e)?,
                 moe,
-                out_scale: if set.tensor_info(&t("layer_output_scale.weight")).is_some() {
-                    Some(f32_tensor(set, &t("layer_output_scale.weight"), 1)?[0])
-                } else {
-                    None
-                },
+                out_scale: opt_f32_tensor(set, &t("layer_output_scale.weight"), 1)?.map(|s| s[0]),
             });
         }
         Ok(Self {
@@ -520,201 +449,63 @@ impl<'a> Gemma4<'a> {
         Self::rope(&mut qn, hd, n_rot, pos, base, factors);
         Self::rope(&mut kn, hd, n_rot, pos, base, factors);
         let window = a.swa.then_some(hp.window);
-        let att = gqa_attend_window(cache, &qn, &kn, &vn, (nh, nkv, hd), 1.0, window);
-        let mut res = vec![0f32; hp.n_embd];
-        a.o.matvec(&att, &mut res);
-        res
+        let att = gqa_attend(cache, &qn, &kn, &vn, (nh, nkv, hd), 1.0, window);
+        a.o.rows(&att, 1, false)
     }
 
-    fn mlp(&self, m: &Mlp<'_>, x: &[f32]) -> Vec<f32> {
-        let mut g = vec![0f32; m.gate.rows];
-        let mut u = vec![0f32; m.up.rows];
-        m.gate.matvec(x, &mut g);
-        m.up.matvec(x, &mut u);
-        for (gv, &uv) in g.iter_mut().zip(&u) {
+    /// `down(gelu(gate x) * (up x))` for the `t` rows of `xs`; `seq` as in [`Matrix::rows`].
+    fn geglu_rows(m: [&Matrix<'_>; 3], xs: &[f32], t: usize, seq: bool) -> Vec<f32> {
+        let mut g = m[0].rows(xs, t, seq);
+        for (gv, uv) in g.iter_mut().zip(m[1].rows(xs, t, seq)) {
             *gv = gelu(*gv) * uv;
         }
-        let mut out = vec![0f32; m.down.rows];
-        m.down.matvec(&g, &mut out);
-        out
+        m[2].rows(&g, t, seq)
     }
 
-    fn moe(&self, m: &MoeBranch<'_>, attn_out: &[f32]) -> Vec<f32> {
-        let hp = &self.hp;
-        let e = hp.n_embd;
-        // the router reads the plain-normalised attention output, scaled per channel
-        let mut tmp = vec![0f32; e];
-        rms_norm(attn_out, hp.eps, &mut tmp);
-        let inv = 1.0 / (e as f32).sqrt();
-        for (t, &s) in tmp.iter_mut().zip(&m.router_scale) {
-            *t = (*t * inv) * s;
-        }
-        let mut logits = vec![0f32; hp.n_expert];
-        m.router.matvec(&tmp, &mut logits);
-        softmax(&mut logits);
-        let sel = top_k(&logits, hp.n_expert_used);
-        let mut weights: Vec<f32> = sel.iter().map(|&i| logits[i]).collect();
-        let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-        weights.iter_mut().for_each(|w| *w /= sum);
-        let mut x = vec![0f32; e];
-        rms_norm_weighted(attn_out, &m.pre_norm_2, hp.eps, &mut x);
-        let ff = hp.n_ff_exp;
-        let runs: Vec<Vec<f32>> = sel
-            .par_iter()
-            .map(|&ex| {
-                let mut g;
-                let u;
-                if let Some(gu) = &m.gate_up {
-                    let mut both = vec![0f32; 2 * ff];
-                    gu.get(ex).matvec_seq(&x, &mut both);
-                    u = both.split_off(ff);
-                    g = both;
-                } else {
-                    g = vec![0f32; ff];
-                    let mut uu = vec![0f32; ff];
-                    #[allow(clippy::expect_used, reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)")]
-                    m.gate
-                        .as_ref()
-                        .expect("separate gate")
-                        .get(ex)
-                        .matvec_seq(&x, &mut g);
-                    #[allow(clippy::expect_used, reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)")]
-                    m.up.as_ref()
-                        .expect("separate up")
-                        .get(ex)
-                        .matvec_seq(&x, &mut uu);
-                    u = uu;
-                }
-                for (gv, &uv) in g.iter_mut().zip(&u) {
-                    *gv = gelu(*gv) * uv;
-                }
-                let mut o = vec![0f32; e];
-                m.down.get(ex).matvec_seq(&g, &mut o);
-                if let Some(s) = &m.down_scale {
-                    o.iter_mut().for_each(|v| *v *= s[ex]);
-                }
-                o
-            })
-            .collect();
-        let mut out = vec![0f32; e];
-        for (slot, run) in runs.iter().enumerate() {
-            for (o, &t) in out.iter_mut().zip(run) {
-                if slot == 0 {
-                    *o = t * weights[slot];
-                } else {
-                    *o += t * weights[slot];
-                }
-            }
-        }
-        out
-    }
-
-    /// The routed branch for the `t` token rows of `attn_out` at once: the arithmetic of [`Self::moe`] per token (router input, softmax, top-k,
-    /// weights, the order of the weighted sum), with the router and every routed expert applied to all the tokens that selected it through `matmul`,
-    /// so each expert's weight rows are read once per chunk; every result is bit-identical to the one-token path.
-    fn moe_batch(&self, m: &MoeBranch<'_>, attn_out: &[f32], t: usize) -> Vec<f32> {
+    /// The routed branch for the `t` token rows of `attn_out`: the router reads the plain-normalised attention output, scaled per
+    /// channel; the experts read it under their own norm.
+    fn moe(&self, m: &MoeBranch<'_>, attn_out: &[f32], t: usize) -> Vec<f32> {
         let hp = &self.hp;
         let e = hp.n_embd;
         let inv = 1.0 / (e as f32).sqrt();
-        let mut tmp = vec![0f32; t * e];
-        for (a, o) in attn_out.chunks(e).zip(tmp.chunks_mut(e)) {
-            rms_norm(a, hp.eps, o);
-            for (v, &sc) in o.iter_mut().zip(&m.router_scale) {
+        let mut router_in = vec![0f32; t * e];
+        let mut xs = vec![0f32; t * e];
+        for ((a, r), x) in attn_out
+            .chunks(e)
+            .zip(router_in.chunks_mut(e))
+            .zip(xs.chunks_mut(e))
+        {
+            rms_norm(a, hp.eps, r);
+            for (v, &sc) in r.iter_mut().zip(&m.router_scale) {
                 *v = (*v * inv) * sc;
             }
+            rms_norm_weighted(a, &m.pre_norm_2, hp.eps, x);
         }
-        let mut logits = vec![0f32; t * hp.n_expert];
-        m.router.matmul(&tmp, t, &mut logits);
-        let mut sel_all: Vec<Vec<usize>> = Vec::with_capacity(t);
-        let mut wts_all: Vec<Vec<f32>> = Vec::with_capacity(t);
-        for lg in logits.chunks_mut(hp.n_expert) {
-            softmax(lg);
-            let sel = top_k(lg, hp.n_expert_used);
-            let mut weights: Vec<f32> = sel.iter().map(|&i| lg[i]).collect();
-            let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-            weights.iter_mut().for_each(|w| *w /= sum);
-            sel_all.push(sel);
-            wts_all.push(weights);
-        }
-        let mut xs = vec![0f32; t * e];
-        for (a, o) in attn_out.chunks(e).zip(xs.chunks_mut(e)) {
-            rms_norm_weighted(a, &m.pre_norm_2, hp.eps, o);
-        }
-        let ff = hp.n_ff_exp;
-        let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); hp.n_expert];
-        for (ti, s) in sel_all.iter().enumerate() {
-            for (slot, &ex) in s.iter().enumerate() {
-                by_expert[ex].push((ti, slot));
-            }
-        }
-        let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
-        for (ex, items) in by_expert.iter().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            let n = items.len();
-            let gather = gather_rows(&xs, items, e);
-            // activations `gelu(gate) * up` of the n gathered tokens, `[n][ff]`
-            let mut act = vec![0f32; n * ff];
-            if let Some(gu) = &m.gate_up {
-                let mut both = vec![0f32; n * 2 * ff];
-                gu.get(ex).matmul(&gather, n, &mut both);
-                for k in 0..n {
-                    let (g, u) = both[k * 2 * ff..(k + 1) * 2 * ff].split_at(ff);
-                    for j in 0..ff {
-                        act[k * ff + j] = gelu(g[j]) * u[j];
-                    }
-                }
-            } else {
-                let mut g = vec![0f32; n * ff];
-                let mut u = vec![0f32; n * ff];
-                #[allow(
-                    clippy::expect_used,
-                    reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)"
-                )]
-                m.gate
-                    .as_ref()
-                    .expect("separate gate")
-                    .get(ex)
-                    .matmul(&gather, n, &mut g);
-                #[allow(
-                    clippy::expect_used,
-                    reason = "load() guarantees a separate gate and up when there is no fused gate_up (ADR 0040)"
-                )]
-                m.up.as_ref()
-                    .expect("separate up")
-                    .get(ex)
-                    .matmul(&gather, n, &mut u);
-                for j in 0..n * ff {
-                    act[j] = gelu(g[j]) * u[j];
-                }
-            }
-            let mut o = vec![0f32; n * e];
-            m.down.get(ex).matmul(&act, n, &mut o);
+        let routing = Routing {
+            sigmoid: false,
+            groups: (1, 1),
+            used: hp.n_expert_used,
+            norm: true,
+            scale: 0.0,
+        };
+        let logits = m.router.rows(&router_in, t, false);
+        let routes: Vec<_> = logits
+            .chunks(hp.n_expert)
+            .map(|lg| routing.route(lg, None))
+            .collect();
+        routed_sum(&xs, &routes, hp.n_expert, e, &|ex, x, n, seq| {
+            let mats = [&m.gate.get(ex), &m.up.get(ex), &m.down.get(ex)];
+            let mut o = Self::geglu_rows(mats, x, n, seq);
             if let Some(sc) = &m.down_scale {
                 o.iter_mut().for_each(|v| *v *= sc[ex]);
             }
-            scatter_rows(&mut results, items, &o, e);
-        }
-        let mut out = vec![0f32; t * e];
-        for ti in 0..t {
-            let o = &mut out[ti * e..(ti + 1) * e];
-            for (slot, run) in results[ti].iter().enumerate() {
-                for (ov, &v) in o.iter_mut().zip(run) {
-                    if slot == 0 {
-                        *ov = v * wts_all[ti][slot];
-                    } else {
-                        *ov += v * wts_all[ti][slot];
-                    }
-                }
-            }
-        }
-        out
+            o
+        })
     }
 
     /// Runs the layers in `range` on the `t` hidden vectors of `xs` (the tokens at positions `pos0 .. pos0 + t`): layer by layer, which gives the
     /// one-token path's result bit for bit because a layer's KV cache only depends on earlier tokens at that layer. Attention and the dense MLP take
-    /// the tokens in order; the routed experts run batched ([`Self::moe_batch`]).
+    /// the tokens in order; the routed experts take the chunk ([`Self::moe`]).
     ///
     /// # Errors
     /// [`ModelError::NonFinite`].
@@ -752,13 +543,14 @@ impl<'a> Gemma4<'a> {
             }
             ensure_finite(&attn_out, il, "attention output")?;
             // the dense branch per token, the routed branch batched
-            let moe_out = layer.moe.as_ref().map(|m| self.moe_batch(m, &attn_out, t));
+            let moe_out = layer.moe.as_ref().map(|m| self.moe(m, &attn_out, t));
             let mut next = vec![0f32; t * e];
             for i in 0..t {
                 let ao = &attn_out[i * e..(i + 1) * e];
                 let mut normed = vec![0f32; e];
                 rms_norm_weighted(ao, &layer.ffn_norm, hp.eps, &mut normed);
-                let mut ffn = self.mlp(&layer.mlp, &normed);
+                let mlp = &layer.mlp;
+                let mut ffn = Self::geglu_rows([&mlp.gate, &mlp.up, &mlp.down], &normed, 1, false);
                 if let (Some(m), Some(mo)) = (&layer.moe, &moe_out) {
                     let mut one = vec![0f32; e];
                     rms_norm_weighted(&ffn, &m.post_norm_1, hp.eps, &mut one);
@@ -780,55 +572,6 @@ impl<'a> Gemma4<'a> {
             xs = next;
         }
         Ok(xs)
-    }
-
-    /// Runs the layers in `range` on the hidden vector of the token at position `pos`.
-    ///
-    /// # Errors
-    /// [`ModelError::NonFinite`].
-    pub fn forward_layers(
-        &self,
-        st: &mut SeqState,
-        mut x: Vec<f32>,
-        range: std::ops::Range<usize>,
-        pos: u32,
-    ) -> Result<Vec<f32>, ModelError> {
-        let hp = &self.hp;
-        let e = hp.n_embd;
-        assert_eq!(x.len(), e, "hidden width");
-        for il in range {
-            let layer = &self.layers[il];
-            let LayerState::Attn(cache) = &mut st.layers[il] else {
-                unreachable!("gemma4 states hold attention caches only")
-            };
-            let mut cur = vec![0f32; e];
-            rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
-            let att = self.attend(il, cache, &cur, pos);
-            let mut post = vec![0f32; e];
-            rms_norm_weighted(&att, &layer.attn.post_norm, hp.eps, &mut post);
-            let attn_out: Vec<f32> = post.iter().zip(&x).map(|(a, r)| a + r).collect();
-            ensure_finite(&attn_out, il, "attention output")?;
-            // the dense MLP branch (and, with experts, the routed branch next to it)
-            let mut normed = vec![0f32; e];
-            rms_norm_weighted(&attn_out, &layer.ffn_norm, hp.eps, &mut normed);
-            let mut ffn = self.mlp(&layer.mlp, &normed);
-            if let Some(m) = &layer.moe {
-                let mut one = vec![0f32; e];
-                rms_norm_weighted(&ffn, &m.post_norm_1, hp.eps, &mut one);
-                let moe = self.moe(m, &attn_out);
-                let mut two = vec![0f32; e];
-                rms_norm_weighted(&moe, &m.post_norm_2, hp.eps, &mut two);
-                ffn = one.iter().zip(&two).map(|(a, b)| a + b).collect();
-            }
-            let mut fp = vec![0f32; e];
-            rms_norm_weighted(&ffn, &layer.post_ffw_norm, hp.eps, &mut fp);
-            x = fp.iter().zip(&attn_out).map(|(a, r)| a + r).collect();
-            if let Some(s) = layer.out_scale {
-                x.iter_mut().for_each(|v| *v *= s);
-            }
-            ensure_finite(&x, il, "layer output")?;
-        }
-        Ok(x)
     }
 }
 

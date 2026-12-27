@@ -14,6 +14,7 @@ pub mod deltanet;
 pub mod expert_plan;
 pub mod gemma4;
 pub mod gptoss;
+mod gqa;
 pub mod granitehybrid;
 pub mod hadamard;
 pub mod layer_plan;

@@ -29,7 +29,7 @@ use crate::model::{
     f32_tensor, key_f, key_u, matrix,
 };
 use crate::model_support::set_rope_scaling_fn;
-use crate::moe::{ExpertSet, combine_slots, gather_rows, group_by_expert, top_k};
+use crate::moe::{ExpertSet, routed_sum, top_k, weigh};
 use crate::ops::{dot, rms_norm_weighted, softmax, softmax_with_sink};
 use crate::qwen3moe::opt_u;
 use crate::rope::{RopeScaling, read_rope_scaling, rope_text_scaling};
@@ -399,35 +399,8 @@ impl<'a> GptOss<'a> {
         Ok(x)
     }
 
-    /// The attention of layer `il` for the token at `pos`: appends its key and value to `cache` and returns the output
-    /// projection (with its bias) of the attended values. `hidden` is the layer input.
-    fn attention(&self, il: usize, cache: &mut KvCache, hidden: &[f32], pos: u32) -> Vec<f32> {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-        let mut cur = vec![0f32; hp.n_embd];
-        rms_norm_weighted(hidden, &layer.attn_norm, hp.eps, &mut cur);
-        let (mut q, mut k, mut v) = (
-            vec![0f32; nh * hd],
-            vec![0f32; nkv * hd],
-            vec![0f32; nkv * hd],
-        );
-        layer.q.matvec(&cur, &mut q);
-        add_opt(&mut q, layer.bq.as_deref());
-        layer.k.matvec(&cur, &mut k);
-        add_opt(&mut k, layer.bk.as_deref());
-        layer.v.matvec(&cur, &mut v);
-        add_opt(&mut v, layer.bv.as_deref());
-        let att = self.attend(il, cache, q, k, v, pos);
-        let mut out = vec![0f32; hp.n_embd];
-        layer.o.matvec(&att, &mut out);
-        add_opt(&mut out, Some(&layer.bo));
-        out
-    }
-
     /// The attention of layer `il` for the token at `pos` from its projections `q`, `k`, `v` (biases added): rotates `q` and
-    /// `k`, appends `k` and `v` to `cache`, and returns the attended values (before the output projection). Shared by the
-    /// one-token and the chunked paths, so they cannot differ.
+    /// `k`, appends `k` and `v` to `cache`, and returns the attended values (before the output projection).
     fn attend(
         &self,
         il: usize,
@@ -518,13 +491,14 @@ impl<'a> GptOss<'a> {
         let mut logits = raw.to_vec();
         add_opt(&mut logits, Some(&self.layers[il].router_b));
         let sel = top_k(&logits, hp.n_expert_used);
-        let mut weights: Vec<f32> = sel.iter().map(|&e| logits[e]).collect();
-        softmax(&mut weights);
-        let s = hp.expert_weights_scale;
-        if s != 0.0 && s != 1.0 {
-            weights.iter_mut().for_each(|w| *w *= s);
-        }
-        (sel, weights)
+        // the weights are a softmax over the selected logits only (SOFTMAX_WEIGHT)
+        let mut chosen: Vec<f32> = sel.iter().map(|&e| logits[e]).collect();
+        softmax(&mut chosen);
+        let scale = hp.expert_weights_scale;
+        (
+            sel,
+            weigh(&chosen, (0..chosen.len()).collect(), false, scale).1,
+        )
     }
 
     /// The activation of one routed expert of layer `il` from its raw gate and up products (the biases added here, then
@@ -606,129 +580,60 @@ impl<'a> GptOss<'a> {
         out
     }
 
-    /// Layer `il`'s routed MoE on the normed input `x`: the selected experts, their weights and the weighted sum.
-    fn moe(&self, il: usize, x: &[f32]) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
+    /// Layer `il`'s routed MoE for the `t` normed rows `xs`; `on_route` hears each row's routing.
+    fn moe(&self, il: usize, xs: &[f32], t: usize, on_route: &mut RouteProbe<'_>) -> Vec<f32> {
         let hp = &self.hp;
         let layer = &self.layers[il];
-        let mut logits = vec![0f32; hp.n_expert];
-        layer.router.matvec(x, &mut logits);
-        add_opt(&mut logits, Some(&layer.router_b));
-        // selection on the biased logits; the weights are a softmax over the selected logits only (SOFTMAX_WEIGHT)
-        let sel = top_k(&logits, hp.n_expert_used);
-        let mut weights: Vec<f32> = sel.iter().map(|&e| logits[e]).collect();
-        softmax(&mut weights);
-        let s = hp.expert_weights_scale;
-        if s != 0.0 && s != 1.0 {
-            weights.iter_mut().for_each(|w| *w *= s);
-        }
-        let (nff, e) = (hp.n_ff_exp, hp.n_embd);
-        let runs: Vec<Vec<f32>> = sel
-            .par_iter()
-            .map(|&ex| {
-                let (gate, up, down) = (layer.gate.get(ex), layer.up.get(ex), layer.down.get(ex));
-                let (mut g, mut u) = (vec![0f32; nff], vec![0f32; nff]);
-                gate.matvec_seq(x, &mut g);
-                add_opt(&mut g, Some(&layer.gate_b[ex * nff..(ex + 1) * nff]));
-                up.matvec_seq(x, &mut u);
-                add_opt(&mut u, Some(&layer.up_b[ex * nff..(ex + 1) * nff]));
-                let act: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| swiglu_oai(g, u)).collect();
-                let mut d = vec![0f32; e];
-                down.matvec_seq(&act, &mut d);
-                add_opt(&mut d, Some(&layer.down_b[ex * e..(ex + 1) * e]));
-                d
+        let e = hp.n_embd;
+        let logits = layer.router.rows(xs, t, false);
+        let routes: Vec<_> = logits
+            .chunks(hp.n_expert)
+            .map(|lg| {
+                let (sel, weights) = self.route_logits(il, lg);
+                on_route(il, &sel, &weights);
+                (sel, weights)
             })
             .collect();
-        let mut out = vec![0f32; e];
-        for (slot, run) in runs.iter().enumerate() {
-            for (o, &t) in out.iter_mut().zip(run) {
-                if slot == 0 {
-                    *o = t * weights[slot];
-                } else {
-                    *o += t * weights[slot];
-                }
+        routed_sum(xs, &routes, hp.n_expert, e, &|ex, x, n, seq| {
+            let g = layer.gate.get(ex).rows(x, n, seq);
+            let u = layer.up.get(ex).rows(x, n, seq);
+            let act: Vec<f32> = g
+                .chunks(hp.n_ff_exp)
+                .zip(u.chunks(hp.n_ff_exp))
+                .flat_map(|(g, u)| self.expert_activation(il, ex, g, u))
+                .collect();
+            let mut d = layer.down.get(ex).rows(&act, n, seq);
+            for row in d.chunks_mut(e) {
+                add_opt(row, Some(&layer.down_b[ex * e..(ex + 1) * e]));
             }
-        }
-        (sel, weights, out)
+            d
+        })
     }
 
-    /// Layer `il`'s routed MoE for `t` normed rows `xs`: the same selection, weights and sums as [`Self::moe`] per row, with
-    /// each expert's matrices read once for all the rows that chose it (`matmul`; every result is bit-identical to the
-    /// one-row path). The per-row sum runs in slot order.
-    fn moe_chunk(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        let (nff, e, ne) = (hp.n_ff_exp, hp.n_embd, hp.n_expert);
-        let mut logits = vec![0f32; t * ne];
-        layer.router.matmul(xs, t, &mut logits);
-        let mut sel: Vec<Vec<usize>> = Vec::with_capacity(t);
-        let mut wts: Vec<Vec<f32>> = Vec::with_capacity(t);
-        for lg in logits.chunks_mut(ne) {
-            add_opt(lg, Some(&layer.router_b));
-            let s = top_k(lg, hp.n_expert_used);
-            let mut w: Vec<f32> = s.iter().map(|&x| lg[x]).collect();
-            softmax(&mut w);
-            let sc = hp.expert_weights_scale;
-            if sc != 0.0 && sc != 1.0 {
-                w.iter_mut().for_each(|v| *v *= sc);
-            }
-            sel.push(s);
-            wts.push(w);
-        }
-        let by_expert = group_by_expert(&sel, ne);
-        let mut results: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); hp.n_expert_used]; t];
-        for (ex, items) in by_expert.iter().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            let n = items.len();
-            let gather = gather_rows(xs, items, e);
-            let (gate, up, down) = (layer.gate.get(ex), layer.up.get(ex), layer.down.get(ex));
-            let (mut g, mut u) = (vec![0f32; n * nff], vec![0f32; n * nff]);
-            gate.matmul(&gather, n, &mut g);
-            up.matmul(&gather, n, &mut u);
-            for (gr, ur) in g.chunks_mut(nff).zip(u.chunks_mut(nff)) {
-                add_opt(gr, Some(&layer.gate_b[ex * nff..(ex + 1) * nff]));
-                add_opt(ur, Some(&layer.up_b[ex * nff..(ex + 1) * nff]));
-            }
-            let act: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| swiglu_oai(g, u)).collect();
-            let mut d = vec![0f32; n * e];
-            down.matmul(&act, n, &mut d);
-            for (k, &(ti, slot)) in items.iter().enumerate() {
-                let mut row = d[k * e..(k + 1) * e].to_vec();
-                add_opt(&mut row, Some(&layer.down_b[ex * e..(ex + 1) * e]));
-                results[ti][slot] = row;
-            }
-        }
-        combine_slots(&results, &wts, t, e)
-    }
-
-    /// All layers for `t` rows `x` (their residuals) at positions `base..base + t`: the projections, the output projection
+    /// The layers in `layers` for `t` rows `x` (their residuals) at positions `base..base + t`: the projections, the output projection
     /// and every expert matrix run once for the chunk; attention runs row by row in order (each row sees the cells appended
-    /// before it). Every row's result is bit-identical to [`Self::run_layers`] on that row alone.
-    fn run_layers_chunk(
+    /// before it). Every row has the bits of a pass with that row alone.
+    fn run_layers(
         &self,
         st: &mut SeqState,
         mut x: Vec<f32>,
         t: usize,
+        layers: Range<usize>,
         base: u32,
+        on_route: &mut RouteProbe<'_>,
     ) -> Result<Vec<f32>, ModelError> {
         let hp = &self.hp;
         let (e, hd, nh, nkv) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv);
-        assert_eq!(x.len(), t * e, "chunk width");
-        for il in 0..hp.n_layer {
+        assert_eq!(x.len(), t * e, "hidden width");
+        for il in layers {
             let layer = &self.layers[il];
             let mut cur = vec![0f32; t * e];
             for (c, xi) in cur.chunks_mut(e).zip(x.chunks(e)) {
                 rms_norm_weighted(xi, &layer.attn_norm, hp.eps, c);
             }
-            let (mut q, mut k, mut v) = (
-                vec![0f32; t * nh * hd],
-                vec![0f32; t * nkv * hd],
-                vec![0f32; t * nkv * hd],
-            );
-            layer.q.matmul(&cur, t, &mut q);
-            layer.k.matmul(&cur, t, &mut k);
-            layer.v.matmul(&cur, t, &mut v);
+            let mut q = layer.q.rows(&cur, t, false);
+            let mut k = layer.k.rows(&cur, t, false);
+            let mut v = layer.v.rows(&cur, t, false);
             for row in q.chunks_mut(nh * hd) {
                 add_opt(row, layer.bq.as_deref());
             }
@@ -753,8 +658,7 @@ impl<'a> GptOss<'a> {
                 );
                 att[ti * nh * hd..(ti + 1) * nh * hd].copy_from_slice(&a);
             }
-            let mut mixed = vec![0f32; t * e];
-            layer.o.matmul(&att, t, &mut mixed);
+            let mut mixed = layer.o.rows(&att, t, false);
             for (m, r) in mixed.chunks_mut(e).zip(x.chunks(e)) {
                 add_opt(m, Some(&layer.bo));
                 for (mv, &rv) in m.iter_mut().zip(r) {
@@ -765,7 +669,7 @@ impl<'a> GptOss<'a> {
             for (c, mi) in cur.chunks_mut(e).zip(mixed.chunks(e)) {
                 rms_norm_weighted(mi, &layer.post_norm, hp.eps, c);
             }
-            let ffn = self.moe_chunk(il, &cur, t);
+            let ffn = self.moe(il, &cur, t, on_route);
             x = ffn.iter().zip(&mixed).map(|(f, r)| f + r).collect();
             ensure_finite(&x, il, "layer output")?;
         }
@@ -787,34 +691,7 @@ impl<'a> GptOss<'a> {
         layers: Range<usize>,
         pos: u32,
     ) -> Result<Vec<f32>, ModelError> {
-        self.run_layers(st, hidden, layers, pos, &mut |_, _, _| {})
-    }
-
-    fn run_layers(
-        &self,
-        st: &mut SeqState,
-        mut x: Vec<f32>,
-        layers: Range<usize>,
-        pos: u32,
-        on_route: &mut RouteProbe<'_>,
-    ) -> Result<Vec<f32>, ModelError> {
-        let hp = &self.hp;
-        assert_eq!(x.len(), hp.n_embd, "hidden width");
-        for il in layers {
-            let LayerState::Attn(cache) = &mut st.layers[il] else {
-                unreachable!("gpt-oss states hold only attention caches")
-            };
-            let att = self.attention(il, cache, &x, pos);
-            let mixed: Vec<f32> = att.iter().zip(&x).map(|(a, r)| a + r).collect();
-            ensure_finite(&mixed, il, "attention output")?;
-            let mut normed = vec![0f32; hp.n_embd];
-            rms_norm_weighted(&mixed, &self.layers[il].post_norm, hp.eps, &mut normed);
-            let (sel, weights, ffn) = self.moe(il, &normed);
-            on_route(il, &sel, &weights);
-            x = ffn.iter().zip(&mixed).map(|(f, r)| f + r).collect();
-            ensure_finite(&x, il, "layer output")?;
-        }
-        Ok(x)
+        self.run_layers(st, hidden, 1, layers, pos, &mut |_, _, _| {})
     }
 
     /// The output norm and the output matrix on the residual `hidden` after the last layer: the logits.
@@ -852,7 +729,7 @@ impl<'a> GptOss<'a> {
     ) -> Result<Vec<f32>, ModelError> {
         let x = self.embed(token)?;
         let pos = st.pos;
-        let x = self.run_layers(st, x, 0..self.hp.n_layer, pos, on_route)?;
+        let x = self.run_layers(st, x, 1, 0..self.hp.n_layer, pos, on_route)?;
         let logits = self.head(&x)?;
         st.pos += 1;
         Ok(logits)
@@ -906,7 +783,14 @@ impl<'a> GptOss<'a> {
                 xi.copy_from_slice(&self.embed(tok)?);
             }
             t_embed += te.elapsed().as_secs_f64();
-            let out = self.run_layers_chunk(st, x, chunk.len(), base + (ci * CHUNK) as u32)?;
+            let out = self.run_layers(
+                st,
+                x,
+                chunk.len(),
+                0..hp.n_layer,
+                base + (ci * CHUNK) as u32,
+                &mut |_, _, _| {},
+            )?;
             finals[ci * CHUNK * e..ci * CHUNK * e + out.len()].copy_from_slice(&out);
         }
         let t1 = std::time::Instant::now();

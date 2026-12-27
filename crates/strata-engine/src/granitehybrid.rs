@@ -17,6 +17,7 @@ use strata_gguf::{GgufSet, Value};
 
 use crate::attention::{KvCache, KvFormat};
 use crate::deltanet::LinearState;
+use crate::gqa::Projections;
 use crate::linear::Matrix;
 use crate::mamba2::{Mamba2Shape, Mamba2Weights};
 use crate::model::{
@@ -24,16 +25,16 @@ use crate::model::{
     key_u, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, check_rope_dim, reject_zero, seq_surface,
-    set_rope_scaling_fn,
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, f_or, one_kv_count,
+    per_layer_array, reject_zero, seq_surface, set_rope_scaling_fn,
 };
 use crate::moe::{
-    DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with, swiglu,
+    DenseFfn, RoutedMoe, moe_forward_batch_routed_probed_with, moe_forward_routed_with,
 };
-use crate::moe_lm::{load_routed, tied_output};
-use crate::ops::{dot, rms_norm_weighted, softmax};
+use crate::moe_lm::{load_dense, load_routed, tied_output};
+use crate::ops::rms_norm_weighted;
 use crate::qwen3moe::opt_u;
-use crate::rope::{RopeScaling, read_rope_scaling, rope_text_interleaved_scaling};
+use crate::rope::{RopeScaling, read_rope_scaling};
 
 /// The `general.architecture` string this module loads.
 pub const ARCH: &str = "granitehybrid";
@@ -84,12 +85,7 @@ pub struct GraniteHparams {
 #[allow(clippy::large_enum_variant)] // one per layer, built once at load and never moved
 enum Mixer<'a> {
     Mamba(Box<Mamba2Weights<'a>>),
-    Attn {
-        q: Matrix<'a>,
-        k: Matrix<'a>,
-        v: Matrix<'a>,
-        o: Matrix<'a>,
-    },
+    Attn(Projections<'a>),
 }
 
 #[allow(clippy::large_enum_variant)] // one per layer, built once at load and never moved
@@ -120,69 +116,6 @@ pub struct GraniteHybrid<'a> {
     rope_scaling: RopeScaling,
 }
 
-/// Grouped-query attention for one token (shared by the hybrid families): appends the token's key and value rows (`nkv *
-/// head_dim` values each, already rotated when the model rotates) to `cache`, and returns `softmax(q k^T * scale) v` for
-/// every query head (`n_head * head_dim` values).
-pub(crate) fn gqa_attend(
-    cache: &mut KvCache,
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    shape: (usize, usize, usize),
-    scale: f32,
-) -> Vec<f32> {
-    gqa_attend_window(cache, q, k, v, shape, scale, None)
-}
-
-/// [`gqa_attend`] with an optional sliding window: only the last `window` cells (the new one included) are attended, as
-/// llama.cpp's standard sliding-window mask does (a key at distance `d` from the query is visible when `d < window`).
-pub(crate) fn gqa_attend_window(
-    cache: &mut KvCache,
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    (nh, nkv, hd): (usize, usize, usize),
-    scale: f32,
-    window: Option<usize>,
-) -> Vec<f32> {
-    let row = nkv * hd;
-    cache.k.push(k, row);
-    cache.v.push(v, row);
-    let n = cache.k.len() / row;
-    let first = window.map_or(0, |w| n.saturating_sub(w));
-    let m = n - first;
-    let mut kbuf = vec![0f32; m * row];
-    let mut vbuf = vec![0f32; m * row];
-    cache.k.read(first * row, &mut kbuf, row);
-    cache.v.read(first * row, &mut vbuf, row);
-    let rep = nh / nkv;
-    let mut att = vec![0f32; nh * hd];
-    for h in 0..nh {
-        let g = h / rep;
-        let qh = &q[h * hd..(h + 1) * hd];
-        let mut scores: Vec<f32> = (0..m)
-            .map(|p| dot(qh, &kbuf[p * row + g * hd..p * row + (g + 1) * hd]) * scale)
-            .collect();
-        softmax(&mut scores);
-        let out = &mut att[h * hd..(h + 1) * hd];
-        for (p, &s) in scores.iter().enumerate() {
-            let vp = &vbuf[p * row + g * hd..p * row + (g + 1) * hd];
-            for (o_, &vv_) in out.iter_mut().zip(vp) {
-                *o_ += s * vv_;
-            }
-        }
-    }
-    att
-}
-
-fn opt_f(set: &GgufSet, k: &str) -> Result<f32, ModelError> {
-    if set.get(k).is_some() {
-        key_f(set, k)
-    } else {
-        Ok(0.0)
-    }
-}
-
 impl<'a> GraniteHybrid<'a> {
     /// Binds the model's hyperparameters and tensors from `set`.
     ///
@@ -200,34 +133,12 @@ impl<'a> GraniteHybrid<'a> {
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
         let kv_key = p("attention.head_count_kv");
-        let n_kv: Vec<usize> = match set.get(&kv_key) {
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|v| match v {
-                    Value::U32(x) => Some(*x as usize),
-                    Value::I32(x) => usize::try_from(*x).ok(),
-                    Value::U64(x) => Some(*x as usize),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-                .filter(|v| v.len() >= n_layer)
-                .ok_or_else(|| ModelError::Key(kv_key.clone()))?,
-            _ => {
-                return Err(ModelError::Unsupported(format!(
-                    "{kv_key} must be a per-layer array: a zero marks a Mamba2 layer"
-                )));
-            }
-        };
-        let n_head_kv = n_kv[..n_layer]
-            .iter()
-            .copied()
-            .find(|&v| v > 0)
-            .unwrap_or(0);
-        if n_kv[..n_layer].iter().any(|&v| v != 0 && v != n_head_kv) {
-            return Err(ModelError::Unsupported(
-                "attention layers with different key/value head counts are not implemented".into(),
-            ));
-        }
+        let n_kv = per_layer_array(set, &kv_key, n_layer)?.ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "{kv_key} must be a per-layer array: a zero marks a Mamba2 layer"
+            ))
+        })?;
+        let n_head_kv = one_kv_count(&n_kv)?;
         let head_dim = match opt_u(set, &p("attention.key_length"))? {
             Some(k) => k,
             None => n_embd.checked_div(n_head).unwrap_or(0),
@@ -237,14 +148,8 @@ impl<'a> GraniteHybrid<'a> {
             None | Some(Value::Bool(true))
         );
         let n_rot = opt_u(set, &p("rope.dimension_count"))?.unwrap_or(head_dim);
-        let shape = Mamba2Shape {
-            d_conv: key_u(set, &p("ssm.conv_kernel"))?,
-            d_inner: key_u(set, &p("ssm.inner_size"))?,
-            d_state: key_u(set, &p("ssm.state_size"))?,
-            n_head: key_u(set, &p("ssm.time_step_rank"))?,
-            n_group: key_u(set, &p("ssm.group_count"))?,
-        };
-        let any_mamba = n_kv[..n_layer].contains(&0);
+        let shape = Mamba2Shape::read(set, &p)?;
+        let any_mamba = n_kv.contains(&0);
         if any_mamba {
             shape.validate().map_err(ModelError::Hparam)?;
         }
@@ -259,24 +164,20 @@ impl<'a> GraniteHybrid<'a> {
             n_head_kv,
             head_dim,
             eps: key_f(set, &p("attention.layer_norm_rms_epsilon"))?,
-            rope_base: if set.get(&p("rope.freq_base")).is_some() {
-                key_f(set, &p("rope.freq_base"))?
-            } else {
-                10_000.0
-            },
+            rope_base: f_or(set, &p("rope.freq_base"), 10_000.0)?,
             n_rot,
             rope,
-            attention_scale: opt_f(set, &p("attention.scale"))?,
-            embedding_scale: opt_f(set, &p("embedding_scale"))?,
-            residual_scale: opt_f(set, &p("residual_scale"))?,
-            logit_scale: opt_f(set, &p("logit_scale"))?,
+            attention_scale: f_or(set, &p("attention.scale"), 0.0)?,
+            embedding_scale: f_or(set, &p("embedding_scale"), 0.0)?,
+            residual_scale: f_or(set, &p("residual_scale"), 0.0)?,
+            logit_scale: f_or(set, &p("logit_scale"), 0.0)?,
             n_expert,
             n_expert_used: if n_expert > 0 {
                 key_u(set, &p("expert_used_count"))?
             } else {
                 0
             },
-            expert_weights_scale: opt_f(set, &p("expert_weights_scale"))?,
+            expert_weights_scale: f_or(set, &p("expert_weights_scale"), 0.0)?,
             n_ff: key_u(set, &p("feed_forward_length"))?,
             n_ff_shexp: opt_u(set, &p("expert_shared_feed_forward_length"))?.unwrap_or(0),
             n_vocab: tok.dims.get(1).copied().unwrap_or(0) as usize,
@@ -286,68 +187,23 @@ impl<'a> GraniteHybrid<'a> {
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
         let output = tied_output(set, tok_embd, e, hp.n_vocab)?;
         let mut layers = Vec::with_capacity(n_layer);
-        for (il, &kvh) in n_kv[..n_layer].iter().enumerate() {
+        for (il, &kvh) in n_kv.iter().enumerate() {
             let t = |s: &str| format!("blk.{il}.{s}");
             let mixer = if kvh == 0 {
-                let cd = shape.conv_dim();
-                Mixer::Mamba(Box::new(Mamba2Weights {
-                    ssm_in: matrix(set, &t("ssm_in.weight"), e, shape.in_proj_dim())?,
-                    conv_w: f32_tensor(set, &t("ssm_conv1d.weight"), cd * shape.d_conv)?,
-                    conv_b: if set.tensor_info(&t("ssm_conv1d.bias")).is_some() {
-                        Some(f32_tensor(set, &t("ssm_conv1d.bias"), cd)?)
-                    } else {
-                        None
-                    },
-                    dt_b: f32_tensor(set, &t("ssm_dt.bias"), shape.n_head)?,
-                    a: f32_tensor(set, &t("ssm_a"), shape.n_head)?,
-                    d: f32_tensor(set, &t("ssm_d"), shape.n_head)?,
-                    norm: if set.tensor_info(&t("ssm_norm.weight")).is_some() {
-                        Some(f32_tensor(set, &t("ssm_norm.weight"), shape.d_inner)?)
-                    } else {
-                        None
-                    },
-                    out: matrix(set, &t("ssm_out.weight"), shape.d_inner, e)?,
-                }))
+                Mixer::Mamba(Box::new(Mamba2Weights::load(set, &t, &shape, e)?))
             } else {
-                for bias in [
-                    "attn_q.bias",
-                    "attn_k.bias",
-                    "attn_v.bias",
-                    "attn_output.bias",
-                ] {
-                    if set.tensor_info(&t(bias)).is_some() {
-                        return Err(ModelError::Unsupported(format!(
-                            "tensor blk.{il}.{bias}: attention biases are not implemented for granitehybrid"
-                        )));
-                    }
-                }
-                Mixer::Attn {
-                    q: matrix(set, &t("attn_q.weight"), e, n_head * head_dim)?,
-                    k: matrix(set, &t("attn_k.weight"), e, n_head_kv * head_dim)?,
-                    v: matrix(set, &t("attn_v.weight"), e, n_head_kv * head_dim)?,
-                    o: matrix(set, &t("attn_output.weight"), n_head * head_dim, e)?,
-                }
+                let dims = (n_head, n_head_kv, head_dim);
+                Mixer::Attn(Projections::load(set, ARCH, il, e, dims)?)
             };
             let ffn = if n_expert > 0 {
-                let shared = if hp.n_ff_shexp > 0 {
-                    Some(DenseFfn {
-                        gate: matrix(set, &t("ffn_gate_shexp.weight"), e, hp.n_ff_shexp)?,
-                        up: matrix(set, &t("ffn_up_shexp.weight"), e, hp.n_ff_shexp)?,
-                        down: matrix(set, &t("ffn_down_shexp.weight"), hp.n_ff_shexp, e)?,
-                    })
-                } else {
-                    None
-                };
                 Ffn::Moe {
                     routed: load_routed(set, &t, e, hp.n_ff, n_expert)?,
-                    shared,
+                    shared: (hp.n_ff_shexp > 0)
+                        .then(|| load_dense(set, &t, "_shexp", e, hp.n_ff_shexp))
+                        .transpose()?,
                 }
             } else {
-                Ffn::Dense(DenseFfn {
-                    gate: matrix(set, &t("ffn_gate.weight"), e, hp.n_ff)?,
-                    up: matrix(set, &t("ffn_up.weight"), e, hp.n_ff)?,
-                    down: matrix(set, &t("ffn_down.weight"), hp.n_ff, e)?,
-                })
+                Ffn::Dense(load_dense(set, &t, "", e, hp.n_ff)?)
             };
             layers.push(Layer {
                 attn_norm: f32_tensor(set, &t("attn_norm.weight"), e)?,
@@ -400,7 +256,7 @@ impl<'a> GraniteHybrid<'a> {
                 .iter()
                 .map(|l| match l.mixer {
                     Mixer::Mamba(_) => LayerState::Linear(self.shape.new_state()),
-                    Mixer::Attn { .. } => LayerState::Attn(KvCache::new(kv)),
+                    Mixer::Attn(_) => LayerState::Attn(KvCache::new(kv)),
                 })
                 .collect(),
         }
@@ -433,84 +289,27 @@ impl<'a> GraniteHybrid<'a> {
         (s.conv.len(), s.s.len())
     }
 
-    fn attend(&self, il: usize, cache: &mut KvCache, cur: &[f32], pos: u32) -> Vec<f32> {
+    /// The feed-forward of layer `il` for the `t` normed token rows of `xs`: softmax over the experts, the best `n_expert_used`, weights
+    /// renormalised (llama.cpp `build_moe_ffn`). One token keeps its own path, which picks the parallelism by the experts' size.
+    fn ffn(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
         let hp = &self.hp;
-        let Mixer::Attn { q, k, v, o } = &self.layers[il].mixer else {
-            unreachable!("attend on a Mamba2 layer")
-        };
-        let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-        let mut qv = vec![0f32; nh * hd];
-        let mut kv_ = vec![0f32; nkv * hd];
-        let mut vv = vec![0f32; nkv * hd];
-        Matrix::matvec_group(&mut [(q, &mut qv), (k, &mut kv_), (v, &mut vv)], cur);
-        if hp.rope {
-            rope_text_interleaved_scaling(&mut qv, hd, hp.n_rot, pos, &self.rope_scaling);
-            rope_text_interleaved_scaling(&mut kv_, hd, hp.n_rot, pos, &self.rope_scaling);
-        }
-        let scale = if hp.attention_scale == 0.0 {
-            1.0 / (hd as f32).sqrt()
-        } else {
-            hp.attention_scale
-        };
-        let att = gqa_attend(cache, &qv, &kv_, &vv, (nh, nkv, hd), scale);
-        let mut res = vec![0f32; hp.n_embd];
-        o.matvec(&att, &mut res);
-        res
-    }
-
-    fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
         match &self.layers[il].ffn {
-            Ffn::Dense(d) => swiglu(d, x),
+            Ffn::Dense(d) => d.rows(xs, t, 0.0),
             Ffn::Moe { routed, shared } => {
-                let hp = &self.hp;
-                let mut out = vec![0f32; hp.n_embd];
-                // softmax over the experts, the best `n_expert_used`, weights renormalised (llama.cpp `build_moe_ffn`)
-                let _ = moe_forward_routed_with(
-                    routed,
-                    x,
-                    hp.n_expert_used,
-                    true,
-                    &mut out,
-                    &mut |_, _| {},
-                );
+                let mut out = vec![0f32; xs.len()];
+                let (used, no) = (hp.n_expert_used, &mut |_, _| {});
+                if t == 1 {
+                    let _ =
+                        moe_forward_routed_with(routed, xs, used, true, &mut out, &mut |_, _| {});
+                } else {
+                    moe_forward_batch_routed_probed_with(routed, xs, t, used, true, &mut out, no);
+                }
                 if hp.expert_weights_scale != 0.0 && hp.expert_weights_scale != 1.0 {
                     out.iter_mut().for_each(|v| *v *= hp.expert_weights_scale);
                 }
                 if let Some(s) = shared {
-                    let sh = swiglu(s, x);
+                    let sh = s.rows(xs, t, 0.0);
                     out.iter_mut().zip(&sh).for_each(|(o, v)| *o += v);
-                }
-                out
-            }
-        }
-    }
-
-    /// The feed-forward of layer `il` for the `t` normed token rows of `xs`: the routed experts batched (grouped by expert, `matmul`), the dense and
-    /// shared parts per token; each row is bit-identical to [`Self::ffn`] on it.
-    fn ffn_batch(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
-        let hp = &self.hp;
-        let e = hp.n_embd;
-        match &self.layers[il].ffn {
-            Ffn::Dense(d) => xs.chunks(e).flat_map(|x| swiglu(d, x)).collect(),
-            Ffn::Moe { routed, shared } => {
-                let mut out = vec![0f32; t * e];
-                moe_forward_batch_routed_probed_with(
-                    routed,
-                    xs,
-                    t,
-                    hp.n_expert_used,
-                    true,
-                    &mut out,
-                    &mut |_, _| {},
-                );
-                if hp.expert_weights_scale != 0.0 && hp.expert_weights_scale != 1.0 {
-                    out.iter_mut().for_each(|v| *v *= hp.expert_weights_scale);
-                }
-                if let Some(s) = shared {
-                    for (o, x) in out.chunks_mut(e).zip(xs.chunks(e)) {
-                        let sh = swiglu(s, x);
-                        o.iter_mut().zip(&sh).for_each(|(o, v)| *o += v);
-                    }
                 }
                 out
             }
@@ -544,13 +343,13 @@ impl<'a> GraniteHybrid<'a> {
                 (Mixer::Mamba(w), LayerState::Linear(s)) => {
                     w.tokens(&self.shape, s, &cur, t, hp.eps)
                 }
-                (Mixer::Attn { .. }, LayerState::Attn(c)) => {
-                    let mut o = Vec::with_capacity(t * e);
-                    for (i, cr) in cur.chunks(e).enumerate() {
-                        o.extend(self.attend(il, c, cr, pos0 + i as u32));
-                    }
-                    o
-                }
+                (Mixer::Attn(a), LayerState::Attn(c)) => (pos0..)
+                    .zip(cur.chunks(e))
+                    .flat_map(|(pos, cr)| {
+                        let rope = hp.rope.then_some((hp.n_rot, pos, &self.rope_scaling));
+                        a.attend_hybrid(c, cr, hp.attention_scale, rope)
+                    })
+                    .collect(),
                 _ => unreachable!("the state kind always matches the layer kind"),
             };
             if hp.residual_scale != 0.0 {
@@ -562,7 +361,7 @@ impl<'a> GraniteHybrid<'a> {
             for (x, c) in ffn_inp.chunks(e).zip(normed.chunks_mut(e)) {
                 rms_norm_weighted(x, &layer.ffn_norm, hp.eps, c);
             }
-            let mut f = self.ffn_batch(il, &normed, t);
+            let mut f = self.ffn(il, &normed, t);
             if hp.residual_scale != 0.0 {
                 f.iter_mut().for_each(|v| *v *= hp.residual_scale);
             }
@@ -570,45 +369,6 @@ impl<'a> GraniteHybrid<'a> {
             ensure_finite(&xs, il, "layer output")?;
         }
         Ok(xs)
-    }
-
-    /// Runs the layers in `range` on the hidden vector of the token at position `pos`.
-    ///
-    /// # Errors
-    /// [`ModelError::NonFinite`].
-    pub fn forward_layers(
-        &self,
-        st: &mut SeqState,
-        mut x: Vec<f32>,
-        range: std::ops::Range<usize>,
-        pos: u32,
-    ) -> Result<Vec<f32>, ModelError> {
-        let hp = &self.hp;
-        assert_eq!(x.len(), hp.n_embd, "hidden width");
-        for il in range {
-            let layer = &self.layers[il];
-            let mut cur = vec![0f32; hp.n_embd];
-            rms_norm_weighted(&x, &layer.attn_norm, hp.eps, &mut cur);
-            let mut mixed = match (&layer.mixer, &mut st.layers[il]) {
-                (Mixer::Mamba(w), LayerState::Linear(s)) => w.token(&self.shape, s, &cur, hp.eps),
-                (Mixer::Attn { .. }, LayerState::Attn(c)) => self.attend(il, c, &cur, pos),
-                _ => unreachable!("the state kind always matches the layer kind"),
-            };
-            if hp.residual_scale != 0.0 {
-                mixed.iter_mut().for_each(|v| *v *= hp.residual_scale);
-            }
-            let ffn_inp: Vec<f32> = mixed.iter().zip(&x).map(|(a, r)| a + r).collect();
-            ensure_finite(&ffn_inp, il, "mixer output")?;
-            let mut normed = vec![0f32; hp.n_embd];
-            rms_norm_weighted(&ffn_inp, &layer.ffn_norm, hp.eps, &mut normed);
-            let mut f = self.ffn(il, &normed);
-            if hp.residual_scale != 0.0 {
-                f.iter_mut().for_each(|v| *v *= hp.residual_scale);
-            }
-            x = f.iter().zip(&ffn_inp).map(|(a, r)| a + r).collect();
-            ensure_finite(&x, il, "layer output")?;
-        }
-        Ok(x)
     }
 }
 

@@ -24,7 +24,9 @@ use crate::model::{
     Checkpoint, LayerCheckpoint, LayerState, ModelError, SeqState, check_layer_count,
     ensure_finite, experts, f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::{check_expert_used, check_positive, reject_zero, set_rope_scaling_fn};
+use crate::model_support::{
+    check_expert_used, check_positive, per_layer, reject_zero, set_rope_scaling_fn,
+};
 use crate::moe::{ExpertSet, top_k};
 use crate::offload::Stack;
 use crate::ops::{axpy, axpy4, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
@@ -368,7 +370,7 @@ pub fn expert_stacks<'a>(
     let blocks = run_blocks(set)?;
     let n_expert = opt_u(set, &format!("{ARCH}.expert_count"))?.unwrap_or(0);
     let latent = opt_u(set, &format!("{ARCH}.moe_latent_size"))?.unwrap_or(0);
-    let widths = per_block(set, &format!("{ARCH}.expert_feed_forward_length"), blocks)?;
+    let widths = per_layer(set, &format!("{ARCH}.expert_feed_forward_length"), blocks)?;
     if widths.iter().any(|&width| width > 0) {
         reject_zero(&[("expert_count", n_expert), ("moe_latent_size", latent)])?;
     }
@@ -420,34 +422,6 @@ pub struct NemoChonk<'a> {
     rope_scaling: RopeScaling,
     /// The router trace (`STRATA_ROUTE_TRACE`, S27-R001); `None` unless enabled.
     trace: Mutex<Option<TraceWriter>>,
-}
-
-fn per_block(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, ModelError> {
-    match set.get(key) {
-        Some(Value::Array(a)) => {
-            let v: Option<Vec<usize>> = a
-                .iter()
-                .map(|x| match x {
-                    Value::U32(v) => Some(*v as usize),
-                    Value::I32(v) => usize::try_from(*v).ok(),
-                    Value::U64(v) => Some(*v as usize),
-                    _ => None,
-                })
-                .collect();
-            let v = v.ok_or_else(|| ModelError::Key(key.to_owned()))?;
-            if v.len() < n {
-                return Err(ModelError::Key(key.to_owned()));
-            }
-            Ok(v[..n].to_vec())
-        }
-        Some(_) => {
-            let x = set
-                .get_u64(key)
-                .ok_or_else(|| ModelError::Key(key.to_owned()))? as usize;
-            Ok(vec![x; n])
-        }
-        None => Err(ModelError::Key(key.to_owned())),
-    }
 }
 
 /// `relu(limit * tanh(x / limit))^2` in place: the squared ReLU of every FFN of the model.
@@ -738,9 +712,9 @@ impl<'a> NemoChonk<'a> {
         let n_layer = run_blocks(set)?;
         let n_embd = key_u(set, &p("embedding_length"))?;
         let n_head = key_u(set, &p("attention.head_count"))?;
-        let n_kv = per_block(set, &p("attention.head_count_kv"), n_layer)?;
-        let n_ff = per_block(set, &p("feed_forward_length"), n_layer)?;
-        let n_ff_exp = per_block(set, &p("expert_feed_forward_length"), n_layer)?;
+        let n_kv = per_layer(set, &p("attention.head_count_kv"), n_layer)?;
+        let n_ff = per_layer(set, &p("feed_forward_length"), n_layer)?;
+        let n_ff_exp = per_layer(set, &p("expert_feed_forward_length"), n_layer)?;
         if n_kv.iter().any(|&v| v > 1) {
             return Err(ModelError::Unsupported(
                 "nemochonk attention blocks have one key/value head".into(),

@@ -25,7 +25,7 @@ use crate::model::{
 };
 use crate::model_support::set_rope_scaling_fn;
 use crate::moe::{
-    MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
+    DenseFfn, MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
     moe_forward_batch_routed_probed_with, moe_forward_routed_with, moe_forward_with,
 };
 use crate::ops::{dot, rms_norm_weighted};
@@ -458,6 +458,22 @@ pub(crate) fn load_routed<'a>(
         gate: experts(set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
         up: experts(set, &t("ffn_up_exps.weight"), e, nff, ne)?,
         down: experts(set, &t("ffn_down_exps.weight"), nff, e, ne)?,
+    })
+}
+
+/// A dense SwiGLU of a layer: `ffn_{gate,up,down}{suffix}.weight`, `nff` wide.
+pub(crate) fn load_dense<'a>(
+    set: &'a GgufSet,
+    t: &dyn Fn(&str) -> String,
+    suffix: &str,
+    e: usize,
+    nff: usize,
+) -> Result<DenseFfn<'a>, ModelError> {
+    let name = |s: &str| t(&format!("ffn_{s}{suffix}.weight"));
+    Ok(DenseFfn {
+        gate: matrix(set, &name("gate"), e, nff)?,
+        up: matrix(set, &name("up"), e, nff)?,
+        down: matrix(set, &name("down"), nff, e)?,
     })
 }
 

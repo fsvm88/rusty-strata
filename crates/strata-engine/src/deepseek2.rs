@@ -45,9 +45,10 @@ use crate::model::{
     LayerState, ModelError, SeqState, check_layer_count, dim_add, dim_mul, ensure_finite, experts,
     f32_tensor, key_f, key_u, matrix,
 };
-use crate::model_support::set_rope_scaling_fn;
-use crate::moe::{ExpertSet, gather_rows, scatter_rows, swiglu_seq, top_k};
-use crate::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
+use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
+use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
+use crate::moe_lm::{load_dense, load_routed};
+use crate::ops::{dot, rms_norm_weighted, softmax};
 use crate::qwen3moe::opt_u;
 use crate::rope::{
     RopeScaling, read_rope_scaling, rope_text_interleaved_scaling, rope_text_scaling,
@@ -281,21 +282,11 @@ impl Deepseek2Hparams {
 // the MoE variant is several times the dense one, and there is one value per layer: not worth a box
 #[allow(clippy::large_enum_variant)]
 enum Ffn<'a> {
-    Dense {
-        gate: Matrix<'a>,
-        up: Matrix<'a>,
-        down: Matrix<'a>,
-    },
+    Dense(DenseFfn<'a>),
     Moe {
-        router: Matrix<'a>,
+        moe: SharedMoe<'a>,
         /// `exp_probs_b.bias`: added to the probabilities for the selection only.
         select_bias: Option<Vec<f32>>,
-        gate: ExpertSet<'a>,
-        up: ExpertSet<'a>,
-        down: ExpertSet<'a>,
-        sh_gate: Matrix<'a>,
-        sh_up: Matrix<'a>,
-        sh_down: Matrix<'a>,
     },
 }
 
@@ -656,27 +647,16 @@ impl<'a> Deepseek2<'a> {
                 )
             };
             let ffn = if il < hp.n_dense_lead {
-                Ffn::Dense {
-                    gate: matrix(set, &t("ffn_gate.weight"), e, hp.n_ff)?,
-                    up: matrix(set, &t("ffn_up.weight"), e, hp.n_ff)?,
-                    down: matrix(set, &t("ffn_down.weight"), hp.n_ff, e)?,
-                }
+                Ffn::Dense(load_dense(set, &t, "", e, hp.n_ff)?)
             } else {
                 let (ne, nff) = (hp.n_expert, hp.n_ff_exp);
                 let shared = nff * hp.n_expert_shared;
                 Ffn::Moe {
-                    router: matrix(set, &t("ffn_gate_inp.weight"), e, ne)?,
-                    select_bias: if set.tensor_info(&t("exp_probs_b.bias")).is_some() {
-                        Some(f32_tensor(set, &t("exp_probs_b.bias"), ne)?)
-                    } else {
-                        None
+                    moe: SharedMoe {
+                        routed: load_routed(set, &t, e, nff, ne)?,
+                        shared: Some(load_dense(set, &t, "_shexp", e, shared)?),
                     },
-                    gate: experts(set, &t("ffn_gate_exps.weight"), e, nff, ne)?,
-                    up: experts(set, &t("ffn_up_exps.weight"), e, nff, ne)?,
-                    down: experts(set, &t("ffn_down_exps.weight"), nff, e, ne)?,
-                    sh_gate: matrix(set, &t("ffn_gate_shexp.weight"), e, shared)?,
-                    sh_up: matrix(set, &t("ffn_up_shexp.weight"), e, shared)?,
-                    sh_down: matrix(set, &t("ffn_down_shexp.weight"), shared, e)?,
+                    select_bias: opt_f32_tensor(set, &t("exp_probs_b.bias"), ne)?,
                 }
             };
             let indexer = match &hp.indexer {
@@ -807,58 +787,34 @@ impl<'a> Deepseek2<'a> {
         mscale * mscale / (self.hp.k_dim() as f32).sqrt()
     }
 
-    /// The attention of layer `il` for the token at `pos`: appends the cell to `cache` and returns the output projection.
-    fn attention(&self, il: usize, cache: &mut KvCache, hidden: &[f32], pos: u32) -> Vec<f32> {
-        let hp = &self.hp;
-        let layer = &self.layers[il];
-        let mut cur = vec![0f32; hp.n_embd];
-        rms_norm_weighted(hidden, &layer.attn_norm, hp.eps, &mut cur);
-        let pj = self.project_chunk(il, &cur, 1, false).remove(0);
-        let att = self.attend_core(il, cache, pos, pj);
-        let mut out = vec![0f32; hp.n_embd];
-        layer.wo.matvec(&att, &mut out);
-        out
-    }
-
     /// The matrix products of layer `il`'s attention for `t` normed rows `cur`: the query, the latent key/value row and, with
-    /// the indexer, its query heads, key and head weights. `batched` selects `matmul` (each weight row read once for all the
-    /// rows) over `matvec`; row `i` is bit-identical either way.
-    fn project_chunk(&self, il: usize, cur: &[f32], t: usize, batched: bool) -> Vec<Proj> {
+    /// the indexer, its query heads, key and head weights.
+    fn project_chunk(&self, il: usize, cur: &[f32], t: usize) -> Vec<Proj> {
         let hp = &self.hp;
         let layer = &self.layers[il];
         let (nh, nope, rp, kl) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora);
         let kd = nope + rp;
-        let mul = |m: &Matrix<'_>, x: &[f32], width: usize| -> Vec<f32> {
-            let mut out = vec![0f32; t * width];
-            if batched {
-                m.matmul(x, t, &mut out);
-            } else {
-                for (xi, oi) in x.chunks(x.len() / t).zip(out.chunks_mut(width)) {
-                    m.matvec(xi, oi);
-                }
-            }
-            out
-        };
+        let mul = |m: &Matrix<'_>, x: &[f32]| m.rows(x, t, false);
         let mut q = vec![0f32; t * nh * kd];
         // the normed latent query, kept for the indexer (empty in the lite variant, which has no indexer)
         let mut an = Vec::new();
         if let Some((wq_a, norm, wq_b)) = &layer.q_lora {
-            let a = mul(wq_a, cur, hp.q_lora);
+            let a = mul(wq_a, cur);
             an = vec![0f32; t * hp.q_lora];
             for (o, i) in an.chunks_mut(hp.q_lora).zip(a.chunks(hp.q_lora)) {
                 rms_norm_weighted(i, norm, hp.eps, o);
             }
-            q = mul(wq_b, &an, nh * kd);
+            q = mul(wq_b, &an);
         } else if let Some(wq) = &layer.wq {
-            q = mul(wq, cur, nh * kd);
+            q = mul(wq, cur);
         }
-        let kv = mul(&layer.wkv_a, cur, kl + rp);
+        let kv = mul(&layer.wkv_a, cur);
         let ix = hp.indexer;
         let (mut iq, mut ik, mut iw) = (Vec::new(), Vec::new(), Vec::new());
-        if let (Some(ixh), Some(ixl)) = (ix, &layer.indexer) {
-            iq = mul(&ixl.attn_q_b, &an, ixh.n_head * ixh.head_dim);
-            ik = mul(&ixl.attn_k, cur, ixh.head_dim);
-            iw = mul(&ixl.proj, cur, ixh.n_head);
+        if let Some(ixl) = &layer.indexer {
+            iq = mul(&ixl.attn_q_b, &an);
+            ik = mul(&ixl.attn_k, cur);
+            iw = mul(&ixl.proj, cur);
         }
         let take = |v: &[f32], i: usize, w: usize| -> Vec<f32> {
             if v.is_empty() {
@@ -1020,7 +976,7 @@ impl<'a> Deepseek2<'a> {
     pub fn select_bias(&self, il: usize) -> Option<&[f32]> {
         match &self.layers[il].ffn {
             Ffn::Moe { select_bias, .. } => select_bias.as_deref(),
-            Ffn::Dense { .. } => None,
+            Ffn::Dense(_) => None,
         }
     }
 
@@ -1029,204 +985,51 @@ impl<'a> Deepseek2<'a> {
     #[must_use]
     pub fn route_logits(&self, il: usize, logits: &[f32]) -> Option<(Vec<usize>, Vec<f32>)> {
         match &self.layers[il].ffn {
-            Ffn::Dense { .. } => None,
+            Ffn::Dense(_) => None,
             Ffn::Moe { select_bias, .. } => {
-                Some(self.route_from_logits(logits.to_vec(), select_bias.as_deref()))
+                Some(self.routing().route(logits, select_bias.as_deref()))
             }
         }
     }
 
-    /// The expert selection for one token: the experts and their weights (`build_moe_ffn`).
-    fn route(
-        &self,
-        router: &Matrix<'_>,
-        select_bias: Option<&[f32]>,
-        x: &[f32],
-    ) -> (Vec<usize>, Vec<f32>) {
-        let mut logits = vec![0f32; self.hp.n_expert];
-        router.matvec(x, &mut logits);
-        self.route_from_logits(logits, select_bias)
-    }
-
-    /// [`Self::route`] from the router's logits.
-    fn route_from_logits(
-        &self,
-        logits: Vec<f32>,
-        select_bias: Option<&[f32]>,
-    ) -> (Vec<usize>, Vec<f32>) {
+    /// How the MoE layers route (`build_moe_ffn`).
+    fn routing(&self) -> Routing {
         let hp = &self.hp;
-        let probs: Vec<f32> = match hp.gating {
-            Gating::Softmax => {
-                let mut p = logits;
-                softmax(&mut p);
-                p
-            }
-            Gating::Sigmoid => logits.iter().map(|&v| sigmoid(v)).collect(),
-        };
-        let mut sel_scores: Vec<f32> = match select_bias {
-            Some(b) => probs.iter().zip(b).map(|(p, b)| p + b).collect(),
-            None => probs.clone(),
-        };
-        if hp.n_expert_groups > 1 {
-            let per = hp.n_expert / hp.n_expert_groups;
-            // a group's score is the sum of its two best selection scores
-            let group_scores: Vec<f32> = (0..hp.n_expert_groups)
-                .map(|g| {
-                    let top = top_k(&sel_scores[g * per..(g + 1) * per], 2);
-                    top.iter().map(|&i| sel_scores[g * per + i]).sum()
-                })
-                .collect();
-            let keep = top_k(&group_scores, hp.n_group_used);
-            for g in 0..hp.n_expert_groups {
-                if !keep.contains(&g) {
-                    sel_scores[g * per..(g + 1) * per]
-                        .iter_mut()
-                        .for_each(|s| *s = f32::NEG_INFINITY);
-                }
-            }
-        }
-        let sel = top_k(&sel_scores, hp.n_expert_used);
-        let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
-        if hp.expert_weights_norm {
-            let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-            weights.iter_mut().for_each(|w| *w /= sum);
-        }
-        let s = hp.expert_weights_scale;
-        if s != 0.0 && s != 1.0 {
-            weights.iter_mut().for_each(|w| *w *= s);
-        }
-        (sel, weights)
-    }
-
-    /// Layer `il`'s FFN on the normed input `x`; MoE layers report their routing to `on_route`.
-    fn ffn(&self, il: usize, x: &[f32], on_route: &mut RouteProbe<'_>) -> Vec<f32> {
-        use rayon::prelude::*;
-        let e = self.hp.n_embd;
-        match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => swiglu(gate, up, down, x),
-            Ffn::Moe {
-                router,
-                select_bias,
-                gate,
-                up,
-                down,
-                sh_gate,
-                sh_up,
-                sh_down,
-            } => {
-                let (sel, weights) = self.route(router, select_bias.as_deref(), x);
-                on_route(il, &sel, &weights);
-                let runs: Vec<Vec<f32>> = sel
-                    .par_iter()
-                    .map(|&ex| swiglu_seq(&gate.get(ex), &up.get(ex), &down.get(ex), x))
-                    .collect();
-                let mut out = vec![0f32; e];
-                for (slot, run) in runs.iter().enumerate() {
-                    for (o, &t) in out.iter_mut().zip(run) {
-                        if slot == 0 {
-                            *o = t * weights[slot];
-                        } else {
-                            *o += t * weights[slot];
-                        }
-                    }
-                }
-                let shared = swiglu(sh_gate, sh_up, sh_down, x);
-                out.iter().zip(&shared).map(|(a, b)| a + b).collect()
-            }
+        Routing {
+            sigmoid: matches!(hp.gating, Gating::Sigmoid),
+            groups: (hp.n_expert_groups, hp.n_group_used),
+            used: hp.n_expert_used,
+            norm: hp.expert_weights_norm,
+            scale: hp.expert_weights_scale,
         }
     }
 
-    /// [`Self::ffn`] for `t` normed rows: every matrix runs once for the chunk (`matmul`); the selection, the weights and the
-    /// slot-order sum are per row. Row `i` is bit-identical to `ffn` on that row.
-    fn ffn_chunk(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {
-        let e = self.hp.n_embd;
-        let swiglu_chunk =
-            |gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32], n: usize| {
-                let (mut g, mut u) = (vec![0f32; n * gate.rows], vec![0f32; n * up.rows]);
-                gate.matmul(x, n, &mut g);
-                up.matmul(x, n, &mut u);
-                silu_mul(&mut g, &u);
-                let mut out = vec![0f32; n * down.rows];
-                down.matmul(&g, n, &mut out);
-                out
-            };
+    /// Layer `il`'s FFN on the `t` normed rows `xs`; MoE layers report each row's routing to `on_route`.
+    fn ffn(&self, il: usize, xs: &[f32], t: usize, on_route: &mut RouteProbe<'_>) -> Vec<f32> {
         match &self.layers[il].ffn {
-            Ffn::Dense { gate, up, down } => swiglu_chunk(gate, up, down, xs, t),
-            Ffn::Moe {
-                router,
-                select_bias,
-                gate,
-                up,
-                down,
-                sh_gate,
-                sh_up,
-                sh_down,
-            } => {
-                let ne = self.hp.n_expert;
-                let mut logits = vec![0f32; t * ne];
-                router.matmul(xs, t, &mut logits);
-                let routes: Vec<(Vec<usize>, Vec<f32>)> = logits
-                    .chunks(ne)
-                    .map(|lg| self.route_from_logits(lg.to_vec(), select_bias.as_deref()))
-                    .collect();
-                let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
-                for (ti, (sel, _)) in routes.iter().enumerate() {
-                    for (slot, &ex) in sel.iter().enumerate() {
-                        by_expert[ex].push((ti, slot));
-                    }
-                }
-                let mut results: Vec<Vec<Vec<f32>>> =
-                    vec![vec![Vec::new(); self.hp.n_expert_used]; t];
-                for (ex, items) in by_expert.iter().enumerate() {
-                    if items.is_empty() {
-                        continue;
-                    }
-                    let gather = gather_rows(xs, items, e);
-                    let d = swiglu_chunk(
-                        &gate.get(ex),
-                        &up.get(ex),
-                        &down.get(ex),
-                        &gather,
-                        items.len(),
-                    );
-                    scatter_rows(&mut results, items, &d, e);
-                }
-                let shared = swiglu_chunk(sh_gate, sh_up, sh_down, xs, t);
-                let mut out = vec![0f32; t * e];
-                for ti in 0..t {
-                    let weights = &routes[ti].1;
-                    let mut acc = vec![0f32; e];
-                    for (slot, run) in results[ti].iter().enumerate() {
-                        for (o, &v) in acc.iter_mut().zip(run) {
-                            if slot == 0 {
-                                *o = v * weights[slot];
-                            } else {
-                                *o += v * weights[slot];
-                            }
-                        }
-                    }
-                    for ((o, a), sv) in out[ti * e..(ti + 1) * e]
-                        .iter_mut()
-                        .zip(&acc)
-                        .zip(&shared[ti * e..(ti + 1) * e])
-                    {
-                        *o = a + sv;
-                    }
-                }
-                out
+            Ffn::Dense(d) => d.rows(xs, t, 0.0),
+            Ffn::Moe { moe, select_bias } => {
+                let routing = self.routing();
+                let routes = moe.routes(xs, |_, lg| {
+                    let (sel, weights) = routing.route(lg, select_bias.as_deref());
+                    on_route(il, &sel, &weights);
+                    (sel, weights)
+                });
+                moe.sum(xs, &routes, 0.0, 0.0)
             }
         }
     }
 
     /// One layer for a block of rows at once (positions `base..base + t`): the projections, `wo` and the FFN as matrix
-    /// products, the stateful attention core row by row in order. `x[i]` are the residuals in and out. Row `i` is bit-identical
-    /// to the single-token layer pass on that row.
+    /// products, the stateful attention core row by row in order. `x[i]` are the residuals in and out. Row `i` has the
+    /// bits of a pass with that row alone.
     fn layer_chunk(
         &self,
         il: usize,
         cache: &mut KvCache,
         x: &mut [Vec<f32>],
         base: u32,
+        on_route: &mut RouteProbe<'_>,
     ) -> Result<(), ModelError> {
         let hp = &self.hp;
         let (e, t) = (hp.n_embd, x.len());
@@ -1240,15 +1043,14 @@ impl<'a> Deepseek2<'a> {
                 &mut normed[i * e..(i + 1) * e],
             );
         }
-        let projs = self.project_chunk(il, &normed, t, true);
+        let projs = self.project_chunk(il, &normed, t);
         let row = hp.n_head * hp.v_dim;
         let mut att = vec![0f32; t * row];
         for (i, pj) in projs.into_iter().enumerate() {
             let a = self.attend_core(il, cache, base + i as u32, pj);
             att[i * row..(i + 1) * row].copy_from_slice(&a);
         }
-        let mut attn_out = vec![0f32; t * e];
-        layer.wo.matmul(&att, t, &mut attn_out);
+        let attn_out = layer.wo.rows(&att, t, false);
         let mut mixed = Vec::with_capacity(t);
         let mut ffn_in = vec![0f32; t * e];
         for i in 0..t {
@@ -1261,7 +1063,7 @@ impl<'a> Deepseek2<'a> {
             rms_norm_weighted(&m, &layer.ffn_norm, hp.eps, &mut ffn_in[i * e..(i + 1) * e]);
             mixed.push(m);
         }
-        let ffn = self.ffn_chunk(il, &ffn_in, t);
+        let ffn = self.ffn(il, &ffn_in, t, on_route);
         for i in 0..t {
             let out: Vec<f32> = ffn[i * e..(i + 1) * e]
                 .iter()
@@ -1306,14 +1108,7 @@ impl<'a> Deepseek2<'a> {
             let LayerState::Attn(cache) = &mut st.layers[il] else {
                 unreachable!("deepseek2 states hold only attention caches")
             };
-            let att = self.attention(il, cache, &x, pos);
-            let mixed: Vec<f32> = att.iter().zip(&x).map(|(a, r)| a + r).collect();
-            ensure_finite(&mixed, il, "attention output")?;
-            let mut normed = vec![0f32; hp.n_embd];
-            rms_norm_weighted(&mixed, &self.layers[il].ffn_norm, hp.eps, &mut normed);
-            let ffn = self.ffn(il, &normed, on_route);
-            x = ffn.iter().zip(&mixed).map(|(f, r)| f + r).collect();
-            ensure_finite(&x, il, "layer output")?;
+            self.layer_chunk(il, cache, std::slice::from_mut(&mut x), pos, on_route)?;
         }
         Ok(x)
     }
@@ -1410,7 +1205,7 @@ impl<'a> Deepseek2<'a> {
                 let LayerState::Attn(cache) = &mut st.layers[il] else {
                     unreachable!("deepseek2 states hold only attention caches")
                 };
-                self.layer_chunk(il, cache, &mut x, base + start as u32)?;
+                self.layer_chunk(il, cache, &mut x, base + start as u32, &mut |_, _, _| {})?;
             }
             finals.extend(x);
         }
@@ -1522,15 +1317,4 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
         .enumerate()
         .map(|(i, &v)| ((v - mean as f32) * scale) * w[i] + b[i])
         .collect()
-}
-
-/// `down(silu(gate x) * up x)` with the matrices' own parallel matvecs.
-fn swiglu(gate: &Matrix<'_>, up: &Matrix<'_>, down: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-    let (mut g, mut u) = (vec![0f32; gate.rows], vec![0f32; up.rows]);
-    gate.matvec(x, &mut g);
-    up.matvec(x, &mut u);
-    silu_mul(&mut g, &u);
-    let mut out = vec![0f32; down.rows];
-    down.matvec(&g, &mut out);
-    out
 }

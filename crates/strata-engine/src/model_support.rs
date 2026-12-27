@@ -6,10 +6,89 @@
 //!
 //! The chunk size is shared too: it was a private `BATCH_CHUNK` in four modules.
 
-use crate::model::ModelError;
+use strata_gguf::{GgufSet, Value};
+
+use crate::model::{ModelError, check_layer_count, f32_tensor, key_f, key_u};
+use crate::qwen3moe::opt_u;
 
 /// Tokens per prompt chunk in the plain `forward_batch` (the models whose prompt is fed layer by layer).
 pub(crate) const BATCH_CHUNK: usize = 64;
+
+/// The first `n` values of a per-layer integer array; `None` when the key is absent or not an array.
+pub(crate) fn per_layer_array(
+    set: &GgufSet,
+    key: &str,
+    n: usize,
+) -> Result<Option<Vec<usize>>, ModelError> {
+    let Some(Value::Array(a)) = set.get(key) else {
+        return Ok(None);
+    };
+    a.iter()
+        .map(|x| match x {
+            Value::U32(v) => Some(*v as usize),
+            Value::I32(v) => usize::try_from(*v).ok(),
+            Value::U64(v) => Some(*v as usize),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|v| v.get(..n).map(<[usize]>::to_vec))
+        .ok_or_else(|| ModelError::Key(key.to_owned()))
+        .map(Some)
+}
+
+/// One value per layer from an array, or from a single integer that holds for all.
+pub(crate) fn per_layer(set: &GgufSet, key: &str, n: usize) -> Result<Vec<usize>, ModelError> {
+    match per_layer_array(set, key, n)? {
+        Some(v) => Ok(v),
+        None => Ok(vec![key_u(set, key)?; n]),
+    }
+}
+
+/// The key/value head count of the attention layers, from one count per layer (0: another kind of layer).
+pub(crate) fn one_kv_count(n_kv: &[usize]) -> Result<usize, ModelError> {
+    let n = n_kv.iter().copied().find(|&v| v > 0).unwrap_or(0);
+    if n_kv.iter().any(|&v| v != 0 && v != n) {
+        return Err(ModelError::Unsupported(
+            "attention layers with different key/value head counts are not implemented".into(),
+        ));
+    }
+    Ok(n)
+}
+
+/// The layers of the trunk: `block_count` without the next-token-prediction blocks, when the file has their tensors.
+pub(crate) fn trunk_layers(set: &GgufSet, p: &dyn Fn(&str) -> String) -> Result<usize, ModelError> {
+    let n_all = key_u(set, &p("block_count"))?;
+    check_layer_count(n_all)?;
+    let nextn = opt_u(set, &p("nextn_predict_layers"))?.unwrap_or(0);
+    let has = |il: usize| {
+        let name = format!("blk.{il}.nextn.eh_proj.weight");
+        set.tensor_info(&name).is_some()
+    };
+    Ok(if nextn > 0 && nextn < n_all && has(n_all - nextn) {
+        n_all - nextn
+    } else {
+        n_all
+    })
+}
+
+/// A float key, or `default` when the file does not have it.
+pub(crate) fn f_or(set: &GgufSet, key: &str, default: f32) -> Result<f32, ModelError> {
+    match set.get(key) {
+        Some(_) => key_f(set, key),
+        None => Ok(default),
+    }
+}
+
+/// An `f32` tensor of `len` values, when the file has it.
+pub(crate) fn opt_f32_tensor(
+    set: &GgufSet,
+    name: &str,
+    len: usize,
+) -> Result<Option<Vec<f32>>, ModelError> {
+    set.tensor_info(name)
+        .map(|_| f32_tensor(set, name, len))
+        .transpose()
+}
 
 /// The first zero-valued field of `validate`'s required list, as the named `Hparam` error every loader reports.
 pub(crate) fn reject_zero(fields: &[(&str, usize)]) -> Result<(), ModelError> {
@@ -83,6 +162,21 @@ macro_rules! seq_surface {
     ) => {
         $crate::model_support::seq_surface_base!(tok = $tok, norm = $norm, out = $out
             $(, embed_mul = $embed_mul)? $(, embed_sqrt = $embed_sqrt)? $(, logit_scale = $logit_scale)? $(, softcap = $softcap)?);
+
+        /// Runs the layers in `range` on the hidden vector of the token at position `pos`: a chunk of one token.
+        ///
+        /// # Errors
+        /// [`ModelError::NonFinite`].
+        pub fn forward_layers(
+            &self,
+            st: &mut SeqState,
+            x: Vec<f32>,
+            range: std::ops::Range<usize>,
+            pos: u32,
+        ) -> Result<Vec<f32>, ModelError> {
+            assert_eq!(x.len(), self.hp.n_embd, "hidden width");
+            self.forward_layers_batch(st, x, range, pos)
+        }
 
         /// Runs `tokens` and returns the logits after the last one (token by token in chunks of
         /// [`BATCH_CHUNK`](crate::model_support::BATCH_CHUNK)).
