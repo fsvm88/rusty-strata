@@ -15,14 +15,14 @@ Status: accepted (2026-12-27; user: "focus now on refactoring: ideally I want to
 
    | Rule | Accepts | Used by |
    |---|---|---|
-   | `Exact` | the wanted dims only | merged pairs, the draft file, the packed 2-bit forms |
-   | `Padded` | trailing ones on either side | matrices and expert stacks |
+   | `Exact` | the wanted dims only | merged pairs on the CPU, the draft file, the plan of an expert placement |
+   | `Padded` | trailing ones on either side | matrices and expert stacks on the CPU, Vulkan matrices, the matvec offloads |
    | `PaddedOrFlat` | also `[cols, rows * n]` for `[cols, rows, n]` | HIP matrices, the grouped output projection of `deepseek4`/`deepseek41` |
    | `Count` | any dims with that many values | vectors |
 
 3. It returns `GgufError`; each crate turns that into its own error in one place. The CPU engine keeps its error texts.
 4. What a backend can run stays with the backend: which types have a kernel, the scan for non-finite values, uploads.
-5. A loader reads its hyperparameters in a function of its own, separate from binding tensors.
+5. A loader reads its hyperparameters in a function of its own (`<Hparams>::read`), separate from binding tensors, through one reader of keys (`Keys`): a missing optional key means its default, a key of the wrong type is always an error.
 
 ## Alternatives
 

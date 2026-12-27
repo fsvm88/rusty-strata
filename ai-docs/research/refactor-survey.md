@@ -251,3 +251,51 @@ Real files: `scripts/real-files.sh nemochonk hip vulkan` all equal at `5eab47a4`
 Speed was not compared old against new.
 
 **Still open:** 13 switches the kernels read are not in the registry (24 before).
+
+## 13. Pure functions and one tensor reader (2026-12-27)
+
+User: "focus now on refactoring: ideally I want to have more pure functions and have them properly unit-tested. And I guess the file-loading, reading at different quants etc, could be written once instead of 25x times once per engine." Design: ADR 0059, S01-R035.
+
+**What was repeated.** Not the decoding of quantised rows, which was one function already, but the step before it (find the tensor, compare dims, check the length) and the start of every `load` (architecture, key names, fallbacks):
+
+| In the sources | Before | After |
+|---|---|---|
+| calls of `tensor_data` in `strata-engine` / `strata-hip` / `strata-vulkan` | 10 / 15 / 5 | 1 / 7 / 0 |
+| architecture check and key prefix written out in a loader | 15 | 1 |
+| reads of embedding rows in `strata-hip` | 7 | 1 |
+
+The seven left in `strata-hip` want raw bytes: the host cache's staging, a size estimate, and the embedding table kept for `embed_rows`. `strata-gpu` keeps its five (the user's word).
+
+**This is not a smaller code base.** Without the tests the six crates have 8 lines fewer than before. What changed is what can be tested: about 1,270 lines of unit tests, none of which needs a card, a server or a model file.
+
+**What was built**
+
+| Commit | Content |
+|---|---|
+| `6810bca9` | `load_golden`: what each of 23 synthetic files does with every key and tensor missing or damaged, 4,131 results; recorded before anything changed |
+| `7ebf96f1` | `check_shape`, `Dims`, `GgufSet::view` (`strata-gguf/src/view.rs`) |
+| `c7446f86` | the CPU engine's readers over it |
+| `8b9a9153` | `Keys` (`keys.rs`) and `<Hparams>::read` for all 15 CPU loaders, `source_layers` and `check_candidate_source` of `deepseek41` |
+| `62a8ab45` | HIP: `weights` and `embed_rows` (`strata-hip/src/weights.rs`) |
+| `17643566` | Vulkan |
+| the four after it | `ReplyRoute` (server); `launch/plan.rs`, `kld`, `serve` (CLI) |
+
+Functions by length: `spawn_generation` 401 -> 222 lines, `launch` 541 -> 337, `serve` 481 -> 381, `kld_cmd` 327 -> 261.
+
+**What behaves differently, on purpose**
+
+- `qwen35`, `qwen35moe`, `qwen4exp`: `full_attention_interval`, `nextn_predict_layers` and the indexer widths used their default when the key had the wrong type. They now name the key, as every other loader did.
+- Per-layer integer arrays may hold any integer type (they took three).
+- `deepseek4`: an expert-id table of a type other than I32 says so, instead of reporting dims that match. `wo_a` may be padded with ones.
+- HIP: a placed expert stack and an offloaded matrix are checked by dims, not only by bytes. Prompt chunks of `moe.rs` read their embedding rows in parallel.
+- Vulkan: the length of a 2-bit matrix is checked (a short one was cut silently); norms may be of any type the dequantiser knows.
+- Some error texts of the HIP and Vulkan readers are now those of `strata-gguf`.
+
+**Evidence**
+
+- `load_golden`: of the 4,131 results, 9 changed, all from the first point above; the logits hashes of all files that load are the same.
+- Real files, `85fbd755` against `17643566`, greedy, two prompts, 64 tokens: the same replies for Bonsai Q2_0 and PTQ1_0 on HIP and Vulkan with the draft head, Qwen4-35B UD-Q5_K_XL on HIP (fixed placement) and NemoChonk on HIP and Vulkan. Peak memory within 5%. Load time the same where both runs had the file in the page cache (Bonsai, NemoChonk on Vulkan); for Qwen4-35B and NemoChonk on HIP the old binary ran first on a cold cache, so those times say nothing.
+- Every other architecture: synthetic files only.
+- Decode speed was not measured beyond the times of those replies.
+
+**Left as it is:** `CpuEngine::generate` (its schedule of checkpoints is already a function; the rest is the order of device and cache calls), the `step_rows*` functions, one driver for the small HIP engines (a redesign, section 12).

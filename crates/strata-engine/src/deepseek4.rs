@@ -34,7 +34,7 @@ use std::collections::VecDeque;
 
 use rayon::prelude::*;
 
-use strata_gguf::{Dims, GgmlType, GgufSet, Value};
+use strata_gguf::{Dims, GgmlType, GgufSet};
 
 use crate::keys::Keys;
 use crate::linear::Matrix;
@@ -148,26 +148,13 @@ impl Deepseek4Hparams {
                 k.name("expert_gating_func")
             )));
         }
-        let ratios: Vec<usize> = match k.get("attention.compress_ratios") {
-            Some(Value::Array(a)) => {
-                if a.len() < n_all {
-                    return Err(ModelError::Hparam(
-                        "attention.compress_ratios is shorter than block_count".into(),
-                    ));
-                }
-                a.iter()
-                    .take(n_layer)
-                    .map(|v| match v {
-                        Value::U32(x) => Ok(*x as usize),
-                        Value::I32(x) if *x >= 0 => Ok(*x as usize),
-                        Value::U8(x) => Ok(usize::from(*x)),
-                        Value::U64(x) => Ok(*x as usize),
-                        _ => Err(k.bad("attention.compress_ratios")),
-                    })
-                    .collect::<Result<_, _>>()?
-            }
-            _ => return Err(k.bad("attention.compress_ratios")),
-        };
+        let ratios = k.ints("attention.compress_ratios")?;
+        if ratios.len() < n_all {
+            return Err(ModelError::Hparam(
+                "attention.compress_ratios is shorter than block_count".into(),
+            ));
+        }
+        let ratios = ratios[..n_layer].iter().map(|&r| r as usize).collect();
         let weights_norm = k.flag("expert_weights_norm")?;
         let clamp_exp = k
             .layer_floats("swiglu_clamp_exp", n_all)?

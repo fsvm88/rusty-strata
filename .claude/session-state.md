@@ -1,5 +1,11 @@
 # Session state (resume log)
 
+## Refactoring, 2026-12-27 (user: "more pure functions ... properly unit-tested", file loading "written once"): BUILT, not pushed
+- `6810bca9`.. on `main`: one tensor reader (`GgufSet::view`), one key reader (`Keys`), `<Hparams>::read` per CPU loader, `weights`/`embed_rows` in HIP, `ReplyRoute` in the server, `launch`/`kld`/`serve` rules as functions. Table, behaviour changes and evidence: `ai-docs/research/refactor-survey.md`, section 13; design: ADR 0059.
+- A change to any loader: run `cargo test -p strata-engine --test load_golden` (`STRATA_BLESS=1` records it again; read the diff).
+- Not deployed to `strata.service`. `strata-gpu` untouched on the user's word.
+- Left: `CpuEngine::generate`, `step_rows*`, one driver for the small HIP engines.
+
 ## Clean-up, 2026-12-27 (user: "Keep wgpu for now, leave it there. Lets do the rest of cleaning and dead code"): DONE, not pushed
 - `7ef912b4`..`9036d567` on `nemochonk`, 9 commits, 6,616 lines fewer. Table, gate results and what was left out: `ai-docs/research/refactor-survey.md`, section 11.
 - Section 12, second round (user: "Keep all models and their engines. I was more thinking about dead code"): DONE up to `5eab47a4`, 3,517 lines fewer in `strata-hip/hip`, remaining device code unchanged. Gate and real files (NemoChonk, Bonsai, Qwen4-35B) pass.
