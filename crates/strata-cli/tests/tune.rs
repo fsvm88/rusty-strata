@@ -152,45 +152,61 @@ fn a_sweep_records_a_failing_candidate_and_goes_on() {
     assert!(v["recommended"]["kv_resident"].is_null());
     assert_eq!(v["candidates"][1]["error"], "child exited 1");
     let text = tune::render_human("m.gguf", &outcomes, None, Asked::default());
-    assert!(text.contains("recommended: --threads 4 --prefill auto --device cpu"));
+    assert!(text.contains("recommended: --threads 4 --cpu-set none --prefill auto --device cpu"));
     assert!(text.contains("nothing was written"));
     assert!(text.contains("model.threads = 4"));
     assert!(text.contains("model.prefill = \"auto\""));
 }
 
+/// The `config:` block of the human report, as a config file.
+fn printed_config(text: &str) -> String {
+    text.lines()
+        .skip_while(|l| !l.starts_with("config:"))
+        .map(|l| l.strip_prefix("config:").unwrap_or(l))
+        .take_while(|l| l.starts_with(' '))
+        .filter(|l| l.contains(" = "))
+        .map(|l| format!("{}\n", l.trim()))
+        .collect()
+}
+
 // covers S14-R024
 #[test]
-fn the_printed_config_lines_are_accepted_by_the_config_parser() {
+fn the_printed_config_lines_set_what_write_sets() {
+    let asked = Asked {
+        device: true,
+        window: true,
+    };
     // a numeric prefill is printed bare: the field table refuses a quoted number
-    let outcomes = vec![Outcome {
-        candidate: cand(2, "256"),
-        engine: None,
-        decode_tok_s: Some(9.0),
-        prefill_tok_s: Some(1.0),
-        expert_store: None,
-        error: None,
-    }];
-    let text = tune::render_human("m.gguf", &outcomes, None, Asked::default());
-    let config: String = text
-        .lines()
-        .filter_map(|l| {
-            let t = l
-                .trim_start()
-                .strip_prefix("config:")
-                .unwrap_or(l.trim_start())
-                .trim();
-            (t.starts_with("model.threads =") || t.starts_with("model.prefill ="))
-                .then(|| format!("{t}\n"))
-        })
-        .collect();
-    // the printed lines are root-level dotted keys: valid TOML as they stand
-    let toml = config;
-    let cfg = strata_config::Config::from_toml(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
-    assert_eq!(cfg.model.threads, Some(2));
-    assert_eq!(
-        cfg.model.prefill.as_ref().map(|p| p.spelling()),
-        Some("256".to_owned())
-    );
+    for (cpu_set, prefill, window) in [
+        (None, "256", Some(4096)),
+        (Some("ccd".to_owned()), "auto", None),
+    ] {
+        let mut c = cand(2, prefill);
+        (c.cpu_set, c.kv_resident) = (cpu_set, window);
+        let outcomes = vec![Outcome {
+            candidate: c.clone(),
+            engine: None,
+            decode_tok_s: Some(9.0),
+            prefill_tok_s: Some(1.0),
+            expert_store: None,
+            error: None,
+        }];
+        let toml = printed_config(&tune::render_human("m.gguf", &outcomes, None, asked));
+        // root-level dotted keys: valid TOML as they stand
+        let cfg = strata_config::Config::from_toml(&toml).unwrap_or_else(|e| panic!("{toml}: {e}"));
+        assert_eq!(cfg.model.threads, Some(2));
+        let unpinned = c.cpu_set.is_none();
+        assert!(toml.contains(if unpinned {
+            "model.cpu_set = \"none\"\n"
+        } else {
+            "model.cpu_set = \"ccd\"\n"
+        }));
+        assert_eq!(
+            cfg.model.prefill.map(|p| p.spelling()).as_deref(),
+            Some(prefill)
+        );
+        assert_eq!(cfg.device.kv_resident, window);
+    }
 }
 
 // covers S14-R024

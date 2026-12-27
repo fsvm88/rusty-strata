@@ -372,6 +372,15 @@ impl Edit {
             Self::Int(k, _) | Self::Str(k, _) | Self::Unset(k) => k,
         }
     }
+
+    /// The edit as a line of the config file, or as an instruction when it removes one.
+    fn line(&self) -> String {
+        match self {
+            Self::Int(k, n) => format!("{k} = {n}"),
+            Self::Str(k, v) => format!("{k} = \"{v}\""),
+            Self::Unset(k) => format!("{k}: remove the line (its default applies)"),
+        }
+    }
 }
 
 /// Which settings the command swept, so that `--write` touches only those (S14-R024). A threads-only tune must not
@@ -648,40 +657,15 @@ pub fn render_human(
                 .map_or(String::new(), |n| format!(" --kv-resident {n}"));
             let _ = writeln!(
                 out,
-                "recommended: --threads {} {}--prefill {} --device {}{window}",
+                "recommended: --threads {} --cpu-set {} --prefill {} --device {}{window}",
                 c.threads,
-                c.cpu_set
-                    .as_ref()
-                    .map_or(String::new(), |s| format!("--cpu-set {s} ")),
+                c.cpu_set.as_deref().unwrap_or("none"),
                 c.prefill,
                 c.device
             );
-            let _ = writeln!(out, "config:      model.threads = {}", c.threads);
-            if let Some(s) = &c.cpu_set {
-                let _ = writeln!(out, "             model.cpu_set = \"{s}\"");
-            }
-            // the field table takes a whole number or the quoted word "auto" (strata_config::fields)
-            let prefill = if c.prefill == "auto" {
-                "\"auto\"".to_owned()
-            } else {
-                c.prefill.clone()
-            };
-            let _ = writeln!(out, "             model.prefill = {prefill}");
-            if asked.device {
-                let _ = writeln!(out, "             device.kind = \"{}\"", c.device);
-            }
-            if asked.window {
-                match c.kv_resident {
-                    Some(n) => {
-                        let _ = writeln!(out, "             device.kv_resident = {n}");
-                    }
-                    None => {
-                        let _ = writeln!(
-                            out,
-                            "             device.kv_resident: remove the line (the full cache)"
-                        );
-                    }
-                }
+            for (i, edit) in config_edits(c, asked).iter().enumerate() {
+                let label = if i == 0 { "config:" } else { "" };
+                let _ = writeln!(out, "{label:<13}{}", edit.line());
             }
             match written {
                 Some(w) if w.changed => {
