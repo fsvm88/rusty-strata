@@ -30,8 +30,8 @@ use crate::model::{
     f32_tensor, matrix,
 };
 use crate::model_support::{
-    check_expert_used, check_finite, check_head_kv, check_positive, check_tokens, opt_f32_tensor,
-    reject_zero, set_rope_scaling_fn,
+    check_expert_used, check_finite, check_head_kv, check_positive, check_tokens, head_logits,
+    opt_f32_tensor, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, routed_sum, top_k, weigh};
 use crate::moe_lm::read_head_dim;
@@ -735,18 +735,14 @@ impl<'a> GptOss<'a> {
         }
         let t1 = std::time::Instant::now();
         let t2 = t1;
-        let first = if all_rows { 0 } else { n - 1 };
-        let rows = n - first;
-        let mut normed = vec![0f32; rows * e];
-        for (nr, xi) in normed.chunks_mut(e).zip(finals[first * e..].chunks(e)) {
-            rms_norm_weighted(xi, &self.output_norm, hp.eps, nr);
-        }
-        let mut logits = vec![0f32; rows * hp.n_vocab];
-        if rows == 1 {
-            self.output.matvec(&normed, &mut logits);
-        } else {
-            self.output.matmul(&normed, rows, &mut logits);
-        }
+        let logits = head_logits(
+            &self.output,
+            &finals,
+            e,
+            (e, hp.n_vocab),
+            all_rows,
+            |x, n| rms_norm_weighted(x, &self.output_norm, hp.eps, n),
+        );
         ensure_finite(&logits, hp.n_layer, "logits")?;
         let _ = t_embed;
         crate::phases::record(crate::phases::CpuPhase::Embed, t_embed);

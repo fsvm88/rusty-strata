@@ -8,6 +8,7 @@
 
 use strata_gguf::GgufSet;
 
+use crate::linear::Matrix;
 use crate::model::{ModelError, dim_mul, f32_tensor};
 
 /// Tokens per prompt chunk in the plain `forward_batch` (the models whose prompt is fed layer by layer).
@@ -128,6 +129,31 @@ pub(crate) fn check_tokens(tokens: &[u32], n_vocab: usize) -> Result<(), ModelEr
         Some(&bad) => Err(ModelError::BadToken(bad)),
         None => Ok(()),
     }
+}
+
+/// The logits of the last of the rows of `x` (`width` wide), or of every row: `norm` turns a row into the `n_embd` values that the
+/// output matrix reads. One row takes the matvec, which spreads its own rows over the threads.
+pub(crate) fn head_logits(
+    output: &Matrix,
+    x: &[f32],
+    width: usize,
+    (n_embd, n_vocab): (usize, usize),
+    all_rows: bool,
+    norm: impl Fn(&[f32], &mut [f32]),
+) -> Vec<f32> {
+    let first = if all_rows { 0 } else { x.len() - width };
+    let rows = (x.len() - first) / width;
+    let mut normed = vec![0f32; rows * n_embd];
+    for (out, row) in normed.chunks_mut(n_embd).zip(x[first..].chunks(width)) {
+        norm(row, out);
+    }
+    let mut logits = vec![0f32; rows * n_vocab];
+    if rows == 1 {
+        output.matvec(&normed, &mut logits);
+    } else {
+        output.matmul(&normed, rows, &mut logits);
+    }
+    logits
 }
 
 /// Generates `embed`, `head`, `forward`, `forward_batch`, `forward_batch_all` and `check_tokens` in the current impl.
@@ -373,6 +399,24 @@ mod tests {
             check_tokens(&[3, 10, 11], 10),
             Err(ModelError::BadToken(10))
         ));
+    }
+
+    #[test]
+    fn the_last_row_of_all_logits_is_the_one_asked_for_alone() {
+        // two tokens of the vocabulary from rows of three values, of which the norm keeps the first two
+        let weights: Vec<u8> = [1f32, 0.0, 2.0, 1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let output = Matrix::new(&weights, strata_gguf::GgmlType::F32, 2, 2).unwrap();
+        let x = [1f32, 2.0, 9.0, 3.0, 4.0, 9.0];
+        let run = |all| {
+            head_logits(&output, &x, 3, (2, 2), all, |row, out| {
+                out.copy_from_slice(&row[..2]);
+            })
+        };
+        assert_eq!(run(true), [1.0, 4.0, 3.0, 10.0]);
+        assert_eq!(run(false), [3.0, 10.0]);
     }
 
     #[test]

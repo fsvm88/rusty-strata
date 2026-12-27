@@ -24,7 +24,7 @@ use crate::linear::Matrix;
 use crate::model::{
     LayerState, ModelError, NoTrace, SeqState, Tracer, ensure_finite, experts, f32_tensor, matrix,
 };
-use crate::model_support::{check_expert_used, check_positive, check_tokens};
+use crate::model_support::{check_expert_used, check_positive, check_tokens, head_logits};
 use crate::model_support::{opt_f32_tensor, set_rope_scaling_fn};
 use crate::moe::{
     DenseFfn, MoeTrace, MoeWeights, RoutedMoe, moe_forward_batch_probed_with,
@@ -852,18 +852,9 @@ impl<'a, H: HasDims, F: MoeBlock> MoeModel<'a, H, F> {
             },
         )?;
         let t2 = std::time::Instant::now();
-        let first = if all_rows { 0 } else { t - 1 };
-        let rows = t - first;
-        let mut normed = vec![0f32; rows * e];
-        for (n, xi) in normed.chunks_mut(e).zip(x[first * e..].chunks(e)) {
-            rms_norm_weighted(xi, &self.output_norm, d.eps, n);
-        }
-        let mut logits = vec![0f32; rows * d.n_vocab];
-        if rows == 1 {
-            self.output.matvec(&normed, &mut logits);
-        } else {
-            self.output.matmul(&normed, rows, &mut logits);
-        }
+        let logits = head_logits(&self.output, &x, e, (e, d.n_vocab), all_rows, |x, n| {
+            rms_norm_weighted(x, &self.output_norm, d.eps, n)
+        });
         crate::phases::record(crate::phases::CpuPhase::Embed, (t1 - t0).as_secs_f64());
         crate::phases::record(crate::phases::CpuPhase::Layers, (t2 - t1).as_secs_f64());
         crate::phases::record(crate::phases::CpuPhase::Head, t2.elapsed().as_secs_f64());

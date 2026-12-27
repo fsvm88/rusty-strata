@@ -19,8 +19,8 @@ use crate::keys::Keys;
 use crate::layer_plan as lp;
 use crate::linear::Matrix;
 use crate::model_support::{
-    check_expert_used, check_head_kv, check_positive, check_rope_dim, check_tokens, reject_zero,
-    set_rope_scaling_fn,
+    check_expert_used, check_head_kv, check_positive, check_rope_dim, check_tokens, head_logits,
+    reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{DenseFfn, ExpertSet, MoeWeights, moe_forward, moe_forward_batch};
 use crate::ops::rms_norm_weighted;
@@ -904,18 +904,9 @@ impl<'a> Qwen35Moe<'a> {
             },
         )?;
         let t2 = std::time::Instant::now();
-        let first = if all_rows { 0 } else { t - 1 };
-        let rows = t - first;
-        let mut normed = vec![0f32; rows * e];
-        for (n, xi) in normed.chunks_mut(e).zip(x[first * e..].chunks(e)) {
-            rms_norm_weighted(xi, &self.output_norm, hp.eps, n);
-        }
-        let mut logits = vec![0f32; rows * hp.n_vocab];
-        if rows == 1 {
-            self.output.matvec(&normed, &mut logits);
-        } else {
-            self.output.matmul(&normed, rows, &mut logits);
-        }
+        let logits = head_logits(&self.output, &x, e, (e, hp.n_vocab), all_rows, |x, n| {
+            rms_norm_weighted(x, &self.output_norm, hp.eps, n)
+        });
         crate::phases::record(crate::phases::CpuPhase::Embed, (t1 - t0).as_secs_f64());
         crate::phases::record(crate::phases::CpuPhase::Layers, (t2 - t1).as_secs_f64());
         crate::phases::record(crate::phases::CpuPhase::Head, t2.elapsed().as_secs_f64());
