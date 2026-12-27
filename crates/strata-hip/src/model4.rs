@@ -23,6 +23,7 @@ use strata_gguf::{GgmlType, GgufSet};
 
 use crate::expert_path::{ExpertPath, Experts, Mode};
 use crate::expert_place;
+use crate::hc_path::{Down, HcPath, Inject, Proj, Up};
 use crate::mat::{CHUNK_ROWS, Mat, f32_vec, model_error, silu_mul_rows};
 use crate::model35::Moe35;
 use crate::shared_impl::expert_resize_methods;
@@ -3247,21 +3248,19 @@ fn hc_mix_rows(
 ) -> Result<bool, HipError> {
     let b = Some((&c.q8b_d, &c.q8b_s));
     let r = Some((&c.q8c_d, &c.q8c_s));
-    // one decode token on the Q8_1 down matvec: the combine+norm launch writes the Q8_1 row the matvec reads (a launch less)
-    let down_q81 = combine.is_some()
-        && fuse
-        && n == 1
-        && s.e.is_multiple_of(256)
-        && s.rank.is_multiple_of(32)
-        && !(hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input())
-        && hc.down.fast_q81_ok()
-        && !hc.down.needs_q8_0_input()
-        && hc.up.fast_q81_ok()
-        && !hc.up.needs_q8_0_input()
-        && !hc.inject.as_ref().is_some_and(Mat::needs_q8_0_input);
+    let path = HcPath::of(
+        (n, fuse, combine.is_some()),
+        (s.e, s.hc, s.rank),
+        (
+            Proj::from(&hc.down),
+            Proj::from(&hc.up),
+            hc.inject.as_ref().map(Proj::from),
+        ),
+    );
     match combine {
-        // the previous block's write-back into the streams, fused with the norm that follows it
-        Some((block, inject)) if down_q81 => hip.hc_combine_norm_q81_rows(
+        // the previous block's write-back into the streams, fused with the norm that follows it; for a decode token on the Q8_1
+        // down matvec the same launch writes the row the matvec reads
+        Some((block, inject)) if path.down == Down::Q81 => hip.hc_combine_norm_q81_rows(
             (&c.res, block, inject, &hc.norm),
             (s.e, s.hc, eps),
             (&c.xn, &c.q81xn),
@@ -3275,71 +3274,54 @@ fn hc_mix_rows(
     if hc.down.needs_q8_0_input() || hc.inject.as_ref().is_some_and(Mat::needs_q8_0_input) {
         hip.quantize_q8_0(&c.xn, &c.q8b_d, &c.q8b_s, n * s.hc * s.e)?;
     }
-    let mut up_done = false;
-    let mut sum_done = false;
-    let mut wrote81 = false;
-    let mut inject_done = false;
+    let scale = 1.0 / s.hc as f32;
     // a prompt chunk: the inject projection reads the same `xn` as the down matvec, so it runs right after it and the two
     // GEMMs take one fp16 copy of `xn` (S19-R127). Nothing between them writes `xn`, `b` or `hc_inject`.
-    let early_inject = if n > 1 { hc.inject.as_ref() } else { None };
-    let share = early_inject.map(|_| hip.gemm_share_input(&c.xn, n * s.hc * s.e));
-    if hc.down.silu_epilogue_ok() && !hc.up.needs_q8_0_input() {
+    let share =
+        (path.inject == Inject::AfterDown).then(|| hip.gemm_share_input(&c.xn, n * s.hc * s.e));
+    match path.down {
         // the scaled silu of the rank vector rides on the down matvec's write
-        hc.down
-            .matvec_rows_silu_scale(hip, &c.xn, &c.hc_lo, n, 1.0 / s.hc as f32)?;
-    } else if fuse
-        && n == 1
-        && s.rank.is_multiple_of(32)
-        && hc.up.fast_q81_ok()
-        && !hc.up.needs_q8_0_input()
-    {
-        // the scaled silu and the Q8_1 row the up matvec reads, one launch; the up matvec takes that row as it is
-        if down_q81 {
-            hc.down.matvec_pre_q81(hip, &c.q81xn, &c.hc_lo)?;
-            if let Some(inj) = inject_beside_down(hc, s, down_q81) {
-                // S19-R141: the inject projection reads the same Q8_1 row of `xn` and writes only `hc_inject`, so it
-                // runs beside the down matvec instead of after the stream sum
-                any_order_group(hip, || inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject))?;
-                inject_done = true;
-            }
-        } else {
+        Down::Silu => hc
+            .down
+            .matvec_rows_silu_scale(hip, &c.xn, &c.hc_lo, n, scale)?,
+        Down::Q81 => hc.down.matvec_pre_q81(hip, &c.q81xn, &c.hc_lo)?,
+        Down::Rows => {
             hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
+            if path.up == Up::Rows {
+                hc_lo_silu(hip, hc, c, s, n)?;
+            }
         }
-        let fused_sum = hc.inject.as_ref().is_some_and(|inj| {
-            s.hc == 4
-                && hc.up.kind() == GgmlType::Q8_0
-                && hc.up.cols() == s.rank
-                && hc.up.rows() == s.hc * s.e
-                && inj.silu_epilogue_ok()
-                && inj.rows() == s.hc
-                && (s.e * s.hc).is_multiple_of(8)
-        });
-        if !fused_sum && hc.up.kind() == GgmlType::Q8_0 && hc.up.cols() == s.rank && s.rank < 1024 {
-            // S19-R147: the scaled silu, its Q8_1 row and the up matvec in one launch (`hc_lo` is not read again)
-            hip.hc_up_silu_q80(
-                &c.hc_lo,
-                s.rank,
-                1.0 / s.hc as f32,
-                hc.up.weights(),
-                &c.hc_gate,
-                hc.up.rows(),
-            )?;
-            up_done = true;
-        } else {
-            hip.silu_scale_q81(&c.hc_lo, s.rank, 1.0 / s.hc as f32, &c.q81x)?;
+    }
+    match (path.inject, &hc.inject) {
+        (Inject::AfterDown, Some(inj)) => {
+            inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
         }
-        match &hc.inject {
-            _ if up_done => {}
-            // the up matvec, the stream sum and the inject projection in one launch
-            Some(inj)
-                if s.hc == 4
-                    && hc.up.kind() == GgmlType::Q8_0
-                    && hc.up.cols() == s.rank
-                    && hc.up.rows() == s.hc * s.e
-                    && inj.silu_epilogue_ok()
-                    && inj.rows() == s.hc
-                    && (s.e * s.hc).is_multiple_of(8) =>
+        // S19-R141: the inject projection reads the same Q8_1 row of `xn` and writes only `hc_inject`, so it runs beside the
+        // down matvec instead of after the stream sum
+        (Inject::BesideDown, Some(inj)) => {
+            any_order_group(hip, || inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject))?;
+        }
+        _ => {}
+    }
+    drop(share);
+    match path.up {
+        Up::Rows => hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?,
+        // S19-R147: the scaled silu, its Q8_1 row and the up matvec in one launch (`hc_lo` is not read again)
+        Up::SiluQ80 => hip.hc_up_silu_q80(
+            &c.hc_lo,
+            s.rank,
+            scale,
+            hc.up.weights(),
+            &c.hc_gate,
+            hc.up.rows(),
+        )?,
+        // the scaled silu and the Q8_1 row the up matvec reads, one launch; the up matvec takes that row as it is
+        Up::Q81 | Up::SumInject => {
+            hip.silu_scale_q81(&c.hc_lo, s.rank, scale, &c.q81x)?;
+            if path.up == Up::SumInject
+                && let Some(inj) = &hc.inject
             {
+                // the up matvec, the stream sum and the inject projection in one launch
                 hip.hc_up_sum_inject(
                     hc.up.weights(),
                     &c.q81x,
@@ -3350,70 +3332,39 @@ fn hc_mix_rows(
                     &c.hc_inject,
                     s.hc,
                 )?;
-                sum_done = true;
+                return Ok(false);
             }
-            _ => hc.up.matvec_pre_q81(hip, &c.q81x, &c.hc_gate)?,
+            hc.up.matvec_pre_q81(hip, &c.q81x, &c.hc_gate)?;
         }
-        up_done = true;
-    } else {
-        hc.down.matvec_rows(hip, None, &c.xn, b, &c.hc_lo, n)?;
-        hc_lo_silu(hip, hc, c, s, n)?;
     }
-    if let Some(inj) = early_inject {
-        inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
-    }
-    drop(share);
-    if !up_done {
-        hc.up.matvec_rows(hip, None, &c.hc_lo, r, &c.hc_gate, n)?;
-    }
-    if sum_done {
+    let Some(inj) = &hc.inject else {
+        hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
+        hip.fill_zero(&c.hc_inject, n * s.hc)?;
+        return Ok(false);
+    };
+    if path.inject == Inject::InSum {
+        // one launch for the stream sum and the inject projection (independent, both read `xn`)
+        hip.hc_sum_inject(
+            &c.xn,
+            &c.hc_gate,
+            s.e,
+            s.hc,
+            &c.hc_cur,
+            inj.weights(),
+            &c.hc_inject,
+            s.hc,
+        )?;
         return Ok(false);
     }
-    match &hc.inject {
-        // one launch for the stream sum and the inject projection (independent, both read `xn`)
-        Some(inj) if n == 1 && inj.silu_epilogue_ok() && inj.rows() == s.hc => {
-            hip.hc_sum_inject(
-                &c.xn,
-                &c.hc_gate,
-                s.e,
-                s.hc,
-                &c.hc_cur,
-                inj.weights(),
-                &c.hc_inject,
-                s.hc,
-            )?;
-        }
-        Some(inj) => {
-            wrote81 = sum_q81(hip, c, s, n, q81_out)?;
-            if !wrote81 {
-                hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
-            }
-            // a prompt chunk made it right after the down matvec, a decode token beside it (S19-R141)
-            if early_inject.is_none() && !inject_done {
-                if down_q81 && inj.fast_q81_ok() && inj.cols() == s.hc * s.e {
-                    // the Q8_1 row of `xn` the combine+norm launch wrote
-                    inj.matvec_pre_q81(hip, &c.q81xn, &c.hc_inject)?;
-                } else {
-                    // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
-                    inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
-                }
-            }
-        }
-        None => {
-            hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
-            hip.fill_zero(&c.hc_inject, n * s.hc)?;
-        }
+    let wrote81 = sum_q81(hip, c, s, n, q81_out)?;
+    if !wrote81 {
+        hip.hc_sum_rows(&c.xn, &c.hc_gate, s.e, s.hc, &c.hc_cur, n)?;
+    }
+    if path.inject == Inject::Last {
+        // `xn` is still quantised into `b`: `hc_lo` took the separate `c` scratch
+        inj.matvec_rows(hip, None, &c.xn, b, &c.hc_inject, n)?;
     }
     Ok(wrote81)
-}
-
-/// The inject projection when a one-token decode can run it beside the hc down matvec (S19-R141): both read the Q8_1 row
-/// of `xn` the combine+norm launch wrote, and no fused sum+inject launch (`hc_sum_inject`, `hc_up_sum_inject`, which
-/// both need `silu_epilogue_ok`) takes the inject instead.
-fn inject_beside_down<'a>(hc: &'a Hc4, s: &Shape4, down_q81: bool) -> Option<&'a Mat> {
-    let inj = hc.inject.as_ref()?;
-    let fused = inj.silu_epilogue_ok() && inj.rows() == s.hc;
-    (down_q81 && !fused && inj.fast_q81_ok() && inj.cols() == s.hc * s.e).then_some(inj)
 }
 
 /// The quantised rows of the stream sum's output a one-token caller of `hc_mix_rows` wants written by the sum's own launch.

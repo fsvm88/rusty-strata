@@ -25,6 +25,7 @@ pub use expert_stage::StageCounts;
 mod gemm;
 pub mod gptoss;
 pub mod granite;
+mod hc_path;
 mod host_cache;
 mod kvfmt;
 pub mod lfm2;
