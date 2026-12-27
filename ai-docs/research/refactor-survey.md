@@ -1,6 +1,6 @@
 # Refactor survey: duplication, modularity, and the safety net
 
-Status: sections 1-6 are the first survey and its plan (measured on `e675320` unless marked *estimate*); sections 7-11 record what was done with it; section 12 is the latest survey, with nothing removed for it yet.
+Status: sections 1-6 are the first survey and its plan (measured on `e675320` unless marked *estimate*); sections 7-11 record what was done with it; section 12 is the fifth survey with its result, section 13 the refactoring after it, section 14 the latest survey (nothing in it is built).
 Goal (user): shed as much code as possible, modularise, and only change code that a test suite covers and that was validated before and after.
 
 ## 1. Baseline (the safety net as it is)
@@ -302,3 +302,91 @@ Functions by length: `spawn_generation` 401 -> 222 lines, `launch` 541 -> 337, `
 - Decode speed was not measured beyond the times of those replies.
 
 **Left as it is:** `CpuEngine::generate` (its schedule of checkpoints is already a function; the rest is the order of device and cache calls), the `step_rows*` functions, one driver for the small HIP engines (a redesign, section 12).
+
+## 14. Sixth survey, 2026-12-27: small pure helpers, function by function
+
+User: "Reindex the repo. Analyze again all code for DRY opportunities. I want you to evaluate each function for repeated work that can be pushed in smaller, pure, unit-testable helpers, so that the codebase becomes more robust."
+Survey only, on `8df25228`: no source changed. The measure is robustness (one tested rule instead of several copies), not lines.
+
+**How it was done, and what it does not cover**
+
+| Pass | Covers | Does not cover |
+|---|---|---|
+| Fresh `codebase-memory-mcp` index (25,152 nodes), pairs with similarity 0.9 or more | 89 pairs, mostly shaders, kernels, tools | calls it could not resolve |
+| Syntax-tree scan (`syn`): repeated statements and expressions with the names of variables, literals and `<`/`<=` set aside, so that near-copies show | all 4,889 non-test functions of the sources; 848 groups, 628 of them outside `strata-gpu`, the test kit and `strata-reference` | the bodies of `macro_rules!` (1,403 lines, 454 of them in the test kit); of those only `split_step_fns!` and `whole_step_fn!` were read |
+| Full read, one verdict per function (five Claude sub-agents) | all 655 functions of 40 lines or complexity 10 and more outside those three crates: 377 fine, 228 with something to extract, 50 with a possible bug | the 172 long functions of `strata-gpu`, the test kit and `strata-reference`; shorter functions were scanned only |
+
+Not looked at: GPU kernels, shaders, `tools/`, `scripts/`, the web app.
+
+Evidence marks: **R** reproduced by a throwaway test on a copy of the tree; **C** the sites were opened and the claim holds by reading; **A** a sub-agent's claim, not checked again. Paths are `crates/strata-<first part>/src/<rest>`.
+
+### A. Bugs found on the way (nothing fixed)
+
+| # | Mark | What | Where | Helper that would hold the rule |
+|---|---|---|---|---|
+| 1 | R | MCP loop: when one generation completes an own call and an MCP call, the MCP tool runs and a second generation starts. S12g-R017 says the MCP call is skipped and the loop ends. `calls` only ever holds MCP calls, so `own_done` is always 0; own calls are also missing from `totals.tool_calls` | `server/mcp_loop.rs:194-222, 277-285` | `round_decision(mcp_complete, own_completed, cancelled, finish, rounds, limit)` |
+| 2 | R (mock) | A request cancelled during its prompt returns `Ok` with a longer history and the logits of the request before. A slot save then stores that pair | `server/device_seq.rs:561-593`, saves in `gpu.rs:840`, `hip.rs`, `vulkan.rs:248` | clear `last` whenever the history moves without logits; `check_slot_logits(len, vocab)`, which today only `cpu.rs:1033` has |
+| 3 | C | Bonsai on HIP: with the draft head armed, a verify window records its rows twice. The second `record` is not contiguous, so it drops the pending rows and the previous hidden state, and the next catch-up skips the window's first row: a hole in the draft head's cache every round. Replies stay right (drafts are verified); the cost to acceptance is **not measured** | `hip/model35.rs:2565` and `:2608`, `hip/model35/mtp.rs:93-112, 368` | a small `Pending` state (item B2) |
+| 4 | C | `gemma4` and `nemotron_h_moe` on HIP: a budget between "all layers" and "all layers and the head" puts everything on the card, the head uncounted | `hip/whole_model.rs:68, 80`, `gemma4.rs:208, 329` | `pick_layers(cost, base, head, budget)` (B3) |
+| 5 | C | `deepseek2` on HIP: the planner's list of names leaves out `attn_k_b`, `attn_v_b` and `attn_kv_b`, which the loader uploads when the attention runs on the card. About 45 MB for V2-Lite (*estimate*), out of a 64 MiB allowance | `hip/deepseek2.rs:177-198` against `:547-556` | `layer_bytes(set, il)` by prefix, as the other planners (B3) |
+| 6 | R | `nemochonk`: widths from the file are multiplied unchecked. `ssm.state_size = 2^62` passes `validate` and `conv_dim()` panics (debug; wraps in release); `hyper_connection.count = 2^33` passes too and its square does not fit | `engine/nemochonk.rs:201-263, 826` | `dim_mul` in `validate`, as ADR 0040 asks (B4) |
+| 7 | C | The host expert cache keeps a grant smaller than one slot: `grow_with` returns before it gives the bytes back. Under memory pressure the budget fills with memory nobody holds | `hip/host_cache.rs:541-543` | `whole_slots(granted, stride, max) -> (slots, refund)` |
+| 8 | C | `lifecycle.before_load` at a HIP start: the output is not logged (S13-R006 asks for it) and an error starts with `before_load: before_load:` | `server/device.rs:767-769`; right copies in `cpu.rs:870`, `gpu.rs:415`, `hip.rs:2657`, `vulkan.rs:180` | one `hook::run_logged` |
+| 9 | R | Responses: tool arguments that are valid JSON but no object are kept parsed (`{"arguments": [1,2]}`); S12c-R005 and the other two APIs keep the text | `server/responses.rs:183` | `openai::tool_arguments` after the 400 check |
+| 10 | C | A worker that ends without a result is recorded as `completed` by Messages and by one arm of Responses; chat records the error | `server/messages.rs:113`, `responses_api.rs:209`, right in `chat.rs:211` | one `no_result(monitor)` |
+| 11 | C | `strata_stop` (MCP) stops a server although `/unload` answered 409 busy without `force`; with several servers it can stop an idle one and then refuse because of a busy one | `cli/mcp_server.rs:1371-1415` | `stop_allowed(&[Probed], force)`, `unload_outcome(status, body, force)` |
+| 12 | C | `strata bench --url` ignores `--cpu-set` and `--vram-budget-mib`, against its own comment "refused rather than ignored" | `cli/cmd/bench.rs:304` | `in_process_only_given(&BenchArgs)` |
+| 13 | C | `connect_info` (MCP) prints a Codex config without `env_key` when a key is required; `strata connect` has it | `cli/mcp_server.rs:1622`, `connect.rs:217` | the existing `connect::render` |
+| 14 | C | `strata tune` measures an unpinned candidate and `--write` stores `cpu_set = "none"`, but the lines it prints leave that out | `cli/tune.rs:645-685` against `:390` | print from `config_edits` |
+| 15 | C | URL bench: the "server counted a median of N tokens" note counts repetitions without a record as 0 | `cli/bench_url.rs:169` | `median_counted(&[UrlRep]) -> Option<usize>` |
+| 16 | C | `models pull --sha256` with a malformed hash downloads the whole file, then deletes it | `cli/download.rs:415` | `is_sha256_hex` before the request |
+| 17 | C | The dump readers promise an error for a truncated record and return `Ok` for one cut inside the fixed part | `engine/actdump.rs:341, 380` | `record_end(got, want)`, `parse_act_head(&[u8; 16])` |
+
+Latent, or only with unusual input (each a small fix next to its helper):
+`hip/batch.rs:187` an unknown type runs the IQ1_M kernel (C); `hip/gptoss.rs:691` the position moves before the CPU tail can fail (C); `hip/lib.rs:1174-1194` a rope table counts as filled although its upload failed (C); `hip/model4.rs:4889` the window limit is checked after the state moved (C); `hip/model35.rs:1011` a one-row window can be rewound without a snapshot (C); `hip/deepseek2.rs:1274` a Q3_K `attn_k_b` turns the device attention on, and the grouped launch does not list the type (C);
+`server/security.rs:158` a trusted origin with a trailing `/` passes one of two rules (C); `server/device.rs:469` against `hip.rs:1102` a KV window on dense `qwen3` is taken by wgpu and refused by HIP (C, perhaps on purpose); `server/hip.rs:2621` `/v1/vram` without the governor counts the streamed embeddings as card memory (C, not run); `server/hip.rs:2787` a restored slot is not kept as a saved session, as wgpu and Vulkan do (C);
+`server/metrics.rs:1826` a newline in the model name breaks the metrics text (C); `hip/batch.rs:2367`, `hip/model35/mtp.rs:15` (needs chunks over 256 rows), `gguf/file.rs:722`, `engine/bailingmoe3.rs:639` (expert groups that hold fewer experts than are used), `hip/spin_pool.rs:242`, `cli/mcp_server.rs:699` (A). `engine/deepseek2.rs:563`: the YaRN factor cancels for `deepseek32` too, which llama.cpp is said not to do (the code C, the llama.cpp side A).
+
+### B. Rules to write once, in the order I would do them
+
+Ordered by what a drifted copy costs and by what becomes testable without a card. "Agree" means the copies do the same today.
+
+| # | Rule | Copies | State | Helper and home | Behaviour, gate |
+|---|---|---|---|---|---|
+| 1 | Reading a `STRATA_*` switch | 29 on/off reads in 13 files, about 15 numbers | **Disagree**: 14 trim the value, 15 do not; empty means on for `STRATA_PHASE_PROFILE`, off for `STRATA_NO_SIMD`; a bad number silently means the default (`STRATA_QWEN35_MTP=off` leaves the head on), while `host_cache.rs:61` says "anything malformed disables the cache" | `on_unless_zero`, `off_unless_one`, `number(v, default, lo, hi)` over `Option<&str>`, in `strata-gguf` (the crate all engines share; `strata-config` is not among their dependencies) | padded values obeyed everywhere; a bad number logged |
+| 2 | MTP catch-up: which rows, from which hidden state, in which batches | `hip/model35/mtp.rs:349-420`, `vulkan/engine/mtp.rs:570-641` | agree but for the batch sizes; tested only with a card | `Pending { pos0, len, cells, have_prev }` with `record`, `plan(pos, anchor)`, `commit`, in `strata-engine` | fixes A3; draft acceptance on Bonsai before and after |
+| 3 | Which layers fit a budget | `plan_split` in `model35.rs`, `moe.rs`, `deepseek2.rs`, `gptoss.rs`; `plan_layers` in `model4.rs`, `whole_model.rs` | **Disagree**: by prefix or by a list of names; the head counted always, with the last layer, or not | `layer_bytes(set, il)`, `fit_prefix(base, head, layers, budget)`, `pick_layers`, in `hip/whole_model.rs`; one builder for `Hp35` and `Hp4` (each written twice) | fixes A4, A5; same splits on the three real files |
+| 4 | Hyperparameter checks | `reject_zero` 8 inline copies, `check_positive` 7, `check_expert_used` 6, `check_head_kv` 3, and a second set of helpers in `moe_lm.rs:308-343`; the linear-attention widths in `model.rs:436` and `model4.rs:285` | the helpers exist in `model_support.rs` and the older loaders do not use them; the two width checks cover `(kernel-1) * conv_dim`, the loaders multiply `kernel * conv_dim` | use them; `LinearShape::validate`; `check_expert_groups` | fixes A6; some error texts; `load_golden` |
+| 5 | A saved state fits the model | device side: `dense_seq`, `model35`, `model4`, `deepseek2`, `gptoss` by hand, five engines through `check_slot`/`check_kv`; host side: nine `Slot::into_*` (kind, position, layer count, sizes) | agree where they overlap; host-tail layers are checked by kind only | `check_layers(state, &[Expect])` in `whole_model.rs`; `Slot::open(kind) -> (reader, pos)` and `check_restored` in `slotfile.rs` | error texts; no device needed for the tests |
+| 6 | Bytes a kernel launch needs | dense matvec about 17 wrappers (`hip/batch.rs`, `gemm.rs`, `lib.rs`), delta rule 5, convolution 4, quantised rows about 30 (counts: A) | **Disagree**: four ways to handle overflow; `gdn_delta_rows` checks no buffer, `mmvq_f32` not its scratch, siblings do | `matvec_need`, `delta_need`, `gdn_conv_shapes`, `q8_0_bytes`, `q8_1_bytes`, `q8_k_bytes` in a new `hip/shapes.rs`, on the existing `fits`/`product` | only undersized buffers are newly refused; the checks of ADR 0041 stay; hot path, integers only |
+| 7 | Length of the recurrent state and of the PLE history | 15 sites in `model35.rs`/`model4.rs`, 5 in `vulkan/engine.rs`; PLE 8 | agree | `LinearShape::{window_len, state_len}`, `PleHp::history_len` in `strata-engine` | none |
+| 8 | A prompt's tokens and room | seven `run_batch`-like functions and the macro in `strata-engine`; seven in `hip` beside `check_prompt` | agree, except which error comes first | `check_tokens(tokens, n_vocab)`; the existing `check_prompt` | order of two errors |
+| 9 | Expert profile options | `server/device.rs:519, 691`, `offload_device.rs:119` (minutes); four copies of "save_every needs save" | agree; in the default build the HIP copy is not compiled | `save_interval(Option<f64>)`, `check_profile_options`, not behind a feature | none |
+| 10 | `theta_scale` | ten in `hip`, which must match `lib.rs:1129` to the bit, or the angles silently come from another path | agree | `theta_scale(freq_base, n_rot)` | bit equality |
+| 11 | Geometry of the sparse attention window | about a dozen in `hip/model4.rs`, three in `strata-engine` | agree, with three ways to handle overflow | `QsaGeom { ratio, width }` in `strata-engine` `qsa` | integers only |
+| 12 | Address of an expert that is not on the card | `hip/mat.rs:509, 935, 1059` | agree; a drift makes the card read another expert | `home_entry(home, e, per, cached)` | none |
+| 13 | Rows to normalise and send through the head | `model.rs:958`, `model4.rs:1732`, `moe_lm.rs:885`, `gptoss.rs:754` | agree | `head_rows(hidden, e, all_rows)` for the first three, the norm as a closure | hot path: same calls, bits checked by `load_golden` |
+| 14 | Exact copies between crates and files | `read_taus`/`read_up_taus`; `split_name`/`shard_of`; `civil_from_days` (cli, template); `holdback` (think, toolcall); `read_line_capped` twice; the OpenAI usage object five times; decode rate; `rope_pairs` (Vulkan, wgpu); expert weighted sum in `nemochonk.rs:1565, 1608` beside `moe::combine_slots`; `add_bias` twice; little-endian f32/f16 bytes, parallel in `slotfile.rs` and `vulkan/engine.rs` | agree | one of the two, made `pub`; bytes in `strata-gguf` | none |
+
+### C. Decisions only a card, a server or a file can reach today
+
+Each is index arithmetic or a choice of path that could be a function with a table of cases. Mark A unless said.
+
+- **HIP**: copy planning of the expert stager (`expert_stage.rs:122-169`, decides what the card reads); the paths of `hc_mix_rows` (`model4.rs:3365-3530`; the fused-sum test is written twice, C) and of the grouped experts (`model4.rs:4473-4635`, two lists of a dozen terms kept in step by hand); runs of device and host layers (`shared_impl.rs`, twice in `split_step_fns!`, C) as `layer_runs(mask)`; the rope-table reuse (`lib.rs:1102`, C); blocks a chunk completes (`lib.rs:2856`) and the budget split of the sparse selection (`:2983`); decoding of the top-k readback (`lib.rs:5725`, C); segment bookkeeping of a resize (`expert_place.rs:1163`); the split of `attn_kv_b` (`mat.rs:657`).
+- **Engine**: candidate blocks of `deepseek41` (`deepseek41.rs:1326`), the compression window of `deepseek4` (`deepseek4.rs:931`), the n-gram row ids (`model4.rs:1777`, `deepseek41.rs:1091`), the indexer score in four engines, the bookkeeping of an accepted token written four times in `speculate.rs`.
+- **Server**: the governor's arithmetic that stayed in `hip.rs` (`:2263`, `:2423`, `:2543`); the shape of an MCP result and a page of tools (`mcp.rs:702, 844`); which prefix pin is usable (`prepare.rs:264`, `cpu.rs:1211`, `device_seq.rs:545`: three different bounds); validation of tool declarations, `tool_choice` and content parts, once per API.
+- **CLI**: status, model and log choice of the MCP tools (`mcp_server.rs:643-866, 1443`); option rules of `bench`; an event line and a record of the URL bench (`bench_url.rs:445-574`); scored positions of `kld` (`:375` and `:408`, the same rule negated).
+- **Vulkan**: rewind points (`engine.rs:1449` and `:1993` must agree), sizes of expert buffers, batches of a readback.
+
+### D. Looked at and left alone
+
+- The KV quantisers of `strata-vulkan` and `strata-reference`, scalar against SIMD kernels in `strata-gguf`, `moe_trio.rs`: the copy is the check.
+- `deepseek2` and `bailingmoe3` check only the key side of a slot: their latent cache has no value side.
+- `rope < head_dim` in the DeepSeek V4 loaders against `<=` elsewhere: they need a part of the head that is not rotated.
+- The routed-expert block in `layers_step` of the small HIP engines: device calls, not a rule; it belongs to the shared driver, a redesign (section 12). The wrapper boilerplate of `hip/lib.rs` likewise, apart from B6.
+- `strata-gpu`: 140 groups of its own, the largest the host-expert merge written three times (`moe_layer.rs:1051`, `stack.rs:569`, `:1185`) and the expert byte count five times (`engine.rs`). Frozen on the user's word; not proposed.
+- `CpuEngine::generate`, `run_mcp_loop`, `step_rows*` as wholes: the order of their calls is the content; the parts worth taking out are above.
+
+### Order of work, if the user wants it
+
+One commit per line, the failing test first: (1) A1, A2, A8-A10 (server); (2) A11-A16 (CLI); (3) B4 with A6, A17; (4) B3 with A4 and A5; (5) B2 with A3, measured on Bonsai; (6) A7, B1; (7) B5, B7-B12; (8) B6, with decode speed before and after; (9) B13, B14 and section C as far as wanted. Steps 4, 5 and 8 need the real-file runs of section 13's gate.
