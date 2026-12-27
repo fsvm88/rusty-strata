@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::CliError;
 
-use super::common::DEFAULT_MTP_DRAFT;
+mod plan;
 
 #[derive(clap::Args)]
 pub(crate) struct LaunchArgs {
@@ -134,7 +134,8 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         .state_dir
         .clone()
         .unwrap_or_else(|| default_state_dir(&|k| std::env::var(k).ok()));
-    let say = |human: String, js: serde_json::Value| {
+    let env = |k: &str| std::env::var(k).ok();
+    let say = |(human, js): plan::Report| {
         if json_out {
             println!("{js}");
         } else {
@@ -144,57 +145,25 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let presets_dir = a.presets_dir.clone().unwrap_or_else(|| {
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || {
-                    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-                        .join(".config")
-                },
-                PathBuf::from,
-            );
-        base.join("strata/launch-presets")
-    });
+    let presets_dir = a
+        .presets_dir
+        .clone()
+        .unwrap_or_else(|| plan::presets_dir(&env));
     if a.list_presets {
-        let all = strata_cli::presets::list(&presets_dir);
-        let human = if all.is_empty() {
-            "No presets saved. Use --save-preset NAME with a launch.".to_owned()
-        } else {
-            all.iter()
-                .map(|p| {
-                    format!(
-                        "{}  {}  context {}  port {}",
-                        p.name,
-                        p.model
-                            .as_ref()
-                            .map_or("?".into(), |m| m.display().to_string()),
-                        p.context.map_or("-".into(), |c| c.to_string()),
-                        p.port.map_or("-".into(), |c| c.to_string())
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let js: Vec<_> = all
-            .iter()
-            .map(|p| serde_json::json!({"name": p.name, "model": p.model, "config": p.config, "context": p.context, "access": p.access, "port": p.port, "last_used": p.last_used}))
-            .collect();
-        say(human, serde_json::json!({"ok": true, "presets": js}));
+        say(plan::presets_report(&strata_cli::presets::list(
+            &presets_dir,
+        )));
         return Ok(());
     }
     if let Some(name) = &a.delete_preset {
         let gone = strata_cli::presets::delete(&presets_dir, name)
             .map_err(|e| CliError::Engine(e.to_string()))?;
-        say(
-            if gone {
-                format!("Deleted preset {name}.")
-            } else {
-                format!("No preset named {name}.")
-            },
-            serde_json::json!({"ok": true, "deleted": gone}),
-        );
+        let human = if gone {
+            format!("Deleted preset {name}.")
+        } else {
+            format!("No preset named {name}.")
+        };
+        say((human, serde_json::json!({"ok": true, "deleted": gone})));
         return Ok(());
     }
     let preset = a
@@ -228,19 +197,11 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             Some(path)
         }
     };
-    let draft_len = a.lookup_draft.unwrap_or(if mtp_path.is_some() {
-        DEFAULT_MTP_DRAFT
-    } else {
-        0
-    });
     if a.threads == Some(0) {
         return Err(CliError::Usage(
             "--threads 0: give at least 1 worker thread (or leave it out for one per CPU)".into(),
         ));
     }
-    let threads_text = a
-        .threads
-        .map_or_else(|| "auto".to_owned(), |n| n.to_string());
     let access_name = a
         .access
         .clone()
@@ -264,53 +225,21 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         Some(f) => f
             .config()
             .server
-            .resolve_api_key(|n| std::env::var(n).ok())
+            .resolve_api_key(env)
             .map_err(CliError::Config)?,
         None => None,
     };
-    let set_context = a.sets.iter().find_map(|item| {
-        let (name, raw) = item.split_once('=')?;
-        (name.trim() == "model.context")
-            .then(|| raw.trim().trim_matches('"').parse::<u64>().ok())
-            .flatten()
-    });
-    let context = match &a.context {
-        Some(c) => strata_cli::launch::parse_context(c).map_err(CliError::Usage)?,
-        None => pv
-            .and_then(|p| p.context)
-            .or(set_context)
-            .or(config_context)
-            .unwrap_or(8192),
-    };
+    let preset_context = pv.and_then(|p| p.context);
+    let context = plan::context(
+        a.context.as_deref(),
+        preset_context,
+        &a.sets,
+        config_context,
+    )
+    .map_err(CliError::Usage)?;
     let running = read_all(&dir, &is_alive);
     if a.status {
-        if running.is_empty() {
-            say(
-                "No server is running.".into(),
-                serde_json::json!({"ok": true, "running": false, "servers": []}),
-            );
-        } else {
-            let list: Vec<_> = running.iter().map(|r| r.status_json(now)).collect();
-            let human = running
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{} on {}:{} ({} access, {} context, up {} s)",
-                        r.model,
-                        r.host,
-                        r.port,
-                        r.access,
-                        r.context,
-                        now.saturating_sub(r.started_at)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            say(
-                human,
-                serde_json::json!({"ok": true, "running": true, "servers": list}),
-            );
-        }
+        say(plan::status_report(&running, now));
         return Ok(());
     }
     if a.show_key {
@@ -323,7 +252,7 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         };
         return match r.and_then(|r| r.api_key.as_deref()) {
             Some(k) => {
-                say(k.to_owned(), serde_json::json!({"ok": true, "key": k}));
+                say((k.to_owned(), serde_json::json!({"ok": true, "key": k})));
                 Ok(())
             }
             None => Err(CliError::Engine(match wanted {
@@ -336,21 +265,7 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         // S14-R004: `--preset` selects the launch to stop too, not only the flags that would start one
         let want_port = a.port.or_else(|| pv.and_then(|p| p.port));
         let stopped = stop(&dir, want_port, std::time::Duration::from_secs(20))?;
-        say(
-            if stopped.is_empty() {
-                "Nothing was running.".into()
-            } else {
-                format!(
-                    "Stopped the server on port {}.",
-                    stopped
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            },
-            serde_json::json!({"ok": true, "stopped": stopped}),
-        );
+        say(plan::stopped_report(&stopped));
         return Ok(());
     }
     let access = match access_name.as_str() {
@@ -371,68 +286,31 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             model.display()
         )));
     }
-    // CLI flag > environment > config; `--new-key` forces a fresh key over a config one (as it always did over the
-    // generated default), and `--no-api-key` still wins inside `resolve_network`
-    let config_key = if a.new_key { None } else { config_key };
-    let explicit_key = a
-        .api_key
-        .clone()
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| {
-            std::env::var("STRATA_API_KEY")
-                .ok()
-                .filter(|k| !k.trim().is_empty())
-        })
-        .or(config_key.filter(|k| !k.trim().is_empty()));
+    // `--no-api-key` still wins inside `resolve_network`
+    let explicit_key = plan::chosen_key(
+        a.api_key.clone(),
+        env("STRATA_API_KEY"),
+        config_key,
+        a.new_key,
+    );
     let key_explicit = explicit_key.is_some() && !a.no_api_key;
     let net = resolve_network(access, explicit_key, a.no_api_key, a.new_key)
         .map_err(|e| CliError::Engine(format!("cannot generate an API key: {e}")))?;
-    // Every other setting this launch forwards, hashed: S14-R003 refuses a "same" server when a key, KV format,
-    // thread count, device, draft source or config entry differs (the old comparison saw only model/context/access
-    // and silently reported "Already running" for a change that never took effect).
-    let mut sets = a.sets.clone();
-    sets.sort();
-    // a generated key (`lan`, `--new-key` with nothing given) is random on every invocation: compare its presence, not
-    // its value, or a second `launch --access lan` would conflict with the server it just started. An explicit key is
-    // a setting the user chose, so its value is part of the identity.
-    let key_part = if net.api_key.is_none() {
-        "none".to_owned()
-    } else if key_explicit {
-        format!("explicit:{:?}", net.api_key)
-    } else {
-        "generated".to_owned()
+    let start = plan::Start {
+        args: a,
+        model,
+        config: config_arg,
+        mtp: mtp_path,
+        context,
+        access,
+        port,
+        net,
     };
-    let settings = settings_hash(&[
-        format!("model={}", model.display()),
-        format!("context={context}"),
-        format!("access={}", access.name()),
-        format!("host={}", net.host),
-        format!("api_key={key_part}"),
-        format!("kv={:?}", a.kv),
-        format!("kv_resident={:?}", a.kv_resident),
-        format!("prefill={:?}", a.prefill),
-        format!("lookup_draft={:?}", a.lookup_draft),
-        format!("threads={:?}", a.threads),
-        format!("cpu_set={:?}", a.cpu_set),
-        format!("mtp={}", a.mtp),
-        format!("mtp_path={:?}", mtp_path),
-        format!("mtp_draft_vocab={:?}", a.mtp_draft_vocab),
-        format!("spec_min_p={:?}", a.spec_min_p),
-        format!("gumbel={}", a.gumbel),
-        format!("device={:?}", a.device),
-        format!("sets={sets:?}"),
-        format!(
-            "config={:?}",
-            config_arg.as_ref().map(|p| p.display().to_string())
-        ),
-        format!(
-            "config_hash={:?}",
-            config_arg.as_ref().and_then(|p| file_hash(p))
-        ),
-    ]);
+    let config_hash = start.config.as_ref().and_then(|p| file_hash(p));
+    let settings = settings_hash(&start.identity(key_explicit, config_hash));
     let want = Wanted {
         port,
-        model: model.clone(),
+        model: start.model.clone(),
         context,
         access,
         settings: Some(settings.clone()),
@@ -440,35 +318,7 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     let existing = running.iter().find(|r| r.port == port);
     let decision = decide(existing, &want, a.restart);
     if a.plan {
-        let device_text = a.device.as_deref().unwrap_or("cpu").to_owned();
-        let engine_line = if device_text == "cpu" {
-            "engine cpu (all layers on the CPU)".to_owned()
-        } else {
-            format!("engine chosen at start (device {device_text}; the server logs the choice)")
-        };
-        let what = match &decision {
-            Decision::Start => "start".to_owned(),
-            Decision::AlreadyRunning => "keep the running server".to_owned(),
-            Decision::RestartFirst => "stop the running server, then start".to_owned(),
-            Decision::Conflict(m) => format!("refuse: {m}"),
-        };
-        say(
-            format!(
-                "model {}\ncontext {}\nkv {}\nprefill {}\nthreads {threads_text}\ndraft {} up to {draft_len} tokens\nmtp {}\ngumbel {}\ndevice {device_text}\nparallel 1\n{engine_line}\naccess {} ({}:{})\napi key {}\nwould: {what}\nnothing is downloaded",
-                model.display(),
-                context,
-                a.kv.as_deref().unwrap_or("f32"),
-                a.prefill.as_deref().unwrap_or("auto"),
-                if mtp_path.is_some() { "mtp" } else { "lookup" },
-                a.mtp,
-                if a.gumbel { "on" } else { "off" },
-                access.name(),
-                net.host,
-                port,
-                if net.api_key.is_some() { "yes" } else { "no" }
-            ),
-            serde_json::json!({"ok": true, "model": model, "context": context, "kv": a.kv.as_deref().unwrap_or("f32"), "prefill": a.prefill.as_deref().unwrap_or("auto"), "threads": a.threads, "lookup_draft": draft_len, "draft_source": if mtp_path.is_some() { "mtp" } else { "lookup" }, "spec_min_p": a.spec_min_p.unwrap_or(0.0), "mtp": a.mtp, "gumbel": a.gumbel, "device": device_text, "parallel": 1, "engine": if device_text == "cpu" { "cpu" } else { "chosen at start" }, "access": access.name(), "host": net.host, "port": port, "api_key": net.api_key.is_some(), "action": what, "download_bytes": 0}),
-        );
+        say(start.report(&decision));
         return Ok(());
     }
     let Some(_lock) = Lock::try_acquire(&dir)? else {
@@ -482,10 +332,10 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             let Some(r) = existing else {
                 return Err(CliError::Engine("no running server to keep".into()));
             };
-            say(
+            say((
                 format!("Already running: http://{}:{}", r.host, r.port),
                 serde_json::json!({"ok": true, "already_running": true, "status": r.status_json(now)}),
-            );
+            ));
             return Ok(());
         }
         Decision::RestartFirst => {
@@ -496,54 +346,8 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     std::fs::create_dir_all(&dir)?;
     let log = std::fs::File::create(dir.join(format!("launch-{}.log", port)))?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.arg("serve")
-        .arg("--model")
-        .arg(&model)
-        .arg("--host")
-        .arg(&net.host)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--context")
-        .arg(context.to_string());
-    if let Some(kv) = &a.kv {
-        cmd.arg("--kv").arg(kv);
-    }
-    if let Some(n) = a.kv_resident {
-        cmd.arg("--kv-resident").arg(n.to_string());
-    }
-    if let Some(p) = &a.prefill {
-        cmd.arg("--prefill").arg(p);
-    }
-    if let Some(n) = a.lookup_draft {
-        cmd.arg("--lookup-draft").arg(n.to_string());
-    }
-    if let Some(n) = a.threads {
-        cmd.arg("--threads").arg(n.to_string());
-    }
-    if let Some(s) = &a.cpu_set {
-        cmd.arg("--cpu-set").arg(s);
-    }
-    if let Some(p) = &mtp_path {
-        cmd.arg("--mtp").arg(p);
-    }
-    if let Some(p) = &a.mtp_draft_vocab {
-        cmd.arg("--mtp-draft-vocab").arg(p);
-    }
-    if let Some(p) = a.spec_min_p {
-        cmd.arg("--spec-min-p").arg(p.to_string());
-    }
-    if a.gumbel {
-        cmd.arg("--gumbel");
-    }
-    if let Some(d) = &a.device {
-        cmd.arg("--device").arg(d);
-    }
-    for s in &a.sets {
-        cmd.arg("--set").arg(s);
-    }
-    if let Some(c) = &config_arg {
-        cmd.arg("--config").arg(c);
-    }
+    cmd.args(start.serve_args());
+    let net = &start.net;
     match &net.api_key {
         Some(k) => cmd.env("STRATA_API_KEY", k),
         None => cmd.env_remove("STRATA_API_KEY"),
@@ -575,7 +379,7 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         port,
         host: net.host.clone(),
         access: access.name().into(),
-        model: model.display().to_string(),
+        model: start.model.display().to_string(),
         context,
         api_key: net.api_key.clone(),
         started_at: now,
@@ -623,8 +427,8 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
     if let Some(name) = &a.save_preset {
         remember(strata_cli::presets::Preset {
             name: name.clone(),
-            model: Some(model.clone()),
-            config: config_arg.clone(),
+            model: Some(start.model.clone()),
+            config: start.config.clone(),
             context: Some(context),
             access: Some(access.name().into()),
             port: Some(port),
@@ -636,24 +440,16 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
             ..p
         });
     }
-    let url = format!(
-        "http://{}:{}",
-        if net.host == "0.0.0.0" {
-            "127.0.0.1"
-        } else {
-            &net.host
-        },
-        port
-    );
+    let url = start.url();
     let key_line = net.api_key.as_deref().map_or(String::new(), |k| {
         format!(
             "\nAPI key {} (strata launch --show-key prints it)",
             mask_key(k)
         )
     });
-    say(
+    say((
         format!("Running: {url}{key_line}"),
         serde_json::json!({"ok": true, "url": url, "pid": child.id(), "key": net.api_key.is_some()}),
-    );
+    ));
     Ok(())
 }
