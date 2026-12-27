@@ -1315,41 +1315,31 @@ async fn read_stdout(mut reader: AsyncBufReader<ChildStdout>, inner: Arc<StdioIn
     }
 }
 
+/// Adds what `buf` holds of the current line to `line`, up to `cap` bytes in all; the rest of a longer line is dropped. Returns the
+/// bytes of `buf` that are done with, and whether the line ended in them.
+fn take_line(line: &mut Vec<u8>, buf: &[u8], cap: usize) -> (usize, bool) {
+    let newline = buf.iter().position(|b| *b == b'\n');
+    let text = &buf[..newline.unwrap_or(buf.len())];
+    let room = cap.saturating_sub(line.len());
+    line.extend_from_slice(&text[..text.len().min(room)]);
+    (newline.map_or(buf.len(), |i| i + 1), newline.is_some())
+}
+
+/// The next line without its newline, cut to `cap` bytes; `None` at the end.
 async fn read_line_capped<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     cap: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
+    let mut line = Vec::new();
     loop {
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
-            return Ok(if out.is_empty() { None } else { Some(out) });
+            return Ok((!line.is_empty()).then_some(line));
         }
-        let newline = buf.iter().position(|b| *b == b'\n');
-        let (chunk, used) = match newline {
-            Some(i) => (&buf[..i], i + 1),
-            None => (buf, buf.len()),
-        };
-        let room = cap.saturating_sub(out.len());
-        let take = chunk.len().min(room);
-        out.extend_from_slice(&chunk[..take]);
+        let (used, ended) = take_line(&mut line, buf, cap);
         reader.consume(used);
-        if newline.is_some() {
-            return Ok(Some(out));
-        }
-        if out.len() >= cap {
-            loop {
-                let buf = reader.fill_buf().await?;
-                if buf.is_empty() {
-                    return Ok(Some(out));
-                }
-                if let Some(i) = buf.iter().position(|b| *b == b'\n') {
-                    reader.consume(i + 1);
-                    return Ok(Some(out));
-                }
-                let n = buf.len();
-                reader.consume(n);
-            }
+        if ended {
+            return Ok(Some(line));
         }
     }
 }
@@ -1621,41 +1611,21 @@ fn from_events<R: BufRead>(reader: &mut R, id: u64) -> Result<Option<Value>, Mcp
     Ok(None)
 }
 
+/// [`read_line_capped`] on a blocking reader.
 fn read_line_capped_sync<R: BufRead>(
     reader: &mut R,
     cap: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
+    let mut line = Vec::new();
     loop {
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
-            return Ok(if out.is_empty() { None } else { Some(out) });
+            return Ok((!line.is_empty()).then_some(line));
         }
-        let newline = buf.iter().position(|b| *b == b'\n');
-        let (chunk, used) = match newline {
-            Some(i) => (&buf[..i], i + 1),
-            None => (buf, buf.len()),
-        };
-        let room = cap.saturating_sub(out.len());
-        let take = chunk.len().min(room);
-        out.extend_from_slice(&chunk[..take]);
+        let (used, ended) = take_line(&mut line, buf, cap);
         reader.consume(used);
-        if newline.is_some() {
-            return Ok(Some(out));
-        }
-        if out.len() >= cap {
-            loop {
-                let buf = reader.fill_buf()?;
-                if buf.is_empty() {
-                    return Ok(Some(out));
-                }
-                if let Some(i) = buf.iter().position(|b| *b == b'\n') {
-                    reader.consume(i + 1);
-                    return Ok(Some(out));
-                }
-                let n = buf.len();
-                reader.consume(n);
-            }
+        if ended {
+            return Ok(Some(line));
         }
     }
 }
@@ -1794,6 +1764,51 @@ fn commas(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::{read_line_capped, read_line_capped_sync};
+
+    /// Every line of `input` cut to `cap` bytes, as reading the whole text at once gives them.
+    fn lines(input: &str, cap: usize) -> Vec<Vec<u8>> {
+        let mut parts: Vec<&str> = input.split('\n').collect();
+        // what follows the last newline is a line only when there is something
+        if parts.last() == Some(&"") {
+            parts.pop();
+        }
+        let cut = |l: &&str| l.as_bytes()[..l.len().min(cap)].to_vec();
+        parts.iter().map(cut).collect()
+    }
+
+    #[tokio::test]
+    async fn a_line_is_cut_at_the_cap_wherever_the_reads_end() {
+        for input in [
+            "",
+            "\n",
+            "abc\n",
+            "abc",
+            "abcd\nx\n",
+            "abcde\nx",
+            "\n\nabcdefghijk\n\nxy",
+            "abcdefghijklmnop",
+        ] {
+            // a cap of 4 with reads of 1 to 7 bytes: the newline falls before, at and after the cap, and between two reads
+            for size in 1..=7 {
+                let (mut sync, mut asynch) = (Vec::new(), Vec::new());
+                let mut r = std::io::BufReader::with_capacity(size, input.as_bytes());
+                while let Some(line) = read_line_capped_sync(&mut r, 4).unwrap() {
+                    sync.push(line);
+                }
+                let mut r = tokio::io::BufReader::with_capacity(size, input.as_bytes());
+                while let Some(line) = read_line_capped(&mut r, 4).await.unwrap() {
+                    asynch.push(line);
+                }
+                assert_eq!(sync, lines(input, 4), "{input:?} by {size}");
+                assert_eq!(asynch, sync, "{input:?} by {size}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -463,3 +463,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S24 | Responses: a failure while a call is written still delivers the reasoning that was held back for after the call. The call stays `incomplete`, without its done events: taking over the order of Messages, as proposed here, would have marked it `completed`, and a client could have run it with half its arguments |
 | S22 | `toolcall::typed_value` and `is_text`: the pieces of a streamed call and its final parse give a parameter its type by one rule |
 | S23 (rest) | One `holdback` for the thinking and the tool-call reader, with tests of its own, and `prompt_cache::lcp` in the device request path |
+| S19 | `mcp::take_line`: the blocking and the async reader of a capped line share their one step; the test ran on both old copies first |
