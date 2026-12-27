@@ -469,3 +469,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S21 | `spec_support::mtp_depth`: the draft length of the Bonsai head for HIP and Vulkan. HIP still leaves the head out past 32,768 cells unless asked, Vulkan does not; whether it should was not examined |
 | S14 | `sampling_limits`: the ranges of `temperature`, `top_p`, `top_k` and `min_p` for a request, a model file and the web page, whose temperature still ends at 2 (S21-R009) |
 | B14 (thresholds) | `actdump::{write_up_taus, read_up_taus}`: `strata actstat` and the HIP engine had a reader each for the file that the first writes |
+| B14 (shards) | `strata_gguf::shard_name` for the loader and `strata models list`; a number with a sign in it is no shard number |

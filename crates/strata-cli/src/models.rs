@@ -30,15 +30,6 @@ pub fn search_dirs(
     dirs
 }
 
-/// `name-00002-of-00005.gguf` -> (`name`, 2, 5).
-fn shard_of(file: &str) -> Option<(String, usize, usize)> {
-    let stem = file.strip_suffix(".gguf")?;
-    let (head, count) = stem.rsplit_once("-of-")?;
-    let (name, no) = head.rsplit_once('-')?;
-    (no.len() == 5 && count.len() == 5).then_some(())?;
-    Some((name.to_owned(), no.parse().ok()?, count.parse().ok()?))
-}
-
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -73,9 +64,10 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Value> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match shard_of(&fname) {
+        match strata_gguf::shard_name(&fname) {
             Some((stem, no, count)) => {
-                groups.entry((dir, stem, count)).or_default().insert(no, f);
+                let key = (dir, stem.to_owned(), count);
+                groups.entry(key).or_default().insert(no, f);
             }
             None => {
                 let stem = fname.trim_end_matches(".gguf").to_owned();

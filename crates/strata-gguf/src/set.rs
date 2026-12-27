@@ -13,13 +13,49 @@ pub struct GgufSet {
     index: HashMap<String, (usize, usize)>,
 }
 
-/// Parses `<stem>-NNNNN-of-MMMMM.gguf` into `(stem, no, count)`.
-fn split_name(path: &Path) -> Option<(String, usize, usize)> {
-    let name = path.file_name()?.to_str()?.strip_suffix(".gguf")?;
-    let (head, count) = name.rsplit_once("-of-")?;
+/// The parts of a shard's file name, `<stem>-NNNNN-of-MMMMM.gguf`: the stem, the shard's number and how many there are. `None` for the
+/// name of a whole model.
+#[must_use]
+pub fn shard_name(file: &str) -> Option<(&str, usize, usize)> {
+    let number = |s: &str| {
+        let digits = s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| s.parse().ok()).flatten()
+    };
+    let (head, count) = file.strip_suffix(".gguf")?.rsplit_once("-of-")?;
     let (stem, no) = head.rsplit_once('-')?;
-    (no.len() == 5 && count.len() == 5).then_some(())?;
-    Some((stem.to_owned(), no.parse().ok()?, count.parse().ok()?))
+    Some((stem, number(no)?, number(count)?))
+}
+
+/// [`shard_name`] of the file at `path`.
+fn split_name(path: &Path) -> Option<(&str, usize, usize)> {
+    shard_name(path.file_name()?.to_str()?)
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::shard_name;
+
+    // covers S01-R006
+    #[test]
+    fn a_shard_is_told_by_five_digits_twice() {
+        assert_eq!(shard_name("m-00002-of-00005.gguf"), Some(("m", 2, 5)));
+        assert_eq!(
+            shard_name("a-of-b-Q4-00001-of-00001.gguf"),
+            Some(("a-of-b-Q4", 1, 1))
+        );
+        for whole in [
+            "m.gguf",
+            "m-00002-of-00005",
+            "m-2-of-5.gguf",
+            "m-000002-of-000005.gguf",
+            "m-0000a-of-00005.gguf",
+            // Rust reads a sign as part of a number
+            "m-+0001-of-+0002.gguf",
+            "00002-of-00005.gguf",
+        ] {
+            assert_eq!(shard_name(whole), None, "{whole}");
+        }
+    }
 }
 
 impl GgufSet {
