@@ -475,3 +475,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | B14 (bias) | One `blocks::add_bias` for the projections of the MoE family |
 | B14 (usage) | `openai::usage`: the object of a chat completion, for its five places. |
 | B14 (bytes) | `le_bytes::{write, to_vec, read}`: the parallel conversion of long arrays, eight times in `slotfile.rs` and the Vulkan engine. B14 is done but for `rope_pairs`, whose other copy is in the frozen `strata-gpu` |
+| W15, W16 | `strata-hip/src/qsa_plan.rs`: the blocks that a chunk completes and the cell budget of the sparse selection, checked against counting and the reference selection. The rows form is still checked row by row in the kernel's entry point only |

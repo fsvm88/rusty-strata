@@ -40,6 +40,7 @@ pub mod model4;
 pub mod moe;
 pub mod nemotron;
 pub mod offload;
+mod qsa_plan;
 mod shapes;
 mod shared_impl;
 mod spin_pool;
@@ -2900,29 +2901,18 @@ impl Hip {
         eps: f32,
         theta_scale: f32,
     ) -> Result<usize, HipError> {
-        if ratio == 0 || n == 0 {
+        let blocks = qsa_plan::completed_blocks(pos0, n, ratio)?;
+        if blocks.is_empty() {
             return Ok(0);
         }
-        let Some(end) = pos0.checked_add(n).filter(|&e| e <= i32::MAX as usize) else {
-            return Err(HipError::Invalid(format!(
-                "indexer chunk of {n} cells from {pos0}"
-            )));
-        };
-        // the cell counts that complete a block: multiples of `ratio` in `pos0 + 1 ..= pos0 + n`
-        let first_end = (pos0 + 1).next_multiple_of(ratio);
-        let last_end = end / ratio * ratio;
-        if first_end > last_end {
-            return Ok(0);
-        }
-        let b0 = first_end / ratio - 1;
-        let nb = (last_end - first_end) / ratio + 1;
+        let (b0, nb) = (blocks.start, blocks.len());
         let first = b0 * ratio;
         let row_bytes = dim.saturating_mul(4);
         if dim == 0
             || dim > 256
             || n_rot > dim
-            || last_end.saturating_mul(row_bytes) > raw.bytes
-            || (b0 + nb).saturating_mul(row_bytes) > pooled.bytes
+            || (blocks.end * ratio).saturating_mul(row_bytes) > raw.bytes
+            || blocks.end.saturating_mul(row_bytes) > pooled.bytes
             || row_bytes > k_norm.bytes
         {
             return Err(HipError::Invalid(
@@ -2930,8 +2920,7 @@ impl Hip {
             ));
         }
         let rows = chunk::view(pooled, b0 * dim, nb * dim);
-        // SAFETY: the checked ranges: blocks `b0..b0 + nb` read cells `first..last_end` of `raw` and write rows
-        // `b0..b0 + nb` of `pooled`.
+        // SAFETY: the checked ranges: `blocks` reads cells `first..blocks.end * ratio` of `raw` and writes its rows of `pooled`.
         check("indexer_pool", unsafe {
             ffi::strata_hip_indexer_pool(
                 raw.ptr.cast(),
@@ -3023,36 +3012,21 @@ impl Hip {
         width: usize,
     ) -> Result<usize, HipError> {
         int_args(&[n_cells, ratio, width])?;
-        if ratio == 0 || n_cells <= width {
-            return Err(HipError::Invalid(
-                "QSA selection needs a ratio and more cells than the width".into(),
-            ));
-        }
-        let tail = n_cells % ratio;
-        let n_blocks = (n_cells - tail) / ratio;
-        let Some(budget) = width.checked_sub(tail) else {
-            return Err(HipError::Invalid("QSA width below the tail".into()));
-        };
-        let (whole, rest) = (budget / ratio, budget % ratio);
-        if whole >= n_blocks {
-            return Err(HipError::Invalid(
-                "QSA budget reaches past the blocks".into(),
-            ));
-        }
-        if !f32_fits(0, n_blocks, scores.bytes) || !f32_fits(0, width, cells.bytes) {
+        let b = qsa_plan::budget(n_cells, ratio, width)?;
+        if !f32_fits(0, b.blocks, scores.bytes) || !f32_fits(0, width, cells.bytes) {
             return Err(HipError::Invalid("QSA buffers too small".into()));
         }
-        // SAFETY: the checked buffers hold `n_blocks` scores and `width` cells; the kernel reads only those scores and
-        // writes the `budget` block cells and the `tail` cells, `width` in all.
+        // SAFETY: the checked buffers hold `b.blocks` scores and `width` cells; the kernel reads only those scores and
+        // writes the `b.cells` block cells and the `b.tail` cells, `width` in all.
         check("qsa_select", unsafe {
             ffi::strata_hip_qsa_select(
                 scores.ptr.cast(),
-                n_blocks as i32,
+                b.blocks as i32,
                 ratio as i32,
-                whole as i32,
-                rest as i32,
-                tail as i32,
-                budget as i32,
+                b.whole as i32,
+                b.rest as i32,
+                b.tail as i32,
+                b.cells as i32,
                 cells.ptr.cast(),
                 self.stream,
             )
