@@ -3,7 +3,8 @@
 ## Survey of small pure helpers, 2026-12-27 (user: "evaluate each function for repeated work that can be pushed in smaller, pure, unit-testable helpers"): SURVEY DONE, nothing built
 - Result, ranked, with an order of work: `ai-docs/research/refactor-survey.md`, section 14. No source changed. Waiting for the user's pick.
 - 17 bugs found on the way, not fixed: section 14, table A. Four reproduced on a copy (MCP loop runs a tool beside an own call; a cancelled prompt keeps old logits; `nemochonk` widths unchecked; Responses tool arguments).
-- Not measured: what the draft head's double recording (A3, `model35.rs:2565`/`:2608`) costs in acceptance on Bonsai.
+- Not measured: what A3 costs in draft acceptance on Bonsai (rows recorded twice, `model35.rs:2565`/`:2608`: the draft head loses the last up to 256 prompt rows). Measure with short prompts.
+- Per-function verdicts and test cases: `ai-docs/research/helper-survey/` (sub-agents' claims).
 
 ## Refactoring, 2026-12-27 (user: "more pure functions ... properly unit-tested", file loading "written once"): DONE, not pushed
 - `6810bca9`.. on `main`: one tensor reader (`GgufSet::view`), one key reader (`Keys`), `<Hparams>::read` per CPU loader, `weights`/`embed_rows` in HIP, `ReplyRoute` in the server, `launch`/`kld`/`serve` rules as functions. Table, behaviour changes and evidence: `ai-docs/research/refactor-survey.md`, section 13; design: ADR 0059.
