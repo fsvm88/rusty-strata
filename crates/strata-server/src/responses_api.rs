@@ -206,9 +206,7 @@ pub(crate) async fn responses(
                 return Ok(Sse::new(tokio_stream::iter(events)).into_response());
             }
             (Some(m), _) => return Err(ApiError::server(m).into()),
-            (None, None) => {
-                return Err(ApiError::server("the engine ended without a result").into());
-            }
+            (None, None) => return Err(monitor.no_result().into()),
             (None, Some(_)) if called => Ok(None),
             (None, Some(fin)) => f.validate(&content, fin).map(Some),
         };
@@ -265,10 +263,7 @@ pub(crate) async fn responses(
             return Ok(Sse::new(tokio_stream::iter(events)).into_response());
         }
         let Some(done) = events.pop() else {
-            let e: responses::RespError =
-                ApiError::server("the engine ended without a result").into();
-            monitor.error(e.status.as_u16(), &resp_error_body(&e));
-            return Err(e);
+            return Err(monitor.no_result().into());
         };
         if done["type"] == "response.failed" {
             let e = responses::RespError::structured(
@@ -282,10 +277,7 @@ pub(crate) async fn responses(
         // a worker that died without a `Done` (a panic outside the two catch_unwind blocks) leaves a bare
         // `output_text.delta` as the last event: answering `200 null` would hide the failure
         if done["response"].is_null() {
-            let e: responses::RespError =
-                ApiError::server("the engine ended without a result").into();
-            monitor.error(e.status.as_u16(), &resp_error_body(&e));
-            return Err(e);
+            return Err(monitor.no_result().into());
         }
         let body = done["response"].clone();
         monitor.http(200, &body);
@@ -316,16 +308,12 @@ pub(crate) async fn responses(
         last = asm.push(o, &mut call_id).pop().or(last);
     }
     let Some(done) = last else {
-        let e: responses::RespError = ApiError::server("the engine ended without a result").into();
-        monitor.error(e.status.as_u16(), &resp_error_body(&e));
-        return Err(e);
+        return Err(monitor.no_result().into());
     };
     // the same guard as the structured path: a worker that died without a `Done` can leave a bare
     // `output_text.delta` as the last event, and `200 null` would hide the failure
     if done["response"].is_null() {
-        let e: responses::RespError = ApiError::server("the engine ended without a result").into();
-        monitor.error(e.status.as_u16(), &resp_error_body(&e));
-        return Err(e);
+        return Err(monitor.no_result().into());
     }
     let body = done["response"].clone();
     monitor.http(200, &body);

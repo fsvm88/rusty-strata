@@ -112,10 +112,8 @@ pub(crate) async fn messages(
     }
     if !finished {
         // the worker ended without `Done` or `Failed` (a panic outside the catch_unwind regions): answering 200 with
-        // an empty message used to hide it; the siblings answer 503 for the same state
-        return Err(ApiError::server(
-            "the worker ended before the reply was finished",
-        ));
+        // an empty message used to hide it
+        return Err(monitor.no_result());
     }
     let body = anthropic::fold_message(&events);
     monitor.http(200, &body);

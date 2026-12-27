@@ -209,9 +209,7 @@ pub(crate) async fn chat_completions(
         }
     }
     let Some((mid, finish, pt, ct, cached)) = last else {
-        let e = ApiError::server("the engine ended without a result");
-        monitor.error(e.status.as_u16(), &e.body());
-        return Err(e);
+        return Err(monitor.no_result());
     };
     let verdict = format.as_ref().map(|f| f.validate(&content, finish));
     // a structured request was not counted at the end of the generation: the handler decides now that it has seen the

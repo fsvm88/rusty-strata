@@ -157,6 +157,14 @@ impl Monitor {
         self.metrics.monitor_http(self.id, status, body);
     }
 
+    /// The answer of a request whose worker ended without `Done` or `Failed` (a panic outside its `catch_unwind` regions),
+    /// recorded as an error: without it the record would end as `completed`.
+    pub(crate) fn no_result(&self) -> ApiError {
+        let e = ApiError::server("the engine ended without a result");
+        self.error(e.status.as_u16(), &e.body());
+        e
+    }
+
     /// The status of a streamed answer (it records no body).
     pub(crate) fn status(&self, status: u16) {
         self.metrics.monitor_status(self.id, status);
@@ -474,5 +482,36 @@ mod ticket_tests {
         assert_eq!(m.busy(), (false, 1), "a waiting request is queued");
         t.start_unobserved();
         assert_eq!(m.busy(), (false, 0), "the slot operation took it out");
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    // covers S15-R007
+    #[test]
+    fn a_worker_that_ends_without_a_result_leaves_an_error_record() {
+        let metrics = Arc::new(metrics::Metrics::new("m", 1024));
+        metrics.enable_monitor(1 << 20);
+        let begin = || Monitor {
+            metrics: metrics.clone(),
+            id: metrics.monitor_begin("/v1/messages", "m", &json!({}), false, None),
+            armed: true,
+        };
+        let state = |id: u64| {
+            let r = metrics.monitor_record(&id.to_string()).unwrap();
+            (r["state"].clone(), r["http_status"].clone())
+        };
+        let ok = begin();
+        let id = ok.id();
+        ok.http(200, &json!({}));
+        drop(ok);
+        assert_eq!(state(id), (json!("completed"), json!(200)));
+        let lost = begin();
+        let id = lost.id();
+        assert_eq!(lost.no_result().status.as_u16(), 503);
+        drop(lost);
+        assert_eq!(state(id), (json!("error"), json!(503)));
     }
 }

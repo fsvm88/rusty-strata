@@ -408,3 +408,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | - | `strata_status` polls each started launch once: one that failed between two polls was dropped without a record |
 | A17 | The readers of an activation dump report a file cut inside a record, wherever the cut is; the end between two records is still the end |
 | A8 | One `hook::before_load` for all five places: a HIP start logs what the program prints and names the error once |
+| A10 | `Monitor::no_result` answers and records a worker that ended without a result, for the three APIs; Messages and one arm of Responses recorded it as completed |
