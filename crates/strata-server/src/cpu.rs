@@ -1020,10 +1020,7 @@ impl Engine for CpuEngine {
             AnyModel::Qwen4(m) => slot.into_qwen4(m).map(AnyState::Qwen4),
         }
         .map_err(|e| SlotFail::Refused(e.to_string()))?;
-        let size = state
-            .bytes()
-            .saturating_add(ids.len().saturating_mul(4))
-            .saturating_add(logits.len().saturating_mul(4));
+        let size = crate::prompt_cache::retained_bytes(state.bytes(), ids.len(), logits.len());
         let n = ids.len();
         w.cache
             .lock()
@@ -1166,10 +1163,11 @@ impl Engine for CpuEngine {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // the budget must include what the entry retains besides the state: the ids and the prompt-end logits
-                let retained = st
-                    .bytes()
-                    .saturating_add(upto.saturating_mul(4))
-                    .saturating_add(logits.map_or(0, |l| l.len() * 4));
+                let retained = crate::prompt_cache::retained_bytes(
+                    st.bytes(),
+                    upto,
+                    logits.map_or(0, |l| l.len()),
+                );
                 if checkpoint {
                     c.insert_checkpoint(&req.ids[..upto], st, logits, retained, role);
                 } else {

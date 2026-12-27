@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvFormat;
+use strata_engine::model::SeqState;
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpSubsetHead, MtpTuning};
+use strata_engine::seq_lm::SeqLm;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_hip::bailing::HipBailing;
@@ -369,6 +371,7 @@ impl LoadedModel {
         let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
         let n = self.total_layers();
         match self {
+            // shape-only MoE states keep their model-free binders (the CPU models have differing layer lists)
             Self::Moe(m) => {
                 let (nkv, hd) = m.kv_shape();
                 let st = match m.family() {
@@ -379,60 +382,21 @@ impl LoadedModel {
                 .map_err(|e| Unsupported(e.to_string()))?;
                 m.install_slot_state(st)?;
             }
-            Self::Qwen35(m) => {
-                let st = slot
-                    .into_qwen35(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
+            // qwen4exp's state is SeqState4 rather than SeqState
             Self::Qwen4(m) => {
                 let st = slot
                     .into_qwen4(m.cpu())
                     .map_err(|e| Unsupported(e.to_string()))?;
                 m.install_slot_state(st)?;
             }
-            Self::Deepseek2(m) => {
-                let st = slot
-                    .into_deepseek2(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
-            Self::GptOss(m) => {
-                let st = slot
-                    .into_gptoss(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
-            Self::Lfm2(m) => {
-                let st = slot
-                    .into_lfm2(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
-            Self::Gemma4(m) => {
-                let st = slot
-                    .into_gemma4(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
-            Self::Nemotron(m) => {
-                let st = slot
-                    .into_nemotron_h(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
-            Self::Bailing(m) => {
-                let st = slot
-                    .into_bailingmoe3(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
-            Self::Granite(m) => {
-                let st = slot
-                    .into_granitehybrid(m.cpu())
-                    .map_err(|e| Unsupported(e.to_string()))?;
-                m.install_slot_state(st)?;
-            }
+            Self::Qwen35(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
+            Self::Deepseek2(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
+            Self::GptOss(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
+            Self::Lfm2(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
+            Self::Gemma4(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
+            Self::Nemotron(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
+            Self::Bailing(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
+            Self::Granite(m) => m.install_slot_state(slot_seq(m.cpu(), slot)?)?,
         }
         Ok((ids, logits))
     }
@@ -589,6 +553,26 @@ struct PassGuard {
     resident: Option<u64>,
 }
 
+/// The adaptive-pass ticks: `n` tokens, except a `qwen4exp` prompt counts zero (ADR 0051 step 2).
+fn adapt_ticks(qwen4_prompt: bool, n: usize) -> u64 {
+    if qwen4_prompt { 0 } else { n as u64 }
+}
+
+/// Applies a model operation's outcome: success appends the fed tokens and ticks, failure only marks the sequence failed.
+fn record<T>(
+    out: Result<T, strata_hip::HipError>,
+    history: &mut Vec<u32>,
+    adapt_tokens: &mut u64,
+    failed: &mut bool,
+    fed: &[u32],
+    ticks: u64,
+) -> Result<T, strata_hip::HipError> {
+    let value = out.inspect_err(|_| *failed = true)?;
+    history.extend_from_slice(fed);
+    *adapt_tokens += ticks;
+    Ok(value)
+}
+
 impl Seq {
     /// The guard at the start of a pass (S19-R159): at most every `every`, reads the card; below the reserve it waits for
     /// the device and frees the coldest resident experts covering the shortfall, so the pass runs on the smaller placement.
@@ -651,16 +635,27 @@ impl Seq {
         }
     }
 
-    /// What a prompt of `n` tokens adds to the adaptive-pass tick. A `qwen4exp` model keeps the prompt's routing out of the
-    /// route counts (ADR 0051 step 2), so a prompt carries no new evidence and does not bring a pass (which would decay the
-    /// totals for nothing) any nearer.
-    fn prompt_adapt_ticks(&self, n: usize) -> u64 {
-        if matches!(self.model, LoadedModel::Qwen4(_)) {
-            0
-        } else {
-            n as u64
-        }
+    fn record<T>(
+        &mut self,
+        out: Result<T, strata_hip::HipError>,
+        fed: &[u32],
+        ticks: u64,
+    ) -> Result<T, strata_hip::HipError> {
+        record(
+            out,
+            &mut self.history,
+            &mut self.adapt_tokens,
+            &mut self.failed,
+            fed,
+            ticks,
+        )
     }
+}
+
+/// Binds a decoded slot to a CPU model through [`SeqLm::slot_decode`], mapping a mismatch to the engine's error.
+fn slot_seq<M: SeqLm + ?Sized>(cpu: &M, slot: Slot) -> Result<SeqState, strata_hip::HipError> {
+    cpu.slot_decode(slot)
+        .map_err(|e| strata_hip::HipError::Unsupported(e.to_string()))
 }
 
 /// A state read back and the encoder that turns it into slot bytes, as one closure that owns its inputs (S19-R125).
@@ -695,49 +690,23 @@ impl DeviceSeq for Seq {
     /// One token through the model; the sequence is marked failed on an error.
     fn step(&mut self, token: u32) -> Result<Vec<f32>, strata_hip::HipError> {
         self.guard_pass()?;
-        match self.model.forward(token) {
-            Ok(l) => {
-                self.history.push(token);
-                self.adapt_tokens += 1;
-                Ok(l)
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        }
+        let out = self.model.forward(token);
+        self.record(out, &[token], 1)
     }
 
     /// Reads `tokens` without logits; the sequence is marked failed on an error.
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), strata_hip::HipError> {
         self.guard_pass()?;
-        match self.model.prefill(tokens) {
-            Ok(()) => {
-                self.history.extend_from_slice(tokens);
-                self.adapt_tokens += self.prompt_adapt_ticks(tokens.len());
-                Ok(())
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        }
+        let ticks = adapt_ticks(matches!(self.model, LoadedModel::Qwen4(_)), tokens.len());
+        let out = self.model.prefill(tokens);
+        self.record(out, tokens, ticks)
     }
 
     /// The logits after every token, row after row; `qwen4exp` uses its token-batched window (grouped experts for n > 1).
     fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
         self.guard_pass()?;
-        match self.model.window(tokens) {
-            Ok(rows) => {
-                self.history.extend_from_slice(tokens);
-                self.adapt_tokens += tokens.len() as u64;
-                Ok(rows)
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        }
+        let out = self.model.window(tokens);
+        self.record(out, tokens, tokens.len() as u64)
     }
 
     fn prefill_piece(&self) -> usize {
@@ -756,33 +725,16 @@ impl DeviceSeq for Seq {
     /// One token with its residual stream; the sequence is marked failed on an error.
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
         self.guard_pass()?;
-        match self.model.forward_residual(token) {
-            Ok(r) => {
-                self.history.push(token);
-                self.adapt_tokens += 1;
-                Ok(r)
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        }
+        let out = self.model.forward_residual(token);
+        self.record(out, &[token], 1)
     }
 
     /// The prompt's residual rows in chunks; the sequence is marked failed on an error.
     fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, strata_hip::HipError> {
         self.guard_pass()?;
-        match self.model.prefill_residual(tokens) {
-            Ok(r) => {
-                self.history.extend_from_slice(tokens);
-                self.adapt_tokens += self.prompt_adapt_ticks(tokens.len());
-                Ok(r)
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        }
+        let ticks = adapt_ticks(matches!(self.model, LoadedModel::Qwen4(_)), tokens.len());
+        let out = self.model.prefill_residual(tokens);
+        self.record(out, tokens, ticks)
     }
 
     /// A verify window with the residual stream of every token, one chunk step; the sequence is marked failed on an
@@ -792,17 +744,8 @@ impl DeviceSeq for Seq {
         tokens: &[u32],
     ) -> Result<(Vec<f32>, Vec<f32>), strata_hip::HipError> {
         self.guard_pass()?;
-        match self.model.window_residual(tokens) {
-            Ok(r) => {
-                self.history.extend_from_slice(tokens);
-                self.adapt_tokens += tokens.len() as u64;
-                Ok(r)
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        }
+        let out = self.model.window_residual(tokens);
+        self.record(out, tokens, tokens.len() as u64)
     }
 
     /// The draft head's main model, read from the mapping (`qwen4exp` only).
@@ -967,22 +910,18 @@ impl DeviceSeq for Seq {
             return None;
         };
         let n_vocab = m.vocab();
-        Some(match m.forward_top(token, k) {
-            Ok(top) => {
-                self.history.push(token);
-                self.adapt_tokens += 1;
-                self.last_on_device = true;
-                Ok(crate::device_seq::TopStep {
-                    n_vocab,
-                    candidates: top.candidates,
-                    first_bad: top.first_bad,
-                })
-            }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
-        })
+        let out = m
+            .forward_top(token, k)
+            .map(|top| crate::device_seq::TopStep {
+                n_vocab,
+                candidates: top.candidates,
+                first_bad: top.first_bad,
+            });
+        let out = self.record(out, &[token], 1);
+        if out.is_ok() {
+            self.last_on_device = true;
+        }
+        Some(out)
     }
 
     fn sync_last(&mut self) -> Result<(), strata_hip::HipError> {
@@ -3458,6 +3397,54 @@ mod tests {
             &blended.ranked[..5],
             &[(0, 3), (1, 1), (0, 0), (1, 0), (0, 2)]
         );
+    }
+
+    #[test]
+    fn adapt_ticks_and_a_failure_mark_the_sequence_failed_without_appending() {
+        assert_eq!((adapt_ticks(true, 5), adapt_ticks(false, 5)), (0, 5));
+        let (mut h, mut t, mut f) = (vec![1, 2], 7, false);
+        let e: Result<Vec<f32>, _> = Err(strata_hip::HipError::Invalid("x".into()));
+        assert!(record(e, &mut h, &mut t, &mut f, &[3], 1).is_err() && f);
+        assert_eq!((h.clone(), t), (vec![1, 2], 7));
+        let ok = record(Ok(vec![9.0]), &mut h, &mut t, &mut f, &[3, 4], 2);
+        assert_eq!(ok.ok(), Some(vec![9.0]));
+        assert_eq!((h, t, f), (vec![1, 2, 3, 4], 9, true));
+    }
+
+    #[test]
+    fn seq_slot_decode_round_trips_and_refuses_bad_states() {
+        use strata_engine::attention::KvStore;
+        use strata_engine::model::{LayerState, Qwen35Moe};
+        use strata_engine::slotfile::Slot;
+        use strata_hip::HipError;
+
+        let set = GgufSet::from_bytes(strata_testkit::tiny_model_bytes(41, false)).unwrap();
+        let m = Qwen35Moe::load(&set).unwrap();
+        let id = set.model_id().to_string();
+        let ids = [5u32, 17, 3, 90];
+        let mut st = m.new_state();
+        let logits = m.forward_batch(&mut st, &ids).unwrap();
+        let slot = |st: &SeqState, ids: &[u32]| Slot::encode_qwen35(&id, ids, st, &logits);
+        let file = slot(&st, &ids);
+        let back = slot_seq(&m, Slot::decode(&file, &id).unwrap()).unwrap();
+        assert_eq!(slot(&back, &ids), file);
+
+        let refused = |bytes: &[u8], says: &str| {
+            let e = slot_seq(&m, Slot::decode(bytes, &id).unwrap())
+                .err()
+                .unwrap();
+            assert!(matches!(&e, HipError::Unsupported(m) if m.contains(says)));
+        };
+        let mut bad = st.clone();
+        let LayerState::Attn(c) = bad.layers.last_mut().unwrap() else {
+            panic!("the last layer is attention");
+        };
+        let row = m.hp.head_dim * m.hp.n_head_kv;
+        c.k = KvStore::from_f32(c.format, &vec![0.0; row], row);
+        refused(&slot(&bad, &ids), "layer 3");
+        let other = Slot::encode_qwen3(&id, &ids, &st, &logits);
+        refused(&other, "another architecture");
+        refused(&slot(&st, &ids[..3]), "position");
     }
 
     /// A profile is one (layer, expert) cell; 65535 x 65535 used to allocate ~17 GB.

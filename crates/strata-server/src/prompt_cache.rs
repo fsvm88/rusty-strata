@@ -83,6 +83,15 @@ pub fn usable_prefix(at: usize, len: usize) -> bool {
     at >= 1 && at < len.saturating_sub(1)
 }
 
+/// The total bytes a cached snapshot retains: its state bytes plus the token ids and logits row (4 bytes each),
+/// saturating instead of wrapping.
+#[must_use]
+pub(crate) fn retained_bytes(state_bytes: usize, ids: usize, logits: usize) -> usize {
+    state_bytes
+        .saturating_add(ids.saturating_mul(4))
+        .saturating_add(logits.saturating_mul(4))
+}
+
 /// Port of `strata::program::message_checkpoint_boundary` (`include/strata/program/message_boundary.hpp`): the
 /// position of the turn boundary just before a short final message, or `None`.
 ///
@@ -246,7 +255,15 @@ impl Schedule {
 
 #[cfg(test)]
 mod prefix_tests {
-    use super::usable_prefix;
+    use super::{retained_bytes, usable_prefix};
+
+    #[test]
+    fn a_snapshot_retains_its_state_ids_and_logits_with_saturating_bytes() {
+        let max = usize::MAX;
+        assert_eq!(retained_bytes(100, 3, 7), 140);
+        assert_eq!(retained_bytes(0, max / 4 + 1, 0), max);
+        assert_eq!(retained_bytes(max - 8, 1, 1), max);
+    }
 
     // covers S10-R011
     #[test]
