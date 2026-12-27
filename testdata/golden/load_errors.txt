@@ -1,0 +1,535 @@
+qwen35moe: as expected 34 keys, 27 absent tensors, 40 shapes, 56 loads
+  qwen35moe.full_attention_interval absent: loads, no change
+  qwen35moe.full_attention_interval of another type: loads, no change
+  qwen35moe.ssm.inner_size absent: loads, no change
+  qwen35moe.ssm.inner_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [512], found [4, 129]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+qwen35: as expected 28 keys, 22 absent tensors, 31 shapes, 46 loads
+  qwen35.full_attention_interval absent: loads, no change
+  qwen35.full_attention_interval of another type: loads, no change
+  qwen35.ssm.inner_size absent: loads, no change
+  qwen35.ssm.inner_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [512], found [4, 129]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+qwen3moe: as expected 19 keys, 14 absent tensors, 21 shapes, 30 loads
+  qwen3moe.attention.head_count_kv absent: error: tensor blk.0.attn_k.weight: expected dims [64, 64], found [64, 32]
+  qwen3moe.attention.key_length absent: loads, no change
+  qwen3moe.context_length absent: loads, no change
+  qwen3moe.context_length of another type: loads, no change
+  qwen3moe.expert_feed_forward_length absent: error: missing or invalid GGUF key qwen3moe.feed_forward_length
+  qwen3moe.rope.dimension_count absent: loads, no change
+  qwen3moe.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+qwen3: as expected 16 keys, 13 absent tensors, 19 shapes, 28 loads
+  qwen3.attention.head_count_kv absent: error: tensor blk.0.attn_k.weight: expected dims [64, 64], found [64, 32]
+  qwen3.attention.key_length absent: loads, no change
+  qwen3.context_length absent: loads, no change
+  qwen3.context_length of another type: loads, no change
+  qwen3.rope.dimension_count absent: loads, no change
+  qwen3.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+qwen2moe: as expected 20 keys, 17 absent tensors, 26 shapes, 40 loads
+  qwen2moe.attention.head_count_kv absent: error: tensor blk.0.attn_k.weight: expected dims [64, 64], found [64, 32]
+  qwen2moe.attention.key_length absent: loads, no change
+  qwen2moe.context_length absent: loads, no change
+  qwen2moe.context_length of another type: loads, no change
+  qwen2moe.expert_feed_forward_length absent: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 48, 8], found [64, 32, 8]
+  qwen2moe.expert_shared_feed_forward_length absent: error: tensor blk.0.ffn_gate_shexp.weight: expected dims [64, 96], found [64, 64]
+  qwen2moe.feed_forward_length absent: loads, no change
+  qwen2moe.feed_forward_length of another type: loads, no change
+  qwen2moe.rope.dimension_count absent: loads, no change
+  qwen2moe.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  blk.0.attn_q.bias absent: loads, no change
+  blk.0.attn_k.bias absent: loads, no change
+  blk.0.attn_v.bias absent: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+mixtral: as expected 19 keys, 12 absent tensors, 22 shapes, 32 loads
+  llama.attention.head_count_kv absent: error: tensor blk.0.attn_k.weight: expected dims [64, 64], found [64, 32]
+  llama.attention.key_length absent: loads, no change
+  llama.context_length absent: loads, no change
+  llama.context_length of another type: loads, no change
+  llama.expert_count absent: error: unsupported: dense llama not supported yet: this file has no llama.expert_count > 0, so it is a dense llama, which this engine does not run (only the mixture-of-experts llama, Mixtral, is implemented)
+  llama.rope.dimension_count absent: loads, no change
+  llama.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.attn_q.bias absent: loads, no change
+  blk.0.attn_k.bias absent: loads, no change
+  blk.0.attn_v.bias absent: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+gpt-oss: as expected 23 keys, 19 absent tensors, 25 shapes, 44 loads
+  gpt-oss.attention.head_count_kv absent: error: tensor blk.0.attn_k.weight: expected dims [64, 64], found [64, 32]
+  gpt-oss.attention.key_length absent: loads, no change
+  gpt-oss.attention.value_length absent: loads, no change
+  gpt-oss.context_length absent: loads, no change
+  gpt-oss.context_length of another type: loads, no change
+  gpt-oss.feed_forward_length absent: loads, no change
+  gpt-oss.feed_forward_length of another type: loads, no change
+  gpt-oss.rope.dimension_count absent: loads, no change
+  gpt-oss.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor output.weight: expected dims [64, 64], found [64, 96]
+  blk.0.attn_q.bias absent: loads, no change
+  blk.0.attn_k.bias absent: loads, no change
+  blk.0.attn_v.bias absent: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_gate_exps.bias one longer: error: tensor blk.0.ffn_gate_exps.bias: expected dims [256], found [32, 9]
+  blk.0.ffn_gate_exps.bias transposed: loads, no change
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.bias one longer: error: tensor blk.0.ffn_up_exps.bias: expected dims [256], found [32, 9]
+  blk.0.ffn_up_exps.bias transposed: loads, no change
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+  blk.0.ffn_down_exps.bias one longer: error: tensor blk.0.ffn_down_exps.bias: expected dims [512], found [64, 9]
+  blk.0.ffn_down_exps.bias transposed: loads, no change
+deepseek2: as expected 30 keys, 21 absent tensors, 39 shapes, 48 loads
+  deepseek2.attention.head_count_kv absent: loads, no change
+  deepseek2.attention.head_count_kv of another type: loads, no change
+  deepseek2.attention.key_length absent: loads, no change
+  deepseek2.attention.key_length of another type: loads, no change
+  deepseek2.attention.key_length_mla absent: error: unsupported: attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented
+  deepseek2.attention.value_length absent: loads, no change
+  deepseek2.attention.value_length of another type: loads, no change
+  deepseek2.attention.value_length_mla absent: error: unsupported: attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented
+  deepseek2.context_length absent: loads, no change
+  deepseek2.context_length of another type: loads, no change
+  deepseek2.expert_count absent: error: invalid hyperparameter: expert_count is zero
+  deepseek2.expert_feed_forward_length absent: error: invalid hyperparameter: expert_feed_forward_length is zero
+  deepseek2.expert_gating_func absent: loads: gating: Softmax
+  deepseek2.expert_group_count absent: loads: n_expert_groups: 0
+  deepseek2.expert_group_used_count absent: error: invalid hyperparameter: expert_group_used_count must be in 1..expert_group_count
+  deepseek2.expert_shared_count absent: error: invalid hyperparameter: expert_shared_count is zero: the shared expert is required (the reference loads its tensors)
+  deepseek2.expert_used_count absent: error: invalid hyperparameter: expert_used_count is zero
+  deepseek2.expert_weights_norm absent: loads: expert_weights_norm: false
+  deepseek2.expert_weights_scale absent: loads: expert_weights_scale: 0.0
+  deepseek2.feed_forward_length absent: error: invalid hyperparameter: feed_forward_length is zero but the model has dense layers
+  deepseek2.leading_dense_block_count absent: error: missing tensor blk.0.ffn_gate_inp.weight
+  deepseek2.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.attn_q_a.weight absent: error: unsupported: layer 0: the file mixes the plain and the low-rank query projection across layers
+  blk.0.attn_k_b.weight flat: error: tensor blk.0.attn_k_b.weight: expected dims [16, 24, 4], found [16, 96]
+  blk.0.attn_v_b.weight flat: error: tensor blk.0.attn_v_b.weight: expected dims [24, 16, 4], found [24, 64]
+  blk.1.exp_probs_b.bias absent: loads, no change
+  blk.1.ffn_gate_exps.weight flat: error: tensor blk.1.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_up_exps.weight flat: error: tensor blk.1.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_down_exps.weight flat: error: tensor blk.1.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+deepseek2-legacy: as expected 28 keys, 19 absent tensors, 36 shapes, 43 loads
+  deepseek2.attention.head_count_kv absent: loads, no change
+  deepseek2.attention.head_count_kv of another type: loads, no change
+  deepseek2.attention.key_length absent: error: unsupported: attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented
+  deepseek2.attention.value_length absent: error: unsupported: attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented
+  deepseek2.context_length absent: loads, no change
+  deepseek2.context_length of another type: loads, no change
+  deepseek2.expert_count absent: error: invalid hyperparameter: expert_count is zero
+  deepseek2.expert_feed_forward_length absent: error: invalid hyperparameter: expert_feed_forward_length is zero
+  deepseek2.expert_gating_func absent: loads, no change
+  deepseek2.expert_shared_count absent: error: invalid hyperparameter: expert_shared_count is zero: the shared expert is required (the reference loads its tensors)
+  deepseek2.expert_used_count absent: error: invalid hyperparameter: expert_used_count is zero
+  deepseek2.expert_weights_norm absent: loads, no change
+  deepseek2.expert_weights_scale absent: loads: expert_weights_scale: 0.0
+  deepseek2.feed_forward_length absent: error: invalid hyperparameter: feed_forward_length is zero but the model has dense layers
+  deepseek2.leading_dense_block_count absent: error: missing tensor blk.0.ffn_gate_inp.weight
+  deepseek2.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.attn_q_a.weight absent: error: unsupported: layer 0: the file mixes the plain and the low-rank query projection across layers
+  blk.1.ffn_gate_exps.weight flat: error: tensor blk.1.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_up_exps.weight flat: error: tensor blk.1.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_down_exps.weight flat: error: tensor blk.1.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+  blk.0.attn_kv_b.weight absent: error: unsupported: attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented
+  blk.0.attn_kv_b.weight padded with ones: error: tensor blk.0.attn_kv_b.weight: expected dims [24, 128], found [24, 128, 1, 1]
+deepseek32: as expected 34 keys, 27 absent tensors, 46 shapes, 58 loads
+  deepseek32.attention.head_count_kv absent: loads, no change
+  deepseek32.attention.head_count_kv of another type: loads, no change
+  deepseek32.attention.key_length absent: loads, no change
+  deepseek32.attention.key_length of another type: loads, no change
+  deepseek32.attention.key_length_mla absent: error: unsupported: attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented
+  deepseek32.attention.value_length absent: loads, no change
+  deepseek32.attention.value_length of another type: loads, no change
+  deepseek32.attention.value_length_mla absent: error: unsupported: attention.key_length_mla / value_length_mla are absent: only the MLA (absorbed) layout is implemented
+  deepseek32.context_length absent: loads, no change
+  deepseek32.context_length of another type: loads, no change
+  deepseek32.expert_count absent: error: invalid hyperparameter: expert_count is zero
+  deepseek32.expert_feed_forward_length absent: error: invalid hyperparameter: expert_feed_forward_length is zero
+  deepseek32.expert_gating_func absent: loads: gating: Softmax
+  deepseek32.expert_shared_count absent: error: invalid hyperparameter: expert_shared_count is zero: the shared expert is required (the reference loads its tensors)
+  deepseek32.expert_used_count absent: error: invalid hyperparameter: expert_used_count is zero
+  deepseek32.expert_weights_norm absent: loads: expert_weights_norm: false
+  deepseek32.expert_weights_scale absent: loads: expert_weights_scale: 0.0
+  deepseek32.feed_forward_length absent: error: invalid hyperparameter: feed_forward_length is zero but the model has dense layers
+  deepseek32.leading_dense_block_count absent: error: missing tensor blk.0.ffn_gate_inp.weight
+  deepseek32.rope.freq_base absent: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.attn_k_b.weight flat: error: tensor blk.0.attn_k_b.weight: expected dims [16, 24, 4], found [16, 96]
+  blk.0.attn_v_b.weight flat: error: tensor blk.0.attn_v_b.weight: expected dims [24, 16, 4], found [24, 64]
+  blk.1.exp_probs_b.bias absent: loads, no change
+  blk.1.ffn_gate_exps.weight flat: error: tensor blk.1.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_up_exps.weight flat: error: tensor blk.1.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_down_exps.weight flat: error: tensor blk.1.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+deepseek4: as expected 59 keys, 41 absent tensors, 58 shapes, 79 loads
+  deepseek4.attention.head_count_kv absent: loads, no change
+  deepseek4.attention.head_count_kv of another type: loads, no change
+  deepseek4.attention.value_length absent: loads, no change
+  deepseek4.context_length absent: loads, no change
+  deepseek4.context_length of another type: loads, no change
+  deepseek4.feed_forward_length absent: loads, no change
+  deepseek4.feed_forward_length of another type: loads, no change
+  token_embd.weight one longer: error: tensor blk.0.ffn_gate_tid2eid.weight: expected dims [2, 97], found [2, 96]
+  token_embd.weight transposed: error: tensor blk.0.ffn_gate_tid2eid.weight: expected dims [2, 64], found [2, 96]
+  blk.0.attn_output_a.weight one longer: error: tensor blk.0.attn_output_a.weight: expected dims [128, 16, 2], found [128, 33]
+  blk.0.attn_output_a.weight padded with ones: error: tensor blk.0.attn_output_a.weight: expected dims [128, 16, 2], found [128, 32, 1, 1]
+  blk.0.attn_output_a.weight transposed: error: tensor blk.0.attn_output_a.weight: expected dims [128, 16, 2], found [32, 128]
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+  blk.1.attn_compressor_ape.weight one longer: error: tensor blk.1.attn_compressor_ape.weight: expected dims [512], found [128, 5]
+  blk.1.attn_compressor_ape.weight transposed: loads, no change
+  blk.1.indexer_compressor_ape.weight one longer: error: tensor blk.1.indexer_compressor_ape.weight: expected dims [512], found [128, 5]
+  blk.1.indexer_compressor_ape.weight transposed: loads, no change
+  blk.0.ffn_gate_tid2eid.weight padded with ones: error: tensor blk.0.ffn_gate_tid2eid.weight: expected dims [2, 96], found [2, 96, 1, 1]
+deepseek41: as expected 84 keys, 37 absent tensors, 53 shapes, 73 loads
+  deepseek41.attention.head_count_kv absent: loads, no change
+  deepseek41.attention.head_count_kv of another type: loads, no change
+  deepseek41.attention.indexer.candidate_source_layer absent: loads: Deepseek41Hparams { n_layer: 6, n_embd: 64, n_head: 4, head_dim: 64, rope: 16, q_lora: 32, o_groups: 2, o_lora: 16, n_swa: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_expert_shared: 1, expert_weights_scale: 1.5, expert_weights_norm: true, swiglu_clamp_exp: [2.0, 0.0, 1.5, 0.0, 3.0, 0.0], swiglu_clamp_shexp: [2.0, 0.0, 1.5, 0.0, 3.0, 0.0], idx_heads: 2, idx_dim: 32, top_k: 3, ratios: [0, 2, 2, 1, 1, 0], kv_src: [-1, 1, 1, 3, 3, -1], topk_src: [-1, 1, 1, 3, 4, -1], cand: None, engram: Some(EngramHparams { layers: [1, 3], n_gram: 3, heads_per_ngram: 2, head_dim: 8, mult: [76632096046245, 4839876093313, 35959672319349, 73987337458391, 67716810739261, 51510806800915], offsets: [0, 7, 18, 31, 48, 67, 90, 119], primes: [7, 11, 13, 17, 19, 23, 29, 31], pad: 2, token_map: [0, 1, 2, 3, 4, -1, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, -1, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, -1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, -1, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, -1, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, -1, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, -1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, -1, 4, 5] }), compress_rope_base: 50000.0, rope_base: 10000.0, hc_mult: 4, hc_sinkhorn_iters: 3, hc_eps: 1e-6, eps: 1e-6, n_vocab: 96 }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  deepseek41.attention.value_length absent: loads, no change
+  deepseek41.context_length absent: loads, no change
+  deepseek41.context_length of another type: loads, no change
+  deepseek41.feed_forward_length absent: loads, no change
+  deepseek41.feed_forward_length of another type: loads, no change
+  deepseek41.hash_layer_count absent: loads, no change
+  deepseek41.ple.layers absent: loads: Deepseek41Hparams { n_layer: 6, n_embd: 64, n_head: 4, head_dim: 64, rope: 16, q_lora: 32, o_groups: 2, o_lora: 16, n_swa: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_expert_shared: 1, expert_weights_scale: 1.5, expert_weights_norm: true, swiglu_clamp_exp: [2.0, 0.0, 1.5, 0.0, 3.0, 0.0], swiglu_clamp_shexp: [2.0, 0.0, 1.5, 0.0, 3.0, 0.0], idx_heads: 2, idx_dim: 32, top_k: 3, ratios: [0, 2, 2, 1, 1, 0], kv_src: [-1, 1, 1, 3, 3, -1], topk_src: [-1, 1, 1, 3, 4, -1], cand: Some(Candidates { src: 3, top_k_blocks: 3, block_size: 2 }), engram: None, compress_rope_base: 50000.0, rope_base: 10000.0, hc_mult: 4, hc_sinkhorn_iters: 3, hc_eps: 1e-6, eps: 1e-6, n_vocab: 96 }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  per_layer_token_embd.weight one longer: loads, no change
+  blk.0.attn_output_a.weight one longer: error: tensor blk.0.attn_output_a.weight: expected dims [128, 16, 2], found [128, 33]
+  blk.0.attn_output_a.weight padded with ones: error: tensor blk.0.attn_output_a.weight: expected dims [128, 16, 2], found [128, 32, 1, 1]
+  blk.0.attn_output_a.weight transposed: error: tensor blk.0.attn_output_a.weight: expected dims [128, 16, 2], found [32, 128]
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+bailingmoe3: as expected 42 keys, 36 absent tensors, 50 shapes, 77 loads
+  bailingmoe3.attention.head_count_kv absent: error: unsupported: bailingmoe3.attention.head_count_kv must be a per-layer array: it marks the delta-attention layers (0) and the MLA layers
+  bailingmoe3.attention.head_count_kv of another type: error: unsupported: bailingmoe3.attention.head_count_kv must be a per-layer array: it marks the delta-attention layers (0) and the MLA layers
+  bailingmoe3.attention.key_length absent: loads, no change
+  bailingmoe3.attention.key_length of another type: loads, no change
+  bailingmoe3.attention.q_lora_rank absent: error: missing tensor blk.3.attn_q.weight
+  bailingmoe3.attention.value_length absent: loads, no change
+  bailingmoe3.attention.value_length of another type: loads, no change
+  bailingmoe3.context_length absent: loads, no change
+  bailingmoe3.context_length of another type: loads, no change
+  bailingmoe3.expert_group_count absent: loads: n_groups: 1
+  bailingmoe3.expert_group_used_count absent: loads, no change
+  bailingmoe3.expert_shared_count absent: loads, no change
+  bailingmoe3.expert_shared_feed_forward_length absent: loads, no change
+  bailingmoe3.expert_weights_norm absent: loads: weights_norm: false
+  bailingmoe3.expert_weights_norm of another type: loads: weights_norm: false
+  bailingmoe3.expert_weights_scale absent: loads: weights_scale: 1.0
+  bailingmoe3.feed_forward_length absent: error: invalid hyperparameter: leading_dense_block_count needs feed_forward_length and at most block_count layers
+  bailingmoe3.kda.safe_gate absent: loads, no change
+  bailingmoe3.kda.safe_gate of another type: error: unsupported: kda.safe_gate = false is not implemented
+  bailingmoe3.leading_dense_block_count absent: error: missing tensor blk.0.ffn_gate_inp.weight
+  bailingmoe3.vocab_size absent: loads, no change
+  bailingmoe3.vocab_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ssm_conv1d_q.weight one longer: error: tensor blk.0.ssm_conv1d_q.weight: expected dims [256], found [4, 1, 65]
+  blk.0.ssm_conv1d_q.weight transposed: loads, no change
+  blk.0.ssm_conv1d_k.weight one longer: error: tensor blk.0.ssm_conv1d_k.weight: expected dims [256], found [4, 1, 65]
+  blk.0.ssm_conv1d_k.weight transposed: loads, no change
+  blk.0.ssm_conv1d_v.weight one longer: error: tensor blk.0.ssm_conv1d_v.weight: expected dims [256], found [4, 1, 65]
+  blk.0.ssm_conv1d_v.weight transposed: loads, no change
+  blk.0.ssm_a one longer: error: tensor blk.0.ssm_a: expected dims [4], found [1, 5]
+  blk.0.ssm_a transposed: loads, no change
+  blk.1.ffn_gate_exps.weight flat: error: tensor blk.1.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_up_exps.weight flat: error: tensor blk.1.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_down_exps.weight flat: error: tensor blk.1.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+  blk.3.attn_k_b.weight flat: error: tensor blk.3.attn_k_b.weight: expected dims [16, 32, 4], found [16, 128]
+  blk.3.attn_v_b.weight flat: error: tensor blk.3.attn_v_b.weight: expected dims [32, 16, 4], found [32, 64]
+granitehybrid: as expected 32 keys, 21 absent tensors, 31 shapes, 48 loads
+  granitehybrid.attention.head_count_kv absent: error: unsupported: granitehybrid.attention.head_count_kv must be a per-layer array: a zero marks a Mamba2 layer
+  granitehybrid.attention.head_count_kv of another type: error: unsupported: granitehybrid.attention.head_count_kv must be a per-layer array: a zero marks a Mamba2 layer
+  granitehybrid.attention.scale absent: loads: attention_scale: 0.0
+  granitehybrid.context_length absent: loads, no change
+  granitehybrid.context_length of another type: loads, no change
+  granitehybrid.embedding_scale absent: loads: embedding_scale: 0.0
+  granitehybrid.expert_count absent: error: missing tensor blk.0.ffn_gate.weight
+  granitehybrid.expert_shared_feed_forward_length absent: loads: n_ff_shexp: 0
+  granitehybrid.logit_scale absent: loads: logit_scale: 0.0
+  granitehybrid.residual_scale absent: loads: residual_scale: 0.0
+  granitehybrid.rope.dimension_count absent: loads, no change
+  granitehybrid.rope.freq_base absent: loads, no change
+  granitehybrid.rope.scaling.finetuned absent: loads: rope: true
+  granitehybrid.rope.scaling.finetuned of another type: loads, no change
+  granitehybrid.vocab_size absent: loads, no change
+  granitehybrid.vocab_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [768], found [4, 193]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.ssm_conv1d.bias absent: loads, no change
+  blk.0.ssm_a one longer: error: tensor blk.0.ssm_a: expected dims [4], found [1, 5]
+  blk.0.ssm_a transposed: loads, no change
+  blk.0.ssm_d one longer: error: tensor blk.0.ssm_d: expected dims [4], found [1, 5]
+  blk.0.ssm_d transposed: loads, no change
+  blk.0.ssm_norm.weight absent: loads, no change
+  blk.0.ssm_norm.weight one longer: error: tensor blk.0.ssm_norm.weight: expected dims [128], found [64, 3]
+  blk.0.ssm_norm.weight transposed: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+nemotron_h: as expected 32 keys, 18 absent tensors, 27 shapes, 44 loads
+  nemotron_h_moe.attention.key_length absent: loads, no change
+  nemotron_h_moe.attention.layer_norm_epsilon absent: loads, no change
+  nemotron_h_moe.attention.layer_norm_epsilon of another type: loads, no change
+  nemotron_h_moe.attention.layer_norm_rms_epsilon absent: loads, no change
+  nemotron_h_moe.attention.value_length absent: loads, no change
+  nemotron_h_moe.attention.value_length of another type: loads, no change
+  nemotron_h_moe.context_length absent: loads, no change
+  nemotron_h_moe.context_length of another type: loads, no change
+  nemotron_h_moe.expert_count absent: error: invalid hyperparameter: expert_used_count exceeds expert_count
+  nemotron_h_moe.expert_feed_forward_length absent: error: invalid hyperparameter: expert_feed_forward_length is zero
+  nemotron_h_moe.expert_group_count absent: loads, no change
+  nemotron_h_moe.expert_group_used_count absent: loads, no change
+  nemotron_h_moe.expert_group_used_count of another type: loads, no change
+  nemotron_h_moe.expert_shared_count absent: loads, no change
+  nemotron_h_moe.expert_shared_count of another type: loads, no change
+  nemotron_h_moe.expert_shared_feed_forward_length absent: error: invalid hyperparameter: expert_shared_feed_forward_length is zero
+  nemotron_h_moe.expert_used_count absent: error: invalid hyperparameter: expert_used_count is zero
+  nemotron_h_moe.expert_weights_norm absent: loads: weights_norm: false
+  nemotron_h_moe.expert_weights_norm of another type: loads: weights_norm: false
+  nemotron_h_moe.expert_weights_scale absent: loads: weights_scale: 0.0
+  nemotron_h_moe.rope.dimension_count absent: loads, no change
+  nemotron_h_moe.rope.freq_base absent: loads, no change
+  nemotron_h_moe.rope.scaling.finetuned absent: loads: rope: true
+  nemotron_h_moe.rope.scaling.finetuned of another type: loads, no change
+  nemotron_h_moe.vocab_size absent: loads, no change
+  nemotron_h_moe.vocab_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [768], found [4, 193]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.ssm_conv1d.bias absent: loads, no change
+  blk.0.ssm_a one longer: error: tensor blk.0.ssm_a: expected dims [4], found [1, 5]
+  blk.0.ssm_a transposed: loads, no change
+  blk.0.ssm_d one longer: error: tensor blk.0.ssm_d: expected dims [4], found [1, 5]
+  blk.0.ssm_d transposed: loads, no change
+  blk.0.ssm_norm.weight absent: loads, no change
+  blk.0.ssm_norm.weight one longer: error: tensor blk.0.ssm_norm.weight: expected dims [128], found [64, 3]
+  blk.0.ssm_norm.weight transposed: loads, no change
+  blk.1.ffn_gate_inp.weight absent: error: missing tensor blk.1.ffn_up.weight
+  blk.1.ffn_up_exps.weight flat: error: tensor blk.1.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_down_exps.weight flat: error: tensor blk.1.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+lfm2moe: as expected 20 keys, 21 absent tensors, 31 shapes, 44 loads
+  lfm2moe.attention.head_count_kv absent: error: unsupported: lfm2moe.attention.head_count_kv must be a per-layer array: a zero marks a short-convolution layer
+  lfm2moe.attention.head_count_kv of another type: error: unsupported: lfm2moe.attention.head_count_kv must be a per-layer array: a zero marks a short-convolution layer
+  lfm2moe.context_length absent: loads, no change
+  lfm2moe.context_length of another type: loads, no change
+  lfm2moe.expert_count absent: error: invalid hyperparameter: expert_count is zero
+  lfm2moe.expert_feed_forward_length absent: error: invalid hyperparameter: expert_feed_forward_length is zero
+  lfm2moe.expert_gating_func absent: loads: sigmoid_gating: false
+  lfm2moe.expert_used_count absent: error: invalid hyperparameter: expert_used_count is zero
+  lfm2moe.feed_forward_length absent: error: invalid hyperparameter: feed_forward_length is zero
+  lfm2moe.leading_dense_block_count absent: error: missing tensor blk.0.ffn_gate_inp.weight
+  lfm2moe.vocab_size absent: loads, no change
+  lfm2moe.vocab_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.shortconv.conv.weight one longer: error: tensor blk.0.shortconv.conv.weight: expected dims [192], found [3, 65]
+  blk.0.shortconv.conv.weight transposed: loads, no change
+  blk.1.ffn_gate_exps.weight flat: error: tensor blk.1.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_up_exps.weight flat: error: tensor blk.1.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.1.ffn_down_exps.weight flat: error: tensor blk.1.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+gemma4: as expected 34 keys, 21 absent tensors, 36 shapes, 54 loads
+  gemma4.attention.key_length_swa absent: error: unsupported: gemma4 needs attention.value_length equal to key_length (and the same for the sliding-window layers)
+  gemma4.attention.value_length_swa absent: loads, no change
+  gemma4.context_length absent: loads, no change
+  gemma4.context_length of another type: loads, no change
+  gemma4.embedding_length_per_layer_input absent: loads, no change
+  gemma4.expert_count absent: error: tensor blk.0.ffn_gate_up_exps.weight: expected dims [64, 32, 0], found [64, 32, 8]
+  gemma4.expert_feed_forward_length absent: error: invalid hyperparameter: expert_feed_forward_length is zero
+  gemma4.expert_used_count absent: error: invalid hyperparameter: expert_used_count is zero
+  gemma4.final_logit_softcapping absent: loads: softcap: 0.0
+  gemma4.rope.dimension_count absent: loads, no change
+  gemma4.rope.dimension_count_swa absent: loads, no change
+  gemma4.rope.freq_base_swa absent: loads: rope_base_swa: 1000000.0
+  token_embd.weight one longer: loads: n_vocab: 97 }
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  rope_freqs.weight absent: loads, no change
+  blk.0.attn_v.weight absent: loads, no change
+  blk.0.layer_output_scale.weight absent: loads, no change
+  blk.0.ffn_gate_inp.weight absent: loads, no change
+  blk.0.ffn_gate_up_exps.weight absent: error: missing tensor blk.0.ffn_gate_exps.weight
+  blk.0.ffn_gate_up_exps.weight flat: error: tensor blk.0.ffn_gate_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [16, 64, 8], found [16, 512]
+  blk.0.ffn_down_exps.scale absent: loads, no change
+  blk.2.ffn_gate_exps.weight flat: error: tensor blk.2.ffn_gate_exps.weight: expected dims [64, 16, 8], found [64, 128]
+  blk.2.ffn_up_exps.weight flat: error: tensor blk.2.ffn_up_exps.weight: expected dims [64, 16, 8], found [64, 128]
+nemochonk: as expected 49 keys, 43 absent tensors, 59 shapes, 86 loads
+  nemochonk.context_length absent: loads, no change
+  nemochonk.context_length of another type: loads, no change
+  nemochonk.expert_count absent: error: tensor blk.2.ffn_gate_inp.weight: expected dims [64, 0], found [64, 8]
+  nemochonk.expert_gating_func absent: error: unsupported: nemochonk: only sigmoid expert gating is implemented
+  nemochonk.expert_shared_count absent: loads, no change
+  nemochonk.expert_used_count absent: error: invalid hyperparameter: expert_used_count is zero
+  nemochonk.moe_latent_size absent: error: invalid hyperparameter: moe_latent_size is zero
+  nemochonk.rope.freq_base absent: loads, no change
+  nemochonk.rope.freq_base of another type: loads, no change
+  nemochonk.router_bias_space absent: error: unsupported: nemochonk router_bias_space ""
+  nemochonk.router_bias_space of another type: error: unsupported: nemochonk router_bias_space ""
+  nemochonk.vocab_size absent: loads, no change
+  nemochonk.vocab_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  blk.0.hc_attn_mix.weight one longer: error: tensor blk.0.hc_attn_mix.weight: expected dims [9], found [3, 4]
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [5632], found [4, 1409]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.hc_ffn_mix.weight one longer: error: tensor blk.0.hc_ffn_mix.weight: expected dims [9], found [3, 4]
+  blk.2.ffn_up_exps.weight flat: error: tensor blk.2.ffn_up_exps.weight: expected dims [24, 32, 8], found [24, 256]
+  blk.2.ffn_down_exps.weight flat: error: tensor blk.2.ffn_down_exps.weight: expected dims [32, 24, 8], found [32, 192]
+qwen4exp: as expected 40 keys, 35 absent tensors, 56 shapes, 72 loads
+  qwen4exp.full_attention_interval absent: loads, no change
+  qwen4exp.full_attention_interval of another type: loads, no change
+  qwen4exp.ssm.inner_size absent: loads, no change
+  qwen4exp.ssm.inner_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [512], found [4, 129]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+qwen4exp-ple: as expected 56 keys, 42 absent tensors, 62 shapes, 85 loads
+  qwen4exp.full_attention_interval absent: loads, no change
+  qwen4exp.full_attention_interval of another type: loads, no change
+  qwen4exp.ple.layers absent: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  qwen4exp.ple.layers of another type: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  qwen4exp.ssm.inner_size absent: loads, no change
+  qwen4exp.ssm.inner_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  per_layer_token_embd.weight one longer: loads, no change
+  per_layer_token_embd.weight padded with ones: error: tensor per_layer_token_embd.weight: expected dims [16, 379], found [16, 400, 1, 1]
+  per_layer_token_embd.weight transposed: error: tensor per_layer_token_embd.weight: expected dims [16, 379], found [400, 16]
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [512], found [4, 129]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+  blk.1.ple_conv1d.weight one longer: error: tensor blk.1.ple_conv1d.weight: expected dims [384], found [3, 129]
+  blk.1.ple_conv1d.weight transposed: loads, no change
+qwen4exp-qsa: as expected 40 keys, 38 absent tensors, 62 shapes, 80 loads
+  qwen4exp.attention.compress_ratios absent: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: Some((2, 16, 8)), ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  qwen4exp.attention.compress_ratios of another type: loads: Hp4 { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false], dense_limit: 18446744073709551615, index: Some((2, 16, 8)), ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  qwen4exp.attention.indexer.head_count absent: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
+  qwen4exp.attention.indexer.head_count of another type: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
+  qwen4exp.attention.indexer.key_length absent: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
+  qwen4exp.attention.indexer.key_length of another type: error: invalid hyperparameter: attention.compress_ratios is non-zero but attention.indexer.head_count/key_length are missing
+  qwen4exp.full_attention_interval absent: loads, no change
+  qwen4exp.full_attention_interval of another type: loads, no change
+  qwen4exp.ssm.inner_size absent: loads, no change
+  qwen4exp.ssm.inner_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [512], found [4, 129]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+  blk.3.indexer.q_proj.weight absent: loads: dense_limit: 11
+qwen4exp-packed: as expected 40 keys, 27 absent tensors, 49 shapes, 72 loads
+  qwen4exp.attention.recurrent_layers absent: loads, no change
+  qwen4exp.attention.recurrent_layers of another type: loads, no change
+  qwen4exp.full_attention_interval absent: loads, no change
+  qwen4exp.full_attention_interval of another type: loads, no change
+  qwen4exp.nextn_predict_layers absent: loads: Hp4 { n_layer: 5, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  qwen4exp.nextn_predict_layers of another type: loads: Hp4 { n_layer: 5, n_embd: 64, n_head: 4, n_head_kv: 2, head_dim: 16, n_expert: 8, n_expert_used: 2, n_ff_exp: 32, n_ff_shexp: 32, rope_base: 10000.0, n_rot: 8, eps: 1e-6, hc: 2, hc_rank: 8, linear: LinearShape { conv_kernel: 4, head_dim: 16, n_k_heads: 2, n_v_heads: 4 }, recurrent: [true, true, true, false, false], dense_limit: 18446744073709551615, index: None, ratios: [], n_vocab: 96, ple: None }, RopeScaling { kind: None, freq_base: 10000.0, factor: 1.0, freq_scale_in: 0.0, orig_ctx: 262144.0, ext_factor: 0.0, attn_factor: 1.0, beta_fast: 32.0, beta_slow: 1.0 }
+  qwen4exp.ssm.inner_size absent: loads, no change
+  qwen4exp.ssm.inner_size of another type: loads, no change
+  token_embd.weight one longer: error: tensor output.weight: expected dims [64, 97], found [64, 96]
+  token_embd.weight transposed: error: tensor token_embd.weight: expected dims [64, 64], found [96, 64]
+  output.weight absent: loads, no change
+  blk.0.hc_attn_down_inject.weight absent: error: missing tensor blk.0.hc_attn_down.weight
+  blk.0.hc_attn_down_inject.weight padded with ones: error: tensor blk.0.hc_attn_down_inject.weight: expected dims [128, 10], found [128, 10, 1, 1]
+  blk.0.hc_ffn_down_inject.weight absent: error: missing tensor blk.0.hc_ffn_down.weight
+  blk.0.hc_ffn_down_inject.weight padded with ones: error: tensor blk.0.hc_ffn_down_inject.weight: expected dims [128, 10], found [128, 10, 1, 1]
+  blk.0.attn_qkv_gate.weight absent: error: missing tensor blk.0.attn_qkv.weight
+  blk.0.attn_qkv_gate.weight padded with ones: error: tensor blk.0.attn_qkv_gate.weight: expected dims [64, 192], found [64, 192, 1, 1]
+  blk.0.ssm_conv1d.weight one longer: error: tensor blk.0.ssm_conv1d.weight: expected dims [512], found [4, 129]
+  blk.0.ssm_conv1d.weight transposed: loads, no change
+  blk.0.ssm_beta_alpha.weight absent: error: missing tensor blk.0.ssm_beta.weight
+  blk.0.ssm_beta_alpha.weight padded with ones: error: tensor blk.0.ssm_beta_alpha.weight: expected dims [64, 8], found [64, 8, 1, 1]
+  blk.0.ffn_gate_exps.weight flat: error: tensor blk.0.ffn_gate_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_up_exps.weight flat: error: tensor blk.0.ffn_up_exps.weight: expected dims [64, 32, 8], found [64, 256]
+  blk.0.ffn_down_exps.weight flat: error: tensor blk.0.ffn_down_exps.weight: expected dims [32, 64, 8], found [32, 512]
+  blk.4.nextn.eh_proj.weight absent: loads, no change
+  blk.4.nextn.eh_proj.weight one longer: loads, no change
+  blk.4.nextn.eh_proj.weight transposed: loads, no change
+  blk.4.nextn.enorm.weight absent: loads, no change
+  blk.4.nextn.enorm.weight one longer: loads, no change
+  blk.4.nextn.hnorm.weight absent: loads, no change
+  blk.4.nextn.hnorm.weight one longer: loads, no change
+  blk.4.nextn.hc_head_norm.weight absent: loads, no change
+  blk.4.nextn.hc_head_norm.weight one longer: loads, no change
+  blk.4.nextn.hc_head_down.weight absent: loads, no change
+  blk.4.nextn.hc_head_down.weight one longer: loads, no change
+  blk.4.nextn.hc_head_down.weight transposed: loads, no change
+  blk.4.nextn.hc_head_up.weight absent: loads, no change
+  blk.4.nextn.hc_head_up.weight one longer: loads, no change
+  blk.4.nextn.hc_head_up.weight transposed: loads, no change
+qwen4exp-mtp: as expected 0 keys, 28 absent tensors, 46 shapes, 54 loads
+  general.architecture absent: error: MTP draft layer: architecture "" is not a draft source (expected "qwen4exp-mtp", or "qwen4exp" with mtp.* tensors)
+  general.architecture of another type: error: MTP draft layer: architecture "" is not a draft source (expected "qwen4exp-mtp", or "qwen4exp" with mtp.* tensors)
+  strata.mtp.source absent: loads, no change
+  strata.mtp.source of another type: loads, no change
+  mtp.pre_fc_norm_embedding.weight padded with ones: error: tensor mtp.pre_fc_norm_embedding.weight: expected dims [64], found [64, 1, 1, 1]
+  mtp.pre_fc_norm_hidden.weight padded with ones: error: tensor mtp.pre_fc_norm_hidden.weight: expected dims [128], found [128, 1, 1, 1]
+  mtp.hyper_connection_mixer.hc_norm.weight padded with ones: error: tensor mtp.hyper_connection_mixer.hc_norm.weight: expected dims [128], found [128, 1, 1, 1]
+  mtp.layers.0.attn_hyper_connection.hc_norm.weight padded with ones: error: tensor mtp.layers.0.attn_hyper_connection.hc_norm.weight: expected dims [128], found [128, 1, 1, 1]
+  mtp.layers.0.mlp_hyper_connection.hc_norm.weight padded with ones: error: tensor mtp.layers.0.mlp_hyper_connection.hc_norm.weight: expected dims [128], found [128, 1, 1, 1]
+  mtp.layers.0.self_attn.q_norm.weight padded with ones: error: tensor mtp.layers.0.self_attn.q_norm.weight: expected dims [16], found [16, 1, 1, 1]
+  mtp.layers.0.self_attn.k_norm.weight padded with ones: error: tensor mtp.layers.0.self_attn.k_norm.weight: expected dims [16], found [16, 1, 1, 1]
+  mtp.layers.0.mlp.experts.gate_up_proj flat: error: tensor mtp.layers.0.mlp.experts.gate_up_proj: expected dims [64, 64, 8], found [64, 512]
+  mtp.layers.0.mlp.experts.down_proj flat: error: tensor mtp.layers.0.mlp.experts.down_proj: expected dims [32, 64, 8], found [32, 512]
+  mtp.layers.0.mlp.shared_expert_gate.weight padded with ones: error: tensor mtp.layers.0.mlp.shared_expert_gate.weight: expected dims [64, 1], found [64, 1, 1, 1]
+  mtp.layers.0.self_attn.indexer.index_qk_proj.weight absent: loads, no change
+  mtp.layers.0.self_attn.indexer.index_qk_proj.weight one longer: loads, no change
+  mtp.layers.0.self_attn.indexer.index_qk_proj.weight transposed: loads, no change
+  mtp.layers.0.self_attn.indexer.q_layernorm.weight absent: loads, no change
+  mtp.layers.0.self_attn.indexer.q_layernorm.weight one longer: loads, no change
+  mtp.layers.0.self_attn.indexer.k_layernorm.weight absent: loads, no change
+  mtp.layers.0.self_attn.indexer.k_layernorm.weight one longer: loads, no change
