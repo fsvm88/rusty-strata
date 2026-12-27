@@ -157,6 +157,7 @@ Survey only: no source changed, and no test or benchmark was run. This starts af
 - `a64dda15` (T2): seven engine test files now delegate their `with_bytes` wrapper to `moe_trio::with_file`, preserving every call site and filename prefix. The same 86 tests passed before and after, and scoped Clippy passed: 78 lines removed for 7 added.
 - `84a9a54c` (T3): 30 exact `bits` copies and both DeepSeek token LCGs now import the existing helpers, with the testkit/HIP variants and import placement cleaned up. The full engine package passed before and after; testkit, the affected HIP targets and scoped Clippy passed. The commit is 39 insertions / 131 deletions including the staged notes, net -92 lines. Ignored real-file tests still provide no new evidence.
 - `e9146d80` (T1): `common::device_request` now owns the shared defaults for eight full constructors, with only context/reserve/cache/governor/hook/lazy overrides left at the call sites. The first migration failed before the helper existed. Afterwards 65 default-build tests and 152 active device-feature tests passed serially (three real-file tests ignored), and Clippy passed in both configurations. Net -151 lines including the staged notes.
+- `48c72de1` (T4): `serve_mock`, `serve_http` and `tiny_metadata_model` now live in CLI `tests/support`, with direct imports/calls instead of seven local copies. The same 38 tests passed before and after, and Clippy passed with and without device features. Net -89 lines including the staged notes.
 
 ### Method and current size
 

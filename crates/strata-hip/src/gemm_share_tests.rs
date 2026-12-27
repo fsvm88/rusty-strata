@@ -7,16 +7,7 @@ use crate::{Hip, f32_buffer, f32_buffer_of};
 use strata_gguf::GgmlType;
 use strata_testkit::moe_engine::bits;
 
-struct Lcg(u32);
-impl Lcg {
-    fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        self.0 >> 8
-    }
-    fn unit(&mut self) -> f32 {
-        (self.next() as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
-    }
-}
+use strata_testkit::test_rng::Lcg;
 
 /// `rows` Q8_0 rows of `cols` values: each block a small f16 scale and random quants.
 fn q8_0(rng: &mut Lcg, rows: usize, cols: usize) -> Vec<u8> {

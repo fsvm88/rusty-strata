@@ -261,12 +261,7 @@ fn the_device_mla_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_
                 .map(|&t| cpu.forward(&mut st, t).unwrap())
                 .collect();
             let close = |got: &[f32], want: &[f32], what: &str| {
-                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
-                let worst = got
-                    .iter()
-                    .zip(want)
-                    .map(|(g, w)| (g - w).abs() / scale)
-                    .fold(0f32, f32::max);
+                let worst = hip_common::worst(got, want);
                 assert!(worst <= 5e-2, "{name}, {what}: worst relative {worst:e}");
             };
             for split in [1, cpu.hp.n_layer] {
@@ -468,12 +463,7 @@ fn the_device_mla_attention_runs_packed_latent_caches_like_the_cpu_engine() {
                 .map(|&t| cpu.forward(&mut st, t).unwrap())
                 .collect();
             let close = |got: &[f32], want: &[f32], what: &str| {
-                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
-                let worst = got
-                    .iter()
-                    .zip(want)
-                    .map(|(g, w)| (g - w).abs() / scale)
-                    .fold(0f32, f32::max);
+                let worst = hip_common::worst(got, want);
                 eprintln!("deepseek2 {fmt:?} {what}: worst relative {worst:e}");
                 assert!(worst <= 5e-2, "{fmt:?}, {what}: worst relative {worst:e}");
             };
@@ -536,12 +526,7 @@ fn the_device_indexer_selects_and_attends_like_the_cpu_engine() {
                 .map(|&t| cpu.forward(&mut st, t).unwrap())
                 .collect();
             let close = |got: &[f32], want: &[f32], what: &str| {
-                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
-                let worst = got
-                    .iter()
-                    .zip(want)
-                    .map(|(g, w)| (g - w).abs() / scale)
-                    .fold(0f32, f32::max);
+                let worst = hip_common::worst(got, want);
                 eprintln!("deepseek32 device indexer {what}: worst relative {worst:e}");
                 assert!(worst <= 5e-2, "{what}: worst relative {worst:e}");
             };

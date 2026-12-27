@@ -5,6 +5,10 @@
 
 use strata_hip::{Hip, KvSide};
 
+#[path = "common/mod.rs"]
+mod hip_common;
+use hip_common::worst;
+
 struct Rng(u64);
 
 impl Rng {
@@ -295,14 +299,6 @@ fn reference(
         }
     }
     out
-}
-
-fn worst(got: &[f32], want: &[f32]) -> f32 {
-    let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
-    got.iter()
-        .zip(want)
-        .map(|(g, w)| (g - w).abs() / scale)
-        .fold(0f32, f32::max)
 }
 
 // covers S24-R023 and S24-R031 (the split kernel reads a packed cache too)

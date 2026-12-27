@@ -8,6 +8,7 @@ use strata_gguf::writer::write_gguf;
 use strata_gguf::{GgufSet, Value};
 
 use crate::{Hip, f32_buffer, f32_buffer_of};
+use strata_testkit::test_rng::Lcg;
 
 /// The two synthetic files: a block of 32 (the generic kernel) and one of 1024 (the register/shuffle kernel); each has the
 /// hidden/attention width and an FFN width of three blocks (the 3072 one divides into 6 value heads of 512 over 2 key groups).
@@ -19,18 +20,6 @@ fn hip() -> Option<Hip> {
         return None;
     }
     Some(Hip::open().expect("open"))
-}
-
-/// Deterministic +1/-1 signs and activations without a rand dependency.
-struct Lcg(u32);
-impl Lcg {
-    fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        self.0 >> 8
-    }
-    fn unit(&mut self) -> f32 {
-        (self.next() as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
-    }
 }
 
 /// The metadata-only file a folded model declares (no tensors: the transforms come from the metadata alone).

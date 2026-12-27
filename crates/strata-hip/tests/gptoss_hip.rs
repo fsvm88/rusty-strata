@@ -131,12 +131,7 @@ fn the_device_attention_prefills_saves_restores_and_rolls_back_like_the_cpu_engi
                 .map(|&t| cpu.forward(&mut st, t).unwrap())
                 .collect();
             let close = |got: &[f32], want: &[f32], what: &str| {
-                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
-                let worst = got
-                    .iter()
-                    .zip(want)
-                    .map(|(g, w)| (g - w).abs() / scale)
-                    .fold(0f32, f32::max);
+                let worst = hip_common::worst(got, want);
                 assert!(
                     worst <= 5e-2,
                     "mxfp4 {mxfp4}, {what}: worst relative {worst:e}"
@@ -420,12 +415,7 @@ fn the_device_attention_runs_packed_kv_formats_like_the_cpu_engine() {
                 .map(|&t| cpu.forward(&mut st, t).unwrap())
                 .collect();
             let close = |got: &[f32], want: &[f32], what: &str| {
-                let scale = want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-30);
-                let worst = got
-                    .iter()
-                    .zip(want)
-                    .map(|(g, w)| (g - w).abs() / scale)
-                    .fold(0f32, f32::max);
+                let worst = hip_common::worst(got, want);
                 eprintln!("gpt-oss {fmt:?} {what}: worst relative {worst:e}");
                 assert!(worst <= 5e-2, "{fmt:?}, {what}: worst relative {worst:e}");
             };

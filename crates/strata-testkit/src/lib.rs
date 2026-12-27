@@ -24,6 +24,7 @@ pub mod offload_tests;
 pub mod oracle;
 pub mod q8_extremes;
 pub mod require;
+pub mod test_rng;
 pub mod vram;
 
 use std::path::PathBuf;

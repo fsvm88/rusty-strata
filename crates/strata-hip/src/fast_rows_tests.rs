@@ -6,6 +6,7 @@
 use strata_gguf::GgmlType;
 
 use crate::{Hip, f32_buffer_of};
+use strata_testkit::test_rng::Lcg;
 
 fn hip() -> Option<Hip> {
     // no device: the test passes without running (as the other in-crate HIP tests do)
@@ -13,14 +14,6 @@ fn hip() -> Option<Hip> {
         return None;
     }
     Some(Hip::open().expect("open"))
-}
-
-struct Lcg(u32);
-impl Lcg {
-    fn unit(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        ((self.0 >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
-    }
 }
 
 /// (n_in, n_out, rows): tile multiples and not, the PLE/indexer widths of Qwen4, a short tail of rows.

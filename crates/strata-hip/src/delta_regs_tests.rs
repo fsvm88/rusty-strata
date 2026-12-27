@@ -6,23 +6,7 @@
 
 use crate::{Hip, f32_buffer, f32_buffer_of};
 
-struct Lcg(u32);
-impl Lcg {
-    fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        self.0 >> 8
-    }
-    fn unit(&mut self) -> f32 {
-        (self.next() as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
-    }
-}
-
-/// FNV-1a over the bit patterns.
-fn hash(xs: &[f32]) -> u64 {
-    xs.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
-        (h ^ u64::from(x.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
+use strata_testkit::test_rng::{Lcg, fnv1a_f32 as hash};
 
 /// One fixed input: `rows` token rows of conv outputs (q, k, v), decay inputs, betas and a starting state.
 struct Input {

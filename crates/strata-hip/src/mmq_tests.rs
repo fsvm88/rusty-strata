@@ -6,16 +6,7 @@ use strata_gguf::GgmlType;
 
 use crate::{Hip, f32_buffer, f32_buffer_of};
 
-struct Lcg(u32);
-impl Lcg {
-    fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        self.0 >> 8
-    }
-    fn unit(&mut self) -> f32 {
-        (self.next() as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
-    }
-}
+use strata_testkit::test_rng::Lcg;
 
 fn half_to_f32(h: u16) -> f32 {
     let (s, e, m) = (
