@@ -156,7 +156,9 @@ impl Hp4 {
                     _ => false,
                 })
                 .collect(),
-            _ => (0..n_layer).map(|i| (i + 1) % interval != 0).collect(),
+            _ => (0..n_layer)
+                .map(|il| !crate::deltanet::is_attention_layer(il, interval))
+                .collect(),
         };
         let top_k = k.u("attention.indexer.top_k")?;
         let mut ratios: Vec<usize> = match k.get("attention.compress_ratios") {

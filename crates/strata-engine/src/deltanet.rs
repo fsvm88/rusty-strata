@@ -217,6 +217,29 @@ pub fn kda_step(
     }
 }
 
+/// Whether layer `il` of a hybrid model is full attention: the last of every `interval` layers is, the others are recurrent.
+#[must_use]
+pub fn is_attention_layer(il: usize, interval: usize) -> bool {
+    (il + 1).is_multiple_of(interval)
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::is_attention_layer;
+
+    #[test]
+    fn the_last_layer_of_every_interval_is_attention() {
+        let attention = |interval| -> Vec<usize> {
+            (0..9)
+                .filter(|&il| is_attention_layer(il, interval))
+                .collect()
+        };
+        assert_eq!(attention(4), [3, 7]);
+        assert_eq!(attention(1), (0..9).collect::<Vec<_>>());
+        assert!(attention(10).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod shape_tests {
     use super::LinearShape;

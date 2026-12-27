@@ -127,10 +127,10 @@ impl Hp35 {
     pub fn value_dim(&self) -> usize {
         self.linear().value_dim()
     }
-    /// Whether layer `il` is full attention (the CPU engine's `(il + 1) % interval != 0` rule is the inverse).
+    /// Whether layer `il` is full attention.
     #[must_use]
     pub fn is_attention(&self, il: usize) -> bool {
-        (il + 1).is_multiple_of(self.interval)
+        strata_engine::deltanet::is_attention_layer(il, self.interval)
     }
 }
 

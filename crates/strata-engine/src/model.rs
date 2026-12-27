@@ -598,7 +598,7 @@ impl<'a> Qwen35Moe<'a> {
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             let t = |s: &str| format!("blk.{il}.{s}");
-            let recurrent = (il + 1) % hp.full_attention_interval != 0;
+            let recurrent = !crate::deltanet::is_attention_layer(il, hp.full_attention_interval);
             let mixer = if recurrent {
                 Mixer::Linear {
                     qkv: mx(&t("attn_qkv.weight"), n_embd, linear.conv_dim())?,

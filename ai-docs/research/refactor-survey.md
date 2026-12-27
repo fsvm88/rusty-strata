@@ -489,3 +489,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | E09, E11 | `indexer`: the score of the lightning indexer for four engines, the choice of llama.cpp's three, and the two-level choice of `deepseek41`; `nemochonk` keeps its own choice (ties to the lower cell) |
 | E12 | `deepseek4::pooled_rows`: which positions, and which half of their channels, a compressed block is pooled from |
 | E15 | `slotfile::{index_from, adds_up}`: the indexer keys of a slot are read and checked once for both layer tags |
+| E17 | `deltanet::is_attention_layer` for the CPU loaders and the HIP engine |
