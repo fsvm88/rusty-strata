@@ -26,6 +26,7 @@ use crate::model::{LayerState, ModelError, Qwen35Moe, SeqState};
 use crate::model4::{Qwen4Exp, SeqState4};
 use crate::nemochonk::NemoChonk;
 use crate::nemotron_h::NemotronH;
+use crate::qsa::IndexCache;
 use crate::qwen2moe::Qwen2Moe;
 use crate::qwen3moe::Qwen3Moe;
 
@@ -282,6 +283,31 @@ fn layers_to(w: &mut W, layers: &[LayerState]) {
     }
 }
 
+/// The indexer keys of an attention layer, after its KV stores.
+fn index_from(r: &mut R) -> Result<IndexCache, SlotError> {
+    let index = IndexCache {
+        dim: r.u32()? as usize,
+        ratio: r.u32()? as usize,
+        raw: r.f32s()?,
+        pooled: r.f32s()?,
+    };
+    if !adds_up(&index) {
+        return Err(SlotError::Damaged("indexer keys do not add up".into()));
+    }
+    Ok(index)
+}
+
+/// Whether the raw keys are whole rows with one pooled key for each of their complete blocks; without an indexer there is nothing.
+fn adds_up(index: &IndexCache) -> bool {
+    let (dim, ratio) = (index.dim, index.ratio);
+    if dim == 0 {
+        return ratio == 0 && index.raw.is_empty() && index.pooled.is_empty();
+    }
+    ratio > 0
+        && index.raw.len().is_multiple_of(dim)
+        && index.pooled.len() == index.raw.len() / dim / ratio * dim
+}
+
 fn layers_from(r: &mut R, row_len: usize) -> Result<Vec<LayerState>, SlotError> {
     layers_from_with(r, |_| row_len)
 }
@@ -327,29 +353,13 @@ fn layers_from_n(
                             "the KV stores do not match the cache format".into(),
                         ));
                     }
-                    let (dim, ratio) = (r.u32()? as usize, r.u32()? as usize);
-                    let (raw, pooled) = (r.f32s()?, r.f32s()?);
-                    let consistent = if dim == 0 {
-                        ratio == 0 && raw.is_empty() && pooled.is_empty()
-                    } else {
-                        ratio > 0
-                            && raw.len().is_multiple_of(dim)
-                            && pooled.len() == raw.len() / dim / ratio * dim
-                    };
-                    if !consistent {
-                        return Err(SlotError::Damaged("indexer keys do not add up".into()));
-                    }
+                    let index = index_from(r)?;
                     out.push(
                         KvCache {
                             format,
                             k,
                             v,
-                            index: crate::qsa::IndexCache {
-                                dim,
-                                ratio,
-                                raw,
-                                pooled,
-                            },
+                            index,
                         }
                         .into_layer(),
                     );
@@ -369,28 +379,12 @@ fn layers_from_n(
                         "the KV values are not a whole number of rows".into(),
                     ));
                 }
-                let (dim, ratio) = (r.u32()? as usize, r.u32()? as usize);
-                let (raw, pooled) = (r.f32s()?, r.f32s()?);
-                let consistent = if dim == 0 {
-                    ratio == 0 && raw.is_empty() && pooled.is_empty()
-                } else {
-                    ratio > 0
-                        && raw.len().is_multiple_of(dim)
-                        && pooled.len() == raw.len() / dim / ratio * dim
-                };
-                if !consistent {
-                    return Err(SlotError::Damaged("indexer keys do not add up".into()));
-                }
+                let index = index_from(r)?;
                 KvCache {
                     format,
                     k: KvStore::from_f32(format, &k, layer_row),
                     v: KvStore::values_from_f32(format, &v, layer_row),
-                    index: crate::qsa::IndexCache {
-                        dim,
-                        ratio,
-                        raw,
-                        pooled,
-                    },
+                    index,
                 }
                 .into_layer()
             }
@@ -1086,10 +1080,11 @@ impl From<SlotError> for ModelError {
 
 #[cfg(test)]
 mod tests {
-    use super::{R, W, both_sides, check_against, keys_only, layers_from_with, layers_to};
+    use super::{R, W, adds_up, both_sides, check_against, keys_only, layers_from_with, layers_to};
     use crate::attention::{KvCache, KvFormat, KvStore};
     use crate::deltanet::LinearState;
     use crate::model::LayerState;
+    use crate::qsa::IndexCache;
 
     fn sides(k: usize, v: usize) -> KvCache {
         let mut c = KvCache::new(KvFormat::F32);
@@ -1122,6 +1117,24 @@ mod tests {
             assert!(e.contains(says), "{e}");
         }
         assert!(check_against(&fresh[..1], &fresh, |_, _| true).is_err());
+    }
+
+    #[test]
+    fn indexer_keys_are_whole_rows_with_a_pooled_key_a_block() {
+        let ok = |dim, ratio, raw, pooled| {
+            adds_up(&IndexCache {
+                dim,
+                ratio,
+                raw: vec![0.0; raw],
+                pooled: vec![0.0; pooled],
+            })
+        };
+        assert!(ok(0, 0, 0, 0));
+        assert!(!ok(0, 4, 0, 0) && !ok(0, 0, 3, 0) && !ok(0, 0, 0, 3));
+        // blocks of four rows of three values: seven rows complete one
+        assert!(ok(3, 4, 21, 3) && ok(3, 4, 9, 0) && ok(3, 4, 24, 6) && ok(3, 4, 0, 0));
+        assert!(!ok(3, 4, 21, 6) && !ok(3, 4, 24, 3) && !ok(3, 4, 20, 3));
+        assert!(!ok(3, 0, 21, 3));
     }
 
     /// The byte layout `f32s` has always written: a u32 count, then each value little-endian.
