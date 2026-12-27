@@ -1,6 +1,8 @@
 //! S14-R002..R006, R012: launch decisions, keys, run state, stop.
 #![allow(missing_docs)]
 
+mod support;
+
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
@@ -271,6 +273,31 @@ fn the_settings_fingerprint_is_stable_and_order_sensitive() {
     std::fs::write(&p, "a = 2\n").unwrap();
     assert_ne!(h, file_hash(&p).unwrap());
     assert_eq!(file_hash(&d.path().join("missing")), None);
+}
+
+// covers S14-R004
+#[test]
+fn without_a_port_the_key_is_the_newest_servers() {
+    // live launches of this very process, so nothing has to run; the lower port is the older one, then the newer
+    for (low, high, want) in [(100, 200, "sk-high"), (200, 100, "sk-low")] {
+        let d = tempfile::tempdir().unwrap();
+        for (port, started_at, key) in [(8101, low, "sk-low"), (8102, high, "sk-high")] {
+            let s = RunState {
+                started_at,
+                api_key: Some(key.into()),
+                ..state(port, std::process::id())
+            };
+            s.write(d.path()).unwrap();
+        }
+        let show = |port: &[&str]| {
+            let dir = d.path().to_str().unwrap();
+            let args = [&["launch", "--show-key", "--state-dir", dir], port].concat();
+            let run = support::strata_in(d.path(), &args);
+            run.stdout.trim().to_owned()
+        };
+        assert_eq!(show(&[]), want);
+        assert_eq!(show(&["--port", "8101"]), "sk-low");
+    }
 }
 
 // covers S14-R012

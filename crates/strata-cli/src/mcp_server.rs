@@ -740,7 +740,7 @@ impl Mcp {
             }
         } else {
             let states = runstate::read_all(&self.opts.state_dir, &is_alive);
-            let running = states.iter().max_by_key(|s| s.started_at).and_then(|s| {
+            let running = runstate::default_server(&states).and_then(|s| {
                 models
                     .iter()
                     .find(|m| m["path"].as_str() == Some(s.model.as_str()))
@@ -1618,10 +1618,7 @@ impl Mcp {
     fn tool_connect_info(&self, args: &Value) -> Result<Value, String> {
         let states = runstate::read_all(&self.opts.state_dir, &is_alive);
         let port_arg = port_of(args)?;
-        let state = match port_arg {
-            Some(p) => states.iter().find(|s| s.port == p),
-            None => states.first(),
-        };
+        let state = runstate::server_for(&states, port_arg);
         let port = port_arg.unwrap_or_else(|| state.map_or(8080, |s| s.port));
         let running = probe(port, state.and_then(|s| s.api_key.as_deref()));
         let (is_running, context, model, key_required) = match &running {

@@ -246,16 +246,14 @@ pub(crate) fn launch(a: &LaunchArgs) -> Result<(), CliError> {
         // an explicitly requested port must be the server asked about; falling back to another server would print
         // a different server's secret (and the caller would not know)
         let wanted = a.port.or_else(|| pv.and_then(|p| p.port));
-        let r = match wanted {
-            Some(p) => running.iter().find(|r| r.port == p),
-            None => running.first(),
-        };
+        let r = strata_cli::runstate::server_for(&running, wanted);
         return match r.and_then(|r| r.api_key.as_deref()) {
             Some(k) => {
                 say((k.to_owned(), serde_json::json!({"ok": true, "key": k})));
                 Ok(())
             }
-            None => Err(CliError::Engine(match wanted {
+            // without a port the newest server is meant: name it, since an older one may have a key
+            None => Err(CliError::Engine(match wanted.or(r.map(|r| r.port)) {
                 Some(p) => format!("no running server on port {p} with an API key"),
                 None => "no running server with an API key".into(),
             })),

@@ -160,6 +160,23 @@ pub fn read_all(dir: &Path, alive: &dyn Fn(u32) -> bool) -> Vec<RunState> {
     out
 }
 
+/// The server meant when none is named: the one started last (of two started in the same second, the lower port).
+#[must_use]
+pub fn default_server(states: &[RunState]) -> Option<&RunState> {
+    states
+        .iter()
+        .max_by_key(|s| (s.started_at, std::cmp::Reverse(s.port)))
+}
+
+/// The server on `port`, or [`default_server`] when no port is named.
+#[must_use]
+pub fn server_for(states: &[RunState], port: Option<u16>) -> Option<&RunState> {
+    match port {
+        Some(p) => states.iter().find(|s| s.port == p),
+        None => default_server(states),
+    }
+}
+
 /// Stops the launches under `dir` (all, or the one on `port`): SIGTERM, then SIGKILL after `timeout`. Returns the
 /// ports stopped; nothing running is not an error.
 ///
