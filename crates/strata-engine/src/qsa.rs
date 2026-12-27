@@ -27,12 +27,17 @@ pub struct IndexHp {
     pub ratio: usize,
 }
 
+/// Cells attended once the context outgrows the budget: `top_k`, and the rest of a block that is not whole yet. Saturating so a shape
+/// built outside the validated load path cannot overflow (the load rejects a hostile pair, S17-R003).
+pub(crate) fn width(top_k: usize, ratio: usize) -> usize {
+    top_k.saturating_add(ratio).saturating_sub(1)
+}
+
 impl IndexHp {
-    /// Cells attended once the context outgrows the budget. Saturating so a shape built outside the validated load
-    /// path cannot overflow (the load rejects a hostile pair, S17-R003).
+    /// Cells attended once the context outgrows the budget.
     #[must_use]
     pub fn width(&self) -> usize {
-        self.top_k.saturating_add(self.ratio).saturating_sub(1)
+        width(self.top_k, self.ratio)
     }
 
     /// Of a chunk of `n` tokens at `pos0`, the leading rows that attend to every cell; the others select.

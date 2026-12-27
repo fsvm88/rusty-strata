@@ -490,3 +490,7 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | E12 | `deepseek4::pooled_rows`: which positions, and which half of their channels, a compressed block is pooled from |
 | E15 | `slotfile::{index_from, adds_up}`: the indexer keys of a slot are read and checked once for both layer tags |
 | E17 | `deltanet::is_attention_layer` for the CPU loaders and the HIP engine |
+| E21 | `deepseek2` and `qwen4exp` use `moe_lm::tied_output`; `qwen35moe` keeps its own form, which also takes the Hadamard transforms |
+| E22 | `rope::auto_ext_factor`: the default YaRN mix of a file and of a flag |
+| E20 | `residency::check_pair` for both ways to a profile upload |
+| E14 | The dense limit of a sparse layer without an indexer is `qsa::IndexHp::width`'s rule, not a second spelling of it |

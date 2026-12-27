@@ -957,7 +957,7 @@ impl<'a> Qwen4Exp<'a> {
             let ratio = hp.ratios.get(il).copied().unwrap_or(0);
             if ratio > 0 && index.is_none() {
                 let top_k = hp.index.map_or(0, |(_, _, k)| k);
-                hp.dense_limit = hp.dense_limit.min(top_k + ratio - 1);
+                hp.dense_limit = hp.dense_limit.min(crate::qsa::width(top_k, ratio));
             }
         }
         let rope_sections =
