@@ -5714,26 +5714,20 @@ impl Hip {
         self.sync()?;
         // SAFETY: the launch above wrote `2 + 2k` i32 into this pinned allocation (`logits_topk` checked its size) and
         // the stream is synchronised; the allocation is 4-byte aligned.
-        let o = unsafe { std::slice::from_raw_parts(out.ptr.cast::<i32>(), 2 + 2 * k) }.to_vec();
-        if o[1] != i32::MAX {
-            let index = usize::try_from(o[1]).unwrap_or(0);
-            let value = self
-                .download_f32(x, n)?
-                .get(index)
-                .copied()
-                .unwrap_or(f32::NAN);
-            return Ok(LogitsTop {
-                candidates: Vec::new(),
-                first_bad: Some((index, value)),
-            });
-        }
-        let count = usize::try_from(o[0]).unwrap_or(0).min(k);
-        let candidates = (0..count)
-            .map(|r| (f32::from_bits(o[2 + k + r] as u32), o[2 + r] as u32))
-            .collect();
-        Ok(LogitsTop {
-            candidates,
-            first_bad: None,
+        let words = unsafe { std::slice::from_raw_parts(out.ptr.cast::<i32>(), 2 + 2 * k) };
+        Ok(match decode_topk(words, k) {
+            Ok(candidates) => LogitsTop {
+                candidates,
+                first_bad: None,
+            },
+            Err(index) => {
+                let row = self.download_f32(x, n)?;
+                let value = row.get(index).copied().unwrap_or(f32::NAN);
+                LogitsTop {
+                    candidates: Vec::new(),
+                    first_bad: Some((index, value)),
+                }
+            }
         })
     }
 
@@ -7168,6 +7162,46 @@ pub struct LogitsTop {
     pub candidates: Vec<(f32, u32)>,
     /// The row's first non-finite value (id, value); the candidates are then empty.
     pub first_bad: Option<(usize, f32)>,
+}
+
+/// The candidates in the `2 + 2k` words that [`Hip::logits_topk`] writes, as (value, id).
+///
+/// # Errors
+/// The id of the row's first non-finite value, if it has one.
+fn decode_topk(words: &[i32], k: usize) -> Result<Vec<(f32, u32)>, usize> {
+    let (head, lists) = words.split_at(2);
+    if head[1] != i32::MAX {
+        return Err(usize::try_from(head[1]).unwrap_or(0));
+    }
+    let count = usize::try_from(head[0]).unwrap_or(0).min(k);
+    let (ids, values) = lists.split_at(k);
+    let pairs = values.iter().zip(ids).take(count);
+    Ok(pairs
+        .map(|(&v, &id)| (f32::from_bits(v as u32), id as u32))
+        .collect())
+}
+
+#[cfg(test)]
+mod topk_tests {
+    use super::decode_topk;
+
+    // covers S05-R014
+    #[test]
+    fn the_words_of_a_top_k_are_a_count_a_bad_id_ids_and_values() {
+        let bits = |v: f32| v.to_bits() as i32;
+        let words = |count, bad| [count, bad, 7, 3, 9, bits(2.5), bits(-1.0), bits(-0.0)];
+        let ok = i32::MAX;
+        assert_eq!(decode_topk(&words(2, ok), 3), Ok(vec![(2.5, 7), (-1.0, 3)]));
+        assert_eq!(decode_topk(&words(0, ok), 3), Ok(vec![]));
+        // a count that no kernel writes stays inside the lists
+        for count in [3, 4, i32::MAX] {
+            assert_eq!(decode_topk(&words(count, ok), 3).map(|c| c.len()), Ok(3));
+        }
+        assert_eq!(decode_topk(&words(-1, ok), 3), Ok(vec![]));
+        // a bad value wins over any candidates
+        assert_eq!(decode_topk(&words(2, 0), 3), Err(0));
+        assert_eq!(decode_topk(&words(2, 41), 3), Err(41));
+    }
 }
 
 /// Uploads i32 values into a fresh buffer.
