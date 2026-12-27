@@ -892,27 +892,20 @@ impl<'a> Deepseek4<'a> {
         hc_post_streams(self.hp.n_embd, self.hp.hc_mult, y, residual, post, comb)
     }
 
-    /// Pools one completed block: `rows` are the pooling inputs in position order (`None`: the missing previous window of the
-    /// first block, a zero value with a score of minus infinity). `half` selects the channel range of each row.
-    fn pool(
-        &self,
-        rows: &[Option<(&[f32], &[f32])>],
-        range: &[std::ops::Range<usize>],
-        width: usize,
-        norm: &[f32],
-    ) -> Vec<f32> {
+    /// Pools one completed block: `rows` are the values and scores of the pooling inputs in position order (`None`: the missing
+    /// previous window of the first block, a zero value with a score of minus infinity).
+    fn pool(&self, rows: &[Option<(&[f32], &[f32])>], width: usize, norm: &[f32]) -> Vec<f32> {
         let mut out = vec![0f32; width];
         for (c, o) in out.iter_mut().enumerate() {
             // softmax over the rows for channel c
             let mut sc: Vec<f32> = rows
                 .iter()
-                .zip(range)
-                .map(|(r, rg)| r.map_or(f32::NEG_INFINITY, |(_, s)| s[rg.start + c]))
+                .map(|r| r.map_or(f32::NEG_INFINITY, |(_, s)| s[c]))
                 .collect();
             softmax(&mut sc);
             let mut acc = 0f32;
-            for ((r, rg), w) in rows.iter().zip(range).zip(&sc) {
-                let v = r.map_or(0.0, |(k, _)| k[rg.start + c]);
+            for (r, w) in rows.iter().zip(&sc) {
+                let v = r.map_or(0.0, |(k, _)| k[c]);
                 acc += v * w;
             }
             *o = acc;
@@ -955,25 +948,17 @@ impl<'a> Deepseek4<'a> {
             return;
         }
         let start = pos as usize + 1 - ratio;
-        let row = |p: usize| -> Option<(&[f32], &[f32])> {
-            let i = p.checked_sub(st.first_pos as usize)?;
-            Some((st.kv.get(i)?.as_slice(), st.score.get(i)?.as_slice()))
-        };
-        let mut rows: Vec<Option<(&[f32], &[f32])>> = Vec::new();
-        let mut range = Vec::new();
-        if coff == 2 {
-            // the previous window contributes its first `width` channels; before the start of the sequence it is empty
-            for j in 0..ratio {
-                rows.push((start + j).checked_sub(ratio).and_then(&row));
-                range.push(0..width);
-            }
-        }
-        for j in 0..ratio {
-            rows.push(row(start + j));
-            let from = if coff == 2 { width } else { 0 };
-            range.push(from..from + width);
-        }
-        let mut block = self.pool(&rows, &range, width, &comp.norm);
+        let rows: Vec<Option<(&[f32], &[f32])>> = pooled_rows(start, ratio, coff == 2)
+            .map(|(p, half)| {
+                let i = p?.checked_sub(st.first_pos as usize)?;
+                let channels = half * width..(half + 1) * width;
+                Some((
+                    &st.kv.get(i)?[channels.clone()],
+                    &st.score.get(i)?[channels],
+                ))
+            })
+            .collect();
+        let mut block = self.pool(&rows, width, &comp.norm);
         self.rope_tail(&mut block, start as u32, sc, false);
         st.blocks.push(block);
     }
@@ -1480,4 +1465,38 @@ pub(crate) fn hc_post_streams(
         }
     }
     out
+}
+
+/// Which rows a block of `ratio` positions from `start` is pooled from, as (position, half of the row's channels), in order. With `halves`
+/// a row has two: the window before the block gives its first and the block's own its second; else a row is one, and the block's own.
+/// `None` for a position before the start of the sequence.
+fn pooled_rows(
+    start: usize,
+    ratio: usize,
+    halves: bool,
+) -> impl Iterator<Item = (Option<usize>, usize)> {
+    let before =
+        (0..if halves { ratio } else { 0 }).map(move |j| ((start + j).checked_sub(ratio), 0));
+    before.chain((start..start + ratio).map(move |p| (Some(p), usize::from(halves))))
+}
+
+#[cfg(test)]
+mod pooled_rows_tests {
+    use super::pooled_rows;
+
+    #[test]
+    fn a_block_takes_the_window_before_it_and_its_own() {
+        let rows = |start, halves| pooled_rows(start, 3, halves).collect::<Vec<_>>();
+        let own = |from: usize, half| (from..from + 3).map(move |p| (Some(p), half));
+        assert_eq!(
+            rows(6, true),
+            own(3, 0).chain(own(6, 1)).collect::<Vec<_>>()
+        );
+        // the first block has no window before it, but the rows still count in the softmax
+        let none = [(None, 0); 3].into_iter();
+        assert_eq!(rows(0, true), none.chain(own(0, 1)).collect::<Vec<_>>());
+        for start in [0, 6] {
+            assert_eq!(rows(start, false), own(start, 0).collect::<Vec<_>>());
+        }
+    }
 }

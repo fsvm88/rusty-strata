@@ -487,3 +487,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | E06 | One commit and one timed sampler call for the four picks of the speculative loop; the overlapped proposal now reports its sampling time like the others (S23-R010) |
 | E08, E16 | `ngram::{context, rows, remember}` for the hashed tables of `qwen4exp` and `deepseek41`; what cuts the context stays each model's own rule |
 | E09, E11 | `indexer`: the score of the lightning indexer for four engines, the choice of llama.cpp's three, and the two-level choice of `deepseek41`; `nemochonk` keeps its own choice (ties to the lower cell) |
+| E12 | `deepseek4::pooled_rows`: which positions, and which half of their channels, a compressed block is pooled from |
