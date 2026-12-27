@@ -277,7 +277,7 @@ impl<'a> HipLfm2<'a> {
             q8as: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
         };
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
-        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / hd as f32);
+        let theta_scale = cpu.rope_scaling().theta_scale(hd);
         // the batched prompt path: every matrix with a row-batched fast kernel, the routed experts grouped
         let rows = hip.chunk_rows();
         let chunk_ok = rows > 16

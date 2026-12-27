@@ -379,7 +379,7 @@ impl<'a> HipBailing<'a> {
             q8ad: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 2)?,
             q8as: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
         };
-        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / rp as f32);
+        let theta_scale = cpu.rope_scaling().theta_scale(rp);
         // the batched prompt path: every matrix with a row-batched fast kernel, the per-head MLA matrices and the routed experts grouped
         let rows = hip.chunk_rows();
         let rows_ok = |m: &Mat| m.fast_rows_ok();

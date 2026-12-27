@@ -391,7 +391,7 @@ impl<'a> HipQwen35<'a> {
             None => None,
         };
         let scaling = cpu.rope_scaling();
-        let theta_scale = (scaling.freq_base as f32).powf(-2.0 / h.n_rot as f32);
+        let theta_scale = scaling.theta_scale(h.n_rot);
         let (e, ne, nff, nsh, nv) = (h.n_embd, h.n_expert, h.n_ff_exp, h.n_ff_shexp, h.n_vocab);
         let shape = Shape35 {
             e,

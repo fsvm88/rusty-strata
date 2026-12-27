@@ -502,7 +502,7 @@ impl<'a> HipMoe<'a> {
                 hp.n_layer
             )));
         }
-        let theta_scale = (scaling.freq_base as f32).powf(-2.0 / hp.head_dim as f32);
+        let theta_scale = scaling.theta_scale(hp.head_dim);
         let (e, hd, nh, nkv, ne, nff, nsh, nv) = (
             hp.n_embd,
             hp.head_dim,

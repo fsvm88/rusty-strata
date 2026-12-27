@@ -378,7 +378,7 @@ impl<'a> HipGptOss<'a> {
         } else {
             None
         };
-        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / hd as f32);
+        let theta_scale = cpu.rope_scaling().theta_scale(hd);
         Ok(Self {
             hip,
             cpu,

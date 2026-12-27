@@ -1197,7 +1197,7 @@ impl Hip {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut cfg = RopeCfg::of(&scaling, n_rot);
-        let want = (scaling.freq_base as f32).powf(-2.0 / n_rot as f32);
+        let want = scaling.theta_scale(n_rot);
         if want.to_bits() != theta_scale.to_bits() {
             // not the engine's angles (a hand-made `theta_scale`, as some kernel tests use): no table, the kernel computes
             // the angles itself. Every model derives its `theta_scale` from the scaling this way, and the real-file tests

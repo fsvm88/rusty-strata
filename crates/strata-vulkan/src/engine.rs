@@ -437,7 +437,7 @@ pub struct VkBonsai<'a> {
 }
 
 fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
-    let theta_scale = freq_base.powf(-2.0 / n_rot as f32);
+    let theta_scale = strata_engine::rope::theta_scale(freq_base, n_rot);
     let mut theta = pos as f32;
     let mut out = Vec::with_capacity(n_rot);
     for pair in 0..n_rot / 2 {

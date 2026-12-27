@@ -307,7 +307,7 @@ impl<'a> Gemma4<'a> {
     /// accumulated by repeated f32 multiplication as ggml does).
     fn rope(x: &mut [f32], hd: usize, n_rot: usize, pos: u32, base: f32, factors: Option<&[f32]>) {
         let half = n_rot / 2;
-        let theta_scale = base.powf(-2.0 / n_rot as f32);
+        let theta_scale = crate::rope::theta_scale(base, n_rot);
         let mut theta = pos as f32;
         let mut cs = Vec::with_capacity(half);
         for i in 0..half {

@@ -117,7 +117,20 @@ impl Default for RopeScaling {
     }
 }
 
+/// The factor between the angles of two neighbouring pairs, `freq_base ^ (-2 / n_rot)`. The angles come from repeated f32
+/// multiplication with it, so every engine takes it from here: one that differs in the last bit gives other angles.
+#[must_use]
+pub fn theta_scale(freq_base: f32, n_rot: usize) -> f32 {
+    freq_base.powf(-2.0 / n_rot as f32)
+}
+
 impl RopeScaling {
+    /// [`theta_scale`] of this configuration's base.
+    #[must_use]
+    pub fn theta_scale(&self, n_rot: usize) -> f32 {
+        theta_scale(self.freq_base as f32, n_rot)
+    }
+
     /// The identity configuration: `freq_scale` 1, no correction, magnitude 1, base 1e7 (a model replaces the base
     /// with its own `rope.freq_base`). With it a scaled run computes exactly what the code computed before S20.
     #[must_use]
@@ -281,7 +294,7 @@ pub fn rope_pair_cos_sin(
 ) -> Vec<(f32, f32)> {
     let half = n_rot / 2;
     let base = scaling.freq_base as f32;
-    let theta_scale = base.powf(-2.0 / n_rot as f32);
+    let theta_scale = theta_scale(base, n_rot);
     let none = scaling.is_none();
     let (corr_low, corr_high, freq_scale, attn_factor, ext_factor) = if none {
         (0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32)

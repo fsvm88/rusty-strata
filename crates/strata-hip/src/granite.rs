@@ -291,7 +291,7 @@ impl<'a> HipGranite<'a> {
             q8as: hip.alloc((used * hp.n_ff).div_ceil(32).max(1) * 32)?,
         };
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
-        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / hp.n_rot.max(2) as f32);
+        let theta_scale = cpu.rope_scaling().theta_scale(hp.n_rot.max(2));
         // the batched prompt path: every matrix with a row-batched fast kernel, the routed experts grouped
         let rows = hip.chunk_rows();
         let rows_ok = |m: &Mat| m.fast_rows_ok();

@@ -731,7 +731,7 @@ impl<'a> HipDeepseek2<'a> {
         } else {
             None
         };
-        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / rp as f32);
+        let theta_scale = cpu.rope_scaling().theta_scale(rp);
         Ok(Self {
             hip,
             cpu,

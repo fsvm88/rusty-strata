@@ -314,7 +314,7 @@ impl<'a> HipNemotron<'a> {
             q8as: hip.alloc((used * hp.n_ff_exp).div_ceil(32).max(1) * 32)?,
         };
         let neg_sinks = f32_buffer_of(&hip, &vec![f32::NEG_INFINITY; nh])?;
-        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / hp.n_rot.max(2) as f32);
+        let theta_scale = cpu.rope_scaling().theta_scale(hp.n_rot.max(2));
         let cpu_state = cpu.new_state_with(KvFormat::F32);
         Ok(Self {
             hip,

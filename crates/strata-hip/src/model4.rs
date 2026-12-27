@@ -471,7 +471,7 @@ impl<'a> HipQwen4<'a> {
             )));
         }
         let h = Hp4::of(hp);
-        let theta_scale = (cpu.rope_scaling().freq_base as f32).powf(-2.0 / h.n_rot as f32);
+        let theta_scale = cpu.rope_scaling().theta_scale(h.n_rot);
         let sections = cpu.rope_sections().map(|s| {
             let mut bytes = Vec::with_capacity(16);
             for v in s {

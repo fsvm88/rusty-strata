@@ -141,7 +141,7 @@ pub fn plan_layers(set: &GgufSet, context: usize, budget: u64) -> Result<Vec<boo
 /// frequency accumulated by repeated f32 multiplication).
 fn rope_table(pos: usize, n_rot: usize, base: f32, factors: Option<&[f32]>) -> Vec<f32> {
     let half = n_rot / 2;
-    let theta_scale = base.powf(-2.0 / n_rot as f32);
+    let theta_scale = strata_engine::rope::theta_scale(base, n_rot);
     let mut theta = pos as f32;
     let mut tab = Vec::with_capacity(n_rot);
     for i in 0..half {
