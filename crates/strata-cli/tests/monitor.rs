@@ -225,5 +225,5 @@ fn the_monitor_arguments_are_checked() {
     let out = run_monitor(&["--output", "xml", "--once"]);
     assert_eq!(out.status.code(), Some(2), "{:?}", out);
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("use human or json"), "{err}");
+    assert!(err.contains("--output must be human or json"), "{err}");
 }

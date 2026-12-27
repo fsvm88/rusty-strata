@@ -5,9 +5,7 @@ pub(crate) fn doctor(
     port: u16,
     output: &str,
 ) -> Result<(), CliError> {
-    if output != "human" && output != "json" {
-        return Err(CliError::Usage("--output must be human or json".into()));
-    }
+    let json = super::common::wants_json(output)?;
     let models: Vec<(String, u64)> = match model {
         Some(p) => {
             // A split model counts every shard. Resolve the path first: a bare file name (`big-00001-of-00002.gguf`)
@@ -42,7 +40,7 @@ pub(crate) fn doctor(
         }
     };
     let report = strata_cli::doctor::inspect(&models, Some(port));
-    if output == "json" {
+    if json {
         println!("{}", strata_cli::doctor::to_json(&report));
     } else {
         print!("{}", strata_cli::doctor::render_human(&report));

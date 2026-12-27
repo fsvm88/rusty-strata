@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+use crate::bench;
 use crate::catalog;
 use crate::connect;
 use crate::doctor;
@@ -1823,12 +1824,10 @@ fn run_benchmark(path: &Path, max_tokens: usize) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     let total = start.elapsed();
     let ttft = first.unwrap_or(total);
-    let decode_s = total.saturating_sub(ttft).as_secs_f64();
     let round1 = |x: f64| (x * 10.0).round() / 10.0;
-    let output_tok_s =
-        (produced > 1 && decode_s > 0.0).then(|| round1((produced - 1) as f64 / decode_s));
-    let prompt_tok_s = (!ids.is_empty() && ttft.as_secs_f64() > 0.0)
-        .then(|| round1(ids.len() as f64 / ttft.as_secs_f64()));
+    let (ttft_s, total_s) = (ttft.as_secs_f64(), total.as_secs_f64());
+    let output_tok_s = bench::decode_tok_s(produced, ttft_s, total_s).map(round1);
+    let prompt_tok_s = bench::prefill_tok_s(ids.len(), ttft_s).map(round1);
     let wall_s = round1(total.as_secs_f64());
     let speed = output_tok_s.unwrap_or_else(|| {
         if total.as_secs_f64() > 0.0 {

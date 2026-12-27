@@ -243,15 +243,7 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     use strata_engine::attention::KvFormat;
     use strata_engine::le_bytes;
     use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe};
-    let json = match a.output.as_str() {
-        "human" => false,
-        "json" => true,
-        other => {
-            return Err(CliError::Usage(format!(
-                "--output: `human` or `json`, not `{other}`"
-            )));
-        }
-    };
+    let json = super::common::wants_json(&a.output)?;
     check_mode(a).map_err(|e| CliError::Usage(e.into()))?;
     let kv = KvFormat::parse(&a.kv).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
     // the documents: read from --text (save) or from the reference file (compare)

@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crate::CliError;
 
-use super::common::{DEFAULT_MTP_DRAFT, DEFAULT_VRAM_RESERVE_MIB, wants_json};
+use super::common::{DEFAULT_VRAM_RESERVE_MIB, draft_len, wants_json};
 
 #[derive(clap::Args)]
 pub(crate) struct BenchArgs {
@@ -144,11 +144,7 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
         parse_prefill(&prefill_text).map_err(|e| CliError::Usage(format!("--prefill: {e}")))?;
     let kv_text = a.kv.clone().unwrap_or_else(|| "f32".into());
     let kv = KvFormat::parse(&kv_text).map_err(|e| CliError::Usage(format!("--kv: {e}")))?;
-    let draft_len = a.lookup_draft.unwrap_or(if a.mtp.is_some() {
-        DEFAULT_MTP_DRAFT
-    } else {
-        0
-    });
+    let draft_len = draft_len(a.lookup_draft, a.mtp.is_some());
     let req = DeviceRequest {
         kind: device,
         path: model_path,

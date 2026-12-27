@@ -9,7 +9,7 @@ use strata_cli::presets::Preset;
 use strata_cli::runstate::RunState;
 
 use super::LaunchArgs;
-use crate::cmd::common::DEFAULT_MTP_DRAFT;
+use crate::cmd::common::draft_len;
 
 /// A report in both forms `--output` names: for people, and as JSON.
 pub(super) type Report = (String, Value);
@@ -172,11 +172,8 @@ impl Start<'_> {
                 format!("engine chosen at start (device {device}; the server logs the choice)"),
             )
         };
-        let (source, draft) = match self.mtp {
-            Some(_) => ("mtp", DEFAULT_MTP_DRAFT),
-            None => ("lookup", 0),
-        };
-        let draft = a.lookup_draft.unwrap_or(draft);
+        let source = if self.mtp.is_some() { "mtp" } else { "lookup" };
+        let draft = draft_len(a.lookup_draft, self.mtp.is_some());
         let kv = a.kv.as_deref().unwrap_or("f32");
         let prefill = a.prefill.as_deref().unwrap_or("auto");
         let threads = a.threads.map_or_else(|| "auto".into(), |n| n.to_string());
@@ -280,6 +277,7 @@ pub(super) fn stopped_report(ports: &[u16]) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::common::DEFAULT_MTP_DRAFT;
     use clap::Parser;
 
     #[derive(Parser)]

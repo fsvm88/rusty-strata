@@ -499,3 +499,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | R21 | `kld::scored`: perplexity and KLD count the same positions; the rows of the file go through `le_bytes` |
 | R23 | `bench_url::stream_line`: which event of a reply starts and moves the clock of `strata bench --url` |
 | R24 | `routecurve::{Dims, expand}` for both readers of router traces in `xtask` |
+| R18 | `common::{draft_len, wants_json}` and `bench::decode_tok_s` where they were written out: `strata generate --verbose` no longer prints an infinite rate, and a wrong `--output` is named by every command |

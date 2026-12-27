@@ -8,7 +8,7 @@ use strata_server::prompt_cache::Schedule;
 
 use crate::CliError;
 
-use super::common::{DEFAULT_MTP_DRAFT, DEFAULT_VRAM_RESERVE_MIB};
+use super::common::{DEFAULT_VRAM_RESERVE_MIB, draft_len};
 use super::rope::RopeFlags;
 
 #[allow(clippy::too_many_arguments)] // one parameter per command-line flag
@@ -141,9 +141,8 @@ pub(crate) fn serve(
         )));
     }
     // the draft length: the flag, else the config, else 3 with an MTP file and 0 (off) without one
-    let draft_len = lookup_draft
-        .or_else(|| cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize))
-        .unwrap_or(if mtp.is_some() { DEFAULT_MTP_DRAFT } else { 0 });
+    let configured = cfg.and_then(|c| c.model.lookup_draft).map(|n| n as usize);
+    let draft_len = draft_len(lookup_draft.or(configured), mtp.is_some());
     let accept = draft_accept(settings, &env)?;
     // S06 Part B: the adaptive MTP draft length, config only (`speculation.adaptive`), off by default
     let spec_adaptive = cfg.and_then(|c| c.speculation.adaptive).unwrap_or(false);

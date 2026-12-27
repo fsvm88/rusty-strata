@@ -43,11 +43,7 @@ pub(crate) struct ConnectArgs {
 
 pub(crate) fn connect(a: &ConnectArgs) -> Result<(), CliError> {
     use strata_cli::connect::{App, Target, existing, render, write_files};
-    let json = match a.output.as_str() {
-        "human" => false,
-        "json" => true,
-        _ => return Err(CliError::Usage("--output must be human or json".into())),
-    };
+    let json = super::common::wants_json(&a.output)?;
     let Some(name) = &a.app else {
         if json {
             let apps: Vec<_> = App::ALL

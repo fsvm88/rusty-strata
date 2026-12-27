@@ -67,11 +67,9 @@ pub(crate) fn generate(
     if verbose {
         let total = start.elapsed();
         let ttft = first.unwrap_or(total);
-        let rate = if produced > 1 {
-            (produced - 1) as f64 / (total - ttft).as_secs_f64()
-        } else {
-            0.0
-        };
+        let rate =
+            strata_cli::bench::decode_tok_s(produced, ttft.as_secs_f64(), total.as_secs_f64())
+                .unwrap_or(0.0);
         eprintln!(
             "{} prompt tokens, first token after {ttft:.2?}, {produced} generated ({:?}), {rate:.2} tok/s after the first",
             ids.len(),

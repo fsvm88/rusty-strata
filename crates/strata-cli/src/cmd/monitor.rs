@@ -36,15 +36,7 @@ pub(crate) fn monitor(a: &MonitorArgs) -> Result<(), CliError> {
         (None, None) => a.url.clone(),
     };
     let view = strata_cli::monitor::View::parse(a.view).map_err(CliError::Usage)?;
-    let json = match a.output.as_str() {
-        "json" => true,
-        "human" => false,
-        other => {
-            return Err(CliError::Usage(format!(
-                "--output {other}: use human or json"
-            )));
-        }
-    };
+    let json = super::common::wants_json(&a.output)?;
     let opts = strata_cli::monitor::Options::new(view, a.interval, a.once, json)
         .map_err(CliError::Usage)?;
     let client = strata_cli::monitor::Client::new(&url, a.api_key.clone());
