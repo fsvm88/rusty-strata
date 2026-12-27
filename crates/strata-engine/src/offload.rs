@@ -164,6 +164,9 @@ pub struct Counters {
     expert_misses: AtomicU64,
     admissions: AtomicU64,
     admission_bytes: AtomicU64,
+    groups_run: AtomicU64,
+    batches_run: AtomicU64,
+    ffns_run: AtomicU64,
     /// A [`StoreState`], written under the store's lock and read without it.
     store: AtomicU8,
     /// What the store holds, for readers that must not wait for the store's lock: never held over a device call.
@@ -261,6 +264,42 @@ impl Counters {
     /// The device computed `n` dense products.
     pub fn products(&self, n: u64) {
         self.products.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Submissions that carried a group of products.
+    #[inline]
+    #[must_use]
+    pub fn groups_run(&self) -> u64 {
+        self.groups_run.load(Ordering::Relaxed)
+    }
+
+    /// FFNs done in one submission.
+    #[inline]
+    #[must_use]
+    pub fn ffns_run(&self) -> u64 {
+        self.ffns_run.load(Ordering::Relaxed)
+    }
+
+    /// Submissions that carried several activations.
+    #[inline]
+    #[must_use]
+    pub fn batches_run(&self) -> u64 {
+        self.batches_run.load(Ordering::Relaxed)
+    }
+
+    /// The device computed one FFN in a single submission.
+    #[inline]
+    pub fn record_ffn(&self) {
+        self.ffns_run.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The device computed a group of products for `n` activations in a single submission.
+    #[inline]
+    pub fn record_group(&self, n: usize) {
+        self.groups_run.fetch_add(1, Ordering::Relaxed);
+        if n > 1 {
+            self.batches_run.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// After a failed call the device could not be waited for (`why`): what it still reads or writes is not known, so the store's
@@ -576,6 +615,35 @@ mod tests {
             cols,
             out,
         }
+    }
+
+    #[test]
+    fn counters_record_ffns_groups_and_keep_stats() {
+        let c = Counters::default();
+        let runs = || (c.ffns_run(), c.groups_run(), c.batches_run());
+        assert_eq!(runs(), (0, 0, 0));
+        assert_eq!(c.stats(), OffloadStats::default());
+        c.record_ffn();
+        assert_eq!(runs(), (1, 0, 0));
+        c.record_group(1);
+        assert_eq!(runs(), (1, 1, 0));
+        c.record_group(2);
+        c.record_ffn();
+        assert_eq!(runs(), (2, 2, 1));
+        c.record_group(BATCH_MAX);
+        assert_eq!(runs(), (2, 3, 2));
+        c.products(3);
+        let before = c.stats();
+        c.record_ffn();
+        c.record_group(1);
+        assert_eq!(c.stats(), before);
+        assert_eq!(
+            c.stats(),
+            OffloadStats {
+                products: 3,
+                ..OffloadStats::default()
+            }
+        );
     }
 
     #[test]

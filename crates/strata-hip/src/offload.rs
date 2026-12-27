@@ -5,7 +5,7 @@
 //! A matrix is recognised by the address of its weight bytes inside the mapped file. A view that does not cover all of it (a row
 //! subset) is not held and the CPU computes it. Its routed experts have a store of their own ([`HipOffload::with_expert_store`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 #[cfg(test)]
@@ -339,9 +339,6 @@ pub struct HipOffload {
     scratch: Mutex<Scratch>,
     bytes: u64,
     counters: Counters,
-    groups_run: AtomicU64,
-    batches_run: AtomicU64,
-    ffns_run: AtomicU64,
     experts: Option<Mutex<Store>>,
     /// A dense call has failed since the store last looked: they share the stream, so the error may be that of an expert's
     /// queued upload.
@@ -418,9 +415,6 @@ impl HipOffload {
             scratch: Mutex::new(scratch),
             bytes,
             counters: Counters::default(),
-            groups_run: AtomicU64::new(0),
-            batches_run: AtomicU64::new(0),
-            ffns_run: AtomicU64::new(0),
             experts: None,
             dense_failed: AtomicBool::new(false),
         })
@@ -447,19 +441,19 @@ impl HipOffload {
     /// Submissions that carried a group of products.
     #[must_use]
     pub fn groups_run(&self) -> u64 {
-        self.groups_run.load(Ordering::Relaxed)
+        self.counters.groups_run()
     }
 
     /// FFNs done in one submission.
     #[must_use]
     pub fn ffns_run(&self) -> u64 {
-        self.ffns_run.load(Ordering::Relaxed)
+        self.counters.ffns_run()
     }
 
     /// Submissions that carried several activations.
     #[must_use]
     pub fn batches_run(&self) -> u64 {
-        self.batches_run.load(Ordering::Relaxed)
+        self.counters.batches_run()
     }
 
     /// Keeps up to `budget` bytes of routed experts on the device (S27-R018), scratch included, and `reserve` bytes of the
@@ -962,7 +956,7 @@ impl MatvecOffload for HipOffload {
             Ok(y) => {
                 out.copy_from_slice(&y);
                 self.counters.products(2);
-                self.ffns_run.fetch_add(1, Ordering::Relaxed);
+                self.counters.record_ffn();
                 true
             }
             Err(e) => {
@@ -1001,10 +995,7 @@ impl MatvecOffload for HipOffload {
                     at += len;
                 }
                 self.counters.products(count);
-                self.groups_run.fetch_add(1, Ordering::Relaxed);
-                if n > 1 {
-                    self.batches_run.fetch_add(1, Ordering::Relaxed);
-                }
+                self.counters.record_group(n);
                 true
             }
             Err(e) => {

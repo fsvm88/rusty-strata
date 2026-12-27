@@ -3,7 +3,6 @@
 //! CPU's order. All of the set is loaded or none of it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use strata_engine::offload::{
@@ -100,10 +99,7 @@ pub struct VkOffload {
     matrices: usize,
     bytes: u64,
     counters: Counters,
-    groups_run: AtomicU64,
-    batches_run: AtomicU64,
     experts: Option<Mutex<Store>>,
-    ffns_run: AtomicU64,
 }
 
 /// The stored blocks of a matrix as the shader reads them.
@@ -244,10 +240,7 @@ impl VkOffload {
             matrices,
             bytes: need,
             counters: Counters::default(),
-            groups_run: AtomicU64::new(0),
-            batches_run: AtomicU64::new(0),
             experts: None,
-            ffns_run: AtomicU64::new(0),
         })
     }
 
@@ -354,19 +347,19 @@ impl VkOffload {
     /// FFNs that ran as one submission.
     #[must_use]
     pub fn ffns_run(&self) -> u64 {
-        self.ffns_run.load(Ordering::Relaxed)
+        self.counters.ffns_run()
     }
 
     /// Submissions that carried a group of products.
     #[must_use]
     pub fn groups_run(&self) -> u64 {
-        self.groups_run.load(Ordering::Relaxed)
+        self.counters.groups_run()
     }
 
     /// Submissions that carried several activations.
     #[must_use]
     pub fn batches_run(&self) -> u64 {
-        self.batches_run.load(Ordering::Relaxed)
+        self.counters.batches_run()
     }
 
     /// Device calls that failed (the CPU ran what they were for).
@@ -755,7 +748,7 @@ impl MatvecOffload for VkOffload {
         match r {
             Ok(()) => {
                 self.counters.products(2);
-                self.ffns_run.fetch_add(1, Ordering::Relaxed);
+                self.counters.record_ffn();
                 true
             }
             Err(e) => {
@@ -791,10 +784,7 @@ impl MatvecOffload for VkOffload {
         match r {
             Ok(()) => {
                 self.counters.products(count);
-                self.groups_run.fetch_add(1, Ordering::Relaxed);
-                if n > 1 {
-                    self.batches_run.fetch_add(1, Ordering::Relaxed);
-                }
+                self.counters.record_group(n);
                 true
             }
             Err(e) => {
