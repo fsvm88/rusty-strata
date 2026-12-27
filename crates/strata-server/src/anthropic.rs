@@ -199,16 +199,7 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
         }
         Some(_) => return Err(ApiError::invalid("tools: expected a list")),
     };
-    let tools = if obj
-        .get("tool_choice")
-        .and_then(|c| c.get("type"))
-        .and_then(Value::as_str)
-        == Some("none")
-    {
-        None
-    } else {
-        tools
-    };
+    let tools = tools.filter(|_| !crate::toolcall::offers_none(obj.get("tool_choice")));
 
     let mut kwargs = Map::new();
     let thinking = obj.get("thinking").filter(|v| v.is_object());

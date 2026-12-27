@@ -108,6 +108,47 @@ async fn required_opens_a_call_and_names_the_only_tool() {
 }
 
 // covers S12d-R007
+#[test]
+fn none_offers_no_tools_in_either_shape_on_every_api() {
+    let schema = json!({"type": "object", "properties": {}});
+    let message = json!([{"role": "user", "content": "weather?"}]);
+    // whether a request with this `tool_choice` still offers its tool: on chat, Messages and Responses
+    let offered = |choice: &Value| {
+        let chat = json!({"messages": message, "tools": [tool("f")], "tool_choice": choice});
+        let messages = json!({"messages": message, "max_tokens": 5, "tool_choice": choice,
+                              "tools": [{"name": "f", "input_schema": schema}]});
+        let responses = json!({"input": "weather?", "tool_choice": choice,
+                               "tools": [{"type": "function", "name": "f", "parameters": schema}]});
+        [
+            strata_server::openai::parse_chat_request(&chat)
+                .unwrap()
+                .tools,
+            strata_server::anthropic::parse_messages_request(&messages)
+                .unwrap()
+                .tools,
+            strata_server::responses::parse_request(&responses)
+                .ok()
+                .unwrap()
+                .0
+                .tools,
+        ]
+        .map(|t| t.is_some())
+    };
+    for choice in [json!("none"), json!({"type": "none"})] {
+        assert_eq!(offered(&choice), [false; 3], "{choice}");
+    }
+    for choice in [
+        Value::Null,
+        json!("auto"),
+        json!({"type": "auto"}),
+        json!("nothing"),
+        json!({"type": "function", "function": {"name": "none"}}),
+    ] {
+        assert_eq!(offered(&choice), [true; 3], "{choice}");
+    }
+}
+
+// covers S12d-R007
 #[tokio::test(flavor = "multi_thread")]
 async fn values_that_cannot_be_honoured_act_as_auto() {
     for choice in [

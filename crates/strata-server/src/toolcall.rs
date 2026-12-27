@@ -988,6 +988,11 @@ fn choice_of(choice: Option<&Value>) -> (&'static str, Option<&str>) {
     }
 }
 
+/// Whether `tool_choice` says that no tools are offered (spec S12d-R007).
+pub(crate) fn offers_none(choice: Option<&Value>) -> bool {
+    choice_of(choice).0 == "none"
+}
+
 /// The text that opens the call a forced `tool_choice` demands (spec S12d-R007); `None` = the model decides.
 /// Values that cannot be honoured act as `auto`.
 #[must_use]

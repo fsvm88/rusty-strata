@@ -536,7 +536,7 @@ fn request_tools(req: &Map<String, Value>) -> Result<(Option<Vec<Value>>, Names)
             }
         }
     }
-    if req.get("tool_choice").and_then(Value::as_str) == Some("none") {
+    if crate::toolcall::offers_none(req.get("tool_choice")) {
         return Ok((None, names));
     }
     Ok(((!tools.is_empty()).then_some(tools), names))
