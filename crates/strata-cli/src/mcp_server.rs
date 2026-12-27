@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 
 use crate::catalog;
+use crate::connect;
 use crate::doctor;
 use crate::download;
 use crate::models;
@@ -269,6 +270,31 @@ fn probe(port: u16, key: Option<&str>) -> Option<Value> {
         info["tokens_per_s"] = m["live"]["tok_s"].clone();
     }
     Some(info)
+}
+
+/// The settings of the apps `strata connect` knows, as `strata_connect_info` shows them (S22-R016): the same content, with a
+/// placeholder in `t.key` where the key goes.
+fn app_examples(t: &connect::Target) -> Value {
+    let example = |app| {
+        let r = connect::render(app, t, true);
+        let env: std::collections::BTreeMap<_, _> = r.env.into_iter().collect();
+        (
+            r.files.into_iter().next(),
+            json!({"env": env, "notes": r.notes}),
+        )
+    };
+    let (_, claude) = example(connect::App::ClaudeCode);
+    let (file, mut codex) = example(connect::App::Codex);
+    if let Some(f) = file {
+        codex["file"] = json!(format!("~/{}", f.path.display()));
+        codex["toml"] = json!(f.content);
+    }
+    let (file, mut opencode) = example(connect::App::OpenCode);
+    if let Some(f) = file {
+        opencode["file"] = json!(format!("~/{}", f.path.display()));
+        opencode["json"] = serde_json::from_str(&f.content).unwrap_or(Value::Null);
+    }
+    json!({"claude_code": claude, "codex_cli": codex, "opencode": opencode})
 }
 
 /// The tail of a log text: `\r`-rewritten progress lines collapse to their last version, then the last `n` lines
@@ -1598,6 +1624,12 @@ impl Mcp {
                 " (no API key)"
             }
         );
+        let apps = app_examples(&connect::Target {
+            url: base.clone(),
+            key: key_required.then(|| key.to_owned()),
+            model: model.clone(),
+            context: context as usize,
+        });
         Ok(json!({
             "summary": summary,
             "running": is_running,
@@ -1610,30 +1642,11 @@ impl Mcp {
             "context": context,
             "api_key": if key_required { "required" } else { "not required" },
             "examples": {
-                "claude_code": {
-                    "env": {
-                        "ANTHROPIC_BASE_URL": base,
-                        "ANTHROPIC_AUTH_TOKEN": env_key,
-                        "ANTHROPIC_MODEL": "claude-sonnet-4-5",
-                        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": context.to_string(),
-                    },
-                    "note": "Claude Code needs a Claude model name it knows; this server ignores the name",
-                },
-                "codex_cli": {
-                    "file": "~/.codex/config.toml",
-                    "toml": format!("model = \"strata\"\nmodel_provider = \"strata\"\nmodel_context_window = {context}\n\n[model_providers.strata]\nname = \"Strata (local)\"\nbase_url = \"{base}/v1\"\nwire_api = \"responses\"\n"),
-                },
+                "claude_code": apps["claude_code"],
+                "codex_cli": apps["codex_cli"],
                 "openai_python": format!("from openai import OpenAI\nclient = OpenAI(base_url=\"{base}/v1\", api_key=\"{env_key}\")\nr = client.chat.completions.create(model=\"{model}\", messages=[{{\"role\": \"user\", \"content\": \"Hello!\"}}])\nprint(r.choices[0].message.content)"),
                 "curl": format!("curl {base}/v1/chat/completions -H \"Content-Type: application/json\" -H \"Authorization: Bearer {env_key}\" -d '{{\"model\": \"{model}\", \"messages\": [{{\"role\": \"user\", \"content\": \"Hello!\"}}]}}'"),
-                "opencode": {
-                    "file": "~/.config/opencode/opencode.jsonc",
-                    "json": {"$schema": "https://opencode.ai/config.json",
-                        "provider": {"strata": {"npm": "@ai-sdk/openai-compatible", "name": "Strata (local)",
-                            "options": {"baseURL": format!("{base}/v1"), "apiKey": env_key},
-                            "models": {"strata": {"name": format!("{model} (Strata)"),
-                                "limit": {"context": context}}}}},
-                        "model": "strata/strata"},
-                },
+                "opencode": apps["opencode"],
                 "openai_compatible_apps": {
                     "base_url": format!("{base}/v1"),
                     "api_key": key,
@@ -2039,6 +2052,36 @@ mod port_tests {
         remaining_with_slack,
     };
     use serde_json::json;
+
+    // covers S22-R016
+    #[test]
+    fn the_app_examples_are_what_strata_connect_writes() {
+        use crate::connect::{App, Target, render};
+        for key in [None, Some("<the key>".to_owned())] {
+            let t = Target {
+                url: "http://127.0.0.1:8080".into(),
+                key: key.clone(),
+                model: "m".into(),
+                context: 8192,
+            };
+            let v = super::app_examples(&t);
+            let toml = v["codex_cli"]["toml"].as_str().unwrap();
+            assert_eq!(toml, render(App::Codex, &t, true).files[0].content);
+            // without `env_key` Codex sends no key, and a server that wants one answers 401
+            assert_eq!(toml.contains("env_key = \"STRATA_API_KEY\""), key.is_some());
+            assert_eq!(v["codex_cli"]["env"]["STRATA_API_KEY"], json!(key));
+            assert_eq!(v["codex_cli"]["file"], "~/.codex/config.toml");
+            let limit = &v["opencode"]["json"]["provider"]["strata"]["models"]["strata"]["limit"];
+            assert!(
+                limit["input"].is_u64() && limit["output"].is_u64(),
+                "{limit}"
+            );
+            assert_eq!(
+                v["claude_code"]["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"],
+                "8192"
+            );
+        }
+    }
 
     // covers S22-R023
     #[test]
