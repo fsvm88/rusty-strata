@@ -442,3 +442,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | B8 (HIP) | The three older HIP engines check their tokens and the room through `check_prompt`, as the others do (eight copies less); of two errors at once, the full context is reported first now |
 | B13 | `head_logits`: the step from the last hidden rows to logits, once for `qwen35`, `qwen4exp`, `gpt-oss` and the MoE family |
 | B12 | `home_entry`: where the card reads an expert that is not on it, once for the load, a demotion and a resize |
+| B9 | `device::profile_save_interval`: minutes to a time, and the refusal without a path, for the wgpu, HIP and offload devices; compiled and tested in the default build |

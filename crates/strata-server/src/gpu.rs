@@ -302,11 +302,7 @@ impl GpuBackedEngine {
         if options.expert_profile_save_every.is_some() && options.expert_profile_save.is_none() {
             // the periodic save writes to the file `device.expert_profile_save` names; without that path there is
             // nowhere to write, so refuse rather than save nothing silently (S08-R013)
-            return Err(Refusal::Option(
-                "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the \
-                 profile file that key names, and without a path there is nowhere to write it (S08-R013)"
-                    .into(),
-            ));
+            return Err(Refusal::Option(crate::device::SAVE_NEEDS_A_PATH.into()));
         }
         if !lazy {
             crate::hook::before_load(before_load).map_err(Refusal::Failed)?;

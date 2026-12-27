@@ -509,19 +509,10 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
             DeviceKind::Auto => strata_gpu::Split::Auto,
             _ => strata_gpu::Split::Refuse,
         };
-        // S08-R013: minutes to a duration. The engine refuses the key without a path and treats zero as off; a value
-        // that is not a finite, non-negative number of minutes is a refusal here (a `Duration` cannot hold it).
-        let profile_every = match req.expert_profile_save_every {
-            None => None,
-            Some(m) => match std::time::Duration::try_from_secs_f64(m * 60.0) {
-                Ok(d) => Some(d),
-                Err(_) => {
-                    return Err(Refusal::Option(format!(
-                        "device.expert_profile_save_every must be a finite number of minutes, got {m}"
-                    )));
-                }
-            },
-        };
+        let profile_every = profile_save_interval(
+            req.expert_profile_save_every,
+            req.expert_profile_save.is_some(),
+        )?;
         let open = if req.lazy {
             crate::gpu::GpuBackedEngine::open_lazy
         } else {
@@ -555,6 +546,34 @@ fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, St
         let summary = engine.describe();
         Ok((Arc::new(engine), summary))
     }
+}
+
+/// Why `device.expert_profile_save_every` alone is refused (S08-R013).
+pub(crate) const SAVE_NEEDS_A_PATH: &str = "device.expert_profile_save_every needs device.expert_profile_save: the periodic \
+     save writes the profile file that key names, and without a path there is nowhere to write it (S08-R013)";
+
+/// `device.expert_profile_save_every`, in minutes, as a time (S08-R013). `has_path`: there is a file to save to. Zero is off in the
+/// engines.
+///
+/// # Errors
+/// [`Refusal::Option`] without a path, and for minutes a time cannot hold: negative, not finite, or too many.
+pub(crate) fn profile_save_interval(
+    minutes: Option<f64>,
+    has_path: bool,
+) -> Result<Option<std::time::Duration>, Refusal> {
+    let Some(minutes) = minutes else {
+        return Ok(None);
+    };
+    if !has_path {
+        return Err(Refusal::Option(SAVE_NEEDS_A_PATH.into()));
+    }
+    std::time::Duration::try_from_secs_f64(minutes * 60.0)
+        .map(Some)
+        .map_err(|_| {
+            Refusal::Option(format!(
+                "device.expert_profile_save_every must be a finite, non-negative number of minutes, got {minutes}"
+            ))
+        })
 }
 
 /// The Vulkan choice (ADR 0047): the checks that need no device, then the engine.
@@ -674,26 +693,10 @@ fn hip_attempt(
                 .into(),
         ));
     }
-    if req.expert_profile_save_every.is_some() && req.expert_profile_save.is_none() {
-        return Err(Refusal::Option(
-            "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the profile file \
-             that key names, and without a path there is nowhere to write it (S08-R013)"
-                .into(),
-        ));
-    }
-    // minutes to a duration, as the wgpu path does: a value that is not a finite, non-negative number of minutes is a
-    // refusal here (a `Duration` cannot hold it); zero is off in the engine
-    let profile_every = match req.expert_profile_save_every {
-        None => None,
-        Some(m) => match std::time::Duration::try_from_secs_f64(m * 60.0) {
-            Ok(d) => Some(d),
-            Err(_) => {
-                return Err(Refusal::Option(format!(
-                    "device.expert_profile_save_every must be a finite number of minutes, got {m}"
-                )));
-            }
-        },
-    };
+    let profile_every = profile_save_interval(
+        req.expert_profile_save_every,
+        req.expert_profile_save.is_some(),
+    )?;
     // S08-R016: the segment size is the per-expert placement's, so it needs the profile, and the minimum is enforced here
     // as well as in the engine (`Hip::set_expert_segment_mib`) and the config table
     if let Some(mib) = req.expert_segment_mib {
@@ -821,4 +824,34 @@ fn architecture(path: &Path) -> Result<Arch, Refusal> {
     let set =
         GgufSet::open(path).map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
     Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))
+}
+
+#[cfg(test)]
+mod save_interval_tests {
+    use super::{Refusal, profile_save_interval};
+
+    // covers S08-R013
+    #[test]
+    fn the_save_interval_needs_a_path_and_minutes_a_time_can_hold() {
+        let secs = |m| {
+            profile_save_interval(Some(m), true)
+                .unwrap()
+                .unwrap()
+                .as_secs_f64()
+        };
+        assert_eq!((secs(10.0), secs(0.5), secs(0.0)), (600.0, 30.0, 0.0));
+        assert!(profile_save_interval(None, false).unwrap().is_none());
+        for (minutes, path, says) in [
+            (10.0, false, "needs device.expert_profile_save"),
+            (-1.0, true, "non-negative"),
+            (f64::NAN, true, "finite"),
+            (f64::INFINITY, true, "finite"),
+            (1e300, true, "finite"),
+        ] {
+            match profile_save_interval(Some(minutes), path) {
+                Err(Refusal::Option(e)) => assert!(e.contains(says), "{minutes}: {e}"),
+                other => panic!("{minutes}: {other:?}"),
+            }
+        }
+    }
 }

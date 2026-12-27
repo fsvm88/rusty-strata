@@ -1673,9 +1673,7 @@ impl HipEngine {
     ) -> Result<Self, HipLoadError> {
         if tier.profile_save_every.is_some() && tier.profile_save.is_none() {
             return Err(HipLoadError::Unsupported(
-                "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the \
-                 profile file that key names (S08-R013)"
-                    .into(),
+                crate::device::SAVE_NEEDS_A_PATH.into(),
             ));
         }
         if tier.segment_mib.is_some() && tier.profile.is_none() && tier.adapt_every.is_none() {

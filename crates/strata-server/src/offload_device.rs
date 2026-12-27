@@ -110,22 +110,10 @@ fn profile_options(req: &DeviceRequest<'_>, ask: StoreAsk) -> Result<ProfileOpti
     if !profile_requested(req) {
         return Ok(ProfileOptions::default());
     }
-    if req.expert_profile_save_every.is_some() && req.expert_profile_save.is_none() {
-        return Err(Refusal::Option(
-            "device.expert_profile_save_every needs device.expert_profile_save: the periodic save writes the profile file that key names"
-                .into(),
-        ));
-    }
-    let every = match req.expert_profile_save_every {
-        None => None,
-        Some(minutes) => Some(
-            std::time::Duration::try_from_secs_f64(minutes * 60.0).map_err(|_| {
-                Refusal::Option(format!(
-                    "device.expert_profile_save_every must be a finite, non-negative number of minutes, got {minutes}"
-                ))
-            })?,
-        ),
-    };
+    let every = crate::device::profile_save_interval(
+        req.expert_profile_save_every,
+        req.expert_profile_save.is_some(),
+    )?;
     if ask == StoreAsk::Off {
         let key = if req.expert_profile.is_some() {
             "device.expert_profile"
