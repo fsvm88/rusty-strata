@@ -113,17 +113,42 @@ impl Hist {
     }
 
     fn render(&self, out: &mut String, lab: &str, name: &str, help: &str) {
-        out.push_str(&format!(
-            "# HELP strata:{name} {help}\n# TYPE strata:{name} histogram\n"
-        ));
-        for (b, c) in self.bounds.iter().zip(&self.counts) {
-            out.push_str(&format!("strata:{name}_bucket{{{lab},le=\"{b}\"}} {c}\n"));
-        }
-        out.push_str(&format!(
-            "strata:{name}_bucket{{{lab},le=\"+Inf\"}} {}\nstrata:{name}_sum{{{lab}}} {:.6}\nstrata:{name}_count{{{lab}}} {}\n",
-            self.n, self.sum, self.n
-        ));
+        render_histogram(
+            out,
+            "strata:",
+            name,
+            help,
+            lab,
+            self.bounds,
+            &self.counts,
+            self.sum,
+            self.n,
+        );
     }
+}
+
+/// Writes one Prometheus histogram family: HELP and TYPE, the finite buckets in order, the `+Inf` bucket, sum and count.
+#[allow(clippy::too_many_arguments)]
+fn render_histogram(
+    out: &mut String,
+    prefix: &str,
+    name: &str,
+    help: &str,
+    lab: &str,
+    bounds: &[f64],
+    counts: &[u64],
+    sum: f64,
+    n: u64,
+) {
+    out.push_str(&format!(
+        "# HELP {prefix}{name} {help}\n# TYPE {prefix}{name} histogram\n"
+    ));
+    for (b, c) in bounds.iter().zip(counts) {
+        out.push_str(&format!("{prefix}{name}_bucket{{{lab},le=\"{b}\"}} {c}\n"));
+    }
+    out.push_str(&format!(
+        "{prefix}{name}_bucket{{{lab},le=\"+Inf\"}} {n}\n{prefix}{name}_sum{{{lab}}} {sum:.6}\n{prefix}{name}_count{{{lab}}} {n}\n"
+    ));
 }
 
 /// The `api` label of `strata:http_requests_total` for a request path (S23-R015).
@@ -1916,26 +1941,24 @@ impl Metrics {
         );
         for (name, help, h) in [
             (
-                "vllm:time_to_first_token_seconds",
+                "time_to_first_token_seconds",
                 "Time to the first token.",
                 &i.ttft,
             ),
             (
-                "vllm:inter_token_latency_seconds",
+                "inter_token_latency_seconds",
                 "Time between two tokens.",
                 &i.itl,
             ),
             (
-                "vllm:e2e_request_latency_seconds",
+                "e2e_request_latency_seconds",
                 "A request from start to end.",
                 &i.e2e,
             ),
         ] {
-            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
-            for (b, c) in BUCKETS.iter().zip(h.counts) {
-                out.push_str(&format!("{name}_bucket{{{lab},le=\"{b}\"}} {c}\n"));
-            }
-            out.push_str(&format!("{name}_bucket{{{lab},le=\"+Inf\"}} {}\n{name}_sum{{{lab}}} {:.6}\n{name}_count{{{lab}}} {}\n", h.n, h.sum, h.n));
+            render_histogram(
+                &mut out, "vllm:", name, help, &lab, &BUCKETS, &h.counts, h.sum, h.n,
+            );
         }
         out.push_str("# HELP strata:live_state 1 for what the engine is doing (live.state).\n# TYPE strata:live_state gauge\n");
         for st in ["unloaded", "idle", "reading", "generating"] {
@@ -2106,6 +2129,54 @@ mod tests {
                 "{prompt} {reused}"
             );
         }
+    }
+
+    // covers S23-R011
+    #[test]
+    fn a_histogram_renders_custom_bounds_and_exact_bytes() {
+        use super::Hist;
+        static BOUNDS: [f64; 2] = [0.5, 2.0];
+        let mut h = Hist::new(&BOUNDS);
+        h.observe(0.25);
+        h.observe(1.5);
+        h.observe(3.0);
+        let mut out = String::new();
+        h.render(
+            &mut out,
+            r#"model_name="m",arch="cpu""#,
+            "custom_seconds",
+            "Some help.",
+        );
+        assert_eq!(
+            out,
+            r#"# HELP strata:custom_seconds Some help.
+# TYPE strata:custom_seconds histogram
+strata:custom_seconds_bucket{model_name="m",arch="cpu",le="0.5"} 1
+strata:custom_seconds_bucket{model_name="m",arch="cpu",le="2"} 2
+strata:custom_seconds_bucket{model_name="m",arch="cpu",le="+Inf"} 3
+strata:custom_seconds_sum{model_name="m",arch="cpu"} 4.750000
+strata:custom_seconds_count{model_name="m",arch="cpu"} 3
+"#
+        );
+        out.clear();
+        let empty = Hist::new(&BOUNDS);
+        empty.render(
+            &mut out,
+            r#"model_name="m""#,
+            "empty_seconds",
+            "Nothing observed.",
+        );
+        assert_eq!(
+            out,
+            r#"# HELP strata:empty_seconds Nothing observed.
+# TYPE strata:empty_seconds histogram
+strata:empty_seconds_bucket{model_name="m",le="0.5"} 0
+strata:empty_seconds_bucket{model_name="m",le="2"} 0
+strata:empty_seconds_bucket{model_name="m",le="+Inf"} 0
+strata:empty_seconds_sum{model_name="m"} 0.000000
+strata:empty_seconds_count{model_name="m"} 0
+"#
+        );
     }
 
     // covers S23-R011

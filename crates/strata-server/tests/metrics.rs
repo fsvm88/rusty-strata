@@ -897,6 +897,35 @@ async fn live_prompt_read_shows_while_the_prompt_is_read_without_return_progress
 
 // covers S15-R002
 #[test]
+fn empty_histograms_render_exact_prometheus_lines() {
+    use strata_server::metrics::Metrics;
+    let text = Metrics::new("mock-model", 16).prometheus();
+    let lab = r#"model_name="mock-model""#;
+    for h in [
+        "vllm:time_to_first_token_seconds",
+        "strata:request_duration_seconds",
+    ] {
+        assert!(
+            text.contains(&format!("# HELP {h} "))
+                && text.contains(&format!("# TYPE {h} histogram\n")),
+            "{h}\n{text}"
+        );
+        assert!(
+            text.contains(&format!("{h}_bucket{{{lab},le=\"0.001\"}} 0\n"))
+                && text.contains(&format!("{h}_bucket{{{lab},le=\"2560\"}} 0\n")),
+            "{h}\n{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "{h}_bucket{{{lab},le=\"+Inf\"}} 0\n{h}_sum{{{lab}}} 0.000000\n{h}_count{{{lab}}} 0\n"
+            )),
+            "{h}\n{text}"
+        );
+    }
+}
+
+// covers S15-R002
+#[test]
 fn a_model_name_cannot_break_the_exposition() {
     let m = strata_server::metrics::Metrics::new("a\"b\\c\nd", 16);
     let text = m.prometheus();
