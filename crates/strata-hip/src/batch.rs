@@ -169,9 +169,10 @@ fn check_last_row(cells0: usize, rows: usize) -> Result<(), HipError> {
     Ok(())
 }
 
-/// The kind id the exact Q8_K kernels switch on (GGML's ids, except IQ4_XS is 30 and IQ1_M 29).
-fn exact_q8k_id(kind: GgmlType) -> i32 {
-    match kind {
+/// The kind id the exact Q8_K kernels switch on (GGML's ids, except IQ4_XS is 30 and IQ1_M 29), or `None` for a kind
+/// they do not run.
+pub(crate) fn exact_q8k_id(kind: GgmlType) -> Option<i32> {
+    Some(match kind {
         GgmlType::Q2K => 10,
         GgmlType::Q3K => 11,
         GgmlType::Q4K => 12,
@@ -183,8 +184,15 @@ fn exact_q8k_id(kind: GgmlType) -> i32 {
         GgmlType::Iq3S => 21,
         GgmlType::Iq2S => 22,
         GgmlType::Iq4Xs => 30,
-        _ => 29,
-    }
+        GgmlType::Iq1M => 29,
+        _ => return None,
+    })
+}
+
+/// [`exact_q8k_id`], or the error of a wrapper that was given another kind.
+pub(crate) fn exact_q8k(kind: GgmlType) -> Result<i32, HipError> {
+    exact_q8k_id(kind)
+        .ok_or_else(|| HipError::Invalid(format!("{} has no Q8_K matvec", kind.name())))
 }
 
 impl Hip {
@@ -209,7 +217,7 @@ impl Hip {
         sel1.check()?;
         sel2.check()?;
         crate::int_args(&[n_in, n_out])?;
-        let ty = exact_q8k_id(kind);
+        let ty = exact_q8k(kind)?;
         let row = weight_row_bytes(kind, n_in).ok_or_else(|| {
             HipError::Invalid(format!(
                 "{} rows of {n_in} values are not a whole number of blocks",
@@ -384,7 +392,7 @@ impl Hip {
                 | GgmlType::Iq4Xs,
                 RowsAct::Q8K(d, qs),
             ) => {
-                let id = exact_q8k_id(kind);
+                let id = exact_q8k(kind)?;
                 // SAFETY: as above; the kernel reads `n_in` inputs per row and writes `n_out` outputs per row.
                 check("matvec_q8k_rows", unsafe {
                     ffi::strata_hip_matvec_q8k_rows(
@@ -2723,5 +2731,49 @@ impl Hip {
                 self.stream,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_kinds_of_the_exact_q8k_kernels_have_an_id() {
+        // (GGML type id, kernel id, bytes of a 256-value block)
+        let table = [
+            (GgmlType::Q2K, 10, 84),
+            (GgmlType::Q3K, 11, 110),
+            (GgmlType::Q4K, 12, 144),
+            (GgmlType::Q5K, 13, 176),
+            (GgmlType::Q6K, 14, 210),
+            (GgmlType::Iq2Xxs, 16, 66),
+            (GgmlType::Iq2Xs, 17, 74),
+            (GgmlType::Iq3Xxs, 18, 98),
+            (GgmlType::Iq3S, 21, 110),
+            (GgmlType::Iq2S, 22, 82),
+            (GgmlType::Iq1M, 29, 56),
+            (GgmlType::Iq4Xs, 30, 136),
+        ];
+        for (kind, id, bytes) in table {
+            assert_eq!(exact_q8k_id(kind), Some(id), "{}", kind.name());
+            assert_eq!(
+                weight_row_bytes(kind, 512),
+                Some(2 * bytes),
+                "{}",
+                kind.name()
+            );
+        }
+        for kind in [
+            GgmlType::F32,
+            GgmlType::Bf16,
+            GgmlType::Q4_0,
+            GgmlType::Q8_0,
+            GgmlType::Iq1S,
+            GgmlType::Pq2_0,
+        ] {
+            assert_eq!(exact_q8k_id(kind), None, "{}", kind.name());
+            assert!(matches!(exact_q8k(kind), Err(HipError::Invalid(_))));
+        }
     }
 }

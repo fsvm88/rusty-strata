@@ -6089,27 +6089,8 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let (id, block_bytes) = match kind {
-            GgmlType::Q2K => (10, 84usize),
-            GgmlType::Q3K => (11, 110),
-            GgmlType::Q4K => (12, 144),
-            GgmlType::Q5K => (13, 176),
-            GgmlType::Q6K => (14, 210),
-            GgmlType::Iq2Xxs => (16, 66),
-            GgmlType::Iq2Xs => (17, 74),
-            GgmlType::Iq3Xxs => (18, 98),
-            GgmlType::Iq3S => (21, 110),
-            GgmlType::Iq2S => (22, 82),
-            GgmlType::Iq1M => (29, 56),
-            GgmlType::Iq4Xs => (30, 136),
-            other => {
-                return Err(HipError::Invalid(format!(
-                    "{} has no Q8_K matvec",
-                    other.name()
-                )));
-            }
-        };
-        let need = product(&[n_out, n_in / 256, block_bytes]);
+        let id = crate::batch::exact_q8k(kind)?;
+        let need = product(&[n_out, crate::mat::Mat::row_bytes_checked(kind, n_in)?]);
         if !fits(offset, need, w.bytes) {
             return Err(HipError::Invalid(format!(
                 "K-quant matvec at {offset} needs {need} bytes of a {}-byte weight buffer",

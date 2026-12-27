@@ -419,3 +419,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | S02 | `/v1/vram` without the governor sizes a HIP reload by `reload_expert_budget`: weights read from host memory no longer count against the card, the KV cache does |
 | S08 | One `has_kv_window` for wgpu and HIP: `device.kv_resident` works for a dense `qwen3` on HIP too. The engine was already bit-exact there, now tested |
 | A7 | The host expert cache gives back a grant smaller than one slot, and the bytes of an allocation that failed (`whole_slots`) |
+| W5 | `exact_q8k_id` knows only the kinds of the exact Q8_K kernels, for all three wrappers; another kind is `Invalid` instead of running the IQ1_M kernel |
