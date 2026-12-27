@@ -1,6 +1,14 @@
 # Remaining duplication after the helper survey, 2026-12-27
 
-Survey of `7b979d5d`. No implementation or measurements of savings. This follows [section 14](refactor-survey.md#14-sixth-survey-2026-12-27-small-pure-helpers-function-by-function); its completion table supersedes the original helper tickets. Paths below abbreviate `crates/strata-X/src/` as `X/`. Line numbers refer to this revision.
+Survey of `7b979d5d`. This follows [section 14](refactor-survey.md#14-sixth-survey-2026-12-27-small-pure-helpers-function-by-function); its completion table supersedes the original helper tickets. Paths below abbreviate `crates/strata-X/src/` as `X/`. Line numbers refer to the surveyed revision.
+
+## Implementation gate (in progress)
+
+Compare with a clean release build of `895b7ee0` (HIP and Vulkan). Run one server at a time, 2,048 context, 16 threads, no CPU affinity, governor off. Bonsai Q2_0 with embedded draft, f16 KV and 12,800 MiB budget; Qwen4-35B Q5_K_XL int8 with 3,072 MiB budget, 6,144 MiB expert cache, q5xl-profile and adaptation interval 1,000,000. Three greedy chat prompts per backend (reverse a list, explain the blue sky, check five primes; 64 token cap), then HTTP bench 128/64, three repetitions. Compare messages including reasoning. Short timings during concurrent work are diagnostic only; Qwen4's host cache is warming up.
+
+### Completed changes
+
+- `tools/oracle/oracle_trace_common.h` shares trace selection, strided writes, the llama.cpp runner and ordinary argv parsing. The manual check passed on the fork and master. Synthetic Qwen2MoE, Qwen4, DeepSeek4.1 short and long (200 tokens and 600 truncated to 512) gave byte-identical traces and logits to the old tools. No real-file C trace comparison.
 
 ## How much is repeated?
 

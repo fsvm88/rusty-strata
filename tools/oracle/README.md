@@ -12,7 +12,9 @@ What is here:
 - The tokenizer oracles of section 5 (`tokenize_batch.c`, `gguf_pre_vocab.py`, `gen_pre_golden.py`, `gen_pre_synth.py`, `gen_pretok_variants.py`).
 - The qwen2moe trace harness and its checks (section 8): `oracle_trace.c` (llama.cpp per-node trace), `compare_trace.py`
   (engine vs llama trace, f32 bits), `q8_head_check.py` (Q8_0 output head attribution), `q8_qproj_check.py` (Q8_0 projection dot
-  orders and activation rules), `rope_fma_check.py` (RoPE rounding).
+  orders and activation rules), `rope_fma_check.py` (RoPE rounding). The four trace entry points (`oracle_trace.c`,
+  `oracle_trace_qwen4.c`, `oracle_trace_long.c`, `oracle_trace41.c`) share `oracle_trace_common.h`; `check_trace_common.c`
+  tests its suffix matcher, strided tensor writer and eval filter.
 - The other `*.c`, `*.py` and `dump_tensors.cpp` files in this directory are older oracle or fixture generators with their
   own header comments; they are not covered here.
 
@@ -231,6 +233,20 @@ K/V, flash attention off, one batch); build the harness from the same copy:
 gcc -O2 -Wall -Wextra -I"$SCRATCH/oracle/src/include" -I"$SCRATCH/oracle/src/ggml/include" \
   tools/oracle/oracle_trace.c -o "$SCRATCH/oracle/oracle_trace" \
   -L"$SCRATCH/oracle/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$SCRATCH/oracle/build/bin"
+```
+
+The four trace entry points (`oracle_trace.c`, `oracle_trace_qwen4.c`, `oracle_trace_long.c`, `oracle_trace41.c`) include
+`oracle_trace_common.h`, which holds the suffix matcher, the strided tensor writer, the eval callback, the llama.cpp setup
+and the ordinary `trace_argv` entry point (argv tokens, at most 64, context and batch 64). Each entry point supplies its
+wanted node names; `oracle_trace_long` supplies the token-file parsing, the 512-token limit and the `n + 16` context and
+`n`-row batch. Each file still builds with the single-source command above. `check_trace_common.c` checks the suffix matcher
+(`name-12`, nonnumeric suffixes), the stride walk on a strided tensor and the eval filter:
+
+```sh
+gcc -O2 -Wall -Wextra -I"$SCRATCH/oracle/src/include" -I"$SCRATCH/oracle/src/ggml/include" \
+  tools/oracle/check_trace_common.c -o "$SCRATCH/oracle/check_trace_common" \
+  -L"$SCRATCH/oracle/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$SCRATCH/oracle/build/bin"
+"$SCRATCH/oracle/check_trace_common"
 ```
 
 - **llama.cpp side**, `oracle_trace model.gguf TRACE_OUT tok...`: prints the logits as the other harnesses do and writes, through
