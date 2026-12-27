@@ -13,6 +13,8 @@
 - Done `e9146d80` (T1): one `common::device_request` default constructor replaces eight full literals, with local overrides only. First migration failed before the helper existed; 65 default + 152 active device-feature tests passed serially (3 real-file ignored), Clippy both ways. Net -151 lines including staged notes.
 - Done `48c72de1` (T4): shared CLI mock/HTTP servers and metadata model in `tests/support`, direct imports at call sites. Same 38 tests before/after and Clippy both ways. Net -89 lines including staged notes.
 - Done `03b8e0f6` (T5): shared `test_rng` LCG/FNV and `hip_common::worst` replace exact copies; independent vectors failed first. Same 212 active HIP tests before/after (18 ignored), 7 active testkit tests and Clippy passed. Net -55 lines including new module and staged notes.
+- Done `a24b118f` (T10): shared `q3_fixture` and byte tokenizer metadata plus one `chat_request` constructor replace the duplicated fixtures. Same 47 active tests before/after (3 real-file ignored), Clippy in both configurations. Net -56 lines including staged notes.
+- User: "Use DeepSeek sub-agents to run the work, so we save a ton of tokens". Explicit delegation permission: use `openrouter/deepseek/deepseek-v4.1-flash-1214` in fresh isolated worktrees for independent mechanical packages; parent reviews every diff and runs integration gates. The older `dry-attention` worktree has uncommitted DeepSeek4/4.1 edits and is left untouched.
 
 ## Third DRY survey, 2026-12-27: DONE, survey only
 - At `d7b4d184` on clean `main`. Fresh full index: 25,939 nodes, 146,292 edges, 1,227 files (117 partial parses, 738 unresolved calls, 40 exclusions by design).
