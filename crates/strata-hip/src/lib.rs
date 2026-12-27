@@ -1434,6 +1434,16 @@ impl Hip {
             host_cache::HostExpertPolicy::from_env();
     }
 
+    /// Turns the host LRU expert cache off for an architecture whose launches do not stage experts: a cold one would be read as
+    /// zeros, without an error. Its experts are pinned instead.
+    pub(crate) fn keep_experts_pinned(&self) {
+        *self
+            .host_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            host_cache::HostExpertPolicy::off();
+    }
+
     /// Whether the host LRU expert cache is on for models loaded from now on.
     #[must_use]
     pub fn host_expert_cache_enabled(&self) -> bool {

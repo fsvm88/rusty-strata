@@ -2191,6 +2191,12 @@ impl Mat {
             }
             Some(t) => {
                 view = t.view(e, self.per_expert)?;
+                if self.host_cache.is_some() && view.address() == self.buf.address() {
+                    // the zeros that stand in for an expert the cache has not staged
+                    return Err(HipError::Invalid(format!(
+                        "expert {e} is not staged from the host cache"
+                    )));
+                }
                 (&*view, 0)
             }
         };

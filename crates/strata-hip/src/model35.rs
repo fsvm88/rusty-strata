@@ -357,6 +357,7 @@ impl<'a> HipQwen35<'a> {
         context: usize,
         split: usize,
     ) -> Result<Self, HipError> {
+        hip.keep_experts_pinned();
         let mut cpu = Qwen35Moe::load(set).map_err(model_error)?;
         let scaling = hip.resolve_rope(&cpu.rope_scaling())?;
         cpu.set_rope_scaling(scaling).map_err(model_error)?;

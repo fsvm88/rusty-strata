@@ -20,6 +20,7 @@ use strata_gguf::GgufSet;
 use strata_hip::Hip;
 use strata_hip::expert_place::PreloadReport;
 use strata_hip::model4::HipQwen4;
+use strata_hip::moe::{HipMoe, MoeFamily};
 
 const TOKENS: [u32; 13] = [5, 17, 3, 90, 41, 41, 8, 63, 12, 7, 22, 30, 58];
 
@@ -432,4 +433,28 @@ fn a_swap_pass_on_a_full_cache_keeps_every_staged_byte_and_logit() {
             "step {i} after the pass on a full cache: {bad} logits differ from the run without it"
         );
     }
+}
+
+// covers S19-R137
+#[test]
+fn an_architecture_that_does_not_stage_experts_keeps_them_pinned() {
+    if !hip_enabled_for("an_architecture_that_does_not_stage_experts_keeps_them_pinned") {
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen3, Quant::Mixed);
+    let run = |cache: bool| -> Vec<Vec<f32>> {
+        let hip = Hip::open().expect("HIP opens");
+        // room for a few experts only
+        hip.set_expert_vram_budget(64 << 10);
+        hip.set_expert_profile(Some(profile(n_layer, 8)));
+        hip.set_host_mem_available_bytes(Some(u64::MAX / 4));
+        if cache {
+            hip.set_host_expert_cache_from_env();
+        }
+        let mut m = HipMoe::load_split(hip, &set, CTX, n_layer, MoeFamily::Qwen3).expect("load");
+        m.prefill(&TOKENS[..PREFILL]).expect("prefill");
+        let steps = TOKENS[PREFILL..].iter();
+        steps.map(|&t| m.forward(t).expect("forward")).collect()
+    };
+    assert_eq!(run(true), run(false));
 }
