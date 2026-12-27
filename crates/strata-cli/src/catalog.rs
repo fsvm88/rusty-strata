@@ -85,8 +85,15 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, CatalogError> {
         } else if !seen.insert(e.name.to_lowercase()) {
             problems.push(format!("{who}: the name is used twice"));
         }
-        if !(e.url.starts_with("https://") || e.url.starts_with("http://127.0.0.1")) {
-            problems.push(format!("{who}: the url must start with https://"));
+        // the rule the download itself follows
+        if !e
+            .url
+            .parse()
+            .is_ok_and(|uri| crate::http::uri_allowed(&uri))
+        {
+            problems.push(format!(
+                "{who}: the url must start with https:// (plain http only to this computer)"
+            ));
         }
         if let Some(h) = &e.sha256
             && !crate::download::is_sha256_hex(h)
@@ -147,5 +154,36 @@ pub fn license_lines(e: &Entry) -> Vec<String> {
             "License of {}: not stated in the catalog; check the source before using it",
             e.name
         )],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    // covers S16-R004
+    #[test]
+    fn an_entry_takes_the_addresses_a_download_takes() {
+        let takes =
+            |url: &str| parse(&format!("[[model]]\nname = \"m\"\nurl = \"{url}\"\n")).is_ok();
+        for url in [
+            "https://example.org/m.gguf",
+            "http://127.0.0.1:9000/m.gguf",
+            "http://localhost/m.gguf",
+            "http://[::1]:9000/m.gguf",
+        ] {
+            assert!(takes(url), "{url}");
+        }
+        for url in [
+            "http://example.org/m.gguf",
+            // names that only start like this computer's
+            "http://127.0.0.1.example.org/m.gguf",
+            "http://127.0.0.1@example.org/m.gguf",
+            "ftp://example.org/m.gguf",
+            "m.gguf",
+            "",
+        ] {
+            assert!(!takes(url), "{url}");
+        }
     }
 }

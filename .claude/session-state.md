@@ -1,10 +1,13 @@
 # Session state (resume log)
 
-## Survey of small pure helpers, 2026-12-27 (user: "evaluate each function for repeated work that can be pushed in smaller, pure, unit-testable helpers"): SURVEY DONE, nothing built
-- Result, ranked, with an order of work: `ai-docs/research/refactor-survey.md`, section 14. No source changed. Waiting for the user's pick.
-- 17 bugs found on the way, not fixed: section 14, table A. Four reproduced on a copy (MCP loop runs a tool beside an own call; a cancelled prompt keeps old logits; `nemochonk` widths unchecked; Responses tool arguments).
-- Not measured: what A3 costs in draft acceptance on Bonsai (rows recorded twice, `model35.rs:2565`/`:2608`: the draft head loses the last up to 256 prompt rows). Measure with short prompts.
-- Per-function verdicts and test cases: `ai-docs/research/helper-survey/` (sub-agents' claims).
+## Fixing the helper survey, 2026-12-27 (user: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges"): IN PROGRESS, not pushed
+- What is done, one row per commit: the table at the end of `ai-docs/research/refactor-survey.md`, section 14 (commits from `abc648c0` on, local on `main`). Per fix: failing test first, then the fix, review, scoped tests and lints, a table row, one commit.
+- Done: table A (17 bugs), table B except B14, the latent HIP and engine items, R09, R10.
+- Left: R16, R13, R14, R08 (CLI); S10 to S14, S18 to S24 (server); B14 (exact copies between crates); section C as far as sensible. Findings with sites and test cases: `ai-docs/research/helper-survey/` (sub-agents' claims, check them).
+- Lint `strata-server` in the default build too, not only with `gpu,hip,vulkan`: a helper with callers in the device builds alone fails there.
+- A nextest filter that names a missing test binary runs nothing: look for the summary line.
+- Before the end: full `scripts/ci.sh` (in parts), `xtask spec-coverage` and `hip-layout`, `scripts/real-files.sh nemochonk hip vulkan`, Bonsai and Qwen4-35B replies, then the README index line and this entry. None of these has run on the new commits yet.
+- Scratch folders of this work, git-ignored: `target/lint-*`, `target/old`.
 
 ## Refactoring, 2026-12-27 (user: "more pure functions ... properly unit-tested", file loading "written once"): DONE, not pushed
 - `6810bca9`.. on `main`: one tensor reader (`GgufSet::view`), one key reader (`Keys`), `<Hparams>::read` per CPU loader, `weights`/`embed_rows` in HIP, `ReplyRoute` in the server, `launch`/`kld`/`serve` rules as functions. Table, behaviour changes and evidence: `ai-docs/research/refactor-survey.md`, section 13; design: ADR 0059.

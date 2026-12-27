@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::http::{check_redirects, is_local_host};
+use crate::http::{check_redirects, uri_allowed};
 
 /// What to download.
 pub struct Pull<'a> {
@@ -230,16 +230,11 @@ pub fn pull(
         .url
         .parse()
         .map_err(|e| DownloadError::BadUrl(format!("{}: {e}", p.url)))?;
-    let host = uri.host().unwrap_or_default();
-    match uri.scheme_str() {
-        Some("https") => {}
-        Some("http") if is_local_host(host) => {}
-        _ => {
-            return Err(DownloadError::BadUrl(format!(
-                "{}: use an https:// address (plain http only to this computer)",
-                p.url
-            )));
-        }
+    if !uri_allowed(&uri) {
+        return Err(DownloadError::BadUrl(format!(
+            "{}: use an https:// address (plain http only to this computer)",
+            p.url
+        )));
     }
     let name = match p.file_name {
         Some(n) => n.to_owned(),

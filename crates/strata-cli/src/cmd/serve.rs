@@ -280,7 +280,7 @@ pub(crate) fn serve(
             std::sync::Arc::new(engine)
         }
     };
-    if api_key.is_none() && host != "127.0.0.1" && host != "localhost" {
+    if api_key.is_none() && !strata_cli::http::is_local_host(host) {
         tracing::warn!(
             target: "strata::http",
             "serving on {host} without an API key: anyone who can reach the port can use the model"
