@@ -1823,7 +1823,7 @@ impl Metrics {
     #[must_use]
     pub fn prometheus_with(&self, hardware: &Value) -> String {
         let i = self.lock();
-        let model = self.model.replace('\\', "\\\\").replace('"', "\\\"");
+        let model = escape(&self.model);
         let lab = format!("model_name=\"{model}\"");
         let mut out = String::new();
         let mut metric = |name: &str, kind: &str, help: &str, value: String| {

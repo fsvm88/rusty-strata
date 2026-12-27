@@ -894,3 +894,14 @@ async fn live_prompt_read_shows_while_the_prompt_is_read_without_return_progress
     let text = get(&a, "/metrics?format=prometheus", &[]).await.1;
     assert!(!text.contains("strata:live_prompt_read{"), "{text}");
 }
+
+// covers S15-R002
+#[test]
+fn a_model_name_cannot_break_the_exposition() {
+    let m = strata_server::metrics::Metrics::new("a\"b\\c\nd", 16);
+    let text = m.prometheus();
+    let label = r#"{model_name="a\"b\\c\nd"}"#;
+    assert!(text.contains(label), "{text}");
+    // every line is a comment or a sample: the name's newline did not start one
+    assert!(!text.lines().any(|l| l.starts_with('d')), "{text}");
+}

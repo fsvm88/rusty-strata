@@ -410,3 +410,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | A8 | One `hook::before_load` for all five places: a HIP start logs what the program prints and names the error once |
 | A10 | `Monitor::no_result` answers and records a worker that ended without a result, for the three APIs; Messages and one arm of Responses recorded it as completed |
 | A9 | Responses takes stored tool arguments through `openai::tool_arguments`: JSON that is no object is kept as text (S12c-R005) |
+| S23 | The `vllm:` metrics escape a newline in the model name, with the `escape` the other metrics use |
