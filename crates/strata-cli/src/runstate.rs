@@ -1,8 +1,7 @@
 //! Run state of launched servers: one small JSON file per port, validated against the live process (spec S14-R012).
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -96,24 +95,8 @@ impl RunState {
     /// I/O errors.
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
-        let path = file_of(dir, self.port);
-        let tmp = path.with_extension("json.tmp");
-        // remove a stale temp then create a new file exclusively: `create(true)` follows a symlink that another user
-        // (in a shared state dir) may have planted at this predictable name, and would truncate its target
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(self.to_json().to_string().as_bytes())?;
-        f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(tmp, path)
+        let text = self.to_json().to_string();
+        crate::fsutil::replace_file(&file_of(dir, self.port), text.as_bytes(), 0o600)
     }
 
     /// Removes the state file of `port`, if present. A file that is already gone is not an error (a concurrent `stop`

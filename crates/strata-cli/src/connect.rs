@@ -288,7 +288,6 @@ pub fn existing(r: &Rendered, home: &Path) -> Vec<PathBuf> {
 /// # Errors
 /// [`WriteError`].
 pub fn write_files(r: &Rendered, home: &Path, replace: bool) -> Result<Vec<PathBuf>, WriteError> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let found = existing(r, home);
     if !found.is_empty() && !replace {
         return Err(WriteError::Exists(found[0].clone()));
@@ -318,24 +317,8 @@ pub fn write_files(r: &Rendered, home: &Path, replace: bool) -> Result<Vec<PathB
             crate::fsutil::copy_new(&path, &backup)?;
             backups.push(backup);
         }
-        // write beside the target, then rename: a crash never leaves half a config. The temp name is predictable, so
-        // unlink a stale file (removing a planted symlink, not its target) and create exclusively with the final mode.
-        let tmp = path.with_extension("strata-tmp");
-        match std::fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true)
-            .create_new(true)
-            .mode(if f.secret { 0o600 } else { 0o644 });
-        io::Write::write_all(&mut o.open(&tmp)?, f.content.as_bytes())?;
-        std::fs::set_permissions(
-            &tmp,
-            std::fs::Permissions::from_mode(if f.secret { 0o600 } else { 0o644 }),
-        )?;
-        std::fs::rename(&tmp, &path)?;
+        let mode = if f.secret { 0o600 } else { 0o644 };
+        crate::fsutil::replace_file(&path, f.content.as_bytes(), mode)?;
     }
     Ok(backups)
 }

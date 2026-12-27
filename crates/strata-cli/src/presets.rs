@@ -1,8 +1,6 @@
 //! Launch presets: one small JSON file per preset in a directory (spec S14-R007). Not file-compatible with upstream.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -118,25 +116,8 @@ pub fn save(dir: &Path, p: &Preset) -> Result<(), PresetError> {
     }
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.json", p.name));
-    let tmp = dir.join(format!(".{}.json.tmp", p.name));
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(
-        serde_json::to_string_pretty(&to_json(p))
-            .unwrap_or_default()
-            .as_bytes(),
-    )?;
-    f.sync_all()?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(tmp, path)?;
+    let text = serde_json::to_string_pretty(&to_json(p)).unwrap_or_default();
+    crate::fsutil::replace_file(&path, text.as_bytes(), 0o600)?;
     Ok(())
 }
 

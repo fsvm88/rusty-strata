@@ -281,9 +281,14 @@ fn the_state_write_does_not_follow_a_planted_temporary_symlink() {
     std::fs::write(&target, "keep me").unwrap();
     let dir = d.path().join("state");
     std::fs::create_dir_all(&dir).unwrap();
-    // the state dir can be shared; the temp name is predictable (`launch-<port>.json.tmp`)
-    symlink(&target, dir.join("launch-8124.json.tmp")).unwrap();
+    // the state dir can be shared; the temp name is predictable (`launch-<port>.json.strata-tmp`)
+    let planted = dir.join("launch-8124.json.strata-tmp");
+    symlink(&target, &planted).unwrap();
     state(8124, std::process::id()).write(&dir).unwrap();
+    assert!(
+        planted.symlink_metadata().is_err(),
+        "the link was at the name the write uses, and is gone"
+    );
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
         "keep me",

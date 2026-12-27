@@ -536,38 +536,15 @@ pub fn write_config(path: &Path, edits: &[Edit], now: SystemTime) -> Result<Writ
     let backup = backup_path(path, &utc_stamp(now));
     crate::fsutil::copy_new(path, &backup)
         .map_err(|e| format!("cannot back up to {}: {e}", backup.display()))?;
-    // the temp name is predictable: unlink a stale file (which removes a planted symlink, not its target) and create
-    // exclusively with the destination's mode, so the config is never world-readable even for a moment
     let mode = fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .permissions();
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tune-tmp");
-    let tmp = PathBuf::from(tmp_name);
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot remove a stale {}: {e}", tmp.display())),
-    }
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode.mode())
-            .open(&tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        f.write_all(new.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
-    }
-    fs::set_permissions(&tmp, mode).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
-    if let Some(dir) = path.parent() {
-        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
-    }
+    crate::fsutil::replace_file(
+        path,
+        new.as_bytes(),
+        std::os::unix::fs::PermissionsExt::mode(&mode),
+    )
+    .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
     Ok(Written {
         config: path.to_path_buf(),
         backup: Some(backup),
