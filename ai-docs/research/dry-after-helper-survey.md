@@ -147,6 +147,10 @@ Survey only: no code changed, and no test or benchmark was run. The exact/masked
 
 Survey only: no source changed, and no test or benchmark was run. This starts after the oracle metadata/writer sharing in `d7b4d184`; the implementation log above remains scoped-gate evidence, not a full-CI claim for those patches.
 
+### Implementation log for the third survey
+
+- `ee49dbba` (P8): `whole_model::check_rollback` now owns the bounds error in the shared macro and both DeepSeek loaders, which also reuse `dense_seq::truncate_cpu`. The new test failed before the helper existed and passes after it; scoped Clippy and all 29 `deepseek2_hip`, `gptoss_hip` and `dense_seq_hip` tests passed serially. No real-file run or speed measurement.
+
 ### Method and current size
 
 - Fresh full `codebase-memory-mcp` index: **25,939 nodes, 146,292 edges, 1,227 files**. The index reports 117 partial parses, 738 unresolved calls and 40 files excluded by design; reported sites below were checked in source rather than inferred from call edges. Its 794 `SIMILAR_TO` edges were used as another candidate source.

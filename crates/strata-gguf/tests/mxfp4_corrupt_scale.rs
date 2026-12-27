@@ -2,7 +2,7 @@
 //! devices, and the other blocks of the row keep their bits.
 #![allow(missing_docs)]
 
-use strata_gguf::vecdot::{vec_dot_q8_0, vec_dot_q8_0_many, vec_dot_q8_0_scalar};
+use strata_gguf::vecdot::{e8m0_to_f32_half, vec_dot_q8_0, vec_dot_q8_0_many, vec_dot_q8_0_scalar};
 use strata_gguf::{GgmlType, dequantize_row};
 
 const BLOCK: usize = 17;
@@ -93,4 +93,18 @@ fn every_valid_scale_keeps_its_bits() {
         let want = 2f64.powi(i32::from(e) - 128) as f32;
         assert_eq!(scale_bits(e), want.to_bits(), "scale byte {e}");
     }
+}
+
+// covers S01-R028: the host-side conversion is shared with the device packers too
+#[test]
+fn the_public_e8m0_helper_covers_every_code() {
+    for e in 0..=254u8 {
+        let want = 2f64.powi(i32::from(e) - 128) as f32;
+        assert_eq!(
+            e8m0_to_f32_half(e).to_bits(),
+            want.to_bits(),
+            "scale byte {e}"
+        );
+    }
+    assert_eq!(e8m0_to_f32_half(u8::MAX).to_bits(), 0);
 }

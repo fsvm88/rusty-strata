@@ -109,13 +109,7 @@ struct Slots {
 fn repack(data: &[u8], out: &mut [u8]) {
     let blocks = data.as_chunks::<BLOCK>().0;
     for (block, to) in blocks.iter().zip(out.as_chunks_mut::<PACKED>().0) {
-        let e = u32::from(block[0]);
-        let scale: u32 = match e {
-            0 | 1 => 0x0020_0000 << e,
-            // 255 is NaN: a corrupt scale contributes 0, as on the CPU
-            255 => 0,
-            _ => (e - 1) << 23,
-        };
+        let scale = strata_gguf::vecdot::e8m0_to_f32_half(block[0]).to_bits();
         // built first, then stored whole: `to` is usually write-combined memory
         let mut packed = [0; PACKED];
         packed[..4].copy_from_slice(&scale.to_le_bytes());
@@ -758,6 +752,32 @@ pub fn act_q8_on_device(
         words_of(vk.download(&q, (blocks * 32) as u64)?),
         words_of(vk.download(&d, (blocks * 4) as u64)?),
     ))
+}
+
+#[cfg(test)]
+mod repack_tests {
+    use super::{BLOCK, PACKED, repack};
+
+    #[test]
+    fn every_scale_uses_the_shared_conversion_and_keeps_the_nibbles() {
+        for e in 0..=u8::MAX {
+            let mut block = [0u8; BLOCK];
+            block[0] = e;
+            for (i, b) in block[1..].iter_mut().enumerate() {
+                *b = i as u8;
+            }
+            let mut packed = [0u8; PACKED];
+            repack(&block, &mut packed);
+            assert_eq!(
+                &packed[..4],
+                &strata_gguf::vecdot::e8m0_to_f32_half(e)
+                    .to_bits()
+                    .to_le_bytes(),
+                "scale byte {e}"
+            );
+            assert_eq!(&packed[4..], &block[1..], "scale byte {e}");
+        }
+    }
 }
 
 #[cfg(test)]
