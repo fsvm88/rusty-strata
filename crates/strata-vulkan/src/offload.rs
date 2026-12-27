@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use strata_engine::offload::{
-    BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, OffloadStats, StoreMemory,
-    StoreState, Stored,
+    BATCH_MAX, Counters, ExpertRuns, Experts, GROUP_MAX, Job, MatvecOffload, OffloadStats,
+    StoreMemory, StoreState, Stored, ffn_rows, group_base, job_shape, output_len,
 };
 use strata_engine::prof::{self, Phase};
 use strata_engine::residency::{ProfileUpload, StoreSize};
@@ -33,8 +33,6 @@ const PACKED_WORDS: usize = 9;
 const LOCAL: usize = 64;
 /// Activations one invocation of `matvec_q8_0_exact4` takes.
 const TOGETHER: usize = 4;
-/// Matrices one grouped submission takes.
-const GROUP_MAX: usize = 8;
 /// The card's memory one command buffer takes, about (measured on RADV).
 pub(crate) const RECORDER: u64 = 96 << 10;
 
@@ -729,13 +727,11 @@ impl MatvecOffload for VkOffload {
         clamp: f32,
         out: &mut [f32],
     ) -> bool {
-        let n = x.len() / up.cols.max(1);
-        if n == 0
-            || n > BATCH_MAX
-            || n * up.cols != x.len()
-            || up.rows != down.cols
-            || !up.rows.is_multiple_of(32)
-            || out.len() != n * down.rows
+        let Some(n) = ffn_rows(up, down, x) else {
+            return false;
+        };
+        if !up.rows.is_multiple_of(32)
+            || !output_len(n, down.rows, out.len())
             || up.ty != GgmlType::Q8_0
             || down.ty != GgmlType::Q8_0
         {
@@ -770,18 +766,14 @@ impl MatvecOffload for VkOffload {
     }
 
     fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
-        let Some(cols) = jobs.first().map(|j| j.cols) else {
+        let Some((cols, n)) = group_base(jobs, x) else {
             return false;
         };
-        let n = x.len() / cols.max(1);
-        if jobs.len() > GROUP_MAX || n == 0 || n > BATCH_MAX || n * cols != x.len() {
-            return false;
-        }
         let mut device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(group) = jobs
             .iter()
             .map(|j| {
-                (j.ty == GgmlType::Q8_0 && j.cols == cols && j.out.len() == n * j.rows)
+                (j.ty == GgmlType::Q8_0 && job_shape(j, cols, n))
                     .then(|| device.find(j.data, j.rows, j.cols))
                     .flatten()
             })

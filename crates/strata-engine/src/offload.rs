@@ -33,6 +33,9 @@ pub struct Job<'a> {
 /// One constant, because a chunk larger than a device's limit would fall back to one submission per token without a word.
 pub const BATCH_MAX: usize = 32;
 
+/// Matrices one grouped product takes at most.
+pub const GROUP_MAX: usize = 8;
+
 /// A stored matrix, as [`MatvecOffload::matvec`] takes it.
 #[derive(Clone, Copy)]
 pub struct Stored<'a> {
@@ -59,6 +62,54 @@ pub struct Stack<'a> {
     pub cols: usize,
     /// How many.
     pub n: usize,
+}
+
+/// The number of `cols`-wide rows in `x`, when it is a nonempty multiple of `cols` with at most [`BATCH_MAX`] rows.
+#[inline]
+#[must_use]
+pub fn batch_rows(x: &[f32], cols: usize) -> Option<usize> {
+    if cols == 0 {
+        return None;
+    }
+    let rows = x.len() / cols;
+    (rows != 0 && rows <= BATCH_MAX && rows * cols == x.len()).then_some(rows)
+}
+
+/// The number of `up.cols`-wide rows in `x` for an FFN with compatible `up` and `down` (`up.rows == down.cols`), when
+/// [`batch_rows`] accepts it.
+#[inline]
+#[must_use]
+pub fn ffn_rows(up: Stored<'_>, down: Stored<'_>, x: &[f32]) -> Option<usize> {
+    let rows = batch_rows(x, up.cols)?;
+    (up.rows == down.cols).then_some(rows)
+}
+
+/// Whether `out_len` is the `rows * output_rows` values a product must write.
+#[inline]
+#[must_use]
+pub fn output_len(rows: usize, output_rows: usize, out_len: usize) -> bool {
+    out_len == rows * output_rows
+}
+
+/// The first job's `cols` and the activation count for a group of jobs on `x`, when there is at least one job and at most
+/// [`GROUP_MAX`], and [`batch_rows`] accepts `x`. The other jobs' `cols` and output lengths are not checked here:
+/// [`job_shape`] checks each one later, inside each backend's lookup closure.
+#[inline]
+#[must_use]
+pub fn group_base(jobs: &[Job<'_>], x: &[f32]) -> Option<(usize, usize)> {
+    let cols = jobs.first()?.cols;
+    if jobs.len() > GROUP_MAX {
+        return None;
+    }
+    let rows = batch_rows(x, cols)?;
+    Some((cols, rows))
+}
+
+/// Whether `job` has the group's `cols` and `rows * job.rows` output values.
+#[inline]
+#[must_use]
+pub fn job_shape(job: &Job<'_>, cols: usize, rows: usize) -> bool {
+    job.cols == cols && output_len(rows, job.rows, job.out.len())
 }
 
 /// What a device did with routed experts: which items it held, and `down.rows` values for every one of `ids` in
@@ -502,4 +553,105 @@ pub(crate) fn try_matvec(
     let reg = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
     reg.iter()
         .any(|(_, o)| o.matvec(data, ty, rows, cols, x, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(rows: usize, cols: usize) -> Stored<'static> {
+        Stored {
+            data: &[],
+            ty: GgmlType::F32,
+            rows,
+            cols,
+        }
+    }
+
+    fn job<'a>(rows: usize, cols: usize, out: &'a mut [f32]) -> Job<'a> {
+        Job {
+            data: &[],
+            ty: GgmlType::F32,
+            rows,
+            cols,
+            out,
+        }
+    }
+
+    #[test]
+    fn batch_rows_checks_nonempty_multiple_and_the_batch_limit() {
+        assert_eq!(batch_rows(&[0.; 4], 4), Some(1));
+        assert_eq!(batch_rows(&[0.; BATCH_MAX * 4], 4), Some(BATCH_MAX));
+        assert_eq!(batch_rows(&[0.; (BATCH_MAX + 1) * 4], 4), None);
+        assert_eq!(batch_rows(&[], 4), None);
+        assert_eq!(batch_rows(&[0.; 4], 0), None);
+        assert_eq!(batch_rows(&[], 0), None);
+        assert_eq!(batch_rows(&[0.; 3], 4), None);
+        assert_eq!(batch_rows(&[0.; 10], 4), None);
+    }
+
+    #[test]
+    fn ffn_rows_and_output_keep_up_down_and_batch_boundaries() {
+        let (up, down) = (stored(8, 4), stored(2, 8));
+        assert_eq!(ffn_rows(up, down, &[0.; 4]), Some(1));
+        assert_eq!(ffn_rows(up, down, &[0.; BATCH_MAX * 4]), Some(BATCH_MAX));
+        assert_eq!(ffn_rows(up, down, &[0.; (BATCH_MAX + 1) * 4]), None);
+        assert_eq!(ffn_rows(up, down, &[]), None);
+        assert_eq!(ffn_rows(up, down, &[0.; 5]), None);
+        assert_eq!(ffn_rows(stored(8, 0), stored(2, 0), &[0.; 4]), None);
+        assert_eq!(ffn_rows(up, stored(2, 7), &[0.; 4]), None);
+        assert!(output_len(1, 2, 2));
+        assert!(output_len(BATCH_MAX, 2, BATCH_MAX * 2));
+        assert!(!output_len(2, 2, 3));
+        assert!(!output_len(1, 2, 0));
+    }
+
+    #[test]
+    fn group_base_checks_jobs_limit_and_input() {
+        let empty: &[Job<'_>] = &[];
+        assert_eq!(group_base(empty, &[0.; 4]), None);
+
+        let (mut a, mut b) = ([5f32; 2], [6f32; 4]);
+        let jobs = [job(1, 4, &mut a), job(2, 4, &mut b)];
+        assert_eq!(group_base(&jobs, &[0.; 8]), Some((4, 2)));
+        assert_eq!(group_base(&jobs, &[]), None);
+        assert_eq!(group_base(&jobs, &[0.; 7]), None);
+        assert_eq!(group_base(&jobs, &[0.; (BATCH_MAX + 1) * 4]), None);
+
+        let (mut one, mut two) = ([1f32; BATCH_MAX], [2f32; 2 * BATCH_MAX]);
+        let batch = [job(1, 4, &mut one), job(2, 4, &mut two)];
+        assert_eq!(
+            group_base(&batch, &[0.; BATCH_MAX * 4]),
+            Some((4, BATCH_MAX))
+        );
+
+        let mut zero = [9f32; 1];
+        let zero_cols = [job(1, 0, &mut zero)];
+        assert_eq!(group_base(&zero_cols, &[0.; 4]), None);
+        assert_eq!(zero, [9f32; 1]);
+
+        let mut outs = [[3f32; 1]; GROUP_MAX + 1];
+        let nine: Vec<Job<'_>> = outs.iter_mut().map(|o| job(1, 1, o)).collect();
+        assert_eq!(group_base(&nine[..GROUP_MAX], &[0.; 1]), Some((1, 1)));
+        assert_eq!(group_base(&nine, &[0.; 1]), None);
+    }
+
+    #[test]
+    fn job_shape_checks_cols_output_and_short_circuits_before_multiplication() {
+        let (mut a, mut b) = ([5f32; 2], [6f32; 4]);
+        let (one, two) = (job(1, 4, &mut a), job(2, 4, &mut b));
+        assert!(job_shape(&one, 4, 2));
+        assert!(job_shape(&two, 4, 2));
+        assert!(!job_shape(&two, 3, 2));
+
+        let mut short = [9f32; 3];
+        let wrong = job(2, 4, &mut short);
+        assert!(!job_shape(&wrong, 4, 2));
+        assert_eq!(short, [9f32; 3]);
+
+        let mut hostile_out = [7f32; 1];
+        let hostile = job(usize::MAX, 3, &mut hostile_out);
+        assert!(!job_shape(&hostile, 4, 2));
+        assert_eq!(hostile_out, [7f32; 1]);
+    }
 }

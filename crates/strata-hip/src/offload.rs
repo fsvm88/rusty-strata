@@ -13,7 +13,8 @@ use strata_testkit::faults::Fault;
 
 use strata_engine::offload::{
     BATCH_MAX, Counters, ExpertRuns, Experts, Job, MatvecOffload, NoStore, NoStoreCause,
-    OffloadStats, Stack, StoreMemory, StoreState, Stored,
+    OffloadStats, Stack, StoreMemory, StoreState, Stored, ffn_rows, group_base, job_shape,
+    output_len,
 };
 use strata_engine::residency::{
     Admitted, ExpertStore, ProfileUpload, StoreSize, validate_profile_uploads,
@@ -54,9 +55,6 @@ struct Scratch {
     /// The outputs in pinned host memory, written by the last kernels themselves, one matrix after the other.
     out: Buffer,
 }
-
-/// Jobs a grouped product takes at most.
-const GROUP_MAX: usize = 8;
 
 /// The most items (expert and token) the store runs together: a full prompt chunk at 16 experts a token.
 const EXPERTS_MAX: usize = BATCH_MAX * 16;
@@ -942,13 +940,10 @@ impl MatvecOffload for HipOffload {
         clamp: f32,
         out: &mut [f32],
     ) -> bool {
-        let n = x.len() / up.cols.max(1);
-        if n == 0
-            || n > BATCH_MAX
-            || n * up.cols != x.len()
-            || up.rows != down.cols
-            || out.len() != n * down.rows
-        {
+        let Some(n) = ffn_rows(up, down, x) else {
+            return false;
+        };
+        if !output_len(n, down.rows, out.len()) {
             return false;
         }
         let held = |m: Stored<'_>| self.find(m.data, m.ty, m.rows, m.cols);
@@ -978,17 +973,13 @@ impl MatvecOffload for HipOffload {
     }
 
     fn matvec_group(&self, jobs: &mut [Job<'_>], x: &[f32]) -> bool {
-        let Some(cols) = jobs.first().map(|j| j.cols) else {
+        let Some((cols, n)) = group_base(jobs, x) else {
             return false;
         };
-        let n = x.len() / cols.max(1);
-        if jobs.len() > GROUP_MAX || n == 0 || n > BATCH_MAX || n * cols != x.len() {
-            return false;
-        }
         let Some(found) = jobs
             .iter()
             .map(|j| {
-                (j.cols == cols && j.out.len() == n * j.rows)
+                job_shape(j, cols, n)
                     .then(|| self.find(j.data, j.ty, j.rows, j.cols))
                     .flatten()
             })
