@@ -34,6 +34,24 @@ impl IndexHp {
     pub fn width(&self) -> usize {
         self.top_k.saturating_add(self.ratio).saturating_sub(1)
     }
+
+    /// Of a chunk of `n` tokens at `pos0`, the leading rows that attend to every cell; the others select.
+    #[must_use]
+    pub fn dense_rows(&self, pos0: usize, n: usize) -> usize {
+        self.width().saturating_sub(pos0).min(n)
+    }
+
+    /// Complete blocks in a cache of `cells` cells (none for a zero ratio, which the load refuses).
+    #[must_use]
+    pub fn blocks(&self, cells: usize) -> usize {
+        cells.checked_div(self.ratio).unwrap_or(0)
+    }
+
+    /// Values of the raw and of the pooled keys that a cache of `cells` cells keeps.
+    #[must_use]
+    pub fn key_lens(&self, cells: usize) -> (usize, usize) {
+        (cells * self.dim, self.blocks(cells) * self.dim)
+    }
 }
 
 /// One layer's indexer weights.
@@ -210,3 +228,37 @@ impl IndexCache {
 }
 
 // `selection` is `strata_reference::qsa::selection` re-exported; its unit tests live with the implementation
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::IndexHp;
+
+    // covers S19-R123
+    #[test]
+    fn a_chunk_is_dense_up_to_the_window_and_blocks_are_whole() {
+        let g = |top_k, ratio| IndexHp {
+            n_head: 2,
+            dim: 8,
+            top_k,
+            ratio,
+        };
+        let four = g(16, 4);
+        assert_eq!(four.width(), 19);
+        for (pos0, n, dense) in [
+            (0, 5, 5),
+            (14, 5, 5),
+            (15, 5, 4),
+            (18, 5, 1),
+            (19, 5, 0),
+            (90, 5, 0),
+        ] {
+            assert_eq!(four.dense_rows(pos0, n), dense, "{pos0}");
+        }
+        for (cells, blocks) in [(0, 0), (3, 0), (4, 1), (7, 1), (8, 2)] {
+            assert_eq!(four.blocks(cells), blocks);
+            assert_eq!(four.key_lens(cells), (cells * 8, blocks * 8));
+        }
+        assert_eq!((g(0, 0).width(), g(0, 0).blocks(9)), (0, 0));
+        assert_eq!(g(usize::MAX, 4).width(), usize::MAX - 1);
+    }
+}

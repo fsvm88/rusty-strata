@@ -1540,8 +1540,7 @@ impl<'a> HipQwen4<'a> {
                     w,
                     s,
                     &self.hp,
-                    self.index_hp,
-                    self.ratios.get(il).copied().unwrap_or(0),
+                    index_geom(self.index_hp, &self.ratios, il),
                     &mut self.qsa_calls,
                     self.record_selections,
                     self.host_select,
@@ -1603,6 +1602,22 @@ impl<'a> HipQwen4<'a> {
     }
 }
 
+/// The indexer of layer `il`: the file's heads, key length and budget with the layer's own ratio. The blocks of an unindexed layer
+/// count as one cell each; nothing reads them.
+fn index_geom(
+    index: Option<(usize, usize, usize)>,
+    ratios: &[usize],
+    il: usize,
+) -> strata_engine::qsa::IndexHp {
+    let (n_head, dim, top_k) = index.unwrap_or((0, 0, 0));
+    strata_engine::qsa::IndexHp {
+        n_head,
+        dim,
+        top_k,
+        ratio: ratios.get(il).copied().unwrap_or(0).max(1),
+    }
+}
+
 /// One device layer.
 #[allow(clippy::too_many_arguments)]
 fn device_layer(
@@ -1612,8 +1627,7 @@ fn device_layer(
     w: &mut Work4,
     s: &Shape4,
     hp: &Hp4,
-    index_hp: Option<(usize, usize, usize)>,
-    ratio: usize,
+    geom: strata_engine::qsa::IndexHp,
     qsa_calls: &mut usize,
     record: bool,
     host_select: bool,
@@ -1632,13 +1646,12 @@ fn device_layer(
             // QSA: the indexer projections, pooling, norm/rope and block scores run on the device, and the cell set is
             // chosen there too (`Hip::qsa_select`, S19-R111: the CPU's order, no readback). The host reference path
             // (`host_select`) downloads the scores and runs `strata_engine::qsa::selection` over them instead.
-            let (heads, dim, top_k) = index_hp.unwrap_or((0, 0, 0));
+            let (heads, dim, ratio, width) = (geom.n_head, geom.dim, geom.ratio, geom.width());
             let n_cells = pos + 1;
             let (cells_arg, n_sel) = if let Some(idx) = &a.index {
                 let q8 = Some((&w.q8d, &w.q8s));
                 idx.k_proj.matvec(hip, None, &w.hc_cur, q8, &w.idx_k)?;
                 hip.indexer_append(&idx.raw, &w.idx_k, pos, dim)?;
-                let ratio = ratio.max(1);
                 // the block this token completes, if any (S19-R122)
                 hip.indexer_pool_chunk(
                     &idx.raw,
@@ -1652,7 +1665,6 @@ fn device_layer(
                     hp.eps,
                     theta_scale,
                 )?;
-                let width = top_k + ratio.saturating_sub(1);
                 if n_cells > width {
                     idx.q_proj.matvec(hip, None, &w.hc_cur, q8, &w.idx_q)?;
                     hip.qk_norm_rope(
@@ -1667,7 +1679,7 @@ fn device_layer(
                         sections,
                         &w.idx_qn,
                     )?;
-                    let n_blocks = n_cells / ratio;
+                    let n_blocks = geom.blocks(n_cells);
                     hip.indexer_scores(&w.idx_qn, &idx.pooled, n_blocks, heads, dim, &idx.scores)?;
                     let n_sel = if host_select {
                         let scores = hip.download_f32(&idx.scores, n_blocks)?;
@@ -2213,7 +2225,6 @@ impl HipQwen4<'_> {
     pub fn kv_usage(&self) -> strata_engine::attention::KvUsage {
         let codes = self.hip.kv_format_codes();
         let (nkv, hd) = (self.hp.n_head_kv, self.hp.head_dim);
-        let index_dim = self.index_hp.map_or(0, |(_, dim, _)| dim) as u64;
         let (mut device, mut host) = (0u64, 0u64);
         let (mut n_device, mut n_cpu) = (0usize, 0usize);
         for l in 0..self.mask.len() {
@@ -2227,9 +2238,9 @@ impl HipQwen4<'_> {
                     }) = self.layers[l].as_ref()
                         && a.index.is_some()
                     {
-                        let ratio = self.ratios.get(l).copied().unwrap_or(0).max(1) as u64;
-                        let pos = self.pos as u64;
-                        device += 4 * index_dim * (pos + pos / ratio);
+                        let geom = index_geom(self.index_hp, &self.ratios, l);
+                        let (raw, pooled) = geom.key_lens(self.pos);
+                        device += 4 * (raw + pooled) as u64;
                     }
                 }
             } else {
@@ -2282,17 +2293,16 @@ impl HipQwen4<'_> {
                         ),
                     };
                     let mut index = strata_engine::qsa::IndexCache::default();
-                    if let (Some(Mixer4::Attn(a)), Some((_, dim, _))) =
+                    if let (Some(Mixer4::Attn(a)), Some(_)) =
                         (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
                         && let Some(idx) = &a.index
                         && self.pos > 0
                     {
-                        let ratio = self.ratios.get(l).copied().unwrap_or(0).max(1);
-                        index.dim = dim;
-                        index.ratio = ratio;
-                        index.raw = self.hip.download_f32(&idx.raw, self.pos * dim)?;
-                        index.pooled =
-                            self.hip.download_f32(&idx.pooled, self.pos / ratio * dim)?;
+                        let geom = index_geom(self.index_hp, &self.ratios, l);
+                        let (raw, pooled) = geom.key_lens(self.pos);
+                        (index.dim, index.ratio) = (geom.dim, geom.ratio);
+                        index.raw = self.hip.download_f32(&idx.raw, raw)?;
+                        index.pooled = self.hip.download_f32(&idx.pooled, pooled)?;
                     }
                     layers.push(LayerState::Attn(KvCache {
                         format,
@@ -2554,13 +2564,14 @@ impl HipQwen4<'_> {
                     // A sparse layer's indexer keys are device state too: a slot from another qwen4exp geometry (or
                     // one whose keys were dropped) would leave the previous sequence's pooled blocks in place while
                     // `pos` advances, selecting cells from stale keys. Validate before anything is uploaded.
-                    if let (Some(Mixer4::Attn(a)), Some((_, dim, _))) =
+                    if let (Some(Mixer4::Attn(a)), Some(_)) =
                         (self.layers[l].as_ref().map(|x| &x.mixer), self.index_hp)
                         && a.index.is_some()
                         && pos > 0
                     {
-                        let ratio = self.ratios.get(l).copied().unwrap_or(0).max(1);
-                        let (want_raw, want_pooled) = (pos * dim, pos / ratio * dim);
+                        let geom = index_geom(self.index_hp, &self.ratios, l);
+                        let (dim, ratio) = (geom.dim, geom.ratio);
+                        let (want_raw, want_pooled) = geom.key_lens(pos);
                         if c.index.dim != dim
                             || c.index.ratio != ratio
                             || c.index.raw.len() != want_raw
@@ -3529,7 +3540,7 @@ impl HipQwen4<'_> {
             return true;
         }
         match self.index_hp {
-            Some((_, _, top_k)) => {
+            Some(_) => {
                 let narrowest = self
                     .layers
                     .iter()
@@ -3537,7 +3548,7 @@ impl HipQwen4<'_> {
                     .filter(|(_, l)| {
                         matches!(l.as_ref().map(|x| &x.mixer), Some(Mixer4::Attn(a)) if a.index.is_some())
                     })
-                    .map(|(il, _)| top_k + self.ratios.get(il).copied().unwrap_or(0).max(1) - 1)
+                    .map(|(il, _)| index_geom(self.index_hp, &self.ratios, il).width())
                     .min();
                 narrowest.is_none_or(|w| self.pos + n <= w)
             }
@@ -3822,8 +3833,8 @@ impl HipQwen4<'_> {
                 Mixer4::Attn(a) => {
                     // the indexer's keys and pooled blocks (the dense range needs no selection)
                     if let Some(idx) = &a.index {
-                        let dim = s.index_dim;
-                        let ratio = self.ratios.get(il).copied().unwrap_or(0).max(1);
+                        let geom = index_geom(self.index_hp, &self.ratios, il);
+                        let (dim, ratio) = (geom.dim, geom.ratio);
                         idx.k_proj
                             .matvec_rows(hip, None, &c.hc_cur, a8, &c.idx_k, n)?;
                         hip.indexer_append_rows(&idx.raw, &c.idx_k, pos0, dim, n)?;
@@ -3901,15 +3912,15 @@ impl HipQwen4<'_> {
                     )?;
                     // one token past the indexer's window: the sparse selection over the pooled blocks (the one-token
                     // path's `device_layer` does the same with its own buffers), attention over the chosen cells only
-                    let (heads, dim, top_k) = self.index_hp.unwrap_or((0, 0, 0));
-                    let ratio = self.ratios.get(il).copied().unwrap_or(0).max(1);
-                    let width = top_k + ratio.saturating_sub(1);
+                    let geom = index_geom(self.index_hp, &self.ratios, il);
+                    let (heads, dim, ratio, width) =
+                        (geom.n_head, geom.dim, geom.ratio, geom.width());
                     let n_cells = pos0 + 1;
                     // the rows inside this layer's dense window attend to every cell and the rest select, so a chunk may
                     // cross the window (S19-R123): each row gets the arithmetic of a chunk cut there (the dense rows' bound
                     // is the cells they attend, `pos0 + dense`, as that chunk's would be)
                     let dense = if a.index.is_some() {
-                        width.saturating_sub(pos0).min(n)
+                        geom.dense_rows(pos0, n)
                     } else {
                         n
                     };
@@ -3976,7 +3987,7 @@ impl HipQwen4<'_> {
                                 self.sections.as_ref(),
                                 &w.idx_qn,
                             )?;
-                            let n_blocks = n_cells / ratio;
+                            let n_blocks = geom.blocks(n_cells);
                             hip.indexer_scores(
                                 &w.idx_qn,
                                 &idx.pooled,
@@ -4006,7 +4017,7 @@ impl HipQwen4<'_> {
                             if c.q_hd == heads * dim
                                 && c.q_hd > 0
                                 && width <= c.q_width
-                                && (n_cells + n) / ratio <= c.q_stride =>
+                                && geom.blocks(n_cells + n) <= c.q_stride =>
                         {
                             // a chunk past the window, batched (ADR 0051 step 3): the indexer queries of every row, then per
                             // sub-block of rows the block scores, the cell lists and the attention over them, each in one
@@ -4092,7 +4103,7 @@ impl HipQwen4<'_> {
                                 hip.indexer_scores(
                                     &w.idx_qn,
                                     &idx.pooled,
-                                    cells_t / ratio,
+                                    geom.blocks(cells_t),
                                     heads,
                                     dim,
                                     &idx.scores,
