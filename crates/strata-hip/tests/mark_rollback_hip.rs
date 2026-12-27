@@ -105,3 +105,25 @@ fn a_window_over_the_row_limit_is_refused_before_it_moves_the_sequence() {
     m.window(&window[..8]).expect("eight rows fit");
     assert_eq!(m.position(), at + 8);
 }
+
+#[test]
+fn a_rollback_point_does_not_outlive_its_sequence() {
+    if !hip_enabled_for("a_rollback_point_does_not_outlive_its_sequence") {
+        return;
+    }
+    let (set, n_layer) = fixture_set(Arch::Qwen4, Quant::Mixed);
+    let mask = vec![true; n_layer];
+    let mut m =
+        HipQwen4::load_split(Hip::open().expect("HIP opens"), &set, CTX, &mask).expect("load");
+    m.prefill(&PREFIX).expect("prefill");
+    let slot = m.slot_state().expect("state");
+    m.mark().expect("mark");
+    m.reset().expect("reset");
+    assert!(m.rollback().is_err(), "after a reset");
+    assert_eq!(m.position(), 0);
+    m.prefill(&REPLAY).expect("prefill");
+    m.mark().expect("mark");
+    m.install_slot_state(slot).expect("install");
+    assert!(m.rollback().is_err(), "after another state was installed");
+    assert_eq!(m.position(), PREFIX.len());
+}

@@ -199,6 +199,9 @@ fn a_rollback_returns_to_the_marked_state() {
     let got = eng.forward(369).expect("forward again");
     eprintln!("after rollback: worst relative {:e}", rel(&got, &want));
     assert!(rel(&got, &want) < 1e-6, "the state must come back exactly");
+    eng.reset().expect("reset");
+    assert!(eng.rollback().is_err(), "the point goes with its sequence");
+    assert_eq!(eng.positions(), 0);
 }
 
 #[test]

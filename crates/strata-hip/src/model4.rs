@@ -1286,6 +1286,14 @@ impl<'a> HipQwen4<'a> {
         self.row_steps
     }
 
+    /// Forgets the rollback point: the sequence it belongs to is gone.
+    fn drop_mark(&mut self) {
+        let mark = self.mark.get_mut();
+        if let Some(m) = mark.unwrap_or_else(std::sync::PoisonError::into_inner) {
+            m.valid = false;
+        }
+    }
+
     /// Resets the sequence.
     ///
     /// # Errors
@@ -1293,6 +1301,7 @@ impl<'a> HipQwen4<'a> {
     /// zeroed memory, and the next token would read whatever the allocation held.
     pub fn reset(&mut self) -> Result<(), HipError> {
         self.pos = 0;
+        self.drop_mark();
         self.qsa_calls = 0;
         self.last_selections.clear();
         self.cpu_state = self.cpu.new_state_with(self.hip.kv_format());
@@ -2609,6 +2618,7 @@ impl HipQwen4<'_> {
         if let (Some(h), Some(_)) = (&self.ple_hist, &self.ple_hp) {
             self.hip.upload_f32(h, &state.ple_hist)?;
         }
+        self.drop_mark();
         tail.pos = state.pos;
         tail.ple_hist = state.ple_hist;
         tail.prev = state.prev;

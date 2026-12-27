@@ -446,3 +446,4 @@ One commit per row, the failing test first. `strata-gpu` is not touched. A row s
 | B11 | The sparse attention window: `IndexHp` (already in the engine) gained `dense_rows`, `blocks` and `key_lens`, and HIP builds one per layer (`index_geom`) in place of a dozen copies |
 | B5 (HIP) | `whole_model::check_state`: a saved state against a fresh one of the model, for the ten HIP engines, tested without a card. Layers that stay on the host were checked by kind only, and `deepseek2` and `gpt-oss` without a device cache by the number of layers: a short cache was installed there |
 | B5 (engine) | `Slot::open` and `check_against`: ten binders of a decoded slot opened it and compared its layers by hand (180 lines less) |
+| H24 | A rollback point, a window's rewind points and the draft head's rows go with their sequence: a reset or a restored state drops them, on HIP and Vulkan. No server path used a stale one |

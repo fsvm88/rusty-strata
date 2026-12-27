@@ -839,6 +839,14 @@ impl<'a> HipQwen35<'a> {
         self.pos
     }
 
+    /// What was kept of the sequence that is being replaced: the draft head's rows and the rewind points of its last window.
+    fn forget_saved(&mut self) {
+        self.mtp_reset();
+        if let Some(w) = &mut self.win {
+            w.rows = 0;
+        }
+    }
+
     /// Drops the sequence state (KV cells are overwritten; the GDN conv and recurrent state are zeroed).
     ///
     /// # Errors
@@ -846,7 +854,7 @@ impl<'a> HipQwen35<'a> {
     /// zeroed memory, and the next token would read whatever the allocation held.
     pub fn reset(&mut self) -> Result<(), HipError> {
         self.pos = 0;
-        self.mtp_reset();
+        self.forget_saved();
         // the host state is read only for the layers from `split` on (the others are placeholders that keep the layer indexes), so
         // a model wholly on the device has nothing to rebuild: a fresh state costs about 30 ms per request
         if self.split < self.hp.n_layer {
@@ -1732,8 +1740,7 @@ impl HipQwen35<'_> {
         tail.pos = state.pos;
         self.cpu_state = tail;
         self.pos = pos;
-        // the draft head has not seen these positions
-        self.mtp_reset();
+        self.forget_saved();
         Ok(())
     }
 

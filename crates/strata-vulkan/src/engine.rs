@@ -919,6 +919,15 @@ impl<'a> VkBonsai<'a> {
         self.pos
     }
 
+    /// What was kept of the sequence that is being replaced: the draft head's rows, the rollback point and a window's rewind points.
+    fn forget_saved(&mut self) {
+        self.mark_pos.set(None);
+        self.snap_at.set((0, 0));
+        if let Some(m) = self.mtp.as_mut() {
+            m.reset();
+        }
+    }
+
     /// Starts a new sequence: the conv history, recurrent state and position are cleared (the KV cells are overwritten as they are used).
     ///
     /// # Errors
@@ -931,9 +940,7 @@ impl<'a> VkBonsai<'a> {
             }
         }
         self.pos = 0;
-        if let Some(m) = self.mtp.as_mut() {
-            m.reset();
-        }
+        self.forget_saved();
         Ok(())
     }
 
@@ -1216,10 +1223,7 @@ impl<'a> VkBonsai<'a> {
             }
         }
         self.pos = st.pos as usize;
-        if let Some(m) = self.mtp.as_mut() {
-            // the draft head has not seen these positions
-            m.reset();
-        }
+        self.forget_saved();
         Ok(())
     }
 
