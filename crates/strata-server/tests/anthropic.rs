@@ -442,6 +442,126 @@ async fn text_before_a_tool_result_keeps_its_order() {
     assert_eq!(&roles[..2], ["user", "tool"], "{prompt}");
 }
 
+fn parse_messages(messages: Value) -> Vec<Value> {
+    strata_server::anthropic::parse_messages_request(&json!({
+        "max_tokens": 5,
+        "messages": messages,
+    }))
+    .expect("valid request")
+    .messages
+}
+
+fn object_keys(v: &Value) -> Vec<&str> {
+    v.as_object().unwrap().keys().map(String::as_str).collect()
+}
+
+#[test]
+fn pending_fields_flush_as_messages_around_tool_results() {
+    let cases = [
+        ("empty", "assistant", json!([]), vec![]),
+        (
+            "empty blocks",
+            "assistant",
+            json!([{"type": "text", "text": ""}, {"type": "thinking", "thinking": ""}]),
+            vec![],
+        ),
+        (
+            "reasoning only",
+            "assistant",
+            json!([{"type": "thinking", "thinking": "hmm"}]),
+            vec![(
+                vec!["role", "content", "reasoning_content"],
+                json!({"role": "assistant", "content": "", "reasoning_content": "hmm"}),
+            )],
+        ),
+        (
+            "call only",
+            "assistant",
+            json!([{"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "x"}}]),
+            vec![(
+                vec!["role", "content", "tool_calls"],
+                json!({"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "read", "arguments": {"path": "x"}}}
+                ]}),
+            )],
+        ),
+        (
+            "empty before a result",
+            "user",
+            json!([{"type": "tool_result", "tool_use_id": "t1", "content": "r"}]),
+            vec![(
+                vec!["role", "content"],
+                json!({"role": "tool", "content": "r"}),
+            )],
+        ),
+        (
+            "text on both sides of a result",
+            "user",
+            json!([
+                {"type": "text", "text": "before"},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "r"},
+                {"type": "text", "text": "after"}
+            ]),
+            vec![
+                (
+                    vec!["role", "content"],
+                    json!({"role": "user", "content": "before"}),
+                ),
+                (
+                    vec!["role", "content"],
+                    json!({"role": "tool", "content": "r"}),
+                ),
+                (
+                    vec!["role", "content"],
+                    json!({"role": "user", "content": "after"}),
+                ),
+            ],
+        ),
+        (
+            "cleared before a result",
+            "assistant",
+            json!([
+                {"type": "thinking", "thinking": "why"},
+                {"type": "text", "text": "before"},
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {}},
+                {"type": "tool_result", "tool_use_id": "t0", "content": "r0"},
+                {"type": "text", "text": "after"}
+            ]),
+            vec![
+                (
+                    vec!["role", "content", "reasoning_content", "tool_calls"],
+                    json!({"role": "assistant", "content": "before", "reasoning_content": "why",
+                        "tool_calls": [{"function": {"name": "read", "arguments": {}}}]}),
+                ),
+                (
+                    vec!["role", "content"],
+                    json!({"role": "tool", "content": "r0"}),
+                ),
+                (
+                    vec!["role", "content"],
+                    json!({"role": "assistant", "content": "after"}),
+                ),
+            ],
+        ),
+    ];
+    for (name, role, blocks, expected) in cases {
+        let mut parsed = parse_messages(json!([
+            {"role": "user", "content": "go"},
+            {"role": role, "content": blocks}
+        ]));
+        assert_eq!(
+            parsed.remove(0),
+            json!({"role": "user", "content": "go"}),
+            "{name}"
+        );
+        assert_eq!(parsed.len(), expected.len(), "{name}");
+        for (message, (keys, value)) in parsed.iter().zip(&expected) {
+            assert_eq!(object_keys(message).as_slice(), keys.as_slice(), "{name}");
+            assert_eq!(message, value, "{name}");
+        }
+    }
+}
+
 // covers S12b-R006
 // covers S12b-R007
 #[tokio::test(flavor = "multi_thread")]

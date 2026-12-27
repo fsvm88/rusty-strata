@@ -76,6 +76,31 @@ fn result_text(content: Option<&Value>) -> Result<String, ApiError> {
     })
 }
 
+/// Moves pending text, reasoning and calls into one OpenAI-style message, clearing them for reuse; `None` when empty.
+fn take_pending(
+    role: &str,
+    text: &mut String,
+    reasoning: &mut String,
+    calls: &mut Vec<Value>,
+) -> Option<Value> {
+    if text.is_empty() && reasoning.is_empty() && calls.is_empty() {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("role".into(), json!(role));
+    out.insert("content".into(), json!(text.as_str()));
+    if !reasoning.is_empty() {
+        out.insert("reasoning_content".into(), json!(reasoning.as_str()));
+    }
+    if !calls.is_empty() {
+        out.insert("tool_calls".into(), Value::Array(std::mem::take(calls)));
+    }
+    text.clear();
+    reasoning.clear();
+    calls.clear();
+    Some(Value::Object(out))
+}
+
 fn budget_effort(tokens: &Value) -> Option<Value> {
     let n = tokens.as_i64()?;
     Some(json!(if n < 2048 {
@@ -143,24 +168,12 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
                         Some("tool_result") => {
                             // content blocks keep their order: flush the text that precedes the result first, so a
                             // `[text, tool_result]` turn is not rendered as `[tool_result, text]`
-                            if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
-                                let mut out = Map::new();
-                                out.insert("role".into(), json!(role));
-                                out.insert("content".into(), json!(text));
-                                if !reasoning.is_empty() {
-                                    out.insert("reasoning_content".into(), json!(reasoning));
-                                }
-                                if !calls.is_empty() {
-                                    out.insert(
-                                        "tool_calls".into(),
-                                        Value::Array(std::mem::take(&mut calls)),
-                                    );
-                                }
-                                messages.push(Value::Object(out));
-                                text.clear();
-                                reasoning.clear();
-                                calls.clear();
-                            }
+                            messages.extend(take_pending(
+                                role,
+                                &mut text,
+                                &mut reasoning,
+                                &mut calls,
+                            ));
                             messages.push(
                                 json!({"role": "tool", "content": result_text(b.get("content"))?}),
                             );
@@ -173,21 +186,7 @@ pub fn parse_messages_request(req: &Value) -> Result<ChatRequest, ApiError> {
                         _ => return Err(ApiError::invalid("messages: unknown content block type")),
                     }
                 }
-                if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
-                    let mut out = Map::new();
-                    out.insert("role".into(), json!(role));
-                    out.insert("content".into(), json!(text));
-                    if !reasoning.is_empty() {
-                        out.insert("reasoning_content".into(), json!(reasoning));
-                    }
-                    if !calls.is_empty() {
-                        out.insert(
-                            "tool_calls".into(),
-                            Value::Array(std::mem::take(&mut calls)),
-                        );
-                    }
-                    messages.push(Value::Object(out));
-                }
+                messages.extend(take_pending(role, &mut text, &mut reasoning, &mut calls));
             }
             _ => {
                 return Err(ApiError::invalid(
