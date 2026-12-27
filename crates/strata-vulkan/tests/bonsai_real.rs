@@ -5,9 +5,10 @@
 #![allow(missing_docs)]
 
 use std::time::Instant;
+use strata_engine::attention::KvFormat;
 use strata_engine::model::Qwen35Moe;
 use strata_gguf::GgufSet;
-use strata_vulkan::VkBonsai;
+use strata_vulkan::{KvKind, VkBonsai};
 
 fn argmax(v: &[f32]) -> usize {
     v.iter()
@@ -681,34 +682,103 @@ fn the_deep_prefill_rate() {
     eprintln!("load_slot at depth: {:.2} s", t.elapsed().as_secs_f64());
 }
 
-#[test]
-#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
-fn an_int8_cache_follows_the_f32_cache() {
-    use strata_vulkan::KvKind;
-    let Some(set) = open() else { return };
+struct PackedCacheCase {
+    name: &'static str,
+    env: &'static str,
+    kind: KvKind,
+    cpu_kv: KvFormat,
+    tolerance: f64,
+    cpu_tolerance: f64,
+    state_tolerance: f64,
+    ratio: u64,
+    ratio_msg: &'static str,
+    load_expect: &'static str,
+    prefill_expect: &'static str,
+    step_expect: &'static str,
+    cpu_expect: &'static str,
+}
+
+const PACKED_CACHES: [PackedCacheCase; 3] = [
+    PackedCacheCase {
+        name: "int8",
+        env: "STRATA_I8_N",
+        kind: KvKind::Int8,
+        cpu_kv: KvFormat::Int8,
+        tolerance: 5e-2,
+        cpu_tolerance: 2.5e-2,
+        state_tolerance: 1e-2,
+        ratio: 3,
+        ratio_msg: "int8 is about a quarter of f32",
+        load_expect: "int8 load",
+        prefill_expect: "int8 prefill",
+        step_expect: "int8 step",
+        cpu_expect: "cpu int8",
+    },
+    PackedCacheCase {
+        name: "q4",
+        env: "STRATA_Q4_N",
+        kind: KvKind::Q4,
+        cpu_kv: KvFormat::Q4,
+        tolerance: 2e-1,
+        cpu_tolerance: 1e-1,
+        state_tolerance: 1e-2,
+        ratio: 6,
+        ratio_msg: "q4 is about an eighth of f32",
+        load_expect: "q4 load",
+        prefill_expect: "q4 prefill",
+        step_expect: "q4 step",
+        cpu_expect: "cpu q4",
+    },
+    PackedCacheCase {
+        name: "k8v4",
+        env: "STRATA_K8V4_N",
+        kind: KvKind::K8V4,
+        cpu_kv: KvFormat::K8V4,
+        tolerance: 2e-1,
+        cpu_tolerance: 1e-1,
+        // the state is dequantised and re-quantised: a value may land one 4-bit step away
+        state_tolerance: 2e-2,
+        ratio: 5,
+        ratio_msg: "k8v4 is about a fifth of f32",
+        load_expect: "k8v4 load",
+        prefill_expect: "k8v4 prefill",
+        step_expect: "k8v4 step",
+        cpu_expect: "cpu k8v4",
+    },
+];
+
+const INT8_CASE: &PackedCacheCase = &PACKED_CACHES[0];
+const Q4_CASE: &PackedCacheCase = &PACKED_CACHES[1];
+const K8V4_CASE: &PackedCacheCase = &PACKED_CACHES[2];
+
+fn check_packed_cache_follows_f32(set: &GgufSet, case: &PackedCacheCase) {
     // a prompt long enough for a chunk, a split attention (2,048+ cells) and a window
-    let n: u32 = std::env::var("STRATA_I8_N")
+    let n: u32 = std::env::var(case.env)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2600);
     let prompt: Vec<u32> = (0..n).map(|i| 700 + (i * 37) % 9000).collect();
-    let mut a = VkBonsai::load_kv(&set, 3000, KvKind::F32).expect("f32 load");
+    let mut a = VkBonsai::load_kv(set, 3000, KvKind::F32).expect("f32 load");
     let want = a.prefill(&prompt).expect("f32 prefill");
     let f32_bytes = a.kv_bytes();
     let want_next = a.forward(argmax(&want) as u32).expect("f32 step");
     drop(a);
-    let mut b = VkBonsai::load_kv(&set, 3000, KvKind::Int8).expect("int8 load");
-    assert_eq!(b.kv_kind(), KvKind::Int8);
-    let got = b.prefill(&prompt).expect("int8 prefill");
-    eprintln!("int8 vs f32 cache: worst relative {:e}", rel(&got, &want));
+    let mut b = VkBonsai::load_kv(set, 3000, case.kind).expect(case.load_expect);
+    assert_eq!(b.kv_kind(), case.kind);
+    let got = b.prefill(&prompt).expect(case.prefill_expect);
+    eprintln!(
+        "{} vs f32 cache: worst relative {:e}",
+        case.name,
+        rel(&got, &want)
+    );
     assert_eq!(argmax(&got), argmax(&want));
-    assert!(rel(&got, &want) < 5e-2, "{}", rel(&got, &want));
+    assert!(rel(&got, &want) < case.tolerance, "{}", rel(&got, &want));
     let bytes = b.kv_bytes();
-    eprintln!("kv bytes: f32 {f32_bytes}, int8 {bytes}");
-    assert!(bytes * 3 < f32_bytes, "int8 is about a quarter of f32");
-    let got_next = b.forward(argmax(&got) as u32).expect("int8 step");
+    eprintln!("kv bytes: f32 {f32_bytes}, {} {bytes}", case.name);
+    assert!(bytes * case.ratio < f32_bytes, "{}", case.ratio_msg);
+    let got_next = b.forward(argmax(&got) as u32).expect(case.step_expect);
     eprintln!("next step: worst relative {:e}", rel(&got_next, &want_next));
-    assert!(rel(&got_next, &want_next) < 5e-2);
+    assert!(rel(&got_next, &want_next) < case.tolerance);
     // the state moves out and back in: the next logits equal the original's
     let st = b.state().expect("state");
     assert_eq!(st.pos as usize, prompt.len() + 1);
@@ -721,7 +791,46 @@ fn an_int8_cache_follows_the_f32_cache() {
         rel(&restored, &again)
     );
     assert_eq!(argmax(&restored), argmax(&again));
-    assert!(rel(&restored, &again) < 1e-2);
+    assert!(rel(&restored, &again) < case.state_tolerance);
+}
+
+fn check_packed_cache_tracks_cpu(set: &GgufSet, case: &PackedCacheCase) {
+    let cpu = Qwen35Moe::load(set).expect("cpu");
+    let n: u32 = std::env::var(case.env)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    let prompt: Vec<u32> = (0..n).map(|i| 700 + (i * 37) % 9000).collect();
+    let (mut s32, mut s8) = (cpu.new_state(), cpu.new_state_with(case.cpu_kv));
+    let (mut l32, mut l8) = (Vec::new(), Vec::new());
+    for &t in &prompt {
+        l32 = cpu.forward(&mut s32, t, None).expect("cpu f32");
+        l8 = cpu.forward(&mut s8, t, None).expect(case.cpu_expect);
+    }
+    let mut eng = VkBonsai::load_kv(set, 512, case.kind).expect("vulkan load");
+    let got = eng.prefill(&prompt).expect("prefill");
+    eprintln!("cpu {} vs cpu f32:        {:e}", case.name, rel(&l8, &l32));
+    eprintln!(
+        "vulkan {} vs cpu {}:    {:e}",
+        case.name,
+        case.name,
+        rel(&got, &l8)
+    );
+    eprintln!("vulkan {} vs cpu f32:     {:e}", case.name, rel(&got, &l32));
+    assert_eq!(argmax(&got), argmax(&l8));
+    assert!(
+        rel(&got, &l8) < case.cpu_tolerance,
+        "vulkan {} vs cpu {}",
+        case.name,
+        case.name
+    );
+}
+
+#[test]
+#[ignore = "real Bonsai file + a Vulkan device; hand-run"]
+fn an_int8_cache_follows_the_f32_cache() {
+    let Some(set) = open() else { return };
+    check_packed_cache_follows_f32(&set, INT8_CASE);
 }
 
 /// 24 MTP rounds on the file with `kind` as the main cache; a working head is right at least one `every`th draft.
@@ -767,71 +876,15 @@ fn the_mtp_head_works_on_an_int8_cache() {
 #[test]
 #[ignore = "real Bonsai file + a Vulkan device; hand-run (the CPU engine decodes at a few tok/s)"]
 fn the_int8_cache_tracks_the_cpu_engines_int8_cache() {
-    use strata_engine::attention::KvFormat;
-    use strata_vulkan::KvKind;
     let Some(set) = open() else { return };
-    let cpu = Qwen35Moe::load(&set).expect("cpu");
-    let n: u32 = std::env::var("STRATA_I8_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(24);
-    let prompt: Vec<u32> = (0..n).map(|i| 700 + (i * 37) % 9000).collect();
-    let (mut s32, mut s8) = (cpu.new_state(), cpu.new_state_with(KvFormat::Int8));
-    let (mut l32, mut l8) = (Vec::new(), Vec::new());
-    for &t in &prompt {
-        l32 = cpu.forward(&mut s32, t, None).expect("cpu f32");
-        l8 = cpu.forward(&mut s8, t, None).expect("cpu int8");
-    }
-    let mut eng = VkBonsai::load_kv(&set, 512, KvKind::Int8).expect("vulkan load");
-    let got = eng.prefill(&prompt).expect("prefill");
-    eprintln!("cpu int8 vs cpu f32:        {:e}", rel(&l8, &l32));
-    eprintln!("vulkan int8 vs cpu int8:    {:e}", rel(&got, &l8));
-    eprintln!("vulkan int8 vs cpu f32:     {:e}", rel(&got, &l32));
-    assert_eq!(argmax(&got), argmax(&l8));
-    assert!(rel(&got, &l8) < 2.5e-2, "vulkan int8 vs cpu int8");
+    check_packed_cache_tracks_cpu(&set, INT8_CASE);
 }
 
 #[test]
 #[ignore = "real Bonsai file + a Vulkan device; hand-run"]
 fn a_q4_cache_follows_the_f32_cache() {
-    use strata_vulkan::KvKind;
     let Some(set) = open() else { return };
-    // a prompt long enough for a chunk, a split attention (2,048+ cells) and a window
-    let n: u32 = std::env::var("STRATA_Q4_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2600);
-    let prompt: Vec<u32> = (0..n).map(|i| 700 + (i * 37) % 9000).collect();
-    let mut a = VkBonsai::load_kv(&set, 3000, KvKind::F32).expect("f32 load");
-    let want = a.prefill(&prompt).expect("f32 prefill");
-    let f32_bytes = a.kv_bytes();
-    let want_next = a.forward(argmax(&want) as u32).expect("f32 step");
-    drop(a);
-    let mut b = VkBonsai::load_kv(&set, 3000, KvKind::Q4).expect("q4 load");
-    assert_eq!(b.kv_kind(), KvKind::Q4);
-    let got = b.prefill(&prompt).expect("q4 prefill");
-    eprintln!("q4 vs f32 cache: worst relative {:e}", rel(&got, &want));
-    assert_eq!(argmax(&got), argmax(&want));
-    assert!(rel(&got, &want) < 2e-1, "{}", rel(&got, &want));
-    let bytes = b.kv_bytes();
-    eprintln!("kv bytes: f32 {f32_bytes}, q4 {bytes}");
-    assert!(bytes * 6 < f32_bytes, "q4 is about an eighth of f32");
-    let got_next = b.forward(argmax(&got) as u32).expect("q4 step");
-    eprintln!("next step: worst relative {:e}", rel(&got_next, &want_next));
-    assert!(rel(&got_next, &want_next) < 2e-1);
-    // the state moves out and back in: the next logits equal the original's
-    let st = b.state().expect("state");
-    assert_eq!(st.pos as usize, prompt.len() + 1);
-    let again = b.forward(777).expect("after");
-    b.reset().expect("reset");
-    b.install_state(&st).expect("install");
-    let restored = b.forward(777).expect("after restore");
-    eprintln!(
-        "state round trip: worst relative {:e}",
-        rel(&restored, &again)
-    );
-    assert_eq!(argmax(&restored), argmax(&again));
-    assert!(rel(&restored, &again) < 1e-2);
+    check_packed_cache_follows_f32(&set, Q4_CASE);
 }
 
 #[test]
@@ -843,72 +896,15 @@ fn the_mtp_head_works_on_a_q4_cache() {
 #[test]
 #[ignore = "real Bonsai file + a Vulkan device; hand-run (the CPU engine decodes at a few tok/s)"]
 fn the_q4_cache_tracks_the_cpu_engines_q4_cache() {
-    use strata_engine::attention::KvFormat;
-    use strata_vulkan::KvKind;
     let Some(set) = open() else { return };
-    let cpu = Qwen35Moe::load(&set).expect("cpu");
-    let n: u32 = std::env::var("STRATA_Q4_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(24);
-    let prompt: Vec<u32> = (0..n).map(|i| 700 + (i * 37) % 9000).collect();
-    let (mut s32, mut s8) = (cpu.new_state(), cpu.new_state_with(KvFormat::Q4));
-    let (mut l32, mut l8) = (Vec::new(), Vec::new());
-    for &t in &prompt {
-        l32 = cpu.forward(&mut s32, t, None).expect("cpu f32");
-        l8 = cpu.forward(&mut s8, t, None).expect("cpu q4");
-    }
-    let mut eng = VkBonsai::load_kv(&set, 512, KvKind::Q4).expect("vulkan load");
-    let got = eng.prefill(&prompt).expect("prefill");
-    eprintln!("cpu q4 vs cpu f32:        {:e}", rel(&l8, &l32));
-    eprintln!("vulkan q4 vs cpu q4:    {:e}", rel(&got, &l8));
-    eprintln!("vulkan q4 vs cpu f32:     {:e}", rel(&got, &l32));
-    assert_eq!(argmax(&got), argmax(&l8));
-    assert!(rel(&got, &l8) < 1e-1, "vulkan q4 vs cpu q4");
+    check_packed_cache_tracks_cpu(&set, Q4_CASE);
 }
 
 #[test]
 #[ignore = "real Bonsai file + a Vulkan device; hand-run"]
 fn a_k8v4_cache_follows_the_f32_cache() {
-    use strata_vulkan::KvKind;
     let Some(set) = open() else { return };
-    // a prompt long enough for a chunk, a split attention (2,048+ cells) and a window
-    let n: u32 = std::env::var("STRATA_K8V4_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2600);
-    let prompt: Vec<u32> = (0..n).map(|i| 700 + (i * 37) % 9000).collect();
-    let mut a = VkBonsai::load_kv(&set, 3000, KvKind::F32).expect("f32 load");
-    let want = a.prefill(&prompt).expect("f32 prefill");
-    let f32_bytes = a.kv_bytes();
-    let want_next = a.forward(argmax(&want) as u32).expect("f32 step");
-    drop(a);
-    let mut b = VkBonsai::load_kv(&set, 3000, KvKind::K8V4).expect("k8v4 load");
-    assert_eq!(b.kv_kind(), KvKind::K8V4);
-    let got = b.prefill(&prompt).expect("k8v4 prefill");
-    eprintln!("k8v4 vs f32 cache: worst relative {:e}", rel(&got, &want));
-    assert_eq!(argmax(&got), argmax(&want));
-    assert!(rel(&got, &want) < 2e-1, "{}", rel(&got, &want));
-    let bytes = b.kv_bytes();
-    eprintln!("kv bytes: f32 {f32_bytes}, k8v4 {bytes}");
-    assert!(bytes * 5 < f32_bytes, "k8v4 is about a fifth of f32");
-    let got_next = b.forward(argmax(&got) as u32).expect("k8v4 step");
-    eprintln!("next step: worst relative {:e}", rel(&got_next, &want_next));
-    assert!(rel(&got_next, &want_next) < 2e-1);
-    // the state moves out and back in: the next logits equal the original's
-    let st = b.state().expect("state");
-    assert_eq!(st.pos as usize, prompt.len() + 1);
-    let again = b.forward(777).expect("after");
-    b.reset().expect("reset");
-    b.install_state(&st).expect("install");
-    let restored = b.forward(777).expect("after restore");
-    eprintln!(
-        "state round trip: worst relative {:e}",
-        rel(&restored, &again)
-    );
-    assert_eq!(argmax(&restored), argmax(&again));
-    // the state is dequantised and re-quantised: a value may land one 4-bit step away
-    assert!(rel(&restored, &again) < 2e-2);
+    check_packed_cache_follows_f32(&set, K8V4_CASE);
 }
 
 #[test]
@@ -920,26 +916,6 @@ fn the_mtp_head_works_on_a_k8v4_cache() {
 #[test]
 #[ignore = "real Bonsai file + a Vulkan device; hand-run (the CPU engine decodes at a few tok/s)"]
 fn the_k8v4_cache_tracks_the_cpu_engines_k8v4_cache() {
-    use strata_engine::attention::KvFormat;
-    use strata_vulkan::KvKind;
     let Some(set) = open() else { return };
-    let cpu = Qwen35Moe::load(&set).expect("cpu");
-    let n: u32 = std::env::var("STRATA_K8V4_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(24);
-    let prompt: Vec<u32> = (0..n).map(|i| 700 + (i * 37) % 9000).collect();
-    let (mut s32, mut s8) = (cpu.new_state(), cpu.new_state_with(KvFormat::K8V4));
-    let (mut l32, mut l8) = (Vec::new(), Vec::new());
-    for &t in &prompt {
-        l32 = cpu.forward(&mut s32, t, None).expect("cpu f32");
-        l8 = cpu.forward(&mut s8, t, None).expect("cpu k8v4");
-    }
-    let mut eng = VkBonsai::load_kv(&set, 512, KvKind::K8V4).expect("vulkan load");
-    let got = eng.prefill(&prompt).expect("prefill");
-    eprintln!("cpu k8v4 vs cpu f32:        {:e}", rel(&l8, &l32));
-    eprintln!("vulkan k8v4 vs cpu k8v4:    {:e}", rel(&got, &l8));
-    eprintln!("vulkan k8v4 vs cpu f32:     {:e}", rel(&got, &l32));
-    assert_eq!(argmax(&got), argmax(&l8));
-    assert!(rel(&got, &l8) < 1e-1, "vulkan k8v4 vs cpu k8v4");
+    check_packed_cache_tracks_cpu(&set, K8V4_CASE);
 }
