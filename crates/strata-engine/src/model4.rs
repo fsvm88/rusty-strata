@@ -805,11 +805,7 @@ impl<'a> Qwen4Exp<'a> {
         } = hp;
         let dh = dim_mul("embedding_length * hyper_connection.count", n_embd, hc)?;
         let tok_embd = matrix(set, "token_embd.weight", n_embd, hp.n_vocab)?;
-        let output = if set.tensor_info("output.weight").is_some() {
-            matrix(set, "output.weight", n_embd, hp.n_vocab)?
-        } else {
-            tok_embd
-        };
+        let output = crate::moe_lm::tied_output(set, tok_embd, n_embd, hp.n_vocab)?;
         let ple_table = match &hp.ple {
             Some(h) => {
                 let info = set

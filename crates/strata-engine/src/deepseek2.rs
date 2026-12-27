@@ -52,7 +52,7 @@ use crate::model_support::{
     opt_f32_tensor, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{DenseFfn, ExpertSet, Routing, SharedMoe};
-use crate::moe_lm::{load_dense, load_routed};
+use crate::moe_lm::{load_dense, load_routed, tied_output};
 use crate::ops::{dot, rms_norm_weighted, softmax};
 use crate::rope::{RopeScaling, rope_text_interleaved_scaling, rope_text_scaling};
 
@@ -639,12 +639,7 @@ impl<'a> Deepseek2<'a> {
             });
         }
         let tok_embd = matrix(set, "token_embd.weight", e, hp.n_vocab)?;
-        // untied when the file has output.weight; otherwise the reference's TENSOR_DUPLICATED fallback (the input table)
-        let output = if set.tensor_info("output.weight").is_some() {
-            matrix(set, "output.weight", e, hp.n_vocab)?
-        } else {
-            tok_embd
-        };
+        let output = tied_output(set, tok_embd, e, hp.n_vocab)?;
         Ok(Self {
             output_norm: f32_tensor(set, "output_norm.weight", e)?,
             hp,
