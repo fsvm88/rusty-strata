@@ -1203,3 +1203,113 @@ fn q_equal_to_p_accepts_every_draft() {
         assert_eq!(out.len(), 12);
     }
 }
+
+/// [`Fake`] that counts the sampler calls the loop reports.
+struct Counted<'a> {
+    inner: Fake<'a>,
+    samples: usize,
+}
+
+impl Decoder for Counted<'_> {
+    type Checkpoint = usize;
+    fn feed(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.inner.feed(t)
+    }
+    fn feed_all(&mut self, t: &[u32]) -> Result<Vec<f32>, ModelError> {
+        self.inner.feed_all(t)
+    }
+    fn checkpoint(&self) -> usize {
+        self.inner.checkpoint()
+    }
+    fn restore(&mut self, ck: &usize) {
+        self.inner.restore(ck);
+    }
+    fn note_sample(&mut self, _secs: f64) {
+        self.samples += 1;
+    }
+}
+
+/// The lookup drafter as one that takes residuals, and may or may not propose while the decoder feeds.
+struct Residual {
+    inner: LookupDrafter,
+    overlap: bool,
+    observed: Vec<u32>,
+}
+
+impl Drafter for Residual {
+    fn can_overlap(&self) -> bool {
+        self.overlap
+    }
+    fn wants_residuals(&self) -> bool {
+        true
+    }
+    fn observe(&mut self, token: u32) {
+        self.observed.push(token);
+        self.inner.observe(token);
+    }
+    fn propose(&mut self, max_draft: usize) -> Vec<u32> {
+        self.inner.propose(max_draft)
+    }
+}
+
+// covers S23-R010
+#[test]
+fn an_overlapped_proposal_reports_every_sampler_call_too() {
+    let prompt = [3u32, 9, 14, 2, 9, 14, 2, 9];
+    let sampling = SamplerParams {
+        temperature: 1.2,
+        seed: 5,
+        ..SamplerParams::default()
+    };
+    let run = |overlap| {
+        let (windows, rollbacks) = (Cell::new(0), Cell::new(0));
+        let mut d = Counted {
+            inner: Fake {
+                seen: Vec::new(),
+                windows: &windows,
+                rollbacks: &rollbacks,
+            },
+            samples: 0,
+        };
+        let logits = d.feed(&prompt).unwrap();
+        let mut drafter = Residual {
+            inner: LookupDrafter::new(4),
+            overlap,
+            observed: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let params = DecodeParams {
+            sampling: &sampling,
+            stop: &[],
+            max_new: 120,
+            max_draft: 4,
+            accept: DraftAccept::Exact,
+        };
+        decode(
+            &mut d,
+            &mut drafter,
+            &prompt,
+            logits,
+            &params,
+            &|| false,
+            &mut |t| out.push(t),
+        )
+        .unwrap();
+        assert!(
+            windows.get() > 0 && rollbacks.get() > 0,
+            "drafts were kept and refused"
+        );
+        assert_eq!(
+            drafter.observed[prompt.len()..],
+            out,
+            "each token is observed once"
+        );
+        (out, d.samples)
+    };
+    let (tokens, samples) = run(false);
+    assert!(
+        samples > tokens.len(),
+        "a refused draft costs a sampler call of its own"
+    );
+    assert_eq!(run(true), (tokens, samples));
+}

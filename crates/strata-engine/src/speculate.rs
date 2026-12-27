@@ -462,6 +462,16 @@ fn accept_token(
     }
 }
 
+/// Runs one sampler call and reports its time to the decoder (S23-R010) and to `timing`.
+fn timed<D: Decoder, T>(d: &mut D, timing: &mut SpecTiming, sample: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = sample();
+    let secs = start.elapsed().as_secs_f64();
+    timing.sample += secs;
+    d.note_sample(secs);
+    out
+}
+
 /// Temporary per-request timing of the speculative loop (`STRATA_SPEC_TIMING=1`), printed on drop.
 struct SpecTiming {
     on: bool,
@@ -623,31 +633,24 @@ fn decode_loop<D: Decoder>(
         }
         let next = match pending.take() {
             Some(t) => t,
-            None => {
-                let t = std::time::Instant::now();
-                let tok = match top.take() {
-                    Some(row) => {
-                        sample_token_top(&row.candidates, row.n_vocab, p.sampling, produced as u64)?
-                    }
-                    None => sample_token(&logits, &history, p.sampling, produced as u64)?,
-                };
-                {
-                    let e = t.elapsed().as_secs_f64();
-                    timing.sample += e;
-                    d.note_sample(e);
+            None => timed(d, &mut timing, || match top.take() {
+                Some(row) => {
+                    sample_token_top(&row.candidates, row.n_vocab, p.sampling, produced as u64)
                 }
-                tok
-            }
+                None => sample_token(&logits, &history, p.sampling, produced as u64),
+            })?,
         };
         if p.stop.contains(&next) {
             return Ok((produced, Ending::Stop));
         }
-        on_token(next);
-        produced += 1;
-        history.push(next as i32);
-        if drafting {
-            drafter.observe(next);
-        }
+        accept_token(
+            next,
+            &mut produced,
+            &mut history,
+            drafter,
+            drafting,
+            on_token,
+        );
         if produced >= p.max_new {
             break;
         }
@@ -703,14 +706,20 @@ fn decode_loop<D: Decoder>(
                 } else {
                     &rows[(kept - 1) * nv..kept * nv]
                 };
-                let pick = sample_token(row, &history, p.sampling, produced as u64)?;
+                let pick = timed(d, &mut timing, || {
+                    sample_token(row, &history, p.sampling, produced as u64)
+                })?;
                 if pick != window[kept] || p.stop.contains(&pick) {
                     break;
                 }
-                on_token(pick);
-                produced += 1;
-                history.push(pick as i32);
-                drafter.observe(pick);
+                accept_token(
+                    pick,
+                    &mut produced,
+                    &mut history,
+                    drafter,
+                    drafting,
+                    on_token,
+                );
                 kept += 1;
             }
             if let Some(res) = window_res
@@ -790,13 +799,9 @@ fn decode_loop<D: Decoder>(
                     break;
                 }
                 let draw = p.sampling.counter.wrapping_add(produced as u64);
-                let t = std::time::Instant::now();
-                let (ids, ex) = sample_distribution(row, &history, p.sampling)?;
-                {
-                    let e = t.elapsed().as_secs_f64();
-                    timing.sample += e;
-                    d.note_sample(e);
-                }
+                let (ids, ex) = timed(d, &mut timing, || {
+                    sample_distribution(row, &history, p.sampling)
+                })?;
                 let plist: Vec<(u32, f64)> = ids.into_iter().zip(ex).collect();
                 let u_accept = philox_uniform(p.sampling.seed, draw | SPEC_CTR_ACCEPT);
                 let u_resid = philox_uniform(p.sampling.seed, draw | SPEC_CTR_RESID);
@@ -817,22 +822,20 @@ fn decode_loop<D: Decoder>(
                 pending = Some(token);
                 break;
             }
-            let t = std::time::Instant::now();
-            let pick = sample_token(row, &history, p.sampling, produced as u64)?;
-            {
-                let e = t.elapsed().as_secs_f64();
-                timing.sample += e;
-                d.note_sample(e);
-            }
+            let pick = timed(d, &mut timing, || {
+                sample_token(row, &history, p.sampling, produced as u64)
+            })?;
             if pick != draft || p.stop.contains(&pick) {
                 break;
             }
-            on_token(pick);
-            produced += 1;
-            history.push(pick as i32);
-            if drafting {
-                drafter.observe(pick);
-            }
+            accept_token(
+                pick,
+                &mut produced,
+                &mut history,
+                drafter,
+                drafting,
+                on_token,
+            );
             kept += 1;
         }
         let t_obs = std::time::Instant::now();
