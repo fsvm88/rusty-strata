@@ -263,24 +263,8 @@ impl<'a> Matrix<'a> {
             }
             return Self::matvec_group(jobs, xs);
         }
-        if crate::offload::active()
-            && jobs
-                .iter()
-                .all(|(m, out)| m.pre.is_none() && m.cols == cols && out.len() == n * m.rows)
-        {
-            let mut group: Vec<crate::offload::Job<'_>> = jobs
-                .iter_mut()
-                .map(|(m, out)| crate::offload::Job {
-                    data: m.data,
-                    ty: m.ty,
-                    rows: m.rows,
-                    cols: m.cols,
-                    out,
-                })
-                .collect();
-            if crate::offload::try_matvec_group(&mut group, xs) {
-                return;
-            }
+        if Self::offload(jobs, cols, n, xs) {
+            return;
         }
         // no device: each weight row is read once for all the activations
         if !crate::offload::active() {
@@ -313,24 +297,8 @@ impl<'a> Matrix<'a> {
     /// value projections) fill the threads the big one leaves idle, instead of three regions one after another.
     pub fn matvec_group(jobs: &mut [(&Matrix<'_>, &mut [f32])], x: &[f32]) {
         // a device that holds them all takes the group in one submission
-        if crate::offload::active()
-            && jobs
-                .iter()
-                .all(|(m, out)| m.pre.is_none() && m.cols == x.len() && out.len() == m.rows)
-        {
-            let mut group: Vec<crate::offload::Job<'_>> = jobs
-                .iter_mut()
-                .map(|(m, out)| crate::offload::Job {
-                    data: m.data,
-                    ty: m.ty,
-                    rows: m.rows,
-                    cols: m.cols,
-                    out,
-                })
-                .collect();
-            if crate::offload::try_matvec_group(&mut group, x) {
-                return;
-            }
+        if Self::offload(jobs, x.len(), 1, x) {
+            return;
         }
         rayon::scope(|s| {
             for (m, out) in jobs.iter_mut() {
@@ -338,6 +306,36 @@ impl<'a> Matrix<'a> {
                 s.spawn(move |_| m.matvec(x, out));
             }
         });
+    }
+
+    /// Device jobs for `jobs` when all are unfolded, have `cols` inputs and write `n` rows of `rows` outputs.
+    #[inline]
+    fn offload_jobs<'b>(
+        jobs: &'b mut [(&Matrix<'_>, &mut [f32])],
+        cols: usize,
+        n: usize,
+    ) -> Option<Vec<crate::offload::Job<'b>>> {
+        jobs.iter()
+            .all(|(m, out)| m.pre.is_none() && m.cols == cols && out.len() == n * m.rows)
+            .then(|| {
+                jobs.iter_mut()
+                    .map(|(m, out)| crate::offload::Job {
+                        data: m.data,
+                        ty: m.ty,
+                        rows: m.rows,
+                        cols: m.cols,
+                        out,
+                    })
+                    .collect()
+            })
+    }
+
+    /// Runs `jobs` as one device group on `n` activations in `x` (`cols` values each) when an offload is active.
+    #[inline]
+    fn offload(jobs: &mut [(&Matrix<'_>, &mut [f32])], cols: usize, n: usize, x: &[f32]) -> bool {
+        crate::offload::active()
+            && Self::offload_jobs(jobs, cols, n)
+                .is_some_and(|mut group| crate::offload::try_matvec_group(&mut group, x))
     }
 
     /// `out[i] = dot(row r0 + i, x)` against an activation already quantised for this matrix's type
@@ -512,5 +510,88 @@ impl<'a> Matrix<'a> {
         let mut scratch = vec![0f32; self.cols];
         self.row_plain(r, &mut scratch);
         dot(&scratch, &ActQuant::for_type(self.ty).apply(x))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_gguf::writer::write_gguf;
+    use strata_gguf::{GgufSet, Value};
+
+    use super::*;
+    use crate::hadamard::Hadamard;
+
+    fn mat(bytes: &[u8], rows: usize, cols: usize) -> Matrix<'_> {
+        Matrix::new(bytes, GgmlType::F32, rows, cols).unwrap()
+    }
+
+    fn folded_transform(width: usize) -> &'static Transform {
+        let s = |v: &str| Value::Str(v.into());
+        let kv: Vec<(String, Value)> = [
+            ("prism.hadamard.version", Value::U32(1)),
+            ("prism.hadamard.block_size", Value::U32(2)),
+            (
+                "prism.hadamard.transform",
+                s("normalized-sylvester-walsh-hadamard"),
+            ),
+            ("prism.hadamard.axis", s("input-last-dimension")),
+            ("prism.hadamard.sign_mode", s("identity")),
+            ("prism.hadamard.weight_names", Value::Array(vec![s("w")])),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let set = GgufSet::from_bytes(write_gguf(&kv, &[], 32)).unwrap();
+        let h = Hadamard::from_gguf(&set).unwrap().unwrap();
+        h.input_for("w", width, None).unwrap().unwrap()
+    }
+
+    #[test]
+    fn offload_jobs_accepts_empty_and_exact_geometry() {
+        let empty: &mut [(&Matrix<'_>, &mut [f32])] = &mut [];
+        assert!(Matrix::offload_jobs(empty, 4, 2).unwrap().is_empty());
+
+        let (b0, b1) = (vec![0u8; 4 * 4], vec![0u8; 2 * 4 * 4]);
+        let (m0, m1) = (mat(&b0, 1, 4), mat(&b1, 2, 4));
+        let mut o0 = [0f32; 1];
+        let mut one = [(&m0, o0.as_mut_slice())];
+        let group = Matrix::offload_jobs(&mut one, 4, 1).unwrap();
+        assert_eq!((group.len(), group[0].out.len()), (1, 1));
+
+        let (mut out0, mut out1) = ([0f32; 2], [0f32; 4]);
+        let (p0, p1) = (out0.as_ptr() as usize, out1.as_ptr() as usize);
+        let mut jobs = [(&m0, out0.as_mut_slice()), (&m1, out1.as_mut_slice())];
+        let group = Matrix::offload_jobs(&mut jobs, 4, 2).unwrap();
+        assert_eq!(group.len(), 2);
+        let want = [(&b0, 1, 2, 4, p0), (&b1, 2, 4, 4, p1)];
+        for (job, (data, rows, out_len, cols, ptr)) in group.iter().zip(want) {
+            assert_eq!(job.data.as_ptr(), data.as_ptr());
+            assert_eq!(job.ty, GgmlType::F32);
+            assert_eq!((job.rows, job.out.len(), job.cols), (rows, out_len, cols));
+            assert_eq!(job.out.as_ptr() as usize, ptr);
+        }
+    }
+
+    #[test]
+    fn offload_jobs_rejects_wrong_cols_and_output_lengths() {
+        let (b0, b1) = (vec![0u8; 2 * 4 * 4], vec![0u8; 2 * 2 * 4]);
+        let (m0, m1) = (mat(&b0, 2, 4), mat(&b1, 2, 2));
+        let (mut o0, mut o1) = ([0f32; 2], [0f32; 2]);
+        assert!(Matrix::offload_jobs(&mut [(&m0, o0.as_mut_slice())], 8, 1).is_none());
+        let mut mixed = [(&m0, o0.as_mut_slice()), (&m1, o1.as_mut_slice())];
+        assert!(Matrix::offload_jobs(&mut mixed, 4, 1).is_none());
+        for out in [&mut [0f32; 3][..], &mut [0f32; 5][..]] {
+            assert!(Matrix::offload_jobs(&mut [(&m0, out)], 4, 2).is_none());
+        }
+    }
+
+    #[test]
+    fn offload_jobs_rejects_a_folded_matrix() {
+        let (folded_bytes, plain_bytes) = (vec![0u8; 2 * 4 * 4], vec![0u8; 4 * 4]);
+        let folded = mat(&folded_bytes, 2, 4).with_input_transform(Some(folded_transform(4)));
+        let plain = mat(&plain_bytes, 1, 4);
+        let (mut o0, mut o1) = ([0f32; 2], [0f32; 1]);
+        let mut jobs = [(&folded, o0.as_mut_slice()), (&plain, o1.as_mut_slice())];
+        assert!(Matrix::offload_jobs(&mut jobs, 4, 1).is_none());
     }
 }
