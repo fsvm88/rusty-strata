@@ -297,26 +297,55 @@ pub(crate) fn bench_cmd(a: &BenchArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `strata bench --url` (spec S14-R026): times a running server over HTTP. The in-process engine flags have no meaning
-/// against a server, whose own settings decide them, so they are refused rather than ignored.
-fn bench_url_cmd(a: &BenchArgs, url: &str, json: bool) -> Result<(), CliError> {
-    use strata_cli::bench::Plan;
-    let given: Vec<&str> = [
-        ("--context", a.context.is_some()),
-        ("--threads", a.threads.is_some()),
-        ("--prefill", a.prefill.is_some()),
-        ("--kv", a.kv.is_some()),
-        ("--kv-resident", a.kv_resident.is_some()),
-        ("--expert-cache-mib", a.expert_cache_mib.is_some()),
-        ("--device", a.device.is_some()),
-        ("--lookup-draft", a.lookup_draft.is_some()),
-        ("--mtp", a.mtp.is_some()),
-        ("--mtp-draft-vocab", a.mtp_draft_vocab.is_some()),
+/// The options given that only set up the in-process engine. Every field is named, so a new option has to be sorted here.
+fn in_process_only_given(a: &BenchArgs) -> Vec<&'static str> {
+    let BenchArgs {
+        context,
+        threads,
+        cpu_set,
+        prefill,
+        kv,
+        kv_resident,
+        vram_budget_mib,
+        expert_cache_mib,
+        device,
+        lookup_draft,
+        mtp,
+        mtp_draft_vocab,
+        // these describe the run or the server
+        model: _,
+        url: _,
+        api_key: _,
+        prompt_tokens: _,
+        gen_tokens: _,
+        reps: _,
+        output: _,
+    } = a;
+    [
+        ("--context", context.is_some()),
+        ("--threads", threads.is_some()),
+        ("--cpu-set", cpu_set.is_some()),
+        ("--prefill", prefill.is_some()),
+        ("--kv", kv.is_some()),
+        ("--kv-resident", kv_resident.is_some()),
+        ("--vram-budget-mib", vram_budget_mib.is_some()),
+        ("--expert-cache-mib", expert_cache_mib.is_some()),
+        ("--device", device.is_some()),
+        ("--lookup-draft", lookup_draft.is_some()),
+        ("--mtp", mtp.is_some()),
+        ("--mtp-draft-vocab", mtp_draft_vocab.is_some()),
     ]
     .into_iter()
     .filter(|(_, given)| *given)
     .map(|(name, _)| name)
-    .collect();
+    .collect()
+}
+
+/// `strata bench --url` (spec S14-R026): times a running server over HTTP. The in-process engine flags have no meaning
+/// against a server, whose own settings decide them, so they are refused rather than ignored.
+fn bench_url_cmd(a: &BenchArgs, url: &str, json: bool) -> Result<(), CliError> {
+    use strata_cli::bench::Plan;
+    let given = in_process_only_given(a);
     if !given.is_empty() {
         return Err(CliError::Usage(format!(
             "{} set the in-process engine; with --url the server's own settings decide, so set them on the server",
@@ -342,4 +371,44 @@ fn bench_url_cmd(a: &BenchArgs, url: &str, json: bool) -> Result<(), CliError> {
         print!("{}", report.render_human());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        bench: BenchArgs,
+    }
+
+    fn given(args: &[&str]) -> Vec<&'static str> {
+        let all = ["bench", "--url", "http://x"].iter().chain(args);
+        in_process_only_given(&Cli::try_parse_from(all).unwrap().bench)
+    }
+
+    // covers S14-R026
+    #[test]
+    fn a_url_run_refuses_every_option_of_the_in_process_engine() {
+        for (name, value) in [
+            ("--context", "4096"),
+            ("--threads", "4"),
+            ("--cpu-set", "ccd"),
+            ("--prefill", "auto"),
+            ("--kv", "f16"),
+            ("--kv-resident", "0"),
+            ("--vram-budget-mib", "4000"),
+            ("--expert-cache-mib", "0"),
+            ("--device", "cpu"),
+            ("--lookup-draft", "0"),
+            ("--mtp", "m.gguf"),
+            ("--mtp-draft-vocab", "v.txt"),
+        ] {
+            assert_eq!(given(&[name, value]), [name]);
+        }
+        let run = ["--api-key", "k", "--prompt-tokens", "64", "--gen", "8"];
+        assert!(given(&run).is_empty());
+    }
 }

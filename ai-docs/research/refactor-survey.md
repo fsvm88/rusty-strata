@@ -1,6 +1,6 @@
 # Refactor survey: duplication, modularity, and the safety net
 
-Status: sections 1-6 are the first survey and its plan (measured on `e675320` unless marked *estimate*); sections 7-11 record what was done with it; section 12 is the fifth survey with its result, section 13 the refactoring after it, section 14 the latest survey (nothing in it is built).
+Status: sections 1-6 are the first survey and its plan (measured on `e675320` unless marked *estimate*); sections 7-11 record what was done with it; section 12 is the fifth survey with its result, section 13 the refactoring after it, section 14 the latest survey, with a table of what is built.
 Goal (user): shed as much code as possible, modularise, and only change code that a test suite covers and that was validated before and after.
 
 ## 1. Baseline (the safety net as it is)
@@ -392,3 +392,11 @@ Each is index arithmetic or a choice of path that could be a function with a tab
 One commit per line, the failing test first: (1) A1, A2, A8-A10 (server); (2) A11-A16 (CLI); (3) B4 with A6, A17; (4) B3 with A4 and A5; (5) B2 with A3, measured on Bonsai; (6) A7, B1; (7) B5, B7-B12; (8) B6, with decode speed before and after; (9) B13, B14 and section C as far as wanted. Steps 4, 5 and 8 need the real-file runs of section 13's gate.
 
 The verdict on each of the 655 functions and every finding with its sites, signature and test cases: [helper-survey/](helper-survey/README.md).
+
+### What was done with it (user, 2026-12-27: "Fix everything one commit at a time. Start with the simpler ones and progressively tackle the bigger challenges")
+
+One commit per row, the failing test first. `strata-gpu` is not touched. A row says what changed; numbers are only given where something was measured.
+
+| Item | What changed |
+|---|---|
+| A12 | `bench --url` refuses `--cpu-set` and `--vram-budget-mib` too. The list names every field of `BenchArgs`, so a new option does not compile until it is sorted |
