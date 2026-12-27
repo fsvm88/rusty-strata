@@ -12,7 +12,7 @@ use common::oracle::{Case, check_logits_at, lcg_tokens};
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek4::Deepseek4;
 use support::gguf::{
-    fixture_with_sha256, oracle_gguf_dir, tokenizer_meta_owned, write_oracle_list, yarn_meta,
+    fixture_with_sha256, tokenizer_meta_owned, write_oracle_cases, write_oracle_list, yarn_meta,
 };
 
 /// The base model, and the same with YaRN scaling (the compressing layers use it; the others do not).
@@ -76,16 +76,10 @@ fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
 #[test]
 #[ignore = "writes the oracle inputs; see tools/oracle/README.md"]
 fn write_oracle_inputs() {
-    let Some(dir) = oracle_gguf_dir() else {
+    let out = write_oracle_cases("deepseek4_synth", &CASES, |c| c.name, oracle_gguf_bytes);
+    let Some(dir) = out else {
         return;
     };
-    for c in CASES {
-        std::fs::write(
-            dir.join(format!("deepseek4_synth_{}.gguf", c.name)),
-            oracle_gguf_bytes(c),
-        )
-        .unwrap();
-    }
     write_oracle_list(&dir, "tokens.txt", tokens().into_iter().map(u64::from));
     write_oracle_list(
         &dir,

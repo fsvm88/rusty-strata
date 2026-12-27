@@ -82,6 +82,22 @@ pub fn oracle_gguf_dir() -> Option<std::path::PathBuf> {
     Some(dir.into())
 }
 
+/// Writes `{prefix}_{name}.gguf` for every case to `STRATA_ORACLE_GGUF_DIR` and returns that directory, or prints the
+/// skip line and returns `None` when the variable is unset.
+pub fn write_oracle_cases<C: Copy>(
+    prefix: &str,
+    cases: &[C],
+    name: impl Fn(C) -> &'static str,
+    bytes: impl Fn(C) -> Vec<u8>,
+) -> Option<std::path::PathBuf> {
+    let dir = oracle_gguf_dir()?;
+    for &c in cases {
+        let path = dir.join(format!("{prefix}_{}.gguf", name(c)));
+        std::fs::write(path, bytes(c)).unwrap();
+    }
+    Some(dir)
+}
+
 /// Writes space-separated decimal values to `dir/name`, the format of the oracle writers' `tokens.txt` and
 /// `positions.txt`.
 pub fn write_oracle_list(dir: &std::path::Path, name: &str, values: impl IntoIterator<Item = u64>) {

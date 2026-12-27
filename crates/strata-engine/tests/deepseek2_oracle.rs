@@ -11,7 +11,7 @@ use common::oracle::check_logits_at;
 use strata_engine::attention::KvFormat;
 use strata_engine::deepseek2::Deepseek2;
 use strata_gguf::Value;
-use support::gguf::{fixture_with_sha256, tokenizer_meta_owned, yarn_meta};
+use support::gguf::{fixture_with_sha256, tokenizer_meta_owned, write_oracle_cases, yarn_meta};
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -113,14 +113,7 @@ fn oracle_gguf_bytes(c: Case) -> Vec<u8> {
 #[test]
 #[ignore = "writes the oracle inputs; see tools/oracle/README.md"]
 fn write_oracle_ggufs() {
-    let Some(dir) = std::env::var_os("STRATA_ORACLE_GGUF_DIR") else {
-        eprintln!("SKIP: STRATA_ORACLE_GGUF_DIR not set (see tools/oracle/README.md)");
-        return;
-    };
-    for c in CASES {
-        let path = std::path::Path::new(&dir).join(format!("deepseek2_synth_{}.gguf", c.name));
-        std::fs::write(path, oracle_gguf_bytes(c)).unwrap();
-    }
+    let _ = write_oracle_cases("deepseek2_synth", &CASES, |c| c.name, oracle_gguf_bytes);
 }
 
 fn check(c: Case) {
