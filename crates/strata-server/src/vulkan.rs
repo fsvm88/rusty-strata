@@ -146,9 +146,10 @@ impl VulkanBackedEngine {
         // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
         // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
         let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
-        let k = explicit.unwrap_or(3);
+        // at every context: the length above which HIP leaves the head out by itself was not examined for this engine
+        let k = crate::spec_support::mtp_depth(explicit, true);
         if k > 0 {
-            match eng.arm_mtp(self.set, k.min(7)) {
+            match eng.arm_mtp(self.set, k) {
                 Ok(()) => {}
                 Err(e) if explicit.is_none() => {
                     tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");

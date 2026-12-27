@@ -2,6 +2,12 @@
 
 use strata_engine::speculate::{Drafter, LookupDrafter};
 
+/// The longest draft of a Ternary Bonsai file's own MTP head (ADR 0045), 0 for no head: what `STRATA_QWEN35_MTP` asks for, up to the 7
+/// that a verify window holds beside the sampled token, else 3 where the engine has `room` for the head without being asked.
+pub fn mtp_depth(asked: Option<usize>, room: bool) -> usize {
+    asked.unwrap_or(if room { 3 } else { 0 }).min(7)
+}
+
 /// The prompt-lookup drafter with counters (S19-R115): how many tokens it proposed and how many the loop kept. The
 /// reply's `draft_proposed`/`draft_accepted` are these numbers (the CPU engine's own counters are MTP-only, S06-R016).
 pub struct CountedDrafter {
@@ -104,5 +110,20 @@ impl SnapshotCache {
     /// Drops every session.
     pub fn clear(&mut self) {
         self.items.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mtp_depth;
+
+    // ADR 0045
+    #[test]
+    fn the_draft_length_is_the_one_asked_for_or_three_where_there_is_room() {
+        assert_eq!((mtp_depth(None, true), mtp_depth(None, false)), (3, 0));
+        for room in [true, false] {
+            let asked = [0, 1, 7, 8, usize::MAX].map(|k| mtp_depth(Some(k), room));
+            assert_eq!(asked, [0, 1, 7, 7, 7]);
+        }
     }
 }

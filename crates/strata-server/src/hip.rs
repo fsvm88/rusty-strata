@@ -1227,19 +1227,16 @@ impl Loaded {
                 let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
                 // the head, its rewind points and its cache take about 1.7 GB of video memory: by default only up to a 32768-cell
                 // context (the planner does not count them), a longer one needs the variable set
-                let mtp_k = match explicit {
-                    Some(k) => k,
-                    None if context <= 32768 => 3,
-                    None => {
-                        tracing::info!(
-                            target: "strata::load",
-                            "the MTP draft head is off by default past a 32768-cell context (set STRATA_QWEN35_MTP to force it)"
-                        );
-                        0
-                    }
-                };
+                let room = context <= 32768;
+                if explicit.is_none() && !room {
+                    tracing::info!(
+                        target: "strata::load",
+                        "the MTP draft head is off by default past a 32768-cell context (set STRATA_QWEN35_MTP to force it)"
+                    );
+                }
+                let mtp_k = crate::spec_support::mtp_depth(explicit, room);
                 if mtp_k > 0 && m.can_window() {
-                    match m.arm_mtp(static_set, mtp_k.min(7)) {
+                    match m.arm_mtp(static_set, mtp_k) {
                         Ok(()) => {}
                         Err(e) if explicit.is_none() => {
                             tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");
