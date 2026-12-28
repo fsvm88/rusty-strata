@@ -10,6 +10,9 @@
 #![cfg_attr(target_arch = "spirv", feature(f16))]
 #![allow(clippy::missing_docs, reason = "kernel crate, documented in the module header")]
 
+pub mod hc;
+pub mod ple;
+
 use spirv_std::glam::UVec3;
 use spirv_std::num_traits::Float;
 use spirv_std::spirv;

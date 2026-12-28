@@ -27,13 +27,24 @@ pub fn shader(name: &str) -> Option<&'static [u8]> {
     SHADERS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
 }
 
-/// The SPIR-V of the rust-gpu kernel `name` (the Rust function name; its entry point is `name`), built from `shaders/rust`.
+/// The SPIR-V of the rust-gpu kernel `name` (its qualified Rust function path, e.g. `hc::hc_norm`), built from
+/// `shaders/rust`.
 #[must_use]
 pub fn rust_shader(name: &str) -> Option<&'static [u8]> {
     RUST_SHADERS
         .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, b)| *b)
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, _, b)| *b)
+}
+
+/// The entry-point name and SPIR-V of the rust-gpu kernel `name`: rust-gpu's multi-module entry point is the
+/// qualified Rust function path itself (e.g. `hc::hc_norm`), used with [`Vulkan::pipeline_named`].
+#[must_use]
+pub fn rust_shader_entry(name: &str) -> Option<(&'static str, &'static [u8])> {
+    RUST_SHADERS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, e, b)| (*e, *b))
 }
 
 /// An error of the Vulkan layer, with what was being done.

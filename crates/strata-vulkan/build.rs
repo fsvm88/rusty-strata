@@ -89,11 +89,14 @@ fn rust_shaders(out: &Path) -> Result<()> {
     }
     let compile_result = builder.build()?;
     let modules = compile_result.module.unwrap_multi();
-    let mut table =
-        String::from("#[allow(missing_docs)]\npub static RUST_SHADERS: &[(&str, &[u8])] = &[\n");
+    let mut table = String::from(
+        "#[allow(missing_docs)]\npub static RUST_SHADERS: &[(&str, &str, &[u8])] = &[\n",
+    );
     for (name, path) in modules {
         let path = path.to_str().expect("shader path");
-        table.push_str(&format!("    ({name:?}, include_bytes!({path:?})),\n"));
+        table.push_str(&format!(
+            "    ({name:?}, {name:?}, include_bytes!({path:?})),\n"
+        ));
     }
     table.push_str("];\n");
     std::fs::write(out.join("shaders_rust.rs"), table).expect("write shaders_rust.rs");
