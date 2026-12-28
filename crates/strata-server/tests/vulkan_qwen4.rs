@@ -375,6 +375,7 @@ fn qwen4exp_vulkan_route_counts_adaptive_pass_and_profile_save() {
         expert_adapt_every: Some(1),
         expert_adapt_max_swaps: 8,
         expert_profile_save: Some(profile_path.clone()),
+        expert_segment_mib: Some(64),
         ..VulkanOptions::default()
     };
     let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
@@ -421,6 +422,7 @@ fn qwen4exp_vulkan_route_counts_adaptive_pass_and_profile_save() {
     let options = VulkanOptions {
         expert_cache_mib: Some(2),
         expert_profile_save: Some(profile_path),
+        expert_segment_mib: Some(64),
         ..VulkanOptions::default()
     };
     let vk2 = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
@@ -428,4 +430,63 @@ fn qwen4exp_vulkan_route_counts_adaptive_pass_and_profile_save() {
     vk2.generate(&req, &AtomicBool::new(false), &mut |t| out2.push(t))
         .expect("generate");
     assert_eq!(out2, a);
+}
+
+#[test]
+fn qwen4exp_vulkan_cpu_pool_counters_and_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let req = request_greedy(PROMPT.to_vec(), 4);
+    let run = |pool: usize| {
+        let vk = VulkanBackedEngine::open(
+            &path,
+            "m",
+            64,
+            VulkanOptions {
+                expert_cache_mib: Some(4),
+                ..VulkanOptions::default()
+            },
+            &[],
+        )
+        .unwrap();
+        vk.set_cpu_experts(pool).unwrap();
+        let mut out = Vec::new();
+        vk.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        (out, vk.cpu_pool_counts())
+    };
+    let (off_tokens, off_counts) = run(0);
+    assert_eq!(off_counts, Default::default());
+    let (on_tokens, on_counts) = run(2);
+    assert!(on_counts.layers > 0, "CPU pool did not run");
+    assert_eq!(on_counts.routed % on_counts.layers, 0);
+    let used = on_counts.routed / on_counts.layers;
+    assert!(used >= 2, "fixture routes fewer than 2 experts: {used}");
+    assert_eq!(on_counts.taken, on_counts.layers * 2);
+    assert_eq!(on_counts.left_to_device(), on_counts.layers * (used - 2));
+    assert_eq!(on_tokens, off_tokens, "CPU pool changed the greedy tokens");
+    // Without STRATA_CPU_EXPERTS set, the server's default enables the pool on this 8+ thread host.
+    if strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS").is_none()
+        && std::thread::available_parallelism().map_or(1, usize::from) >= 8
+    {
+        let vk = VulkanBackedEngine::open(
+            &path,
+            "m",
+            64,
+            VulkanOptions {
+                expert_cache_mib: Some(4),
+                ..VulkanOptions::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        vk.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate auto");
+        assert!(
+            vk.cpu_pool_counts().taken > 0,
+            "the server's auto pool default did not enable the pool"
+        );
+        assert_eq!(out, off_tokens);
+    }
 }

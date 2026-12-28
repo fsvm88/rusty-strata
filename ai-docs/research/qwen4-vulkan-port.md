@@ -11,10 +11,22 @@ below was written before the port; the current state is in this block and in `vu
   `attention_cells` (cell list, bit-equal to dense decode for dense lists); 256-row prefill scratch.
 - **Expert storage / adaptation:** routed-expert use counters per layer/expert, `adapt_from_counts` loads the hottest non-resident experts into free/LRU slots (decayed 7/8 at each due pass, server `device.expert_adapt_every`/`max_swaps`), `device.expert_profile_save` writes the learned profile and `.counts` lifetime totals atomically (re-read on load, saved on unload/drop/periodically); fixed-slot device pool in segment buffers (shared slot layout, batched per-layer upload of quant bytes direct
   from the mapped GGUF with padded staging writes, mapped host weights for the small router/MoE vectors, LRU
-  eviction), opt-in host LRU (`STRATA_HOST_EXPERT_CACHE=1`; 65% `MemTotal` soft limit, 2 GiB `MemAvailable` reserve;
-  default off because the OS page cache already holds the mapped GGUF and retaining a second copy measured ~2x
-  slower on cold decode), profile preload, hit/miss/read-byte counters, dynamic grow/shrink by whole segments, and
-  server `expert_cache_mib`/`vram_budget_mib`/`vram_governor` sizing with `POST /v1/vram` and 2 s governor ticks.
+  eviction), optional per-expert segment sizing (`device.expert_segment_mib`, S08-R016: each segment buffer holds
+  `floor(bytes / slot bytes)` experts, min 64 MiB, needs the profile or adaptive tier), opt-in host LRU
+  (`STRATA_HOST_EXPERT_CACHE=1`; 65% `MemTotal` soft limit, 2 GiB `MemAvailable` reserve; default off because the
+  OS page cache already holds the mapped GGUF and retaining a second copy measured ~2x slower on cold decode),
+  profile preload, hit/miss/read-byte counters, dynamic grow/shrink by whole segments, and server
+  `expert_cache_mib`/`vram_budget_mib`/`vram_governor` sizing with `POST /v1/vram` and 2 s governor ticks.
+- **CPU expert pool:** decode-only (`STRATA_CPU_EXPERTS=k`, server auto 3 with >= 8 hardware threads and no draft
+  source, `set_cpu_experts`/`set_cpu_experts_auto`): the highest selected slots (a fixed rule on the ids) compute
+  their SwiGLU FFN on the host from the mapped GGUF views with `strata-engine`'s matrix kernels, the device computes
+  the rest and the shared expert; the CPU weighted sum is uploaded into the first CPU slot with weight 1 and the
+  other CPU slots are zeroed, so the result is deterministic and the CPU experts are still counted as routed uses.
+  Layer/routed/taken/time counters (`CpuPoolCounts`) are exposed on the engine and server. Prompt chunks stay on the
+  device. Measured on UD-Q5_K_XL (6 GiB profile, f32 KV): ~70 ms/token without the pool vs ~73-76 ms with k = 1-2
+  and 74/97 ms with k = 3 (one run each), i.e. the pool is slightly slower here: Vulkan reads experts from the
+  mapped GGUF through a CPU staging copy, not PCIe DMA, and the CPU work is not overlapped with the device; kept as
+  an option (server default parity with HIP) with the slowdown recorded.
 - **KV cache:** all five formats (`--kv f32|f16|int8|q4_0|k8v4`): f16 uses `rope_neox_f16`/`copy_rows_f16` plus
   rust-gpu `attention_f16` kernels; int8/q4/k8v4 use the f32 rope into scratch then the generic `qwen4_kv_store_i8`/
   `qwen4_kv_store_q4` kernels with per-(cell, KV head) scales and rust-gpu `attention_quant` decode/cell kernels
@@ -29,12 +41,12 @@ below was written before the port; the current state is in this block and in `vu
   `q5xl-learned.bin` before the later upload changes); 8-token prefill cold 252 ms (751 expert misses, 1.7 GiB
   read) and warm 75 ms = 106 tok/s with 0 misses. The real-file gate still checks 2 teacher-forced tokens;
   longer teacher-forced runs drift to the noise floor (top-1 can flip at 5 tokens, as CPU vs llama.cpp does).
-- **Open before item 1 can close (honest list):** no CPU expert pool (and no HIP-style per-expert segment placement / `expert_segment_mib`); speed is well below HIP (decode ~10-13 tok/s against 40-60; cold
-  prefill ~9 tok/s against ~289 at 4k warm) because cold experts are uploaded through a host staging copy, every
-  layer synchronises for the router readback, and there is no CPU expert pool or HIP-style per-expert placement/swap
-  pass; `expert_adapt_every`, `expert_profile_save*` and `expert_segment_mib` are refused on Vulkan; f32 KV at 64k still takes ~3.1 GiB and no real 64k prompt has been run; no
-  paged/ring KV; QSA sparse attention is a single cell-list decode row loop in chunks (no batched cell-row kernel);
-  prefill scratch is sized for 256 rows (~180 MiB); full `scripts/ci.sh` has not been run for item 1 yet.
+- **Open before item 1 can close (honest list):** speed is well below HIP (decode ~14 tok/s against 40-60; cold
+  prefill ~9 tok/s against ~289 at 4k warm): every layer synchronises for the router readback, experts are uploaded
+  through a host staging copy on demand, and the CPU pool is not overlapped and measured slightly slower; f32 KV at
+  64k still takes ~3.1 GiB and no real 64k prompt has been run; no paged/ring KV; QSA sparse attention is a single
+  cell-list decode row loop in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows
+  (~180 MiB); full `scripts/ci.sh` has not been run for item 1 yet.
 
 ## Inventory (original, 2026-12-28)
 

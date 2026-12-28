@@ -660,11 +660,27 @@ fn vulkan_attempt(
             "only qwen4exp has the adaptive expert tier on Vulkan (S08-R013)",
         ));
     }
-    if req.expert_segment_mib.is_some() {
+    if !qwen4 && req.expert_segment_mib.is_some() {
         return Err(refuse(
             "device.expert_segment_mib",
-            "per-expert segments need the HIP engine (ADR 0021)",
+            "only qwen4exp has per-expert segments on Vulkan (ADR 0021, S08-R016)",
         ));
+    }
+    // S08-R016: the segment size is the per-expert placement's, so it needs the profile or the adaptive tier, and the
+    // minimum is enforced here as well as in the engine and the config table.
+    if qwen4 && let Some(mib) = req.expert_segment_mib {
+        if mib < MIN_EXPERT_SEGMENT_MIB {
+            return Err(Refusal::Option(format!(
+                "device.expert_segment_mib {mib} is below the minimum of {MIN_EXPERT_SEGMENT_MIB} MiB (S08-R016)"
+            )));
+        }
+        if req.expert_profile.is_none() && req.expert_adapt_every.is_none() {
+            return Err(Refusal::Option(
+                "device.expert_segment_mib needs device.expert_profile or device.expert_adapt_every: the segments hold the \
+                 experts of the per-expert placement, and without either the experts stay one tensor each (ADR 0021)"
+                    .into(),
+            ));
+        }
     }
     if req.mtp_draft_vocab.is_some() && !qwen4 {
         return Err(refuse(
@@ -734,6 +750,7 @@ fn vulkan_attempt(
                 expert_adapt_max_swaps: req.expert_adapt_max_swaps.unwrap_or(32) as usize,
                 expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
                 expert_profile_save_every: profile_save_every,
+                expert_segment_mib: req.expert_segment_mib,
             },
             req.before_load,
         )?;

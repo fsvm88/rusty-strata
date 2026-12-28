@@ -61,6 +61,9 @@ pub struct VulkanOptions {
     pub expert_profile_save: Option<std::path::PathBuf>,
     /// Time between periodic profile saves.
     pub expert_profile_save_every: Option<std::time::Duration>,
+    /// `device.expert_segment_mib` (S08-R016): device segment buffer size of the expert slot pool (None keeps the
+    /// default). Each segment holds `floor(bytes / slot bytes)` experts.
+    pub expert_segment_mib: Option<u64>,
 }
 
 /// The loaded native Vulkan model.
@@ -258,6 +261,18 @@ impl VulkanModel {
         match self {
             Self::Bonsai(_) => Ok(0),
             Self::Qwen4(e) => e.adapt_from_counts(counts, max_swaps),
+        }
+    }
+    fn set_cpu_experts(&mut self, k: usize) -> Result<(), VkError> {
+        match self {
+            Self::Bonsai(_) => Ok(()),
+            Self::Qwen4(e) => e.set_cpu_experts(k),
+        }
+    }
+    fn cpu_pool_counts(&self) -> strata_vulkan::CpuPoolCounts {
+        match self {
+            Self::Bonsai(_) => strata_vulkan::CpuPoolCounts::default(),
+            Self::Qwen4(e) => e.cpu_pool_counts(),
         }
     }
 }
@@ -504,9 +519,16 @@ impl VulkanBackedEngine {
                 None => None,
             };
             let kv = self.options.kv;
-            let mut eng =
-                Qwen4Vk::open_with_kv(self.set, self.context, budget, profile.as_ref(), kv)
-                    .map_err(refusal)?;
+            let segment_bytes = self.options.expert_segment_mib.map(|m| m << 20);
+            let mut eng = Qwen4Vk::open_with_kv_segment(
+                self.set,
+                self.context,
+                budget,
+                profile.as_ref(),
+                kv,
+                segment_bytes,
+            )
+            .map_err(refusal)?;
             if self.options.vram_governor || self.options.vram_budget_mib.is_some() {
                 let current = eng.expert_cache_capacity_bytes();
                 let total = eng.expert_total_bytes();
@@ -544,6 +566,8 @@ impl VulkanBackedEngine {
                 strata_engine::mtp::MtpDrafter::load(source, &model)
                     .map_err(|e| Refusal::Unsupported(e.to_string()))?;
             }
+            eng.set_cpu_experts_auto(self.options.spec_draft > 0)
+                .map_err(refusal)?;
             let n_layers = eng.n_layer();
             let n_expert = eng.n_expert();
             let slots = eng.expert_slots() as u64;
@@ -757,6 +781,12 @@ impl VulkanBackedEngine {
         if self.options.expert_adapt_every.is_some() {
             self.adapt_tokens.fetch_add(device_steps, Ordering::Relaxed);
         }
+        let c = live.eng.cpu_pool_counts();
+        if c.layers > 0 {
+            tracing::debug!(target: "strata::engine", layers = c.layers, routed = c.routed,
+                taken = c.taken, left = c.left_to_device(), job_ms = c.job_ns / 1_000_000,
+                "CPU expert pool counters");
+        }
         self.save_profile_if_due();
     }
 
@@ -774,6 +804,27 @@ impl VulkanBackedEngine {
     #[must_use]
     pub fn expert_swaps_total(&self) -> u64 {
         self.expert_swaps.load(Ordering::Relaxed)
+    }
+
+    /// The CPU expert pool's counters of the loaded model (zero when nothing is loaded or the pool is off).
+    #[must_use]
+    pub fn cpu_pool_counts(&self) -> strata_vulkan::CpuPoolCounts {
+        lock(&self.live)
+            .as_ref()
+            .map(|l| l.eng.cpu_pool_counts())
+            .unwrap_or_default()
+    }
+
+    /// Sets the CPU expert pool count of the loaded `qwen4exp` model (0 turns it off; `STRATA_CPU_EXPERTS` sets it at
+    /// load, and [`Self::open`] applies the server's 3-expert default when it is unset).
+    ///
+    /// # Errors
+    /// [`VkError`] when the host views cannot be loaded.
+    pub fn set_cpu_experts(&self, k: usize) -> Result<(), VkError> {
+        if let Some(live) = lock(&self.live).as_mut() {
+            live.eng.set_cpu_experts(k)?;
+        }
+        Ok(())
     }
 
     fn qwen4_model(&self) -> Result<Arc<Qwen4Exp<'static>>, VkError> {

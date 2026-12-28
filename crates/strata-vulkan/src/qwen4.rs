@@ -4,17 +4,21 @@
 //! F32/BF16/F16 weights dequantised to f32 (with input rounding through `round_act`), exact Q8_0 and GLSL int-dot
 //! k-quant/IQ matvecs (`quant_q8_0`/`quant_q8_k` activation quantisation on the device), the rust-gpu HC/PLE/delta/
 //! attention/router/MoE kernels, QSA indexer with radix cell selection and cell-list attention, a fixed-slot expert
-//! pool in segment buffers with an LRU, a host-memory expert LRU behind it, and optional profile preload. State round
+//! pool in segment buffers (`device.expert_segment_mib` sized) with an LRU, an optional decode-only CPU expert pool,
+//! a host-memory expert LRU behind it, and optional profile preload. State round
 //! trips through the CPU `qwen4` slot kind; mark/rollback and per-token residual streams serve verify windows and the
 //! MTP draft head. Open limits are listed in `ai-docs/research/qwen4-vulkan-port.md` (f32/f16 KV, speed against HIP).
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
 use strata_engine::model::LayerState;
 use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
+use strata_engine::moe::ExpertSet;
+use strata_engine::ops::silu_mul;
 use strata_engine::qsa::IndexCache;
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
@@ -344,6 +348,10 @@ struct ExpertCache {
 }
 
 impl ExpertCache {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the cache geometry is validated by the caller once (slot stride, slot bytes, segment bytes)"
+    )]
     fn new(
         vk: &Vulkan,
         budget: u64,
@@ -352,12 +360,21 @@ impl ExpertCache {
         min_slots: usize,
         max_stride: u64,
         slot_bytes: u64,
+        segment_bytes: Option<u64>,
     ) -> Result<Self, VkError> {
         let want = (budget / slot_bytes.max(1)) as usize;
         let capacity = want.min(total_experts);
-        let seg_budget = (512u64 << 20) / slot_bytes.max(1);
-        let seg_cap = 64u64.min((total_experts / 4).max(1) as u64).max(1);
-        let per_segment = seg_budget.clamp(1, seg_cap) as usize;
+        // `device.expert_segment_mib` (S08-R016): a segment holds floor(bytes / slot) experts, at least one; unset
+        // keeps the engine's default (up to 64 experts and 512 MiB per segment).
+        let per_segment = if let Some(bytes) = segment_bytes {
+            (bytes / slot_bytes.max(1))
+                .max(1)
+                .min(total_experts.max(1) as u64) as usize
+        } else {
+            let seg_budget = (512u64 << 20) / slot_bytes.max(1);
+            let seg_cap = 64u64.min((total_experts / 4).max(1) as u64).max(1);
+            seg_budget.clamp(1, seg_cap) as usize
+        };
         let mut segments = Vec::new();
         let mut base = 0;
         while base < capacity {
@@ -750,6 +767,98 @@ struct Scratch {
     kvt: Buffer,
 }
 
+/// A layer's routed-expert matrices as GGUF views for the CPU expert pool.
+#[derive(Clone, Copy)]
+struct CpuLayer<'a> {
+    gate: ExpertSet<'a>,
+    up: ExpertSet<'a>,
+    down: ExpertSet<'a>,
+}
+
+/// Counters of the CPU expert pool: layer steps seen, routed experts total, how many the CPU computed, and the CPU
+/// experts' wall time (nanoseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuPoolCounts {
+    /// Decode layer steps where the pool was active.
+    pub layers: u64,
+    /// Routed experts selected in those steps.
+    pub routed: u64,
+    /// Of those, the experts the CPU computed.
+    pub taken: u64,
+    /// Summed wall time of the CPU experts, nanoseconds.
+    pub job_ns: u64,
+}
+
+impl CpuPoolCounts {
+    /// Routed experts left to the device.
+    #[must_use]
+    pub fn left_to_device(&self) -> u64 {
+        self.routed.saturating_sub(self.taken)
+    }
+}
+
+/// Atomic counters behind [`CpuPoolCounts`]. Same field names/order as HIP's fancier pool so the numbers line up.
+struct CpuPoolStats {
+    layers: AtomicU64,
+    routed: AtomicU64,
+    taken: AtomicU64,
+    job_ns: AtomicU64,
+}
+
+impl CpuPoolStats {
+    fn new() -> Self {
+        Self {
+            layers: AtomicU64::new(0),
+            routed: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            job_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> CpuPoolCounts {
+        CpuPoolCounts {
+            layers: self.layers.load(Ordering::Relaxed),
+            routed: self.routed.load(Ordering::Relaxed),
+            taken: self.taken.load(Ordering::Relaxed),
+            job_ns: self.job_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl<'a> CpuLayer<'a> {
+    fn load(set: &'a GgufSet, spec: &ExpertSpec) -> Result<Self, VkError> {
+        let make = |name: &str, rows: usize, cols: usize| -> Result<ExpertSet<'a>, VkError> {
+            let info = set
+                .tensor_info(name)
+                .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+            let data = set
+                .tensor_data(name)
+                .map_err(|e| VkError::new(format!("{name}: {e}")))?;
+            ExpertSet::new(data, info.ty, rows, cols, spec.nexp)
+                .map_err(|e| VkError::new(format!("{name}: {e}")))
+        };
+        Ok(Self {
+            gate: make(&spec.gate, spec.ff, spec.e)?,
+            up: make(&spec.up, spec.ff, spec.e)?,
+            down: make(&spec.down, spec.e, spec.ff)?,
+        })
+    }
+
+    /// One expert's SwiGLU FFN on the host, with the CPU engine's matrix kernels: gate and up share one rayon group,
+    /// then `silu(gate) * up`, then down. The values are the CPU engine's (`Matrix::matvec` is bit-identical to
+    /// `matvec_seq`).
+    fn run(&self, id: usize, x: &[f32], e: usize, ff: usize) -> Vec<f32> {
+        let (gate, up, down) = (self.gate.get(id), self.up.get(id), self.down.get(id));
+        let mut g = vec![0f32; ff];
+        let mut u = vec![0f32; ff];
+        strata_engine::linear::Matrix::matvec_group(&mut [(&gate, &mut g), (&up, &mut u)], x);
+        silu_mul(&mut g, &u);
+        let mut out = vec![0f32; e];
+        down.matvec(&g, &mut out);
+        out
+    }
+}
+
 /// A `qwen4exp` model on the Vulkan device (first cut: synthetic decode, no PLE/QSA/expert offload).
 pub struct Qwen4Vk<'a> {
     cpu: Qwen4Exp<'a>,
@@ -768,6 +877,10 @@ pub struct Qwen4Vk<'a> {
     host_cache: RefCell<HostCache>,
     /// Routed-expert use counters `(layer * n_expert + expert)`, reset by [`Self::take_route_counts`].
     route_counts: RefCell<Vec<u64>>,
+    /// Routed experts per token run on the host (the CPU expert pool; 0 disables it).
+    cpu_experts: usize,
+    cpu_layers: Vec<Option<CpuLayer<'a>>>,
+    cpu_stats: CpuPoolStats,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -1354,6 +1467,31 @@ impl<'a> Qwen4Vk<'a> {
         profile: Option<&strata_engine::expert_plan::Profile>,
         kv: KvKind,
     ) -> Result<Self, VkError> {
+        Self::open_full(set, max_ctx, expert_cache_bytes, profile, kv, None)
+    }
+
+    /// As [`Self::open_with_kv`], with an explicit per-expert device segment size in bytes (`device.expert_segment_mib`,
+    /// S08-R016): each segment buffer holds `floor(segment_bytes / slot_bytes)` whole experts (at least one), and the
+    /// cache's LRU eviction works across segments. `None` keeps the default segment sizing.
+    pub fn open_with_kv_segment(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_cache_bytes: u64,
+        profile: Option<&strata_engine::expert_plan::Profile>,
+        kv: KvKind,
+        segment_bytes: Option<u64>,
+    ) -> Result<Self, VkError> {
+        Self::open_full(set, max_ctx, expert_cache_bytes, profile, kv, segment_bytes)
+    }
+
+    fn open_full(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_cache_bytes: u64,
+        profile: Option<&strata_engine::expert_plan::Profile>,
+        kv: KvKind,
+        segment_bytes: Option<u64>,
+    ) -> Result<Self, VkError> {
         let cpu = Qwen4Exp::load(set).map_err(|e| VkError::new(format!("qwen4exp load: {e}")))?;
         let hp_chk = &cpu.hp;
         if matches!(kv, KvKind::Int8 | KvKind::Q4 | KvKind::K8V4)
@@ -1727,8 +1865,10 @@ impl<'a> Qwen4Vk<'a> {
             hp.n_expert_used,
             max_stride,
             slot_bytes,
+            segment_bytes,
         )?;
         let route_len = hp.n_layer.saturating_mul(hp.n_expert);
+        let n_layer = hp.n_layer;
         let engine = Self {
             cpu,
             set,
@@ -1749,6 +1889,9 @@ impl<'a> Qwen4Vk<'a> {
             cache: RefCell::new(cache),
             host_cache: RefCell::new(HostCache::new()),
             route_counts: RefCell::new(vec![0; route_len]),
+            cpu_experts: 0,
+            cpu_layers: (0..n_layer).map(|_| None).collect::<Vec<_>>(),
+            cpu_stats: CpuPoolStats::new(),
             vk,
         };
         if let Some(prof) = profile {
@@ -1763,11 +1906,72 @@ impl<'a> Qwen4Vk<'a> {
                 if engine.cache.borrow().resident >= engine.cache.borrow().capacity {
                     break;
                 }
-                engine.ensure_experts(l as usize, &[e as usize], false, false)?;
+                engine.ensure_experts(l as usize, &[e as usize], false)?;
             }
         }
         engine.cache.borrow_mut().reset_stats();
+        let mut engine = engine;
+        let cpu = strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS")
+            .unwrap_or(0)
+            .min(64);
+        if cpu > 0 {
+            engine.enable_cpu_experts(cpu)?;
+        }
         Ok(engine)
+    }
+
+    /// Enables the CPU expert pool for this engine: up to `experts` routed experts per decode token (the highest
+    /// selected slots, a fixed rule on the ids) are computed on the host from the GGUF views, while the device
+    /// computes the rest and the shared expert. Prompt chunks stay on the device. 0 disables it; `STRATA_CPU_EXPERTS`
+    /// sets it at open (see also [`Self::set_cpu_experts_auto`]).
+    ///
+    /// # Errors
+    /// [`VkError`] when a routed tensor cannot be viewed by the CPU matrix kernels.
+    pub fn enable_cpu_experts(&mut self, experts: usize) -> Result<(), VkError> {
+        self.set_cpu_experts(experts)
+    }
+
+    /// Sets the CPU expert pool count (`k` experts per decode token, clamped to 64; 0 is off). Loads the host views on
+    /// first use; turning the pool off drops them.
+    ///
+    /// # Errors
+    /// [`VkError`] when a routed tensor cannot be viewed by the CPU matrix kernels.
+    pub fn set_cpu_experts(&mut self, k: usize) -> Result<(), VkError> {
+        let k = k.min(64);
+        if k == 0 {
+            self.cpu_experts = 0;
+            self.cpu_layers.fill(None);
+            return Ok(());
+        }
+        if self.cpu_layers.iter().all(Option::is_none) {
+            let mut layers = Vec::with_capacity(self.w.layers.len());
+            for l in &self.w.layers {
+                layers.push(Some(CpuLayer::load(self.set, &l.moe.expert)?));
+            }
+            self.cpu_layers = layers;
+        }
+        self.cpu_experts = k;
+        Ok(())
+    }
+
+    /// The server's default for the CPU expert pool: when `STRATA_CPU_EXPERTS` is unset, 3 experts on a host with at
+    /// least 8 hardware threads and no draft source (S08-R014), else off. A set variable (including 0) wins.
+    ///
+    /// # Errors
+    /// As [`Self::set_cpu_experts`].
+    pub fn set_cpu_experts_auto(&mut self, drafting: bool) -> Result<(), VkError> {
+        if strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS").is_none() {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let k = if drafting || cores < 8 { 0 } else { 3 };
+            self.set_cpu_experts(k)?;
+        }
+        Ok(())
+    }
+
+    /// The CPU expert pool's counters.
+    #[must_use]
+    pub fn cpu_pool_counts(&self) -> CpuPoolCounts {
+        self.cpu_stats.snapshot()
     }
 
     /// Current position in the sequence.
@@ -1798,6 +2002,18 @@ impl<'a> Qwen4Vk<'a> {
     #[must_use]
     pub fn expert_slots(&self) -> usize {
         self.cache.borrow().capacity
+    }
+
+    /// Segment buffers of the device expert cache (`ceil` to the configured/segment default slot count).
+    #[must_use]
+    pub fn expert_segments(&self) -> usize {
+        self.cache.borrow().segments.len()
+    }
+
+    /// Slots per segment buffer of the device expert cache.
+    #[must_use]
+    pub fn expert_segment_slots(&self) -> usize {
+        self.cache.borrow().per_segment
     }
 
     /// Routed-expert uses since the last call (layer-major `n_layer * n_expert`), zeroed for the next interval.
@@ -1861,7 +2077,7 @@ impl<'a> Qwen4Vk<'a> {
             if self.cache.borrow().slot_of[il * nexp + id].is_some() {
                 continue;
             }
-            self.ensure_experts(il, &[id], false, false)?;
+            self.ensure_experts(il, &[id], false)?;
             swaps += 1;
         }
         Ok(swaps)
@@ -2688,23 +2904,95 @@ impl<'a> Qwen4Vk<'a> {
             self.vk.submit(&rec)?;
             self.vk.free_recorder(rec);
             // router logits readback, host top-k, then the expert cache and the rest of the layer
-            let raw = self
-                .vk
-                .download_many(&[(&self.sc.router_logits, (hp.n_expert * 4) as u64)])?
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let logits: Vec<f32> = raw
+            let cpu_k = self.cpu_experts.min(hp.n_expert_used);
+            let pool_here = cpu_k > 0 && self.cpu_layers[il].is_some();
+            let mut parts: Vec<(&Buffer, u64)> =
+                vec![(&self.sc.router_logits, (hp.n_expert * 4) as u64)];
+            if pool_here {
+                parts.push((&self.sc.cur, (e * 4) as u64));
+            }
+            let mut raw = self.vk.download_many(&parts)?.into_iter();
+            let router_raw = raw.next().unwrap_or_default();
+            let logits: Vec<f32> = router_raw
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
-            let (ids, wts) = route_host(&logits, hp.n_expert_used, true);
+            let (ids, mut wts) = route_host(&logits, hp.n_expert_used, true);
+            self.count_routes(il, &ids);
+            let mut cpu_slots: Vec<usize> = Vec::new();
+            if pool_here {
+                let x_raw = raw.next().unwrap_or_default();
+                let x: Vec<f32> = x_raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                if x.len() != e {
+                    return Err(VkError::new(format!(
+                        "router readback gave {} activations, expected {e}",
+                        x.len()
+                    )));
+                }
+                let slot0 = hp.n_expert_used - cpu_k;
+                let layer = self.cpu_layers[il]
+                    .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
+                let t0 = std::time::Instant::now();
+                let mut y = vec![0f32; e];
+                for slot in slot0..hp.n_expert_used {
+                    let out = layer.run(ids[slot], &x, e, hp.n_ff_exp);
+                    let w = wts[slot];
+                    if slot == slot0 {
+                        for (yv, &v) in y.iter_mut().zip(&out) {
+                            *yv = v * w;
+                        }
+                    } else {
+                        for (yv, &v) in y.iter_mut().zip(&out) {
+                            *yv += v * w;
+                        }
+                    }
+                }
+                let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.cpu_stats.layers.fetch_add(1, Ordering::Relaxed);
+                self.cpu_stats
+                    .routed
+                    .fetch_add(hp.n_expert_used as u64, Ordering::Relaxed);
+                self.cpu_stats
+                    .taken
+                    .fetch_add(cpu_k as u64, Ordering::Relaxed);
+                self.cpu_stats.job_ns.fetch_add(elapsed, Ordering::Relaxed);
+                // The first CPU slot's range carries the weighted sum of all CPU experts and its weight becomes 1;
+                // the other CPU slots get zero output and weight. The device computes the remaining slots.
+                let zeros = vec![0u8; e * 4];
+                let y_bytes = f32s(&y);
+                let mut uploads: Vec<(u64, &[u8])> = Vec::with_capacity(cpu_k);
+                uploads.push(((slot0 * e * 4) as u64, &y_bytes));
+                for slot in slot0 + 1..hp.n_expert_used {
+                    uploads.push(((slot * e * 4) as u64, &zeros));
+                }
+                let parts: Vec<(&Buffer, u64, &[u8])> = uploads
+                    .into_iter()
+                    .map(|(off, b)| (&self.sc.down_out, off, b))
+                    .collect();
+                self.vk.upload_many(&parts)?;
+                wts[slot0] = 1.0;
+                for w in wts.iter_mut().take(hp.n_expert_used).skip(slot0 + 1) {
+                    *w = 0.0;
+                }
+                cpu_slots = (slot0..hp.n_expert_used).collect();
+            }
             self.w.layers[il].moe.wts.write(0, &f32s(&wts))?;
-            self.prepare_experts(il, &hp, &ids)?;
+            let device_ids: Vec<usize> = ids
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| !cpu_slots.contains(slot))
+                .map(|(_, &id)| id)
+                .collect();
+            self.ensure_experts(il, &device_ids, true)?;
             rec = self.vk.record()?;
-            self.moe_experts(&mut rec, il, &hp, &ids)?;
+            self.moe_experts(&mut rec, il, &hp, &ids, &cpu_slots)?;
             self.hc_combine(
                 &mut rec,
                 &self.sc.ffn,
@@ -3545,7 +3833,7 @@ impl<'a> Qwen4Vk<'a> {
                 wts_flat.extend_from_slice(&wts);
             }
             self.csc.wts.write(0, &f32s(&wts_flat))?;
-            self.ensure_experts(il, &unique, true, false)?;
+            self.ensure_experts(il, &unique, true)?;
             rec = self.vk.record()?;
             self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
         }
@@ -4945,32 +5233,25 @@ impl<'a> Qwen4Vk<'a> {
         Ok(())
     }
 
-    fn prepare_experts(&self, il: usize, hp: &Hp4, ids: &[usize]) -> Result<(), VkError> {
-        let _ = hp;
-        self.ensure_experts(il, ids, true, true)
+    /// Counts one routed use per selected expert of layer `il` (all selected experts, including any the CPU pool
+    /// ran).
+    fn count_routes(&self, il: usize, ids: &[usize]) {
+        let nexp = self.w.layers[il].moe.expert.nexp;
+        let mut rc = self.route_counts.borrow_mut();
+        let base = il * nexp;
+        for &id in ids {
+            if id < nexp && base + id < rc.len() {
+                rc[base + id] += 1;
+            }
+        }
     }
 
     /// Makes every selected expert of layer `il` resident in the slot store (a miss evicts the least recently used
     /// slot not selected now; all misses of the layer are uploaded in one submission) and updates the LRU ticks and
     /// request counters.
-    fn ensure_experts(
-        &self,
-        il: usize,
-        ids: &[usize],
-        count_stats: bool,
-        count_routes: bool,
-    ) -> Result<(), VkError> {
+    fn ensure_experts(&self, il: usize, ids: &[usize], count_stats: bool) -> Result<(), VkError> {
         let moe = &self.w.layers[il].moe;
         let nexp = moe.expert.nexp;
-        if count_routes {
-            let mut rc = self.route_counts.borrow_mut();
-            let base = il * nexp;
-            for &id in ids {
-                if id < nexp && base + id < rc.len() {
-                    rc[base + id] += 1;
-                }
-            }
-        }
         let mut uniq = Vec::with_capacity(ids.len());
         for &id in ids {
             if id >= nexp {
@@ -5185,6 +5466,7 @@ impl<'a> Qwen4Vk<'a> {
         il: usize,
         hp: &Hp4,
         ids: &[usize],
+        cpu_slots: &[usize],
     ) -> Result<(), VkError> {
         let e = hp.n_embd;
         let m = &self.w.layers[il].moe;
@@ -5192,6 +5474,9 @@ impl<'a> Qwen4Vk<'a> {
             let c = self.cache.borrow();
             let base = il * hp.n_expert;
             for (slot, &id) in ids.iter().enumerate() {
+                if cpu_slots.contains(&slot) {
+                    continue;
+                }
                 let slot_idx = c.slot_of[base + id].ok_or_else(|| {
                     VkError::new(format!("expert {id} of layer {il} missing from cache"))
                 })?;

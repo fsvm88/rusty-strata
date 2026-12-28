@@ -131,6 +131,13 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_segment_mib = Some(512);
     assert_key(&spec, "device.expert_segment_mib");
+    // S08-R016: below the 64 MiB minimum, or with a profile/adaptive tier present it needs the budget-sized placement.
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_segment_mib = Some(63);
+    spec.expert_adapt_every = Some(8);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(matches!(r, Refusal::Option(_)), "{r:?}");
+    assert!(r.to_string().contains("below the minimum of 64"), "{r}");
     // the existing refusals are kept
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.kv_resident = Some(64);
@@ -149,6 +156,7 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     spec.expert_profile_save_every = Some(5.0);
     spec.expert_adapt_every = Some(8);
     spec.expert_adapt_max_swaps = Some(4);
+    spec.expert_segment_mib = Some(64);
     let r = reason(choose(&spec, Probe::Absent));
     if cfg!(feature = "vulkan") {
         assert_eq!(r, Refusal::NoAdapter);
@@ -169,6 +177,13 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     let r = reason(choose(&spec, Probe::Absent));
     assert!(
         matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+        "{r:?}"
+    );
+    let mut spec = request(DeviceKind::Vulkan, &q35, &hook);
+    spec.expert_segment_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_segment_mib"),
         "{r:?}"
     );
 }

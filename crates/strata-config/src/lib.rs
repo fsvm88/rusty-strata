@@ -381,7 +381,8 @@ pub struct DeviceCfg {
     pub expert_profile: Option<String>,
     /// The device segment size of the per-expert placement, in MiB (`expert_segment_mib`, S08-R016, ADR 0021 D5): each
     /// segment holds the whole experts that fit in it. Unset is 512. At least 64 (the spec's minimum). Needs
-    /// `expert_profile`; the server refuses it without one.
+    /// `expert_profile` or `expert_adapt_every`. On Vulkan `qwen4exp` it sizes the slot-pool segment buffers
+    /// (`floor(bytes / slot bytes)` experts per segment).
     pub expert_segment_mib: Option<u64>,
 }
 

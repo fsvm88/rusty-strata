@@ -70,3 +70,55 @@ fn route_counts_and_adaptive_loading() {
     assert!(d < 1e-4, "reopen changed logits: {d:.3e}");
     assert!(da < 1e-4, "adaptation changed logits: {da:.3e}");
 }
+
+#[test]
+fn segment_size_option_sizes_the_slot_pool_segments() {
+    let cfg = Cfg4 {
+        state: 128,
+        ..Cfg4::base(69, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let base = Qwen4Vk::open_with(&set, 64, 8 << 20, None).expect("open base");
+    let slots = base.expert_slots();
+    let slot_bytes = base.expert_cache_capacity_bytes() / slots as u64;
+    assert!(slots > 4, "fixture cache has only {slots} slots");
+    assert!(
+        base.expert_segments() <= 1 || base.expert_segment_slots() == 8,
+        "default segments: {} of {} slots",
+        base.expert_segments(),
+        base.expert_segment_slots()
+    );
+    // A 2-slot segment splits the pool across ceil(slots / 2) segment buffers.
+    let two = Qwen4Vk::open_with_kv_segment(
+        &set,
+        64,
+        8 << 20,
+        None,
+        strata_vulkan::KvKind::F32,
+        Some(2 * slot_bytes),
+    )
+    .expect("open segments");
+    assert_eq!(two.expert_slots(), slots);
+    assert_eq!(two.expert_segment_slots(), 2);
+    assert_eq!(two.expert_segments(), slots.div_ceil(2));
+    // A segment smaller than one expert still holds one expert (never zero slots).
+    let tiny =
+        Qwen4Vk::open_with_kv_segment(&set, 64, 8 << 20, None, strata_vulkan::KvKind::F32, Some(1))
+            .expect("open tiny segments");
+    assert_eq!(tiny.expert_segment_slots(), 1);
+    assert_eq!(tiny.expert_segments(), slots);
+    // Segmenting changes residency only, never the logits.
+    let mut a = base;
+    let mut b = two;
+    let mut la = Vec::new();
+    let mut lb = Vec::new();
+    for &t in &[3u32, 17, 41, 8] {
+        la = a.step(t).expect("step base");
+        lb = b.step(t).expect("step segments");
+    }
+    let scale = la.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+    let d = lb.iter().zip(&la).fold(0f64, |m, (x, y)| {
+        m.max(f64::from((x - y).abs()) / f64::from(scale))
+    });
+    assert!(d < 1e-4, "segmenting changed logits: {d:.3e}");
+}

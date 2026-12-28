@@ -18,7 +18,7 @@ mod offload_fault_tests;
 pub use offload::VkOffload;
 mod plan;
 pub mod qwen4;
-pub use qwen4::Qwen4Vk;
+pub use qwen4::{CpuPoolCounts, Qwen4Vk};
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 include!(concat!(env!("OUT_DIR"), "/shaders_rust.rs"));
