@@ -1,6 +1,14 @@
-//! Whole-model `qwen4exp` decode on the native Vulkan engine against the CPU engine on a synthetic fixture
-//! (first cut: dense attention, no PLE/QSA).
-#![allow(missing_docs)]
+//! Whole-model `qwen4exp` decode on the native Vulkan engine against the CPU engine on synthetic fixtures (first
+//! cut: dense attention and PLE, no QSA/expert offload).
+#![allow(
+    missing_docs,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::if_same_then_else,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::excessive_precision,
+    clippy::single_element_loop
+)]
 mod common;
 
 use common::{Rng, device};
@@ -23,32 +31,74 @@ fn qwen4_synthetic_decode_matches_cpu() {
     }
     // The fixture defaults to SSM state 32; the first-cut Vulkan delta kernel is the head-dim-128 `gdn.comp`, so use a
     // fixture with the real model's state size (128).
-    let cfg = Cfg4 {
-        state: 128,
-        ..Cfg4::base(7, Kinds4::a(), GgmlType::Bf16)
-    };
-    let set = set_of(&cfg);
-    let cpu = Qwen4Exp::load(&set).expect("cpu load");
-    let mut vk = Qwen4Vk::open(&set, 64).expect("vulkan qwen4 open");
-    let mut st = cpu.new_state();
-    let mut rng = Rng(31);
-    let mut tok = rng.next() as u32 % cfg.vocab as u32;
-    let mut worst = 0f64;
-    for t in 0..6 {
-        let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
-        let got = vk.step(tok).expect("vulkan step");
-        assert_eq!(got.len(), want.len());
-        let r = rel(&got, &want);
-        eprintln!("step {t}: worst relative {r:.3e}");
-        worst = worst.max(r);
-        assert!(r < 5e-2, "step {t}: logit relative error {r:.3e}");
-        // teacher-force the CPU's greedy token
-        tok = want
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i as u32)
-            .unwrap();
+    let configs = [
+        (
+            "base",
+            Cfg4 {
+                state: 128,
+                ..Cfg4::base(7, Kinds4::a(), GgmlType::Bf16)
+            },
+        ),
+        (
+            "ple layer 1",
+            Cfg4 {
+                state: 128,
+                ple_layer: Some(1),
+                interval: 4,
+                ple_type: GgmlType::Bf16,
+                ..Cfg4::base(17, Kinds4::a(), GgmlType::Bf16)
+            },
+        ),
+        (
+            "ple layer 0",
+            Cfg4 {
+                state: 128,
+                ple_layer: Some(0),
+                interval: 4,
+                ple_type: GgmlType::Bf16,
+                ..Cfg4::base(19, Kinds4::a(), GgmlType::Bf16)
+            },
+        ),
+        (
+            "qsa",
+            Cfg4 {
+                state: 128,
+                index_ratio: 4,
+                index_heads: 2,
+                index_dim: 32,
+                index_top_k: 4,
+                ..Cfg4::base(23, Kinds4::a(), GgmlType::Bf16)
+            },
+        ),
+    ];
+    for (label, cfg) in configs {
+        let set = set_of(&cfg);
+        let cpu = Qwen4Exp::load(&set).expect("cpu load");
+        let mut vk = Qwen4Vk::open(&set, 64).expect("vulkan qwen4 open");
+        let mut st = cpu.new_state();
+        let mut rng = Rng(31);
+        let mut tok = rng.next() as u32 % cfg.vocab as u32;
+        let mut worst = 0f64;
+        let steps = if label == "qsa" { 12 } else { 6 };
+        for t in 0..steps {
+            let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
+            let got = vk.step(tok).expect("vulkan step");
+            assert_eq!(got.len(), want.len());
+            let r = rel(&got, &want);
+            eprintln!("{label} step {t}: worst relative {r:.3e}");
+            worst = worst.max(r);
+            assert!(
+                r < if label == "qsa" { 1.2e-1 } else { 5e-2 },
+                "{label} step {t}: logit relative error {r:.3e}"
+            );
+            // teacher-force the CPU's greedy token
+            tok = want
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap();
+        }
+        eprintln!("{label}: worst relative over 6 tokens: {worst:.3e}");
     }
-    eprintln!("worst relative over 6 tokens: {worst:.3e}");
 }

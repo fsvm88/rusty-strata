@@ -1,5 +1,13 @@
 //! Qwen4 kernels ported to rust-gpu (`hc_*`, `ple_*`) against CPU references on the same inputs.
-#![allow(missing_docs)]
+#![allow(
+    missing_docs,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::if_same_then_else,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::excessive_precision,
+    clippy::single_element_loop
+)]
 mod common;
 use common::{Rng, buf, device, floats};
 use strata_vulkan::{Bind, Buffer, Vulkan};
