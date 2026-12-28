@@ -618,7 +618,7 @@ fn vulkan_attempt(
             "the engine has no KV residency window",
         ));
     }
-    if req.mtp_path.is_some() {
+    if req.mtp_path.is_some() && !qwen4 {
         return Err(refuse("--mtp", "the MTP head comes from the main file"));
     }
     if req.vram_governor == Some(true) && !qwen4 {
@@ -671,7 +671,7 @@ fn vulkan_attempt(
             "per-expert segments need the HIP engine (ADR 0021)",
         ));
     }
-    if req.mtp_draft_vocab.is_some() {
+    if req.mtp_draft_vocab.is_some() && !qwen4 {
         return Err(refuse(
             "--mtp-draft-vocab",
             "the Vulkan engine takes no --mtp path (the head comes from the main file)",
@@ -725,6 +725,8 @@ fn vulkan_attempt(
                 vram_reserve_mib: req.vram_reserve_mib,
                 vram_budget_mib: req.vram_budget_mib,
                 vram_governor: req.vram_governor.unwrap_or(false),
+                mtp_path: req.mtp_path.map(Path::to_path_buf),
+                mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
             },
             req.before_load,
         )?;

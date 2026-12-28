@@ -138,23 +138,19 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_segment_mib = Some(512);
     assert_key(&spec, "device.expert_segment_mib");
-    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
-    spec.mtp_draft_vocab = Some(profile.as_path());
-    assert_key(&spec, "--mtp-draft-vocab");
     // the existing refusals are kept
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.kv_resident = Some(64);
     assert_key(&spec, "device.kv_resident");
-    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
-    spec.mtp_path = Some(p.as_path());
-    assert_key(&spec, "--mtp");
-    // expert_profile, expert_cache_mib, vram_budget_mib and vram_governor are accepted for qwen4exp (the absent probe
-    // stops before the load)
+    // expert_profile, expert_cache_mib, vram_budget_mib, vram_governor and the MTP draft options are accepted for
+    // qwen4exp (the absent probe stops before the load)
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_profile = Some(profile.as_path());
     spec.expert_cache_mib = Some(64);
     spec.vram_budget_mib = Some(256);
     spec.vram_governor = Some(true);
+    spec.mtp_path = Some(p.as_path());
+    spec.mtp_draft_vocab = Some(profile.as_path());
     let r = reason(choose(&spec, Probe::Absent));
     if cfg!(feature = "vulkan") {
         assert_eq!(r, Refusal::NoAdapter);

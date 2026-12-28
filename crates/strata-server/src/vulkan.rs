@@ -5,11 +5,12 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvUsage;
+use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::MtpTuning;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
@@ -19,7 +20,7 @@ use strata_vulkan::{Qwen4Vk, VkBonsai, VkError};
 
 use crate::device::Refusal;
 use crate::device_seq::{
-    DeviceSeq, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
+    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
 use crate::slots::vocab_rows;
@@ -48,6 +49,10 @@ pub struct VulkanOptions {
     pub vram_budget_mib: Option<u64>,
     /// `device.vram_governor`: size and settle the Qwen4 expert cache from the reserve.
     pub vram_governor: bool,
+    /// `--mtp`: the draft head's file for qwen4exp on Vulkan.
+    pub mtp_path: Option<std::path::PathBuf>,
+    /// `--mtp-draft-vocab`: the draft head's token subset.
+    pub mtp_draft_vocab: Option<std::path::PathBuf>,
 }
 
 /// The loaded native Vulkan model.
@@ -72,6 +77,22 @@ impl VulkanModel {
             }
         }
     }
+    fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
+        match self {
+            Self::Qwen4(e) => e.step_residual(token),
+            Self::Bonsai(_) => Err(VkError::new(
+                "only qwen4exp has a residual stream for the MTP draft head".into(),
+            )),
+        }
+    }
+    fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        match self {
+            Self::Qwen4(e) => e.prefill_residual(tokens),
+            Self::Bonsai(_) => Err(VkError::new(
+                "only qwen4exp has a residual stream for the MTP draft head".into(),
+            )),
+        }
+    }
     fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         match self {
             Self::Bonsai(e) => e.window(tokens),
@@ -87,7 +108,7 @@ impl VulkanModel {
     fn prefill_piece(&self) -> usize {
         match self {
             Self::Bonsai(_) => strata_vulkan::CHUNK,
-            Self::Qwen4(_) => 16,
+            Self::Qwen4(_) => strata_vulkan::qwen4::CHUNK,
         }
     }
     fn window_piece(&self) -> usize {
@@ -243,6 +264,9 @@ pub struct VulkanBackedEngine {
     governor_reserve: AtomicU64,
     governor: Mutex<crate::vram_governor::Governor>,
     governor_clock: Instant,
+    mtp: Option<&'static GgufSet>,
+    mtp_draft_ids: Option<Vec<u32>>,
+    mtp_model: Mutex<Option<Arc<Qwen4Exp<'static>>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -307,7 +331,30 @@ impl VulkanBackedEngine {
             )));
         }
         let set: &'static GgufSet = Box::leak(Box::new(set));
+        let mtp: Option<&'static GgufSet> = match &options.mtp_path {
+            Some(p) => {
+                let m = GgufSet::open(p)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", p.display())))?;
+                m.check_complete()
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", p.display())))?;
+                Some(Box::leak(Box::new(m)))
+            }
+            None => None,
+        };
         let tok = Tokenizer::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
+        let mtp_draft_ids = match &options.mtp_draft_vocab {
+            Some(path) => {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
+                let v = strata_tok::DraftVocab::from_bytes(&bytes)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
+                let n_vocab = vocab_rows(set, tok.vocab_size());
+                v.check(n_vocab)
+                    .map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
+                Some(v.ids().to_vec())
+            }
+            None => None,
+        };
         let template = ChatTemplate::from_gguf(set).map_err(|e| Refusal::Failed(e.to_string()))?;
         let special =
             SpecialTokens::from_gguf(set, &tok).map_err(|e| Refusal::Failed(e.to_string()))?;
@@ -335,6 +382,9 @@ impl VulkanBackedEngine {
             governor_reserve,
             governor: Mutex::new(crate::vram_governor::Governor::default()),
             governor_clock: Instant::now(),
+            mtp,
+            mtp_draft_ids,
+            mtp_model: Mutex::new(None),
         };
         if lazy {
             return Ok(engine);
@@ -417,6 +467,14 @@ impl VulkanBackedEngine {
                     let _ = eng.resize_expert_cache_bytes(target).map_err(refusal)?;
                 }
             }
+            if self.mtp.is_some() || strata_engine::mtp::draft_head_report(self.set, None).embedded
+            {
+                let model =
+                    Qwen4Exp::load(self.set).map_err(|e| Refusal::Unsupported(e.to_string()))?;
+                let source = self.mtp.unwrap_or(self.set);
+                strata_engine::mtp::MtpDrafter::load(source, &model)
+                    .map_err(|e| Refusal::Unsupported(e.to_string()))?;
+            }
             VulkanModel::Qwen4(Box::new(eng))
         } else {
             let mut eng =
@@ -452,6 +510,18 @@ impl VulkanBackedEngine {
             quant: crate::engine::dominant_quant(self.set),
             oom_retries: None,
         });
+    }
+}
+
+impl VulkanBackedEngine {
+    fn qwen4_model(&self) -> Result<Arc<Qwen4Exp<'static>>, VkError> {
+        let mut g = lock(&self.mtp_model);
+        if let Some(m) = g.as_ref() {
+            return Ok(Arc::clone(m));
+        }
+        let m = Arc::new(Qwen4Exp::load(self.set).map_err(|e| VkError::new(e.to_string()))?);
+        *g = Some(Arc::clone(&m));
+        Ok(m)
     }
 }
 
@@ -695,13 +765,35 @@ impl Engine for VulkanBackedEngine {
             .ok_or_else(|| EngineError::Failed("the Vulkan engine is not loaded".into()))?;
         // Counters left by a preload or a failed request must not leak into this one.
         let _ = live.eng.take_expert_stats();
+        let mtp = if self.arch == Arch::Qwen4Exp && self.options.spec_draft > 0 {
+            self.mtp
+                .or_else(|| {
+                    strata_engine::mtp::draft_head_report(self.set, None)
+                        .embedded
+                        .then_some(self.set)
+                })
+                .map(|set| MtpSource {
+                    set,
+                    draft_ids: self.mtp_draft_ids.clone(),
+                })
+        } else {
+            None
+        };
+        let model = if mtp.is_some() {
+            Some(
+                self.qwen4_model()
+                    .map_err(|e| EngineError::Failed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let ctx = RequestCtx {
             stop: &self.stop,
             gumbel: self.options.gumbel,
             spec_draft: self.options.spec_draft,
             spec_adaptive: self.options.spec_adaptive,
             mtp_tuning: self.options.mtp_tuning,
-            mtp: None,
+            mtp,
             mtp_subset: &self.mtp_subset,
             snapshots: &self.snapshots,
             turn: self.turn,
@@ -710,6 +802,7 @@ impl Engine for VulkanBackedEngine {
             live,
             last: lock(&self.session).clone().unwrap_or_default(),
             context: self.context,
+            model,
         };
         let mut device_steps = 0;
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
@@ -750,6 +843,7 @@ struct VkSeq<'a> {
     live: &'a mut Live,
     last: Vec<f32>,
     context: usize,
+    model: Option<Arc<Qwen4Exp<'static>>>,
 }
 
 impl DeviceSeq for VkSeq<'_> {
@@ -763,6 +857,53 @@ impl DeviceSeq for VkSeq<'_> {
             };
         }
         EngineError::Failed(e.to_string())
+    }
+
+    fn has_residual(&self) -> bool {
+        matches!(self.live.eng, VulkanModel::Qwen4(_))
+    }
+
+    fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
+        if self.live.failed {
+            return Err(VkError::new(
+                "an earlier step failed; reset the sequence".into(),
+            ));
+        }
+        match self.live.eng.step_residual(token) {
+            Ok(r) => {
+                self.live.history.push(token);
+                Ok(r)
+            }
+            Err(e) => {
+                self.live.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        if self.live.failed {
+            return Err(VkError::new(
+                "an earlier step failed; reset the sequence".into(),
+            ));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.live.eng.prefill_residual(tokens) {
+            Ok(r) => {
+                self.live.history.extend_from_slice(tokens);
+                Ok(r)
+            }
+            Err(e) => {
+                self.live.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn mtp_model(&self) -> Result<Option<Arc<Qwen4Exp<'static>>>, EngineError> {
+        Ok(self.model.clone())
     }
 
     fn unsupported(msg: &str) -> VkError {

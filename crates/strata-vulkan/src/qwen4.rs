@@ -19,7 +19,10 @@ use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
-pub const CHUNK: usize = 64;
+pub const CHUNK: usize = 256;
+
+/// Logits and/or residual stream of a step or chunk (`None` for the part not asked for).
+type LogitsAndResidual = (Option<Vec<f32>>, Option<Vec<f32>>);
 
 /// How a matrix's weights are held on the device.
 enum MatData {
@@ -2142,8 +2145,53 @@ impl<'a> Qwen4Vk<'a> {
 
     /// Feeds one token and returns its logits (`n_vocab` values).
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
-        self.run_token(token, true)?
+        self.run_token(token, true, false)?
+            .0
             .ok_or_else(|| VkError::new("a logits step produced no logits".into()))
+    }
+
+    /// Feeds one token and returns its logits and the main residual stream (`HC * E` values after the last layer,
+    /// before the output head), for the MTP draft head.
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    pub fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
+        let (logits, residual) = self.run_token(token, true, true)?;
+        Ok((
+            logits.ok_or_else(|| VkError::new("a residual step produced no logits".into()))?,
+            residual.ok_or_else(|| VkError::new("a residual step produced no residual".into()))?,
+        ))
+    }
+
+    /// Feeds a prompt chunk without logits and returns the residual stream of every token, row after row.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    pub fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        if tokens.is_empty() {
+            return Err(VkError::new("no tokens".into()));
+        }
+        let hp = &self.cpu.hp;
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
+            return Err(VkError::new(format!("token {t} out of vocabulary")));
+        }
+        if self.pos as usize + tokens.len() > self.max_ctx {
+            return Err(VkError::new(format!(
+                "{} + {} tokens leave the cache of {} cells",
+                self.pos,
+                tokens.len(),
+                self.max_ctx
+            )));
+        }
+        let he = hp.n_embd * hp.hc;
+        let mut out = Vec::with_capacity(tokens.len() * he);
+        for chunk in tokens.chunks(CHUNK) {
+            let (_, residual) = self.run_chunk(chunk, false, true)?;
+            if let Some(r) = residual {
+                out.extend_from_slice(&r);
+            }
+        }
+        Ok(out)
     }
 
     /// Feeds a prompt chunk and returns the logits after its last token. The output head runs only for that token.
@@ -2169,14 +2217,19 @@ impl<'a> Qwen4Vk<'a> {
         let n_chunks = tokens.len().div_ceil(CHUNK);
         let mut last = Vec::new();
         for (ci, chunk) in tokens.chunks(CHUNK).enumerate() {
-            if let Some(l) = self.run_chunk(chunk, ci + 1 == n_chunks)? {
+            if let Some(l) = self.run_chunk(chunk, ci + 1 == n_chunks, false)?.0 {
                 last = l;
             }
         }
         Ok(last)
     }
 
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, VkError> {
+    fn run_token(
+        &mut self,
+        token: u32,
+        want_logits: bool,
+        want_residual: bool,
+    ) -> Result<LogitsAndResidual, VkError> {
         let hp = self.cpu.hp.clone();
         let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
         if token as usize >= hp.n_vocab {
@@ -2277,6 +2330,18 @@ impl<'a> Qwen4Vk<'a> {
         } else {
             None
         };
+        let residual = if want_residual {
+            let raw = self.vk.download(&self.sc.res, (he * 4) as u64)?;
+            Some(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         self.pos += 1;
         if let Some(ph) = &hp.ple {
             self.prev.push(i64::from(token));
@@ -2286,7 +2351,7 @@ impl<'a> Qwen4Vk<'a> {
                 self.prev.drain(..drop);
             }
         }
-        Ok(logits)
+        Ok((logits, residual))
     }
 
     fn layer_chunk_prefix(
@@ -2766,7 +2831,8 @@ impl<'a> Qwen4Vk<'a> {
         &mut self,
         tokens: &[u32],
         want_logits: bool,
-    ) -> Result<Option<Vec<f32>>, VkError> {
+        want_residual: bool,
+    ) -> Result<LogitsAndResidual, VkError> {
         let hp = self.cpu.hp.clone();
         let t = tokens.len();
         if t == 0 || t > CHUNK {
@@ -2932,17 +2998,35 @@ impl<'a> Qwen4Vk<'a> {
         self.vk.finish(&rec)?;
         self.vk.submit(&rec)?;
         self.vk.free_recorder(rec);
-        let logits = if want_logits {
-            let raw = self.vk.download(&self.sc.logits, (hp.n_vocab * 4) as u64)?;
-            Some(
-                raw.as_chunks::<4>()
+        let (logits, residual) = if want_logits || want_residual {
+            let mut parts: Vec<(&Buffer, u64)> = Vec::new();
+            if want_logits {
+                parts.push((&self.sc.logits, (hp.n_vocab * 4) as u64));
+            }
+            if want_residual {
+                parts.push((&self.csc.res, (t * he * 4) as u64));
+            }
+            let mut raw = self.vk.download_many(&parts)?.into_iter();
+            let parse = |b: Vec<u8>| -> Vec<f32> {
+                b.as_chunks::<4>()
                     .0
                     .iter()
                     .map(|c| f32::from_le_bytes(*c))
-                    .collect(),
-            )
+                    .collect()
+            };
+            let logits = if want_logits {
+                Some(parse(raw.next().unwrap_or_default()))
+            } else {
+                None
+            };
+            let residual = if want_residual {
+                Some(parse(raw.next().unwrap_or_default()))
+            } else {
+                None
+            };
+            (logits, residual)
         } else {
-            None
+            (None, None)
         };
         self.pos += rows;
         if hp.ple.is_some() {
@@ -2950,7 +3034,7 @@ impl<'a> Qwen4Vk<'a> {
         } else {
             self.prev.clear();
         }
-        Ok(logits)
+        Ok((logits, residual))
     }
 
     fn layer_prefix(

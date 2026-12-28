@@ -159,3 +159,67 @@ fn qwen4exp_vulkan_expert_cache_resizes_and_keeps_the_text() {
     vk.governor_tick();
     assert_eq!(run(&vk), want);
 }
+
+#[test]
+fn qwen4exp_vulkan_lookup_drafts_keep_the_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let req = request_greedy(PROMPT.to_vec(), 10);
+    let run = |spec_draft: usize| {
+        let options = VulkanOptions {
+            spec_draft,
+            ..VulkanOptions::default()
+        };
+        let engine = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+        let mut out = Vec::new();
+        let stats = engine
+            .generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        (out, stats)
+    };
+    let (plain, _) = run(0);
+    let (drafted, stats) = run(3);
+    assert_eq!(drafted, plain, "lookup drafts changed the text");
+    assert!(stats.steps.layers_on_device.unwrap_or(0) > 0);
+}
+
+#[test]
+fn qwen4exp_vulkan_mtp_drafts_keep_the_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = strata_testkit::device::qwen4::Cfg4 {
+        state: 128,
+        vocab: 256,
+        mtp: true,
+        extra_meta: byte_tokenizer_meta(),
+        ..strata_testkit::device::qwen4::Cfg4::base(
+            7,
+            strata_testkit::device::qwen4::Kinds4 {
+                mix: strata_gguf::GgmlType::Q8_0,
+                exp_gu: strata_gguf::GgmlType::Q5K,
+                exp_down: strata_gguf::GgmlType::Q6K,
+                sh_gu: strata_gguf::GgmlType::Q8_0,
+                sh_down: strata_gguf::GgmlType::Q4K,
+            },
+            strata_gguf::GgmlType::Bf16,
+        )
+    };
+    let path = dir.path().join("synthetic-qwen4exp-mtp.gguf");
+    std::fs::write(&path, strata_testkit::device::qwen4::write(&cfg)).unwrap();
+    let req = request_greedy(PROMPT.to_vec(), 8);
+    let run = |spec_draft: usize| {
+        let options = VulkanOptions {
+            spec_draft,
+            ..VulkanOptions::default()
+        };
+        let engine = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+        let mut out = Vec::new();
+        let stats = engine
+            .generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        (out, stats)
+    };
+    let (plain, _) = run(0);
+    let (drafted, stats) = run(3);
+    assert_eq!(drafted, plain, "MTP drafts changed the text");
+    let _ = stats;
+}

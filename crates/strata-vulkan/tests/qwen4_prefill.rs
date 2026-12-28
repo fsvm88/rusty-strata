@@ -31,12 +31,12 @@ fn check(label: &str, cfg: &Cfg4, tokens: &[u32], tol: f64) {
     for &t in tokens {
         cpu_last = cpu.forward(&mut st, t, None).expect("cpu forward");
     }
-    let mut by_step = Qwen4Vk::open(&set, 128).expect("open step");
+    let mut by_step = Qwen4Vk::open(&set, 1024).expect("open step");
     let mut step_last = Vec::new();
     for &t in tokens {
         step_last = by_step.step(t).expect("step");
     }
-    let mut by_chunk = Qwen4Vk::open(&set, 128).expect("open chunk");
+    let mut by_chunk = Qwen4Vk::open(&set, 1024).expect("open chunk");
     let chunk_last = by_chunk.prefill(tokens).expect("prefill");
     let d_step = rel(&chunk_last, &step_last);
     let d_cpu = rel(&chunk_last, &cpu_last);
