@@ -88,7 +88,7 @@ After the correctness gate, evaluate independently:
 2. sequence-owned RoPE tables and GEMM/BLAS contexts, or immutable table generations retired after stream sync;
 3. NemoChonk dense-offload `try_lock` with CPU fallback, measuring fallback rate, output equality and speed.
 
-Each needs a design note, contention evidence, output-parity gate and A/B measurement. A candidate that does not pay is recorded and rejected. Multiple independent server sequences are a new subsystem and are not authorized here.
+Each needs a design note, contention evidence, output-parity gate and A/B measurement. A candidate that does not pay is recorded and rejected. Multiple independent server sequences are a new subsystem and are not authorized here. The isolated reviews and live evidence ledger are in `research/hip-lockless-evaluation-2026-12-28.md`; design review is complete, measurements and final decisions are pending.
 
 ## Alternatives considered
 
