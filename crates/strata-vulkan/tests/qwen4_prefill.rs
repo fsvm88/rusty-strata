@@ -4,7 +4,6 @@
 use strata_engine::model4::Qwen4Exp;
 use strata_gguf::GgmlType;
 use strata_testkit::device::qwen4::{Cfg4, Kinds4, set_of};
-use strata_vulkan::qwen4::CHUNK;
 use strata_vulkan::{CHUNK as _BONSAI_CHUNK, Qwen4Vk};
 
 trait ChainMax {
@@ -170,7 +169,8 @@ fn qwen4_prefill_matches_token_steps() {
 
 #[test]
 fn qwen4_prefill_splits_long_prompts_into_chunks() {
-    let tokens: Vec<u32> = (0..CHUNK + 5).map(|i| (i * 7 + 1) as u32 % 90).collect();
+    // The synthetic fixture uses its 512-row chunk height; more than one chunk exercises the split path.
+    let tokens: Vec<u32> = (0..517).map(|i| (i * 7 + 1) as u32 % 90).collect();
     let cfg = Cfg4 {
         state: 128,
         ple_layer: Some(1),

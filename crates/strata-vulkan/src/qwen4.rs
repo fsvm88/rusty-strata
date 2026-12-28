@@ -28,8 +28,9 @@ use crate::{
     Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
 };
 
-/// The most prompt rows one prefill chunk carries; scratch is sized for it.
-pub const CHUNK: usize = 2048;
+/// The most prompt rows one prefill chunk carries; scratch is sized for it (2,560 rows lets a 2k-token prompt run in
+/// one chunk while staying under the 13.5 GB cap at short contexts).
+pub const CHUNK: usize = 2560;
 
 /// The chunk size used when the longer 2,048-row chunk would not fit the long-context VRAM cap.
 const LONG_CHUNK: usize = 512;
@@ -43,9 +44,9 @@ fn chunk_rows_for(hp: &Hp4, max_ctx: usize, expert_cache_bytes: u64) -> usize {
         return LONG_CHUNK;
     }
     if max_ctx <= 16384 && expert_cache_bytes <= (7u64 << 30) {
-        CHUNK
+        CHUNK.min(max_ctx.max(LONG_CHUNK))
     } else if max_ctx <= 32768 && expert_cache_bytes <= (8u64 << 30) {
-        1024
+        1024.min(max_ctx.max(LONG_CHUNK))
     } else {
         LONG_CHUNK
     }
