@@ -5,26 +5,40 @@ Qwen4 and every other architecture on the native Vulkan engine, then retire `str
 paths. One architecture per work item, in the order below, one at a time, each closed with its own gate and
 docs before the next starts. Statuses stay in this file; the resumable pointer is `.claude/session-state.md`.
 
-## Open decisions (W0, before code)
+## Decisions settled 2026-12-28 (ADR 0061, user answers)
 
 1. **Kernel source language.** The Vulkan crate is **not** "full Rust" today: the host runtime
    (`crates/strata-vulkan/src/*.rs`, ~6.7k lines, `ash 0.38`, allowlisted `unsafe`) is Rust, but the kernels are
    92 GLSL files (`crates/strata-vulkan/shaders/*.comp|*.glsl`, ~2.9k lines) compiled to SPIR-V by `glslc` in
-   `build.rs`. Decision needed:
-   - **A. Keep GLSL/glslc** (recommended for the port): the existing tuned kernels and the measured parity with
-     HIP are reused; every architecture item below is engine + kernels in the existing stack.
-   - **B. Port shaders to rust-gpu** (Rust to SPIR-V): kernel source becomes Rust, toolchain becomes the pinned
-     rust-gpu nightly + `spirv-builder`/`cargo-gpu` (no nightly today; repo pins stable 1.98.1), and rust-gpu's
-     codegen speed on these kernels is unmeasured. Needs its own spike (one matvec + one cooperative-matrix GEMM
-     against the GLSL kernels) before the architecture port starts.
-   - `krnl` (rust-gpu 0.9, 2023 nightly, no cooperative matrix/int-dot API) is not suitable as-is.
-2. **What "other paths" means.** Assumed: retire `strata-hip` (`--device hip`, feature `hip`, `xtask hip-layout`)
+   `build.rs`. User decision: **port most kernels to rust-gpu** (Rust to SPIR-V) where its features and speed
+   allow, and keep **GLSL as a deliberate "unsafe" escape hatch** where no rust-gpu/Vulkan equivalent exists.
+   W0 below is the capability/build spike that names the exceptions; ADR 0061 records the decision.
+2. **What "other paths" means.** Retire **both** `strata-hip` (`--device hip`, feature `hip`, `xtask hip-layout`)
    and `strata-gpu`/wgpu (`--device gpu`, feature `gpu`, WGSL) once Vulkan covers every item; keep the CPU engine
-   and `strata-reference` (the oracle) and the Vulkan matvec/expert offload of `nemochonk`. Confirm whether wgpu
-   is also retired or kept as a portable fallback.
-3. **ADR.** Write the ADR for "native Vulkan is the single GPU backend; HIP and wgpu are removed after
-   per-architecture parity" (next number, 0061) when 1 and 2 are settled. ADR 0002's purity note and ADR
-   0019/0021/0026/0047 need amending then, not before.
+   and `strata-reference` (the oracle) and the Vulkan matvec/expert offload of `nemochonk`. GPU paths become
+   CPU + Vulkan only.
+3. **ADR.** ADR 0061 written (accepted). ADR 0002's purity note and ADR 0019/0021/0026/0047 are amended when item
+   19 deletes the old backends.
+
+## W0: rust-gpu capability and build spike — DONE (2026-12-28)
+
+Status: **done**; full results are in ADR 0061's "W0 spike addendum". Summary:
+- rust-gpu 0.11.0, target `spirv-unknown-vulkan1.3`, on the RX 9070 XT through the existing `strata-vulkan` host.
+- Works on the device: storage buffers + push constants + global id, subgroup intrinsics (pipeline it with
+  `Some(subgroup)`), workgroup shared memory + barrier + atomics, f16, f64, cooperative matrix 16x16x16
+  f16 x f16 -> f32 (`spirv_std::cooperative_matrix`).
+- Fails: integer dot product — no safe `spirv-std` API and inline `OpSDot` asm ICEs rust-gpu 0.11's linker
+  (also on `main`). **GLSL exception:** the integer-dot matvec kernels stay GLSL until a Rust replacement
+  (shifts/multiplies, unmeasured) is designed. Everything else probed is feasible in rust-gpu.
+- Build: `cargo-gpu-install` 0.11 in `strata-vulkan`'s build script installs the pinned nightly
+  (`nightly-2026-08-15`) and codegen backend in `~/.cache/rust-gpu` (~39 MB); stable host build; cold first build
+  ~2 min, incremental <1 s; cold build needs network (offline/CI cache untested). Chosen build path; precompiled
+  SPIR-V assets kept as fallback.
+- Entry point: use `entry_point_name = "main"` (host `pipeline` requires `main`; a non-`main` module segfaulted
+  RADV in `vkCreateComputePipelines` in the probe). Host entry-name plumbing is item 1 work.
+- Not measured: real-kernel speed vs the GLSL kernels (measure at item 1).
+
+Next: item 1 `Vulkan-Qwen4`.
 
 ## Current device-path matrix (at `b05ee991`, 2026-12-28)
 
@@ -89,7 +103,8 @@ Status legend: `queued` — not started; `in progress` — current; `done` — g
 
 | # | Item | Architecture | Reference on HIP / wgpu | Evidence on this machine | Status |
 |---|---|---|---|---|---|
-| 1 | `Vulkan-Qwen4` | `qwen4exp` (Qwen4-35B-A3B, Swift, Qwen3.8) | HIP `model4.rs` (5.1k lines), `expert_path`/`host_cache`/`cpu_pool`; wgpu `engine4.rs`/`layer4.rs`/`hc.rs`/`qsa.rs`/`ple.rs`/`delta.rs`/`gattn.rs` | real files UD-Q4_K_M, UD-Q5_K_XL, UD-Q6_K; CPU parity and HIP speed numbers exist | queued |
+| 0 | `W0-RustGpuSpike` | (kernel stack) | GLSL kernels in `strata-vulkan/shaders`, rust-gpu 0.11 | a first kernel through the ash host + feature/build table (ADR 0061 addendum) | done |
+| 1 | `Vulkan-Qwen4` | `qwen4exp` (Qwen4-35B-A3B, Swift, Qwen3.8) | HIP `model4.rs` (5.1k lines), `expert_path`/`host_cache`/`cpu_pool`; wgpu `engine4.rs`/`layer4.rs`/`hc.rs`/`qsa.rs`/`ple.rs`/`delta.rs`/`gattn.rs` | real files UD-Q4_K_M, UD-Q5_K_XL, UD-Q6_K; CPU parity and HIP speed numbers exist | queued (next) |
 | 2 | `Vulkan-Nemochonk` | `nemochonk` | Vulkan `VkOffload` + `experts.rs`; HIP path to retire | real UD-Q4_K_XL file; freshbench HIP/Vulkan results exist | queued |
 | 3 | `Vulkan-Qwen35Moe` | `qwen35moe` | HIP `model35.rs`; wgpu `engine35.rs`/`layer35.rs`/`delta.rs`/`gattn.rs` | synthetic; real file gone | queued |
 | 4 | `Vulkan-Qwen3Moe` | `qwen3moe` | HIP `moe.rs`; wgpu `engine.rs`/`layer.rs`/`moe_layer.rs` | synthetic; real file gone | queued |
@@ -115,7 +130,8 @@ Status legend: `queued` — not started; `in progress` — current; `done` — g
 with Sinkhorn, QSA indexer with radix/CPU-order selection, PLE streaming, gated attention and GDN, 512-expert
 MoE with shared expert, `fuse3`/Q8_0/K-quant expert kinds, in-file MTP block ignored as ADR 0049) and the
 storage machinery (expert placement, in-place `/v1/vram` resize, VRAM governor, host LRU cold-expert tier, CPU
-expert pool overlap) onto `strata-vulkan`. The real Qwen4 file is 40 GB+ against a 16 GB card, so the expert
+expert pool overlap) onto `strata-vulkan`; write its kernels in rust-gpu where W0 found support, with GLSL only
+for the exceptions W0 names and documents. The real Qwen4 file is 40 GB+ against a 16 GB card, so the expert
 store/LRU is not optional. Gate: synthetic whole-model parity, real UD-Q5_K_XL parity (top-1 and error vs the
 pack's noise floor as the HIP evidence uses), slot save/restore, prefix reuse, server `--device vulkan` at 64k
 context under the 13.5 GB cap, and a speed record against HIP's ~83-86 tok/s decode and ~2,000 tok/s prefill
@@ -148,7 +164,7 @@ implementations yet — they stay as the working fallbacks until item 19.
 
 **19. `Retire-HIP-and-wgpu`.** Only after items 1-18 have passed: delete `crates/strata-hip` (and its `hip`
 feature from `strata-server`/`strata-cli`, `scripts/ci.sh`/CI steps, `xtask hip-layout`, kernel tests and
-layout checks), delete `crates/strata-gpu` if decision 2 confirms (or keep it explicitly as a fallback), remove
+layout checks), delete `crates/strata-gpu` and its WGSL kernels (decision settled: CPU + Vulkan only), remove
 `--device hip|gpu` and their options, make `--device auto` try Vulkan then CPU (and the Vulkan offload for
 `nemochonk`), update config docs, `README.md`, `AGENTS.md`, `architecture.md`, ADRs 0002/0019/0021/0026/0047
 (amended or superseded), `ai-docs/README.md` indexes, and run full `scripts/ci.sh` plus real-file checks for
@@ -156,8 +172,8 @@ Bonsai, Qwen4 and NemoChonk. Until then both old backends remain buildable and t
 
 ## Not in this queue (unless the user adds them)
 
-- Replacing the Vulkan shader language (that is W0 decision 1 / a separate ADR and spike if rust-gpu is chosen).
 - New model downloads for the architectures whose files are gone.
 - Changing the CPU engine, the server API, or the `strata-reference` oracle.
 - Reviving the unbuilt proposals (HIP graphs, software PDL, Qwen4 expert split, etc.) — they belong to the old
   backend and are not ported unless separately requested.
+- `krnl` (rust-gpu 0.9, 2023 nightly, no cooperative matrix/int-dot API) stays rejected; rust-gpu itself is W0.
