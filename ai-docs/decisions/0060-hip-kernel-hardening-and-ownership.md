@@ -1,6 +1,6 @@
 # ADR 0060: HIP kernel hardening and operation ownership
 
-Status: **accepted; correctness packages integrated at `651b1d72` (2026-12-28), hardware gate and D8 evaluation pending**. Supersedes no earlier ADR; implements the findings in `research/hip-kernel-sweep-2026-12-28.md`.
+Status: **accepted; correctness packages integrated at `651b1d72` (2026-12-28), serial HIP gate passed at `35c111d1` (542 passed, 0 failed, 58 ignored), full CI/real-file A/B and D8 evaluation pending**. Supersedes no earlier ADR; implements the findings in `research/hip-kernel-sweep-2026-12-28.md`.
 
 ## Context
 
