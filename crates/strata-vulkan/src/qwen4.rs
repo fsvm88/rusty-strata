@@ -171,6 +171,22 @@ struct ExpertSpec {
     nexp: usize,
 }
 
+/// The activation quantisation format a weight kind's matvec reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActFmt {
+    Q8_0,
+    Q8K,
+}
+
+fn act_fmt(kind: WKind) -> Option<ActFmt> {
+    match kind {
+        WKind::Q8_0 => Some(ActFmt::Q8_0),
+        WKind::Quant(4) => Some(ActFmt::Q8_0),
+        WKind::Quant(_) => Some(ActFmt::Q8K),
+        WKind::F32 => None,
+    }
+}
+
 /// How one matrix's device bytes are read by `mv`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WKind {
@@ -199,6 +215,7 @@ struct ExpertGeom {
 }
 
 /// A borrowed view of one weight matrix: a whole buffer or one slot of the expert store.
+#[derive(Clone, Copy)]
 struct MatRef<'a> {
     rows: usize,
     cols: usize,
@@ -705,6 +722,7 @@ struct Pipes {
     quant_q8_k: Pipeline,
     sgate: Pipeline,
     silu_mul: Pipeline,
+    swiglu_quant_k: Pipeline,
     moe_combine: Pipeline,
     moe_combine_t: Pipeline,
 }
@@ -767,6 +785,8 @@ struct Scratch {
     qsa_cs_query: Buffer,
     act_q: Buffer,
     act_d: Buffer,
+    act_q2: Buffer,
+    act_d2: Buffer,
     kvt: Buffer,
 }
 
@@ -1562,6 +1582,7 @@ impl<'a> Qwen4Vk<'a> {
             quant_q8_k: rust(&vk, "q8k::quant_q8_k", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
+            swiglu_quant_k: rust(&vk, "q8k::swiglu_quant_k_exp", 5, 16, None)?,
             moe_combine: rust(&vk, "moe::moe_combine", 6, 16, None)?,
             moe_combine_t: rust(&vk, "moe::moe_combine_t", 6, 32, None)?,
         });
@@ -1848,6 +1869,8 @@ impl<'a> Qwen4Vk<'a> {
             qsa_cs_query: alloc_zero(&vk, n_rot.max(1))?,
             act_q,
             act_d,
+            act_q2: vk.buffer(max_cols as u64)?,
+            act_d2: alloc_zero(&vk, (max_cols / 32).max(1))?,
             kvt,
         });
         let csc = Box::new(ChunkScratch::new(&vk, hp)?);
@@ -4078,10 +4101,37 @@ impl<'a> Qwen4Vk<'a> {
                 state,
                 ..
             } => {
-                self.mv(rec, qkv, &self.sc.cur, Bind::all(&self.sc.qkv))?;
-                self.mv(rec, gate, &self.sc.cur, Bind::all(&self.sc.z))?;
-                self.mv(rec, beta, &self.sc.cur, Bind::all(&self.sc.beta))?;
-                self.mv(rec, alpha, &self.sc.cur, Bind::all(&self.sc.alpha))?;
+                let qkv_r = qkv.as_ref();
+                let pre = self.quantize_act(
+                    rec,
+                    &self.sc.cur,
+                    qkv_r.cols,
+                    qkv_r.kind,
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                )?;
+                for (m, out) in [
+                    (qkv_r, &self.sc.qkv),
+                    (gate.as_ref(), &self.sc.z),
+                    (beta.as_ref(), &self.sc.beta),
+                    (alpha.as_ref(), &self.sc.alpha),
+                ] {
+                    if let Some(fmt) = pre
+                        && m.cols == qkv_r.cols
+                        && act_fmt(m.kind) == Some(fmt)
+                    {
+                        self.mv_ref_preq(
+                            rec,
+                            &m,
+                            Bind::all(out),
+                            &self.sc.act_q2,
+                            &self.sc.act_d2,
+                            fmt,
+                        )?;
+                    } else {
+                        self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
+                    }
+                }
                 let nv = hp.linear.n_v_heads;
                 let conv_dim = hp.linear.conv_dim();
                 let kernel = hp.linear.conv_kernel;
@@ -4175,9 +4225,36 @@ impl<'a> Qwen4Vk<'a> {
                     Some(qw) => self.qsa_step(rec, qw, &self.sc.cur, pos, hp)?,
                     None => false,
                 };
-                self.mv(rec, q, &self.sc.cur, Bind::all(&self.sc.qfull))?;
-                self.mv(rec, k, &self.sc.cur, Bind::all(&self.sc.kraw))?;
-                self.mv(rec, v, &self.sc.cur, Bind::all(&self.sc.vraw))?;
+                let q_r = q.as_ref();
+                let pre = self.quantize_act(
+                    rec,
+                    &self.sc.cur,
+                    q_r.cols,
+                    q_r.kind,
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                )?;
+                for (m, out) in [
+                    (q_r, &self.sc.qfull),
+                    (k.as_ref(), &self.sc.kraw),
+                    (v.as_ref(), &self.sc.vraw),
+                ] {
+                    if let Some(fmt) = pre
+                        && m.cols == q_r.cols
+                        && act_fmt(m.kind) == Some(fmt)
+                    {
+                        self.mv_ref_preq(
+                            rec,
+                            &m,
+                            Bind::all(out),
+                            &self.sc.act_q2,
+                            &self.sc.act_d2,
+                            fmt,
+                        )?;
+                    } else {
+                        self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
+                    }
+                }
                 let mut push = Vec::new();
                 for w in [nh as u32, hd as u32, 1u32] {
                     push.extend_from_slice(&w.to_le_bytes());
@@ -4513,6 +4590,95 @@ impl<'a> Qwen4Vk<'a> {
     fn mv(&self, rec: &mut Recorder, m: &Mat, x: &Buffer, y: Bind<'_>) -> Result<(), VkError> {
         let m = m.as_ref();
         self.mv_ref(rec, &m, x, y)
+    }
+
+    /// Quantises `x` for matvecs of `kind`/`cols` into `q`/`d`, returning the format (`None` for an f32 weight).
+    fn quantize_act(
+        &self,
+        rec: &mut Recorder,
+        x: &Buffer,
+        cols: usize,
+        kind: WKind,
+        q: &Buffer,
+        d: &Buffer,
+    ) -> Result<Option<ActFmt>, VkError> {
+        let Some(fmt) = act_fmt(kind) else {
+            return Ok(None);
+        };
+        let nb = match fmt {
+            ActFmt::Q8_0 => cols / 32,
+            ActFmt::Q8K => cols / 256,
+        };
+        let pipe = match fmt {
+            ActFmt::Q8_0 => &self.pipes.quant_q8_0,
+            ActFmt::Q8K => &self.pipes.quant_q8_k,
+        };
+        let mut push = Vec::new();
+        for w in [nb as u32, 0, 0, 0] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[Bind::all(x), Bind::all(q), Bind::all(d)],
+            &push,
+            [nb as u32, 1, 1],
+        )?;
+        Ok(Some(fmt))
+    }
+
+    /// A Q8_0 or k-quant matvec with its activation already quantised in `q`/`d` by [`Self::quantize_act`].
+    fn mv_ref_preq(
+        &self,
+        rec: &mut Recorder,
+        m: &MatRef<'_>,
+        y: Bind<'_>,
+        q: &Buffer,
+        d: &Buffer,
+        fmt: ActFmt,
+    ) -> Result<(), VkError> {
+        if act_fmt(m.kind) != Some(fmt) {
+            return Err(VkError::new(
+                "prequantised activation format does not match the matrix".into(),
+            ));
+        }
+        match m.kind {
+            WKind::Q8_0 => {
+                let nb = m.cols / 32;
+                let mut push = Vec::new();
+                push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+                push.extend_from_slice(&(nb as u32).to_le_bytes());
+                let w = Bind::range(m.buffer, m.offset, m.len);
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.matvec_q8_0,
+                    &[w, Bind::all(q), Bind::all(d), y],
+                    &push,
+                    [(m.rows as u32).div_ceil(64).max(1), 1, 1],
+                )
+            }
+            WKind::Quant(kind) => {
+                let mut push = Vec::new();
+                push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+                push.extend_from_slice(&(m.cols as u32).to_le_bytes());
+                push.extend_from_slice(&kind.to_le_bytes());
+                push.extend_from_slice(&0u32.to_le_bytes());
+                let w = Bind::range(m.buffer, m.offset, m.len);
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.kquant,
+                    &[w, Bind::all(q), Bind::all(d), y, Bind::all(&self.sc.kvt)],
+                    &push,
+                    [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+                )
+            }
+            WKind::F32 => Err(VkError::new(
+                "f32 weights take no quantised activation".into(),
+            )),
+        }
     }
 
     fn mv_ref(
@@ -5275,7 +5441,37 @@ impl<'a> Qwen4Vk<'a> {
             &push,
             [hc as u32, 1, 1],
         )?;
-        self.mv(rec, down, &self.sc.xn, Bind::all(&self.sc.lo))?;
+        let down_ref = down.as_ref();
+        let inj_ref = inject.map(|(m, _)| m.as_ref());
+        let share_xn = inj_ref.is_some_and(|ir| {
+            ir.cols == down_ref.cols
+                && act_fmt(ir.kind).is_some()
+                && act_fmt(ir.kind) == act_fmt(down_ref.kind)
+        });
+        let mut cached = None;
+        if share_xn
+            && let Some(fmt) = self.quantize_act(
+                rec,
+                &self.sc.xn,
+                down_ref.cols,
+                down_ref.kind,
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+            )?
+        {
+            self.mv_ref_preq(
+                rec,
+                &down_ref,
+                Bind::all(&self.sc.lo),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+                fmt,
+            )?;
+            cached = Some(fmt);
+        }
+        if cached.is_none() {
+            self.mv_ref(rec, &down_ref, &self.sc.xn, Bind::all(&self.sc.lo))?;
+        }
         let mut push = Vec::new();
         push.extend_from_slice(&(rank as u32).to_le_bytes());
         push.extend_from_slice(&0u32.to_le_bytes());
@@ -5308,7 +5504,21 @@ impl<'a> Qwen4Vk<'a> {
             [(e as u32).div_ceil(64).max(1), 1, 1],
         )?;
         if let Some((inj, dst)) = inject {
-            self.mv(rec, inj, &self.sc.xn, Bind::all(dst))?;
+            let ir = inj.as_ref();
+            if let Some(fmt) = cached
+                && ir.cols == down_ref.cols
+            {
+                self.mv_ref_preq(
+                    rec,
+                    &ir,
+                    Bind::all(dst),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    fmt,
+                )?;
+            } else {
+                self.mv_ref(rec, &ir, &self.sc.xn, Bind::all(dst))?;
+            }
         }
         Ok(())
     }
@@ -5628,6 +5838,24 @@ impl<'a> Qwen4Vk<'a> {
     ) -> Result<(), VkError> {
         let e = hp.n_embd;
         let m = &self.w.layers[il].moe;
+        let gate_geom = &m.geom.mats[0];
+        let up_geom = &m.geom.mats[1];
+        let pre_gu = match (act_fmt(gate_geom.kind), act_fmt(up_geom.kind)) {
+            (Some(a), Some(b)) if a == b && gate_geom.cols == up_geom.cols => {
+                Some((a, gate_geom.cols))
+            }
+            _ => None,
+        };
+        if let Some((_, cols)) = pre_gu {
+            self.quantize_act(
+                rec,
+                &self.sc.cur,
+                cols,
+                gate_geom.kind,
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+            )?;
+        }
         let c = self.cache.borrow();
         let base = il * hp.n_expert;
         for (slot, &id) in ids.iter().enumerate() {
@@ -5651,28 +5879,83 @@ impl<'a> Qwen4Vk<'a> {
             let down = c
                 .slot_ref(&m.geom.mats[2], 2, slot_idx)
                 .ok_or_else(missing)?;
-            self.mv_ref(rec, &gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
-            self.mv_ref(rec, &up, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
-            let push = (hp.n_ff_exp as u32).to_le_bytes().to_vec();
-            run(
-                &self.vk,
-                rec,
-                &self.pipes.silu_mul,
-                &[
+            let gate_pre = pre_gu
+                .is_some_and(|(fmt, cols)| gate.cols == cols && act_fmt(gate.kind) == Some(fmt));
+            let up_pre =
+                pre_gu.is_some_and(|(fmt, cols)| up.cols == cols && act_fmt(up.kind) == Some(fmt));
+            if let (true, true, Some((fmt, _))) = (gate_pre, up_pre, pre_gu) {
+                self.mv_ref_preq(
+                    rec,
+                    &gate,
                     Bind::all(&self.sc.ff_gate),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    fmt,
+                )?;
+                self.mv_ref_preq(
+                    rec,
+                    &up,
                     Bind::all(&self.sc.ff_up),
-                    Bind::all(&self.sc.ff_act),
-                ],
-                &push,
-                [(hp.n_ff_exp as u32).div_ceil(64).max(1), 1, 1],
-            )?;
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    fmt,
+                )?;
+            } else {
+                self.mv_ref(rec, &gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
+                self.mv_ref(rec, &up, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
+            }
             let off = (slot * e * 4) as u64;
-            self.mv_ref(
-                rec,
-                &down,
-                &self.sc.ff_act,
-                Bind::range(&self.sc.down_out, off, (e * 4) as u64),
-            )?;
+            let down_pre =
+                matches!(down.kind, WKind::Quant(k) if k != 4) && down.cols.is_multiple_of(256);
+            if down_pre {
+                let nblocks = (down.cols / 256) as u32;
+                let mut push = Vec::new();
+                for w in [nblocks, 0, 0, 0] {
+                    push.extend_from_slice(&w.to_le_bytes());
+                }
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.swiglu_quant_k,
+                    &[
+                        Bind::all(&self.sc.ff_gate),
+                        Bind::all(&self.sc.ff_up),
+                        Bind::all(&self.sc.ff_act),
+                        Bind::all(&self.sc.act_q),
+                        Bind::all(&self.sc.act_d),
+                    ],
+                    &push,
+                    [nblocks, 1, 1],
+                )?;
+                self.mv_ref_preq(
+                    rec,
+                    &down,
+                    Bind::range(&self.sc.down_out, off, (e * 4) as u64),
+                    &self.sc.act_q,
+                    &self.sc.act_d,
+                    ActFmt::Q8K,
+                )?;
+            } else {
+                let push = (hp.n_ff_exp as u32).to_le_bytes().to_vec();
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.silu_mul,
+                    &[
+                        Bind::all(&self.sc.ff_gate),
+                        Bind::all(&self.sc.ff_up),
+                        Bind::all(&self.sc.ff_act),
+                    ],
+                    &push,
+                    [(hp.n_ff_exp as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+                self.mv_ref(
+                    rec,
+                    &down,
+                    &self.sc.ff_act,
+                    Bind::range(&self.sc.down_out, off, (e * 4) as u64),
+                )?;
+            }
         }
         Ok(())
     }
@@ -5680,8 +5963,44 @@ impl<'a> Qwen4Vk<'a> {
     /// The shared expert of layer `il` into `shared_out`/`shared_z`.
     fn moe_shared(&self, rec: &mut Recorder, il: usize, hp: &Hp4) -> Result<(), VkError> {
         let m = &self.w.layers[il].moe;
-        self.mv(rec, &m.sh_gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
-        self.mv(rec, &m.sh_up, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
+        let gate_r = m.sh_gate.as_ref();
+        let up_r = m.sh_up.as_ref();
+        let can_share = up_r.cols == gate_r.cols
+            && act_fmt(gate_r.kind).is_some()
+            && act_fmt(gate_r.kind) == act_fmt(up_r.kind);
+        let mut done = false;
+        if can_share
+            && let Some(fmt) = self.quantize_act(
+                rec,
+                &self.sc.cur,
+                gate_r.cols,
+                gate_r.kind,
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+            )?
+        {
+            self.mv_ref_preq(
+                rec,
+                &gate_r,
+                Bind::all(&self.sc.ff_gate),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+                fmt,
+            )?;
+            self.mv_ref_preq(
+                rec,
+                &up_r,
+                Bind::all(&self.sc.ff_up),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+                fmt,
+            )?;
+            done = true;
+        }
+        if !done {
+            self.mv_ref(rec, &gate_r, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
+            self.mv_ref(rec, &up_r, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
+        }
         let push = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
         run(
             &self.vk,

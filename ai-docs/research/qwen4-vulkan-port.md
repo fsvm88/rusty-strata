@@ -39,11 +39,23 @@ below was written before the port; the current state is in this block and in `vu
     embedding and QSA query table are uploaded once per token (previously per layer), and profile preload batches
     its ranked experts per layer (`open` ~1.7-2.3 s).
   - Measured on UD-Q5_K_XL (profile `q5xl-profile.bin`, f32 KV, 5 teacher-forced decode tokens): 6 GiB cache
-    71.9 ms/token (13.9 tok/s) before -> **38.2 ms/token (26.2 tok/s)**; 8 GiB cache **35.9 ms/token
-    (27.8 tok/s)**. 8-token prefill cold 280.6 ms (28.5 tok/s) -> **170.6 ms (46.9 tok/s)**, warm 80.4 -> 76.8 ms
-    (104.1 tok/s). 2,060-token long prefill 27.9 s (73.8 tok/s) -> **23.66 s (87.1 tok/s)**, final logits relative
-    7.509e-2, top-1 equal to CPU; the full 65,536-token run was not repeated after this pass (earlier run:
-    1,116.9 s, 58.7 tok/s).
+    71.9 ms/token (13.9 tok/s) before -> 38.2 ms/token (26.2 tok/s); 8 GiB cache 35.9 ms/token (27.8 tok/s).
+    8-token prefill cold 280.6 ms (28.5 tok/s) -> **170.6 ms (46.9 tok/s)**, warm 80.4 -> 76.8 ms (104.1 tok/s).
+    2,060-token long prefill 27.9 s (73.8 tok/s) -> **23.66 s (87.1 tok/s)**, final logits relative 7.509e-2, top-1
+    equal to CPU.
+  - **Decode dispatch pass (same day):** activation quantisation is now cached per shared input (hc down/inject,
+    delta qkv/gate/beta/alpha, attention q/k/v, shared gate/up, and routed gate/up across all experts), and the routed
+    down activation fuses SiLU + Q8_K quantisation in the new rust-gpu `swiglu_quant_k_exp` (the standard `exp` of
+    `silu_mul`, so the logits stay bit-identical). This removes ~1.4k of ~4.1k dispatches per token. 5-token decode:
+    **35.3 ms/token (28.3 tok/s) at 6 GiB** and **33.2 ms/token (30.1 tok/s) at 8 GiB**; the 5-token teacher-forced
+    prompt keeps relative 2.3e-2..6.5e-2 and top-1 4/5. Tried and removed: chunk weight-reuse kernels (4-token
+    `kquant_matvec_t4` and `matvec_q8_0_exact4` in the chunk path) were bit-identical but did not speed up the
+    2,060-token prefill and slowed the 8-token warm prefill, so the chunk path stays on the existing kernels.
+  - **Full 65,536-token real prefill re-run after the speed passes** (same file, 6 GiB cache, f32 KV, context
+    65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): **1,013.2 s = 64.7 tok/s** (from 1,116.9 s = 58.7 tok/s),
+    1,228,401 expert misses (2.77 TB read), 634,950 QSA cell selections, KV 2,960 MiB, peak device bytes
+    12,637,611,840 (12.64 GB, under the 13.5 GB cap), finite logits. The decode dispatch pass leaves the chunked
+    prefill path unchanged, so the gain is from parallel expert staging and inline chunk upload copies.
   - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts straight from the
     GGUF mapping. RADV imports anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`,
     both read-only and copy/shared maps), so the zero-copy path falls back to copies; not kept.
@@ -71,14 +83,13 @@ below was written before the port; the current state is in this block and in `vu
   f32 KV, context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): 1,116.9 s = 58.7 tok/s, 1,228,001 expert misses
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
-- **Open before item 1 can close (honest list):** speed is still below HIP (decode ~26-28 tok/s against 83-86 in
+- **Open before item 1 can close (honest list):** speed is still below HIP (decode ~28-30 tok/s against 83-86 in
   the parity harness; cold prefill 46.9 tok/s on 8 tokens / 87.1 tok/s on 2,060 tokens against ~2,000). The
-  remaining decode time is ~18-20 ms of per-layer device compute (one router readback wait and submit per layer)
-  plus ~10-19 ms of parallel host staging, partly overlapped with resident/shared expert compute; the CPU pool is
+  remaining decode time is ~13-15 ms of device compute (one router readback wait and submit per layer) plus
+  ~10-19 ms of parallel host staging, partly overlapped with resident/shared expert compute; the CPU pool is
   slower and not overlapped; no paged/ring KV; QSA sparse attention is a single cell-list decode loop per row in
-  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed
-  after the speed pass on 2026-12-28 (506 s: 2,788 default + 1,051 device tests, 760 of 780 requirements covered).
-  The speed gap against HIP is the remaining item-1 gate.
+  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed after the dispatch pass on 2026-12-28 (512 s: 2,789 default + 1,051 device tests,
+  760 of 780 requirements covered). The speed gap against HIP is the remaining item-1 gate.
 
 ## Inventory (original, 2026-12-28)
 

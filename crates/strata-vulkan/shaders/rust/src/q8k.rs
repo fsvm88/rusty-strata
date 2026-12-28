@@ -170,6 +170,35 @@ pub fn swiglu_quant_k(
     q8k_block(v, t, b, valid, wv, wa, wi, wsc, qa, da);
 }
 
+/// `swiglu_quant_k_exp`: as `swiglu_quant_k`, with the standard `exp` of the `silu_mul` kernel (the Qwen4 path keeps
+/// that kernel's bits while fusing the activation with its quantisation).
+#[spirv(compute(threads(256)))]
+pub fn swiglu_quant_k_exp(
+    #[spirv(workgroup_id)] wg: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] pc: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] g: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] u: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] act: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] qa: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] da: &mut [f32],
+    #[spirv(workgroup)] wv: &mut [f32; 256],
+    #[spirv(workgroup)] wa: &mut [f32; 256],
+    #[spirv(workgroup)] wi: &mut [u32; 256],
+    #[spirv(workgroup)] wsc: &mut [f32; 2],
+) {
+    let b = wg.x;
+    let t = lid.x;
+    let valid = b < pc.nblocks;
+    let mut v = 0.0f32;
+    if valid {
+        let e = (b * 256 + t) as usize;
+        let x = g[e];
+        v = (x / (1.0 + (-x).exp())) * u[e];
+        act[e] = v;
+    }
+    q8k_block(v, t, b, valid, wv, wa, wi, wsc, qa, da);
+}
 
 /// `quant_q8_0` parameters: number of 32-value blocks.
 #[repr(C)]

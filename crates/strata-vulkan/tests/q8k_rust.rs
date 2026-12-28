@@ -230,3 +230,57 @@ fn quant_q8_0_matches_cpu() {
         vk.free_buffer(bd);
     }
 }
+
+#[test]
+fn swiglu_quant_k_exp_matches_silu_mul_then_quant_q8_k() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(941);
+    let nb = 3usize;
+    let n = nb * 256;
+    let g: Vec<f32> = (0..n).map(|_| rng.unit() * 2.5).collect();
+    let u: Vec<f32> = (0..n).map(|_| rng.unit() * 2.0).collect();
+    let bg = buf(&vk, &g);
+    let bu = buf(&vk, &u);
+    let bact = vk.buffer((n * 4) as u64).unwrap();
+    let bq = vk.buffer((nb * 64 * 4) as u64).unwrap();
+    let bd = vk.buffer((nb * 4) as u64).unwrap();
+    let mut push = Vec::new();
+    push.extend_from_slice(&(nb as u32).to_le_bytes());
+    push.extend_from_slice(&[0u8; 12]);
+    let out = dispatch(
+        &vk,
+        "q8k::swiglu_quant_k_exp",
+        &[&bg, &bu, &bact, &bq, &bd],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    let b_act = vk.buffer((n * 4) as u64).unwrap();
+    let bq2 = vk.buffer((nb * 64 * 4) as u64).unwrap();
+    let bd2 = vk.buffer((nb * 4) as u64).unwrap();
+    let push_silu = (n as u32).to_le_bytes().to_vec();
+    let out_silu = dispatch(
+        &vk,
+        "silu_mul",
+        &[&bg, &bu, &b_act],
+        &push_silu,
+        [(n as u32).div_ceil(64), 1, 1],
+    );
+    let _ = out_silu;
+    let _ = dispatch(
+        &vk,
+        "q8k::quant_q8_k",
+        &[&b_act, &bq2, &bd2],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    let act_fused = floats(&out[2]);
+    let act_seq = floats(&vk.download(&b_act, (n * 4) as u64).unwrap());
+    assert_eq!(act_fused, act_seq, "act bits");
+    let qa_seq = vk.download(&bq2, (nb * 64 * 4) as u64).unwrap();
+    let d_seq = vk.download(&bd2, (nb * 4) as u64).unwrap();
+    assert_eq!(out[3], qa_seq, "qa");
+    assert_eq!(out[4], d_seq, "da");
+    for b in [bg, bu, bact, bq, bd, b_act, bq2, bd2] {
+        vk.free_buffer(b);
+    }
+}
