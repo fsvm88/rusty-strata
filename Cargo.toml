@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/strata-gguf", "crates/strata-tok", "crates/strata-engine", "crates/strata-reference", "crates/strata-template", "crates/strata-cli", "crates/strata-server", "crates/strata-config", "crates/strata-gpu", "crates/strata-hip", "crates/strata-vulkan", "crates/strata-testkit", "xtask"]
+# The rust-gpu shader crate is its own workspace built by spirv-builder in the pinned rust-gpu nightly (ADR 0061).
+exclude = ["crates/strata-vulkan/shaders/rust"]
 
 [workspace.package]
 edition = "2024"

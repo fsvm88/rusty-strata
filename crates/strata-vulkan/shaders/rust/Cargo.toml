@@ -1,0 +1,22 @@
+[package]
+name = "strata-vulkan-shaders"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# Own workspace: the shader crate is compiled by rust-gpu's spirv-builder in its pinned nightly, not by the
+# stable workspace toolchain (ADR 0061).
+[workspace]
+
+[dependencies]
+spirv-std = "=0.11.0"
+glam = { version = "0.34", default-features = false }
+bytemuck = { version = "1.24", default-features = false, features = ["derive"] }
+
+[profile.release]
+incremental = true
+codegen-units = 256
+
+[profile.release.build-override]
+opt-level = 3
+incremental = true

@@ -19,11 +19,21 @@ pub use offload::VkOffload;
 mod plan;
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+include!(concat!(env!("OUT_DIR"), "/shaders_rust.rs"));
 
-/// The SPIR-V of the shader `name` (a file of `shaders/`, without `.comp`), or `None` when `glslc` was not available at build time.
+/// The SPIR-V of the GLSL shader `name` (a file of `shaders/`, without `.comp`), or `None` when `glslc` was not available at build time.
 #[must_use]
 pub fn shader(name: &str) -> Option<&'static [u8]> {
     SHADERS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+}
+
+/// The SPIR-V of the rust-gpu kernel `name` (the Rust function name; its entry point is `name`), built from `shaders/rust`.
+#[must_use]
+pub fn rust_shader(name: &str) -> Option<&'static [u8]> {
+    RUST_SHADERS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, b)| *b)
 }
 
 /// An error of the Vulkan layer, with what was being done.
@@ -870,6 +880,24 @@ impl Vulkan {
         push_bytes: u32,
         subgroup: Option<u32>,
     ) -> Result<Pipeline, VkError> {
+        self.pipeline_named("main", spirv, n_buffers, push_bytes, subgroup)
+    }
+
+    /// [`Self::pipeline`] with an explicit SPIR-V entry-point name (`main` for every GLSL shader; the Rust function
+    /// name for a rust-gpu kernel, which is its multi-module entry point).
+    ///
+    /// # Errors
+    /// [`VkError`] for an invalid entry name or SPIR-V, or a failing API call.
+    pub fn pipeline_named(
+        &self,
+        entry: &str,
+        spirv: &[u8],
+        n_buffers: u32,
+        push_bytes: u32,
+        subgroup: Option<u32>,
+    ) -> Result<Pipeline, VkError> {
+        let entry = std::ffi::CString::new(entry)
+            .map_err(|_| VkError::new("entry point name contains NUL".into()))?;
         if !spirv.len().is_multiple_of(4) {
             return Err(VkError::new("SPIR-V is not a whole number of words".into()));
         }
@@ -915,7 +943,7 @@ impl Vulkan {
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
-            .name(c"main");
+            .name(entry.as_c_str());
         if subgroup.is_some() {
             stage = stage
                 .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)

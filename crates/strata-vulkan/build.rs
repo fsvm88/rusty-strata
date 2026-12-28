@@ -1,11 +1,18 @@
-//! Compiles `shaders/*.comp` (GLSL) to SPIR-V with `glslc` and generates `shaders.rs`, a table of `(name, bytes)`. Without `glslc` the table is
-//! empty (the crate still builds; `shader` answers `None`, like the HIP crate's stub without `hipcc`).
+//! Compiles the kernels to SPIR-V and generates `shaders.rs`, a table of `(name, bytes)`:
+//! - `shaders/*.comp` (GLSL) through `glslc` (the documented exception list of ADR 0061 and the kernels not yet ported);
+//! - `shaders/rust` (Rust kernels) through rust-gpu's `spirv-builder` 0.11 (`cargo-gpu-install` installs its pinned
+//!   nightly and codegen backend in `~/.cache/rust-gpu` on first use; ADR 0061 W0).
+//! Without `glslc` the GLSL table is empty (the crate still builds; `shader` answers `None`, like the HIP crate's stub
+//! without `hipcc`). The Rust table is always required.
 #![allow(
     clippy::expect_used,
     clippy::panic,
     reason = "a build script reports failure by panicking (ADR 0040)"
 )]
 
+use anyhow::Result;
+use cargo_gpu_install::install::Install;
+use cargo_gpu_install::spirv_builder::{Capability, ShaderPanicStrategy, SpirvMetadata};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,8 +26,7 @@ fn glslc() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
-fn main() {
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+fn glsl_shaders(out: &Path) {
     let dir = Path::new("shaders");
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-env-changed=GLSLC");
@@ -55,4 +61,49 @@ fn main() {
     }
     table.push_str("];\n");
     std::fs::write(out.join("shaders.rs"), table).expect("write shaders.rs");
+}
+
+fn rust_shaders(out: &Path) -> Result<()> {
+    println!("cargo:rerun-if-changed=shaders/rust");
+    let crate_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/rust");
+    let install = Install::from_shader_crate(crate_path.clone())
+        .within_build_script()
+        .run()?;
+    let mut builder = install.to_spirv_builder(crate_path, "spirv-unknown-vulkan1.3");
+    builder.build_script.defaults = true;
+    builder.shader_panic_strategy = ShaderPanicStrategy::SilentExit;
+    builder.spirv_metadata = SpirvMetadata::None;
+    builder.multimodule = true;
+    // Capabilities are crate-wide target features for every module; keep the list to what any Rust kernel in this
+    // crate needs (W0: subgroup and cooperative-matrix features when the first kernel needs them; integer dot is a
+    // GLSL exception because rust-gpu 0.11's linker cannot lower OpSDot).
+    for c in [
+        Capability::Float16,
+        Capability::GroupNonUniform,
+        Capability::GroupNonUniformArithmetic,
+        Capability::GroupNonUniformBallot,
+        Capability::GroupNonUniformShuffle,
+        Capability::GroupNonUniformVote,
+    ] {
+        builder.capabilities.push(c);
+    }
+    let compile_result = builder.build()?;
+    let modules = compile_result.module.unwrap_multi();
+    let mut table =
+        String::from("#[allow(missing_docs)]\npub static RUST_SHADERS: &[(&str, &[u8])] = &[\n");
+    for (name, path) in modules {
+        let path = path.to_str().expect("shader path");
+        table.push_str(&format!("    ({name:?}, include_bytes!({path:?})),\n"));
+    }
+    table.push_str("];\n");
+    std::fs::write(out.join("shaders_rust.rs"), table).expect("write shaders_rust.rs");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    glsl_shaders(&out);
+    rust_shaders(&out)?;
+    Ok(())
 }
