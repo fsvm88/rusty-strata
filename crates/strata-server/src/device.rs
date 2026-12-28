@@ -622,6 +622,51 @@ fn vulkan_attempt(
             "the governor resizes only the qwen4exp expert cache on Vulkan (ADR 0056, S19-R149)",
         ));
     }
+    // S08-R013 / ADR 0021 / ADR 0056 for qwen4exp on Vulkan, matching the HIP rules: the adaptive pass and the
+    // profile need the expert budget (which the governor, on by default with a per-expert placement, stands in for).
+    let placed = qwen4 && (req.expert_profile.is_some() || req.expert_adapt_every.is_some());
+    let governor = if qwen4 {
+        req.vram_governor.unwrap_or(placed)
+    } else {
+        false
+    };
+    if qwen4 {
+        let budgeted = req.expert_cache_mib.is_some() || governor;
+        if governor && !placed {
+            return Err(Refusal::Option(
+                "device.vram_governor needs device.expert_profile or device.expert_adapt_every: the governor resizes \
+                 the qwen4exp expert cache, and without either there is no per-expert placement to resize (ADR 0056, \
+                 S19-R149)"
+                    .into(),
+            ));
+        }
+        if req.expert_adapt_every.is_some() && !budgeted {
+            return Err(Refusal::Option(
+                "device.expert_adapt_every needs device.expert_cache_mib (or device.vram_governor): the adaptive pass \
+                 swaps the experts of an expert budget, and without one every expert of the device layers is already \
+                 on the card (S08-R013)"
+                    .into(),
+            ));
+        }
+        let wants_profile =
+            req.expert_profile_save.is_some() || req.expert_profile_save_every.is_some();
+        if wants_profile && !budgeted {
+            return Err(Refusal::Option(
+                "device.expert_profile_save and device.expert_profile_save_every need device.expert_cache_mib (or \
+                 device.vram_governor): the profile ranks the experts of an expert cache, and without a budget every \
+                 expert of the device layers is already on the card (S08-R013)"
+                    .into(),
+            ));
+        }
+        if req.expert_profile.is_some() && !budgeted {
+            return Err(Refusal::Option(
+                "device.expert_profile needs device.expert_cache_mib (or device.vram_governor): the profile preloads \
+                 the expert cache, and without a budget every expert of the device layers is already on the card \
+                 (ADR 0021)"
+                    .into(),
+            ));
+        }
+    }
     if !qwen4 {
         if req.expert_profile.is_some() {
             return Err(refuse(
@@ -743,7 +788,7 @@ fn vulkan_attempt(
                 expert_profile: req.expert_profile.map(Path::to_path_buf),
                 vram_reserve_mib: req.vram_reserve_mib,
                 vram_budget_mib: req.vram_budget_mib,
-                vram_governor: req.vram_governor.unwrap_or(false),
+                vram_governor: governor,
                 mtp_path: req.mtp_path.map(Path::to_path_buf),
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
                 expert_adapt_every: req.expert_adapt_every,

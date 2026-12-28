@@ -186,6 +186,57 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
         matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_segment_mib"),
         "{r:?}"
     );
+    // S08-R013 / ADR 0056 on Vulkan qwen4exp: the profile, adaptive pass and profile save need the budget, and the
+    // governor stands in for it (on by default with a per-expert placement).
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.vram_governor = Some(false);
+    spec.expert_adapt_every = Some(8);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_))
+            && r.to_string()
+                .contains("device.expert_adapt_every needs device.expert_cache_mib"),
+        "{r:?}"
+    );
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.vram_governor = Some(false);
+    spec.expert_profile = Some(profile.as_path());
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_))
+            && r.to_string()
+                .contains("device.expert_profile needs device.expert_cache_mib"),
+        "{r:?}"
+    );
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.vram_governor = Some(false);
+    spec.expert_profile_save = Some(profile.as_path());
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_))
+            && r.to_string()
+                .contains("device.expert_profile_save and device.expert_profile_save_every need"),
+        "{r:?}"
+    );
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.vram_governor = Some(true);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_))
+            && r.to_string()
+                .contains("device.vram_governor needs device.expert_profile"),
+        "{r:?}"
+    );
+    // The governor default (on with a placement) stands in for the budget, so the profile keys pass the choice.
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_adapt_every = Some(8);
+    spec.expert_profile_save = Some(profile.as_path());
+    let r = reason(choose(&spec, Probe::Absent));
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter);
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
 }
 
 // ADR 0047, S19-R117: the Vulkan choice honours the absent probe instead of opening a device

@@ -47,13 +47,16 @@ below was written before the port; the current state is in this block and in `vu
   90 QSA selections (9 tokens x 10 sparse layers), final logits relative 7.5e-2 and top-1 equal to CPU (CPU batch
   145.7 s). Opening the same file with context 65,536 and a 6 GiB cache holds 12,637,865,792 device bytes
   (12.64 GB, under the 13.5 GB cap); a 2,060-token prompt at that context with q4 KV and an 8 GiB cache held
-  12,447,139,648 device bytes and prefill 70.2 tok/s. The full 65,536-token prompt is a separate long run.
+  12,447,139,648 device bytes and prefill 70.2 tok/s. **Full 65,536-token real prefill** (same file, 6 GiB cache,
+  f32 KV, context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): 1,116.9 s = 58.7 tok/s, 1,228,001 expert misses
+  (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
+  2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** speed is well below HIP (decode ~14 tok/s against 40-60; cold
   prefill ~28 tok/s on 8 tokens against ~289 at 4k warm; 73.8 tok/s on 2,060 tokens): every layer synchronises for
   the router readback, experts are uploaded through a host staging copy on demand, and the CPU pool is not
   overlapped and measured slightly slower; no paged/ring KV; QSA sparse attention is a single cell-list decode loop
-  per row in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB); full
-  `scripts/ci.sh` has not been run for item 1 yet.
+  per row in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). The full
+  `scripts/ci.sh` run for item 1 is the remaining gate.
 
 ## Inventory (original, 2026-12-28)
 
