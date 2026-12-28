@@ -7,8 +7,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::deltanet::LinearState;
+use strata_engine::model::LayerState;
 use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
+use strata_engine::qsa::IndexCache;
 use strata_engine::rope::{Sections, pair_on_extra_track};
+use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
@@ -1240,6 +1245,293 @@ impl<'a> Qwen4Vk<'a> {
                 self.vk.fill_zero(&p.hist)?;
             }
         }
+        Ok(())
+    }
+
+    /// The sequence as the CPU engine's state: conv histories and recurrent states of the delta layers, the first
+    /// `pos` KV cells and QSA indexer caches of the attention layers, the PLE history and the n-gram ring.
+    ///
+    /// # Errors
+    /// [`VkError`] on a readback failure or a model whose PLE block is not loaded on a layer.
+    pub fn state(&self) -> Result<SeqState4, VkError> {
+        let hp = &self.cpu.hp;
+        let width = hp.n_head_kv * hp.head_dim;
+        let pos = self.pos as usize;
+        let cells = pos * width;
+        let mut parts: Vec<(&Buffer, u64)> = Vec::new();
+        for l in &self.w.layers {
+            match &l.mixer {
+                MixerW::Delta { hist, state, .. } => {
+                    parts.push((hist, 4 * hp.linear.window_len() as u64));
+                    parts.push((state, 4 * hp.linear.state_len() as u64));
+                }
+                MixerW::Attn { kc, vc, qsa, .. } => {
+                    parts.push((kc, 4 * cells as u64));
+                    parts.push((vc, 4 * cells as u64));
+                    if let Some(q) = qsa {
+                        let blocks = pos / q.ratio;
+                        parts.push((&q.raw, 4 * (pos * q.dim) as u64));
+                        parts.push((&q.pooled, 4 * (blocks * q.dim) as u64));
+                    }
+                }
+            }
+        }
+        let ple = self.w.layers.iter().find_map(|l| l.ple.as_ref()).map(|p| {
+            (
+                &p.hist,
+                4 * hp
+                    .ple
+                    .as_ref()
+                    .map_or(0, |ph| ph.history_len(hp.hc, hp.n_embd)) as u64,
+            )
+        });
+        if hp.ple.is_some() && ple.is_none() {
+            return Err(VkError::new(
+                "the PLE block is configured but not loaded on any layer".into(),
+            ));
+        }
+        if let Some((b, n)) = &ple {
+            parts.push((b, *n));
+        }
+        let mut parts_out = self.vk.download_many(&parts)?.into_iter();
+        let f32s = |b: Vec<u8>| -> Vec<f32> {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+        let mut layers = Vec::with_capacity(self.w.layers.len());
+        for l in &self.w.layers {
+            layers.push(match &l.mixer {
+                MixerW::Delta { .. } => {
+                    let conv = f32s(parts_out.next().unwrap_or_default());
+                    let s = f32s(parts_out.next().unwrap_or_default());
+                    LayerState::Linear(LinearState { conv, s })
+                }
+                MixerW::Attn { qsa, .. } => {
+                    let k = f32s(parts_out.next().unwrap_or_default());
+                    let v = f32s(parts_out.next().unwrap_or_default());
+                    let index = if let Some(q) = qsa {
+                        let raw_k = f32s(parts_out.next().unwrap_or_default());
+                        let pooled = f32s(parts_out.next().unwrap_or_default());
+                        if pos == 0 {
+                            IndexCache::default()
+                        } else {
+                            IndexCache {
+                                dim: q.dim,
+                                ratio: q.ratio,
+                                raw: raw_k,
+                                pooled,
+                            }
+                        }
+                    } else {
+                        IndexCache::default()
+                    };
+                    LayerState::Attn(KvCache {
+                        format: KvFormat::F32,
+                        k: KvStore::from_f32(KvFormat::F32, &k, width),
+                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                        index,
+                    })
+                }
+            });
+        }
+        let ple_hist = ple
+            .map(|_| f32s(parts_out.next().unwrap_or_default()))
+            .unwrap_or_default();
+        Ok(SeqState4 {
+            pos: self.pos,
+            layers,
+            ple_hist,
+            prev: self.prev.clone(),
+        })
+    }
+
+    /// The session as a `qwen4exp` slot file (the CPU engine's own kind, so any engine restores it): the token ids,
+    /// the logits after the last one and the state at the current position.
+    ///
+    /// # Errors
+    /// [`VkError`] on a readback failure.
+    pub fn slot_bytes(&self, ids: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
+        let st = self.state()?;
+        let id = self.set.model_id().to_string();
+        Ok(Slot::encode_qwen4(&id, ids, &st, logits))
+    }
+
+    /// Installs a slot file; returns its token ids and stored logits.
+    ///
+    /// # Errors
+    /// [`VkError`] for a foreign or damaged file, one longer than this engine's context, or a state that does not fit
+    /// the model's layer kinds and shapes.
+    pub fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
+        let id = self.set.model_id().to_string();
+        let slot = Slot::decode(bytes, &id).map_err(|e| VkError::new(e.to_string()))?;
+        let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
+        let st = slot
+            .into_qwen4(&self.cpu)
+            .map_err(|e| VkError::new(e.to_string()))?;
+        self.install_state(&st)?;
+        Ok((ids, logits))
+    }
+
+    /// Replaces the sequence with `st` (from [`Self::state`] or a slot of any engine): uploads the delta layers'
+    /// histories and recurrent states, the first KV cells and indexer caches, the PLE history and sets the position
+    /// and n-gram ring. Cells past the position stay dead.
+    ///
+    /// # Errors
+    /// [`VkError`] for a state that does not fit this model (layer kinds or sizes, a position past the cache) or an
+    /// upload failure.
+    pub fn install_state(&mut self, st: &SeqState4) -> Result<(), VkError> {
+        let hp = &self.cpu.hp;
+        let width = hp.n_head_kv * hp.head_dim;
+        let pos = st.pos as usize;
+        if pos > self.max_ctx {
+            return Err(VkError::new(format!(
+                "the state holds {pos} positions, the cache {}",
+                self.max_ctx
+            )));
+        }
+        if st.layers.len() != self.w.layers.len() {
+            return Err(VkError::new(format!(
+                "the state has {} layers, the model {}",
+                st.layers.len(),
+                self.w.layers.len()
+            )));
+        }
+        let expected_ple = hp
+            .ple
+            .as_ref()
+            .map_or(0, |ph| ph.history_len(hp.hc, hp.n_embd));
+        if st.ple_hist.len() != expected_ple {
+            return Err(VkError::new(format!(
+                "the PLE history holds {}, the model {expected_ple}",
+                st.ple_hist.len()
+            )));
+        }
+        let want_prev = hp.ple.as_ref().map_or(0, |ph| pos.min(ph.ngram - 1));
+        if st.prev.len() != want_prev {
+            return Err(VkError::new(format!(
+                "expected {want_prev} n-gram history tokens, found {}",
+                st.prev.len()
+            )));
+        }
+        if hp.ple.is_some()
+            && let Some(&t) = st.prev.iter().find(|&&t| t < 0 || t as usize >= hp.n_vocab)
+        {
+            return Err(VkError::new(format!(
+                "n-gram history token {t} is outside the vocabulary"
+            )));
+        }
+        // Validate every layer and collect its device bytes before writing anything, so a bad state leaves the
+        // sequence as it was.
+        let mut pending: Vec<(&Buffer, Vec<u8>)> = Vec::new();
+        for (il, (l, ls)) in self.w.layers.iter().zip(&st.layers).enumerate() {
+            match (&l.mixer, ls) {
+                (MixerW::Delta { hist, state, .. }, LayerState::Linear(s)) => {
+                    if s.conv.len() != hp.linear.window_len() || s.s.len() != hp.linear.state_len()
+                    {
+                        return Err(VkError::new(format!(
+                            "the state of delta layer {il} has the wrong size"
+                        )));
+                    }
+                    if !s.conv.is_empty() {
+                        pending.push((hist, f32s(&s.conv)));
+                    }
+                    if !s.s.is_empty() {
+                        pending.push((state, f32s(&s.s)));
+                    }
+                }
+                (MixerW::Attn { kc, vc, qsa, .. }, LayerState::Attn(c)) => {
+                    if c.k.len() != c.v.len() || !c.k.len().is_multiple_of(width) {
+                        return Err(VkError::new(format!(
+                            "the KV of attention layer {il} is not whole cells of {width}"
+                        )));
+                    }
+                    let cells = c.k.len() / width;
+                    if cells != pos {
+                        return Err(VkError::new(format!(
+                            "the KV of attention layer {il} has {cells} cells, the state {pos}"
+                        )));
+                    }
+                    let k = c.k.as_f32();
+                    let v = c.v.as_f32();
+                    if k.len() != cells * width || v.len() != cells * width {
+                        return Err(VkError::new(format!(
+                            "the KV of attention layer {il} does not decode to {cells} cells"
+                        )));
+                    }
+                    if !k.is_empty() {
+                        pending.push((kc, f32s(&k)));
+                        pending.push((vc, f32s(&v)));
+                    }
+                    match qsa {
+                        Some(q) => {
+                            let ix = &c.index;
+                            if ix.dim == 0 && ix.raw.is_empty() && ix.pooled.is_empty() {
+                                if cells > 0 {
+                                    return Err(VkError::new(format!(
+                                        "attention layer {il} has no saved indexer keys for {cells} cells"
+                                    )));
+                                }
+                            } else {
+                                if ix.dim != q.dim || ix.ratio != q.ratio {
+                                    return Err(VkError::new(format!(
+                                        "the indexer of attention layer {il} has shape {}x{}, the layer {}x{}",
+                                        ix.dim, ix.ratio, q.dim, q.ratio
+                                    )));
+                                }
+                                if ix.cells() != cells || ix.pooled.len() != cells / q.ratio * q.dim
+                                {
+                                    return Err(VkError::new(format!(
+                                        "the indexer of attention layer {il} does not hold {cells} cells"
+                                    )));
+                                }
+                                if !ix.raw.is_empty() {
+                                    pending.push((&q.raw, f32s(&ix.raw)));
+                                }
+                                if !ix.pooled.is_empty() {
+                                    pending.push((&q.pooled, f32s(&ix.pooled)));
+                                }
+                            }
+                        }
+                        None => {
+                            let ix = &c.index;
+                            if ix.dim != 0 || !ix.raw.is_empty() || !ix.pooled.is_empty() {
+                                return Err(VkError::new(format!(
+                                    "attention layer {il} carries indexer keys but has no indexer"
+                                )));
+                            }
+                        }
+                    }
+                }
+                (_, _) => {
+                    return Err(VkError::new(format!(
+                        "layer {il} of the state is of another kind"
+                    )));
+                }
+            }
+        }
+        if let Some(ph) = &hp.ple {
+            let l = self
+                .w
+                .layers
+                .get(ph.layer)
+                .and_then(|l| l.ple.as_ref())
+                .ok_or_else(|| VkError::new("the PLE layer is not loaded".into()))?;
+            if !st.ple_hist.is_empty() {
+                pending.push((&l.hist, f32s(&st.ple_hist)));
+            }
+        }
+        let parts: Vec<(&Buffer, u64, &[u8])> = pending
+            .iter()
+            .map(|(b, d)| (*b, 0u64, d.as_slice()))
+            .collect();
+        if !parts.is_empty() {
+            self.vk.upload_many(&parts)?;
+        }
+        self.pos = st.pos;
+        self.prev.clone_from(&st.prev);
         Ok(())
     }
 

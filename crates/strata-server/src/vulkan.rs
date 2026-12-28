@@ -137,17 +137,13 @@ impl VulkanModel {
     fn slot_bytes(&self, history: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
         match self {
             Self::Bonsai(e) => e.slot_bytes(history, logits),
-            Self::Qwen4(_) => Err(VkError::new(
-                "slot files for qwen4exp on Vulkan are not built yet".into(),
-            )),
+            Self::Qwen4(e) => e.slot_bytes(history, logits),
         }
     }
     fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
         match self {
             Self::Bonsai(e) => e.load_slot(bytes),
-            Self::Qwen4(_) => Err(VkError::new(
-                "slot files for qwen4exp on Vulkan are not built yet".into(),
-            )),
+            Self::Qwen4(e) => e.load_slot(bytes),
         }
     }
     fn vocab(&self) -> usize {
