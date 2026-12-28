@@ -1,6 +1,6 @@
 # ADR 0060: HIP kernel hardening and operation ownership
 
-Status: **accepted; correctness packages integrated at `651b1d72` (2026-12-28), serial HIP gate passed at `35c111d1` (542 passed, 0 failed, 58 ignored), full CI passed at `8b65bd40` (2,745 default + 1,037 device tests), real-file A/B and D8 evaluation pending**. Supersedes no earlier ADR; implements the findings in `research/hip-kernel-sweep-2026-12-28.md`.
+Status: **accepted; correctness packages integrated at `651b1d72` (2026-12-28), serial HIP gate passed at `35c111d1` (542 passed, 0 failed, 58 ignored), full CI passed at `8b65bd40` (2,745 default + 1,037 device tests), real-file A/B and D8 evaluation pending; both read-only audits found no further correctness blockers**. Supersedes no earlier ADR; implements the findings in `research/hip-kernel-sweep-2026-12-28.md`.
 
 ## Context
 
