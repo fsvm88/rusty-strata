@@ -1,0 +1,195 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Grouped K-quant expert prompt GEMM on the matrix cores: one workgroup of 128 threads computes a 16-pair x 64-row
+// output tile for one group of up to 16 pairs sharing a weight matrix (Q4_K/Q5_K/Q6_K weights dequantised to f16 in
+// shared memory, Q8_K activations dequantised from qa/da into shared f16). Grid
+// [ceil(rows / 64), ceil(entries / 16), 1]; the table is the same group-of-16 uvec4 form as the other slot kernels:
+// xy = shared weight address, z = output row slot (bit 31 marks a padded inactive pair), w = activation block base.
+// Push { rows, cols, kind, extra }. Output is written only for active entries and rows below `rows`.
+
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { uint w[]; };
+layout(push_constant) uniform Pc { uint rows; uint cols; uint kind; uint extra; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufSlots { uvec4 info[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufKv { uint kvt[]; };
+
+#include "kquant_items.glsl"
+
+const uint SA_STRIDE = 72u;
+const uint SB_STRIDE = 72u;
+shared float16_t sa[16u * SA_STRIDE];
+shared float16_t sb[64u * SB_STRIDE];
+shared float sC[4u][16u * 16u];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint base = gl_WorkGroupID.y * 64u;
+    if ((info[base].z & 0x80000000u) != 0u) {
+        return;
+    }
+    const uint row_tile = gl_WorkGroupID.x * 64u;
+    const uint blocks = pc.cols >> 8u;
+    const uint kind = pc.kind & 0xFFu;
+    const uvec4 e0 = info[base];
+    W wbuf = W(e0.xy);
+    const uint tr = t >> 1u;
+    const uint th = t & 1u;
+    const uint wr = row_tile + tr;
+    const uint ap = t >> 3u;
+    const uint aw = t & 7u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+        acc[g] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    for (uint ks = 0u; ks < pc.cols / 64u; ++ks) {
+        const uint blk = ks >> 2u;
+        const uint qtr = ks & 3u;
+        const uint sb_base = tr * SB_STRIDE + th * 32u;
+        if (wr < pc.rows) {
+            if (kind == 0u) {
+                const uint off = wr * blocks * 144u + blk * 144u;
+                const uint sub = qtr * 2u + th;
+                const float d = f16_low(byte_word(wbuf, off));
+                const float dmin = f16_low(byte_word(wbuf, off + 2u));
+                const uvec2 dm = k4_scale_min(wbuf, off, sub);
+                const uint j = sub >> 1u;
+                const uint hi = sub & 1u;
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint qw = byte_word(wbuf, off + 16u + j * 32u + 4u * q);
+                    const uint nib = nibbles(qw, hi == 1u);
+                    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                        const int code = int((nib >> (8u * b)) & 0xFFu);
+                        const float v = d * float(int(dm.x) * code) - dmin * float(int(dm.y));
+                        sb[sb_base + q * 4u + b] = float16_t(v);
+                    }
+                }
+            } else if (kind == 1u) {
+                const uint off = wr * blocks * 176u + blk * 176u;
+                const uint sub = qtr * 2u + th;
+                const float d = f16_low(byte_word(wbuf, off));
+                const float dmin = f16_low(byte_word(wbuf, off + 2u));
+                const uvec2 dm = k4_scale_min(wbuf, off, sub);
+                const uint j = sub >> 1u;
+                const uint hi = sub & 1u;
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint qw = byte_word(wbuf, off + 48u + j * 32u + 4u * q);
+                    const uint qhw = byte_word(wbuf, off + 16u + 4u * q);
+                    const uint nib = nibbles(qw, hi == 1u);
+                    const uint au = nib | (((qhw >> (2u * j + hi)) & 0x01010101u) << 4u);
+                    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                        const int code = int((au >> (8u * b)) & 0xFFu);
+                        const float v = d * float(int(dm.x) * code) - dmin * float(int(dm.y));
+                        sb[sb_base + q * 4u + b] = float16_t(v);
+                    }
+                }
+            } else {
+                const uint off = wr * blocks * 210u + blk * 210u;
+                const float d = f16_low(byte_word(wbuf, off + 208u));
+                [[unroll]] for (uint m = 0u; m < 2u; ++m) {
+                    const uint j = qtr * 4u + th * 2u + m;
+                    const uint n = j >> 3u;
+                    const uint rem = j & 7u;
+                    const uint s = rem >> 1u;
+                    const uint l0 = (rem & 1u) * 16u;
+                    int sc = int(kbyte(wbuf, off + 192u + j));
+                    if (sc >= 128) {
+                        sc -= 256;
+                    }
+                    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                        const uint l = l0 + 4u * q;
+                        const uint qlw = byte_word(wbuf, off + n * 64u + (s & 1u) * 32u + l);
+                        const uint nib = nibbles(qlw, s >= 2u);
+                        const uint qhw = byte_word(wbuf, off + 128u + n * 32u + l);
+                        const uint au = nib | (((qhw >> (2u * s)) & 0x03030303u) << 4u);
+                        [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                            const int code = int((au >> (8u * b)) & 0xFFu);
+                            const float v = d * float(sc * (code - 32));
+                            sb[sb_base + m * 16u + q * 4u + b] = float16_t(v);
+                        }
+                    }
+                }
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                sb[sb_base + i] = float16_t(0.0);
+            }
+        }
+        [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+            const uvec4 gent = info[base + g * 16u];
+            const bool gactive = (gent.z & 0x80000000u) == 0u;
+            if (gactive) {
+                const uvec4 aent = info[base + g * 16u + ap];
+                const bool a_active = (aent.z & 0x80000000u) == 0u;
+                const uint sa_base = ap * SA_STRIDE + aw * 8u;
+                if (a_active) {
+                    const uint ab = aent.w + blk;
+                    const float xs = da[ab];
+                    const uint wa = ab * 64u + qtr * 16u + aw * 2u;
+                    [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                        const uint word = qa[wa + j];
+                        [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                            int q = int((word >> (8u * b)) & 0xFFu);
+                            if (q >= 128) {
+                                q -= 256;
+                            }
+                            sa[sa_base + j * 4u + b] = float16_t(xs * float(q));
+                        }
+                    }
+                } else {
+                    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                        sa[sa_base + i] = float16_t(0.0);
+                    }
+                }
+            }
+            barrier();
+            if (gactive) {
+                [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+                    coopMatLoad(ma, sa, kk * 16u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(
+                        mb, sb, (sg * 16u) * SB_STRIDE + kk * 16u, SB_STRIDE,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[g] = coopMatMulAdd(ma, mb, acc[g]);
+                }
+            }
+            barrier();
+        }
+    }
+    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+        const uvec4 gent = info[base + g * 16u];
+        if ((gent.z & 0x80000000u) != 0u) {
+            continue;
+        }
+        coopMatStore(acc[g], sC[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint idx = lane; idx < 256u; idx += 32u) {
+            const uint p_local = idx >> 4u;
+            const uint row_local = idx & 15u;
+            const uvec4 ent = info[base + g * 16u + p_local];
+            if ((ent.z & 0x80000000u) == 0u) {
+                const uint out_row = row_tile + sg * 16u + row_local;
+                if (out_row < pc.rows) {
+                    y[(ent.z & 0x7FFFFFFFu) * pc.rows + out_row] = sC[sg][idx];
+                }
+            }
+        }
+        barrier();
+    }
+}

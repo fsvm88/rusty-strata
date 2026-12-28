@@ -805,6 +805,7 @@ struct Pipes {
     kquant_t: Pipeline,
     kquant_slots: Option<Pipeline>,
     kquant_slots4: Option<Pipeline>,
+    kquant_coop: Pipeline,
     kquant_ids: Option<Pipeline>,
     gemm_q8_0: Pipeline,
     gemm_q8_0_coop: Pipeline,
@@ -1664,6 +1665,7 @@ impl<'a> Qwen4Vk<'a> {
             } else {
                 None
             },
+            kquant_coop: glsl(&vk, "kquant_matvec_coop", 5, 16, Some(32))?,
             kquant_ids: if vk.buffer_device_address() {
                 Some(glsl(&vk, "kquant_matvec_ids", 6, 16, None)?)
             } else {
@@ -2059,7 +2061,7 @@ impl<'a> Qwen4Vk<'a> {
         }
         let n_layer = hp.n_layer;
         let pin_limit_init = cache.capacity * 19 / 20;
-        let tab_entries = (chunk * hp.n_expert_used + 3 * hp.n_expert).max(64);
+        let tab_entries = (chunk * hp.n_expert_used + 63 * hp.n_expert).max(64);
         let mut slot_tabs = Vec::with_capacity(6);
         for _ in 0..6 {
             slot_tabs.push(vk.device_buffer_mapped((tab_entries * 16) as u64)?);
@@ -4292,6 +4294,7 @@ impl<'a> Qwen4Vk<'a> {
         let e_blocks = (e / 256) as u32;
         let ff_blocks = (ff / 256) as u32;
         let mut groups4 = 0usize;
+        let mut groups64 = 0usize;
         {
             let mut at = 0usize;
             while at < np {
@@ -4301,25 +4304,43 @@ impl<'a> Qwen4Vk<'a> {
                     end += 1;
                 }
                 groups4 += (end - at).div_ceil(4);
+                groups64 += (end - at).div_ceil(64);
                 at = end;
             }
         }
-        // Same-expert pairs share one weight read in the four-pair kernel; use it while padding the last group of
-        // each expert stays under a third of the pair count (large chunks have ~16 pairs per expert, a tiny tail chunk
-        // falls back to the one-pair kernel).
-        let use4 = gk <= 2
-            && dk <= 2
+        // Same-expert pairs share one weight read in the multi-pair kernels. Production-width chunks use the
+        // cooperative-matrix kernel (up to 64 pairs = four 16-pair groups sharing one weight tile) when the padded
+        // group count stays under 150% of the pairs; smaller or synthetic shapes use the exact four-pair or one-pair
+        // kernel.
+        let kquant_ok = gk <= 2 && dk <= 2;
+        let use_coop =
+            kquant_ok && self.cpu.hp.n_embd >= 1024 && np >= 16 && groups64 * 64 <= np * 3 / 2;
+        let use4 = !use_coop
+            && kquant_ok
             && np >= 4
             && groups4 * 4 <= np * 3 / 2
             && self.pipes.kquant_slots4.is_some();
-        let groups = if use4 { groups4 } else { np };
+        let tile = if use_coop {
+            64
+        } else if use4 {
+            4
+        } else {
+            1
+        };
+        let groups = if use_coop {
+            groups64
+        } else if use4 {
+            groups4
+        } else {
+            np
+        };
         let mut gate_tab = Vec::new();
         let mut up_tab = Vec::new();
         let mut down_tab = Vec::new();
-        if use4 {
-            gate_tab.reserve(groups * 4);
-            up_tab.reserve(groups * 4);
-            down_tab.reserve(groups * 4);
+        if tile > 1 {
+            gate_tab.reserve(groups * tile);
+            up_tab.reserve(groups * tile);
+            down_tab.reserve(groups * tile);
             let mut at = 0usize;
             while at < np {
                 let gslot = pairs[at].gslot;
@@ -4329,9 +4350,9 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 let mut j = at;
                 while j < end {
-                    let cnt = (end - j).min(4);
+                    let cnt = (end - j).min(tile);
                     let first = pairs[j];
-                    for k in 0..4 {
+                    for k in 0..tile {
                         if k < cnt {
                             let e = pairs[j + k];
                             let jj = (j + k) as u32;
@@ -4339,9 +4360,9 @@ impl<'a> Qwen4Vk<'a> {
                             up_tab.push((e.addrs[1], jj, e.t * e_blocks));
                             down_tab.push((e.addrs[2], e.p, jj * ff_blocks));
                         } else {
-                            gate_tab.push((first.addrs[0], 0x8000_0000, first.t * e_blocks));
-                            up_tab.push((first.addrs[1], 0x8000_0000, first.t * e_blocks));
-                            down_tab.push((first.addrs[2], 0x8000_0000, (j as u32) * ff_blocks));
+                            gate_tab.push((first.addrs[0], 0x8000_0000, 0));
+                            up_tab.push((first.addrs[1], 0x8000_0000, 0));
+                            down_tab.push((first.addrs[2], 0x8000_0000, 0));
                         }
                     }
                     j += cnt;
@@ -4362,12 +4383,15 @@ impl<'a> Qwen4Vk<'a> {
         self.write_slot_table(table_base, &gate_tab)?;
         self.write_slot_table(table_base + 1, &up_tab)?;
         self.write_slot_table(table_base + 2, &down_tab)?;
-        let (pipe, grid_y) = if use4 {
+        let (pipe, grid_y, row_div) = if use_coop {
+            (&self.pipes.kquant_coop, groups as u32, 64u32)
+        } else if use4 {
             (
                 self.pipes.kquant_slots4.as_ref().ok_or_else(|| {
                     VkError::new("slot-indexed 4-pair pipeline is not built".into())
                 })?,
                 groups as u32,
+                8u32,
             )
         } else {
             (
@@ -4375,6 +4399,7 @@ impl<'a> Qwen4Vk<'a> {
                     VkError::new("slot-indexed k-quant pipeline is not built".into())
                 })?,
                 np as u32,
+                8u32,
             )
         };
         self.quantize_chunk_act(rec, &cs.cur, e, WKind::Quant(gk), rows)?;
@@ -4398,7 +4423,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk),
-            [(ff as u32).div_ceil(8).max(1), grid_y, 1],
+            [(ff as u32).div_ceil(row_div).max(1), grid_y, 1],
         )?;
         run(
             &self.vk,
@@ -4412,7 +4437,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk),
-            [(ff as u32).div_ceil(8).max(1), grid_y, 1],
+            [(ff as u32).div_ceil(row_div).max(1), grid_y, 1],
         )?;
         let nblocks = (np * ff / 256) as u32;
         let push = nblocks.to_le_bytes().to_vec();
@@ -4442,7 +4467,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(e, ff, dk),
-            [(e as u32).div_ceil(8).max(1), grid_y, 1],
+            [(e as u32).div_ceil(row_div).max(1), grid_y, 1],
         )
     }
 

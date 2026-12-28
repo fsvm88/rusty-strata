@@ -316,3 +316,170 @@ fn four_pair_slots_match_scalar_slots_bit_for_bit() {
     vk.free_pipeline(scalar);
     vk.free_pipeline(quad);
 }
+
+#[test]
+fn coop_grouped_kquant_matches_scalar_slots() {
+    let Ok(vk) = Vulkan::new() else { return };
+    if !vk.buffer_device_address() {
+        return;
+    }
+    let (Some(p1), Some(pcoop)) = (shader("kquant_matvec_slots"), shader("kquant_matvec_coop"))
+    else {
+        return;
+    };
+    let scalar = vk.pipeline(p1, 5, 16, None).unwrap();
+    let coop = vk.pipeline(pcoop, 5, 16, Some(32)).unwrap();
+    let mut rng = Rng(0x5107_0006);
+    let rows = 128usize;
+    let cols = 512usize;
+    let blocks = cols / 256;
+    let np = 20usize;
+    let groups = np.div_ceil(64);
+    for kind in 0u32..=2u32 {
+        let block = match kind {
+            0 => 144usize,
+            1 => 176usize,
+            _ => 210usize,
+        };
+        let n = rows * blocks * block;
+        let mut w = vec![0u8; n];
+        for blk in w.chunks_exact_mut(block) {
+            for x in blk.iter_mut() {
+                *x = (rng.next() & 0xFF) as u8;
+            }
+            if kind == 2 {
+                let d = f32_to_f16(0.001 + 0.002 * rng.unit().abs()).to_le_bytes();
+                blk[208..210].copy_from_slice(&d);
+            } else {
+                let d = f32_to_f16(0.004 + 0.012 * rng.unit().abs()).to_le_bytes();
+                let dmin = f32_to_f16(0.002 + 0.006 * rng.unit().abs()).to_le_bytes();
+                blk[0..2].copy_from_slice(&d);
+                blk[2..4].copy_from_slice(&dmin);
+            }
+        }
+        let padded = w.len().next_multiple_of(4) + 8;
+        w.resize(padded, 0);
+        let bw = vk.buffer(w.len() as u64).unwrap();
+        vk.upload(&bw, &w).unwrap();
+        let mut qa = Vec::new();
+        let mut da = Vec::new();
+        for _ in 0..np {
+            let act: Vec<f32> = (0..cols).map(|_| rng.unit() * 2.0).collect();
+            for b in quantize_q8_k(&act) {
+                for word_i in 0..64 {
+                    let mut word = [0u8; 4];
+                    for j in 0..4 {
+                        word[j] = b.qs[word_i * 4 + j] as u8;
+                    }
+                    qa.extend_from_slice(&u32::from_le_bytes(word).to_le_bytes());
+                }
+                da.push(b.d);
+            }
+        }
+        let bqa = vk.buffer(qa.len() as u64).unwrap();
+        vk.upload(&bqa, &qa).unwrap();
+        let bda = vk.buffer((da.len() * 4) as u64).unwrap();
+        let da_bytes: Vec<u8> = da.iter().flat_map(|v| v.to_le_bytes()).collect();
+        vk.upload(&bda, &da_bytes).unwrap();
+        let bkv = vk.buffer(4).unwrap();
+        vk.upload(&bkv, &0u32.to_le_bytes()).unwrap();
+        let addr = bw.device_address();
+        let mut scalar_info = Vec::new();
+        for g in 0..np {
+            scalar_info.extend_from_slice(&(addr as u32).to_le_bytes());
+            scalar_info.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
+            scalar_info.extend_from_slice(&(g as u32).to_le_bytes());
+            scalar_info.extend_from_slice(&((g * blocks) as u32).to_le_bytes());
+        }
+        let mut coop_info = Vec::new();
+        for grp in 0..groups {
+            let first = grp * 64;
+            for k in 0..64 {
+                let g = first + k;
+                coop_info.extend_from_slice(&(addr as u32).to_le_bytes());
+                coop_info.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
+                if g < np {
+                    coop_info.extend_from_slice(&(g as u32).to_le_bytes());
+                    coop_info.extend_from_slice(&((g * blocks) as u32).to_le_bytes());
+                } else {
+                    coop_info.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+                    coop_info.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+        }
+        let btab1 = vk.buffer(scalar_info.len() as u64).unwrap();
+        vk.upload(&btab1, &scalar_info).unwrap();
+        let btabc = vk.buffer(coop_info.len() as u64).unwrap();
+        vk.upload(&btabc, &coop_info).unwrap();
+        let y1 = vk.buffer((np * rows * 4) as u64).unwrap();
+        let yc = vk.buffer((groups * 64 * rows * 4) as u64).unwrap();
+        vk.upload(&yc, &vec![0u8; groups * 64 * rows * 4]).unwrap();
+        let mut rec = vk.record().unwrap();
+        vk.dispatch(
+            &mut rec,
+            &scalar,
+            &[
+                Bind::all(&btab1),
+                Bind::all(&bqa),
+                Bind::all(&bda),
+                Bind::all(&y1),
+                Bind::all(&bkv),
+            ],
+            &pc(&[rows as u32, cols as u32, kind, 0]),
+            [(rows as u32).div_ceil(8), np as u32, 1],
+        )
+        .unwrap();
+        vk.barrier(&mut rec);
+        vk.dispatch(
+            &mut rec,
+            &coop,
+            &[
+                Bind::all(&btabc),
+                Bind::all(&bqa),
+                Bind::all(&bda),
+                Bind::all(&yc),
+                Bind::all(&bkv),
+            ],
+            &pc(&[rows as u32, cols as u32, kind, 0]),
+            [(rows as u32).div_ceil(64), groups as u32, 1],
+        )
+        .unwrap();
+        vk.barrier(&mut rec);
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        let a = vk.download(&y1, (np * rows * 4) as u64).unwrap();
+        let b = vk.download(&yc, (groups * 64 * rows * 4) as u64).unwrap();
+        let av: Vec<f32> = a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let bv: Vec<f32> = b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let mut max = 0f32;
+        let mut scale = 0f32;
+        for i in 0..np * rows {
+            let d = (av[i] - bv[i]).abs();
+            max = max.max(d);
+            scale = scale.max(av[i].abs());
+        }
+        let rel = max / scale.max(1e-6);
+        eprintln!("coop grouped kind {kind}: rel {rel:.3e}");
+        assert!(rel < 5e-3, "coop grouped kind {kind}: rel {rel:.3e}");
+        assert!(
+            bv[np * rows..].iter().all(|&v| v == 0.0),
+            "coop grouped kind {kind}: padded group wrote past the real pairs"
+        );
+        vk.free_recorder(rec);
+        for buf in [bw, bqa, bda, bkv, btab1, btabc, y1, yc] {
+            vk.free_buffer(buf);
+        }
+    }
+    vk.free_pipeline(scalar);
+    vk.free_pipeline(coop);
+}
