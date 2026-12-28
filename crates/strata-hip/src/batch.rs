@@ -973,6 +973,7 @@ impl Hip {
     /// RMS norm of `rows` consecutive rows of `n` values.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for an invalid shape, overflowing dimensions, or a buffer smaller than its rows;
     /// [`HipError::Hip`] on a launch failure.
     pub fn rms_norm_rows(
         &self,
@@ -1010,7 +1011,8 @@ impl Hip {
     /// QK RMS norm and NEOX rope for the `n_head` heads of `rows` tokens at positions `pos0..pos0 + rows`.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a head length over 256; [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for an invalid head/rotation shape, overflowing dimensions, or short input, output,
+    /// gain, or sections buffers; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn qk_norm_rope_rows(
         &self,
@@ -1782,7 +1784,8 @@ impl Hip {
     /// into the tile table: one device launch, no host round trip.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] outside `1..=256` pairs or experts; a device fault otherwise.
+    /// [`HipError::Invalid`] outside `1..=256` pairs or experts, or when `ids` or a tile buffer is too small;
+    /// [`HipError::Hip`] on a launch failure.
     pub fn bucket_build(
         &self,
         ids: &Buffer,
@@ -2025,7 +2028,8 @@ impl Hip {
     /// token rows of `e` values: the routed-expert combine of a bucketed chunk.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for an empty shape; a device fault otherwise.
+    /// [`HipError::Invalid`] for an empty or overflowing shape, or when `out`, `tmp`, or `wts` is too small;
+    /// [`HipError::Hip`] on a launch failure.
     pub fn combine_pairs(
         &self,
         out: &Buffer,
@@ -2182,6 +2186,7 @@ impl Hip {
     /// RoPE alone (no QK norm) for the `n_head` heads of `rows` tokens at positions `pos0..pos0 + rows`.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for an invalid rotation shape, overflowing dimensions, or short input/output buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn rope_rows(
@@ -2225,6 +2230,7 @@ impl Hip {
     /// `a[row] += b` for `rows` rows of width `n` (a per-channel bias).
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short `a`/`b` buffers;
     /// [`HipError::Hip`] on a launch failure.
     pub fn add_bias_rows(
         &self,
@@ -2252,6 +2258,7 @@ impl Hip {
     /// scalar left on the device.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short `out`, `tmp`, or `z` buffers;
     /// [`HipError::Hip`] on a launch failure.
     pub fn axpy_silu_gate(
         &self,
@@ -2584,6 +2591,7 @@ impl Hip {
     /// The gated per-head RMS norm of `rows` tokens (`n_v * hd` values each).
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for `hd > 128`, overflowing dimensions, or short input/gate/norm/output buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_norm_gate_rows(
@@ -2630,6 +2638,7 @@ impl Hip {
     /// Splits a gated-attention query projection into the query and the gate for `rows` tokens.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short `qfull`, `q`, or `gate` buffers;
     /// [`HipError::Hip`] on a launch failure.
     pub fn split_qgate_rows(
         &self,
@@ -2668,6 +2677,7 @@ impl Hip {
     /// Repeats each of `rows` token rows of `n` values `times` times (the stream copies of an embedding).
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short input/output buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn repeat_rows(
@@ -2701,6 +2711,7 @@ impl Hip {
     /// The per-stream RMS norm of `rows` token rows of `h` streams of `e` values.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short residual/output/shared-norm buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_norm_rows(
@@ -2785,6 +2796,7 @@ impl Hip {
     /// The gated stream sum of `rows` token rows.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short input/gate/output buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_sum_rows(
@@ -2951,6 +2963,7 @@ impl Hip {
     /// The write-back of a block's output into the streams of `rows` token rows.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short residual/block/inject buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_combine_rows(
@@ -2995,6 +3008,7 @@ impl Hip {
     /// The PLE per-stream gates of `rows` token rows.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short key/query/gates buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn ple_gates_rows(
@@ -3036,6 +3050,7 @@ impl Hip {
     /// The PLE gated value of `rows` token rows.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short value/gates/gated buffers;
     /// [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn ple_gated_rows(

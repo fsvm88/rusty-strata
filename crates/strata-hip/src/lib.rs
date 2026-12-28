@@ -4259,6 +4259,7 @@ impl Hip {
     /// Sets `n` f32 values to zero.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for an overflowing size or a buffer shorter than `n` values;
     /// [`HipError::Hip`] on a launch failure.
     pub fn fill_zero(&self, a: &Buffer, n: usize) -> Result<(), HipError> {
         int_args(&[n])?;
@@ -5499,7 +5500,8 @@ impl Hip {
     /// convolved `[x (di) | B (ng * ds) | C (ng * ds)]`; `s` is the `[di][ds]` state (updated in place); `y` gets `silu(z) * (scan + x * D)`.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for inconsistent head and group counts.
+    /// [`HipError::Invalid`] for inconsistent head/group counts, overflowing dimensions, or buffers smaller than
+    /// the Mamba2 projection, convolution, state, or output shapes; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
     pub fn mamba2_scan(
         &self,
@@ -5559,6 +5561,7 @@ impl Hip {
     /// The grouped RMS norm of `ng` groups of `gw` values: `out = y * rsqrt(mean(y^2) + eps) * w` per group.
     ///
     /// # Errors
+    /// [`HipError::Invalid`] for overflowing dimensions or short `y`, `w`, or `out` buffers;
     /// [`HipError::Hip`] on a launch failure.
     pub fn group_rms_norm(
         &self,
