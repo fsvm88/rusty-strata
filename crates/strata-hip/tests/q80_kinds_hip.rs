@@ -2,6 +2,7 @@
 //!
 //! The kinds read the Q8_0 quantisation of the activation (the kernel is `k_matvec_q80act_exact`, the CPU's
 //! `q8_0_dot_with` / `mxfp4_dot_with` arithmetic). Skips when no device is visible.
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::f32_bytes;
@@ -87,8 +88,11 @@ fn q4_0_q5_0_q4_1_q5_1_and_mxfp4_matvecs_are_the_cpu_engines_bit_for_bit() {
             let (d, q) = (hip.alloc(nb * 2).unwrap(), hip.alloc(cols).unwrap());
             hip.quantize_q8_0(&xbuf, &d, &q, cols).unwrap();
             let sel = RowSel::rows(1, cols, nb, rows);
-            hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d, &q), &y, cols, rows, &sel)
-                .unwrap();
+            // SAFETY: the selection is plain (no ids or table) and all buffers hold the shape.
+            unsafe {
+                hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d, &q), &y, cols, rows, &sel)
+                    .unwrap();
+            }
             let got = hip.download_f32(&y, rows).unwrap();
             let bad = (0..rows)
                 .filter(|&i| got[i].to_bits() != want[i].to_bits())
@@ -134,8 +138,11 @@ fn an_mxfp4_block_with_a_nan_scale_adds_nothing_on_either_side() {
     hip.quantize_q8_0(&xbuf, &d, &q, cols).unwrap();
     let sel = RowSel::rows(1, cols, nb, rows);
     let act = RowsAct::Q8_0(&d, &q);
-    hip.matvec_rows(GgmlType::Mxfp4, &wbuf, 0, act, &y, cols, rows, &sel)
-        .unwrap();
+    // SAFETY: the selection is plain (no ids or table) and all buffers hold the shape.
+    unsafe {
+        hip.matvec_rows(GgmlType::Mxfp4, &wbuf, 0, act, &y, cols, rows, &sel)
+            .unwrap();
+    }
     let got = hip.download_f32(&y, rows).unwrap();
     let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
     assert!(got == want, "the device");
@@ -241,8 +248,11 @@ fn real_q4_1_and_q5_1_tensors_match_the_cpu_engine_bit_for_bit() {
         let (d, q) = (hip.alloc(nb * 2).unwrap(), hip.alloc(cols).unwrap());
         hip.quantize_q8_0(&xbuf, &d, &q, cols).unwrap();
         let sel = RowSel::rows(1, cols, nb, rows);
-        hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d, &q), &y, cols, rows, &sel)
-            .unwrap();
+        // SAFETY: the selection is plain (no ids or table) and all buffers hold the shape.
+        unsafe {
+            hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d, &q), &y, cols, rows, &sel)
+                .unwrap();
+        }
         let got = hip.download_f32(&y, rows).unwrap();
         let bad = (0..rows)
             .filter(|&i| got[i].to_bits() != want[i].to_bits())

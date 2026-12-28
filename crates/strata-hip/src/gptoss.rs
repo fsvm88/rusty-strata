@@ -570,7 +570,12 @@ impl<'a> HipGptOss<'a> {
                     &view(&w.gu, used * nff, used * nff),
                     used,
                 )?;
-                hip.swiglu_oai_ids(&w.gu, &fm.gate_b, &fm.up_b, &w.ids, used, nff, &w.act)?;
+                // SAFETY: `w.ids` came from `router_rows` over `hp.n_expert` (or the engine's CPU route over the same
+                // experts, uploaded just above), so every selected id is in `0..hp.n_expert`; `fm.gate_b`/`fm.up_b` are
+                // the engine's `n_expert * nff` bias tables. The wrapper checks the other buffer lengths.
+                unsafe {
+                    hip.swiglu_oai_ids(&w.gu, &fm.gate_b, &fm.up_b, &w.ids, used, nff, &w.act)?;
+                }
             } else {
                 let raw = hip.download_f32(&w.logits_r, hp.n_expert)?;
                 let (sel, weights) = self.cpu.route_logits(il, &raw);
@@ -625,7 +630,11 @@ impl<'a> HipGptOss<'a> {
                 used,
             )?;
             // the weighted sum of the experts with their biases and the residual, on the device: no readback of the down products
-            hip.moe_combine(&w.dn, &layer.down_b, &w.ids, &w.mixed, &w.ffn, used, e)?;
+            // SAFETY: `w.ids` holds the same router ids in `0..hp.n_expert`; `layer.down_b` is the engine's
+            // `n_expert * e` bias table and the wrapper checks the other buffers.
+            unsafe {
+                hip.moe_combine(&w.dn, &layer.down_b, &w.ids, &w.mixed, &w.ffn, used, e)?;
+            }
             std::mem::swap(&mut w.x, &mut w.ffn);
         }
         Ok(())
@@ -818,21 +827,31 @@ impl<'a> HipGptOss<'a> {
                     .gate
                     .matvec_grouped(hip, &c.q81x, used, &c.g, tl, mt)?;
                 layer.up.matvec_grouped(hip, &c.q81x, used, &c.u, tl, mt)?;
-                hip.swiglu_oai_pairs(&c.g, &c.u, &fm.gate_b, &fm.up_b, &c.ids, np, nff, &c.act)?;
+                // SAFETY: `c.ids` was written by `router_rows` over `ne` on this stream just above, so all `np = t * used`
+                // entries are in `0..ne`; the biases are the engine's per-expert tables and the wrapper checks lengths.
+                unsafe {
+                    hip.swiglu_oai_pairs(
+                        &c.g, &c.u, &fm.gate_b, &fm.up_b, &c.ids, np, nff, &c.act,
+                    )?;
+                }
                 hip.debug_check(&c.act, np * nff, &format!("layer {il} expert act"))?;
                 hip.quantize_q8_1(&c.act, &c.q81a, nff, np)?;
                 layer.down.matvec_grouped(hip, &c.q81a, 1, &c.dn, tl, mt)?;
-                hip.moe_combine_rows(
-                    &c.dn,
-                    &layer.down_b,
-                    &c.ids,
-                    &c.wts,
-                    &c.mixed,
-                    &c.ffn,
-                    used,
-                    e,
-                    t,
-                )?;
+                // SAFETY: `c.ids` holds `t * used` router ids in `0..ne`; `layer.down_b` holds `ne * e` values and the
+                // wrapper checks the other buffer lengths.
+                unsafe {
+                    hip.moe_combine_rows(
+                        &c.dn,
+                        &layer.down_b,
+                        &c.ids,
+                        &c.wts,
+                        &c.mixed,
+                        &c.ffn,
+                        used,
+                        e,
+                        t,
+                    )?;
+                }
                 hip.debug_check(&c.ffn, t * e, &format!("layer {il} expert out"))?;
             } else {
                 if layer.router.wants_q8_0() {

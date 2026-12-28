@@ -1,6 +1,7 @@
 //! The public HIP wrappers turn a sizing bug into `HipError::Invalid` instead of a device read/write past an
 //! allocation (S11-R011). Each case passes a buffer that is one cell or one block too short.
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::hip_or_skip;
@@ -416,39 +417,41 @@ fn a_row_batched_matvec_that_runs_past_the_weight_buffer_is_refused() {
     let y = hip.alloc(n_out * 4).unwrap();
     let sel = RowSel::rows(1, n_in, 0, n_out);
     // both rows fit at offset 0 (the baseline the check must not break)
-    hip.matvec_rows(
-        GgmlType::F32,
-        &w,
-        0,
-        RowsAct::F32(&x),
-        &y,
-        n_in,
-        n_out,
-        &sel,
-    )
-    .unwrap();
+    // SAFETY: `sel` is a plain selection (no ids or table) and the buffers cover the good shape; bad offsets/ranges are
+    // rejected by the wrapper before launch.
+    unsafe {
+        hip.matvec_rows(
+            GgmlType::F32,
+            &w,
+            0,
+            RowsAct::F32(&x),
+            &y,
+            n_in,
+            n_out,
+            &sel,
+        )
+        .unwrap();
+    }
     // the offset is inside the buffer but two rows from there are not: the old check only compared the offset
-    assert!(refused(hip.matvec_rows(
-        GgmlType::F32,
-        &w,
-        4,
-        RowsAct::F32(&x),
-        &y,
-        n_in,
-        n_out,
-        &sel
-    )));
+    // SAFETY: `sel` is plain and the bad offset is refused by the wrapper before launch.
+    let bad_offset = unsafe {
+        hip.matvec_rows(
+            GgmlType::F32,
+            &w,
+            4,
+            RowsAct::F32(&x),
+            &y,
+            n_in,
+            n_out,
+            &sel,
+        )
+    };
+    assert!(refused(bad_offset));
     // a width that is not a whole quantisation block is refused before any launch
-    assert!(refused(hip.matvec_rows(
-        GgmlType::Q4K,
-        &w,
-        0,
-        RowsAct::Q8K(&x, &y),
-        &y,
-        15,
-        1,
-        &sel
-    )));
+    // SAFETY: `sel` is plain and the bad width is refused by the wrapper before launch.
+    let bad_width =
+        unsafe { hip.matvec_rows(GgmlType::Q4K, &w, 0, RowsAct::Q8K(&x, &y), &y, 15, 1, &sel) };
+    assert!(refused(bad_width));
 }
 
 // covers S11-R011
@@ -527,7 +530,9 @@ fn a_native_mmvq_with_a_short_buffer_is_refused() {
     );
     let s2 = hip.alloc(Hip::q8_1_rows_bytes(n_in, 2)).unwrap();
     let run = |w: &Buffer, per, x: &Buffer, s: &Buffer, ids: &Buffer, stride, y: &Buffer| {
-        hip.mmvq_ids(kind, w, per, x, false, s, ids, stride, 0, y, n_in, n_out, 2)
+        // SAFETY: the good case has two ids (0 and 1) in the 2-expert buffer; the rejected cases fail the wrapper's
+        // host checks before a launch.
+        unsafe { hip.mmvq_ids(kind, w, per, x, false, s, ids, stride, 0, y, n_in, n_out, 2) }
     };
     run(&two, per, &x2, &s2, &ids, 1, &y2).unwrap();
     assert!(refused(run(&two, per - 1, &x2, &s2, &ids, 1, &y2)));

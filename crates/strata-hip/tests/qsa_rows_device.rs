@@ -1,6 +1,7 @@
 //! The row forms of the QSA kernels (ADR 0051 step 3): block scores, cell lists and attention for a run of consecutive
 //! queries in one launch each must equal the one-query launches bit for bit.
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::hip_or_skip;
@@ -94,17 +95,21 @@ fn the_row_kernels_equal_the_one_query_launches() {
         let gate = f32_buffer_of(&hip, &rng.vec(rows * n_head * hd)).expect("gate");
         let sc = f32_buffer(&hip, rows * n_head * width).expect("sc");
         let out = f32_buffer(&hip, rows * n_head * hd).expect("out");
-        hip.attention_cell_rows(
-            (&q, &kc, &vc),
-            Some(&gate),
-            &cells,
-            width,
-            (n_head, nkv, hd),
-            &sc,
-            &out,
-            rows,
-        )
-        .expect("attention rows");
+        // SAFETY: `cells` was just written by `qsa_select_rows` for these rows, each entry below its row's cell
+        // count (`<= total`); both caches hold `total` cells.
+        unsafe {
+            hip.attention_cell_rows(
+                (&q, &kc, &vc),
+                Some(&gate),
+                &cells,
+                width,
+                (n_head, nkv, hd),
+                &sc,
+                &out,
+                rows,
+            )
+            .expect("attention rows");
+        }
         let got = hip.download_f32(&out, rows * n_head * hd).expect("out");
         let (qh, gh) = (
             hip.download_f32(&q, rows * n_head * hd).expect("q"),
@@ -129,20 +134,24 @@ fn the_row_kernels_equal_the_one_query_launches() {
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             hip.upload(&c1, &cb).expect("c1");
-            hip.attention(
-                &q1,
-                &kc,
-                &vc,
-                Some(&g1),
-                Some(&c1),
-                width,
-                n_head,
-                nkv,
-                hd,
-                &s1,
-                &o1,
-            )
-            .expect("attention one");
+            // SAFETY: `c1` holds the downloaded copy of row `r`'s cell list from `qsa_select_rows`, all below `total`;
+            // the caches hold `total` cells.
+            unsafe {
+                hip.attention(
+                    &q1,
+                    &kc,
+                    &vc,
+                    Some(&g1),
+                    Some(&c1),
+                    width,
+                    n_head,
+                    nkv,
+                    hd,
+                    &s1,
+                    &o1,
+                )
+                .expect("attention one");
+            }
             let want = hip.download_f32(&o1, w).expect("o1");
             assert_eq!(
                 &got[r * w..(r + 1) * w],

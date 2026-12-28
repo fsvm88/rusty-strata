@@ -2,6 +2,7 @@
 //! token chunks (the tiled kernel), a sliding window with sinks and the sigmoid output gate, for several head layouts. The kernels engage
 //! from 384 cells; below that the older kernels run (tested elsewhere). Skips without a device.
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 use strata_hip::{Hip, KvSide};
 
@@ -338,8 +339,8 @@ fn the_packed_split_attention_matches_the_f32_cache() {
             .unwrap();
         let sc = hip.alloc(nh * n0 * 4).unwrap();
         let out = hip.alloc(nh * hd * 4).unwrap();
-        hip.attention(&q, &kc, &vc, None, None, n0, nh, nkv, hd, &sc, &out)
-            .unwrap();
+        // SAFETY: `cells` is `None`, so no device cell list is read; buffers are sized for `n0` cells.
+        unsafe { hip.attention(&q, &kc, &vc, None, None, n0, nh, nkv, hd, &sc, &out) }.unwrap();
         floats(&hip.download(&out, nh * hd * 4).unwrap())
     };
     for n0 in [n_max, 300] {
@@ -451,11 +452,15 @@ fn the_split_kv_attention_matches_a_host_reference_for_decode_chunks_windows_sin
                 )
                 .unwrap();
             } else if rows == 1 && !with_gate {
-                hip.attention(&q, &kc, &vc, None, None, n0, nh, nkv, hd, &sc, &out)
+                // SAFETY: `cells` is `None`; the buffers are sized for the shape.
+                unsafe { hip.attention(&q, &kc, &vc, None, None, n0, nh, nkv, hd, &sc, &out) }
                     .unwrap();
             } else if rows == 1 {
-                hip.attention(&q, &kc, &vc, Some(&gate), None, n0, nh, nkv, hd, &sc, &out)
-                    .unwrap();
+                // SAFETY: `cells` is `None`; the buffers are sized for the shape.
+                unsafe {
+                    hip.attention(&q, &kc, &vc, Some(&gate), None, n0, nh, nkv, hd, &sc, &out)
+                }
+                .unwrap();
             } else if with_gate {
                 hip.attention_rows_gated(
                     &q, &kc, &vc, &gate, n0, nh, nkv, hd, &sc, stride, &out, rows,

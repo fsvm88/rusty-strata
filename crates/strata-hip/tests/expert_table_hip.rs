@@ -14,6 +14,7 @@
 //! The timing test at the end measures the default decode path (hand-run, ignored; ADR 0021 cost).
 
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 use common::device::fixture;
 
@@ -474,15 +475,28 @@ fn the_table_kernels_read_each_expert_from_its_entry_for_every_exact_kind() {
             let out = rows * ntok;
             let y_ref = hip.alloc(out * 4).expect("output");
             let y_tab = hip.alloc(out * 4).expect("output");
-            let sel_ref = RowSel::rows(ntok, cols, xd_stride, rows)
-                .with_experts(&ids_buf, 1, used, per_expert);
-            hip.matvec_rows(ty, &w_ref, 0, act, &y_ref, cols, rows, &sel_ref)
-                .expect("stride path");
-            let sel_tab = RowSel::rows(ntok, cols, xd_stride, rows)
-                .with_experts(&ids_buf, 1, used, per_expert)
-                .with_table(&table);
-            hip.matvec_rows(ty, &w_tab, 0, act, &y_tab, cols, rows, &sel_tab)
-                .expect("table path");
+            // SAFETY: `ids_buf` holds the test's `ntok * used` expert ids (below `experts`), `w_ref` is the live
+            // `experts`-slot tensor with `per_expert` bytes an expert, and the activation/output buffers are sized.
+            let sel_ref = unsafe {
+                RowSel::rows(ntok, cols, xd_stride, rows)
+                    .with_experts(&ids_buf, 1, used, per_expert)
+            };
+            // SAFETY: `sel_ref` carries the checked test ids for `w_ref`; `matvec_rows` checks the rest of the shape.
+            unsafe {
+                hip.matvec_rows(ty, &w_ref, 0, act, &y_ref, cols, rows, &sel_ref)
+                    .expect("stride path");
+            }
+            // SAFETY: the same checked ids, and `table` points at each expert row of the live `w_tab` buffer.
+            let sel_tab = unsafe {
+                RowSel::rows(ntok, cols, xd_stride, rows)
+                    .with_experts(&ids_buf, 1, used, per_expert)
+                    .with_table(&table)
+            };
+            // SAFETY: `sel_tab` satisfies its expert-id/table contract for `w_tab`; the wrapper checks the rest.
+            unsafe {
+                hip.matvec_rows(ty, &w_tab, 0, act, &y_tab, cols, rows, &sel_tab)
+                    .expect("table path");
+            }
             let want = hip.download_f32(&y_ref, out).expect("download");
             let got = hip.download_f32(&y_tab, out).expect("download");
             let bad = (0..out)

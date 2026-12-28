@@ -247,6 +247,18 @@ impl Slots {
     ) -> Result<(), HipError> {
         let k = rows.len();
         let (up, down) = (job.up, job.down);
+        // slots come from the store's admission over its `size.slots` slots and the uploaded ids buffer holds
+        // `EXPERTS_MAX` groups of 12 bytes (more than `EXPERTS_MAX` i32 ids).
+        if k == 0
+            || k > EXPERTS_MAX
+            || rows
+                .iter()
+                .any(|&(slot, item)| slot >= self.size.slots as usize || item >= job.ids.len())
+        {
+            return Err(HipError::Invalid(
+                "expert store launch: a slot or item outside the store".into(),
+            ));
+        }
         // one token: every row reads the same input (strides 0); several: each row its own token's
         let shared = job.x.len() == up.cols;
         let groups = if mxfp4 {
@@ -278,39 +290,55 @@ impl Slots {
             hip.upload_f32(&self.x, &inputs)?;
         }
         if up.ty == GgmlType::F32 {
-            let sel =
-                RowSel::rows(k, x_stride, 0, up.rows).with_experts(&self.ids, 0, 1, self.per_up);
-            let act = RowsAct::F32(&self.x);
-            hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
+            // SAFETY: `self.ids` was uploaded from `rows`' slot values just above (each `< size.slots`, checked), and
+            // `self.up` holds `size.slots` experts of `per_up` bytes; the buffers hold `k` rows.
+            unsafe {
+                let sel = RowSel::rows(k, x_stride, 0, up.rows).with_experts(
+                    &self.ids,
+                    0,
+                    1,
+                    self.per_up,
+                );
+                let act = RowsAct::F32(&self.x);
+                hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
+            }
         } else if let Some(groups) = &groups {
             hip.quantize_q8_0(&self.x, &self.q8d, &self.q8s, values)?;
             let (w, act) = ((&self.up, self.per_up), (&self.q8d, &self.q8s));
             hip.matvec_mxfp4_groups(w, act, &self.h, (up.cols, up.rows), groups, x_stride)?;
         } else {
             hip.quantize_q8_0(&self.x, &self.q8d, &self.q8s, values)?;
-            let sel = RowSel::rows(k, x_stride, xd_stride, up.rows).with_experts(
-                &self.ids,
-                0,
-                1,
-                self.per_up,
-            );
-            let act = RowsAct::Q8_0(&self.q8d, &self.q8s);
-            hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
+            // SAFETY: as above: `self.ids` holds the `< size.slots` checked slot values and the stack has that many
+            // `per_up`-byte experts.
+            unsafe {
+                let sel = RowSel::rows(k, x_stride, xd_stride, up.rows).with_experts(
+                    &self.ids,
+                    0,
+                    1,
+                    self.per_up,
+                );
+                let act = RowsAct::Q8_0(&self.q8d, &self.q8s);
+                hip.matvec_rows(up.ty, &self.up, 0, act, &self.h, up.cols, up.rows, &sel)?;
+            }
         }
         #[cfg(test)]
         fault(Fault::ExpertLaunch)?;
         hip.relu_sq_clamped(&self.h, k * up.rows, job.inv, job.clamp)?;
         if down.ty == GgmlType::F32 {
-            let sel = RowSel::rows(k, down.cols, 0, down.rows).with_experts(
-                &self.ids,
-                0,
-                1,
-                self.per_down,
-            );
-            let act = RowsAct::F32(&self.h);
-            hip.matvec_rows(
-                down.ty, &self.down, 0, act, &self.y, down.cols, down.rows, &sel,
-            )
+            // SAFETY: `self.ids` still holds the `k` checked slot values, `self.down` has `size.slots` experts of
+            // `per_down` bytes, and the activation/output buffers hold `k` rows.
+            unsafe {
+                let sel = RowSel::rows(k, down.cols, 0, down.rows).with_experts(
+                    &self.ids,
+                    0,
+                    1,
+                    self.per_down,
+                );
+                let act = RowsAct::F32(&self.h);
+                hip.matvec_rows(
+                    down.ty, &self.down, 0, act, &self.y, down.cols, down.rows, &sel,
+                )
+            }
         } else if let Some(groups) = &groups {
             hip.quantize_q8_0(&self.h, &self.q8d, &self.q8s, k * up.rows)?;
             let (w, act) = ((&self.down, self.per_down), (&self.q8d, &self.q8s));
@@ -318,16 +346,19 @@ impl Slots {
             hip.matvec_mxfp4_groups(w, act, &self.y, (down.cols, down.rows), groups, down.cols)
         } else {
             hip.quantize_q8_0(&self.h, &self.q8d, &self.q8s, k * up.rows)?;
-            let sel = RowSel::rows(k, down.cols, down.cols / 32, down.rows).with_experts(
-                &self.ids,
-                0,
-                1,
-                self.per_down,
-            );
-            let act = RowsAct::Q8_0(&self.q8d, &self.q8s);
-            hip.matvec_rows(
-                down.ty, &self.down, 0, act, &self.y, down.cols, down.rows, &sel,
-            )
+            // SAFETY: as above: the same checked slot ids and a stack of `size.slots` `per_down`-byte experts.
+            unsafe {
+                let sel = RowSel::rows(k, down.cols, down.cols / 32, down.rows).with_experts(
+                    &self.ids,
+                    0,
+                    1,
+                    self.per_down,
+                );
+                let act = RowsAct::Q8_0(&self.q8d, &self.q8s);
+                hip.matvec_rows(
+                    down.ty, &self.down, 0, act, &self.y, down.cols, down.rows, &sel,
+                )
+            }
         }
     }
 }

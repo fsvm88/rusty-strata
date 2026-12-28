@@ -96,18 +96,21 @@ pub(crate) fn mla_decode(
     )?;
     hip.mla_q(q, &b.qn, &b.qpe, nh, nope, rp, (pos, 1), theta_scale)?;
     per_head(hip, &w.wk_b, &b.hids, &b.qn, &b.qa, nh)?;
-    hip.mla_attention_split(
-        &b.qa,
-        &b.qpe,
-        kc,
-        (pos + 1, 1),
-        nh,
-        (kl, rp),
-        &b.parts,
-        &b.lat,
-        scale,
-        None,
-    )?;
+    // SAFETY: `cells` is `None` (no device cell list); `b` holds the one-row buffers and `kc` has `context` cells.
+    unsafe {
+        hip.mla_attention_split(
+            &b.qa,
+            &b.qpe,
+            kc,
+            (pos + 1, 1),
+            nh,
+            (kl, rp),
+            &b.parts,
+            &b.lat,
+            scale,
+            None,
+        )?;
+    }
     per_head(hip, &w.wv_b, &b.hids, &b.lat, att, nh)
 }
 
@@ -218,18 +221,21 @@ pub(crate) fn mla_rows(
     let mut r0 = 0;
     while r0 < t {
         let rows = (t - r0).min(16);
-        hip.mla_attention_split(
-            &view(&c.qa, r0 * nh * kl, rows * nh * kl),
-            &view(&c.qpe, r0 * nh * rp, rows * nh * rp),
-            kc,
-            (base + r0 + 1, rows),
-            nh,
-            (kl, rp),
-            &c.parts,
-            &view(&c.lat, r0 * nh * kl, rows * nh * kl),
-            scale,
-            None,
-        )?;
+        // SAFETY: `cells` is `None` (no device cell list); the views cover `rows` rows and `kc` holds the cells.
+        unsafe {
+            hip.mla_attention_split(
+                &view(&c.qa, r0 * nh * kl, rows * nh * kl),
+                &view(&c.qpe, r0 * nh * rp, rows * nh * rp),
+                kc,
+                (base + r0 + 1, rows),
+                nh,
+                (kl, rp),
+                &c.parts,
+                &view(&c.lat, r0 * nh * kl, rows * nh * kl),
+                scale,
+                None,
+            )?;
+        }
         r0 += rows;
     }
     hip.quantize_q8_1(&c.lat, &c.q81l, kl, np)?;

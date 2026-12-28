@@ -88,9 +88,11 @@ pub(crate) fn delta_need(
         .saturating_add(key)
         .max(k.saturating_add(key))
         .max(v.saturating_add(value));
-    if [n_v, n_k, hd, rows].contains(&0) || !n_v.is_multiple_of(n_k) || end > stride {
+    // The generic delta kernels launch one 128-thread block per value head: a wider state would be decayed but only the
+    // first 128 rows would be updated (ADR 0060 D5). The model loaders also refuse it; the public wrappers rely on this.
+    if [n_v, n_k, hd, rows].contains(&0) || hd > 128 || !n_v.is_multiple_of(n_k) || end > stride {
         return Err(HipError::Invalid(format!(
-            "delta rule: {n_v} value and {n_k} key heads of {hd}, parts at {q}, {k}, {v} of {stride} values, {rows} rows"
+            "delta rule: {n_v} value and {n_k} key heads of {hd} (1..=128), parts at {q}, {k}, {v} of {stride} values, {rows} rows"
         )));
     }
     Ok(DeltaNeed {
@@ -306,6 +308,24 @@ pub(crate) fn check_activation(what: &str, b: &Buffer, need: usize) -> Result<()
     Ok(())
 }
 
+/// Refuses the launch `what` when any named buffer holds fewer than `values` 4-byte cells (f32 or i32) from its start;
+/// `f32_fits` keeps the byte arithmetic checked.
+pub(crate) fn check_4byte(
+    what: &str,
+    parts: &[(&str, &Buffer)],
+    values: usize,
+) -> Result<(), HipError> {
+    for (name, b) in parts {
+        if !crate::f32_fits(0, values, b.bytes) {
+            return Err(HipError::Invalid(format!(
+                "{what}: the {name} needs {values} 4-byte values of a {}-byte buffer",
+                b.bytes
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +356,24 @@ mod tests {
         );
     }
 
+    // covers S11-R011, ADR 0060 D5: the delta kernels update only the first 128 state rows, so wider heads are refused
+    #[test]
+    fn the_delta_rule_takes_head_widths_up_to_128() {
+        for hd in [1usize, 64, 128] {
+            let stride = 3 * hd;
+            let need = delta_need((1, 1, hd), (0, hd, 2 * hd), stride, 1)
+                .unwrap_or_else(|e| panic!("head {hd}: {e}"));
+            assert_eq!(need.state, hd * hd * 4, "head {hd}");
+        }
+        for hd in [129usize, 256, 1024] {
+            let stride = 3 * hd;
+            assert!(
+                delta_need((1, 1, hd), (0, hd, 2 * hd), stride, 1).is_err(),
+                "head {hd}"
+            );
+        }
+    }
+
     // covers S11-R011
     #[test]
     fn the_delta_rule_needs_whole_heads_inside_each_row() {
@@ -354,6 +392,8 @@ mod tests {
             ((4, 0, 8), (0, 0, 0), 90, 1),
             ((0, 2, 8), (0, 16, 32), 90, 1),
             ((4, 2, 0), (0, 0, 0), 90, 1),
+            ((1, 1, 129), (0, 129, 258), 387, 1),
+            ((1, 1, 256), (0, 256, 512), 768, 1),
         ] {
             assert!(delta_need(heads, offs, stride, rows).is_err(), "{heads:?}");
         }

@@ -904,12 +904,11 @@ impl<'a> HipMoe<'a> {
             hip.upload_f32(&w.x, &row)?;
         } else {
             let tok = i32::try_from(token).map_err(|_| HipError::Invalid("token".into()))?;
-            hip.upload(&w.token, &tok.to_le_bytes())?;
             hip.embed(
                 self.tok_embd.kind,
                 &self.tok_embd.buf,
+                &[tok],
                 &w.token,
-                1,
                 &w.x,
                 s.e,
             )?;
@@ -979,19 +978,22 @@ impl<'a> HipMoe<'a> {
                 )?;
             }
             hip.kv_append(&w.k, &w.vraw, &kv[il].k, &kv[il].v, s.nkv, s.hd, pos)?;
-            hip.attention(
-                &w.q,
-                &kv[il].k,
-                &kv[il].v,
-                None,
-                None,
-                pos + 1,
-                s.n_head,
-                s.nkv,
-                s.hd,
-                &w.scores,
-                &w.att,
-            )?;
+            // SAFETY: `cells` is `None`, so no device cell list is read; the wrapper checks the cache and buffer lengths.
+            unsafe {
+                hip.attention(
+                    &w.q,
+                    &kv[il].k,
+                    &kv[il].v,
+                    None,
+                    None,
+                    pos + 1,
+                    s.n_head,
+                    s.nkv,
+                    s.hd,
+                    &w.scores,
+                    &w.att,
+                )?;
+            }
             hip.quantize_q8_0(&w.att, &w.q8d, &w.q8s, s.qdim)?;
             layer.o.matvec(hip, None, &w.att, q8, &w.mixed)?;
             hip.add_inplace(&w.mixed, &w.x, s.e)?;
@@ -1146,16 +1148,18 @@ impl HipMoe<'_> {
             let rows = embed_rows(table, s.e, tokens, None)?;
             hip.upload_f32(&c.x, &rows)?;
         } else {
-            let ids: Vec<u8> = tokens
+            let ids: Vec<i32> = tokens
                 .iter()
-                .flat_map(|&t| (t as i32).to_le_bytes())
-                .collect();
-            hip.upload(&c.tokens, &ids)?;
+                .map(|&t| {
+                    i32::try_from(t)
+                        .map_err(|_| HipError::Invalid(format!("token {t} outside i32")))
+                })
+                .collect::<Result<_, _>>()?;
             hip.embed(
                 self.tok_embd.kind,
                 &self.tok_embd.buf,
+                &ids,
                 &c.tokens,
-                n,
                 &c.x,
                 s.e,
             )?;

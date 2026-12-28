@@ -3,6 +3,7 @@
 //! The golden test (`attention_golden_hip.rs`) pins the kernel against its own earlier output; this one pins it against
 //! the engine it must equal. A device without HIP skips it.
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 use strata_engine::attention::{AttnShape, KvCache, KvFormat, attend_ungated};
 use strata_hip::{Hip, KvSide};
@@ -70,7 +71,8 @@ fn compare(
     let q = hip.buffer(&bytes(&qs[(n - 1) * nh * hd..])).expect("q");
     let sc = hip.alloc(nh * n * 4).expect("scores");
     let out = hip.alloc(nh * hd * 4).expect("out");
-    hip.attention(&q, &kc, &vc, None, None, n, nh, nkv, hd, &sc, &out)
+    // SAFETY: `cells` is `None`, so no device cell list is read; the caches and buffers are sized for `n` cells.
+    unsafe { hip.attention(&q, &kc, &vc, None, None, n, nh, nkv, hd, &sc, &out) }
         .expect("attention");
     let got: Vec<f32> = hip
         .download(&out, nh * hd * 4)

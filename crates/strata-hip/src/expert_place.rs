@@ -880,7 +880,16 @@ fn mats_by_layer<T>(layers: usize, mats: Vec<(usize, T)>) -> Vec<Option<T>> {
 /// (`layers * n_expert`). Counts made before the pass are banked under the old placement first (D9).
 ///
 /// A failed copy after the first one leaves the slots and the tables out of step: the model must then be reloaded. That
-/// is not handled here (stage 3 has no recovery for it).
+/// is not handled here (stage 3 has no recovery for it); the poisoned model must not run host-side cache staging,
+/// chunk drop or host copies on a slot released before the failed pass's sync (the model is discarded/reloaded instead,
+/// or at least never touched from the host without a successful sync first).
+///
+/// Host-cache lifetime proof: `swap_into_slot` releases staged host slots and `stage_from_device` enqueues D2H copies
+/// into pinned slots before the sync below. No host CPU read/write, chunk drop/free or host staging (`ensure`/`copy`)
+/// of those slots occurs in the pass: immediate pre-sync reuse (including `take_slot` choosing a released or evicted
+/// slot as victim for a later same-stream copy) is only another device copy on this same engine stream, ordered after
+/// the copies that read the slots. Only after `hip.sync()` below does the pass call `ensure_host` (host copies/eviction
+/// or chunk drop) or return the model for the next request.
 ///
 /// # Errors
 /// [`HipError::RequestOpen`] while a request is open; [`HipError::Invalid`] for a model not placed per expert, counts of
@@ -1325,10 +1334,19 @@ pub(crate) fn shrink_pass(
 /// recorded in [`ResizeReport::stopped`], keeping the segments already added. `counts` is layer-major (empty for all
 /// zero, which offers the lowest expert ids).
 ///
+/// Host-cache lifetime proof: on each published segment `prepare_segment` enqueues H2D copies from pinned
+/// homes/staged host slots, `publish_segment` releases the staged slots, and this loop uploads the tables and calls
+/// `hip.sync()` before the next iteration, any host-side cache write/chunk drop/staging, or returning to the caller.
+/// Before that sync, reuse of a released slot can only be another device copy on the same stream (ordered after its
+/// readers). A failed `prepare_segment` before publish queued no release, and a failed table upload/sync after publish
+/// leaves the model poisoned (no recovery path here), as noted below.
+///
 /// # Errors
 /// [`HipError::RequestOpen`] while a request is open; [`HipError::Invalid`] for a model not placed per expert, counts of
 /// the wrong length, or a layer without a per-expert table (checked before any change); [`HipError::Hip`] when the first
-/// segment does not allocate or copy.
+/// segment does not allocate or copy. If a table upload or sync fails after a segment was published, that segment stays
+/// published, the placement/model must be treated as poisoned and reloaded (no recovery path here), and no host-side
+/// cache staging, chunk drop or host copy may reuse its released host slots before a successful sync.
 pub(crate) fn grow_pass(
     hip: &Hip,
     placed: Option<&mut Account>,

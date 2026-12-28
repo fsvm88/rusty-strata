@@ -59,6 +59,95 @@ impl Buffer {
     }
 }
 
+/// Checks the host-visible range of one KV side for `cells` cells of `nkv` heads of `hd` values: the main rows
+/// (`cell_bytes`) and, for packed int8/q4 storage, one f32 scale per cell-head row in `aux` (f16 has no scales).
+pub(crate) fn check_kv_cells(
+    what: &str,
+    buf: &Buffer,
+    cells: usize,
+    nkv: usize,
+    hd: usize,
+) -> Result<(), HipError> {
+    check_kv_cells_at(what, buf, 0, cells, nkv, hd)
+}
+
+/// As [`check_kv_cells`] for the cells `start..start + cells` of one KV side.
+pub(crate) fn check_kv_cells_at(
+    what: &str,
+    buf: &Buffer,
+    start: usize,
+    cells: usize,
+    nkv: usize,
+    hd: usize,
+) -> Result<(), HipError> {
+    let cell = buf.cell_bytes(nkv, hd);
+    if !crate::cells_fit(start, cells, cell, buf.bytes) {
+        return Err(HipError::Invalid(format!(
+            "{what}: cells {start}..+{cells} of {cell} bytes need more than the {} buffer bytes",
+            buf.bytes
+        )));
+    }
+    check_kv_aux(what, buf, start, cells, nkv)
+}
+
+/// Checks the f32 host-mirror prefix (`cells` cells of `nkv * hd` f32 values) read when `cell < win_start`; a packed
+/// cache buffer is rejected because host mirrors are always plain f32.
+pub(crate) fn check_kv_host_prefix(
+    what: &str,
+    buf: &Buffer,
+    cells: usize,
+    nkv: usize,
+    hd: usize,
+) -> Result<(), HipError> {
+    if buf.packed {
+        return Err(HipError::Invalid(format!(
+            "{what}: a host mirror must be plain f32, not a packed cache buffer"
+        )));
+    }
+    let cell = crate::product(&[nkv, hd, 4]);
+    if !crate::cells_fit(0, cells, cell, buf.bytes) {
+        return Err(HipError::Invalid(format!(
+            "{what}: host mirror prefix of {cells} f32 cells needs {} bytes, buffer has {}",
+            crate::product(&[cells, cell]),
+            buf.bytes
+        )));
+    }
+    Ok(())
+}
+
+fn check_kv_aux(
+    what: &str,
+    buf: &Buffer,
+    start: usize,
+    cells: usize,
+    nkv: usize,
+) -> Result<(), HipError> {
+    if buf.packed && buf.pack_code >= 2 {
+        let Some(aux) = &buf.aux else {
+            return Err(HipError::Invalid(format!(
+                "{what}: packed int8/q4 cache has no auxiliary scale buffer"
+            )));
+        };
+        let Some(offset) = start.checked_mul(nkv) else {
+            return Err(HipError::Invalid(format!(
+                "{what}: packed cache scale offset overflows"
+            )));
+        };
+        let Some(scales) = cells.checked_mul(nkv) else {
+            return Err(HipError::Invalid(format!(
+                "{what}: packed cache scale count overflows"
+            )));
+        };
+        if !crate::f32_fits(offset, scales, aux.bytes) {
+            return Err(HipError::Invalid(format!(
+                "{what}: {scales} cell-head f32 scales from {offset} need more than the {} aux bytes",
+                aux.bytes
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Bytes one cell of one side takes in the storage [`Hip::kv_cache_buffer`] gives a cache of format `code` (`0` = f32)
 /// with `nkv` heads of `hd` values: the packed rows, plus one f32 scale per head row for int8 and q4 (S23-R018).
 #[must_use]
@@ -377,6 +466,33 @@ mod tests {
             layer(KvFormat::K8V4),
             4 * ((2 * 8 + 2 * 4) + (2 * 4 + 2 * 4))
         );
+    }
+
+    #[test]
+    fn a_host_mirror_prefix_is_plain_f32_and_not_packed() {
+        let mirror = |bytes, packed| {
+            std::mem::ManuallyDrop::new(crate::Buffer {
+                ptr: std::ptr::null_mut(),
+                bytes,
+                host: true,
+                packed,
+                pack_code: if packed { 2 } else { 0 },
+                aux: None,
+                preserve: false,
+            })
+        };
+        let plain = mirror(32, false);
+        check_kv_host_prefix("mirror", &plain, 2, 1, 4).expect("two f32 cells fit");
+        assert!(matches!(
+            check_kv_host_prefix("mirror", &plain, 3, 1, 4),
+            Err(HipError::Invalid(_))
+        ));
+        // enough packed main+aux bytes would satisfy the old helper; a packed buffer is still refused as a mirror
+        let packed = mirror(64, true);
+        assert!(matches!(
+            check_kv_host_prefix("mirror", &packed, 2, 1, 4),
+            Err(HipError::Invalid(_))
+        ));
     }
 
     #[test]

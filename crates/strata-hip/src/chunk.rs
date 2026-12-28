@@ -47,6 +47,10 @@ impl GroupBufs {
 
     /// The routed experts of `t` tokens whose ids and weights are in `self.ids`/`self.wts` (`[token][slot]`): `cur` holds the normed token
     /// rows (`e` wide); `out` gets the weighted sum of the slots (`[token][e]`).
+    ///
+    /// Trusted-producer helper: every caller (`bailing`, `granite`, `lfm2` chunk paths) fills `self.ids` with
+    /// `route_ds2` over `ne` experts immediately before, and the matrices are loaded for the same `ne` experts;
+    /// `group_build` writes the tile table on this stream for those ids.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn experts(
         &self,

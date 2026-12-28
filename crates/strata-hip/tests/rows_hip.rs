@@ -2,11 +2,12 @@
 //! `rows` tokens whose experts are chosen on the device, the row-batched norm, rope, KV append, attention, router and
 //! weighted accumulation.
 #![allow(missing_docs, dead_code)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::{Rng, f32_bytes, hip_or_skip, kquant_rows};
 use strata_gguf::GgmlType;
-use strata_hip::{Buffer, Hip, RowSel, RowsAct};
+use strata_hip::{Buffer, Hip, HipError, RowSel, RowsAct};
 use strata_testkit::require;
 
 fn i32_bytes(v: &[i32]) -> Vec<u8> {
@@ -99,9 +100,16 @@ fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
             }
             _ => (RowsAct::F32(&xbuf), 0),
         };
-        let sel = RowSel::rows(rows, n_in, xd_stride, n_out).with_experts(&idbuf, 1, 3, per_expert);
-        hip.matvec_rows(ty, &wbuf, 0, act, &y_all, n_in, n_out, &sel)
-            .unwrap();
+        // SAFETY: `ids` holds `rows * 3` host ids `(i * 7 + 2) % experts`, in range for the `experts`-slot weights
+        // `per_expert` bytes apart; the activation/output buffers hold `rows` rows.
+        let sel = unsafe {
+            RowSel::rows(rows, n_in, xd_stride, n_out).with_experts(&idbuf, 1, 3, per_expert)
+        };
+        // SAFETY: `sel` satisfies its id/weight-stack contract for `wbuf`; the wrapper checks every buffer range.
+        unsafe {
+            hip.matvec_rows(ty, &wbuf, 0, act, &y_all, n_in, n_out, &sel)
+                .unwrap();
+        }
         let got = dl(&hip, &y_all, rows * n_out);
         // one token at a time, the expert known on the host
         for r in 0..rows {
@@ -140,6 +148,88 @@ fn a_token_batched_expert_indexed_matvec_equals_one_token_launches() {
                 "{ty:?} row {r} (expert {e})"
             );
         }
+    }
+}
+
+// covers S27-R023 and ADR 0060 D5: Q2_0 uses the same Q8_0 activation layout (one f16 scale per 32 values), including
+// the last row's exact scale range.
+#[test]
+fn q2_0_row_batched_scales_are_per_32_values_through_the_last_row() {
+    let Some(hip) = hip_or_skip() else { return };
+    let mut rng = Rng::new(0x0200);
+    let (n_in, n_out, rows) = (64usize, 3usize, 2usize);
+    let w = kquant_rows(&mut rng, GgmlType::Q2_0, n_out, n_in, 0.05);
+    let wbuf = hip.buffer(&w).unwrap();
+    let nb = n_in / 32; // two Q8_0 f16 scales per 64-value Q2_0 row
+    let xdata: Vec<f32> = (0..rows * n_in).map(|_| rng.unit() * 2.0).collect();
+    let xbuf = hip.buffer(&f32_bytes(&xdata)).unwrap();
+    let q = hip.alloc(rows * n_in).unwrap();
+    let d_full = hip.alloc(rows * nb * 2).unwrap();
+    hip.quantize_q8_0(&xbuf, &d_full, &q, rows * n_in).unwrap();
+    let sel = RowSel::rows(rows, n_in, nb, n_out);
+    let y = hip.alloc(rows * n_out * 4).unwrap();
+    // One scale short of the last row's exact range: rows=2, xd_stride=2 needs scales 0..4, this has scales 0..3.
+    let d_short = hip.alloc((rows * nb - 1) * 2).unwrap();
+    // SAFETY: the selection is plain and the host wrapper refuses the short scale buffer before any launch.
+    let short = unsafe {
+        hip.matvec_rows(
+            GgmlType::Q2_0,
+            &wbuf,
+            0,
+            RowsAct::Q8_0(&d_short, &q),
+            &y,
+            n_in,
+            n_out,
+            &sel,
+        )
+    };
+    assert!(
+        matches!(short, Err(HipError::Invalid(_))),
+        "Q2_0 needs n_in/32 scales per row, including the last row: {short:?}"
+    );
+    let y_ok = hip.alloc(rows * n_out * 4).unwrap();
+    // SAFETY: the selection is plain (no ids or table), `d_full` holds rows * nb scales and all buffers hold the shape.
+    unsafe {
+        hip.matvec_rows(
+            GgmlType::Q2_0,
+            &wbuf,
+            0,
+            RowsAct::Q8_0(&d_full, &q),
+            &y_ok,
+            n_in,
+            n_out,
+            &sel,
+        )
+        .unwrap();
+    }
+    let got = dl(&hip, &y_ok, rows * n_out);
+    for r in 0..rows {
+        let (d1, q1) = (hip.alloc(nb * 2).unwrap(), hip.alloc(n_in).unwrap());
+        let xr = hip
+            .buffer(&f32_bytes(&xdata[r * n_in..(r + 1) * n_in]))
+            .unwrap();
+        hip.quantize_q8_0(&xr, &d1, &q1, n_in).unwrap();
+        let yr = hip.alloc(n_out * 4).unwrap();
+        let sel1 = RowSel::rows(1, n_in, nb, n_out);
+        // SAFETY: the one-row selection is plain and every buffer holds one row.
+        unsafe {
+            hip.matvec_rows(
+                GgmlType::Q2_0,
+                &wbuf,
+                0,
+                RowsAct::Q8_0(&d1, &q1),
+                &yr,
+                n_in,
+                n_out,
+                &sel1,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            &got[r * n_out * 4..(r + 1) * n_out * 4],
+            &dl(&hip, &yr, n_out)[..],
+            "Q2_0 row {r} equals its one-row launch"
+        );
     }
 }
 
@@ -183,8 +273,11 @@ fn rows_of_one_q8_0_matrix_equal_one_token_launches() {
             let y = hip.buffer(&vec![blank; most * y_stride * 4]).unwrap();
             let sel = RowSel::rows(rows, x_stride, xd_stride, y_stride);
             let act = RowsAct::Q8_0(&d, &q);
-            hip.matvec_rows(GgmlType::Q8_0, &wbuf, 0, act, &y, n_in, n_out, &sel)
-                .unwrap();
+            // SAFETY: the selection is plain (no ids or table) and the buffers cover the row strides.
+            unsafe {
+                hip.matvec_rows(GgmlType::Q8_0, &wbuf, 0, act, &y, n_in, n_out, &sel)
+                    .unwrap();
+            }
             let got = dl(&hip, &y, most * y_stride);
             for (r, got) in got.chunks_exact(y_stride * 4).enumerate() {
                 let written = if r < rows { n_out * 4 } else { 0 };
@@ -342,20 +435,23 @@ fn the_row_batched_graph_kernels_equal_one_token_launches() {
             .unwrap();
         let sc = hip.alloc(n_head * (pos0 + rows) * 4).unwrap();
         let o = hip.alloc(w * 4).unwrap();
-        hip.attention(
-            &qr,
-            &kc_one,
-            &vc_one,
-            None,
-            None,
-            pos0 + r + 1,
-            n_head,
-            nkv,
-            hd,
-            &sc,
-            &o,
-        )
-        .unwrap();
+        // SAFETY: `cells` is `None`, so no device cell list is read; the one-row caches and buffers cover `pos0 + r + 1`.
+        unsafe {
+            hip.attention(
+                &qr,
+                &kc_one,
+                &vc_one,
+                None,
+                None,
+                pos0 + r + 1,
+                n_head,
+                nkv,
+                hd,
+                &sc,
+                &o,
+            )
+            .unwrap();
+        }
         assert_eq!(
             &got_a[r * w * 4..(r + 1) * w * 4],
             &dl(&hip, &o, w)[..],
@@ -466,12 +562,36 @@ fn matvec_time_by_token_rows() {
             let run = |hip: &Hip| {
                 if matches!(ty, GgmlType::Q8_0) {
                     let sel = RowSel::rows(rows, n_in, n_in / 32, n_out);
-                    hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d0, &q0), &y, n_in, n_out, &sel)
+                    // SAFETY: the selection is plain (no ids or table) and the buffers cover the rows.
+                    unsafe {
+                        hip.matvec_rows(
+                            ty,
+                            &wbuf,
+                            0,
+                            RowsAct::Q8_0(&d0, &q0),
+                            &y,
+                            n_in,
+                            n_out,
+                            &sel,
+                        )
                         .unwrap();
+                    }
                 } else {
                     let sel = RowSel::rows(rows, n_in, n_in / 256, n_out);
-                    hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d8, &q8), &y, n_in, n_out, &sel)
+                    // SAFETY: the selection is plain (no ids or table) and the buffers cover the rows.
+                    unsafe {
+                        hip.matvec_rows(
+                            ty,
+                            &wbuf,
+                            0,
+                            RowsAct::Q8K(&d8, &q8),
+                            &y,
+                            n_in,
+                            n_out,
+                            &sel,
+                        )
                         .unwrap();
+                    }
                 }
             };
             run(&hip);
@@ -510,8 +630,11 @@ fn the_tiled_q4_k_q5_k_matvec_equals_one_row_launches() {
                 hip.quantize_q8_k(&xbuf, &d, &q, rows * n_in).unwrap();
                 let y = hip.alloc(rows * n_out * 4).unwrap();
                 let sel = RowSel::rows(rows, n_in, nb, n_out);
-                hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d, &q), &y, n_in, n_out, &sel)
-                    .unwrap();
+                // SAFETY: the selection is plain (no ids or table) and the buffers cover the rows.
+                unsafe {
+                    hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d, &q), &y, n_in, n_out, &sel)
+                        .unwrap();
+                }
                 let got = dl(&hip, &y, rows * n_out);
                 for r in 0..rows {
                     let one = hip.alloc(n_out * 4).unwrap();

@@ -24,6 +24,30 @@ crates/strata-hip/src/expf_tests.rs   S19-R128 test: launches the `strata_hip_ex
 crates/strata-server/src/hip.rs   the HIP engine keeps the model beside the mmap it borrows (drop order documented)
 crates/strata-hip/src/expert_stage.rs   S19-R121 prompt-chunk staging: queues side-stream copies from the host cache's pinned slots (`Hip::side_copy_from_host`); the host waits for the copy's event before the slots can be evicted (SAFETY comment at the call)
 crates/strata-hip/src/host_cache.rs   file-backed cold-expert staging: the pinned host slots are written from the GGUF mmap and the expert table points at them; the GgufSet outlives the model (drop order documented)
+crates/strata-hip/src/decode_probe_tests.rs  hand-run decode timing probes call the unsafe boundary APIs under documented contracts
+crates/strata-hip/src/deepseek2.rs  calls the unsafe MLA cell-list/attention boundary with cache-validated cell lists
+crates/strata-hip/src/gemma4.rs  calls the unsafe expert-scale boundary with router ids and the per-expert scale table
+crates/strata-hip/src/gptoss.rs  calls the unsafe expert-biased activation and combine boundaries with router ids
+crates/strata-hip/src/mat.rs  trusted-producer matrix launches call the unsafe device-id/table launches with audited router/table invariants
+crates/strata-hip/src/mla.rs  calls the unsafe MLA attention boundary with no cell list
+crates/strata-hip/src/model35.rs  calls the unsafe attention boundary with no cell list
+crates/strata-hip/src/moe.rs  calls the unsafe attention boundary with no cell list
+crates/strata-hip/src/offload.rs  uploads checked expert-store slot ids and launches them under the unsafe row-selection contract
+crates/strata-hip/tests/attention_golden_hip.rs  golden attention test calls the unsafe cell-list boundary with valid cell indices
+crates/strata-hip/tests/attention_grp_device.rs  attention row tests call the unsafe cell-list boundaries with valid cell indices
+crates/strata-hip/tests/attention_split_hip.rs  split-attention test calls the unsafe attention boundary with no cell list
+crates/strata-hip/tests/attention_vs_cpu_hip.rs  attention parity test calls the unsafe attention boundary with no cell list
+crates/strata-hip/tests/bench_host_expert_hip.rs  microbenchmark calls the unsafe mmvq/pair boundaries with checked ids and buffers
+crates/strata-hip/tests/boundary_regression.rs  D5 boundary regressions call tested unsafe wrappers to verify host checks and compile contracts
+crates/strata-hip/tests/exact_kernels_hip.rs  exact-kernel tests call the unsafe row/pair boundaries with plain or in-range selections
+crates/strata-hip/tests/expert_split_hip.rs  expert-split test calls the unsafe boundary with table-sized host bits and in-range ids
+crates/strata-hip/tests/expert_table_hip.rs  expert-table test calls the unsafe row/table boundaries with live expert tables
+crates/strata-hip/tests/group_build_hip.rs  grouped-launch probe calls the unsafe grouped boundary with its just-built tile table
+crates/strata-hip/tests/modules/int_args_tests.rs  internal boundary tests call the unsafe wrappers to verify host argument rejection
+crates/strata-hip/tests/q80_kinds_hip.rs  Q8_0-kind tests call the unsafe row boundary with plain selections
+crates/strata-hip/tests/qsa_rows_device.rs  QSA row tests call the unsafe cell-list boundaries with selected in-range cells
+crates/strata-hip/tests/qwen3moe_hip.rs  Qwen3 MoE tests call the unsafe expert-indexed/grouped boundaries with checked ids and tables
+crates/strata-hip/tests/rows_hip.rs  token-batched tests call the unsafe row/attention boundaries with plain or in-range selections
 crates/strata-vulkan/src/lib.rs   the native Vulkan layer calls the API through ash (loader, instance, device, buffers, pipelines, command buffers; every unsafe block has a SAFETY comment)
 crates/strata-vulkan/src/experts.rs   `unsafe impl Send` for the offload's Vulkan handles, only reached through the `Mutex` around them (`MatvecOffload` needs `Send + Sync`; SAFETY comment at the impl)
 crates/strata-vulkan/src/offload.rs   `unsafe impl Send` for the offload's Vulkan handles, only reached through the `Mutex` around them (`MatvecOffload` needs `Send + Sync`; SAFETY comment at the impl)

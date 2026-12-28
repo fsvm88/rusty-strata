@@ -1776,19 +1776,24 @@ fn device_layer(
                 hp.head_dim,
                 pos,
             )?;
-            hip.attention(
-                &w.q,
-                &cache.k,
-                &cache.v,
-                Some(&w.gate_a),
-                cells_arg,
-                n_sel,
-                hp.n_head,
-                hp.n_head_kv,
-                hp.head_dim,
-                &w.scores,
-                &w.att,
-            )?;
+            // SAFETY: `cells_arg` is `None`, or the `n_sel` cells written to `w.cells` by `qsa_select` (or the engine's
+            // `qsa::selection` uploaded under the same size check) over `n_cells = pos + 1`; the cache holds `context`
+            // cells with `pos < context`. The wrapper checks the other lengths.
+            unsafe {
+                hip.attention(
+                    &w.q,
+                    &cache.k,
+                    &cache.v,
+                    Some(&w.gate_a),
+                    cells_arg,
+                    n_sel,
+                    hp.n_head,
+                    hp.n_head_kv,
+                    hp.head_dim,
+                    &w.scores,
+                    &w.att,
+                )?;
+            }
             hip.quantize_q8_0(&w.att, &w.q8d, &w.q8s, s.qdim / 2)?;
             a.o.matvec(hip, None, &w.att, q8, &w.block)?;
         }
@@ -2037,7 +2042,12 @@ fn shadow_split(
     if used > 16 {
         return Ok(());
     }
-    hip.expert_split(&c.ids, &c.wts, table, k, used, &c.split_out)?;
+    // SAFETY: `c.ids` holds `used` ids the router chose over `s.experts`, and `split_table` returns the matrix's
+    // `n_expert`-entry table bytes after `n_expert * 8` address bytes, so `host_bits[id]` is in range for every id.
+    // `used <= 16` was checked above and the wrapper checks the other buffer lengths.
+    unsafe {
+        hip.expert_split(&c.ids, &c.wts, table, k, used, &c.split_out)?;
+    }
     let words = hip.download_i32(&c.split_out, 2 + 5 * used)?;
     let keep: Vec<usize> = (0..used).filter(|s| !slots.contains(s)).collect();
     let bad = |what: &str| {
@@ -3888,19 +3898,23 @@ impl HipQwen4<'_> {
                             let n_sel =
                                 hip.qsa_select(&idx.scores, &w.cells, n_cells, ratio, width)?;
                             self.qsa_calls += 1;
-                            hip.attention(
-                                &c.q,
-                                &cache.k,
-                                &cache.v,
-                                Some(&c.gate_a),
-                                Some(&w.cells),
-                                n_sel,
-                                hp.n_head,
-                                hp.n_head_kv,
-                                hp.head_dim,
-                                &c.scores,
-                                &c.att,
-                            )?;
+                            // SAFETY: `w.cells` was just written by `qsa_select` with `n_sel` cell indices in
+                            // `0..n_cells`; the cache holds `context` cells and `n_cells <= context`.
+                            unsafe {
+                                hip.attention(
+                                    &c.q,
+                                    &cache.k,
+                                    &cache.v,
+                                    Some(&c.gate_a),
+                                    Some(&w.cells),
+                                    n_sel,
+                                    hp.n_head,
+                                    hp.n_head_kv,
+                                    hp.head_dim,
+                                    &c.scores,
+                                    &c.att,
+                                )?;
+                            }
                         }
                         Some(idx)
                             if c.q_hd == heads * dim
@@ -3950,16 +3964,21 @@ impl HipQwen4<'_> {
                                     (n_cells + r0, ratio, width, rn),
                                     c.q_stride,
                                 )?;
-                                hip.attention_cell_rows(
-                                    (&sub_q, &cache.k, &cache.v),
-                                    Some(&sub_g),
-                                    &c.q_cells,
-                                    width,
-                                    (hp.n_head, hp.n_head_kv, hp.head_dim),
-                                    &c.q_att,
-                                    &sub_o,
-                                    rn,
-                                )?;
+                                // SAFETY: `c.q_cells` was just written by `qsa_select_rows` for these `rn` rows, so every
+                                // one of its `rn * width` cells is a valid index below `n_cells + r0 + rn <= context`
+                                // cells, and both caches hold `context` cells.
+                                unsafe {
+                                    hip.attention_cell_rows(
+                                        (&sub_q, &cache.k, &cache.v),
+                                        Some(&sub_g),
+                                        &c.q_cells,
+                                        width,
+                                        (hp.n_head, hp.n_head_kv, hp.head_dim),
+                                        &c.q_att,
+                                        &sub_o,
+                                        rn,
+                                    )?;
+                                }
                                 self.qsa_calls += rn;
                                 r0 += rn;
                             }
@@ -4002,19 +4021,23 @@ impl HipQwen4<'_> {
                                 self.qsa_calls += 1;
                                 hip.copy_range(&c.q, t * qd, &w.q, qd)?;
                                 hip.copy_range(&c.gate_a, t * qd, &w.gate_a, qd)?;
-                                hip.attention(
-                                    &w.q,
-                                    &cache.k,
-                                    &cache.v,
-                                    Some(&w.gate_a),
-                                    Some(&w.cells),
-                                    n_sel,
-                                    hp.n_head,
-                                    hp.n_head_kv,
-                                    hp.head_dim,
-                                    &w.scores,
-                                    &w.att,
-                                )?;
+                                // SAFETY: `w.cells` was just written by `qsa_select` over `cells_t = n_cells + t <= context`
+                                // cells, so its `n_sel` entries index those cache cells.
+                                unsafe {
+                                    hip.attention(
+                                        &w.q,
+                                        &cache.k,
+                                        &cache.v,
+                                        Some(&w.gate_a),
+                                        Some(&w.cells),
+                                        n_sel,
+                                        hp.n_head,
+                                        hp.n_head_kv,
+                                        hp.head_dim,
+                                        &w.scores,
+                                        &w.att,
+                                    )?;
+                                }
                                 hip.copy_at(&w.att, &c.att, t * qd, qd)?;
                             }
                         }

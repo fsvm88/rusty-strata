@@ -4,6 +4,7 @@
 //! against the CPU's and the greedy tokens must agree. With no HIP device the tests skip with a note.
 
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 use common::device::fixture;
 
@@ -544,10 +545,13 @@ fn the_expert_indexed_launch_equals_the_per_expert_native_launch() {
             let xb = f32_buffer_of(&hip, &x).unwrap();
             let y = f32_buffer(&hip, ntok * rows).unwrap();
             let scratch = hip.alloc(Hip::q8_1_bytes(cols, 8) * 2).unwrap();
-            hip.mmvq_ids(
-                kind, &w_all, per, &xb, broadcast, &scratch, &ids, 1, 0, &y, cols, rows, ntok,
-            )
-            .unwrap();
+            // SAFETY: `ids_host` is `[4, 0, 5, 2]`, all below the 6-expert stack, and the buffers match the shape.
+            unsafe {
+                hip.mmvq_ids(
+                    kind, &w_all, per, &xb, broadcast, &scratch, &ids, 1, 0, &y, cols, rows, ntok,
+                )
+                .unwrap();
+            }
             let got = hip.download_f32(&y, ntok * rows).unwrap();
             for t in 0..ntok {
                 let e = ids_host[t] as usize;
@@ -646,19 +650,23 @@ fn the_grouped_expert_launch_equals_the_per_pair_native_launch() {
             let xq = hip.alloc(Hip::q8_1_rows_bytes(cols, n_rows)).unwrap();
             hip.quantize_q8_1(&xb, &xq, cols, n_rows).unwrap();
             let y = f32_buffer(&hip, n_pairs * rows).unwrap();
-            hip.mmvq_grouped(
-                kind,
-                &w_all,
-                per,
-                &xq,
-                x_div,
-                &y,
-                (cols, rows),
-                (&perm, &tiles, &n_tiles),
-                max_tiles,
-                None,
-            )
-            .unwrap();
+            // SAFETY: `perm`/`tiles`/`n_tiles` were just written by `group_build` for the test ids (all below `ne`),
+            // `w_all` holds the 12 experts `per` bytes apart, and the activation/output buffers hold `n_pairs` rows.
+            unsafe {
+                hip.mmvq_grouped(
+                    kind,
+                    &w_all,
+                    per,
+                    &xq,
+                    x_div,
+                    &y,
+                    (cols, rows),
+                    (&perm, &tiles, &n_tiles),
+                    max_tiles,
+                    None,
+                )
+                .unwrap();
+            }
             let got = hip.download_f32(&y, n_pairs * rows).unwrap();
             for p in 0..n_pairs {
                 let e = ids_host[p] as usize;

@@ -5,7 +5,10 @@
 use strata_gguf::GgmlType;
 
 use crate::batch::ExpertTiles;
-use crate::{Buffer, Hip, HipError, RowSel, RowsAct};
+use crate::{
+    Buffer, Hip, HipError, KvSide, RowSel, RowsAct, SideStream, count_buffer, count_device_bytes,
+    device_buffers_made, live_device_buffers, live_device_bytes,
+};
 
 /// What is lost when a value is cut to 32 bits.
 const CUT: usize = 1 << 32;
@@ -97,7 +100,8 @@ fn one_row_launches_refuse_a_size_past_i32() {
         h.layer_norm_bias(&b[0], &b[1], &b[2], n, 1e-6, &b[3])
     });
     t.each("scale_wts_by_expert", [4], |h, b, [used]| {
-        h.scale_wts_by_expert(&b[0], &b[1], &b[2], used)
+        // SAFETY: the test buffers are zeroed, so the id entries are 0 inside the scale table.
+        unsafe { h.scale_wts_by_expert(&b[0], &b[1], &b[2], used) }
     });
     t.each("repeat", [8, 2], |h, b, [n, times]| {
         h.repeat(&b[0], n, times, &b[1])
@@ -123,6 +127,9 @@ fn one_row_launches_refuse_a_size_past_i32() {
     t.each("gdn_norm_gate", [2, 128], |h, b, [n_v, hd]| {
         h.gdn_norm_gate(&b[0], &b[1], &b[2], 1e-6, n_v, hd, true, &b[3])
     });
+    t.each("embed", [8], |h, b, [e]| {
+        h.embed(GgmlType::F32, &b[0], &[0, 0], &b[1], &b[2], e)
+    });
     t.each("kda_out", [2, 8], |h, b, [heads, dk]| {
         h.kda_out(&b[0], &b[1], &b[2], &b[3], (heads, dk), 1e-6)
     });
@@ -136,13 +143,16 @@ fn one_row_launches_refuse_a_size_past_i32() {
         h.rope_neox_tab(&b[0], &b[1], (heads, hd, rot), &b[2])
     });
     t.each("swiglu_oai_ids", [2, 8], |h, b, [used, nff]| {
-        h.swiglu_oai_ids(&b[0], &b[1], &b[2], &b[3], used, nff, &b[4])
+        // SAFETY: the zeroed buffers give ids 0 and 1 MiB bias tables.
+        unsafe { h.swiglu_oai_ids(&b[0], &b[1], &b[2], &b[3], used, nff, &b[4]) }
     });
     t.each("swiglu_oai_pairs", [2, 8], |h, b, [pairs, nff]| {
-        h.swiglu_oai_pairs(&b[0], &b[1], &b[2], &b[3], &b[4], pairs, nff, &b[5])
+        // SAFETY: the zeroed buffers give ids 0 and 1 MiB bias tables.
+        unsafe { h.swiglu_oai_pairs(&b[0], &b[1], &b[2], &b[3], &b[4], pairs, nff, &b[5]) }
     });
     t.each("expert_split", [4, 2], |h, b, [k, used]| {
-        h.expert_split(&b[0], &b[1], (&b[2], 0), k, used, &b[3])
+        // SAFETY: the zeroed ids are 0 and `b[2]` holds a 1 MiB host-bits table from offset 0.
+        unsafe { h.expert_split(&b[0], &b[1], (&b[2], 0), k, used, &b[3]) }
     });
     t.each("matvec_q8_0", [32, 2], |h, b, [n_in, n_out]| {
         h.matvec_q8_0(&b[0], &b[1], &b[2], &b[3], n_in, n_out)
@@ -167,18 +177,22 @@ fn one_row_launches_refuse_a_size_past_i32() {
         |h, b, [x_div, n_in, n_out, tiles]| {
             let groups = (&b[3], &b[4], &b[5]);
             let shape = (n_in, n_out);
-            h.mmvq_grouped(
-                GgmlType::Q4K,
-                &b[0],
-                1024,
-                &b[1],
-                x_div,
-                &b[2],
-                shape,
-                groups,
-                tiles,
-                None,
-            )
+            // SAFETY: the zeroed `n_tiles` word is an empty tile table (no tile or perm entry is read), and the buffers
+            // cover the one-expert weights and activation/output shapes.
+            unsafe {
+                h.mmvq_grouped(
+                    GgmlType::Q4K,
+                    &b[0],
+                    1024,
+                    &b[1],
+                    x_div,
+                    &b[2],
+                    shape,
+                    groups,
+                    tiles,
+                    None,
+                )
+            }
         },
     );
     // one tail cell and one block, whatever the ratio
@@ -198,7 +212,8 @@ fn one_row_launches_refuse_a_size_past_i32() {
 fn a_combination_of_experts_refuses_a_size_past_i32() {
     let Some(mut t) = Args::open() else { return };
     t.each("moe_combine", [2, 32], |h, b, [used, e]| {
-        h.moe_combine(&b[0], &b[1], &b[2], &b[3], &b[4], used, e)
+        // SAFETY: the zeroed `ids_wts` ids are 0 and `b[1]` is a 1 MiB bias table.
+        unsafe { h.moe_combine(&b[0], &b[1], &b[2], &b[3], &b[4], used, e) }
     });
     t.check();
 }
@@ -224,7 +239,8 @@ fn launches_of_several_rows_refuse_a_size_past_i32() {
         h.combine_pairs(&b[0], &b[1], &b[2], used, e, n)
     });
     t.each("moe_combine_rows", [2, 32, 2], |h, b, [used, e, rows]| {
-        h.moe_combine_rows(&b[0], &b[1], &b[2], &b[3], &b[4], &b[5], used, e, rows)
+        // SAFETY: the zeroed `ids` are 0 and `b[1]` is a 1 MiB bias table.
+        unsafe { h.moe_combine_rows(&b[0], &b[1], &b[2], &b[3], &b[4], &b[5], used, e, rows) }
     });
     t.each("repeat_rows", [8, 2, 2], |h, b, [n, times, rows]| {
         h.repeat_rows(&b[0], n, times, &b[1], rows)
@@ -263,6 +279,23 @@ fn launches_of_several_rows_refuse_a_size_past_i32() {
             &b[0], None, 8, 2, true, groups, true, 1.0, &b[1], &b[2], rows,
         )
     });
+    t.each(
+        "route_ds2 all",
+        [8, 2, 1, 1, 2],
+        |h, b, [n, k, groups, used, rows]| {
+            let groups = (groups, used);
+            h.route_ds2(
+                &b[0], None, n, k, true, groups, true, 1.0, &b[1], &b[2], rows,
+            )
+        },
+    );
+    t.each(
+        "gdn_delta_at",
+        [0, 0, 0, 1, 1, 4],
+        |h, b, [q, k, v, n_v, n_k, hd]| {
+            h.gdn_delta_at(&b[0], &b[1], q, k, v, &b[2], &b[3], &b[4], n_v, n_k, hd)
+        },
+    );
     t.each(
         "gdn_delta_rows",
         [0, 256, 512, 1024, 2, 2, 128, 2],
@@ -310,20 +343,24 @@ fn launches_of_several_rows_refuse_a_size_past_i32() {
         "bucket_matvec",
         [256, 2, 1, 4],
         |h, b, [n_in, n_out, div, np]| {
-            h.bucket_matvec(
-                GgmlType::Q4K,
-                &b[0],
-                1024,
-                &b[1],
-                &b[2],
-                &b[3],
-                n_in,
-                n_out,
-                div,
-                np,
-                &tiles,
-                None,
-            )
+            // SAFETY: the zeroed `ntiles` word is an empty tile table (no tile entry is read or output written) and the
+            // buffers cover the shapes and one-expert stride.
+            unsafe {
+                h.bucket_matvec(
+                    GgmlType::Q4K,
+                    &b[0],
+                    1024,
+                    &b[1],
+                    &b[2],
+                    &b[3],
+                    n_in,
+                    n_out,
+                    div,
+                    np,
+                    &tiles,
+                    None,
+                )
+            }
         },
     );
     t.check();
@@ -417,25 +454,33 @@ fn a_row_selection_past_i32_is_refused_by_the_product_it_is_given_to() {
         [2, 32, 0, 2],
         |h, b, [rows, x, xd, y_stride]| {
             let sel = RowSel::rows(rows, x, xd, y_stride);
-            h.matvec_rows(
-                GgmlType::F32,
-                &b[0],
-                0,
-                RowsAct::F32(&b[1]),
-                &b[2],
-                32,
-                2,
-                &sel,
-            )
+            // SAFETY: the selection is plain (no ids or table) and the buffers cover the good shape; overflowed
+            // arguments are rejected by the wrapper before launch.
+            unsafe {
+                h.matvec_rows(
+                    GgmlType::F32,
+                    &b[0],
+                    0,
+                    RowsAct::F32(&b[1]),
+                    &b[2],
+                    32,
+                    2,
+                    &sel,
+                )
+            }
         },
     );
     t.each(
         "RowSel, q8_0 experts",
         [2, 32, 1, 2, 1, 2],
         |h, b, [rows, x, xd, y_stride, slot, ids]| {
-            let sel = RowSel::rows(rows, x, xd, y_stride).with_experts(&b[4], slot, ids, 1024);
+            // SAFETY: `b[4]` holds the zeroed id entries (expert 0) for the good 2x2 id layout inside `b[0]`'s
+            // 1 MiB stack; an overflowed row/id layout is refused by the wrapper before launch.
+            let sel =
+                unsafe { RowSel::rows(rows, x, xd, y_stride).with_experts(&b[4], slot, ids, 1024) };
             let act = RowsAct::Q8_0(&b[1], &b[2]);
-            h.matvec_rows(GgmlType::Q8_0, &b[0], 0, act, &b[3], 32, 2, &sel)
+            // SAFETY: the selection above satisfies its contract for `b[0]` and the activation/output buffers.
+            unsafe { h.matvec_rows(GgmlType::Q8_0, &b[0], 0, act, &b[3], 32, 2, &sel) }
         },
     );
     t.check();
@@ -480,6 +525,176 @@ fn rotations_refuse_a_size_or_position_past_i32() {
     assert!(matches!(rope(last + 1), Err(HipError::Invalid(_))));
     assert!(matches!(normed(last + 1), Err(HipError::Invalid(_))));
     t.check();
+}
+
+// covers ADR 0060 D6: the failed-quiesce path leaves the allocation and both accounting counters allocated
+#[test]
+fn a_preserved_buffer_keeps_its_allocation_accounting() {
+    let live0 = live_device_buffers();
+    let made0 = device_buffers_made();
+    let bytes0 = live_device_bytes();
+    let mut b = Buffer {
+        ptr: std::ptr::null_mut(),
+        bytes: 64,
+        host: false,
+        packed: false,
+        pack_code: 0,
+        aux: None,
+        preserve: false,
+    };
+    count_buffer(1);
+    count_device_bytes(64);
+    assert_eq!(live_device_buffers(), live0 + 1);
+    assert_eq!(live_device_bytes(), bytes0 + 64);
+    assert_eq!(device_buffers_made(), made0 + 1);
+    b.preserve_on_error();
+    b.preserve_on_error();
+    drop(b);
+    assert_eq!(
+        live_device_buffers(),
+        live0 + 1,
+        "the leaked buffer stays counted"
+    );
+    assert_eq!(
+        live_device_bytes(),
+        bytes0 + 64,
+        "the leaked device bytes stay counted"
+    );
+    assert_eq!(
+        device_buffers_made(),
+        made0 + 1,
+        "drop does not make a new allocation"
+    );
+    // leave the test process's global device-byte account as it was; the preserved allocation is intentionally never freed
+    count_buffer(-1);
+    count_device_bytes(-64);
+    assert_eq!(live_device_buffers(), live0);
+    assert_eq!(live_device_bytes(), bytes0);
+}
+
+// covers ADR 0060 D5: an int8/q4 packed cache's per-head f32 scale rows in `aux` are part of every host-checked range
+#[test]
+fn packed_kv_aux_scale_ranges_are_checked() {
+    let Some(t) = Args::open() else { return };
+    let hip = &t.hip;
+    let (nkv, hd) = (1usize, 4usize);
+    let z = |n: usize| hip.buffer(&vec![0u8; n]).unwrap();
+    hip.set_fast_matvec(false);
+    for code in [2, 3] {
+        hip.set_kv_format(code, code);
+        let cells = 2usize;
+        let mut kc = hip.kv_cache_buffer(cells, nkv, hd, KvSide::Keys).unwrap();
+        let vc = hip.kv_cache_buffer(cells, nkv, hd, KvSide::Values).unwrap();
+        // Two cell-heads need 8 bytes of f32 scales; keep the main rows full and shorten only `aux` by one scale.
+        kc.aux = Some(Box::new(hip.alloc(cells * nkv * 4 - 4).unwrap()));
+        let q = z(nkv * hd * 4);
+        let sc = z(cells * 4);
+        let out = z(hd * 4);
+        assert!(matches!(
+            hip.attention_rows(&q, &kc, &vc, cells, 1, nkv, hd, &sc, cells, &out, 1),
+            Err(HipError::Invalid(_))
+        ));
+        let sinks = z(4);
+        assert!(matches!(
+            hip.attention_sink(
+                &q, &kc, &vc, &sinks, cells, 1, nkv, hd, &sc, cells, &out, 1, 0, 0.0,
+            ),
+            Err(HipError::Invalid(_))
+        ));
+        // SAFETY: the short aux scale buffer is refused before any launch reads it.
+        let short_attention =
+            unsafe { hip.attention(&q, &kc, &vc, None, None, cells, 1, nkv, hd, &sc, &out) };
+        assert!(matches!(short_attention, Err(HipError::Invalid(_))));
+
+        let (kl, rp) = (4usize, 2usize);
+        let mut kc_mla = hip
+            .kv_cache_buffer(cells, 1, kl + rp, KvSide::Keys)
+            .unwrap();
+        kc_mla.aux = Some(Box::new(hip.alloc(cells * 4 - 4).unwrap()));
+        let qa = z(kl * 4);
+        let qpe = z(rp * 4);
+        let lat = z(kl * 4);
+        let part = z(Hip::mla_part_floats(cells, 1, 1, kl) * 4);
+        // SAFETY: the short aux scale buffer is refused before any launch reads it.
+        let short_mla = unsafe {
+            hip.mla_attention_split(
+                &qa,
+                &qpe,
+                &kc_mla,
+                (cells, 1),
+                1,
+                (kl, rp),
+                &part,
+                &lat,
+                1.0,
+                None,
+            )
+        };
+        assert!(matches!(short_mla, Err(HipError::Invalid(_))));
+
+        let ring = 4usize;
+        let mut kring = hip.kv_cache_buffer(ring, nkv, hd, KvSide::Keys).unwrap();
+        let vring = hip.kv_cache_buffer(ring, nkv, hd, KvSide::Values).unwrap();
+        kring.aux = Some(Box::new(hip.alloc(ring * nkv * 4 - 4).unwrap()));
+        let host = z(nkv * hd * 4);
+        let sc_win = z(2 * 4);
+        assert!(matches!(
+            hip.attention_rows_win(
+                &q,
+                &kring,
+                &vring,
+                (&host, &host),
+                ring,
+                1,
+                2,
+                1,
+                nkv,
+                hd,
+                &sc_win,
+                2,
+                &out,
+                1,
+            ),
+            Err(HipError::Invalid(_))
+        ));
+
+        // The KV writers validate the same main+aux ranges: cell 1 of `kc` needs the second scale and two
+        // cells of `kc` need both scales.
+        let source = z(nkv * hd * 4);
+        assert!(matches!(
+            hip.kv_append(&source, &source, &kc, &vc, nkv, hd, 1),
+            Err(HipError::Invalid(_))
+        ));
+        let source2 = z(2 * nkv * hd * 4);
+        assert!(matches!(
+            hip.kv_append_rows(&source2, &source2, &kc, &vc, nkv, hd, 0, 2),
+            Err(HipError::Invalid(_))
+        ));
+        let packed_src = z(2 * hd * 4);
+        assert!(matches!(
+            hip.kv_pack_rows(&packed_src, &kc, hd, 0, 2),
+            Err(HipError::Invalid(_))
+        ));
+        let mla_src = z(2 * (kl + rp) * 4);
+        let norm_w = z(kl * 4);
+        assert!(matches!(
+            hip.mla_cache_rows(&mla_src, &norm_w, &kc_mla, (kl, rp), 1e-6, (0, 2), 1.0),
+            Err(HipError::Invalid(_))
+        ));
+    }
+    hip.set_kv_format(0, 0);
+}
+
+// covers ADR 0060 D6: a marked side stream skips both its drop sync and destroy
+#[test]
+fn a_preserved_side_stream_is_left_alive_on_drop() {
+    let mut side = SideStream {
+        stream: std::ptr::null_mut(),
+        preserve: false,
+    };
+    side.preserve_on_error();
+    assert!(side.preserve);
+    drop(side);
 }
 
 // covers S11-R011: the first position past `i32` and the last inside it, by the position of the last row

@@ -382,8 +382,12 @@ impl HostExpertCache {
     /// Stages expert `id` from its device slot `dev_addr` instead of the file (S19-R162): takes a slot (never the slot
     /// `avoid` holds, the swap's hot expert, whose upload reads it), enqueues a device-to-host copy into it on the stream,
     /// and points the table entry at it. A swap pass calls it before the hot expert's upload overwrites `dev_addr`; the
-    /// one stream orders the two copies, and the pass syncs before anything reads the slot. `false` (nothing changed)
-    /// when no slot can be had without evicting `avoid`: the expert is then staged from the file as before.
+    /// one stream orders the two copies. The slot may be released and reused before the pass's `hip.sync()` only by
+    /// another device copy on the same stream (including `take_slot` choosing a released or evicted slot as the victim
+    /// for a later `stage_from_device`); no host CPU read/write, chunk drop/free or host staging (`ensure`/`copy`) may
+    /// touch the slot before the pass syncs (`swap_pass`/`grow_pass` sync before `ensure_host`, host copy, chunk drop or
+    /// the next request, and poison/reload on an error before sync). `false` (nothing changed) when no slot can be had
+    /// without evicting `avoid`: the expert is then staged from the file as before.
     ///
     /// # Errors
     /// [`HipError`] when the slot allocation or the copy fails.
@@ -410,7 +414,14 @@ impl HostExpertCache {
             Err(HipError::Unsupported(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        if let Err(e) = hip.download_to_pinned(dev_addr, self.slot_addr[slot], self.per_expert) {
+        // SAFETY: `stage_from_device`'s caller passes the device address of a live placed-matrix slot (`Mat` validates
+        // it against the matrix table and the slot is in a live segment for the whole swap), and `self.slot_addr[slot]`
+        // is this cache's live pinned slot of at least `per_expert` bytes. Before the pass's `hip.sync()` the slot may
+        // be reused only by later device copies on this same stream (including as an LRU victim); no host CPU
+        // read/write, chunk drop/free or host staging touches it until sync.
+        let copied =
+            unsafe { hip.download_to_pinned(dev_addr, self.slot_addr[slot], self.per_expert) };
+        if let Err(e) = copied {
             self.free.push(slot);
             return Err(e);
         }
@@ -678,6 +689,8 @@ impl HostExpertCache {
 
     /// Gives expert `id`'s slot back (the expert moved to a device segment): the slot is free for the next miss and
     /// the expert is no longer staged. A no-op for an expert that holds no slot. The caller publishes the table.
+    /// The slot may be reused before the caller's `hip.sync()` only by a later device copy on the same stream; no host
+    /// CPU write, chunk drop/free or host staging (`ensure`/`copy`) may use it before that sync.
     pub(crate) fn release_expert(&mut self, id: usize) {
         if let Some(slot) = self.slot_of.get_mut(id).and_then(Option::take) {
             self.slot_expert[slot] = None;

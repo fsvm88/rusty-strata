@@ -1,6 +1,7 @@
 //! S19-R120: the prompt-row attention launches over an int8 KV cache (the heads of a KV group in one block) equal the
 //! one-query launches bit for bit, for QSA cell rows and for dense rows.
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::hip_or_skip;
@@ -96,20 +97,23 @@ fn grouped_head_row_attention_equals_the_one_query_launches() {
             let c1 = f32_buffer(&hip, cells.len()).expect("c1");
             hip.upload(&c1, &bytes_of(cells)).expect("c1");
             let s1 = f32_buffer(&hip, n_head * cells.len()).expect("s1");
-            hip.attention(
-                &q1,
-                &kc,
-                &vc,
-                gated.then_some(&g1),
-                Some(&c1),
-                cells.len(),
-                n_head,
-                nkv,
-                hd,
-                &s1,
-                &o1,
-            )
-            .expect("attention one");
+            // SAFETY: the test cell list is an ascending selection inside the `total`-cell caches.
+            unsafe {
+                hip.attention(
+                    &q1,
+                    &kc,
+                    &vc,
+                    gated.then_some(&g1),
+                    Some(&c1),
+                    cells.len(),
+                    n_head,
+                    nkv,
+                    hd,
+                    &s1,
+                    &o1,
+                )
+                .expect("attention one");
+            }
             hip.download_f32(&o1, w).expect("o1")
         };
 
@@ -120,17 +124,21 @@ fn grouped_head_row_attention_equals_the_one_query_launches() {
         hip.upload(&cells, &bytes_of(&flat)).expect("cells");
         let sc = f32_buffer(&hip, rows * n_head * width).expect("sc");
         let out = f32_buffer(&hip, rows * w).expect("out");
-        hip.attention_cell_rows(
-            (&q, &kc, &vc),
-            g,
-            &cells,
-            width,
-            (n_head, nkv, hd),
-            &sc,
-            &out,
-            rows,
-        )
-        .expect("cell rows");
+        // SAFETY: `flat` is `rows` lists of `width` cells from `rng.cells(total, width)`, each in `0..total`, and the
+        // caches hold `total` cells.
+        unsafe {
+            hip.attention_cell_rows(
+                (&q, &kc, &vc),
+                g,
+                &cells,
+                width,
+                (n_head, nkv, hd),
+                &sc,
+                &out,
+                rows,
+            )
+            .expect("cell rows");
+        }
         let got = hip.download_f32(&out, rows * w).expect("out");
         for (r, list) in lists.iter().enumerate() {
             let want = one(list, r);
@@ -211,17 +219,21 @@ fn probe_cell_rows(rows: usize, reps: u32) {
     let sc = f32_buffer(&hip, rows * n_head * width).expect("sc");
     let out = f32_buffer(&hip, rows * w).expect("out");
     let launch = || {
-        hip.attention_cell_rows(
-            (&q, &kc, &vc),
-            Some(&gate),
-            &cells,
-            width,
-            (n_head, nkv, hd),
-            &sc,
-            &out,
-            rows,
-        )
-        .expect("cell rows");
+        // SAFETY: row `r`'s cells come from `rng.cells(total - rows + r, width)`, all below `total`; the caches hold
+        // `total` cells.
+        unsafe {
+            hip.attention_cell_rows(
+                (&q, &kc, &vc),
+                Some(&gate),
+                &cells,
+                width,
+                (n_head, nkv, hd),
+                &sc,
+                &out,
+                rows,
+            )
+            .expect("cell rows");
+        }
     };
     // a second of launches first, so the clocks have ramped up before the timed ones
     let warm = std::time::Instant::now();

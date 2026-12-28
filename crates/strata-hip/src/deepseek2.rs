@@ -309,18 +309,23 @@ fn mla_token(
         Some((cells, m)) => (m, Some(cells)),
         None => (pos + 1, None),
     };
-    hip.mla_attention_split(
-        &w.qa,
-        &w.qpe,
-        kc,
-        (n_read, 1),
-        nh,
-        (kl, rp),
-        &w.parts,
-        &w.lat,
-        cx.scale,
-        cells,
-    )?;
+    // SAFETY: `cells` is `Some` only from the select branch (`idx_select` over `pos + 1` keys of `dik[il]`, hence
+    // `top_k` entries in `0..pos + 1`), and `kc` (`dkv[il]`) has `context` cells with `pos < context`; `mla_rows` passes
+    // `None`. The wrapper checks all buffer lengths.
+    unsafe {
+        hip.mla_attention_split(
+            &w.qa,
+            &w.qpe,
+            kc,
+            (n_read, 1),
+            nh,
+            (kl, rp),
+            &w.parts,
+            &w.lat,
+            cx.scale,
+            cells,
+        )?;
+    }
     per_head(hip, &mla.wv_b, &w.hids, &w.lat, att, nh)
 }
 
@@ -362,18 +367,22 @@ fn mla_rows(
     let mut r0 = 0;
     while r0 < t {
         let rows = (t - r0).min(CHUNK);
-        hip.mla_attention_split(
-            &view(&c.qa, r0 * nh * kl, rows * nh * kl),
-            &view(&c.qpe, r0 * nh * rp, rows * nh * rp),
-            kc,
-            (base + r0 + 1, rows),
-            nh,
-            (kl, rp),
-            &c.parts,
-            &view(&c.lat, r0 * nh * kl, rows * nh * kl),
-            cx.scale,
-            None,
-        )?;
+        // SAFETY: `cells` is `None`, so no device cell list is read; the checked views cover `rows` rows and `kc` holds
+        // the first `base + r0 + rows` cells (`rows <= CHUNK`, and `c.parts` is sized for `CHUNK` rows).
+        unsafe {
+            hip.mla_attention_split(
+                &view(&c.qa, r0 * nh * kl, rows * nh * kl),
+                &view(&c.qpe, r0 * nh * rp, rows * nh * rp),
+                kc,
+                (base + r0 + 1, rows),
+                nh,
+                (kl, rp),
+                &c.parts,
+                &view(&c.lat, r0 * nh * kl, rows * nh * kl),
+                cx.scale,
+                None,
+            )?;
+        }
         r0 += rows;
     }
     hip.quantize_q8_1(&c.lat, &c.q81l, kl, np)?;

@@ -3,6 +3,7 @@
 //! order. Ids, weights (as raw bits) and counts must match the host rule exactly.
 
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::{Rng, hip_enabled_for};
@@ -48,8 +49,12 @@ fn the_device_split_equals_the_host_pick_rule() {
         table.extend_from_slice(&host_bits);
         let hostb = hip.buffer(&table).unwrap();
         let out = hip.alloc((2 + 5 * used) * 4).unwrap();
-        hip.expert_split(&idsb, &wtsb, (&hostb, offset), k, used, &out)
-            .unwrap();
+        // SAFETY: the test ids are below `experts`, and `table` holds `experts` host bits after the `offset = experts * 8`
+        // address prefix; the wrapper checks the other buffer lengths.
+        unsafe {
+            hip.expert_split(&idsb, &wtsb, (&hostb, offset), k, used, &out)
+                .unwrap();
+        }
         hip.sync().unwrap();
         let words = hip.download_i32(&out, 2 + 5 * used).unwrap();
         let idsu: Vec<usize> = ids.iter().map(|&v| v as usize).collect();

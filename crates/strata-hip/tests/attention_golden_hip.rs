@@ -7,6 +7,7 @@
 //! thread-parallel rewrite of its score and softmax passes, so a change in any output bit fails this test. It needs a
 //! HIP device and is skipped otherwise.
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::{FNV_OFFSET, f32_bytes, hip_or_skip};
@@ -96,20 +97,24 @@ fn single(
     });
     let sc = hip.alloc(nh * n.max(1) * 4).expect("scores");
     let out = hip.alloc(nh * hd * 4).expect("out");
-    hip.attention(
-        &q,
-        &kc,
-        &vc,
-        gate.as_ref(),
-        cells.as_ref(),
-        n,
-        nh,
-        nkv,
-        hd,
-        &sc,
-        &out,
-    )
-    .expect("attention");
+    // SAFETY: when supplied, `cells` holds the `n` valid indices `2p + 1` into the `2n + 1`-cell caches; the wrapper
+    // checks every buffer length.
+    unsafe {
+        hip.attention(
+            &q,
+            &kc,
+            &vc,
+            gate.as_ref(),
+            cells.as_ref(),
+            n,
+            nh,
+            nkv,
+            hd,
+            &sc,
+            &out,
+        )
+        .expect("attention");
+    }
     hip.download(&out, nh * hd * 4).expect("download")
 }
 

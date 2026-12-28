@@ -119,23 +119,32 @@ fn probe_routed_expert_matvecs_time() {
         f32_buffer(&hip, used * f).expect("yg"),
         f32_buffer(&hip, used * f).expect("yu"),
     );
-    let sg = RowSel::rows(used, 0, 0, f)
-        .with_experts(&ids, 0, 1, per_gu)
-        .with_table(&tg);
-    let su = RowSel::rows(used, 0, 0, f)
-        .with_experts(&ids, 0, 1, per_gu)
-        .with_table(&tu);
+    // SAFETY: `ids` holds `used` host-built ids `0..used` and both tables point into the live `wg`/`wu` expert rows.
+    let sg = unsafe {
+        RowSel::rows(used, 0, 0, f)
+            .with_experts(&ids, 0, 1, per_gu)
+            .with_table(&tg)
+    };
+    // SAFETY: as above, for the up matrix's live table.
+    let su = unsafe {
+        RowSel::rows(used, 0, 0, f)
+            .with_experts(&ids, 0, 1, per_gu)
+            .with_table(&tu)
+    };
     let gu = || {
-        hip.matvec_q8k_pair_rows(
-            GgmlType::Q5K,
-            (&wg, &wu),
-            (&xd, &xq),
-            (&yg, &yu),
-            e,
-            f,
-            (&sg, &su),
-        )
-        .expect("pair");
+        // SAFETY: `sg`/`su` satisfy the selection contracts for these matrices and the activation/output buffers.
+        unsafe {
+            hip.matvec_q8k_pair_rows(
+                GgmlType::Q5K,
+                (&wg, &wu),
+                (&xd, &xq),
+                (&yg, &yu),
+                e,
+                f,
+                (&sg, &su),
+            )
+            .expect("pair");
+        }
     };
     let us_gu = time_us(&hip, 2000, &gu);
     let f_gu = fold(&hip.download(&yg, used * f * 4).expect("yg"))
@@ -153,21 +162,27 @@ fn probe_routed_expert_matvecs_time() {
     hip.quantize_q8_k(&xa, &ad, &aq, used * f)
         .expect("q8k rows");
     let yd = f32_buffer(&hip, used * e).expect("yd");
-    let sd = RowSel::rows(used, f, f / 256, e)
-        .with_experts(&ids, 0, 1, per_d)
-        .with_table(&td);
+    // SAFETY: `ids` holds `used` host-built ids `0..used` and `td` points into the live `wd` expert rows.
+    let sd = unsafe {
+        RowSel::rows(used, f, f / 256, e)
+            .with_experts(&ids, 0, 1, per_d)
+            .with_table(&td)
+    };
     let down = || {
-        hip.matvec_rows(
-            GgmlType::Q6K,
-            &wd,
-            0,
-            crate::RowsAct::Q8K(&ad, &aq),
-            &yd,
-            f,
-            e,
-            &sd,
-        )
-        .expect("down");
+        // SAFETY: `sd` satisfies its selection contract for `wd` and the activation/output buffers hold `used` rows.
+        unsafe {
+            hip.matvec_rows(
+                GgmlType::Q6K,
+                &wd,
+                0,
+                crate::RowsAct::Q8K(&ad, &aq),
+                &yd,
+                f,
+                e,
+                &sd,
+            )
+            .expect("down");
+        }
     };
     let us_d = time_us(&hip, 2000, &down);
     let f_d = fold(&hip.download(&yd, used * e * 4).expect("yd"));
@@ -260,28 +275,35 @@ fn probe_routed_expert_matvecs_cold_time() {
     );
     let sel_gu: Vec<(RowSel, RowSel)> = (0..sets)
         .map(|k| {
-            (
-                RowSel::rows(used, 0, 0, f)
-                    .with_experts(&ids, 0, 1, per_gu)
-                    .with_table(&tg[k]),
-                RowSel::rows(used, 0, 0, f)
-                    .with_experts(&ids, 0, 1, per_gu)
-                    .with_table(&tu[k]),
-            )
+            // SAFETY: `ids` holds host-built ids `0..used`; the `sets` tables all point into the live `wg`/`wu`
+            // expert rows.
+            unsafe {
+                (
+                    RowSel::rows(used, 0, 0, f)
+                        .with_experts(&ids, 0, 1, per_gu)
+                        .with_table(&tg[k]),
+                    RowSel::rows(used, 0, 0, f)
+                        .with_experts(&ids, 0, 1, per_gu)
+                        .with_table(&tu[k]),
+                )
+            }
         })
         .collect();
     let at = Cell::new(0usize);
     let gu_set = |k: usize| {
-        hip.matvec_q8k_pair_rows(
-            GgmlType::Q5K,
-            (&wg, &wu),
-            (&xd, &xq),
-            (&yg, &yu),
-            e,
-            f,
-            (&sel_gu[k].0, &sel_gu[k].1),
-        )
-        .expect("pair");
+        // SAFETY: `sel_gu[k]` satisfies both selection contracts for `wg`/`wu` and the buffers hold `used` rows.
+        unsafe {
+            hip.matvec_q8k_pair_rows(
+                GgmlType::Q5K,
+                (&wg, &wu),
+                (&xd, &xq),
+                (&yg, &yu),
+                e,
+                f,
+                (&sel_gu[k].0, &sel_gu[k].1),
+            )
+            .expect("pair");
+        }
     };
     let gu = || {
         let k = at.get();
@@ -307,23 +329,29 @@ fn probe_routed_expert_matvecs_cold_time() {
     let yd = f32_buffer(&hip, used * e).expect("yd");
     let sel_d: Vec<RowSel> = (0..sets)
         .map(|k| {
-            RowSel::rows(used, f, f / 256, e)
-                .with_experts(&ids, 0, 1, per_d)
-                .with_table(&td[k])
+            // SAFETY: `ids` holds host-built ids `0..used`; each table points into the live `wd` expert rows.
+            unsafe {
+                RowSel::rows(used, f, f / 256, e)
+                    .with_experts(&ids, 0, 1, per_d)
+                    .with_table(&td[k])
+            }
         })
         .collect();
     let down_set = |k: usize| {
-        hip.matvec_rows(
-            GgmlType::Q6K,
-            &wd,
-            0,
-            crate::RowsAct::Q8K(&ad, &aq),
-            &yd,
-            f,
-            e,
-            &sel_d[k],
-        )
-        .expect("down");
+        // SAFETY: `sel_d[k]` satisfies its selection contract for `wd` and the activation/output buffers hold `used` rows.
+        unsafe {
+            hip.matvec_rows(
+                GgmlType::Q6K,
+                &wd,
+                0,
+                crate::RowsAct::Q8K(&ad, &aq),
+                &yd,
+                f,
+                e,
+                &sel_d[k],
+            )
+            .expect("down");
+        }
     };
     let down = || {
         let k = at.get();

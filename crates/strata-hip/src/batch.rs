@@ -47,7 +47,7 @@ impl RowSel {
     }
 
     fn check(&self) -> Result<(), HipError> {
-        if [
+        if ![
             self.rows,
             self.x_stride,
             self.xd_stride,
@@ -58,12 +58,26 @@ impl RowSel {
         .into_iter()
         .all(|n| n >= 0)
         {
-            Ok(())
-        } else {
-            Err(HipError::Invalid(
+            return Err(HipError::Invalid(
                 "a row selection argument is past i32::MAX".into(),
-            ))
+            ));
         }
+        if !self.eids.is_null() && (self.eid_stride < 1 || self.eslot >= self.eid_stride) {
+            return Err(HipError::Invalid(format!(
+                "a row selection names expert ids at slot {} with stride {}",
+                self.eslot, self.eid_stride
+            )));
+        }
+        Ok(())
+    }
+
+    /// The largest cell count one row at `stride` cells apart can reach with `per_row` cells read or written, checked:
+    /// `None` for no rows or an overflowing layout.
+    fn last_need(&self, stride: usize, per_row: usize) -> Option<usize> {
+        let rows = usize::try_from(self.rows).ok()?;
+        rows.checked_sub(1)?
+            .checked_mul(stride)?
+            .checked_add(per_row)
     }
 
     /// `rows` tokens whose activations are `x_stride` values apart (and `xd_stride` quantisation scales apart) and whose
@@ -84,8 +98,27 @@ impl RowSel {
     }
 
     /// Row `r` reads expert `ids[r * id_stride + slot]` of a stack whose experts are `per_expert` bytes apart.
+    ///
+    /// # Safety
+    /// `ids` must be a live buffer. In every launch that accepts the returned selection (its arguments within the C
+    /// `int` bounds checked by [`Hip::matvec_rows`] / [`Hip::matvec_q8k_pair_rows`]), `slot < id_stride` with
+    /// `id_stride >= 1` (the wrappers enforce this and reject a bad slot/stride before launch), the last id index read is
+    /// `(rows - 1) * id_stride + slot`, so `ids` must hold at least `(rows - 1) * id_stride + slot + 1` i32 entries,
+    /// and every selected id value must be a non-negative expert index whose `id * per_expert + weight_bytes` lies
+    /// inside the weight stack passed to that launch. The caller must keep this invariant for every consumer of the
+    /// returned selection (for example, ids written by a router whose expert count matches the matrix's expert stack). A
+    /// selection carrying an out-of-`int` `slot` or `id_stride` is refused by the consumer before any device read, so it
+    /// need not have a live id range.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, RowSel};
+    /// fn needs_unsafe(ids: &Buffer) {
+    ///     let _ = RowSel::rows(1, 0, 0, 1).with_experts(ids, 0, 1, 1);
+    /// }
+    /// ```
     #[must_use]
-    pub fn with_experts(
+    // SAFETY: the caller's contract above covers the device ids and weight stack of every consumer.
+    pub unsafe fn with_experts(
         mut self,
         ids: &Buffer,
         slot: usize,
@@ -102,8 +135,23 @@ impl RowSel {
     /// Reads the experts through `table` (ADR 0021 stage 1) instead of the stride of [`Self::with_experts`]: `table`
     /// holds one device address (8 bytes) per expert, and expert `e`'s bytes are at the address in entry `e`. The stride
     /// stays set, so a launch that ignored the table would read the stride layout.
+    ///
+    /// # Safety
+    /// `table` must be live memory accessible to the device (video or pinned host) holding one 8-byte address per
+    /// expert that a consumer can select, and every entry it contains must point to at least the weight bytes of one
+    /// expert in a live device or pinned host allocation that outlives the launch. The table's producer (for example the
+    /// model's placement table or the stager's pinned table) must keep those allocations alive for every use of the
+    /// returned selection.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, RowSel};
+    /// fn needs_unsafe(table: &Buffer) {
+    ///     let _ = RowSel::rows(1, 0, 0, 1).with_table(table);
+    /// }
+    /// ```
     #[must_use]
-    pub fn with_table(mut self, table: &Buffer) -> Self {
+    // SAFETY: the caller's contract above covers the device table entries and pointed-to expert bytes.
+    pub unsafe fn with_table(mut self, table: &Buffer) -> Self {
         self.eptrs = table.ptr.cast();
         self
     }
@@ -185,11 +233,29 @@ impl Hip {
     /// launch (`sel1` and `sel2` are their [`RowSel`]s: broadcast activation, expert ids): the outputs equal two
     /// [`Self::matvec_rows`] calls bit for bit.
     ///
+    /// # Safety
+    /// In every call that passes the host's shape and buffer checks, both selections must satisfy the
+    /// [`RowSel::with_experts`] / [`RowSel::with_table`] contracts against `w1`/`w2`: their device id lists must contain
+    /// only expert ids in `0..expert_count` for the respective weight buffer (or table entries pointing at valid experts
+    /// of the required shape), for every row of both selections, and their tables must stay alive for the launch. The id
+    /// and table pointers are device-resident and cannot be range-checked on the host; the wrapper refuses a bad shape
+    /// or `RowSel` before launching.
+    ///
+    /// ```compile_fail
+    /// use strata_gguf::GgmlType;
+    /// use strata_hip::{Buffer, Hip, RowSel};
+    /// fn needs_unsafe(h: &Hip, w1: &Buffer, w2: &Buffer, xd: &Buffer, xq: &Buffer, y1: &Buffer, y2: &Buffer) {
+    ///     let sel = RowSel::rows(1, 0, 0, 1);
+    ///     let _ = h.matvec_q8k_pair_rows(GgmlType::Q4K, (w1, w2), (xd, xq), (y1, y2), 256, 1, (&sel, &sel));
+    /// }
+    /// ```
+    ///
     /// # Errors
     /// [`HipError::Invalid`] for a kind this launch does not take or a weight range outside a buffer; [`HipError::Hip`] on a
     /// launch failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn matvec_q8k_pair_rows(
+    // SAFETY: the caller's contract above covers both selections' device ids and pointer tables.
+    pub unsafe fn matvec_q8k_pair_rows(
         &self,
         kind: GgmlType,
         (w1, w2): (&Buffer, &Buffer),
@@ -202,15 +268,71 @@ impl Hip {
         sel1.check()?;
         sel2.check()?;
         crate::int_args(&[n_in, n_out])?;
+        // the pair launch is the routed broadcast-activation form only: both selections must read the one activation
+        // row in `xd`/`xq` (strides 0), name experts, and write distinct non-overlapping output strides.
+        if sel1.rows < 1 || sel1.rows != sel2.rows {
+            return Err(HipError::Invalid(format!(
+                "pair matvec needs one positive row count for both selections, not {} and {}",
+                sel1.rows, sel2.rows
+            )));
+        }
+        if sel1.x_stride != 0 || sel2.x_stride != 0 || sel1.xd_stride != 0 || sel2.xd_stride != 0 {
+            return Err(HipError::Invalid(
+                "pair matvec takes a broadcast activation: x_stride and xd_stride must both be 0"
+                    .into(),
+            ));
+        }
+        if sel1.eids.is_null() || sel2.eids.is_null() {
+            return Err(HipError::Invalid(
+                "pair matvec needs expert ids on both selections".into(),
+            ));
+        }
+        if sel1.eid_stride < 1
+            || sel2.eid_stride < 1
+            || (sel1.y_stride as usize) < n_out
+            || (sel2.y_stride as usize) < n_out
+        {
+            return Err(HipError::Invalid(format!(
+                "pair matvec strides: id strides {} and {}, output strides {} and {} for {n_out} outputs",
+                sel1.eid_stride, sel2.eid_stride, sel1.y_stride, sel2.y_stride
+            )));
+        }
         let ty = exact_q8k(kind)?;
-        crate::shapes::matvec_need(kind, n_in, n_out, 1)?.check(
-            "pair matvec",
-            &[(w1, 0), (w2, 0)],
-            &[],
-            &[],
-        )?;
-        // SAFETY: the buffers are sized by the caller for `sel1` / `sel2` as for two `matvec_rows` calls; the launch checks the
-        // shapes and strides.
+        let need = crate::shapes::matvec_need(kind, n_in, n_out, 1)?;
+        need.check("pair matvec", &[(w1, 0), (w2, 0)], &[], &[])?;
+        for (name, w, sel) in [("first", w1, sel1), ("second", w2, sel2)] {
+            if !sel.eids.is_null()
+                && sel.eptrs.is_null()
+                && !(need.weights <= sel.per_expert && sel.per_expert <= w.bytes)
+            {
+                return Err(HipError::Invalid(format!(
+                    "pair matvec {name} selection: expert stride {} outside {}..={} bytes",
+                    sel.per_expert, need.weights, w.bytes
+                )));
+            }
+        }
+        let Some(act) = crate::shapes::q8_k_aligned(n_in) else {
+            return Err(HipError::Invalid(format!(
+                "pair matvec needs whole 256-blocks, not {n_in}"
+            )));
+        };
+        crate::shapes::check_activation("pair matvec", xd, act.scales)?;
+        crate::shapes::check_activation("pair matvec", xq, act.data)?;
+        for (name, y, sel) in [("pair matvec y1", y1, sel1), ("pair matvec y2", y2, sel2)] {
+            let Some(need) = sel.last_need(sel.y_stride as usize, n_out) else {
+                return Err(HipError::Invalid(format!(
+                    "{name}: no rows or a row layout that overflows"
+                )));
+            };
+            if !crate::f32_fits(0, need, y.bytes) {
+                return Err(HipError::Invalid(format!(
+                    "{name}: {need} output values in a {}-byte buffer",
+                    y.bytes
+                )));
+            }
+        }
+        // SAFETY: the checked weights, activation blocks and output ranges fit their buffers; the launch checks the
+        // expert id/table layout and the remaining strides.
         check("matvec_q8k_pair_rows", unsafe {
             ffi::strata_hip_matvec_q8k_pair_rows(
                 ty,
@@ -232,11 +354,33 @@ impl Hip {
     /// A token-batched exact matvec: `y[r] = W(expert of row r) * x[r]` for every row of `sel`, over the weights at
     /// `offset` bytes of `w`. The kind picks the kernel and the activation form it needs.
     ///
+    /// # Safety
+    /// In every call that passes the host's argument and buffer checks, if `sel` carries expert ids (`with_experts`) or
+    /// an expert pointer table (`with_table`), every selected id must be a valid expert index for the weights at
+    /// `offset` of `w` (or every table entry must point to a valid expert of that geometry), as required by
+    /// [`RowSel::with_experts`] and [`RowSel::with_table`]. Their buffers and pointed-to allocations must stay live for
+    /// the launch. Without ids or a table the weights are read at `offset` alone and this requirement is empty. With ids
+    /// and no table the expert stack starts at `w.ptr + offset`, so `per_expert` must lie between one matrix's weight
+    /// bytes and the remaining `w.bytes - offset` bytes; the host checks every buffer range it can see, and the wrapper
+    /// refuses a bad `RowSel` or buffer before launching. The device id/table contents and the external `ids` buffer's
+    /// length (not retained by `RowSel`) cannot be read on the host without a synchronisation.
+    ///
+    /// ```compile_fail
+    /// use strata_gguf::GgmlType;
+    /// use strata_hip::{Buffer, Hip, RowSel, RowsAct};
+    /// fn needs_unsafe(h: &Hip, w: &Buffer, x: &Buffer, y: &Buffer) {
+    ///     let sel = RowSel::rows(1, 32, 0, 1);
+    ///     let _ = h.matvec_rows(GgmlType::F32, w, 0, RowsAct::F32(x), y, 32, 1, &sel);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Invalid`] for a kind without an exact kernel or an activation of the wrong form;
-    /// [`HipError::Hip`] on a launch failure. The caller sizes `x`, `y` and the expert ids for `sel`.
+    /// [`HipError::Invalid`] for a kind without an exact kernel, an activation of the wrong form, or a host-checkable
+    /// range outside its buffer; [`HipError::Hip`] on a launch failure. The caller sizes `x`, `y` and the expert ids for
+    /// `sel`.
     #[allow(clippy::too_many_arguments)]
-    pub fn matvec_rows(
+    // SAFETY: the caller's contract above covers the selection's device ids and pointer table.
+    pub unsafe fn matvec_rows(
         &self,
         kind: GgmlType,
         w: &Buffer,
@@ -251,14 +395,76 @@ impl Hip {
         crate::int_args(&[n_in, n_out])?;
         // The single-row `_at` wrappers check the whole range; this row-batched one only checked the offset, so a
         // caller could launch a read past the buffer (a safe API must not do that).
-        crate::shapes::matvec_need(kind, n_in, n_out, 1)?.check(
-            "matvec",
-            &[(w, offset)],
-            &[],
-            &[],
-        )?;
-        // SAFETY: `offset` is inside the buffer; the caller sized the activation, output and expert ids for
-        // `sel`, as for the single-token launches.
+        let need = crate::shapes::matvec_need(kind, n_in, n_out, 1)?;
+        need.check("matvec", &[(w, offset)], &[], &[])?;
+        if !sel.eids.is_null() && sel.eptrs.is_null() {
+            let available = w.bytes.saturating_sub(offset);
+            if !(need.weights <= sel.per_expert && sel.per_expert <= available) {
+                return Err(HipError::Invalid(format!(
+                    "matvec: expert stride {} outside {}..={available} remaining bytes at offset {offset}",
+                    sel.per_expert, need.weights
+                )));
+            }
+        }
+        let Some(out_need) = sel.last_need(sel.y_stride as usize, n_out) else {
+            return Err(HipError::Invalid(
+                "matvec: no rows or an output layout that overflows".into(),
+            ));
+        };
+        if !crate::f32_fits(0, out_need, y.bytes) {
+            return Err(HipError::Invalid(format!(
+                "matvec: the output needs {out_need} values in a {}-byte buffer",
+                y.bytes
+            )));
+        }
+        let x_need = || sel.last_need(sel.x_stride as usize, n_in);
+        let xd_need = |per_row: usize| sel.last_need(sel.xd_stride as usize, per_row);
+        match (kind, act) {
+            (GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16, RowsAct::F32(x)) => {
+                let Some(need) = x_need() else {
+                    return Err(HipError::Invalid(
+                        "matvec: no rows or an activation layout that overflows".into(),
+                    ));
+                };
+                if !crate::f32_fits(0, need, x.bytes) {
+                    return Err(HipError::Invalid(format!(
+                        "matvec: the activation needs {need} values in a {}-byte buffer",
+                        x.bytes
+                    )));
+                }
+            }
+            (kind, RowsAct::Q8_0(d, qs))
+                if !matches!(kind, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16) =>
+            {
+                let (Some(quants), Some(scales)) = (x_need(), xd_need(n_in / 32)) else {
+                    return Err(HipError::Invalid(
+                        "matvec: no rows or a Q8_0 activation layout that overflows".into(),
+                    ));
+                };
+                if qs.bytes < quants || !crate::cells_fit(0, scales, 2, d.bytes) {
+                    return Err(HipError::Invalid(format!(
+                        "matvec: the Q8_0 activation needs {quants} quants and {scales} f16 scales"
+                    )));
+                }
+            }
+            (kind, RowsAct::Q8K(d, qs))
+                if !matches!(kind, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16) =>
+            {
+                let (Some(quants), Some(scales)) = (x_need(), xd_need(n_in / 256)) else {
+                    return Err(HipError::Invalid(
+                        "matvec: no rows or a Q8_K activation layout that overflows".into(),
+                    ));
+                };
+                if qs.bytes < quants || !crate::f32_fits(0, scales, d.bytes) {
+                    return Err(HipError::Invalid(format!(
+                        "matvec: the Q8_K activation needs {quants} quants and {scales} f32 scales"
+                    )));
+                }
+            }
+            _ => {}
+        }
+        // SAFETY: `offset` is inside the buffer; the activation and output ranges are checked above, and the expert
+        // ids/table are the device producer's contract as for the single-token launches.
         let wp = unsafe { w.ptr.cast::<u8>().add(offset) };
         let bad = |what: &str| HipError::Invalid(format!("{} matvec needs {what}", kind.name()));
         match (kind, act) {
@@ -534,6 +740,7 @@ impl Hip {
         ins: &[(&Buffer, usize)],
         y: &Buffer,
     ) -> Result<(), HipError> {
+        crate::int_args(&[width, block, rows])?;
         let ok = (2..=4096).contains(&block)
             && block.is_power_of_two()
             && width.is_multiple_of(block)
@@ -580,6 +787,11 @@ impl Hip {
         q128: bool,
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(x, 0), (gain, width)], y)?;
+        if signs.is_some_and(|s| !crate::f32_fits(0, width, s.bytes)) {
+            return Err(HipError::Invalid(
+                "norm_had_q8: the signs buffer is shorter than the width".into(),
+            ));
+        }
         let vals = rows * width;
         if width > 16384
             || raw.is_some_and(|r| r.bytes < vals * 4)
@@ -630,7 +842,13 @@ impl Hip {
         q128: bool,
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(x, 0)], y)?;
+        if signs.is_some_and(|s| !crate::f32_fits(0, width, s.bytes)) {
+            return Err(HipError::Invalid(
+                "had_q8: the signs buffer is shorter than the width".into(),
+            ));
+        }
         let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        crate::int_args(&[hd, nk, rep])?;
         if perm.is_some() && crate::product(&[hd, nk, rep]) != width {
             return Err(HipError::Invalid("had_q8: reorder shape".into()));
         }
@@ -668,6 +886,11 @@ impl Hip {
         q128: bool,
     ) -> Result<(), HipError> {
         Self::had_q8_check(width, block, rows, &[(gate, 0), (up, 0)], y)?;
+        if signs.is_some_and(|s| !crate::f32_fits(0, width, s.bytes)) {
+            return Err(HipError::Invalid(
+                "silu_had_q8: the signs buffer is shorter than the width".into(),
+            ));
+        }
         // SAFETY: the buffers hold the shapes checked above.
         check("silu_had_q8", unsafe {
             ffi::strata_hip_silu_had_q8(
@@ -702,6 +925,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[width, block, rows])?;
         let ok = (2..=4096).contains(&block)
             && block.is_power_of_two()
             && width.is_multiple_of(block)
@@ -711,11 +935,17 @@ impl Hip {
                 "hadamard: block {block}, width {width}, rows {rows}"
             )));
         }
+        if signs.is_some_and(|s| !crate::f32_fits(0, width, s.bytes)) {
+            return Err(HipError::Invalid(
+                "hadamard: the signs buffer is shorter than the width".into(),
+            ));
+        }
         let need = crate::product(&[rows, width, 4]);
         if x.bytes < need || out.bytes < need {
             return Err(HipError::Invalid("hadamard: buffer too small".into()));
         }
         let (hd, nk, rep) = perm.unwrap_or((0, 0, 0));
+        crate::int_args(&[hd, nk, rep])?;
         if perm.is_some() && (x.ptr == out.ptr || crate::product(&[hd, nk, rep]) != width) {
             return Err(HipError::Invalid(
                 "hadamard: a reorder needs a separate output and hd*nk*rep == width".into(),
@@ -754,10 +984,16 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n, rows])?;
+        crate::shapes::check_4byte("rms_norm_rows", &[("weight", w)], n)?;
+        crate::shapes::check_4byte(
+            "rms_norm_rows",
+            &[("input", x), ("output", out)],
+            crate::product(&[rows, n]),
+        )?;
         if self.fast_matvec() {
             return self.rms_norm_fast(x, w, n, eps, out, rows);
         }
-        // SAFETY: the caller's buffers hold `rows * n` values.
+        // SAFETY: the checked buffers hold `rows * n` values and `n` weights.
         check("rms_norm_rows", unsafe {
             ffi::strata_hip_rms_norm_rows(
                 x.ptr.cast(),
@@ -792,8 +1028,19 @@ impl Hip {
     ) -> Result<(), HipError> {
         crate::int_args(&[n_head, hd, n_rot, pos0, rows])?;
         check_rotated(hd, n_rot)?;
+        crate::shapes::check_4byte(
+            "qk_norm_rope_rows",
+            &[("input", x), ("output", out)],
+            crate::product(&[rows, n_head, hd]),
+        )?;
+        crate::shapes::check_4byte("qk_norm_rope_rows", &[("gain", gain)], hd)?;
+        if sections.is_some_and(|s| s.bytes < 16) {
+            return Err(HipError::Invalid(
+                "qk_norm_rope_rows: the sections buffer needs 4 i32 values".into(),
+            ));
+        }
         let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
-        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
+        // SAFETY: the checked buffers hold `rows * n_head * hd` values and `hd` gains.
         check("qk_norm_rope_rows", unsafe {
             ffi::strata_hip_qk_norm_rope_rows(
                 x.ptr.cast(),
@@ -830,14 +1077,16 @@ impl Hip {
         pos0: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        if !crate::cells_fit(pos0, rows, kc.cell_bytes(nkv, hd), kc.bytes)
-            || !crate::cells_fit(pos0, rows, vc.cell_bytes(nkv, hd), vc.bytes)
-        {
+        crate::int_args(&[nkv, hd, pos0, rows])?;
+        let source = crate::product(&[rows, nkv, hd, 4]);
+        if k.bytes < source || v.bytes < source {
             return Err(HipError::Invalid(format!(
                 "kv cache too small for {rows} cells from {pos0} ({nkv} kv heads of {hd})"
             )));
         }
-        // SAFETY: the checked range is inside both caches.
+        crate::kvfmt::check_kv_cells_at("kv_append_rows kc", kc, pos0, rows, nkv, hd)?;
+        crate::kvfmt::check_kv_cells_at("kv_append_rows vc", vc, pos0, rows, nkv, hd)?;
+        // SAFETY: the checked source and cache ranges are inside the buffers.
         check("kv_append_rows", unsafe {
             ffi::strata_hip_kv_append_rows(
                 k.ptr.cast(),
@@ -861,7 +1110,8 @@ impl Hip {
     /// `rows * n_head * score_stride` values with `score_stride >= n_pos0 + rows - 1`.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a score stride that is too small or heads that do not divide into groups.
+    /// [`HipError::Invalid`] for a score stride that is too small, heads that do not divide into groups, or a KV cache
+    /// (main rows or packed scales) too short for the last row's `n_pos0 + rows - 1` cells.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_rows(
         &self,
@@ -986,10 +1236,26 @@ impl Hip {
     /// Attention of `rows` queries over their own `width`-cell lists (`cells[r * width ..]`, from [`Self::qsa_select_rows`]):
     /// the arithmetic of [`Self::attention`] with `cells` per row. `scores` holds `rows * n_head * width` values.
     ///
+    /// # Safety
+    /// In every call that passes the host's shape and buffer checks, every one of the `rows * width` i32 entries in
+    /// `cells` must be a valid cell index (`0 <= cell < cells_in_cache`) for both `kc` and `vc`, and both caches must
+    /// hold every referenced cell with the same head layout and format (main rows and, for packed int8/q4, the
+    /// per-head f32 scale rows). The cell list is device memory and cannot be range-checked on the host; the wrapper
+    /// refuses a short `cells` buffer, shape or `q`/`scores`/`out` buffer before launching. A list produced by
+    /// [`Self::qsa_select_rows`] over the same caches satisfies this.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, q: &Buffer, k: &Buffer, v: &Buffer, c: &Buffer, s: &Buffer, o: &Buffer) {
+    ///     let _ = h.attention_cell_rows((q, k, v), None, c, 1, (1, 1, 4), s, o, 1);
+    /// }
+    /// ```
+    ///
     /// # Errors
     /// [`HipError::Invalid`] for a bad head shape or a buffer too small.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_cell_rows(
+    // SAFETY: the caller's contract above covers the device-resident cell indices.
+    pub unsafe fn attention_cell_rows(
         &self,
         (q, kc, vc): (&Buffer, &Buffer, &Buffer),
         gate: Option<&Buffer>,
@@ -1000,6 +1266,7 @@ impl Hip {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[width, n_head, nkv, hd, rows])?;
         if nkv == 0
             || n_head == 0
             || hd == 0
@@ -1017,6 +1284,7 @@ impl Hip {
             || out.bytes < heads
             || q.bytes < heads
             || cells.bytes < crate::product(&[rows, width, 4])
+            || gate.is_some_and(|g| g.bytes < heads)
         {
             return Err(HipError::Invalid(
                 "attention cell rows: buffers too small".into(),
@@ -1050,7 +1318,8 @@ impl Hip {
     /// hd` values).
     ///
     /// # Errors
-    /// As [`Self::attention_rows`].
+    /// As [`Self::attention_rows`], including a short KV cache (main rows or packed scales) for the last row's
+    /// `n_pos0 + rows - 1` cells.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_rows_gated(
         &self,
@@ -1085,10 +1354,13 @@ impl Hip {
     }
 
     /// As [`Self::attention_rows`] over a windowed cache: `kc`/`vc` are rings of `ring` cells holding the cells
-    /// `win_start..` (cell `c` in slot `c % ring`), and `host` is the full mirror (keys, values) for the older cells.
+    /// `win_start..` (cell `c` in slot `c % ring`), and `host` is the f32 mirror (keys, values) for the older cells; only
+    /// its `win_start`-cell prefix is read.
     ///
     /// # Errors
-    /// As [`Self::attention_rows`].
+    /// As [`Self::attention_rows`], and [`HipError::Invalid`] for `ring == 0`, `win_start > n_pos0 + rows - 1`, a ring
+    /// that cannot hold `ring` cells (main and packed scales), a packed host mirror, or a host mirror shorter than
+    /// `win_start` cells.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_rows_win(
         &self,
@@ -1153,6 +1425,18 @@ impl Hip {
         if rows == 0 {
             return Err(HipError::Invalid("attention over no rows".into()));
         }
+        crate::shapes::check_4byte(
+            "attention_rows",
+            &[("q", q)],
+            crate::product(&[rows, n_head, hd]),
+        )?;
+        if let Some(g) = gate {
+            crate::shapes::check_4byte(
+                "attention_rows",
+                &[("gate", g)],
+                crate::product(&[rows, n_head, hd]),
+            )?;
+        }
         let score_cells = rows
             .checked_mul(n_head)
             .and_then(|n| n.checked_mul(score_stride))
@@ -1174,6 +1458,37 @@ impl Hip {
                 "attention of {rows} rows from {n_pos0} cells"
             )));
         };
+        // Row r reads cells 0..n_pos0+r-1, so the last row reads `widest = n_pos0 + rows - 1` cells (indices
+        // 0..widest-1). Validate the main and packed-scale ranges before either the generic or split branch.
+        match win {
+            None => {
+                crate::kvfmt::check_kv_cells("attention_rows kc", kc, widest, nkv, hd)?;
+                crate::kvfmt::check_kv_cells("attention_rows vc", vc, widest, nkv, hd)?;
+            }
+            Some((hk, hv, ring, win_start)) => {
+                if ring == 0 || win_start > widest {
+                    return Err(HipError::Invalid(format!(
+                        "attention_rows window: ring {ring} and win_start {win_start} for widest {widest} cells"
+                    )));
+                }
+                crate::kvfmt::check_kv_cells("attention_rows window kc", kc, ring, nkv, hd)?;
+                crate::kvfmt::check_kv_cells("attention_rows window vc", vc, ring, nkv, hd)?;
+                crate::kvfmt::check_kv_host_prefix(
+                    "attention_rows window host keys",
+                    hk,
+                    win_start,
+                    nkv,
+                    hd,
+                )?;
+                crate::kvfmt::check_kv_host_prefix(
+                    "attention_rows window host values",
+                    hv,
+                    win_start,
+                    nkv,
+                    hd,
+                )?;
+            }
+        }
         // (the tiled prompt kernels read f32 caches: a packed prompt chunk keeps the generic row kernel unless in Bonsai mode,
         // `set_attn_matrix_core_rows(1)`)
         let bonsai = self.attn_matrix_core_rows() == 1;
@@ -1265,16 +1580,20 @@ impl Hip {
         rows: usize,
         ring: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[nkv, hd, pos0, rows, ring])?;
         let cell = crate::product(&[nkv, hd, 4]);
+        let source = crate::product(&[rows, nkv, hd, 4]);
         if !crate::cells_fit(pos0, rows, cell, host.0.bytes)
             || !crate::cells_fit(pos0, rows, cell, host.1.bytes)
             || !crate::cells_fit(0, ring, cell, ring_kv.0.bytes)
             || !crate::cells_fit(0, ring, cell, ring_kv.1.bytes)
             || ring == 0
+            || k.bytes < source
+            || v.bytes < source
         {
             return Err(HipError::Invalid("windowed kv cache too small".into()));
         }
-        // SAFETY: the checked ranges are inside the ring and the mirror.
+        // SAFETY: the checked source, ring and mirror ranges are inside the buffers.
         check("kv_append_rows_win", unsafe {
             ffi::strata_hip_kv_append_rows_win(
                 k.ptr.cast(),
@@ -1314,6 +1633,7 @@ impl Hip {
             packed: false,
             pack_code: 0,
             aux: None,
+            preserve: false,
         };
         // SAFETY: the allocation holds `bytes` bytes.
         unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0, bytes) };
@@ -1368,11 +1688,21 @@ impl Hip {
     ) -> Result<(), HipError> {
         crate::int_args(&[n, k, rows])?;
         check_top_k(k, n)?;
+        crate::shapes::check_4byte(
+            "router_rows",
+            &[("logits", logits), ("probabilities", probs)],
+            crate::product(&[rows, n]),
+        )?;
+        crate::shapes::check_4byte(
+            "router_rows",
+            &[("ids", ids), ("weights", wts)],
+            crate::product(&[rows, k]),
+        )?;
         // the fast kernel's 16-register row covers 512 experts; the exact kernel handles any `n`
         if self.fast_matvec() && n <= 512 {
             return self.router_fast(logits, n, k, norm, probs, ids, wts, rows);
         }
-        // SAFETY: the caller's buffers hold `rows` rows of `n`/`k` entries.
+        // SAFETY: the checked buffers hold `rows` rows of `n`/`k` entries.
         check("router_rows", unsafe {
             ffi::strata_hip_router_rows(
                 logits.ptr.cast(),
@@ -1405,7 +1735,23 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[slot, wts_stride, n, rows])?;
-        // SAFETY: the caller's buffers hold `rows * n` values and the weight array.
+        crate::shapes::check_4byte(
+            "axpy_weight_dev",
+            &[("out", out), ("tmp", tmp)],
+            crate::product(&[rows, n]),
+        )?;
+        let wts_need = rows
+            .checked_sub(1)
+            .and_then(|r| r.checked_mul(wts_stride))
+            .and_then(|v| v.checked_add(slot))
+            .and_then(|v| v.checked_add(1))
+            .unwrap_or(usize::MAX);
+        if !crate::f32_fits(0, wts_need, wts.bytes) {
+            return Err(HipError::Invalid(
+                "axpy_weight_dev: the weights do not cover the last row's slot".into(),
+            ));
+        }
+        // SAFETY: the checked buffers hold `rows * n` values and every weight slot read.
         check("axpy_weight_dev", unsafe {
             ffi::strata_hip_axpy_weight_dev(
                 out.ptr.cast(),
@@ -1449,6 +1795,15 @@ impl Hip {
                 "{np} pairs over {n_exp} experts outside 1..=256"
             )));
         }
+        if !crate::f32_fits(0, np, ids.bytes)
+            || tiles.expert.bytes < 256 * 4
+            || tiles.pairs.bytes < 256 * 16
+            || tiles.ntiles.bytes < 4
+        {
+            return Err(HipError::Invalid(
+                "bucket_build: ids or tile buffers are too small".into(),
+            ));
+        }
         // SAFETY: `ids` holds `np` i32 values; the tile table is the buffers `expert_tiles` allocated.
         check("bucket_build", unsafe {
             ffi::strata_hip_bucket_build(
@@ -1467,10 +1822,36 @@ impl Hip {
     /// tile. `kind` is Q4_K, Q5_K or Q6_K; `xd`/`xq` are the Q8_K rows of the activations (one row per `pair_div` pairs
     /// or per pair when `pair_div` is 1). Output rows are the pairs, `n_out` values each; `np` bounds the tile count.
     ///
+    /// # Safety
+    /// In every call that passes the host's shape and buffer checks, `tiles` must be the tile table written by
+    /// [`Self::bucket_build`] on this stream for `np` pairs over the same expert ids, so every `tile_expert[tile]` is a
+    /// valid expert of `weights` (or of `table` when given) and every pair entry is a pair index below `np`; a zero tile
+    /// count (`ntiles[0] == 0`, an empty table that reads no tile entry and writes no output) is also accepted. When
+    /// `table` is `Some`, it must hold at least one 8-byte address for every index appearing in `tile_expert` (length at
+    /// least `(max tile_expert + 1) * 8` bytes), every referenced entry must point to a live video or pinned-host
+    /// allocation holding at least the expert weight bytes for `(kind, n_in, n_out)` and stay live for the launch, and
+    /// `table` itself must stay live. The host checks the shape, `np` in `1..=256`, the activation/output/tile buffer
+    /// lengths, the one-expert stride (`need.weights <= per_expert <= w.bytes`) and the fixed 256-entry tile capacities;
+    /// the device-resident tile/pointer contents and the optional pointer table's length/content and allocations remain
+    /// the unsafe caller's contract because they cannot be range-checked on the host (the host does not check even an
+    /// 8-byte minimum in `table`, since the required length depends on the device tile experts).
+    ///
+    /// ```compile_fail
+    /// use strata_gguf::GgmlType;
+    /// use strata_hip::{Buffer, Hip, HipError};
+    /// fn needs_unsafe(h: &Hip, w: &Buffer, xd: &Buffer, xq: &Buffer, y: &Buffer) -> Result<(), HipError> {
+    ///     let tiles = h.expert_tiles()?;
+    ///     let _ = h.bucket_matvec(GgmlType::Q4K, w, 144, xd, xq, y, 256, 1, 1, 1, &tiles, None);
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Unsupported`] for another kind; [`HipError::Invalid`] for a width that is not a multiple of 256.
+    /// [`HipError::Unsupported`] for another kind; [`HipError::Invalid`] for a width that is not a multiple of 256, a
+    /// pair count outside `1..=256`, or a host-checkable buffer too small.
     #[allow(clippy::too_many_arguments)]
-    pub fn bucket_matvec(
+    // SAFETY: the caller's contract above covers the device-resident tile table and pointer table.
+    pub unsafe fn bucket_matvec(
         &self,
         kind: GgmlType,
         w: &Buffer,
@@ -1497,16 +1878,32 @@ impl Hip {
                 )));
             }
         };
-        if n_in < 256 || !n_in.is_multiple_of(256) || pair_div == 0 {
+        if n_in < 256 || !n_in.is_multiple_of(256) || pair_div == 0 || !(1..=256).contains(&np) {
             return Err(HipError::Invalid(format!(
-                "bucketed matvec over {n_in} inputs"
+                "bucketed matvec over {n_in} inputs and {np} pairs"
             )));
+        }
+        let need = crate::shapes::matvec_need(kind, n_in, n_out, 1)?;
+        let rows = np.div_ceil(pair_div);
+        if n_out == 0
+            || need.weights > per_expert
+            || per_expert > w.bytes
+            || !crate::f32_fits(0, crate::product(&[np, n_out]), y.bytes)
+            || !crate::f32_fits(0, crate::product(&[rows, n_in / 256]), xd.bytes)
+            || !crate::cells_fit(0, crate::product(&[rows, n_in]), 1, xq.bytes)
+            || tiles.expert.bytes < 256 * 4
+            || tiles.pairs.bytes < 256 * 16
+            || tiles.ntiles.bytes < 4
+        {
+            return Err(HipError::Invalid(
+                "bucketed matvec: a buffer is too small or the expert stride is wrong".into(),
+            ));
         }
         // the expert table (ADR 0021 stage 1) when given: the kernels read each tile's expert bytes through it
         let eptrs: *const *const u8 =
             table.map_or(std::ptr::null(), |t| t.ptr.cast::<*const u8>().cast_const());
-        // SAFETY: the caller sized `xd`/`xq` for the activation rows, `y` for `np` rows of `n_out`, and `w` for the
-        // experts of `per_expert` bytes; the tile table is the buffers `expert_tiles` allocated.
+        // SAFETY: the checks above prove the explicit activation/output/tile lengths and one-expert stride; the tile
+        // contents and pointer-table entries are the caller's contract.
         check("bucket_matvec", unsafe {
             ffi::strata_hip_bucket_matvec(
                 ty,
@@ -1642,7 +2039,15 @@ impl Hip {
         if used == 0 || e == 0 || n == 0 {
             return Err(HipError::Invalid("empty combine".into()));
         }
-        // SAFETY: `out` holds `n * e` values, `tmp` `n * used * e`, `wts` `n * used` (the caller's chunk buffers).
+        if !crate::f32_fits(0, crate::product(&[n, e]), out.bytes)
+            || !crate::f32_fits(0, crate::product(&[n, used, e]), tmp.bytes)
+            || !crate::f32_fits(0, crate::product(&[n, used]), wts.bytes)
+        {
+            return Err(HipError::Invalid(
+                "combine_pairs: a buffer is smaller than its rows".into(),
+            ));
+        }
+        // SAFETY: the checked buffers hold `n * e`, `n * used * e` and `n * used` values.
         check("combine_pairs", unsafe {
             ffi::strata_hip_combine_pairs(
                 out.ptr.cast(),
@@ -1792,8 +2197,14 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n_head, hd, n_rot, pos0, rows])?;
+        check_rotated(hd, n_rot)?;
+        crate::shapes::check_4byte(
+            "rope_rows",
+            &[("input", x), ("output", out)],
+            crate::product(&[rows, n_head, hd]),
+        )?;
         let rc = self.rope_cfg(n_rot, pos0, rows, theta_scale)?;
-        // SAFETY: the caller's buffers hold `rows * n_head * hd` values.
+        // SAFETY: the checked buffers hold `rows * n_head * hd` values.
         check("rope_rows", unsafe {
             ffi::strata_hip_rope_rows(
                 x.ptr.cast(),
@@ -1823,7 +2234,9 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n, rows])?;
-        // SAFETY: `a` holds `rows * n` values and `b` holds `n`.
+        crate::shapes::check_4byte("add_bias_rows", &[("a", a)], crate::product(&[rows, n]))?;
+        crate::shapes::check_4byte("add_bias_rows", &[("b", b)], n)?;
+        // SAFETY: the checked buffers hold `rows * n` values and `n`.
         check("add_bias_rows", unsafe {
             ffi::strata_hip_add_bias_rows(
                 a.ptr.cast(),
@@ -1849,7 +2262,13 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n, rows])?;
-        // SAFETY: the buffers hold `rows * n` values and `rows` scalars.
+        crate::shapes::check_4byte(
+            "axpy_silu_gate",
+            &[("out", out), ("tmp", tmp)],
+            crate::product(&[rows, n]),
+        )?;
+        crate::shapes::check_4byte("axpy_silu_gate", &[("gate", z)], rows)?;
+        // SAFETY: the checked buffers hold `rows * n` values and `rows` scalars.
         check("axpy_silu_gate", unsafe {
             ffi::strata_hip_axpy_silu_gate(
                 out.ptr.cast(),
@@ -1878,6 +2297,7 @@ impl Hip {
         kernel: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[channels, kernel, rows])?;
         let fits = conv_need(channels, kernel, rows)
             .is_some_and(|need| need.fits(state.bytes, w.bytes, qkv.bytes, out.bytes));
         if !fits {
@@ -2179,7 +2599,18 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n_v, hd, rows])?;
-        // SAFETY: the buffers hold `rows * n_v * hd` values.
+        if hd > 128 {
+            return Err(HipError::Invalid(format!(
+                "GDN head dimension {hd} over 128"
+            )));
+        }
+        crate::shapes::check_4byte(
+            "gdn_norm_gate_rows",
+            &[("input", o), ("gate", z), ("output", out)],
+            crate::product(&[rows, n_v, hd]),
+        )?;
+        crate::shapes::check_4byte("gdn_norm_gate_rows", &[("norm", norm)], hd)?;
+        // SAFETY: the checked buffers hold `rows * n_v * hd` values and `hd` norm weights.
         check("gdn_norm_gate_rows", unsafe {
             ffi::strata_hip_gdn_norm_gate_rows(
                 o.ptr.cast(),
@@ -2210,7 +2641,17 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n_head, hd, rows])?;
-        // SAFETY: the buffers hold `rows` rows of the widths above.
+        crate::shapes::check_4byte(
+            "split_qgate_rows",
+            &[("qfull", qfull)],
+            crate::product(&[rows, 2, n_head, hd]),
+        )?;
+        crate::shapes::check_4byte(
+            "split_qgate_rows",
+            &[("q", q), ("gate", gate)],
+            crate::product(&[rows, n_head, hd]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * n_head * 2 * hd` and `rows * n_head * hd` values.
         check("split_qgate_rows", unsafe {
             ffi::strata_hip_split_qgate_rows(
                 qfull.ptr.cast(),
@@ -2238,7 +2679,13 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[n, times, rows])?;
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        crate::shapes::check_4byte("repeat_rows", &[("input", x)], crate::product(&[rows, n]))?;
+        crate::shapes::check_4byte(
+            "repeat_rows",
+            &[("output", out)],
+            crate::product(&[rows, n, times]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * n` and `rows * n * times` values.
         check("repeat_rows", unsafe {
             ffi::strata_hip_repeat_rows(
                 x.ptr.cast(),
@@ -2267,7 +2714,12 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[e, h, rows])?;
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        crate::shapes::check_4byte(
+            "hc_norm_rows",
+            &[("residual", res), ("norm", norm), ("output", xn)],
+            crate::product(&[rows, h, e]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * h * e` values.
         check("hc_norm_rows", unsafe {
             ffi::strata_hip_hc_norm_rows(
                 res.ptr.cast(),
@@ -2342,7 +2794,17 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[e, h, rows])?;
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        crate::shapes::check_4byte(
+            "hc_sum_rows",
+            &[("input", xn), ("gate", gate)],
+            crate::product(&[rows, h, e]),
+        )?;
+        crate::shapes::check_4byte(
+            "hc_sum_rows",
+            &[("output", out)],
+            crate::product(&[rows, e]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * h * e` inputs and `rows * e` outputs.
         check("hc_sum_rows", unsafe {
             ffi::strata_hip_hc_sum_rows(
                 xn.ptr.cast(),
@@ -2498,7 +2960,22 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[e, h, rows])?;
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        crate::shapes::check_4byte(
+            "hc_combine_rows",
+            &[("residual", res)],
+            crate::product(&[rows, h, e]),
+        )?;
+        crate::shapes::check_4byte(
+            "hc_combine_rows",
+            &[("block", block_out)],
+            crate::product(&[rows, e]),
+        )?;
+        crate::shapes::check_4byte(
+            "hc_combine_rows",
+            &[("inject", inject)],
+            crate::product(&[rows, h]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * h * e`, `rows * e` and `rows * h` values.
         check("hc_combine_rows", unsafe {
             ffi::strata_hip_hc_combine_rows(
                 res.ptr.cast(),
@@ -2528,7 +3005,17 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[e, h, rows])?;
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        crate::shapes::check_4byte(
+            "ple_gates_rows",
+            &[("key", key), ("query", query)],
+            crate::product(&[rows, h, e]),
+        )?;
+        crate::shapes::check_4byte(
+            "ple_gates_rows",
+            &[("gates", gates)],
+            crate::product(&[rows, h]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * h * e` inputs and `rows * h` gates.
         check("ple_gates_rows", unsafe {
             ffi::strata_hip_ple_gates_rows(
                 key.ptr.cast(),
@@ -2558,7 +3045,22 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         crate::int_args(&[e, h, rows])?;
-        // SAFETY: the caller sized the buffers for `rows` token rows as for the single-token launch.
+        crate::shapes::check_4byte(
+            "ple_gated_rows",
+            &[("value", value)],
+            crate::product(&[rows, e]),
+        )?;
+        crate::shapes::check_4byte(
+            "ple_gated_rows",
+            &[("gates", gates)],
+            crate::product(&[rows, h]),
+        )?;
+        crate::shapes::check_4byte(
+            "ple_gated_rows",
+            &[("gated", gated)],
+            crate::product(&[rows, h, e]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * e`, `rows * h` and `rows * h * e` values.
         check("ple_gated_rows", unsafe {
             ffi::strata_hip_ple_gated_rows(
                 value.ptr.cast(),
@@ -2633,6 +3135,7 @@ impl Hip {
         dim: usize,
         rows: usize,
     ) -> Result<(), HipError> {
+        crate::int_args(&[pos0, dim, rows])?;
         if pos0
             .checked_add(rows)
             .and_then(|e| e.checked_mul(dim))

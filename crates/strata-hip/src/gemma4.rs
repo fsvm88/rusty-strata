@@ -434,7 +434,11 @@ impl<'a> HipGemma4<'a> {
             1,
         )?;
         if let Some(s) = &m.down_scale {
-            hip.scale_wts_by_expert(&w.wts, &w.ids, s, used)?;
+            // SAFETY: `route_ds2` just wrote `w.ids` from `hp.n_expert` experts, and `down_scale` was loaded as the
+            // checkpoint's `n_expert`-entry scale table (one f32 per expert). The wrapper checks the other buffers.
+            unsafe {
+                hip.scale_wts_by_expert(&w.wts, &w.ids, s, used)?;
+            }
         }
         hip.rms_norm(attn_out, &m.pre_norm_2, e, hp.eps, &w.rin)?;
         let act = if let Some(gu) = &m.gate_up {

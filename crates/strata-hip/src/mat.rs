@@ -917,13 +917,21 @@ impl Mat {
     fn upload_expert(&self, hip: &Hip, dst: &Buffer, e: usize) -> Result<(), HipError> {
         let per = self.per_expert;
         let Some(cache) = &self.host_cache else {
-            return hip.upload_from_pinned(dst, self.buf.address() + e * per, per);
+            // SAFETY: without the host cache this matrix's `buf` is the pinned allocation of the whole tensor
+            // (`experts * per_expert` bytes, read-only after load), and the only callers (`swap_into_slot` and
+            // `prepare_segment`) proved `e` lies in the matrix's `experts`-entry table.
+            return unsafe { hip.upload_from_pinned(dst, self.buf.address() + e * per, per) };
         };
         let cache = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.slot_addr_of(e) {
-            Some(addr) => hip.upload_from_pinned(dst, addr, per),
+            // SAFETY: `slot_addr_of(e)` returns a live pinned slot belonging to this cache whose slot stride is at
+            // least `per_expert` bytes; `e` was validated against the matrix table by the callers as above. The slot
+            // may be released before the pass's `hip.sync()` (swap_into_slot/prepare_segment/publish_segment), but
+            // any reuse before the sync is only another device copy on this same stream, stream-ordered after this
+            // upload; no host CPU write, chunk drop/free or host staging touches the slot until the caller syncs.
+            Some(addr) => unsafe { hip.upload_from_pinned(dst, addr, per) },
             None => {
                 hip.upload(dst, cache.file_bytes(e)?)?;
                 // the device holds the expert now: its file pages need not stay mapped (S19-R172)
@@ -933,7 +941,9 @@ impl Mat {
         }
     }
 
-    /// With the host cache: expert `e` just moved to the device, so its staged slot (if any) is free again.
+    /// With the host cache: expert `e` just moved to the device, so its staged slot (if any) is free again. The
+    /// caller's pass must not run host CPU writes, chunk drops or host staging before its sync; pre-sync reuse is only
+    /// another same-stream device copy ordered after any copy that reads the slot.
     fn release_staged(&self, e: usize) {
         if let Some(cache) = &self.host_cache {
             cache
@@ -1077,6 +1087,13 @@ impl Mat {
 
     /// Publishes a segment made by [`Self::prepare_segment`]: `experts[j]` now points at slot `j` of it, and the segment
     /// joins the list. The device table is uploaded by [`Self::upload_table`], on the stream after the copies.
+    ///
+    /// Releases the experts' staged host slots before the caller's sync. That is safe while the copies queued by
+    /// `prepare_segment` are on the same stream: pre-sync reuse of a slot is only another device copy on that stream
+    /// (including `take_slot` picking a released or evicted slot as victim), stream-ordered after their reads. On
+    /// success the caller (`grow_pass`) uploads the table and calls `hip.sync()` before any host CPU write, chunk
+    /// drop or host staging for the next iteration/request. If a caller takes an error path before sync, it must treat
+    /// the placement/model as poisoned and not use the released host slots from the host side.
     pub(crate) fn publish_segment(&mut self, seg: Buffer, experts: &[usize]) {
         for &e in experts {
             self.release_staged(e);
@@ -1315,6 +1332,11 @@ impl Mat {
     /// [`Self::matvec_grouped`] with another pointer table (`table`, from [`Self::staged_table_bytes`]; device or pinned host
     /// memory).
     ///
+    /// Trusted-producer helper: the only caller (`model4`) passes the pinned table `ExpertStager::tables` built from
+    /// `staged_table_bytes` for the current staged slot (every entry is a live expert address: a device segment, the
+    /// staged slot scratch held by the stager until `release`, or a matrix home) and `tiles` built by `group_build` on
+    /// this stream for the same ids.
+    ///
     /// # Errors
     /// As [`Self::matvec_grouped`]; [`HipError::Invalid`] when the matrix has no table or `table` is shorter than its own.
     #[allow(clippy::too_many_arguments)]
@@ -1338,18 +1360,25 @@ impl Mat {
                 table.bytes, own.dev.bytes
             )));
         }
-        hip.mmvq_grouped(
-            self.kind,
-            &self.buf,
-            self.per_expert,
-            x_q81,
-            x_div,
-            y,
-            (self.cols, self.rows),
-            tiles,
-            max_tiles,
-            Some(table),
-        )
+        // SAFETY: the sole caller (`model4.rs`) passes `table` from `ExpertStager::tables`, built by
+        // `Mat::staged_table_bytes` with the same `n_expert` entries as this matrix's own table (every entry points at
+        // a live expert copy: resident segment, staged host slot or slot scratch held by the stager until release),
+        // and `tiles` from `group_build` on this stream for the same ids; the staged matrix's own entries came from
+        // its load/placement table. `table.bytes >= own.dev.bytes` was checked above.
+        unsafe {
+            hip.mmvq_grouped(
+                self.kind,
+                &self.buf,
+                self.per_expert,
+                x_q81,
+                x_div,
+                y,
+                (self.cols, self.rows),
+                tiles,
+                max_tiles,
+                Some(table),
+            )
+        }
     }
 
     /// The bytes of this matrix's device pointer table (0 without one).
@@ -1379,6 +1408,10 @@ impl Mat {
 
     /// The expert-bucketed matvec over the chunk's tile table: `y[p] = W(expert of p) * x[p / pair_div]` for the `np`
     /// pairs, the activation rows Q8_K (`xd`, `xq`) quantised by the caller.
+    ///
+    /// Trusted-producer helper: the only caller (`moe.rs`'s `qwen3moe` bucketed chunk path) calls `bucket_build` on
+    /// `c.ids` (written by `router_rows` over `s.experts`) and these matrices (loaded for the same `s.experts`) on this
+    /// stream immediately before; a table, when present, holds valid expert addresses for those experts.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn matvec_bucketed(
         &self,
@@ -1390,20 +1423,26 @@ impl Mat {
         y: &Buffer,
         np: usize,
     ) -> Result<(), HipError> {
-        hip.bucket_matvec(
-            self.kind,
-            &self.buf,
-            self.per_expert,
-            xd,
-            xq,
-            y,
-            self.cols,
-            self.rows,
-            pair_div,
-            np,
-            tiles,
-            self.table.as_ref().map(|t| &t.dev),
-        )
+        // SAFETY: the sole caller (`moe.rs`, `qwen3moe` bucketed chunk path) fills `tiles` with `bucket_build(&c.ids,
+        // np, s.experts, &c.tiles)` immediately before these launches on this stream; `c.ids` came from `router_rows`
+        // over `s.experts`, the matrix has the same `s.experts` routing, and its table (when present) holds valid
+        // expert addresses for those experts. The tile contents and table entries are therefore in range.
+        unsafe {
+            hip.bucket_matvec(
+                self.kind,
+                &self.buf,
+                self.per_expert,
+                xd,
+                xq,
+                y,
+                self.cols,
+                self.rows,
+                pair_div,
+                np,
+                tiles,
+                self.table.as_ref().map(|t| &t.dev),
+            )
+        }
     }
 
     /// The fast native matvec on `ncols` activation rows already quantised to Q8_1 in `xq` (one quantisation serves every matrix
@@ -1566,6 +1605,11 @@ impl Mat {
 
     /// The grouped expert matvec of a prompt chunk: each tile of the pair table multiplies its expert by the Q8_1 rows of its pairs
     /// (pair `p` reads row `p / x_div` of `x_q81`), `y[p * rows + r]`.
+    ///
+    /// Trusted-producer helper: `tiles` is the tile table just built by `group_build` on this stream from ids written
+    /// by the layer's router over this matrix's expert count (the grouped-prefill and MLA per-head callers in `moe`,
+    /// `model35`, `model4`, `gptoss`, `deepseek2`, `mla` and `chunk` all do `group_build` immediately before); a table,
+    /// when present, holds valid expert addresses for those experts.
     pub(crate) fn matvec_grouped(
         &self,
         hip: &Hip,
@@ -1575,18 +1619,23 @@ impl Mat {
         tiles: (&Buffer, &Buffer, &Buffer),
         max_tiles: usize,
     ) -> Result<(), HipError> {
-        hip.mmvq_grouped(
-            self.kind,
-            &self.buf,
-            self.per_expert,
-            x_q81,
-            x_div,
-            y,
-            (self.cols, self.rows),
-            tiles,
-            max_tiles,
-            self.table.as_ref().map(|t| &t.dev),
-        )
+        // SAFETY: every caller `group_build`s `tiles` on this stream for ids routed over the layer's expert count,
+        // matching this matrix's experts; its table entries point at live expert bytes of this matrix (load, placement,
+        // swap and host-cache code update both together). The activation/output buffers were sized by the caller.
+        unsafe {
+            hip.mmvq_grouped(
+                self.kind,
+                &self.buf,
+                self.per_expert,
+                x_q81,
+                x_div,
+                y,
+                (self.cols, self.rows),
+                tiles,
+                max_tiles,
+                self.table.as_ref().map(|t| &t.dev),
+            )
+        }
     }
 
     /// [`Self::wants_q8_0`] for a call of [`Self::matvec`] on one token: false when the fast native kernel (its own Q8_1
@@ -1827,6 +1876,12 @@ impl Mat {
     /// `experts = (ids, slot, id_stride)` (expert `ids[t * id_stride + slot]`), or the one matrix when `None`. `q8` is the
     /// Q8_0 quantisation of the `ntok` rows (Q8_0 weights only); the K-quants quantise the rows themselves.
     ///
+    /// Trusted-producer helper: an `experts` id buffer must hold `ntok * id_stride` entries (its `slot` included) and
+    /// every selected id must be below this matrix's expert count (`experts` was loaded with that count), so any table
+    /// entry it addresses is a live expert; the audited production callers are the model layers, which pass ids written
+    /// by their router over the same expert count, the dense model's constant zero id, or (model4's host split) a
+    /// host-written subset of those routed ids. The unsafe launches and `RowSel` construction live below.
+    ///
     /// # Errors
     /// [`HipError::Unsupported`] for a kind without an exact kernel; [`HipError::Invalid`] for too many rows.
     pub(crate) fn matvec_rows(
@@ -1864,6 +1919,9 @@ impl Mat {
     /// the single activation row `x` (its quantisation `q8` / `q8k` is the one row too). One launch for what
     /// [`Self::matvec_rows`] does per slot with `experts = (ids, slot, used)` at one token; the arithmetic per row is the same.
     ///
+    /// Trusted-producer helper: `ids` must hold `ntok` entries from the layer's router over this matrix's expert count
+    /// (or the dense model's constant zero ids for its one expert); see [`Self::matvec_rows`].
+    ///
     /// # Errors
     /// As [`Self::matvec_rows`].
     #[allow(clippy::too_many_arguments)]
@@ -1884,6 +1942,10 @@ impl Mat {
     /// in a single launch: `ntok` slots, `y` and `y_other` the outputs. Equal to two [`Self::matvec_slots`] calls with the
     /// same `q8k`.
     ///
+    /// Trusted-producer helper: both matrices must share the layer's expert count and `ids` must hold `ntok` entries from
+    /// that layer's router over it (the callers are the one-token and verify-window MoE paths of `model4`, gate/up of one
+    /// layer); see [`Self::matvec_rows`].
+    ///
     /// # Errors
     /// [`HipError::Invalid`] when the pair does not qualify (see [`Self::pairs_with`]); [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
@@ -1902,22 +1964,29 @@ impl Mat {
                 "the matrices do not form a routed pair of one shape".into(),
             ));
         }
-        let sel = |m: &Mat| {
+        // SAFETY: `ids` comes from the layer's router over the same expert count as both matrices (they are the gate
+        // and up of one MoE layer, and `pairs_in_one_launch` proves matching geometry and table presence); each id is
+        // below that expert count, the ids buffer holds `ntok` i32 entries, and each table's entries were published
+        // by the matrix's load/placement/swap code and point at live expert bytes.
+        let sel = |m: &Mat| unsafe {
             let s = RowSel::rows(ntok, 0, 0, m.rows).with_experts(ids, 0, 1, m.per_expert);
             match &m.table {
                 Some(t) => s.with_table(&t.dev),
                 None => s,
             }
         };
-        hip.matvec_q8k_pair_rows(
-            self.kind,
-            (&self.buf, &other.buf),
-            q8k,
-            (y, y_other),
-            self.cols,
-            self.rows,
-            (&sel(self), &sel(other)),
-        )
+        // SAFETY: as the selection proof above; the wrapper checks all buffer ranges and the broadcast form.
+        unsafe {
+            hip.matvec_q8k_pair_rows(
+                self.kind,
+                (&self.buf, &other.buf),
+                q8k,
+                (y, y_other),
+                self.cols,
+                self.rows,
+                (&sel(self), &sel(other)),
+            )
+        }
     }
 
     /// Whether [`Self::matvec_slots_pair`] takes `self` and `other`: [`Self::pairs_with`], or the same shape in Q6_K
@@ -1978,7 +2047,11 @@ impl Mat {
                 "a routed matrix with an expert table needs its expert ids".into(),
             ));
         }
-        let sel = |xd_stride: usize| {
+        // SAFETY: every caller of `matvec_rows_impl` passes `experts` only with ids written by the layer's router over
+        // this matrix's expert count (or the dense model's constant id 0 for its one-expert matrix), with a buffer of
+        // `ntok * stride` entries; a matrix with a table requires `experts` (checked above) and its table entries were
+        // published by the matrix's load/placement/swap code and point at live expert bytes. `ntok > 0` was checked.
+        let sel = |xd_stride: usize| unsafe {
             // a broadcast activation is one row every output row reads (strides 0)
             let (x_stride, xd_stride) = if broadcast {
                 (0, 0)
@@ -2007,21 +2080,26 @@ impl Mat {
                 )));
             }
             // fast mode, routed: one native launch over all the rows, the experts read on the device (ADR 0029)
-            return hip.mmvq_ids(
-                self.kind,
-                &self.buf,
-                self.per_expert,
-                x,
-                broadcast,
-                scratch,
-                ids,
-                stride,
-                slot,
-                y,
-                self.cols,
-                self.rows,
-                ntok,
-            );
+            // SAFETY: the routed ids are valid for this matrix's expert count (the caller invariant above), this fast
+            // form exists only when the matrix has no table (`assemble`), and `self.buf` holds those experts of
+            // `per_expert` bytes; `mmvq_ids` checks the id buffer length, geometry and `per_expert`.
+            return unsafe {
+                hip.mmvq_ids(
+                    self.kind,
+                    &self.buf,
+                    self.per_expert,
+                    x,
+                    broadcast,
+                    scratch,
+                    ids,
+                    stride,
+                    slot,
+                    y,
+                    self.cols,
+                    self.rows,
+                    ntok,
+                )
+            };
         }
         if let (Some(scratch), true, 1) = (
             self.fast.as_ref().and_then(|f| f.plain.as_ref()),
@@ -2078,16 +2156,21 @@ impl Mat {
             };
         }
         match self.kind {
-            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => hip.matvec_rows(
-                self.kind,
-                &self.buf,
-                0,
-                RowsAct::F32(x),
-                y,
-                self.cols,
-                self.rows,
-                &sel(0),
-            ),
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => {
+                // SAFETY: the selection invariants hold as documented at `sel`; the wrapper checks buffer ranges.
+                unsafe {
+                    hip.matvec_rows(
+                        self.kind,
+                        &self.buf,
+                        0,
+                        RowsAct::F32(x),
+                        y,
+                        self.cols,
+                        self.rows,
+                        &sel(0),
+                    )
+                }
+            }
             GgmlType::Q8_0
             | GgmlType::Iq4Nl
             | GgmlType::Q2_0
@@ -2099,16 +2182,19 @@ impl Mat {
                 let (d, qs) = q8.ok_or_else(|| {
                     HipError::Invalid("a Q8_0 matvec needs the quantised activation".into())
                 })?;
-                hip.matvec_rows(
-                    self.kind,
-                    &self.buf,
-                    0,
-                    RowsAct::Q8_0(d, qs),
-                    y,
-                    self.cols,
-                    self.rows,
-                    &sel(self.cols / 32),
-                )
+                // SAFETY: as above: the selection's ids/table and the checked activation form.
+                unsafe {
+                    hip.matvec_rows(
+                        self.kind,
+                        &self.buf,
+                        0,
+                        RowsAct::Q8_0(d, qs),
+                        y,
+                        self.cols,
+                        self.rows,
+                        &sel(self.cols / 32),
+                    )
+                }
             }
             kind if self.q8k.is_some() => {
                 let (d, qs) = match q8k {
@@ -2128,16 +2214,19 @@ impl Mat {
                         (d, qs)
                     }
                 };
-                hip.matvec_rows(
-                    kind,
-                    &self.buf,
-                    0,
-                    RowsAct::Q8K(d, qs),
-                    y,
-                    self.cols,
-                    self.rows,
-                    &sel(self.cols / 256),
-                )
+                // SAFETY: as above: the selection's ids/table and the checked Q8_K activation scratch.
+                unsafe {
+                    hip.matvec_rows(
+                        kind,
+                        &self.buf,
+                        0,
+                        RowsAct::Q8K(d, qs),
+                        y,
+                        self.cols,
+                        self.rows,
+                        &sel(self.cols / 256),
+                    )
+                }
             }
             kind => Err(HipError::Unsupported(format!(
                 "{} has no token-batched kernel",
@@ -2220,16 +2309,20 @@ impl Mat {
                     )
                 })?;
                 let sel = RowSel::rows(1, self.cols, self.cols / 32, self.rows);
-                hip.matvec_rows(
-                    self.kind,
-                    w,
-                    offset,
-                    RowsAct::Q8_0(d, qs),
-                    y,
-                    self.cols,
-                    self.rows,
-                    &sel,
-                )
+                // SAFETY: this selection carries no expert ids or table, so `matvec_rows` reads only `w` at `offset`
+                // (proved inside the buffer above) with the checked activation/output ranges.
+                unsafe {
+                    hip.matvec_rows(
+                        self.kind,
+                        w,
+                        offset,
+                        RowsAct::Q8_0(d, qs),
+                        y,
+                        self.cols,
+                        self.rows,
+                        &sel,
+                    )
+                }
             }
             GgmlType::Q2K
             | GgmlType::Q3K
@@ -2705,8 +2798,12 @@ mod tests {
                 let x = crate::f32_buffer_of(&hip, &xdata).unwrap();
                 let y_exact = crate::f32_buffer(&hip, ntok * rows).unwrap();
                 let sel = RowSel::rows(ntok, cols, cols, rows);
-                hip.matvec_rows(kind, &w, 0, RowsAct::F32(&x), &y_exact, cols, rows, &sel)
-                    .unwrap();
+                // SAFETY: this test builds a plain selection (no expert ids or pointer table), and sizes `w`, `x` and
+                // `y_exact` for the checked shape.
+                unsafe {
+                    hip.matvec_rows(kind, &w, 0, RowsAct::F32(&x), &y_exact, cols, rows, &sel)
+                        .unwrap();
+                }
                 let y_fast = crate::f32_buffer(&hip, ntok * rows).unwrap();
                 hip.matvec_half_fast_rows(kind, &w, &x, &y_fast, cols, rows, ntok)
                     .unwrap();

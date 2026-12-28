@@ -2,6 +2,7 @@
 //! versus video memory. Not part of the default suite (`#[ignore]`).
 
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::hip_or_skip_device_named;
@@ -31,17 +32,23 @@ fn elapsed(
     let x = strata_hip::f32_buffer_of(hip, &vec![1.0f32; cols]).unwrap();
     let y = strata_hip::f32_buffer(hip, ntok * rows).unwrap();
     let scratch = hip.alloc(Hip::q8_1_bytes(cols, 8) * 2).unwrap();
-    hip.mmvq_ids(
-        kind, weights, per, &x, true, &scratch, &ids, 1, 0, &y, cols, rows, ntok,
-    )
-    .unwrap();
-    hip.sync().unwrap();
-    let t = Instant::now();
-    for _ in 0..reps {
+    // SAFETY: the host ids are `0..ntok`, inside the `ne`-expert weight buffer, and all buffers match the shape.
+    unsafe {
         hip.mmvq_ids(
             kind, weights, per, &x, true, &scratch, &ids, 1, 0, &y, cols, rows, ntok,
         )
         .unwrap();
+    }
+    hip.sync().unwrap();
+    let t = Instant::now();
+    for _ in 0..reps {
+        // SAFETY: as above, with the same valid ids and buffers.
+        unsafe {
+            hip.mmvq_ids(
+                kind, weights, per, &x, true, &scratch, &ids, 1, 0, &y, cols, rows, ntok,
+            )
+            .unwrap();
+        }
     }
     hip.sync().unwrap();
     let secs = t.elapsed().as_secs_f64();
@@ -110,21 +117,26 @@ fn exact_pair_kernel_host_and_device_bandwidth() {
             } else {
                 hip.buffer(&data[per * ne..]).unwrap()
             };
-            let sel = RowSel::rows(ntok, 0, 0, rows).with_experts(&ids, 0, 1, per);
+            // SAFETY: `ids` holds the host ids `0..ntok` (within the 32-expert stacks) and the table-free selection
+            // reads expert rows `per` bytes apart inside both live weight buffers.
+            let sel = unsafe { RowSel::rows(ntok, 0, 0, rows).with_experts(&ids, 0, 1, per) };
             for r in 0..2 {
                 let t = Instant::now();
                 let n = if r == 0 { 20 } else { reps };
                 for _ in 0..n {
-                    hip.matvec_q8k_pair_rows(
-                        kind,
-                        (&w1, &w2),
-                        (&qd, &qs),
-                        (&y1, &y2),
-                        cols,
-                        rows,
-                        (&sel, &sel),
-                    )
-                    .unwrap();
+                    // SAFETY: `sel` satisfies its contract for both weight buffers and the pair buffers are sized.
+                    unsafe {
+                        hip.matvec_q8k_pair_rows(
+                            kind,
+                            (&w1, &w2),
+                            (&qd, &qs),
+                            (&y1, &y2),
+                            cols,
+                            rows,
+                            (&sel, &sel),
+                        )
+                        .unwrap();
+                    }
                 }
                 hip.sync().unwrap();
                 let secs = t.elapsed().as_secs_f64();

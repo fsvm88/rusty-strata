@@ -832,6 +832,7 @@ impl Hip {
             packed: false,
             pack_code: 0,
             aux: None,
+            preserve: false,
         })
     }
 
@@ -1611,13 +1612,18 @@ impl Hip {
     /// Copies `len` bytes from the pinned host range at `src` into the device buffer `dst` (a swap's host-to-device
     /// copy, ADR 0021 stage 3), on the stream.
     ///
-    /// # Safety contract
-    /// `src..src + len` must lie inside one live pinned host allocation that is not written during the call. The
-    /// expert homes are such allocations (read-only after load).
+    /// # Safety
+    /// `src..src + len` must lie inside one live pinned host allocation that stays allocated and unchanged by the host
+    /// until the copy has completed on this handle's stream. The expert homes are read-only after load. A staged
+    /// host-cache slot may be released by the swap/grow/publish path before that pass's host sync: pre-sync reuse is
+    /// only by another device copy on the same stream (stream-ordered after this copy, including when `take_slot`
+    /// chooses a released or evicted slot as a later `stage_from_device` victim). No host CPU write, chunk drop/free,
+    /// or host staging (`ensure`/`copy`) may touch the slot before the pass syncs.
     ///
     /// # Errors
     /// [`HipError::Hip`] when the copy fails.
-    pub(crate) fn upload_from_pinned(
+    // SAFETY: the caller's contract above covers the raw pinned host range.
+    pub(crate) unsafe fn upload_from_pinned(
         &self,
         dst: &Buffer,
         src: usize,
@@ -1632,12 +1638,17 @@ impl Hip {
     /// Enqueues a copy of `len` bytes from device address `src` into the pinned host range at `dst`, on the stream, without
     /// waiting (S19-R162: a swap pass stages a demoted expert from its device slot).
     ///
-    /// The caller guarantees `src..src + len` is inside a live device allocation, `dst..dst + len` inside a live pinned
-    /// host allocation that nothing reads or writes until the stream is synced, and that the allocations outlive the copy.
+    /// # Safety
+    /// `src..src + len` must be inside a live device allocation owned by this handle, `dst..dst + len` inside a live
+    /// pinned host allocation that no host CPU code reads or writes, and whose chunk is not dropped or freed, until the
+    /// stream is synced; both allocations must outlive the copy. Later device copies on the same stream may reuse
+    /// `dst` in stream order after this copy; no host CPU write, chunk drop/free, or host staging (`ensure`/`copy`)
+    /// may touch `dst` before the pass sync.
     ///
     /// # Errors
     /// [`HipError::Hip`] when the copy cannot be enqueued.
-    pub(crate) fn download_to_pinned(
+    // SAFETY: the caller's contract above covers both raw address ranges.
+    pub(crate) unsafe fn download_to_pinned(
         &self,
         src: usize,
         dst: usize,
@@ -1816,6 +1827,7 @@ impl Hip {
             packed: false,
             pack_code: 0,
             aux: None,
+            preserve: false,
         };
         // SAFETY: the allocation holds `data.len()` bytes and nothing else aliases it yet.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u8>(), data.len()) };
@@ -1841,6 +1853,7 @@ impl Hip {
             packed: false,
             pack_code: 0,
             aux: None,
+            preserve: false,
         })
     }
 
@@ -2183,16 +2196,23 @@ impl Hip {
         unsafe { ffi::strata_hip_q8_1_bytes(n_in as i32, ncols as i32) }
     }
 
-    /// The token embedding rows `tokens`, dequantised to f32.
+    /// The token embedding rows for the host token ids `tokens`, dequantised to f32.
+    ///
+    /// Every host id is checked against the actual table row count (`table.bytes / row_bytes`, where `row_bytes` is the
+    /// checked row size of `kind` and `e`) before any upload or gather: a negative or out-of-range id returns
+    /// [`HipError::Invalid`] and leaves `token_buf` and `out` untouched. The exact little-endian id bytes are uploaded
+    /// into the device staging buffer `token_buf` (which must be device memory holding `tokens.len() * 4` bytes) before
+    /// the gather launch; no host sync or download is done.
     ///
     /// # Errors
-    /// [`HipError::Unsupported`] for a table kind without a gather.
+    /// [`HipError::Unsupported`] for a table kind without a gather; [`HipError::Invalid`] for a bad shape, a token
+    /// outside the table, or a buffer smaller than its range.
     pub fn embed(
         &self,
         kind: GgmlType,
         table: &Buffer,
-        tokens: &Buffer,
-        n: usize,
+        tokens: &[i32],
+        token_buf: &Buffer,
         out: &Buffer,
         e: usize,
     ) -> Result<(), HipError> {
@@ -2208,14 +2228,69 @@ impl Hip {
                 )));
             }
         };
-        // SAFETY: the caller's table/tokens/out buffers have the shape this launch reads and writes.
+        let n = tokens.len();
+        int_args(&[e, n])?;
+        if e == 0 || n == 0 {
+            return Err(HipError::Invalid(format!(
+                "embed needs a token count and width, not {n} x {e}"
+            )));
+        }
+        let row = crate::mat::Mat::row_bytes_checked(kind, e)?;
+        if table.bytes < row {
+            return Err(HipError::Invalid(format!(
+                "embed needs at least one whole {}-byte table row, not {} bytes",
+                row, table.bytes
+            )));
+        }
+        let rows = table.bytes / row;
+        let token_bytes = n
+            .checked_mul(4)
+            .ok_or_else(|| HipError::Invalid("embed token byte size overflows".into()))?;
+        if token_buf.host
+            || !fits(0, token_bytes, token_buf.bytes)
+            || !f32_fits(0, product(&[n, e]), out.bytes)
+        {
+            return Err(HipError::Invalid(format!(
+                "embed of {n} {} rows of {e}: the staging ({}, device={}) or output ({}) buffer is smaller than its shape",
+                kind.name(),
+                token_buf.bytes,
+                !token_buf.host,
+                out.bytes
+            )));
+        }
+        let validate = |token: i32| -> Result<(), HipError> {
+            if token < 0 || token as usize >= rows {
+                return Err(HipError::Invalid(format!(
+                    "embedding token {token} outside the {rows} table rows"
+                )));
+            }
+            Ok(())
+        };
+        // No heap allocation on the decode hot path; a prompt chunk uploads its exact validated bytes at once.
+        let mut stack = [0u8; 4 * 16];
+        if n <= stack.len() / 4 {
+            for (i, &token) in tokens.iter().enumerate() {
+                validate(token)?;
+                stack[i * 4..i * 4 + 4].copy_from_slice(&token.to_le_bytes());
+            }
+            self.upload_at(token_buf, 0, &stack[..token_bytes])?;
+        } else {
+            let mut bytes = Vec::with_capacity(token_bytes);
+            for &token in tokens {
+                validate(token)?;
+                bytes.extend_from_slice(&token.to_le_bytes());
+            }
+            self.upload_at(token_buf, 0, &bytes)?;
+        }
+        // SAFETY: every token was checked against `rows = table.bytes / row`; `token_buf` is device memory holding the
+        // exact uploaded ids and `out` holds `n * e` f32 values. `int_args` checked `e` and `n` fit the C `int`.
         check("embed", unsafe {
             ffi::strata_hip_embed(
                 k,
                 table.ptr,
-                i32::try_from(e).map_err(|_| HipError::Invalid("e".into()))?,
-                tokens.ptr.cast(),
-                i32::try_from(n).map_err(|_| HipError::Invalid("n".into()))?,
+                e as i32,
+                token_buf.ptr.cast(),
+                n as i32,
                 out.ptr.cast(),
                 self.stream,
             )
@@ -2225,7 +2300,7 @@ impl Hip {
     /// Weighted RMS norm of one row (the CPU's `rms_norm_weighted`).
     ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a buffer smaller than `n` values; [`HipError::Hip`] on a launch failure.
     pub fn rms_norm(
         &self,
         x: &Buffer,
@@ -2235,10 +2310,15 @@ impl Hip {
         out: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[n])?;
+        shapes::check_4byte(
+            "rms_norm",
+            &[("input", x), ("weight", w), ("output", out)],
+            n,
+        )?;
         if self.fast_matvec() {
             return self.rms_norm_fast(x, w, n, eps, out, 1);
         }
-        // SAFETY: the caller's buffers hold `n` values.
+        // SAFETY: the checked buffers hold `n` values.
         check("rms_norm", unsafe {
             ffi::strata_hip_rms_norm(
                 x.ptr.cast(),
@@ -2254,7 +2334,7 @@ impl Hip {
     /// The fast-mode RMS norm of `rows` rows (float wave reductions, ADR 0029).
     ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a short buffer; [`HipError::Hip`] on a launch failure.
     pub(crate) fn rms_norm_fast(
         &self,
         x: &Buffer,
@@ -2265,7 +2345,13 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         int_args(&[n, rows])?;
-        // SAFETY: the caller's buffers hold `rows * n` values.
+        shapes::check_4byte("rms_norm_fast", &[("weight", w)], n)?;
+        shapes::check_4byte(
+            "rms_norm_fast",
+            &[("input", x), ("output", out)],
+            product(&[rows, n]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * n` values and `n` weights.
         check("rms_norm_fast", unsafe {
             ffi::strata_hip_rms_norm_fast_rows(
                 x.ptr.cast(),
@@ -2503,7 +2589,17 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         int_args(&[n, k, rows])?;
-        // SAFETY: the caller's buffers hold `rows` rows of `n`/`k` entries.
+        shapes::check_4byte(
+            "router_fast",
+            &[("logits", logits), ("probabilities", probs)],
+            product(&[rows, n]),
+        )?;
+        shapes::check_4byte(
+            "router_fast",
+            &[("ids", ids), ("weights", wts)],
+            product(&[rows, k]),
+        )?;
+        // SAFETY: the checked buffers hold `rows` rows of `n`/`k` entries.
         check("router_fast", unsafe {
             ffi::strata_hip_router_fast_rows(
                 logits.ptr.cast(),
@@ -2540,8 +2636,19 @@ impl Hip {
         int_args(&[n_head, hd, n_rot])?;
         int(pos)?;
         shapes::check_rotated(hd, n_rot)?;
+        shapes::check_4byte(
+            "qk_norm_rope",
+            &[("input", x), ("output", out)],
+            product(&[n_head, hd]),
+        )?;
+        shapes::check_4byte("qk_norm_rope", &[("gain", gain)], hd)?;
+        if sections.is_some_and(|s| s.bytes < 16) {
+            return Err(HipError::Invalid(
+                "qk_norm_rope: the sections buffer needs 4 i32 values".into(),
+            ));
+        }
         let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
-        // SAFETY: each block reads `hd` values from `x`/`gain` and writes `out`.
+        // SAFETY: the checked buffers hold `n_head * hd` values and `hd` gains; each block writes `hd` values.
         check("qk_norm_rope", unsafe {
             ffi::strata_hip_qk_norm_rope(
                 x.ptr.cast(),
@@ -2579,8 +2686,13 @@ impl Hip {
         int_args(&[n_head, hd, n_rot])?;
         int(pos)?;
         shapes::check_rotated(hd, n_rot)?;
+        shapes::check_4byte(
+            "rope",
+            &[("input", x), ("output", out)],
+            product(&[n_head, hd]),
+        )?;
         let rc = self.rope_cfg(n_rot, pos as usize, 1, theta_scale)?;
-        // SAFETY: each block reads `hd` values and writes `hd` values.
+        // SAFETY: the checked buffers hold `n_head * hd` values; each block reads and writes `hd` values.
         check("rope", unsafe {
             ffi::strata_hip_rope(
                 x.ptr.cast(),
@@ -2611,6 +2723,7 @@ impl Hip {
         kernel: usize,
     ) -> Result<(), HipError> {
         // `kernel == 1` means a zero-column state, which the kernel writes *before* the allocation (`state[ch - channels]`)
+        int_args(&[channels, kernel])?;
         let fits = shapes::conv_need(channels, kernel, 1)
             .is_some_and(|need| need.fits(state.bytes, w.bytes, qkv.bytes, out.bytes));
         if !fits {
@@ -2642,6 +2755,7 @@ impl Hip {
         cols: usize,
         eps: f32,
     ) -> Result<(), HipError> {
+        int_args(&[rows, cols])?;
         let need = rows
             .checked_mul(cols)
             .and_then(|v| v.checked_mul(4))
@@ -2672,6 +2786,7 @@ impl Hip {
         n: usize,
         scale: f32,
     ) -> Result<(), HipError> {
+        int_args(&[n])?;
         if !n
             .checked_mul(4)
             .is_some_and(|need| fits(offset, need, x.bytes))
@@ -2711,6 +2826,7 @@ impl Hip {
         n_k: usize,
         hd: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n_v, n_k, hd])?;
         if [q_off, k_off, v_off].iter().any(|at| !at.is_multiple_of(4)) {
             return Err(HipError::Invalid(
                 "gdn_delta views are not at whole values".into(),
@@ -2764,7 +2880,13 @@ impl Hip {
                 "GDN head dimension {hd} over 128"
             )));
         }
-        // SAFETY: the caller's buffers hold `n_v * hd` values.
+        shapes::check_4byte(
+            "gdn_norm_gate",
+            &[("input", o), ("gate", z), ("output", out)],
+            product(&[n_v, hd]),
+        )?;
+        shapes::check_4byte("gdn_norm_gate", &[("norm", norm)], hd)?;
+        // SAFETY: the checked buffers hold `n_v * hd` values and `hd` norm weights.
         check("gdn_norm_gate", unsafe {
             ffi::strata_hip_gdn_norm_gate(
                 o.ptr.cast(),
@@ -2785,6 +2907,7 @@ impl Hip {
     /// # Errors
     /// [`HipError::Invalid`] when the range does not fit; [`HipError::Hip`] on a launch failure.
     pub fn copy_at(&self, src: &Buffer, dst: &Buffer, at: usize, n: usize) -> Result<(), HipError> {
+        int_args(&[at, n])?;
         let end = at.checked_add(n).and_then(|e| e.checked_mul(4));
         if end.is_none_or(|e| e > dst.bytes) || n.saturating_mul(4) > src.bytes {
             return Err(HipError::Invalid("copy range outside the buffers".into()));
@@ -2812,12 +2935,13 @@ impl Hip {
         pos: usize,
         dim: usize,
     ) -> Result<(), HipError> {
-        if !cells_fit(pos, 1, product(&[dim, 4]), raw.bytes) {
+        int_args(&[pos, dim])?;
+        if !cells_fit(pos, 1, product(&[dim, 4]), raw.bytes) || !f32_fits(0, dim, k.bytes) {
             return Err(HipError::Invalid(
                 "indexer key slot outside the store".into(),
             ));
         }
-        // SAFETY: the checked slot holds `dim` values.
+        // SAFETY: the checked slot holds `dim` values and the key buffer holds `dim` values.
         check("indexer_append", unsafe {
             ffi::strata_hip_indexer_append(
                 raw.ptr.cast(),
@@ -2841,6 +2965,7 @@ impl Hip {
         dim: usize,
         out: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[first, ratio, dim])?;
         if first
             .checked_add(ratio)
             .and_then(|e| e.checked_mul(dim))
@@ -2956,6 +3081,7 @@ impl Hip {
         dim: usize,
         scores: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n_blocks, n_head, dim])?;
         if n_blocks
             .checked_mul(dim)
             .and_then(|v| v.checked_mul(4))
@@ -3037,6 +3163,12 @@ impl Hip {
         gates: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[e, h])?;
+        shapes::check_4byte(
+            "ple_gates",
+            &[("key", key), ("query", query)],
+            product(&[h, e]),
+        )?;
+        shapes::check_4byte("ple_gates", &[("gates", gates)], h)?;
         // SAFETY: key/query hold `h * e` values and gates `h`.
         check("ple_gates", unsafe {
             ffi::strata_hip_ple_gates(
@@ -3064,6 +3196,9 @@ impl Hip {
         gated: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[e, h])?;
+        shapes::check_4byte("ple_gated", &[("value", value)], e)?;
+        shapes::check_4byte("ple_gated", &[("gates", gates)], h)?;
+        shapes::check_4byte("ple_gated", &[("gated", gated)], product(&[h, e]))?;
         // SAFETY: value holds `e`, gates `h`, gated `h * e`.
         check("ple_gated", unsafe {
             ffi::strata_hip_ple_gated(
@@ -3132,7 +3267,12 @@ impl Hip {
         dh: usize,
     ) -> Result<(), HipError> {
         int_args(&[dh])?;
-        // SAFETY: all three buffers hold `dh` values.
+        shapes::check_4byte(
+            "ple_add",
+            &[("res", res), ("gated", gated), ("conv", conv)],
+            dh,
+        )?;
+        // SAFETY: all three checked buffers hold `dh` values.
         check("ple_add", unsafe {
             ffi::strata_hip_ple_add(
                 res.ptr.cast(),
@@ -3150,6 +3290,8 @@ impl Hip {
     /// [`HipError::Hip`] on a launch failure.
     pub fn repeat(&self, x: &Buffer, n: usize, times: usize, out: &Buffer) -> Result<(), HipError> {
         int_args(&[n, times])?;
+        shapes::check_4byte("repeat", &[("input", x)], n)?;
+        shapes::check_4byte("repeat", &[("output", out)], product(&[n, times]))?;
         // SAFETY: `out` has `n * times` values and `x` has `n`.
         check("repeat", unsafe {
             ffi::strata_hip_repeat(
@@ -3176,7 +3318,12 @@ impl Hip {
         xn: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[e, h])?;
-        // SAFETY: the caller's buffers hold `h * e` values.
+        shapes::check_4byte(
+            "hc_norm",
+            &[("residual", res), ("norm", norm), ("output", xn)],
+            product(&[h, e]),
+        )?;
+        // SAFETY: the checked buffers hold `h * e` values.
         check("hc_norm", unsafe {
             ffi::strata_hip_hc_norm(
                 res.ptr.cast(),
@@ -3316,6 +3463,7 @@ impl Hip {
     /// [`HipError::Hip`] on a launch failure.
     pub fn silu_scale(&self, x: &Buffer, n: usize, scale: f32) -> Result<(), HipError> {
         int_args(&[n])?;
+        shapes::check_4byte("silu_scale", &[("input", x)], n)?;
         // SAFETY: `x` holds `n` values.
         check("silu_scale", unsafe {
             ffi::strata_hip_silu_scale(x.ptr.cast(), n as i32, scale, self.stream)
@@ -3335,7 +3483,9 @@ impl Hip {
         out: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[e, h])?;
-        // SAFETY: the inputs hold `h * e` values and `out` `e`.
+        shapes::check_4byte("hc_sum", &[("input", xn), ("gate", gate)], product(&[h, e]))?;
+        shapes::check_4byte("hc_sum", &[("output", out)], e)?;
+        // SAFETY: the checked inputs hold `h * e` values and `out` `e`.
         check("hc_sum", unsafe {
             ffi::strata_hip_hc_sum(
                 xn.ptr.cast(),
@@ -3361,6 +3511,9 @@ impl Hip {
         h: usize,
     ) -> Result<(), HipError> {
         int_args(&[e, h])?;
+        shapes::check_4byte("hc_combine", &[("residual", res)], product(&[h, e]))?;
+        shapes::check_4byte("hc_combine", &[("block", block_out)], e)?;
+        shapes::check_4byte("hc_combine", &[("inject", inject)], h)?;
         // SAFETY: `res` holds `h * e`, `block_out` `e` and `inject` `h` values.
         check("hc_combine", unsafe {
             ffi::strata_hip_hc_combine(
@@ -3387,7 +3540,17 @@ impl Hip {
         hd: usize,
     ) -> Result<(), HipError> {
         int_args(&[n_head, hd])?;
-        // SAFETY: the caller sized `qfull` for `n_head * 2 * hd` and both outputs for `n_head * hd`.
+        shapes::check_4byte(
+            "split_qgate",
+            &[("qfull", qfull)],
+            product(&[2, n_head, hd]),
+        )?;
+        shapes::check_4byte(
+            "split_qgate",
+            &[("q", q), ("gate", gate)],
+            product(&[n_head, hd]),
+        )?;
+        // SAFETY: the checked buffers hold `n_head * 2 * hd` and `n_head * hd` values.
         check("split_qgate", unsafe {
             ffi::strata_hip_split_qgate(
                 qfull.ptr.cast(),
@@ -3415,14 +3578,16 @@ impl Hip {
         hd: usize,
         pos: usize,
     ) -> Result<(), HipError> {
-        if !cells_fit(pos, 1, kc.cell_bytes(nkv, hd), kc.bytes)
-            || !cells_fit(pos, 1, vc.cell_bytes(nkv, hd), vc.bytes)
-        {
+        int_args(&[nkv, hd, pos])?;
+        let source = product(&[nkv, hd, 4]);
+        if k.bytes < source || v.bytes < source {
             return Err(HipError::Invalid(format!(
                 "kv cache too small for position {pos} ({nkv} kv heads of {hd})"
             )));
         }
-        // SAFETY: the checked ranges are inside both caches.
+        crate::kvfmt::check_kv_cells_at("kv_append kc", kc, pos, 1, nkv, hd)?;
+        crate::kvfmt::check_kv_cells_at("kv_append vc", vc, pos, 1, nkv, hd)?;
+        // SAFETY: the checked source and cache ranges are inside the buffers.
         check("kv_append", unsafe {
             ffi::strata_hip_kv_append(
                 k.ptr.cast(),
@@ -3529,12 +3694,30 @@ impl Hip {
         })
     }
 
-    /// Decode attention over `n_pos` cells; `scores` is scratch of `n_head * n_pos` f32.
+    /// Decode attention over `n_pos` cells; `scores` is scratch of `n_head * n_pos` f32. `n_pos == 0` is a no-op that
+    /// returns `Ok(())` before checking buffers or launching.
+    ///
+    /// # Safety
+    /// In every call that passes the host's shape and buffer checks, when `cells` is `Some`, its device-resident i32
+    /// list must contain `n_pos` valid cell indices (`0 <= cell < cells_in_cache`) for both `kc` and `vc`; a list from
+    /// [`Self::qsa_select`] over the same caches satisfies this. The caches must hold every referenced cell (main rows
+    /// and, for packed int8/q4, the per-head f32 scale rows) and the caller must keep them live for the launch. The
+    /// host checks that both caches hold at least `n_pos` cells of their main rows and packed scales; when `cells` is
+    /// `None`, the kernel reads exactly those `0..n_pos` cells and no device index is read. The wrapper refuses a
+    /// short `cells` buffer or bad shape before launching.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, q: &Buffer, k: &Buffer, v: &Buffer, s: &Buffer, o: &Buffer) {
+    ///     let _ = h.attention(q, k, v, None, None, 1, 1, 1, 4, s, o);
+    /// }
+    /// ```
     ///
     /// # Errors
     /// [`HipError::Invalid`] when `n_head` is not a multiple of `nkv` or `scores` is too small.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention(
+    // SAFETY: the caller's contract above covers the optional device-resident cell list.
+    pub unsafe fn attention(
         &self,
         q: &Buffer,
         kc: &Buffer,
@@ -3556,11 +3739,21 @@ impl Hip {
                 "attention needs nonzero head counts and head width".into(),
             ));
         }
+        int_args(&[n_pos, n_head, nkv, hd])?;
         if !n_head.is_multiple_of(nkv) {
             return Err(HipError::Invalid(format!(
                 "{n_head} query heads are not a multiple of {nkv} kv heads"
             )));
         }
+        shapes::check_4byte("attention", &[("q", q)], product(&[n_head, hd]))?;
+        if let Some(g) = gate {
+            shapes::check_4byte("attention", &[("gate", g)], product(&[n_head, hd]))?;
+        }
+        if let Some(c) = cells {
+            shapes::check_4byte("attention", &[("cells", c)], n_pos)?;
+        }
+        crate::kvfmt::check_kv_cells("attention kc", kc, n_pos, nkv, hd)?;
+        crate::kvfmt::check_kv_cells("attention vc", vc, n_pos, nkv, hd)?;
         let score_bytes = n_head
             .checked_mul(n_pos)
             .and_then(|n| n.checked_mul(4))
@@ -3619,7 +3812,7 @@ impl Hip {
     /// Router: softmax over `n` logits, top-`k` (lower index on ties), weights normalised with the CPU's floor.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for `k` outside 1..=64.
+    /// [`HipError::Invalid`] for `k` outside 1..=64 or a short buffer.
     #[allow(clippy::too_many_arguments)]
     pub fn router(
         &self,
@@ -3633,11 +3826,13 @@ impl Hip {
     ) -> Result<(), HipError> {
         int_args(&[n, k])?;
         shapes::check_top_k(k, n)?;
+        shapes::check_4byte("router", &[("logits", logits), ("probabilities", probs)], n)?;
+        shapes::check_4byte("router", &[("ids", ids), ("weights", wts)], k)?;
         // the fast kernel keeps a row of up to 512 experts in 16 registers per lane; above that the exact kernel
         if self.fast_matvec() && n <= 512 {
             return self.router_fast(logits, n, k, norm, probs, ids, wts, 1);
         }
-        // SAFETY: the caller's buffers are at least `n`/`k` entries.
+        // SAFETY: the checked buffers hold `n` logits/probabilities and `k` ids/weights.
         check("router", unsafe {
             ffi::strata_hip_router(
                 logits.ptr.cast(),
@@ -3655,10 +3850,11 @@ impl Hip {
     /// `gate = silu(gate) * up` in place.
     ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a buffer smaller than `n` values; [`HipError::Hip`] on a launch failure.
     pub fn silu_mul(&self, gate: &Buffer, up: &Buffer, n: usize) -> Result<(), HipError> {
         int_args(&[n])?;
-        // SAFETY: both buffers hold `n` values.
+        shapes::check_4byte("silu_mul", &[("gate", gate), ("up", up)], n)?;
+        // SAFETY: the checked buffers hold `n` values.
         check("silu_mul", unsafe {
             ffi::strata_hip_silu_mul(gate.ptr.cast(), up.ptr.cast(), n as i32, self.stream)
         })
@@ -4066,6 +4262,7 @@ impl Hip {
     /// [`HipError::Hip`] on a launch failure.
     pub fn fill_zero(&self, a: &Buffer, n: usize) -> Result<(), HipError> {
         int_args(&[n])?;
+        shapes::check_4byte("fill_zero", &[("buffer", a)], n)?;
         // SAFETY: `a` holds `n` values.
         check("fill_zero", unsafe {
             ffi::strata_hip_fill_zero(a.ptr.cast(), n as i32, self.stream)
@@ -4386,10 +4583,26 @@ impl Hip {
     /// bytes apart in `weights`) multiplies the activation row `t` of `x` (all rows read row 0 when `broadcast`), `y` row
     /// `t` gets `n_out` values. One launch; `scratch` holds the Q8_1 rows ([`Self::q8_1_bytes`] of `n_in` and `ntok`).
     ///
+    /// # Safety
+    /// In every call that passes the host's checks, every id read at `ids[t * id_stride + id_slot]` (`t < ntok`) is in
+    /// live memory accessible to the device (video or pinned host) and must be in `0..weights.bytes / per_expert` with
+    /// `per_expert >= need.weights` for the matrix shape, so `id * per_expert +` the weight row bytes stays inside
+    /// `weights`; the host checks the id buffer length, the matrix geometry and all other buffer sizes, and refuses a
+    /// bad shape or short buffer before launching. A router over the matrix's expert count writes valid ids.
+    ///
+    /// ```compile_fail
+    /// use strata_gguf::GgmlType;
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, w: &Buffer, x: &Buffer, s: &Buffer, ids: &Buffer, y: &Buffer) {
+    ///     let _ = h.mmvq_ids(GgmlType::Q4K, w, 144, x, false, s, ids, 1, 0, y, 256, 1, 1);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a bad shape or short buffer; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn mmvq_ids(
+    // SAFETY: the caller's contract above covers the device-resident expert ids.
+    pub unsafe fn mmvq_ids(
         &self,
         kind: GgmlType,
         weights: &Buffer,
@@ -4511,7 +4724,8 @@ impl Hip {
     /// [`HipError::Hip`] on a launch failure.
     pub fn add_inplace(&self, a: &Buffer, b: &Buffer, n: usize) -> Result<(), HipError> {
         int_args(&[n])?;
-        // SAFETY: both buffers hold `n` values.
+        shapes::check_4byte("add_inplace", &[("a", a), ("b", b)], n)?;
+        // SAFETY: both checked buffers hold `n` values.
         check("add_inplace", unsafe {
             ffi::strata_hip_add_inplace(a.ptr.cast(), b.ptr.cast(), n as i32, self.stream)
         })
@@ -4521,10 +4735,24 @@ impl Hip {
     /// summed in slot order with plain (not fused) multiplies and adds, as the CPU engine's `moe_combine` followed by the residual add.
     /// `dn` holds `used * e` values, `bias` `n_expert * e`, `ids_wts` is `used` i32 expert ids followed by `used` f32 weights.
     ///
+    /// # Safety
+    /// In every call that passes the host's buffer and shape checks, the first `used` i32 entries of `ids_wts` are
+    /// device-resident expert ids and must each be in `0..n_expert` where `bias` holds `n_expert * e` f32 values (the
+    /// ids are used to index the bias rows). The host checks the buffer sizes; the C entry enforces `used <= e`, and a
+    /// router over `n_expert` or a host route uploaded by the caller satisfies the id range.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, dn: &Buffer, bias: &Buffer, ids_wts: &Buffer, mixed: &Buffer, out: &Buffer) {
+    ///     let _ = h.moe_combine(dn, bias, ids_wts, mixed, out, 1, 4);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for short buffers or invalid shape; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_combine(
+    // SAFETY: the caller's contract above covers the device-resident expert ids indexing `bias`.
+    pub unsafe fn moe_combine(
         &self,
         dn: &Buffer,
         bias: &Buffer,
@@ -4535,7 +4763,11 @@ impl Hip {
         e: usize,
     ) -> Result<(), HipError> {
         int_args(&[used, e])?;
-        // SAFETY: the buffers hold the sizes documented above; `ids_wts` holds `2 * used` 4-byte values.
+        shapes::check_4byte("moe_combine", &[("dn", dn)], product(&[used, e]))?;
+        shapes::check_4byte("moe_combine", &[("bias", bias)], e)?;
+        shapes::check_4byte("moe_combine", &[("ids_wts", ids_wts)], product(&[2, used]))?;
+        shapes::check_4byte("moe_combine", &[("mixed", mixed), ("out", out)], e)?;
+        // SAFETY: the checked buffers hold the sizes documented above; `ids_wts` holds `2 * used` 4-byte values.
         check("moe_combine", unsafe {
             ffi::strata_hip_moe_combine(
                 dn.ptr.cast(),
@@ -4570,8 +4802,12 @@ impl Hip {
         theta_scale: f32,
     ) -> Result<(), HipError> {
         int_args(&[n_head, nope, rp, pos, rows])?;
+        let width = nope.saturating_add(rp);
+        shapes::check_4byte("mla_q", &[("q", q)], product(&[rows, n_head, width]))?;
+        shapes::check_4byte("mla_q", &[("qn", qn)], product(&[rows, n_head, nope]))?;
+        shapes::check_4byte("mla_q", &[("qpe", qpe)], product(&[rows, n_head, rp]))?;
         let rc = self.rope_cfg(rp, pos, rows, theta_scale)?;
-        // SAFETY: `q` holds `rows * n_head * (nope + rp)` values, `qn` `rows * n_head * nope`, `qpe` `rows * n_head * rp`.
+        // SAFETY: the checked buffers hold `rows * n_head * (nope + rp)`, `rows * n_head * nope` and `rows * n_head * rp`.
         check("mla_q", unsafe {
             ffi::strata_hip_mla_q(
                 q.ptr.cast(),
@@ -4603,16 +4839,25 @@ impl Hip {
         (base, rows): (usize, usize),
         theta_scale: f32,
     ) -> Result<(), HipError> {
-        let raw = kl.saturating_add(rp);
-        if !cells_fit(base, rows, kc.cell_bytes(1, raw), kc.bytes)
-            || kv.bytes < product(&[rows, raw, 4])
-        {
+        int_args(&[base, kl, rp, rows])?;
+        if rows == 0 || kl == 0 || rp == 0 {
+            return Err(HipError::Invalid(format!(
+                "MLA cache rows need positive rows, kl and rp, not {rows}, {kl}, {rp}"
+            )));
+        }
+        let raw = kl
+            .checked_add(rp)
+            .filter(|&raw| raw <= i32::MAX as usize)
+            .ok_or_else(|| HipError::Invalid("MLA cache width kl + rp overflows an int".into()))?;
+        if kv.bytes < product(&[rows, raw, 4]) || !f32_fits(0, kl, norm_w.bytes) {
             return Err(HipError::Invalid(
-                "the MLA cache write needs a cache that holds the cells".into(),
+                "the MLA cache write needs a cache, inputs and norm weights that hold their ranges"
+                    .into(),
             ));
         }
+        crate::kvfmt::check_kv_cells_at("mla_cache_rows kc", kc, base, rows, 1, raw)?;
         let rc = self.rope_cfg(rp, base, rows, theta_scale)?;
-        let w = kl.saturating_add(rp);
+        let w = raw;
         let mut stage = self
             .mla_stage
             .lock()
@@ -4663,14 +4908,13 @@ impl Hip {
         pos0: usize,
         rows: usize,
     ) -> Result<(), HipError> {
-        if !kc.packed
-            || src.bytes < product(&[rows, w, 4])
-            || !cells_fit(pos0, rows, kc.cell_bytes(1, w), kc.bytes)
-        {
+        int_args(&[w, pos0, rows])?;
+        if !kc.packed || src.bytes < product(&[rows, w, 4]) {
             return Err(HipError::Invalid(
                 "kv_pack_rows needs a packed cache that holds the cells".into(),
             ));
         }
+        crate::kvfmt::check_kv_cells_at("kv_pack_rows kc", kc, pos0, rows, 1, w)?;
         // SAFETY: the sizes are checked above.
         check("kv_pack_rows", unsafe {
             ffi::strata_hip_kv_pack_rows(
@@ -4690,10 +4934,28 @@ impl Hip {
     /// split across blocks (a local softmax per 128-cell chunk, then a merge): row `r` attends to the first `n0 + r` cells; `qa` is
     /// `[row][head][kl]`, `qpe` `[row][head][rp]`, `lat` gets `[row][head][kl]`, `part` is scratch of [`Self::mla_part_floats`] values.
     ///
+    /// # Safety
+    /// In every call that passes the host's buffer and shape checks, when `cells` is `Some`, its device-resident i32
+    /// list must contain `n0 + rows - 1` valid cell indices into `kc` (`0 <= cell < cells_in_cache`), and the cache
+    /// must hold every referenced cell (main rows and packed scale rows). A list from [`Self::qsa_select`] over the
+    /// same cache satisfies this. The host checks the `cells` buffer length, the first `n0 + rows - 1` cells' main and
+    /// packed scale ranges in `kc`, and all scratch; it refuses a short buffer or bad shape before launching and cannot
+    /// read the device entries on the host, so cell indices and any cells beyond that prefix remain the caller's
+    /// contract.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, qa: &Buffer, qpe: &Buffer, kc: &Buffer, part: &Buffer, lat: &Buffer, cells: &Buffer) {
+    ///     let _ = h.mla_attention_split(qa, qpe, kc, (1, 1), 1, (4, 2), part, lat, 1.0, Some(cells));
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Invalid`] for scratch that is too small.
+    /// [`HipError::Invalid`] for `n0 == 0`, `rows == 0`, width over 1088, scratch that is too small, or a KV cache
+    /// (main rows or packed scales) too short for the last row's `n0 + rows - 1` cells.
     #[allow(clippy::too_many_arguments)]
-    pub fn mla_attention_split(
+    // SAFETY: the caller's contract above covers the optional device-resident cell list.
+    pub unsafe fn mla_attention_split(
         &self,
         qa: &Buffer,
         qpe: &Buffer,
@@ -4706,15 +4968,41 @@ impl Hip {
         scale: f32,
         cells: Option<&Buffer>,
     ) -> Result<(), HipError> {
-        if n0 == 0
-            || rows == 0
-            || kl.saturating_add(rp) > 1088
-            || !cells_fit(n0, rows - 1, kc.cell_bytes(1, kl + rp), kc.bytes)
-            || part.bytes < product(&[Self::mla_part_floats(n0 + rows - 1, rows, n_head, kl), 4])
+        int_args(&[n0, rows, n_head, kl, rp])?;
+        let width = kl.saturating_add(rp);
+        if let Some(c) = cells {
+            shapes::check_4byte(
+                "mla_attention_split",
+                &[("cells", c)],
+                n0.saturating_add(rows.saturating_sub(1)),
+            )?;
+        }
+        shapes::check_4byte(
+            "mla_attention_split",
+            &[("qa", qa)],
+            product(&[rows, n_head, kl]),
+        )?;
+        shapes::check_4byte(
+            "mla_attention_split",
+            &[("qpe", qpe)],
+            product(&[rows, n_head, rp]),
+        )?;
+        if n0 == 0 || rows == 0 || width > 1088 {
+            return Err(HipError::Invalid(
+                "the MLA attention needs positive n0/rows and width up to 1088".into(),
+            ));
+        }
+        let Some(widest) = shapes::last_position(n0, rows, 1) else {
+            return Err(HipError::Invalid(
+                "the MLA attention's last row cell count overflows an int".into(),
+            ));
+        };
+        crate::kvfmt::check_kv_cells("mla_attention_split kc", kc, widest, 1, width)?;
+        if part.bytes < product(&[Self::mla_part_floats(widest, rows, n_head, kl), 4])
             || lat.bytes < product(&[rows, n_head, kl, 4])
         {
             return Err(HipError::Invalid(
-                "the MLA attention needs an f32 cache and big enough scratch".into(),
+                "the MLA attention needs f32 cache and big enough scratch".into(),
             ));
         }
         // SAFETY: the sizes are checked above.
@@ -4753,7 +5041,12 @@ impl Hip {
         out: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[n])?;
-        // SAFETY: all four buffers hold `n` values.
+        shapes::check_4byte(
+            "layer_norm_bias",
+            &[("x", x), ("weight", w), ("bias", b), ("out", out)],
+            n,
+        )?;
+        // SAFETY: all four checked buffers hold `n` values.
         check("layer_norm_bias", unsafe {
             ffi::strata_hip_layer_norm_bias(
                 x.ptr.cast(),
@@ -4782,13 +5075,18 @@ impl Hip {
         scores: &Buffer,
         cells: &Buffer,
     ) -> Result<(), HipError> {
+        int_args(&[n, n_head, hd, k])?;
         if n == 0
+            || n_head == 0
+            || hd == 0
+            || !hd.is_multiple_of(4)
             || k == 0
             || k > n
             || !f32_fits(0, n, scores.bytes)
             || !f32_fits(0, k, cells.bytes)
             || ik.bytes < product(&[n, hd, 4])
             || iq.bytes < product(&[n_head, hd, 4])
+            || !f32_fits(0, n_head, wts.bytes)
         {
             return Err(HipError::Invalid("idx_select sizes".into()));
         }
@@ -4823,7 +5121,8 @@ impl Hip {
         unsafe { ffi::strata_hip_grouped_supported(kind.id() as i32) != 0 }
     }
 
-    /// The most tiles [`Self::group_build`] can make for `n_pairs` pairs over `experts` experts (the grid height of the grouped launch).
+    /// The most tiles [`Self::group_build`] can make for `n_pairs` pairs over `experts` experts (the grid height of the
+    /// grouped launch). Returns 0 outside the kernel's `1..=65536` pairs / `1..=512` experts range.
     #[must_use]
     pub fn group_max_tiles(n_pairs: usize, experts: usize) -> usize {
         let Ok(n_pairs) = i32::try_from(n_pairs) else {
@@ -4846,7 +5145,8 @@ impl Hip {
     /// `n_pairs`), stably, and cuts the runs into tiles of at most 16 pairs in `tiles` (3 i32 each, [`Self::group_tile_bytes`] of [`Self::group_max_tiles`]); `n_tiles` (one i32) gets the count.
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for more than 512 experts or no pairs.
+    /// [`HipError::Invalid`] for `n_pairs` outside `1..=65536`, `experts` outside `1..=512`, a zero computed tile
+    /// capacity, or `ids`/`perm`/`tiles`/`n_tiles` too small.
     #[allow(clippy::too_many_arguments)]
     pub fn group_build(
         &self,
@@ -4858,14 +5158,28 @@ impl Hip {
         n_tiles: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[n_pairs, experts])?;
+        if !(1..=65536).contains(&n_pairs) || !(1..=512).contains(&experts) {
+            return Err(HipError::Invalid(format!(
+                "group_build needs 1..=65536 pairs and 1..=512 experts, not {n_pairs} and {experts}"
+            )));
+        }
         let max = Self::group_max_tiles(n_pairs, experts);
-        if !f32_fits(0, n_pairs, perm.bytes)
+        if max == 0 {
+            return Err(HipError::Invalid(
+                "group_build tile capacity is zero for the requested shape".into(),
+            ));
+        }
+        if !f32_fits(0, n_pairs, ids.bytes)
+            || !f32_fits(0, n_pairs, perm.bytes)
             || tiles.bytes < Self::group_tile_bytes(max)
             || n_tiles.bytes < 4
         {
-            return Err(HipError::Invalid("group_build scratch too small".into()));
+            return Err(HipError::Invalid(
+                "group_build ids or scratch too small".into(),
+            ));
         }
-        // SAFETY: the sizes are checked above; `ids` holds `n_pairs` i32.
+        // SAFETY: the sizes are checked above; `ids` holds `n_pairs` i32 entries (the kernel bounds-checks every id against
+        // `experts` and skips an id outside 0..experts before writing any tile or permutation entry).
         check("group_build", unsafe {
             ffi::strata_hip_group_build(
                 ids.ptr.cast(),
@@ -4917,10 +5231,37 @@ impl Hip {
     /// (`n_out` rows of `n_in` values of `kind`, `per_expert` bytes apart in `weights`) by the Q8_1 activation rows of its pairs (pair `p`
     /// reads row `p / x_div`), `y[p * n_out + row]`. `max_tiles` is the grid height ([`Self::group_max_tiles`]).
     ///
+    /// # Safety
+    /// In every call that passes the host's shape and buffer checks, `tiles` and `n_tiles` must be the tile table
+    /// written by [`Self::group_build`] on this stream for the same ids, with `max_tiles >= *n_tiles`; every `perm[p]`
+    /// it wrote is a valid pair index into the activation rows `x_q8_1`, and `x_q8_1` holds every row `p / x_div` it
+    /// names; `y` has room for every pair row, and `perm` has the `n_pairs` i32 entries `group_build` wrote. A zero tile
+    /// count (`*n_tiles == 0`, an empty table that reads no tile or perm entry) is also accepted. Each tile's `expert`
+    /// must be a valid expert of `weights` (or of `table` when given, whose entries point to live expert bytes of this
+    /// matrix's shape), and the selected expert rows must fit `per_expert` and the pointed-to allocation.
+    ///
+    /// Host-checkable checks only cover: kind support and matrix geometry; `max_tiles > 0`, `x_div > 0` and
+    /// `need.weights <= per_expert <= weights.bytes`; at least one Q8_1 row in `x_q8_1`; at least one output row (for
+    /// `n_out`) in `y`; at least 4 bytes in `perm` and `n_tiles`, and `group_tile_bytes(max_tiles)` in `tiles`. The
+    /// actual pair count lives in the device tile/perm tables and is not a parameter, so full multi-row `x_q8_1`/`y`
+    /// ranges, the actual `perm` length (`n_pairs`), tile/perm contents, `*n_tiles <= max_tiles`, and the optional
+    /// pointer table's length/content (and pointed-to expert allocations when `table` is given) are the unsafe caller's
+    /// contract; the host cannot check them without a synchronisation or a hot-path download.
+    ///
+    /// ```compile_fail
+    /// use strata_gguf::GgmlType;
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, w: &Buffer, x: &Buffer, y: &Buffer, p: &Buffer, t: &Buffer, n: &Buffer) {
+    ///     let _ = h.mmvq_grouped(GgmlType::Q4K, w, 144, x, 1, y, (256, 1), (p, t, n), 1, None);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Invalid`] for a kind without a grouped kernel; [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a kind without a grouped kernel, bad shape or a host-checkable minimum buffer too
+    /// short; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn mmvq_grouped(
+    // SAFETY: the caller's contract above covers the device-resident tile, permutation and pointer tables.
+    pub unsafe fn mmvq_grouped(
         &self,
         kind: GgmlType,
         weights: &Buffer,
@@ -4940,10 +5281,25 @@ impl Hip {
                 kind.name()
             )));
         }
+        let need = shapes::matvec_need(kind, n_in, n_out, 1)?;
+        if max_tiles == 0
+            || x_div == 0
+            || need.weights > per_expert
+            || per_expert > weights.bytes
+            || shapes::q8_1_aligned(n_in, 1).is_none_or(|need| x_q8_1.bytes < need)
+            || !f32_fits(0, n_out, y.bytes)
+            || perm.bytes < 4
+            || tiles.bytes < Self::group_tile_bytes(max_tiles)
+            || n_tiles.bytes < 4
+        {
+            return Err(HipError::Invalid(format!(
+                "grouped matvec ({n_out} x {n_in}) buffers too small or bad shape"
+            )));
+        }
         self.fast_launches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: the caller sized the buffers (see the method docs): `perm`/`tiles`/`n_tiles` come from `group_build`, `x_q8_1` holds
-        // the rows the pairs read, `y` the pair rows.
+        // SAFETY: the caller's contract covers the device-resident tile/perm/pointer contents; the checks above prove the
+        // explicit buffer ranges and one-expert stride fit. `group_build` wrote `perm`/`tiles`/`n_tiles` on this stream.
         check("mmvq_grouped", unsafe {
             ffi::strata_hip_mmvq_grouped(
                 kind.id() as i32,
@@ -4982,12 +5338,19 @@ impl Hip {
         bound: f32,
         eps: f32,
     ) -> Result<(), HipError> {
+        int_args(&[n_head, dk])?;
         let di = product(&[n_head, dk]);
-        if dk == 0
+        int_args(&[di])?;
+        if n_head == 0
+            || dk == 0
             || dk > 256
             || conv_out.bytes < product(&[3, di, 4])
             || state.bytes < product(&[n_head, dk, dk, 4])
             || !f32_fits(0, di, out.bytes)
+            || !f32_fits(0, di, g_raw.bytes)
+            || !f32_fits(0, di, dt_b.bytes)
+            || !f32_fits(0, n_head, a.bytes)
+            || !f32_fits(0, n_head, beta_raw.bytes)
         {
             return Err(HipError::Invalid(
                 "the KDA step needs a head width up to 256 and big enough buffers".into(),
@@ -5027,7 +5390,18 @@ impl Hip {
         eps: f32,
     ) -> Result<(), HipError> {
         int_args(&[n_head, dk])?;
-        // SAFETY: the buffers hold `n_head * dk` values (`o_norm` `dk`).
+        if n_head == 0 || dk == 0 {
+            return Err(HipError::Invalid(format!(
+                "KDA output needs positive heads and width, not {n_head} x {dk}"
+            )));
+        }
+        shapes::check_4byte(
+            "kda_out",
+            &[("out", out), ("og", og), ("normed", normed)],
+            product(&[n_head, dk]),
+        )?;
+        shapes::check_4byte("kda_out", &[("o_norm", o_norm)], dk)?;
+        // SAFETY: the checked buffers hold `n_head * dk` values (`o_norm` `dk`).
         check("kda_out", unsafe {
             ffi::strata_hip_kda_out(
                 out.ptr.cast(),
@@ -5055,7 +5429,17 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         int_args(&[n_head, vd, rows])?;
-        // SAFETY: `att` holds `rows * n_head * vd` values, `gl` `rows * n_head`.
+        shapes::check_4byte(
+            "head_sigmoid_gate",
+            &[("att", att)],
+            product(&[rows, n_head, vd]),
+        )?;
+        shapes::check_4byte(
+            "head_sigmoid_gate",
+            &[("gate", gl)],
+            product(&[rows, n_head]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * n_head * vd` values and `rows * n_head` gates.
         check("head_sigmoid_gate", unsafe {
             ffi::strata_hip_head_sigmoid_gate(
                 att.ptr.cast(),
@@ -5085,9 +5469,11 @@ impl Hip {
         cd: usize,
         kernel: usize,
     ) -> Result<(), HipError> {
+        int_args(&[di, cd, kernel])?;
         if kernel < 2
             || !f32_fits(di, cd, zxbcdt.bytes)
             || conv_w.bytes < product(&[cd, kernel, 4])
+            || conv_b.is_some_and(|b| !f32_fits(0, cd, b.bytes))
             || state.bytes < product(&[kernel - 1, cd, 4])
             || !f32_fits(0, cd, conv_out.bytes)
         {
@@ -5126,10 +5512,30 @@ impl Hip {
         (nh, ng): (usize, usize),
     ) -> Result<(), HipError> {
         int_args(&[di, cd, ds, nh, ng])?;
-        if nh == 0 || ng == 0 || !di.is_multiple_of(nh) || !nh.is_multiple_of(ng) {
+        if di == 0
+            || cd == 0
+            || ds == 0
+            || nh == 0
+            || ng == 0
+            || !di.is_multiple_of(nh)
+            || !nh.is_multiple_of(ng)
+        {
             return Err(HipError::Invalid("mamba2 head and group counts".into()));
         }
-        // SAFETY: the buffers hold the shapes in the method docs.
+        let state_cells = product(&[di, ds]);
+        let ok = f32_fits(0, product(&[di, cd]).saturating_add(nh), zxbcdt.bytes)
+            && f32_fits(0, di.saturating_add(product(&[2, ng, ds])), conv_out.bytes)
+            && f32_fits(0, nh, dt_b.bytes)
+            && f32_fits(0, nh, a.bytes)
+            && f32_fits(0, nh, dd.bytes)
+            && f32_fits(0, state_cells, s.bytes)
+            && f32_fits(0, di, y.bytes);
+        if !ok {
+            return Err(HipError::Invalid(
+                "mamba2 scan buffers are smaller than the shapes".into(),
+            ));
+        }
+        // SAFETY: the buffers hold the shapes checked above.
         check("mamba2_scan", unsafe {
             ffi::strata_hip_mamba2_scan(
                 zxbcdt.ptr.cast(),
@@ -5163,7 +5569,12 @@ impl Hip {
         eps: f32,
     ) -> Result<(), HipError> {
         int_args(&[gw, ng])?;
-        // SAFETY: the buffers hold `gw * ng` values.
+        shapes::check_4byte(
+            "group_rms_norm",
+            &[("y", y), ("weight", w), ("out", out)],
+            product(&[gw, ng]),
+        )?;
+        // SAFETY: the checked buffers hold `gw * ng` values.
         check("group_rms_norm", unsafe {
             ffi::strata_hip_group_rms_norm(
                 y.ptr.cast(),
@@ -5183,7 +5594,8 @@ impl Hip {
     /// [`HipError::Hip`] on a launch failure.
     pub fn gelu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Result<(), HipError> {
         int_args(&[n])?;
-        // SAFETY: both buffers hold `n` values.
+        shapes::check_4byte("gelu_mul", &[("gate", g), ("up", u)], n)?;
+        // SAFETY: both checked buffers hold `n` values.
         check("gelu_mul", unsafe {
             ffi::strata_hip_gelu_mul(g.ptr.cast(), u.ptr.cast(), n as i32, self.stream)
         })
@@ -5201,7 +5613,9 @@ impl Hip {
         used: usize,
     ) -> Result<(), HipError> {
         int_args(&[ff, used])?;
-        // SAFETY: `gu` holds `used * 2 * ff` values, `out` `used * ff`.
+        shapes::check_4byte("gelu_mul_fused", &[("gu", gu)], product(&[used, 2, ff]))?;
+        shapes::check_4byte("gelu_mul_fused", &[("out", out)], product(&[used, ff]))?;
+        // SAFETY: the checked buffers hold `used * 2 * ff` and `used * ff` values.
         check("gelu_mul_fused", unsafe {
             ffi::strata_hip_gelu_mul_fused(
                 gu.ptr.cast(),
@@ -5225,7 +5639,13 @@ impl Hip {
         tab: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[n_head, hd, n_rot])?;
-        // SAFETY: `x` and `out` hold `n_head * hd` values, `tab` `n_rot`.
+        shapes::check_4byte(
+            "rope_neox_tab",
+            &[("input", x), ("output", out)],
+            product(&[n_head, hd]),
+        )?;
+        shapes::check_4byte("rope_neox_tab", &[("table", tab)], n_rot)?;
+        // SAFETY: the checked buffers hold `n_head * hd` values and `n_rot` table values.
         check("rope_neox_tab", unsafe {
             ffi::strata_hip_rope_neox_tab(
                 x.ptr.cast(),
@@ -5241,9 +5661,23 @@ impl Hip {
 
     /// `wts[s] *= scale[ids[s]]` for `used` slots (`gemma4`'s per-expert factor on the down projection).
     ///
+    /// # Safety
+    /// In every call that passes the host's buffer and shape checks, every device-resident id `ids[s]` (`s < used`) must
+    /// be a non-negative expert index inside the `scale` table (`0 <= id < scale.bytes / 4`; `scale` holds one f32 per
+    /// expert). The host checks the `wts`/`ids` buffer lengths and that `scale` is nonempty, and refuses a bad shape or
+    /// short buffer before launching; a router over the same expert count as `scale` satisfies the id range.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, wts: &Buffer, ids: &Buffer, scale: &Buffer) {
+    ///     let _ = h.scale_wts_by_expert(wts, ids, scale, 1);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
-    pub fn scale_wts_by_expert(
+    /// [`HipError::Invalid`] for short buffers; [`HipError::Hip`] on a launch failure.
+    // SAFETY: the caller's contract above covers the device-resident ids indexing `scale`.
+    pub unsafe fn scale_wts_by_expert(
         &self,
         wts: &Buffer,
         ids: &Buffer,
@@ -5251,7 +5685,14 @@ impl Hip {
         used: usize,
     ) -> Result<(), HipError> {
         int_args(&[used])?;
-        // SAFETY: `wts` and `ids` hold `used` values, `scale` one per expert.
+        shapes::check_4byte(
+            "scale_wts_by_expert",
+            &[("weights", wts), ("ids", ids)],
+            used,
+        )?;
+        shapes::check_4byte("scale_wts_by_expert", &[("scale", scale)], 1)?;
+        // SAFETY: the checked buffers hold `used` weights/ids and at least one scale entry; the expert ids are the
+        // device producer's contract for the scale table's length.
         check("scale_wts", unsafe {
             ffi::strata_hip_scale_wts(
                 wts.ptr.cast(),
@@ -5269,6 +5710,7 @@ impl Hip {
     /// [`HipError::Hip`] on a launch failure.
     pub fn scale_all(&self, x: &Buffer, scale: f32, n: usize) -> Result<(), HipError> {
         int_args(&[n])?;
+        shapes::check_4byte("scale_all", &[("x", x)], n)?;
         // SAFETY: `x` holds `n` values.
         check("scale_all", unsafe {
             ffi::strata_hip_scale_all(x.ptr.cast(), scale, n as i32, self.stream)
@@ -5281,6 +5723,7 @@ impl Hip {
     /// [`HipError::Hip`] on a launch failure.
     pub fn relu_sq(&self, x: &Buffer, n: usize) -> Result<(), HipError> {
         int_args(&[n])?;
+        shapes::check_4byte("relu_sq", &[("x", x)], n)?;
         // SAFETY: `x` holds `n` values.
         check("relu_sq", unsafe {
             ffi::strata_hip_relu_sq(x.ptr.cast(), n as i32, self.stream)
@@ -5301,6 +5744,7 @@ impl Hip {
         e: usize,
         l: usize,
     ) -> Result<(), HipError> {
+        int_args(&[e, l])?;
         if l < 2
             || bcx.bytes < product(&[3, e, 4])
             || conv_w.bytes < product(&[e, l, 4])
@@ -5351,7 +5795,16 @@ impl Hip {
                 "router of {n} experts, top-{k}, {groups} groups out of range"
             )));
         }
-        // SAFETY: `logits` holds `rows * n` values, `bias` (when given) `n`, `ids`/`wts` `rows * k`.
+        shapes::check_4byte("route_ds2", &[("logits", logits)], product(&[rows, n]))?;
+        if let Some(b) = bias {
+            shapes::check_4byte("route_ds2", &[("bias", b)], n)?;
+        }
+        shapes::check_4byte(
+            "route_ds2",
+            &[("ids", ids), ("weights", wts)],
+            product(&[rows, k]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * n` logits, `n` biases (when given) and `rows * k` ids/weights.
         check("route_ds2", unsafe {
             ffi::strata_hip_route_ds2(
                 logits.ptr.cast(),
@@ -5374,10 +5827,25 @@ impl Hip {
     /// The `gpt-oss` expert activation of every (token, slot) pair row of a prompt chunk, fast mode only: `gate` and `up` are `[pair][nff]`,
     /// pair `p` uses the expert `ids[p]` (the biases `gate_b`/`up_b` are `n_expert * nff`), `act[pair][nff]` gets `swiglu_oai`.
     ///
+    /// # Safety
+    /// In every call that passes the host's buffer and shape checks, every device-resident id `ids[p]` (`p < n_pairs`)
+    /// must be in `0..n_expert`, where `gate_b` and `up_b` each hold `n_expert * nff` f32 values (the ids select the
+    /// bias row). The host checks the gate/up/act/id buffer lengths and that the biases hold at least one expert row, and
+    /// refuses a bad shape or short buffer before launching; a router over `n_expert` or a host route uploaded by the
+    /// caller satisfies the id range.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, g: &Buffer, u: &Buffer, gb: &Buffer, ub: &Buffer, ids: &Buffer, act: &Buffer) {
+    ///     let _ = h.swiglu_oai_pairs(g, u, gb, ub, ids, 1, 8, act);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for short buffers or bad shape; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn swiglu_oai_pairs(
+    // SAFETY: the caller's contract above covers the device-resident ids indexing the bias tables.
+    pub unsafe fn swiglu_oai_pairs(
         &self,
         gate: &Buffer,
         up: &Buffer,
@@ -5389,7 +5857,19 @@ impl Hip {
         act: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[n_pairs, nff])?;
-        // SAFETY: the buffers hold `n_pairs * nff` values (the biases `n_expert * nff`, `ids` `n_pairs`).
+        shapes::check_4byte(
+            "swiglu_oai_pairs",
+            &[("gate", gate), ("up", up), ("act", act)],
+            product(&[n_pairs, nff]),
+        )?;
+        shapes::check_4byte("swiglu_oai_pairs", &[("ids", ids)], n_pairs)?;
+        shapes::check_4byte(
+            "swiglu_oai_pairs",
+            &[("gate_b", gate_b), ("up_b", up_b)],
+            nff,
+        )?;
+        // SAFETY: the checked buffers hold `n_pairs * nff` values, `n_pairs` ids and at least one expert's biases; the
+        // expert ids are the device producer's contract for the bias table's length.
         check("swiglu_oai_pairs", unsafe {
             ffi::strata_hip_swiglu_oai_pairs(
                 gate.ptr.cast(),
@@ -5408,10 +5888,25 @@ impl Hip {
     /// For `rows` tokens of a `gpt-oss` prompt chunk: `out[t] = sum over the token's slots of (dn[pair] + bias[ids[pair]]) * wts[pair] +
     /// mixed[t]`, pair `t * used + slot`, `dn` `[pair][e]`.
     ///
+    /// # Safety
+    /// In every call that passes the host's buffer and shape checks, every device-resident id `ids[pair]` (`pair <
+    /// rows * used`) must be in `0..n_expert`, where `bias` holds `n_expert * e` f32 values. The host checks the
+    /// ids/wts/dn/mixed/out buffer lengths and that `bias` holds at least one expert row, and refuses a bad shape or
+    /// short buffer before launching; a router over `n_expert` or a host route uploaded by the caller satisfies the id
+    /// range.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, dn: &Buffer, bias: &Buffer, ids: &Buffer, wts: &Buffer, mixed: &Buffer, out: &Buffer) {
+    ///     let _ = h.moe_combine_rows(dn, bias, ids, wts, mixed, out, 1, 4, 1);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for short buffers or bad shape; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_combine_rows(
+    // SAFETY: the caller's contract above covers the device-resident ids indexing `bias`.
+    pub unsafe fn moe_combine_rows(
         &self,
         dn: &Buffer,
         bias: &Buffer,
@@ -5424,7 +5919,19 @@ impl Hip {
         rows: usize,
     ) -> Result<(), HipError> {
         int_args(&[used, e, rows])?;
-        // SAFETY: the buffers hold `rows * used * e` (`dn`), `rows * used` (`ids`, `wts`) and `rows * e` (`mixed`, `out`) values.
+        shapes::check_4byte("moe_combine_rows", &[("dn", dn)], product(&[rows, used, e]))?;
+        shapes::check_4byte("moe_combine_rows", &[("bias", bias)], e)?;
+        shapes::check_4byte(
+            "moe_combine_rows",
+            &[("ids", ids), ("weights", wts)],
+            product(&[rows, used]),
+        )?;
+        shapes::check_4byte(
+            "moe_combine_rows",
+            &[("mixed", mixed), ("out", out)],
+            product(&[rows, e]),
+        )?;
+        // SAFETY: the checked buffers hold `rows * used * e`, `rows * used`, `rows * e` and at least one bias row.
         check("moe_combine_rows", unsafe {
             ffi::strata_hip_moe_combine_rows(
                 dn.ptr.cast(),
@@ -5444,10 +5951,11 @@ impl Hip {
     /// The `gpt-oss` attention of `rows` token rows, fast mode only (f32 caches, the parallel float order): row `r` attends to the
     /// `n_pos0 + r` cells `0..` of `kc`/`vc` (`[cell][nkv * hd]`), the newest `n_swa` of them when `n_swa > 0`, with the softmax over the
     /// scores and the head's sink logit `sinks[h]` (which adds no value row); the scores are scaled by `attn_scale` (0: `1 / sqrt(hd)`).
-    /// `scores` holds `rows * n_head * score_stride` values.
+    /// `scores` holds `rows * n_head * score_stride` values. `rows == 0` is a no-op that returns `Ok(())`; for `rows > 0` the
+    /// caches must hold the last row's `n_pos0 + rows - 1` cells (main rows and packed scales).
     ///
     /// # Errors
-    /// [`HipError::Invalid`] for a head size that is not a multiple of 4 up to 512 or scratch that is too small.
+    /// [`HipError::Invalid`] for a head size that is not a multiple of 4 up to 512, a short cache or scratch that is too small.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_sink(
         &self,
@@ -5470,12 +5978,20 @@ impl Hip {
         if rows == 0 {
             return Ok(());
         }
-        if hd < 4 || !hd.is_multiple_of(4) || hd > 512 || !n_head.is_multiple_of(nkv) {
+        if n_head == 0
+            || nkv == 0
+            || hd < 4
+            || !hd.is_multiple_of(4)
+            || hd > 512
+            || !n_head.is_multiple_of(nkv)
+        {
             return Err(HipError::Invalid(
                 "the sink attention needs a head size that is a multiple of 4 up to 512 and whole kv groups"
                     .into(),
             ));
         }
+        shapes::check_4byte("attention_sink", &[("q", q)], product(&[rows, n_head, hd]))?;
+        shapes::check_4byte("attention_sink", &[("sinks", sinks)], n_head)?;
         let score_cells = rows
             .checked_mul(n_head)
             .and_then(|n| n.checked_mul(score_stride))
@@ -5486,21 +6002,18 @@ impl Hip {
             .and_then(|n| n.checked_mul(hd))
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| HipError::Invalid("the sink attention output size overflows".into()))?;
-        if !fits(n_pos0, rows - 1, score_stride)
-            || scores.bytes < score_cells
-            || out.bytes < out_bytes
-        {
+        let Some(widest) = shapes::last_position(n_pos0, rows, 1) else {
+            return Err(HipError::Invalid(format!(
+                "sink attention of {rows} rows from {n_pos0} cells"
+            )));
+        };
+        crate::kvfmt::check_kv_cells("attention_sink kc", kc, widest, nkv, hd)?;
+        crate::kvfmt::check_kv_cells("attention_sink vc", vc, widest, nkv, hd)?;
+        if widest > score_stride || scores.bytes < score_cells || out.bytes < out_bytes {
             return Err(HipError::Invalid("attention scratch too small".into()));
         }
-        let n_eff = if n_swa > 0 {
-            (n_pos0 + rows - 1).min(n_swa)
-        } else {
-            n_pos0 + rows - 1
-        };
-        if !kc.packed
-            && !vc.packed
-            && self.attn_split_ok(n_pos0 + rows - 1, n_eff, hd, score_stride, 384)
-        {
+        let n_eff = if n_swa > 0 { widest.min(n_swa) } else { widest };
+        if !kc.packed && !vc.packed && self.attn_split_ok(widest, n_eff, hd, score_stride, 384) {
             return self.attention_split(
                 (q, kc, vc),
                 (Some(sinks), None),
@@ -5541,10 +6054,24 @@ impl Hip {
     /// products then `used * nff` up products, the biases `gate_b`/`up_b` (`n_expert * nff`) of the expert `ids[slot]` are added, then
     /// `swiglu_oai` (limit 7, alpha 1.702) gives `act[slot * nff + j]`.
     ///
+    /// # Safety
+    /// In every call that passes the host's buffer and shape checks, every device-resident id `ids[slot]` (`slot < used`)
+    /// must be in `0..n_expert`, where `gate_b` and `up_b` each hold `n_expert * nff` f32 values. The host checks the
+    /// gu/act/id buffer lengths and that the biases hold at least one expert row, and refuses a bad shape or short
+    /// buffer before launching; a router over `n_expert` or a host route uploaded by the caller satisfies the id range.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, gu: &Buffer, gb: &Buffer, ub: &Buffer, ids: &Buffer, act: &Buffer) {
+    ///     let _ = h.swiglu_oai_ids(gu, gb, ub, ids, 1, 8, act);
+    /// }
+    /// ```
+    ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for short buffers or bad shape; [`HipError::Hip`] on a launch failure.
     #[allow(clippy::too_many_arguments)]
-    pub fn swiglu_oai_ids(
+    // SAFETY: the caller's contract above covers the device-resident ids indexing the bias tables.
+    pub unsafe fn swiglu_oai_ids(
         &self,
         gu: &Buffer,
         gate_b: &Buffer,
@@ -5555,7 +6082,12 @@ impl Hip {
         act: &Buffer,
     ) -> Result<(), HipError> {
         int_args(&[used, nff])?;
-        // SAFETY: `gu` holds `2 * used * nff` values, the biases `n_expert * nff`, `ids` `used` expert ids, `act` `used * nff`.
+        shapes::check_4byte("swiglu_oai_ids", &[("gu", gu)], product(&[2, used, nff]))?;
+        shapes::check_4byte("swiglu_oai_ids", &[("ids", ids)], used)?;
+        shapes::check_4byte("swiglu_oai_ids", &[("act", act)], product(&[used, nff]))?;
+        shapes::check_4byte("swiglu_oai_ids", &[("gate_b", gate_b), ("up_b", up_b)], nff)?;
+        // SAFETY: the checked buffers hold `2 * used * nff`, `used` ids, `used * nff` outputs and one expert's biases; the
+        // expert ids are the device producer's contract for the bias table's length.
         check("swiglu_oai_ids", unsafe {
             ffi::strata_hip_swiglu_oai_ids(
                 gu.ptr.cast(),
@@ -5582,7 +6114,8 @@ impl Hip {
         n: usize,
     ) -> Result<(), HipError> {
         int_args(&[n])?;
-        // SAFETY: all three buffers hold `n` values.
+        shapes::check_4byte("axpy_weight", &[("out", out), ("tmp", tmp)], n)?;
+        // SAFETY: both checked buffers hold `n` values.
         check("axpy_weight", unsafe {
             ffi::strata_hip_axpy_weight(out.ptr.cast(), tmp.ptr.cast(), w, n as i32, self.stream)
         })
@@ -5591,10 +6124,12 @@ impl Hip {
     /// Argmax over `n` values, lowest index on ties.
     ///
     /// # Errors
-    /// [`HipError::Hip`] on a launch failure.
+    /// [`HipError::Invalid`] for a buffer smaller than its range; [`HipError::Hip`] on a launch failure.
     pub fn argmax(&self, x: &Buffer, n: usize, out: &Buffer) -> Result<(), HipError> {
         int_args(&[n])?;
-        // SAFETY: `x` holds `n` values and `out` at least one i32.
+        shapes::check_4byte("argmax", &[("input", x)], n)?;
+        shapes::check_4byte("argmax", &[("output", out)], 1)?;
+        // SAFETY: the checked buffers hold `n` values and at least one i32.
         check("argmax", unsafe {
             ffi::strata_hip_argmax(x.ptr.cast(), n as i32, out.ptr.cast(), self.stream)
         })
@@ -5961,9 +6496,24 @@ impl Hip {
     /// the highest slot down. `out` receives `2 + 5 * used` i32 words: keep count, cpu count, then keep ids, cpu ids, keep
     /// weights (f32 bits), cpu weights (f32 bits) and cpu slots, `used` words each. Not used by the decode path yet.
     ///
+    /// # Safety
+    /// In every call that passes the host's used-range and buffer checks, every device-resident id `ids[s]` (`s < used`)
+    /// must be in `0..host_bits.bytes - bits_offset` (the kernel reads `host_bits[bits_offset + id]`). The host checks
+    /// the used range and all buffer lengths including that at least one table byte follows `bits_offset`, and refuses a
+    /// bad shape or short buffer before launching; a router over the matrix's experts and a split table sized for that
+    /// expert count satisfy the id range.
+    ///
+    /// ```compile_fail
+    /// use strata_hip::{Buffer, Hip};
+    /// fn needs_unsafe(h: &Hip, ids: &Buffer, wts: &Buffer, table: &Buffer, out: &Buffer) {
+    ///     let _ = h.expert_split(ids, wts, (table, 0), 0, 1, out);
+    /// }
+    /// ```
+    ///
     /// # Errors
     /// [`HipError::Invalid`] for `used` outside 1..=16 or buffers too small.
-    pub fn expert_split(
+    // SAFETY: the caller's contract above covers the device-resident ids indexing `host_bits`.
+    pub unsafe fn expert_split(
         &self,
         ids: &Buffer,
         wts: &Buffer,
@@ -6032,6 +6582,7 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
+        int_args(&[n_in, n_out])?;
         let id = crate::batch::exact_q8k(kind)?;
         shapes::matvec_need(kind, n_in, n_out, 1)?.check(
             "K-quant matvec",
@@ -6039,7 +6590,14 @@ impl Hip {
             &[],
             &[(y, 0)],
         )?;
-        // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes from it.
+        let Some(act) = shapes::q8_k_aligned(n_in) else {
+            return Err(HipError::Invalid(format!(
+                "K-quant matvec needs whole 256-blocks, not {n_in}"
+            )));
+        };
+        shapes::check_activation("K-quant matvec", d, act.scales)?;
+        shapes::check_activation("K-quant matvec", qs, act.data)?;
+        // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes and the `n_in / 256` activation blocks.
         check("matvec_q8k_at", unsafe {
             ffi::strata_hip_matvec_q8k(
                 id,
@@ -6068,7 +6626,20 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         int_args(&[n_in, n_out])?;
-        // SAFETY: the caller's buffers have the shape this launch reads and writes.
+        shapes::matvec_need(GgmlType::Q8_0, n_in, n_out, 1)?.check(
+            "q8_0 matvec",
+            &[(w, 0)],
+            &[],
+            &[(y, 0)],
+        )?;
+        let Some(act) = shapes::q8_0_aligned(n_in) else {
+            return Err(HipError::Invalid(format!(
+                "q8_0 matvec needs whole 32-blocks, not {n_in}"
+            )));
+        };
+        shapes::check_activation("q8_0 matvec", d, act.scales)?;
+        shapes::check_activation("q8_0 matvec", qs, act.data)?;
+        // SAFETY: the checked buffers have the shape this launch reads and writes.
         check("matvec_q8_0", unsafe {
             ffi::strata_hip_matvec_q8_0(
                 w.ptr.cast(),
@@ -6097,14 +6668,21 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = shapes::q8_0_packed_bytes(n_in, n_out);
-        if !fits(offset, need, w.bytes) {
+        int_args(&[n_in, n_out])?;
+        shapes::matvec_need(GgmlType::Q8_0, n_in, n_out, 1)?.check(
+            "q8_0 matvec",
+            &[(w, offset)],
+            &[],
+            &[(y, 0)],
+        )?;
+        let Some(act) = shapes::q8_0_aligned(n_in) else {
             return Err(HipError::Invalid(format!(
-                "q8_0 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
-                w.bytes
+                "q8_0 matvec needs whole 32-blocks, not {n_in}"
             )));
-        }
-        // SAFETY: the checked range starts at `offset`; the kernel reads `need` bytes from it.
+        };
+        shapes::check_activation("q8_0 matvec", d, act.scales)?;
+        shapes::check_activation("q8_0 matvec", qs, act.data)?;
+        // SAFETY: the checked range starts at `offset` and the activation blocks and output fit their buffers.
         check("matvec_q8_0_at", unsafe {
             ffi::strata_hip_matvec_q8_0(
                 w.ptr.cast::<u8>().add(offset),
@@ -6131,7 +6709,13 @@ impl Hip {
         n_out: usize,
     ) -> Result<(), HipError> {
         int_args(&[n_in, n_out])?;
-        // SAFETY: the caller's buffers have the shape this launch reads and writes.
+        shapes::matvec_need(GgmlType::F32, n_in, n_out, 1)?.check(
+            "f32 matvec",
+            &[(w, 0)],
+            &[(x, 0)],
+            &[(y, 0)],
+        )?;
+        // SAFETY: the checked buffers have the shape this launch reads and writes.
         check("matvec_f32", unsafe {
             ffi::strata_hip_matvec_f32(
                 w.ptr.cast(),
@@ -6158,14 +6742,14 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = product(&[n_out, n_in, 4]);
-        if !fits(offset, need, w.bytes) {
-            return Err(HipError::Invalid(format!(
-                "f32 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
-                w.bytes
-            )));
-        }
-        // SAFETY: the checked range starts at `offset` and holds `n_out * n_in` f32 values.
+        int_args(&[n_in, n_out])?;
+        shapes::matvec_need(GgmlType::F32, n_in, n_out, 1)?.check(
+            "f32 matvec",
+            &[(w, offset)],
+            &[(x, 0)],
+            &[(y, 0)],
+        )?;
+        // SAFETY: the checked range starts at `offset` and the buffers hold `n_out * n_in`, `n_in` and `n_out` f32 values.
         check("matvec_f32_at", unsafe {
             ffi::strata_hip_matvec_f32(
                 w.ptr.cast::<u8>().add(offset).cast(),
@@ -6192,14 +6776,14 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = product(&[n_out, n_in, 2]);
-        if !fits(offset, need, w.bytes) {
-            return Err(HipError::Invalid(format!(
-                "f16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
-                w.bytes
-            )));
-        }
-        // SAFETY: the checked range starts at `offset` and holds `n_out * n_in` u16 values.
+        int_args(&[n_in, n_out])?;
+        shapes::matvec_need(GgmlType::F16, n_in, n_out, 1)?.check(
+            "f16 matvec",
+            &[(w, offset)],
+            &[(x, 0)],
+            &[(y, 0)],
+        )?;
+        // SAFETY: the checked range starts at `offset` and the buffers hold the matrix, input and output values.
         check("matvec_f16_at", unsafe {
             ffi::strata_hip_matvec_f16(
                 w.ptr.cast::<u8>().add(offset).cast(),
@@ -6226,14 +6810,14 @@ impl Hip {
         n_in: usize,
         n_out: usize,
     ) -> Result<(), HipError> {
-        let need = product(&[n_out, n_in, 2]);
-        if !fits(offset, need, w.bytes) {
-            return Err(HipError::Invalid(format!(
-                "bf16 matvec at {offset} needs {need} bytes of a {}-byte weight buffer",
-                w.bytes
-            )));
-        }
-        // SAFETY: the checked range starts at `offset` and holds `n_out * n_in` u16 values.
+        int_args(&[n_in, n_out])?;
+        shapes::matvec_need(GgmlType::Bf16, n_in, n_out, 1)?.check(
+            "bf16 matvec",
+            &[(w, offset)],
+            &[(x, 0)],
+            &[(y, 0)],
+        )?;
+        // SAFETY: the checked range starts at `offset` and the buffers hold the matrix, input and output values.
         check("matvec_bf16_at", unsafe {
             ffi::strata_hip_matvec_bf16(
                 w.ptr.cast::<u8>().add(offset).cast(),
@@ -6302,7 +6886,17 @@ impl Drop for Bounce {
         for k in 0..2 {
             if self.queued[k] {
                 // SAFETY: a live event made by `Hip::event`.
-                let _ = unsafe { ffi::strata_hip_event_sync(self.done[k].ev) };
+                let code = unsafe { ffi::strata_hip_event_sync(self.done[k].ev) };
+                if code != 0 {
+                    // ADR 0060 D6: a failed quiesce must not free memory a kernel may still read
+                    tracing::error!(
+                        target: "strata::device",
+                        k,
+                        code,
+                        "leaking a pinned bounce buffer after a failed event wait (ADR 0060 D6)"
+                    );
+                    self.bufs[k].preserve_on_error();
+                }
             }
         }
     }
@@ -6330,6 +6924,8 @@ impl Drop for HipEvent {
 /// for its queued work first, so no copy outlives the buffers its owner frees next.
 pub(crate) struct SideStream {
     stream: ffi::HipStream,
+    /// ADR 0060 D6: an owner whose quiesce failed asks drop to leave the stream alive.
+    preserve: bool,
 }
 
 // SAFETY: as for `Hip`: an opaque runtime handle used by one owner at a time.
@@ -6339,9 +6935,25 @@ unsafe impl Sync for SideStream {}
 
 impl Drop for SideStream {
     fn drop(&mut self) {
-        // SAFETY: created by `Hip::side_stream`; its queued copies finish before it is destroyed.
+        if self.preserve {
+            tracing::error!(
+                target: "strata::device",
+                "leaking a HIP side stream after a failed synchronisation (ADR 0060 D6)"
+            );
+            return;
+        }
+        // SAFETY: created by `Hip::side_stream`; if the sync fails the stream may still have work in flight, so it is
+        // leaked rather than destroyed (ADR 0060 D6).
         unsafe {
-            let _ = ffi::strata_hip_stream_sync(self.stream);
+            let code = ffi::strata_hip_stream_sync(self.stream);
+            if code != 0 {
+                tracing::error!(
+                    target: "strata::device",
+                    code,
+                    "leaking a HIP side stream whose drop synchronisation failed (ADR 0060 D6)"
+                );
+                return;
+            }
             let _ = ffi::strata_hip_stream_destroy(self.stream);
         }
     }
@@ -6357,6 +6969,15 @@ impl SideStream {
         check("side stream sync", unsafe {
             ffi::strata_hip_stream_sync(self.stream)
         })
+    }
+
+    /// Marks the stream to be deliberately left alive on drop after a failed quiesce (ADR 0060 D6): its owner could
+    /// not prove the queued copies are complete, so destroying the stream or freeing their buffers is unsafe. Logged
+    /// when the drop runs. A preserved stream is not destroyed.
+    // called by the expert-staging package when its drop sync fails
+    #[allow(dead_code)]
+    pub(crate) fn preserve_on_error(&mut self) {
+        self.preserve = true;
     }
 }
 
@@ -6384,7 +7005,10 @@ impl Hip {
         check("side stream create", unsafe {
             ffi::strata_hip_stream_create(&mut stream)
         })?;
-        Ok(SideStream { stream })
+        Ok(SideStream {
+            stream,
+            preserve: false,
+        })
     }
 
     /// Records `ev` on the main stream (`side` `None`) or on `side`: it completes when the work queued before it has.
@@ -6466,6 +7090,8 @@ pub struct Buffer {
     packed: bool,
     pack_code: i32,
     aux: Option<Box<Buffer>>,
+    /// ADR 0060 D6: a failed quiesce asks drop to leave the allocation and its accounting allocated.
+    preserve: bool,
 }
 
 impl Buffer {
@@ -6553,7 +7179,15 @@ impl Buffer {
             packed: false,
             pack_code: 0,
             aux: None,
+            preserve: false,
         })
+    }
+
+    /// Marks this allocation to be deliberately leaked on drop after a failed quiesce (ADR 0060 D6): the owner could
+    /// not prove no kernel will still write it, so freeing it or lowering its accounting is unsafe. Logged on drop;
+    /// normal destruction is unchanged. Auxiliary allocations (packed cache scales) are preserved with it.
+    pub(crate) fn preserve_on_error(&mut self) {
+        self.preserve = true;
     }
 }
 
@@ -7074,12 +7708,33 @@ impl PinnedFetch {
 impl Drop for PinnedFetch {
     fn drop(&mut self) {
         // a queued publish must not land in freed memory: wait for the last one (the stream is idle at drop in practice)
-        let _ = self.wait();
+        if let Err(e) = self.wait() {
+            // ADR 0060 D6: the device may still publish into the landing buffer, so preserve it instead of freeing it
+            tracing::error!(
+                target: "strata::device",
+                error = %e,
+                "leaking a pinned fetch landing buffer after a failed wait (ADR 0060 D6)"
+            );
+            self.host.preserve_on_error();
+        }
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if self.preserve {
+            // ADR 0060 D6: intentional, logged leak on the failed-quiesce path; accounting stays allocated.
+            tracing::error!(
+                target: "strata::device",
+                bytes = self.bytes,
+                host = self.host,
+                "leaking a HIP allocation whose owner could not be quiesced (ADR 0060 D6)"
+            );
+            if let Some(aux) = self.aux.as_deref_mut() {
+                aux.preserve_on_error();
+            }
+            return;
+        }
         count_buffer(-1);
         if !self.host {
             count_device_bytes(-(self.bytes as i64));
@@ -8536,7 +9191,9 @@ mod tests {
                 .expect("table")
             };
             let (t1, t2) = (table(&w1), table(&w2));
-            let sel = |w: &Buffer| {
+            // SAFETY: the test's ids are `(i * 5 + 1) % experts`, in range for both matrices, the tables point to the
+            // live expert rows of the 40-expert weight buffers, and the ids/activation/output buffers are sized.
+            let sel = |w: &Buffer| unsafe {
                 let t = if std::ptr::eq(w, &w1) { &t1 } else { &t2 };
                 RowSel::rows(used, 0, 0, n_out)
                     .with_experts(&idb, 0, 1, per)
@@ -8545,38 +9202,41 @@ mod tests {
             let ys: Vec<Buffer> = (0..4)
                 .map(|_| f32_buffer(&hip, used * n_out).expect("y"))
                 .collect();
-            hip.matvec_rows(
-                kind,
-                &w1,
-                0,
-                RowsAct::Q8K(&xd, &xq),
-                &ys[0],
-                n_in,
-                n_out,
-                &sel(&w1),
-            )
-            .expect("gate");
-            hip.matvec_rows(
-                kind,
-                &w2,
-                0,
-                RowsAct::Q8K(&xd, &xq),
-                &ys[1],
-                n_in,
-                n_out,
-                &sel(&w2),
-            )
-            .expect("up");
-            hip.matvec_q8k_pair_rows(
-                kind,
-                (&w1, &w2),
-                (&xd, &xq),
-                (&ys[2], &ys[3]),
-                n_in,
-                n_out,
-                (&sel(&w1), &sel(&w2)),
-            )
-            .expect("pair");
+            // SAFETY: the selections carry the checked test ids and live expert tables; the buffers are sized.
+            unsafe {
+                hip.matvec_rows(
+                    kind,
+                    &w1,
+                    0,
+                    RowsAct::Q8K(&xd, &xq),
+                    &ys[0],
+                    n_in,
+                    n_out,
+                    &sel(&w1),
+                )
+                .expect("gate");
+                hip.matvec_rows(
+                    kind,
+                    &w2,
+                    0,
+                    RowsAct::Q8K(&xd, &xq),
+                    &ys[1],
+                    n_in,
+                    n_out,
+                    &sel(&w2),
+                )
+                .expect("up");
+                hip.matvec_q8k_pair_rows(
+                    kind,
+                    (&w1, &w2),
+                    (&xd, &xq),
+                    (&ys[2], &ys[3]),
+                    n_in,
+                    n_out,
+                    (&sel(&w1), &sel(&w2)),
+                )
+                .expect("pair");
+            }
             let n = used * n_out * 4;
             assert_eq!(
                 hip.download(&ys[0], n).expect("y0"),
@@ -8807,20 +9467,24 @@ mod tests {
                 let sc = f32_buffer(&hip, nh * cells).expect("scores");
                 let out = f32_buffer(&hip, nh * hd).expect("out");
                 let run = || {
-                    hip.attention(
-                        &q,
-                        &kc,
-                        &vc,
-                        Some(&gate),
-                        None,
-                        cells,
-                        nh,
-                        nkv,
-                        hd,
-                        &sc,
-                        &out,
-                    )
-                    .expect("attention")
+                    // SAFETY: `cells` is `None` so no device cell list is read; the caches hold `cells` cells and
+                    // every buffer is sized for the shape.
+                    unsafe {
+                        hip.attention(
+                            &q,
+                            &kc,
+                            &vc,
+                            Some(&gate),
+                            None,
+                            cells,
+                            nh,
+                            nkv,
+                            hd,
+                            &sc,
+                            &out,
+                        )
+                        .expect("attention")
+                    }
                 };
                 for _ in 0..20 {
                     run();

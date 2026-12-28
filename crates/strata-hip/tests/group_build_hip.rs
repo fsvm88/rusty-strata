@@ -2,6 +2,7 @@
 //! into tiles of at most 16 pairs; the pair table and the tiles equal a host reference for even, skewed and sparse
 //! routings, ids outside the experts (pairs another device serves) skipped.
 #![allow(missing_docs)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::hip_or_skip;
@@ -143,19 +144,24 @@ fn probe_grouped_matrix_core_time() {
         hip.quantize_q8_1(&xb, &xq, cols, n_rows).expect("q8_1");
         let y = f32_buffer(&hip, n_pairs * rows).expect("y");
         let launch = || {
-            hip.mmvq_grouped(
-                kind,
-                &w,
-                per,
-                &xq,
-                x_div,
-                &y,
-                (cols, rows),
-                (&perm, &tiles, &n_tiles),
-                max_tiles,
-                None,
-            )
-            .expect("grouped");
+            // SAFETY: `perm`/`tiles`/`n_tiles` were just written by `group_build` for these ids (out-of-range test
+            // ids are skipped by the kernel), `w` holds the experts `per` bytes apart, and the activation/output
+            // buffers hold `n_pairs` rows.
+            unsafe {
+                hip.mmvq_grouped(
+                    kind,
+                    &w,
+                    per,
+                    &xq,
+                    x_div,
+                    &y,
+                    (cols, rows),
+                    (&perm, &tiles, &n_tiles),
+                    max_tiles,
+                    None,
+                )
+                .expect("grouped");
+            }
         };
         // a second of launches first: a short run otherwise times the card before its clocks ramp up (1.7x slower)
         let warm = std::time::Instant::now();

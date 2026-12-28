@@ -4,6 +4,7 @@
 //! many), every kind the exact path covers. An earlier serial kernel matched the CPU only for one-block rows (the
 //! compiler fused its per-block multiply-add); these tests are what pins the multi-block chain.
 #![allow(missing_docs, dead_code)]
+#![allow(unsafe_code)] // tests call the ADR 0060 unsafe boundary APIs with the documented contracts
 
 mod common;
 use common::{Rng, f32_bytes, hip_or_skip, kquant_rows};
@@ -357,15 +358,21 @@ fn iq4_xs_iq4_nl_and_q2_0_matvecs_are_the_cpu_engines_bit_for_bit() {
                 let (d, q) = (hip.alloc(nb * 4).unwrap(), hip.alloc(cols).unwrap());
                 hip.quantize_q8_k(&xbuf, &d, &q, cols).unwrap();
                 let sel = RowSel::rows(1, cols, nb, rows);
-                hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d, &q), &y, cols, rows, &sel)
-                    .unwrap();
+                // SAFETY: the selection is plain (no ids or table) and every buffer holds its shape.
+                unsafe {
+                    hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8K(&d, &q), &y, cols, rows, &sel)
+                        .unwrap();
+                }
             } else {
                 let nb = cols / 32;
                 let (d, q) = (hip.alloc(nb * 2).unwrap(), hip.alloc(cols).unwrap());
                 hip.quantize_q8_0(&xbuf, &d, &q, cols).unwrap();
                 let sel = RowSel::rows(1, cols, nb, rows);
-                hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d, &q), &y, cols, rows, &sel)
-                    .unwrap();
+                // SAFETY: the selection is plain (no ids or table) and every buffer holds its shape.
+                unsafe {
+                    hip.matvec_rows(ty, &wbuf, 0, RowsAct::Q8_0(&d, &q), &y, cols, rows, &sel)
+                        .unwrap();
+                }
             }
             let got = hip.download_f32(&y, rows).unwrap();
             let bad = (0..rows)
@@ -441,17 +448,22 @@ fn the_routed_pair_launch_is_the_cpu_engines_bit_for_bit() {
                 hip.alloc(ntok * rows * 4).unwrap(),
                 hip.alloc(ntok * rows * 4).unwrap(),
             );
-            let sel = RowSel::rows(ntok, 0, 0, rows).with_experts(&ids, 0, 1, per);
-            hip.matvec_q8k_pair_rows(
-                ty,
-                (&b1, &b2),
-                (&d, &q),
-                (&y1, &y2),
-                cols,
-                rows,
-                (&sel, &sel),
-            )
-            .unwrap();
+            // SAFETY: `ids_host` holds ids below `ne = 5`, each weight buffer holds five live expert rows `per` bytes
+            // apart, and the activation/output buffers hold `ntok` rows.
+            let sel = unsafe { RowSel::rows(ntok, 0, 0, rows).with_experts(&ids, 0, 1, per) };
+            // SAFETY: `sel` satisfies its contract for both live weight buffers and the pair buffers are sized.
+            unsafe {
+                hip.matvec_q8k_pair_rows(
+                    ty,
+                    (&b1, &b2),
+                    (&d, &q),
+                    (&y1, &y2),
+                    cols,
+                    rows,
+                    (&sel, &sel),
+                )
+                .unwrap();
+            }
             let (g1, g2) = (
                 hip.download_f32(&y1, ntok * rows).unwrap(),
                 hip.download_f32(&y2, ntok * rows).unwrap(),
