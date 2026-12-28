@@ -28,9 +28,8 @@ use crate::{
     Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
 };
 
-/// The most prompt rows one prefill chunk carries; scratch is sized for it (2,560 rows lets a 2k-token prompt run in
-/// one chunk while staying under the 13.5 GB cap at short contexts).
-pub const CHUNK: usize = 2560;
+/// The most prompt rows one prefill chunk carries; scratch is sized for it.
+pub const CHUNK: usize = 4096;
 
 /// The chunk size used when the longer 2,048-row chunk would not fit the long-context VRAM cap.
 const LONG_CHUNK: usize = 512;
@@ -43,8 +42,10 @@ fn chunk_rows_for(hp: &Hp4, max_ctx: usize, expert_cache_bytes: u64) -> usize {
     if hp.n_embd < 1024 {
         return LONG_CHUNK;
     }
-    if max_ctx <= 16384 && expert_cache_bytes <= (7u64 << 30) {
+    if max_ctx <= 8192 && expert_cache_bytes <= (7u64 << 30) {
         CHUNK.min(max_ctx.max(LONG_CHUNK))
+    } else if max_ctx <= 16384 && expert_cache_bytes <= (8u64 << 30) {
+        2048.min(max_ctx.max(LONG_CHUNK))
     } else if max_ctx <= 32768 && expert_cache_bytes <= (8u64 << 30) {
         1024.min(max_ctx.max(LONG_CHUNK))
     } else {
@@ -662,15 +663,20 @@ struct ChunkScratch {
     ple_query_n: Buffer,
     ple_gated: Buffer,
     ple_gates: Buffer,
-    ple_gated_n: Buffer,
     ple_conv_out: Buffer,
     act_q: Buffer,
     act_d: Buffer,
 }
 
 impl ChunkScratch {
-    fn new(vk: &Vulkan, hp: &Hp4, max_ctx: usize, chunk_rows: usize) -> Result<Self, VkError> {
-        let t = chunk_rows;
+    fn new(
+        vk: &Vulkan,
+        hp: &Hp4,
+        max_ctx: usize,
+        chunk_rows: usize,
+        max_dense_rows: usize,
+    ) -> Result<Self, VkError> {
+        let t = chunk_rows.next_multiple_of(64);
         let e = hp.n_embd;
         let he = e * hp.hc;
         let rank = hp.hc_rank;
@@ -724,7 +730,7 @@ impl ChunkScratch {
         .unwrap_or(1);
         let gdn_kd = hp.linear.n_k_heads * hp.linear.head_dim;
         let coop_g = (nh / nkv.max(1)).max(1);
-        let (_, coop_rpad) = crate::plan::coop_rows(t, coop_g);
+        let (_, coop_rpad) = crate::plan::coop_rows(max_dense_rows.clamp(1, t), coop_g);
         let f = |n: usize| -> Result<Buffer, VkError> { vk.buffer((n.max(1) * 4) as u64) };
         Ok(Self {
             res: f(t * he)?,
@@ -792,7 +798,6 @@ impl ChunkScratch {
             ple_query_n: f(t * he)?,
             ple_gated: f(t * he)?,
             ple_gates: f(t * hp.hc)?,
-            ple_gated_n: f(t * he)?,
             ple_conv_out: f(t * he)?,
             act_q: vk.buffer((t * max_cols).max(4) as u64)?,
             act_d: f(t * (max_cols / 32).max(1))?,
@@ -2048,7 +2053,16 @@ impl<'a> Qwen4Vk<'a> {
             kvt,
         });
         let chunk = chunk_rows_for(hp, max_ctx, expert_cache_bytes);
-        let csc = Box::new(ChunkScratch::new(&vk, hp, max_ctx, chunk)?);
+        let max_dense_rows = layers
+            .iter()
+            .map(|l| match &l.mixer {
+                MixerW::Attn { qsa: Some(q), .. } => (q.top_k + q.ratio - 1).min(chunk),
+                MixerW::Attn { qsa: None, .. } => chunk,
+                MixerW::Delta { .. } => 1,
+            })
+            .max()
+            .unwrap_or(chunk);
+        let csc = Box::new(ChunkScratch::new(&vk, hp, max_ctx, chunk, max_dense_rows)?);
         let max_per = layers
             .iter()
             .flat_map(|l| l.moe.geom.mats.iter())
@@ -6555,7 +6569,7 @@ impl<'a> Qwen4Vk<'a> {
             &[
                 Bind::all(&cs.ple_gated),
                 Bind::all(&p.norm_conv),
-                Bind::all(&cs.ple_gated_n),
+                Bind::all(&cs.ple_key_n),
             ],
             &push,
             [hc as u32, rows, 1],
@@ -6570,7 +6584,7 @@ impl<'a> Qwen4Vk<'a> {
             &self.pipes.ple_conv_rows,
             &[
                 Bind::all(&p.hist),
-                Bind::all(&cs.ple_gated_n),
+                Bind::all(&cs.ple_key_n),
                 Bind::all(&p.conv_w),
                 Bind::all(&cs.ple_gated),
                 Bind::all(&cs.res),
