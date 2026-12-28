@@ -24,8 +24,26 @@ fn qwen4_real_matches_cpu() {
         "loaded cpu: layers {} e {} hc {} rank {}",
         cpu.hp.n_layer, cpu.hp.n_embd, cpu.hp.hc, cpu.hp.hc_rank
     );
-    let mut vk = Qwen4Vk::open(&set, 64).expect("vulkan open");
-    eprintln!("opened vulkan engine");
+    let budget_mib: u64 = std::env::var("STRATA_QWEN4_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096);
+    let profile = match std::env::var("STRATA_QWEN4_PROFILE") {
+        Ok(p) => {
+            let bytes = std::fs::read(&p).expect("profile");
+            Some(strata_engine::expert_plan::Profile::from_bytes(&bytes).expect("profile parse"))
+        }
+        Err(_) => None,
+    };
+    let opened = std::time::Instant::now();
+    let mut vk =
+        Qwen4Vk::open_with(&set, 64, budget_mib << 20, profile.as_ref()).expect("vulkan open");
+    eprintln!(
+        "opened vulkan engine in {:?}: cache {} MiB, device {:?}",
+        opened.elapsed(),
+        vk.expert_cache_bytes() >> 20,
+        strata_vulkan::device_bytes()
+    );
     let mut st = cpu.new_state();
     let tokens = [10u32, 20];
     for (t, &tok) in tokens.iter().enumerate() {
@@ -51,8 +69,12 @@ fn qwen4_real_matches_cpu() {
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i)
             .unwrap();
+        let stats = vk.take_expert_stats();
         eprintln!(
-            "token {t} ({tok}): rel {rel:.3e} top cpu {top_cpu} vk {top_vk}; cpu {t_cpu:?} vk {t_vk:?}"
+            "token {t} ({tok}): rel {rel:.3e} top cpu {top_cpu} vk {top_vk}; cpu {t_cpu:?} vk {t_vk:?}; hits {} misses {} MiB {}",
+            stats.hits,
+            stats.misses,
+            stats.read_bytes >> 20
         );
         assert!(got.iter().all(|v| v.is_finite()));
         assert!(rel < 1e-1, "token {t}: relative error {rel:.3e}");

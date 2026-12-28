@@ -149,6 +149,9 @@ struct ExpertCache {
     bytes: u64,
     budget: u64,
     tick: u64,
+    hits: u64,
+    misses: u64,
+    read_bytes: u64,
 }
 
 impl ExpertCache {
@@ -189,9 +192,12 @@ impl ExpertCache {
         let key = (layer, expert);
         if let Some(e) = self.entries.get_mut(&key) {
             e.used = tick;
+            self.hits += 1;
             return Ok(());
         }
         let need = self.need(set, spec);
+        self.misses += 1;
+        self.read_bytes += need;
         while self.bytes + need > self.budget && !self.entries.is_empty() {
             let victim = self
                 .entries
@@ -206,33 +212,35 @@ impl ExpertCache {
                 break;
             }
         }
-        let gate = load_rows(
-            vk,
-            set,
-            &spec.gate,
-            spec.e,
-            spec.ff,
-            0,
-            Some((expert, spec.nexp)),
-        )?;
-        let up = load_rows(
-            vk,
-            set,
-            &spec.up,
-            spec.e,
-            spec.ff,
-            0,
-            Some((expert, spec.nexp)),
-        )?;
-        let down = load_rows(
-            vk,
-            set,
-            &spec.down,
-            spec.ff,
-            spec.e,
-            0,
-            Some((expert, spec.nexp)),
-        )?;
+        let prep = vec![
+            prep_rows(
+                set,
+                &spec.gate,
+                spec.e,
+                spec.ff,
+                0,
+                Some((expert, spec.nexp)),
+            )?,
+            prep_rows(set, &spec.up, spec.e, spec.ff, 0, Some((expert, spec.nexp)))?,
+            prep_rows(
+                set,
+                &spec.down,
+                spec.ff,
+                spec.e,
+                0,
+                Some((expert, spec.nexp)),
+            )?,
+        ];
+        let mut uploaded = upload_prepared_many(vk, prep)?.into_iter();
+        let gate = uploaded
+            .next()
+            .ok_or_else(|| VkError::new("expert gate upload missing".into()))?;
+        let up = uploaded
+            .next()
+            .ok_or_else(|| VkError::new("expert up upload missing".into()))?;
+        let down = uploaded
+            .next()
+            .ok_or_else(|| VkError::new("expert down upload missing".into()))?;
         let bytes = gate.bytes() + up.bytes() + down.bytes();
         self.entries.insert(
             key,
@@ -428,17 +436,73 @@ fn row_bytes(ty: GgmlType, cols: usize) -> Result<usize, VkError> {
     Ok(cols / be * ty.block_bytes())
 }
 
+/// A matrix's device bytes prepared on the host before allocation/upload.
+enum PreparedKind {
+    F32,
+    Q8_0,
+    Quant(u32),
+}
+
+struct PreparedMat {
+    rows: usize,
+    cols: usize,
+    round: Option<u32>,
+    kind: PreparedKind,
+    bytes: Vec<u8>,
+}
+
+impl PreparedMat {
+    fn into_mat(self, buf: Buffer) -> Mat {
+        let data = match self.kind {
+            PreparedKind::F32 => MatData::F32(buf),
+            PreparedKind::Q8_0 => MatData::Q8_0(buf),
+            PreparedKind::Quant(k) => MatData::Quant(buf, k),
+        };
+        Mat {
+            rows: self.rows,
+            cols: self.cols,
+            round: self.round,
+            data,
+        }
+    }
+
+    fn upload(self, vk: &Vulkan) -> Result<Mat, VkError> {
+        let len = self.bytes.len().max(4) as u64;
+        let buf = vk.buffer(len)?;
+        vk.upload(&buf, &self.bytes)?;
+        Ok(self.into_mat(buf))
+    }
+}
+
+/// Allocates every matrix and copies all of them in one submission through one staging buffer.
+fn upload_prepared_many(vk: &Vulkan, mats: Vec<PreparedMat>) -> Result<Vec<Mat>, VkError> {
+    let mut bufs = Vec::with_capacity(mats.len());
+    for m in &mats {
+        bufs.push(vk.buffer(m.bytes.len().max(4) as u64)?);
+    }
+    let parts: Vec<(&Buffer, u64, &[u8])> = bufs
+        .iter()
+        .zip(&mats)
+        .map(|(b, m)| (b, 0u64, m.bytes.as_slice()))
+        .collect();
+    vk.upload_many(&parts)?;
+    Ok(mats
+        .into_iter()
+        .zip(bufs)
+        .map(|(m, b)| m.into_mat(b))
+        .collect())
+}
+
 /// Reads rows `[base_row .. base_row + rows]` of a 2-D tensor (or of expert `expert` in a 3-D `[cols, rows, nexp]`
-/// tensor) as f32.
-fn load_rows(
-    vk: &Vulkan,
+/// tensor) into host bytes in the device form.
+fn prep_rows(
     set: &GgufSet,
     name: &str,
     cols: usize,
     rows: usize,
     base_row: usize,
     expert: Option<(usize, usize)>,
-) -> Result<Mat, VkError> {
+) -> Result<PreparedMat, VkError> {
     let info = set
         .tensor_info(name)
         .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
@@ -508,13 +572,12 @@ fn load_rows(
             }
         }
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let buf = vk.buffer((bytes.len().max(4)) as u64)?;
-        vk.upload(&buf, &bytes)?;
-        return Ok(Mat {
+        return Ok(PreparedMat {
             rows,
             cols,
             round: None,
-            data: MatData::Q8_0(buf),
+            kind: PreparedKind::Q8_0,
+            bytes,
         });
     }
     let quant_kind = match ty {
@@ -536,13 +599,12 @@ fn load_rows(
         let padded = byte_len.next_multiple_of(4) + 8;
         let mut bytes = vec![0u8; padded];
         bytes[..byte_len].copy_from_slice(&data[start_bytes..end]);
-        let buf = vk.buffer(padded as u64)?;
-        vk.upload(&buf, &bytes)?;
-        return Ok(Mat {
+        return Ok(PreparedMat {
             rows,
             cols,
             round: None,
-            data: MatData::Quant(buf, kind),
+            kind: PreparedKind::Quant(kind),
+            bytes,
         });
     }
     let mut out = vec![0f32; rows * cols];
@@ -558,14 +620,25 @@ fn load_rows(
         )
         .map_err(|e| VkError::new(format!("{name}: {e}")))?;
     }
-    let w = vk.buffer((out.len() * 4) as u64)?;
-    vk.upload(&w, &f32s(&out))?;
-    Ok(Mat {
+    Ok(PreparedMat {
         rows,
         cols,
         round: round_mode(ty),
-        data: MatData::F32(w),
+        kind: PreparedKind::F32,
+        bytes: f32s(&out),
     })
+}
+
+fn load_rows(
+    vk: &Vulkan,
+    set: &GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    base_row: usize,
+    expert: Option<(usize, usize)>,
+) -> Result<Mat, VkError> {
+    prep_rows(set, name, cols, rows, base_row, expert)?.upload(vk)
 }
 
 fn load_mat(
@@ -751,8 +824,19 @@ fn route_host(logits: &[f32], k: usize, norm: bool) -> (Vec<usize>, Vec<f32>) {
 }
 
 impl<'a> Qwen4Vk<'a> {
-    /// Opens a `qwen4exp` GGUF set on the Vulkan device (synthetic fixtures first: no PLE, no indexer).
+    /// Opens a `qwen4exp` GGUF set on the Vulkan device with the default 4 GiB expert cache and no profile preload.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::open_with(set, max_ctx, 4096 << 20, None)
+    }
+
+    /// Opens a `qwen4exp` GGUF set with an expert-cache budget and an optional learned expert profile (hottest first,
+    /// preloaded until the budget is full).
+    pub fn open_with(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_cache_bytes: u64,
+        profile: Option<&strata_engine::expert_plan::Profile>,
+    ) -> Result<Self, VkError> {
         let cpu = Qwen4Exp::load(set).map_err(|e| VkError::new(format!("qwen4exp load: {e}")))?;
         if max_ctx > cpu.hp.dense_limit {
             return Err(VkError::new(format!(
@@ -1041,7 +1125,7 @@ impl<'a> Qwen4Vk<'a> {
             act_d,
             kvt,
         });
-        Ok(Self {
+        let engine = Self {
             cpu,
             set,
             max_ctx,
@@ -1057,11 +1141,32 @@ impl<'a> Qwen4Vk<'a> {
             cache: RefCell::new(ExpertCache {
                 entries: HashMap::new(),
                 bytes: 0,
-                budget: 4096 << 20,
+                budget: expert_cache_bytes.max(16 << 20),
                 tick: 0,
+                hits: 0,
+                misses: 0,
+                read_bytes: 0,
             }),
             vk,
-        })
+        };
+        if let Some(prof) = profile {
+            let hp = &engine.cpu.hp;
+            if prof.n_layers as usize == hp.n_layer && prof.n_expert as usize == hp.n_expert {
+                for &(l, e) in &prof.ranked {
+                    let (il, id) = (l as usize, e as usize);
+                    let m = &engine.w.layers[il].moe;
+                    let mut c = engine.cache.borrow_mut();
+                    let need = c.need(engine.set, &m.expert);
+                    if c.bytes + need > c.budget {
+                        break;
+                    }
+                    c.tick += 1;
+                    let tick = c.tick;
+                    c.ensure(&engine.vk, engine.set, &m.expert, il, id, tick)?;
+                }
+            }
+        }
+        Ok(engine)
     }
 
     /// Current position in the sequence.
@@ -1094,6 +1199,20 @@ impl<'a> Qwen4Vk<'a> {
     #[must_use]
     pub fn expert_cache_bytes(&self) -> u64 {
         self.cache.borrow().bytes
+    }
+
+    /// Routed-expert cache counters since the last call (hits, misses, missed bytes read from host memory).
+    pub fn take_expert_stats(&self) -> strata_engine::expert_plan::ExpertStats {
+        let mut c = self.cache.borrow_mut();
+        let s = strata_engine::expert_plan::ExpertStats {
+            hits: c.hits,
+            misses: c.misses,
+            read_bytes: c.read_bytes,
+        };
+        c.hits = 0;
+        c.misses = 0;
+        c.read_bytes = 0;
+        s
     }
 
     /// Resets the sequence state (position, KV caches, conv histories and recurrent states).

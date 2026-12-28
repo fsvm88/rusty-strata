@@ -138,6 +138,8 @@ pub struct Vulkan {
     subgroup_range: (u32, u32),
     /// The staging buffer of [`Vulkan::download_many`], kept between calls (a fresh allocation page-faults on first touch: 1.5 GB/s).
     readback: std::cell::RefCell<Option<HostBuffer>>,
+    /// The staging buffer of [`Vulkan::upload_many`], kept and grown between calls.
+    upload_stage: std::cell::RefCell<Option<HostBuffer>>,
     float64: bool,
     /// The driver has `VK_EXT_memory_budget`.
     memory_budget: bool,
@@ -560,6 +562,7 @@ impl Vulkan {
             props,
             subgroup_range,
             readback: std::cell::RefCell::new(None),
+            upload_stage: std::cell::RefCell::new(None),
             float64,
             memory_budget,
         })
@@ -749,6 +752,66 @@ impl Vulkan {
         let r = self.copy(&stage, dst, data.len() as u64);
         self.free_buffer(stage);
         r
+    }
+
+    /// Copies several byte slices into device-local buffers in one staging write and one submission. Every destination
+    /// offset and length must be a multiple of 4, and `data.len()` must fit the destination buffer from `offset`.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range is out of bounds or misaligned, or an API call fails.
+    pub fn upload_many(&self, parts: &[(&Buffer, u64, &[u8])]) -> Result<(), VkError> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let mut layout = Vec::with_capacity(parts.len());
+        let mut total = 0u64;
+        for &(dst, dst_off, data) in parts {
+            let len = data.len() as u64;
+            if !dst_off.is_multiple_of(4) || !len.is_multiple_of(4) {
+                return Err(VkError::new(
+                    "upload_many offsets and lengths must be multiples of 4".into(),
+                ));
+            }
+            if dst_off + len > dst.size {
+                return Err(VkError::new(format!(
+                    "upload_many {len} bytes at {dst_off} into a buffer of {}",
+                    dst.size
+                )));
+            }
+            layout.push((total, len));
+            total += len;
+        }
+        {
+            let mut st = self.upload_stage.borrow_mut();
+            let need = total.max(1 << 20);
+            if st.as_ref().is_some_and(|b| b.buffer().size < need) {
+                *st = None;
+            }
+            if st.is_none() {
+                *st = Some(self.host_buffer_mapped(need.next_power_of_two())?);
+            }
+        }
+        let mut st = self.upload_stage.borrow_mut();
+        let stage = st
+            .as_mut()
+            .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
+        for ((off, _), &(_, _, data)) in layout.iter().zip(parts) {
+            stage.write(*off as usize, data)?;
+        }
+        let mut rec = self.record()?;
+        for ((off, len), &(dst, dst_off, _)) in layout.iter().zip(parts) {
+            self.copy_range(
+                &mut rec,
+                Bind::range(stage.buffer(), *off, *len),
+                Bind::range(dst, dst_off, *len),
+                *len,
+            );
+        }
+        self.barrier(&mut rec);
+        self.finish(&rec)?;
+        self.submit(&rec)?;
+        self.free_recorder(rec);
+        Ok(())
     }
 
     /// Reads `size` bytes from the start of the device-local buffer `src` through a host-visible staging buffer.
@@ -1663,6 +1726,7 @@ impl Drop for Vulkan {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.readback.borrow_mut().take();
+            self.upload_stage.borrow_mut().take();
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

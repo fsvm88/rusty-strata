@@ -36,6 +36,10 @@ pub struct VulkanOptions {
     pub mtp_tuning: MtpTuning,
     /// How the KV cells are stored (`--kv f32|f16|int8|q4_0|k8v4`).
     pub kv: strata_vulkan::KvKind,
+    /// `device.expert_cache_mib` for `qwen4exp` on Vulkan (None: 4 GiB).
+    pub expert_cache_mib: Option<u64>,
+    /// `device.expert_profile` for `qwen4exp` on Vulkan (preloaded hottest experts).
+    pub expert_profile: Option<std::path::PathBuf>,
 }
 
 /// The loaded native Vulkan model.
@@ -164,6 +168,12 @@ impl VulkanModel {
             Self::Qwen4(e) => e.kv_bytes() as u64,
         }
     }
+    fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
+        match self {
+            Self::Bonsai(_) => None,
+            Self::Qwen4(e) => Some(e.take_expert_stats()),
+        }
+    }
 }
 
 /// The live sequence: the engine and the token history it holds (the engine keeps only positions).
@@ -276,8 +286,26 @@ impl VulkanBackedEngine {
 
     fn build(&self) -> Result<Live, Refusal> {
         let eng = if self.arch == Arch::Qwen4Exp {
+            let budget = self
+                .options
+                .expert_cache_mib
+                .map_or(4096 << 20, |m| m.saturating_mul(1 << 20));
+            let profile = match &self.options.expert_profile {
+                Some(p) => {
+                    let bytes = std::fs::read(p).map_err(|e| {
+                        Refusal::Failed(format!("device.expert_profile {}: {e}", p.display()))
+                    })?;
+                    Some(
+                        strata_engine::expert_plan::Profile::from_bytes(&bytes).map_err(|e| {
+                            Refusal::Option(format!("device.expert_profile {}: {e}", p.display()))
+                        })?,
+                    )
+                }
+                None => None,
+            };
             VulkanModel::Qwen4(Box::new(
-                Qwen4Vk::open(self.set, self.context).map_err(refusal)?,
+                Qwen4Vk::open_with(self.set, self.context, budget, profile.as_ref())
+                    .map_err(refusal)?,
             ))
         } else {
             let mut eng =
@@ -661,7 +689,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
-        None
+        self.live.eng.take_expert_stats()
     }
 
     fn layers_on_device(&self) -> usize {

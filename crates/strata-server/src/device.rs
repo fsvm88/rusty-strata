@@ -591,6 +591,8 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
     if req.rope_scaling {
         return Err(Refusal::RopeScaling);
     }
+    let arch = architecture(req.path)?;
+    let qwen4 = arch == Arch::Qwen4Exp;
     for (set, key) in [
         (req.expert_profile.is_some(), "device.expert_profile"),
         (req.expert_cache_mib.is_some(), "device.expert_cache_mib"),
@@ -598,13 +600,14 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
         (req.kv_resident.is_some(), "device.kv_resident"),
         (req.mtp_path.is_some(), "--mtp"),
     ] {
-        if set {
+        let taken =
+            set && !(qwen4 && matches!(key, "device.expert_profile" | "device.expert_cache_mib"));
+        if taken {
             return Err(Refusal::Option(format!(
                 "{key} on the Vulkan engine (it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047)"
             )));
         }
     }
-    let arch = architecture(req.path)?;
     if !matches!(arch, Arch::Qwen35 | Arch::Qwen4Exp) {
         return Err(Refusal::Architecture(format!(
             "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35 and qwen4exp (ADR 0047, ADR 0061)",
@@ -633,6 +636,8 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
                     KvFormat::K8V4 => strata_vulkan::KvKind::K8V4,
                     _ => strata_vulkan::KvKind::F32,
                 },
+                expert_cache_mib: req.expert_cache_mib,
+                expert_profile: req.expert_profile.map(Path::to_path_buf),
             },
             req.before_load,
         )?;
