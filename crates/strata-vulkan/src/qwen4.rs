@@ -865,6 +865,7 @@ struct Pipes {
     attention_cells: Pipeline,
     attention_cells_rows: Pipeline,
     attention_cells_fast: Pipeline,
+    attention_cells_gqa: Pipeline,
     attention_cells_part: Pipeline,
     attention_cells_f16: Pipeline,
     attention_quant_cells: Pipeline,
@@ -1735,6 +1736,7 @@ impl<'a> Qwen4Vk<'a> {
             attention_cells: rust(&vk, "attention_cells::attention_cells", 6, 24, None)?,
             attention_cells_rows: rust(&vk, "attention_cells::attention_cells_rows", 6, 32, None)?,
             attention_cells_fast: glsl(&vk, "attention_cells_fast", 6, 32, Some(32))?,
+            attention_cells_gqa: glsl(&vk, "attention_cells_gqa", 6, 32, Some(32))?,
             attention_cells_part: rust(&vk, "attention_cells::attention_cells_part", 6, 32, None)?,
             attention_cells_f16: rust(&vk, "attention_f16::attention_cells_f16", 6, 24, None)?,
             attention_quant_cells: rust(
@@ -7298,10 +7300,13 @@ impl<'a> Qwen4Vk<'a> {
             for w in [0u32, 0u32] {
                 push.extend_from_slice(&w.to_le_bytes());
             }
-            let cells_pipe = if hd == 256 && self.cpu.hp.n_embd >= 1024 {
-                &self.pipes.attention_cells_fast
+            let production = hd == 256 && self.cpu.hp.n_embd >= 1024;
+            let (cells_pipe, grid_x) = if production && nh == nkv * 8 {
+                (&self.pipes.attention_cells_gqa, nkv as u32)
+            } else if production {
+                (&self.pipes.attention_cells_fast, nh as u32)
             } else {
-                &self.pipes.attention_cells_rows
+                (&self.pipes.attention_cells_rows, nh as u32)
             };
             run(
                 &self.vk,
@@ -7316,7 +7321,7 @@ impl<'a> Qwen4Vk<'a> {
                     cells_bind,
                 ],
                 &push,
-                [nh as u32, tl as u32, 1],
+                [grid_x, tl as u32, 1],
             )?;
             r0 += tl;
         }
