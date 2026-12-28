@@ -45,7 +45,7 @@ pub fn round_act(
 /// The CPU's `f32_to_f16` followed by `f16_to_f32` (round to nearest even, subnormals, overflow to infinity, the sign
 /// of zero kept), matching `strata_gguf::f32_to_f16`; a Rust `as f16` cast is not used because rust-gpu 0.11's was a
 /// no-op on this host.
-fn f16_round(v: f32) -> f32 {
+pub(crate) fn f16_round(v: f32) -> f32 {
     let bits = v.to_bits();
     let sign = bits & 0x8000_0000;
     let abs = bits & 0x7FFF_FFFF;

@@ -605,9 +605,9 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
         }
     }
     let arch = architecture(req.path)?;
-    if arch != Arch::Qwen35 {
+    if !matches!(arch, Arch::Qwen35 | Arch::Qwen4Exp) {
         return Err(Refusal::Architecture(format!(
-            "{} has no Vulkan path; the Vulkan engine runs the dense Ternary Bonsai qwen35 family (ADR 0047)",
+            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35 and qwen4exp (ADR 0047, ADR 0061)",
             arch.name()
         )));
     }

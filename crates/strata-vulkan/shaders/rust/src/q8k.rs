@@ -7,6 +7,8 @@ use spirv_std::glam::UVec3;
 use spirv_std::num_traits::Float;
 use spirv_std::spirv;
 
+use crate::round_act::f16_round;
+
 /// `q8k` parameters: number of 256-value blocks.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -166,4 +168,76 @@ pub fn swiglu_quant_k(
         act[e] = v;
     }
     q8k_block(v, t, b, valid, wv, wa, wi, wsc, qa, da);
+}
+
+
+/// `quant_q8_0` parameters: number of 32-value blocks.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Q80Params {
+    /// Number of 32-value blocks.
+    pub nblocks: u32,
+    /// Padding.
+    pub _p0: u32,
+    /// Padding.
+    pub _p1: u32,
+    /// Padding.
+    pub _p2: u32,
+}
+
+/// Q8_0 quantisation of one 32-value block per workgroup of 32 lanes (matches `quantize_q8_0` in the CPU engine):
+/// `d = amax / 127`, stored as its f16 value; `q = nearest_even(v * 127 / amax)` clamped to `-127..127`, packed four
+/// to a `qa` word. One word per four values, eight words per block.
+#[spirv(compute(threads(32)))]
+pub fn quant_q8_0(
+    #[spirv(workgroup_id)] wg: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] pc: &Q80Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] qa: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] da: &mut [f32],
+    #[spirv(workgroup)] red: &mut [f32; 32],
+    #[spirv(workgroup)] qs: &mut [i32; 32],
+) {
+    let b = wg.x;
+    if b >= pc.nblocks {
+        return;
+    }
+    let t = lid.x;
+    let v = x[(b * 32 + t) as usize];
+    red[t as usize] = v.abs();
+    spirv_std::arch::workgroup_memory_barrier_with_group_sync();
+    let mut k = 16u32;
+    while k > 0 {
+        if t < k {
+            let a = red[t as usize];
+            let c = red[(t + k) as usize];
+            red[t as usize] = a.max(c);
+        }
+        spirv_std::arch::workgroup_memory_barrier_with_group_sync();
+        k >>= 1;
+    }
+    let amax = red[0];
+    let scale = amax / 127.0f32;
+    let d = f16_round(scale);
+    let inv = if scale != 0.0 { 1.0f32 / scale } else { 0.0 };
+    let q = if inv != 0.0 {
+        round_even(v * inv).clamp(-127.0, 127.0) as i32
+    } else {
+        0
+    };
+    qs[t as usize] = q;
+    spirv_std::arch::workgroup_memory_barrier_with_group_sync();
+    if t == 0 {
+        da[b as usize] = d;
+    }
+    if t < 8 {
+        let mut word = 0u32;
+        let mut j = 0u32;
+        while j < 4 {
+            word |= ((qs[(t * 4 + j) as usize] as u32) & 0xFF) << (8 * j);
+            j += 1;
+        }
+        qa[(b * 8 + t) as usize] = word;
+    }
 }

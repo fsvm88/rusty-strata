@@ -181,3 +181,52 @@ fn swiglu_quant_k_matches_cpu_silu_and_quant_q8_k() {
         vk.free_buffer(b);
     }
 }
+
+#[test]
+fn quant_q8_0_matches_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(929);
+    for nb in [1usize, 3, 7] {
+        let x: Vec<f32> = (0..nb * 32).map(|_| rng.unit() * 4.0).collect();
+        let bx = buf(&vk, &x);
+        let bq = vk.buffer((nb * 8 * 4) as u64).unwrap();
+        let bd = vk.buffer((nb * 4) as u64).unwrap();
+        let mut push = Vec::new();
+        push.extend_from_slice(&(nb as u32).to_le_bytes());
+        push.extend_from_slice(&[0u8; 12]);
+        let out = dispatch(
+            &vk,
+            "q8k::quant_q8_0",
+            &[&bx, &bq, &bd],
+            &push,
+            [nb as u32, 1, 1],
+        );
+        let qa: Vec<u32> = out[1]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let da = floats(&out[2]);
+        let blocks = strata_engine::quant::quantize_q8_0(&x);
+        for b in 0..nb {
+            assert_eq!(
+                da[b].to_bits(),
+                strata_gguf::f16_to_f32(blocks[b].d).to_bits(),
+                "da[{b}]"
+            );
+            for w in 0..8 {
+                let mut bytes = [0u8; 4];
+                for j in 0..4 {
+                    bytes[j] = blocks[b].qs[w * 4 + j] as u8;
+                }
+                assert_eq!(
+                    qa[b * 8 + w],
+                    u32::from_le_bytes(bytes),
+                    "qa block {b} word {w}"
+                );
+            }
+        }
+        vk.free_buffer(bx);
+        vk.free_buffer(bq);
+        vk.free_buffer(bd);
+    }
+}

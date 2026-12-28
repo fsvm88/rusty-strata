@@ -13,7 +13,7 @@ use strata_engine::mtp::MtpTuning;
 use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
-use strata_vulkan::{VkBonsai, VkError};
+use strata_vulkan::{Qwen4Vk, VkBonsai, VkError};
 
 use crate::device::Refusal;
 use crate::device_seq::{
@@ -38,9 +38,137 @@ pub struct VulkanOptions {
     pub kv: strata_vulkan::KvKind,
 }
 
+/// The loaded native Vulkan model.
+enum VulkanModel {
+    Bonsai(Box<VkBonsai<'static>>),
+    Qwen4(Box<Qwen4Vk<'static>>),
+}
+
+impl VulkanModel {
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        match self {
+            Self::Bonsai(e) => e.forward(token),
+            Self::Qwen4(e) => e.step(token),
+        }
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
+        match self {
+            Self::Bonsai(e) => e.prefill(tokens).map(|_| ()),
+            Self::Qwen4(e) => {
+                for &t in tokens {
+                    e.step(t)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        match self {
+            Self::Bonsai(e) => e.window(tokens),
+            Self::Qwen4(e) => {
+                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
+                for &t in tokens {
+                    rows.extend(e.step(t)?);
+                }
+                Ok(rows)
+            }
+        }
+    }
+    fn prefill_piece(&self) -> usize {
+        match self {
+            Self::Bonsai(_) => strata_vulkan::CHUNK,
+            Self::Qwen4(_) => 1,
+        }
+    }
+    fn window_piece(&self) -> usize {
+        match self {
+            Self::Bonsai(_) => strata_vulkan::WINDOW_MAX,
+            Self::Qwen4(_) => usize::MAX,
+        }
+    }
+    fn reset(&mut self) -> Result<(), VkError> {
+        match self {
+            Self::Bonsai(e) => e.reset(),
+            Self::Qwen4(e) => e.reset(),
+        }
+    }
+    fn mark(&self) -> bool {
+        match self {
+            Self::Bonsai(e) => e.mark().is_ok(),
+            Self::Qwen4(_) => false,
+        }
+    }
+    fn rollback(&mut self) -> Result<(), VkError> {
+        match self {
+            Self::Bonsai(e) => e.rollback().map(|_| ()),
+            Self::Qwen4(_) => Err(VkError::new(
+                "qwen4exp has no rollback point on Vulkan".into(),
+            )),
+        }
+    }
+    fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
+        match self {
+            Self::Bonsai(e) => e.rewind_rows(rows),
+            Self::Qwen4(_) => Ok(false),
+        }
+    }
+    fn mtp_len(&self) -> usize {
+        match self {
+            Self::Bonsai(e) => e.mtp_len(),
+            Self::Qwen4(_) => 0,
+        }
+    }
+    fn mtp_ready(&self) -> bool {
+        match self {
+            Self::Bonsai(e) => e.mtp_ready(),
+            Self::Qwen4(_) => false,
+        }
+    }
+    fn mtp_propose(&mut self, next: u32, max_draft: usize) -> Result<Vec<u32>, VkError> {
+        match self {
+            Self::Bonsai(e) => e.mtp_propose(next, max_draft),
+            Self::Qwen4(_) => Ok(Vec::new()),
+        }
+    }
+    fn slot_bytes(&self, history: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
+        match self {
+            Self::Bonsai(e) => e.slot_bytes(history, logits),
+            Self::Qwen4(_) => Err(VkError::new(
+                "slot files for qwen4exp on Vulkan are not built yet".into(),
+            )),
+        }
+    }
+    fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
+        match self {
+            Self::Bonsai(e) => e.load_slot(bytes),
+            Self::Qwen4(_) => Err(VkError::new(
+                "slot files for qwen4exp on Vulkan are not built yet".into(),
+            )),
+        }
+    }
+    fn vocab(&self) -> usize {
+        match self {
+            Self::Bonsai(e) => e.vocab(),
+            Self::Qwen4(e) => e.vocab(),
+        }
+    }
+    fn layer_count(&self) -> usize {
+        match self {
+            Self::Bonsai(e) => e.layer_count(),
+            Self::Qwen4(e) => e.n_layer(),
+        }
+    }
+    fn kv_bytes(&self) -> u64 {
+        match self {
+            Self::Bonsai(e) => e.kv_bytes(),
+            Self::Qwen4(e) => e.kv_bytes() as u64,
+        }
+    }
+}
+
 /// The live sequence: the engine and the token history it holds (the engine keeps only positions).
 struct Live {
-    eng: VkBonsai<'static>,
+    eng: VulkanModel,
     history: Vec<u32>,
     failed: bool,
     /// The history length at the last device rollback point ([`DeviceSeq::device_mark`]).
@@ -51,6 +179,7 @@ struct Live {
 pub struct VulkanBackedEngine {
     /// Declared before `set`: the device buffers drop first.
     live: Mutex<Option<Live>>,
+    arch: Arch,
     set: &'static GgufSet,
     name: String,
     path: String,
@@ -94,9 +223,11 @@ impl VulkanBackedEngine {
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
         set.check_complete().map_err(|e| file_err(&e))?;
         let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
-        if arch != Arch::Qwen35 || !strata_engine::hadamard::is_folded(&set) {
+        let ok = arch == Arch::Qwen4Exp
+            || (arch == Arch::Qwen35 && strata_engine::hadamard::is_folded(&set));
+        if !ok {
             return Err(Refusal::Architecture(format!(
-                "{} is not a dense Hadamard-folded qwen35 model; the Vulkan engine runs that family only (ADR 0047)",
+                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35 and qwen4exp (ADR 0047, ADR 0061)",
                 arch.name()
             )));
         }
@@ -110,6 +241,7 @@ impl VulkanBackedEngine {
         }
         let engine = Self {
             live: Mutex::new(None),
+            arch,
             set,
             name: name.to_owned(),
             path: path.display().to_string(),
@@ -135,28 +267,36 @@ impl VulkanBackedEngine {
     #[must_use]
     pub fn describe(&self) -> String {
         format!(
-            "{}: the whole model on the Vulkan engine (native, cooperative matrices), context {}",
-            self.name, self.context
+            "{}: {} on the Vulkan engine (native), context {}",
+            self.name,
+            self.arch.name(),
+            self.context
         )
     }
 
     fn build(&self) -> Result<Live, Refusal> {
-        let mut eng =
-            VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
-        // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
-        // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
-        let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
-        // at every context: the length above which HIP leaves the head out by itself was not examined for this engine
-        let k = crate::spec_support::mtp_depth(explicit, true);
-        if k > 0 {
-            match eng.arm_mtp(self.set, k) {
-                Ok(()) => {}
-                Err(e) if explicit.is_none() => {
-                    tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");
+        let eng = if self.arch == Arch::Qwen4Exp {
+            VulkanModel::Qwen4(Box::new(
+                Qwen4Vk::open(self.set, self.context).map_err(refusal)?,
+            ))
+        } else {
+            let mut eng =
+                VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
+            // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
+            // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
+            let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
+            let k = crate::spec_support::mtp_depth(explicit, true);
+            if k > 0 {
+                match eng.arm_mtp(self.set, k) {
+                    Ok(()) => {}
+                    Err(e) if explicit.is_none() => {
+                        tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");
+                    }
+                    Err(e) => return Err(refusal(e)),
                 }
-                Err(e) => return Err(refusal(e)),
             }
-        }
+            VulkanModel::Bonsai(Box::new(eng))
+        };
         Ok(Live {
             eng,
             history: Vec::new(),
@@ -167,7 +307,7 @@ impl VulkanBackedEngine {
 
     fn record_load(&self, seconds: f64) {
         *lock(&self.load_info) = Some(LoadInfo {
-            arch: Arch::Qwen35.name().to_owned(),
+            arch: self.arch.name().to_owned(),
             device: "vulkan",
             seconds,
             quant: crate::engine::dominant_quant(self.set),
@@ -353,7 +493,7 @@ impl DeviceSeq for VkSeq<'_> {
                 "an earlier step failed; reset the sequence".into(),
             ));
         }
-        match self.live.eng.forward(token) {
+        match self.live.eng.step(token) {
             Ok(l) => {
                 self.live.history.push(token);
                 Ok(l)
@@ -376,7 +516,7 @@ impl DeviceSeq for VkSeq<'_> {
             return Ok(());
         }
         match self.live.eng.prefill(tokens) {
-            Ok(_) => {
+            Ok(()) => {
                 self.live.history.extend_from_slice(tokens);
                 Ok(())
             }
@@ -388,7 +528,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn prefill_piece(&self) -> usize {
-        strata_vulkan::CHUNK
+        self.live.eng.prefill_piece()
     }
 
     /// A verify window: the weights are read once for the whole window (`VkBonsai::window`), in pieces of at most
@@ -400,7 +540,7 @@ impl DeviceSeq for VkSeq<'_> {
             ));
         }
         let mut rows = Vec::with_capacity(tokens.len() * self.live.eng.vocab());
-        for piece in tokens.chunks(strata_vulkan::WINDOW_MAX) {
+        for piece in tokens.chunks(self.live.eng.window_piece()) {
             match self.live.eng.window(piece) {
                 Ok(r) => {
                     self.live.history.extend_from_slice(piece);
@@ -417,7 +557,7 @@ impl DeviceSeq for VkSeq<'_> {
 
     /// A device-side rollback point: the recurrent state copied device to device (no host transfer).
     fn device_mark(&self) -> bool {
-        if self.live.eng.mark().is_ok() {
+        if self.live.eng.mark() {
             self.live.mark_len.set(self.live.history.len());
             true
         } else {
