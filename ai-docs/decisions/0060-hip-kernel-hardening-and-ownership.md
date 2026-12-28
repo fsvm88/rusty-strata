@@ -29,6 +29,10 @@ Alternatives considered:
 
 The external stress test becomes a permanent test: multiple producers, every accepted job executed exactly once, no duplicate or lost id, and no `Inflight` left waiting. Single-producer ordering and idle-parking tests remain.
 
+A submission from the coordinator worker itself runs inline, depth-first, rather than waiting for space in the queue that only that worker drains. This deliberately runs recursive work before the outer job returns and ahead of already queued jobs; external producers retain MPMC queue order and backpressure. Shutdown rejects new **queue** submissions and runs them on the caller, while accepted queued jobs drain before the worker exits. Every execution path contains job unwinds and panic-payload destruction so one bad job cannot kill the sole consumer or bypass later accepted work.
+
+`cpu_pool::spawn` also has an armed completion guard: any unwind before normal publication zeroes the result, publishes status `2` and the generation with release order, and sets the `Inflight` done flag. Multi-task `SpinPool::par_for` contains caller and worker task panics, accounts for every claimed index, clears the region and erased closure before re-raising the first panic on the caller, and records a defensive panic rather than silently skipping an index if the closure is unexpectedly absent. These are correctness semantics, not a claim that panicking numerical work produces a usable partial result.
+
 ### D3. CPU join has one wait decision and one status word
 
 Do not use a grid barrier: workgroups are not guaranteed to be co-resident. Split each joining operation into:
