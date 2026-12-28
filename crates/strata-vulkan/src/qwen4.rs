@@ -7013,12 +7013,35 @@ impl<'a> Qwen4Vk<'a> {
         } else {
             Bind::range(x, (x_row0 * cols * 4) as u64, x_bytes)
         };
+        let w = Bind::range(m.buffer, m.offset, m.len);
+        let y_bytes = (rows as usize * m.rows * 4) as u64;
+        if self.cpu.hp.n_embd >= 1024 && m.rows >= 64 && cols >= 512 && cols % 32 == 0 && rows >= 32
+        {
+            let mut push = Vec::new();
+            for v in [rows, m.rows as u32, cols as u32] {
+                push.extend_from_slice(&v.to_le_bytes());
+            }
+            return run(
+                &self.vk,
+                rec,
+                &self.pipes.gemm_f32,
+                &[
+                    w,
+                    input,
+                    Bind::range(y, (y_row0 * m.rows * 4) as u64, y_bytes),
+                ],
+                &push,
+                [
+                    (m.rows as u32).div_ceil(64).max(1),
+                    rows.div_ceil(64).max(1),
+                    1,
+                ],
+            );
+        }
         let mut push = Vec::new();
         push.extend_from_slice(&(m.rows as u32).to_le_bytes());
         push.extend_from_slice(&(cols as u32).to_le_bytes());
         push.extend_from_slice(&rows.to_le_bytes());
-        let w = Bind::range(m.buffer, m.offset, m.len);
-        let y_bytes = (rows as usize * m.rows * 4) as u64;
         run(
             &self.vk,
             rec,

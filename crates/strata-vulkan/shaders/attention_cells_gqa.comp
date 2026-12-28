@@ -4,10 +4,11 @@
 #extension GL_EXT_control_flow_attributes : enable
 
 // GQA sparse cell-list prompt attention (head_dim 256, 8 query heads per KV head): one 256-thread workgroup per
-// (KV head, row) instead of per query head, so the selected K/V rows are read once for all 8 query heads. Eight warps
-// (subgroups of 32, enforced) share the QK phase (one warp per selected cell, 8 query-head dots per cell), one warp
-// normalises each head's scores, and the 256 threads map to the 256 output dimensions in the value pass. Same
-// bindings and 32-byte push constant as `attention_cells_rows`; grid `[n_kv, rows, 1]`.
+// (KV head, row), so the selected K/V rows are read once for all 8 query heads. K, V and Q are read as vec4 words
+// (head_dim 256 -> 64 vec4); eight 32-lane subgroups compute QK (one subgroup per selected cell, two vec4 per lane
+// and 8 head dots per cell), one subgroup normalises each head's scores, and the value pass splits the cells over
+// four 64-thread groups (each thread owns 4 output dims as a vec4), then sums the four partials in shared memory.
+// Same bindings and 32-byte push constant as `attention_cells_rows`; grid `[n_kv, rows, 1]`, subgroup size 32.
 
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc {
@@ -20,13 +21,14 @@ layout(push_constant) uniform Pc {
     uint _p0;
     uint _p1;
 } pc;
-layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q[]; };
-layout(set = 0, binding = 1, std430) readonly buffer BufK { float kc[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufV { float vc[]; };
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { vec4 q4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufK { vec4 kc4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { vec4 vc4[]; };
 layout(set = 0, binding = 3, std430) buffer BufS { float sc[]; };
-layout(set = 0, binding = 4, std430) writeonly buffer BufO { float outv[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufO { vec4 o4[]; };
 layout(set = 0, binding = 5, std430) readonly buffer BufC { uint cells[]; };
 shared float invs[8];
+shared vec4 part[4][8][64];
 
 float exp_ggml(float x) {
     const float n = x * 1.4426950 >= 0.0
@@ -54,35 +56,31 @@ void main() {
     const uint G = 8u;
     const uint nh = pc.n_head;
     const uint hd = pc.hd;
+    const uint hd4 = hd >> 2u;
     const uint n = pc.n_sel;
-    const uint kvstride = pc.n_kv * hd;
-    const uint qbase = (row * nh + kvh * G) * hd;
+    const uint kvstride4 = pc.n_kv * hd4;
+    const uint qbase4 = (row * nh + kvh * G) * hd4;
     const uint cbase = row * pc.cells_stride;
-    float qv[8][8];
+    vec4 q0[8];
+    vec4 q1[8];
     [[unroll]] for (uint g = 0u; g < 8u; ++g) {
-        [[unroll]] for (uint b = 0u; b < 8u; ++b) {
-            qv[g][b] = q[qbase + g * hd + lane * 8u + b];
-        }
+        q0[g] = q4[qbase4 + g * hd4 + lane * 2u];
+        q1[g] = q4[qbase4 + g * hd4 + lane * 2u + 1u];
     }
     for (uint i = sub; i < n; i += 8u) {
         const uint j = cells[cbase + i];
-        const uint kb = j * kvstride + kvh * hd + lane * 8u;
-        float kv[8];
-        [[unroll]] for (uint b = 0u; b < 8u; ++b) {
-            kv[b] = kc[kb + b];
-        }
+        const uint kb = j * kvstride4 + kvh * hd4 + lane * 2u;
+        const vec4 k0 = kc4[kb];
+        const vec4 k1 = kc4[kb + 1u];
         [[unroll]] for (uint g = 0u; g < 8u; ++g) {
-            float dot = 0.0;
-            [[unroll]] for (uint b = 0u; b < 8u; ++b) {
-                dot += qv[g][b] * kv[b];
-            }
-            dot += subgroupShuffleXor(dot, 16u);
-            dot += subgroupShuffleXor(dot, 8u);
-            dot += subgroupShuffleXor(dot, 4u);
-            dot += subgroupShuffleXor(dot, 2u);
-            dot += subgroupShuffleXor(dot, 1u);
+            float dot0 = dot(q0[g], k0) + dot(q1[g], k1);
+            dot0 += subgroupShuffleXor(dot0, 16u);
+            dot0 += subgroupShuffleXor(dot0, 8u);
+            dot0 += subgroupShuffleXor(dot0, 4u);
+            dot0 += subgroupShuffleXor(dot0, 2u);
+            dot0 += subgroupShuffleXor(dot0, 1u);
             if (lane == 0u) {
-                sc[(row * nh + kvh * G + g) * n + i] = dot * pc.scale;
+                sc[(row * nh + kvh * G + g) * n + i] = dot0 * pc.scale;
             }
         }
     }
@@ -112,18 +110,30 @@ void main() {
         invs[sub] = 1.0 / sum;
     }
     barrier();
-    float acc[8];
+    const uint pg = tid >> 6u;
+    const uint d4 = tid & 63u;
+    const uint c0 = (n * pg) >> 2u;
+    const uint c1 = (n * (pg + 1u)) >> 2u;
+    vec4 acc[8];
     [[unroll]] for (uint g = 0u; g < 8u; ++g) {
-        acc[g] = 0.0;
+        acc[g] = vec4(0.0);
     }
-    for (uint i = 0u; i < n; ++i) {
+    for (uint i = c0; i < c1; ++i) {
         const uint j = cells[cbase + i];
-        const float v = vc[j * kvstride + kvh * hd + tid];
+        const vec4 vv = vc4[j * kvstride4 + kvh * hd4 + d4];
         [[unroll]] for (uint g = 0u; g < 8u; ++g) {
-            acc[g] += sc[(row * nh + kvh * G + g) * n + i] * v;
+            acc[g] += sc[(row * nh + kvh * G + g) * n + i] * vv;
         }
     }
     [[unroll]] for (uint g = 0u; g < 8u; ++g) {
-        outv[qbase + g * hd + tid] = acc[g] * invs[g];
+        part[pg][g][d4] = acc[g];
+    }
+    barrier();
+    if (tid < 64u) {
+        [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+            const vec4 v = (part[0][g][tid] + part[1][g][tid])
+                + (part[2][g][tid] + part[3][g][tid]);
+            o4[qbase4 + g * hd4 + tid] = v * invs[g];
+        }
     }
 }
