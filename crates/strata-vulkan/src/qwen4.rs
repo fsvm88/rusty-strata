@@ -4,7 +4,7 @@
 //! dequantised to f32 on upload (BF16/F16 matrices round their input through `round_act` as the CPU does); quantised
 //! activation paths and the expert store come later (M1/M3 in `ai-docs/research/qwen4-vulkan-port.md`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
@@ -73,6 +73,7 @@ struct PleW {
     norm_conv: Buffer,
     conv_w: Buffer,
     hist: Buffer,
+    hist_mark: Buffer,
     kern: usize,
     dil: usize,
 }
@@ -105,6 +106,9 @@ enum MixerW {
         hist: Buffer,
         /// Recurrent state `[n_v][head_dim][head_dim]`, persistent on the device.
         state: Buffer,
+        /// Device-side rollback shadows of `hist` and `state`.
+        hist_mark: Buffer,
+        state_mark: Buffer,
     },
     Attn {
         q: Mat,
@@ -398,6 +402,8 @@ pub struct Qwen4Vk<'a> {
     sc: Box<Scratch>,
     pos: u32,
     prev: Vec<i64>,
+    mark_pos: Cell<Option<u32>>,
+    mark_prev: RefCell<Vec<i64>>,
     cache: RefCell<ExpertCache>,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
@@ -993,6 +999,8 @@ impl<'a> Qwen4Vk<'a> {
                 let out = load_mat(&vk, set, &t("ssm_out.weight"), e, value_dim)?;
                 let hist = alloc_zero(&vk, lin.window_len())?;
                 let state = alloc_zero(&vk, lin.state_len())?;
+                let hist_mark = alloc_zero(&vk, lin.window_len())?;
+                let state_mark = alloc_zero(&vk, lin.state_len())?;
                 MixerW::Delta {
                     qkv,
                     gate,
@@ -1005,6 +1013,8 @@ impl<'a> Qwen4Vk<'a> {
                     out,
                     hist,
                     state,
+                    hist_mark,
+                    state_mark,
                 }
             } else {
                 let q = load_mat(&vk, set, &t("attn_q.weight"), 2 * hd * nh, e)?;
@@ -1087,6 +1097,7 @@ impl<'a> Qwen4Vk<'a> {
                     let conv_w = load_vec(&vk, set, &t("ple_conv1d.weight"))?;
                     let hist_len = ph.history_len(hc, e);
                     let hist = alloc_zero(&vk, hist_len)?;
+                    let hist_mark = alloc_zero(&vk, hist_len)?;
                     Some(PleW {
                         key,
                         value,
@@ -1095,6 +1106,7 @@ impl<'a> Qwen4Vk<'a> {
                         norm_conv,
                         conv_w,
                         hist,
+                        hist_mark,
                         kern: ph.conv_kernel,
                         dil: ph.ngram,
                     })
@@ -1239,6 +1251,8 @@ impl<'a> Qwen4Vk<'a> {
             sc,
             pos: 0,
             prev: Vec::new(),
+            mark_pos: Cell::new(None),
+            mark_prev: RefCell::new(Vec::new()),
             cache: RefCell::new(cache),
             vk,
         };
@@ -1312,6 +1326,8 @@ impl<'a> Qwen4Vk<'a> {
     pub fn reset(&mut self) -> Result<(), VkError> {
         self.pos = 0;
         self.prev.clear();
+        self.mark_pos.set(None);
+        self.mark_prev.borrow_mut().clear();
         for l in &self.w.layers {
             if let MixerW::Delta { hist, state, .. } = &l.mixer {
                 self.vk.fill_zero(hist)?;
@@ -1608,7 +1624,98 @@ impl<'a> Qwen4Vk<'a> {
         }
         self.pos = st.pos;
         self.prev.clone_from(&st.prev);
+        self.mark_pos.set(None);
+        self.mark_prev.borrow_mut().clear();
         Ok(())
+    }
+
+    /// Takes a device-side rollback point: the delta layers' conv histories and recurrent states and the PLE
+    /// history are copied device to device, and the position and n-gram ring are remembered. Attention KV and QSA
+    /// cells need nothing: after a rollback they are addressed only up to the restored position and overwritten there.
+    ///
+    /// # Errors
+    /// [`VkError`] when the copy fails.
+    pub fn mark(&self) -> Result<(), VkError> {
+        let mut rec = self.vk.record()?;
+        for l in &self.w.layers {
+            if let MixerW::Delta {
+                hist,
+                state,
+                hist_mark,
+                state_mark,
+                ..
+            } = &l.mixer
+            {
+                self.vk
+                    .copy_range(&mut rec, Bind::all(hist), Bind::all(hist_mark), hist.size());
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(state),
+                    Bind::all(state_mark),
+                    state.size(),
+                );
+            }
+            if let Some(p) = &l.ple {
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(&p.hist),
+                    Bind::all(&p.hist_mark),
+                    p.hist.size(),
+                );
+            }
+        }
+        self.vk.barrier(&mut rec);
+        let done = self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec));
+        self.vk.free_recorder(rec);
+        done?;
+        self.mark_pos.set(Some(self.pos));
+        *self.mark_prev.borrow_mut() = self.prev.clone();
+        Ok(())
+    }
+
+    /// Returns to the last [`Self::mark`]; returns the position it restored.
+    ///
+    /// # Errors
+    /// [`VkError`] when no point was taken or the copy fails.
+    pub fn rollback(&mut self) -> Result<u32, VkError> {
+        let Some(p) = self.mark_pos.get() else {
+            return Err(VkError::new("no rollback point was taken".into()));
+        };
+        let mut rec = self.vk.record()?;
+        for l in &self.w.layers {
+            if let MixerW::Delta {
+                hist,
+                state,
+                hist_mark,
+                state_mark,
+                ..
+            } = &l.mixer
+            {
+                self.vk
+                    .copy_range(&mut rec, Bind::all(hist_mark), Bind::all(hist), hist.size());
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(state_mark),
+                    Bind::all(state),
+                    state.size(),
+                );
+            }
+            if let Some(p) = &l.ple {
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(&p.hist_mark),
+                    Bind::all(&p.hist),
+                    p.hist.size(),
+                );
+            }
+        }
+        self.vk.barrier(&mut rec);
+        let done = self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec));
+        self.vk.free_recorder(rec);
+        done?;
+        self.pos = p;
+        self.prev.clone_from(&self.mark_prev.borrow());
+        Ok(p)
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).
@@ -1803,6 +1910,7 @@ impl<'a> Qwen4Vk<'a> {
                 out,
                 hist,
                 state,
+                ..
             } => {
                 self.mv(rec, qkv, &self.sc.cur, Bind::all(&self.sc.qkv))?;
                 self.mv(rec, gate, &self.sc.cur, Bind::all(&self.sc.z))?;

@@ -93,3 +93,44 @@ fn qwen4_vulkan_slot_round_trip_and_prefix_continue() {
     // only by Vulkan's rounding, so compare our two CPU paths to the Vulkan state's own saved continuation bytes.
     assert_eq!(cpu_n1.len(), cpu_last.len());
 }
+
+#[test]
+fn mark_and_rollback_restore_the_sequence_exactly() {
+    let cfg = Cfg4 {
+        state: 128,
+        ple_layer: Some(1),
+        interval: 4,
+        ple_type: GgmlType::Bf16,
+        index_ratio: 4,
+        index_heads: 2,
+        index_dim: 32,
+        index_top_k: 4,
+        ..Cfg4::base(31, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let mut vk = Qwen4Vk::open(&set, 64).expect("open");
+    let pre = [5u32, 12, 44, 3, 70];
+    let mut last = Vec::new();
+    for &t in &pre {
+        last = vk.step(t).expect("step pre");
+    }
+    let before = vk.slot_bytes(&pre, &last).expect("slot before");
+    vk.mark().expect("mark");
+    assert_eq!(vk.position(), pre.len() as u32);
+    let window = [33u32, 71, 18];
+    let mut first_pass = Vec::new();
+    for &t in &window {
+        first_pass.push(vk.step(t).expect("step window"));
+    }
+    assert_eq!(vk.rollback().expect("rollback 1"), pre.len() as u32);
+    let after = vk.slot_bytes(&pre, &last).expect("slot after");
+    assert_eq!(
+        before, after,
+        "rollback restores position, delta, PLE and history"
+    );
+    for (i, &t) in window.iter().enumerate() {
+        let again = vk.step(t).expect("step again");
+        assert_eq!(again, first_pass[i], "replayed window row {i} differs");
+    }
+    let _ = Qwen4Exp::load(&set).expect("cpu load");
+}
