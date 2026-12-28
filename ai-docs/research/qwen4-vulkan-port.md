@@ -188,6 +188,19 @@ below was written before the port; the current state is in this block and in `vu
     12,920,795,968 bytes, finite logits — identical cache counts to the earlier 472.6 s run but 56 s slower (cause
     unmeasured, likely machine load or clock variance; a cleaner rerun is open). Full `scripts/ci.sh` after this change:
     **567 s: 2,799 default + 1,051 device tests, 760/780 requirements**.
+  - **Chunk staging/compute overlap (same day):** `moe_chunk` is split into `moe_chunk_shared`, `moe_chunk_routed_subset`
+    and `moe_chunk_finish`, and an indexed (K-quant) chunk whose selected pairs mix resident and missing experts runs
+    the shared expert plus the already-resident routed pairs in phase 0 while the host stages the missing experts and
+    records their copy commands into the phase-1 recorder; after phase 0's fence the missing pairs, combine and
+    residual fold run (the two phases use slot tables 0..2 and 3..5 and pack gate/up rows compactly in pair order while
+    down still writes `moe_combine_t`'s pair rows). `tests/qwen4_overlap.rs` adds a Q5_K/Q6_K small-cache chunk test
+    (mixed residency) that matches the full-cache engine at `0.000e0`. Real UD-Q5_K_XL, 6 GiB: 2,060-token prefill
+    **10.02-10.13 -> 8.55 s (241.1 tok/s)** with the same 6,721 hits / 14,203 misses / 32.0 GiB read; 8-token prefill
+    cold 121.6 ms (65.8 tok/s), warm 41.4 ms (0 misses; within run noise); the full 65,536-token run dropped from
+    528.5 s (124.0 tok/s; earlier 472.6 s before the grouping/pinning changes) to **368.2 s = 178.0 tok/s** with the
+    same 215,528 hits / 490,432 misses / 1.11 TB read, 634,850 QSA selections, KV 2,960 MiB, device 12,920,795,968
+    bytes under the 13.5 GB cap and finite logits; final-logits parity rel 7.737e-2, top-1 equal to CPU (231), CPU batch 151.3 s; full `scripts/ci.sh`:
+    **534 s: 2,800 default + 1,051 device tests, 760/780 requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
@@ -195,6 +208,11 @@ below was written before the port; the current state is in this block and in `vu
     passes), 705,860 expert misses (1.59 TB read), 634,850 QSA cell selections, KV 2,960 MiB, peak device bytes
     12,920,267,584 (12.92 GB, under the 13.5 GB cap), finite logits. With profile-pinned eviction (below) the same run
     is **472.6 s = 138.7 tok/s**, 215,528 hits / 490,432 misses (1.11 TB read), device 12,920,795,968 bytes.
+  - Tried and not kept (same day): a 16-pair `kquant_matvec_slots16.comp` (exact bit-for-bit tests at 16/17/31/33
+    pairs, padded tail non-write) measured **10.57 s** on the 2,060-token prefill against **10.14 s** for the four-pair
+    kernel in the same session, and precomputed Q8_K 16-value activation sums (`q8k_sums.comp` plus `ds` in every
+    k-quant slot kernel) changed neither time materially (10.14 s; 10 tokens decode 27.0 ms/token vs 26.6-27.5 ms
+    noise), so both were reverted rather than kept for no gain.
   - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts. RADV imports
     anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`, both read-only and copy/shared
     maps). A host-RAM expert tier in 2 GiB of imported anonymous memory (CPU copies an expert once, decode reads it
@@ -230,23 +248,25 @@ below was written before the port; the current state is in this block and in `vu
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** speed is still below HIP (decode ~38 tok/s at 8 GiB on 10 tokens
-  against 83-86 in the parity harness; cold prefill 62.5 tok/s on 8 tokens / warm 205-207 tok/s, 2,060 tokens 203-206
-  tok/s and the full 64k run 124.0 tok/s (528.5 s; an earlier run of the same cache counts took 472.6 s = 138.7 tok/s)
-  against ~2,000; the 64k run reads 1.11 TB of experts). The HIP diff above lists the open mechanisms: partial-cache
-  per-layer id readback and staging overlap (the fully-resident device-id route exists), K-quant/cooperative prompt GEMM
-  (only Q8_0 has the f32 tiled GEMM), grouped/bucketed expert tile kernels (the chunk path has the four-pair tile;
-  8/16-pair tiles and precomputed Q8_K activation sums remain open), Q8_1 mmvq/Q6_K wave/row16, fused HC/shared
-  epilogues and pair/triple launches, and the unoverlapped CPU pool (slower than off); batched prompt attention/QSA
-  rows and split-KV f32 decode attention are built (f16/quant KV keep their per-token / single-workgroup kernels;
-  long-context decode speed with split-KV was not benchmarked separately). Wide Q8_0 matrices (rows >= 32, cols >= 2048)
-  use the f32 tiled GEMM, so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
-  production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh`
-  passed after chunk 512, chunk activation reuse, Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792
-  default + 1,051 device tests, 760 of 780 requirements covered), then after device routing and slot-indexed kernels
-  (577 s: 2,793 default + 1,051 device tests, 760/780 requirements), then after batched prompt attention/QSA rows and
-  split-KV f32 decode attention (505 s: 2,798 default + 1,051 device tests, 760/780 requirements), then after
-  profile-pinned eviction (522 s: 2,798 default + 1,051 device tests, 760/780 requirements), then after four-pair
-  grouping and adaptive pinning (**567 s: 2,799 default + 1,051 device tests, 760/780 requirements**). The speed gap against HIP is the remaining item-1 gate.
+  against 83-86 in the parity harness; cold prefill 65.8 tok/s on 8 tokens / warm ~193-207 tok/s, 2,060 tokens 241.1
+  tok/s and the full 64k run 178.0 tok/s (368.2 s; earlier 472.6 s and 528.5 s runs) against ~2,000; the 64k run reads
+  1.11 TB of experts). The HIP diff above lists the open mechanisms: per-layer id readback and HIP-style next-layer
+  staging prefetch (the current chunk overlap hides the staging of a mixed-resident layer behind its phase-0 compute;
+  a side queue or next-layer prefetch is still absent), K-quant/cooperative prompt GEMM (only Q8_0 has the f32 tiled
+  GEMM), grouped/bucketed expert tile kernels (the chunk path has the four-pair tile; 8/16-pair tiles and precomputed
+  Q8_K activation sums were tried and not kept), Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple
+  launches, and the unoverlapped CPU pool (slower than off); batched prompt attention/QSA rows and split-KV f32 decode
+  attention are built (f16/quant KV keep their per-token / single-workgroup kernels; long-context decode speed with
+  split-KV was not benchmarked separately). Wide Q8_0 matrices (rows >= 32, cols >= 2048) use the f32 tiled GEMM, so
+  chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those production-width matrices; the real
+  long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk
+  activation reuse, Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792 default + 1,051 device tests,
+  760 of 780 requirements covered), then after device routing and slot-indexed kernels (577 s: 2,793 default + 1,051
+  device tests, 760/780 requirements), then after batched prompt attention/QSA rows and split-KV f32 decode attention
+  (505 s: 2,798 default + 1,051 device tests, 760/780 requirements), then after profile-pinned eviction (522 s: 2,798
+  default + 1,051 device tests, 760/780 requirements), then after four-pair grouping and adaptive pinning (567 s: 2,799
+  default + 1,051 device tests, 760/780 requirements), then after chunk staging/compute overlap (**534 s: 2,800 default + 1,051 device tests, 760/780 requirements**). The
+  speed gap against HIP is the remaining item-1 gate.
 
 ## HIP vs Vulkan kernel diff (2026-12-28)
 

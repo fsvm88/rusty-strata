@@ -43,3 +43,41 @@ fn small_cache_decode_and_prefill_match_full_cache() {
         "fixture did not mix residency: {stats:?}"
     );
 }
+
+#[test]
+fn small_cache_quant_chunk_prefill_overlap_matches_full_cache() {
+    let cfg = Cfg4 {
+        state: 128,
+        ..Cfg4::base(
+            53,
+            Kinds4 {
+                mix: GgmlType::Q8_0,
+                exp_gu: GgmlType::Q5K,
+                exp_down: GgmlType::Q6K,
+                sh_gu: GgmlType::Q8_0,
+                sh_down: GgmlType::Q4K,
+            },
+            GgmlType::Bf16,
+        )
+    };
+    let set = set_of(&cfg);
+    let mut full = Qwen4Vk::open_with(&set, 64, 4096 << 20, None).expect("open full");
+    let mut small = Qwen4Vk::open_with(&set, 64, 2 << 20, None).expect("open small");
+    assert!(small.expert_slots() > 8 && small.expert_slots() < 32);
+    let _ = full.step(7).expect("full step");
+    let _ = small.step(7).expect("small step");
+    let prompt = [7u32, 1, 2, 3, 4, 5, 6, 8];
+    let want = full.prefill(&prompt).expect("full prefill");
+    let got = small.prefill(&prompt).expect("small prefill");
+    let d = rel(&got, &want);
+    eprintln!("small-cache quant chunk prefill vs full: {d:.3e}");
+    assert!(
+        d < 1e-4,
+        "small-cache quant chunk prefill differs from full: {d:.3e}"
+    );
+    let stats = small.take_expert_stats();
+    assert!(
+        stats.hits > 0 && stats.misses > 0,
+        "fixture did not mix residency during prefill: {stats:?}"
+    );
+}

@@ -543,6 +543,15 @@ impl ExpertCache {
     }
 }
 
+/// One selected (token, slot) expert pair of a prompt chunk, grouped by its cache slot for the slot-indexed kernels.
+#[derive(Clone, Copy)]
+struct ChunkPair {
+    gslot: usize,
+    p: u32,
+    t: u32,
+    addrs: [u64; 3],
+}
+
 struct MoeW {
     router: Mat,
     expert: ExpertSpec,
@@ -4089,58 +4098,42 @@ impl<'a> Qwen4Vk<'a> {
         Ok(())
     }
 
-    /// The routed experts of a prompt chunk through slot-indexed launches: one gate launch, one up launch, one
-    /// fused SwiGLU + Q8_K launch and one down launch for all token-slot pairs (no host expert grouping, no
-    /// gather/scatter copies). `expert_gate`/`expert_up`/`expert_act` are pair-major `[t * used][ff]` and
-    /// `down_out` is pair-major `[t * used][e]`, which is already `moe_combine_t`'s layout.
+    /// Runs the routed experts in `pairs` (sorted here by cache slot) through the slot-indexed launches. Gate/up
+    /// outputs and the SwiGLU activation are packed from row 0 in pair order, while the down projection writes each
+    /// pair's original row `p` in `down_out` (`moe_combine_t`'s layout); the tables of one phase live in `table_base`
+    /// .. `table_base + 2` so the two decode/chunk overlap phases do not touch each other's tables.
     #[allow(
         clippy::too_many_arguments,
-        reason = "layer, shape, routed ids, row count and kinds are all in scope"
+        reason = "layer, selected pairs, row count, kinds and table base are all in scope"
     )]
-    fn moe_chunk_routed_indexed(
+    fn moe_chunk_routed_subset(
         &self,
         rec: &mut Recorder,
-        il: usize,
         hp: &Hp4,
-        ids_rows: &[Vec<usize>],
+        pairs: &mut [ChunkPair],
         rows: u32,
         (gk, dk): (u32, u32),
+        table_base: usize,
     ) -> Result<(), VkError> {
-        let (e, ff, used) = (hp.n_embd, hp.n_ff_exp, hp.n_expert_used);
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        pairs.sort_unstable_by_key(|x| (x.gslot, x.p));
+        let (e, ff) = (hp.n_embd, hp.n_ff_exp);
         let cs = &self.csc;
-        let base = il * hp.n_expert;
-        let np = rows as usize * used;
+        let np = pairs.len();
         let e_blocks = (e / 256) as u32;
         let ff_blocks = (ff / 256) as u32;
-        let mut pairs: Vec<(usize, u32, u32, [u64; 3])> = Vec::with_capacity(np);
-        {
-            let c = self.cache.borrow();
-            for (t, ids) in ids_rows.iter().enumerate() {
-                for (s, &id) in ids.iter().enumerate() {
-                    let p = (t * used + s) as u32;
-                    let gslot = c.slot_of[base + id].ok_or_else(|| {
-                        VkError::new(format!("expert {id} of layer {il} missing from cache"))
-                    })?;
-                    let addrs = c.slot_addresses(gslot).ok_or_else(|| {
-                        VkError::new(format!(
-                            "slot {gslot} of layer {il} is outside the expert segments"
-                        ))
-                    })?;
-                    pairs.push((gslot, p, t as u32, addrs));
-                }
-            }
-        }
-        pairs.sort_by_key(|x| (x.0, x.1));
-        let mut groups = 0usize;
+        let mut groups4 = 0usize;
         {
             let mut at = 0usize;
-            while at < pairs.len() {
-                let gslot = pairs[at].0;
+            while at < np {
+                let gslot = pairs[at].gslot;
                 let mut end = at;
-                while end < pairs.len() && pairs[end].0 == gslot {
+                while end < np && pairs[end].gslot == gslot {
                     end += 1;
                 }
-                groups += (end - at).div_ceil(4);
+                groups4 += (end - at).div_ceil(4);
                 at = end;
             }
         }
@@ -4149,9 +4142,10 @@ impl<'a> Qwen4Vk<'a> {
         // falls back to the one-pair kernel).
         let use4 = gk <= 2
             && dk <= 2
-            && pairs.len() >= 4
-            && groups * 4 <= np * 3 / 2
+            && np >= 4
+            && groups4 * 4 <= np * 3 / 2
             && self.pipes.kquant_slots4.is_some();
+        let groups = if use4 { groups4 } else { np };
         let mut gate_tab = Vec::new();
         let mut up_tab = Vec::new();
         let mut down_tab = Vec::new();
@@ -4160,10 +4154,10 @@ impl<'a> Qwen4Vk<'a> {
             up_tab.reserve(groups * 4);
             down_tab.reserve(groups * 4);
             let mut at = 0usize;
-            while at < pairs.len() {
-                let gslot = pairs[at].0;
+            while at < np {
+                let gslot = pairs[at].gslot;
                 let mut end = at;
-                while end < pairs.len() && pairs[end].0 == gslot {
+                while end < np && pairs[end].gslot == gslot {
                     end += 1;
                 }
                 let mut j = at;
@@ -4173,13 +4167,14 @@ impl<'a> Qwen4Vk<'a> {
                     for k in 0..4 {
                         if k < cnt {
                             let e = pairs[j + k];
-                            gate_tab.push((e.3[0], e.1, e.2 * e_blocks));
-                            up_tab.push((e.3[1], e.1, e.2 * e_blocks));
-                            down_tab.push((e.3[2], e.1, e.1 * ff_blocks));
+                            let jj = (j + k) as u32;
+                            gate_tab.push((e.addrs[0], jj, e.t * e_blocks));
+                            up_tab.push((e.addrs[1], jj, e.t * e_blocks));
+                            down_tab.push((e.addrs[2], e.p, jj * ff_blocks));
                         } else {
-                            gate_tab.push((first.3[0], 0x8000_0000, first.2 * e_blocks));
-                            up_tab.push((first.3[1], 0x8000_0000, first.2 * e_blocks));
-                            down_tab.push((first.3[2], 0x8000_0000, first.1 * ff_blocks));
+                            gate_tab.push((first.addrs[0], 0x8000_0000, first.t * e_blocks));
+                            up_tab.push((first.addrs[1], 0x8000_0000, first.t * e_blocks));
+                            down_tab.push((first.addrs[2], 0x8000_0000, (j as u32) * ff_blocks));
                         }
                     }
                     j += cnt;
@@ -4190,15 +4185,16 @@ impl<'a> Qwen4Vk<'a> {
             gate_tab.reserve(np);
             up_tab.reserve(np);
             down_tab.reserve(np);
-            for &(_, p, t, addrs) in &pairs {
-                gate_tab.push((addrs[0], p, t * e_blocks));
-                up_tab.push((addrs[1], p, t * e_blocks));
-                down_tab.push((addrs[2], p, p * ff_blocks));
+            for (j, e) in pairs.iter().enumerate() {
+                let jj = j as u32;
+                gate_tab.push((e.addrs[0], jj, e.t * e_blocks));
+                up_tab.push((e.addrs[1], jj, e.t * e_blocks));
+                down_tab.push((e.addrs[2], e.p, jj * ff_blocks));
             }
         }
-        self.write_slot_table(0, &gate_tab)?;
-        self.write_slot_table(1, &up_tab)?;
-        self.write_slot_table(2, &down_tab)?;
+        self.write_slot_table(table_base, &gate_tab)?;
+        self.write_slot_table(table_base + 1, &up_tab)?;
+        self.write_slot_table(table_base + 2, &down_tab)?;
         let (pipe, grid_y) = if use4 {
             (
                 self.pipes.kquant_slots4.as_ref().ok_or_else(|| {
@@ -4228,7 +4224,7 @@ impl<'a> Qwen4Vk<'a> {
             rec,
             pipe,
             &[
-                Bind::all(tabs[0].buffer()),
+                Bind::all(tabs[table_base].buffer()),
                 Bind::all(&cs.act_q),
                 Bind::all(&cs.act_d),
                 Bind::all(&cs.expert_gate),
@@ -4242,7 +4238,7 @@ impl<'a> Qwen4Vk<'a> {
             rec,
             pipe,
             &[
-                Bind::all(tabs[1].buffer()),
+                Bind::all(tabs[table_base + 1].buffer()),
                 Bind::all(&cs.act_q),
                 Bind::all(&cs.act_d),
                 Bind::all(&cs.expert_up),
@@ -4272,7 +4268,7 @@ impl<'a> Qwen4Vk<'a> {
             rec,
             pipe,
             &[
-                Bind::all(tabs[2].buffer()),
+                Bind::all(tabs[table_base + 2].buffer()),
                 Bind::all(&cs.act_q),
                 Bind::all(&cs.act_d),
                 Bind::all(&cs.down_out),
@@ -4281,6 +4277,127 @@ impl<'a> Qwen4Vk<'a> {
             &push_mat(e, ff, dk),
             [(e as u32).div_ceil(8).max(1), grid_y, 1],
         )
+    }
+
+    /// The routed experts of a prompt chunk through slot-indexed launches: all token-slot pairs in one pass, with
+    /// gate/up outputs packed in pair order and `down_out` in `moe_combine_t`'s pair-major layout.
+    fn moe_chunk_routed_indexed(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        ids_rows: &[Vec<usize>],
+        rows: u32,
+        kinds: (u32, u32),
+    ) -> Result<(), VkError> {
+        let used = hp.n_expert_used;
+        let base = il * hp.n_expert;
+        let mut pairs = Vec::with_capacity(rows as usize * used);
+        {
+            let c = self.cache.borrow();
+            for (t, ids) in ids_rows.iter().enumerate() {
+                for (s, &id) in ids.iter().enumerate() {
+                    let p = (t * used + s) as u32;
+                    let gslot = c.slot_of[base + id].ok_or_else(|| {
+                        VkError::new(format!("expert {id} of layer {il} missing from cache"))
+                    })?;
+                    let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                        VkError::new(format!(
+                            "slot {gslot} of layer {il} is outside the expert segments"
+                        ))
+                    })?;
+                    pairs.push(ChunkPair {
+                        gslot,
+                        p,
+                        t: t as u32,
+                        addrs,
+                    });
+                }
+            }
+        }
+        self.moe_chunk_routed_subset(rec, hp, &mut pairs, rows, kinds, 0)
+    }
+
+    /// The shared expert of layer `il` for a prompt chunk into `shared_out`/`shared_z`.
+    fn moe_chunk_shared(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        rows: u32,
+    ) -> Result<(), VkError> {
+        let cs = &self.csc;
+        let l = &self.w.layers[il];
+        let sh_gate = l.moe.sh_gate.as_ref();
+        let pre = self.quantize_chunk_act(rec, &cs.cur, sh_gate.cols, sh_gate.kind, rows)?;
+        for (m, out) in [
+            (sh_gate, &cs.expert_gate),
+            (l.moe.sh_up.as_ref(), &cs.expert_up),
+        ] {
+            if let Some(fmt) = pre
+                && m.cols == sh_gate.cols
+                && act_fmt(m.kind) == Some(fmt)
+            {
+                self.mv_chunk_preq(rec, &m, out, rows, fmt)?;
+            } else {
+                self.mv_chunk(rec, &m, &cs.cur, out, rows)?;
+            }
+        }
+        let n = (rows as usize * hp.n_ff_shexp) as u32;
+        let push = n.to_le_bytes().to_vec();
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.silu_mul,
+            &[
+                Bind::all(&cs.expert_gate),
+                Bind::all(&cs.expert_up),
+                Bind::all(&cs.expert_act),
+            ],
+            &push,
+            [n.div_ceil(64).max(1), 1, 1],
+        )?;
+        self.mv_chunk(
+            rec,
+            &l.moe.sh_down.as_ref(),
+            &cs.expert_act,
+            &cs.shared_out,
+            rows,
+        )?;
+        self.mv_chunk(
+            rec,
+            &l.moe.sh_gate_inp.as_ref(),
+            &cs.cur,
+            &cs.shared_z,
+            rows,
+        )
+    }
+
+    /// Combines the routed output rows and shared expert and folds the FFN into the residual streams of a chunk.
+    fn moe_chunk_finish(&self, rec: &mut Recorder, hp: &Hp4, rows: u32) -> Result<(), VkError> {
+        let (e, used, hc, he) = (hp.n_embd, hp.n_expert_used, hp.hc, hp.n_embd * hp.hc);
+        let inv = 1.0f32 / hc as f32;
+        let cs = &self.csc;
+        let mut push = Vec::new();
+        for w in [e as u32, used as u32, 1u32, 0u32, rows, 0u32, 0u32, 0u32] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.moe_combine_t,
+            &[
+                Bind::all(&self.sc.zero),
+                Bind::all(&cs.down_out),
+                Bind::all(cs.wts.buffer()),
+                Bind::all(&cs.shared_out),
+                Bind::all(&cs.shared_z),
+                Bind::all(&cs.ffn),
+            ],
+            &push,
+            [(e as u32).div_ceil(64).max(1), rows, 1],
+        )?;
+        self.hc_combine_rows(rec, &cs.ffn, &cs.inject_f, e, hc, he, inv, rows)
     }
 
     fn moe_chunk(
@@ -4293,11 +4410,7 @@ impl<'a> Qwen4Vk<'a> {
     ) -> Result<(), VkError> {
         let e = hp.n_embd;
         let used = hp.n_expert_used;
-        let hc = hp.hc;
-        let he = e * hc;
         let ff = hp.n_ff_exp;
-        let shff = hp.n_ff_shexp;
-        let inv = 1.0f32 / hc as f32;
         let l = &self.w.layers[il];
         let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for (t, ids) in ids_rows.iter().enumerate() {
@@ -4327,73 +4440,11 @@ impl<'a> Qwen4Vk<'a> {
         }
         self.csc.expert_idx.write(0, &idx)?;
         let cs = &self.csc;
-        // shared expert
-        let sh_gate = l.moe.sh_gate.as_ref();
-        let pre = self.quantize_chunk_act(rec, &cs.cur, sh_gate.cols, sh_gate.kind, rows)?;
-        for (m, out) in [
-            (sh_gate, &cs.expert_gate),
-            (l.moe.sh_up.as_ref(), &cs.expert_up),
-        ] {
-            if let Some(fmt) = pre
-                && m.cols == sh_gate.cols
-                && act_fmt(m.kind) == Some(fmt)
-            {
-                self.mv_chunk_preq(rec, &m, out, rows, fmt)?;
-            } else {
-                self.mv_chunk(rec, &m, &cs.cur, out, rows)?;
-            }
-        }
-        let n = (rows as usize * shff) as u32;
-        let push = n.to_le_bytes().to_vec();
-        run(
-            &self.vk,
-            rec,
-            &self.pipes.silu_mul,
-            &[
-                Bind::all(&cs.expert_gate),
-                Bind::all(&cs.expert_up),
-                Bind::all(&cs.expert_act),
-            ],
-            &push,
-            [n.div_ceil(64).max(1), 1, 1],
-        )?;
-        self.mv_chunk(
-            rec,
-            &l.moe.sh_down.as_ref(),
-            &cs.expert_act,
-            &cs.shared_out,
-            rows,
-        )?;
-        self.mv_chunk(
-            rec,
-            &l.moe.sh_gate_inp.as_ref(),
-            &cs.cur,
-            &cs.shared_z,
-            rows,
-        )?;
+        self.moe_chunk_shared(rec, il, hp, rows)?;
         let indexed_kinds = self.indexed_expert_kinds(&l.moe, hp);
         if let Some(kinds) = indexed_kinds {
             self.moe_chunk_routed_indexed(rec, il, hp, ids_rows, rows, kinds)?;
-            let mut push = Vec::new();
-            for w in [e as u32, used as u32, 1u32, 0u32, rows, 0u32, 0u32, 0u32] {
-                push.extend_from_slice(&w.to_le_bytes());
-            }
-            run(
-                &self.vk,
-                rec,
-                &self.pipes.moe_combine_t,
-                &[
-                    Bind::all(&self.sc.zero),
-                    Bind::all(&cs.down_out),
-                    Bind::all(cs.wts.buffer()),
-                    Bind::all(&cs.shared_out),
-                    Bind::all(&cs.shared_z),
-                    Bind::all(&cs.ffn),
-                ],
-                &push,
-                [(e as u32).div_ceil(64).max(1), rows, 1],
-            )?;
-            self.hc_combine_rows(rec, &cs.ffn, &cs.inject_f, e, hc, he, inv, rows)?;
+            self.moe_chunk_finish(rec, hp, rows)?;
             return Ok(());
         }
         let base = il * hp.n_expert;
@@ -4511,27 +4562,7 @@ impl<'a> Qwen4Vk<'a> {
                 cursor += uses.len();
             }
         }
-        let mut push = Vec::new();
-        for w in [e as u32, used as u32, 1u32, 0u32, rows, 0u32, 0u32, 0u32] {
-            push.extend_from_slice(&w.to_le_bytes());
-        }
-        run(
-            &self.vk,
-            rec,
-            &self.pipes.moe_combine_t,
-            &[
-                Bind::all(&self.sc.zero),
-                Bind::all(&cs.down_out),
-                Bind::all(cs.wts.buffer()),
-                Bind::all(&cs.shared_out),
-                Bind::all(&cs.shared_z),
-                Bind::all(&cs.ffn),
-            ],
-            &push,
-            [(e as u32).div_ceil(64).max(1), rows, 1],
-        )?;
-        self.hc_combine_rows(rec, &cs.ffn, &cs.inject_f, e, hc, he, inv, rows)?;
-        Ok(())
+        self.moe_chunk_finish(rec, hp, rows)
     }
 
     fn run_chunk(
@@ -4664,9 +4695,118 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 ids_rows.push(row);
             }
-            rec = self.vk.record()?;
-            self.ensure_experts_into(&mut rec, il, &unique, true)?;
-            self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
+            let base = il * hp.n_expert;
+            let used = hp.n_expert_used;
+            let mut hit_pairs = Vec::new();
+            let mut miss_meta: Vec<(u32, u32, usize)> = Vec::new();
+            let mut split = None;
+            if let Some(kinds) = self.indexed_expert_kinds(&self.w.layers[il].moe, &hp) {
+                let c = self.cache.borrow();
+                for (t_row, ids) in ids_rows.iter().enumerate() {
+                    for (s, &id) in ids.iter().enumerate() {
+                        let p = (t_row * used + s) as u32;
+                        match c.slot_of[base + id] {
+                            Some(gslot) => {
+                                let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                                    VkError::new(format!(
+                                        "slot {gslot} of layer {il} is outside the expert segments"
+                                    ))
+                                })?;
+                                hit_pairs.push(ChunkPair {
+                                    gslot,
+                                    p,
+                                    t: t_row as u32,
+                                    addrs,
+                                });
+                            }
+                            None => miss_meta.push((t_row as u32, p, id)),
+                        }
+                    }
+                }
+                if !hit_pairs.is_empty() && !miss_meta.is_empty() {
+                    split = Some(kinds);
+                }
+            }
+            if let Some(kinds) = split {
+                // Phase 0: shared expert and the already-resident routed pairs run while the host stages this
+                // layer's missing experts (and records their copy commands) into the next recorder.
+                let mut rec0 = self.vk.record()?;
+                self.moe_chunk_shared(&mut rec0, il, &hp, rows)?;
+                self.moe_chunk_routed_subset(&mut rec0, &hp, &mut hit_pairs, rows, kinds, 0)?;
+                self.vk.finish(&rec0)?;
+                let pending0 = match self.vk.start(&rec0) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.vk.free_recorder(rec0);
+                        return Err(e);
+                    }
+                };
+                let mut rec1 = match self.vk.record() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = self.vk.wait(pending0);
+                        self.vk.free_recorder(rec0);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = self.ensure_experts_into(&mut rec1, il, &unique, true) {
+                    let _ = self.vk.wait(pending0);
+                    self.vk.free_recorder(rec0);
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                if let Err(e) = self.vk.wait(pending0) {
+                    self.vk.free_recorder(rec0);
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                self.vk.free_recorder(rec0);
+                let built: Result<Vec<ChunkPair>, VkError> = (|| {
+                    let mut miss_pairs = Vec::with_capacity(miss_meta.len());
+                    let c = self.cache.borrow();
+                    for (t_row, p, id) in miss_meta {
+                        let gslot = c.slot_of[base + id].ok_or_else(|| {
+                            VkError::new(format!("expert {id} of layer {il} missing after staging"))
+                        })?;
+                        let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                            VkError::new(format!(
+                                "slot {gslot} of layer {il} is outside the expert segments"
+                            ))
+                        })?;
+                        miss_pairs.push(ChunkPair {
+                            gslot,
+                            p,
+                            t: t_row,
+                            addrs,
+                        });
+                    }
+                    Ok(miss_pairs)
+                })();
+                let mut miss_pairs = match built {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.vk.free_recorder(rec1);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = self
+                    .moe_chunk_routed_subset(&mut rec1, &hp, &mut miss_pairs, rows, kinds, 3)
+                    .and_then(|()| self.moe_chunk_finish(&mut rec1, &hp, rows))
+                {
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                if let Err(e) = self.vk.finish(&rec1).and_then(|()| self.vk.submit(&rec1)) {
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                self.vk.free_recorder(rec1);
+                rec = self.vk.record()?;
+            } else {
+                rec = self.vk.record()?;
+                self.ensure_experts_into(&mut rec, il, &unique, true)?;
+                self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
+            }
         }
         if want_logits {
             let off = ((t - 1) * he * 4) as u64;
