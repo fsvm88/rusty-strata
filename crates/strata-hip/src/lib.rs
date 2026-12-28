@@ -5523,7 +5523,8 @@ impl Hip {
             return Err(HipError::Invalid("mamba2 head and group counts".into()));
         }
         let state_cells = product(&[di, ds]);
-        let ok = f32_fits(0, product(&[di, cd]).saturating_add(nh), zxbcdt.bytes)
+        // `zxbcdt` is `z (di) | xBC (cd) | dt (nh)`: the projection width is a sum, not `di * cd`.
+        let ok = f32_fits(0, di.saturating_add(cd).saturating_add(nh), zxbcdt.bytes)
             && f32_fits(0, di.saturating_add(product(&[2, ng, ds])), conv_out.bytes)
             && f32_fits(0, nh, dt_b.bytes)
             && f32_fits(0, nh, a.bytes)
