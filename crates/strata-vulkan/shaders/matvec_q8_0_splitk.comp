@@ -1,0 +1,59 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// y[t][r] = W[r] . x[t] for Q8_0 weights on small-row, long-column matrices: one 256-thread workgroup per output row
+// spreads the row's blocks over threads instead of walking them on one thread, then reduces the eight per-block
+// accumulators in a workgroup tree. Grid [rows, n, 1]. Same 9-word repacked blocks as `matvec_q8_0_exact`; the block
+// summation order differs (split-K), so this is used only where the Qwen4 path does not need the CPU's exact order.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint rows; uint nb; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+shared float red[8u * 256u];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (r >= pc.rows) {
+        return;
+    }
+    const uint first = tok * pc.nb;
+    precise float a[8];
+    [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+        a[l] = 0.0;
+    }
+    for (uint b = t; b < pc.nb; b += 256u) {
+        const uint at = (r * pc.nb + b) * 9u;
+        precise float d = uintBitsToFloat(uint(w[at])) * xd[first + b];
+        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+            const int s = dotPacked4x8EXT(w[at + 1u + l], xq[(first + b) * 8u + l]);
+            a[l] = fma(d, float(s), a[l]);
+        }
+    }
+    [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+        red[l * 256u + t] = a[l];
+    }
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1u) {
+        if (t < h) {
+            [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+                red[l * 256u + t] = red[l * 256u + t] + red[l * 256u + t + h];
+            }
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        precise float s04 = red[0u * 256u] + red[4u * 256u];
+        precise float s26 = red[2u * 256u] + red[6u * 256u];
+        precise float s15 = red[1u * 256u] + red[5u * 256u];
+        precise float s37 = red[3u * 256u] + red[7u * 256u];
+        precise float even = s04 + s26;
+        precise float odd = s15 + s37;
+        precise float sum = even + odd;
+        y[tok * pc.rows + r] = sum;
+    }
+}

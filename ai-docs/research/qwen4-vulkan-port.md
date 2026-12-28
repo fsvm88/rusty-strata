@@ -43,6 +43,16 @@ below was written before the port; the current state is in this block and in `vu
     8-token prefill cold 280.6 ms (28.5 tok/s) -> **170.6 ms (46.9 tok/s)**, warm 80.4 -> 76.8 ms (104.1 tok/s).
     2,060-token long prefill 27.9 s (73.8 tok/s) -> 23.66 s (87.1 tok/s), and with the gather/scatter kernels
     below 22.89 s (90.0 tok/s); final logits relative 7.509e-2, top-1 equal to CPU.
+  - **Small-row Q8_0 split-K matvec (same day):** Q8_0 dense matrices with few rows and long columns (rows <= 512,
+    cols >= 2048: HC down/inject, beta/alpha, shared gate/up, attention k/v) ran one thread per row with too few
+    threads to fill the card (a 256x8192 matvec measured 154 us at idle clocks vs 26 us for 8192x2048). A new GLSL
+    `matvec_q8_0_splitk` gives each row a 256-thread workgroup and reduces the eight accumulators in a worktree;
+    it is used by both decode and chunk for those shapes (the chunk/step outputs stay bit-equal, while its summation
+    order is not the CPU-exact `matvec_q8_0_exact` order; `nemochonk` keeps the exact kernel). 8 GiB cache, 10
+    tokens: 30.1 ms/token (33.2 tok/s) -> **27.3 ms/token (36.6 tok/s)**; 6 GiB: 31.5 -> **31.5 ms/token
+    (31.8 tok/s)**; 5-token 8 GiB: 30.5 ms/token (32.8 tok/s), parity rel 1.7e-2..8.3e-2 top-1 5/5 (improved from
+    4/5). New `tests/matvec_q8_splitk.rs` checks it against the exact kernel within f32 rounding. The 64k prefill
+    re-run with it (and gather/scatter) is in the full-prompt bullet below: 1,003.8 s / 65.3 tok/s.
   - **Chunk MoE gather/scatter (same day):** the chunked prefill path gathered each expert group's token rows and
     scattered its outputs with one copy per token use (~1.3M copy commands for 2,060 tokens); a new rust-gpu
     `rows::gather_scatter` kernel replaces them with one gather and one scatter dispatch per expert group (the
@@ -57,11 +67,10 @@ below was written before the port; the current state is in this block and in `vu
     prompt keeps relative 2.3e-2..6.5e-2 and top-1 4/5. Tried and removed: chunk weight-reuse kernels (4-token
     `kquant_matvec_t4` and `matvec_q8_0_exact4` in the chunk path) were bit-identical but did not speed up the
     2,060-token prefill and slowed the 8-token warm prefill, so the chunk path stays on the existing kernels.
-  - **Full 65,536-token real prefill re-run after the speed passes** (same file, 6 GiB cache, f32 KV, context
-    65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): **1,013.2 s = 64.7 tok/s** (from 1,116.9 s = 58.7 tok/s),
-    1,228,401 expert misses (2.77 TB read), 634,950 QSA cell selections, KV 2,960 MiB, peak device bytes
-    12,637,611,840 (12.64 GB, under the 13.5 GB cap), finite logits. The decode dispatch pass leaves the chunked
-    prefill path unchanged, so the gain is from parallel expert staging and inline chunk upload copies.
+  - **Full 65,536-token real prefill re-run after all the speed passes** (same file, 6 GiB cache, f32 KV,
+    context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): **1,003.8 s = 65.3 tok/s** (from 1,116.9 s = 58.7 tok/s;
+    1,013.2 s before gather/scatter and split-K), 1,222,617 expert misses (2.76 TB read), 634,950 QSA cell
+    selections, KV 2,960 MiB, peak device bytes 12,637,611,840 (12.64 GB, under the 13.5 GB cap), finite logits.
   - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts. RADV imports
     anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`, both read-only and copy/shared
     maps). A host-RAM expert tier in 2 GiB of imported anonymous memory (CPU copies an expert once, decode reads it
@@ -101,8 +110,8 @@ below was written before the port; the current state is in this block and in `vu
   remaining decode time is ~13-15 ms of device compute (one router readback wait and submit per layer) plus
   ~10-19 ms of parallel host staging, partly overlapped with resident/shared expert compute; the CPU pool is
   slower and not overlapped; no paged/ring KV; QSA sparse attention is a single cell-list decode loop per row in
-  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed after the gather/scatter and dispatch passes on 2026-12-28 (506 s: 2,790 default +
-  1,051 device tests, 760 of 780 requirements covered). The speed gap against HIP is the remaining item-1 gate.
+  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed after the split-K, gather/scatter and dispatch passes on 2026-12-28 (508 s: 2,791
+  default + 1,051 device tests, 760 of 780 requirements covered). The speed gap against HIP is the remaining item-1 gate.
 
 ## Inventory (original, 2026-12-28)
 

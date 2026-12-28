@@ -685,6 +685,7 @@ impl ChunkScratch {
 struct Pipes {
     matvec: Pipeline,
     matvec_q8_0: Pipeline,
+    matvec_q8_0_split: Pipeline,
     kquant: Pipeline,
     kquant_t: Pipeline,
     rmsnorm: Pipeline,
@@ -1540,6 +1541,7 @@ impl<'a> Qwen4Vk<'a> {
         let pipes = Box::new(Pipes {
             matvec: glsl(&vk, "matvec_f32_t", 3, 12, None)?,
             matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
+            matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, None)?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
@@ -4690,14 +4692,25 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
                 push.extend_from_slice(&(nb as u32).to_le_bytes());
                 let w = Bind::range(m.buffer, m.offset, m.len);
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.matvec_q8_0,
-                    &[w, Bind::all(q), Bind::all(d), y],
-                    &push,
-                    [(m.rows as u32).div_ceil(64).max(1), 1, 1],
-                )
+                if m.rows <= 512 && nb >= 64 {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0_split,
+                        &[w, Bind::all(q), Bind::all(d), y],
+                        &push,
+                        [m.rows as u32, 1, 1],
+                    )
+                } else {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0,
+                        &[w, Bind::all(q), Bind::all(d), y],
+                        &push,
+                        [(m.rows as u32).div_ceil(64).max(1), 1, 1],
+                    )
+                }
             }
             WKind::Quant(kind) => {
                 let mut push = Vec::new();
@@ -4784,14 +4797,25 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
                 push.extend_from_slice(&(nb as u32).to_le_bytes());
                 let w = Bind::range(m.buffer, m.offset, m.len);
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.matvec_q8_0,
-                    &[w, Bind::all(&self.sc.act_q), Bind::all(&self.sc.act_d), y],
-                    &push,
-                    [(m.rows as u32).div_ceil(64).max(1), 1, 1],
-                )
+                if m.rows <= 512 && nb >= 64 {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0_split,
+                        &[w, Bind::all(&self.sc.act_q), Bind::all(&self.sc.act_d), y],
+                        &push,
+                        [m.rows as u32, 1, 1],
+                    )
+                } else {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0,
+                        &[w, Bind::all(&self.sc.act_q), Bind::all(&self.sc.act_d), y],
+                        &push,
+                        [(m.rows as u32).div_ceil(64).max(1), 1, 1],
+                    )
+                }
             }
             WKind::Quant(kind) => {
                 let nb = if kind == 4 { m.cols / 32 } else { m.cols / 256 };
@@ -4904,14 +4928,25 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
                 push.extend_from_slice(&(nb as u32).to_le_bytes());
                 let w = Bind::range(m.buffer, m.offset, m.len);
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.matvec_q8_0,
-                    &[w, Bind::all(&cs.act_q), Bind::all(&cs.act_d), Bind::all(y)],
-                    &push,
-                    [(m.rows as u32).div_ceil(64).max(1), rows, 1],
-                )
+                if m.rows <= 512 && nb >= 64 {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0_split,
+                        &[w, Bind::all(&cs.act_q), Bind::all(&cs.act_d), Bind::all(y)],
+                        &push,
+                        [m.rows as u32, rows, 1],
+                    )
+                } else {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0,
+                        &[w, Bind::all(&cs.act_q), Bind::all(&cs.act_d), Bind::all(y)],
+                        &push,
+                        [(m.rows as u32).div_ceil(64).max(1), rows, 1],
+                    )
+                }
             }
             WKind::Quant(kind) => {
                 let block_elems = if kind == 4 { 32usize } else { 256 };
