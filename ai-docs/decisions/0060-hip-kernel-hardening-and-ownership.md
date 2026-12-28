@@ -38,11 +38,11 @@ Do not use a grid barrier: workgroups are not guaranteed to be co-resident. Spli
 
 The pinned error word is the status: `0` includes the result, `1` is a device timeout, `2` is a CPU-job failure. The wait kernel writes `1` only on timeout and otherwise leaves a CPU-written `2` intact. The combine reads the status with system-scope acquire order. No new grid-wide counter or cooperative launch is needed.
 
-The host clears the error word before a new job **only after the previous join's consume acknowledgment**. In the normal layer sequence, the next router publish/download is stream-ordered after the previous join and is awaited before the next spawn; that is the acknowledgment. Reset takes the old `Inflight`, synchronises, and only then clears the join error and fused-route counter. This avoids both stale-error retries and clearing a word a previous kernel still reads.
+Before each new spawn, the host reads the previous join's status **after the previous join's consume acknowledgment**. A nonzero status is returned immediately and left untouched; only status zero may be cleared for the new job. In the normal layer sequence, the next router publish/download is stream-ordered after the previous join and is awaited before the next spawn; that is the acknowledgment. This check-before-clear rule is essential: an unconditional clear at the next layer would erase a non-final layer's timeout or CPU failure before `step_rows` reads it. Reset takes the old `Inflight`, synchronises, and only then clears both join words and the fused-route counter. This avoids stale-error retries, lost early-layer failures, and clearing a word a previous kernel still reads.
 
 The extra wait launch is a correctness-first cost. Compare it against the old fused launch on the real harness before deciding whether a more complicated single-launch status protocol is justified. The old per-workgroup polling and block-0-only error store are removed.
 
-Tests cover publication before, at and after the deadline, more than 256 outputs, CPU failure, timeout, and reset followed by a successful step. Every workgroup must make the same include/omit decision, and every timeout must be visible to the caller.
+Tests cover publication before, at and after the deadline, more than 256 outputs, CPU failure, timeout, and reset followed by a successful step. Recovery tests also prove that a non-final-layer failure is reported rather than erased by the next spawn. Every workgroup must make the same include/omit decision, and every timeout must be visible to the caller.
 
 ### D4. Library errors are values, never process exits
 
