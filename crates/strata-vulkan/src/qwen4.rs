@@ -826,6 +826,8 @@ struct Pipes {
     ple_conv: Pipeline,
     ple_conv_rows: Pipeline,
     delta_conv: Pipeline,
+    delta_conv_par: Pipeline,
+    delta_conv_hist: Pipeline,
     delta_gates: Pipeline,
     gdn: Pipeline,
     delta_head_gate: Pipeline,
@@ -1691,6 +1693,8 @@ impl<'a> Qwen4Vk<'a> {
             ple_conv: rust(&vk, "ple::ple_conv", 6, 16, None)?,
             ple_conv_rows: rust(&vk, "ple::ple_conv_rows", 6, 16, None)?,
             delta_conv: glsl(&vk, "delta_conv", 5, 16, None)?,
+            delta_conv_par: glsl(&vk, "delta_conv_par", 4, 16, None)?,
+            delta_conv_hist: glsl(&vk, "delta_conv_hist", 2, 16, None)?,
             delta_gates: glsl(&vk, "delta_gates", 5, 8, None)?,
             gdn: glsl(&vk, "gdn", 5, 20, None)?,
             delta_head_gate: glsl(&vk, "delta_head_gate", 4, 8, None)?,
@@ -3637,24 +3641,55 @@ impl<'a> Qwen4Vk<'a> {
                     &push,
                     [((nv as u32) * rows).div_ceil(64).max(1), 1, 1],
                 )?;
+                let km1 = kernel.saturating_sub(1);
                 let mut push = Vec::new();
                 for w in [conv_dim as u32, kernel as u32, rows, 0u32] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.delta_conv,
-                    &[
-                        Bind::all(hist),
-                        Bind::all(&cs.qkv),
-                        Bind::all(conv_w),
-                        Bind::all(&cs.conv_out),
-                        Bind::all(&self.sc.zero),
-                    ],
-                    &push,
-                    [(conv_dim as u32).div_ceil(64), 1, 1],
-                )?;
+                if rows as usize >= km1 && kernel > 0 {
+                    // Token-parallel causal depthwise conv (the same per-output arithmetic) and a separate history
+                    // update; the sequential kernel is kept for chunks shorter than the window.
+                    let mut pp = Vec::new();
+                    for w in [conv_dim as u32, kernel as u32, rows] {
+                        pp.extend_from_slice(&w.to_le_bytes());
+                    }
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_conv_par,
+                        &[
+                            Bind::all(hist),
+                            Bind::all(&cs.qkv),
+                            Bind::all(conv_w),
+                            Bind::all(&cs.conv_out),
+                        ],
+                        &pp,
+                        [(conv_dim as u32).div_ceil(64), rows, 1],
+                    )?;
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_conv_hist,
+                        &[Bind::all(hist), Bind::all(&cs.qkv)],
+                        &pp,
+                        [(conv_dim as u32).div_ceil(64), 1, 1],
+                    )?;
+                } else {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_conv,
+                        &[
+                            Bind::all(hist),
+                            Bind::all(&cs.qkv),
+                            Bind::all(conv_w),
+                            Bind::all(&cs.conv_out),
+                            Bind::all(&self.sc.zero),
+                        ],
+                        &push,
+                        [(conv_dim as u32).div_ceil(64), 1, 1],
+                    )?;
+                }
                 let mut push = Vec::new();
                 for w in [
                     hp.linear.n_k_heads as u32,
