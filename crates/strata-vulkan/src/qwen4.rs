@@ -4,19 +4,43 @@
 //! dequantised to f32 on upload (BF16/F16 matrices round their input through `round_act` as the CPU does); quantised
 //! activation paths and the expert store come later (M1/M3 in `ai-docs/research/qwen4-vulkan-port.md`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::{Bind, Buffer, Pipeline, VkError, Vulkan, rust_shader, shader};
 
-/// A weight matrix held as exact f32 values (row-major, `rows x cols`), plus the input-rounding mode of its source
-/// type (`0` F16, `1` BF16, `None` no rounding).
+/// How a matrix's weights are held on the device.
+enum MatData {
+    /// Exact f32 values, row-major.
+    F32(Buffer),
+    /// Q8_0 weights repacked to the 9-word device layout (f32 scale bits + 32 int8 bytes per block).
+    Q8_0(Buffer),
+    /// Raw GGUF blocks of a k-quant/IQ kind (`0` Q4_K, `1` Q5_K, `2` Q6_K, `3` IQ4_XS, `4` IQ4_NL), padded a word
+    /// past the end for unaligned block reads.
+    Quant(Buffer, u32),
+}
+
+/// A weight matrix held in one device form, `rows x cols`, plus the input-rounding mode of its source type (`0` F16,
+/// `1` BF16, `None` no rounding) for the f32 form.
 struct Mat {
-    w: Buffer,
     rows: usize,
     cols: usize,
     round: Option<u32>,
+    data: MatData,
+}
+
+impl Mat {
+    fn bytes(&self) -> u64 {
+        match &self.data {
+            MatData::F32(b) => b.size(),
+            MatData::Q8_0(b) => b.size(),
+            MatData::Quant(b, _) => b.size(),
+        }
+    }
 }
 
 /// A hyper-connection block's weights.
@@ -100,11 +124,134 @@ struct QsaW {
     max_blocks: usize,
 }
 
+/// Where one layer's routed expert matrices live in the GGUF (loaded on demand into the expert cache).
+struct ExpertSpec {
+    gate: String,
+    up: String,
+    down: String,
+    e: usize,
+    ff: usize,
+    nexp: usize,
+}
+
+/// One cached expert: its three matrices and the device bytes they hold.
+struct ExpertEntry {
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+    bytes: u64,
+    used: u64,
+}
+
+/// A budgeted LRU cache of routed experts on the device (first cut: no placement/profile, one upload per miss).
+struct ExpertCache {
+    entries: HashMap<(usize, usize), ExpertEntry>,
+    bytes: u64,
+    budget: u64,
+    tick: u64,
+}
+
+impl ExpertCache {
+    fn storage_bytes(ty: GgmlType, rows: usize, cols: usize) -> u64 {
+        match ty {
+            GgmlType::Q8_0 => (rows * (cols / 32) * 9 * 4) as u64,
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => (rows * cols * 4) as u64,
+            _ => {
+                let rb = cols
+                    .checked_div(ty.block_elems())
+                    .map(|n| n * ty.block_bytes())
+                    .unwrap_or(0);
+                (rows * rb + 8) as u64
+            }
+        }
+    }
+
+    fn need(&self, set: &GgufSet, spec: &ExpertSpec) -> u64 {
+        let size = |name: &str, rows: usize, cols: usize| -> u64 {
+            set.tensor_info(name)
+                .map_or(0, |info| Self::storage_bytes(info.ty, rows, cols))
+        };
+        size(&spec.gate, spec.ff, spec.e)
+            + size(&spec.up, spec.ff, spec.e)
+            + size(&spec.down, spec.e, spec.ff)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure(
+        &mut self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        spec: &ExpertSpec,
+        layer: usize,
+        expert: usize,
+        tick: u64,
+    ) -> Result<(), VkError> {
+        let key = (layer, expert);
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.used = tick;
+            return Ok(());
+        }
+        let need = self.need(set, spec);
+        while self.bytes + need > self.budget && !self.entries.is_empty() {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| *k);
+            if let Some(k) = victim {
+                if let Some(e) = self.entries.remove(&k) {
+                    self.bytes -= e.bytes;
+                }
+            } else {
+                break;
+            }
+        }
+        let gate = load_rows(
+            vk,
+            set,
+            &spec.gate,
+            spec.e,
+            spec.ff,
+            0,
+            Some((expert, spec.nexp)),
+        )?;
+        let up = load_rows(
+            vk,
+            set,
+            &spec.up,
+            spec.e,
+            spec.ff,
+            0,
+            Some((expert, spec.nexp)),
+        )?;
+        let down = load_rows(
+            vk,
+            set,
+            &spec.down,
+            spec.ff,
+            spec.e,
+            0,
+            Some((expert, spec.nexp)),
+        )?;
+        let bytes = gate.bytes() + up.bytes() + down.bytes();
+        self.entries.insert(
+            key,
+            ExpertEntry {
+                gate,
+                up,
+                down,
+                bytes,
+                used: tick,
+            },
+        );
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
 struct MoeW {
     router: Mat,
-    gate_exps: Vec<Mat>,
-    up_exps: Vec<Mat>,
-    down_exps: Vec<Mat>,
+    expert: ExpertSpec,
     sh_gate: Mat,
     sh_up: Mat,
     sh_down: Mat,
@@ -121,6 +268,8 @@ struct Weights {
 /// The pipelines the first cut uses.
 struct Pipes {
     matvec: Pipeline,
+    matvec_q8_0: Pipeline,
+    kquant: Pipeline,
     rmsnorm: Pipeline,
     round_act: Pipeline,
     hc_norm: Pipeline,
@@ -200,6 +349,9 @@ struct Scratch {
     qsa_qn0: Buffer,
     qsa_qn: Buffer,
     qsa_cs: Buffer,
+    act_q: Buffer,
+    act_d: Buffer,
+    kvt: Buffer,
 }
 
 /// A `qwen4exp` model on the Vulkan device (first cut: synthetic decode, no PLE/QSA/expert offload).
@@ -212,6 +364,7 @@ pub struct Qwen4Vk<'a> {
     sc: Scratch,
     pos: u32,
     prev: Vec<i64>,
+    cache: RefCell<ExpertCache>,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -332,6 +485,66 @@ fn load_rows(
     let data = set
         .tensor_data(name)
         .map_err(|e| VkError::new(format!("{name}: {e}")))?;
+    if ty == GgmlType::Q8_0 {
+        let nb = cols / 32;
+        let mut words = Vec::with_capacity(rows * nb * 9);
+        for r in 0..rows {
+            let from = start_bytes + r * rb;
+            if from + rb > data.len() {
+                return Err(VkError::new(format!("{name}: data ends before row {r}")));
+            }
+            for b in 0..nb {
+                let blk = &data[from + b * 34..from + b * 34 + 34];
+                let d = strata_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                words.push(d.to_bits());
+                for w in 0..8 {
+                    words.push(u32::from_le_bytes([
+                        blk[2 + w * 4],
+                        blk[3 + w * 4],
+                        blk[4 + w * 4],
+                        blk[5 + w * 4],
+                    ]));
+                }
+            }
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let buf = vk.buffer((bytes.len().max(4)) as u64)?;
+        vk.upload(&buf, &bytes)?;
+        return Ok(Mat {
+            rows,
+            cols,
+            round: None,
+            data: MatData::Q8_0(buf),
+        });
+    }
+    let quant_kind = match ty {
+        GgmlType::Q4K => Some(0u32),
+        GgmlType::Q5K => Some(1),
+        GgmlType::Q6K => Some(2),
+        GgmlType::Iq4Xs => Some(3),
+        GgmlType::Iq4Nl => Some(4),
+        _ => None,
+    };
+    if let Some(kind) = quant_kind {
+        let byte_len = rows * rb;
+        let end = start_bytes + byte_len;
+        if end > data.len() {
+            return Err(VkError::new(format!(
+                "{name}: data ends before the last row"
+            )));
+        }
+        let padded = byte_len.next_multiple_of(4) + 8;
+        let mut bytes = vec![0u8; padded];
+        bytes[..byte_len].copy_from_slice(&data[start_bytes..end]);
+        let buf = vk.buffer(padded as u64)?;
+        vk.upload(&buf, &bytes)?;
+        return Ok(Mat {
+            rows,
+            cols,
+            round: None,
+            data: MatData::Quant(buf, kind),
+        });
+    }
     let mut out = vec![0f32; rows * cols];
     for r in 0..rows {
         let from = start_bytes + r * rb;
@@ -348,10 +561,10 @@ fn load_rows(
     let w = vk.buffer((out.len() * 4) as u64)?;
     vk.upload(&w, &f32s(&out))?;
     Ok(Mat {
-        w,
         rows,
         cols,
         round: round_mode(ty),
+        data: MatData::F32(w),
     })
 }
 
@@ -550,6 +763,8 @@ impl<'a> Qwen4Vk<'a> {
         let vk = Vulkan::new()?;
         let pipes = Pipes {
             matvec: glsl(&vk, "matvec_f32_t", 3, 12, None)?,
+            matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
+            kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
             round_act: rust(&vk, "round_act::round_act", 2, 16, None)?,
             hc_norm: rust(&vk, "hc::hc_norm", 3, 16, None)?,
@@ -681,38 +896,14 @@ impl<'a> Qwen4Vk<'a> {
                 }
             };
             let router = load_mat(&vk, set, &t("ffn_gate_inp.weight"), hp.n_expert, e)?;
-            let mut gate_exps = Vec::with_capacity(hp.n_expert);
-            let mut up_exps = Vec::with_capacity(hp.n_expert);
-            let mut down_exps = Vec::with_capacity(hp.n_expert);
-            for ex in 0..hp.n_expert {
-                gate_exps.push(load_rows(
-                    &vk,
-                    set,
-                    &t("ffn_gate_exps.weight"),
-                    e,
-                    hp.n_ff_exp,
-                    0,
-                    Some((ex, hp.n_expert)),
-                )?);
-                up_exps.push(load_rows(
-                    &vk,
-                    set,
-                    &t("ffn_up_exps.weight"),
-                    e,
-                    hp.n_ff_exp,
-                    0,
-                    Some((ex, hp.n_expert)),
-                )?);
-                down_exps.push(load_rows(
-                    &vk,
-                    set,
-                    &t("ffn_down_exps.weight"),
-                    hp.n_ff_exp,
-                    e,
-                    0,
-                    Some((ex, hp.n_expert)),
-                )?);
-            }
+            let expert = ExpertSpec {
+                gate: t("ffn_gate_exps.weight"),
+                up: t("ffn_up_exps.weight"),
+                down: t("ffn_down_exps.weight"),
+                e,
+                ff: hp.n_ff_exp,
+                nexp: hp.n_expert,
+            };
             let sh_gate = load_mat(&vk, set, &t("ffn_gate_shexp.weight"), hp.n_ff_shexp, e)?;
             let sh_up = load_mat(&vk, set, &t("ffn_up_shexp.weight"), hp.n_ff_shexp, e)?;
             let sh_down = load_mat(&vk, set, &t("ffn_down_shexp.weight"), e, hp.n_ff_shexp)?;
@@ -748,9 +939,7 @@ impl<'a> Qwen4Vk<'a> {
                 mixer,
                 moe: MoeW {
                     router,
-                    gate_exps,
-                    up_exps,
-                    down_exps,
+                    expert,
                     sh_gate,
                     sh_up,
                     sh_down,
@@ -763,6 +952,35 @@ impl<'a> Qwen4Vk<'a> {
         let head = load_hc(&vk, set, "output_hc", he, rank, hc, false)?;
         let output = load_mat(&vk, set, "output.weight", hp.n_vocab, e)?;
         let ffmax = hp.n_ff_exp.max(hp.n_ff_shexp);
+        let max_cols = [
+            e,
+            he,
+            rank,
+            hd * nh,
+            hd * nkv,
+            value_dim,
+            conv_dim,
+            hp.n_ff_exp,
+            hp.n_ff_shexp,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(1);
+        let act_q = vk.buffer(max_cols as u64)?;
+        vk.fill_zero(&act_q)?;
+        let act_d = alloc_zero(&vk, (max_cols / 32).max(1))?;
+        let kvt_words: Vec<u32> = strata_gguf::vecdot::kvalues_iq4nl()
+            .iter()
+            .map(|&b| u32::from(b as u8))
+            .collect();
+        let kvt = vk.buffer(64)?;
+        vk.upload(
+            &kvt,
+            &kvt_words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )?;
         let sc = Scratch {
             res: alloc_zero(&vk, he)?,
             xn: alloc_zero(&vk, he)?,
@@ -817,9 +1035,11 @@ impl<'a> Qwen4Vk<'a> {
             qsa_qn0: alloc_zero(&vk, hp.index.map_or(1, |(h, d, _)| h * d))?,
             qsa_qn: alloc_zero(&vk, hp.index.map_or(1, |(h, d, _)| h * d))?,
             qsa_cs: alloc_zero(&vk, n_rot.max(1))?,
+            act_q,
+            act_d,
+            kvt,
         };
         Ok(Self {
-            vk,
             cpu,
             set,
             max_ctx,
@@ -832,6 +1052,13 @@ impl<'a> Qwen4Vk<'a> {
             sc,
             pos: 0,
             prev: Vec::new(),
+            cache: RefCell::new(ExpertCache {
+                entries: HashMap::new(),
+                bytes: 0,
+                budget: 4096 << 20,
+                tick: 0,
+            }),
+            vk,
         })
     }
 
@@ -1223,34 +1450,124 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     fn mv(&self, m: &Mat, x: &Buffer, y: Bind<'_>) -> Result<(), VkError> {
-        let input = if let Some(mode) = m.round {
-            let mut push = Vec::new();
-            push.extend_from_slice(&(m.cols as u32).to_le_bytes());
-            push.extend_from_slice(&mode.to_le_bytes());
-            push.extend_from_slice(&0u32.to_le_bytes());
-            push.extend_from_slice(&0u32.to_le_bytes());
-            run(
-                &self.vk,
-                &self.pipes.round_act,
-                &[Bind::all(x), Bind::all(&self.sc.rounded)],
-                &push,
-                [(m.cols as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-            &self.sc.rounded
-        } else {
-            x
-        };
-        let mut push = Vec::new();
-        push.extend_from_slice(&(m.rows as u32).to_le_bytes());
-        push.extend_from_slice(&(m.cols as u32).to_le_bytes());
-        push.extend_from_slice(&1u32.to_le_bytes());
-        run(
-            &self.vk,
-            &self.pipes.matvec,
-            &[Bind::all(&m.w), Bind::all(input), y],
-            &push,
-            [m.rows as u32, 1, 1],
-        )
+        match &m.data {
+            MatData::F32(w) => {
+                let input = if let Some(mode) = m.round {
+                    let mut push = Vec::new();
+                    push.extend_from_slice(&(m.cols as u32).to_le_bytes());
+                    push.extend_from_slice(&mode.to_le_bytes());
+                    push.extend_from_slice(&0u32.to_le_bytes());
+                    push.extend_from_slice(&0u32.to_le_bytes());
+                    run(
+                        &self.vk,
+                        &self.pipes.round_act,
+                        &[Bind::all(x), Bind::all(&self.sc.rounded)],
+                        &push,
+                        [(m.cols as u32).div_ceil(64).max(1), 1, 1],
+                    )?;
+                    &self.sc.rounded
+                } else {
+                    x
+                };
+                let mut push = Vec::new();
+                push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+                push.extend_from_slice(&(m.cols as u32).to_le_bytes());
+                push.extend_from_slice(&1u32.to_le_bytes());
+                run(
+                    &self.vk,
+                    &self.pipes.matvec,
+                    &[Bind::all(w), Bind::all(input), y],
+                    &push,
+                    [m.rows as u32, 1, 1],
+                )
+            }
+            MatData::Q8_0(w) => {
+                let raw = self.vk.download(x, (m.cols * 4) as u64)?;
+                let xv: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                let nb = m.cols / 32;
+                let mut scales = vec![0f32; nb];
+                let mut qs = vec![0u8; m.cols];
+                strata_gguf::vecdot::quantize_q8_0(&xv, &mut scales, &mut qs);
+                self.vk.upload(&self.sc.act_q, &qs)?;
+                let sb: Vec<u8> = scales.iter().flat_map(|d| d.to_le_bytes()).collect();
+                self.vk.upload(&self.sc.act_d, &sb)?;
+                let mut push = Vec::new();
+                push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+                push.extend_from_slice(&(nb as u32).to_le_bytes());
+                run(
+                    &self.vk,
+                    &self.pipes.matvec_q8_0,
+                    &[
+                        Bind::all(w),
+                        Bind::all(&self.sc.act_q),
+                        Bind::all(&self.sc.act_d),
+                        y,
+                    ],
+                    &push,
+                    [(m.rows as u32).div_ceil(64).max(1), 1, 1],
+                )
+            }
+            MatData::Quant(w, kind) => {
+                let raw = self.vk.download(x, (m.cols * 4) as u64)?;
+                let xv: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                if *kind == 4 {
+                    // IQ4_NL reads a Q8_0 activation (32-value blocks)
+                    let blocks = strata_engine::quant::quantize_q8_0(&xv);
+                    let mut qa = vec![0u8; m.cols];
+                    let mut scales = Vec::with_capacity(blocks.len());
+                    for (bi, b) in blocks.iter().enumerate() {
+                        for j in 0..32 {
+                            qa[bi * 32 + j] = b.qs[j] as u8;
+                        }
+                        scales.push(strata_gguf::f16_to_f32(b.d));
+                    }
+                    self.vk.upload(&self.sc.act_q, &qa)?;
+                    let sb: Vec<u8> = scales.iter().flat_map(|d| d.to_le_bytes()).collect();
+                    self.vk.upload(&self.sc.act_d, &sb)?;
+                } else {
+                    // Q4_K/Q5_K/Q6_K/IQ4_XS read a Q8_K activation (256-value blocks)
+                    let blocks = strata_engine::quant::quantize_q8_k(&xv);
+                    let mut qa = Vec::with_capacity(blocks.len() * 256);
+                    let mut scales = Vec::with_capacity(blocks.len());
+                    for b in &blocks {
+                        let bytes: Vec<u8> = b.qs.iter().map(|&q| q as u8).collect();
+                        qa.extend_from_slice(&bytes);
+                        scales.push(b.d);
+                    }
+                    self.vk.upload(&self.sc.act_q, &qa)?;
+                    let sb: Vec<u8> = scales.iter().flat_map(|d| d.to_le_bytes()).collect();
+                    self.vk.upload(&self.sc.act_d, &sb)?;
+                }
+                let mut push = Vec::new();
+                push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+                push.extend_from_slice(&(m.cols as u32).to_le_bytes());
+                push.extend_from_slice(&kind.to_le_bytes());
+                push.extend_from_slice(&0u32.to_le_bytes());
+                run(
+                    &self.vk,
+                    &self.pipes.kquant,
+                    &[
+                        Bind::all(w),
+                        Bind::all(&self.sc.act_q),
+                        Bind::all(&self.sc.act_d),
+                        y,
+                        Bind::all(&self.sc.kvt),
+                    ],
+                    &push,
+                    [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+                )
+            }
+        }
     }
 
     /// One token's QSA indexer work: append the raw key, pool a completed block, and past the budget score, rank and
@@ -1597,29 +1914,41 @@ impl<'a> Qwen4Vk<'a> {
         let (ids, wts) = route_host(&logits, hp.n_expert_used, true);
         self.vk.upload(&m.wts, &f32s(&wts))?;
         for (slot, &id) in ids.iter().enumerate() {
-            let g = &m.gate_exps[id];
-            let u = &m.up_exps[id];
-            let d = &m.down_exps[id];
-            self.mv(g, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
-            self.mv(u, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
-            let push = (hp.n_ff_exp as u32).to_le_bytes().to_vec();
-            run(
-                &self.vk,
-                &self.pipes.silu_mul,
-                &[
-                    Bind::all(&self.sc.ff_gate),
-                    Bind::all(&self.sc.ff_up),
-                    Bind::all(&self.sc.ff_act),
-                ],
-                &push,
-                [(hp.n_ff_exp as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-            let off = (slot * e * 4) as u64;
-            self.mv(
-                d,
-                &self.sc.ff_act,
-                Bind::range(&self.sc.down_out, off, (e * 4) as u64),
-            )?;
+            let tick = {
+                let mut c = self.cache.borrow_mut();
+                c.tick += 1;
+                c.tick
+            };
+            {
+                let mut c = self.cache.borrow_mut();
+                c.ensure(&self.vk, self.set, &m.expert, il, id, tick)?;
+            }
+            {
+                let c = self.cache.borrow();
+                let entry = c.entries.get(&(il, id)).ok_or_else(|| {
+                    VkError::new(format!("expert {id} of layer {il} missing from cache"))
+                })?;
+                self.mv(&entry.gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
+                self.mv(&entry.up, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
+                let push = (hp.n_ff_exp as u32).to_le_bytes().to_vec();
+                run(
+                    &self.vk,
+                    &self.pipes.silu_mul,
+                    &[
+                        Bind::all(&self.sc.ff_gate),
+                        Bind::all(&self.sc.ff_up),
+                        Bind::all(&self.sc.ff_act),
+                    ],
+                    &push,
+                    [(hp.n_ff_exp as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+                let off = (slot * e * 4) as u64;
+                self.mv(
+                    &entry.down,
+                    &self.sc.ff_act,
+                    Bind::range(&self.sc.down_out, off, (e * 4) as u64),
+                )?;
+            }
         }
         // shared expert
         self.mv(&m.sh_gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
