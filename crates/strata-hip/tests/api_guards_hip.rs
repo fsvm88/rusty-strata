@@ -201,6 +201,15 @@ unsafe extern "C" {
     fn strata_hip_mmvq_ids_supported(ty: c_int) -> c_int;
     fn strata_hip_grouped_supported(ty: c_int) -> c_int;
     fn strata_hip_group_max_tiles(n_pairs: c_int, experts: c_int) -> c_int;
+    fn strata_hip_group_build(
+        ids: *const i32,
+        n_pairs: c_int,
+        experts: c_int,
+        perm: *mut i32,
+        tiles: *mut c_void,
+        n_tiles: *mut i32,
+        stream: *mut c_void,
+    ) -> c_int;
     fn strata_hip_dequant_supported(kind: c_int) -> c_int;
     fn strata_hip_matvec_q8k_rows(
         ty: c_int,
@@ -242,6 +251,33 @@ unsafe extern "C" {
         w: *const u8,
         xd: *const u16,
         xq: *const i8,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn strata_hip_matvec_f32_rows(
+        w: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn strata_hip_matvec_f16_rows(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n_in: c_int,
+        n_out: c_int,
+        sel: *const c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn strata_hip_matvec_bf16_rows(
+        w: *const u16,
+        x: *const f32,
         y: *mut f32,
         n_in: c_int,
         n_out: c_int,
@@ -1152,6 +1188,40 @@ fn grid_rocm_include() -> Option<std::path::PathBuf> {
         .then_some(include)
 }
 
+fn build_fake_hip(tag: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let Some(include) = grid_rocm_include() else {
+        eprintln!("SKIP: ROCm HIP headers absent");
+        return None;
+    };
+    let dir = grid_temp_dir(tag);
+    let source = dir.join("fakehip.cpp");
+    let lib = dir.join("libfakehip.so");
+    std::fs::write(&source, FAKE_HIP_SHIM).expect("write fake HIP shim");
+    let compile = std::process::Command::new("c++")
+        .args(["-shared", "-fPIC", "-O0", "-std=c++17"])
+        .arg("-I")
+        .arg(&include)
+        .arg(&source)
+        .arg("-o")
+        .arg(&lib)
+        .output();
+    let compile = match compile {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("SKIP: no host c++ compiler");
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Err(e) => panic!("cannot run c++: {e}"),
+    };
+    assert!(
+        compile.status.success(),
+        "fake HIP shim did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    Some((dir, lib))
+}
+
 fn spawn_grid_child(test: &str, case: &str, env: &[(&str, String)]) {
     let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary path"));
     cmd.args(["--exact", test, "--nocapture", "--test-threads=1"]);
@@ -1258,10 +1328,27 @@ fn grid_fault_child() {
             ),
             "hc_int_max" => strata_hip_hc_up_silu_q80(f, 32, 1.0, c, fm, i32::MAX, stream),
             "hc_spare" => strata_hip_hc_up_silu_q80(f, 32, 1.0, c, fm, 2_147_483_616, stream),
+            "group_build_oversize" => strata_hip_group_build(
+                im,
+                65_537,
+                1,
+                p as *mut i32,
+                p as *mut c_void,
+                p as *mut i32,
+                stream,
+            ),
             other => panic!("unknown grid child case {other}"),
         }
     };
-    assert_eq!(code, 2005, "case {case} must return kOverflow");
+    assert_eq!(
+        code,
+        if case == "group_build_oversize" {
+            2004
+        } else {
+            2005
+        },
+        "case {case} must return the expected validation code"
+    );
     if let Some(marker) = std::env::var_os("STRATA_MAIN_GRID_MARKER") {
         assert!(
             !std::path::Path::new(&marker).exists(),
@@ -1277,35 +1364,9 @@ fn extreme_grid_shapes_are_refused_before_any_launch() {
     if !Hip::is_built() || std::env::var_os("STRATA_MAIN_GRID_CHILD_CASE").is_some() {
         return;
     }
-    let Some(include) = grid_rocm_include() else {
-        eprintln!("SKIP: ROCm HIP headers absent");
+    let Some((dir, lib)) = build_fake_hip("fakehip") else {
         return;
     };
-    let dir = grid_temp_dir("fakehip");
-    let source = dir.join("fakehip.cpp");
-    let lib = dir.join("libfakehip.so");
-    std::fs::write(&source, FAKE_HIP_SHIM).expect("write fake HIP shim");
-    let compile = std::process::Command::new("c++")
-        .args(["-shared", "-fPIC", "-O0", "-std=c++17"])
-        .arg("-I")
-        .arg(&include)
-        .arg(&source)
-        .arg("-o")
-        .arg(&lib)
-        .output();
-    let compile = match compile {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("SKIP: no host c++ compiler");
-            return;
-        }
-        Err(e) => panic!("cannot run c++: {e}"),
-    };
-    assert!(
-        compile.status.success(),
-        "fake HIP shim did not compile: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
     let preload = lib.to_string_lossy().into_owned();
     for case in [
         "mmvq_pre",
@@ -1316,10 +1377,234 @@ fn extreme_grid_shapes_are_refused_before_any_launch() {
         "grouped_plus63",
         "hc_int_max",
         "hc_spare",
+        "group_build_oversize",
     ] {
         let marker = dir.join(format!("marker-{case}"));
         spawn_grid_child(
             "grid_fault_child",
+            case,
+            &[
+                ("LD_PRELOAD", preload.clone()),
+                (
+                    "STRATA_MAIN_GRID_MARKER",
+                    marker.to_string_lossy().into_owned(),
+                ),
+            ],
+        );
+        assert!(
+            !marker.exists(),
+            "case {case} called into the fake HIP backend at all"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[allow(unsafe_code)] // direct C ABI child used by the fake-backend regression
+fn rowsel_fault_child() {
+    let Some(case) = std::env::var("STRATA_MAIN_GRID_CHILD_CASE").ok() else {
+        return;
+    };
+    if !Hip::is_built() {
+        return;
+    }
+    let p = std::ptr::dangling_mut::<u32>() as usize;
+    let f = p as *const f32;
+    let fm = p as *mut f32;
+    let stream = std::ptr::dangling_mut::<u32>().cast::<c_void>();
+    let eids = std::ptr::dangling::<c_int>();
+    let table = p as *const *const u8;
+    let base_sel = |x_stride: c_int, xd_stride: c_int, per_expert: usize| TestRowSel {
+        rows: 2,
+        x_stride,
+        xd_stride,
+        y_stride: 1,
+        eids,
+        eslot: 0,
+        eid_stride: 1,
+        per_expert,
+        eptrs: std::ptr::null(),
+    };
+    let with_case = |mut s: TestRowSel, min_per_expert: usize| {
+        match case.as_str() {
+            "slot_eq_stride" => {
+                s.eid_stride = 2;
+                s.eslot = 2;
+            }
+            "slot_gt_stride" => {
+                s.eid_stride = 2;
+                s.eslot = 3;
+            }
+            "zero_stride" => s.eid_stride = 0,
+            "neg_stride" => s.eid_stride = -1,
+            "neg_slot" => {
+                s.eid_stride = 2;
+                s.eslot = -1;
+            }
+            "zero_per_expert" => s.per_expert = 0,
+            "short_per_expert" => s.per_expert = min_per_expert - 1,
+            "zero_per_expert_table" => {
+                s.per_expert = 0;
+                s.eptrs = table;
+            }
+            other => panic!("unknown rowsel child case {other}"),
+        }
+        s
+    };
+    let expect = |name: &str, code: c_int| {
+        assert_eq!(
+            code, 2006,
+            "case {case}/{name} must return kStride before launching"
+        );
+    };
+    // SAFETY: the fake HIP shim intercepts any launch on the old path (and no kernel runs on the new path); every
+    // pointer is an aligned dangling value and every invalid field is rejected before a dereference or device query.
+    unsafe {
+        let s = with_case(base_sel(256, 1, 144), 144);
+        expect(
+            "q8k",
+            strata_hip_matvec_q8k_rows(
+                12,
+                p as *const u8,
+                f,
+                p as *const i8,
+                fm,
+                256,
+                1,
+                (&raw const s).cast(),
+                stream,
+            ),
+        );
+        let good = base_sel(0, 0, 144);
+        let bad = with_case(good, 144);
+        expect(
+            "q8k_pair_1",
+            strata_hip_matvec_q8k_pair_rows(
+                12,
+                p as *const u8,
+                p as *const u8,
+                f,
+                p as *const i8,
+                fm,
+                fm,
+                256,
+                1,
+                (&raw const bad).cast(),
+                (&raw const good).cast(),
+                stream,
+            ),
+        );
+        let bad = with_case(good, 144);
+        expect(
+            "q8k_pair_2",
+            strata_hip_matvec_q8k_pair_rows(
+                12,
+                p as *const u8,
+                p as *const u8,
+                f,
+                p as *const i8,
+                fm,
+                fm,
+                256,
+                1,
+                (&raw const good).cast(),
+                (&raw const bad).cast(),
+                stream,
+            ),
+        );
+        let s = with_case(base_sel(32, 1, 18), 18);
+        expect(
+            "q80act",
+            strata_hip_matvec_q80act_rows(
+                42,
+                p as *const u8,
+                p as *const u16,
+                p as *const i8,
+                fm,
+                32,
+                1,
+                (&raw const s).cast(),
+                stream,
+            ),
+        );
+        let s = with_case(base_sel(32, 1, 34), 34);
+        expect(
+            "q8_0",
+            strata_hip_matvec_q8_0_rows(
+                p as *const u8,
+                p as *const u16,
+                p as *const i8,
+                fm,
+                32,
+                1,
+                (&raw const s).cast(),
+                stream,
+            ),
+        );
+        let s = with_case(base_sel(32, 0, 128), 128);
+        expect(
+            "f32",
+            strata_hip_matvec_f32_rows(f, f, fm, 32, 1, (&raw const s).cast(), stream),
+        );
+        let s = with_case(base_sel(32, 0, 64), 64);
+        expect(
+            "f16",
+            strata_hip_matvec_f16_rows(
+                p as *const u16,
+                f,
+                fm,
+                32,
+                1,
+                (&raw const s).cast(),
+                stream,
+            ),
+        );
+        let s = with_case(base_sel(32, 0, 64), 64);
+        expect(
+            "bf16",
+            strata_hip_matvec_bf16_rows(
+                p as *const u16,
+                f,
+                fm,
+                32,
+                1,
+                (&raw const s).cast(),
+                stream,
+            ),
+        );
+    }
+    if let Some(marker) = std::env::var_os("STRATA_MAIN_GRID_MARKER") {
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "case {case} called into the fake HIP backend before rejecting the RowSel fields"
+        );
+    }
+}
+
+// covers S11-R011, ADR 0060 D5: every RowSel launch helper rejects a slot outside the id stride, a negative stride or
+// slot, and a zero or shape-short per_expert before any launch (the fake backend would leave a marker).
+#[test]
+fn rowsel_expert_fields_are_refused_before_any_launch() {
+    if !Hip::is_built() || std::env::var_os("STRATA_MAIN_GRID_CHILD_CASE").is_some() {
+        return;
+    }
+    let Some((dir, lib)) = build_fake_hip("rowselfault") else {
+        return;
+    };
+    let preload = lib.to_string_lossy().into_owned();
+    for case in [
+        "slot_eq_stride",
+        "slot_gt_stride",
+        "zero_stride",
+        "neg_stride",
+        "neg_slot",
+        "zero_per_expert",
+        "short_per_expert",
+        "zero_per_expert_table",
+    ] {
+        let marker = dir.join(format!("marker-rowsel-{case}"));
+        spawn_grid_child(
+            "rowsel_fault_child",
             case,
             &[
                 ("LD_PRELOAD", preload.clone()),

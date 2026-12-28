@@ -65,6 +65,37 @@ constexpr bool launch_sum_fits(int a, int b) {
            val::fits_int(static_cast<std::size_t>(a) + static_cast<std::size_t>(b));
 }
 
+constexpr size_t sat_mul(size_t a, size_t b) {
+    return a != 0 && b > static_cast<size_t>(-1) / a ? static_cast<size_t>(-1) : a * b;
+}
+
+// Bytes in one expert matrix of `n_in` x `n_out` values with the given block layout; 0 when the shape is not a whole
+// number of blocks (an earlier alignment check owns that refusal).
+constexpr size_t shape_expert_bytes(int n_in, int n_out, int block_elems, int block_bytes) {
+    if (n_in <= 0 || n_out <= 0 || block_elems <= 0 || block_bytes <= 0 || n_in % block_elems != 0) {
+        return 0;
+    }
+    return sat_mul(sat_mul(static_cast<size_t>(n_in / block_elems), static_cast<size_t>(n_out)),
+                   static_cast<size_t>(block_bytes));
+}
+
+// The Q8_K kernels' block layouts (including their internal IQ4_XS code 30; see q8k_exact_body).
+constexpr int q8k_block_bytes(int ty) {
+    return ty == 10 ? 84 : ty == 11 ? 110 : ty == 12 ? 144 : ty == 13 ? 176 : ty == 16 ? 66
+           : ty == 17 ? 74 : ty == 18 ? 98 : ty == 21 ? 110 : ty == 22 ? 82 : ty == 29 ? 56
+           : ty == 30 ? 136 : 210;
+}
+
+constexpr size_t q8k_expert_bytes(int ty, int n_in, int n_out) {
+    return shape_expert_bytes(n_in, n_out, 256, q8k_block_bytes(ty));
+}
+
+constexpr size_t q80act_expert_bytes(int ty, int n_in, int n_out) {
+    const int per = ty == 41 ? 64 : 32;
+    const int bb = ty == 43 ? 22 : (ty == 44 ? 17 : (ty == 45 ? 20 : (ty == 46 ? 24 : 18)));
+    return shape_expert_bytes(n_in, n_out, per, bb);
+}
+
 }  // namespace
 
 // The IQ1_M codebook (the CPU's `IQ1S_GRID` in strata-gguf/src/tables.rs, generated from ggml-common.h).
@@ -7491,6 +7522,11 @@ int strata_hip_group_build(const int32_t* ids, int n_pairs, int experts, int32_t
     if (n_pairs < 1) {
         return val::kPositive;
     }
+    // Match `strata_hip_group_max_tiles`'s capacity bounds before the tile build writes up to
+    // `experts + ceil(n_pairs / 16)` tiles into the caller's buffer.
+    if (n_pairs > 65536) {
+        return val::kRange;
+    }
     try {
         strata::kernels::iq_group_build(ids, n_pairs, experts, perm, tiles, n_tiles, stream);
     } catch (const val::HipFailure& e) {
@@ -11453,6 +11489,20 @@ int strata_hip_silu_mul_quantize_q8_k(float* gate, const float* up, float* d, in
 }
 
 namespace {
+// Every RowSel consumer reads `eids[blockIdx.y * eid_stride + eslot]` in `sel_weights`; the slot must lie inside the
+// row's id stride. The ABI has no id-buffer length or expert-count argument, so this is the full host-side check.
+constexpr bool rowsel_experts_ok(const RowSel& s, size_t min_expert_bytes) {
+    if (s.eids == nullptr) {
+        return true;
+    }
+    if (s.eid_stride < 1 || s.eslot < 0 || s.eslot >= s.eid_stride) {
+        return false;
+    }
+    // `per_expert` is the host-visible expert stride; with an expert pointer table it is still part of the RowSel
+    // contract (and the row16 alignment check), while only the table's own allocation bounds the expert addresses.
+    return s.per_expert != 0 && s.per_expert >= min_expert_bytes;
+}
+
 RowSel plain_sel(int n_in, int n_out, int xd_stride) {
     RowSel s;
     s.rows = 1;
@@ -11484,7 +11534,7 @@ int launch_q8k(int ty, const uint8_t* w, const float* xd, const int8_t* xq, floa
         (sel.x_stride == 0 ? sel.xd_stride != 0 : sel.xd_stride < 0)) {
         return val::kStride;
     }
-    if (sel.eids != nullptr && sel.eid_stride < 1) {
+    if (!rowsel_experts_ok(sel, q8k_expert_bytes(ty, n_in, n_out))) {
         return val::kStride;
     }
     const int nb = n_in / 256;
@@ -11564,8 +11614,11 @@ int launch_q8k_pair(int ty, const uint8_t* w1, const uint8_t* w2, const float* x
     // the pair is for the routed, broadcast-activation form only: both activation strides (xq and scales) must be 0,
     // since the q6k wave, kfast and exact pair kernels all read row `blockIdx.y * stride` scales
     if (sel1.eids == nullptr || sel2.eids == nullptr || sel1.x_stride != 0 || sel2.x_stride != 0 ||
-        sel1.xd_stride != 0 || sel2.xd_stride != 0 || sel1.eid_stride < 1 || sel2.eid_stride < 1 ||
-        sel1.y_stride < n_out || sel2.y_stride < n_out) {
+        sel1.xd_stride != 0 || sel2.xd_stride != 0 || sel1.y_stride < n_out || sel2.y_stride < n_out) {
+        return val::kStride;
+    }
+    const size_t min_expert = q8k_expert_bytes(ty, n_in, n_out);
+    if (!rowsel_experts_ok(sel1, min_expert) || !rowsel_experts_ok(sel2, min_expert)) {
         return val::kStride;
     }
     const int nb = n_in / 256;
@@ -11629,7 +11682,7 @@ int launch_q80act(int ty, const uint8_t* w, const uint16_t* xd, const int8_t* xq
         (sel.x_stride == 0 ? sel.xd_stride != 0 : sel.xd_stride < 0)) {
         return val::kStride;
     }
-    if (sel.eids != nullptr && sel.eid_stride < 1) {
+    if (!rowsel_experts_ok(sel, q80act_expert_bytes(ty, n_in, n_out))) {
         return val::kStride;
     }
     const int nb = n_in / per;
@@ -11664,7 +11717,7 @@ int launch_q8_0(const uint8_t* w, const uint16_t* xd, const int8_t* xq, float* y
         (sel.x_stride == 0 ? sel.xd_stride != 0 : sel.xd_stride < 0)) {
         return val::kStride;
     }
-    if (sel.eids != nullptr && sel.eid_stride < 1) {
+    if (!rowsel_experts_ok(sel, shape_expert_bytes(n_in, n_out, 32, 34))) {
         return val::kStride;
     }
     if (!launch_product_sum_fits(n_out, 8, 127)) {
@@ -11700,7 +11753,7 @@ int launch_f32(const float* w, const float* x, float* y, int n_in, int n_out, co
     if ((sel.x_stride != 0 && sel.x_stride < n_in) || sel.y_stride < n_out) {
         return val::kStride;
     }
-    if (sel.eids != nullptr && sel.eid_stride < 1) {
+    if (!rowsel_experts_ok(sel, shape_expert_bytes(n_in, n_out, 1, 4))) {
         return val::kStride;
     }
     if (!launch_ceil_fits(n_out, 128)) {
@@ -11722,7 +11775,7 @@ int launch_f16(const uint16_t* w, const float* x, float* y, int n_in, int n_out,
     if ((sel.x_stride != 0 && sel.x_stride < n_in) || sel.y_stride < n_out) {
         return val::kStride;
     }
-    if (sel.eids != nullptr && sel.eid_stride < 1) {
+    if (!rowsel_experts_ok(sel, shape_expert_bytes(n_in, n_out, 1, 2))) {
         return val::kStride;
     }
     if (!launch_ceil_fits(n_out, 128)) {
@@ -11744,7 +11797,7 @@ int launch_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out
     if ((sel.x_stride != 0 && sel.x_stride < n_in) || sel.y_stride < n_out) {
         return val::kStride;
     }
-    if (sel.eids != nullptr && sel.eid_stride < 1) {
+    if (!rowsel_experts_ok(sel, shape_expert_bytes(n_in, n_out, 1, 2))) {
         return val::kStride;
     }
     if (!launch_ceil_fits(n_out, 128)) {
