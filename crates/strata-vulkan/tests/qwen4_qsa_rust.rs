@@ -149,7 +149,7 @@ fn qsa_key_matches_cpu() {
     }
 }
 
-/// CPU reference for `qsa_score`: relu of the eight-lane dot per head, heads summed in order.
+/// CPU reference for `qsa_score`: the real CPU `dot_f32` per head, relu, heads summed in order.
 fn qsa_score_ref(
     qn: &[f32],
     pooled: &[f32],
@@ -159,26 +159,13 @@ fn qsa_score_ref(
 ) -> Vec<f32> {
     let mut scores = vec![0.0f32; n_blocks];
     for (b, slot) in scores.iter_mut().enumerate() {
-        let mut sum = 0.0f64;
-        for h in 0..n_head {
-            let qb = h * dim;
-            let kb = b * dim;
-            let mut acc = [0.0f64; 8];
-            for c in 0..dim / 8 {
-                for j in 0..8 {
-                    acc[j] += qn[qb + c * 8 + j] as f64 * pooled[kb + c * 8 + j] as f64;
-                }
-            }
-            let d =
-                ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-            let s = if d > 0.0 { d } else { 0.0 };
-            if h == 0 {
-                sum = s;
-            } else {
-                sum += s;
-            }
+        let key = &pooled[b * dim..(b + 1) * dim];
+        let mut sum = 0.0f32;
+        for (h, qh) in qn.chunks(dim).take(n_head).enumerate() {
+            let s = strata_gguf::vecdot::dot_f32(qh, key).max(0.0);
+            sum = if h == 0 { s } else { sum + s };
         }
-        *slot = sum as f32;
+        *slot = sum;
     }
     scores
 }
@@ -187,12 +174,16 @@ fn qsa_score_ref(
 fn qsa_score_matches_cpu() {
     let Some(vk) = device() else { return };
     let mut rng = Rng(404);
-    // (n_blocks, n_head, dim), dim a multiple of 8
+    // (n_blocks, n_head, dim), covering dims 8/32/64/128, the 8-wide/short tails and a partial scalar tail.
     let shapes = [
         (1usize, 1usize, 8usize),
         (5, 3, 16),
+        (4, 2, 23),
+        (5, 3, 32),
+        (7, 2, 40),
         (65, 2, 64),
         (70, 4, 128),
+        (6, 2, 129),
         (130, 2, 256),
     ];
     for (n_blocks, n_head, dim) in shapes {
@@ -207,28 +198,54 @@ fn qsa_score_matches_cpu() {
         let out = run(&vk, "qsa::qsa_score", &[&bq, &bp, &bs], &push, groups);
         let got = floats(&out[2]);
         let want = qsa_score_ref(&qn, &pooled, n_blocks, n_head, dim);
-        assert_close(&got, &want, 1e-4, "qsa::qsa_score");
+        for (b, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                g.to_bits() == w.to_bits() || (g == 0.0 && w == 0.0),
+                "qsa::qsa_score dim={dim} block={b}: got {g} ({:#010x}), want {w} ({:#010x})",
+                g.to_bits(),
+                w.to_bits()
+            );
+        }
+        eprintln!("qsa::qsa_score dim={dim} n_head={n_head} n_blocks={n_blocks}: bit-exact");
         for b in [bq, bp, bs] {
             vk.free_buffer(b);
         }
     }
 }
 
-/// CPU reference for `qsa_rank`: score descending, ties by lower block index, NaN last (mapped to -inf).
-fn qsa_rank_ref(scores: &[f32]) -> Vec<u32> {
-    let norm = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
+/// The rank vector implied by `strata_engine::qsa::selection` (the re-exported reference selection): with ratio 1
+/// and one cell per block, `selection(scores, n, 1, k)` is the set of the first `k` blocks of the CPU total order.
+fn rank_from_selection(scores: &[f32]) -> Vec<u32> {
     let n = scores.len();
-    (0..n)
-        .map(|b| {
-            let sb = norm(scores[b]);
-            (0..n)
-                .filter(|&c| {
-                    let sc = norm(scores[c]);
-                    sc > sb || (sc == sb && c < b)
-                })
-                .count() as u32
-        })
-        .collect()
+    let mut rank = vec![0u32; n];
+    for k in 1..=n {
+        for b in strata_engine::qsa::selection(scores, n, 1, k) {
+            rank[b] += 1;
+        }
+    }
+    for r in &mut rank {
+        *r = (n - *r as usize) as u32;
+    }
+    rank
+}
+
+/// The cell list `strata_engine::qsa::selection` would pick, reconstructed from the ranks.
+fn selection_from_rank(rank: &[u32], n_cells: usize, ratio: usize, width: usize) -> Vec<usize> {
+    let n_blocks = rank.len();
+    let tail_start = n_blocks * ratio;
+    let budget = width.saturating_sub(n_cells - tail_start);
+    let whole = (budget / ratio).min(n_blocks);
+    let rest = budget % ratio;
+    let mut cells: Vec<usize> = (tail_start..n_cells).collect();
+    for (b, &r) in rank.iter().enumerate() {
+        if r < whole as u32 {
+            cells.extend(b * ratio..(b + 1) * ratio);
+        } else if rest > 0 && r == whole as u32 {
+            cells.extend(b * ratio..b * ratio + rest);
+        }
+    }
+    cells.sort_unstable();
+    cells
 }
 
 #[test]
@@ -237,6 +254,7 @@ fn qsa_rank_matches_cpu() {
     let mut rng = Rng(505);
     let mut cases: Vec<Vec<f32>> = vec![
         vec![-0.5],
+        vec![2.0; 33],
         vec![0.3, -1.0, 0.3, 0.7, 0.3, 0.0, -1.0],
         vec![
             f32::NAN,
@@ -253,14 +271,62 @@ fn qsa_rank_matches_cpu() {
             0.0,
             -0.0,
         ],
+        // Signed zeros tie with each other, ordered by lower block index.
+        vec![
+            0.0,
+            -0.0,
+            0.0,
+            -0.0,
+            -1.0,
+            1.0,
+            -0.0,
+            0.0,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+        ],
+        // +inf and finite -inf, with duplicates.
+        vec![
+            f32::INFINITY,
+            5.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            0.5,
+            f32::NEG_INFINITY,
+            -1.0e30,
+        ],
+        // Mixed NaN and finite -inf: every finite -inf must precede every NaN regardless of index.
+        vec![
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            0.0,
+            1.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            f32::INFINITY,
+        ],
+        vec![f32::NAN; 13],
+        vec![f32::NAN, f32::NEG_INFINITY],
+        vec![f32::NEG_INFINITY, f32::NAN],
     ];
-    // Larger blocks with quantised scores so ties occur, plus NaNs at fixed places.
-    for &n in &[64usize, 130, 200] {
+    // Larger blocks with quantised scores so ties occur, plus NaNs/-inf/inf/signed zeros at fixed places.
+    for &n in &[64usize, 130, 200, 512, 513] {
         let mut v: Vec<f32> = (0..n).map(|_| (rng.unit() * 4.0).round() / 8.0).collect();
         v[n / 5] = f32::NAN;
         v[n / 2] = f32::NAN;
-        v[0] = 1.0;
+        v[n / 3] = f32::NEG_INFINITY;
+        v[n / 4] = f32::INFINITY;
+        v[n - 2] = -0.0;
         v[n - 1] = 1.0;
+        v[0] = 1.0;
+        if n >= 512 {
+            v[511] = f32::NAN;
+            v[257] = f32::NEG_INFINITY;
+        }
         cases.push(v);
     }
     for scores in cases {
@@ -272,8 +338,28 @@ fn qsa_rank_matches_cpu() {
         let groups = [(n_blocks as u32).div_ceil(64), 1, 1];
         let out = run(&vk, "qsa::qsa_rank", &[&bs, &br], &push, groups);
         let got = u32s(&out[1]);
-        let want = qsa_rank_ref(&scores);
+        let want = rank_from_selection(&scores);
         assert_eq!(got, want, "qsa::qsa_rank n_blocks={n_blocks}");
+        // The ranks reproduce the reference cell selection at ratio 4 with a partial tail.
+        let ratio = 4usize;
+        let tail = n_blocks % ratio;
+        let n_cells = n_blocks * ratio + tail;
+        for width in [
+            0,
+            tail,
+            tail + 1,
+            tail + ratio,
+            tail + ratio + 1,
+            n_cells,
+            n_cells + 1,
+        ] {
+            let cells = selection_from_rank(&got, n_cells, ratio, width);
+            let want = strata_engine::qsa::selection(&scores, n_cells, ratio, width);
+            assert_eq!(
+                cells, want,
+                "qsa::qsa_rank selection n_blocks={n_blocks} width={width}"
+            );
+        }
         vk.free_buffer(bs);
         vk.free_buffer(br);
     }

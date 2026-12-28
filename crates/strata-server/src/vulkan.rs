@@ -59,9 +59,7 @@ impl VulkanModel {
         match self {
             Self::Bonsai(e) => e.prefill(tokens).map(|_| ()),
             Self::Qwen4(e) => {
-                for &t in tokens {
-                    e.step(t)?;
-                }
+                e.prefill(tokens)?;
                 Ok(())
             }
         }
@@ -81,7 +79,7 @@ impl VulkanModel {
     fn prefill_piece(&self) -> usize {
         match self {
             Self::Bonsai(_) => strata_vulkan::CHUNK,
-            Self::Qwen4(_) => 1,
+            Self::Qwen4(_) => 16,
         }
     }
     fn window_piece(&self) -> usize {

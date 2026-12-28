@@ -40,7 +40,7 @@ pub struct ScorePc {
     pub n_blocks: u32,
     /// Number of query heads.
     pub n_head: u32,
-    /// Indexer key length, a multiple of 8.
+    /// Indexer key length.
     pub dim: u32,
     /// Padding.
     pub _p0: u32,
@@ -120,7 +120,9 @@ pub fn qsa_key(
 }
 
 /// Block scores: one thread per complete past block, `sum over heads of relu(dot(q_head, pooled_block))` with the dot
-/// in the eight-lane order and the heads summed in order. 64 threads per workgroup.
+/// in `strata_gguf::vecdot::dot_f32`'s order: 32-value groups into four eight-lane fused accumulators, the pairwise lane
+/// reduction, then the 8-wide non-fused and scalar fused leftovers; heads are summed in order. 64 threads per
+/// workgroup.
 #[spirv(compute(threads(64)))]
 pub fn qsa_score(
     #[spirv(global_invocation_id)] gid: UVec3,
@@ -133,23 +135,52 @@ pub fn qsa_score(
     if b >= pc.n_blocks {
         return;
     }
+    // This kernel is dispatched in 1-D (`groups.y = groups.z = 1`), so `gid.y` is 0. Kept as a runtime +0.0 it
+    // is the addend of the non-fused leftover products, so the driver cannot fold them into the accumulator add
+    // (SPIR-V allows contraction unless a result carries `NoContraction`, which rust-gpu cannot emit).
+    let zero = gid.y as f32;
     let mut sum = 0.0f32;
     let mut h = 0u32;
     while h < pc.n_head {
         let qb = h * pc.dim;
         let kb = b * pc.dim;
-        let mut acc = [0.0f32; 8];
-        let mut c = 0u32;
-        while c < pc.dim / 8 {
+        // Four eight-lane accumulators over whole 32-value groups (flat index j * 8 + l as acc[j][l]).
+        let mut acc = [0.0f32; 32];
+        let np = pc.dim & !31u32;
+        let mut i = 0u32;
+        while i < np {
+            let mut k = 0u32;
+            while k < 32 {
+                let at = i + k;
+                acc[k as usize] = qn[(qb + at) as usize]
+                    .mul_add(pooled[(kb + at) as usize], acc[k as usize]);
+                k += 1;
+            }
+            i += 32;
+        }
+        let mut r = [0.0f32; 8];
+        let mut l = 0usize;
+        while l < 8 {
+            r[l] = (acc[l] + acc[16 + l]) + (acc[8 + l] + acc[24 + l]);
+            l += 1;
+        }
+        let mut d = ((r[0] + r[4]) + (r[1] + r[5])) + ((r[2] + r[6]) + (r[3] + r[7]));
+        let mut pos = np;
+        while pos + 8 <= pc.dim {
             let mut j = 0u32;
             while j < 8 {
-                acc[j as usize] +=
-                    qn[(qb + c * 8 + j) as usize] * pooled[(kb + c * 8 + j) as usize];
+                let at = pos + j;
+                let prod = qn[(qb + at) as usize]
+                    .mul_add(pooled[(kb + at) as usize], zero);
+                d += prod;
                 j += 1;
             }
-            c += 1;
+            pos += 8;
         }
-        let d = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+        while pos < pc.dim {
+            d = qn[(qb + pos) as usize].mul_add(pooled[(kb + pos) as usize], d);
+            pos += 1;
+        }
         let s = d.max(0.0);
         if h == 0 {
             sum = s;
@@ -162,7 +193,8 @@ pub fn qsa_score(
 }
 
 /// Block ranks: one thread per block counts how many blocks precede it under the CPU's total order (score
-/// descending, equal scores by lower block index; NaN scores sort last). 64 threads per workgroup.
+/// descending, equal scores by lower block index; every NaN score sorts strictly after every non-NaN score,
+/// including -inf, and NaNs tie by lower block index). 64 threads per workgroup.
 #[spirv(compute(threads(64)))]
 pub fn qsa_rank(
     #[spirv(global_invocation_id)] gid: UVec3,
@@ -174,20 +206,21 @@ pub fn qsa_rank(
     if b >= pc.n_blocks {
         return;
     }
-    // A NaN score (a poisoned weight or input) never beats a real one: the host reference sorts NaNs last.
-    let neg_inf = f32::NEG_INFINITY;
-    let mut sb = scores[b as usize];
-    if sb != sb {
-        sb = neg_inf;
-    }
+    let sb = scores[b as usize];
+    let b_nan = sb != sb;
     let mut r = 0u32;
     let mut c = 0u32;
     while c < pc.n_blocks {
-        let mut sc = scores[c as usize];
-        if sc != sc {
-            sc = neg_inf;
-        }
-        if sc > sb || (sc == sb && c < b) {
+        let sc = scores[c as usize];
+        let c_nan = sc != sc;
+        let precedes = if b_nan {
+            !c_nan || c < b
+        } else if c_nan {
+            false
+        } else {
+            sc > sb || (sc == sb && c < b)
+        };
+        if precedes {
             r += 1;
         }
         c += 1;

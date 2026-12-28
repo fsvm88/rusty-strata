@@ -1613,6 +1613,41 @@ impl<'a> Qwen4Vk<'a> {
 
     /// Feeds one token and returns its logits (`n_vocab` values).
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        self.run_token(token, true)?
+            .ok_or_else(|| VkError::new("a logits step produced no logits".into()))
+    }
+
+    /// Feeds a prompt chunk and returns the logits after its last token. The output head runs only for that token.
+    ///
+    /// # Errors
+    /// [`VkError`] for an empty list, a token outside the vocabulary, a context overflow, or a device failure.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        if tokens.is_empty() {
+            return Err(VkError::new("no tokens".into()));
+        }
+        let hp = &self.cpu.hp;
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
+            return Err(VkError::new(format!("token {t} out of vocabulary")));
+        }
+        if self.pos as usize + tokens.len() > self.max_ctx {
+            return Err(VkError::new(format!(
+                "{} + {} tokens leave the cache of {} cells",
+                self.pos,
+                tokens.len(),
+                self.max_ctx
+            )));
+        }
+        let mut last = Vec::new();
+        let n = tokens.len();
+        for (i, &token) in tokens.iter().enumerate() {
+            if let Some(l) = self.run_token(token, i + 1 == n)? {
+                last = l;
+            }
+        }
+        Ok(last)
+    }
+
+    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, VkError> {
         let hp = self.cpu.hp.clone();
         let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
         if token as usize >= hp.n_vocab {
@@ -1676,36 +1711,43 @@ impl<'a> Qwen4Vk<'a> {
                 1.0 / hc as f32,
             )?;
         }
-        let inv = 1.0f32 / hc as f32;
-        self.hc_norm_read(
-            &mut rec,
-            &self.w.head.norm,
-            &self.w.head.down,
-            &self.w.head.up,
-            None,
-            e,
-            hc,
-            he,
-            rank,
-            eps,
-            inv,
-        )?;
-        self.mv(
-            &mut rec,
-            &self.w.output,
-            &self.sc.cur,
-            Bind::all(&self.sc.logits),
-        )?;
+        if want_logits {
+            let inv = 1.0f32 / hc as f32;
+            self.hc_norm_read(
+                &mut rec,
+                &self.w.head.norm,
+                &self.w.head.down,
+                &self.w.head.up,
+                None,
+                e,
+                hc,
+                he,
+                rank,
+                eps,
+                inv,
+            )?;
+            self.mv(
+                &mut rec,
+                &self.w.output,
+                &self.sc.cur,
+                Bind::all(&self.sc.logits),
+            )?;
+        }
         self.vk.finish(&rec)?;
         self.vk.submit(&rec)?;
         self.vk.free_recorder(rec);
-        let raw = self.vk.download(&self.sc.logits, (hp.n_vocab * 4) as u64)?;
-        let logits: Vec<f32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
+        let logits = if want_logits {
+            let raw = self.vk.download(&self.sc.logits, (hp.n_vocab * 4) as u64)?;
+            Some(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         self.pos += 1;
         if let Some(ph) = &hp.ple {
             self.prev.push(i64::from(token));
