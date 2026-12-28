@@ -97,15 +97,13 @@ impl VulkanModel {
     fn mark(&self) -> bool {
         match self {
             Self::Bonsai(e) => e.mark().is_ok(),
-            Self::Qwen4(_) => false,
+            Self::Qwen4(e) => e.mark().is_ok(),
         }
     }
     fn rollback(&mut self) -> Result<(), VkError> {
         match self {
             Self::Bonsai(e) => e.rollback().map(|_| ()),
-            Self::Qwen4(_) => Err(VkError::new(
-                "qwen4exp has no rollback point on Vulkan".into(),
-            )),
+            Self::Qwen4(e) => e.rollback().map(|_| ()),
         }
     }
     fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
@@ -220,8 +218,37 @@ impl VulkanBackedEngine {
         options: VulkanOptions,
         before_load: &[String],
     ) -> Result<Self, Refusal> {
+        Self::open_with(path, name, context, options, before_load, false)
+    }
+
+    /// As [`Self::open`], but the model is not put on the Vulkan device: the engine starts unloaded and the first
+    /// request (or `load`) builds it (`lifecycle.lazy_load`, S13-R005). The file header, architecture and tokenizer are
+    /// still checked here; the `before_load` program runs at that first load instead of now.
+    ///
+    /// # Errors
+    /// As [`Self::open`], except for what only the device load can refuse, which `load` reports.
+    pub fn open_lazy(
+        path: &Path,
+        name: &str,
+        context: usize,
+        options: VulkanOptions,
+        before_load: &[String],
+    ) -> Result<Self, Refusal> {
+        Self::open_with(path, name, context, options, before_load, true)
+    }
+
+    fn open_with(
+        path: &Path,
+        name: &str,
+        context: usize,
+        options: VulkanOptions,
+        before_load: &[String],
+        lazy: bool,
+    ) -> Result<Self, Refusal> {
         let began = std::time::Instant::now();
-        crate::hook::before_load(before_load).map_err(Refusal::Failed)?;
+        if !lazy {
+            crate::hook::before_load(before_load).map_err(Refusal::Failed)?;
+        }
         let file_err =
             |e: &dyn std::fmt::Display| Refusal::Failed(format!("{}: {e}", path.display()));
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
@@ -261,6 +288,9 @@ impl VulkanBackedEngine {
             mtp_subset: Mutex::new(None),
             before_load: before_load.to_vec(),
         };
+        if lazy {
+            return Ok(engine);
+        }
         let live = engine.build()?;
         engine.record_load(began.elapsed().as_secs_f64());
         *lock(&engine.live) = Some(live);
@@ -270,12 +300,23 @@ impl VulkanBackedEngine {
     /// One line for the start-up log.
     #[must_use]
     pub fn describe(&self) -> String {
-        format!(
-            "{}: {} on the Vulkan engine (native), context {}",
-            self.name,
-            self.arch.name(),
-            self.context
-        )
+        let layers = lock(&self.live).as_ref().map(|l| l.eng.layer_count());
+        match layers {
+            Some(n) => format!(
+                "{}: {} on the Vulkan engine (native), context {}, {} of {} layers on the device",
+                self.name,
+                self.arch.name(),
+                self.context,
+                n,
+                n
+            ),
+            None => format!(
+                "{}: {} on the Vulkan engine (native), context {} (not loaded)",
+                self.name,
+                self.arch.name(),
+                self.context
+            ),
+        }
     }
 
     fn build(&self) -> Result<Live, Refusal> {
@@ -428,6 +469,7 @@ impl Engine for VulkanBackedEngine {
         }
         l.history.clone_from(&ids);
         l.failed = false;
+        l.mark_len.set(0);
         *lock(&self.session) = Some(logits);
         lock(&self.snapshots).push(ids.clone(), bytes.clone(), false);
         Ok(SlotInfo {
@@ -453,6 +495,8 @@ impl Engine for VulkanBackedEngine {
         let live = guard
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the Vulkan engine is not loaded".into()))?;
+        // Counters left by a preload or a failed request must not leak into this one.
+        let _ = live.eng.take_expert_stats();
         let ctx = RequestCtx {
             stop: &self.stop,
             gumbel: self.options.gumbel,
@@ -467,6 +511,7 @@ impl Engine for VulkanBackedEngine {
         let mut seq = VkSeq {
             live,
             last: lock(&self.session).clone().unwrap_or_default(),
+            context: self.context,
         };
         let mut device_steps = 0;
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
@@ -482,6 +527,8 @@ impl Engine for VulkanBackedEngine {
             *guard = None;
             *lock(&self.session) = None;
             lock(&self.snapshots).clear();
+            *lock(&self.load_info) = None;
+            *lock(&self.mtp_subset) = None;
         }
         out
     }
@@ -492,16 +539,31 @@ fn is_device_lost(msg: &str) -> bool {
     msg.contains("ERROR_DEVICE_LOST")
 }
 
+/// Whether an error text reports the context (the KV/recurrent cell cache) full.
+fn is_context_full(msg: &str) -> bool {
+    msg.contains("leave the cache of")
+        || msg.contains("leaves the cache")
+        || msg.contains("exceeds the context")
+        || (msg.contains("context") && msg.contains("exceeded"))
+}
+
 /// One live Vulkan sequence for the shared request path.
 struct VkSeq<'a> {
     live: &'a mut Live,
     last: Vec<f32>,
+    context: usize,
 }
 
 impl DeviceSeq for VkSeq<'_> {
     type Error = VkError;
 
     fn engine_error(&self, e: VkError) -> EngineError {
+        if is_context_full(&e.what) {
+            return EngineError::ContextFull {
+                pos: self.live.history.len(),
+                max: self.context,
+            };
+        }
         EngineError::Failed(e.to_string())
     }
 
@@ -634,6 +696,7 @@ impl DeviceSeq for VkSeq<'_> {
     fn reset(&mut self) {
         self.live.failed = self.live.eng.reset().is_err();
         self.live.history.clear();
+        self.live.mark_len.set(0);
         self.last.clear();
     }
 
@@ -667,6 +730,7 @@ impl DeviceSeq for VkSeq<'_> {
         let (ids, logits) = self.live.eng.load_slot(bytes)?;
         self.live.history.clone_from(&ids);
         self.live.failed = false;
+        self.live.mark_len.set(0);
         Ok((ids, logits))
     }
 
@@ -700,11 +764,21 @@ impl DeviceSeq for VkSeq<'_> {
 
 #[cfg(test)]
 mod loss_tests {
-    use super::is_device_lost;
+    use super::{is_context_full, is_device_lost};
 
     #[test]
     fn a_lost_device_is_recognised_in_the_runtime_error_text() {
         assert!(is_device_lost("queue submit: ERROR_DEVICE_LOST"));
         assert!(!is_device_lost("queue submit: ERROR_OUT_OF_DEVICE_MEMORY"));
+    }
+
+    #[test]
+    fn a_full_context_is_recognised_in_the_vulkan_error_text() {
+        assert!(is_context_full("context 64 exceeded"));
+        assert!(is_context_full("4 + 2 tokens leave the cache of 64 cells"));
+        assert!(is_context_full("the window leaves the cache"));
+        assert!(is_context_full("the query exceeds the context"));
+        assert!(!is_context_full("token 300 out of vocabulary"));
+        assert!(!is_context_full("queue submit: ERROR_DEVICE_LOST"));
     }
 }

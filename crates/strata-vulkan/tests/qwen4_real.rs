@@ -52,6 +52,39 @@ fn qwen4_real_matches_cpu() {
             .collect(),
         Err(_) => vec![10, 20],
     };
+    if std::env::var_os("STRATA_QWEN4_PREFILL").is_some() {
+        let t0 = std::time::Instant::now();
+        let want = cpu.forward_batch(&mut st, &tokens).expect("cpu batch");
+        let t_cpu = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let got = vk.prefill(&tokens).expect("vulkan prefill");
+        let t_vk = t1.elapsed();
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let rel = got.iter().zip(&want).fold(0f64, |m, (a, b)| {
+            m.max(f64::from((a - b).abs()) / f64::from(scale))
+        });
+        let stats = vk.take_expert_stats();
+        eprintln!(
+            "prefill {} tokens: rel {rel:.3e} top cpu {} vk {}; cpu {t_cpu:?} vk {t_vk:?} ({:.1} tok/s); hits {} misses {} MiB {}",
+            tokens.len(),
+            want.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap(),
+            got.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap(),
+            tokens.len() as f64 / t_vk.as_secs_f64(),
+            stats.hits,
+            stats.misses,
+            stats.read_bytes >> 20
+        );
+        assert!(got.iter().all(|v| v.is_finite()));
+        return;
+    }
     for (t, &tok) in tokens.iter().enumerate() {
         let t0 = std::time::Instant::now();
         let want = cpu.forward(&mut st, tok, None).expect("cpu forward");

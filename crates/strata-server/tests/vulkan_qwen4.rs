@@ -3,18 +3,17 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use common::generation::{PROMPT, request_greedy};
 use common::meta::byte_tokenizer_meta;
 use strata_server::cpu::CpuEngine;
-use strata_server::engine::Engine;
+use strata_server::engine::{Engine, EngineError};
 use strata_server::vulkan::{VulkanBackedEngine, VulkanOptions};
 
-#[test]
-fn qwen4exp_vulkan_engine_matches_the_cpu_engine_tokens() {
-    let dir = tempfile::tempdir().unwrap();
+fn synthetic_qwen4(dir: &Path) -> PathBuf {
     let cfg = strata_testkit::device::qwen4::Cfg4 {
         state: 128,
         vocab: 256,
@@ -31,8 +30,15 @@ fn qwen4exp_vulkan_engine_matches_the_cpu_engine_tokens() {
             strata_gguf::GgmlType::Bf16,
         )
     };
-    let path = dir.path().join("synthetic-qwen4exp.gguf");
+    let path = dir.join("synthetic-qwen4exp.gguf");
     std::fs::write(&path, strata_testkit::device::qwen4::write(&cfg)).unwrap();
+    path
+}
+
+#[test]
+fn qwen4exp_vulkan_engine_matches_the_cpu_engine_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
     let cpu: Arc<dyn Engine> = Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap());
     let vk: Arc<dyn Engine> =
         Arc::new(VulkanBackedEngine::open(&path, "m", 64, VulkanOptions::default(), &[]).unwrap());
@@ -56,4 +62,60 @@ fn qwen4exp_vulkan_engine_matches_the_cpu_engine_tokens() {
     );
     assert_eq!(want.len(), got.len());
     assert_eq!(got, want, "Vulkan qwen4exp greedy ids vs CPU");
+}
+
+#[test]
+fn qwen4exp_vulkan_context_overflow_is_the_typed_context_full_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let cancel = AtomicBool::new(false);
+    // a prompt filling the context is refused before the device runs
+    let vk = VulkanBackedEngine::open(&path, "m", 4, VulkanOptions::default(), &[]).unwrap();
+    let req = request_greedy(vec![1, 2, 3, 4, 5], 2);
+    let err = vk
+        .generate(&req, &cancel, &mut |_| {})
+        .expect_err("prompt over the context");
+    assert!(
+        matches!(err, EngineError::ContextFull { pos: 5, max: 4 }),
+        "{err:?}"
+    );
+    drop(vk);
+    // a prompt that fits, then a reply past the context: the Vulkan error is mapped to ContextFull
+    let vk = VulkanBackedEngine::open(&path, "m", 8, VulkanOptions::default(), &[]).unwrap();
+    let req = request_greedy(vec![1, 2, 3, 4], 20);
+    let err = vk
+        .generate(&req, &cancel, &mut |_| {})
+        .expect_err("generation past the context");
+    assert!(
+        matches!(err, EngineError::ContextFull { pos: 8, max: 8 }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn lazy_vulkan_qwen4_opens_unloaded_and_loads_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let marker = dir.path().join("hook-ran");
+    let hook = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("echo x >> {}", marker.display()),
+    ];
+    let vk =
+        VulkanBackedEngine::open_lazy(&path, "m", 32, VulkanOptions::default(), &hook).unwrap();
+    assert!(!vk.is_loaded());
+    assert!(vk.load_info().is_none());
+    assert!(vk.describe().contains("not loaded"), "{}", vk.describe());
+    assert!(!marker.exists(), "before_load ran at lazy open");
+    vk.load().unwrap();
+    assert!(vk.is_loaded());
+    assert!(vk.load_info().is_some());
+    let runs = std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(runs, 1, "the hook ran {runs} times");
+    let text = vk.describe();
+    assert!(text.contains("layers on the device"), "{text}");
 }

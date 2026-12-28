@@ -338,7 +338,7 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
             })
         }
         DeviceKind::Vulkan => {
-            let (engine, summary) = vulkan_attempt(req)?;
+            let (engine, summary) = vulkan_attempt(req, probe)?;
             Ok(Choice::Device {
                 engine,
                 summary,
@@ -374,7 +374,7 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
             #[cfg(feature = "vulkan")]
             {
                 // the native Vulkan engine runs the dense Ternary Bonsai family faster than the wgpu one (ADR 0047)
-                match vulkan_attempt(req) {
+                match vulkan_attempt(req, probe) {
                     Ok((engine, summary)) => {
                         return Ok(Choice::Device {
                             engine,
@@ -577,7 +577,10 @@ pub(crate) fn profile_save_interval(
 }
 
 /// The Vulkan choice (ADR 0047): the checks that need no device, then the engine.
-fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), Refusal> {
+fn vulkan_attempt(
+    req: &DeviceRequest<'_>,
+    probe: Probe,
+) -> Result<(Arc<dyn Engine>, String), Refusal> {
     refuse_no_cache(req)?;
     if !matches!(
         req.kv,
@@ -593,20 +596,92 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
     }
     let arch = architecture(req.path)?;
     let qwen4 = arch == Arch::Qwen4Exp;
-    for (set, key) in [
-        (req.expert_profile.is_some(), "device.expert_profile"),
-        (req.expert_cache_mib.is_some(), "device.expert_cache_mib"),
-        (req.vram_governor == Some(true), "device.vram_governor"),
-        (req.kv_resident.is_some(), "device.kv_resident"),
-        (req.mtp_path.is_some(), "--mtp"),
-    ] {
-        let taken =
-            set && !(qwen4 && matches!(key, "device.expert_profile" | "device.expert_cache_mib"));
-        if taken {
-            return Err(Refusal::Option(format!(
-                "{key} on the Vulkan engine (it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047)"
-            )));
+    if qwen4 && req.kv != KvFormat::F32 {
+        return Err(Refusal::Option(format!(
+            "qwen4exp on Vulkan currently supports --kv f32 only (got {:?})",
+            req.kv
+        )));
+    }
+    let engine_scope = if qwen4 {
+        "qwen4exp on Vulkan currently supports --kv f32 only, ADR 0061"
+    } else {
+        "it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047"
+    };
+    let refuse = |key: &str, why: &str| {
+        Refusal::Option(format!(
+            "{key} on the Vulkan engine ({why}; {engine_scope})"
+        ))
+    };
+    if req.kv_resident.is_some() {
+        return Err(refuse(
+            "device.kv_resident",
+            "the engine has no KV residency window",
+        ));
+    }
+    if req.mtp_path.is_some() {
+        return Err(refuse("--mtp", "the MTP head comes from the main file"));
+    }
+    if req.vram_governor == Some(true) {
+        return Err(refuse(
+            "device.vram_governor",
+            "the governor resizes the HIP per-expert placement only (ADR 0056, S19-R149)",
+        ));
+    }
+    if !qwen4 {
+        if req.expert_profile.is_some() {
+            return Err(refuse(
+                "device.expert_profile",
+                "only qwen4exp preloads an expert profile on Vulkan",
+            ));
         }
+        if req.expert_cache_mib.is_some() {
+            return Err(refuse(
+                "device.expert_cache_mib",
+                "only qwen4exp has an expert cache on Vulkan",
+            ));
+        }
+    }
+    if req.expert_profile_save.is_some() {
+        return Err(refuse(
+            "device.expert_profile_save",
+            "saving a learned routing profile needs the HIP engine (S08-R013)",
+        ));
+    }
+    if req.expert_profile_save_every.is_some() {
+        return Err(refuse(
+            "device.expert_profile_save_every",
+            "periodic profile saves need the HIP engine (S08-R013)",
+        ));
+    }
+    if req.expert_adapt_every.is_some() {
+        return Err(refuse(
+            "device.expert_adapt_every",
+            "the adaptive expert tier needs the HIP engine (S08-R013)",
+        ));
+    }
+    if req.expert_adapt_max_swaps.is_some() {
+        return Err(refuse(
+            "device.expert_adapt_max_swaps",
+            "the adaptive expert tier needs the HIP engine (S08-R013)",
+        ));
+    }
+    if req.expert_segment_mib.is_some() {
+        return Err(refuse(
+            "device.expert_segment_mib",
+            "per-expert segments need the HIP engine (ADR 0021)",
+        ));
+    }
+    if req.mtp_draft_vocab.is_some() {
+        return Err(refuse(
+            "--mtp-draft-vocab",
+            "the Vulkan engine takes no --mtp path (the head comes from the main file)",
+        ));
+    }
+    if req.vram_budget_mib.is_some() {
+        return Err(refuse(
+            "device.vram_budget_mib",
+            "the Vulkan engine has no device-memory cap option",
+        ));
     }
     if !matches!(arch, Arch::Qwen35 | Arch::Qwen4Exp) {
         return Err(Refusal::Architecture(format!(
@@ -616,11 +691,20 @@ fn vulkan_attempt(req: &DeviceRequest<'_>) -> Result<(Arc<dyn Engine>, String), 
     }
     #[cfg(not(feature = "vulkan"))]
     {
+        let _ = probe;
         Err(Refusal::NotBuiltVulkan)
     }
     #[cfg(feature = "vulkan")]
     {
-        let engine = crate::vulkan::VulkanBackedEngine::open(
+        if probe == Probe::Absent {
+            return Err(Refusal::NoAdapter);
+        }
+        let open = if req.lazy {
+            crate::vulkan::VulkanBackedEngine::open_lazy
+        } else {
+            crate::vulkan::VulkanBackedEngine::open
+        };
+        let engine = open(
             req.path,
             req.name,
             req.context,

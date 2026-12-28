@@ -95,6 +95,116 @@ fn vulkan_refuses_other_architectures_by_name() {
     assert!(r.to_string().contains("Vulkan"), "{r}");
 }
 
+// ADR 0061: qwen4exp on Vulkan supports f32 KV only and refuses the options it would silently ignore
+#[test]
+fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen4exp");
+    let hook: Vec<String> = Vec::new();
+    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv = kv;
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
+        let text = r.to_string();
+        assert!(
+            text.contains("qwen4exp") && text.contains("--kv f32 only"),
+            "{kv:?}: {text}"
+        );
+    }
+    let assert_key = |spec: &DeviceRequest<'_>, key: &str| {
+        let r = reason(choose(spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{key}: {r:?}");
+        let text = r.to_string();
+        assert!(text.contains(key), "{key}: {text}");
+        assert!(
+            !text.contains("whole dense model"),
+            "{key}: qwen4 needs its own wording: {text}"
+        );
+    };
+    let profile = d.path().join("missing.strp");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_profile_save = Some(d.path());
+    assert_key(&spec, "device.expert_profile_save");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_profile_save_every = Some(5.0);
+    assert_key(&spec, "device.expert_profile_save_every");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_adapt_every = Some(8);
+    assert_key(&spec, "device.expert_adapt_every");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_adapt_max_swaps = Some(4);
+    assert_key(&spec, "device.expert_adapt_max_swaps");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_segment_mib = Some(512);
+    assert_key(&spec, "device.expert_segment_mib");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.mtp_draft_vocab = Some(profile.as_path());
+    assert_key(&spec, "--mtp-draft-vocab");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.vram_budget_mib = Some(256);
+    assert_key(&spec, "device.vram_budget_mib");
+    // the existing refusals are kept
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.kv_resident = Some(64);
+    assert_key(&spec, "device.kv_resident");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.mtp_path = Some(p.as_path());
+    assert_key(&spec, "--mtp");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.vram_governor = Some(true);
+    assert_key(&spec, "device.vram_governor");
+    // expert_profile and expert_cache_mib are accepted for qwen4exp (the absent probe stops before the load)
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_profile = Some(profile.as_path());
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter);
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
+    // but stay refused for the dense qwen35 engine
+    let q35 = header_only(d.path(), "qwen35");
+    let mut spec = request(DeviceKind::Vulkan, &q35, &hook);
+    spec.expert_profile = Some(profile.as_path());
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_profile"),
+        "{r:?}"
+    );
+    let mut spec = request(DeviceKind::Vulkan, &q35, &hook);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+        "{r:?}"
+    );
+}
+
+// ADR 0047, S19-R117: the Vulkan choice honours the absent probe instead of opening a device
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_honours_the_absent_probe_before_opening_a_device() {
+    let d = tempfile::tempdir().unwrap();
+    let hook: Vec<String> = Vec::new();
+    for arch in ["qwen4exp", "qwen35"] {
+        let p = header_only(d.path(), arch);
+        let r = reason(choose(
+            &request(DeviceKind::Vulkan, &p, &hook),
+            Probe::Absent,
+        ));
+        assert_eq!(r, Refusal::NoAdapter, "{arch}");
+    }
+    let p = header_only(d.path(), "qwen4exp");
+    let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
+    let vulkan = skipped
+        .iter()
+        .find(|s| s.backend == "vulkan")
+        .expect("vulkan skipped");
+    assert_eq!(vulkan.reason, Refusal::NoAdapter);
+}
+
 // covers S27-R018: 0 is a nemochonk store switched off. The other engines have no such setting: they refuse it by name, before any
 // other check of the model, instead of running with a cache of nothing
 #[test]
