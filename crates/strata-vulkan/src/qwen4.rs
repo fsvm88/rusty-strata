@@ -29,7 +29,27 @@ use crate::{
 };
 
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
-pub const CHUNK: usize = 512;
+pub const CHUNK: usize = 2048;
+
+/// The chunk size used when the longer 2,048-row chunk would not fit the long-context VRAM cap.
+const LONG_CHUNK: usize = 512;
+
+/// The prompt chunk height for a model, context and expert-cache budget: production-width models take 2,048 rows
+/// while the context is up to 16k and the cache fits a ~7 GiB budget (2,060 tokens read each cold expert once),
+/// 1,024 rows up to 32k/8 GiB, and 512 rows at longer contexts or bigger caches to stay under the 13.5 GB device cap.
+/// The synthetic narrow fixtures keep 512 rows.
+fn chunk_rows_for(hp: &Hp4, max_ctx: usize, expert_cache_bytes: u64) -> usize {
+    if hp.n_embd < 1024 {
+        return LONG_CHUNK;
+    }
+    if max_ctx <= 16384 && expert_cache_bytes <= (7u64 << 30) {
+        CHUNK
+    } else if max_ctx <= 32768 && expert_cache_bytes <= (8u64 << 30) {
+        1024
+    } else {
+        LONG_CHUNK
+    }
+}
 
 /// The cooperative-matrix prompt attention's most cell splits (same cap as the Bonsai engine).
 const COOP_SPLITS_MAX: usize = 8;
@@ -646,8 +666,8 @@ struct ChunkScratch {
 }
 
 impl ChunkScratch {
-    fn new(vk: &Vulkan, hp: &Hp4, max_ctx: usize) -> Result<Self, VkError> {
-        let t = CHUNK;
+    fn new(vk: &Vulkan, hp: &Hp4, max_ctx: usize, chunk_rows: usize) -> Result<Self, VkError> {
+        let t = chunk_rows;
         let e = hp.n_embd;
         let he = e * hp.hc;
         let rank = hp.hc_rank;
@@ -1009,6 +1029,8 @@ pub struct Qwen4Vk<'a> {
     cpu: Qwen4Exp<'a>,
     set: &'a GgufSet,
     max_ctx: usize,
+    /// Prompt chunk height chosen at open (up to [`CHUNK`]).
+    chunk: usize,
     pipes: Box<Pipes>,
     w: Box<Weights>,
     sc: Box<Scratch>,
@@ -2002,7 +2024,8 @@ impl<'a> Qwen4Vk<'a> {
             act_d2: alloc_zero(&vk, (max_cols / 32).max(1))?,
             kvt,
         });
-        let csc = Box::new(ChunkScratch::new(&vk, hp, max_ctx)?);
+        let chunk = chunk_rows_for(hp, max_ctx, expert_cache_bytes);
+        let csc = Box::new(ChunkScratch::new(&vk, hp, max_ctx, chunk)?);
         let max_per = layers
             .iter()
             .flat_map(|l| l.moe.geom.mats.iter())
@@ -2036,7 +2059,7 @@ impl<'a> Qwen4Vk<'a> {
         }
         let n_layer = hp.n_layer;
         let pin_limit_init = cache.capacity * 19 / 20;
-        let tab_entries = (CHUNK * hp.n_expert_used + 3 * hp.n_expert).max(64);
+        let tab_entries = (chunk * hp.n_expert_used + 3 * hp.n_expert).max(64);
         let mut slot_tabs = Vec::with_capacity(6);
         for _ in 0..6 {
             slot_tabs.push(vk.device_buffer_mapped((tab_entries * 16) as u64)?);
@@ -2047,6 +2070,7 @@ impl<'a> Qwen4Vk<'a> {
             cpu,
             set,
             max_ctx,
+            chunk,
             pipes,
             w: Box::new(Weights {
                 output,
@@ -2468,6 +2492,12 @@ impl<'a> Qwen4Vk<'a> {
         c.misses = 0;
         c.read_bytes = 0;
         s
+    }
+
+    /// The prompt chunk height this engine uses (up to [`CHUNK`] rows).
+    #[must_use]
+    pub fn chunk_rows(&self) -> usize {
+        self.chunk
     }
 
     /// Resets the sequence state: position, conv histories, recurrent states and the PLE history. Attention KV and
@@ -3097,8 +3127,8 @@ impl<'a> Qwen4Vk<'a> {
         }
         let he = hp.n_embd * hp.hc;
         let mut out = Vec::with_capacity(tokens.len() * he);
-        for chunk in tokens.chunks(CHUNK) {
-            let (_, residual) = self.run_chunk(chunk, false, true)?;
+        for part in tokens.chunks(self.chunk) {
+            let (_, residual) = self.run_chunk(part, false, true)?;
             if let Some(r) = residual {
                 out.extend_from_slice(&r);
             }
@@ -3126,9 +3156,9 @@ impl<'a> Qwen4Vk<'a> {
                 self.max_ctx
             )));
         }
-        let n_chunks = tokens.len().div_ceil(CHUNK);
+        let n_chunks = tokens.len().div_ceil(self.chunk);
         let mut last = Vec::new();
-        for (ci, chunk) in tokens.chunks(CHUNK).enumerate() {
+        for (ci, chunk) in tokens.chunks(self.chunk).enumerate() {
             if let Some(l) = self.run_chunk(chunk, ci + 1 == n_chunks, false)?.0 {
                 last = l;
             }
@@ -4710,9 +4740,10 @@ impl<'a> Qwen4Vk<'a> {
     ) -> Result<LogitsAndResidual, VkError> {
         let hp = self.cpu.hp.clone();
         let t = tokens.len();
-        if t == 0 || t > CHUNK {
+        if t == 0 || t > self.chunk {
             return Err(VkError::new(format!(
-                "a chunk holds 1..={CHUNK} tokens, not {t}"
+                "a chunk holds 1..={} tokens, not {t}",
+                self.chunk
             )));
         }
         if let Some(&tok) = tokens.iter().find(|&&x| x as usize >= hp.n_vocab) {
@@ -4810,11 +4841,24 @@ impl<'a> Qwen4Vk<'a> {
         {
             self.ple_apply_rows(&mut rec, p, e, hc, he, eps, rows)?;
         }
+        let prof = std::env::var_os("STRATA_QWEN4_PROF").is_some();
+        let (mut tp, mut tw, mut ta, mut tb, mut tc, mut td) = (
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
         for il in 0..hp.n_layer {
+            let a = std::time::Instant::now();
             self.layer_chunk_prefix(&mut rec, il, &hp, base_pos, rows)?;
+            let b = std::time::Instant::now();
+            tp += b - a;
             self.vk.finish(&rec)?;
             self.vk.submit(&rec)?;
             self.vk.free_recorder(rec);
+            tw += b.elapsed();
             let bytes = t * hp.n_expert_used * 4;
             let raw = self.csc.route_ids.read(0, bytes)?;
             let vals = raw.as_chunks::<4>().0;
@@ -4867,6 +4911,7 @@ impl<'a> Qwen4Vk<'a> {
             if let Some(kinds) = split {
                 // Phase 0: shared expert and the already-resident routed pairs run while the host stages this
                 // layer's missing experts (and records their copy commands) into the next recorder.
+                let a0 = std::time::Instant::now();
                 let mut rec0 = self.vk.record()?;
                 self.moe_chunk_shared(&mut rec0, il, &hp, rows)?;
                 self.moe_chunk_routed_subset(&mut rec0, &hp, &mut hit_pairs, rows, kinds, 0)?;
@@ -4878,6 +4923,8 @@ impl<'a> Qwen4Vk<'a> {
                         return Err(e);
                     }
                 };
+                let a1 = std::time::Instant::now();
+                ta += a1 - a0;
                 let mut rec1 = match self.vk.record() {
                     Ok(r) => r,
                     Err(e) => {
@@ -4892,11 +4939,15 @@ impl<'a> Qwen4Vk<'a> {
                     self.vk.free_recorder(rec1);
                     return Err(e);
                 }
+                let a2 = std::time::Instant::now();
+                tb += a2 - a1;
                 if let Err(e) = self.vk.wait(pending0) {
                     self.vk.free_recorder(rec0);
                     self.vk.free_recorder(rec1);
                     return Err(e);
                 }
+                let a3 = std::time::Instant::now();
+                tc += a3 - a2;
                 self.vk.free_recorder(rec0);
                 let built: Result<Vec<ChunkPair>, VkError> = (|| {
                     let mut miss_pairs = Vec::with_capacity(miss_meta.len());
@@ -4939,11 +4990,17 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 self.vk.free_recorder(rec1);
                 rec = self.vk.record()?;
+                td += a0.elapsed();
             } else {
                 rec = self.vk.record()?;
                 self.ensure_experts_into(&mut rec, il, &unique, true)?;
                 self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
             }
+        }
+        if prof {
+            eprintln!(
+                "chunk prof3: prefix_rec {tp:?} prefix_wait {tw:?} p0_rec {ta:?} stage {tb:?} wait0 {tc:?} split_total {td:?}"
+            );
         }
         if want_logits {
             let off = ((t - 1) * he * 4) as u64;

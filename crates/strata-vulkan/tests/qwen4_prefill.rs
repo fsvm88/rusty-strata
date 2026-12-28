@@ -25,18 +25,19 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
 
 fn check(label: &str, cfg: &Cfg4, tokens: &[u32], tol: f64) {
     let set = set_of(cfg);
+    let ctx = tokens.len().max(1024);
     let cpu = Qwen4Exp::load(&set).expect("cpu load");
     let mut st = cpu.new_state();
     let mut cpu_last = Vec::new();
     for &t in tokens {
         cpu_last = cpu.forward(&mut st, t, None).expect("cpu forward");
     }
-    let mut by_step = Qwen4Vk::open(&set, 1024).expect("open step");
+    let mut by_step = Qwen4Vk::open(&set, ctx).expect("open step");
     let mut step_last = Vec::new();
     for &t in tokens {
         step_last = by_step.step(t).expect("step");
     }
-    let mut by_chunk = Qwen4Vk::open(&set, 1024).expect("open chunk");
+    let mut by_chunk = Qwen4Vk::open(&set, ctx).expect("open chunk");
     let chunk_last = by_chunk.prefill(tokens).expect("prefill");
     let d_step = rel(&chunk_last, &step_last);
     let d_cpu = rel(&chunk_last, &cpu_last);

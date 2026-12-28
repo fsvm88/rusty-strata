@@ -119,7 +119,7 @@ impl VulkanModel {
     fn prefill_piece(&self) -> usize {
         match self {
             Self::Bonsai(_) => strata_vulkan::CHUNK,
-            Self::Qwen4(_) => strata_vulkan::qwen4::CHUNK,
+            Self::Qwen4(e) => e.chunk_rows(),
         }
     }
     fn window_piece(&self) -> usize {
