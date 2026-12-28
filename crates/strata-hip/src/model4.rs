@@ -49,6 +49,80 @@ const STAGE_MIB: usize = 0;
 /// copying every host-cached one.
 const STAGE_MIN_ROWS: usize = 256;
 
+/// One word of the CPU pool's join cell (`e` result values, then the flag word, then the error word; the layout of
+/// [`Hip::cpu_join`]): `which = 0` is the flag, `1` the error/status word.
+fn join_cell_word(cell: &Buffer, e: usize, which: usize) -> &std::sync::atomic::AtomicU32 {
+    debug_assert!(cell.host, "the CPU join cell is pinned host memory");
+    debug_assert!(cell.bytes >= (e + 2) * 4, "the join cell holds e + 2 words");
+    // SAFETY: the checked pinned host allocation is 4-byte aligned and holds `e + 2` words; every host access goes
+    // through the atomic (the device accesses it through the kernel ABI's system-scope atomics).
+    unsafe {
+        &*cell
+            .ptr
+            .cast::<u8>()
+            .add((e + which) * 4)
+            .cast::<std::sync::atomic::AtomicU32>()
+    }
+}
+
+/// The typed error for a nonzero CPU join status word (`0` ok, `1` the device wait deadline elapsed, `2` the CPU job
+/// failed; any other nonzero value is reported by number rather than treated as success).
+fn cpu_pool_error(word: u32) -> HipError {
+    let why = match word {
+        1 => "the device gave up waiting for the CPU".to_owned(),
+        2 => "the CPU job failed".to_owned(),
+        other => format!("unknown CPU join status {other}"),
+    };
+    HipError::Invalid(format!("CPU expert pool failed ({why})"))
+}
+
+/// Clears the join cell's error/status word before a new CPU job may publish into it (ADR 0060 D3). The caller has
+/// consumed the previous join (the normal layer sequence's router readback is stream-ordered after it), so no earlier
+/// kernel still reads the word.
+fn clear_cpu_join_error(cell: &Buffer, e: usize) {
+    join_cell_word(cell, e, 1).store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Clears both join-cell words after the stream is quiesced: the flag word too, so a new sequence starting at
+/// generation 1 cannot match a stale publication from the old one.
+fn reset_cpu_join_cell(cell: &Buffer, e: usize) {
+    join_cell_word(cell, e, 0).store(0, std::sync::atomic::Ordering::SeqCst);
+    clear_cpu_join_error(cell, e);
+}
+
+/// Spawns one layer's CPU pool job. Before clearing anything it reads the previous join's status word (the normal
+/// layer sequence's router readback is stream-ordered after that join, so the word is stable): a nonzero status is
+/// returned as the typed error and nothing is spawned or cleared; only status zero may be cleared for the new job
+/// (ADR 0060 D3). `fail` is the test switch that corrupts the job's expert ids so the worker reports a CPU failure.
+///
+/// # Safety
+/// `cell` must point to `e + 2` words of pinned host memory that outlive the returned handle, and `mats` must outlive
+/// it too (the handle's drop waits for the worker).
+#[allow(clippy::too_many_arguments)]
+// SAFETY: an unsafe fn states its contract in the `# Safety` section above.
+unsafe fn spawn_cpu_job(
+    mats: [&Mat; 3],
+    mut job: (Vec<usize>, Vec<f32>, Vec<f32>),
+    cell: &Buffer,
+    e: usize,
+    want: u32,
+    stats: Arc<crate::cpu_pool::PoolStats>,
+    spin: bool,
+    fail: bool,
+) -> Result<crate::cpu_pool::Inflight, HipError> {
+    let status = join_cell_word(cell, e, 1).load(std::sync::atomic::Ordering::Acquire);
+    if status != 0 {
+        return Err(cpu_pool_error(status));
+    }
+    if fail {
+        job.0.fill(usize::MAX);
+    }
+    clear_cpu_join_error(cell, e);
+    // SAFETY: the caller's contract; the status was zero and cleared immediately before the spawn, and the previous
+    // join's consume acknowledgment proved no earlier kernel reads the word.
+    Ok(unsafe { crate::cpu_pool::spawn(mats, job, cell.ptr.cast::<f32>(), e, want, stats, spin) })
+}
+
 /// One hyper-connection down/up matrix: as the file stores it, or requantised to Q8_0 (`STRATA_HC_Q8_0`; on by
 /// default in the fast matvec mode only, 768 MiB on the IQ3_S pack; the official unsloth packs already store Q8_0, so it changes nothing there).
 fn hc_load(
@@ -1022,6 +1096,8 @@ impl<'a> HipQwen4<'a> {
             dump: None,
             trace: None,
             emu_tau: None,
+            debug_fail_cpu_layer: None,
+            debug_skew_join_layer: None,
         };
         model.trace = route_trace_from_env(&model);
         if let Some(dir) = std::env::var_os("STRATA_DUMP_ACT") {
@@ -1289,6 +1365,208 @@ impl<'a> HipQwen4<'a> {
         self.row_steps
     }
 
+    /// Test switch (ADR 0060 D3/D6): chooses the early or late CPU spawn site.
+    #[doc(hidden)]
+    pub fn debug_set_cpu_early(&mut self, on: bool) {
+        self.cpu_early = on;
+    }
+
+    /// Test switch (ADR 0060 D3/D6): fails the CPU job of `layer` once.
+    #[doc(hidden)]
+    pub fn debug_fail_cpu_job_at_layer(&mut self, layer: Option<usize>) {
+        self.debug_fail_cpu_layer = layer;
+    }
+
+    /// Test switch (ADR 0060 D3/D6): makes `layer`'s join wait once for a generation the CPU job never writes.
+    #[doc(hidden)]
+    pub fn debug_skew_join_want_at_layer(&mut self, layer: Option<usize>) {
+        self.debug_skew_join_layer = layer;
+    }
+
+    /// Test hook: the join cell's `(flag, error)` words.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_cpu_join_words(&self) -> Option<(u32, u32)> {
+        let c = self.chunk.as_ref()?;
+        let flag =
+            join_cell_word(&c.cpu_cell, self.shape.e, 0).load(std::sync::atomic::Ordering::Acquire);
+        let error =
+            join_cell_word(&c.cpu_cell, self.shape.e, 1).load(std::sync::atomic::Ordering::Acquire);
+        Some((flag, error))
+    }
+
+    /// Test hook: sets the join cell's error word.
+    #[doc(hidden)]
+    pub fn debug_set_cpu_join_error(&mut self, word: u32) -> bool {
+        let Some(c) = self.chunk.as_ref() else {
+            return false;
+        };
+        join_cell_word(&c.cpu_cell, self.shape.e, 1)
+            .store(word, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// Test hook: sets the fused route publish's block counter.
+    #[doc(hidden)]
+    pub fn debug_set_route_done(&mut self, word: u32) -> bool {
+        let Some(c) = self.chunk.as_ref() else {
+            return false;
+        };
+        self.hip.upload(&c.route_done, &word.to_le_bytes()).is_ok()
+    }
+
+    /// Test hook: reads the fused route publish's block counter.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_route_done(&self) -> Option<u32> {
+        let c = self.chunk.as_ref()?;
+        let bytes = self.hip.download(&c.route_done, 4).ok()?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    /// Test hook (ADR 0060 D6): makes a stager with the given slot and table sizes.
+    #[doc(hidden)]
+    pub fn debug_init_stager(&mut self, slot_bytes: usize, table_len: usize) -> bool {
+        match crate::expert_stage::ExpertStager::new(&self.hip, slot_bytes, table_len) {
+            Ok(st) => {
+                self.stager = Some(st);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Test hook (ADR 0060 D6): fails the stager's next side-stream wait once.
+    #[doc(hidden)]
+    pub fn debug_fail_stager_sync(&mut self) -> bool {
+        let Some(st) = self.stager.as_mut() else {
+            return false;
+        };
+        st.debug_fail_next_sync();
+        true
+    }
+
+    /// Test hook (ADR 0060 D6): calls the stager's quiesce explicitly.
+    #[doc(hidden)]
+    pub fn debug_quiesce_stager(&mut self) -> Result<(), HipError> {
+        let Some(st) = self.stager.as_mut() else {
+            return Err(HipError::Invalid("no expert stager".into()));
+        };
+        st.quiesce()
+    }
+
+    /// Test hook (ADR 0060 D6): stages layer `il` from the model's host caches into a stager, making one if needed.
+    #[doc(hidden)]
+    pub fn debug_stage_layer(&mut self, il: usize) -> Result<crate::StageCounts, HipError> {
+        let table_len = {
+            let layer = self
+                .layers
+                .get(il)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| HipError::Invalid(format!("no device layer {il}")))?;
+            [&layer.moe.gate, &layer.moe.up, &layer.moe.down]
+                .iter()
+                .map(|m| m.table_len())
+                .max()
+                .unwrap_or(0)
+        };
+        if self.stager.is_none() {
+            self.stager = Some(crate::expert_stage::ExpertStager::new(
+                &self.hip,
+                1 << 20,
+                table_len,
+            )?);
+        }
+        let layer = self
+            .layers
+            .get(il)
+            .and_then(Option::as_ref)
+            .expect("checked above");
+        let st = self.stager.as_mut().expect("created above");
+        st.stage(
+            &self.hip,
+            il,
+            [&layer.moe.gate, &layer.moe.up, &layer.moe.down],
+        )?;
+        Ok(st.counts())
+    }
+
+    /// Test hook (ADR 0060 D6): distinct pinned source chunks referenced by the stager's pending copies.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_stager_source_chunks(&self) -> usize {
+        self.stager
+            .as_ref()
+            .map_or(0, crate::expert_stage::ExpertStager::source_chunks)
+    }
+
+    /// Test hook (ADR 0060 D6): whether a failed wait poisoned the stager.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_stager_poisoned(&self) -> bool {
+        self.stager
+            .as_ref()
+            .is_some_and(crate::expert_stage::ExpertStager::poisoned)
+    }
+
+    fn debug_layer_mat(&self, il: usize, m: usize) -> Option<&Mat> {
+        let layer = self.layers.get(il)?.as_ref()?;
+        Some(match m {
+            0 => &layer.moe.gate,
+            1 => &layer.moe.up,
+            2 => &layer.moe.down,
+            _ => return None,
+        })
+    }
+
+    /// Test hook (ADR 0060 D6): the first staged host-cached expert id of layer `il`'s matrix `m`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_host_first_staged(&self, il: usize, m: usize) -> Option<usize> {
+        let mat = self.debug_layer_mat(il, m)?;
+        mat.host_resident().0.first().map(|&(e, _, _)| e)
+    }
+
+    /// Test hook (ADR 0060 D6): the pinned bytes of staged expert `id` in layer `il`'s matrix `m`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn debug_host_staged_bytes(&self, il: usize, m: usize, id: usize) -> Option<Vec<u8>> {
+        let mat = self.debug_layer_mat(il, m)?;
+        let cache = mat.host_cache()?;
+        cache.staged_bytes(id).map(<[u8]>::to_vec)
+    }
+
+    /// Test hook (ADR 0060 D6): attempts to ensure host-cache experts of layer `il`, exercising the poisoned check.
+    #[doc(hidden)]
+    pub fn debug_ensure_host(&self, il: usize, ids: &[usize]) -> Result<(), HipError> {
+        let layer = self
+            .layers
+            .get(il)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| HipError::Invalid(format!("no device layer {il}")))?;
+        for mat in [&layer.moe.gate, &layer.moe.up, &layer.moe.down] {
+            mat.ensure_host(&self.hip, ids, ids)?;
+        }
+        Ok(())
+    }
+
+    /// Test hook (ADR 0060 D6): attempts to release a staged slot, exercising the poisoned check.
+    #[doc(hidden)]
+    pub fn debug_release_host_expert(
+        &self,
+        il: usize,
+        m: usize,
+        id: usize,
+    ) -> Result<(), HipError> {
+        let mat = self
+            .debug_layer_mat(il, m)
+            .ok_or_else(|| HipError::Invalid(format!("no matrix {m} of layer {il}")))?;
+        let mut cache = mat
+            .host_cache()
+            .ok_or_else(|| HipError::Invalid(format!("no host cache on layer {il} matrix {m}")))?;
+        cache.release_expert(id)
+    }
+
     /// Forgets the rollback point: the sequence it belongs to is gone.
     fn drop_mark(&mut self) {
         let mark = self.mark.get_mut();
@@ -1297,12 +1575,26 @@ impl<'a> HipQwen4<'a> {
         }
     }
 
-    /// Resets the sequence.
+    /// Resets the sequence, including the CPU-pool recovery state (ADR 0060 D3/D6): waits for the old CPU job and
+    /// stream, then clears the join cell (flag and error), the fused-route block counter and the CPU generation so a
+    /// later step can succeed after a failed one.
     ///
     /// # Errors
-    /// [`HipError::Hip`] when a zeroing launch fails. The sequence must then be reloaded: `hipMalloc` does not promise
-    /// zeroed memory, and the next token would read whatever the allocation held.
+    /// [`HipError::Hip`] when the quiesce or a zeroing launch fails. The sequence must then be reloaded: `hipMalloc` does
+    /// not promise zeroed memory, and the next token would read whatever the allocation held.
     pub fn reset(&mut self) -> Result<(), HipError> {
+        // Wait for the old CPU job (a failed/timed-out join may have left it running) and for the old join kernel,
+        // which may still read or write the join cell and the route counter, before clearing them.
+        drop(self.cpu_inflight.take());
+        if let Some(st) = self.stager.as_mut() {
+            st.quiesce()?;
+        }
+        self.hip.sync()?;
+        if let Some(c) = self.chunk.as_ref() {
+            reset_cpu_join_cell(&c.cpu_cell, self.shape.e);
+            self.hip.fill_zero(&c.route_done, 1)?;
+        }
+        self.cpu_gen = 0;
         self.pos = 0;
         self.drop_mark();
         self.qsa_calls = 0;
@@ -1506,7 +1798,15 @@ impl<'a> HipQwen4<'a> {
         self.step_rows(tokens, true)
     }
 
+    fn check_stager_usable(&self) -> Result<(), HipError> {
+        if let Some(st) = self.stager.as_ref() {
+            st.check_usable()?;
+        }
+        Ok(())
+    }
+
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, HipError> {
+        self.check_stager_usable()?;
         if self.dump.is_some() || self.emu_tau.is_some() {
             return Err(HipError::Unsupported(
                 "STRATA_DUMP_ACT and STRATA_EMU_UP_TAU cover the batched path only".into(),
@@ -2229,6 +2529,11 @@ pub struct HipQwen4<'a> {
     /// `|up| < tau` are zeroed before the SiLU, emulating a skipped read of their gate, up and down rows. Only the
     /// batched expert paths apply it; the others refuse to run so no token escapes it.
     emu_tau: Option<Vec<f32>>,
+    /// Test switch (ADR 0060 D3/D6): fail this layer's CPU job once (the worker sees invalid expert ids).
+    debug_fail_cpu_layer: Option<usize>,
+    /// Test switch (ADR 0060 D3/D6): this layer's join waits once for a generation the CPU job never writes, so the
+    /// device deadline elapses and publishes the timeout status.
+    debug_skew_join_layer: Option<usize>,
 }
 
 impl HipQwen4<'_> {
@@ -3465,21 +3770,18 @@ impl HipQwen4<'_> {
         let out = self.step_rows_inner(tokens, want_logits)?;
         self.row_steps += 1;
         if self.cpu_gen != 0 {
-            // SAFETY: the cell of the live chunk; the logits read above ended every queued launch.
+            // ADR 0060 D3/D6: prove the queued join ended before reading the host-visible status. A logits readback
+            // ends some paths, but `want_logits = false` returns from the layer loop with the join (and a CPU
+            // timeout/failure) possibly still pending; synchronise here for every path.
+            self.hip.sync()?;
+            // SAFETY: the cell of the live chunk; the stream sync above proved the join ended before this read.
             let word = unsafe {
                 self.chunk.as_ref().map_or(0, |c| {
                     crate::cpu_pool::error_word(c.cpu_cell.ptr.cast::<f32>(), self.shape.e)
                 })
             };
             if word != 0 {
-                return Err(HipError::Invalid(format!(
-                    "CPU expert pool failed ({})",
-                    if word == 1 {
-                        "the device gave up waiting for the CPU"
-                    } else {
-                        "the CPU job failed"
-                    }
-                )));
+                return Err(cpu_pool_error(word));
             }
         }
         self.write_trace(pos0, tokens);
@@ -3510,6 +3812,7 @@ impl HipQwen4<'_> {
     }
 
     fn step_rows_inner(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, HipError> {
+        self.check_stager_usable()?;
         let n = tokens.len();
         if !self.chunk_ok(n) {
             return Err(HipError::Unsupported(
@@ -4431,20 +4734,26 @@ impl HipQwen4<'_> {
                     // the CPU job starts now, before the host queues the device experts' launches, so the pool has that much
                     // head start on the join (same job, same inputs; `STRATA_CPU_EARLY=0` spawns after the launches as before)
                     if self.cpu_early {
-                        self.cpu_gen = self.cpu_gen.wrapping_add(1).max(1);
+                        let fail = self.debug_fail_cpu_layer == Some(il);
+                        let want = self.cpu_gen.wrapping_add(1).max(1);
                         // SAFETY: the cell is `e + 2` words of pinned memory in the chunk, the matrices are in `self.layers`;
                         // the handle is stored in the model's first field, so it drops (and waits) before either.
                         early = Some(unsafe {
-                            crate::cpu_pool::spawn(
+                            spawn_cpu_job(
                                 [&moe.gate, &moe.up, &moe.down],
                                 (cids.clone(), cw.clone(), x.clone()),
-                                c.cpu_cell.ptr.cast::<f32>(),
+                                &c.cpu_cell,
                                 s.e,
-                                self.cpu_gen,
+                                want,
                                 Arc::clone(&self.pool_stats),
                                 self.cpu_spin,
-                            )
+                                fail,
+                            )?
                         });
+                        if fail {
+                            self.debug_fail_cpu_layer = None;
+                        }
+                        self.cpu_gen = want;
                     }
                     cpu = Some((cids, cw, x));
                 }
@@ -4637,31 +4946,44 @@ impl HipQwen4<'_> {
                 let handle = if let Some(h) = early.take() {
                     h
                 } else {
-                    self.cpu_gen = self.cpu_gen.wrapping_add(1).max(1);
+                    let fail = self.debug_fail_cpu_layer == Some(il);
+                    let want = self.cpu_gen.wrapping_add(1).max(1);
                     // SAFETY: the cell is `e + 2` words of pinned memory in the chunk, the matrices are in `self.layers`;
                     // the handle is stored in the model's first field, so it drops (and waits) before either.
-                    unsafe {
-                        crate::cpu_pool::spawn(
+                    let handle = unsafe {
+                        spawn_cpu_job(
                             [&moe.gate, &moe.up, &moe.down],
                             job,
-                            c.cpu_cell.ptr.cast::<f32>(),
+                            &c.cpu_cell,
                             s.e,
-                            self.cpu_gen,
+                            want,
                             Arc::clone(&self.pool_stats),
                             self.cpu_spin,
-                        )
+                            fail,
+                        )?
+                    };
+                    if fail {
+                        self.debug_fail_cpu_layer = None;
                     }
+                    self.cpu_gen = want;
+                    handle
+                };
+                let want = if self.debug_skew_join_layer == Some(il) {
+                    self.debug_skew_join_layer = None;
+                    self.cpu_gen.wrapping_add(1).max(1)
+                } else {
+                    self.cpu_gen
                 };
                 if defer_combine {
                     hip.combine_join_gate(
                         (&c.ffn, &c.pout, r_wts),
                         (r_used, s.e),
                         (&c.stmp, &c.sscalar),
-                        (&c.cpu_cell, self.cpu_gen),
+                        (&c.cpu_cell, want),
                     )?;
                     axpy_done = true;
                 } else {
-                    hip.cpu_join(&c.ffn, &c.cpu_cell, self.cpu_gen, s.e)?;
+                    hip.cpu_join(&c.ffn, &c.cpu_cell, want, s.e)?;
                 }
                 self.cpu_inflight = Some(handle);
             }
@@ -4750,5 +5072,29 @@ impl HipQwen4<'_> {
         // the whole model is on the device: the embedding, the layers and the head end at this readback (S23-R010)
         self.phase_ns[1] += t0.elapsed().as_nanos() as u64;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod cpu_status_tests {
+    use super::cpu_pool_error;
+    use crate::HipError;
+
+    #[test]
+    fn join_status_words_map_to_named_recovery_errors() {
+        assert_eq!(
+            cpu_pool_error(1),
+            HipError::Invalid(
+                "CPU expert pool failed (the device gave up waiting for the CPU)".into()
+            )
+        );
+        assert_eq!(
+            cpu_pool_error(2),
+            HipError::Invalid("CPU expert pool failed (the CPU job failed)".into())
+        );
+        assert_eq!(
+            cpu_pool_error(99),
+            HipError::Invalid("CPU expert pool failed (unknown CPU join status 99)".into())
+        );
     }
 }

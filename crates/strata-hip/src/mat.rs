@@ -14,7 +14,7 @@ use strata_gguf::{GgmlType, GgufSet, TensorView, dequantize_row};
 
 use crate::batch::ExpertTiles;
 use crate::expert_place;
-use crate::host_cache::HostExpertCache;
+use crate::host_cache::{HostExpertCache, poisoned_error};
 use crate::weights::weights;
 use crate::{Buffer, ExpertTableLayout, Hip, HipError, RowSel, RowsAct, f32_buffer};
 
@@ -848,6 +848,7 @@ impl Mat {
         hot: usize,
         cold: usize,
     ) -> Result<(), HipError> {
+        self.check_host_cache_usable()?;
         if !self.buf.is_host() {
             return Err(HipError::Invalid(
                 "a placed matrix's home is not pinned host memory".into(),
@@ -901,7 +902,7 @@ impl Mat {
         if !staged_cold {
             entries[cold] = self.demoted_entry(cold);
         }
-        self.release_staged(hot);
+        self.release_staged(hot)?;
         Ok(())
     }
 
@@ -944,13 +945,14 @@ impl Mat {
     /// With the host cache: expert `e` just moved to the device, so its staged slot (if any) is free again. The
     /// caller's pass must not run host CPU writes, chunk drops or host staging before its sync; pre-sync reuse is only
     /// another same-stream device copy ordered after any copy that reads the slot.
-    fn release_staged(&self, e: usize) {
+    fn release_staged(&self, e: usize) -> Result<(), HipError> {
         if let Some(cache) = &self.host_cache {
             cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release_expert(e);
+                .release_expert(e)?;
         }
+        Ok(())
     }
 
     /// The device segments of a placed matrix (ADR 0021 stage 5): for each, its allocated bytes and the experts whose
@@ -1005,6 +1007,7 @@ impl Mat {
         &mut self,
         index: usize,
     ) -> Result<(Buffer, Vec<usize>), HipError> {
+        self.check_host_cache_usable()?;
         if !self.buf.is_host() {
             return Err(HipError::Invalid(
                 "a placed matrix's home is not pinned host memory".into(),
@@ -1049,6 +1052,7 @@ impl Mat {
     /// [`HipError::Invalid`] for a matrix that was not placed per expert, an expert that is resident or out of range, or an
     /// empty list; [`HipError::Hip`] when the allocation or a copy fails.
     pub(crate) fn prepare_segment(&self, hip: &Hip, experts: &[usize]) -> Result<Buffer, HipError> {
+        self.check_host_cache_usable()?;
         let t = self
             .table
             .as_ref()
@@ -1096,7 +1100,13 @@ impl Mat {
     /// the placement/model as poisoned and not use the released host slots from the host side.
     pub(crate) fn publish_segment(&mut self, seg: Buffer, experts: &[usize]) {
         for &e in experts {
-            self.release_staged(e);
+            if let Err(err) = self.release_staged(e) {
+                tracing::error!(
+                    target: "strata::device",
+                    error = %err,
+                    "cannot release a poisoned host-cache slot when publishing a device segment"
+                );
+            }
         }
         let t = self.table.as_mut().expect("prepared on a placed matrix");
         let mut entries = t
@@ -1117,6 +1127,7 @@ impl Mat {
     /// # Errors
     /// [`HipError::Invalid`] when the matrix has no table; [`HipError::Hip`] when the upload fails.
     pub(crate) fn upload_table(&self, hip: &Hip) -> Result<(), HipError> {
+        self.check_host_cache_usable()?;
         let t = self
             .table
             .as_ref()
@@ -1236,6 +1247,32 @@ impl Mat {
         self.host_cache
             .as_ref()
             .map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// The stable address of this matrix's host-cache mutex, for the staging owner to preserve and poison source
+    /// chunks after a failed copy wait (ADR 0060 D6). Valid while this matrix (and its model) lives; `HipQwen4`
+    /// declares its stager before its layers, so every stager call and drop happens while these caches are alive.
+    pub(crate) fn host_cache_addr(&self) -> Option<usize> {
+        self.host_cache
+            .as_ref()
+            .map(|c| std::ptr::from_ref(&**c) as usize)
+    }
+
+    /// Whether a failed staging wait poisoned this matrix's host cache (ADR 0060 D6).
+    fn host_cache_poisoned(&self) -> bool {
+        self.host_cache.as_ref().is_some_and(|c| {
+            c.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_poisoned()
+        })
+    }
+
+    /// Refuses mutating matrix operations after a failed staging wait poisoned the host cache (ADR 0060 D6).
+    fn check_host_cache_usable(&self) -> Result<(), HipError> {
+        if self.host_cache_poisoned() {
+            return Err(poisoned_error());
+        }
+        Ok(())
     }
 
     /// The pinned bytes one expert takes in the host cache; `None` for a matrix without one.

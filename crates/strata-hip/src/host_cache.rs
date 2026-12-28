@@ -210,6 +210,17 @@ pub(crate) struct HostExpertCache {
     dirty: bool,
     /// Lookups since the last memory check, for the shrink throttle.
     since_check: u32,
+    /// Set after a failed staging wait (ADR 0060 D6): a queued side-stream copy may still read this cache's pinned
+    /// chunks, so every mutation (eviction, shrink, reuse, slot release) is refused until the model is reloaded.
+    poisoned: bool,
+}
+
+/// The typed error of a host cache poisoned by a failed staging wait (ADR 0060 D6).
+pub(crate) fn poisoned_error() -> HipError {
+    HipError::Invalid(
+        "host expert cache is poisoned after a failed staging wait; reload the model (ADR 0060 D6)"
+            .into(),
+    )
 }
 
 impl HostExpertCache {
@@ -236,7 +247,37 @@ impl HostExpertCache {
             clock: 0,
             dirty: false,
             since_check: 0,
+            poisoned: false,
         }
+    }
+
+    /// Whether a failed staging wait poisoned this cache (ADR 0060 D6).
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Preserves the listed pinned source chunks and poisons the cache after a failed staging wait (ADR 0060 D6):
+    /// queued side-stream copies may still read those chunks, so they must not be freed, evicted, shrunk or reused.
+    /// This is an intentional error-path leak; the model must be reloaded before the cache is used again.
+    pub(crate) fn preserve_after_failed_stage(&mut self, chunks: &[usize], why: &'static str) {
+        for &ci in chunks {
+            if let Some(chunk) = self.chunks.get_mut(ci) {
+                chunk.buf.preserve_on_error();
+            } else {
+                tracing::error!(
+                    target: "strata::device",
+                    chunk = ci,
+                    "{why}: source chunk index outside the host cache"
+                );
+            }
+        }
+        self.poisoned = true;
+        tracing::error!(
+            target: "strata::device",
+            chunks = chunks.len(),
+            name = %self.name,
+            "{why}: poisoned the host expert cache and preserved its source chunks; reload the model (ADR 0060 D6)"
+        );
     }
 
     /// Makes every selected host expert resident and publishes the table if anything changed. Device-resident
@@ -251,6 +292,9 @@ impl HostExpertCache {
         ids: &[usize],
         keep: &[usize],
     ) -> Result<(), HipError> {
+        if self.poisoned {
+            return Err(poisoned_error());
+        }
         self.relieve(hip, host, keep)?;
         // a miss below evicts neither the running layer's experts nor one this call stages (S19-R171)
         let guard: Vec<usize> = keep.iter().chain(ids).copied().collect();
@@ -399,6 +443,9 @@ impl HostExpertCache {
         dev_addr: usize,
         avoid: Option<usize>,
     ) -> Result<bool, HipError> {
+        if self.poisoned {
+            return Err(poisoned_error());
+        }
         if id >= self.slot_of.len() || self.slot_of[id].is_some() {
             return Ok(false);
         }
@@ -441,6 +488,9 @@ impl HostExpertCache {
     /// added (S19-R142). Called at load, after the preload: a miss in the first request then takes a free slot instead of
     /// allocating a pinned chunk while the device works (the first 8k request on the real pack grew the cache by 772 MiB).
     pub(crate) fn reserve_free(&mut self, hip: &Hip, slots: usize) -> Result<usize, HipError> {
+        if self.poisoned {
+            return Err(poisoned_error());
+        }
         let before = self.slot_addr.len();
         let mut free_now = self
             .free
@@ -473,6 +523,9 @@ impl HostExpertCache {
         dev: &Buffer,
         ids: &[usize],
     ) -> Result<usize, HipError> {
+        if self.poisoned {
+            return Err(poisoned_error());
+        }
         let todo: Vec<usize> = ids
             .iter()
             .copied()
@@ -537,6 +590,9 @@ impl HostExpertCache {
 
     /// [`Self::grow_by`], or with `force` the whole chunk granted past the policy's ceilings (S19-R171).
     fn grow_with(&mut self, hip: &Hip, max_slots: usize, force: bool) -> Result<bool, HipError> {
+        if self.poisoned {
+            return Err(poisoned_error());
+        }
         let want = (max_slots.max(1) * self.stride) as u64;
         let granted = if force {
             hip.host_expert_cache_force(want)
@@ -599,6 +655,9 @@ impl HostExpertCache {
         keep: &[usize],
         need: u64,
     ) -> Result<u64, HipError> {
+        if self.poisoned {
+            return Err(poisoned_error());
+        }
         let plan: Vec<(usize, usize, u64)> = self
             .chunks
             .iter()
@@ -691,11 +750,15 @@ impl HostExpertCache {
     /// the expert is no longer staged. A no-op for an expert that holds no slot. The caller publishes the table.
     /// The slot may be reused before the caller's `hip.sync()` only by a later device copy on the same stream; no host
     /// CPU write, chunk drop/free or host staging (`ensure`/`copy`) may use it before that sync.
-    pub(crate) fn release_expert(&mut self, id: usize) {
+    pub(crate) fn release_expert(&mut self, id: usize) -> Result<(), HipError> {
+        if self.poisoned {
+            return Err(poisoned_error());
+        }
         if let Some(slot) = self.slot_of.get_mut(id).and_then(Option::take) {
             self.slot_expert[slot] = None;
             self.free.push(slot);
         }
+        Ok(())
     }
 
     /// Queues the file reads of every expert in `ids` that the cache would have to stage (on the host tier and not in a
@@ -867,7 +930,14 @@ fn whole_slots(granted: u64, stride: usize, max: usize) -> (usize, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostExpertPolicy, drop_plan, expert_range, missing, whole_slots};
+    use super::{HostExpertPolicy, drop_plan, expert_range, missing, poisoned_error, whole_slots};
+
+    #[test]
+    fn the_poisoned_cache_error_names_the_reload_requirement() {
+        let message = poisoned_error().to_string();
+        assert!(message.contains("poisoned"), "{message}");
+        assert!(message.contains("reload the model"), "{message}");
+    }
 
     #[test]
     fn an_experts_bytes_are_inside_its_tensor_or_there_are_none() {

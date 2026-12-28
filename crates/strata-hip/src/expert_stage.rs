@@ -10,6 +10,10 @@
 //!   or drop a pinned chunk the copy still reads) and before the layer's launches are queued;
 //! - the layer's pointer tables are pinned host buffers written after the slot's previous readers have finished (no copy
 //!   on the main stream, which could queue behind the staging copies).
+//!
+//! A failed wait or copy leaves queued side-stream copies possibly reading pinned host-cache source chunks: the stager
+//! preserves its destination slots, the side stream and every referenced source chunk, poisons itself and those host
+//! caches (refusing further copies or cache mutations), and requires the model to be reloaded (ADR 0060 D6).
 
 use crate::expert_place::SLOT_ALIGN;
 use crate::mat::Mat;
@@ -43,6 +47,8 @@ struct Slot {
     layer: Option<usize>,
     /// Per matrix, the staged experts as (expert, device address).
     staged: [Vec<(usize, usize)>; 3],
+    /// Pinned source chunks the slot's pending side copies read, as (host-cache mutex address, chunk index), unique.
+    sources: Vec<(usize, usize)>,
 }
 
 /// The staging state of one model: the side stream and two slots.
@@ -52,6 +58,11 @@ pub(crate) struct ExpertStager {
     counts: StageCounts,
     /// The copy stream. The slots' buffers drop before it (declaration order), so `Drop` syncs it first.
     side: SideStream,
+    /// Test switch (ADR 0060 D6): the next side-stream wait fails on purpose, to cover failed-quiesce preservation.
+    debug_fail_sync: bool,
+    /// Set after a failed wait (ADR 0060 D6): every operation refuses and the referenced host caches are poisoned;
+    /// the model must be reloaded. A poisoned stager reports [`Self::pending`] so a new step also refuses.
+    poisoned: bool,
 }
 
 /// The host-cached experts of one matrix ([`Mat::host_resident`]).
@@ -109,14 +120,120 @@ fn plan(mats: &[Homes; 3], cap: usize) -> Vec<Run> {
     runs
 }
 
+/// Preserves one slot's scratch and pointer tables after a failed wait: a queued copy or main-stream launch may still
+/// write the scratch or read the tables, so they must not be freed. Intentional error-path leak (ADR 0060 D6).
+fn preserve_slot(slot: &mut Slot) {
+    slot.scratch.preserve_on_error();
+    for tab in &mut slot.tabs {
+        tab.preserve_on_error();
+    }
+}
+
 impl Drop for ExpertStager {
     fn drop(&mut self) {
+        if self.poisoned {
+            // the failed wait already preserved destinations, source chunks and the side stream; do not touch them
+            return;
+        }
         // the copies read pinned host slots and write the scratch: let them finish before either is freed
-        let _ = self.side.sync();
+        if let Err(e) = self.sync_side() {
+            let _ = self.fail_and_preserve("expert staging side-stream sync failed", e);
+        }
     }
 }
 
 impl ExpertStager {
+    /// Refuses every operation after a failed wait: the model must be reloaded (ADR 0060 D6).
+    pub(crate) fn check_usable(&self) -> Result<(), HipError> {
+        if self.poisoned {
+            return Err(HipError::Invalid(
+                "expert staging is poisoned after a failed wait; reload the model (ADR 0060 D6)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a failed wait poisoned the stager (ADR 0060 D6).
+    pub(crate) fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// The number of distinct pinned source chunks the pending copies reference (test support).
+    #[doc(hidden)]
+    pub(crate) fn source_chunks(&self) -> usize {
+        let mut all: Vec<(usize, usize)> = Vec::new();
+        for slot in &self.slots {
+            for &s in &slot.sources {
+                if !all.contains(&s) {
+                    all.push(s);
+                }
+            }
+        }
+        all.len()
+    }
+
+    /// Waits for every copy on the side stream. A failed wait takes the preservation path at the caller (ADR 0060 D6).
+    fn sync_side(&mut self) -> Result<(), HipError> {
+        if self.debug_fail_sync {
+            self.debug_fail_sync = false;
+            return Err(HipError::Invalid(
+                "injected expert staging sync failure (test)".into(),
+            ));
+        }
+        self.side.sync()
+    }
+
+    /// Preserves every slot's scratch/tables and the side stream, and every pinned SOURCE chunk referenced by pending
+    /// copies (poisoning its host cache so it cannot free, evict, shrink or reuse the chunk) after a failed wait
+    /// (ADR 0060 D6). Intentional error-path leak; the model must be reloaded.
+    fn preserve_after_failed_wait(&mut self, why: &'static str) {
+        for slot in &mut self.slots {
+            preserve_slot(slot);
+        }
+        self.side.preserve_on_error();
+        let mut caches: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for slot in &self.slots {
+            for &(cache, chunk) in &slot.sources {
+                let list = caches.entry(cache).or_default();
+                if !list.contains(&chunk) {
+                    list.push(chunk);
+                }
+            }
+        }
+        for (addr, chunks) in caches {
+            // SAFETY: `addr` is a live `Mutex<HostExpertCache>` inside a `Mat` owned by the model's layers. `HipQwen4`
+            // declares `stager` before `layers`, so every stager call and its drop happen while those caches are
+            // alive; no cache lock is held at a failed wait (all lookup locks were released before the error).
+            let cache =
+                unsafe { &*(addr as *const std::sync::Mutex<crate::host_cache::HostExpertCache>) };
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .preserve_after_failed_stage(&chunks, why);
+        }
+        self.poisoned = true;
+    }
+
+    /// Logs a failed staging operation whose queued copies or main-stream readers are now uncertain and preserves every
+    /// slot's scratch/tables, the side stream and all pending source chunks before returning the error (ADR 0060 D6).
+    fn fail_and_preserve(&mut self, what: &'static str, e: HipError) -> HipError {
+        tracing::warn!(
+            target: "strata::device",
+            error = %e,
+            "{what}; preserving its buffers and source chunks"
+        );
+        self.preserve_after_failed_wait(what);
+        e
+    }
+
+    /// Test switch (ADR 0060 D6): fails the next side-stream wait once.
+    #[doc(hidden)]
+    pub(crate) fn debug_fail_next_sync(&mut self) {
+        self.debug_fail_sync = true;
+    }
+
     /// Two slots of `slot_bytes` of device scratch each, with pinned tables of `table_len` bytes.
     ///
     /// # Errors
@@ -134,6 +251,7 @@ impl ExpertStager {
                 free: hip.event()?,
                 layer: None,
                 staged: [Vec::new(), Vec::new(), Vec::new()],
+                sources: Vec::new(),
             })
         };
         Ok(Self {
@@ -141,6 +259,8 @@ impl ExpertStager {
             next: 0,
             counts: StageCounts::default(),
             side: hip.side_stream()?,
+            debug_fail_sync: false,
+            poisoned: false,
         })
     }
 
@@ -149,9 +269,10 @@ impl ExpertStager {
         self.counts
     }
 
-    /// Whether a staged layer has not taken its slot yet (copies may still be in flight).
+    /// Whether a staged layer has not taken its slot yet (copies may still be in flight), or a failed wait poisoned the
+    /// stager and it must be reloaded.
     pub(crate) fn pending(&self) -> bool {
-        self.slots.iter().any(|s| s.layer.is_some())
+        self.poisoned || self.slots.iter().any(|s| s.layer.is_some())
     }
 
     /// Queues the copies of layer `il`'s host-cached experts (`mats`: gate, up, down) into the next slot, on the side
@@ -160,18 +281,28 @@ impl ExpertStager {
     /// # Errors
     /// [`HipError::Hip`] when a copy or an event cannot be queued.
     pub(crate) fn stage(&mut self, hip: &Hip, il: usize, mats: [&Mat; 3]) -> Result<(), HipError> {
+        self.check_usable()?;
         let k = self.next;
         self.next ^= 1;
         let slot = &mut self.slots[k];
         if slot.layer.is_some() {
             // a staged layer that never took its slot (an earlier error): its copies must end before the slot is rewritten
-            hip.event_sync(&slot.done)?;
+            if let Err(e) = hip.event_sync(&slot.done) {
+                return Err(self.fail_and_preserve("expert staging previous-layer wait failed", e));
+            }
             slot.layer = None;
+            slot.sources.clear();
         }
         // the main stream's last launches that read this slot come first
-        hip.side_wait(&self.side, &slot.free)?;
+        if let Err(e) = hip.side_wait(&self.side, &slot.free) {
+            return Err(self.fail_and_preserve("expert staging side wait failed", e));
+        }
         let base_addr = slot.scratch.ptr as usize;
-        let homes = mats.map(|mat| {
+        let cap = slot.scratch.bytes;
+        let mut cache_ids = [None; 3];
+        let homes = std::array::from_fn(|m| {
+            let mat = mats[m];
+            cache_ids[m] = mat.host_cache_addr();
             let (list, stride) = mat.host_resident();
             let per = mat.expert_bytes();
             Homes { list, stride, per }
@@ -179,13 +310,25 @@ impl ExpertStager {
         for staged in &mut slot.staged {
             staged.clear();
         }
-        for run in plan(&homes, slot.scratch.bytes) {
+        slot.sources.clear();
+        for run in plan(&homes, cap) {
             let Homes { list, stride, .. } = &homes[run.mat];
             let experts = &list[run.experts];
+            if let Some(cache) = cache_ids[run.mat] {
+                for home in experts {
+                    let key = (cache, home.2);
+                    if !slot.sources.contains(&key) {
+                        slot.sources.push(key);
+                    }
+                }
+            }
             // SAFETY: the run starts at the pinned slot of a host-cached expert and its slots are neighbours in one pinned chunk;
             // the host waits for `done` before this layer's cache can evict or free them (`wait`).
-            unsafe {
-                hip.side_copy_from_host(&self.side, &slot.scratch, run.at, experts[0].1, run.len)?;
+            let copied = unsafe {
+                hip.side_copy_from_host(&self.side, &slot.scratch, run.at, experts[0].1, run.len)
+            };
+            if let Err(e) = copied {
+                return Err(self.fail_and_preserve("expert staging copy failed", e));
             }
             let staged = experts.iter().enumerate();
             slot.staged[run.mat]
@@ -194,7 +337,9 @@ impl ExpertStager {
             self.counts.experts += experts.len() as u64;
             self.counts.bytes += run.len as u64;
         }
-        hip.record(&slot.done, Some(&self.side))?;
+        if let Err(e) = hip.record(&slot.done, Some(&self.side)) {
+            return Err(self.fail_and_preserve("expert staging event record failed", e));
+        }
         slot.layer = Some(il);
         self.counts.layers += 1;
         Ok(())
@@ -206,10 +351,15 @@ impl ExpertStager {
     /// # Errors
     /// [`HipError::Hip`] when the wait fails.
     pub(crate) fn take(&mut self, hip: &Hip, il: usize) -> Result<Option<usize>, HipError> {
-        for (k, slot) in self.slots.iter_mut().enumerate() {
+        self.check_usable()?;
+        for k in 0..self.slots.len() {
+            let slot = &mut self.slots[k];
             if slot.layer == Some(il) {
-                hip.event_sync(&slot.done)?;
+                if let Err(e) = hip.event_sync(&slot.done) {
+                    return Err(self.fail_and_preserve("expert staging take wait failed", e));
+                }
                 slot.layer = None;
+                slot.sources.clear();
                 return Ok(Some(k));
             }
         }
@@ -228,17 +378,22 @@ impl ExpertStager {
         k: usize,
         mats: [&Mat; 3],
     ) -> Result<[Option<&Buffer>; 3], HipError> {
-        let slot = &self.slots[k];
+        self.check_usable()?;
         // the launches that read these tables last (two layers ago) have finished before they are rewritten
-        hip.event_sync(&slot.free)?;
+        if let Err(e) = hip.event_sync(&self.slots[k].free) {
+            return Err(self.fail_and_preserve("expert staging table free wait failed", e));
+        }
         for (m, mat) in mats.iter().enumerate() {
-            if slot.staged[m].is_empty() {
+            if self.slots[k].staged[m].is_empty() {
                 continue;
             }
+            // The side copies were proven done at `take` and the slot's previous main-stream readers at the `free` wait
+            // above; nothing is queued for this layer yet. These two are deterministic host-only errors, so they return
+            // without preserving/poisoning anything.
             let bytes = mat
-                .staged_table_bytes(&slot.staged[m])
+                .staged_table_bytes(&self.slots[k].staged[m])
                 .ok_or_else(|| HipError::Invalid("a staged matrix has no expert table".into()))?;
-            slot.tabs[m].write_host(&bytes)?;
+            self.slots[k].tabs[m].write_host(&bytes)?;
         }
         self.counts.used += 1;
         let slot = &self.slots[k];
@@ -252,7 +407,11 @@ impl ExpertStager {
     /// # Errors
     /// [`HipError::Hip`] when the event cannot be recorded.
     pub(crate) fn release(&mut self, hip: &Hip, k: usize) -> Result<(), HipError> {
-        hip.record(&self.slots[k].free, None)
+        self.check_usable()?;
+        if let Err(e) = hip.record(&self.slots[k].free, None) {
+            return Err(self.fail_and_preserve("expert staging release event record failed", e));
+        }
+        Ok(())
     }
 
     /// Waits for every queued copy and forgets the staged layers: for a path that touches the host caches without taking
@@ -261,9 +420,13 @@ impl ExpertStager {
     /// # Errors
     /// [`HipError::Hip`] when the wait fails.
     pub(crate) fn quiesce(&mut self) -> Result<(), HipError> {
-        self.side.sync()?;
+        self.check_usable()?;
+        if let Err(e) = self.sync_side() {
+            return Err(self.fail_and_preserve("expert staging quiesce failed", e));
+        }
         for s in &mut self.slots {
             s.layer = None;
+            s.sources.clear();
         }
         Ok(())
     }
