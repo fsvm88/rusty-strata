@@ -4825,9 +4825,14 @@ impl<'a> Qwen4Vk<'a> {
         let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
         let rows = t as u32;
         self.set_pin_high(rows >= 64);
+        use rayon::prelude::*;
+        let rows_emb: Vec<Result<Vec<f32>, VkError>> = tokens
+            .par_iter()
+            .map(|&tok| embedding_row(self.set, "token_embd.weight", tok as usize, e))
+            .collect();
         let mut res = Vec::with_capacity(t * he);
-        for &tok in tokens {
-            let row = embedding_row(self.set, "token_embd.weight", tok as usize, e)?;
+        for row in rows_emb {
+            let row = row?;
             for _ in 0..hc {
                 res.extend_from_slice(&row);
             }
@@ -4835,25 +4840,33 @@ impl<'a> Qwen4Vk<'a> {
         self.vk.upload(&self.csc.res, &f32s(&res))?;
         let mut prev_local = self.prev.clone();
         if let Some(ph) = &hp.ple {
-            let mut ple_flat = Vec::with_capacity(t * e);
+            let mut windows = Vec::with_capacity(t);
             for &tok in tokens {
-                let dummy = SeqState4 {
-                    pos: 0,
-                    layers: Vec::new(),
-                    ple_hist: Vec::new(),
-                    prev: prev_local.clone(),
-                };
-                let emb = self
-                    .cpu
-                    .ple_embedding_for(&dummy, tok)
-                    .ok_or_else(|| VkError::new("the PLE embedding is missing".into()))?;
-                ple_flat.extend_from_slice(&emb);
+                windows.push((tok, prev_local.clone()));
                 prev_local.push(i64::from(tok));
                 let keep = ph.ngram.saturating_sub(1);
                 if prev_local.len() > keep {
                     let drop = prev_local.len() - keep;
                     prev_local.drain(..drop);
                 }
+            }
+            let embs: Vec<Result<Vec<f32>, VkError>> = windows
+                .par_iter()
+                .map(|&(tok, ref prev)| {
+                    let dummy = SeqState4 {
+                        pos: 0,
+                        layers: Vec::new(),
+                        ple_hist: Vec::new(),
+                        prev: prev.clone(),
+                    };
+                    self.cpu
+                        .ple_embedding_for(&dummy, tok)
+                        .ok_or_else(|| VkError::new("the PLE embedding is missing".into()))
+                })
+                .collect();
+            let mut ple_flat = Vec::with_capacity(t * e);
+            for emb in embs {
+                ple_flat.extend_from_slice(&emb?);
             }
             self.vk.upload(&self.csc.ple_emb, &f32s(&ple_flat))?;
         } else {
@@ -4874,29 +4887,41 @@ impl<'a> Qwen4Vk<'a> {
             let cs_len = hp.n_rot.max(1);
             let mut key_cs = vec![0f32; hp.n_layer * t * cs_len];
             let mut q_cs = vec![0f32; t * cs_len];
-            for i in 0..t {
-                let cs = rope_pairs(hp.n_rot, base_pos + i as u32, hp.rope_base, secs.as_ref());
-                let at = i * cs_len;
-                let n = cs.len().min(cs_len);
-                q_cs[at..at + n].copy_from_slice(&cs[..n]);
-            }
-            for il in 0..hp.n_layer {
-                let ratio = match &self.w.layers[il].mixer {
+            q_cs.par_chunks_mut(cs_len)
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let cs = rope_pairs(hp.n_rot, base_pos + i as u32, hp.rope_base, secs.as_ref());
+                    let n = cs.len().min(cs_len);
+                    out[..n].copy_from_slice(&cs[..n]);
+                });
+            let ratios: Vec<usize> = self
+                .w
+                .layers
+                .iter()
+                .map(|l| match &l.mixer {
                     MixerW::Attn { qsa: Some(q), .. } => q.ratio,
-                    _ => continue,
-                };
-                for i in 0..t {
-                    let pos_t = base_pos + i as u32;
-                    let cells = pos_t + 1;
-                    if cells.is_multiple_of(ratio as u32) {
-                        let first = cells - ratio as u32;
-                        let cs = rope_pairs(hp.n_rot, first, hp.rope_base, None);
-                        let at = (il * t + i) * cs_len;
-                        let n = cs.len().min(cs_len);
-                        key_cs[at..at + n].copy_from_slice(&cs[..n]);
+                    _ => 0,
+                })
+                .collect();
+            key_cs
+                .par_chunks_mut(t * cs_len)
+                .zip(ratios.par_iter())
+                .for_each(|(layer_cs, &ratio)| {
+                    if ratio == 0 {
+                        return;
                     }
-                }
-            }
+                    for i in 0..t {
+                        let pos_t = base_pos + i as u32;
+                        let cells = pos_t + 1;
+                        if cells.is_multiple_of(ratio as u32) {
+                            let first = cells - ratio as u32;
+                            let cs = rope_pairs(hp.n_rot, first, hp.rope_base, None);
+                            let at = i * cs_len;
+                            let n = cs.len().min(cs_len);
+                            layer_cs[at..at + n].copy_from_slice(&cs[..n]);
+                        }
+                    }
+                });
             self.vk.upload(&self.csc.qsa_key_cs, &f32s(&key_cs))?;
             self.vk.upload(&self.csc.qsa_q_cs, &f32s(&q_cs))?;
         }
