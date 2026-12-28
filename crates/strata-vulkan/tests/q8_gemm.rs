@@ -101,3 +101,131 @@ fn q8_gemm_matches_scalar_for_partial_tiles() {
     }
     vk.free_pipeline(pipe);
 }
+
+#[test]
+fn q8_coop_gemm_matches_f16_rounded_reference() {
+    let Ok(vk) = Vulkan::new() else { return };
+    let Some(ps) = shader("gemm_q8_0_coop") else {
+        return;
+    };
+    let pipe = vk.pipeline(ps, 4, 12, Some(32)).unwrap();
+    let mut rng = Rng(0x0860_0002);
+    for (rows, nrows, cols) in [(64usize, 64usize, 256usize), (96, 128, 512), (128, 64, 256)] {
+        let nb = cols / 32;
+        let mut w = Vec::new();
+        let mut wscale = vec![0f32; nrows * nb];
+        let mut wq = vec![0i8; nrows * cols];
+        for r in 0..nrows {
+            for b in 0..nb {
+                let raw = 0.05 + 0.2 * (rng.next() % 1000) as f32 / 1000.0;
+                let scale = strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(raw));
+                wscale[r * nb + b] = scale;
+                w.extend_from_slice(&scale.to_bits().to_le_bytes());
+                let mut qs = [0i8; 32];
+                for (k, q) in qs.iter_mut().enumerate() {
+                    *q = ((rng.next() % 255) as i32 - 127) as i8;
+                    wq[r * cols + b * 32 + k] = *q;
+                }
+                for k in 0..8 {
+                    let mut word = 0u32;
+                    for j in 0..4 {
+                        word |= u32::from(qs[4 * k + j] as u8) << (8 * j);
+                    }
+                    w.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        let mut xq_words = Vec::new();
+        let mut xd = Vec::new();
+        let mut xq = vec![0i8; rows * cols];
+        for t in 0..rows {
+            for b in 0..nb {
+                let raw = 0.01 + 0.05 * (rng.next() % 1000) as f32 / 1000.0;
+                let scale = strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(raw));
+                xd.push(scale);
+                let mut qs = [0i8; 32];
+                for (k, q) in qs.iter_mut().enumerate() {
+                    *q = ((rng.next() % 255) as i32 - 127) as i8;
+                    xq[t * cols + b * 32 + k] = *q;
+                }
+                for k in 0..8 {
+                    let mut word = 0u32;
+                    for j in 0..4 {
+                        word |= u32::from(qs[4 * k + j] as u8) << (8 * j);
+                    }
+                    xq_words.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        let bw = vk.buffer(w.len() as u64).unwrap();
+        let bxq = vk.buffer(xq_words.len() as u64).unwrap();
+        let bxd = vk.buffer((xd.len() * 4) as u64).unwrap();
+        let padded = rows.div_ceil(64) * 64;
+        let by = vk.buffer((padded * nrows * 4) as u64).unwrap();
+        vk.upload(&bw, &w).unwrap();
+        vk.upload(&bxq, &xq_words).unwrap();
+        vk.upload(
+            &bxd,
+            &xd.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let mut push = Vec::new();
+        for v in [rows as u32, nrows as u32, cols as u32] {
+            push.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut rec = vk.record().unwrap();
+        vk.dispatch(
+            &mut rec,
+            &pipe,
+            &[
+                Bind::all(&bw),
+                Bind::all(&bxq),
+                Bind::all(&bxd),
+                Bind::all(&by),
+            ],
+            &push,
+            [(nrows as u32).div_ceil(64), (rows as u32).div_ceil(64), 1],
+        )
+        .unwrap();
+        vk.barrier(&mut rec);
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        let got = parse(vk.download(&by, (padded * nrows * 4) as u64).unwrap());
+        let mut max = 0f32;
+        let mut scale = 0f32;
+        for t in 0..rows {
+            for r in 0..nrows {
+                let mut want = 0f32;
+                let xb = t * nb;
+                let wb = r * nb;
+                for b in 0..nb {
+                    let xv = xd[xb + b];
+                    let wv = wscale[wb + b];
+                    for k in 0..32 {
+                        let x = strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(
+                            xv * f32::from(xq[t * cols + b * 32 + k]),
+                        ));
+                        let wgt = strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(
+                            wv * f32::from(wq[r * cols + b * 32 + k]),
+                        ));
+                        want += x * wgt;
+                    }
+                }
+                let d = (got[t * nrows + r] - want).abs();
+                max = max.max(d);
+                scale = scale.max(want.abs());
+            }
+        }
+        let rel = max / scale.max(1e-6);
+        eprintln!("q8 coop gemm {rows}x{nrows}x{cols}: rel {rel:.3e}");
+        assert!(
+            rel < 5e-4,
+            "q8 coop gemm {rows}x{nrows}x{cols}: rel {rel:.3e}"
+        );
+        for b in [bw, bxq, bxd, by] {
+            vk.free_buffer(b);
+        }
+    }
+    vk.free_pipeline(pipe);
+}

@@ -31,6 +31,9 @@ use crate::{
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
 pub const CHUNK: usize = 512;
 
+/// The cooperative-matrix prompt attention's most cell splits (same cap as the Bonsai engine).
+const COOP_SPLITS_MAX: usize = 8;
+
 /// Logits and/or residual stream of a step or chunk (`None` for the part not asked for).
 type LogitsAndResidual = (Option<Vec<f32>>, Option<Vec<f32>>);
 
@@ -590,6 +593,11 @@ struct ChunkScratch {
     kn: Buffer,
     qrot: Buffer,
     attn: Buffer,
+    /// Cooperative-matrix attention: packed f16 queries, f32 output and split accumulators/row statistics.
+    qg: Buffer,
+    og: Buffer,
+    cpart: Buffer,
+    cml: Buffer,
     cs: Buffer,
     qsa_key_cs: Buffer,
     qsa_q_cs: Buffer,
@@ -691,6 +699,8 @@ impl ChunkScratch {
         .into_iter()
         .max()
         .unwrap_or(1);
+        let coop_g = (nh / nkv.max(1)).max(1);
+        let (_, coop_rpad) = crate::plan::coop_rows(t, coop_g);
         let f = |n: usize| -> Result<Buffer, VkError> { vk.buffer((n.max(1) * 4) as u64) };
         Ok(Self {
             res: f(t * he)?,
@@ -712,6 +722,10 @@ impl ChunkScratch {
             kn: f(t * kvdim)?,
             qrot: f(t * qhd)?,
             attn: f(t * qhd)?,
+            qg: vk.buffer((2 * nkv * coop_rpad * hd) as u64)?,
+            og: vk.buffer((4 * nkv * coop_rpad * hd) as u64)?,
+            cpart: vk.buffer((4 * COOP_SPLITS_MAX * nkv * coop_rpad * hd) as u64)?,
+            cml: vk.buffer((8 * COOP_SPLITS_MAX * nkv * coop_rpad) as u64)?,
             cs: f(t * hp.n_rot)?,
             qsa_key_cs: f(hp.n_layer * t * hp.n_rot.max(1))?,
             qsa_q_cs: f(t * hp.n_rot.max(1))?,
@@ -773,6 +787,7 @@ struct Pipes {
     kquant_slots4: Option<Pipeline>,
     kquant_ids: Option<Pipeline>,
     gemm_q8_0: Pipeline,
+    gemm_q8_0_coop: Pipeline,
     route: Pipeline,
     route_t: Pipeline,
     rmsnorm: Pipeline,
@@ -803,6 +818,11 @@ struct Pipes {
     attention_rows: Pipeline,
     attention_part: Pipeline,
     attention_merge: Pipeline,
+    attention_coop: Pipeline,
+    attention_coop_part: Pipeline,
+    attention_coop_merge: Pipeline,
+    q_pack: Pipeline,
+    attn_unpack: Pipeline,
     attention_f16: Pipeline,
     attention_quant: Pipeline,
     qsa_key: Pipeline,
@@ -1628,6 +1648,7 @@ impl<'a> Qwen4Vk<'a> {
                 None
             },
             gemm_q8_0: glsl(&vk, "gemm_q8_0_f32", 3, 12, None)?,
+            gemm_q8_0_coop: glsl(&vk, "gemm_q8_0_coop", 4, 12, Some(32))?,
             route: rust(&vk, "route::route", 4, 16, None)?,
             route_t: rust(&vk, "route::route_t", 4, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
@@ -1656,6 +1677,11 @@ impl<'a> Qwen4Vk<'a> {
             kv_store_q4: glsl(&vk, "qwen4_kv_store_q4", 3, 16, None)?,
             attention: rust(&vk, "attention::attention_decode", 6, 48, None)?,
             attention_rows: rust(&vk, "attention::attention_rows", 6, 48, None)?,
+            attention_coop: glsl(&vk, "attention_coop", 4, 32, Some(32))?,
+            attention_coop_part: glsl(&vk, "attention_coop_part", 5, 32, Some(32))?,
+            attention_coop_merge: glsl(&vk, "attention_coop_merge", 3, 12, None)?,
+            q_pack: glsl(&vk, "q_pack", 2, 20, None)?,
+            attn_unpack: glsl(&vk, "attn_unpack", 3, 20, None)?,
             attention_part: rust(&vk, "attention::attention_decode_part", 6, 56, None)?,
             attention_merge: rust(&vk, "attention::attention_merge", 2, 16, None)?,
             attention_f16: rust(&vk, "attention_f16::attention_decode_f16", 6, 48, None)?,
@@ -3840,45 +3866,146 @@ impl<'a> Qwen4Vk<'a> {
                 };
                 // Dense prompt attention (f32 KV): one row-batched dispatch per tile of rows; the score scratch holds
                 // `batch` rows at the layer's dense width (the query window for a QSA layer, the context otherwise).
+                let mut coop_dense = false;
                 if dense_rows > 0 && self.kv == KvKind::F32 {
-                    let dense_stride = match qsa {
-                        Some(q) => (q.top_k + q.ratio - 1).max(1) as u32,
-                        None => self.max_ctx as u32,
-                    };
-                    let per_row = (nh * dense_stride as usize).max(1);
-                    let cap = self.csc.dense_scores.size() as usize / 4;
-                    let batch = (cap / per_row).clamp(1, dense_rows);
-                    let mut t0 = 0usize;
-                    while t0 < dense_rows {
-                        let tl = (dense_rows - t0).min(batch);
-                        let q_bind =
-                            Bind::range(&cs.qrot, (t0 * qhd * 4) as u64, (tl * qhd * 4) as u64);
-                        let o_bind =
-                            Bind::range(&cs.attn, (t0 * qhd * 4) as u64, (tl * qhd * 4) as u64);
-                        let mut push = Vec::new();
-                        for w in [nh as u32, nkv as u32, hd as u32, dense_stride] {
-                            push.extend_from_slice(&w.to_le_bytes());
-                        }
-                        push.extend_from_slice(&scale.to_le_bytes());
-                        for w in [0u32, 0u32, 0u32, 0u32, base_pos + t0 as u32, 0u32, 0u32] {
-                            push.extend_from_slice(&w.to_le_bytes());
+                    if hd == 256 && nh % nkv == 0 && dense_rows >= 32 {
+                        coop_dense = true;
+                        let g = nh / nkv;
+                        let (r, rpad) = crate::plan::coop_rows(dense_rows, g);
+                        let q_bytes = (dense_rows * qhd * 4) as u64;
+                        let mut pk = Vec::new();
+                        for w in [
+                            nh as u32,
+                            nkv as u32,
+                            hd as u32,
+                            dense_rows as u32,
+                            rpad as u32,
+                        ] {
+                            pk.extend_from_slice(&w.to_le_bytes());
                         }
                         run(
                             &self.vk,
                             rec,
-                            &self.pipes.attention_rows,
-                            &[
-                                q_bind,
-                                Bind::all(kc),
-                                Bind::all(vc),
-                                Bind::all(&cs.dense_scores),
-                                o_bind,
-                                Bind::all(&self.sc.rank_dummy),
-                            ],
-                            &push,
-                            [nh as u32, tl as u32, 1],
+                            &self.pipes.q_pack,
+                            &[Bind::range(&cs.qrot, 0, q_bytes), Bind::all(&cs.qg)],
+                            &pk,
+                            [(nkv * rpad * hd).div_ceil(256) as u32, 1, 1],
                         )?;
-                        t0 += tl;
+                        let base = nkv * (rpad / 128);
+                        let total = base_pos as usize + dense_rows;
+                        let (ns, split) = crate::plan::coop_splits(base, total, COOP_SPLITS_MAX);
+                        let words = |split: usize| -> Vec<u8> {
+                            let mut push = Vec::new();
+                            for w in [
+                                nh as u32,
+                                nkv as u32,
+                                base_pos,
+                                dense_rows as u32,
+                                r as u32,
+                                rpad as u32,
+                            ] {
+                                push.extend_from_slice(&w.to_le_bytes());
+                            }
+                            push.extend_from_slice(&scale.to_le_bytes());
+                            push.extend_from_slice(&(split as u32).to_le_bytes());
+                            push
+                        };
+                        if total < 2048 || ns == 1 {
+                            run(
+                                &self.vk,
+                                rec,
+                                &self.pipes.attention_coop,
+                                &[
+                                    Bind::all(&cs.qg),
+                                    Bind::all(kc),
+                                    Bind::all(vc),
+                                    Bind::all(&cs.og),
+                                ],
+                                &words(0),
+                                [nkv as u32, (rpad / 128) as u32, 1],
+                            )?;
+                        } else {
+                            run(
+                                &self.vk,
+                                rec,
+                                &self.pipes.attention_coop_part,
+                                &[
+                                    Bind::all(&cs.qg),
+                                    Bind::all(kc),
+                                    Bind::all(vc),
+                                    Bind::all(&cs.cpart),
+                                    Bind::all(&cs.cml),
+                                ],
+                                &words(split),
+                                [nkv as u32, (rpad / 128) as u32, ns as u32],
+                            )?;
+                            let mut mp = Vec::new();
+                            for w in [nkv as u32, rpad as u32, ns as u32] {
+                                mp.extend_from_slice(&w.to_le_bytes());
+                            }
+                            run(
+                                &self.vk,
+                                rec,
+                                &self.pipes.attention_coop_merge,
+                                &[Bind::all(&cs.cpart), Bind::all(&cs.cml), Bind::all(&cs.og)],
+                                &mp,
+                                [nkv as u32, rpad as u32, 1],
+                            )?;
+                        }
+                        let out_off = 0u64;
+                        let out_len = (dense_rows * qhd * 4) as u64;
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attn_unpack,
+                            &[
+                                Bind::all(&cs.og),
+                                Bind::range(&cs.gate_attn, out_off, out_len),
+                                Bind::range(&cs.attn, out_off, out_len),
+                            ],
+                            &pk,
+                            [(dense_rows * qhd).div_ceil(256) as u32, 1, 1],
+                        )?;
+                    } else {
+                        let dense_stride = match qsa {
+                            Some(q) => (q.top_k + q.ratio - 1).max(1) as u32,
+                            None => self.max_ctx as u32,
+                        };
+                        let per_row = (nh * dense_stride as usize).max(1);
+                        let cap = self.csc.dense_scores.size() as usize / 4;
+                        let batch = (cap / per_row).clamp(1, dense_rows);
+                        let mut t0 = 0usize;
+                        while t0 < dense_rows {
+                            let tl = (dense_rows - t0).min(batch);
+                            let q_bind =
+                                Bind::range(&cs.qrot, (t0 * qhd * 4) as u64, (tl * qhd * 4) as u64);
+                            let o_bind =
+                                Bind::range(&cs.attn, (t0 * qhd * 4) as u64, (tl * qhd * 4) as u64);
+                            let mut push = Vec::new();
+                            for w in [nh as u32, nkv as u32, hd as u32, dense_stride] {
+                                push.extend_from_slice(&w.to_le_bytes());
+                            }
+                            push.extend_from_slice(&scale.to_le_bytes());
+                            for w in [0u32, 0u32, 0u32, 0u32, base_pos + t0 as u32, 0u32, 0u32] {
+                                push.extend_from_slice(&w.to_le_bytes());
+                            }
+                            run(
+                                &self.vk,
+                                rec,
+                                &self.pipes.attention_rows,
+                                &[
+                                    q_bind,
+                                    Bind::all(kc),
+                                    Bind::all(vc),
+                                    Bind::all(&cs.dense_scores),
+                                    o_bind,
+                                    Bind::all(&self.sc.rank_dummy),
+                                ],
+                                &push,
+                                [nh as u32, tl as u32, 1],
+                            )?;
+                            t0 += tl;
+                        }
                     }
                 }
                 if let Some(qw) = qsa
@@ -4043,16 +4170,26 @@ impl<'a> Qwen4Vk<'a> {
                         }
                     }
                 }
-                let n = (rows as usize * qhd) as u32;
-                let push = n.to_le_bytes().to_vec();
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.sgate,
-                    &[Bind::all(&cs.attn), Bind::all(&cs.gate_attn)],
-                    &push,
-                    [n.div_ceil(64).max(1), 1, 1],
-                )?;
+                if coop_dense && dense_rows == rows as usize {
+                    // attn_unpack already applied the sigmoid output gate to every dense row.
+                } else {
+                    let s0 = if coop_dense { dense_rows } else { 0 };
+                    let n = (rows as usize - s0) * qhd;
+                    let off = (s0 * qhd * 4) as u64;
+                    let len = (n * 4) as u64;
+                    let push = (n as u32).to_le_bytes().to_vec();
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.sgate,
+                        &[
+                            Bind::range(&cs.attn, off, len),
+                            Bind::range(&cs.gate_attn, off, len),
+                        ],
+                        &push,
+                        [(n as u32).div_ceil(64).max(1), 1, 1],
+                    )?;
+                }
                 self.mv_chunk(rec, &o.as_ref(), &cs.attn, &cs.mixed, rows)?;
             }
         }
@@ -5802,6 +5939,17 @@ impl<'a> Qwen4Vk<'a> {
         Ok(Some(fmt))
     }
 
+    /// Whether a Q8_0 projection can use the f16 cooperative-matrix prompt GEMM: production model width (synthetic
+    /// fixtures keep the exact token-matvec path), enough rows, and dimensions matching the 64x64x64 tile. Partial token
+    /// rows are zero-padded in shared memory and the store rows stay inside the chunk scratch (CHUNK rows).
+    fn q8_coop_ok(&self, m: &MatRef<'_>, rows: u32) -> bool {
+        rows >= 32
+            && self.cpu.hp.n_embd >= 1024
+            && m.rows % 64 == 0
+            && m.cols % 64 == 0
+            && m.cols >= 256
+    }
+
     /// A multi-row Q8_0 or k-quant projection with the activation already quantised in the chunk scratch by
     /// [`Self::quantize_chunk_act`].
     fn mv_chunk_preq(
@@ -5821,6 +5969,25 @@ impl<'a> Qwen4Vk<'a> {
         let w = Bind::range(m.buffer, m.offset, m.len);
         match m.kind {
             WKind::Q8_0 => {
+                if self.q8_coop_ok(m, rows) {
+                    let w = Bind::range(m.buffer, m.offset, m.len);
+                    let mut push = Vec::new();
+                    for v in [rows, m.rows as u32, m.cols as u32] {
+                        push.extend_from_slice(&v.to_le_bytes());
+                    }
+                    return run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.gemm_q8_0_coop,
+                        &[w, Bind::all(&cs.act_q), Bind::all(&cs.act_d), Bind::all(y)],
+                        &push,
+                        [
+                            (m.rows as u32).div_ceil(64).max(1),
+                            rows.div_ceil(64).max(1),
+                            1,
+                        ],
+                    );
+                }
                 let nb = m.cols / 32;
                 let mut push = Vec::new();
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
@@ -5918,6 +6085,14 @@ impl<'a> Qwen4Vk<'a> {
                 )
             }
             WKind::Q8_0 => {
+                if self.q8_coop_ok(m, rows) {
+                    let fmt = self
+                        .quantize_chunk_act(rec, x, m.cols, m.kind, rows)?
+                        .ok_or_else(|| {
+                            VkError::new("quantised weight without an activation format".into())
+                        })?;
+                    return self.mv_chunk_preq(rec, m, y, rows, fmt);
+                }
                 if rows >= 32 && m.cols >= 2048 {
                     // A prompt chunk on a production-width matrix: the tiled f32 GEMM reads each weight block once
                     // for 64 tokens. Its f32 reassociation is not bit-identical to the token matvec, so narrower
