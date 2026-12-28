@@ -206,9 +206,11 @@ struct HostExpert {
     bytes: u64,
 }
 
-/// A process-wide-bounded LRU of routed experts in host memory: a device-slot miss first checks here, so an evicted
-/// expert comes back from RAM instead of the file. `STRATA_HOST_EXPERT_CACHE=0` turns it off; the default limit is
-/// 65% of `MemTotal`, with new entries skipped when `MemAvailable` is below a 2 GiB reserve.
+/// An opt-in LRU of routed experts in host memory (`STRATA_HOST_EXPERT_CACHE=1`): a device-slot miss first checks
+/// here, so an evicted expert comes back from RAM instead of the file. Default off: the OS page cache already holds
+/// the mapped GGUF, and retaining a second copy costs page faults on cold experts (measured ~2x slower on a 2-token
+/// real-file decode here). The limit is 65% of `MemTotal`, with new entries skipped when `MemAvailable` is below a
+/// 2 GiB reserve.
 struct HostCache {
     entries: std::collections::HashMap<(u16, u16), (Arc<HostExpert>, u64)>,
     bytes: u64,
@@ -237,7 +239,7 @@ fn meminfo_kb(field: &str) -> Option<u64> {
 impl HostCache {
     fn new() -> Self {
         let enabled = std::env::var("STRATA_HOST_EXPERT_CACHE")
-            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
         let total = meminfo_kb("MemTotal").unwrap_or(4 << 30);
         let limit = if enabled { total / 100 * 65 } else { 0 };
         Self {
