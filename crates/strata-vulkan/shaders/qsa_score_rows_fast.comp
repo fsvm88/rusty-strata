@@ -1,0 +1,44 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+// Vectorised indexer block scores for production QSA rows: one thread per (block, row) as `qsa_score_rows` but
+// reading the row's normalized query and the pooled key as vec4 words (dim and head stride are multiples of 4), so
+// each dot takes dim/4 vector loads/adds instead of 4x as many scalar ones. The four per-lane products are summed per
+// vector then added to the head dot; the scores may differ from the scalar kernel only by f32 reassociation.
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc {
+    uint n_head;
+    uint dim;
+    uint ratio;
+    uint cells0;
+    uint score_stride;
+    uint zero;
+    uint _p0;
+    uint _p1;
+} pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { vec4 qn[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufP { vec4 pooled[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufS { float scores[]; };
+
+void main() {
+    const uint b = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    const uint n_blocks = (pc.cells0 + row) / pc.ratio;
+    if (b >= n_blocks) {
+        return;
+    }
+    const uint d4 = pc.dim >> 2u;
+    const uint qbase = row * pc.n_head * d4;
+    const uint kbase = b * d4;
+    float sum = 0.0;
+    for (uint h = 0u; h < pc.n_head; ++h) {
+        const uint qb = qbase + h * d4;
+        float acc = 0.0;
+        for (uint i = 0u; i < d4; ++i) {
+            acc += dot(qn[qb + i], pooled[kbase + i]);
+        }
+        sum += max(acc, 0.0);
+    }
+    scores[row * pc.score_stride + b] = sum;
+}

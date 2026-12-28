@@ -860,6 +860,7 @@ struct Pipes {
     qsa_key_rows: Pipeline,
     qsa_score: Pipeline,
     qsa_score_rows: Pipeline,
+    qsa_score_rows_fast: Pipeline,
     qsa_select: Pipeline,
     qsa_select_rows: Pipeline,
     attention_cells: Pipeline,
@@ -1731,6 +1732,7 @@ impl<'a> Qwen4Vk<'a> {
             qsa_key_rows: rust(&vk, "qsa::qsa_key_rows", 4, 32, None)?,
             qsa_score: rust(&vk, "qsa::qsa_score", 3, 16, None)?,
             qsa_score_rows: rust(&vk, "qsa::qsa_score_rows", 3, 32, None)?,
+            qsa_score_rows_fast: glsl(&vk, "qsa_score_rows_fast", 3, 32, None)?,
             qsa_select: rust(&vk, "qsa_select::qsa_select", 2, 24, None)?,
             qsa_select_rows: rust(&vk, "qsa_select::qsa_select_rows", 2, 32, None)?,
             attention_cells: rust(&vk, "attention_cells::attention_cells", 6, 24, None)?,
@@ -7238,10 +7240,15 @@ impl<'a> Qwen4Vk<'a> {
         ] {
             push.extend_from_slice(&w.to_le_bytes());
         }
+        let score_pipe = if self.cpu.hp.n_embd >= 1024 && q.dim == 128 {
+            &self.pipes.qsa_score_rows_fast
+        } else {
+            &self.pipes.qsa_score_rows
+        };
         run(
             &self.vk,
             rec,
-            &self.pipes.qsa_score_rows,
+            score_pipe,
             &[
                 Bind::range(&cs.qsa_qn, off, len),
                 Bind::all(&q.pooled),
