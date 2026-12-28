@@ -1,0 +1,90 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+// Tiled f32 prompt GEMM (the f32 router and other production-width F32 matrices):
+//   Y[t][r] (f32) = sum_k X[t][k] * W[r][k]
+// W is row-major [nrows][cols] f32, X is [rows][cols] f32. A workgroup of 128 threads computes a 64-token x 64-row
+// tile in shared-memory 64 x 32 f32 tiles, so each weight and activation value is reused across the tile; each thread
+// accumulates 4 tokens x 8 rows in k order. Push { M, N, K }; K is a multiple of 32, M and N need not be multiples
+// of 64 (guards read zero and skip stores).
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Pc { uint rows; uint nrows; uint cols; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 32u;
+shared float sw[BN * BK];
+shared float sx[BM * BK];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint blocks_k = pc.cols >> 5u;
+    const uint tok_tile = gl_WorkGroupID.y * BM;
+    const uint row_tile = gl_WorkGroupID.x * BN;
+    const uint lr = t >> 1u;
+    const uint half_ = t & 1u;
+    const uint wrow = row_tile + lr;
+    const uint tok_load = tok_tile + lr;
+    const uint tg = t & 15u;
+    const uint wg = t >> 4u;
+    const uint tok_c = tok_tile + tg * 4u;
+    const uint row_c = row_tile + wg * 8u;
+    float acc[4][8];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            acc[i][j] = 0.0;
+        }
+    }
+    for (uint ks = 0u; ks < blocks_k; ++ks) {
+        if (wrow < pc.nrows) {
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                sw[lr * BK + half_ * 16u + i] =
+                    w[wrow * pc.cols + ks * BK + half_ * 16u + i];
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                sw[lr * BK + half_ * 16u + i] = 0.0;
+            }
+        }
+        if (tok_load < pc.rows) {
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                sx[lr * BK + half_ * 16u + i] =
+                    x[tok_load * pc.cols + ks * BK + half_ * 16u + i];
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                sx[lr * BK + half_ * 16u + i] = 0.0;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < BK; ++k) {
+            float a[4];
+            float b[8];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                a[i] = sx[(tg * 4u + i) * BK + k];
+            }
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                b[j] = sw[(wg * 8u + j) * BK + k];
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    acc[i][j] += a[i] * b[j];
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        if (tok_c + i < pc.rows) {
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                if (row_c + j < pc.nrows) {
+                    y[(tok_c + i) * pc.nrows + row_c + j] = acc[i][j];
+                }
+            }
+        }
+    }
+}

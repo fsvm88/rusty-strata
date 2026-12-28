@@ -229,3 +229,69 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
     }
     vk.free_pipeline(pipe);
 }
+
+#[test]
+fn f32_tile_gemm_matches_scalar_for_partial_tiles() {
+    let Ok(vk) = Vulkan::new() else { return };
+    let Some(ps) = shader("gemm_f32_tile") else {
+        return;
+    };
+    let pipe = vk.pipeline(ps, 3, 12, None).unwrap();
+    let mut rng = Rng(0x0860_0003);
+    for (rows, nrows, cols) in [(70usize, 69usize, 96usize), (33, 80, 128), (64, 256, 512)] {
+        let wvals: Vec<f32> = (0..nrows * cols)
+            .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 500.0)
+            .collect();
+        let xvals: Vec<f32> = (0..rows * cols)
+            .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 300.0)
+            .collect();
+        let wb: Vec<u8> = wvals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let xb: Vec<u8> = xvals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bw = vk.buffer(wb.len() as u64).unwrap();
+        let bx = vk.buffer(xb.len() as u64).unwrap();
+        let by = vk.buffer((rows * nrows * 4) as u64).unwrap();
+        vk.upload(&bw, &wb).unwrap();
+        vk.upload(&bx, &xb).unwrap();
+        let mut push = Vec::new();
+        for v in [rows as u32, nrows as u32, cols as u32] {
+            push.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut rec = vk.record().unwrap();
+        vk.dispatch(
+            &mut rec,
+            &pipe,
+            &[Bind::all(&bw), Bind::all(&bx), Bind::all(&by)],
+            &push,
+            [(nrows as u32).div_ceil(64), (rows as u32).div_ceil(64), 1],
+        )
+        .unwrap();
+        vk.barrier(&mut rec);
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        let got = parse(vk.download(&by, (rows * nrows * 4) as u64).unwrap());
+        let mut max = 0f32;
+        let mut scale = 0f32;
+        for t in 0..rows {
+            for r in 0..nrows {
+                let mut want = 0f32;
+                for k in 0..cols {
+                    want += xvals[t * cols + k] * wvals[r * cols + k];
+                }
+                let d = (got[t * nrows + r] - want).abs();
+                max = max.max(d);
+                scale = scale.max(want.abs());
+            }
+        }
+        let rel = max / scale.max(1e-6);
+        eprintln!("f32 tile gemm {rows}x{nrows}x{cols}: rel {rel:.3e}");
+        assert!(
+            rel < 1e-5,
+            "f32 tile gemm {rows}x{nrows}x{cols}: rel {rel:.3e}"
+        );
+        for b in [bw, bx, by] {
+            vk.free_buffer(b);
+        }
+    }
+    vk.free_pipeline(pipe);
+}

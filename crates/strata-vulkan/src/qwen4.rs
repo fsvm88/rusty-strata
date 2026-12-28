@@ -809,6 +809,7 @@ struct Pipes {
     kquant_ids: Option<Pipeline>,
     gemm_q8_0: Pipeline,
     gemm_q8_0_coop: Pipeline,
+    gemm_f32: Pipeline,
     route: Pipeline,
     route_t: Pipeline,
     rmsnorm: Pipeline,
@@ -1673,6 +1674,7 @@ impl<'a> Qwen4Vk<'a> {
             },
             gemm_q8_0: glsl(&vk, "gemm_q8_0_f32", 3, 12, None)?,
             gemm_q8_0_coop: glsl(&vk, "gemm_q8_0_coop", 4, 12, Some(32))?,
+            gemm_f32: glsl(&vk, "gemm_f32_tile", 3, 12, None)?,
             route: rust(&vk, "route::route", 4, 16, None)?,
             route_t: rust(&vk, "route::route_t", 4, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
@@ -4313,8 +4315,11 @@ impl<'a> Qwen4Vk<'a> {
         // group count stays under 150% of the pairs; smaller or synthetic shapes use the exact four-pair or one-pair
         // kernel.
         let kquant_ok = gk <= 2 && dk <= 2;
-        let use_coop =
-            kquant_ok && self.cpu.hp.n_embd >= 1024 && np >= 16 && groups64 * 64 <= np * 3 / 2;
+        let use_coop = kquant_ok
+            && self.cpu.hp.n_embd >= 1024
+            && rows >= 32
+            && np >= 512
+            && groups64 * 64 <= self.chunk * hp.n_expert_used + 63 * hp.n_expert;
         let use4 = !use_coop
             && kquant_ok
             && np >= 4
@@ -6126,6 +6131,30 @@ impl<'a> Qwen4Vk<'a> {
                 } else {
                     Bind::all(x)
                 };
+                if self.cpu.hp.n_embd >= 1024
+                    && m.rows >= 64
+                    && m.cols >= 512
+                    && m.cols % 32 == 0
+                    && rows >= 32
+                {
+                    let mut push = Vec::new();
+                    for v in [rows, m.rows as u32, m.cols as u32] {
+                        push.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let w = Bind::range(m.buffer, m.offset, m.len);
+                    return run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.gemm_f32,
+                        &[w, input, Bind::all(y)],
+                        &push,
+                        [
+                            (m.rows as u32).div_ceil(64).max(1),
+                            rows.div_ceil(64).max(1),
+                            1,
+                        ],
+                    );
+                }
                 let mut push = Vec::new();
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
                 push.extend_from_slice(&(m.cols as u32).to_le_bytes());
