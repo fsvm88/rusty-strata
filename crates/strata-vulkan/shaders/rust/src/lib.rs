@@ -10,6 +10,7 @@
 #![cfg_attr(target_arch = "spirv", feature(f16))]
 #![allow(clippy::missing_docs, reason = "kernel crate, documented in the module header")]
 
+pub mod attention;
 pub mod hc;
 pub mod moe;
 pub mod ple;
