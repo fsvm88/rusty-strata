@@ -761,6 +761,7 @@ struct Pipes {
     kquant: Pipeline,
     kquant_t: Pipeline,
     kquant_slots: Option<Pipeline>,
+    kquant_slots4: Option<Pipeline>,
     kquant_ids: Option<Pipeline>,
     gemm_q8_0: Pipeline,
     route: Pipeline,
@@ -996,8 +997,10 @@ pub struct Qwen4Vk<'a> {
     expert_addrs: RefCell<HostBuffer>,
     /// Routed-expert use counters `(layer * n_expert + expert)`, reset by [`Self::take_route_counts`].
     route_counts: RefCell<Vec<u64>>,
-    /// Profile-hot experts protected from eviction while unpinned slots churn (empty without a profile).
-    pinned: Vec<bool>,
+    /// Profile rank of each `(layer, expert)` (`u32::MAX` when unranked or without a profile).
+    pin_rank: Vec<u32>,
+    /// How many of the top profile ranks are protected from eviction in the current call (see [`Self::set_pin_high`]).
+    pin_limit: Cell<usize>,
     /// Routed experts per token run on the host (the CPU expert pool; 0 disables it).
     cpu_experts: usize,
     cpu_layers: Vec<Option<CpuLayer<'a>>>,
@@ -1605,6 +1608,11 @@ impl<'a> Qwen4Vk<'a> {
             } else {
                 None
             },
+            kquant_slots4: if vk.buffer_device_address() {
+                Some(glsl(&vk, "kquant_matvec_slots4", 5, 16, None)?)
+            } else {
+                None
+            },
             kquant_ids: if vk.buffer_device_address() {
                 Some(glsl(&vk, "kquant_matvec_ids", 6, 16, None)?)
             } else {
@@ -1982,18 +1990,18 @@ impl<'a> Qwen4Vk<'a> {
             segment_bytes,
         )?;
         let route_len = hp.n_layer.saturating_mul(hp.n_expert);
-        let mut pinned = vec![false; route_len];
+        let mut pin_rank = vec![u32::MAX; route_len];
         if let Some(prof) = profile {
-            let pin_slots = (cache.capacity * 19 / 20).min(cache.capacity);
-            for &(l, e) in prof.ranked.iter().take(pin_slots) {
+            for (rank, &(l, e)) in prof.ranked.iter().enumerate() {
                 let flat = l as usize * hp.n_expert + e as usize;
-                if flat < pinned.len() {
-                    pinned[flat] = true;
+                if let Some(slot) = pin_rank.get_mut(flat) {
+                    *slot = rank as u32;
                 }
             }
         }
         let n_layer = hp.n_layer;
-        let tab_entries = (CHUNK * hp.n_expert_used).max(64);
+        let pin_limit_init = cache.capacity * 19 / 20;
+        let tab_entries = (CHUNK * hp.n_expert_used + 3 * hp.n_expert).max(64);
         let mut slot_tabs = Vec::with_capacity(6);
         for _ in 0..6 {
             slot_tabs.push(vk.device_buffer_mapped((tab_entries * 16) as u64)?);
@@ -2022,7 +2030,8 @@ impl<'a> Qwen4Vk<'a> {
             slot_tabs: RefCell::new(slot_tabs),
             expert_addrs: RefCell::new(expert_addrs),
             route_counts: RefCell::new(vec![0; route_len]),
-            pinned,
+            pin_rank,
+            pin_limit: Cell::new(pin_limit_init),
             cpu_experts: 0,
             cpu_layers: (0..n_layer).map(|_| None).collect::<Vec<_>>(),
             cpu_stats: CpuPoolStats::new(),
@@ -3107,6 +3116,7 @@ impl<'a> Qwen4Vk<'a> {
             return Err(VkError::new(format!("context {} exceeded", self.max_ctx)));
         }
         let pos = self.pos;
+        self.set_pin_high(true);
         let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
         let mut res = Vec::with_capacity(he);
         for _ in 0..hc {
@@ -4102,11 +4112,7 @@ impl<'a> Qwen4Vk<'a> {
         let np = rows as usize * used;
         let e_blocks = (e / 256) as u32;
         let ff_blocks = (ff / 256) as u32;
-        let (mut gate_tab, mut up_tab, mut down_tab) = (
-            Vec::with_capacity(np),
-            Vec::with_capacity(np),
-            Vec::with_capacity(np),
-        );
+        let mut pairs: Vec<(usize, u32, u32, [u64; 3])> = Vec::with_capacity(np);
         {
             let c = self.cache.borrow();
             for (t, ids) in ids_rows.iter().enumerate() {
@@ -4120,21 +4126,94 @@ impl<'a> Qwen4Vk<'a> {
                             "slot {gslot} of layer {il} is outside the expert segments"
                         ))
                     })?;
-                    let tbase = t as u32 * e_blocks;
-                    gate_tab.push((addrs[0], p, tbase));
-                    up_tab.push((addrs[1], p, tbase));
-                    down_tab.push((addrs[2], p, p * ff_blocks));
+                    pairs.push((gslot, p, t as u32, addrs));
                 }
+            }
+        }
+        pairs.sort_by_key(|x| (x.0, x.1));
+        let mut groups = 0usize;
+        {
+            let mut at = 0usize;
+            while at < pairs.len() {
+                let gslot = pairs[at].0;
+                let mut end = at;
+                while end < pairs.len() && pairs[end].0 == gslot {
+                    end += 1;
+                }
+                groups += (end - at).div_ceil(4);
+                at = end;
+            }
+        }
+        // Same-expert pairs share one weight read in the four-pair kernel; use it while padding the last group of
+        // each expert stays under a third of the pair count (large chunks have ~16 pairs per expert, a tiny tail chunk
+        // falls back to the one-pair kernel).
+        let use4 = gk <= 2
+            && dk <= 2
+            && pairs.len() >= 4
+            && groups * 4 <= np * 3 / 2
+            && self.pipes.kquant_slots4.is_some();
+        let mut gate_tab = Vec::new();
+        let mut up_tab = Vec::new();
+        let mut down_tab = Vec::new();
+        if use4 {
+            gate_tab.reserve(groups * 4);
+            up_tab.reserve(groups * 4);
+            down_tab.reserve(groups * 4);
+            let mut at = 0usize;
+            while at < pairs.len() {
+                let gslot = pairs[at].0;
+                let mut end = at;
+                while end < pairs.len() && pairs[end].0 == gslot {
+                    end += 1;
+                }
+                let mut j = at;
+                while j < end {
+                    let cnt = (end - j).min(4);
+                    let first = pairs[j];
+                    for k in 0..4 {
+                        if k < cnt {
+                            let e = pairs[j + k];
+                            gate_tab.push((e.3[0], e.1, e.2 * e_blocks));
+                            up_tab.push((e.3[1], e.1, e.2 * e_blocks));
+                            down_tab.push((e.3[2], e.1, e.1 * ff_blocks));
+                        } else {
+                            gate_tab.push((first.3[0], 0x8000_0000, first.2 * e_blocks));
+                            up_tab.push((first.3[1], 0x8000_0000, first.2 * e_blocks));
+                            down_tab.push((first.3[2], 0x8000_0000, first.1 * ff_blocks));
+                        }
+                    }
+                    j += cnt;
+                }
+                at = end;
+            }
+        } else {
+            gate_tab.reserve(np);
+            up_tab.reserve(np);
+            down_tab.reserve(np);
+            for &(_, p, t, addrs) in &pairs {
+                gate_tab.push((addrs[0], p, t * e_blocks));
+                up_tab.push((addrs[1], p, t * e_blocks));
+                down_tab.push((addrs[2], p, p * ff_blocks));
             }
         }
         self.write_slot_table(0, &gate_tab)?;
         self.write_slot_table(1, &up_tab)?;
         self.write_slot_table(2, &down_tab)?;
-        let pipe = self
-            .pipes
-            .kquant_slots
-            .as_ref()
-            .ok_or_else(|| VkError::new("slot-indexed k-quant pipeline is not built".into()))?;
+        let (pipe, grid_y) = if use4 {
+            (
+                self.pipes.kquant_slots4.as_ref().ok_or_else(|| {
+                    VkError::new("slot-indexed 4-pair pipeline is not built".into())
+                })?,
+                groups as u32,
+            )
+        } else {
+            (
+                self.pipes.kquant_slots.as_ref().ok_or_else(|| {
+                    VkError::new("slot-indexed k-quant pipeline is not built".into())
+                })?,
+                np as u32,
+            )
+        };
         self.quantize_chunk_act(rec, &cs.cur, e, WKind::Quant(gk), rows)?;
         let push_mat = |mrows: usize, mcols: usize, kind: u32| -> Vec<u8> {
             let mut p = Vec::new();
@@ -4156,7 +4235,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk),
-            [(ff as u32).div_ceil(8).max(1), np as u32, 1],
+            [(ff as u32).div_ceil(8).max(1), grid_y, 1],
         )?;
         run(
             &self.vk,
@@ -4170,7 +4249,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk),
-            [(ff as u32).div_ceil(8).max(1), np as u32, 1],
+            [(ff as u32).div_ceil(8).max(1), grid_y, 1],
         )?;
         let nblocks = (np * ff / 256) as u32;
         let push = nblocks.to_le_bytes().to_vec();
@@ -4200,7 +4279,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(e, ff, dk),
-            [(e as u32).div_ceil(8).max(1), np as u32, 1],
+            [(e as u32).div_ceil(8).max(1), grid_y, 1],
         )
     }
 
@@ -4480,6 +4559,7 @@ impl<'a> Qwen4Vk<'a> {
         let base_pos = self.pos;
         let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
         let rows = t as u32;
+        self.set_pin_high(rows >= 64);
         let mut res = Vec::with_capacity(t * he);
         for &tok in tokens {
             let row = embedding_row(self.set, "token_embd.weight", tok as usize, e)?;
@@ -6860,6 +6940,17 @@ impl<'a> Qwen4Vk<'a> {
         self.ensure_experts_inner(il, ids, count_stats, None)
     }
 
+    /// Selects how much of the profile ranking stays pinned for the current call. Decode and chunk prefill of 64+ rows
+    /// pin 95% so the hottest experts survive the sequential layer scan (2,060-token prefill and the 64k run are
+    /// dominated by those cross-chunk hits). A short prefill chunk (below 64 rows) pins 50%, keeping half the pool for
+    /// its own cold experts so a repeated prompt stays resident: at 95% pinning the repeated 8-token prefill re-missed
+    /// all its cold experts and took 125 ms instead of 38 ms.
+    fn set_pin_high(&self, high: bool) {
+        let cap = self.cache.borrow().capacity;
+        let limit = if high { cap * 19 / 20 } else { cap / 2 };
+        self.pin_limit.set(limit.min(cap));
+    }
+
     /// As [`Self::ensure_experts`], but records the expert uploads into `rec` instead of submitting them on their own.
     /// The caller must have waited for earlier GPU work before calling (the slots it writes must not be in use) and must
     /// submit and wait for `rec` before another upload writes into the shared staging buffer.
@@ -6937,10 +7028,9 @@ impl<'a> Qwen4Vk<'a> {
                         {
                             let used = c.used[s];
                             let is_pinned = self
-                                .pinned
+                                .pin_rank
                                 .get(ol as usize * nexp + oe as usize)
-                                .copied()
-                                .unwrap_or(false);
+                                .is_some_and(|&rank| (rank as usize) < self.pin_limit.get());
                             if is_pinned {
                                 if best_pinned.is_none_or(|(_, best_used)| used < best_used) {
                                     best_pinned = Some((s, used));

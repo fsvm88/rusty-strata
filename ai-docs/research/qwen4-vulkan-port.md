@@ -160,7 +160,8 @@ below was written before the port; the current state is in this block and in `vu
     **12.89 -> 12.02 s (171.3 tok/s)**. On the full 65,536-token prefill hits rose 100 -> **215,528**, misses
     705,860 -> **490,432** (read 1.59 TB -> **1.11 TB**) and time 498.2 -> **472.6 s (138.7 tok/s)**, device
     12,920,795,968 under the 13.5 GB cap, finite logits. Short-context decode (8 GiB 26.1 ms/token, 6 GiB 28.3 ms/token)
-    and 5-token parity are unchanged.
+    and 5-token parity are unchanged. This fixed 95% pin left only 5% of the pool for streaming and starved the repeated
+    8-token prompt (same 627 misses, 125 ms instead of 38 ms); adaptive pinning below fixes that.
   - **Split-KV decode attention (same day):** new rust-gpu `attention_decode_part` + `attention_merge` and
     `attention_cells_part` (+ the same merge) for f32 KV: at `n_cells` / `n_sel` >= 1024, decode attention splits
     the cells into `clamp(n/512, 2, 32)` KV splits (score scratch indexed by the original cell/index so splits stay
@@ -169,6 +170,24 @@ below was written before the port; the current state is in this block and in `vu
     kernels. `Scratch` gets a `nh * 32 * (hd + 2)` partial buffer. `tests/qwen4_rows_kernels.rs` also checks the
     dense and cell-list split kernels against the base kernels at splits=4 (relative `1.5e-6` and `1.6e-6`); a real
     2,060-token prefill followed by a decode step at context 4,096 (sparse cell-list split path) is finite.
+  - **Four-pair same-expert chunk kernel and adaptive pinning (same day):** `kquant_items.glsl` now holds the shared
+    Q4_K/Q5_K/Q6_K/IQ item functions; new `kquant_matvec_slots4.comp` decodes each weight block once for up to four
+    same-expert token pairs (table groups of four `uvec4`; padded entries carry output bit 31 and never write), and
+    `moe_chunk_routed_indexed` sorts pairs by cache slot and uses it while gate/up/down are K-quant and group padding
+    stays under 50% (`groups * 4 <= np * 3 / 2`). `tests/kquant_slots.rs` checks Q4_K/Q5_K/Q6_K at 4/5/6/7 pairs and
+    the padded tail bit-for-bit against `kquant_matvec_slots`. Pinning became adaptive (`pin_rank`/`pin_limit`): short
+    chunks (<64 rows) pin the top 50% so the repeated 8-token prompt keeps its cold experts, while decode and chunks
+    >=64 rows pin 95% for cross-chunk profile hits. Fixed pin fractions were swept on the 2,060-token prefill: 0% 10.96 s,
+    50% 10.60 s, 60% 10.53 s, 67% 10.43 s, 95% 10.02-10.13 s; 75% already regressed the repeated 8-token prompt
+    (133.9 ms, 507 hits / 722 misses) and fixed 2/3 gave 547.1 s / 119.8 tok/s on 64k (155,445 hits / 550,515 misses /
+    1.24 TB). With adaptive pinning: 2,060-token prefill **10.02-10.13 s (203-206 tok/s)**, hits 6,721 / misses 14,203 /
+    32.0 GiB; same-session slots4 off 11.79 s (174.8 tok/s), so grouping is a 14% gain; final-logits parity rel 7.737e-2,
+    top-1 equal to CPU (231), CPU batch 147.1 s; 8-token prefill cold 128.0 ms / 62.5 tok/s, warm 38.7-39.1 ms / 205-207 tok/s with 1,229 hits /
+    0 misses (from 125 ms before adaptive pin); 5-token parity unchanged (rel 2.425e-2..7.677e-2, top-1 5/5); 64k with
+    adaptive pinning + slots4 **528.5 s = 124.0 tok/s**, hits 215,528 / misses 490,432 / 1.11 TB, device
+    12,920,795,968 bytes, finite logits — identical cache counts to the earlier 472.6 s run but 56 s slower (cause
+    unmeasured, likely machine load or clock variance; a cleaner rerun is open). Full `scripts/ci.sh` after this change:
+    **567 s: 2,799 default + 1,051 device tests, 760/780 requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
@@ -211,21 +230,23 @@ below was written before the port; the current state is in this block and in `vu
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** speed is still below HIP (decode ~38 tok/s at 8 GiB on 10 tokens
-  against 83-86 in the parity harness; cold prefill 62.0 tok/s on 8 tokens / warm 208.9 tok/s, 2,060 tokens 159.8
-  tok/s and the full 64k run 138.7 tok/s against ~2,000; the 64k run reads 1.11 TB of experts in 473 s). The HIP diff above lists the open mechanisms: partial-cache per-layer id readback and
-  staging overlap (the fully-resident device-id route exists), K-quant/cooperative prompt GEMM (only Q8_0 has the f32
-  tiled GEMM), grouped/bucketed expert tile kernels (the chunk path is slot-indexed but each pair still reads its
-  weight instead of a 4/8-pair tile), Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches,
-  and the unoverlapped CPU pool (slower than off); batched prompt attention/QSA rows and split-KV f32 decode attention
-  are built (f16/quant KV keep their per-token / single-workgroup kernels; long-context decode speed with split-KV
-  was not benchmarked separately). Wide Q8_0 matrices (rows >= 32, cols >= 2048) use the f32 tiled GEMM, so chunk-vs-step is
-  exact on the synthetic fixtures but not bit-identical on those production-width matrices; the real long-prompt
-  check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk activation reuse,
-  Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792 default + 1,051 device tests, 760 of 780
-  requirements covered), then after device routing and slot-indexed kernels (577 s: 2,793 default + 1,051 device tests,
-  760/780 requirements), then after batched prompt attention/QSA rows and split-KV f32 decode attention (505 s: 2,798
-  default + 1,051 device tests, 760/780 requirements), then after profile-pinned eviction (522 s: 2,798 default +
-  1,051 device tests, 760/780 requirements). The speed gap against HIP is the remaining item-1 gate.
+  against 83-86 in the parity harness; cold prefill 62.5 tok/s on 8 tokens / warm 205-207 tok/s, 2,060 tokens 203-206
+  tok/s and the full 64k run 124.0 tok/s (528.5 s; an earlier run of the same cache counts took 472.6 s = 138.7 tok/s)
+  against ~2,000; the 64k run reads 1.11 TB of experts). The HIP diff above lists the open mechanisms: partial-cache
+  per-layer id readback and staging overlap (the fully-resident device-id route exists), K-quant/cooperative prompt GEMM
+  (only Q8_0 has the f32 tiled GEMM), grouped/bucketed expert tile kernels (the chunk path has the four-pair tile;
+  8/16-pair tiles and precomputed Q8_K activation sums remain open), Q8_1 mmvq/Q6_K wave/row16, fused HC/shared
+  epilogues and pair/triple launches, and the unoverlapped CPU pool (slower than off); batched prompt attention/QSA
+  rows and split-KV f32 decode attention are built (f16/quant KV keep their per-token / single-workgroup kernels;
+  long-context decode speed with split-KV was not benchmarked separately). Wide Q8_0 matrices (rows >= 32, cols >= 2048)
+  use the f32 tiled GEMM, so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
+  production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh`
+  passed after chunk 512, chunk activation reuse, Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792
+  default + 1,051 device tests, 760 of 780 requirements covered), then after device routing and slot-indexed kernels
+  (577 s: 2,793 default + 1,051 device tests, 760/780 requirements), then after batched prompt attention/QSA rows and
+  split-KV f32 decode attention (505 s: 2,798 default + 1,051 device tests, 760/780 requirements), then after
+  profile-pinned eviction (522 s: 2,798 default + 1,051 device tests, 760/780 requirements), then after four-pair
+  grouping and adaptive pinning (**567 s: 2,799 default + 1,051 device tests, 760/780 requirements**). The speed gap against HIP is the remaining item-1 gate.
 
 ## HIP vs Vulkan kernel diff (2026-12-28)
 

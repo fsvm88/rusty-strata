@@ -155,3 +155,164 @@ fn slot_table_matvec_matches_scalar_per_slot() {
     }
     vk.free_pipeline(pipe);
 }
+
+#[test]
+fn four_pair_slots_match_scalar_slots_bit_for_bit() {
+    let Ok(vk) = Vulkan::new() else { return };
+    if !vk.buffer_device_address() {
+        return;
+    }
+    let (Some(p1), Some(p4)) = (
+        shader("kquant_matvec_slots"),
+        shader("kquant_matvec_slots4"),
+    ) else {
+        return;
+    };
+    let scalar = vk.pipeline(p1, 5, 16, None).unwrap();
+    let quad = vk.pipeline(p4, 5, 16, None).unwrap();
+    let mut rng = Rng(0x5107_0005);
+    let rows = 8usize;
+    // kinds 0/1/2 are Q4_K/Q5_K/Q6_K; 5 pairs exercise the padded tail of the second four-pair group.
+    for (kind, cols, np) in [
+        (0u32, 2048usize, 4usize),
+        (1, 2048, 4),
+        (2, 512, 4),
+        (0, 1024, 5),
+        (1, 2048, 6),
+        (2, 512, 7),
+    ] {
+        let blocks = cols / 256;
+        let block = match kind {
+            0 => 144usize,
+            1 => 176usize,
+            _ => 210usize,
+        };
+        let n = rows * blocks * block;
+        let mut w = vec![0u8; n];
+        for blk in w.chunks_exact_mut(block) {
+            for x in blk.iter_mut() {
+                *x = (rng.next() & 0xFF) as u8;
+            }
+            if kind == 2 {
+                let d = f32_to_f16(0.001 + 0.002 * rng.unit().abs()).to_le_bytes();
+                blk[208..210].copy_from_slice(&d);
+            } else {
+                let d = f32_to_f16(0.004 + 0.012 * rng.unit().abs()).to_le_bytes();
+                let dmin = f32_to_f16(0.002 + 0.006 * rng.unit().abs()).to_le_bytes();
+                blk[0..2].copy_from_slice(&d);
+                blk[2..4].copy_from_slice(&dmin);
+            }
+        }
+        let padded = w.len().next_multiple_of(4) + 8;
+        w.resize(padded, 0);
+        let bw = vk.buffer(w.len() as u64).unwrap();
+        vk.upload(&bw, &w).unwrap();
+        // `np` activation rows (Q8_K), each pair reads its own row.
+        let mut qa = Vec::new();
+        let mut da = Vec::new();
+        for _ in 0..np {
+            let act: Vec<f32> = (0..cols).map(|_| rng.unit() * 2.0).collect();
+            for b in quantize_q8_k(&act) {
+                for word_i in 0..64 {
+                    let mut word = [0u8; 4];
+                    for j in 0..4 {
+                        word[j] = b.qs[word_i * 4 + j] as u8;
+                    }
+                    qa.extend_from_slice(&u32::from_le_bytes(word).to_le_bytes());
+                }
+                da.push(b.d);
+            }
+        }
+        let bqa = vk.buffer(qa.len() as u64).unwrap();
+        vk.upload(&bqa, &qa).unwrap();
+        let bda = vk.buffer((da.len() * 4) as u64).unwrap();
+        let da_bytes: Vec<u8> = da.iter().flat_map(|v| v.to_le_bytes()).collect();
+        vk.upload(&bda, &da_bytes).unwrap();
+        let bkv = vk.buffer(4).unwrap();
+        vk.upload(&bkv, &0u32.to_le_bytes()).unwrap();
+        let addr = bw.device_address();
+        let mut scalar_info = Vec::new();
+        for g in 0..np {
+            scalar_info.extend_from_slice(&(addr as u32).to_le_bytes());
+            scalar_info.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
+            scalar_info.extend_from_slice(&(g as u32).to_le_bytes());
+            scalar_info.extend_from_slice(&((g * blocks) as u32).to_le_bytes());
+        }
+        let groups = np.div_ceil(4);
+        let mut quad_info = Vec::new();
+        for grp in 0..groups {
+            let first = grp * 4;
+            for k in 0..4 {
+                let g = first + k;
+                quad_info.extend_from_slice(&(addr as u32).to_le_bytes());
+                quad_info.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
+                if g < np {
+                    quad_info.extend_from_slice(&(g as u32).to_le_bytes());
+                    quad_info.extend_from_slice(&((g * blocks) as u32).to_le_bytes());
+                } else {
+                    // inactive padded entries: output bit 31, activation base of the group's first pair
+                    quad_info.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+                    quad_info.extend_from_slice(&((first * blocks) as u32).to_le_bytes());
+                }
+            }
+        }
+        let btab1 = vk.buffer(scalar_info.len() as u64).unwrap();
+        vk.upload(&btab1, &scalar_info).unwrap();
+        let btab4 = vk.buffer(quad_info.len() as u64).unwrap();
+        vk.upload(&btab4, &quad_info).unwrap();
+        let y1 = vk.buffer((np * rows * 4) as u64).unwrap();
+        // Extra rows check that the padded group tail never writes past the real pair count.
+        let y4 = vk.buffer(((groups * 4) * rows * 4) as u64).unwrap();
+        vk.upload(&y4, &vec![0u8; groups * 4 * rows * 4]).unwrap();
+        let mut rec = vk.record().unwrap();
+        vk.dispatch(
+            &mut rec,
+            &scalar,
+            &[
+                Bind::all(&btab1),
+                Bind::all(&bqa),
+                Bind::all(&bda),
+                Bind::all(&y1),
+                Bind::all(&bkv),
+            ],
+            &pc(&[rows as u32, cols as u32, kind, 0]),
+            [(rows as u32).div_ceil(8), np as u32, 1],
+        )
+        .unwrap();
+        vk.barrier(&mut rec);
+        vk.dispatch(
+            &mut rec,
+            &quad,
+            &[
+                Bind::all(&btab4),
+                Bind::all(&bqa),
+                Bind::all(&bda),
+                Bind::all(&y4),
+                Bind::all(&bkv),
+            ],
+            &pc(&[rows as u32, cols as u32, kind, 0]),
+            [(rows as u32).div_ceil(8), groups as u32, 1],
+        )
+        .unwrap();
+        vk.barrier(&mut rec);
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        let a = vk.download(&y1, (np * rows * 4) as u64).unwrap();
+        let b = vk.download(&y4, (groups * 4 * rows * 4) as u64).unwrap();
+        assert_eq!(
+            a.as_slice(),
+            &b[..a.len()],
+            "kind {kind} np {np}: scalar and 4-pair outputs differ"
+        );
+        assert!(
+            b[a.len()..].iter().all(|&byte| byte == 0),
+            "kind {kind} np {np}: padded group wrote past the real pair count"
+        );
+        vk.free_recorder(rec);
+        for buf in [bw, bqa, bda, bkv, btab1, btab4, y1, y4] {
+            vk.free_buffer(buf);
+        }
+    }
+    vk.free_pipeline(scalar);
+    vk.free_pipeline(quad);
+}

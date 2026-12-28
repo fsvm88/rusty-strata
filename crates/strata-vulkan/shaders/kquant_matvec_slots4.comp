@@ -1,0 +1,182 @@
+// Four-pair slot-indexed k-quant matvec (bucketed prompt chunks): one workgroup of 256 computes 8 rows for a group of
+// four pairs that share one weight matrix, decoding each weight block once for all four activations. Grid
+// [ceil(rows / 8), ceil(entries / 4), 1]; binding 0 is the slot table of groups of four uvec4 entries (xy = shared
+// weight address, z = output slot with bit 31 marking an inactive padded pair, w = activation block base). The
+// arithmetic and reduction order per pair are those of `kquant_matvec_slots`, bit for bit.
+
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { uint w[]; };
+layout(push_constant) uniform Pc { uint rows; uint cols; uint kind; uint extra; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufSlots { uvec4 info[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufKv { uint kvt[]; };
+
+#include "kquant_items.glsl"
+
+vec4 q4_k_item4(W wbuf, uint blk, uvec4 ab, uint sub) {
+    const float d = f16_low(byte_word(wbuf, blk));
+    const float dmin = f16_low(byte_word(wbuf, blk + 2u));
+    const uvec2 dm = k4_scale_min(wbuf, blk, sub);
+    const uint j = sub >> 1u;
+    const uint hi = sub & 1u;
+    int tot[4];
+    int sa[4];
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        tot[k] = 0;
+        sa[k] = 0;
+    }
+    for (uint q = 0u; q < 8u; q++) {
+        const uint qw = byte_word(wbuf, blk + 16u + j * 32u + 4u * q);
+        const uint nib = nibbles(qw, hi == 1u);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint aw = qa[ab[k] * 64u + j * 16u + hi * 8u + q];
+            tot[k] += dotPacked4x8EXT(int(nib), int(aw));
+            sa[k] += dotPacked4x8EXT(int(0x01010101u), int(aw));
+        }
+    }
+    vec4 res;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        res[k] = da[ab[k]] * (d * float(int(dm.x) * tot[k]) - dmin * float(int(dm.y) * sa[k]));
+    }
+    return res;
+}
+
+vec4 q5_k_item4(W wbuf, uint blk, uvec4 ab, uint sub) {
+    const float d = f16_low(byte_word(wbuf, blk));
+    const float dmin = f16_low(byte_word(wbuf, blk + 2u));
+    const uvec2 dm = k4_scale_min(wbuf, blk, sub);
+    const uint j = sub >> 1u;
+    const uint hi = sub & 1u;
+    int tot[4];
+    int sa[4];
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        tot[k] = 0;
+        sa[k] = 0;
+    }
+    for (uint q = 0u; q < 8u; q++) {
+        const uint qw = byte_word(wbuf, blk + 48u + j * 32u + 4u * q);
+        const uint qhw = byte_word(wbuf, blk + 16u + 4u * q);
+        const uint nib = nibbles(qw, hi == 1u);
+        const uint au = nib | (((qhw >> (2u * j + hi)) & 0x01010101u) << 4u);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint aw = qa[ab[k] * 64u + j * 16u + hi * 8u + q];
+            tot[k] += dotPacked4x8EXT(int(au), int(aw));
+            sa[k] += dotPacked4x8EXT(int(0x01010101u), int(aw));
+        }
+    }
+    vec4 res;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        res[k] = da[ab[k]] * (d * float(int(dm.x) * tot[k]) - dmin * float(int(dm.y) * sa[k]));
+    }
+    return res;
+}
+
+vec4 q6_k_item4(W wbuf, uint blk, uvec4 ab, uint j) {
+    const uint n = j >> 3u;
+    const uint rem = j & 7u;
+    const uint s = rem >> 1u;
+    const uint l0 = (rem & 1u) * 16u;
+    int sc = int(kbyte(wbuf, blk + 192u + j));
+    if (sc >= 128) {
+        sc -= 256;
+    }
+    int tdot[4];
+    int sq[4];
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        tdot[k] = 0;
+        sq[k] = 0;
+    }
+    for (uint q = 0u; q < 4u; q++) {
+        const uint l = l0 + 4u * q;
+        const uint qlw = byte_word(wbuf, blk + n * 64u + (s & 1u) * 32u + l);
+        const uint nib = nibbles(qlw, s >= 2u);
+        const uint qhw = byte_word(wbuf, blk + 128u + n * 32u + l);
+        const uint au = nib | (((qhw >> (2u * s)) & 0x03030303u) << 4u);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint aw = qa[ab[k] * 64u + j * 4u + q];
+            tdot[k] += dotPacked4x8EXT(int(au), int(aw));
+            sq[k] += dotPacked4x8EXT(int(0x01010101u), int(aw));
+        }
+    }
+    const float scale = f16_low(byte_word(wbuf, blk + 208u));
+    vec4 res;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        res[k] = scale * da[ab[k]] * float(sc * (tdot[k] - 32 * sq[k]));
+    }
+    return res;
+}
+
+shared float red[1024];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint lane = t & 31u;
+    const uint row_local = t >> 5u;
+    const uint row = gl_WorkGroupID.x * 8u + row_local;
+    const uint base = gl_WorkGroupID.y * 4u;
+    const uvec4 e0 = info[base];
+    const uvec4 e1 = info[base + 1u];
+    const uvec4 e2 = info[base + 2u];
+    const uvec4 e3 = info[base + 3u];
+    W wbuf = W(e0.xy);
+    const uvec4 ab = uvec4(e0.w, e1.w, e2.w, e3.w);
+    const uvec4 zs = uvec4(e0.z, e1.z, e2.z, e3.z);
+    vec4 acc = vec4(0.0);
+    const bool in_row = row < pc.rows;
+    if (in_row) {
+        if (pc.kind == 0u) {
+            const uint blocks = pc.cols >> 8u;
+            const uint wbase = row * blocks * 144u;
+            const uint items = blocks * 8u;
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                acc += q4_k_item4(wbuf, wbase + b * 144u, ab + uvec4(b), it - b * 8u);
+            }
+        } else if (pc.kind == 1u) {
+            const uint blocks = pc.cols >> 8u;
+            const uint wbase = row * blocks * 176u;
+            const uint items = blocks * 8u;
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                acc += q5_k_item4(wbuf, wbase + b * 176u, ab + uvec4(b), it - b * 8u);
+            }
+        } else if (pc.kind == 2u) {
+            const uint blocks = pc.cols >> 8u;
+            const uint wbase = row * blocks * 210u;
+            const uint items = blocks * 16u;
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 4u;
+                acc += q6_k_item4(wbuf, wbase + b * 210u, ab + uvec4(b), it - b * 16u);
+            }
+        }
+    }
+    red[t] = acc.x;
+    red[256u + t] = acc.y;
+    red[512u + t] = acc.z;
+    red[768u + t] = acc.w;
+    barrier();
+    for (uint h = 16u; h > 0u; h >>= 1u) {
+        if (lane < h) {
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                red[k * 256u + t] = red[k * 256u + t] + red[k * 256u + t + h];
+            }
+        }
+        barrier();
+    }
+    if (lane == 0u && in_row) {
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            if ((zs[k] & 0x80000000u) == 0u) {
+                y[(zs[k] & 0x7FFFFFFFu) * pc.rows + row] = red[k * 256u + t];
+            }
+        }
+    }
+}
