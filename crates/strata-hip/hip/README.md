@@ -69,4 +69,4 @@ reads memory nobody wrote produces a visible value instead of the allocator's le
 
 - The code without a caller was removed on 2026-12-27 (`ai-docs/research/refactor-survey.md`, section 12): the vendored grouped-expert path of `iq_kernels.cu`, the packed Q6_K/Q8_0 and interleaved
   forms of `native_mmvq.cu`, the branches for CUDA and gfx906 builds in both files, and `k_mla_attention` with some helpers of `kernels.hip`. Upstream still has the vendored parts.
-- The kernels read 13 `STRATA_*` switches that the `strata-config` registry does not list, because its test scans `.rs` files only (S13-R007).
+- Every `STRATA_*` switch the C/C++ kernels read (`getenv`, `std::getenv` or the `env_on` helper) is registered in `strata-config/src/env.rs` with its default and meaning. The S13-R007 completeness test scans the `.rs` sources and the actual C/C++ `getenv`/`std::getenv`/`env_on` calls in `.hip`, `.cu`, `.cuh`, `.h` and `.hpp` files, skipping comments and string literals, so a new or removed kernel switch cannot drift out of the registry unnoticed.

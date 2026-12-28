@@ -558,6 +558,149 @@ fn env_registry_is_complete_documented_and_unique() {
     assert!(get("STRATA_NOT_A_THING", &|_| Some("x".into())).is_err());
 }
 
+/// Strips C/C++ `//` and `/* */` comments while leaving string and character literals intact.
+fn strip_cpp_comments(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+        } else if c == '"' || c == '\'' {
+            let quote = c;
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                let d = chars[i];
+                out.push(d);
+                i += 1;
+                if d == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if d == quote {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The `STRATA_*` names passed as string literals to real `getenv`, `std::getenv` or `env_on` calls in C/C++ source;
+/// comments and string literals are not code, so removed switches mentioned there do not count.
+fn cpp_strata_env_reads(src: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let code = strip_cpp_comments(src);
+    let chars: Vec<char> = code.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let quote = c;
+            i += 1;
+            while i < chars.len() {
+                let d = chars[i];
+                i += 1;
+                if d == '\\' && i < chars.len() {
+                    i += 1;
+                } else if d == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if ident == "getenv" || ident == "env_on" {
+                let mut j = i;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '(' {
+                    j += 1;
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == '"' {
+                        j += 1;
+                        let mut arg = String::new();
+                        while j < chars.len() && chars[j] != '"' {
+                            if chars[j] == '\\' && j + 1 < chars.len() {
+                                arg.push(chars[j]);
+                                arg.push(chars[j + 1]);
+                                j += 2;
+                            } else {
+                                arg.push(chars[j]);
+                                j += 1;
+                            }
+                        }
+                        if arg.starts_with("STRATA_")
+                            && arg
+                                .chars()
+                                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                        {
+                            out.insert(arg);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+// covers S13-R007
+#[test]
+fn cpp_getenv_scan_finds_reads_and_ignores_comments_and_strings() {
+    let fixture = r#"
+        // std::getenv("STRATA_FIXTURE_LINE_COMMENT")
+        /* getenv("STRATA_FIXTURE_BLOCK_COMMENT") */
+        const char* doc = "never call std::getenv(\"STRATA_FIXTURE_DOC_STRING\")";
+        const char* a = std::getenv("STRATA_FIXTURE_CPP_GETENV");
+        const char* b = getenv( "STRATA_FIXTURE_C_GETENV" );
+        bool old = env_on("STRATA_FIXTURE_ENV_ON");
+        const char* bare = STRATA_FIXTURE_BARE;
+    "#;
+    let found = cpp_strata_env_reads(fixture);
+    for want in [
+        "STRATA_FIXTURE_CPP_GETENV",
+        "STRATA_FIXTURE_C_GETENV",
+        "STRATA_FIXTURE_ENV_ON",
+    ] {
+        assert!(found.contains(want), "{want} not found in {found:?}");
+    }
+    for absent in [
+        "STRATA_FIXTURE_LINE_COMMENT",
+        "STRATA_FIXTURE_BLOCK_COMMENT",
+        "STRATA_FIXTURE_DOC_STRING",
+        "STRATA_FIXTURE_BARE",
+    ] {
+        assert!(!found.contains(absent), "{absent} must not be found");
+    }
+}
+
 // covers S13-R007
 #[test]
 fn every_strata_variable_named_in_the_sources_is_registered() {
@@ -593,6 +736,13 @@ fn every_strata_variable_named_in_the_sources_is_registered() {
                         found.insert(name.to_owned());
                     }
                 }
+            } else if p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| matches!(x, "hip" | "cu" | "cuh" | "h" | "hpp"))
+            {
+                let text = std::fs::read_to_string(&p).unwrap();
+                found.extend(cpp_strata_env_reads(&text));
             }
         }
     }

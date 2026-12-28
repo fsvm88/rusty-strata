@@ -79,6 +79,71 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to 0 to run the per-128 prompt-chunk int8 kernel with 4 waves (64 weight rows) per workgroup instead of 8 waves (128 rows): the wide tile halves the activation staging per output (pp512 +5%, ADR 0045).",
     },
     EnvVar {
+        name: "STRATA_MMQ_NF",
+        default: "4",
+        doc: "Number of 16-token fragments per workgroup in the `native_mmq` int8 matrix-core prompt-chunk kernel for Q2_0/PQ2_0 weights (`STRATA_MMQ`): 2, 4 or 8, and any other value or unset is 4. Only chunks longer than 32 tokens consult it (16 or fewer always use 1 fragment, 17 to 32 always 2); it sets the tile height with `STRATA_MMQ_WAVES` and `STRATA_MMQ_MINSTEPS` for the split-K path. Read by the HIP kernels.",
+    },
+    EnvVar {
+        name: "STRATA_MMQ128_NF",
+        default: "4",
+        doc: "Number of 16-token fragments per workgroup in the `native_mmq128` per-128-activation-scale int8 matrix-core prompt-chunk kernel for Q2_0/PQ2_0 weights: 2, 4 or 8, and any other value or unset is 4. Only chunks longer than 32 tokens consult it (16 or fewer always use 1 fragment, 17 to 32 always 2). With `STRATA_MMQ128_WIDE` on, the 4-fragment case is the default 8-wave tile: pp512 on the Ternary Bonsai Q2_0 file measured 4/wide 1239 tok/s, 2/wide 1047, 4/narrow 1185 and 8 659 (`ai-docs/research/bonsai-2-5-hip.md`). Read by the HIP kernels.",
+    },
+    EnvVar {
+        name: "STRATA_MMQ_WAVES",
+        default: "1536",
+        doc: "Target workgroup count for the split-K axis of the int8 matrix-core prompt-chunk kernels (`native_mmq` and `native_mmq128`): when a chunk has at most 16 tokens (`nf == 1`), a partial buffer exists and `split_max > 1`, the K loop splits over `min(split_max, max(1, waves / max(n_out / 16, 1)))` workgroups, further capped by `STRATA_MMQ_MINSTEPS`. Read with `atoi`: unset is 1536 and a non-numeric or 0 value makes the quotient 0, clamped to one split. Raising it to 2304/3072 did not improve the 17408-row WMMA kernel or the other shapes in the Bonsai MTP measurements (`ai-docs/research/bonsai-2-5-hip.md`).",
+    },
+    EnvVar {
+        name: "STRATA_MMQ_MINSTEPS",
+        default: "6",
+        doc: "Minimum number of 128-element K steps each split-K workgroup takes in the int8 matrix-core prompt-chunk kernels (`native_mmq` and `native_mmq128`): the split count is also capped at `max(1, (n_in / 128) / max(minsteps, 1))`. Read with `atoi`; unset is 6 and 0 or a negative value clamps to 1. Applies under the same one-fragment (at most 16-token chunk) split condition as `STRATA_MMQ_WAVES`. Read by the HIP kernels.",
+    },
+    EnvVar {
+        name: "STRATA_MMVQ1",
+        default: "2 warps x 2 rows for Q2_0 and PQ2_0, 1 warp x 2 rows for PTQ1_0",
+        doc: "`NW,ROWS` override of the one-column launch layout of the native Bonsai matvecs (`launch_tuned1`, `launch_tuned1_pair` and `launch_tuned1_triple`): warps per workgroup NW is 1, 2 or 4 and output rows per workgroup ROWS is 1, 2, 4 or 8. The switch accepts the pairs 1,1 1,2 1,4 1,8 2,2 2,4 4,2; an unparsable value leaves the per-type default (2 warps x 2 rows for Q2_0 and PQ2_0, 1 warp x 2 rows for PTQ1_0) and any other parsable pair (for example 2,8) falls back to 1,2. All layouts give the same bits (ADR 0045; swept for K=5120 rows). Read lazily by the HIP kernels, once per instantiated launch template.",
+    },
+    EnvVar {
+        name: "STRATA_NO_MMVQ_ROWS2",
+        default: "off: two output rows per workgroup",
+        doc: "Set to any non-empty value other than 0 to run large-K launches of the 2-to-8-column native matvec (`launch_multi_n`, when `n_in / F::DIV >= F::BPI`) with one output row per workgroup instead of the default two; small-K launches stay at two rows. Each row keeps its own partial sums and reduction, so the output is bitwise equal either way (native_mmvq.cu, #783 PR-h). Read once per process by the HIP library.",
+    },
+    EnvVar {
+        name: "STRATA_Q20_MULTI1",
+        default: "on: one-column Q2_0 matvecs use the tuned multi-row kernel and pair/triple launches fuse Q2_0 matrices",
+        doc: "Unset or a value whose first character is not `0` leaves the one-column Q2_0 (`ty` 42) matvec on `launch_tuned1<Q20Traits, 202>` and lets `native_mmvq_pair`/`native_mmvq_triple` fuse two/three Q2_0 matrices into one launch. Set to 0 to run the older `native_q2_0_mmvq_kernel` for one-column Q2_0 and launch pair/triple calls as separate single launches. PQ2_0 (`ty` 142), Q8_0 pairs and the multi-column path are unaffected; the outputs are the same bits either way. Read once per process by the HIP library.",
+    },
+    EnvVar {
+        name: "STRATA_TSUM",
+        default: "off: each NCOLS x ROWS accumulator is summed with separate warp reductions",
+        doc: "Set to 1 (first character `1`) to make warp 0's NCOLS x ROWS sums of the multi-column native matvec and the Q8_0 pair launch use one transposed butterfly (`s26_tsum.cuh`): P values per lane give P sums in P - 1 + (5 - log2 P) cross-lane moves instead of 5 P. Bitwise equal to the separate xor-butterfly warp sums, since `fp add` commutes; any other value leaves it off. Read once per process by the HIP library.",
+    },
+    EnvVar {
+        name: "STRATA_IQ_STAGE_GRID",
+        default: "on",
+        doc: "The parent gate of `STRATA_IQ_STAGE_GRID_MMVQ`: unset, empty or any first character other than `0` leaves the single-matrix mmvq IQ staging gate on; set to 0 (first character `0`) forces the un-staged single-matrix kernels even when `STRATA_IQ_STAGE_GRID_MMVQ=1`. The grouped-expert IQ kernels stage their codebook tables unconditionally, and outputs are bitwise equal either way. Read once per process by `iq_kernels.cu`.",
+    },
+    EnvVar {
+        name: "STRATA_IQ_STAGE_GRID_MMVQ",
+        default: "off: single-matrix IQ mmvq kernels read the IQ codebook grids from global memory",
+        doc: "Set to 1 (first character `1`) and leave `STRATA_IQ_STAGE_GRID` on to stage the 64-bit IQ codebook grid tables (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S) in shared memory in the single-matrix multi-column mmvq kernels. Off by default because staging measured 10-20% slower on an RTX 5070 at 3-8 columns (`iq_kernels.cu`), while the grouped expert kernels gain from staging; outputs are bitwise equal either way. Read once per process by `iq_kernels.cu`.",
+    },
+    EnvVar {
+        name: "STRATA_OLD_IQ_MMVQ",
+        default: "off: the decode-once split IQ kernels run",
+        doc: "Set to any non-empty value whose first character is not 0 (`env_on` in `iq_kernels.cu`) to keep the per-column `mmvq_kernel` for IQ weights instead of the decode-once split kernels that load each weight once for every activation column. Bitwise equal to the new kernels; kept for A/B timing. Read once per process by `iq_kernels.cu`.",
+    },
+    EnvVar {
+        name: "STRATA_ATTN_V2",
+        default: "on: gfx12 matrix-core prompt attention with head size 256 and no sliding window runs version 2",
+        doc: "Set to 0 (or any value `atoi` reads as 0) to run version 1 of the matrix-core prompt attention kernel (`k_attn_wmma_part`, 4 query rows per workgroup, re-reading every K/V tile per 4 rows) instead of version 2 (`k_attn_wmma2_part`): 128 query vectors per workgroup numbered as (row, head of the KV group) pairs, K and V tiles converted and staged once in shared memory, scores in the base-2 domain. Version 2 applies to Bonsai-mode prompt chunks of 16 or more rows on a gfx12 device with WMMA enabled (`STRATA_HIP_NO_WMMA_ATTN` unset), head size 256, no sliding window. Its rounding differs from version 1 by 0.5 to 1.4% of the largest logit on the same prefill, with one top-1 flip in 20 rows at a near tie; decode is unchanged (ADR 0045). Read once per process by the HIP library.",
+    },
+    EnvVar {
+        name: "STRATA_HIP_NO_WMMA_ATTN",
+        default: "unset: gfx12 prompt chunks of 16 or more rows use matrix-core (WMMA) attention",
+        doc: "Set to any value to make `wmma_ok` false, disabling the binary16 WMMA prompt-chunk attention path on gfx12 (and with it version 2, `STRATA_ATTN_V2`); the non-WMMA attention kernels run instead. The check is `getenv(...) == nullptr`, so any present value disables it, not only 1. WMMA attention keeps a tolerance of 3e-4 to 4e-4 of scale against an f64 reference on every layout (ADR 0036). Read once per process by the HIP library.",
+    },
+    EnvVar {
         name: "STRATA_CONV_PAR",
         default: "unset: prompt chunks of 16 or more rows split the gated-delta-net convolution over rows",
         doc: "Set to 0 to run the gated-delta-net convolution of a prompt chunk one row after another per channel block (the same arithmetic, fewer blocks); the row-parallel form is the default (ADR 0045).",
