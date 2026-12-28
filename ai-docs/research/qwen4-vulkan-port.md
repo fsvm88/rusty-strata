@@ -41,8 +41,14 @@ below was written before the port; the current state is in this block and in `vu
   - Measured on UD-Q5_K_XL (profile `q5xl-profile.bin`, f32 KV, 5 teacher-forced decode tokens): 6 GiB cache
     71.9 ms/token (13.9 tok/s) before -> 38.2 ms/token (26.2 tok/s); 8 GiB cache 35.9 ms/token (27.8 tok/s).
     8-token prefill cold 280.6 ms (28.5 tok/s) -> **170.6 ms (46.9 tok/s)**, warm 80.4 -> 76.8 ms (104.1 tok/s).
-    2,060-token long prefill 27.9 s (73.8 tok/s) -> **23.66 s (87.1 tok/s)**, final logits relative 7.509e-2, top-1
-    equal to CPU.
+    2,060-token long prefill 27.9 s (73.8 tok/s) -> 23.66 s (87.1 tok/s), and with the gather/scatter kernels
+    below 22.89 s (90.0 tok/s); final logits relative 7.509e-2, top-1 equal to CPU.
+  - **Chunk MoE gather/scatter (same day):** the chunked prefill path gathered each expert group's token rows and
+    scattered its outputs with one copy per token use (~1.3M copy commands for 2,060 tokens); a new rust-gpu
+    `rows::gather_scatter` kernel replaces them with one gather and one scatter dispatch per expert group (the
+    indices live in one host-visible buffer per layer chunk, written before the submission that uses them).
+    2,060-token prefill 23.66 s (87.1 tok/s) -> **22.89 s (90.0 tok/s)**; 8-token prefill cold 185.7 ms (43.1 tok/s),
+    warm 77.5 ms (103.2 tok/s); the full 65,536-token run was not repeated after this change.
   - **Decode dispatch pass (same day):** activation quantisation is now cached per shared input (hc down/inject,
     delta qkv/gate/beta/alpha, attention q/k/v, shared gate/up, and routed gate/up across all experts), and the routed
     down activation fuses SiLU + Q8_K quantisation in the new rust-gpu `swiglu_quant_k_exp` (the standard `exp` of
@@ -91,12 +97,12 @@ below was written before the port; the current state is in this block and in `vu
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** speed is still below HIP (decode ~28-30 tok/s against 83-86 in
-  the parity harness; cold prefill 46.9 tok/s on 8 tokens / 87.1 tok/s on 2,060 tokens against ~2,000). The
+  the parity harness; cold prefill 43.1 tok/s on 8 tokens / 90.0 tok/s on 2,060 tokens against ~2,000). The
   remaining decode time is ~13-15 ms of device compute (one router readback wait and submit per layer) plus
   ~10-19 ms of parallel host staging, partly overlapped with resident/shared expert compute; the CPU pool is
   slower and not overlapped; no paged/ring KV; QSA sparse attention is a single cell-list decode loop per row in
-  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed after the dispatch pass on 2026-12-28 (512 s: 2,789 default + 1,051 device tests,
-  760 of 780 requirements covered). The speed gap against HIP is the remaining item-1 gate.
+  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed after the gather/scatter and dispatch passes on 2026-12-28 (506 s: 2,790 default +
+  1,051 device tests, 760 of 780 requirements covered). The speed gap against HIP is the remaining item-1 gate.
 
 ## Inventory (original, 2026-12-28)
 

@@ -575,6 +575,7 @@ struct ChunkScratch {
     shared_z: Buffer,
     wts: HostBuffer,
     expert_x: Buffer,
+    expert_idx: HostBuffer,
     expert_gate: Buffer,
     expert_up: Buffer,
     expert_act: Buffer,
@@ -660,6 +661,7 @@ impl ChunkScratch {
             shared_z: f(t)?,
             wts: vk.host_buffer_mapped((t * hp.n_expert_used * 4).max(4) as u64)?,
             expert_x: f(t * e)?,
+            expert_idx: vk.host_buffer_mapped((2 * t * hp.n_expert_used * 4).max(4) as u64)?,
             expert_gate: f(t * max_ff)?,
             expert_up: f(t * max_ff)?,
             expert_act: f(t * max_ff)?,
@@ -723,6 +725,7 @@ struct Pipes {
     sgate: Pipeline,
     silu_mul: Pipeline,
     swiglu_quant_k: Pipeline,
+    rows: Pipeline,
     moe_combine: Pipeline,
     moe_combine_t: Pipeline,
 }
@@ -1583,6 +1586,7 @@ impl<'a> Qwen4Vk<'a> {
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
             swiglu_quant_k: rust(&vk, "q8k::swiglu_quant_k_exp", 5, 16, None)?,
+            rows: rust(&vk, "rows::gather_scatter", 3, 16, None)?,
             moe_combine: rust(&vk, "moe::moe_combine", 6, 16, None)?,
             moe_combine_t: rust(&vk, "moe::moe_combine_t", 6, 32, None)?,
         });
@@ -3704,7 +3708,7 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     fn moe_chunk(
-        &self,
+        &mut self,
         rec: &mut Recorder,
         il: usize,
         hp: &Hp4,
@@ -3719,6 +3723,33 @@ impl<'a> Qwen4Vk<'a> {
         let shff = hp.n_ff_shexp;
         let inv = 1.0f32 / hc as f32;
         let l = &self.w.layers[il];
+        let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        for (t, ids) in ids_rows.iter().enumerate() {
+            for (slot, &id) in ids.iter().enumerate() {
+                if let Some(g) = groups.iter_mut().find(|(gid, _)| *gid == id) {
+                    g.1.push((t, slot));
+                } else {
+                    groups.push((id, vec![(t, slot)]));
+                }
+            }
+        }
+        groups.sort_by_key(|(id, _)| *id);
+        // Gather/scatter row indices for all expert groups of this layer chunk in one host-visible buffer (written
+        // before the command buffer is submitted; one gather and one scatter dispatch per group replace one copy per
+        // token use).
+        let total_uses: usize = groups.iter().map(|(_, uses)| uses.len()).sum();
+        let mut idx = Vec::with_capacity(2 * total_uses * 4);
+        for (_, uses) in &groups {
+            for &(t, _) in uses {
+                idx.extend_from_slice(&(t as u32).to_le_bytes());
+            }
+        }
+        for (_, uses) in &groups {
+            for &(t, slot) in uses {
+                idx.extend_from_slice(&((t * used + slot) as u32).to_le_bytes());
+            }
+        }
+        self.csc.expert_idx.write(0, &idx)?;
         let cs = &self.csc;
         // shared expert
         self.mv_chunk(rec, &l.moe.sh_gate.as_ref(), &cs.cur, &cs.expert_gate, rows)?;
@@ -3751,19 +3782,8 @@ impl<'a> Qwen4Vk<'a> {
             &cs.shared_z,
             rows,
         )?;
-        let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        for (t, ids) in ids_rows.iter().enumerate() {
-            for (slot, &id) in ids.iter().enumerate() {
-                if let Some(g) = groups.iter_mut().find(|(gid, _)| *gid == id) {
-                    g.1.push((t, slot));
-                } else {
-                    groups.push((id, vec![(t, slot)]));
-                }
-            }
-        }
-        groups.sort_by_key(|(id, _)| *id);
-        let ebytes = (e * 4) as u64;
         let base = il * hp.n_expert;
+        let mut cursor = 0usize;
         {
             let c = self.cache.borrow();
             for (id, uses) in &groups {
@@ -3771,15 +3791,27 @@ impl<'a> Qwen4Vk<'a> {
                     VkError::new(format!("expert {id} of layer {il} missing from cache"))
                 })?;
                 let n_rows = uses.len() as u32;
-                for (i, &(t, _)) in uses.iter().enumerate() {
-                    self.vk.copy_range(
-                        rec,
-                        Bind::range(&cs.cur, (t * e * 4) as u64, ebytes),
-                        Bind::range(&cs.expert_x, (i * e * 4) as u64, ebytes),
-                        ebytes,
-                    );
+                let n_vals = n_rows * e as u32;
+                let mut push = Vec::new();
+                for w in [e as u32, n_rows, 0u32, 0u32] {
+                    push.extend_from_slice(&w.to_le_bytes());
                 }
-                self.vk.barrier(rec);
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.rows,
+                    &[
+                        Bind::all(&cs.cur),
+                        Bind::range(
+                            cs.expert_idx.buffer(),
+                            (cursor * 4) as u64,
+                            (n_rows as u64) * 4,
+                        ),
+                        Bind::all(&cs.expert_x),
+                    ],
+                    &push,
+                    [n_vals.div_ceil(256).max(1), 1, 1],
+                )?;
                 let missing = || {
                     VkError::new(format!(
                         "expert {id} of layer {il}: slot {slot_idx} is outside the expert segments"
@@ -3811,16 +3843,24 @@ impl<'a> Qwen4Vk<'a> {
                     [n.div_ceil(64).max(1), 1, 1],
                 )?;
                 self.mv_chunk(rec, &down, &cs.expert_act, &cs.expert_out, n_rows)?;
-                for (i, &(t, slot)) in uses.iter().enumerate() {
-                    let dst = ((t * used + slot) * e * 4) as u64;
-                    self.vk.copy_range(
-                        rec,
-                        Bind::range(&cs.expert_out, (i * e * 4) as u64, ebytes),
-                        Bind::range(&cs.down_out, dst, ebytes),
-                        ebytes,
-                    );
+                let mut push = Vec::new();
+                for w in [e as u32, n_rows, 1u32, 0u32] {
+                    push.extend_from_slice(&w.to_le_bytes());
                 }
-                self.vk.barrier(rec);
+                let sidx = (total_uses + cursor) * 4;
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.rows,
+                    &[
+                        Bind::all(&cs.expert_out),
+                        Bind::range(cs.expert_idx.buffer(), sidx as u64, (n_rows as u64) * 4),
+                        Bind::all(&cs.down_out),
+                    ],
+                    &push,
+                    [n_vals.div_ceil(256).max(1), 1, 1],
+                )?;
+                cursor += uses.len();
             }
         }
         let mut push = Vec::new();

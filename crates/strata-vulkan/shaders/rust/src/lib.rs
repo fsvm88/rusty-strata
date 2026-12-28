@@ -18,6 +18,7 @@ pub mod hc;
 pub mod moe;
 pub mod ple;
 pub mod q8k;
+pub mod rows;
 pub mod qsa;
 pub mod qsa_select;
 pub mod round_act;
