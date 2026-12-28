@@ -160,3 +160,20 @@ No speedup is claimed for these candidates. The existing profile attributes much
 - The fused route publisher's grid counter is reset by the last contributing block and dependent launches are stream-ordered. Reviewed any-order groups are for independent shared-expert/matvec work; expanding any-order launching needs a new dependency proof.
 - Empty MLA attention is refused by the entry contract (`n0 >= 1`), so its unguarded merge reciprocal is not an empty-row bug through that API.
 - Documented exclusions are not newly discovered defects: IQ1_S and other unsupported kinds, `deepseek4`/`deepseek41` on HIP, vision, and real-file evidence for model files no longer present. Those paths remain unmeasured where the docs say so.
+
+## Implementation status (2026-12-28)
+
+All ADR 0060 correctness packages are integrated on `main` at `651b1d72`:
+
+- switch registry: `4fb54cda`;
+- bounded, panic-safe MPMC coordinator and CPU completion guard: `19de5e6a`;
+- interdependent main+vendored C kernels (typed errors, one-wait CPU join, shape/product/grid guards): `d54a2e9e`;
+- direct-C group-cap and RowSel guards: `77e5fa9e`;
+- public buffer/device-content contracts and preserve-on-error allocation handling: `696d022d`;
+- CPU-join recovery and source/destination staging lifetime preservation: `651b1d72`.
+
+Parent review found and fixed additional issues beyond the initial report: worker and payload-destructor recursion, a missing-closure silent skip, early-layer error erasure, pinned source-chunk reuse, triple/IQ/`small_grid` overflows, a ROWS==1 spare-block regression, Q2_0 scale undercount, nonzero-offset expert stacks, and packed host mirrors. `Hip::embed` intentionally changed to a checked host-token API (a public breaking change); device-content wrappers now have explicit unsafe contracts and compile-fail doctests. These decisions are recorded in ADR 0060.
+
+Host gates passed on the integrated trees: 23 coordinator + 7 spin-pool + 5 CPU-pool tests and all external coordinator repros; 19 API-guard + 4 join-target + 9 vendored-target invocations, then 21 API-guard + 9 vendored-target invocations after the direct-C follow-ups; workspace compilation and 16 compile-fail doctests; 18 host-cache + 11 shape + 4 KV-format + 21 expert-placement tests; 19 recovery host-cache + 1 join-status + 3 staging-plan tests; formatting, both Clippy policies and the unsafe policy. Host fault-injection cases passed. **Device-gated tests were skipped in these host runs: no hardware parity, real-file/timing A/B, full `scripts/ci.sh`, or ADR 0060 D8 lockless measurement has run. No performance claim is made.**
+
+Next gates, in order: serial HIP device tests (including the ROWS==1 padded-spare and recovery cases), full `scripts/ci.sh`, separate real-file and join-launch A/B measurements, then the separately designed lockless candidates with contention evidence, output parity and A/B measurements. The user requested `sudo shutdown -h now` only after all work and background agents are complete.

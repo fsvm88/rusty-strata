@@ -1,6 +1,6 @@
 # ADR 0060: HIP kernel hardening and operation ownership
 
-Status: **accepted** (implementation authorized by the user on 2026-12-28). Supersedes no earlier ADR; implements the findings in `research/hip-kernel-sweep-2026-12-28.md`.
+Status: **accepted; correctness packages integrated at `651b1d72` (2026-12-28), hardware gate and D8 evaluation pending**. Supersedes no earlier ADR; implements the findings in `research/hip-kernel-sweep-2026-12-28.md`.
 
 ## Context
 
@@ -16,7 +16,7 @@ Every package starts with a failing regression test or a characterisation test t
 
 ### D2. The coordinator uses one bounded MPMC queue
 
-Replace the check-then-act `ready` slot with `crossbeam-queue = "0.3.14"` and its bounded `ArrayQueue`, retaining one process-global consumer so CPU oversubscription does not increase. Producers retry a full queue with `spin_loop`/`yield_now`, preserving backpressure instead of dropping jobs. Parking uses a recheck after announcing the parked state, so a push between the empty check and the park cannot be missed. Shutdown rejects new submissions and drains accepted jobs before the worker exits; no accepted job may be silently discarded.
+Replace the check-then-act `ready` slot with `crossbeam-queue = "0.3.14"` and its bounded `ArrayQueue`, retaining one process-global consumer so CPU oversubscription does not increase. Producers retry a full queue with `spin_loop`/`yield_now`, preserving backpressure instead of dropping jobs. Parking uses a recheck after announcing the parked state, so a push between the empty check and the park cannot be missed. Shutdown rejects new **queue** submissions and runs them on the caller, while accepted queued jobs drain before the worker exits; no accepted job may be silently discarded.
 
 Alternatives considered:
 
