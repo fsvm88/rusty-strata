@@ -56,9 +56,16 @@ below was written before the port; the current state is in this block and in `vu
     1,228,401 expert misses (2.77 TB read), 634,950 QSA cell selections, KV 2,960 MiB, peak device bytes
     12,637,611,840 (12.64 GB, under the 13.5 GB cap), finite logits. The decode dispatch pass leaves the chunked
     prefill path unchanged, so the gain is from parallel expert staging and inline chunk upload copies.
-  - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts straight from the
-    GGUF mapping. RADV imports anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`,
-    both read-only and copy/shared maps), so the zero-copy path falls back to copies; not kept.
+  - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts. RADV imports
+    anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`, both read-only and copy/shared
+    maps). A host-RAM expert tier in 2 GiB of imported anonymous memory (CPU copies an expert once, decode reads it
+    over the bus) was built and functional, but GPU access to imported host memory is far too slow on this driver:
+    one 512x2048 Q5_K matrix takes 36-431 us (warm) depending on region size and 190 us to 14.6 ms first touch
+    (64 MiB to 2 GiB region) against 5.7 us from VRAM; a real decode token through a 2 GiB host tier took 643 ms
+    against 35 ms, so the whole path was removed. Not kept.
+  - A 10-token decode run with the same code and profile: 31.8 ms/token (31.5 tok/s) at 6 GiB and 30.1 ms/token
+    (33.2 tok/s) at 8 GiB (the longer run warms the per-layer routing; 5-token figures above stay the comparable
+    ones).
 - **KV cache:** all five formats (`--kv f32|f16|int8|q4_0|k8v4`): f16 uses `rope_neox_f16`/`copy_rows_f16` plus
   rust-gpu `attention_f16` kernels; int8/q4/k8v4 use the f32 rope into scratch then the generic `qwen4_kv_store_i8`/
   `qwen4_kv_store_q4` kernels with per-(cell, KV head) scales and rust-gpu `attention_quant` decode/cell kernels
