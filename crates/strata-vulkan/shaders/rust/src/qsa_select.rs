@@ -80,6 +80,28 @@ pub struct SelectPc {
     pub budget: u32,
 }
 
+/// `qsa_select_rows` parameters, 32 bytes.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SelectRowsPc {
+    /// Cell count (`pos + 1`) of the batch's first row.
+    pub cells0: u32,
+    /// Cells per block.
+    pub ratio: u32,
+    /// Selection width (`top_k + ratio - 1`).
+    pub width: u32,
+    /// Floats per scores row.
+    pub score_stride: u32,
+    /// Words per cells row.
+    pub cells_stride: u32,
+    /// Padding.
+    pub _p0: u32,
+    /// Padding.
+    pub _p1: u32,
+    /// Padding.
+    pub _p2: u32,
+}
+
 fn barrier() {
     spirv_std::arch::workgroup_memory_barrier_with_group_sync();
 }
@@ -296,6 +318,177 @@ pub fn qsa_select(
     let mut i = t;
     while i < pc.rem {
         cells[(pc.budget + i) as usize] = pc.n_blocks * pc.ratio + i;
+        i += THREADS;
+    }
+}
+
+/// Batched `qsa_select`: one workgroup of 1024 per row (`workgroup_id.x`), selecting the cells of that row's scores
+/// with the same radix select and compaction as `qsa_select`. Row `r` has `cells = cells0 + r`, its scores start at
+/// `r * score_stride` and its cells at `r * cells_stride`.
+#[spirv(compute(threads(1024)))]
+pub fn qsa_select_rows(
+    #[spirv(workgroup_id)] wg: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] pc: &SelectRowsPc,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] scores: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] cells: &mut [u32],
+    #[spirv(workgroup)] hist: &mut [u32; 2048],
+    #[spirv(workgroup)] scan: &mut [u32; 1024],
+    #[spirv(workgroup)] state: &mut [u32; 2],
+) {
+    let t = lid.x;
+    let row = wg.x;
+    let ratio = pc.ratio;
+    let cells_count = pc.cells0 + row;
+    let tail_start = (cells_count / ratio) * ratio;
+    let n_blocks = tail_start / ratio;
+    let rem = cells_count - tail_start;
+    if n_blocks == 0 || pc.width < rem {
+        return;
+    }
+    let budget = pc.width - rem;
+    let whole = budget / ratio;
+    let rest = budget % ratio;
+    let score_base = row * pc.score_stride;
+    let cell_base = row * pc.cells_stride;
+    if n_blocks == 0 || whole >= n_blocks {
+        return;
+    }
+
+    // Radix select, most significant byte first: find the key at sort position `whole` (`need = whole + 1` from
+    // the top) and which block of that key it is in block order.
+    let mut prefix = 0u32;
+    let mut mask = 0u32;
+    let mut need = whole + 1;
+    let mut pass = 0u32;
+    while pass < 4 {
+        let shift = 24 - 8 * pass;
+        let mut i = t;
+        while i < (HISTS * 256) as u32 {
+            hist[i as usize] = 0;
+            i += THREADS;
+        }
+        barrier();
+        // Spread the histogram copies over 32-thread waves to keep atomics off one bin.
+        let wave = ((t >> 5) as usize) % HISTS;
+        let mut b = t;
+        while b < n_blocks {
+            let key = order_key(scores[(score_base + b) as usize]);
+            if (key & mask) == prefix {
+                let digit = ((key >> shift) & 255) as usize;
+                let idx = wave * 256 + digit;
+                // SAFETY: `idx` is in 0..HISTS*256 == 0..2048, and this is the only access to `hist[idx]` here.
+                unsafe {
+                    spirv_std::arch::atomic_i_add::<
+                        u32,
+                        { Scope::Workgroup as u32 },
+                        { Semantics::WORKGROUP_MEMORY.bits() },
+                    >(&mut hist[idx], 1u32);
+                }
+            }
+            b += THREADS;
+        }
+        barrier();
+        // Thread t < 256 holds digit 255 - t: descending digits' counts in scan order.
+        let mut c = 0u32;
+        if t < 256 {
+            let digit = 255 - t;
+            let mut w = 0usize;
+            while w < HISTS {
+                c += hist[w * 256 + digit as usize];
+                w += 1;
+            }
+        }
+        let (above, _total) = scan_exclusive(c, t, 256, scan);
+        if t < 256 && above < need && need <= above + c {
+            state[0] = prefix | ((255 - t) << shift);
+            state[1] = need - above;
+        }
+        barrier();
+        prefix = state[0];
+        need = state[1];
+        mask |= 255u32 << shift;
+        pass += 1;
+    }
+
+    // `prefix` is the key at sort position `whole`; `need` is its 1-based ordinal among blocks with that key in
+    // block-index order. `tie_at = need - 1` blocks of that key sort before it.
+    let tie_at = need - 1;
+    let mut tie_base = 0u32;
+    let mut off_base = 0u32;
+    let chunk = THREADS * ITEMS;
+    let mut base = 0u32;
+    while base < n_blocks {
+        let b0 = base + t * ITEMS;
+        // kind: 0 sorts after the boundary key, 1 before it (whole block selected), 2 equals it (decided by tie
+        // ordinal in block order).
+        let mut kind = [0u32; ITEMS as usize];
+        let mut ties = 0u32;
+        let mut u = 0u32;
+        while u < ITEMS {
+            let b = b0 + u;
+            let mut k = 0u32;
+            if b < n_blocks {
+                let key = order_key(scores[(score_base + b) as usize]);
+                if key > prefix {
+                    k = 1;
+                } else if key == prefix {
+                    k = 2;
+                }
+            }
+            kind[u as usize] = k;
+            if k == 2 {
+                ties += 1;
+            }
+            u += 1;
+        }
+        let (tie_excl, tie_total) = scan_exclusive(ties, t, THREADS, scan);
+        let mut tie_ord = tie_base + tie_excl;
+        let mut cnt = [0u32; ITEMS as usize];
+        let mut sum = 0u32;
+        u = 0;
+        while u < ITEMS {
+            let k = kind[u as usize];
+            let mut c = 0u32;
+            if k == 1 {
+                c = ratio;
+            } else if k == 2 {
+                if tie_ord < tie_at {
+                    c = ratio;
+                } else if tie_ord == tie_at {
+                    c = rest;
+                }
+                tie_ord += 1;
+            }
+            cnt[u as usize] = c;
+            sum += c;
+            u += 1;
+        }
+        let (off_excl, off_total) = scan_exclusive(sum, t, THREADS, scan);
+        let mut off = off_base + off_excl;
+        u = 0;
+        while u < ITEMS {
+            let c = cnt[u as usize];
+            if c > 0 {
+                let start = (b0 + u) * ratio;
+                let mut j = 0u32;
+                while j < c {
+                    cells[(cell_base + off + j) as usize] = start + j;
+                    j += 1;
+                }
+                off += c;
+            }
+            u += 1;
+        }
+        tie_base += tie_total;
+        off_base += off_total;
+        base += chunk;
+    }
+
+    // The incomplete tail follows the selected blocks, already in ascending order.
+    let mut i = t;
+    while i < rem {
+        cells[(cell_base + budget + i) as usize] = n_blocks * ratio + i;
         i += THREADS;
     }
 }

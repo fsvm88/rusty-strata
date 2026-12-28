@@ -138,11 +138,33 @@ below was written before the port; the current state is in this block and in `vu
     decode 10 tokens at 8 GiB **26.1-26.4 ms/token (38.0-38.3 tok/s)** against `STRATA_VK_SLOTS=0` 28.2-28.3 ms
     (35.4 tok/s), and at 6 GiB **27.9-28.1 ms/token (35.6-35.9 tok/s)**. Synthetic full-cache quant fixtures exercise
     the device-id path; full `scripts/ci.sh` after these changes is recorded below.
-  - **Full 65,536-token real prefill after chunk 512** (before the chunk activation reuse, Q8_0 GEMM, governor
-    transpose and device routing/indexed kernels below; same file, 6 GiB cache, f32 KV,
-    context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): **902.5 s = 72.6 tok/s** with chunk 512 (from 1,116.9 s =
-    58.7 tok/s; 1,003.8 s before chunk 512), 698,447 expert misses (1.58 TB read), 634,850 QSA cell selections, KV
-    2,960 MiB, peak device bytes 12,822,436,672 (12.82 GB, under the 13.5 GB cap), finite logits.
+  - **Batched prompt attention and QSA rows (same day):** the chunk path no longer dispatches QSA key/query/selection or
+    attention per token for f32 KV. New rust-gpu kernels: `qsa_key_rows` (one workgroup per indexer block completed in
+    the chunk, using the layer's key-rope table), `qsa_score_rows`, `qsa_select_rows` (one 1024-thread workgroup per
+    sparse row, per-row plan derived from `cells0 + row`), `attention_rows` (dense f32 attention tiled by rows, same
+    per-row arithmetic as `attention_decode`, score scratch sized by a row tile), and `attention_cells_rows` (cell-list
+    attention over the selected lists). The chunk path batches the QSA key projection/append (`k_proj` over all rows,
+    one copy into the cache, `qsa_key_rows`), dense attention rows in tiles, and for the sparse suffix batches `q_proj`
+    (`mv_chunk_any_at`, covering f32 and quantised indexer projections), per-head RMS norm, rope, block scores, radix
+    selection and cell-list attention rows. New `tests/qwen4_rows_kernels.rs` checks `qsa_select_rows`,
+    `qsa_score_rows`, `attention_cells_rows` and the split-KV pieces against the per-token kernels. Evidence: 8-token
+    prefill warm **38.3 ms (208.9 tok/s)** (from 42.1 ms / 189.9), cold 128.9 ms (62.0 tok/s); 2,060-token prefill
+    **12.89 s (159.8 tok/s)** (from 16.29 s / 126.5), final logits rel 7.737e-2 top-1 CPU; and the full 65,536-token
+    prefill **498.2 s (131.5 tok/s)** (from 902.5 s / 72.6).
+  - **Split-KV decode attention (same day):** new rust-gpu `attention_decode_part` + `attention_merge` and
+    `attention_cells_part` (+ the same merge) for f32 KV: at `n_cells` / `n_sel` >= 1024, decode attention splits
+    the cells into `clamp(n/512, 2, 32)` KV splits (score scratch indexed by the original cell/index so splits stay
+    disjoint), each part writes `[m, l, acc[hd]]`, and the merge reweights partials by `exp(m_s - m_max)`. Short
+    contexts keep the existing single-workgroup kernels (bit-identical); f16 and quantised KV keep their existing
+    kernels. `Scratch` gets a `nh * 32 * (hd + 2)` partial buffer. `tests/qwen4_rows_kernels.rs` also checks the
+    dense and cell-list split kernels against the base kernels at splits=4 (relative `1.5e-6` and `1.6e-6`); a real
+    2,060-token prefill followed by a decode step at context 4,096 (sparse cell-list split path) is finite.
+  - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
+    context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
+    device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
+    prefill): **498.2 s = 131.5 tok/s** (from 902.5 s / 72.6 with chunk 512; 1,116.9 s / 58.7 before the speed
+    passes), 705,860 expert misses (1.59 TB read), 634,850 QSA cell selections, KV 2,960 MiB, peak device bytes
+    12,920,267,584 (12.92 GB, under the 13.5 GB cap), finite logits.
   - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts. RADV imports
     anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`, both read-only and copy/shared
     maps). A host-RAM expert tier in 2 GiB of imported anonymous memory (CPU copies an expert once, decode reads it
@@ -178,19 +200,21 @@ below was written before the port; the current state is in this block and in `vu
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** speed is still below HIP (decode ~38 tok/s at 8 GiB on 10 tokens
-  against 83-86 in the parity harness; cold prefill 59.6 tok/s on 8 tokens / warm 189.9 tok/s, 2,060 tokens 126.5
-  tok/s and the full 64k run 72.6 tok/s against ~2,000; the 64k run reads 1.58 TB of experts at ~1.75 GB/s). The HIP
-  diff above lists the open mechanisms: partial-cache per-layer id readback and staging overlap (the fully-resident
-  device-id route exists), K-quant/cooperative prompt GEMM (only Q8_0 has the f32 tiled GEMM), grouped/bucketed expert
-  tile kernels (the chunk path is slot-indexed but each pair still reads its weight instead of a 4/8-pair tile),
-  batched prompt attention and QSA rows (the chunk path still loops tokens per attention/QSA dispatch), Q8_1 mmvq/Q6_K
-  wave/row16, fused HC/shared epilogues and pair/triple launches, split-KV decode attention, and the unoverlapped CPU
-  pool (slower than off). Wide Q8_0 matrices (rows >= 32, cols >= 2048) use the f32 tiled GEMM, so chunk-vs-step is
+  against 83-86 in the parity harness; cold prefill 62.0 tok/s on 8 tokens / warm 208.9 tok/s, 2,060 tokens 159.8
+  tok/s and the full 64k run 131.5 tok/s against ~2,000; the 64k run reads 1.59 TB of experts in 498 s, now partly
+  compute/dispatch bound). The HIP diff above lists the open mechanisms: partial-cache per-layer id readback and
+  staging overlap (the fully-resident device-id route exists), K-quant/cooperative prompt GEMM (only Q8_0 has the f32
+  tiled GEMM), grouped/bucketed expert tile kernels (the chunk path is slot-indexed but each pair still reads its
+  weight instead of a 4/8-pair tile), Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches,
+  and the unoverlapped CPU pool (slower than off); batched prompt attention/QSA rows and split-KV f32 decode attention
+  are built (f16/quant KV keep their per-token / single-workgroup kernels; long-context decode speed with split-KV
+  was not benchmarked separately). Wide Q8_0 matrices (rows >= 32, cols >= 2048) use the f32 tiled GEMM, so chunk-vs-step is
   exact on the synthetic fixtures but not bit-identical on those production-width matrices; the real long-prompt
   check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk activation reuse,
   Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792 default + 1,051 device tests, 760 of 780
   requirements covered), then after device routing and slot-indexed kernels (577 s: 2,793 default + 1,051 device tests,
-  760/780 requirements). The speed gap against HIP is the remaining item-1 gate.
+  760/780 requirements), then after batched prompt attention/QSA rows and split-KV f32 decode attention (505 s: 2,798
+  default + 1,051 device tests, 760/780 requirements). The speed gap against HIP is the remaining item-1 gate.
 
 ## HIP vs Vulkan kernel diff (2026-12-28)
 

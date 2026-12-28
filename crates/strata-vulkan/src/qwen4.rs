@@ -584,6 +584,16 @@ struct ChunkScratch {
     cs: Buffer,
     qsa_key_cs: Buffer,
     qsa_q_cs: Buffer,
+    qsa_kraw: Buffer,
+    qsa_qraw: Buffer,
+    qsa_qn0: Buffer,
+    qsa_qn: Buffer,
+    qsa_scores: Buffer,
+    qsa_cells: Buffer,
+    dense_scores: Buffer,
+    cells_scores: Buffer,
+    qsa_score_stride: usize,
+    qsa_cells_stride: usize,
     qkv: Buffer,
     z: Buffer,
     beta: Buffer,
@@ -619,7 +629,7 @@ struct ChunkScratch {
 }
 
 impl ChunkScratch {
-    fn new(vk: &Vulkan, hp: &Hp4) -> Result<Self, VkError> {
+    fn new(vk: &Vulkan, hp: &Hp4, max_ctx: usize) -> Result<Self, VkError> {
         let t = CHUNK;
         let e = hp.n_embd;
         let he = e * hp.hc;
@@ -634,6 +644,30 @@ impl ChunkScratch {
         let qhd = nh * hd;
         let kvdim = nkv * hd;
         let max_ff = hp.n_ff_exp.max(hp.n_ff_shexp);
+        let idx_h = hp.index.map_or(1, |(h, _, _)| h);
+        let idx_dim = hp.index.map_or(1, |(_, d, _)| d);
+        let idx_qdim = idx_h * idx_dim;
+        let max_ratio = hp
+            .ratios
+            .iter()
+            .copied()
+            .filter(|&r| r > 0)
+            .max()
+            .unwrap_or(1);
+        let qsa_score_stride = hp
+            .ratios
+            .iter()
+            .copied()
+            .filter(|&r| r > 0)
+            .map(|r| (max_ctx / r).max(1))
+            .max()
+            .unwrap_or(1);
+        let qsa_cells_stride = hp
+            .index
+            .map_or(1, |(_, _, k)| k + max_ratio.saturating_sub(1))
+            .max(1);
+        let dense_score_floats = (4usize << 20).max(hp.n_head.saturating_mul(max_ctx));
+        let cell_score_floats = (4usize << 20).max(hp.n_head.saturating_mul(qsa_cells_stride));
         let max_cols = [
             e,
             he,
@@ -672,6 +706,16 @@ impl ChunkScratch {
             cs: f(t * hp.n_rot)?,
             qsa_key_cs: f(hp.n_layer * t * hp.n_rot.max(1))?,
             qsa_q_cs: f(t * hp.n_rot.max(1))?,
+            qsa_kraw: f(t * idx_dim)?,
+            qsa_qraw: f(t * idx_qdim)?,
+            qsa_qn0: f(t * idx_qdim)?,
+            qsa_qn: f(t * idx_qdim)?,
+            qsa_scores: f(t * qsa_score_stride)?,
+            qsa_cells: f(t * qsa_cells_stride)?,
+            dense_scores: f(dense_score_floats)?,
+            cells_scores: f(cell_score_floats)?,
+            qsa_score_stride,
+            qsa_cells_stride,
             qkv: f(t * conv_dim)?,
             z: f(t * value_dim)?,
             beta: f(t * nv)?,
@@ -746,12 +790,20 @@ struct Pipes {
     kv_store_i8: Pipeline,
     kv_store_q4: Pipeline,
     attention: Pipeline,
+    attention_rows: Pipeline,
+    attention_part: Pipeline,
+    attention_merge: Pipeline,
     attention_f16: Pipeline,
     attention_quant: Pipeline,
     qsa_key: Pipeline,
+    qsa_key_rows: Pipeline,
     qsa_score: Pipeline,
+    qsa_score_rows: Pipeline,
     qsa_select: Pipeline,
+    qsa_select_rows: Pipeline,
     attention_cells: Pipeline,
+    attention_cells_rows: Pipeline,
+    attention_cells_part: Pipeline,
     attention_cells_f16: Pipeline,
     attention_quant_cells: Pipeline,
     quant_q8_0: Pipeline,
@@ -787,6 +839,7 @@ struct Scratch {
     attn: Buffer,
     cs: Buffer,
     scores: Buffer,
+    attn_part: Buffer,
     rank_dummy: Buffer,
     qkv: Buffer,
     z: Buffer,
@@ -955,6 +1008,11 @@ pub struct Qwen4Vk<'a> {
 
 fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// KV splits of a long f32 decode attention: 0 keeps the single-workgroup kernel (short context).
+fn attn_splits(n: u32) -> u32 {
+    if n < 1024 { 0 } else { (n / 512).clamp(2, 32) }
 }
 
 /// Device bytes of one side's `cells` KV values (`[cell][n_kv][hd]`): the key and value sides of `K8V4` differ.
@@ -1578,12 +1636,20 @@ impl<'a> Qwen4Vk<'a> {
             kv_store_i8: glsl(&vk, "qwen4_kv_store_i8", 3, 16, None)?,
             kv_store_q4: glsl(&vk, "qwen4_kv_store_q4", 3, 16, None)?,
             attention: rust(&vk, "attention::attention_decode", 6, 48, None)?,
+            attention_rows: rust(&vk, "attention::attention_rows", 6, 48, None)?,
+            attention_part: rust(&vk, "attention::attention_decode_part", 6, 56, None)?,
+            attention_merge: rust(&vk, "attention::attention_merge", 2, 16, None)?,
             attention_f16: rust(&vk, "attention_f16::attention_decode_f16", 6, 48, None)?,
             attention_quant: rust(&vk, "attention_quant::attention_quant_decode", 8, 64, None)?,
             qsa_key: rust(&vk, "qsa::qsa_key", 4, 32, None)?,
+            qsa_key_rows: rust(&vk, "qsa::qsa_key_rows", 4, 32, None)?,
             qsa_score: rust(&vk, "qsa::qsa_score", 3, 16, None)?,
+            qsa_score_rows: rust(&vk, "qsa::qsa_score_rows", 3, 32, None)?,
             qsa_select: rust(&vk, "qsa_select::qsa_select", 2, 24, None)?,
+            qsa_select_rows: rust(&vk, "qsa_select::qsa_select_rows", 2, 32, None)?,
             attention_cells: rust(&vk, "attention_cells::attention_cells", 6, 24, None)?,
+            attention_cells_rows: rust(&vk, "attention_cells::attention_cells_rows", 6, 32, None)?,
+            attention_cells_part: rust(&vk, "attention_cells::attention_cells_part", 6, 32, None)?,
             attention_cells_f16: rust(&vk, "attention_f16::attention_cells_f16", 6, 24, None)?,
             attention_quant_cells: rust(
                 &vk,
@@ -1849,6 +1915,7 @@ impl<'a> Qwen4Vk<'a> {
             attn: alloc_zero(&vk, hd * nh)?,
             cs: alloc_zero(&vk, n_rot.max(1))?,
             scores: alloc_zero(&vk, nh * max_ctx)?,
+            attn_part: alloc_zero(&vk, nh * 32 * (hd + 2))?,
             rank_dummy: alloc_zero(&vk, 1)?,
             qkv: alloc_zero(&vk, conv_dim)?,
             z: alloc_zero(&vk, value_dim)?,
@@ -1890,7 +1957,7 @@ impl<'a> Qwen4Vk<'a> {
             act_d2: alloc_zero(&vk, (max_cols / 32).max(1))?,
             kvt,
         });
-        let csc = Box::new(ChunkScratch::new(&vk, hp)?);
+        let csc = Box::new(ChunkScratch::new(&vk, hp, max_ctx)?);
         let max_per = layers
             .iter()
             .flat_map(|l| l.moe.geom.mats.iter())
@@ -3723,40 +3790,170 @@ impl<'a> Qwen4Vk<'a> {
                     )?;
                 }
                 let scale = 1.0f32 / (hd as f32).sqrt();
-                for t in 0..rows as usize {
-                    let pos_t = base_pos + t as u32;
-                    let sparse = if let Some(qw) = qsa {
-                        let ebytes = (e * 4) as u64;
-                        self.vk.copy_range(
-                            rec,
-                            Bind::range(&cs.cur, (t * e * 4) as u64, ebytes),
-                            Bind::all(&self.sc.cur),
-                            ebytes,
-                        );
-                        self.vk.barrier(rec);
-                        let cs_len = hp.n_rot.max(1);
-                        let key_off = (((il * rows as usize + t) * cs_len) * 4) as u64;
-                        let q_off = ((t * cs_len) * 4) as u64;
-                        let key_cs = Bind::range(&cs.qsa_key_cs, key_off, (cs_len * 4) as u64);
-                        let q_cs = Bind::range(&cs.qsa_q_cs, q_off, (cs_len * 4) as u64);
-                        self.qsa_step_with(rec, qw, &self.sc.cur, pos_t, hp, key_cs, q_cs)?
-                    } else {
-                        false
+                // QSA key side for the whole chunk: one batched k_proj/copy and one qsa_key_rows dispatch for the
+                // blocks completed in it, instead of a key projection and copy per token.
+                if let Some(qw) = qsa {
+                    self.qsa_batch_keys(rec, il, qw, hp, base_pos, rows)?;
+                }
+                let width = qsa.as_ref().map(|q| q.top_k + q.ratio - 1);
+                let dense_rows = match width {
+                    Some(w) => {
+                        if base_pos as usize >= w {
+                            0usize
+                        } else {
+                            (w - base_pos as usize).min(rows as usize)
+                        }
+                    }
+                    None => rows as usize,
+                };
+                // Dense prompt attention (f32 KV): one row-batched dispatch per tile of rows; the score scratch holds
+                // `batch` rows at the layer's dense width (the query window for a QSA layer, the context otherwise).
+                if dense_rows > 0 && self.kv == KvKind::F32 {
+                    let dense_stride = match qsa {
+                        Some(q) => (q.top_k + q.ratio - 1).max(1) as u32,
+                        None => self.max_ctx as u32,
                     };
-                    let q_bind = Bind::range(&cs.qrot, (t * qhd * 4) as u64, (qhd * 4) as u64);
-                    let o_bind = Bind::range(&cs.attn, (t * qhd * 4) as u64, (qhd * 4) as u64);
-                    let k_kind = u32::from(self.kv == KvKind::Q4);
-                    let v_kind = u32::from(self.kv != KvKind::Int8);
-                    if sparse && let Some(qw) = qsa {
-                        let n_sel = (qw.top_k + qw.ratio - 1) as u32;
-                        if quant {
+                    let per_row = (nh * dense_stride as usize).max(1);
+                    let cap = self.csc.dense_scores.size() as usize / 4;
+                    let batch = (cap / per_row).clamp(1, dense_rows);
+                    let mut t0 = 0usize;
+                    while t0 < dense_rows {
+                        let tl = (dense_rows - t0).min(batch);
+                        let q_bind =
+                            Bind::range(&cs.qrot, (t0 * qhd * 4) as u64, (tl * qhd * 4) as u64);
+                        let o_bind =
+                            Bind::range(&cs.attn, (t0 * qhd * 4) as u64, (tl * qhd * 4) as u64);
+                        let mut push = Vec::new();
+                        for w in [nh as u32, nkv as u32, hd as u32, dense_stride] {
+                            push.extend_from_slice(&w.to_le_bytes());
+                        }
+                        push.extend_from_slice(&scale.to_le_bytes());
+                        for w in [0u32, 0u32, 0u32, 0u32, base_pos + t0 as u32, 0u32, 0u32] {
+                            push.extend_from_slice(&w.to_le_bytes());
+                        }
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attention_rows,
+                            &[
+                                q_bind,
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&cs.dense_scores),
+                                o_bind,
+                                Bind::all(&self.sc.rank_dummy),
+                            ],
+                            &push,
+                            [nh as u32, tl as u32, 1],
+                        )?;
+                        t0 += tl;
+                    }
+                }
+                if let Some(qw) = qsa
+                    && self.kv == KvKind::F32
+                    && dense_rows < rows as usize
+                {
+                    self.qsa_sparse_batch(rec, il, qw, hp, base_pos, rows, dense_rows, kc, vc)?;
+                }
+                if self.kv != KvKind::F32 {
+                    for t in 0..rows as usize {
+                        let pos_t = base_pos + t as u32;
+                        let sparse = if let Some(qw) = qsa {
+                            if t < dense_rows {
+                                false
+                            } else {
+                                let ebytes = (e * 4) as u64;
+                                self.vk.copy_range(
+                                    rec,
+                                    Bind::range(&cs.cur, (t * e * 4) as u64, ebytes),
+                                    Bind::all(&self.sc.cur),
+                                    ebytes,
+                                );
+                                self.vk.barrier(rec);
+                                let cs_len = hp.n_rot.max(1);
+                                let q_off = ((t * cs_len) * 4) as u64;
+                                let q_cs = Bind::range(&cs.qsa_q_cs, q_off, (cs_len * 4) as u64);
+                                self.qsa_query_step_with(rec, qw, &self.sc.cur, pos_t, hp, q_cs)?
+                            }
+                        } else {
+                            false
+                        };
+                        let q_bind = Bind::range(&cs.qrot, (t * qhd * 4) as u64, (qhd * 4) as u64);
+                        let o_bind = Bind::range(&cs.attn, (t * qhd * 4) as u64, (qhd * 4) as u64);
+                        let k_kind = u32::from(self.kv == KvKind::Q4);
+                        let v_kind = u32::from(self.kv != KvKind::Int8);
+                        if sparse && let Some(qw) = qsa {
+                            let n_sel = (qw.top_k + qw.ratio - 1) as u32;
+                            if quant {
+                                let mut push = Vec::new();
+                                for w in
+                                    [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32, n_sel]
+                                {
+                                    push.extend_from_slice(&w.to_le_bytes());
+                                }
+                                push.extend_from_slice(&scale.to_le_bytes());
+                                for w in [k_kind, v_kind] {
+                                    push.extend_from_slice(&w.to_le_bytes());
+                                }
+                                let ksb = ks
+                                    .as_ref()
+                                    .ok_or_else(|| VkError::new("missing KV key scales".into()))?;
+                                let vsb = vs.as_ref().ok_or_else(|| {
+                                    VkError::new("missing KV value scales".into())
+                                })?;
+                                run(
+                                    &self.vk,
+                                    rec,
+                                    &self.pipes.attention_quant_cells,
+                                    &[
+                                        q_bind,
+                                        Bind::all(kc),
+                                        Bind::all(vc),
+                                        Bind::all(&self.sc.scores),
+                                        o_bind,
+                                        Bind::all(&qw.cells),
+                                        Bind::all(ksb),
+                                        Bind::all(vsb),
+                                    ],
+                                    &push,
+                                    [nh as u32, 1, 1],
+                                )?;
+                            } else {
+                                let mut push = Vec::new();
+                                for w in
+                                    [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32, n_sel]
+                                {
+                                    push.extend_from_slice(&w.to_le_bytes());
+                                }
+                                push.extend_from_slice(&scale.to_le_bytes());
+                                let cells_pipe = if self.kv == KvKind::F16 {
+                                    &self.pipes.attention_cells_f16
+                                } else {
+                                    &self.pipes.attention_cells
+                                };
+                                run(
+                                    &self.vk,
+                                    rec,
+                                    cells_pipe,
+                                    &[
+                                        q_bind,
+                                        Bind::all(kc),
+                                        Bind::all(vc),
+                                        Bind::all(&self.sc.scores),
+                                        o_bind,
+                                        Bind::all(&qw.cells),
+                                    ],
+                                    &push,
+                                    [nh as u32, 1, 1],
+                                )?;
+                            }
+                        } else if quant {
                             let mut push = Vec::new();
-                            for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32, n_sel]
-                            {
+                            for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32] {
                                 push.extend_from_slice(&w.to_le_bytes());
                             }
                             push.extend_from_slice(&scale.to_le_bytes());
-                            for w in [k_kind, v_kind] {
+                            for w in [0u32, 0, 0, 0, pos_t, pos_t + 1, 0, k_kind, v_kind, 0, 0] {
                                 push.extend_from_slice(&w.to_le_bytes());
                             }
                             let ksb = ks
@@ -3768,14 +3965,14 @@ impl<'a> Qwen4Vk<'a> {
                             run(
                                 &self.vk,
                                 rec,
-                                &self.pipes.attention_quant_cells,
+                                &self.pipes.attention_quant,
                                 &[
                                     q_bind,
                                     Bind::all(kc),
                                     Bind::all(vc),
                                     Bind::all(&self.sc.scores),
                                     o_bind,
-                                    Bind::all(&qw.cells),
+                                    Bind::all(&self.sc.rank_dummy),
                                     Bind::all(ksb),
                                     Bind::all(vsb),
                                 ],
@@ -3784,93 +3981,34 @@ impl<'a> Qwen4Vk<'a> {
                             )?;
                         } else {
                             let mut push = Vec::new();
-                            for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32, n_sel]
-                            {
+                            for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32] {
                                 push.extend_from_slice(&w.to_le_bytes());
                             }
                             push.extend_from_slice(&scale.to_le_bytes());
-                            let cells_pipe = if self.kv == KvKind::F16 {
-                                &self.pipes.attention_cells_f16
+                            for w in [0u32, 0, 0, 0, pos_t, pos_t + 1, 0] {
+                                push.extend_from_slice(&w.to_le_bytes());
+                            }
+                            let decode_pipe = if self.kv == KvKind::F16 {
+                                &self.pipes.attention_f16
                             } else {
-                                &self.pipes.attention_cells
+                                &self.pipes.attention
                             };
                             run(
                                 &self.vk,
                                 rec,
-                                cells_pipe,
+                                decode_pipe,
                                 &[
                                     q_bind,
                                     Bind::all(kc),
                                     Bind::all(vc),
                                     Bind::all(&self.sc.scores),
                                     o_bind,
-                                    Bind::all(&qw.cells),
+                                    Bind::all(&self.sc.rank_dummy),
                                 ],
                                 &push,
                                 [nh as u32, 1, 1],
                             )?;
                         }
-                    } else if quant {
-                        let mut push = Vec::new();
-                        for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32] {
-                            push.extend_from_slice(&w.to_le_bytes());
-                        }
-                        push.extend_from_slice(&scale.to_le_bytes());
-                        for w in [0u32, 0, 0, 0, pos_t, pos_t + 1, 0, k_kind, v_kind, 0, 0] {
-                            push.extend_from_slice(&w.to_le_bytes());
-                        }
-                        let ksb = ks
-                            .as_ref()
-                            .ok_or_else(|| VkError::new("missing KV key scales".into()))?;
-                        let vsb = vs
-                            .as_ref()
-                            .ok_or_else(|| VkError::new("missing KV value scales".into()))?;
-                        run(
-                            &self.vk,
-                            rec,
-                            &self.pipes.attention_quant,
-                            &[
-                                q_bind,
-                                Bind::all(kc),
-                                Bind::all(vc),
-                                Bind::all(&self.sc.scores),
-                                o_bind,
-                                Bind::all(&self.sc.rank_dummy),
-                                Bind::all(ksb),
-                                Bind::all(vsb),
-                            ],
-                            &push,
-                            [nh as u32, 1, 1],
-                        )?;
-                    } else {
-                        let mut push = Vec::new();
-                        for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32] {
-                            push.extend_from_slice(&w.to_le_bytes());
-                        }
-                        push.extend_from_slice(&scale.to_le_bytes());
-                        for w in [0u32, 0, 0, 0, pos_t, pos_t + 1, 0] {
-                            push.extend_from_slice(&w.to_le_bytes());
-                        }
-                        let decode_pipe = if self.kv == KvKind::F16 {
-                            &self.pipes.attention_f16
-                        } else {
-                            &self.pipes.attention
-                        };
-                        run(
-                            &self.vk,
-                            rec,
-                            decode_pipe,
-                            &[
-                                q_bind,
-                                Bind::all(kc),
-                                Bind::all(vc),
-                                Bind::all(&self.sc.scores),
-                                o_bind,
-                                Bind::all(&self.sc.rank_dummy),
-                            ],
-                            &push,
-                            [nh as u32, 1, 1],
-                        )?;
                     }
                 }
                 let n = (rows as usize * qhd) as u32;
@@ -4919,26 +5057,68 @@ impl<'a> Qwen4Vk<'a> {
                             push.extend_from_slice(&w.to_le_bytes());
                         }
                         push.extend_from_slice(&scale.to_le_bytes());
-                        let cells_pipe = if self.kv == KvKind::F16 {
-                            &self.pipes.attention_cells_f16
+                        let splits = if self.kv == KvKind::F32 {
+                            attn_splits(n_sel)
                         } else {
-                            &self.pipes.attention_cells
+                            0
                         };
-                        run(
-                            &self.vk,
-                            rec,
-                            cells_pipe,
-                            &[
-                                Bind::all(&self.sc.qrot),
-                                Bind::all(kc),
-                                Bind::all(vc),
-                                Bind::all(&self.sc.scores),
-                                Bind::all(&self.sc.attn),
-                                Bind::all(&qw.cells),
-                            ],
-                            &push,
-                            [nh as u32, 1, 1],
-                        )?;
+                        if splits > 0 {
+                            let mut cp = Vec::new();
+                            for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32] {
+                                cp.extend_from_slice(&w.to_le_bytes());
+                            }
+                            for w in [n_sel, scale.to_bits(), splits, 0u32] {
+                                cp.extend_from_slice(&w.to_le_bytes());
+                            }
+                            run(
+                                &self.vk,
+                                rec,
+                                &self.pipes.attention_cells_part,
+                                &[
+                                    Bind::all(&self.sc.qrot),
+                                    Bind::all(kc),
+                                    Bind::all(vc),
+                                    Bind::all(&self.sc.scores),
+                                    Bind::all(&self.sc.attn_part),
+                                    Bind::all(&qw.cells),
+                                ],
+                                &cp,
+                                [nh as u32, splits, 1],
+                            )?;
+                            let mut mp = Vec::new();
+                            for w in [nh as u32, hd as u32, splits, 0u32] {
+                                mp.extend_from_slice(&w.to_le_bytes());
+                            }
+                            run(
+                                &self.vk,
+                                rec,
+                                &self.pipes.attention_merge,
+                                &[Bind::all(&self.sc.attn_part), Bind::all(&self.sc.attn)],
+                                &mp,
+                                [nh as u32, 1, 1],
+                            )?;
+                        } else {
+                            let cells_pipe = if self.kv == KvKind::F16 {
+                                &self.pipes.attention_cells_f16
+                            } else {
+                                &self.pipes.attention_cells
+                            };
+                            run(
+                                &self.vk,
+                                rec,
+                                cells_pipe,
+                                &[
+                                    Bind::all(&self.sc.qrot),
+                                    Bind::all(kc),
+                                    Bind::all(vc),
+                                    Bind::all(&self.sc.scores),
+                                    Bind::all(&self.sc.attn),
+                                    Bind::all(&qw.cells),
+                                ],
+                                &push,
+                                [nh as u32, 1, 1],
+                            )?;
+                        }
                     }
                 } else if quant {
                     let mut push = Vec::new();
@@ -4983,26 +5163,63 @@ impl<'a> Qwen4Vk<'a> {
                     for w in [0u32, 0, 0, 0, pos, pos + 1, 0] {
                         push.extend_from_slice(&w.to_le_bytes());
                     }
-                    let decode_pipe = if self.kv == KvKind::F16 {
-                        &self.pipes.attention_f16
+                    let splits = if self.kv == KvKind::F32 {
+                        attn_splits(pos + 1)
                     } else {
-                        &self.pipes.attention
+                        0
                     };
-                    run(
-                        &self.vk,
-                        rec,
-                        decode_pipe,
-                        &[
-                            Bind::all(&self.sc.qrot),
-                            Bind::all(kc),
-                            Bind::all(vc),
-                            Bind::all(&self.sc.scores),
-                            Bind::all(&self.sc.attn),
-                            Bind::all(&self.sc.rank_dummy),
-                        ],
-                        &push,
-                        [nh as u32, 1, 1],
-                    )?;
+                    if splits > 0 {
+                        push.extend_from_slice(&splits.to_le_bytes());
+                        push.extend_from_slice(&0u32.to_le_bytes());
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attention_part,
+                            &[
+                                Bind::all(&self.sc.qrot),
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&self.sc.scores),
+                                Bind::all(&self.sc.attn_part),
+                                Bind::all(&self.sc.rank_dummy),
+                            ],
+                            &push,
+                            [nh as u32, splits, 1],
+                        )?;
+                        let mut mp = Vec::new();
+                        for w in [nh as u32, hd as u32, splits, 0u32] {
+                            mp.extend_from_slice(&w.to_le_bytes());
+                        }
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attention_merge,
+                            &[Bind::all(&self.sc.attn_part), Bind::all(&self.sc.attn)],
+                            &mp,
+                            [nh as u32, 1, 1],
+                        )?;
+                    } else {
+                        let decode_pipe = if self.kv == KvKind::F16 {
+                            &self.pipes.attention_f16
+                        } else {
+                            &self.pipes.attention
+                        };
+                        run(
+                            &self.vk,
+                            rec,
+                            decode_pipe,
+                            &[
+                                Bind::all(&self.sc.qrot),
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&self.sc.scores),
+                                Bind::all(&self.sc.attn),
+                                Bind::all(&self.sc.rank_dummy),
+                            ],
+                            &push,
+                            [nh as u32, 1, 1],
+                        )?;
+                    }
                 }
                 let push = qhd.to_le_bytes().to_vec();
                 run(
@@ -5815,6 +6032,26 @@ impl<'a> Qwen4Vk<'a> {
                 [1, 1, 1],
             )?;
         }
+        self.qsa_query_step_with(rec, q, cur, pos, hp, query_cs)
+    }
+
+    /// The QSA query side of one token: query projection, per-head RMS norm, rope, block scores and radix cell
+    /// selection. Returns `false` while the token is still in the dense window (`cells <= width`); its key side is
+    /// either done by [`Self::qsa_step_with`] (decode) or batched by [`Self::qsa_batch_keys`] (chunks).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shape, stream counts, the recorder and the query rope table are in scope"
+    )]
+    fn qsa_query_step_with(
+        &self,
+        rec: &mut Recorder,
+        q: &QsaW,
+        cur: &Buffer,
+        pos: u32,
+        hp: &Hp4,
+        query_cs: Bind<'_>,
+    ) -> Result<bool, VkError> {
+        let cells = pos + 1;
         let width = q.top_k + q.ratio - 1;
         if (cells as usize) <= width {
             return Ok(false);
@@ -5905,6 +6142,434 @@ impl<'a> Qwen4Vk<'a> {
         )?;
         self.qsa_selections.fetch_add(1, Ordering::Relaxed);
         Ok(true)
+    }
+
+    /// Batched QSA key side for a prompt chunk of `rows` tokens at `base_pos`: one `k_proj` matvec for all rows, one
+    /// copy of the raw keys into the cache, and one `qsa_key_rows` launch for every indexer block completed in the
+    /// chunk. Dense rows thus no longer pay a key projection, copy and barrier each.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "layer, indexer weights, shape and position are all in scope"
+    )]
+    fn qsa_batch_keys(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        q: &QsaW,
+        hp: &Hp4,
+        base_pos: u32,
+        rows: u32,
+    ) -> Result<(), VkError> {
+        let cs = &self.csc;
+        self.mv_chunk(rec, &q.k_proj.as_ref(), &cs.cur, &cs.qsa_kraw, rows)?;
+        let bytes = (rows as usize * q.dim * 4) as u64;
+        self.vk.copy_range(
+            rec,
+            Bind::range(&cs.qsa_kraw, 0, bytes),
+            Bind::range(&q.raw, (base_pos as usize * q.dim * 4) as u64, bytes),
+            bytes,
+        );
+        self.vk.barrier(rec);
+        let r = q.ratio as u32;
+        let i0 = (r - 1 - (base_pos % r)) % r;
+        if i0 >= rows {
+            return Ok(());
+        }
+        let nblocks = 1 + (rows - 1 - i0) / r;
+        let block0 = (base_pos + i0 + 1) / r - 1;
+        let cs_len = hp.n_rot.max(1) as u32;
+        let layer_off = il as u64 * rows as u64 * cs_len as u64 * 4;
+        let layer_len = rows as u64 * cs_len as u64 * 4;
+        let mut push = Vec::new();
+        for w in [
+            q.dim as u32,
+            r,
+            hp.n_rot as u32,
+            hp.eps.to_bits(),
+            block0,
+            nblocks,
+            i0,
+            cs_len,
+        ] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.qsa_key_rows,
+            &[
+                Bind::all(&q.raw),
+                Bind::all(&q.k_norm),
+                Bind::range(&cs.qsa_key_cs, layer_off, layer_len),
+                Bind::all(&q.pooled),
+            ],
+            &push,
+            [nblocks, 1, 1],
+        )
+    }
+
+    /// A f32-weight projection on `rows` rows starting at row `x_row0` of `x`, writing rows starting at `y_row0`
+    /// of `y` (the QSA sparse-suffix `q_proj`, which reads the chunk's `cur` rows after the dense prefix).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shape, source/destination row offsets and the recorder are all in scope"
+    )]
+    fn mv_chunk_f32_at(
+        &self,
+        rec: &mut Recorder,
+        m: &MatRef<'_>,
+        x: &Buffer,
+        x_row0: usize,
+        y: &Buffer,
+        y_row0: usize,
+        rows: u32,
+    ) -> Result<(), VkError> {
+        let cs = &self.csc;
+        let cols = m.cols;
+        let x_bytes = (rows as usize * cols * 4) as u64;
+        let input: Bind<'_> = if let Some(mode) = m.round {
+            let n = rows * cols as u32;
+            let mut push = Vec::new();
+            push.extend_from_slice(&n.to_le_bytes());
+            push.extend_from_slice(&mode.to_le_bytes());
+            push.extend_from_slice(&0u32.to_le_bytes());
+            push.extend_from_slice(&0u32.to_le_bytes());
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.round_act,
+                &[
+                    Bind::range(x, (x_row0 * cols * 4) as u64, x_bytes),
+                    Bind::all(&cs.rounded),
+                ],
+                &push,
+                [n.div_ceil(64).max(1), 1, 1],
+            )?;
+            Bind::all(&cs.rounded)
+        } else {
+            Bind::range(x, (x_row0 * cols * 4) as u64, x_bytes)
+        };
+        let mut push = Vec::new();
+        push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+        push.extend_from_slice(&(cols as u32).to_le_bytes());
+        push.extend_from_slice(&rows.to_le_bytes());
+        let w = Bind::range(m.buffer, m.offset, m.len);
+        let y_bytes = (rows as usize * m.rows * 4) as u64;
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.matvec,
+            &[
+                w,
+                input,
+                Bind::range(y, (y_row0 * m.rows * 4) as u64, y_bytes),
+            ],
+            &push,
+            [m.rows as u32, rows, 1],
+        )
+    }
+
+    /// Quantises `rows` rows of `x` starting at row `x_row0` for a chunk matvec of `kind`, into the chunk activation
+    /// scratch (compact, row 0 first).
+    fn quantize_chunk_range(
+        &self,
+        rec: &mut Recorder,
+        x: &Buffer,
+        x_row0: usize,
+        rows: u32,
+        cols: usize,
+        kind: WKind,
+    ) -> Result<Option<ActFmt>, VkError> {
+        let Some(fmt) = act_fmt(kind) else {
+            return Ok(None);
+        };
+        let cs = &self.csc;
+        let nb = match fmt {
+            ActFmt::Q8_0 => cols / 32,
+            ActFmt::Q8K => cols / 256,
+        };
+        let nblocks = rows as usize * nb;
+        let pipe = match fmt {
+            ActFmt::Q8_0 => &self.pipes.quant_q8_0,
+            ActFmt::Q8K => &self.pipes.quant_q8_k,
+        };
+        let x_bytes = (rows as usize * cols * 4) as u64;
+        let mut push = Vec::new();
+        for w in [nblocks as u32, 0, 0, 0] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::range(x, (x_row0 * cols * 4) as u64, x_bytes),
+                Bind::all(&cs.act_q),
+                Bind::all(&cs.act_d),
+            ],
+            &push,
+            [nblocks as u32, 1, 1],
+        )?;
+        Ok(Some(fmt))
+    }
+
+    /// A f32 or quantised projection on `rows` rows starting at row `x_row0` of `x`, writing rows starting at
+    /// `y_row0` of `y`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "weight, input/output row offsets, row count and recorder are all in scope"
+    )]
+    fn mv_chunk_any_at(
+        &self,
+        rec: &mut Recorder,
+        m: &MatRef<'_>,
+        x: &Buffer,
+        x_row0: usize,
+        y: &Buffer,
+        y_row0: usize,
+        rows: u32,
+    ) -> Result<(), VkError> {
+        if m.kind == WKind::F32 {
+            return self.mv_chunk_f32_at(rec, m, x, x_row0, y, y_row0, rows);
+        }
+        let cs = &self.csc;
+        self.quantize_chunk_range(rec, x, x_row0, rows, m.cols, m.kind)?;
+        let w = Bind::range(m.buffer, m.offset, m.len);
+        let y_bind = Bind::range(
+            y,
+            (y_row0 * m.rows * 4) as u64,
+            (rows as usize * m.rows * 4) as u64,
+        );
+        match m.kind {
+            WKind::Q8_0 => {
+                let nb = m.cols / 32;
+                let mut push = Vec::new();
+                push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+                push.extend_from_slice(&(nb as u32).to_le_bytes());
+                if m.rows <= 512 && nb >= 64 {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0_split,
+                        &[w, Bind::all(&cs.act_q), Bind::all(&cs.act_d), y_bind],
+                        &push,
+                        [m.rows as u32, rows, 1],
+                    )
+                } else {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0,
+                        &[w, Bind::all(&cs.act_q), Bind::all(&cs.act_d), y_bind],
+                        &push,
+                        [(m.rows as u32).div_ceil(64).max(1), rows, 1],
+                    )
+                }
+            }
+            WKind::Quant(kind) => {
+                let mut push = Vec::new();
+                push.extend_from_slice(&(m.rows as u32).to_le_bytes());
+                push.extend_from_slice(&(m.cols as u32).to_le_bytes());
+                push.extend_from_slice(&kind.to_le_bytes());
+                push.extend_from_slice(&rows.to_le_bytes());
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.kquant_t,
+                    &[
+                        w,
+                        Bind::all(&cs.act_q),
+                        Bind::all(&cs.act_d),
+                        y_bind,
+                        Bind::all(&self.sc.kvt),
+                    ],
+                    &push,
+                    [(m.rows as u32).div_ceil(8).max(1), rows, 1],
+                )
+            }
+            WKind::F32 => self.mv_chunk_f32_at(rec, m, x, x_row0, y, y_row0, rows),
+        }
+    }
+
+    /// Batched QSA rows for the sparse suffix (`s0..rows`) of an f32-KV prompt chunk: one `q_proj` matvec, one
+    /// batched per-head RMS norm + rope, one `qsa_score_rows` launch, one `qsa_select_rows` launch (one workgroup per
+    /// sparse token) and tiled `attention_cells_rows` launches over the selected cell lists.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "layer, indexer weights, shape, row range and KV cache are all in scope"
+    )]
+    fn qsa_sparse_batch(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        q: &QsaW,
+        hp: &Hp4,
+        base_pos: u32,
+        rows: u32,
+        s0: usize,
+        kc: &Buffer,
+        vc: &Buffer,
+    ) -> Result<(), VkError> {
+        let n_sp = rows as usize - s0;
+        if n_sp == 0 {
+            return Ok(());
+        }
+        let _ = il;
+        let cs = &self.csc;
+        let n_sp_u = n_sp as u32;
+        let qdim = q.n_head * q.dim;
+        let cs_len = hp.n_rot.max(1);
+        self.mv_chunk_any_at(
+            rec,
+            &q.q_proj.as_ref(),
+            &cs.cur,
+            s0,
+            &cs.qsa_qraw,
+            s0,
+            n_sp_u,
+        )?;
+        let off = (s0 * qdim * 4) as u64;
+        let len = (n_sp * qdim * 4) as u64;
+        let heads_rows = (n_sp * q.n_head) as u32;
+        let mut push = Vec::new();
+        for w in [q.dim as u32, heads_rows, hp.eps.to_bits()] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.rmsnorm,
+            &[
+                Bind::range(&cs.qsa_qraw, off, len),
+                Bind::all(&q.q_norm),
+                Bind::range(&cs.qsa_qn0, off, len),
+            ],
+            &push,
+            [heads_rows, 1, 1],
+        )?;
+        let qcs_off = (s0 * cs_len * 4) as u64;
+        let qcs_len = (n_sp * cs_len * 4) as u64;
+        let mut push = Vec::new();
+        for w in [
+            q.n_head as u32,
+            q.dim as u32,
+            hp.n_rot as u32,
+            qdim as u32,
+            0u32,
+            n_sp_u,
+        ] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.rope,
+            &[
+                Bind::range(&cs.qsa_qn0, off, len),
+                Bind::range(&cs.qsa_q_cs, qcs_off, qcs_len),
+                Bind::range(&cs.qsa_qn, off, len),
+            ],
+            &push,
+            [((n_sp * qdim) as u32).div_ceil(64).max(1), 1, 1],
+        )?;
+        let cells0 = base_pos + s0 as u32 + 1;
+        let ratio = q.ratio as u32;
+        let max_nb = (cells0 + n_sp_u - 1) / ratio;
+        let score_stride = cs.qsa_score_stride as u32;
+        let cells_stride = cs.qsa_cells_stride as u32;
+        let mut push = Vec::new();
+        for w in [
+            q.n_head as u32,
+            q.dim as u32,
+            ratio,
+            cells0,
+            score_stride,
+            0u32,
+            0u32,
+            0u32,
+        ] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.qsa_score_rows,
+            &[
+                Bind::range(&cs.qsa_qn, off, len),
+                Bind::all(&q.pooled),
+                Bind::all(&cs.qsa_scores),
+            ],
+            &push,
+            [max_nb.div_ceil(64).max(1), n_sp_u, 1],
+        )?;
+        let width = (q.top_k + q.ratio - 1) as u32;
+        let mut push = Vec::new();
+        for w in [
+            cells0,
+            ratio,
+            width,
+            score_stride,
+            cells_stride,
+            0u32,
+            0u32,
+            0u32,
+        ] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.qsa_select_rows,
+            &[Bind::all(&cs.qsa_scores), Bind::all(&cs.qsa_cells)],
+            &push,
+            [n_sp_u, 1, 1],
+        )?;
+        self.qsa_selections
+            .fetch_add(n_sp as u64, Ordering::Relaxed);
+        let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
+        let qhd = nh * hd;
+        let width_us = width as usize;
+        let per_row = (nh * width_us).max(1);
+        let cap = cs.cells_scores.size() as usize / 4;
+        let batch = (cap / per_row).clamp(1, n_sp);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut r0 = 0usize;
+        while r0 < n_sp {
+            let tl = (n_sp - r0).min(batch);
+            let qrow = s0 + r0;
+            let q_bind = Bind::range(&cs.qrot, (qrow * qhd * 4) as u64, (tl * qhd * 4) as u64);
+            let o_bind = Bind::range(&cs.attn, (qrow * qhd * 4) as u64, (tl * qhd * 4) as u64);
+            let cells_bind = Bind::range(
+                &cs.qsa_cells,
+                (r0 * cells_stride as usize * 4) as u64,
+                (tl * cells_stride as usize * 4) as u64,
+            );
+            let mut push = Vec::new();
+            for w in [nh as u32, nkv as u32, hd as u32, width, cells_stride] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            push.extend_from_slice(&scale.to_le_bytes());
+            for w in [0u32, 0u32] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.attention_cells_rows,
+                &[
+                    q_bind,
+                    Bind::all(kc),
+                    Bind::all(vc),
+                    Bind::all(&cs.cells_scores),
+                    o_bind,
+                    cells_bind,
+                ],
+                &push,
+                [nh as u32, tl as u32, 1],
+            )?;
+            r0 += tl;
+        }
+        Ok(())
     }
 
     #[allow(
