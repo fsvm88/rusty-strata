@@ -686,6 +686,7 @@ struct Pipes {
     matvec: Pipeline,
     matvec_q8_0: Pipeline,
     matvec_q8_0_split: Pipeline,
+    matvec_q8_0_coalesced: Pipeline,
     kquant: Pipeline,
     kquant_t: Pipeline,
     rmsnorm: Pipeline,
@@ -1542,6 +1543,7 @@ impl<'a> Qwen4Vk<'a> {
             matvec: glsl(&vk, "matvec_f32_t", 3, 12, None)?,
             matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
             matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, None)?,
+            matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
@@ -4701,6 +4703,15 @@ impl<'a> Qwen4Vk<'a> {
                         &push,
                         [m.rows as u32, 1, 1],
                     )
+                } else if m.rows > 512 {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0_coalesced,
+                        &[w, Bind::all(q), Bind::all(d), y],
+                        &push,
+                        [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+                    )
                 } else {
                     run(
                         &self.vk,
@@ -4805,6 +4816,15 @@ impl<'a> Qwen4Vk<'a> {
                         &[w, Bind::all(&self.sc.act_q), Bind::all(&self.sc.act_d), y],
                         &push,
                         [m.rows as u32, 1, 1],
+                    )
+                } else if m.rows > 512 {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.matvec_q8_0_coalesced,
+                        &[w, Bind::all(&self.sc.act_q), Bind::all(&self.sc.act_d), y],
+                        &push,
+                        [(m.rows as u32).div_ceil(8).max(1), 1, 1],
                     )
                 } else {
                     run(

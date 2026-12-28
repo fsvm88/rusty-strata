@@ -18,15 +18,17 @@ impl Rng {
 #[test]
 fn splitk_q8_matvec_matches_exact_within_rounding() {
     let Ok(vk) = Vulkan::new() else { return };
-    let (Some(ps), Some(pe), Some(pq)) = (
+    let (Some(ps), Some(pe), Some(pc), Some(pq)) = (
         shader("matvec_q8_0_splitk"),
         shader("matvec_q8_0_exact"),
+        shader("matvec_q8_0_coalesced"),
         shader("q8k::quant_q8_0"),
     ) else {
         return;
     };
     let split = vk.pipeline(ps, 4, 8, None).unwrap();
     let exact = vk.pipeline(pe, 4, 8, None).unwrap();
+    let coalesced = vk.pipeline(pc, 4, 8, None).unwrap();
     let quant = vk
         .pipeline_named("q8k::quant_q8_0", pq, 3, 16, None)
         .unwrap();
@@ -79,6 +81,7 @@ fn splitk_q8_matvec_matches_exact_within_rounding() {
     push.extend_from_slice(&(nb as u32).to_le_bytes());
     let ys = vk.buffer((tokens * rows * 4) as u64).unwrap();
     let ye = vk.buffer((tokens * rows * 4) as u64).unwrap();
+    let yc = vk.buffer((tokens * rows * 4) as u64).unwrap();
     let mut rec = vk.record().unwrap();
     vk.dispatch(
         &mut rec,
@@ -91,6 +94,20 @@ fn splitk_q8_matvec_matches_exact_within_rounding() {
         ],
         &push,
         [(rows as u32).div_ceil(64), tokens as u32, 1],
+    )
+    .unwrap();
+    vk.barrier(&mut rec);
+    vk.dispatch(
+        &mut rec,
+        &coalesced,
+        &[
+            Bind::all(&bw),
+            Bind::all(&bq),
+            Bind::all(&bd),
+            Bind::all(&yc),
+        ],
+        &push,
+        [(rows as u32).div_ceil(8), tokens as u32, 1],
     )
     .unwrap();
     vk.barrier(&mut rec);
@@ -120,14 +137,23 @@ fn splitk_q8_matvec_matches_exact_within_rounding() {
     };
     let es = parse(vk.download(&ys, (tokens * rows * 4) as u64).unwrap());
     let ee = parse(vk.download(&ye, (tokens * rows * 4) as u64).unwrap());
+    let ec = parse(vk.download(&yc, (tokens * rows * 4) as u64).unwrap());
     assert_eq!(es.len(), ee.len());
+    for (i, (a, b)) in ec.iter().zip(&ee).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "coalesced i {i}: {a} vs exact {b}"
+        );
+    }
     let scale = ee.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
     for (i, (a, b)) in es.iter().zip(&ee).enumerate() {
         assert!((a - b).abs() / scale < 1e-5, "i {i}: split {a} exact {b}");
     }
-    for b in [bw, bx, bq, bd, ys, ye] {
+    for b in [bw, bx, bq, bd, ys, ye, yc] {
         vk.free_buffer(b);
     }
+    vk.free_pipeline(coalesced);
     vk.free_pipeline(split);
     vk.free_pipeline(exact);
     vk.free_pipeline(quant);

@@ -43,6 +43,16 @@ below was written before the port; the current state is in this block and in `vu
     8-token prefill cold 280.6 ms (28.5 tok/s) -> **170.6 ms (46.9 tok/s)**, warm 80.4 -> 76.8 ms (104.1 tok/s).
     2,060-token long prefill 27.9 s (73.8 tok/s) -> 23.66 s (87.1 tok/s), and with the gather/scatter kernels
     below 22.89 s (90.0 tok/s); final logits relative 7.509e-2, top-1 equal to CPU.
+  - **Large-row Q8_0 coalesced matvec (same day):** the exact Q8_0 kernel also ran one thread per row for the large
+    dense matrices (output head 248320x2048 measured 2.09 ms, 8192x2048 42 us, 12288x2048 75 us). A new GLSL
+    `matvec_q8_0_coalesced` (8 lanes per row, 64 threads = 8 rows per workgroup, each lane owns one of the eight
+    accumulators; same arithmetic and reduction order as the exact kernel, verified bit-for-bit in
+    `tests/matvec_q8_splitk.rs`) brings those to 1.36 ms, 22 us and 48 us. It is used for Q8_0 matrices with rows > 512
+    in decode only: in the chunk path it slowed the 2,060-token prefill (23.8 s -> 30.6 s), so chunks keep the exact
+    kernel (bit-identical outputs per token). Decode (10 tokens): 6 GiB **29.4 ms/token (34.0 tok/s)** (from 31.5 ms /
+    31.8) and 8 GiB **27.2 ms/token (36.7 tok/s)** (from 27.3 ms / 36.6); 5-token parity stays rel 1.7e-2..8.3e-2,
+    top-1 5/5. 8-token prefill cold 181.0 ms (44.2 tok/s), warm 76.9 ms (104.0 tok/s); the current chunk path is
+    unchanged from the 64k run below (1,003.8 s / 65.3 tok/s).
   - **Small-row Q8_0 split-K matvec (same day):** Q8_0 dense matrices with few rows and long columns (rows <= 512,
     cols >= 2048: HC down/inject, beta/alpha, shared gate/up, attention k/v) ran one thread per row with too few
     threads to fill the card (a 256x8192 matvec measured 154 us at idle clocks vs 26 us for 8192x2048). A new GLSL

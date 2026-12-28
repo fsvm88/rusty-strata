@@ -1,0 +1,61 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+const uint AHEAD = 4u;
+layout(push_constant) uniform Pc { uint rows; uint nb; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+shared float red[64];
+void main() {
+    const uint tin = gl_LocalInvocationID.x;
+    const uint row_in_wg = tin >> 3u;
+    const uint l = tin & 7u;
+    const uint r = gl_WorkGroupID.x * 8u + row_in_wg;
+    const uint t = gl_WorkGroupID.y;
+    const bool in_row = r < pc.rows;
+    const uint first = t * pc.nb;
+    precise float a = 0.0;
+    if (in_row) {
+        uint b = 0u;
+        for (; b + AHEAD <= pc.nb; b += AHEAD) {
+            uint words[AHEAD];
+            uint scales[AHEAD];
+            int xwords[AHEAD];
+            float xscales[AHEAD];
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                const uint at = (r * pc.nb + b + k) * 9u;
+                scales[k] = uint(w[at]);
+                words[k] = uint(w[at + 1u + l]);
+                xwords[k] = xq[(first + b + k) * 8u + l];
+                xscales[k] = xd[first + b + k];
+            }
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                precise float d = uintBitsToFloat(scales[k]) * xscales[k];
+                const int s = dotPacked4x8EXT(int(words[k]), xwords[k]);
+                a = fma(d, float(s), a);
+            }
+        }
+        for (; b < pc.nb; ++b) {
+            const uint at = (r * pc.nb + b) * 9u;
+            precise float d = uintBitsToFloat(uint(w[at])) * xd[first + b];
+            const int s = dotPacked4x8EXT(w[at + 1u + l], xq[(first + b) * 8u + l]);
+            a = fma(d, float(s), a);
+        }
+    }
+    red[tin] = a;
+    barrier();
+    if (in_row && l == 0u) {
+        const uint o = row_in_wg * 8u;
+        precise float s04 = red[o] + red[o + 4u];
+        precise float s26 = red[o + 2u] + red[o + 6u];
+        precise float s15 = red[o + 1u] + red[o + 5u];
+        precise float s37 = red[o + 3u] + red[o + 7u];
+        precise float even = s04 + s26;
+        precise float odd = s15 + s37;
+        y[t * pc.rows + r] = even + odd;
+    }
+}
