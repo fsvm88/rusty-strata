@@ -5,6 +5,7 @@
 //! activation paths and the expert store come later (M1/M3 in `ai-docs/research/qwen4-vulkan-port.md`).
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
@@ -190,6 +191,103 @@ struct MatRef<'a> {
     len: u64,
     buffer: &'a Buffer,
     kind: WKind,
+}
+
+/// An expert's three matrices in host memory in the device layout (raw quant bytes or repacked Q8_0), plus their total.
+struct HostExpert {
+    mats: [Vec<u8>; 3],
+    bytes: u64,
+}
+
+/// A process-wide-bounded LRU of routed experts in host memory: a device-slot miss first checks here, so an evicted
+/// expert comes back from RAM instead of the file. `STRATA_HOST_EXPERT_CACHE=0` turns it off; the default limit is
+/// 65% of `MemTotal`, with new entries skipped when `MemAvailable` is below a 2 GiB reserve.
+struct HostCache {
+    entries: std::collections::HashMap<(u16, u16), (Rc<HostExpert>, u64)>,
+    bytes: u64,
+    limit: u64,
+    tick: u64,
+    enabled: bool,
+    next_pressure_check: u64,
+}
+
+fn meminfo_kb(field: &str) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            let digits: String = rest
+                .trim_start_matches(':')
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            return digits.parse::<u64>().ok().map(|kb| kb << 10);
+        }
+    }
+    None
+}
+
+impl HostCache {
+    fn new() -> Self {
+        let enabled = std::env::var("STRATA_HOST_EXPERT_CACHE")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
+        let total = meminfo_kb("MemTotal").unwrap_or(4 << 30);
+        let limit = if enabled { total / 100 * 65 } else { 0 };
+        Self {
+            entries: std::collections::HashMap::new(),
+            bytes: 0,
+            limit,
+            tick: 0,
+            enabled: enabled && limit > 0,
+            next_pressure_check: 0,
+        }
+    }
+
+    fn get(&mut self, layer: usize, expert: usize) -> Option<Rc<HostExpert>> {
+        if !self.enabled {
+            return None;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        self.entries
+            .get_mut(&(layer as u16, expert as u16))
+            .map(|(e, used)| {
+                *used = tick;
+                Rc::clone(e)
+            })
+    }
+
+    fn insert(&mut self, layer: usize, expert: usize, host: Rc<HostExpert>) {
+        if !self.enabled || host.bytes > self.limit {
+            return;
+        }
+        if self.bytes >= self.next_pressure_check {
+            let avail = meminfo_kb("MemAvailable").unwrap_or(u64::MAX);
+            self.next_pressure_check = self.bytes.saturating_add(256 << 20);
+            if avail.saturating_sub(2 << 30) < host.bytes {
+                return;
+            }
+        }
+        while self.bytes + host.bytes > self.limit && !self.entries.is_empty() {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| *k);
+            if let Some(k) = victim {
+                if let Some((old, _)) = self.entries.remove(&k) {
+                    self.bytes -= old.bytes;
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        self.entries
+            .insert((layer as u16, expert as u16), (host.clone(), tick));
+        self.bytes += host.bytes;
+    }
 }
 
 /// The routed experts on the device: a pool of fixed-size slots in segment buffers (`max_stride` per matrix, three
@@ -559,6 +657,7 @@ pub struct Qwen4Vk<'a> {
     mark_pos: Cell<Option<u32>>,
     mark_prev: RefCell<Vec<i64>>,
     cache: RefCell<ExpertCache>,
+    host_cache: RefCell<HostCache>,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -1418,6 +1517,7 @@ impl<'a> Qwen4Vk<'a> {
             mark_pos: Cell::new(None),
             mark_prev: RefCell::new(Vec::new()),
             cache: RefCell::new(cache),
+            host_cache: RefCell::new(HostCache::new()),
             vk,
         };
         if let Some(prof) = profile {
@@ -1469,6 +1569,12 @@ impl<'a> Qwen4Vk<'a> {
     #[must_use]
     pub fn expert_cache_bytes(&self) -> u64 {
         self.cache.borrow().bytes
+    }
+
+    /// Host bytes currently held by the expert host cache.
+    #[must_use]
+    pub fn host_cache_bytes(&self) -> u64 {
+        self.host_cache.borrow().bytes
     }
 
     /// Routed-expert cache counters since the last call (hits, misses, missed bytes read from host memory).
@@ -3872,7 +3978,8 @@ impl<'a> Qwen4Vk<'a> {
                 }
             }
         }
-        let mut pending: Vec<(usize, usize, [PreparedMat; 3])> = Vec::with_capacity(missing.len());
+        let mut pending: Vec<(usize, usize, Rc<HostExpert>, bool)> =
+            Vec::with_capacity(missing.len());
         for &id in &missing {
             let slot = (0..c.capacity)
                 .find(|&s| c.slot_contents[s].is_none() && !protected.contains(&s))
@@ -3895,52 +4002,71 @@ impl<'a> Qwen4Vk<'a> {
                     ))
                 })?;
             protected.push(slot);
-            let prep = [
-                prep_rows(
-                    self.set,
-                    &moe.expert.gate,
-                    moe.expert.e,
-                    moe.expert.ff,
-                    0,
-                    Some((id, nexp)),
-                )?,
-                prep_rows(
-                    self.set,
-                    &moe.expert.up,
-                    moe.expert.e,
-                    moe.expert.ff,
-                    0,
-                    Some((id, nexp)),
-                )?,
-                prep_rows(
-                    self.set,
-                    &moe.expert.down,
-                    moe.expert.ff,
-                    moe.expert.e,
-                    0,
-                    Some((id, nexp)),
-                )?,
-            ];
-            for (j, pm) in prep.iter().enumerate() {
-                if pm.bytes.len() as u64 != moe.geom.mats[j].per_expert {
-                    return Err(VkError::new(format!(
-                        "expert {id} matrix {j} prepared {} bytes, the slot geometry expects {}",
-                        pm.bytes.len(),
-                        moe.geom.mats[j].per_expert
-                    )));
+            let (host, new) = if let Some(host) = self.host_cache.borrow_mut().get(il, id) {
+                (host, false)
+            } else {
+                let prep = [
+                    prep_rows(
+                        self.set,
+                        &moe.expert.gate,
+                        moe.expert.e,
+                        moe.expert.ff,
+                        0,
+                        Some((id, nexp)),
+                    )?,
+                    prep_rows(
+                        self.set,
+                        &moe.expert.up,
+                        moe.expert.e,
+                        moe.expert.ff,
+                        0,
+                        Some((id, nexp)),
+                    )?,
+                    prep_rows(
+                        self.set,
+                        &moe.expert.down,
+                        moe.expert.ff,
+                        moe.expert.e,
+                        0,
+                        Some((id, nexp)),
+                    )?,
+                ];
+                for (j, pm) in prep.iter().enumerate() {
+                    if pm.bytes.len() as u64 != moe.geom.mats[j].per_expert {
+                        return Err(VkError::new(format!(
+                            "expert {id} matrix {j} prepared {} bytes, the slot geometry expects {}",
+                            pm.bytes.len(),
+                            moe.geom.mats[j].per_expert
+                        )));
+                    }
                 }
-            }
-            pending.push((slot, id, prep));
+                let mut it = prep.into_iter();
+                let a = it
+                    .next()
+                    .ok_or_else(|| VkError::new("gate prep missing".into()))?;
+                let b = it
+                    .next()
+                    .ok_or_else(|| VkError::new("up prep missing".into()))?;
+                let d = it
+                    .next()
+                    .ok_or_else(|| VkError::new("down prep missing".into()))?;
+                let host = Rc::new(HostExpert {
+                    bytes: (a.bytes.len() + b.bytes.len() + d.bytes.len()) as u64,
+                    mats: [a.bytes, b.bytes, d.bytes],
+                });
+                (host, true)
+            };
+            pending.push((slot, id, host, new));
         }
         if !pending.is_empty() {
             {
                 let mut parts: Vec<(&Buffer, u64, &[u8])> = Vec::with_capacity(pending.len() * 3);
-                for &(slot, _, ref prep) in &pending {
+                for &(slot, _, ref host, _) in &pending {
                     let seg = slot / c.per_segment;
                     let in_seg = slot % c.per_segment;
-                    for (j, pm) in prep.iter().enumerate() {
+                    for (j, bytes) in host.mats.iter().enumerate() {
                         let off = in_seg as u64 * c.slot_bytes + j as u64 * c.max_stride;
-                        parts.push((&c.segments[seg], off, pm.bytes.as_slice()));
+                        parts.push((&c.segments[seg], off, bytes.as_slice()));
                     }
                 }
                 if let Err(e) = self.vk.upload_many(&parts) {
@@ -3950,7 +4076,7 @@ impl<'a> Qwen4Vk<'a> {
                     return Err(e);
                 }
             }
-            for (slot, id, _) in pending {
+            for (slot, id, host, new) in pending {
                 if let Some((ol, oe)) = c.slot_contents[slot] {
                     let old = ol as usize * nexp + oe as usize;
                     if c.slot_of[old] == Some(slot) {
@@ -3961,6 +4087,9 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 c.slot_contents[slot] = Some((il as u16, id as u16));
                 c.slot_of[base + id] = Some(slot);
+                if new {
+                    self.host_cache.borrow_mut().insert(il, id, host);
+                }
             }
             c.bytes = c.resident as u64 * c.slot_bytes;
         }
