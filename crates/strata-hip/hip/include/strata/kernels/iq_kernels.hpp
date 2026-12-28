@@ -12,6 +12,10 @@
 
 namespace strata::kernels {
 
+// A launch helper rejects a bad argument or unsupported kind by throwing `strata::validate::HipFailure{code}` (validate.h:
+// the validation class 2001..=2011 or the actual HIP error), never by terminating the process. The C entry points catch
+// it and return `code`.
+
 /// ggml type ids handled here.
 bool iq_supported(int ggml_type) noexcept;
 /// Bytes of one row of `n` values of `ggml_type` (n a multiple of the type's block).

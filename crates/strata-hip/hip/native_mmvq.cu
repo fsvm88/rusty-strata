@@ -27,6 +27,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/validate.h"
 #include "s26_tsum.cuh"
 #include "strata/kernels/pdl.hpp"
 
@@ -36,8 +37,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <stdexcept>
-#include <string>
+
+namespace val = strata::validate;
 
 namespace strata::kernels {
 namespace {
@@ -79,6 +80,8 @@ __device__ __forceinline__ void decode_2bit_codes(unsigned q, int& lo, int& hi) 
     lo = int(__builtin_amdgcn_perm(0x020100ffu, 0x020100ffu, strata_spread4(zl)));
     hi = int(__builtin_amdgcn_perm(0x020100ffu, 0x020100ffu, strata_spread4(zh)));
 }
+
+__device__ __forceinline__ int ceil_blocks(int n, int rows) { return n / rows + (n % rows != 0); }
 static_assert(sizeof(Q128Block) == 144 && offsetof(Q128Block, qs) == 16);
 struct Q20Block {
     half d;
@@ -390,7 +393,11 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int bxi = int(blockIdx.x);
+    if constexpr (ROWS > 1) {
+        if (bxi >= ceil_blocks(n_out, ROWS)) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    }
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -456,7 +463,11 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 2;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int bxi = int(blockIdx.x);
+    if constexpr (ROWS > 1) {
+        if (bxi >= ceil_blocks(n_out, ROWS)) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    }
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / 64;
     float tmp[ROWS] = {};
     for (int kbx = tid / 2; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -544,7 +555,11 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 16;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int bxi = int(blockIdx.x);
+    if constexpr (ROWS > 1) {
+        if (bxi >= ceil_blocks(n_out, ROWS)) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    }
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
     for (int kbx = tid / 16; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -625,7 +640,11 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 4 * WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int bxi = int(blockIdx.x);
+    if constexpr (ROWS > 1) {
+        if (bxi >= ceil_blocks(n_out, ROWS)) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    }
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
     for (int kbx = tid / 8; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -720,7 +739,11 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int bxi = int(blockIdx.x);
+    if constexpr (ROWS > 1) {
+        if (bxi >= ceil_blocks(n_out, ROWS)) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    }
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -795,7 +818,11 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int bxi = int(blockIdx.x);
+    if constexpr (ROWS > 1) {
+        if (bxi >= ceil_blocks(n_out, ROWS)) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    }
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
     for (int kbx = tid / 32; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -907,8 +934,9 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
-    if (row0 >= n_out) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    const int bxi = int(blockIdx.x);
+    if (bxi >= ceil_blocks(n_out, ROWS)) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / 32;
     float tmp[ROWS] = {};
     // S19-R165: four iterations unrolled let a long-K row (one block a row) issue its loads together: 2,048 x 8,192 Q8_0
@@ -955,8 +983,13 @@ __global__ void native_small_k_rows_kernel(const Weight* __restrict__ w,
                                            float* __restrict__ y, int n_in, int n_out) {
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int lane = int(threadIdx.x);
-    const int row0 = (int(blockIdx.x) * WARPS + int(threadIdx.y)) * R;
-    if (row0 >= n_out) return;
+    const int bxi = int(blockIdx.x);
+    const int block_rows = WARPS * R;
+    if (bxi >= ceil_blocks(n_out, block_rows)) return;   // the spare block of `small_grid`
+    const int warp_group = bxi * WARPS + int(threadIdx.y);
+    const int warp_group_blocks = ceil_blocks(n_out, R);
+    if (warp_group >= warp_group_blocks) return;
+    const int row0 = warp_group * R;
     const int blocks_per_row = n_in / 32;
     float t[WARPS][R];
 #pragma unroll
@@ -1527,12 +1560,14 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
                                          const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr, int n_out2 = 0) {
     int bxi = int(blockIdx.x);
     if constexpr (PAIR) {
-        if (bxi >= n_out / ROWS) {
-            bxi -= n_out / ROWS; w = w2; y = y2;
+        const int first = n_out / ROWS;
+        if (bxi >= first) {
+            bxi -= first; w = w2; y = y2;
             if (n_out2 > 0) n_out = n_out2;   // the second matrix may have its own row count (a multiple of ROWS)
         }
     }
-    if (ROWS * bxi >= n_out) return;   // the spare block of `small_grid` (whole block, before any barrier)
+    const int rows_blocks = n_out / ROWS + (n_out % ROWS != 0);   // ceil(n_out / ROWS), without ROWS * bxi overflow
+    if (bxi >= rows_blocks) return;   // the spare block of `small_grid` (whole block, before any barrier)
     native_mmvq_multi_body<F, NCOLS, NW, ROWS, TS>(w, x, y, n_in, n_out, bxi);
 }
 
@@ -1544,19 +1579,21 @@ __global__ void native_mmvq_triple_kernel(const typename F::Block* __restrict__ 
                                           float* STRATA_PDL_RESTRICT y1, int n_in, int n1,
                                           const typename F::Block* __restrict__ w2, float* __restrict__ y2, int n2,
                                           const typename F::Block* __restrict__ w3, float* __restrict__ y3, int n3) {
-    int bxi = int(blockIdx.x);
+    const int bxi = int(blockIdx.x);
     const int b1 = n1 / ROWS, b2 = n2 / ROWS;
     if (bxi < b1) {
         native_mmvq_multi_body<F, 1, NW, ROWS, false>(w1, x, y1, n_in, n1, bxi);
-    } else if (bxi < b1 + b2) {
+    } else if (bxi - b1 < b2) {
         native_mmvq_multi_body<F, 1, NW, ROWS, false>(w2, x, y2, n_in, n2, bxi - b1);
     } else {
-        if (ROWS * (bxi - b1 - b2) >= n3) return;   // the spare block of `small_grid`
-        native_mmvq_multi_body<F, 1, NW, ROWS, false>(w3, x, y3, n_in, n3, bxi - b1 - b2);
+        const int bxi3 = bxi - b1 - b2;
+        const int blocks3 = n3 / ROWS + (n3 % ROWS != 0);   // ceil(n3 / ROWS), without ROWS * bxi overflow
+        if (bxi3 >= blocks3) return;   // the spare block of `small_grid`
+        native_mmvq_multi_body<F, 1, NW, ROWS, false>(w3, x, y3, n_in, n3, bxi3);
     }
 }
 
-static unsigned small_grid(unsigned blocks);
+static unsigned small_grid(std::uint64_t blocks);
 
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1573,12 +1610,12 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if (rows1 && n_in / F::DIV >= F::BPI) {
-        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(small_grid(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
-        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(small_grid(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
+        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(small_grid(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
+        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(small_grid(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
         return;
     }
     constexpr int ROWS = 2;
-    const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+    const std::uint64_t blocks = (std::uint64_t(n_out) + ROWS - 1) / ROWS;
     if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
 }
@@ -1592,7 +1629,7 @@ static void launch_cfg1(const void* weights, const void* x_q8_1, float* y, int n
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const typename F::Block* const no_w2 = nullptr;
     float* const no_y2 = nullptr;
-    const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+    const std::uint64_t blocks = (std::uint64_t(n_out) + ROWS - 1) / ROWS;
     launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, false>, dim3(small_grid(blocks)), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
                no_w2, no_y2, 0);
 }
@@ -1628,7 +1665,7 @@ static bool launch_cfg1_pair(const void* w1, const void* w2, const void* x_q8_1,
     const auto* a = static_cast<const typename F::Block*>(w1);
     const auto* b = static_cast<const typename F::Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const unsigned blocks = unsigned(n_out / ROWS) + unsigned(n_out2 / ROWS);
+    const std::uint64_t blocks = std::uint64_t(n_out / ROWS) + std::uint64_t(n_out2 / ROWS);
     launch_pdl(native_mmvq_multi_kernel<F, 1, NW, ROWS, false, true>, dim3(small_grid(blocks)), dim3(WARP, NW), 0, s, a, x, y1, n_in, n_out, b,
                y2, n_out2);
     return true;
@@ -1664,7 +1701,7 @@ static bool launch_cfg1_triple(const void* w1, const void* w2, const void* w3, c
     const auto* b = static_cast<const typename F::Block*>(w2);
     const auto* c = static_cast<const typename F::Block*>(w3);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const unsigned blocks = unsigned(n1 / ROWS) + unsigned(n2 / ROWS) + unsigned(n3 / ROWS);
+    const std::uint64_t blocks = std::uint64_t(n1 / ROWS) + std::uint64_t(n2 / ROWS) + std::uint64_t(n3 / ROWS);
     launch_pdl(native_mmvq_triple_kernel<F, NW, ROWS>, dim3(small_grid(blocks)), dim3(WARP, NW), 0, s, a, x, y1, n_in, n1, b, y2, n2, c, y3, n3);
     return true;
 }
@@ -1702,28 +1739,28 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
         case 6: launch_multi_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: launch_multi_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: launch_multi_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-        default: throw std::invalid_argument("native MMVQ multi-column launch requires 2 <= ncols <= 8");
+        default: throw val::HipFailure{val::kRange};
     }
 }
 
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
-    if (n_in <= 0 || n_in % block_elems != 0) {
-        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
-    }
-    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
+    if (n_in <= 0) throw val::HipFailure{val::kPositive};
+    if (n_in % block_elems != 0) throw val::HipFailure{val::kAlignment};
+    if (ncols < 1 || ncols > MAX_NCOLS) throw val::HipFailure{val::kRange};
+    // Kernel indexing and the quantiser's n_total are signed-int; reject a product that would overflow it before any use.
+    if (n_in > 0x7fffffff / ncols) throw val::HipFailure{val::kOverflow};
 }
 void validate_pointer(const void* p) {
-    if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
-        throw std::invalid_argument("native MMVQ requires non-null 4-byte aligned device pointers");
-    }
+    if (!p) throw val::HipFailure{val::kNull};
+    if (reinterpret_cast<std::uintptr_t>(p) % 4 != 0) throw val::HipFailure{val::kAlignment};
 }
 void validate_stream(void* stream) {
-    if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
+    if (!stream) throw val::HipFailure{val::kNull};
 }
 void launch_check() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) {
-        throw std::runtime_error(std::string("native MMVQ launch: ") + cudaGetErrorString(error));
+        throw val::HipFailure{static_cast<int>(error)};
     }
 }
 
@@ -1742,16 +1779,20 @@ static bool g_small_k_rows = [] {
     const char* v = std::getenv("STRATA_SMALLK_ROWS");
     return v == nullptr || v[0] != '0';
 }();
-static unsigned small_grid(unsigned blocks) {
-    const unsigned m = blocks % 512;
-    return g_small_pad && (m == 0 || m >= 509) ? (blocks + 511) / 512 * 512 + 1 : blocks;
+static unsigned small_grid(std::uint64_t blocks) {
+    // The device kernels index with signed int (int(blockIdx.x)); reject before padding if either grid.x would not fit.
+    if (blocks > 0x7fffffffu) throw val::HipFailure{val::kOverflow};
+    const std::uint64_t m = blocks % 512;
+    const std::uint64_t padded = g_small_pad && (m == 0 || m >= 509) ? (blocks + 511) / 512 * 512 + 1 : blocks;
+    if (padded > 0x7fffffffu) throw val::HipFailure{val::kOverflow};
+    return static_cast<unsigned>(padded);
 }
 
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
                 int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -1786,7 +1827,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         launch_ordered(native_small_mmvq_kernel<Weight, Qi, true>, dim3(small_grid(blocks)), threads, 0, s, w, x, y, n_in, n_out);
     } else {
-        launch_ordered(native_small_mmvq_kernel<Weight, Qi, false>, dim3(small_grid(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out);
+        launch_ordered(native_small_mmvq_kernel<Weight, Qi, false>, dim3(small_grid(n_out)), threads, 0, s, w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -1795,7 +1836,7 @@ template<typename Weight, int Qi>
 void small_f32(const void* weights, const float* x, void* scratch_q8_1,
                float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -1811,7 +1852,11 @@ void native_mmvq_set_small_k_rows(bool on) { g_small_k_rows = on; }
 bool native_mmvq_small_k_rows() { return g_small_k_rows; }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
-    validate_shape(n_in, ncols);
+    try {
+        validate_shape(n_in, ncols);
+    } catch (const val::HipFailure&) {
+        return 0;
+    }
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
@@ -2002,18 +2047,20 @@ template<int MODE>
 static void had_launch(const float* x, const float* aux, float eps, const float* signs, int width, int block, int hd, int nk,
                        int rep, float* raw, void* y, int rows, void* stream, const float* res = nullptr,
                        float* sum_out = nullptr, bool q128 = false) {
-    if (width <= 0 || rows <= 0 || block < 2 || block > 4096 || (block & (block - 1)) != 0 || width % block != 0 ||
-        width % Q8K != 0) {
-        throw std::invalid_argument("hadamard quantize: bad shape");
-    }
+    if (width <= 0 || rows <= 0) throw val::HipFailure{val::kPositive};
+    if (block < 2 || block > 4096 || (block & (block - 1)) != 0) throw val::HipFailure{val::kRange};
+    if (width % block != 0 || width % Q8K != 0) throw val::HipFailure{val::kAlignment};
     validate_pointer(x);
     validate_pointer(y);
     validate_stream(stream);
     if (MODE != 1) validate_pointer(aux);
-    if (hd > 0 && (MODE != 1 || hd * nk * rep != width || static_cast<const void*>(x) == y))
-        throw std::invalid_argument("hadamard quantize: bad reorder");
+    if (hd > 0) {
+        const bool ok = MODE == 1 && nk > 0 && rep > 0 && hd <= 0x7fffffff / nk && hd * nk <= 0x7fffffff / rep &&
+                        hd * nk * rep == width && static_cast<const void*>(x) != y;
+        if (!ok) throw val::HipFailure{val::kShape};
+    }
     if (sum_out != nullptr && (sum_out == x || sum_out == res))
-        throw std::invalid_argument("hadamard quantize: the sum output must not alias an input");
+        throw val::HipFailure{val::kRange};
     const dim3 grid(unsigned(width / block), unsigned(rows));
     const float hscale = 1.0f / sqrtf(float(block));
     if (block == 1024 && (hd == 0 || MODE == 1)) {
@@ -2027,7 +2074,7 @@ static void had_launch(const float* x, const float* aux, float eps, const float*
         launch_check();
         return;
     }
-    if (q128) throw std::invalid_argument("hadamard quantize: the per-128 format needs the 1024 block");
+    if (q128) throw val::HipFailure{val::kShape};
     const int threads = 256;
     const std::size_t smem = std::size_t(block) * sizeof(float);
     native_had_quantize_q8_1_kernel<MODE><<<grid, threads, smem, static_cast<cudaStream_t>(stream)>>>(
@@ -2065,7 +2112,7 @@ void native_silu_mul_quantize_q8_1(const float* gate, const float* up, void* x_q
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2092,7 +2139,7 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     // Validate all outputs before enqueueing the first operation.
     validate_shape(n_in, ncols, QK);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -2105,7 +2152,7 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 64);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2140,7 +2187,7 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 64);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -2153,7 +2200,7 @@ void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2179,7 +2226,7 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q3_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -2192,7 +2239,7 @@ void native_q3_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2218,7 +2265,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -2231,7 +2278,7 @@ void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2257,7 +2304,7 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -2270,7 +2317,7 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2296,7 +2343,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -2332,9 +2379,9 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
     if (s26_tsum_on())
-        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true>, dim3(small_grid(unsigned(2 * n_out))), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
+        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true>, dim3(small_grid(2ull * std::uint64_t(n_out))), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
     else
-        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true>, dim3(small_grid(unsigned(2 * n_out))), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
+        launch_ordered(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true>, dim3(small_grid(2ull * std::uint64_t(n_out))), threads, 0, s, w1, x, y1, n_in, n_out, w2, y2, 0);
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
@@ -2348,6 +2395,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
             return v == nullptr || v[0] != '0';
         }();
         if (n_out <= 0 || n_in <= 0 || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream) return false;
+        if (n_out > 0x7fffffff / 2 || (n_out2 > 0 && n_out2 > 0x7fffffff / 2))
+            throw val::HipFailure{val::kOverflow};
         const auto s1 = static_cast<cudaStream_t>(stream);
         bool ok = false;
         if (ggml_type == 142) {
@@ -2371,6 +2420,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     if (ggml_type != 8 || ncols < 1 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
+    if (n_out > 0x7fffffff / 2) throw val::HipFailure{val::kOverflow};
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -2550,7 +2600,8 @@ void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, boo
                          int id_stride, int id_slot, float* y, int n_in, int n_out, int ntok, std::size_t per_expert_bytes,
                          void* stream) {
     validate_shape(n_in, 1, 32);
-    if (n_out <= 0 || ntok < 1) throw std::invalid_argument("native MMVQ ids requires n_out > 0 and ntok >= 1");
+    if (n_out <= 0 || ntok < 1) throw val::HipFailure{val::kPositive};
+    if (!broadcast && n_in > 0x7fffffff / ntok) throw val::HipFailure{val::kOverflow};
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
@@ -2572,7 +2623,7 @@ void native_mmvq_ids_f32(int ggml_type, const void* weights, const float* x, boo
     case 142: ids_launch<PQ20Traits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
     case 143: ids_launch<PTQ10Traits>(weights, scratch_q8_1, y, n_in, n_out, ids, id_stride, id_slot, per_expert_bytes, ntok, broadcast, stream); break;
     default:
-        if (!iq_mmvq_ids_supported(ggml_type)) throw std::invalid_argument("unsupported native MMVQ ids GGML type");
+        if (!iq_mmvq_ids_supported(ggml_type)) throw val::HipFailure{val::kKind};
         iq_mmvq_ids(ggml_type, weights, per_expert_bytes, scratch_q8_1, broadcast, y, n_in, n_out, ids, id_stride, id_slot, ntok, stream);
         break;
     }
@@ -2787,7 +2838,9 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
         const int buf = (kb - kb0) & 1;
         // the next step's global loads are in flight during this step's products
         Step nxt;
-        if (kb + 1 < kb1) nxt = load(kb + 1);
+        if (kb + 1 < kb1) {
+            nxt = load(kb + 1);
+        }
         v2i_t a[8];
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
@@ -2844,7 +2897,7 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
         }
         if (kb + 1 < kb1) stage(nxt, buf ^ 1);
         __syncthreads();
-        cur = nxt;
+        if (kb + 1 < kb1) cur = nxt;
     }
 #pragma unroll
     for (int f = 0; f < NF; ++f) {
@@ -2863,7 +2916,7 @@ __global__ void native_mmq128_kernel(const uint8_t* __restrict__ W, const Q128Bl
 template<typename F>
 void traits_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, F::DIV);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) throw val::HipFailure{val::kPositive};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2885,8 +2938,9 @@ __global__ void native_sum_planes_kernel(const float* __restrict__ p, float* __r
 // quantised to Q8_1, `y[t * n_out + r]`. Needs `n_in % 128 == 0` and `n_out % 64 == 0`.
 void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ntok, void* stream,
                 float* partial, int split_max) {
-    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 64 != 0 || ntok <= 0)
-        throw std::invalid_argument("native_mmq: n_in must be a multiple of 128, n_out of 64");
+    if (n_in <= 0 || n_out <= 0 || ntok <= 0) throw val::HipFailure{val::kPositive};
+    if (n_in % 128 != 0 || n_out % 64 != 0) throw val::HipFailure{val::kAlignment};
+    if (ntok > 0x7fffffff / n_out) throw val::HipFailure{val::kOverflow};
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2928,11 +2982,11 @@ void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n
         else if (nf == 4) native_mmq_wmma_kernel<64, 4><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
         else native_mmq_wmma_kernel<64, 8><<<grid, 128, 0, s>>>(w, x, out, n_in, n_out, ntok, 1);
     } else {
-        throw std::invalid_argument("native_mmq: unsupported type");
+        throw val::HipFailure{val::kKind};
     }
     if (split > 1) {
         const int total = ntok * n_out;
-        native_sum_planes_kernel<<<unsigned((total + 255) / 256), 256, 0, s>>>(partial, y, total, split);
+        native_sum_planes_kernel<<<unsigned((std::size_t(total) + 255) / 256), 256, 0, s>>>(partial, y, total, split);
     }
     launch_check();
 }
@@ -2941,7 +2995,8 @@ void native_mmq(int ty, const void* weights, const void* x_q8_1, float* y, int n
 // The activation rows of a prompt chunk with one scale per 128 values (`ntok` rows of `n_in`; `y` holds
 // `ntok * n_in / 128` blocks of 144 bytes), for [`native_mmq128`].
 void native_quantize_q8_128(const float* x, void* y, int n_in, int ntok, void* stream) {
-    if (n_in <= 0 || n_in % 128 != 0 || ntok <= 0) throw std::invalid_argument("native_quantize_q8_128: bad shape");
+    if (n_in <= 0 || ntok <= 0) throw val::HipFailure{val::kPositive};
+    if (n_in % 128 != 0) throw val::HipFailure{val::kAlignment};
     validate_pointer(x);
     validate_pointer(y);
     validate_stream(stream);
@@ -2953,8 +3008,9 @@ void native_quantize_q8_128(const float* x, void* y, int n_in, int ntok, void* s
 // [`native_mmq`] on activations quantised by [`native_quantize_q8_128`] (or by the fused launches' per-128 format).
 void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, int n_in, int n_out, int ntok, void* stream,
                    float* partial, int split_max) {
-    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 64 != 0 || ntok <= 0)
-        throw std::invalid_argument("native_mmq128: n_in must be a multiple of 128, n_out of 64");
+    if (n_in <= 0 || n_out <= 0 || ntok <= 0) throw val::HipFailure{val::kPositive};
+    if (n_in % 128 != 0 || n_out % 64 != 0) throw val::HipFailure{val::kAlignment};
+    if (ntok > 0x7fffffff / n_out) throw val::HipFailure{val::kOverflow};
     validate_pointer(weights);
     validate_pointer(x_q128);
     validate_pointer(y);
@@ -3007,12 +3063,12 @@ void native_mmq128(int ty, const void* weights, const void* x_q128, float* y, in
         else if (nf == 8) STRATA_MMQ128(64, 8);
         else STRATA_MMQ128(64, 4);
     } else {
-        throw std::invalid_argument("native_mmq128: unsupported type");
+        throw val::HipFailure{val::kKind};
     }
 #undef STRATA_MMQ128
         if (split > 1) {
         const int total = ntok * n_out;
-        native_sum_planes_kernel<<<unsigned((total + 255) / 256), 256, 0, s>>>(partial, y, total, split);
+        native_sum_planes_kernel<<<unsigned((std::size_t(total) + 255) / 256), 256, 0, s>>>(partial, y, total, split);
     }
     launch_check();
 }
@@ -3036,7 +3092,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 10: case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+    default: throw val::HipFailure{val::kKind};
     }
 }
 

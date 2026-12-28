@@ -10,6 +10,8 @@ crates/strata-cli/src/download.rs       statvfs(3), flock(2)
 crates/strata-cli/src/cmd/launch.rs         pre_exec(setsid) to detach the launched server
 crates/strata-cli/tests/download.rs     flock(2) in a test
 crates/strata-hip/tests/common/mod.rs   reads live device/host expert ranges named by the placement report (`Hip::read_address` is `unsafe` for that reason)
+crates/strata-hip/tests/api_guards_hip.rs  direct C ABI calls are required to test invalid shapes, pointers and error codes before a launch
+crates/strata-hip/tests/vendored_error_regression.rs  direct C ABI fault injection and subprocess survival checks cannot go through the safe wrappers
 crates/strata-hip/tests/expert_swap_hip.rs  reads and poisons live expert slots named by the placement report
 crates/strata-hip/src/batch.rs   token-batched kernel launches and pinned-host-memory access (every unsafe block has a SAFETY comment)
 crates/strata-hip/src/cpu_pool.rs   the CPU expert pool's worker reads staged expert bytes and writes a pinned join cell (every unsafe item has a SAFETY comment)

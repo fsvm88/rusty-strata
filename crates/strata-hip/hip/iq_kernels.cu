@@ -7,6 +7,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/validate.h"
 #include "s26_tsum.cuh"
 
 #include <cuda_fp16.h>
@@ -22,12 +23,24 @@
 #include <cstdlib>
 #include <type_traits>
 
+namespace val = strata::validate;
+
 namespace strata::kernels {
 namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
+        throw val::HipFailure{static_cast<int>(e)};
+    }
+}
+
+// `ceil(n / per)` with the signed-int `n + per - 1` guarded before it can overflow.
+unsigned checked_grid_blocks(int n, int per) {
+    if (n <= 0) throw val::HipFailure{val::kPositive};
+    if (n > 0x7fffffff - (per - 1)) throw val::HipFailure{val::kOverflow};
+    return static_cast<unsigned>((n + per - 1) / per);
 }
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
@@ -1448,7 +1461,7 @@ void launch_mmvq_multi_nc(dim3 grid, dim3 block, cudaStream_t s, const uint8_t* 
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s) {
-    const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
+    const dim3 grid(checked_grid_blocks(n_out, 4)), block(32, 4);
     if constexpr (!kSplit<TY>) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
     else if (g_old_kernels) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
     else if constexpr (kStageIqGrid<TY>) {
@@ -1504,7 +1517,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 #define STRATA_MMVQ(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s); break;
         STRATA_MMVQ_FMTS(STRATA_MMVQ)
 #undef STRATA_MMVQ
-        default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
+        default: throw val::HipFailure{val::kKind};
     }
     check("iq_mmvq");
 }
@@ -1544,13 +1557,13 @@ void iq_mmvq_ids(int t, const void* w, size_t per_expert_bytes, const void* x_q8
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
-    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) ntok), block(32, 4);
+    const dim3 grid(checked_grid_blocks(n_out, 4), (unsigned) ntok), block(32, 4);
     const size_t xs = broadcast ? 0 : (size_t) (n_in / 32);
     switch (t) {
 #define STRATA_IDS_LAUNCH(T) case T: mmvq_ids_kernel<T><<<grid, block, 0, s>>>(W, rb, per_expert_bytes, X, xs, y, n_in, n_out, ids, id_stride, id_slot); break;
         STRATA_IDS_FMTS(STRATA_IDS_LAUNCH)
 #undef STRATA_IDS_LAUNCH
-        default: std::fprintf(stderr, "iq_mmvq_ids: type %d is not supported\n", t); std::exit(1);
+        default: throw val::HipFailure{val::kKind};
     }
     check("iq_mmvq_ids");
 }
@@ -1935,13 +1948,13 @@ void iq_mmvq_grouped(int t, const void* w, const void* const* table, size_t per_
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
-    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) max_tiles), block(32, 4);
-    const dim3 grid4((unsigned) ((n_out + 15) / 16), (unsigned) max_tiles);
+    const dim3 grid(checked_grid_blocks(n_out, 4), (unsigned) max_tiles), block(32, 4);
+    const dim3 grid4(checked_grid_blocks(n_out, 16), (unsigned) max_tiles);
     const bool r4 = !(std::getenv("STRATA_GROUPED_R4") != nullptr && std::getenv("STRATA_GROUPED_R4")[0] == '0');
     const bool wmma = (t == 13 || t == 14) && n_in % 256 == 0 &&
                       !(std::getenv("STRATA_GROUPED_WMMA") != nullptr && std::getenv("STRATA_GROUPED_WMMA")[0] == '0');
     if (wmma) {
-        const dim3 gridw((unsigned) ((n_out + 63) / 64), (unsigned) max_tiles);
+        const dim3 gridw(checked_grid_blocks(n_out, 64), (unsigned) max_tiles);
         if (t == 13) mmq_grouped_wmma_kernel<13><<<gridw, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles);
         else mmq_grouped_wmma_kernel<14><<<gridw, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles);
         check("iq_mmvq_grouped");
@@ -1951,13 +1964,14 @@ void iq_mmvq_grouped(int t, const void* w, const void* const* table, size_t per_
 #define STRATA_GLAUNCH(T) case T: if (kSplit<T> && r4) mmvq_grouped_r4_kernel<T><<<grid4, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); else mmvq_grouped_kernel<T><<<grid, block, 0, s>>>(W, table, rb, per_expert_bytes, X, x_div, y, n_in, n_out, perm, (const GroupTile*) tiles, n_tiles); break;
         STRATA_GROUPED_FMTS(STRATA_GLAUNCH)
 #undef STRATA_GLAUNCH
-        default: std::fprintf(stderr, "iq_mmvq_grouped: type %d is not supported\n", t); std::exit(1);
+        default: throw val::HipFailure{val::kKind};
     }
     check("iq_mmvq_grouped");
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+    if (!is_iq(t)) throw val::HipFailure{val::kKind};
+    if (n % 256 != 0) throw val::HipFailure{val::kAlignment};
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
     check("iq_dequant_f16");
 }

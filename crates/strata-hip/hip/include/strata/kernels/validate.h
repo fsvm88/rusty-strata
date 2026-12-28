@@ -15,6 +15,12 @@
 
 namespace strata::validate {
 
+/// A library failure carried as a value: `code` is the HIP error or one of the validation codes below. Launch helpers
+/// throw it and the C entry points translate it to their return code instead of terminating the process.
+struct HipFailure {
+    int code;
+};
+
 // The rejection classes. Each is stable: the Rust `HipError` text and the docs table use these numbers.
 constexpr int kNull = 2001;         // a required pointer is null
 constexpr int kPositive = 2002;     // a count or dimension must be at least 1

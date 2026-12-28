@@ -4,6 +4,9 @@
 
 namespace strata::kernels {
 
+// Launch helpers throw `strata::validate::HipFailure{code}` (validate.h) for a malformed argument, an unsupported kind
+// or a HIP launch error; the C entry points catch it and return `code` instead of collapsing it to a generic error.
+
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d, sm_120 generic MMVQ.
@@ -23,6 +26,7 @@ namespace strata::kernels {
 // Q4_0/IQ4_NL=18, Q5_0=22, Q8_0=34 bytes per 32 elements.
 // Q8_1 scratch has 36 bytes per 32 elements, with no extra row padding here.
 // Input floats must be finite, and their block scales/sums representable in FP16.
+// Returns 0 for an invalid shape (including n_in * ncols past INT_MAX).
 std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 
 /// S19-R146: whether small-K rows run on `native_small_k_rows_kernel` (every warp its own rows; the same bits as
@@ -131,8 +135,8 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q3_K=11, Q4_K=12, Q5_K=13,
-// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the launch
-// helpers; only the capability query returns false.
+// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw
+// `HipFailure` in the launch helpers; only the capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
