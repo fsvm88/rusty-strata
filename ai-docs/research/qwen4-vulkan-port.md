@@ -52,11 +52,12 @@ below was written before the port; the current state is in this block and in `vu
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** speed is well below HIP (decode ~14 tok/s against 40-60; cold
-  prefill ~28 tok/s on 8 tokens against ~289 at 4k warm; 73.8 tok/s on 2,060 tokens): every layer synchronises for
-  the router readback, experts are uploaded through a host staging copy on demand, and the CPU pool is not
-  overlapped and measured slightly slower; no paged/ring KV; QSA sparse attention is a single cell-list decode loop
-  per row in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). The full
-  `scripts/ci.sh` run for item 1 is the remaining gate.
+  prefill ~28 tok/s on 8 tokens against ~289 at 4k warm; 73.8 tok/s on 2,060 tokens; 58.7 tok/s on the 64k prompt):
+  every layer synchronises for the router readback, experts are uploaded through a host staging copy on demand, and
+  the CPU pool is not overlapped and measured slightly slower; no paged/ring KV; QSA sparse attention is a single
+  cell-list decode loop per row in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows
+  (~180 MiB). Full `scripts/ci.sh` passed on 2026-12-28 (566 s: 2,787 default + 1,051 device tests, 760 of 780
+  requirements covered). The speed gap against HIP is the remaining item-1 gate.
 
 ## Inventory (original, 2026-12-28)
 

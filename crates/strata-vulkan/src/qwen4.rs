@@ -412,19 +412,18 @@ impl ExpertCache {
     }
 
     /// The device buffer and byte offset of matrix `mat` of linear `slot`.
-    fn dest(&self, slot: usize, mat: usize) -> (&Buffer, u64) {
+    fn dest(&self, slot: usize, mat: usize) -> Option<(&Buffer, u64)> {
         let seg = self
             .segments
             .iter()
-            .find(|s| slot >= s.base && slot < s.base + s.slots)
-            .expect("slot inside an expert segment");
+            .find(|s| slot >= s.base && slot < s.base + s.slots)?;
         let off = (slot - seg.base) as u64 * self.slot_bytes + mat as u64 * self.max_stride;
-        (&seg.buf, off)
+        Some((&seg.buf, off))
     }
 
-    fn slot_ref<'a>(&'a self, geom: &MatGeom, mat: usize, slot: usize) -> MatRef<'a> {
-        let (buffer, offset) = self.dest(slot, mat);
-        MatRef {
+    fn slot_ref<'a>(&'a self, geom: &MatGeom, mat: usize, slot: usize) -> Option<MatRef<'a>> {
+        let (buffer, offset) = self.dest(slot, mat)?;
+        Some(MatRef {
             rows: geom.rows,
             cols: geom.cols,
             round: geom.round,
@@ -432,7 +431,7 @@ impl ExpertCache {
             len: geom.per_expert,
             buffer,
             kind: geom.kind,
-        }
+        })
     }
 
     /// Resizes the slot pool to `budget` bytes by adding or dropping whole segments; resident experts in dropped
@@ -443,12 +442,16 @@ impl ExpertCache {
         let mut freed = 0u64;
         let mut added = 0u64;
         while self.capacity > target && !self.segments.is_empty() {
-            let last = self.segments.last().expect("non-empty segments");
+            let Some(last) = self.segments.last() else {
+                break;
+            };
             // Keep at least the slots a single layer's routed selection needs: whole trailing segments go.
             if self.capacity - last.slots < target {
                 break;
             }
-            let seg = self.segments.pop().expect("non-empty segments");
+            let Some(seg) = self.segments.pop() else {
+                break;
+            };
             for slot in seg.base..seg.base + seg.slots {
                 if let Some((l, e)) = self.slot_contents[slot].take() {
                     let flat = l as usize * self.n_expert + e as usize;
@@ -2562,7 +2565,7 @@ impl<'a> Qwen4Vk<'a> {
                             }
                             KvKind::Int8 | KvKind::Q4 | KvKind::K8V4 => {
                                 let hd = hp.head_dim;
-                                let to_i8 = |x: &KvStore| -> (Vec<u8>, Vec<f32>) {
+                                let to_i8 = |x: &KvStore| -> Result<(Vec<u8>, Vec<f32>), VkError> {
                                     let owned;
                                     let store = match x {
                                         KvStore::Int8 { .. } => x,
@@ -2573,14 +2576,16 @@ impl<'a> Qwen4Vk<'a> {
                                         }
                                     };
                                     match store {
-                                        KvStore::Int8 { q, scales } => (
+                                        KvStore::Int8 { q, scales } => Ok((
                                             pad4(q.iter().map(|&v| v as u8).collect()),
                                             scales.clone(),
-                                        ),
-                                        _ => unreachable!("int8 store converted above"),
+                                        )),
+                                        _ => Err(VkError::new(
+                                            "KV store did not convert to int8".into(),
+                                        )),
                                     }
                                 };
-                                let to_q4 = |x: &KvStore| -> (Vec<u8>, Vec<f32>) {
+                                let to_q4 = |x: &KvStore| -> Result<(Vec<u8>, Vec<f32>), VkError> {
                                     let owned;
                                     let store = match x {
                                         KvStore::Q4 { .. } => x,
@@ -2592,20 +2597,22 @@ impl<'a> Qwen4Vk<'a> {
                                     };
                                     match store {
                                         KvStore::Q4 { q, scales, .. } => {
-                                            (pad4(q.clone()), scales.clone())
+                                            Ok((pad4(q.clone()), scales.clone()))
                                         }
-                                        _ => unreachable!("q4 store converted above"),
+                                        _ => Err(VkError::new(
+                                            "KV store did not convert to q4".into(),
+                                        )),
                                     }
                                 };
                                 let (k_bytes, k_scales) = if self.kv == KvKind::Q4 {
-                                    to_q4(&c.k)
+                                    to_q4(&c.k)?
                                 } else {
-                                    to_i8(&c.k)
+                                    to_i8(&c.k)?
                                 };
                                 let (v_bytes, v_scales) = if self.kv == KvKind::Int8 {
-                                    to_i8(&c.v)
+                                    to_i8(&c.v)?
                                 } else {
-                                    to_q4(&c.v)
+                                    to_q4(&c.v)?
                                 };
                                 pending.push((kc, k_bytes));
                                 pending.push((vc, v_bytes));
@@ -3649,9 +3656,20 @@ impl<'a> Qwen4Vk<'a> {
                     );
                 }
                 self.vk.barrier(rec);
-                let gate = c.slot_ref(&l.moe.geom.mats[0], 0, slot_idx);
-                let up = c.slot_ref(&l.moe.geom.mats[1], 1, slot_idx);
-                let down = c.slot_ref(&l.moe.geom.mats[2], 2, slot_idx);
+                let missing = || {
+                    VkError::new(format!(
+                        "expert {id} of layer {il}: slot {slot_idx} is outside the expert segments"
+                    ))
+                };
+                let gate = c
+                    .slot_ref(&l.moe.geom.mats[0], 0, slot_idx)
+                    .ok_or_else(missing)?;
+                let up = c
+                    .slot_ref(&l.moe.geom.mats[1], 1, slot_idx)
+                    .ok_or_else(missing)?;
+                let down = c
+                    .slot_ref(&l.moe.geom.mats[2], 2, slot_idx)
+                    .ok_or_else(missing)?;
                 self.mv_chunk(rec, &gate, &cs.expert_x, &cs.expert_gate, n_rows)?;
                 self.mv_chunk(rec, &up, &cs.expert_x, &cs.expert_up, n_rows)?;
                 let n = (n_rows as usize * ff) as u32;
@@ -5427,7 +5445,11 @@ impl<'a> Qwen4Vk<'a> {
                     Vec::with_capacity(pending.len() * 3);
                 for (slot, _, source) in &pending {
                     for j in 0..3 {
-                        let (buf, off) = c.dest(*slot, j);
+                        let Some((buf, off)) = c.dest(*slot, j) else {
+                            return Err(VkError::new(format!(
+                                "slot {slot} is outside the expert segments"
+                            )));
+                        };
                         let dst_len = moe.geom.mats[j].per_expert;
                         let data = match source {
                             Source::Owned { host, .. } => host.mats[j].as_slice(),
@@ -5490,9 +5512,20 @@ impl<'a> Qwen4Vk<'a> {
                 let slot_idx = c.slot_of[base + id].ok_or_else(|| {
                     VkError::new(format!("expert {id} of layer {il} missing from cache"))
                 })?;
-                let gate = c.slot_ref(&m.geom.mats[0], 0, slot_idx);
-                let up = c.slot_ref(&m.geom.mats[1], 1, slot_idx);
-                let down = c.slot_ref(&m.geom.mats[2], 2, slot_idx);
+                let missing = || {
+                    VkError::new(format!(
+                        "expert {id} of layer {il}: slot {slot_idx} is outside the expert segments"
+                    ))
+                };
+                let gate = c
+                    .slot_ref(&m.geom.mats[0], 0, slot_idx)
+                    .ok_or_else(missing)?;
+                let up = c
+                    .slot_ref(&m.geom.mats[1], 1, slot_idx)
+                    .ok_or_else(missing)?;
+                let down = c
+                    .slot_ref(&m.geom.mats[2], 2, slot_idx)
+                    .ok_or_else(missing)?;
                 self.mv_ref(rec, &gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
                 self.mv_ref(rec, &up, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
                 let push = (hp.n_ff_exp as u32).to_le_bytes().to_vec();
