@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvUsage;
 use strata_engine::mtp::MtpTuning;
+use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
@@ -142,6 +143,45 @@ impl VulkanModel {
             Self::Qwen4(e) => e.load_slot(bytes),
         }
     }
+    fn slot_encoder(
+        &self,
+        history: &[u32],
+        logits: &[f32],
+    ) -> Result<crate::device_seq::SlotEncoder, VkError> {
+        match self {
+            Self::Bonsai(e) => {
+                let bytes = e.slot_bytes(history, logits)?;
+                Ok(Box::new(move || bytes))
+            }
+            Self::Qwen4(e) => {
+                let id = e.model_id();
+                let state = e.state()?;
+                let ids = history.to_vec();
+                let logits = logits.to_vec();
+                Ok(Box::new(move || {
+                    Slot::encode_qwen4(&id, &ids, &state, &logits)
+                }))
+            }
+        }
+    }
+    fn slot_bytes_estimate(&self) -> usize {
+        match self {
+            Self::Bonsai(_) => 0,
+            Self::Qwen4(e) => e.slot_bytes_estimate(),
+        }
+    }
+    fn kv_usage(&self) -> KvUsage {
+        match self {
+            Self::Bonsai(e) => KvUsage {
+                device: Some(e.kv_bytes()),
+                host: Some(0),
+            },
+            Self::Qwen4(e) => KvUsage {
+                device: Some(e.kv_bytes() as u64),
+                host: None,
+            },
+        }
+    }
     fn vocab(&self) -> usize {
         match self {
             Self::Bonsai(e) => e.vocab(),
@@ -152,12 +192,6 @@ impl VulkanModel {
         match self {
             Self::Bonsai(e) => e.layer_count(),
             Self::Qwen4(e) => e.n_layer(),
-        }
-    }
-    fn kv_bytes(&self) -> u64 {
-        match self {
-            Self::Bonsai(e) => e.kv_bytes(),
-            Self::Qwen4(e) => e.kv_bytes() as u64,
         }
     }
     fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
@@ -726,6 +760,18 @@ impl DeviceSeq for VkSeq<'_> {
         self.live.eng.slot_bytes(&self.live.history, logits)
     }
 
+    fn slot_encoder(&self, logits: &[f32]) -> Result<crate::device_seq::SlotEncoder, VkError> {
+        self.live.eng.slot_encoder(&self.live.history, logits)
+    }
+
+    fn slot_bytes_estimate(&self) -> usize {
+        self.live
+            .eng
+            .slot_bytes_estimate()
+            .saturating_add(self.live.history.len() * 4)
+            .saturating_add(self.last.len() * 4)
+    }
+
     fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
         let (ids, logits) = self.live.eng.load_slot(bytes)?;
         self.live.history.clone_from(&ids);
@@ -755,10 +801,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn kv_usage(&self) -> KvUsage {
-        KvUsage {
-            device: Some(self.live.eng.kv_bytes()),
-            host: Some(0),
-        }
+        self.live.eng.kv_usage()
     }
 }
 

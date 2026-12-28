@@ -5,7 +5,7 @@
 //! activation paths and the expert store come later (M1/M3 in `ai-docs/research/qwen4-vulkan-port.md`).
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
@@ -203,7 +203,7 @@ struct HostExpert {
 /// expert comes back from RAM instead of the file. `STRATA_HOST_EXPERT_CACHE=0` turns it off; the default limit is
 /// 65% of `MemTotal`, with new entries skipped when `MemAvailable` is below a 2 GiB reserve.
 struct HostCache {
-    entries: std::collections::HashMap<(u16, u16), (Rc<HostExpert>, u64)>,
+    entries: std::collections::HashMap<(u16, u16), (Arc<HostExpert>, u64)>,
     bytes: u64,
     limit: u64,
     tick: u64,
@@ -243,7 +243,7 @@ impl HostCache {
         }
     }
 
-    fn get(&mut self, layer: usize, expert: usize) -> Option<Rc<HostExpert>> {
+    fn get(&mut self, layer: usize, expert: usize) -> Option<Arc<HostExpert>> {
         if !self.enabled {
             return None;
         }
@@ -253,11 +253,11 @@ impl HostCache {
             .get_mut(&(layer as u16, expert as u16))
             .map(|(e, used)| {
                 *used = tick;
-                Rc::clone(e)
+                Arc::clone(e)
             })
     }
 
-    fn insert(&mut self, layer: usize, expert: usize, host: Rc<HostExpert>) {
+    fn insert(&mut self, layer: usize, expert: usize, host: Arc<HostExpert>) {
         if !self.enabled || host.bytes > self.limit {
             return;
         }
@@ -1557,12 +1557,52 @@ impl<'a> Qwen4Vk<'a> {
         self.cpu.hp.n_vocab
     }
 
-    /// KV bytes the sequence holds at its current position: attention layers only, f32 cells.
+    /// KV bytes the sequence holds at its current position: attention KV cells and the QSA indexer keys, f32.
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
         let hp = &self.cpu.hp;
+        let pos = self.pos as usize;
+        let width = hp.n_head_kv * hp.head_dim;
         let attn = hp.recurrent.iter().filter(|&&r| !r).count();
-        attn * self.pos as usize * hp.n_head_kv * hp.head_dim * 2 * 4
+        let mut bytes = attn * pos * width * 2 * 4;
+        for l in &self.w.layers {
+            if let MixerW::Attn { qsa: Some(q), .. } = &l.mixer {
+                bytes += 4 * (pos * q.dim + (pos / q.ratio) * q.dim);
+            }
+        }
+        bytes
+    }
+
+    /// The model fingerprint stored in slot files.
+    #[must_use]
+    pub fn model_id(&self) -> String {
+        self.set.model_id().to_string()
+    }
+
+    /// A lower bound of the slot-file size at the current position (the f32 state, without the token ids or logits).
+    #[must_use]
+    pub fn slot_bytes_estimate(&self) -> usize {
+        let hp = &self.cpu.hp;
+        let pos = self.pos as usize;
+        let width = hp.n_head_kv * hp.head_dim;
+        let mut n = 1024 + pos * 4;
+        for l in &self.w.layers {
+            match &l.mixer {
+                MixerW::Delta { .. } => {
+                    n += 4 * (hp.linear.window_len() + hp.linear.state_len());
+                }
+                MixerW::Attn { qsa, .. } => {
+                    n += 4 * pos * width * 2;
+                    if let Some(q) = qsa {
+                        n += 4 * (pos * q.dim + (pos / q.ratio) * q.dim);
+                    }
+                }
+            }
+        }
+        if let Some(ph) = &hp.ple {
+            n += 4 * ph.history_len(hp.hc, hp.n_embd);
+        }
+        n
     }
 
     /// Device bytes currently held by the expert cache.
@@ -3978,7 +4018,7 @@ impl<'a> Qwen4Vk<'a> {
                 }
             }
         }
-        let mut pending: Vec<(usize, usize, Rc<HostExpert>, bool)> =
+        let mut pending: Vec<(usize, usize, Arc<HostExpert>, bool)> =
             Vec::with_capacity(missing.len());
         for &id in &missing {
             let slot = (0..c.capacity)
@@ -4050,7 +4090,7 @@ impl<'a> Qwen4Vk<'a> {
                 let d = it
                     .next()
                     .ok_or_else(|| VkError::new("down prep missing".into()))?;
-                let host = Rc::new(HostExpert {
+                let host = Arc::new(HostExpert {
                     bytes: (a.bytes.len() + b.bytes.len() + d.bytes.len()) as u64,
                     mats: [a.bytes, b.bytes, d.bytes],
                 });
