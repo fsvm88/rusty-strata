@@ -864,6 +864,7 @@ struct Pipes {
     qsa_select_rows: Pipeline,
     attention_cells: Pipeline,
     attention_cells_rows: Pipeline,
+    attention_cells_fast: Pipeline,
     attention_cells_part: Pipeline,
     attention_cells_f16: Pipeline,
     attention_quant_cells: Pipeline,
@@ -1733,6 +1734,7 @@ impl<'a> Qwen4Vk<'a> {
             qsa_select_rows: rust(&vk, "qsa_select::qsa_select_rows", 2, 32, None)?,
             attention_cells: rust(&vk, "attention_cells::attention_cells", 6, 24, None)?,
             attention_cells_rows: rust(&vk, "attention_cells::attention_cells_rows", 6, 32, None)?,
+            attention_cells_fast: glsl(&vk, "attention_cells_fast", 6, 32, Some(32))?,
             attention_cells_part: rust(&vk, "attention_cells::attention_cells_part", 6, 32, None)?,
             attention_cells_f16: rust(&vk, "attention_f16::attention_cells_f16", 6, 24, None)?,
             attention_quant_cells: rust(
@@ -7296,10 +7298,15 @@ impl<'a> Qwen4Vk<'a> {
             for w in [0u32, 0u32] {
                 push.extend_from_slice(&w.to_le_bytes());
             }
+            let cells_pipe = if hd == 256 && self.cpu.hp.n_embd >= 1024 {
+                &self.pipes.attention_cells_fast
+            } else {
+                &self.pipes.attention_cells_rows
+            };
             run(
                 &self.vk,
                 rec,
-                &self.pipes.attention_cells_rows,
+                cells_pipe,
                 &[
                     q_bind,
                     Bind::all(kc),
